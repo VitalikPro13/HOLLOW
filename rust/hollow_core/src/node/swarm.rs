@@ -6309,7 +6309,7 @@ async fn run_event_loop(
                         && !state.refused_own_admission(&local_peer_str)
                         && !pending_server_joins.contains_key(&server_id);
                     if evicted {
-                        leave_evicted_server(&mut server_states, &mut mls, &crypto_store, &crdt_store, &ws_cmd_tx, &event_tx, &server_id).await;
+                        leave_evicted_server(&mut server_states, &mut mls, &crypto_store, &crdt_store, &ws_cmd_tx, &event_tx, &mut leave_book, &local_peer_str, &device_peer_id, &server_id).await;
                     } else {
                         let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id }).await;
                     }
@@ -8370,6 +8370,7 @@ async fn take_resync_page(
     voice_channel_gossip_mode: &mut HashMap<String, bool>,
     gossip_overlays: &mut HashMap<String, super::gossip::GossipOverlay>,
     pending_server_joins: &HashMap<String, PendingJoin>,
+    leave_book: &mut super::leave_book::LeaveBook,
     local_peer_str: &str,
     device_peer_id: &str,
     peer_str: &str,
@@ -8410,7 +8411,7 @@ async fn take_resync_page(
             }
             let _ = event_tx.send(NetworkEvent::ServerDeleted { server_id: server_id.clone() }).await;
         } else if evicted {
-            leave_evicted_server(server_states, mls, crypto_store, crdt_store, ws_cmd_tx, event_tx, &server_id).await;
+            leave_evicted_server(server_states, mls, crypto_store, crdt_store, ws_cmd_tx, event_tx, leave_book, local_peer_str, device_peer_id, &server_id).await;
         } else {
             let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
         }
@@ -8423,7 +8424,9 @@ async fn take_resync_page(
 }
 
 /// Drop a server our own state no longer lists us in: the state and its stored
-/// rows, the MLS group and its channel subgroups, the room, and the UI's entry.
+/// rows, the MLS group and its channel subgroups, the room, and the UI's entry. What ended
+/// our membership goes to the leave book first, for a rejoin to name.
+#[allow(clippy::too_many_arguments)]
 async fn leave_evicted_server(
     server_states: &mut HashMap<String, ServerState>,
     mls: &mut Option<MlsManager>,
@@ -8431,6 +8434,9 @@ async fn leave_evicted_server(
     crdt_store: &super::crdt_store::CrdtStore,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     event_tx: &mpsc::Sender<NetworkEvent>,
+    leave_book: &mut super::leave_book::LeaveBook,
+    local_peer_str: &str,
+    device_peer_id: &str,
     server_id: &str,
 ) {
     if super::floor::holds_server(server_states, mls, crypto_store, crdt_store, server_id) {
@@ -8438,6 +8444,9 @@ async fn leave_evicted_server(
         return;
     }
     hollow_log!("[HOLLOW-CRDT] Our state no longer lists us in {server_id}: durable teardown");
+    if let Some(state) = server_states.get(server_id) {
+        leave_book.note_torn_down(state, local_peer_str, device_peer_id);
+    }
     super::relay_denial::forget(server_id);
     let sub_cids: Vec<String> = server_states.get(server_id)
         .map(|s| s.subgroup_channel_ids())
@@ -8605,6 +8614,7 @@ async fn apply_remote_crdt_op(
     voice_channel_participants: &mut HashMap<String, std::collections::HashSet<String>>,
     voice_channel_gossip_mode: &mut HashMap<String, bool>,
     pending_server_joins: &HashMap<String, PendingJoin>,
+    leave_book: &mut super::leave_book::LeaveBook,
     bundle_keypair: &crate::identity::native_identity::NativeKeypair,
     crdt_store: &super::crdt_store::CrdtStore,
     local_peer_str: &str,
@@ -8617,7 +8627,7 @@ async fn apply_remote_crdt_op(
     let may_take_our_seat = Box::pin(apply_remote_crdt_op_inner(
         server_states, crdt_resync, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays,
         mls, crypto_store, pending_mls_key_packages, pending_mls_removals,
-        pending_server_joins, crdt_store, local_peer_str, peer_str,
+        pending_server_joins, leave_book, crdt_store, local_peer_str, device_peer_id, peer_str,
         server_id, op_json,
     ))
     .await;
@@ -8665,8 +8675,10 @@ async fn apply_remote_crdt_op_inner(
     pending_mls_key_packages: &mut HashMap<String, Vec<(String, Vec<u8>)>>,
     pending_mls_removals: &mut HashMap<String, Vec<String>>,
     pending_server_joins: &HashMap<String, PendingJoin>,
+    leave_book: &mut super::leave_book::LeaveBook,
     crdt_store: &super::crdt_store::CrdtStore,
     local_peer_str: &str,
+    device_peer_id: &str,
     peer_str: &str,
     server_id: String,
     op_json: String,
@@ -8882,7 +8894,9 @@ async fn apply_remote_crdt_op_inner(
                 let sub_cids: Vec<String> = server_states.get(&server_id)
                     .map(|s| s.subgroup_channel_ids())
                     .unwrap_or_default();
-                server_states.remove(&server_id);
+                if let Some(state) = server_states.remove(&server_id) {
+                    leave_book.note_torn_down(&state, local_peer_str, device_peer_id);
+                }
                 if let Some(mls_mgr) = mls.as_mut() {
                     if mls_mgr.has_group(&server_id) {
                         mls_mgr.remove_group(&server_id);
@@ -9336,7 +9350,7 @@ async fn handle_sync_response(
                     crdt_resync, server_states, crdt_store, frame_budget, mls, crypto_store,
                     ws_cmd_tx, ws_room_peers, event_tx, bundle_keypair,
                     voice_channel_participants, voice_channel_gossip_mode, gossip_overlays,
-                    pending_server_joins, local_peer_str, device_peer_id, peer_str,
+                    pending_server_joins, leave_book, local_peer_str, device_peer_id, peer_str,
                     server_id, ops_json, next,
                 ))
                 .await;
@@ -9421,14 +9435,13 @@ async fn handle_sync_response(
                 keep(&i);
                 refolded = Some(i.wanted);
             }
-            // A join folds in our identity's own leave of the server: a membership from
-            // before the leave answers no join of ours.
-            let left_here = match leave_book.left_op(&server_id).filter(|_| pending_server_joins.contains_key(&server_id)) {
-                Some(left) => {
-                    let _ = crdt_sync::merge_ops_with(state, std::slice::from_ref(&left), &mut keep);
-                    !state.is_member(local_peer_str) && state.left_at(local_peer_str).is_some()
-                }
-                None => false,
+            // A join folds in our identity's own leave of the server and the op that closed
+            // our last membership (a kick, a ban): a membership from before either answers
+            // no join of ours.
+            let closing = if pending_server_joins.contains_key(&server_id) { leave_book.closing_ops(&server_id) } else { Vec::new() };
+            let left_here = !closing.is_empty() && {
+                let _ = crdt_sync::merge_ops_with(state, &closing, &mut keep);
+                !state.is_member(local_peer_str) && state.left_at(local_peer_str).is_some()
             };
             for delta in deltas {
                 crdt_store.persist(delta);
@@ -9451,8 +9464,11 @@ async fn handle_sync_response(
                 }
             }
             if left_here {
-                hollow_log!("[HOLLOW-CRDT] A membership from before our leave of {server_id} answered our join");
-                if pending_server_joins.get(&server_id).is_some_and(|p| p.from_sibling) {
+                hollow_log!("[HOLLOW-CRDT] A membership from before our leave or removal of {server_id} answered our join");
+                // Only our identity's own leave ends a join a sibling announced: a removal says
+                // nothing of a rejoin the sibling made after it, so that join waits on.
+                let left_by_us = state.left_by(local_peer_str).is_some_and(|c| c.actor == local_peer_str);
+                if left_by_us && pending_server_joins.get(&server_id).is_some_and(|p| p.from_sibling) {
                     sync_handler::end_join_we_left(
                         pending_server_joins, server_states, mls, crypto_store, crdt_store, ws_cmd_tx,
                         leave_book.holds_room(&server_id), &server_id,
@@ -9730,7 +9746,9 @@ async fn handle_sync_response(
                         // re-announce path can even re-ADD us to a server we left,
                         // authored by a non-member, so real members reject it and we fork.
                         hollow_log!("[HOLLOW-CRDT] Offline-reconciled self-eviction from {server_id} (banned={banned_now}) — durable teardown");
-                        server_states.remove(&server_id);
+                        if let Some(state) = server_states.remove(&server_id) {
+                            leave_book.note_torn_down(&state, local_peer_str, device_peer_id);
+                        }
                         crdt_store.delete_server(server_id.clone());
                         if let Some(mls_mgr) = mls.as_mut() {
                             if mls_mgr.has_group(&server_id) {
@@ -12515,7 +12533,7 @@ async fn handle_incoming_request_inner(
                 server_states, crdt_resync, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays,
                 mls, crypto_store, pending_mls_key_packages, pending_mls_removals,
                 voice_channel_participants, voice_channel_gossip_mode,
-                pending_server_joins, bundle_keypair,
+                pending_server_joins, leave_book, bundle_keypair,
                 crdt_store, local_peer_str, device_peer_id, peer_str,
                 server_id, op_json,
             ).await;
@@ -13102,7 +13120,7 @@ async fn handle_incoming_request_inner(
                     server_states, crdt_resync, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays,
                     mls, crypto_store, pending_mls_key_packages, pending_mls_removals,
                     voice_channel_participants, voice_channel_gossip_mode,
-                    pending_server_joins, bundle_keypair,
+                    pending_server_joins, leave_book, bundle_keypair,
                     crdt_store, local_peer_str, device_peer_id, peer_str,
                     server_id, op_json,
                 ).await;
@@ -13136,7 +13154,7 @@ async fn handle_incoming_request_inner(
                 server_states, crdt_resync, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays,
                 mls, crypto_store, pending_mls_key_packages, pending_mls_removals,
                 voice_channel_participants, voice_channel_gossip_mode,
-                pending_server_joins, bundle_keypair,
+                pending_server_joins, leave_book, bundle_keypair,
                 crdt_store, local_peer_str, device_peer_id, peer_str,
                 server_id.clone(), op_json,
             ).await;
@@ -13144,7 +13162,7 @@ async fn handle_incoming_request_inner(
                 && server_states.get(&server_id)
                     .is_some_and(|s| !s.is_member(local_peer_str) && !s.is_deleted());
             if evicted {
-                leave_evicted_server(server_states, mls, crypto_store, crdt_store, ws_cmd_tx, event_tx, &server_id).await;
+                leave_evicted_server(server_states, mls, crypto_store, crdt_store, ws_cmd_tx, event_tx, leave_book, local_peer_str, device_peer_id, &server_id).await;
             }
         }
 
@@ -13660,7 +13678,7 @@ async fn handle_incoming_request_inner(
                                         .unwrap_or(false);
                                 if self_evicted {
                                     hollow_log!("[HOLLOW-CRDT] Self-eviction via MLS CrdtOp for {sid}");
-                                    leave_evicted_server(server_states, mls, crypto_store, crdt_store, ws_cmd_tx, event_tx, &sid).await;
+                                    leave_evicted_server(server_states, mls, crypto_store, crdt_store, ws_cmd_tx, event_tx, leave_book, local_peer_str, device_peer_id, &sid).await;
                                 }
 
                                 if affects_subgroups {

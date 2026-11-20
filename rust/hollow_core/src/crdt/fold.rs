@@ -3936,6 +3936,208 @@ mod tests {
         assert_eq!(plain, crate::crdt::operations::JoinAsk::sign(&sid, 101, &kp), "no leave named = the ask as it always was");
     }
 
+    /// a15-kick (the HOL-SEC-207 residual): a removal closes a span like a leave, so a
+    /// spare of a FIRST join's ask (no leave to name), made before the kick, re-admits
+    /// nobody whoever authors the admission, whichever order the kick and the admission
+    /// arrive in. An ask made after the kick, naming it, still does.
+    #[test]
+    #[ignore = "fold floor on a removal ships with the first release that drops 0.14.x interop (a15-kick option A)"]
+    fn a_first_join_spare_folds_out_after_a_kick() {
+        let (_owner, founding) = founded(1);
+        let sid = founding.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let ask = |at: u64| crate::crdt::operations::JoinAsk::sign(&sid, at as i64, &keys(2).0);
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        let base = vec![founding.clone(), op_at(1, &sid, t + 2, admit(ask(t + 1))), op_at(1, &sid, t + 4, add(&sid, 3))];
+        let kick = op_at(1, &sid, t + 10, P::MemberRemoved { peer_id: id(2), seen: None });
+        let readmit = op_at(3, &sid, t + 11, admit(ask(t + 3)));
+
+        let mut a = joiner(&sid, 9);
+        a.ingest_remote(&base);
+        a.ingest_remote(std::slice::from_ref(&kick));
+        assert!(!a.is_member(&id(2)), "precondition: J was kicked");
+        assert!(!a.op_allowed(&readmit), "a member may re-admit a kicked first-joiner on a pre-kick spare ask");
+        a.ingest_remote(std::slice::from_ref(&readmit));
+        assert!(!a.is_member(&id(2)), "a member re-admitted a kicked first-joiner on a pre-kick spare ask");
+
+        let mut b = joiner(&sid, 8);
+        b.ingest_remote(&base);
+        b.ingest_remote(std::slice::from_ref(&readmit));
+        b.ingest_remote(std::slice::from_ref(&kick));
+        assert!(!b.is_member(&id(2)), "the spare heard before the kick re-admitted J");
+
+        let mut c = joiner(&sid, 7);
+        c.ingest_remote(&[base.clone(), vec![readmit.clone(), kick.clone()]].concat());
+        assert!(!c.is_member(&id(2)), "one batch re-admitted J");
+
+        let after = crate::crdt::operations::JoinAsk::sign_rejoin(&sid, (t + 12) as i64, None, Some(&kick.hlc), (t + 12) as i64, &keys(2).0).unwrap();
+        let control = op_at(3, &sid, t + 13, admit(after));
+        for r in [&mut a, &mut b, &mut c] {
+            r.ingest_remote(std::slice::from_ref(&control));
+            assert!(r.is_member(&id(2)), "control: an ask J made after the kick re-admits it");
+        }
+    }
+
+    /// The same on an owner checkpoint base that decided the kick: the base's record holds
+    /// the span's end, and the spare folds out on the owner and a replica of the base.
+    #[test]
+    #[ignore = "fold floor on a removal ships with the first release that drops 0.14.x interop (a15-kick option A)"]
+    fn a_first_join_spare_folds_out_after_a_kick_on_a_checkpoint_base() {
+        let (mut owner, founding) = founded(1);
+        let sid = owner.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let ask = |at: u64| crate::crdt::operations::JoinAsk::sign(&sid, at as i64, &keys(2).0);
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        owner.ingest_remote(&[
+            op_at(1, &sid, t + 2, admit(ask(t + 1))),
+            op_at(1, &sid, t + 4, add(&sid, 3)),
+            op_at(1, &sid, t + 10, P::MemberRemoved { peer_id: id(2), seen: None }),
+        ]);
+        assert!(!owner.is_member(&id(2)));
+        let cp = checkpoint(&mut owner);
+        let readmit = op_at(3, &sid, t + 11, admit(ask(t + 3)));
+        let mut r = joiner(&sid, 9);
+        r.ingest_remote(&[founding.clone(), cp]);
+        assert!(!r.is_member(&id(2)), "precondition on the base");
+        r.ingest_remote(std::slice::from_ref(&readmit));
+        assert!(!r.is_member(&id(2)), "a checkpoint base let a pre-kick spare re-admit J");
+        owner.ingest_remote(std::slice::from_ref(&readmit));
+        assert!(!owner.is_member(&id(2)), "the owner re-admitted J on a pre-kick spare");
+    }
+
+    /// A kicked member's honest rejoin when the remover's clock leads the joiner's: the
+    /// ask is stamped past the removal (`LeaveBook::ask_floor`) though it was made at a
+    /// wall clock behind it, and opens. While 0.14.x interop lasts the ask does not name the
+    /// kick (a 0.14.0 replica reads it whole).
+    #[test]
+    fn a_kicked_members_rejoin_opens_behind_the_removers_clock() {
+        let (_owner, founding) = founded(1);
+        let sid = founding.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        // The owner's clock sits 100 s past J's wall (`t + 5`).
+        let lead = 100_000;
+        let kick = op_at(1, &sid, t + lead, P::MemberRemoved { peer_id: id(2), seen: None });
+        let mut r = joiner(&sid, 9);
+        r.ingest_remote(&[founding.clone(), op_at(1, &sid, t + 2, add(&sid, 2)), op_at(1, &sid, t + 3, add(&sid, 3)), kick.clone()]);
+        assert!(!r.is_member(&id(2)), "precondition: kicked");
+        let ask = crate::crdt::operations::JoinAsk::sign_rejoin(&sid, (t + lead + 1) as i64, None, Some(&kick.hlc), (t + 5) as i64, &keys(2).0).unwrap();
+        assert!(ask.follows.is_none() && ask.reads_as_0140(&sid, &id(2)), "a rejoin after a kick is no 0.14.0 ask");
+        r.ingest_remote(&[op_at(3, &sid, t + lead + 2, admit(ask))]);
+        assert!(r.is_member(&id(2)), "J's rejoin, stamped past the kick, was refused");
+    }
+
+    /// Deferred with the floor: a rejoin's ask names the kick it follows, so a spare of it
+    /// after a second kick inside the same lead folds out (`follows.made`).
+    #[test]
+    #[ignore = "naming a kick in the ask ships with the first release that drops 0.14.x interop (a15-kick option A)"]
+    fn a_spare_of_a_kicked_rejoin_folds_out_after_a_second_kick() {
+        let (_owner, founding) = founded(1);
+        let sid = founding.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        let rejoin = |at: u64, kick: &CrdtOp, made: u64| {
+            crate::crdt::operations::JoinAsk::sign_rejoin(&sid, at as i64, None, Some(&kick.hlc), made as i64, &keys(2).0).unwrap()
+        };
+        let lead = 100_000;
+        let kick = op_at(1, &sid, t + lead, P::MemberRemoved { peer_id: id(2), seen: None });
+        let mut r = joiner(&sid, 9);
+        r.ingest_remote(&[founding.clone(), op_at(1, &sid, t + 2, add(&sid, 2)), op_at(1, &sid, t + 3, add(&sid, 3)), kick.clone()]);
+        r.ingest_remote(&[op_at(3, &sid, t + lead + 2, admit(rejoin(t + lead + 1, &kick, t + 5)))]);
+        let second = op_at(1, &sid, t + lead + 4, P::MemberRemoved { peer_id: id(2), seen: None });
+        r.ingest_remote(std::slice::from_ref(&second));
+        assert!(!r.is_member(&id(2)), "precondition: kicked again");
+        let spare = op_at(3, &sid, t + lead + 6, admit(rejoin(t + lead + 5, &kick, t + 6)));
+        assert!(!r.op_allowed(&spare), "a spare naming the first kick, made before the second, re-admitted J");
+        let fresh = op_at(3, &sid, t + lead + 6, admit(rejoin(t + lead + 5, &second, t + 7)));
+        assert!(r.op_allowed(&fresh), "an ask naming the second kick re-admits J");
+    }
+
+    /// a15-kick option A (0.14.x interop): an admission on a spare of J's first ask, made
+    /// before a kick, counts on this build exactly as on a 0.14.x replica (v0.14.0-beta's
+    /// `derive`, `members::spans_0140`), so a mixed server's membership and MLS group never
+    /// split over it. The HOL-SEC-207 residual this leaves is open until 0.14.x interop ends.
+    #[test]
+    fn a_pre_kick_spare_admission_counts_as_on_a_0140_replica() {
+        use super::super::members::{spans_0140, MemberEvent};
+        let (_owner, founding) = founded(1);
+        let sid = founding.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let ask = |at: u64| crate::crdt::operations::JoinAsk::sign(&sid, at as i64, &keys(2).0);
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        let kick = op_at(1, &sid, t + 10, P::MemberRemoved { peer_id: id(2), seen: None });
+        let readmit = op_at(3, &sid, t + 11, admit(ask(t + 3)));
+        let mut r = joiner(&sid, 9);
+        r.ingest_remote(&[founding.clone(), op_at(1, &sid, t + 2, admit(ask(t + 1))), op_at(1, &sid, t + 4, add(&sid, 3)), kick.clone()]);
+        assert!(!r.is_member(&id(2)), "precondition: J was kicked");
+        r.ingest_remote(std::slice::from_ref(&readmit));
+        let at = |op: &CrdtOp| op.hlc.clone();
+        let events_0140 = vec![
+            MemberEvent::Admit { at: HlcTimestamp { physical_ms: t + 2, counter: 0, actor: id(1) }, by: id(1), ask: (t + 1) as i64, name: String::new() },
+            MemberEvent::Remove { at: at(&kick) },
+            MemberEvent::Admit { at: at(&readmit), by: id(3), ask: (t + 3) as i64, name: String::new() },
+        ];
+        assert_eq!(spans_0140(&events_0140), 2, "precondition: 0.14.x counts the pre-kick spare");
+        assert!(r.is_member(&id(2)), "this build folds a pre-kick spare unlike 0.14.x (a mixed server splits)");
+        assert_eq!(r.member_record[&id(2)].len(), 2);
+    }
+
+    /// A ban is no kick: no ask, made before it or after it and naming it, admits the
+    /// banned member.
+    #[test]
+    fn a_banned_member_stays_out_on_any_ask() {
+        let (_owner, founding) = founded(1);
+        let sid = founding.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        let ban = op_at(1, &sid, t + 10, P::MemberBanned { peer_id: id(2), seen: None });
+        let mut r = joiner(&sid, 9);
+        r.ingest_remote(&[founding.clone(), op_at(1, &sid, t + 2, add(&sid, 2)), op_at(1, &sid, t + 3, add(&sid, 3)), ban.clone()]);
+        assert!(!r.is_member(&id(2)), "precondition: banned");
+        let before = crate::crdt::operations::JoinAsk::sign(&sid, (t + 4) as i64, &keys(2).0);
+        let after = crate::crdt::operations::JoinAsk::sign_rejoin(&sid, (t + 11) as i64, None, Some(&ban.hlc), (t + 11) as i64, &keys(2).0).unwrap();
+        for ask in [before, after] {
+            let op = op_at(3, &sid, t + 12, admit(ask));
+            assert!(!r.op_allowed(&op), "a banned member was re-admitted");
+            r.ingest_remote(std::slice::from_ref(&op));
+            assert!(!r.is_member(&id(2)), "a banned member was re-admitted");
+        }
+    }
+
+    /// a15-kick (reviewer test `review_a15_kick_014_era_readmission_folds_out`), pinning a
+    /// deliberate outcome: a log 0.14.x folded (J re-admitted after a kick on an unspent ask
+    /// it made before the kick) is judged again by today's rule on upgrade, so J and the
+    /// role the owner gave it after that re-admission fold out, and J's own replica asks
+    /// again (`refused_own_admission`) with an ask past the kick.
+    #[test]
+    #[ignore = "fold floor on a removal ships with the first release that drops 0.14.x interop (a15-kick option A)"]
+    fn a_014_era_readmission_on_a_pre_kick_ask_folds_out_after_the_upgrade() {
+        let (_owner, founding) = founded(1);
+        let sid = founding.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let ask = |at: u64| crate::crdt::operations::JoinAsk::sign(&sid, at as i64, &keys(2).0);
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        let log = vec![
+            founding.clone(),
+            op_at(1, &sid, t + 2, admit(ask(t + 1))),
+            op_at(1, &sid, t + 4, add(&sid, 3)),
+            op_at(1, &sid, t + 10, P::MemberRemoved { peer_id: id(2), seen: None }),
+            // J's second device's request, signed at t+8 and sealed after the kick.
+            op_at(3, &sid, t + 12, admit(ask(t + 8))),
+            op_at(1, &sid, t + 14, P::RoleChanged { peer_id: id(2), role: MemberRole::Moderator, priority: MemberRole::Moderator.priority() }),
+        ];
+        let mut r = joiner(&sid, 9);
+        r.ingest_remote(&log);
+        assert!(!r.is_member(&id(2)), "a 0.14-era re-admission on a pre-kick ask still counts");
+        assert_ne!(r.get_role(&id(2)), MemberRole::Moderator, "a role given on that re-admission still counts");
+        // J's own replica restores the rows 0.14.x stored as folded: the refold parks the
+        // re-admission, so J asks again.
+        let mut j = joiner(&sid, 2);
+        j.restore_op_log(log.iter().map(|o| (o.clone(), None)).collect());
+        assert!(!j.is_member(&id(2)), "J's own replica still counts the re-admission");
+        assert!(j.refused_own_admission(&id(2)), "J does not ask again");
+    }
+
     /// The rev 2 probe (H2): a late admission of a current member, inside the gap a kick
     /// left, on the ask that admitted it before.
     #[test]
