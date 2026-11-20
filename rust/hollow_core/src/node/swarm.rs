@@ -10928,8 +10928,8 @@ async fn handle_incoming_request_inner(
                             if !message_ops::change_may_touch_row(&store, &scope, msg.mid.as_deref()) {
                                 continue;
                             }
-                            if !message_ops::copy_names_held_dm_row(&store, msg.mid.as_deref(), crate::storage::messages::RowV4::of(&extras)) {
-                                hollow_log!("[HOLLOW-SECURITY] REJECTED synced DM {:?} from {peer_str}: its v4 fields differ from the message we hold", msg.mid);
+                            if !message_ops::copy_names_held_dm_row(&store, &extras) {
+                                hollow_log!("[HOLLOW-SECURITY] REJECTED synced DM {:?} from {peer_str}: its signed slots differ from the message we hold", msg.mid);
                                 continue;
                             }
 
@@ -10996,8 +10996,8 @@ async fn handle_incoming_request_inner(
                                     });
                                 } else {
                                     // Text already matches (pending drain delivered edited text)
-                                    // but edited_at may be missing — stamp it.
-                                    let _ = store.set_dm_message_edited_at(mid, edit_ts);
+                                    // but edited_at may be missing: stamp it on that row only.
+                                    message_ops::stamp_same_words_dm_edit(&store, mid, edit_ts, msg.sig.as_deref());
                                 }
                             }
 
@@ -11007,7 +11007,7 @@ async fn handle_incoming_request_inner(
                             if sig_check == BackfillSig::Valid
                                 && let (Some(lp), Some(mid)) = (msg.lp.as_deref(), &msg.mid)
                                 && message_ops::apply_synced_link_preview(
-                                    &store, false, mid, &msg.t,
+                                    &store, false, mid, &msg.t, msg.edited_at.unwrap_or(msg.ts),
                                     lp, msg.sig.as_deref(), msg.pk.as_deref(),
                                 )
                             {
@@ -11171,8 +11171,8 @@ async fn handle_incoming_request_inner(
                             if !message_ops::change_may_touch_row(&store, &scope, msg.mid.as_deref()) {
                                 continue;
                             }
-                            if !message_ops::copy_names_held_dm_row(&store, msg.mid.as_deref(), crate::storage::messages::RowV4::of(&extras)) {
-                                hollow_log!("[HOLLOW-SECURITY] REJECTED sibling DM {:?} from {peer_str}: its v4 fields differ from the message we hold", msg.mid);
+                            if !message_ops::copy_names_held_dm_row(&store, &extras) {
+                                hollow_log!("[HOLLOW-SECURITY] REJECTED sibling DM {:?} from {peer_str}: its signed slots differ from the message we hold", msg.mid);
                                 continue;
                             }
 
@@ -11236,7 +11236,7 @@ async fn handle_incoming_request_inner(
                                         public_key: msg.pk.clone(),
                                     });
                                 } else {
-                                    let _ = store.set_dm_message_edited_at(mid, edit_ts);
+                                    message_ops::stamp_same_words_dm_edit(&store, mid, edit_ts, msg.sig.as_deref());
                                 }
                             }
 
@@ -11246,7 +11246,7 @@ async fn handle_incoming_request_inner(
                             if sig_check == BackfillSig::Valid
                                 && let (Some(lp), Some(mid)) = (msg.lp.as_deref(), &msg.mid)
                                 && message_ops::apply_synced_link_preview(
-                                    &store, false, mid, &msg.t,
+                                    &store, false, mid, &msg.t, msg.edited_at.unwrap_or(msg.ts),
                                     lp, msg.sig.as_deref(), msg.pk.as_deref(),
                                 )
                             {

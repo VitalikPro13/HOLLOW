@@ -33,6 +33,12 @@ fn channel_gap_window(since: i64) -> Option<(i64, i64)> {
     gap_window(since).map(|(from, until)| (from.div_euclid(DAY_MS) * DAY_MS, until))
 }
 
+/// The ordering stamp a message row stores: exactly the one a signed row's signature
+/// binds (none included), else the sender's or the legacy `timestamp * 1000` default.
+fn stored_stamp(order_us: Option<i64>, timestamp: i64, signature: Option<&str>) -> Option<i64> {
+    if signature.is_some() { order_us } else { Some(order_us.unwrap_or(timestamp.saturating_mul(1000))) }
+}
+
 /// A responder ignores a digest it did not ask for the shape of: empty, inverted
 /// or wider than the window, so a peer cannot make it hash and scan an entire
 /// history per request.
@@ -2658,6 +2664,8 @@ impl MessageStore {
     /// with any mid is another message (a burst puts several in one millisecond), and the
     /// direction keeps the row's author the item's signer, as `change_may_touch_row` asks.
     /// The row becomes exactly the signed item, so it re-serves under that signature.
+    /// Words it replaces are kept as an edit (`message_edits`) and the row shows as
+    /// edited at the date the item's signature covers, so it still verifies.
     /// Returns true when that happened, in which case the caller must NOT insert.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile_dm_by_timestamp(
@@ -2672,40 +2680,59 @@ impl MessageStore {
         extras: &crate::node::crypto_handler::SignedExtras<'_>,
     ) -> Result<bool, String> {
         let Some(message_id) = extras.mid else { return Ok(false) };
-        let existing_id: Option<i64> = self
+        // id, text, signature, public key
+        type HeldRow = (i64, String, Option<String>, Option<String>);
+        let existing: Option<HeldRow> = self
             .conn
             .query_row(
-                "SELECT id FROM messages
+                "SELECT id, text, signature, public_key FROM messages
                  WHERE peer_id = ?1 AND timestamp = ?2 AND is_mine = ?3 AND message_id IS NULL
                  LIMIT 1",
                 params![peer_id, timestamp, is_mine as i32],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .ok();
 
-        let Some(row_id) = existing_id else {
+        let Some((row_id, old_text, prev_sig, prev_pk)) = existing else {
             return Ok(false);
         };
 
-        let order_us = extras.order_us.unwrap_or(timestamp.saturating_mul(1000));
-        crate::chat_clock::observe(order_us.max(timestamp.saturating_mul(1000)));
-        self.conn
-            .execute(
-                "UPDATE messages
-                 SET message_id = ?1, text = ?2, edited_at = ?3,
-                     signature = COALESCE(?4, signature),
-                     public_key = COALESCE(?5, public_key),
-                     reply_to_mid = ?6, file_id = ?7, order_us = ?8, album_id = ?9,
-                     updated_at = ?10, blob_pin = ?12, signed_ext = ?13
-                 WHERE id = ?11",
-                params![
-                    message_id, new_text, edited_at, signature, public_key,
-                    extras.reply_to, extras.file_id, order_us, extras.album,
-                    edited_at.unwrap_or(timestamp), row_id,
-                    RowV4::of(extras).blob_pin, signed_ext_json(RowV4::of(extras).ext),
-                ],
+        let signed_at = edited_at.unwrap_or(timestamp);
+        let replaced = old_text != new_text;
+        let edited_at = if replaced { Some(signed_at) } else { edited_at };
+        let order_us = stored_stamp(extras.order_us, timestamp, signature);
+        crate::chat_clock::observe(order_us.unwrap_or(0).max(timestamp.saturating_mul(1000)));
+        self.conn.execute_batch("SAVEPOINT reconcile_dm").map_err(|e| format!("SAVEPOINT: {e}"))?;
+        let undo = || self.conn.execute_batch("ROLLBACK TO reconcile_dm; RELEASE reconcile_dm");
+        if replaced
+            && let Err(e) = self.conn.execute(
+                "INSERT INTO message_edits (message_id, old_text, new_text, edited_at, signature, public_key, prev_signature, prev_public_key, prev_timestamp)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![message_id, old_text, new_text, signed_at, signature, public_key, prev_sig, prev_pk, timestamp],
             )
-            .map_err(|e| format!("Failed to reconcile DM row: {e}"))?;
+        {
+            let _ = undo();
+            return Err(format!("Failed to keep the reconciled DM's words: {e}"));
+        }
+        if let Err(e) = self.conn.execute(
+            "UPDATE messages
+             SET message_id = ?1, text = ?2, edited_at = ?3,
+                 signature = COALESCE(?4, signature),
+                 public_key = COALESCE(?5, public_key),
+                 reply_to_mid = ?6, file_id = ?7, order_us = ?8, album_id = ?9,
+                 updated_at = ?10, blob_pin = ?12, signed_ext = ?13
+             WHERE id = ?11",
+            params![
+                message_id, new_text, edited_at, signature, public_key,
+                extras.reply_to, extras.file_id, order_us, extras.album,
+                signed_at, row_id,
+                RowV4::of(extras).blob_pin, signed_ext_json(RowV4::of(extras).ext),
+            ],
+        ) {
+            let _ = undo();
+            return Err(format!("Failed to reconcile DM row: {e}"));
+        }
+        let _ = self.conn.execute_batch("RELEASE reconcile_dm");
         Ok(true)
     }
 
@@ -2757,9 +2784,9 @@ impl MessageStore {
 
     /// Insert a message. Returns the row ID.
     ///
-    /// `order_us` is the SENDER's microsecond send timestamp; pass `None` at receive
-    /// or backfill sites that do not carry it and it defaults to `timestamp * 1000`,
-    /// which orders identically to the legacy millisecond timestamp.
+    /// `order_us` is the SENDER's microsecond send timestamp. A signed row keeps exactly
+    /// the stamp its signature binds, none included (every ordering query reads a
+    /// missing one as `timestamp * 1000`); an unsigned row without one stores that.
     #[allow(clippy::too_many_arguments)]
     pub fn insert(
         &self,
@@ -2776,11 +2803,11 @@ impl MessageStore {
         album_id: Option<&str>,
         v4: RowV4<'_>,
     ) -> Result<i64, String> {
-        let order_us = order_us.unwrap_or(timestamp.saturating_mul(1000));
+        let order_us = stored_stamp(order_us, timestamp, signature);
         // Every persisted stamp advances the Lamport send clock, so our NEXT send stamps
         // after everything we have seen and clock skew can no longer sort a reply above
         // the message it answers.
-        crate::chat_clock::observe(order_us.max(timestamp.saturating_mul(1000)));
+        crate::chat_clock::observe(order_us.unwrap_or(0).max(timestamp.saturating_mul(1000)));
         let rows = self.conn
             .execute(
                 "INSERT OR IGNORE INTO messages (peer_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, blob_pin, signed_ext) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
@@ -4018,9 +4045,9 @@ impl MessageStore {
         if !is_row_message_id(message_id) {
             return Err("A channel message without a well-formed id is never stored".to_string());
         }
-        let order_us = order_us.unwrap_or(timestamp.saturating_mul(1000));
+        let order_us = stored_stamp(order_us, timestamp, signature);
         // Lamport chat clock — see [`Self::insert`] and chat_clock.rs.
-        crate::chat_clock::observe(order_us.max(timestamp.saturating_mul(1000)));
+        crate::chat_clock::observe(order_us.unwrap_or(0).max(timestamp.saturating_mul(1000)));
         // History this device cleared is refused in the same statement, on every path:
         // live, sync and push alike.
         let hash = message_id.map(cleared_id_hash);

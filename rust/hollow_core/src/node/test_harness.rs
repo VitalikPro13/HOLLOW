@@ -28179,7 +28179,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // kept out of its meter, its coordinator window, two in-flight-page absences, one
     // 50 ms poll step), t1-history 1.0 s (one absence, no restricted page leaks), w1 10.2 s
     // (six spawn staggers, three advert windows) (26.55 s; scan 1275.7 s).
-    const BUDGET_MS: u64 = 1_275_700;
+    // 2026-11-20: e15-sec242's three harness tests share one trio helper: one spawn
+    // stagger and one advert window (2.2 s); e15-sec241 adds none (scan 1277.9 s).
+    const BUDGET_MS: u64 = 1_277_900;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -72881,4 +72883,294 @@ async fn sec241_an_id_less_post_served_twice_by_sync_never_grows_the_holder() {
         assert!(wait_until(15, async || o.store().channel_message_exists(&honest)).await, "round {round}: the honest post riding the page never landed");
         assert_eq!(rows(), before + round + 1, "round {round}: the id-less post grew the holder's table");
     }
+}
+
+// e15-sec242: a held DM row takes a synced copy's edit, card or signature only when the copy names every field it holds.
+
+/// A DM sync item by `kp` to `to` over `x` (`mine` = the responder's view), optionally
+/// edited, carrying the card its signature binds.
+#[allow(clippy::too_many_arguments)]
+fn s242_dm_item(kp: &NativeKeypair, to: &str, mine: bool, ts: i64, x: &super::crypto_handler::SignedExtras, edited_at: Option<i64>, text: &str, lp: Option<&super::LinkPreviewRef>) -> super::types::DmSyncItem {
+    let digest = lp.map(super::crypto_handler::link_preview_digest);
+    let (sig, pk) = w1_dm_sig(kp, to, edited_at.unwrap_or(ts), &super::crypto_handler::SignedExtras { lp_digest: digest.as_deref(), ..*x }, text);
+    let mut it: super::types::DmSyncItem = serde_json::from_value(serde_json::json!({ "t": text, "ts": ts, "mine": mine })).expect("item");
+    (it.sig, it.pk, it.edited_at, it.mid, it.order_us) = (sig, pk, edited_at, x.mid.map(Into::into), x.order_us);
+    (it.reply_to, it.file_id, it.album) = (x.reply_to.map(Into::into), x.file_id.map(Into::into), x.album.map(Into::into));
+    it.lp = lp.map(|c| Box::new(c.clone()));
+    it
+}
+
+/// Whether a DM row verifies under its own fields, as a re-serve or a proof check reads it.
+fn s242_dm_row_verifies(row: &crate::storage::messages::MessageSigRow, mid: &str, signer: &str, ctx: &str) -> bool {
+    let lp = row.link_preview.as_ref().map(super::crypto_handler::link_preview_digest);
+    let x = super::crypto_handler::SignedExtras {
+        mid: Some(mid), reply_to: row.reply_to_mid.as_deref(), file_id: row.file_id.as_deref(), order_us: row.order_us,
+        lp_digest: lp.as_deref(), album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
+    };
+    super::crypto_handler::verify_message_signature_v2(signer, row.signature.as_deref(), row.public_key.as_deref(), "dm", ctx,
+        row.edited_at.unwrap_or(row.timestamp), &x, &row.text, &mut super::crypto_handler::PkCache::new())
+}
+
+/// HOL-SEC-242: the friend's DM sync arm and a sibling's backfill arm leave a held DM
+/// alone when a copy names another reply, file, stamp or album, or carries a card
+/// signed over another date: neither its edit nor its card moves onto the row, which
+/// keeps verifying under its own fields. The author's honest copies still apply their
+/// edit and card through both arms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_synced_dm_with_another_file_or_stamp_leaves_the_held_row() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_kp, a_master, m_master, a, b, c) = s242_trio(&relay, 191, 192, 193, 194).await;
+
+    // The held rows, one per arm: A's DMs with every optional slot filled, landed by the
+    // friend's sync. Each arm's copies name only its own row, so a test failure names
+    // every arm a copy got through.
+    let t0 = super::types::now_ms() - 60_000;
+    let (f, other_f) = ("f1".repeat(32), "f2".repeat(32));
+    let (album, other_album) = ("1e4f0c2a-0000-4000-8000-00000000a242", "1e4f0c2a-0000-4000-8000-00000000b242");
+    let held_x = |mid: &'static str| super::crypto_handler::SignedExtras {
+        mid: Some(mid), reply_to: Some("s242-parent"), file_id: Some(f.as_str()), order_us: Some(t0 * 1000), album: Some(album), ..Default::default()
+    };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None };
+    let (held_f, held_s) = ("s242-held-f", "s242-held-s");
+    olm_envelope_as(&a, &b, batch([held_f, held_s].map(|m| s242_dm_item(&a_kp, &m_master, true, t0, &held_x(m), None, "held words", None)).into())).await;
+    assert!(
+        wait_until(15, async || [held_f, held_s].iter().all(|m| b.store().get_dm_message_sig_row(m).is_some())).await,
+        "the held DMs land"
+    );
+    let held: HashMap<&str, Option<String>> = [held_f, held_s].map(|m| (m, b.store().get_dm_message_sig_row(m).unwrap().signature)).into();
+    for m in [held_f, held_s] {
+        assert!(s242_dm_row_verifies(&b.store().get_dm_message_sig_row(m).unwrap(), m, &a_master, &m_master), "precondition: {m} verifies");
+    }
+
+    // One copy per field the row holds, each naming another value or none: an edit, and
+    // a card over the held words.
+    let card = |title: &str| -> super::LinkPreviewRef {
+        serde_json::from_value(serde_json::json!({ "url": "https://example.com/s242", "title": title, "domain": "example.com" })).expect("card")
+    };
+    let copies = |mid: &'static str, mine: bool| -> Vec<super::types::DmSyncItem> {
+        let h = held_x(mid);
+        let cases: [(&str, i64, super::crypto_handler::SignedExtras); 9] = [
+            ("date", t0 + 1, h),
+            ("reply", t0, super::crypto_handler::SignedExtras { reply_to: Some("s242-other"), ..h }),
+            ("reply dropped", t0, super::crypto_handler::SignedExtras { reply_to: None, ..h }),
+            ("file", t0, super::crypto_handler::SignedExtras { file_id: Some(&other_f), ..h }),
+            ("file dropped", t0, super::crypto_handler::SignedExtras { file_id: None, ..h }),
+            ("stamp", t0, super::crypto_handler::SignedExtras { order_us: Some(t0 * 1000 + 1), ..h }),
+            ("stamp dropped", t0, super::crypto_handler::SignedExtras { order_us: None, ..h }),
+            ("album", t0, super::crypto_handler::SignedExtras { album: Some(other_album), ..h }),
+            ("album dropped", t0, super::crypto_handler::SignedExtras { album: None, ..h }),
+        ];
+        let mut items = Vec::new();
+        for (i, (what, ts, x)) in cases.iter().enumerate() {
+            // An edit signs its own date, never the post's, so another post date is
+            // only another version for the card (signed over it).
+            if *what != "date" {
+                items.push(s242_dm_item(&a_kp, &m_master, mine, *ts, x, Some(t0 + 100 + i as i64), &format!("an edit naming another {what}"), None));
+            }
+            items.push(s242_dm_item(&a_kp, &m_master, mine, *ts, x, None, "held words", Some(&card(what))));
+        }
+        items
+    };
+    // What a copy changed on an arm's held row, if anything.
+    let moved = |b: &TestNode, arm: &str, mid: &str| -> Option<String> {
+        let row = b.store().get_dm_message_sig_row(mid).unwrap();
+        let kept = row.text == "held words"
+            && row.link_preview.is_none()
+            && (&row.signature, row.edited_at) == (&held[mid], None)
+            && s242_dm_row_verifies(&row, mid, &a_master, &m_master);
+        (!kept).then(|| format!("{arm}: text {:?}, card {:?}", row.text, row.link_preview.map(|c| c.title)))
+    };
+    let mark_x = |mid: &'static str| super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(t0 * 1000 + 7), ..Default::default() };
+
+    // The friend's sync arm; the marker lands once the batch is through.
+    let mut items = copies(held_f, true);
+    items.push(s242_dm_item(&a_kp, &m_master, true, t0 + 7, &mark_x("s242-mark-f"), None, "marker", None));
+    olm_envelope_as(&a, &b, batch(items)).await;
+    assert!(wait_until(15, async || b.store().get_dm_message_sig_row("s242-mark-f").is_some()).await, "the friend's batch is through");
+
+    // A sibling's backfill arm.
+    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None };
+    let mut items = copies(held_s, false);
+    items.push(s242_dm_item(&a_kp, &m_master, false, t0 + 7, &mark_x("s242-mark-s"), None, "marker", None));
+    olm_envelope_as(&c, &b, sibling(items)).await;
+    assert!(wait_until(15, async || b.store().get_dm_message_sig_row("s242-mark-s").is_some()).await, "the sibling's batch is through");
+    let slipped: Vec<String> = [moved(&b, "friend", held_f), moved(&b, "sibling", held_s)].into_iter().flatten().collect();
+    assert!(slipped.is_empty(), "a copy naming another field moved onto the held row: {slipped:?}");
+
+    // The guard is not a wall: the author's honest edit and card, each naming its row as
+    // held, apply through both arms.
+    let (edit_at, honest_card) = (t0 + 500, card("honest"));
+    let honest = |mid: &'static str, mine: bool| s242_dm_item(&a_kp, &m_master, mine, t0, &held_x(mid), Some(edit_at), "an honest edit", Some(&honest_card));
+    olm_envelope_as(&a, &b, batch(vec![honest(held_f, true)])).await;
+    olm_envelope_as(&c, &b, sibling(vec![honest(held_s, false)])).await;
+    for (arm, mid) in [("friend", held_f), ("sibling", held_s)] {
+        assert!(
+            wait_until(15, async || b.store().get_dm_message_sig_row(mid).is_some_and(|r| r.text == "an honest edit" && r.link_preview.as_ref() == Some(&honest_card))).await,
+            "{arm}: an honest edit and card apply"
+        );
+        let row = b.store().get_dm_message_sig_row(mid).unwrap();
+        assert_eq!((row.timestamp, row.reply_to_mid.as_deref(), row.file_id.as_deref(), row.order_us, row.album_id.as_deref()),
+            (t0, Some("s242-parent"), Some(f.as_str()), Some(t0 * 1000), Some(album)), "{arm}: the row keeps its own fields");
+        assert!(s242_dm_row_verifies(&row, mid, &a_master, &m_master), "{arm}: the edited, carded row verifies");
+    }
+    drop((a, b, c));
+}
+
+/// Spawn A (friend) and B, C (two devices of master M), the DM pair ready and C's
+/// Olm with B confirmed, for the sync and sibling arms of HOL-SEC-242.
+async fn s242_trio(relay: &MockRelay, a_seed: u8, m_seed: u8, b_seed: u8, c_seed: u8) -> (NativeKeypair, String, String, TestNode, TestNode, TestNode) {
+    let a_kp = NativeKeypair::from_secret_bytes(&seed_bytes(a_seed));
+    let a_master = a_kp.peer_id();
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(m_seed)).peer_id();
+    let b_dev = NativeKeypair::from_secret_bytes(&seed_bytes(b_seed)).peer_id();
+    let c_dev = NativeKeypair::from_secret_bytes(&seed_bytes(c_seed)).peer_id();
+    super::resolver::seed_self(&m_master, &[b_dev.clone(), c_dev.clone()]);
+    super::resolver::update_many(&m_master, [b_dev.as_str(), c_dev.as_str()]);
+    let mut a = spawn_node_with_friends(relay, a_seed, a_seed, &[&m_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let mut b = spawn_node_with_friends(relay, m_seed, b_seed, &[&a_master]).await;
+    expect_dm_pair_ready(relay, &a, &b, 15).await;
+    sleep_ms(1000).await; // the auto-download advert has no probe
+    let c = spawn_node_full(relay, m_seed, c_seed, &[&a_master], Some(&[b_seed])).await;
+    expect_olm_confirmed(&c, &b, 30).await;
+    drain_events(&mut a);
+    drain_events(&mut b);
+    (a_kp, a_master, m_master, a, b, c)
+}
+
+/// HOL-SEC-242: a synced copy naming every slot of a held DM but signed over another
+/// date than the row verifies under moves neither its signature nor an edit stamp onto
+/// it, through the friend's sync and a sibling's backfill: a same-words copy dated as an
+/// edit stamps no unedited row, and a copy dated at the post carries no card onto an
+/// edited one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sec242_a_synced_copy_with_another_edit_date_leaves_the_held_row_verifying() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_kp, a_master, m_master, a, b, c) = s242_trio(&relay, 195, 196, 197, 198).await;
+
+    let t0 = super::types::now_ms() - 60_000;
+    let x = |mid: &'static str| super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(t0 * 1000), ..Default::default() };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None };
+    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None };
+    // Per arm: an unedited row, and one edited once, honestly, to "edited words".
+    let (stamps, cards) = (["rv-stamp-f", "rv-stamp-s"], ["rv-card-f", "rv-card-s"]);
+    let mut held: Vec<_> = stamps.iter().chain(&cards).map(|m| s242_dm_item(&a_kp, &m_master, true, t0, &x(m), None, "held words", None)).collect();
+    held.extend(cards.iter().map(|m| s242_dm_item(&a_kp, &m_master, true, t0, &x(m), Some(t0 + 10), "edited words", None)));
+    olm_envelope_as(&a, &b, batch(held)).await;
+    assert!(
+        wait_until(15, async || cards.iter().all(|m| b.store().get_dm_message_sig_row(m).is_some_and(|r| r.text == "edited words"))).await,
+        "the held rows land, the honest edits apply"
+    );
+    for m in stamps.iter().chain(&cards) {
+        assert!(s242_dm_row_verifies(&b.store().get_dm_message_sig_row(m).unwrap(), m, &a_master, &m_master), "precondition: {m} verifies");
+    }
+
+    // Every slot and the post date match the row; only the date the signature covers differs.
+    let card: super::LinkPreviewRef = serde_json::from_value(serde_json::json!({ "url": "https://example.com/rv", "title": "rv", "domain": "example.com" })).unwrap();
+    let copies = |stamp: &'static str, carded: &'static str, mark: &'static str, mine: bool| vec![
+        s242_dm_item(&a_kp, &m_master, mine, t0, &x(stamp), Some(t0 + 50), "held words", None),
+        s242_dm_item(&a_kp, &m_master, mine, t0, &x(carded), None, "edited words", Some(&card)),
+        s242_dm_item(&a_kp, &m_master, mine, t0 + 7, &x(mark), None, "marker", None),
+    ];
+    olm_envelope_as(&a, &b, batch(copies(stamps[0], cards[0], "rv-mark-f", true))).await;
+    olm_envelope_as(&c, &b, sibling(copies(stamps[1], cards[1], "rv-mark-s", false))).await;
+    assert!(
+        wait_until(15, async || ["rv-mark-f", "rv-mark-s"].iter().all(|m| b.store().get_dm_message_sig_row(m).is_some())).await,
+        "both batches are through"
+    );
+    let broken: Vec<String> = stamps.iter().chain(&cards).filter_map(|m| {
+        let row = b.store().get_dm_message_sig_row(m).unwrap();
+        (!s242_dm_row_verifies(&row, m, &a_master, &m_master)).then(|| format!("{m}: edited_at {:?}, card {:?}", row.edited_at, row.link_preview.map(|c| c.title)))
+    }).collect();
+    assert!(broken.is_empty(), "a copy naming every slot moved a signature or edit date onto the held row: {broken:?}");
+    drop((a, b, c));
+}
+
+/// HOL-SEC-242 (F2): a DM edited while it waited in a pending queue reaches its
+/// receiver as the edit itself (the edit's date and signature, no edit mark), while the
+/// author's row keeps the post date with the edit's as `edited_at`. The author's copies
+/// still name that row through the friend's sync and a sibling's backfill: the same
+/// edit marks it edited, and a later edit, card, reaction and deletion all land, the
+/// row verifying throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sec242_a_drained_dm_takes_later_synced_changes() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    use base64::Engine as _;
+    let (a_kp, a_master, m_master, a, b, c) = s242_trio(&relay, 199, 200, 201, 202).await;
+    let a_pk = base64::engine::general_purpose::STANDARD.encode(a_kp.public_key_protobuf());
+
+    let t0 = super::types::now_ms() - 60_000;
+    let (e1, e2) = (t0 + 5_000, t0 + 9_000);
+    let x = |mid: &'static str| super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(t0 * 1000), ..Default::default() };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None };
+    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None };
+    let arms = [("friend", "dr-f", true), ("sibling", "dr-s", false)];
+    let send = async |arm: &str, items: Vec<super::types::DmSyncItem>| {
+        if arm == "friend" { olm_envelope_as(&a, &b, batch(items)).await } else { olm_envelope_as(&c, &b, sibling(items)).await }
+    };
+    let verifies = |mid: &str| s242_dm_row_verifies(&b.store().get_dm_message_sig_row(mid).unwrap(), mid, &a_master, &m_master);
+
+    // What B stores from the drained copy: the edit's date and signature, the post's stamp.
+    olm_envelope_as(&a, &b, batch(arms.iter().map(|(_, m, _)| s242_dm_item(&a_kp, &m_master, true, e1, &x(m), None, "fixed words", None)).collect())).await;
+    assert!(wait_until(15, async || arms.iter().all(|(_, m, _)| b.store().get_dm_message_sig_row(m).is_some())).await, "the drained DMs land");
+    for (_, m, _) in arms {
+        assert!(verifies(m), "precondition: {m} verifies");
+    }
+
+    // The author's own copy: the post date, the edit as edited_at, the same signature.
+    for (arm, m, mine) in arms {
+        send(arm, vec![s242_dm_item(&a_kp, &m_master, mine, t0, &x(m), Some(e1), "fixed words", None)]).await;
+    }
+    for (arm, m, _) in arms {
+        assert!(wait_until(15, async || b.store().get_dm_message_sig_row(m).is_some_and(|r| r.edited_at == Some(e1))).await, "{arm}: the author's copy of a drained edit marks it edited");
+        assert!(verifies(m), "{arm}: the marked row verifies");
+    }
+
+    // A later edit with a card, and a reaction, riding the author's copy.
+    let card: super::LinkPreviewRef = serde_json::from_value(serde_json::json!({ "url": "https://example.com/dr", "title": "dr", "domain": "example.com" })).unwrap();
+    let reacted = |m: &str| {
+        let ts = e2 + 1;
+        let (sig, pk) = super::crypto_handler::sign_message(&a_kp, &a_pk, &format!("reaction:{m}:+1:{ts}"));
+        super::types::SyncReactionItem { e: "+1".into(), p: a_master.clone(), ts, sig, pk, dev: None }
+    };
+    for (arm, m, mine) in arms {
+        let mut it = s242_dm_item(&a_kp, &m_master, mine, t0, &x(m), Some(e2), "newer words", Some(&card));
+        it.reactions = vec![reacted(m)];
+        send(arm, vec![it]).await;
+    }
+    let reactions = |m: &str| b.store().conn_for_test().query_row("SELECT COUNT(*) FROM message_reactions WHERE message_id = ?1", [m], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    for (arm, m, _) in arms {
+        assert!(
+            wait_until(15, async || b.store().get_dm_message_sig_row(m).is_some_and(|r| r.text == "newer words" && r.link_preview.as_ref() == Some(&card)) && reactions(m) == 1).await,
+            "{arm}: a later edit, its card and a reaction land on the drained row"
+        );
+        assert!(verifies(m), "{arm}: the edited, carded row verifies");
+    }
+
+    // The author's deletion, signed over the row as it now stands.
+    let digest = super::crypto_handler::link_preview_digest(&card);
+    for (arm, m, mine) in arms {
+        let hidden_at = e2 + 2;
+        let signed = super::crypto_handler::SignedExtras { lp_digest: Some(&digest), ..x(m) };
+        let (hidden_sig, hidden_pk) = super::crypto_handler::sign_message_versioned(&a_kp, &a_pk, "dm-delete", &m_master, &a_master, hidden_at, &signed, "newer words");
+        let mut it = s242_dm_item(&a_kp, &m_master, mine, t0, &x(m), Some(e2), "newer words", Some(&card));
+        (it.hidden_at, it.hidden_sig, it.hidden_pk) = (Some(hidden_at), hidden_sig, hidden_pk);
+        send(arm, vec![it]).await;
+    }
+    for (arm, m, _) in arms {
+        assert!(wait_until(15, async || b.store().get_dm_message_hidden_at(m).is_some()).await, "{arm}: the author's deletion lands on the drained row");
+    }
+    drop((a, b, c));
 }

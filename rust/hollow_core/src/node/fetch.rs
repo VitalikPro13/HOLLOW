@@ -1295,11 +1295,19 @@ fn persist_direct_message(
             // the INSERT OR IGNORE and stored an unsigned "[file:<id>]" sentinel.
             // This is the real CAPTION, so promote the sentinel text AND its
             // sig/pk, or the captioned image renders as "Unsigned". Only the
-            // sender's own row: the signature says nothing about anyone else's.
+            // sender's own row, and only one holding every other field the caption
+            // signs, at the date it signs: the signature says nothing about anyone
+            // else's or another version.
             let scope = crate::node::message_ops::RowScope::Dm { convo, is_mine: false };
+            let copy = crate::node::crypto_handler::SignedExtras {
+                mid, reply_to, file_id, order_us, lp_digest: None, album, blob_pin: v4.blob_pin, ext: v4.ext,
+            };
             if let Some(message_id) = mid.filter(|m| {
                 crate::node::message_ops::change_may_touch_row(&store, &scope, Some(m))
-                    && crate::node::message_ops::copy_names_held_dm_row(&store, Some(m), v4)
+                    && store.get_dm_message_sig_row(m).is_some_and(|row| {
+                        crate::node::message_ops::dm_copy_names_row(&copy, &row)
+                            && crate::node::message_ops::row_signed_at(&row) == ts
+                    })
             }) {
                 let _ = store.promote_file_sentinel_to_caption(
                     message_id,
@@ -1323,7 +1331,7 @@ fn handle_link_preview_set(
     local_master: &str,
     mid: String,
     lp: Option<Box<crate::node::LinkPreviewRef>>,
-    ts: i64,
+    _wire_ts: i64,
     sig: Option<String>,
     pk: Option<String>,
     sealed_at: i64,
@@ -1336,7 +1344,7 @@ fn handle_link_preview_set(
     crate::node::message_ops::live_dm_change(&store, &mid, convo, local_master)?;
     let row = store.get_dm_message_sig_row(&mid)?;
 
-    // Same gate as the live path: verify over OUR row's text and extras with
+    // Same gate as the live path: verify over OUR row's text, extras and date with
     // the NEW digest, and reject rather than log.
     let lp_digest = lp.as_deref().map(crate::node::crypto_handler::link_preview_digest);
     let extras = crate::node::crypto_handler::SignedExtras {
@@ -1348,7 +1356,7 @@ fn handle_link_preview_set(
         album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
     };
     if fetch_dm_sig_rejected(
-        convo, local_master, ts, &row.text, sig.as_deref(), pk.as_deref(), &extras,
+        convo, local_master, crate::node::message_ops::row_signed_at(&row), &row.text, sig.as_deref(), pk.as_deref(), &extras,
     ) {
         return None;
     }
@@ -1408,8 +1416,8 @@ fn handle_edit_message(
         new_text.len()
     );
     if !applied {
-        // Same text as the row: still stamp edited_at so the badge shows.
-        let _ = store.set_dm_message_edited_at(&mid, ts);
+        // Same text as the row (a drained edit): the badge shows, on that row only.
+        crate::node::message_ops::stamp_same_words_dm_edit(&store, &mid, ts, sig.as_deref());
     }
     Some(FetchedDm {
         from_peer: convo.to_string(),
@@ -3048,6 +3056,175 @@ mod w1_fetch_tests {
         let row = store.get_dm_message_sig_row("w1-cap").unwrap();
         assert_eq!(row.text, "the caption", "the caption binding the row's pin promotes it");
         assert!(row_verifies(&row, "w1-cap", &b, "dm", &a));
+        crate::node::resolver::clear_all();
+    }
+}
+
+// e15-sec242: a held DM row takes a copy's signature only when the copy names every field it holds.
+#[cfg(test)]
+mod sec242_fetch_tests {
+    use super::*;
+    use crate::identity::native_identity::NativeKeypair;
+    use crate::node::crypto_handler::{sign_message_versioned, verify_message_signature_v2, PkCache, SignedExtras};
+
+    fn kp(seed: u8) -> NativeKeypair {
+        NativeKeypair::from_secret_bytes(&[seed; 32])
+    }
+
+    fn pk_b64(k: &NativeKeypair) -> String {
+        base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf())
+    }
+
+    /// Whether `row` verifies under its own fields, as a re-serve or a proof check reads it.
+    fn row_verifies(row: &crate::storage::messages::MessageSigRow, mid: &str, signer: &str, ctx: &str) -> bool {
+        let lp = row.link_preview.as_ref().map(crate::node::crypto_handler::link_preview_digest);
+        let x = SignedExtras {
+            mid: Some(mid), reply_to: row.reply_to_mid.as_deref(), file_id: row.file_id.as_deref(), order_us: row.order_us,
+            lp_digest: lp.as_deref(), album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
+        };
+        verify_message_signature_v2(signer, row.signature.as_deref(), row.public_key.as_deref(), "dm", ctx,
+            row.edited_at.unwrap_or(row.timestamp), &x, &row.text, &mut PkCache::new())
+    }
+
+    /// The push fetch twin of the sync arms: a caption promotes an offline image's
+    /// sentinel row only when it names the row's date, reply, file, stamp and album. A
+    /// caption naming any other is another version of the message and leaves the row
+    /// verifying as it was; the honest caption (its empty reply slot read as none, as
+    /// the signature reads it) still promotes it.
+    #[test]
+    fn a_caption_naming_another_file_or_stamp_never_promotes_the_sentinel() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("push.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        let (alice, bob) = (kp(242), kp(243));
+        let (a, b) = (alice.peer_id(), bob.peer_id());
+        let (f, other_f) = ("f1".repeat(32), "f2".repeat(32));
+        let (album, other_album) = ("1e4f0c2a-0000-4000-8000-00000000a242", "1e4f0c2a-0000-4000-8000-00000000b242");
+        let sentinel = format!("[file:{f}]");
+        let x = SignedExtras { mid: Some("s242-cap"), file_id: Some(&f), order_us: Some(2_000_000), album: Some(album), ..SignedExtras::default() };
+        let (sig, pk) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, 2_000, &x, &sentinel);
+        let header = FileHeaderPayload {
+            fid: f.clone(), name: "p.webp".into(), ext: "webp".into(), mime: "image/webp".into(), size: 10, chunks: 0,
+            img: true, w: None, h: None, mid: Some("s242-cap".into()), sid: None, cid: None, ts: 2_000, sig, pk,
+            aes_key: None, aes_nonce: None, target: None, vthumb: None, share_ref: None,
+            order_us: Some(2_000_000), album: Some(album.into()), inline_bytes: None, thumb: None, voice: false, author: None,
+            sha256: None, meta_dev: None, blob_pin: None, msg_ext: None,
+        };
+        persist_inline_image(&b, &a, &header, &sentinel, &path, &pass);
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let held = store.get_dm_message_sig_row("s242-cap").expect("the sentinel row");
+        assert_eq!(held.text, sentinel);
+        assert!(row_verifies(&held, "s242-cap", &b, &a), "precondition: the sentinel row verifies");
+
+        // (what differs, ts, reply_to, file_id, order_us, album)
+        type Case<'a> = (&'a str, i64, Option<&'a str>, Option<&'a str>, Option<i64>, Option<&'a str>);
+        let caption = |(_, ts, reply_to, file_id, order_us, album): Case| {
+            let x = SignedExtras { mid: Some("s242-cap"), reply_to, file_id, order_us, album, ..SignedExtras::default() };
+            let (sig, pk) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, ts, &x, "the caption");
+            DirectMessagePayload {
+                text: "the caption".into(), ts, sig, pk, mid: Some("s242-cap".into()), reply_to: reply_to.map(Into::into),
+                file_id: file_id.map(Into::into), link_preview: None, convo: None, order_us, album: album.map(Into::into), rd: None,
+                blob_pin: None, msg_ext: None,
+            }
+        };
+        let honest: Case = ("nothing", 2_000, Some(""), Some(&f), Some(2_000_000), Some(album));
+        let cases: [Case; 8] = [
+            ("date", 2_001, None, Some(&f), Some(2_000_000), Some(album)),
+            ("reply", 2_000, Some("s242-parent"), Some(&f), Some(2_000_000), Some(album)),
+            ("file", 2_000, None, Some(&other_f), Some(2_000_000), Some(album)),
+            ("file dropped", 2_000, None, None, Some(2_000_000), Some(album)),
+            ("stamp", 2_000, None, Some(&f), Some(2_000_001), Some(album)),
+            ("stamp dropped", 2_000, None, Some(&f), None, Some(album)),
+            ("album", 2_000, None, Some(&f), Some(2_000_000), Some(other_album)),
+            ("album dropped", 2_000, None, Some(&f), Some(2_000_000), None),
+        ];
+        for case in cases {
+            let _ = handle_direct_message(&b, &b, &a, "a-dev", caption(case), &path, &pass);
+            let row = store.get_dm_message_sig_row("s242-cap").unwrap();
+            assert_eq!(row.text, sentinel, "{}: a caption naming another promoted the sentinel", case.0);
+            assert_eq!(row.signature, held.signature, "{}: the row kept its signature", case.0);
+            assert!(row_verifies(&row, "s242-cap", &b, &a), "{}: the row still verifies under its own fields", case.0);
+        }
+
+        let _ = handle_direct_message(&b, &b, &a, "a-dev", caption(honest), &path, &pass);
+        let row = store.get_dm_message_sig_row("s242-cap").unwrap();
+        assert_eq!(row.text, "the caption", "the honest caption promotes the sentinel");
+        assert!(row_verifies(&row, "s242-cap", &b, &a));
+        crate::node::resolver::clear_all();
+    }
+
+    fn setup(tag: &str) -> (crate::test_tmp::TestDir, String, String, NativeKeypair, String, String) {
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join(format!("{tag}.db")).to_string_lossy().into_owned();
+        let (us, author) = (kp(246), kp(247));
+        let (a, b) = (us.peer_id(), author.peer_id());
+        (tmp, path, "ab".repeat(32), author, a, b)
+    }
+
+    /// A held DM by `author` in its conversation with `a`, posted at `ts` with `text`.
+    fn held(store: &crate::storage::MessageStore, author: &NativeKeypair, a: &str, b: &str, mid: &str, ts: i64, text: &str) {
+        let x = SignedExtras { mid: Some(mid), order_us: Some(2_000_000), ..SignedExtras::default() };
+        let (sig, pk) = sign_message_versioned(author, &pk_b64(author), "dm", a, b, ts, &x, text);
+        store.insert(b, text, false, ts, sig.as_deref(), pk.as_deref(), Some(mid), None, None, Some(2_000_000), None, crate::storage::messages::RowV4::NONE).unwrap();
+        assert!(row_verifies(&store.get_dm_message_sig_row(mid).unwrap(), mid, b, a), "precondition");
+    }
+
+    fn card(title: &str) -> LinkPreviewRef {
+        serde_json::from_value(serde_json::json!({ "url": "https://example.com/r", "title": title, "domain": "example.com" })).unwrap()
+    }
+
+    /// A pushed card verifies over the date the row holds, never the frame's: one signed
+    /// over another date never lands, the author's lands whatever date the frame names.
+    #[test]
+    fn sec242_a_pushed_card_signed_over_another_date_never_lands() {
+        let _g = crate::node::resolver::test_lock();
+        let (_tmp, path, pass, author, a, b) = setup("card");
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        held(&store, &author, &a, &b, "rv-card", 2_000, "words");
+        let lp = card("r");
+        let d = crate::node::crypto_handler::link_preview_digest(&lp);
+        let x = SignedExtras { mid: Some("rv-card"), order_us: Some(2_000_000), lp_digest: Some(&d), ..SignedExtras::default() };
+        let (sig, pk) = sign_message_versioned(&author, &pk_b64(&author), "dm", &a, &b, 2_500, &x, "words");
+        let _ = handle_link_preview_set(&b, &a, "rv-card".into(), Some(Box::new(lp.clone())), 2_500, sig, pk, crate::node::types::now_ms(), &path, &pass);
+        let row = store.get_dm_message_sig_row("rv-card").unwrap();
+        assert!(row_verifies(&row, "rv-card", &b, &a), "a pushed card signed over another date left the row verifying under none of its fields (card {:?})", row.link_preview.map(|c| c.title));
+
+        let (sig, pk) = sign_message_versioned(&author, &pk_b64(&author), "dm", &a, &b, 2_000, &x, "words");
+        let _ = handle_link_preview_set(&b, &a, "rv-card".into(), Some(Box::new(lp.clone())), 2_500, sig, pk, crate::node::types::now_ms(), &path, &pass);
+        let row = store.get_dm_message_sig_row("rv-card").unwrap();
+        assert_eq!(row.link_preview.as_ref(), Some(&lp), "the author's card over the row's date lands under a frame naming another");
+        assert!(row_verifies(&row, "rv-card", &b, &a));
+        crate::node::resolver::clear_all();
+    }
+
+    /// A pushed edit with the row's own words stamps `edited_at` only on a row that
+    /// already holds that edit's signature (a drained edit); on any other row the
+    /// stamp would leave it verifying under none of its fields.
+    #[test]
+    fn sec242_a_pushed_same_words_edit_never_breaks_the_row() {
+        let _g = crate::node::resolver::test_lock();
+        let (_tmp, path, pass, author, a, b) = setup("edit");
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        held(&store, &author, &a, &b, "rv-edit", 2_000, "words");
+        let x = SignedExtras { mid: Some("rv-edit"), order_us: Some(2_000_000), ..SignedExtras::default() };
+        let (sig, pk) = sign_message_versioned(&author, &pk_b64(&author), "dm", &a, &b, 2_700, &x, "words");
+        let _ = handle_edit_message(&b, &a, "rv-edit".into(), "words".into(), 2_700, sig, pk, &path, &pass);
+        let row = store.get_dm_message_sig_row("rv-edit").unwrap();
+        assert!(row_verifies(&row, "rv-edit", &b, &a), "a same-words pushed edit left the row verifying under none of its fields (edited_at {:?})", row.edited_at);
+
+        // The drained shape: the row came as the edit itself (its date, its signature).
+        held(&store, &author, &a, &b, "rv-drained", 2_700, "words");
+        let x = SignedExtras { mid: Some("rv-drained"), ..x };
+        let (sig, pk) = sign_message_versioned(&author, &pk_b64(&author), "dm", &a, &b, 2_700, &x, "words");
+        let _ = handle_edit_message(&b, &a, "rv-drained".into(), "words".into(), 2_700, sig, pk, &path, &pass);
+        let row = store.get_dm_message_sig_row("rv-drained").unwrap();
+        assert_eq!(row.edited_at, Some(2_700), "the drained edit shows as edited");
+        assert!(row_verifies(&row, "rv-drained", &b, &a));
         crate::node::resolver::clear_all();
     }
 }

@@ -5402,25 +5402,31 @@ fn adopt_post_proof(store: &crate::storage::MessageStore, sid: &str, cid: &str, 
 }
 
 /// Whether a synced item names the post `row` holds: the same date, slots and v4 fields.
+/// The post date stays: a channel post's device proof binds it.
 fn item_matches_row(msg: &SyncMessageItem, row: &crate::storage::messages::MessageSigRow) -> bool {
+    use super::message_ops::signed_slot as slot;
     row.timestamp == msg.ts
-        && row.reply_to_mid == msg.reply_to
-        && row.file_id == msg.file_id
+        && slot(row.reply_to_mid.as_deref()) == slot(msg.reply_to.as_deref())
+        && slot(row.file_id.as_deref()) == slot(msg.file_id.as_deref())
         && row.order_us == msg.order_us
-        && row.album_id == msg.album
+        && slot(row.album_id.as_deref()) == slot(msg.album.as_deref())
         && crate::storage::messages::RowV4::new(msg.blob_pin.as_deref().map(String::as_str), msg.msg_ext.as_deref()).held_by(row)
 }
 
 /// Land the card a verified item carries on channel row `mid`: within its bounds,
-/// for the text the row holds, and only when newer than the row's card or edit (the
-/// date its proof signs). A card without a proof never replaces one a proof holds.
+/// for the text the row holds and the date it verifies under (the date the item's
+/// signature covers), and only when newer than the row's card or edit (the date its
+/// proof signs). A card without a proof never replaces one a proof holds.
 fn apply_synced_channel_card(store: &crate::storage::MessageStore, sid: &str, cid: &str, mid: &str, msg: &SyncMessageItem, lp: &crate::node::LinkPreviewRef) -> bool {
     if !super::link_preview::card_within_bounds(lp) {
         hollow_log!("[HOLLOW-SECURITY] REJECTED synced card for {mid} in {sid}/{cid}: over its bounds");
         return false;
     }
     let Some(row) = store.get_channel_message_sig_row(mid) else { return false };
-    if row.text != msg.t || row.link_preview.as_ref() == Some(lp) {
+    if row.text != msg.t
+        || super::message_ops::row_signed_at(&row) != msg.edited_at.unwrap_or(msg.ts)
+        || row.link_preview.as_ref() == Some(lp)
+    {
         return false;
     }
     let proof = super::post_proof::item_card_proof(sid, cid, msg);
@@ -5451,6 +5457,13 @@ fn repair_wedged_sender(
     is_mine: bool,
 ) {
     let Some(mid) = &msg.mid else { return };
+    // The signature speaks only for the version it was made over.
+    let holds_this_version = store.get_channel_message_sig_row(mid).is_some_and(|row| {
+        row.text == msg.t && super::message_ops::row_signed_at(&row) == msg.edited_at.unwrap_or(msg.ts)
+    });
+    if !holds_this_version {
+        return;
+    }
     let stored_sender = store.get_channel_message_sender(mid);
     if stored_sender.as_deref() != Some(msg.s.as_str()) {
         if let Ok(true) = store.repair_channel_message_sender(
@@ -7101,5 +7114,192 @@ mod w1m_tests {
             .collect();
         assert!(fit_page(&mut v4, budget, false));
         assert!(v4.len() < 3, "{} v4 DM items kept in a budget for three bare ones", v4.len());
+    }
+}
+
+// e15-sec242: the guest page serves each change with the device proof its row keeps.
+#[cfg(test)]
+mod sec242_tests {
+    use super::*;
+    use crate::storage::MessageStore;
+
+    const T: i64 = 1_000_000_000_000;
+
+    /// A guest judges a card, a reaction and a file card past a phrase-rooted server's
+    /// cut by the device proof riding each, so the holder's guest page carries every
+    /// proof its rows keep (`attach_change_proofs`).
+    #[test]
+    fn a_guest_page_carries_each_changes_device_proof() {
+        let s = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+        let fid = "f1".repeat(32);
+        let post = |mid: &str, file: Option<&str>| {
+            s.insert_channel_message("srv", "ch", "al", mid, false, T, None, None, Some(mid), None, file, Some(T * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
+        };
+        let dev = |device: &str| crate::crdt::operations::DevProof { device: device.into(), sig: format!("sig-{device}") };
+
+        post("g-card", None);
+        s.update_channel_link_preview("g-card", r#"{"url":"https://example.com/g","title":"g"}"#).unwrap();
+        let card = crate::node::types::CardProof { device: "dev-card".into(), sig: "sig-card".into(), at: T + 1 };
+        s.set_channel_card_proof("g-card", Some(&card)).unwrap();
+        s.conn_for_test()
+            .execute(
+                "INSERT INTO message_reactions (message_id, emoji, peer_id, added_at, signature, public_key) VALUES ('g-card', 'e0', 'p0', ?1, 's', 'pk')",
+                rusqlite::params![T + 2],
+            )
+            .unwrap();
+        s.set_reaction_dev("g-card", "e0", "p0", T + 2, &dev("dev-react")).unwrap();
+        post("g-file", Some(&fid));
+        s.insert_file_metadata(&fid, "a.txt", "txt", "text/plain", 3, 1, false, None, None, Some("g-file"), "channel", "srv:ch", "al", false, T, None, None, None).unwrap();
+        s.set_file_meta_dev(&fid, Some(&dev("dev-file"))).unwrap();
+
+        let state = ServerState::new("srv".into(), "S".into(), "owner".into());
+        let msgs = s.get_visible_channel_messages_before("srv", "ch", i64::MAX, 50).unwrap();
+        let SyncPage { items, .. } = guest_page_items(&s, &state, "srv", "ch", &msgs);
+        let item = |mid: &str| items.iter().find(|i| i.mid.as_deref() == Some(mid)).unwrap_or_else(|| panic!("{mid} is served"));
+        let carded = item("g-card");
+        assert!(carded.lp.is_some(), "the card is served");
+        assert_eq!(carded.lp_dev.as_deref(), Some(&card), "the card is served without its proof");
+        assert_eq!(carded.reactions.len(), 1, "the reaction is served");
+        assert_eq!(carded.reactions[0].dev.as_deref(), Some(&dev("dev-react")), "the reaction is served without its proof");
+        let filed = item("g-file").file_meta.as_ref().expect("the file card is served");
+        assert_eq!(filed.dev.as_deref(), Some(&dev("dev-file")), "the file card is served without its proof");
+    }
+
+    fn author(seed: u8) -> (crate::identity::native_identity::NativeKeypair, String) {
+        use base64::Engine as _;
+        let k = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[seed; 32]);
+        let pk = base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf());
+        (k, pk)
+    }
+
+    /// `k`'s channel post `mid` at `ts` as its holder serves it: edited at `edited_at`
+    /// when given, carrying the card its signature binds.
+    fn item(k: &crate::identity::native_identity::NativeKeypair, pk: &str, mid: &str, ts: i64, edited_at: Option<i64>, text: &str, lp: Option<&crate::node::LinkPreviewRef>) -> SyncMessageItem {
+        let digest = lp.map(crate::node::crypto_handler::link_preview_digest);
+        let x = crate::node::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(ts * 1000), lp_digest: digest.as_deref(), ..Default::default() };
+        let (sig, pk) = crate::node::crypto_handler::sign_message_versioned(k, pk, "ch", "srv:ch", &k.peer_id(), edited_at.unwrap_or(ts), &x, text);
+        let mut it: SyncMessageItem = serde_json::from_value(serde_json::json!({ "s": k.peer_id(), "t": text, "ts": ts, "mid": mid, "order_us": ts * 1000 })).unwrap();
+        (it.sig, it.pk, it.edited_at, it.lp) = (sig, pk, edited_at, lp.map(|c| Box::new(c.clone())));
+        it
+    }
+
+    fn verifies(row: &crate::storage::messages::MessageSigRow, mid: &str, signer: &str) -> bool {
+        let lp = row.link_preview.as_ref().map(crate::node::crypto_handler::link_preview_digest);
+        let x = crate::node::crypto_handler::SignedExtras {
+            mid: Some(mid), reply_to: row.reply_to_mid.as_deref(), file_id: row.file_id.as_deref(), order_us: row.order_us,
+            lp_digest: lp.as_deref(), album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
+        };
+        crate::node::crypto_handler::verify_message_signature_v2(signer, row.signature.as_deref(), row.public_key.as_deref(), "ch", "srv:ch",
+            row.edited_at.unwrap_or(row.timestamp), &x, &row.text, &mut PkCache::new())
+    }
+
+    fn card(title: &str) -> crate::node::LinkPreviewRef {
+        serde_json::from_value(serde_json::json!({ "url": "https://example.com/c", "title": title, "domain": "example.com" })).unwrap()
+    }
+
+    /// A held channel post and its honest copies meet when one end stores an empty
+    /// reply, file or album slot and the other none, as the signature reads them.
+    #[test]
+    fn legacy_channel_rows_meet_their_honest_copies() {
+        let s = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+        let fid = "f1".repeat(32);
+        for mid in ["blank-row", "none-row"] {
+            s.insert_channel_message("srv", "ch", "al", mid, false, T, None, None, Some(mid), None, None, Some(T * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
+        }
+        s.conn_for_test().execute("UPDATE channel_messages SET reply_to_mid = '', file_id = '', album_id = '' WHERE message_id = 'blank-row'", []).unwrap();
+        let copy = |mid: &str, blank: bool| -> SyncMessageItem {
+            let slot = if blank { serde_json::json!("") } else { serde_json::Value::Null };
+            serde_json::from_value(serde_json::json!({ "s": "al", "t": mid, "ts": T, "mid": mid, "order_us": T * 1000, "reply_to": slot, "file_id": slot, "album": slot })).unwrap()
+        };
+        let row = |mid: &str| s.get_channel_message_sig_row(mid).unwrap();
+        assert!(item_matches_row(&copy("blank-row", false), &row("blank-row")), "a row's \"\" slots meet a copy's none");
+        assert!(item_matches_row(&copy("none-row", true), &row("none-row")), "a row's none meets a copy's \"\"");
+        assert!(item_matches_row(&copy("none-row", false), &row("none-row")));
+        let mut filed = copy("blank-row", false);
+        filed.file_id = Some(fid);
+        assert!(!item_matches_row(&filed, &row("blank-row")), "a real slot still differs");
+    }
+
+    /// A synced card lands only when the date its signature covers is the date the
+    /// held post verifies under, proof or none: a stale copy of an edited post never
+    /// moves its signature onto it, and a copy naming another edit date with the same
+    /// words leaves the post as it was. The author's card over the edit's date lands.
+    #[test]
+    fn sec242_a_synced_channel_card_signed_over_another_date_never_lands() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        let s = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+        let (k, pk) = author(248);
+        let a = k.peer_id();
+        let mut cache = PkCache::new();
+        let ingest = |m: &SyncMessageItem, cache: &mut PkCache| ingest_synced_channel_item(&s, "srv", "ch", m, "us", cache);
+        ingest(&item(&k, &pk, "cc", T, None, "words", None), &mut cache);
+        ingest(&item(&k, &pk, "cc", T, Some(T + 10), "edited", None), &mut cache);
+        let held = s.get_channel_message_sig_row("cc").unwrap();
+        assert_eq!((held.text.as_str(), held.edited_at), ("edited", Some(T + 10)));
+        assert!(verifies(&held, "cc", &a), "precondition");
+
+        for (what, edited_at) in [("the post's date", None), ("another edit date", Some(T + 20))] {
+            ingest(&item(&k, &pk, "cc", T, edited_at, "edited", Some(&card(what))), &mut cache);
+            let row = s.get_channel_message_sig_row("cc").unwrap();
+            assert_eq!((row.link_preview.as_ref(), row.edited_at, &row.signature), (None, Some(T + 10), &held.signature), "a card signed over {what} moved onto the post");
+            assert!(verifies(&row, "cc", &a), "{what}: the post still verifies");
+        }
+
+        let honest = card("honest");
+        ingest(&item(&k, &pk, "cc", T, Some(T + 10), "edited", Some(&honest)), &mut cache);
+        let row = s.get_channel_message_sig_row("cc").unwrap();
+        assert_eq!(row.link_preview.as_ref(), Some(&honest), "the author's card over the edit's date lands");
+        assert!(verifies(&row, "cc", &a));
+        crate::node::resolver::clear_all();
+    }
+
+    /// A post stored under its author's device id takes a verified copy's sender and
+    /// signature only when the copy is the version it holds: a stale copy of an
+    /// edited post never moves the post's signature onto the edit.
+    #[test]
+    fn sec242_a_wedged_row_repair_takes_only_its_own_version() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        let s = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+        let (k, pk) = author(249);
+        let a = k.peer_id();
+        let mut cache = PkCache::new();
+        let post = item(&k, &pk, "wd-edited", T, None, "words", None);
+        let edit = item(&k, &pk, "wd-edited", T, Some(T + 10), "edited", None);
+        let plain = item(&k, &pk, "wd-plain", T + 1, None, "plain", None);
+        for m in [&post, &plain] {
+            s.insert_channel_message("srv", "ch", "a-device", &m.t, false, m.ts, m.sig.as_deref(), m.pk.as_deref(), m.mid.as_deref(), None, None, m.order_us, None, crate::storage::messages::RowV4::NONE).unwrap();
+        }
+        assert_eq!(s.edit_channel_message("wd-edited", "edited", T + 10, edit.sig.as_deref(), edit.pk.as_deref(), None), Ok(true));
+
+        ingest_synced_channel_item(&s, "srv", "ch", &post, "us", &mut cache);
+        let row = s.get_channel_message_sig_row("wd-edited").unwrap();
+        assert_eq!(row.signature, edit.sig, "a stale copy's signature moved onto the edited post");
+        assert!(verifies(&row, "wd-edited", &a));
+
+        ingest_synced_channel_item(&s, "srv", "ch", &plain, "us", &mut cache);
+        assert_eq!(s.get_channel_message_sender("wd-plain").as_deref(), Some(a.as_str()), "the copy of the version it holds repairs the sender");
+        assert!(verifies(&s.get_channel_message_sig_row("wd-plain").unwrap(), "wd-plain", &a));
+        crate::node::resolver::clear_all();
+    }
+
+    /// A signed channel post keeps exactly the ordering stamp its signature binds: one
+    /// signed without a stamp is stored without one, so it verifies and re-serves as
+    /// signed. An unsigned post still takes the ordering default.
+    #[test]
+    fn a_signed_stampless_channel_post_keeps_its_stamp_absent() {
+        let s = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+        let (k, pk) = author(250);
+        let a = k.peer_id();
+        let x = crate::node::crypto_handler::SignedExtras { mid: Some("ns-post"), ..Default::default() };
+        let (sig, spk) = crate::node::crypto_handler::sign_message_versioned(&k, &pk, "ch", "srv:ch", &a, T, &x, "words");
+        s.insert_channel_message("srv", "ch", &a, "words", false, T, sig.as_deref(), spk.as_deref(), Some("ns-post"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        let row = s.get_channel_message_sig_row("ns-post").unwrap();
+        assert_eq!(row.order_us, None, "a stamp-less signed post kept a stamp it never signed");
+        assert!(verifies(&row, "ns-post", &a), "the stamp-less signed post verifies");
+
+        s.insert_channel_message("srv", "ch", &a, "unsigned", false, T + 1, None, None, Some("ns-unsigned"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        assert_eq!(s.get_channel_message_sig_row("ns-unsigned").unwrap().order_us, Some((T + 1) * 1000), "an unsigned post keeps the ordering default");
     }
 }

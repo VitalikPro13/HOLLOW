@@ -1887,11 +1887,44 @@ fn peer_id_of_public_key(pk_b64: &str) -> Option<String> {
     crate::identity::native_identity::NativeKeypair::peer_id_from_pubkey_protobuf(&bytes)
 }
 
-/// Whether a verified copy of DM `mid` speaks for the row we hold: there is none, or
-/// it binds the same v4 fields. A copy binding another pin or map is another version
-/// of the message, so neither its edit, its card nor its signature reaches the row.
-pub(crate) fn copy_names_held_dm_row(store: &crate::storage::MessageStore, mid: Option<&str>, v4: crate::storage::messages::RowV4<'_>) -> bool {
-    mid.and_then(|m| store.get_dm_message_sig_row(m)).is_none_or(|row| v4.held_by(&row))
+/// An empty reply, file or album slot is absent, as every signature reads it.
+pub(crate) fn signed_slot(s: Option<&str>) -> Option<&str> {
+    s.filter(|v| !v.is_empty())
+}
+
+/// The date a held row verifies under: its edit's, else its post's. A signature that
+/// lands on the row without changing its words must cover exactly this date.
+pub(crate) fn row_signed_at(row: &crate::storage::messages::MessageSigRow) -> i64 {
+    row.edited_at.unwrap_or(row.timestamp)
+}
+
+/// Whether a verified copy of DM `x.mid` speaks for the row we hold: there is none, or
+/// the copy names every slot the row holds ([`dm_copy_names_row`]). A copy naming
+/// another is another version of the message, so neither its edit, its card nor its
+/// signature reaches the row (HOL-SEC-242).
+pub(crate) fn copy_names_held_dm_row(store: &crate::storage::MessageStore, x: &SignedExtras<'_>) -> bool {
+    x.mid.and_then(|m| store.get_dm_message_sig_row(m)).is_none_or(|row| dm_copy_names_row(x, &row))
+}
+
+/// The DM twin of channel sync's `item_matches_row`, less the post date: a DM edited
+/// while it waited in a queue reaches its receiver dated at the edit
+/// (`rewrite_pending_entry_if_edited`), and no device proof binds a DM's post date.
+/// Each write that keeps the row's words judges the date itself ([`row_signed_at`]).
+pub(crate) fn dm_copy_names_row(x: &SignedExtras<'_>, row: &crate::storage::messages::MessageSigRow) -> bool {
+    signed_slot(row.reply_to_mid.as_deref()) == signed_slot(x.reply_to)
+        && signed_slot(row.file_id.as_deref()) == signed_slot(x.file_id)
+        && row.order_us == x.order_us
+        && signed_slot(row.album_id.as_deref()) == signed_slot(x.album)
+        && crate::storage::messages::RowV4::of(x).held_by(row)
+}
+
+/// Mark DM row `mid` edited at `edit_ts` for an edit that brought no new words. Only a
+/// row already holding that edit's signature takes it (a drained edit); on any other
+/// the mark would leave the row verifying under none of its fields.
+pub(crate) fn stamp_same_words_dm_edit(store: &crate::storage::MessageStore, mid: &str, edit_ts: i64, sig: Option<&str>) {
+    if sig.is_some() && store.get_dm_message_sig_row(mid).is_some_and(|row| row.signature.as_deref() == sig) {
+        let _ = store.set_dm_message_edited_at(mid, edit_ts);
+    }
 }
 
 /// Land the card riding a VERIFIED sync item on its row.
@@ -1903,13 +1936,16 @@ pub(crate) fn copy_names_held_dm_row(store: &crate::storage::MessageStore, mid: 
 ///
 /// Card and signature are written TOGETHER because the pair is inseparable: a card
 /// grafted on without the signature covering it is exactly the row that used to
-/// break. Guarded on the item's text matching the row's, since that signature only
-/// speaks for the text it was made over. Returns true when the card landed.
+/// break. Guarded on the item's text and `signed_at` (the date its signature covers)
+/// matching the row's, since that signature speaks only for the version it was made
+/// over. Returns true when the card landed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_synced_link_preview(
     store: &crate::storage::MessageStore,
     is_channel: bool,
     mid: &str,
     item_text: &str,
+    signed_at: i64,
     lp: &LinkPreviewRef,
     sig: Option<&str>,
     pk: Option<&str>,
@@ -1920,7 +1956,7 @@ pub(crate) fn apply_synced_link_preview(
         store.get_dm_message_sig_row(mid)
     };
     let Some(row) = row else { return false };
-    if row.text != item_text {
+    if row.text != item_text || row_signed_at(&row) != signed_at {
         return false;
     }
     // Already exactly this card (the common case on every re-sync) — skip the
@@ -3187,7 +3223,7 @@ pub(crate) async fn handle_envelope_link_preview_set(
     local_master: &str,
     mid: String,
     lp: Option<Box<LinkPreviewRef>>,
-    ts: i64,
+    _wire_ts: i64,
     sig: Option<String>,
     pk: Option<String>,
     sid: Option<String>,
@@ -3235,8 +3271,9 @@ pub(crate) async fn handle_envelope_link_preview_set(
     };
 
     // SECURITY: the signature must verify over the row we hold with the NEW digest
-    // folded in. That is what stops a relay pasting a card of its choosing onto a
-    // plaintext public-channel message, and it REJECTS; there is no accept path.
+    // folded in, at the date the row verifies under (never the frame's). That is what
+    // stops a relay pasting a card of its choosing onto a plaintext public-channel
+    // message, and it REJECTS; there is no accept path.
     let lp_digest = lp.as_deref().map(link_preview_digest);
     let extras = SignedExtras {
         mid: Some(&mid),
@@ -3249,7 +3286,7 @@ pub(crate) async fn handle_envelope_link_preview_set(
     let msg_type = if is_channel { "ch" } else { "dm" };
     if !verify_message_signature_v2(
         &signer, sig.as_deref(), pk.as_deref(), msg_type, &ctx,
-        ts, &extras, &row.text, &mut PkCache::new(),
+        row_signed_at(&row), &extras, &row.text, &mut PkCache::new(),
     ) {
         hollow_log!("[HOLLOW-SECURITY] REJECTED link preview for {mid} from {peer_str} (signer {signer}) — signature verification FAILED");
         return;
@@ -5175,5 +5212,290 @@ mod w1_fix_tests {
         assert_eq!(verified_guest_hidden_at(&item(false, true), "s", "c", &mut cache), None, "pin stripped");
         assert_eq!(verified_guest_hidden_at(&item(true, false), "s", "c", &mut cache), None, "map stripped");
         super::super::resolver::clear_all();
+    }
+}
+
+// e15-sec242: a copy of a held DM names every field the row holds, or nothing of it lands.
+#[cfg(test)]
+mod sec242_tests {
+    use super::*;
+    use crate::node::signed_ext::SignedExt;
+    use crate::storage::messages::RowV4;
+    use crate::storage::MessageStore;
+
+    const TS: i64 = 1_700_000_000_000;
+    const ALBUM: &str = "1e4f0c2a-0000-4000-8000-00000000a242";
+
+    fn open() -> MessageStore {
+        MessageStore::open(":memory:", &"ab".repeat(32)).unwrap()
+    }
+
+    fn fid() -> String {
+        "f1".repeat(32)
+    }
+
+    /// Every slot a held DM row holds, one at a time: a copy naming another value, or
+    /// none, or naming one the row does not hold, does not speak for the row. (The date
+    /// is judged by each write that keeps the words: `sec242_a_signature_lands_only_over_the_rows_date`.)
+    #[test]
+    fn a_dm_copy_names_the_held_row_only_with_every_signed_field() {
+        let s = open();
+        let (f, other_f) = (fid(), "f2".repeat(32));
+        s.insert("al", "words", false, TS, Some("sig"), Some("pk"), Some("m1"), Some("parent"), Some(&f), Some(TS * 1000), Some(ALBUM), RowV4::NONE).unwrap();
+        let held = SignedExtras { mid: Some("m1"), reply_to: Some("parent"), file_id: Some(&f), order_us: Some(TS * 1000), album: Some(ALBUM), ..Default::default() };
+        assert!(copy_names_held_dm_row(&s, &held), "the honest copy");
+        assert!(copy_names_held_dm_row(&s, &SignedExtras { lp_digest: Some(&"ab".repeat(32)), ..held }), "a card is a change, never a slot");
+        let other_album = "1e4f0c2a-0000-4000-8000-00000000b242";
+        let pin = "cd".repeat(32);
+        let map = SignedExt::from_pairs([("k", "v")]);
+        for (what, x) in [
+            ("reply", SignedExtras { reply_to: Some("other"), ..held }),
+            ("reply dropped", SignedExtras { reply_to: None, ..held }),
+            ("file", SignedExtras { file_id: Some(&other_f), ..held }),
+            ("file dropped", SignedExtras { file_id: Some(""), ..held }),
+            ("stamp", SignedExtras { order_us: Some(TS * 1000 + 1), ..held }),
+            ("stamp dropped", SignedExtras { order_us: None, ..held }),
+            ("album", SignedExtras { album: Some(other_album), ..held }),
+            ("album dropped", SignedExtras { album: None, ..held }),
+            ("pin added", SignedExtras { blob_pin: Some(&pin), ..held }),
+            ("map added", SignedExtras { ext: Some(&map), ..held }),
+        ] {
+            assert!(!copy_names_held_dm_row(&s, &x), "{what}: a copy naming another field spoke for the held row");
+        }
+        assert!(copy_names_held_dm_row(&s, &SignedExtras { mid: Some("m2"), ..held }), "a message we do not hold is no held row's copy");
+        assert!(copy_names_held_dm_row(&s, &SignedExtras { mid: None, ..held }), "nor is a copy without a mid");
+    }
+
+    /// The row shapes older builds and other paths stored meet their honest re-served
+    /// copies: v2 and v3 rows, a row stored before `order_us` existed, slots stored as ""
+    /// (read as none, as the signature reads them), an image's sentinel row and its
+    /// caption, and a v4 row. Each copy is the item a responder holding the row serves
+    /// (`dm_sync_items`), read back as the sync arms read it.
+    #[test]
+    fn legacy_dm_rows_meet_their_honest_copies() {
+        let s = open();
+        let f = fid();
+        let pin = "ab".repeat(32);
+        let map = SignedExt::from_pairs([("k", "v")]);
+        s.insert("al", "v2", true, TS, None, None, Some("v2"), Some("parent"), None, Some(TS * 1000), None, RowV4::NONE).unwrap();
+        s.insert("al", "v3", true, TS + 1, None, None, Some("v3"), None, Some(&f), Some((TS + 1) * 1000), Some(ALBUM), RowV4::NONE).unwrap();
+        s.insert("al", "old", true, TS + 2, None, None, Some("pre-order"), None, None, None, None, RowV4::NONE).unwrap();
+        s.insert("al", "empty", true, TS + 3, None, None, Some("empty-slots"), None, None, Some((TS + 3) * 1000), None, RowV4::NONE).unwrap();
+        let sentinel = format!("[file:{f}]");
+        s.insert("al", &sentinel, true, TS + 4, None, None, Some("sentinel"), None, Some(&f), Some((TS + 4) * 1000), Some(ALBUM), RowV4::NONE).unwrap();
+        s.insert("al", "v4", true, TS + 5, None, None, Some("v4"), None, Some(&f), Some((TS + 5) * 1000), None, RowV4::new(Some(&pin), Some(&map))).unwrap();
+        // What a build before the column, or a path writing "" slots, left on disk.
+        s.conn_for_test().execute("UPDATE messages SET order_us = NULL WHERE message_id = 'pre-order'", []).unwrap();
+        s.conn_for_test().execute("UPDATE messages SET reply_to_mid = '', file_id = '', album_id = '' WHERE message_id = 'empty-slots'", []).unwrap();
+        assert_eq!(s.get_dm_message_sig_row("pre-order").unwrap().order_us, None);
+        assert_eq!(s.get_dm_message_sig_row("empty-slots").unwrap().reply_to_mid.as_deref(), Some(""));
+
+        let rows = s.get_dm_messages_since("al", 0, 50).unwrap();
+        let page = crate::node::sync_handler::dm_sync_items(&s, &rows);
+        assert_eq!(page.items.len(), 6);
+        for item in &page.items {
+            let x = SignedExtras {
+                mid: item.mid.as_deref(), reply_to: item.reply_to.as_deref(), file_id: item.file_id.as_deref(), order_us: item.order_us,
+                lp_digest: None, album: item.album.as_deref(), blob_pin: item.blob_pin.as_deref().map(String::as_str), ext: item.msg_ext.as_deref(),
+            };
+            assert!(copy_names_held_dm_row(&s, &x), "{:?}: the honest re-served copy no longer names its row", item.mid);
+        }
+        // The same copies as a peer holding them as none (or "") serves them.
+        let none = SignedExtras { mid: Some("empty-slots"), order_us: Some((TS + 3) * 1000), ..Default::default() };
+        assert!(copy_names_held_dm_row(&s, &none), "a row's \"\" slots meet a copy's none");
+        let blank = SignedExtras { mid: Some("v2"), reply_to: Some("parent"), file_id: Some(""), order_us: Some(TS * 1000), album: Some(""), ..Default::default() };
+        assert!(copy_names_held_dm_row(&s, &blank), "a row's none meets a copy's \"\"");
+        // The caption of the sentinel's image binds the same date, file, stamp and album.
+        let caption = SignedExtras { mid: Some("sentinel"), file_id: Some(&f), order_us: Some((TS + 4) * 1000), album: Some(ALBUM), ..Default::default() };
+        assert!(copy_names_held_dm_row(&s, &caption), "the caption names the sentinel row");
+        // A row stored before `order_us` takes only a copy binding none: a stamp it never
+        // held would leave it verifying under neither.
+        let stamped = SignedExtras { mid: Some("pre-order"), order_us: Some((TS + 2) * 1000), ..Default::default() };
+        assert!(!copy_names_held_dm_row(&s, &stamped));
+    }
+
+    /// A synced card lands only when the date its copy's signature covers is the date
+    /// the held row verifies under, checked after any edit applied; an edit mark with
+    /// no new words lands only on a row already holding that edit's signature.
+    #[test]
+    fn sec242_a_signature_lands_only_over_the_rows_date() {
+        let s = open();
+        let (k, pk) = author(80);
+        let a = k.peer_id();
+        let x = SignedExtras { mid: Some("dt"), order_us: Some(TS * 1000), ..Default::default() };
+        let (sig, spk) = sign_message_versioned(&k, &pk, "dm", "us", &a, TS, &x, "words");
+        s.insert("al", "words", false, TS, sig.as_deref(), spk.as_deref(), Some("dt"), None, None, Some(TS * 1000), None, RowV4::NONE).unwrap();
+        let lp: LinkPreviewRef = serde_json::from_value(serde_json::json!({ "url": "https://example.com/dt", "title": "dt", "domain": "example.com" })).unwrap();
+        let d = link_preview_digest(&lp);
+        let carded = SignedExtras { lp_digest: Some(&d), ..x };
+        let card_at = |at: i64| sign_message_versioned(&k, &pk, "dm", "us", &a, at, &carded, "words");
+
+        let (csig, cpk) = card_at(TS + 1);
+        assert!(!apply_synced_link_preview(&s, false, "dt", "words", TS + 1, &lp, csig.as_deref(), cpk.as_deref()), "a card signed over another date");
+        let (sig2, _) = sign_message_versioned(&k, &pk, "dm", "us", &a, TS + 5, &x, "words");
+        stamp_same_words_dm_edit(&s, "dt", TS + 5, sig2.as_deref());
+        let row = s.get_dm_message_sig_row("dt").unwrap();
+        assert_eq!((row.edited_at, row.link_preview.as_ref()), (None, None), "neither a card nor an edit mark over another date lands");
+        assert!(verifies(&row, "dt", "dm", "us", &a));
+
+        let (csig, cpk) = card_at(TS);
+        assert!(apply_synced_link_preview(&s, false, "dt", "words", TS, &lp, csig.as_deref(), cpk.as_deref()), "the card over the row's date lands");
+        assert!(verifies(&s.get_dm_message_sig_row("dt").unwrap(), "dt", "dm", "us", &a));
+        // A drained edit: the row came as the edit itself, so its own signature marks it.
+        let row = s.get_dm_message_sig_row("dt").unwrap();
+        stamp_same_words_dm_edit(&s, "dt", TS, row.signature.as_deref());
+        let row = s.get_dm_message_sig_row("dt").unwrap();
+        assert_eq!(row.edited_at, Some(TS), "the row's own signature marks it edited");
+        assert!(verifies(&row, "dt", "dm", "us", &a));
+    }
+
+    fn author(seed: u8) -> (crate::identity::native_identity::NativeKeypair, String) {
+        use base64::Engine as _;
+        let k = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[seed; 32]);
+        let pk = base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf());
+        (k, pk)
+    }
+
+    /// Whether `row` verifies under its own fields as `signer`'s `ty` message in `ctx`.
+    fn verifies(row: &crate::storage::messages::MessageSigRow, mid: &str, ty: &str, ctx: &str, signer: &str) -> bool {
+        let lp = row.link_preview.as_ref().map(link_preview_digest);
+        let x = SignedExtras {
+            mid: Some(mid), reply_to: row.reply_to_mid.as_deref(), file_id: row.file_id.as_deref(), order_us: row.order_us,
+            lp_digest: lp.as_deref(), album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
+        };
+        verify_message_signature_v2(signer, row.signature.as_deref(), row.public_key.as_deref(), ty, ctx,
+            row.edited_at.unwrap_or(row.timestamp), &x, &row.text, &mut PkCache::new())
+    }
+
+    /// An edit made while the DM still sat in a pending queue rewrites the queued copy
+    /// (`rewrite_pending_entry_if_edited`): it leaves with ts = the edit's date and the
+    /// edit's signature, and the receiver stores that. The author's own row keeps the
+    /// post date with the edit's as `edited_at`, which is what `dm_sync_items` serves.
+    /// Both hold the same signature over the same words and slots.
+    #[test]
+    fn sec242_a_drained_edit_meets_the_authors_copy() {
+        let s = open();
+        let (author, pk) = author(77);
+        let edit_at = TS + 5_000;
+        let x = SignedExtras { mid: Some("rv-drain"), order_us: Some(TS * 1000), ..Default::default() };
+        let (sig, pk) = sign_message_versioned(&author, &pk, "dm", "us", &author.peer_id(), edit_at, &x, "fixed words");
+        s.insert("al", "fixed words", false, edit_at, sig.as_deref(), pk.as_deref(), Some("rv-drain"), None, None, Some(TS * 1000), None, RowV4::NONE).unwrap();
+        assert!(copy_names_held_dm_row(&s, &x), "the author's own copy of a drained edit no longer names the row it is");
+    }
+
+    /// A mid-less row that takes a verified copy with other words keeps the words it
+    /// held as an edit and shows as edited; its verify date stays the date the copy's
+    /// signature covers, so it still verifies. The same words are no edit.
+    #[test]
+    fn reconcile_keeps_replaced_words_as_an_edit() {
+        let s = open();
+        let (author, pk) = author(78);
+        let a = author.peer_id();
+        s.insert("al", "old words", false, TS, None, None, None, None, None, None, None, RowV4::NONE).unwrap();
+        s.insert("al", "same words", false, TS + 1, None, None, None, None, None, None, None, RowV4::NONE).unwrap();
+        let x = SignedExtras { mid: Some("rc-new"), order_us: Some(TS * 1000), ..Default::default() };
+        let (sig, spk) = sign_message_versioned(&author, &pk, "dm", "us", &a, TS, &x, "new words");
+        assert_eq!(s.reconcile_dm_by_timestamp("al", false, "new words", TS, None, sig.as_deref(), spk.as_deref(), &x), Ok(true));
+        let row = s.get_dm_message_sig_row("rc-new").unwrap();
+        assert_eq!((row.text.as_str(), row.edited_at), ("new words", Some(TS)), "the replaced words show as an edit");
+        assert!(verifies(&row, "rc-new", "dm", "us", &a), "the reconciled row verifies");
+        let kept: (String, String) = s.conn_for_test()
+            .query_row("SELECT old_text, new_text FROM message_edits WHERE message_id = 'rc-new'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("the replaced words are kept");
+        assert_eq!(kept, ("old words".to_string(), "new words".to_string()));
+
+        let y = SignedExtras { mid: Some("rc-same"), order_us: Some((TS + 1) * 1000), ..Default::default() };
+        let (sig, spk) = sign_message_versioned(&author, &pk, "dm", "us", &a, TS + 1, &y, "same words");
+        assert_eq!(s.reconcile_dm_by_timestamp("al", false, "same words", TS + 1, None, sig.as_deref(), spk.as_deref(), &y), Ok(true));
+        let row = s.get_dm_message_sig_row("rc-same").unwrap();
+        assert_eq!(row.edited_at, None, "the same words are no edit");
+        assert!(verifies(&row, "rc-same", "dm", "us", &a));
+    }
+
+    /// A signed row keeps exactly the ordering stamp its signature binds: a copy
+    /// signed without one is stored without one, by insert and by reconcile alike, so
+    /// it verifies and re-serves as signed. An unsigned row still takes the default.
+    #[test]
+    fn reconcile_keeps_a_stampless_items_stamp_absent() {
+        let s = open();
+        let (author, pk) = author(79);
+        let a = author.peer_id();
+        let bare = |mid: &'static str| SignedExtras { mid: Some(mid), ..Default::default() };
+        let (sig, spk) = sign_message_versioned(&author, &pk, "dm", "us", &a, TS, &bare("ns-ins"), "words");
+        s.insert("al", "words", false, TS, sig.as_deref(), spk.as_deref(), Some("ns-ins"), None, None, None, None, RowV4::NONE).unwrap();
+        let row = s.get_dm_message_sig_row("ns-ins").unwrap();
+        assert_eq!(row.order_us, None, "insert kept a stamp-less signed copy's stamp absent");
+        assert!(verifies(&row, "ns-ins", "dm", "us", &a));
+
+        s.insert("al", "legacy", false, TS + 1, None, None, None, None, None, None, None, RowV4::NONE).unwrap();
+        let (sig, spk) = sign_message_versioned(&author, &pk, "dm", "us", &a, TS + 1, &bare("ns-rec"), "legacy");
+        assert_eq!(s.reconcile_dm_by_timestamp("al", false, "legacy", TS + 1, None, sig.as_deref(), spk.as_deref(), &bare("ns-rec")), Ok(true));
+        let row = s.get_dm_message_sig_row("ns-rec").unwrap();
+        assert_eq!(row.order_us, None, "reconcile kept a stamp-less signed copy's stamp absent");
+        assert!(verifies(&row, "ns-rec", "dm", "us", &a));
+
+        s.insert("al", "unsigned", false, TS + 2, None, None, Some("ns-unsigned"), None, None, None, None, RowV4::NONE).unwrap();
+        assert_eq!(s.get_dm_message_sig_row("ns-unsigned").unwrap().order_us, Some((TS + 2) * 1000), "an unsigned row keeps the ordering default");
+    }
+
+    /// A live card verifies over the date the row holds, never the frame's: the
+    /// author's card on an edited row lands whatever date its frame names, and a card
+    /// signed over the post's date from before the edit never lands (DM and channel).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn sec242_a_live_card_verifies_over_the_rows_date() {
+        let _g = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        super::super::blocklist::clear_for_test();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("m.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        let (author, pk) = author(233);
+        let a = author.peer_id();
+        let us = author_peer(234);
+        let s = MessageStore::open(&path, &pass).unwrap();
+        let lp: LinkPreviewRef = serde_json::from_value(serde_json::json!({ "url": "https://example.com/lc", "title": "lc", "domain": "example.com" })).unwrap();
+        for (channel, mid) in [(false, "lc-dm"), (true, "lc-ch")] {
+            let (ty, ctx) = if channel { ("ch", "srv:ch") } else { ("dm", us.as_str()) };
+            let x = SignedExtras { mid: Some(mid), order_us: Some(TS * 1000), ..Default::default() };
+            let (sig, spk) = sign_message_versioned(&author, &pk, ty, ctx, &a, TS, &x, "words");
+            let (esig, epk) = sign_message_versioned(&author, &pk, ty, ctx, &a, TS + 10, &x, "edited");
+            if channel {
+                s.insert_channel_message("srv", "ch", &a, "words", false, TS, sig.as_deref(), spk.as_deref(), Some(mid), None, None, Some(TS * 1000), None, RowV4::NONE).unwrap();
+                assert_eq!(s.edit_channel_message(mid, "edited", TS + 10, esig.as_deref(), epk.as_deref(), None), Ok(true));
+            } else {
+                s.insert(&a, "words", false, TS, sig.as_deref(), spk.as_deref(), Some(mid), None, None, Some(TS * 1000), None, RowV4::NONE).unwrap();
+                assert_eq!(s.edit_dm_message(mid, "edited", TS + 10, esig.as_deref(), epk.as_deref()), Ok(true));
+            }
+            let row = || if channel { s.get_channel_message_sig_row(mid).unwrap() } else { s.get_dm_message_sig_row(mid).unwrap() };
+            let deliver = |wire_ts: i64, att: (Option<String>, Option<String>)| {
+                let (tx, _rx) = tokio::sync::mpsc::channel(8);
+                let (path, pass, a, us, lp) = (path.clone(), pass.clone(), a.clone(), us.clone(), lp.clone());
+                let (sid, cid) = if channel { (Some("srv".to_string()), Some("ch".to_string())) } else { (None, None) };
+                async move {
+                    handle_envelope_link_preview_set(&tx, None, &a, &us, mid.into(), Some(Box::new(lp)), wire_ts, att.0, att.1,
+                        sid, cid, None, super::super::frame_auth::now_ms(), &path, &pass).await;
+                }
+            };
+            let digest = link_preview_digest(&lp);
+            let carded = SignedExtras { lp_digest: Some(&digest), ..x };
+            // Signed over the post's date, as a copy of the unedited post would be.
+            deliver(TS, sign_message_versioned(&author, &pk, ty, ctx, &a, TS, &carded, "edited")).await;
+            let held = row();
+            assert_eq!(held.link_preview, None, "{ty}: a card signed over another date than the row's landed");
+            assert!(verifies(&held, mid, ty, ctx, &a), "{ty}: the row still verifies");
+            // The author's card, over the row's date, under a frame naming the post date.
+            let att = sign_attached_preview(&held, Some(&lp), &author, &pk, ty, ctx, &a, mid);
+            assert_eq!(att.ts, TS + 10);
+            deliver(TS, (att.sig, att.pk)).await;
+            let carded = row();
+            assert_eq!(carded.link_preview.as_ref(), Some(&lp), "{ty}: the author's card over the row's date lands");
+            assert!(verifies(&carded, mid, ty, ctx, &a), "{ty}: the carded row verifies");
+        }
+        super::super::resolver::clear_all();
+    }
+
+    fn author_peer(seed: u8) -> String {
+        author(seed).0.peer_id()
     }
 }
