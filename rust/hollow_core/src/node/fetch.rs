@@ -578,6 +578,10 @@ fn try_process_channel_msg(
                     if crate::node::conference::is_conference_sid(&sid) {
                         return None;
                     }
+                    // HOL-SEC-241: no well-formed id, no row and no banner.
+                    if !crate::storage::messages::is_row_message_id(mid.as_deref()) {
+                        return None;
+                    }
                     // The leaf proves the sender's master: the message is signed by
                     // and attributed to it, so the row is master-keyed like the live one,
                     // and like the live one a device its roster does not admit is nobody.
@@ -644,6 +648,9 @@ fn try_process_channel_msg(
             // public in our own state takes it (guests get no pushes). Meeting chat
             // is never stored.
             if crate::node::conference::is_conference_sid(&server_id) {
+                return None;
+            }
+            if !crate::storage::messages::is_row_message_id(Some(&mid)) {
                 return None;
             }
             let state = stored_server_state(db_path, db_passphrase, &server_id)?;
@@ -2555,6 +2562,140 @@ mod tests {
         assert_eq!(fetched("b15-other", "other words"), None, "a proof for other words is kept");
         crate::node::resolver::clear_all();
     }
+
+    /// HOL-SEC-241: a channel post with no message id has no key to deduplicate it by,
+    /// so every path refuses it before it writes or shows anything: live (the Olm, MLS
+    /// and public arms share one handler), a sync page, both push arms and a guest's
+    /// page. The store refuses the row as well, so each case also checks what its path
+    /// alone would leave behind: an event, an item vouching for a page, a banner, a
+    /// guest item. Each case has an honest control that does land.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn a_channel_post_without_a_message_id_is_stored_by_no_path() {
+        use crate::crypto::mls_manager_test_keys::{bound, keypair};
+        use crate::node::types::SyncMessageItem;
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let (_tmp, path, pass) = temp_store();
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        // The author is the master of `bound(1, 2)`, we the master of `bound(3, 4)`.
+        let (author, me) = (keypair(1), keypair(3));
+        let (a, m) = (author.peer_id(), me.peer_id());
+        let sid = "ab".repeat(16);
+        let mut state = server_with(&sid, &[(&a, "Ann"), (&m, "Me")]);
+        let cid = state.channels.keys().next().expect("the founder's channel").clone();
+        state.channels.get_mut(&cid).unwrap().is_public = true;
+        store.save_server_state(&sid, &serde_json::to_string(&state).unwrap()).unwrap();
+        let (context, author_pk) = (format!("{sid}:{cid}"), pk_b64(&author));
+        let signed = |mid: Option<&str>, ts: i64| {
+            let extras = SignedExtras { mid, order_us: Some(ts * 1000), ..SignedExtras::default() };
+            sign_message_versioned(&author, &author_pk, "ch", &context, &a, ts, &extras, "hello")
+        };
+        let rows = || store.count_channel_messages(&sid, &cid);
+        let mut stamp = crate::node::frame_auth::now_ms() - 60_000;
+        let mut next_ts = || {
+            stamp += 10;
+            stamp
+        };
+        let mut leaks: Vec<&'static str> = Vec::new();
+        let mut check = |path: &'static str, landed: bool, honest_landed: bool, before: u32, after: u32| {
+            assert!(honest_landed, "{path}: control, the honest post did not land");
+            if landed || after != before {
+                leaks.push(path);
+            }
+        };
+
+        // Live, as every transport's arm hands it in.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let live = async |mid: Option<&str>, ts: i64| {
+            let (sig, pk) = signed(mid, ts);
+            crate::node::message_ops::handle_envelope_channel_message(
+                &tx, &me, None, &mut crate::node::message_ops::SlowModeClock::default(), &m, a.clone(), sid.clone(),
+                cid.clone(), "hello".into(), ts, sig, pk, mid.map(String::from), None, None, None, Some(ts * 1000), None,
+                None, (None, None), &path, &pass,
+            )
+            .await;
+        };
+        live(Some("sec241-live"), next_ts()).await;
+        let honest = rx.try_recv().is_ok();
+        let before = rows();
+        live(None, next_ts()).await;
+        live(Some(""), next_ts()).await;
+        check("live", rx.try_recv().is_ok(), honest, before, rows());
+
+        // A sync page: the item lands nowhere and vouches for nothing.
+        let item = |mid: Option<&str>, ts: i64| -> SyncMessageItem {
+            let (sig, pk) = signed(mid, ts);
+            serde_json::from_value(serde_json::json!({ "s": a, "t": "hello", "ts": ts, "mid": mid, "order_us": ts * 1000, "sig": sig, "pk": pk }))
+                .unwrap()
+        };
+        let synced = |it: &SyncMessageItem| {
+            crate::node::sync_handler::ingest_synced_channel_item_judged(&store, &sid, &cid, it, &m, &mut PkCache::new()).2
+        };
+        let honest = synced(&item(Some("sec241-sync"), next_ts()));
+        let before = rows();
+        let id_less = item(None, next_ts());
+        let landed = synced(&id_less) | synced(&id_less) | synced(&item(Some(""), next_ts()));
+        check("sync", landed, honest, before, rows());
+
+        // A guest's page: the item reaches no pane.
+        let guest = |it: &SyncMessageItem| crate::node::message_ops::guest_item_accepted(it, &sid, &cid, &mut PkCache::new());
+        let honest = guest(&item(Some("sec241-guest"), next_ts()));
+        check("guest", guest(&item(None, next_ts())) || guest(&item(Some(""), next_ts())), honest, rows(), rows());
+
+        // The push fetch's public arm: no row and no banner.
+        let public = |mid: &str, ts: i64| {
+            let (sig, pk) = signed(Some(mid), ts);
+            let frame = serde_json::to_string(&HavenMessage::PublicChannelMessage {
+                server_id: sid.clone(), channel_id: cid.clone(), text: "hello".into(), ts, sig, pk, mid: mid.into(),
+                reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None,
+                file_meta: None, dev: None, blob_pin: None, msg_ext: None,
+            })
+            .unwrap();
+            try_process_channel_msg(&a, &frame, &mut None, &mut false, &path, &pass, &m).is_some()
+        };
+        let honest = public("sec241-public", next_ts());
+        let before = rows();
+        check("push public", public("", next_ts()), honest, before, rows());
+
+        // The push fetch's MLS arm, from the author's leaf in the server's group.
+        let (mut sender, _) = bound(1, 2);
+        sender.create_group(&sid).unwrap();
+        let (receiver, receiver_dev) = bound(3, 4);
+        let crypto_store = CryptoStore::open(path.clone(), pass.clone()).unwrap();
+        let package = crate::node::crypto_handler::mint_key_package(&receiver, &crypto_store).unwrap();
+        let welcome = sender.add_members_batch(&sid, &[(receiver_dev, package)]).unwrap().1;
+        sender.merge_pending_commit(&sid).unwrap();
+        let mut mls = Some(receiver);
+        mls.as_mut().unwrap().join_from_welcome(&sid, &welcome).unwrap();
+        let mut mls_post = |mid: Option<&str>, ts: i64| {
+            let (sig, pk) = signed(mid, ts);
+            let envelope = MessageEnvelope::ChannelMessage {
+                inner: Box::new(ChannelMessagePayload {
+                    sid: sid.clone(), cid: cid.clone(), text: "hello".into(), ts, sig, pk, mid: mid.map(String::from),
+                    reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None, dev: None,
+                    blob_pin: None, msg_ext: None,
+                }),
+            };
+            let body = sender.encrypt(&sid, serde_json::to_string(&envelope).unwrap().as_bytes()).unwrap();
+            let frame = serde_json::to_string(&HavenMessage::MlsChannelMessage {
+                server_id: sid.clone(),
+                body: base64::engine::general_purpose::STANDARD.encode(body),
+                channel_id: None,
+            })
+            .unwrap();
+            try_process_channel_msg(&a, &frame, &mut mls, &mut false, &path, &pass, &m).is_some()
+        };
+        let honest = mls_post(Some("sec241-mls"), next_ts());
+        let before = rows();
+        let landed = mls_post(None, next_ts()) | mls_post(Some(""), next_ts());
+        check("push mls", landed, honest, before, rows());
+
+        assert!(leaks.is_empty(), "an id-less channel post landed through {leaks:?}");
+        crate::node::resolver::clear_all();
+    }
+
     /// A push process never heard Dart's `set_relay_url`: an empty relay (the NSE, a
     /// cold Android fetch process) means the relay this install uses, from its own
     /// database, never the official one (a self-hosted install's wakes must not knock there).

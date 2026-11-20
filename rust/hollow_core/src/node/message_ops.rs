@@ -212,6 +212,10 @@ pub(crate) fn guest_item_accepted(
     cid: &str,
     pk_cache: &mut PkCache,
 ) -> bool {
+    // HOL-SEC-241: an honest item always carries an id; one without is keyed by nothing.
+    if !crate::storage::messages::is_row_message_id(m.mid.as_deref()) {
+        return false;
+    }
     // Digest from the shipped card, so the card is covered by the same check that
     // covers the text. Without binding the card, a relay could paste a phishing
     // one onto any message a stranger reads.
@@ -2717,6 +2721,12 @@ pub(crate) async fn handle_envelope_channel_message(
     // conf group would PERSIST it, so drop it here regardless of signature.
     if super::conference::is_conference_sid(&sid) {
         hollow_log!("[HOLLOW-SECURITY] Dropped ChannelMessage envelope for conference sid {sid}");
+        return;
+    }
+    // HOL-SEC-241: an honest post always carries an id, and one without has no key
+    // to deduplicate it by, so nothing about it is stored or shown.
+    if !crate::storage::messages::is_row_message_id(mid.as_deref()) {
+        hollow_log!("[HOLLOW-SECURITY] Dropped a channel post from {sender_peer_id} without a well-formed message id");
         return;
     }
 

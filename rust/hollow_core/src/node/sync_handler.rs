@@ -5242,6 +5242,12 @@ pub(crate) fn ingest_synced_channel_item_judged(
     local_peer: &str,
     pk_cache: &mut PkCache,
 ) -> (u32, Vec<NetworkEvent>, bool) {
+    // HOL-SEC-241: an item without a well-formed id names no row, so neither it nor
+    // anything riding it lands, and it vouches for nothing.
+    if !crate::storage::messages::is_row_message_id(msg.mid.as_deref()) {
+        hollow_log!("[HOLLOW-SECURITY] REJECTED synced channel item in {sid}/{cid} from {}: no well-formed message id", msg.s);
+        return (0, Vec::new(), false);
+    }
     let sig_check = verify_sync_item_sig(msg, sid, cid, pk_cache);
     // SECURITY: only a VERIFYING signature gets stored, and the whole item is
     // dropped (text, edit, file metadata, reactions and the hidden flag all ride

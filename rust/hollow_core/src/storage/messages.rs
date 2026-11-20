@@ -431,6 +431,21 @@ fn seed_cp_seen(conn: &Connection) {
 const CHANNEL_MID_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_channel_msgs_msg_id
      ON channel_messages (message_id) WHERE message_id IS NOT NULL;";
 
+/// Whether `mid` may key a new channel row: present and shaped as a signed id (every
+/// id an honest client mints is). The unique index keys only present ids, so a row
+/// without one would be stored again by every page that re-serves it (HOL-SEC-241).
+pub(crate) fn is_row_message_id(mid: Option<&str>) -> bool {
+    mid.is_some_and(crate::node::crypto_handler::is_signed_id_shape)
+}
+
+/// The channel rows a holder serves, digests or counts for another device: ones with an
+/// id, never an absent or empty one, as no ingest takes those (`is_row_message_id`) and a
+/// receiver older than that stores every copy it is served (HOL-SEC-241).
+const SERVED_CHANNEL_ROW: &str = "message_id IS NOT NULL AND message_id <> ''";
+
+/// App setting marking that [`MessageStore::collapse_id_less_channel_copies`] ran.
+const ID_LESS_COLLAPSED_KEY: &str = "sec241_id_less_collapsed";
+
 /// The sync watermarks seek each sender's first and last row on it
 /// (`channel_sender_spans`).
 const CHANNEL_SENDER_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_channel_msgs_sender_ts
@@ -2406,6 +2421,9 @@ impl MessageStore {
         if let Err(e) = Self::upgrade_channel_time_index(&conn) {
             crate::hollow_log!("[HOLLOW] channel time index kept its old form for now: {e}");
         }
+        if let Err(e) = Self::collapse_id_less_channel_copies(&conn) {
+            crate::hollow_log!("[HOLLOW] id-less channel copies kept for now: {e}");
+        }
 
         let auto_vac: i32 = conn
             .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
@@ -2493,6 +2511,35 @@ impl MessageStore {
                     run("search rebuild", "INSERT INTO channel_messages_fts(channel_messages_fts) VALUES('rebuild')")?;
                 }
             }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    /// Once per database: keep one row of each id-less channel post (the oldest per
+    /// server, channel, sender, timestamp and text, the content key such rows had
+    /// before 0.14) and delete the copies re-served pages stored since (HOL-SEC-241).
+    /// It reads every row, so it runs in the startup window, never in `open()`; one
+    /// transaction with its mark, so a crash leaves both for the next start.
+    pub(crate) fn collapse_id_less_channel_copies(conn: &Connection) -> Result<bool, String> {
+        let done = conn
+            .query_row("SELECT 1 FROM app_settings WHERE key = ?1", [ID_LESS_COLLAPSED_KEY], |_| Ok(()))
+            .optional()
+            .map_err(|e| format!("mark: {e}"))?
+            .is_some();
+        if done {
+            return Ok(false);
+        }
+        in_write_tx(conn, |conn| {
+            conn.execute(
+                "DELETE FROM channel_messages WHERE message_id IS NULL AND id NOT IN (
+                     SELECT MIN(id) FROM channel_messages WHERE message_id IS NULL
+                     GROUP BY server_id, channel_id, sender_id, timestamp, text)",
+                [],
+            )
+            .map_err(|e| format!("collapse: {e}"))?;
+            conn.execute("INSERT INTO app_settings (key, value) VALUES (?1, '1')", [ID_LESS_COLLAPSED_KEY])
+                .map_err(|e| format!("mark: {e}"))?;
             Ok(())
         })?;
         Ok(true)
@@ -3316,9 +3363,11 @@ impl MessageStore {
         }
         let mut digest = self
             .gap_digest(
-                "SELECT message_id, timestamp FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND timestamp < ?4
-                   AND message_id IS NOT NULL",
+                &format!(
+                    "SELECT message_id, timestamp FROM channel_messages
+                     WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND timestamp < ?4
+                       AND {SERVED_CHANNEL_ROW}"
+                ),
                 &[&server_id, &channel_id, &from, &until],
                 from,
                 until,
@@ -3459,9 +3508,11 @@ impl MessageStore {
             return Ok(Vec::new());
         }
         let ours = self.gap_digest(
-            "SELECT message_id, timestamp FROM channel_messages
-             WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND timestamp < ?4
-               AND message_id IS NOT NULL",
+            &format!(
+                "SELECT message_id, timestamp FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND timestamp < ?4
+                   AND {SERVED_CHANNEL_ROW}"
+            ),
             &[&server_id, &channel_id, &theirs.from, &theirs.until],
             theirs.from,
             theirs.until,
@@ -3475,7 +3526,7 @@ impl MessageStore {
                 "SELECT {CHANNEL_MSG_COLS}
                  FROM channel_messages
                  WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND timestamp < ?4
-                   AND message_id IS NOT NULL
+                   AND {SERVED_CHANNEL_ROW}
                    AND (timestamp / {DAY_MS}) IN ({days})
                  ORDER BY timestamp ASC
                  LIMIT ?5",
@@ -3931,6 +3982,9 @@ impl MessageStore {
         album_id: Option<&str>,
         v4: RowV4<'_>,
     ) -> Result<ChannelInsert, String> {
+        if !is_row_message_id(message_id) {
+            return Err("A channel message without a well-formed id is never stored".to_string());
+        }
         let order_us = order_us.unwrap_or(timestamp.saturating_mul(1000));
         // Lamport chat clock — see [`Self::insert`] and chat_clock.rs.
         crate::chat_clock::observe(order_us.max(timestamp.saturating_mul(1000)));
@@ -4668,7 +4722,8 @@ impl MessageStore {
     }
 
     /// Channel messages newer than a timestamp, for sync responses. Hidden rows
-    /// included: evidence must sync.
+    /// included: evidence must sync. A row without an id rides no page: no ingest
+    /// takes one, and an older one stores every copy it is served.
     pub fn get_channel_messages_since(
         &self,
         server_id: &str,
@@ -4681,7 +4736,8 @@ impl MessageStore {
             .prepare(&format!(
                 "SELECT {CHANNEL_MSG_COLS}
                  FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND (timestamp > ?3 OR updated_at > ?3)
+                 WHERE server_id = ?1 AND channel_id = ?2 AND {SERVED_CHANNEL_ROW}
+                   AND (timestamp > ?3 OR updated_at > ?3)
                  ORDER BY timestamp ASC
                  LIMIT ?4",
             ))
@@ -4723,7 +4779,7 @@ impl MessageStore {
             .conn
             .prepare_cached(&format!(
                 "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND message_id IS NOT NULL
+                 WHERE server_id = ?1 AND channel_id = ?2 AND {SERVED_CHANNEL_ROW}
                    AND timestamp >= ?3 {cursor}
                  ORDER BY timestamp DESC, message_id DESC LIMIT ?6",
             ))
@@ -4784,7 +4840,7 @@ impl MessageStore {
                 "SELECT {CHANNEL_MSG_COLS}
                  FROM channel_messages
                  WHERE server_id = ?1 AND channel_id = ?2 AND timestamp < ?3
-                   AND hidden_at IS NULL
+                   AND hidden_at IS NULL AND {SERVED_CHANNEL_ROW}
                  ORDER BY timestamp DESC
                  LIMIT ?4",
             ))
@@ -4852,8 +4908,10 @@ impl MessageStore {
         let count: i64 = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND timestamp > ?3",
+                &format!(
+                    "SELECT COUNT(*) FROM channel_messages
+                     WHERE server_id = ?1 AND channel_id = ?2 AND timestamp > ?3 AND {SERVED_CHANNEL_ROW}"
+                ),
                 params![server_id, channel_id, since_timestamp],
                 |row| row.get(0),
             )
@@ -5146,6 +5204,7 @@ impl MessageStore {
             .prepare_cached(&format!(
                 "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
                  WHERE server_id = ?1 AND channel_id = ?2 AND sender_id = ?3 AND timestamp >= ?4
+                   AND {SERVED_CHANNEL_ROW}
                  ORDER BY timestamp ASC, COALESCE(order_us, timestamp * 1000) ASC, message_id ASC
                  LIMIT ?5",
             ))
@@ -5177,7 +5236,7 @@ impl MessageStore {
         let sql = format!(
             "SELECT {CHANNEL_MSG_COLS}
              FROM channel_messages
-             WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3{exclusion}
+             WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND {SERVED_CHANNEL_ROW}{exclusion}
              ORDER BY timestamp ASC, COALESCE(order_us, timestamp * 1000) ASC, message_id ASC
              LIMIT ?{}",
             param_values.len() + 1,
@@ -5242,10 +5301,11 @@ impl MessageStore {
         }
         let mut count_from = self
             .conn
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT COUNT(*) FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND sender_id = ?3 AND timestamp >= ?4",
-            )
+                 WHERE server_id = ?1 AND channel_id = ?2 AND sender_id = ?3 AND timestamp >= ?4
+                   AND {SERVED_CHANNEL_ROW}"
+            ))
             .map_err(|e| format!("Failed to prepare per_sender count: {e}"))?;
         let mut total = 0i64;
         let senders = self.channel_sender_spans(server_id, channel_id)?;
@@ -12370,8 +12430,159 @@ mod w2c_storage {
         assert_eq!(post(&store, "ch", "alice", 1_000, "first", "m1"), 1);
         assert_eq!(post(&store, "ch", "alice", 1_000, "edited copy", "m1"), 0, "a second row took the same id");
         assert_eq!(post(&store, "other", "alice", 5_000, "elsewhere", "m1"), 0, "a second row took the same id");
-        let legacy = |ts: i64| store.insert_channel_message("srv", "ch", "x", "no id", false, ts, None, None, None, None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
-        assert_eq!((legacy(1), legacy(1)), (1, 1), "rows without an id are not keyed");
+    }
+
+    /// HOL-SEC-241 at the store: a channel row needs an id the unique index keys, so a
+    /// post without one (or with one no honest client mints) is never stored, however
+    /// often it is handed in. Every path inserts through here; the paths also refuse it
+    /// first (`fetch::tests::a_channel_post_without_a_message_id_is_stored_by_no_path`).
+    #[test]
+    fn sec241_the_store_takes_no_channel_row_without_a_well_formed_id() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = file_store(tmp.path());
+        let insert = |mid: Option<&str>| {
+            store.insert_channel_message_judged("srv", "ch", "x", "no id", false, 1, None, None, mid, None, None, None, None, crate::storage::messages::RowV4::NONE)
+        };
+        let too_long = "a".repeat(65);
+        for mid in [None, Some(""), Some("has space"), Some("m:1"), Some(too_long.as_str())] {
+            assert!(insert(mid).is_err(), "the store took a channel row keyed {mid:?}");
+            assert!(insert(mid).is_err(), "the store took a second channel row keyed {mid:?}");
+        }
+        assert_eq!(store.count_channel_messages("srv", "ch"), 0);
+        assert_eq!(insert(Some("0123456789abcdef0123456789abcdef")), Ok(ChannelInsert::Stored), "control: an honest id is stored");
+    }
+
+    /// HOL-SEC-241: an id-less row a holder already keeps (a legacy one, or a copy taken
+    /// before the fix) rides no ascending page, since an older client stores every copy
+    /// it is served; and the copies collapse to one row, once per database.
+    #[test]
+    fn sec241_id_less_rows_ride_no_page_and_their_copies_collapse_once() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = file_store(tmp.path());
+        let plant = |cid: &str, sender: &str, ts: i64, text: &str| {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp) VALUES ('srv', ?1, ?2, ?3, 0, ?4)",
+                    params![cid, sender, text, ts],
+                )
+                .unwrap();
+        };
+        for _ in 0..3 {
+            plant("ch", "x", 2_000, "copied");
+        }
+        plant("ch", "x", 2_000, "another post");
+        assert_eq!(post(&store, "ch", "alice", 3_000, "keyed", "m1"), 1);
+        let ids = |rows: Vec<StoredChannelMessage>| rows.into_iter().map(|m| m.message_id).collect::<Vec<_>>();
+        let keyed = |mid: &str| vec![Some(mid.to_string())];
+        assert_eq!(ids(store.get_channel_messages_since("srv", "ch", 0, 200).unwrap()), keyed("m1"), "an id-less row rode a page");
+        // x went quiet before alice posted, so x's rows come by the per-sender early read.
+        let marks: HashMap<String, i64> = [("x".to_string(), 0), ("alice".to_string(), 0)].into();
+        assert_eq!(ids(store.get_channel_messages_since_per_sender("srv", "ch", &marks, 200).unwrap()), keyed("m1"), "an id-less row rode a per-sender early read");
+        // One sender alone: its rows come by the timestamp pass.
+        assert_eq!(post(&store, "ch2", "x", 1_000, "keyed", "m2"), 1);
+        plant("ch2", "x", 2_000, "copied");
+        let marks: HashMap<String, i64> = [("x".to_string(), 0)].into();
+        assert_eq!(ids(store.get_channel_messages_since_per_sender("srv", "ch2", &marks, 200).unwrap()), keyed("m2"), "an id-less row rode a per-sender pass");
+
+        assert_eq!(store.count_channel_messages("srv", "ch"), 5);
+        assert!(MessageStore::collapse_id_less_channel_copies(&store.conn).unwrap());
+        assert_eq!(store.count_channel_messages("srv", "ch"), 3, "one row per id-less post and the keyed one");
+        assert_eq!(store.count_channel_messages("srv", "ch2"), 2);
+        plant("ch", "x", 2_000, "copied");
+        assert!(!MessageStore::collapse_id_less_channel_copies(&store.conn).unwrap(), "the collapse ran twice");
+        assert_eq!(store.count_channel_messages("srv", "ch"), 4);
+    }
+
+    /// HOL-SEC-241: the public answer a member serves a guest
+    /// (`get_visible_channel_messages_before`) carries no id-less row either; a fixed
+    /// guest refuses them, so a page of them reads as empty and "Load more" re-asks it.
+    #[test]
+    fn sec241_the_guest_answer_serves_no_id_less_row() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = file_store(tmp.path());
+        assert_eq!(post(&store, "ch", "alice", 1_000, "keyed", "m1"), 1);
+        store
+            .conn
+            .execute(
+                "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp) VALUES ('srv', 'ch', 'x', 'legacy', 0, 2000)",
+                [],
+            )
+            .unwrap();
+        let ids: Vec<Option<String>> = store
+            .get_visible_channel_messages_before("srv", "ch", i64::MAX, 50)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.message_id)
+            .collect();
+        assert_eq!(ids, vec![Some("m1".to_string())], "an id-less row rode the guest answer");
+    }
+
+    /// HOL-SEC-241: a held row with an EMPTY id (a pre-fix copy a modified client sent; the
+    /// unique index keys it, so at most one) is served, digested and counted by no read
+    /// another device gets: one predicate with the ingest rule, which refuses it.
+    #[test]
+    fn sec241_a_held_empty_id_rides_no_page_digest_or_count() {
+        fn plant(store: &MessageStore, cid: &str, sender: &str, ts: i64, mid: &str) {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id) VALUES ('srv', ?1, ?2, 'text', 0, ?3, ?4)",
+                    params![cid, sender, ts, mid],
+                )
+                .unwrap();
+        }
+        let mem = || MessageStore::open(":memory:", KEY).unwrap();
+        let ids = |rows: Vec<StoredChannelMessage>| rows.into_iter().map(|m| m.message_id).collect::<Vec<_>>();
+        let keyed = |mid: &str| vec![Some(mid.to_string())];
+
+        // x went quiet before alice posted: x's rows come by the per-sender early read.
+        let early = mem();
+        plant(&early, "ch", "x", 2_000, "");
+        plant(&early, "ch", "alice", 3_000, "m1");
+        let marks: HashMap<String, i64> = [("x".to_string(), 0), ("alice".to_string(), 0)].into();
+        assert_eq!(ids(early.get_channel_messages_since("srv", "ch", 0, 200).unwrap()), keyed("m1"), "an empty id rode a page");
+        assert_eq!(ids(early.get_channel_messages_since_per_sender("srv", "ch", &marks, 200).unwrap()), keyed("m1"), "an empty id rode a per-sender early read");
+        let page = early.channel_page_before("srv", "ch", 0, None, 10, usize::MAX, &|_: &StoredChannelMessage| 1).unwrap();
+        assert_eq!(ids(page.rows), keyed("m1"), "an empty id rode a newest-first page");
+        assert_eq!(ids(early.get_visible_channel_messages_before("srv", "ch", i64::MAX, 50).unwrap()), keyed("m1"), "an empty id rode the guest answer");
+        assert_eq!(early.count_channel_messages_since("srv", "ch", 0).unwrap(), 1, "an empty id counted toward a page");
+        assert_eq!(early.count_channel_messages_since_per_sender("srv", "ch", &marks).unwrap(), 1, "an empty id counted toward a per-sender page");
+
+        // One sender alone: its rows come by the timestamp pass.
+        let pass = mem();
+        plant(&pass, "ch", "x", 1_000, "m2");
+        plant(&pass, "ch", "x", 2_000, "");
+        let marks: HashMap<String, i64> = [("x".to_string(), 0)].into();
+        assert_eq!(ids(pass.get_channel_messages_since_per_sender("srv", "ch", &marks, 200).unwrap()), keyed("m2"), "an empty id rode a per-sender pass");
+
+        // Gap digests: both holders keep e (day 2), k (day 3) and n (newest); one also
+        // keeps the empty id on day 3, which must not make day 3 read as different.
+        let newest = 10 * DAY_MS;
+        let pair = || {
+            let (a, b) = (mem(), mem());
+            for s in [&a, &b] {
+                plant(s, "ch", "alice", 2 * DAY_MS, "e");
+                plant(s, "ch", "alice", 3 * DAY_MS, "k");
+                plant(s, "ch", "bob", newest, "n");
+            }
+            (a, b)
+        };
+        let served = |holder: &MessageStore, asker: &MessageStore| {
+            let theirs = asker.channel_gap_anchor("srv", "ch").expect("history behind the newest row");
+            ids(holder.get_channel_gap_messages("srv", "ch", &theirs, 200).unwrap())
+        };
+        let (holder, asker) = pair();
+        plant(&asker, "ch", "x", 3 * DAY_MS + 1, "");
+        assert_eq!(served(&holder, &asker), Vec::<Option<String>>::new(), "the asker's empty id made a day differ");
+        let (holder, asker) = pair();
+        plant(&holder, "ch", "x", 3 * DAY_MS + 1, "");
+        assert_eq!(served(&holder, &asker), Vec::<Option<String>>::new(), "the holder's empty id made a day differ");
+        // A day that does differ serves its keyed rows only.
+        let (holder, asker) = pair();
+        plant(&holder, "ch", "x", 3 * DAY_MS + 1, "");
+        plant(&holder, "ch", "carol", 3 * DAY_MS + 2, "g");
+        assert_eq!(served(&holder, &asker), vec![Some("k".to_string()), Some("g".to_string())], "an empty id rode a gap page");
     }
 
     /// The sync watermarks read each sender's first and last row by index seeks, on a
@@ -12878,7 +13089,7 @@ mod w2c_floors {
         assert_eq!(post(&s, "srv", "ch", T + 500, Some("slow")), 1, "a slow clock's new post was refused");
         assert_eq!(post(&s, "srv", "ch", T + 1_000 - CLEAR_SKEW_MS, Some("old")), 0, "history past the skew came in");
         assert_eq!(post(&s, "srv", "ch", T + 1_001 - CLEAR_SKEW_MS, Some("near")), 1);
-        assert_eq!(post(&s, "srv", "ch", T + 500, None), 0, "a row without an id came in below the floor");
+        assert!(s.insert_channel_message("srv", "ch", "alice", "x", false, T + 500, None, None, None, None, None, None, None, crate::storage::messages::RowV4::NONE).is_err(), "a row without an id came in");
         assert!(s.channel_floor_refuses("srv", "ch", T + 999_999, Some("m2")), "a cleared id passed above its floor");
         // A second clear takes the slow post too, and still refuses the first one's ids.
         s.clear_channel_history(T + 6_000).unwrap();
@@ -13849,7 +14060,10 @@ mod t1_storage {
             post(&s, &format!("a{i}"), T);
         }
         post(&s, "b0", T + 1);
-        s.insert_channel_message("srv", "ch", "al", "no id", false, T + 2, None, None, None, None, None, None, None, RowV4::NONE).unwrap();
+        // A legacy row: no insert takes one now.
+        s.conn
+            .execute("INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp) VALUES ('srv', 'ch', 'al', 'no id', 0, ?1)", [T + 2])
+            .unwrap();
         let page = s.channel_page_before("srv", "ch", 0, None, 10, NO_BYTE_CAP, &one).unwrap();
         assert_eq!((mids(&page), page.more_below), (vec!["a0", "a1", "a2", "a3", "a4", "b0"].into_iter().map(String::from).collect::<Vec<_>>(), false));
         let page = s.channel_page_before("srv", "ch", 0, Some((T, Some("a3"))), 10, NO_BYTE_CAP, &one).unwrap();

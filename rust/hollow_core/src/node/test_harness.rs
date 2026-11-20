@@ -72833,3 +72833,52 @@ async fn w1_a_guest_syncs_a_v4_public_post_and_its_deletion() {
     assert!(matches!(shown, Some(Some(_))), "the guest honours the deletion signed over the v4 post: {shown:?}");
     drop((o, g));
 }
+
+// e15-sec241
+/// HOL-SEC-241 end to end: a member's modified client serves the holder a sync page
+/// whose post carries no message id, twice. The holder stores nothing from it, so its
+/// table grows only by the honest post riding the same page each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec241_an_id_less_post_served_twice_by_sync_never_grows_the_holder() {
+    use base64::Engine as _;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, _x, server_id) = three_member_server(&relay, 241, 242, 243).await;
+    let general = general_channel_of(&server_id);
+    let master = NativeKeypair::from_secret_bytes(&seed_bytes(242));
+    let (m_id, m_pk) = (master.peer_id(), base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf()));
+    let item = |mid: Option<&str>, ts: i64, text: &str| -> super::types::SyncMessageItem {
+        let x = super::crypto_handler::SignedExtras { mid, reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
+        let (sig, pk) = super::crypto_handler::sign_message_versioned(&master, &m_pk, "ch", &format!("{server_id}:{general}"), &m_id, ts, &x, text);
+        serde_json::from_value(serde_json::json!({ "s": m_id, "t": text, "ts": ts, "mid": mid, "order_us": ts * 1000, "sig": sig, "pk": pk }))
+            .unwrap()
+    };
+    let rows = || o.store().count_channel_messages(&server_id, &general);
+    let before = rows();
+    let now = super::types::now_ms();
+    let id_less = item(None, now - 5_000, "no id");
+    for round in 0..2u32 {
+        let honest = format!("sec241-honest-{round}");
+        let page = vec![id_less.clone(), item(Some(&honest), now - 4_000 + i64::from(round), "honest")];
+        olm_envelope_as(
+            &m,
+            &o,
+            super::types::MessageEnvelope::ChannelSyncBatch {
+                sid: server_id.clone(),
+                cid: general.clone(),
+                messages: page,
+                total: 2,
+                has_more: None,
+                target: None,
+                held_from: None,
+                newest_first: false,
+            },
+        )
+        .await;
+        assert!(wait_until(15, async || o.store().channel_message_exists(&honest)).await, "round {round}: the honest post riding the page never landed");
+        assert_eq!(rows(), before + round + 1, "round {round}: the id-less post grew the holder's table");
+    }
+}
