@@ -1,5 +1,5 @@
 #!/bin/bash
-# The relay across a restart (test_relay_live.cpp, hs_restart): fdstore_restart.py plays
+# The relay across a restart (test_relay_live.cpp, hs_restart, then old_clients_restart): fdstore_restart.py plays
 # systemd's fd store, so the snapshot really leaves one relay process and enters the next.
 # Uses the relay and client run_live.sh built in [dir]/live; run_tests.sh calls it after
 # run_live.sh with the same scratch directory. Skips, saying why, without them.
@@ -16,4 +16,6 @@ command -v python3 > /dev/null || {
     echo "skip test_relay_restart (no python3)"
     exit 0
 }
-timeout 240 python3 -I fdstore_restart.py "$relay" "$live/client" "$live" "${RELAY_LIVE_PORTS:-}"
+timeout 240 python3 -I fdstore_restart.py "$relay" "$live/client" "$live" "${RELAY_LIVE_PORTS:-}" || exit 1
+# A relay that starts refusing apps before 0.14 over one that admitted them.
+timeout 240 python3 -I fdstore_restart.py "$relay" "$live/client" "$live" "${RELAY_LIVE_PORTS:-}" old_clients

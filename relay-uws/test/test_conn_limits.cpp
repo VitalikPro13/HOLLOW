@@ -34,7 +34,8 @@ int main() {
     auto d = parse({});
     check("defaults", d.limits.v4.cap == 512 && d.limits.v6.cap == 128 && d.limits.v4.rate_per_min == 120 &&
                           d.limits.v6.rate_per_min == 30 && d.limits.login_per_block == 256 &&
-                          d.limits.login_total == 10'000 && d.limits.breaker_enforce && d.notes.empty());
+                          d.limits.login_total == 10'000 && d.limits.breaker_enforce && !d.limits.old_clients_admit &&
+                          d.notes.empty());
     check("the burst is the open cap", d.limits.v4.burst() == 512 && d.limits.v6.burst() == 128);
     check("the connected budget is a quarter of RAM", d.limits.connected == (8ull << 30) / 4 / conn_limits::SOCKET_BYTES);
     check("held to its span", parse({}, 64ull << 20).limits.connected == 4'096);
@@ -59,6 +60,16 @@ int main() {
     check("a v6 /48 pool's floor takes the v6 rate and burst", v6_floor.first == 60 && v6_floor.second == 128);
     check("a v4 block's floor takes the v4 rate and burst", v4_floor.first == 120 && v4_floor.second == 1000);
     check("the start line names the mode", conn_limits::describe(s.limits).find("shadow") != std::string::npos);
+    printf("apps before 0.14\n");
+    check("refused by default", conn_limits::describe(d.limits).find("apps before 0.14 refused") != std::string::npos);
+    auto a = parse({{"OLD_CLIENTS", "admit"}});
+    check("admit lets them in, and the start line says so",
+          a.limits.old_clients_admit && a.notes.empty() &&
+              conn_limits::describe(a.limits).find("apps before 0.14 admitted") != std::string::npos);
+    check("refuse is the default written out", !parse({{"OLD_CLIENTS", "refuse"}}).limits.old_clients_admit &&
+                                                   parse({{"OLD_CLIENTS", "refuse"}}).notes.empty());
+    auto o = parse({{"OLD_CLIENTS", "yes"}});
+    check("anything else refuses, loudly", !o.limits.old_clients_admit && o.notes.size() == 1);
     if (failures) {
         printf("%d FAILED\n", failures);
         return 1;

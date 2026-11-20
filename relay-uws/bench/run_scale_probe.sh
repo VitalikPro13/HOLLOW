@@ -14,6 +14,8 @@
 #   discover every member asks --discover-rounds times, --discover legacy,digest (0.12.2 list, 0.13 digest)
 # --fill hidden fills the room with inactive (hidden) members: no presence, same
 # delivery, so a big room fills without the quadratic storm. Default: visible.
+# --presence v1 joins as 0.13 apps did; the relay then runs with OLD_CLIENTS=admit, as a
+# 0.15 relay refuses such joins. Default: v2, as 0.14 apps join.
 #
 # Results: one JSON line per phase in $OUT (default .team/relay/results.jsonl) and on
 # stdout as "RESULT {...}". The relay is built once by bench/macos/build.sh (macOS) and
@@ -37,10 +39,12 @@ probe=$probe_target/release/relay_scale_probe
 
 ulimit -n "$(sysctl -n kern.maxfilesperproc 2>/dev/null || echo 65536)" 2>/dev/null || ulimit -n 65536
 port=$((20000 + RANDOM % 9000))
+old_apps=()
+case " $* " in *" --presence v1 "*) old_apps=(OLD_CLIENTS=admit) ;; esac
 log=$build/run/relay_$port.log
 cd "$build/run"
 env -u NOTIFY_SOCKET -u LISTEN_PID -u LISTEN_FDS -u LISTEN_FDNAMES -u HOLLOW_PUSH_TOKEN \
-    HOLLOW_CONN_RATE_EXEMPT=127.0.0.1 TURN_SECRET=bench $(cat "$build/bench.env" 2>/dev/null) \
+    HOLLOW_CONN_RATE_EXEMPT=127.0.0.1 TURN_SECRET=bench ${old_apps[@]+"${old_apps[@]}"} $(cat "$build/bench.env" 2>/dev/null) \
     "$build/hollow-relay" --port "$port" --domain relay.bench.test \
     --cert-file "$build/cert.pem" --key-file "$build/key.pem" \
     --keys-file "$build/run/keys.json" --reports-file "$build/run/reports.json" > "$log" 2>&1 &

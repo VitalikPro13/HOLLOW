@@ -458,6 +458,7 @@ nano .env
 | `SESSION_GRACE_SECS` | Optional, 30 to 600. Empty means 120. See [Dropped connections](#dropped-connections). |
 | `HOLLOW_CONN_RATE_EXEMPT` | Optional, best left empty. See [Connection limits](#connection-limits). |
 | `CONN_LIMIT_IPV4` and the other limits | Optional, best left empty. See [Connection limits](#connection-limits). |
+| `OLD_CLIENTS` | Optional, best left empty. `admit` lets apps older than 0.14 in. See [Apps older than 0.14](#apps-older-than-014). |
 | `PUBLIC_STATS` | Optional. `off` hides the online count and the traffic figures. See [Public stats](#public-stats). |
 | `HOLLOW_CAKE`, `HOLLOW_CAKE_MBIT` | `on` and the bandwidth of the host's CAKE queue, which the stats page shows. See [Fair share of the upload](#fair-share-of-the-upload). |
 | `HOLLOW_SEND_BUDGET_BYTES` | Optional, best left empty. See [Send budget](#send-budget). |
@@ -1236,6 +1237,7 @@ setting means the default.
 | `LOGIN_WINDOW_TOTAL` | 10,000 | 256 to 1,000,000 | Logins in progress on the whole relay |
 | `CONNECTED_LIMIT` | Set from memory | 1,024 to 4,194,304 | Connections on the whole relay |
 | `BREAKER_MODE` | `enforce` | `enforce` or `shadow` | See [Circuit breaker](#circuit-breaker) |
+| `OLD_CLIENTS` | `refuse` | `refuse` or `admit` | See [Apps older than 0.14](#apps-older-than-014) |
 
 When too many logins are in progress, the relay first closes the ones that have
 not moved for five seconds, from the address with the most of them. A burst of
@@ -1256,6 +1258,26 @@ separated by commas, as `HOLLOW_CONN_RATE_EXEMPT` in `.env` (Docker) or in
 Every other limit still applies to them. The relay skips local, broadcast and
 multicast addresses on the list, such as 127.0.0.1 or ::1, since no outside
 machine connects from them.
+
+### Apps older than 0.14
+
+The relay turns away Hollow apps older than 0.14. They miss changes that 0.14 and newer
+apps rely on, so a relay that let them in would leave their users with conversations that
+half work. An old app gets no connection. An app from 0.13 tries again about once a day,
+and an app from 0.12 about every 30 seconds for as long as it runs, and each try is turned
+away the same way. Its user needs to update the app. Apps from 0.14 on are not affected,
+and neither is the public channel viewer on the website.
+
+A phone that was turned away while it ran 0.13 and then updated itself to 0.14 may get no
+notifications until its user opens the app once.
+
+If you must let old apps in for a while, set `OLD_CLIENTS=admit` in `.env` (Docker) or in
+`/etc/hollow-relay/relay.env` (systemd) and restart the relay. Remove the line, or set
+`OLD_CLIENTS=refuse`, to turn them away again. An old app that was turned away earlier
+tries again within a day, or as soon as it is restarted. `hollow-relay --check-limits`
+and the host checks say which way the relay is set. The relay also needs the media
+forwarder's id (`FORWARDER_PEER_ID`, see [the media forwarder](#the-media-forwarder))
+to let the forwarder in while it refuses old apps.
 
 ### Send budget
 
@@ -1326,6 +1348,22 @@ overwrites that file with zeros and deletes it.
 ## Operator changelog
 
 Notes for people who already run a relay, newest first.
+
+### 0.15
+
+- The relay turns away Hollow apps older than 0.14 as soon as it is updated. Apps from
+  0.14 on keep working. `OLD_CLIENTS=admit` lets old apps in. See [Apps older than
+  0.14](#apps-older-than-014).
+- On the first start after the update, apps do not pick up the connections they had
+  before it. Each one logs in again once, on its own, and calls going on at that moment
+  stall briefly, so update at a quiet time.
+- A 0.15 relay hands its memory to the next process in a newer form. Going back to a
+  0.14 relay after that loses, on that one restart, the messages waiting for offline
+  people, the channel history it held, the phones' push registrations and the servers'
+  join locks. To let old apps in, set `OLD_CLIENTS=admit` instead of going back.
+- With the media forwarder, the relay needs its id (`FORWARDER_PEER_ID` under Docker,
+  `--forwarder-peer-id` under systemd), which the setup already writes. Without it the
+  relay takes the forwarder for an old app and turns it away.
 
 ### 0.14
 

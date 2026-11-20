@@ -85,7 +85,8 @@ class Sock:
         return b64url(hmac.new(shared, msg.encode(), hashlib.sha256).digest())
 
     async def join(self, room, door=None):
-        j = {"type": "join", "room": room}
+        # `pv:2` as 0.14 apps join: a 0.15 relay refuses a join without it.
+        j = {"type": "join", "room": room, "pv": 2}
         if door:
             j["door_proof"] = self.proof(room, door)
         await self.ws.send(json.dumps(j))
@@ -114,9 +115,12 @@ async def connect(ident):
     ch = json.loads(await ws.recv())
     nonce = ch["nonce"]
     ts = int(time.time())
-    msg = f"hollow-ws-auth2\n{DOMAIN}\n{nonce}\n{ident.peer}\n{ts}\nfull\n"
-    await ws.send(json.dumps({"type": "auth", "v": 2, "peer_id": ident.peer, "public_key": ident.pub_b64,
-                              "timestamp": ts, "nonce": nonce, "domain": DOMAIN, "signature": ident.sign(msg)}))
+    # A full login asks for a session, as every app since 0.12.1 does: a 0.15 relay refuses
+    # one without.
+    msg = f"hollow-ws-auth3\n{DOMAIN}\n{nonce}\n{ident.peer}\n{ts}\nfull\n\nnew\n0"
+    await ws.send(json.dumps({"type": "auth", "v": 3, "peer_id": ident.peer, "public_key": ident.pub_b64,
+                              "timestamp": ts, "nonce": nonce, "domain": DOMAIN, "signature": ident.sign(msg),
+                              "session": "new", "in_h": 0}))
     r = json.loads(await ws.recv())
     assert r.get("type") == "auth_ok", r
     return Sock(ident, ws, nonce, ch.get("door_key", ""))
@@ -160,7 +164,16 @@ def frame(op, room, payload, target=None):
 
 
 def of(events, kind, room=None):
-    return [e for e in events if isinstance(e, dict) and e.get("type") == kind and (room is None or e.get("room") == room)]
+    # A `presence` batch (pv:2) reads as the single peer_joined/peer_left frames it carries.
+    flat = []
+    for e in events:
+        if isinstance(e, dict) and e.get("type") == "presence":
+            for ev in e.get("ev", []):
+                kind_of = "peer_joined" if ev[:1] == "+" else "peer_left"
+                flat.append({"type": kind_of, "room": e.get("room"), "peer_id": ev[1:]})
+        else:
+            flat.append(e)
+    return [e for e in flat if isinstance(e, dict) and e.get("type") == kind and (room is None or e.get("room") == room)]
 
 
 def binaries(events, op):
@@ -185,7 +198,7 @@ async def main():
         return got[0]["put"] if got else None
 
     inbox = f"inbox:{owner.peer}"
-    await m1.ws.send(json.dumps({"type": "join", "room": inbox, "inbox_roster": roster(owner, [owner_device])}))
+    await m1.ws.send(json.dumps({"type": "join", "room": inbox, "pv": 2, "inbox_roster": roster(owner, [owner_device])}))
     shown = of(await m1.drain(1.0), "members", inbox)
     check("the relay folds the owner's roster", bool(shown) and owner_device.peer in shown[-1]["peers"])
     base = (owner, nonce)

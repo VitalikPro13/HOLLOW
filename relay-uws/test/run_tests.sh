@@ -53,6 +53,7 @@ run test_kill_list
 run test_kill_order ../src/crypto.cpp $LIBS
 run test_license_pool
 run test_link_guess
+run test_old_clients
 run test_login_window
 run test_push_queue -pthread
 run test_relay_validators ../src/crypto.cpp $LIBS

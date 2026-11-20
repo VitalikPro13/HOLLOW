@@ -10,7 +10,7 @@
 #   RELAY_LIVE_JOBS=n         compile at most n objects at once
 #   RELAY_LIVE_VARIANTS="a b" run only these variants (main, deny, exempt, backpressure,
 #                             breaker_shadow, breaker_enforce, oom, batch, shadow_env, window,
-#                             window_total, connected, cgnat); "none" builds only
+#                             window_total, connected, cgnat, refuse); "none" builds only
 cd "$(dirname "$0")" || exit 1
 # The carrier-NAT cases hold about 600 sockets on each side.
 ulimit -n 8192 2> /dev/null || ulimit -n 4096 2> /dev/null || true
@@ -211,10 +211,17 @@ run_variant() {
     # relay keeps every default (512 an address, 120 a minute, the login windows).
     local limits=(CONN_LIMIT_IPV4=3 CONN_LIMIT_IPV6=3 CONN_RATE_IPV4=10 CONN_RATE_IPV6=10 HOLLOW_RELAY_TEST_CONN_BURST=30)
     [ "$v" = shadow ] && mode=shadow
+    # Every case but the refuse variant's joins the way apps before 0.14 did (no pv:2), so
+    # those relays admit old apps; the refuse variant runs the default (old_clients.h).
+    local old_apps=(OLD_CLIENTS=admit)
     # Every relay starts with a valid empty denylist, the file the setup writes.
     printf '{"version":1,"servers":[],"identities":[],"networks":[]}\n' > "$denylist"
     if [ "$name" = deny ]; then
         only=deny
+    elif [ "$name" = refuse ]; then
+        only=refuse
+        old_apps=()
+        args=(--forwarder-peer-id 12D3KooWC4T1AXU2s2YBgGJ2FeaYVtsKoHZWJeubnWe9SnuSE7Zb)
     elif [ "$name" = batch ]; then
         only=batch
     elif [ "$name" = window ]; then
@@ -262,8 +269,8 @@ run_variant() {
             -u HOLLOW_CONN_RATE_EXEMPT -u HOLLOW_RELAY_TEST_BACKPRESSURE -u HOLLOW_RELAY_TEST_BREAKER_W \
             -u HOLLOW_RELAY_TEST_BREAKER_T -u HOLLOW_RELAY_TEST_SEND_BUDGET -u HOLLOW_RELAY_TEST_STALL_MS \
             -u CONN_LIMIT_IPV4 -u CONN_LIMIT_IPV6 -u CONN_RATE_IPV4 -u CONN_RATE_IPV6 -u LOGIN_WINDOW_PER_BLOCK \
-            -u LOGIN_WINDOW_TOTAL -u CONNECTED_LIMIT -u BREAKER_MODE -u HOLLOW_RELAY_TEST_CONN_BURST \
-            "${limits[@]}" "${extra[@]}" TURN_SECRET=live-test HOLLOW_PUSH_PORT="$push_port" "$dir/relay_$v" "${args[@]}" --port "$port" --domain "$domain" \
+            -u LOGIN_WINDOW_TOTAL -u CONNECTED_LIMIT -u BREAKER_MODE -u HOLLOW_RELAY_TEST_CONN_BURST -u OLD_CLIENTS \
+            "${old_apps[@]}" "${limits[@]}" "${extra[@]}" TURN_SECRET=live-test HOLLOW_PUSH_PORT="$push_port" "$dir/relay_$v" "${args[@]}" --port "$port" --domain "$domain" \
             --cert-file "$dir/cert.pem" --key-file "$dir/key.pem" \
             --keys-file "$dir/no-keys.json" --reports-file "$dir/reports_$name.json" \
             --denylist-file "$denylist" > "$log" 2>&1 &
@@ -347,6 +354,8 @@ run_variant() {
 wanted main && run_variant main
 # The operator denylist against a relay of its own: the client rewrites its file.
 wanted deny && run_variant main deny
+# Apps before 0.14 against a relay that refuses them, as every relay does by default.
+wanted refuse && run_variant main refuse
 # The exemption list: a v4 address written v4-mapped, beside three entries it ignores.
 wanted exempt && run_variant main exempt "::ffff:127.0.241.3, not-an-address,127.0.241, 0.0.0.0"
 # A 1 MiB send buffer: a test drains it and writes again inside one session tick.

@@ -16,6 +16,7 @@
 #include "crypto.h"
 #include "door_room.h"
 #include "login_window.h"
+#include "old_clients.h"
 #include "presence_batch.h"
 #include "presence_view.h"
 #include "join_lock.h"
@@ -6997,6 +6998,7 @@ static void test_denylist() {
 #include "live_rostercheck.inc"
 #include "live_sib_mute.inc"
 #include "live_push_default.inc"
+#include "live_old_clients.inc"
 
 int main(int argc, char** argv) {
     if (argc != 3) {
@@ -7013,7 +7015,13 @@ int main(int argc, char** argv) {
 
     // RELAY_LIVE_RESTART=<dir>: the restart case alone, driven by test/run_restart.sh.
     if (const char* restart = getenv("RELAY_LIVE_RESTART")) {
-        hs_restart(restart);
+        // RELAY_LIVE_RESTART_CASE=old_clients: apps before 0.14 across a restart instead.
+        const char* which = getenv("RELAY_LIVE_RESTART_CASE");
+        if (which && std::string(which) == "old_clients") {
+            old_clients_restart(restart);
+        } else {
+            hs_restart(restart);
+        }
         SSL_CTX_free(g_ctx);
         if (failures) printf("%d FAILED\n", failures);
         return failures ? 1 : 0;
@@ -7269,6 +7277,13 @@ int main(int argc, char** argv) {
         if (failures) printf("%d FAILED\n", failures);
         return failures ? 1 : 0;
     }
+    // =refuse: apps before 0.14 against a relay that refuses them (OLD_CLIENTS unset).
+    if (only && std::string(only) == "refuse") {
+        test_old_clients_refused();
+        SSL_CTX_free(g_ctx);
+        if (failures) printf("%d FAILED\n", failures);
+        return failures ? 1 : 0;
+    }
     const std::string only_cases = only ? only : "";
     const bool probe_only = only_cases == "probe";
     const bool bounds_only = only_cases == "bounds" || probe_only;
@@ -7276,6 +7291,7 @@ int main(int argc, char** argv) {
     if (all) {
         test_public_stats();
         test_auth();
+        test_old_clients_admitted();
         test_nicknames();
         test_rings();
         test_catchup_end_mark();

@@ -135,12 +135,12 @@ if [[ " ${units[*]} " == *" hollow-relay "* ]]; then
         fi
     fi
 fi
-# The connection limits and breaker mode the relay's environment sets (SELF_HOSTING.md
-# "Connection limits"): read the way the relay reads them, numbers only.
+# The connection limits, breaker mode and old-app setting the relay's environment sets
+# (SELF_HOSTING.md "Connection limits"): read the way the relay reads them, numbers only.
 if [[ " ${units[*]} " == *" hollow-relay "* ]] && [ -n "$relay_bin" ] && [ -x "$relay_bin" ]; then
     limit_env=()
     for k in CONN_LIMIT_IPV4 CONN_LIMIT_IPV6 CONN_RATE_IPV4 CONN_RATE_IPV6 LOGIN_WINDOW_PER_BLOCK \
-        LOGIN_WINDOW_TOTAL CONNECTED_LIMIT BREAKER_MODE; do
+        LOGIN_WINDOW_TOTAL CONNECTED_LIMIT BREAKER_MODE OLD_CLIENTS; do
         v=$(env_file_value hollow-relay "$k")
         [ -n "$v" ] && limit_env+=("$k=$v")
     done
