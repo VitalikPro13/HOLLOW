@@ -3991,6 +3991,11 @@ impl TestNode {
         Some((*snap.mls_epoch.get(group_key)?, snap.mls_epoch_auth.get(group_key)?.clone()))
     }
 
+    /// The epoch's SFrame base key for `group_key`, hex: what voice in its channels keys from.
+    pub(crate) async fn mls_sframe_key(&self, group_key: &str) -> Option<String> {
+        self.debug_snapshot().await?.mls_sframe.get(group_key).cloned()
+    }
+
     /// Olm session status with a peer DEVICE id: "none" | "unconfirmed" |
     /// "confirmed" | "absent" (no session object at all).
     /// The id of the Olm session this node encrypts with for a device.
@@ -25483,7 +25488,7 @@ async fn three_member_live_join_lands_at_minimal_epoch() {
     // same device, so both ride one commit. That commit can still reach J before the
     // Welcome, and asking for a leaf on seeing it is what turned one repair into a
     // treadmill, so J holds the eviction for a short grace instead.
-    let request = serde_json::to_vec(&super::types::HavenMessage::MlsKeyPackageRequest {
+    let request = serde_json::to_vec(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     })
@@ -31426,7 +31431,7 @@ async fn authz_a_member_cannot_evict_a_member_with_its_old_key_package() {
 
     // An honest repair: the owner asks V for a KeyPackage and re-seats V with it.
     relay.set_recording(&v.device_id, true);
-    relay.inject_direct(&server_id, &o.device_id, &v.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&server_id, &o.device_id, &v.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     }));
@@ -31607,7 +31612,7 @@ async fn authz_a_welcome_never_replaces_a_group_unasked() {
     let epoch = v.mls_epoch(&server_id).await.unwrap();
     let members = v.mls_members_checked(&server_id).await.unwrap();
     relay.set_recording(&v.device_id, true);
-    let request = frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    let request = frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     });
@@ -31833,7 +31838,7 @@ async fn authz_key_package_requests_need_a_member_who_may_repair() {
     let (o, v, _c, server_id) = setup_epoch_race_trio(&relay, 159, 161, 162).await;
     let stranger = spawn_node_on(&relay, 163, 164).await;
     relay.set_recording(&v.device_id, true);
-    let request = frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    let request = frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     });
@@ -32021,7 +32026,7 @@ async fn authz_a_welcome_asks_only_a_member_to_sync() {
     // The owner repairs V's leaf; the relay keeps the owner's Welcome and re-seals it.
     relay.set_recording(&o.device_id, true);
     relay.hold_direct(&o.device_id, &v.device_id);
-    relay.inject_direct(&server_id, &o.device_id, &v.device_id, frame(&HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&server_id, &o.device_id, &v.device_id, frame(&HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     }));
@@ -45043,7 +45048,7 @@ async fn an_owner_device_evicted_by_a_repair_asks_its_sibling_again() {
     // The owner's lower device asks the other for a KeyPackage and repairs its leaf; the
     // Welcome half of the repair never arrives.
     let pump = HeldKindPump::start(&relay, &low_dev, &high_dev, "mls_welcome");
-    relay.inject_direct(&server_id, &low_dev, &high_dev, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&server_id, &low_dev, &high_dev, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     }));
@@ -57486,7 +57491,7 @@ async fn g13w2f_a_ground_id_is_neither_catch_up_responder_nor_repairer() {
     assert_eq!(g13w3_sent(&relay, &m.device_id, &xn.device_id, "mls_epoch_probe"), 0, "the member probed the ground id");
     assert_eq!(g13w3_sent(&relay, &xn.device_id, &m.device_id, "mls_commit_catchup"), 0, "the ground id served the catch-up");
 
-    relay.inject_direct(&sid, &xn.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&sid, &xn.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: sid.clone(),
         channel_id: None,
     }));
@@ -57812,7 +57817,7 @@ async fn g13w2f_review_a_ground_id_that_welcomes_on_receipt_never_seats_a_joiner
     relay.hold_direct(&ids[3], &ids[1]);
     relay.start_wiretap();
     join_and_wait(&mut nodes[3], &sid).await;
-    relay.inject_direct(&sid, &ids[2], &ids[3], frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&sid, &ids[2], &ids[3], frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: sid.clone(),
         channel_id: None,
     }));
@@ -58020,7 +58025,7 @@ async fn g13w2f_review_fake_epoch_hints_never_move_our_responder() {
     }
     assert!(g13w3_required_probes(&relay, &m.device_id, &a.device_id) >= 3, "the member kept probing the admin");
     assert_eq!(g13w3_required_probes(&relay, &m.device_id, &xn.device_id), 0, "the member's responder moved to the ground id");
-    relay.inject_direct(&sid, &xn.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&sid, &xn.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: sid.clone(),
         channel_id: None,
     }));
@@ -58070,40 +58075,43 @@ async fn g13w2f_review_a_parked_joiners_key_package_reaches_only_its_walk() {
     drop(nodes);
 }
 
-/// Mixed server, owner away: two 0.12.2 admins neither ack nor commit a joiner's
-/// KeyPackage, and the walk still seats it within two walk steps (plus the batch ticks
-/// that judge them) through the old rule's committer, never after a bootstrap re-ask.
+/// Mixed server, owner away: two admins whose leaves predate the tally rank first by
+/// standing beside a member whose leaf declares the tally. Every online bound leaf stands, so
+/// the first admin the walk asks seats the joiner itself, and the walk never reaches the
+/// member that seated it in 0.14. A harness node with an old leaf hears a carried
+/// KeyPackage; a real 0.12.2 client hears none, and the 0.15 relay refuses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn g13w2f_review_a_mixed_server_seats_a_joiner_past_two_old_admins_within_two_walk_steps() {
+async fn g13w2f_review_a_mixed_server_seats_a_joiner_at_the_first_admin_whose_leaf_predates_the_tally() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
     let mut knobs = G13w3Knobs::default();
-    // The 0.13 member holds the lowest id: the old rule's committer, last in the walk.
+    // The declaring member holds the lowest id: the old rule's committer, last in the walk.
     let b = g13w3_ground(110..=170, &[179, 180, 181, 182]);
     let (mut nodes, sid) =
         g13w3_server(&relay, &mut knobs, &[179, 180, 181, b, 182], "Mixed Walk", 4, &[1, 2], &[(1, "admin"), (2, "admin")]).await;
     let ids: Vec<String> = nodes.iter().map(|n| n.device_id.clone()).collect();
     g13w3_owner_away(&relay, &nodes[0], &[&nodes[1], &nodes[2], &nodes[3]]).await;
+    let mut old = vec![ids[1].clone(), ids[2].clone()];
+    old.sort();
+    assert_eq!(t16_sorted_undeclared(&nodes[3], &sid).await, old, "precondition: only the admins' leaves predate the tally");
     relay.start_wiretap();
     nodes[4].cmd_tx.send(join_cmd(&sid)).await.unwrap();
     assert!(expect_joined(&mut nodes[4], &sid, 20).await, "the joiner joins");
-    // Two silent targets cost a WALK_STEP each, judged on 2 s batch ticks, then one
-    // commit tick: about 18 s at worst, which a fixed 20 s missed by 46 ms under a full
-    // suite. Any bound below MLS_BOOTSTRAP_TIMEOUT (60 s) still catches a walk that waits
-    // out a re-ask.
-    let bound = super::standing::WALK_STEP * 2 + std::time::Duration::from_secs(13);
     let start = std::time::Instant::now();
     let seated = wait_until(30, async || nodes[3].mls_members(&sid).await.contains(&ids[4])).await;
     let took = start.elapsed();
+    let bound = super::standing::WALK_STEP * 2;
     assert!(seated && took < bound, "seated in {took:?}, bound {bound:?}");
-    // The bound alone cannot tell two steps from three under load: one KeyPackage per
-    // target is what proves the walk took two silent steps and no retry.
-    for target in [&ids[1], &ids[2], &ids[3]] {
-        assert_eq!(g13w3_sent(&relay, &ids[4], target, "mls_kp"), 1, "one KeyPackage to {target}");
-    }
+    let welcomed_by = |from: &str| {
+        relay.wiretap().frames.iter().filter(|f| f.kind() == "mls_welcome" && f.to.as_deref() == Some(ids[4].as_str()) && f.from == from).count()
+    };
+    assert!(welcomed_by(&ids[1]) >= 1, "the first admin seated the joiner");
+    assert_eq!(welcomed_by(&ids[3]), 0, "the member Welcomed the joiner past the admins");
+    assert_eq!(g13w3_sent(&relay, &ids[4], &ids[1], "mls_kp"), 1, "one KeyPackage to the first admin");
+    assert_eq!(g13w3_sent(&relay, &ids[4], &ids[3], "mls_kp"), 0, "the walk went on past the admin that seats it");
     drop(nodes);
 }
 
@@ -58266,7 +58274,7 @@ async fn g13w3m_a_forwarded_repair_seats_the_prober_through_the_named_committer(
     let kps = g13w3_sent(&relay, &m.device_id, &b.device_id, "mls_kp");
     let acks = g13w3_sent(&relay, &a.device_id, &m.device_id, "mls_kp_ack");
     let commits = (mls_commits_from(&relay, &a.device_id), mls_commits_from(&relay, &b.device_id));
-    relay.inject_direct(&sid, &b.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&sid, &b.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: sid.clone(),
         channel_id: None,
     }));
@@ -69500,10 +69508,10 @@ async fn t16_member_upgrade_fork(
 
 /// #135 with the owner gone: owner O and member X go offline for good, then members A
 /// and B, on 0.12.2 leaves, each upgrade while the other is away, so each tree shows only
-/// its own leaf declaring and each election admits only itself. Both name A, first by
-/// fold position (B's id sorts lower), as the heal leader: B probes A and is repaired
-/// onto A's fork, and nobody repairs A. Then the owner comes back upgraded, and all three
-/// settle on one group that stays put.
+/// its own leaf declaring. Both elect A, first by fold position (B's id sorts lower),
+/// whatever their trees declare: B probes A and is repaired onto A's fork, and nobody
+/// repairs A. Then the owner comes back upgraded, and all three settle on one group that
+/// stays put.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
 async fn t16_a_silent_fork_between_members_heals_without_the_owner_and_holds_when_it_returns() {
@@ -69543,7 +69551,7 @@ async fn t16_a_silent_fork_between_members_heals_without_the_owner_and_holds_whe
         g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_kp_req"),
     );
     assert!(g13w3_required_probes(&relay, &b.device_id, &a.device_id) >= 1, "B probed A");
-    assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's fork stays: nobody repairs the heal leader");
+    assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's fork stays: nobody repairs the leader");
     assert!(t16_welcomes_to(&relay, &b.device_id) >= 1, "B was repaired onto A's fork");
     t16_stays_put(&relay, &[a, b], &sid, healed.as_ref().unwrap()).await;
 
@@ -69764,13 +69772,15 @@ async fn t16_a_staggered_split_with_the_owner_away_settles_when_everyone_returns
     drop(nodes);
 }
 
-/// The half of #135's member fork that only the heal leader notices: A, first by fold
+/// The half of #135's member fork that only the leader notices: A, first by fold
 /// position, alone joins the voice channel and fails to read B's posts, so only A
 /// probes, and it probes B. B, seeing A is the leader, asks A to repair it instead of
-/// asking for A's KeyPackage, and the group heals onto A's fork.
+/// asking for A's KeyPackage, and the group heals onto A's fork. B is A's catch-up
+/// responder in both trees (every online bound leaf stands), so B may repair A, as in
+/// any group; an honest B defers instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_side() {
+async fn t16_a_member_fork_only_the_leader_notices_still_heals_onto_its_side() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
@@ -69783,9 +69793,7 @@ async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_sid
     relay.set_online(&a.device_id, true);
     assert!(wait_until(30, async || a.sees_peer(&b.device_id).await && b.sees_peer(&a.device_id).await).await, "A and B together");
     a.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() }).await.unwrap();
-    // The leader's probe went to B, yet B's own KeyPackage request never moves the leader.
     assert!(wait_until(15, async || g13w3_required_probes(&relay, &a.device_id, &b.device_id) >= 1).await, "the leader probed");
-    send_as(&relay, &sid, b, a, super::types::HavenMessage::MlsKeyPackageRequest { server_id: sid.clone(), channel_id: None }).await;
     let mut healed = None;
     for k in 0..8 {
         g13s3_post(b, &sid, &format!("t16b2-b-{k}")).await;
@@ -69808,8 +69816,8 @@ async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_sid
     assert_eq!(g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_kp_req"), 0, "B never asked the leader for its KeyPackage");
     assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's fork stays");
 
-    // Once healed, B is A's elected responder and may repair it as before, so only a
-    // package A handed B before its Welcome to B would be the leader taking B's repair.
+    // B may repair A, so only a package A handed B before its Welcome to B would be the
+    // leader taking B's repair.
     let tap = relay.wiretap();
     let welcomed = tap.frames.iter().position(|f| f.kind() == "mls_welcome" && f.to.as_deref() == Some(b.device_id.as_str()));
     assert!(welcomed.is_some(), "A repaired B");
@@ -69817,7 +69825,7 @@ async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_sid
         !tap.frames[..welcomed.unwrap()]
             .iter()
             .any(|f| f.from == a.device_id && f.to.as_deref() == Some(b.device_id.as_str()) && f.label() == "mls_kp"),
-        "the heal leader took the repair of the member it leads",
+        "the leader took the repair of the member it leads",
     );
     drop(nodes);
 }
@@ -69825,15 +69833,15 @@ async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_sid
 /// Vitalik's staggered case on 0.12.2 leaves, so the two sides' trees disagree about who
 /// declares the tally: with the owner, C and D away, A and B upgrade (A refreshes its
 /// leaf, B is repaired), A posts and they leave; C and D come back and do the same. Each
-/// side's tree shows only its own two leaves declaring, so each election names its own
-/// side. A and B come back and the four settle on A's side, then the owner, upgraded, and
-/// all five do, every post of the split on every node.
+/// side's tree shows only its own two leaves declaring. A and B come back and the four
+/// settle on A's side, then the owner, upgraded, and all five do, every post of the split
+/// on every node.
 ///
-/// A DEAD END today: each side's election names the other member of its own side (its leaf
-/// declares there, the far side's leaves do not), so every probe stays on its own side and
-/// the heal order, which stands in only for an empty election, is never read.
+/// A dead end in 0.14 (accepted Nov 18): each side's election admitted only the leaves its
+/// own tree shows declaring, and counted the far side unfit to answer, so every probe
+/// stayed on its own side. Since 0.15 neither reads which leaves declare under standing,
+/// so both sides name A and probe across.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "dead end: each side's election names its own side, no probe crosses (t16 review round)"]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
 async fn t16_a_staggered_split_of_upgrades_with_the_owner_away_settles_when_everyone_returns() {
     let _g = test_guard();
@@ -70655,4 +70663,713 @@ async fn t15_a_rejoin_without_a_clock_lead_signs_the_0140_ask() {
     assert!(wait_until(15, async || m.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await, "M counts J again");
     assert!(wait_until(20, async || o.mls_members(&server_id).await.contains(&jd)).await, "J's leaf is committed again");
     assert!(wait_until(15, async || m.mls_members(&server_id).await.contains(&jd)).await, "M holds J's leaf");
+}
+
+// a15-leader
+
+/// The admin of a server, first by standing with the owner away, comes back updated
+/// with its leaf still from before the tally beside a member whose leaf declares it.
+/// Every online bound leaf stands whatever it declares, so the admin leads: it
+/// refreshes its own leaf as committer (nobody repairs it) and seats the next joiner
+/// itself. Under 0.14 the declaring member kept it out and repaired it instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_an_admin_back_with_a_leaf_from_before_the_tally_leads() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (mut nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243, 244], "Stale admin", 3, &[1], &[(1, "admin")]).await;
+    let ids: Vec<String> = nodes.iter().map(|n| n.device_id.clone()).collect();
+    let (t, x) = (&ids[1], &ids[2]);
+    relay.set_online(t, false);
+    assert!(wait_until(15, async || !nodes[2].sees_peer(t).await).await, "the admin away");
+    g13w3_owner_away(&relay, &nodes[0], &[&nodes[2]]).await;
+    assert_eq!(nodes[2].mls_undeclared(&sid).await, Some(vec![t.clone()]), "precondition: only the admin's leaf is old");
+
+    knobs.clear(G13w3Knob::OldLeaf, t);
+    relay.start_wiretap();
+    relay.set_online(t, true);
+    assert!(wait_until(30, async || nodes[1].sees_peer(x).await && nodes[2].sees_peer(t).await).await, "the admin back");
+    assert!(
+        wait_until(40, async || nodes[2].mls_undeclared(&sid).await.is_some_and(|v| v.is_empty())).await,
+        "the admin's leaf never declared: {:?}",
+        nodes[2].mls_undeclared(&sid).await,
+    );
+    assert_eq!(t16_welcomes_to(&relay, t), 0, "the admin was repaired instead of leading");
+    assert!(mls_commits_from(&relay, t) >= 1, "the admin refreshed its own leaf");
+
+    join_and_wait(&mut nodes[3], &sid).await;
+    let j = ids[3].clone();
+    expect_mls_leaf(&nodes[2], &sid, &j, 60).await;
+    assert!(quiet_agreed_group(&[&nodes[1], &nodes[2], &nodes[3]], &sid, 30).await.is_some(), "one group");
+    let welcomed_by = |from: &str| relay.wiretap().frames.iter().filter(|f| f.kind() == "mls_welcome" && f.to.as_deref() == Some(j.as_str()) && f.from == from).count();
+    assert!(welcomed_by(t) >= 1 && welcomed_by(x) == 0, "the joiner's Welcome: admin {} member {}", welcomed_by(t), welcomed_by(x));
+    drop(nodes);
+}
+/// The heal of a same-epoch fork after it: one group again, its SFrame key the same on
+/// every node, and a fresh post from each node read by every other one.
+async fn a15_after_the_heal(nodes: &[&TestNode], sid: &str, tag: &str) {
+    let general = general_channel_of(sid);
+    let keys = {
+        let mut v = Vec::new();
+        for n in nodes {
+            v.push(n.mls_sframe_key(sid).await);
+        }
+        v
+    };
+    assert!(keys[0].is_some() && keys.iter().all(|k| *k == keys[0]), "one voice key on every node: {keys:?}");
+    for (i, n) in nodes.iter().enumerate() {
+        g13s3_post(n, sid, &format!("{tag}-after-{i}")).await;
+    }
+    for (i, _) in nodes.iter().enumerate() {
+        let text = format!("{tag}-after-{i}");
+        for (j, reader) in nodes.iter().enumerate().filter(|(j, _)| *j != i) {
+            assert!(
+                wait_until(20, async || reader.channel_messages(sid, &general).iter().any(|m| m.text == text)).await,
+                "node {j} never read node {i}'s post after the heal",
+            );
+        }
+    }
+}
+
+/// Vitalik's field case (server 6ae8032a, Nov 18): the owner's desktop and one member's
+/// phone online, two members gone for good, every leaf from 0.12.2. Each of the two
+/// upgraded and refreshed its own leaf while the other was away, so they sat on two
+/// copies of one epoch, each tree showing only its own leaf declaring the tally: posts
+/// failed to decrypt both ways and voice was dead. The member's election names the owner
+/// (every online bound leaf stands), the owner's copy stays and the member is repaired
+/// onto a later epoch that carries posts and the voice key both ways. A harness node has
+/// no device kind: a phone in the foreground commits and answers like a desktop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_the_6ae8032a_fork_heals() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[245, 246, 247, 248], "6ae8032a", 4, &[0, 1, 2, 3], &[]).await;
+    let (o, p, x, y) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3]);
+    let voice = new_voice_channel(o, &[p, x, y], &sid).await;
+    let (start, _) = quiet_agreed_group(&[o, p, x, y], &sid, 30).await.expect("one group of 0.12.2 leaves");
+
+    // Two members leave for good.
+    for n in [x, y] {
+        relay.set_online(&n.device_id, false);
+    }
+    // The owner upgrades with the phone away and refreshes its own leaf.
+    relay.set_online(&p.device_id, false);
+    for gone in [x, y, p] {
+        assert!(wait_until(15, async || !o.sees_peer(&gone.device_id).await).await, "the owner alone");
+    }
+    knobs.clear(G13w3Knob::OldLeaf, &o.device_id);
+    assert!(wait_until(30, async || o.mls_epoch(&sid).await == Some(start + 1)).await, "the owner refreshed its leaf alone");
+    // The phone upgrades with the owner away and refreshes its own.
+    relay.set_online(&o.device_id, false);
+    relay.set_online(&p.device_id, true);
+    assert!(wait_until(15, async || !p.sees_peer(&o.device_id).await).await, "the phone alone");
+    knobs.clear(G13w3Knob::OldLeaf, &p.device_id);
+    assert!(wait_until(30, async || p.mls_epoch(&sid).await == Some(start + 1)).await, "the phone refreshed its leaf alone");
+
+    // Read while the owner is still away: back together they may find the fork at once.
+    let owners_copy = o.mls_epoch_state(&sid).await;
+    assert!(owners_copy.as_ref().is_some_and(|(e, _)| *e == start + 1), "precondition: the owner at {start}+1");
+    assert_ne!(owners_copy, p.mls_epoch_state(&sid).await, "precondition: two copies of one epoch");
+    assert_ne!(o.mls_sframe_key(&sid).await, p.mls_sframe_key(&sid).await, "precondition: voice keys differ");
+    let old = |us: &TestNode| {
+        let mut v: Vec<String> = [o, p, x, y].iter().filter(|n| n.device_id != us.device_id).map(|n| n.device_id.clone()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(t16_sorted_undeclared(o, &sid).await, old(o), "precondition: the owner's tree shows only its own leaf declaring");
+    assert_eq!(t16_sorted_undeclared(p, &sid).await, old(p), "precondition: the phone's tree shows only its own leaf declaring");
+
+    relay.start_wiretap();
+    relay.set_online(&o.device_id, true);
+    assert!(wait_until(30, async || o.sees_peer(&p.device_id).await && p.sees_peer(&o.device_id).await).await, "both online");
+    for n in [o, p] {
+        n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() }).await.unwrap();
+    }
+    let mut healed = None;
+    for k in 0..10 {
+        g13s3_post(o, &sid, &format!("a15f-o-{k}")).await;
+        g13s3_post(p, &sid, &format!("a15f-p-{k}")).await;
+        healed = quiet_agreed_group(&[o, p], &sid, 6).await;
+        if healed.is_some() {
+            break;
+        }
+    }
+    assert!(
+        healed.is_some(),
+        "one group again: o={:?} p={:?}, probes p->o {} o->p {}, kp_req o->p {} p->o {}",
+        o.mls_epoch_state(&sid).await,
+        p.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &p.device_id, &o.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &p.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &p.device_id, "mls_kp_req"),
+        g13w3_sent(&relay, &p.device_id, &o.device_id, "mls_kp_req"),
+    );
+    let healed = healed.unwrap();
+    assert!(healed.0 > start + 1, "a later epoch than the fork: {healed:?}");
+    assert_eq!(t16_welcomes_to(&relay, &o.device_id), 0, "the owner's copy stays: nobody repairs the owner");
+    assert!(t16_welcomes_to(&relay, &p.device_id) >= 1, "the phone was repaired onto the owner's copy");
+    t16_stays_put(&relay, &[o, p], &sid, &healed).await;
+    a15_after_the_heal(&[o, p], &sid, "a15f").await;
+    drop(nodes);
+}
+
+/// A three-way fork with the owner away for good: owner O and member X leave, then
+/// members A, B and C, all on 0.12.2 leaves, each upgrade alone and refresh their own leaf
+/// at one epoch, so three copies sit at one epoch, each tree showing only its own leaf
+/// declaring. Back together, every copy names A (first by fold position) as authority and
+/// responder: B and C are repaired onto A's copy, nobody repairs A, and the three read
+/// each other's posts and share the voice key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_fork_heals_with_the_owner_away_for_good() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) =
+        g13w3_server(&relay, &mut knobs, &[249, 250, 251, 252, 253], "Owner away for good", 5, &[0, 1, 2, 3, 4], &[]).await;
+    let (o, a, b, c, x) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3], &nodes[4]);
+    let voice = new_voice_channel(o, &[a, b, c, x], &sid).await;
+    let (start, _) = quiet_agreed_group(&[o, a, b, c, x], &sid, 30).await.expect("one group of 0.12.2 leaves");
+
+    for n in [o, x, b, c] {
+        relay.set_online(&n.device_id, false);
+    }
+    // Each member alone, in turn, upgrades and refreshes its own leaf.
+    let mut copies = Vec::new();
+    for (i, (n, others)) in [(a, [b, c]), (b, [a, c]), (c, [a, b])].into_iter().enumerate() {
+        if i > 0 {
+            relay.set_online(&n.device_id, true);
+        }
+        for gone in [o, x].into_iter().chain(others) {
+            assert!(wait_until(15, async || !n.sees_peer(&gone.device_id).await).await, "{} alone", n.device_id);
+        }
+        knobs.clear(G13w3Knob::OldLeaf, &n.device_id);
+        assert!(wait_until(30, async || n.mls_epoch(&sid).await == Some(start + 1)).await, "{} refreshed its leaf alone", n.device_id);
+        copies.push(n.mls_epoch_state(&sid).await);
+        relay.set_online(&n.device_id, false);
+    }
+    assert!(copies[0] != copies[1] && copies[1] != copies[2] && copies[0] != copies[2], "precondition: three copies of one epoch");
+
+    relay.start_wiretap();
+    for n in [a, b, c] {
+        relay.set_online(&n.device_id, true);
+    }
+    assert!(
+        wait_until(30, async || a.sees_peer(&b.device_id).await && a.sees_peer(&c.device_id).await && b.sees_peer(&c.device_id).await).await,
+        "A, B and C together",
+    );
+    for n in [a, b, c] {
+        n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() }).await.unwrap();
+    }
+    let mut healed = None;
+    for k in 0..12 {
+        for n in [a, b, c] {
+            g13s3_post(n, &sid, &format!("a15g-{}-{k}", &n.device_id[n.device_id.len() - 4..])).await;
+        }
+        healed = quiet_agreed_group(&[a, b, c], &sid, 8).await;
+        if healed.is_some() {
+            break;
+        }
+    }
+    assert!(
+        healed.is_some(),
+        "one group without the owner: a={:?} b={:?} c={:?}, probes b->a {} c->a {} a->b {} a->c {}, (welcomes, commits) {:?}",
+        a.mls_epoch_state(&sid).await,
+        b.mls_epoch_state(&sid).await,
+        c.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &c.device_id, &a.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &a.device_id, &b.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &a.device_id, &c.device_id, "mls_epoch_probe"),
+        t16_mls_traffic(&relay),
+    );
+    let healed = healed.unwrap();
+    assert!(healed.0 > start + 1, "a later epoch than the fork: {healed:?}");
+    assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's copy stays: nobody repairs the leader");
+    assert!(
+        t16_welcomes_to(&relay, &b.device_id) >= 1 && t16_welcomes_to(&relay, &c.device_id) >= 1,
+        "B and C were repaired onto A's copy",
+    );
+    t16_stays_put(&relay, &[a, b, c], &sid, &healed).await;
+    a15_after_the_heal(&[a, b, c], &sid, "a15g").await;
+    drop(nodes);
+}
+
+/// HOL-SEC-209: in a healthy group the owner leads and its catch-up responder is the
+/// next member by standing. That responder asking for the owner's KeyPackage with no
+/// probe or hint of the owner's before it is no repair the owner asked for: the owner
+/// hands it nothing, so no member can Welcome the leader into a copy of its own making.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_the_responder_never_repairs_the_leader_unasked() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243], "Unasked repair", 3, &[], &[]).await;
+    let (o, r, m) = (&nodes[0], &nodes[1], &nodes[2]);
+    let group = quiet_agreed_group(&[o, r, m], &sid, 30).await.expect("one group");
+    relay.start_wiretap();
+    send_as(&relay, &sid, r, o, super::types::HavenMessage::MlsKeyPackageRequest { view: None, server_id: sid.clone(), channel_id: None }).await;
+    let answered = wait_until(10, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await;
+    assert!(!answered, "the owner handed its responder a KeyPackage it never asked to be repaired with");
+    assert_eq!(o.mls_epoch_state(&sid).await, Some(group), "the owner's group never moved");
+    assert_eq!(t16_welcomes_to(&relay, &o.device_id), 0, "nobody Welcomed the owner");
+    drop(nodes);
+}
+
+/// HOL-SEC-209, the other side, for a 0.14 responder (its request states no copy of the
+/// group): the owner probes its catch-up responder (here at a voice join), and within the
+/// window that responder's request for the owner's KeyPackage is answered, so a leader
+/// that is behind is still repaired by a 0.14 member it asked. The window is all a 0.14
+/// request is judged by (the residual of HOL-SEC-209).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_0_14_responder_repairs_the_leader_right_after_its_probe() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243], "Asked repair", 3, &[], &[]).await;
+    let (o, r, m) = (&nodes[0], &nodes[1], &nodes[2]);
+    let voice = new_voice_channel(o, &[r, m], &sid).await;
+    quiet_agreed_group(&[o, r, m], &sid, 30).await.expect("one group");
+    relay.start_wiretap();
+    o.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice }).await.unwrap();
+    assert!(
+        wait_until(15, async || g13w3_required_probes(&relay, &o.device_id, &r.device_id) >= 1).await,
+        "the owner probed its responder",
+    );
+    send_as(&relay, &sid, r, o, super::types::HavenMessage::MlsKeyPackageRequest { view: None, server_id: sid.clone(), channel_id: None }).await;
+    assert!(
+        wait_until(15, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await,
+        "the owner refused the responder it had just probed",
+    );
+    drop(nodes);
+}
+
+// a15-leader fix round (HOL-SEC-209 stated copy, mixed 0.14/0.15 groups)
+
+/// The request a member sends for `to`'s KeyPackage, stating `from`'s copy of the group.
+async fn a15_stated_request(from: &TestNode, sid: &str, epoch_bump: u64) -> super::types::HavenMessage {
+    let (epoch, epoch_auth) = from.mls_epoch_state(sid).await.expect("the requester holds the group");
+    super::types::HavenMessage::MlsKeyPackageRequest {
+        server_id: sid.to_string(),
+        channel_id: None,
+        view: Some(super::types::EpochView { epoch: epoch + epoch_bump, epoch_auth, standing: true }),
+    }
+}
+
+/// HOL-SEC-209: the owner probes its catch-up responder at a routine voice join, which
+/// opens the responder's window, yet the responder's request stating the very copy the
+/// owner holds gets no KeyPackage: nothing in it says the owner needs a repair. A request
+/// claiming a later epoch is still answered inside the window (the claim cannot be checked;
+/// a leader that really is behind must be repaired).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_routine_probe_lets_no_responder_take_the_leaders_key_package() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243], "Routine probe", 3, &[], &[]).await;
+    let (o, r, m) = (&nodes[0], &nodes[1], &nodes[2]);
+    let voice = new_voice_channel(o, &[r, m], &sid).await;
+    let group = quiet_agreed_group(&[o, r, m], &sid, 30).await.expect("one group");
+    relay.start_wiretap();
+    o.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice }).await.unwrap();
+    assert!(
+        wait_until(15, async || g13w3_required_probes(&relay, &o.device_id, &r.device_id) >= 1).await,
+        "the owner probed its responder",
+    );
+    send_as(&relay, &sid, r, o, a15_stated_request(r, &sid, 0).await).await;
+    let answered = wait_until(10, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await;
+    assert!(!answered, "the owner handed its responder a KeyPackage on a request stating the owner's own copy");
+    assert_eq!(o.mls_epoch_state(&sid).await, Some(group), "the owner's group never moved");
+    send_as(&relay, &sid, r, o, a15_stated_request(r, &sid, 1).await).await;
+    assert!(
+        wait_until(15, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await,
+        "a request stating a later epoch inside the window went unanswered",
+    );
+    drop(nodes);
+}
+
+/// HOL-SEC-209 (review): the responder reconnects, and the owner's paced sync ask to it
+/// carries an epoch hint, which opens the responder's window; its request stating the
+/// owner's own copy still gets no KeyPackage, while a 0.14 request stating nothing is
+/// answered (the window, the residual).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_reconnect_lets_no_responder_take_the_leaders_key_package() {
+    a15_reconnect_then_request(true).await;
+}
+
+/// The same with a 0.14 responder, whose request states no copy: the owner's connect-time
+/// sync hint invited it, so it is answered within the window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_0_14_responder_repairs_the_leader_after_its_connect_hint() {
+    a15_reconnect_then_request(false).await;
+}
+
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_reconnect_then_request(stated: bool) {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243], "Reconnect", 3, &[], &[]).await;
+    let (o, r, m) = (&nodes[0], &nodes[1], &nodes[2]);
+    let group = quiet_agreed_group(&[o, r, m], &sid, 30).await.expect("one group");
+    let hints = |carried: Vec<super::types::HavenMessage>| {
+        carried
+            .iter()
+            .filter(|msg| matches!(msg, super::types::HavenMessage::SyncRequest { server_id, mls_epoch: Some(_), .. } if *server_id == sid))
+            .count()
+    };
+    let before = hints(o.carried_to(&r.device_id).await);
+    relay.set_online(&r.device_id, false);
+    assert!(wait_until(15, async || !o.sees_peer(&r.device_id).await).await, "R away");
+    relay.start_wiretap();
+    relay.set_online(&r.device_id, true);
+    assert!(wait_until(30, async || o.sees_peer(&r.device_id).await).await, "R back");
+    assert!(
+        wait_until(15, async || hints(o.carried_to(&r.device_id).await) > before).await,
+        "the owner's sync ask to R carried its epoch hint",
+    );
+    assert_eq!(g13w3_required_probes(&relay, &o.device_id, &r.device_id), 0, "precondition: the owner never probed R");
+    if !stated {
+        send_as(&relay, &sid, r, o, super::types::HavenMessage::MlsKeyPackageRequest { view: None, server_id: sid.clone(), channel_id: None }).await;
+        assert!(
+            wait_until(15, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await,
+            "the owner's connect-time sync hint opened no window for its responder",
+        );
+        drop(nodes);
+        return;
+    }
+    send_as(&relay, &sid, r, o, a15_stated_request(r, &sid, 0).await).await;
+    let answered = wait_until(10, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await;
+    assert!(!answered, "the owner handed its responder a KeyPackage after a mere reconnect");
+    assert_eq!(o.mls_epoch_state(&sid).await, Some(group), "the owner's group never moved");
+    drop(nodes);
+}
+
+/// Vitalik's 6ae8032a fork with the phone still on 0.14 (the declares guard, no stated
+/// copy) and the owner's desktop on 0.15: the two copies still become one group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_the_6ae8032a_fork_heals_with_the_phone_on_0_14() {
+    a15_mixed_6ae8032a(false).await;
+}
+
+/// The same with the owner's desktop on 0.14 and the phone on 0.15.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_the_6ae8032a_fork_heals_with_the_owner_on_0_14() {
+    a15_mixed_6ae8032a(true).await;
+}
+
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_mixed_6ae8032a(owner_old: bool) {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[245, 246, 247, 248], "6ae8032a mixed", 4, &[0, 1, 2, 3], &[]).await;
+    let (o, p, x, y) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3]);
+    let old = if owner_old { o.device_id.clone() } else { p.device_id.clone() };
+    knobs.set(G13w3Knob::Rule014, &old);
+    let voice = new_voice_channel(o, &[p, x, y], &sid).await;
+    let (start, _) = quiet_agreed_group(&[o, p, x, y], &sid, 30).await.expect("one group of 0.12.2 leaves");
+    for n in [x, y, p] {
+        relay.set_online(&n.device_id, false);
+    }
+    for gone in [x, y, p] {
+        assert!(wait_until(15, async || !o.sees_peer(&gone.device_id).await).await, "the owner alone");
+    }
+    knobs.clear(G13w3Knob::OldLeaf, &o.device_id);
+    assert!(wait_until(30, async || o.mls_epoch(&sid).await == Some(start + 1)).await, "the owner refreshed its leaf alone");
+    relay.set_online(&o.device_id, false);
+    relay.set_online(&p.device_id, true);
+    assert!(wait_until(15, async || !p.sees_peer(&o.device_id).await).await, "the phone alone");
+    knobs.clear(G13w3Knob::OldLeaf, &p.device_id);
+    assert!(wait_until(30, async || p.mls_epoch(&sid).await == Some(start + 1)).await, "the phone refreshed its leaf alone");
+    assert_ne!(o.mls_epoch_state(&sid).await, p.mls_epoch_state(&sid).await, "precondition: two copies of one epoch");
+
+    relay.start_wiretap();
+    relay.set_online(&o.device_id, true);
+    assert!(wait_until(30, async || o.sees_peer(&p.device_id).await && p.sees_peer(&o.device_id).await).await, "both online");
+    for n in [o, p] {
+        n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() }).await.unwrap();
+    }
+    let healed = a15_heal_rounds(&[o, p], &sid, 10, 6, "a15m6").await;
+    assert!(
+        healed.is_some(),
+        "mixed (owner on 0.14: {owner_old}): one group again: o={:?} p={:?}, probes p->o {} o->p {}, kp_req o->p {} p->o {}, mls {:?}",
+        o.mls_epoch_state(&sid).await,
+        p.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &p.device_id, &o.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &p.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &p.device_id, "mls_kp_req"),
+        g13w3_sent(&relay, &p.device_id, &o.device_id, "mls_kp_req"),
+        t16_mls_traffic(&relay),
+    );
+    a15_after_the_heal(&[o, p], &sid, "a15m6").await;
+    drop(nodes);
+}
+
+/// Up to `rounds` rounds of a post from every node, each followed by up to `quiet` seconds
+/// for the nodes to agree on one group; the group they agree on.
+async fn a15_heal_rounds(nodes: &[&TestNode], sid: &str, rounds: usize, quiet: u64, tag: &str) -> Option<(u64, String)> {
+    for k in 0..rounds {
+        for n in nodes {
+            g13s3_post(n, sid, &format!("{tag}-{}-{k}", &n.device_id[n.device_id.len() - 4..])).await;
+        }
+        if let Some(group) = quiet_agreed_group(nodes, sid, quiet).await {
+            return Some(group);
+        }
+    }
+    None
+}
+
+/// An admin on 0.14, first by standing with the owner away, comes back with its leaf
+/// still from before the tally beside a 0.15 member whose leaf declares it. The 0.15
+/// member elects the admin, the 0.14 admin elects the member. The admin's leaf still comes
+/// to declare and a joiner is still seated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_a_0_14_admin_back_with_an_old_leaf_beside_a_0_15_member() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (mut nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243, 244], "Stale 0.14 admin", 3, &[1], &[(1, "admin")]).await;
+    let ids: Vec<String> = nodes.iter().map(|n| n.device_id.clone()).collect();
+    let (t, x) = (&ids[1], &ids[2]);
+    knobs.set(G13w3Knob::Rule014, t);
+    relay.set_online(t, false);
+    assert!(wait_until(15, async || !nodes[2].sees_peer(t).await).await, "the admin away");
+    g13w3_owner_away(&relay, &nodes[0], &[&nodes[2]]).await;
+    assert_eq!(nodes[2].mls_undeclared(&sid).await, Some(vec![t.clone()]), "precondition: only the admin's leaf is old");
+    knobs.clear(G13w3Knob::OldLeaf, t);
+    relay.start_wiretap();
+    relay.set_online(t, true);
+    assert!(wait_until(30, async || nodes[1].sees_peer(x).await && nodes[2].sees_peer(t).await).await, "the admin back");
+    let refreshed = wait_until(60, async || nodes[2].mls_undeclared(&sid).await.is_some_and(|v| v.is_empty())).await;
+    assert!(refreshed, "the 0.14 admin's leaf never declared: {:?}, mls {:?}", nodes[2].mls_undeclared(&sid).await, t16_mls_traffic(&relay));
+    join_and_wait(&mut nodes[3], &sid).await;
+    let j = ids[3].clone();
+    expect_mls_leaf(&nodes[2], &sid, &j, 60).await;
+    assert!(quiet_agreed_group(&[&nodes[1], &nodes[2], &nodes[3]], &sid, 30).await.is_some(), "one group");
+    drop(nodes);
+}
+
+/// The staggered split of `t16_a_staggered_split_*` with one side on 0.14: A and B (the
+/// side whose copy stays) upgrade first, then C and D while A and B are away, then A and
+/// B come back. Ends with the four online on two copies of one epoch.
+async fn a15_mixed_staggered_split(relay: &MockRelay, knobs: &mut G13w3Knobs, leaders_old: bool) -> (Vec<TestNode>, String) {
+    let (nodes, sid) = g13w3_server(relay, knobs, &[219, 220, 221, 222, 223], "Staggered upgrades", 5, &[0, 1, 2, 3, 4], &[]).await;
+    {
+        let (o, a, b, c, d) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3], &nodes[4]);
+        for n in if leaders_old { [a, b] } else { [c, d] } {
+            knobs.set(G13w3Knob::Rule014, &n.device_id);
+        }
+        let general = general_channel_of(&sid);
+        quiet_agreed_group(&[o, a, b, c, d], &sid, 30).await.expect("one group of 0.12.2 leaves");
+        let sorted = |ns: &[&TestNode]| {
+            let mut v: Vec<String> = ns.iter().map(|n| n.device_id.clone()).collect();
+            v.sort();
+            v
+        };
+
+        // A and B alone upgrade: A refreshes its own leaf, B's is repaired.
+        for n in [o, c, d] {
+            relay.set_online(&n.device_id, false);
+        }
+        assert!(
+            wait_until(15, async || !a.sees_peer(&o.device_id).await && !a.sees_peer(&c.device_id).await && !a.sees_peer(&d.device_id).await).await,
+            "A and B alone",
+        );
+        knobs.clear(G13w3Knob::OldLeaf, &a.device_id);
+        knobs.clear(G13w3Knob::OldLeaf, &b.device_id);
+        let ab_old = sorted(&[o, c, d]);
+        assert!(
+            wait_until(60, async || t16_sorted_undeclared(a, &sid).await == ab_old && t16_sorted_undeclared(b, &sid).await == ab_old).await,
+            "A and B declare: a={:?} b={:?}",
+            t16_sorted_undeclared(a, &sid).await,
+            t16_sorted_undeclared(b, &sid).await,
+        );
+        assert!(quiet_agreed_group(&[a, b], &sid, 20).await.is_some(), "A and B agree");
+        g13s3_post(a, &sid, "a15s-a").await;
+        assert!(wait_until(15, async || b.channel_messages(&sid, &general).iter().any(|m| m.text == "a15s-a")).await, "B read A's post");
+
+        // C and D come back as A and B leave, and upgrade the same way.
+        for n in [a, b] {
+            relay.set_online(&n.device_id, false);
+        }
+        for n in [c, d] {
+            relay.set_online(&n.device_id, true);
+        }
+        assert!(
+            wait_until(30, async || c.sees_peer(&d.device_id).await && !c.sees_peer(&a.device_id).await && !c.sees_peer(&b.device_id).await).await,
+            "C and D alone",
+        );
+        g13s3_post(c, &sid, "a15s-c").await;
+        knobs.clear(G13w3Knob::OldLeaf, &c.device_id);
+        knobs.clear(G13w3Knob::OldLeaf, &d.device_id);
+        let cd_old = sorted(&[o, a, b]);
+        assert!(
+            wait_until(60, async || t16_sorted_undeclared(c, &sid).await == cd_old && t16_sorted_undeclared(d, &sid).await == cd_old).await,
+            "C and D declare: c={:?} d={:?}",
+            t16_sorted_undeclared(c, &sid).await,
+            t16_sorted_undeclared(d, &sid).await,
+        );
+        let cd_side = quiet_agreed_group(&[c, d], &sid, 20).await.expect("C and D agree");
+        g13s3_post(d, &sid, "a15s-d").await;
+        assert_ne!(Some(cd_side), a.mls_epoch_state(&sid).await, "precondition: two forks");
+
+        relay.start_wiretap();
+        for n in [a, b] {
+            relay.set_online(&n.device_id, true);
+        }
+        assert!(
+            wait_until(30, async || a.sees_peer(&c.device_id).await && c.sees_peer(&a.device_id).await && b.sees_peer(&d.device_id).await).await,
+            "A and B back",
+        );
+    }
+    (nodes, sid)
+}
+
+/// Where the staggered split stands: each node's copy and the probes and requests across.
+async fn a15_staggered_state(relay: &MockRelay, nodes: &[&TestNode], sid: &str) -> String {
+    let mut out = Vec::new();
+    for n in nodes {
+        out.push(format!("{}={:?}", &n.device_id[n.device_id.len() - 4..], n.mls_epoch_state(sid).await));
+    }
+    for x in nodes {
+        for y in nodes.iter().filter(|y| y.device_id != x.device_id) {
+            out.push(format!(
+                "{}->{}: probes {} kp_req {}",
+                &x.device_id[x.device_id.len() - 4..],
+                &y.device_id[y.device_id.len() - 4..],
+                g13w3_sent(relay, &x.device_id, &y.device_id, "mls_epoch_probe"),
+                g13w3_sent(relay, &x.device_id, &y.device_id, "mls_kp_req"),
+            ));
+        }
+    }
+    format!("{}; (welcomes, commits) {:?}", out.join("; "), t16_mls_traffic(relay))
+}
+
+/// The staggered split with the side whose copy stays (A, B) on 0.14: the far side on
+/// 0.15 names A, probes across and is repaired onto A's copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_staggered_split_heals_with_the_leaders_side_on_0_14() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = a15_mixed_staggered_split(&relay, &mut knobs, true).await;
+    let four = [&nodes[1], &nodes[2], &nodes[3], &nodes[4]];
+    let healed = a15_heal_rounds(&four, &sid, 15, 8, "a15sl").await;
+    assert!(healed.is_some(), "one group of four: {}", a15_staggered_state(&relay, &four, &sid).await);
+    drop(nodes);
+}
+
+/// The staggered split with the far side (C, D) on 0.14 is the 0.14 dead end: each 0.14
+/// node keeps the other side's leaves out of its election, so C and D name only each other
+/// and no probe crosses. It stays split while they run 0.14 and heals once they update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_staggered_split_waits_for_the_far_side_to_update() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = a15_mixed_staggered_split(&relay, &mut knobs, false).await;
+    let (a, b, c, d) = (&nodes[1], &nodes[2], &nodes[3], &nodes[4]);
+    let four = [a, b, c, d];
+    let split = a15_heal_rounds(&four, &sid, 5, 6, "a15sf0").await;
+    assert!(split.is_none(), "healed while the far side ran 0.14: {}", a15_staggered_state(&relay, &four, &sid).await);
+    assert!(
+        quiet_agreed_group(&[a, b], &sid, 5).await.is_some() && quiet_agreed_group(&[c, d], &sid, 5).await.is_some(),
+        "two copies, one per side: {}",
+        a15_staggered_state(&relay, &four, &sid).await,
+    );
+    for n in [c, d] {
+        knobs.clear(G13w3Knob::Rule014, &n.device_id);
+    }
+    let healed = a15_heal_rounds(&four, &sid, 15, 8, "a15sf1").await;
+    assert!(healed.is_some(), "one group of four once C and D run 0.15: {}", a15_staggered_state(&relay, &four, &sid).await);
+    drop(nodes);
+}
+
+// a15-leader final round (HOL-SEC-209: the copy that stays is behind)
+
+/// The silent fork between members (`t16_member_upgrade_fork`) with B two self-updates
+/// further on its own copy while A is away, so the copy that stays (A's, by fold position)
+/// sits at an earlier epoch than the one that yields. B must still answer A's KeyPackage
+/// request: A's stated epoch is behind B's, but B's copy differed there. One group again,
+/// a Welcome to B, none to A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_fork_whose_copy_that_stays_is_behind_still_heals() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let [low, high] = g13w3_by_id([205, 206]);
+    let (nodes, sid, _voice) =
+        t16_member_upgrade_fork(&relay, &mut knobs, &[203, 204, high, low], "Fork that stays behind").await;
+    let (a, b) = (&nodes[2], &nodes[3]);
+    g13s3_force_self_update(b, &sid).await;
+    g13s3_force_self_update(b, &sid).await;
+    let (a_epoch, b_epoch) = (a.mls_epoch(&sid).await.unwrap_or(0), b.mls_epoch(&sid).await.unwrap_or(0));
+    assert_eq!(b_epoch, a_epoch + 2, "precondition: the copy that yields is two epochs ahead");
+
+    relay.start_wiretap();
+    relay.set_online(&a.device_id, true);
+    assert!(wait_until(30, async || a.sees_peer(&b.device_id).await && b.sees_peer(&a.device_id).await).await, "A and B together");
+    let mut healed = None;
+    for k in 0..10 {
+        g13s3_post(a, &sid, &format!("a15b-a-{k}")).await;
+        g13s3_post(b, &sid, &format!("a15b-b-{k}")).await;
+        healed = quiet_agreed_group(&[a, b], &sid, 6).await;
+        if healed.is_some() {
+            break;
+        }
+    }
+    assert!(
+        healed.is_some(),
+        "one group: a={:?} b={:?}, probes b->a {} a->b {}, kp_req a->b {} b->a {}, kp b->a {}",
+        a.mls_epoch_state(&sid).await,
+        b.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &a.device_id, &b.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &a.device_id, &b.device_id, "mls_kp_req"),
+        g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_kp_req"),
+        g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_kp"),
+    );
+    assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's copy stays: nobody repairs the leader");
+    assert!(t16_welcomes_to(&relay, &b.device_id) >= 1, "B was repaired onto A's copy");
+    t16_stays_put(&relay, &[a, b], &sid, healed.as_ref().unwrap()).await;
+    drop(nodes);
 }

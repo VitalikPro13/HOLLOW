@@ -1650,11 +1650,23 @@ async fn run_event_loop(
             }
             loop_stall.check("join_hold", "release", started);
         }
+        {
+            // Paced asks skip the carry stage, so their epoch hints are noted here.
+            let epoch_hints = frame_budget.take_epoch_hints();
+            if let Some(mgr) = mls.as_ref() {
+                for (device, server_id) in &epoch_hints {
+                    super::crypto_handler::note_epoch_hint(mgr, device, server_id);
+                }
+            }
+        }
         tokio::select! {
             Some((carry, done)) = carry_rx.recv(), if super::olm_lane::carry_lane_open(&device_peer_id) => {
                 if let super::ws_client::WsCommand::Carry { device, room, json, no_session, ticket } = carry {
                     #[cfg(test)]
                     frame_budget.note_carried(&device, &json);
+                    if let Some(mgr) = mls.as_ref() {
+                        super::crypto_handler::note_carried_epoch_hint(mgr, &device, &json);
+                    }
                     let frames = super::olm_lane::OlmLane::new(
                         &mut olm, &crypto_store, &ws_room_peers,
                         &mut pending_messages, &mut key_request_in_flight, &device_keypair, &device_peer_id,
@@ -3905,6 +3917,9 @@ async fn run_event_loop(
                                 if let Some(auth) = mls_mgr.epoch_auth_digest(&sid) {
                                     snap.mls_epoch_auth.insert(sid.clone(), auth);
                                 }
+                                if let Ok(key) = mls_mgr.export_secret(&sid, "sframe", b"", 32) {
+                                    snap.mls_sframe.insert(sid.clone(), hex::encode(key));
+                                }
                             }
                             (snap.mls_held_commits, snap.mls_lapsed_commits, snap.mls_held_welcomes) = mls_mgr.held_and_lapsed();
                         }
@@ -4622,10 +4637,7 @@ async fn run_event_loop(
                                                         if is_mls_coordinator(mls_mgr, sid, server_states.get(sid), &local_peer_str, &ws_room_peers) {
                                                             super::frame_budget::pace_plain(
                                                                 &mut frame_budget, &ws_cmd_tx, &ws_room_peers, &device_peer_id,
-                                                                &peer_id, &HavenMessage::MlsKeyPackageRequest {
-                                                                    server_id: sid.clone(),
-                                                                    channel_id: None,
-                                                                },
+                                                                &peer_id, &super::crypto_handler::key_package_request(mls_mgr, state, sid, None),
                                                             );
                                                         }
                                                     }
@@ -14450,7 +14462,7 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::MlsKeyPackageRequest { server_id, channel_id: kpr_channel_id } => {
+        HavenMessage::MlsKeyPackageRequest { server_id, channel_id: kpr_channel_id, view } => {
             let group_key = match &kpr_channel_id {
                 Some(cid) => crate::crypto::subgroup_id(&server_id, cid),
                 None => server_id.clone(),
@@ -14490,11 +14502,9 @@ async fn handle_incoming_request_inner(
                 m.lead.heard(&group_key, &requester_master);
             }
             let lead = mls.as_ref().map(|m| crate::node::crypto_handler::responder_view(m, state, &server_id, kpr_channel_id.as_deref())).unwrap_or_default();
-            if holds_leaf
-                && !mls.as_ref().is_some_and(|m| crate::node::crypto_handler::may_repair_held_leaf(
-                    m, state, kpr_channel_id.as_deref(), local_peer_str, ws_room_peers, &requester_master, &lead,
-                ))
-            {
+            if holds_leaf && !mls.as_ref().is_some_and(|m| crate::node::crypto_handler::may_repair_held_leaf(
+                m, state, kpr_channel_id.as_deref(), local_peer_str, ws_room_peers, &requester_master, &lead, view.as_ref(),
+            )) {
                 hollow_log!("[HOLLOW-SECURITY] REJECTED MlsKeyPackageRequest from {peer_str} for {group_key}: {requester_master} may not repair our leaf");
                 return;
             }

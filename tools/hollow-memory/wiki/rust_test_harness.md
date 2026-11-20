@@ -366,7 +366,8 @@ Tests: `mailbox_requires_a_roster_that_counts_the_device`,
   is a constant false in builds).
 - **A bound on product timers comes from their constants.**
   `g13w2f_review_a_mixed_server_seats_a_joiner_past_two_old_admins_within_two_walk_steps`
-  (was `_within_20s`) asserted a fixed 20 s for two silent walk targets, which costs two
+  (was `_within_20s`; since 0.15
+  `g13w2f_review_a_mixed_server_seats_a_joiner_at_the_first_admin_whose_leaf_predates_the_tally`) asserted a fixed 20 s for two silent walk targets, which costs two
   `WALK_STEP`s judged on 2 s batch ticks plus a commit tick, about 18 s at worst; a full PC
   suite took 20.046 s. The bound is now `2 * WALK_STEP + 13 s`, still far under the
   60 s bootstrap re-ask it exists to rule out.
@@ -378,6 +379,15 @@ Tests: `mailbox_requires_a_roster_that_counts_the_device`,
   `types::Since::LongAgo` (t18: lock_keeper nudge and removed tip, file and asset asks,
   overlay re-asks, share Have rebroadcast and coexistence pause). `earlier_by` stays for
   test agers; `types::booted_moments_ago` makes a test thread's clock start moments ago.
+
+## Mixed-version MLS nodes (a15-leader, 0.15)
+
+`standing::knobs` (harness `G13w3Knobs`, cleared on drop) switch single devices: `OldLeaf` mints
+0.12.2-shaped leaves, `NoRatchet` skips the ratchet, `Rule014` makes the device lead as 0.14.x did
+(the declares guard in `Rule::admits`, `Duty::AnswerLegacy` fitness, the plain `may_repair_our_leaf`
+gate, and KeyPackage requests that state no copy). Clearing `Rule014` mid-test models the update.
+It covers the leader rules only, not every 0.14 difference (the deleted 0.14.1 heal order is not
+modelled). Tests `a15_leader_mixed_*`.
 
 ## Waits that a duplicate or an earlier frame can satisfy (session 22, 2026-10-01)
 
