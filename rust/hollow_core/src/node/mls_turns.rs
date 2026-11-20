@@ -449,7 +449,7 @@ pub(crate) async fn tick(
         let records = mls.leaf_records(&group_key);
         let leaves = records.len();
         // Our own leaf from before the tally refreshes at once, off the cadence: until it
-        // declares, we stand for leadership only while no online leaf does.
+        // carries a tally, the rate cap cannot judge our commits.
         let own_stale = records.iter().any(|r| r.identity.as_ref().is_some_and(|i| i.device == local_device) && !r.declares);
         let own_key = (group_key.clone(), local_device.to_string());
         if own_stale && book.granted.get(&own_key).is_none_or(|t| t.elapsed() >= LEASE) {
