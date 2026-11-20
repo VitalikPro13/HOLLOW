@@ -1818,11 +1818,9 @@ class _HollowShellState extends ConsumerState<HollowShell>
               ref.read(lastChannelPerServerProvider));
           map[serverId] = channelId;
           ref.read(lastChannelPerServerProvider.notifier).state = map;
-          final chState = ref.read(channelChatProvider);
-          final msgs = chState['$serverId:$channelId'];
-          final latestId = msgs != null && msgs.isNotEmpty
-              ? msgs.last.messageId
-              : null;
+          final latestId = ref
+              .read(channelChatProvider.notifier)
+              .latestIdOf(serverId, channelId);
           ref.read(unreadProvider.notifier)
               .markChannelSeen(serverId, channelId, latestId);
           _subscribeActiveChannel(serverId, channelId);

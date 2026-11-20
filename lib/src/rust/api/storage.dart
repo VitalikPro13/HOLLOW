@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 import 'network.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `backup_database`, `build_snapshot_bytes`, `call_record_from_row`, `check_snapshot`, `clean_staged_database`, `clear_landing_leftovers`, `clear_link_throwaway_mark`, `commit_new_set`, `database_opens_with`, `databases_kept_in`, `db_key_of`, `decrypt_backup_bytes`, `derive_db_key_public`, `derive_db_key`, `dir_size_bytes`, `drop_pending_link`, `export_backup_bytes`, `finish_interrupted_clear`, `finish_landing`, `finish_wipe_before_a_new_identity`, `get_peer_id`, `get_store`, `identity_open_here`, `identity_set_gone`, `import_backup_bytes`, `import_snapshot_bytes`, `keep_aside_a_database_this_identity_cannot_open`, `land_snapshot`, `land_stashed_link`, `landing_in_progress`, `link_throwaway_digest`, `move_database_to`, `note_store_refusal`, `pending_link_blob_path`, `pending_link_code_path`, `pending_link_device_path`, `pending_link_tries_path`, `pending_wipe_marker_path`, `place_content`, `present`, `put_back_a_kept_database_this_identity_opens`, `put_database_back`, `raise`, `recover_interrupted_landing`, `referenced_asset_hashes`, `refuse_while_not_ready`, `remove_landing_dir`, `remove_set_file`, `rename_when_free`, `roll_back_landing`, `scrubbed_db_copy`, `set_aside_old_set`, `set_database_aside`, `shown`, `snapshot_landing`, `snapshot_leaf`, `snapshot_state_summary`, `spend_link_try`, `stage_new_set`, `stash_pending_link`, `stored_file_to_ffi`, `transfer_temp`, `unlink_cleared_files`, `utc_stamp`
+// These functions are ignored because they are not marked as `pub`: `backup_database`, `build_snapshot_bytes`, `call_record_from_row`, `channel_page`, `channel_row_to_ffi`, `check_snapshot`, `clean_staged_database`, `clear_landing_leftovers`, `clear_link_throwaway_mark`, `commit_new_set`, `database_opens_with`, `databases_kept_in`, `db_key_of`, `decrypt_backup_bytes`, `derive_db_key_public`, `derive_db_key`, `dir_size_bytes`, `drop_pending_link`, `export_backup_bytes`, `finish_interrupted_clear`, `finish_landing`, `finish_wipe_before_a_new_identity`, `get_peer_id`, `get_store`, `identity_open_here`, `identity_set_gone`, `import_backup_bytes`, `import_snapshot_bytes`, `keep_aside_a_database_this_identity_cannot_open`, `land_snapshot`, `land_stashed_link`, `landing_in_progress`, `link_throwaway_digest`, `move_database_to`, `note_store_refusal`, `pending_link_blob_path`, `pending_link_code_path`, `pending_link_device_path`, `pending_link_tries_path`, `pending_wipe_marker_path`, `place_content`, `present`, `put_back_a_kept_database_this_identity_opens`, `put_database_back`, `raise`, `recover_interrupted_landing`, `referenced_asset_hashes`, `refuse_while_not_ready`, `remove_landing_dir`, `remove_set_file`, `rename_when_free`, `roll_back_landing`, `scrubbed_db_copy`, `set_aside_old_set`, `set_database_aside`, `shown`, `snapshot_landing`, `snapshot_leaf`, `snapshot_state_summary`, `spend_link_try`, `stage_new_set`, `stash_pending_link`, `stored_file_to_ffi`, `transfer_temp`, `unlink_cleared_files`, `utc_stamp`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CheckedSnapshot`, `LandingFlag`, `LinkImportFailure`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `drop`
 
@@ -260,6 +260,39 @@ Future<List<StoredChannelMessage>> loadChannelMessages({
 }) => RustLib.instance.api.crateApiStorageLoadChannelMessages(
   serverId: serverId,
   channelId: channelId,
+  limit: limit,
+);
+
+/// The `limit` channel messages just older than the row the pane shows at its top
+/// (`before_mid`, at `before_ts`), oldest-first, from this device only. Same rows and
+/// filter as [`load_channel_messages`]; nothing leaves the device.
+Future<List<StoredChannelMessage>> loadChannelMessagesBefore({
+  required String serverId,
+  required String channelId,
+  required PlatformInt64 beforeTs,
+  String? beforeMid,
+  required int limit,
+}) => RustLib.instance.api.crateApiStorageLoadChannelMessagesBefore(
+  serverId: serverId,
+  channelId: channelId,
+  beforeTs: beforeTs,
+  beforeMid: beforeMid,
+  limit: limit,
+);
+
+/// The `limit` channel messages just newer than the row the pane shows at its bottom,
+/// oldest-first, for a pane whose newest rows were let go while reading far back.
+Future<List<StoredChannelMessage>> loadChannelMessagesAfter({
+  required String serverId,
+  required String channelId,
+  required PlatformInt64 afterTs,
+  String? afterMid,
+  required int limit,
+}) => RustLib.instance.api.crateApiStorageLoadChannelMessagesAfter(
+  serverId: serverId,
+  channelId: channelId,
+  afterTs: afterTs,
+  afterMid: afterMid,
   limit: limit,
 );
 

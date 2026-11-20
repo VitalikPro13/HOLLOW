@@ -23,4 +23,34 @@ class StorageService {
     channelId: channelId,
     limit: limit,
   );
+
+  /// The page of this device's rows just older than the cursor row, oldest-first.
+  Future<List<ffi.StoredChannelMessage>> loadChannelMessagesBefore({
+    required String serverId,
+    required String channelId,
+    required int beforeTs,
+    String? beforeMid,
+    required int limit,
+  }) => ffi.loadChannelMessagesBefore(
+    serverId: serverId,
+    channelId: channelId,
+    beforeTs: beforeTs,
+    beforeMid: beforeMid,
+    limit: limit,
+  );
+
+  /// The page of this device's rows just newer than the cursor row, oldest-first.
+  Future<List<ffi.StoredChannelMessage>> loadChannelMessagesAfter({
+    required String serverId,
+    required String channelId,
+    required int afterTs,
+    String? afterMid,
+    required int limit,
+  }) => ffi.loadChannelMessagesAfter(
+    serverId: serverId,
+    channelId: channelId,
+    afterTs: afterTs,
+    afterMid: afterMid,
+    limit: limit,
+  );
 }

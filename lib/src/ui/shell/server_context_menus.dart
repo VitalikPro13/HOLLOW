@@ -194,19 +194,14 @@ List<HollowMenuEntry> _folderSubmenu(
   ];
 }
 
-/// Marks every channel of [serverId] seen.
-///
-/// Unread state compares MILLISECOND timestamps off a ms-sorted list, so the
-/// watermark is the LAST message in the in-memory list — the same rule channel
-/// selection uses.
+/// Marks every channel of [serverId] seen, each up to the newest message this device
+/// has shown (`latestIdOf`, the same read channel selection uses).
 void markServerRead(WidgetRef ref, String serverId) {
-  final chats = ref.read(channelChatProvider);
+  final chats = ref.read(channelChatProvider.notifier);
   final unread = ref.read(unreadProvider.notifier);
   for (final channelId in ref.read(channelListProvider).keys) {
-    final msgs = chats['$serverId:$channelId'];
-    final latestId =
-        (msgs != null && msgs.isNotEmpty) ? msgs.last.messageId : null;
-    unread.markChannelSeen(serverId, channelId, latestId);
+    unread.markChannelSeen(
+        serverId, channelId, chats.latestIdOf(serverId, channelId));
   }
 }
 

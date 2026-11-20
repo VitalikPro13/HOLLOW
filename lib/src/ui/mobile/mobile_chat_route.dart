@@ -34,6 +34,7 @@ import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
+import 'package:hollow/src/ui/chat/channel_paging.dart';
 import 'package:hollow/src/ui/chat/relay_denied_notice.dart';
 import 'package:hollow/src/ui/dialogs/report_user_dialog.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
@@ -270,7 +271,32 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
         .requestMissingDmFilesOnOpen(widget.peerId!);
   }
 
+  /// Scroll-up paging from this device's rows; none for RAM-only meeting chat.
+  ChannelPager? _pager;
+  ChannelChatNotifier? _chats;
+  String? _reader() => _pager?.readerRowId();
+
+  ChannelWindow get _window => widget.isDm
+      ? const ChannelWindow()
+      : ref.read(channelWindowProvider)[_channelKey] ?? const ChannelWindow();
+
   void _initChannelOpen() {
+    if (!_isConference) {
+      final chats = ref.read(channelChatProvider.notifier)
+        ..paneOpened(widget.serverId!, widget.channelId!, reader: _reader);
+      _chats = chats;
+      _pager = ChannelPager(
+        serverId: widget.serverId!,
+        channelId: widget.channelId!,
+        notifier: () => ref.read(channelChatProvider.notifier),
+        window: () => _window,
+        raw: () => ref.read(channelChatProvider)[_channelKey] ?? const [],
+        display: (rows) => _displayMessages<ChannelChatMessage>(rows),
+        scroll: _scrollController,
+        positions: _positionsListener,
+        alive: () => mounted && !_routeDeactivated,
+      );
+    }
     // Clear the accumulated push lines and the OS banner, group summary
     // included when this was the last one.
     dismissChannelNotification(widget.serverId!, widget.channelId!);
@@ -316,7 +342,10 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     final ok = await ref.read(channelChatProvider.notifier).loadHistory(
           widget.serverId!,
           widget.channelId!,
+          reopen: true,
         );
+    if (!mounted || _routeDeactivated) return;
+    await _pager?.revealPastHidden();
     if (!mounted || _routeDeactivated) return;
     ref
         .read(pinnedProvider.notifier)
@@ -345,6 +374,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   @override
   void dispose() {
+    _pager?.dispose();
+    _chats?.paneClosed(widget.serverId!, widget.channelId!, reader: _reader);
     _fileSweepDebounce?.cancel();
     _urlDebounce?.cancel();
     _latePreview.disarm();
@@ -367,10 +398,12 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     final positions = _positionsListener.itemPositions.value;
     if (positions.isEmpty) return;
     _requestViewportFiles();
+    _pager?.onPositions();
     final minIndex =
         positions.map((p) => p.index).reduce((a, b) => a < b ? a : b);
     final wasInZone = _isInAutoScrollZone;
-    _isInAutoScrollZone = minIndex <= 0;
+    // A window that let its newest rows go ends short of the newest message.
+    _isInAutoScrollZone = minIndex <= 0 && !_window.detached;
     if (wasInZone != _isInAutoScrollZone) {
       setState(() {});
       if (_isInAutoScrollZone) {
@@ -442,8 +475,9 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       final latestId = msgs != null && msgs.isNotEmpty ? msgs.last.messageId : null;
       ref.read(unreadProvider.notifier).markDmSeen(widget.peerId!, latestId);
     } else {
-      final msgs = ref.read(channelChatProvider)[_channelKey];
-      final latestId = msgs != null && msgs.isNotEmpty ? msgs.last.messageId : null;
+      final latestId = ref
+          .read(channelChatProvider.notifier)
+          .latestIdOf(widget.serverId!, widget.channelId!);
       ref.read(unreadProvider.notifier).markChannelSeen(
           widget.serverId!, widget.channelId!, latestId);
     }
@@ -539,6 +573,14 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   /// Bottom snap, INSTANT: an animated scroll renders the new row and then
   /// glides to it, which reads as a jump followed by a move.
   void _scrollToBottom() {
+    if (_window.detached) {
+      // The newest rows load first; the window's reset brings this back.
+      ref
+          .read(channelChatProvider.notifier)
+          .resetToNewest(widget.serverId!, widget.channelId!)
+          .catchError((_) {});
+      return;
+    }
     _jumpToBottom();
     _markSeen();
   }
@@ -882,8 +924,12 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   /// so it survives a route re-open and always matches the Rust gate.
   DateTime? _derivedSlowModeReadyAt() {
     if (widget.isDm) return null;
-    final msgs = ref.read(channelChatProvider)[_channelKey] ?? const [];
-    return slowModeReadyAtFrom(msgs, _effectiveSlowModeSecs);
+    // While the window is far back, the newest own post it let go still counts.
+    return slowModeReadyAfter(
+        ref
+            .read(channelChatProvider.notifier)
+            .newestOwnAt(widget.serverId!, widget.channelId!),
+        _effectiveSlowModeSecs);
   }
 
   /// True (and toasts) when the slow-mode cooldown blocks a send right now.
@@ -2120,7 +2166,9 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       isLiveAt: (i) => visit?.live.contains(messageIdOf(messages[i])) ?? false,
     );
 
-    return reversedChatList(
+    return NotificationListener<ScrollNotification>(
+      onNotification: (n) => _pager?.onScrollNotification(n) ?? false,
+      child: reversedChatList(
       context: context,
       itemScrollController: _scrollController,
       itemPositionsListener: _positionsListener,
@@ -2136,6 +2184,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       onJumpToNewest: _scrollToBottom,
       itemBuilder: (context, revIndex) =>
           rowBuilder(messages, revIndex, indexById, unreadIndex),
+      ),
     );
   }
 
@@ -2448,8 +2497,15 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     // Re-runs the blocked-author filter the moment a block lands.
     ref.watch(blockedUsersProvider);
     final messages = _displayMessages(allMessages);
+    _pager?.shown = messages;
 
     ref.listen(channelChatProvider, _onChannelMessagesChanged);
+    ref.listen<ChannelWindow?>(
+        channelWindowProvider.select((m) => m[_channelKey]), _onWindowChanged);
+    // A block can hide every row in memory: read on until one shows.
+    ref.listen(blockedUsersProvider, (_, _) {
+      _pager?.revealPastHidden().catchError((_) {});
+    });
 
     return _buildMessageListShell<ChannelChatMessage>(
       messages: messages,
@@ -2468,19 +2524,38 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       Map<String, List<ChannelChatMessage>>? prev,
       Map<String, List<ChannelChatMessage>> next) {
     if (!mounted || _routeDeactivated) return;
-    final prevLen = (prev?[_channelKey] ?? const []).length;
-    final nextLen = (next[_channelKey] ?? const []).length;
-    if (nextLen <= prevLen) return;
+    final before = prev?[_channelKey] ?? const <ChannelChatMessage>[];
+    final after = next[_channelKey] ?? const <ChannelChatMessage>[];
+    if (identical(before, after)) return;
+    final grew = after.length > before.length;
+    if (_frozenLen != null) {
+      // Older rows on top, a trim or a delete: the freeze keeps ending at the same row.
+      _frozenLen = frozenLenAfter(before, after, _frozenLen);
+    } else if (grew && !_window.detached && !_isInAutoScrollZone) {
+      // Freeze at the newest row shown before the growth (rows put on top stay).
+      _frozenLen = frozenLenAfter(before, after, before.length);
+    }
+    // Reading back (frozen, or far back): rows filled in or deleted below what is on
+    // screen must not move it.
+    if (_frozenLen != null || _window.detached || !_isInAutoScrollZone) {
+      _pager?.holdPlace();
+    }
+    if (!grew) return;
     // My optimistic send and a sibling's both land here, so the cooldown pill is
     // re-derived from the list rather than from send-time state.
     _recomputeSlowMode();
-    if (_frozenLen != null) return;
-    if (!_isInAutoScrollZone) {
-      _frozenLen = prevLen;
-      return;
-    }
+    if (_frozenLen != null || _window.detached) return;
     // Not the bare jump: this also marks the arrival seen.
     _scrollToBottom();
+  }
+
+  /// A window letting its newest rows go holds arrivals itself, so nothing is frozen;
+  /// a jump back to the newest rows lands at the bottom.
+  void _onWindowChanged(ChannelWindow? prev, ChannelWindow? next) {
+    if (!mounted || _routeDeactivated || next == null) return;
+    if (next.detached && _frozenLen != null) _frozenLen = null;
+    if (prev != null && next.resetSeq != prev.resetSeq) _scrollToBottom();
+    if (prev?.ownPastEndMs != next.ownPastEndMs) _recomputeSlowMode();
   }
 
   Widget _buildChannelRow(List<ChannelChatMessage> messages, int revIndex,

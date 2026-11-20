@@ -207,10 +207,9 @@ class _ChannelActionsSheetState extends ConsumerState<_ChannelActionsSheet> {
   }
 
   void _markRead() {
-    final key = '${widget.serverId}:${widget.channel.channelId}';
-    final msgs = ref.read(channelChatProvider)[key];
-    final latestId =
-        (msgs != null && msgs.isNotEmpty) ? msgs.last.messageId : null;
+    final latestId = ref
+        .read(channelChatProvider.notifier)
+        .latestIdOf(widget.serverId, widget.channel.channelId);
     ref
         .read(unreadProvider.notifier)
         .markChannelSeen(widget.serverId, widget.channel.channelId, latestId);

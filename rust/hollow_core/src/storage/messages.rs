@@ -896,6 +896,39 @@ const DM_MSG_COLS: &str = "id, peer_id, text, is_mine, timestamp, signature, pub
 /// Column list every channel-message query selects, in [`channel_message_from_row`] order.
 const CHANNEL_MSG_COLS: &str = "id, server_id, channel_id, sender_id, text, is_mine, timestamp, signature, public_key, message_id, edited_at, hidden_at, reply_to_mid, file_id, link_preview_json, order_us, album_id, blob_pin, signed_ext";
 
+/// The order of a channel's chat pane, newest first: the first load and every local page
+/// share it, so a page continues exactly where the rows on screen end. `message_id` is
+/// nullable, and a row-value compare with NULL matches nothing.
+const CHANNEL_LOAD_ORDER_DESC: &str =
+    "timestamp DESC, COALESCE(order_us, timestamp * 1000) DESC, sender_id DESC, COALESCE(message_id, '') DESC, id DESC";
+const CHANNEL_LOAD_ORDER_ASC: &str =
+    "timestamp ASC, COALESCE(order_us, timestamp * 1000) ASC, sender_id ASC, COALESCE(message_id, '') ASC, id ASC";
+
+/// The local page query of [`MessageStore::load_channel_messages_page`]: ?1 server, ?2
+/// channel, ?3 cursor time, ?4 limit, and with a cursor row ?5..?8 its order key after
+/// the time.
+fn channel_page_sql(older: bool, with_cursor: bool) -> String {
+    let (range, tie, order) = if older {
+        ("timestamp <= ?3", "<", CHANNEL_LOAD_ORDER_DESC)
+    } else {
+        ("timestamp >= ?3", ">", CHANNEL_LOAD_ORDER_ASC)
+    };
+    // The row value walks the rows sharing the cursor's millisecond; the plain range
+    // keeps the read on the time index.
+    let after_cursor = if with_cursor {
+        format!("AND (timestamp != ?3 OR (COALESCE(order_us, timestamp * 1000), sender_id, COALESCE(message_id, ''), id) {tie} (?5, ?6, ?7, ?8))")
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT {CHANNEL_MSG_COLS}
+         FROM channel_messages
+         WHERE server_id = ?1 AND channel_id = ?2 AND hidden_at IS NULL AND {range} {after_cursor}
+         ORDER BY {order}
+         LIMIT ?4"
+    )
+}
+
 /// The column tail shared by DM and channel message rows, in select order.
 struct MsgTail {
     text: String,
@@ -4360,23 +4393,70 @@ impl MessageStore {
         channel_id: &str,
         limit: i32,
     ) -> Result<Vec<StoredChannelMessage>, String> {
+        // As the newest page: its time range keeps the read on the time index, where a
+        // bare ORDER BY let the planner sort the whole channel. That plan holds only with
+        // no sqlite_stat1 (after ANALYZE it sorts the channel again): nothing runs ANALYZE
+        // or PRAGMA optimize (test/channel_page_plan_guard_test.dart).
+        self.channel_page(server_id, channel_id, i64::MAX, None, true, limit)
+    }
+
+    /// The next page of a channel's chat pane, read from this device only: the `limit`
+    /// visible rows just older (`older`) or just newer than the cursor row, oldest-first,
+    /// in [`Self::load_channel_messages`]' order and under its filter. The cursor is the
+    /// row named by `cursor_mid` (hidden or not); without one, or once it is gone, the
+    /// page starts AT `cursor_ts` inclusive, so a row sharing that millisecond comes again
+    /// (the caller dedups by message id) rather than never.
+    pub fn load_channel_messages_page(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        cursor_ts: i64,
+        cursor_mid: Option<&str>,
+        older: bool,
+        limit: i32,
+    ) -> Result<Vec<StoredChannelMessage>, String> {
+        self.channel_page(server_id, channel_id, cursor_ts, cursor_mid, older, limit.clamp(1, 500))
+    }
+
+    fn channel_page(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        cursor_ts: i64,
+        cursor_mid: Option<&str>,
+        older: bool,
+        limit: i32,
+    ) -> Result<Vec<StoredChannelMessage>, String> {
+        let cursor: Option<(i64, i64, String, String, i64)> = match cursor_mid {
+            Some(mid) => self
+                .conn
+                .query_row(
+                    "SELECT timestamp, COALESCE(order_us, timestamp * 1000), sender_id, COALESCE(message_id, ''), id
+                     FROM channel_messages WHERE message_id = ?1 AND server_id = ?2 AND channel_id = ?3",
+                    params![mid, server_id, channel_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(|e| format!("Failed to read the page cursor: {e}"))?,
+            None => None,
+        };
         let mut stmt = self
             .conn
-            .prepare(&format!(
-                "SELECT {CHANNEL_MSG_COLS}
-                 FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND hidden_at IS NULL
-                 ORDER BY timestamp DESC, COALESCE(order_us, timestamp * 1000) DESC, sender_id DESC, message_id DESC, id DESC
-                 LIMIT ?3",
-            ))
-            .map_err(|e| format!("Failed to prepare channel_messages query: {e}"))?;
-
-        let rows = stmt
-            .query_map(params![server_id, channel_id, limit], channel_message_from_row)
-            .map_err(|e| format!("Failed to query channel_messages: {e}"))?;
-
-        let mut messages = collect_rows(rows, "channel_messages")?;
-        messages.reverse(); // Oldest first for display.
+            .prepare(&channel_page_sql(older, cursor.is_some()))
+            .map_err(|e| format!("Failed to prepare the channel page query: {e}"))?;
+        let ts = cursor.as_ref().map_or(cursor_ts, |c| c.0);
+        let rows = match &cursor {
+            Some((_, ord, sender, mid, id)) => stmt.query_map(
+                params![server_id, channel_id, ts, limit, ord, sender, mid, id],
+                channel_message_from_row,
+            ),
+            None => stmt.query_map(params![server_id, channel_id, ts, limit], channel_message_from_row),
+        }
+        .map_err(|e| format!("Failed to query the channel page: {e}"))?;
+        let mut messages = collect_rows(rows, "channel page")?;
+        if older {
+            messages.reverse();
+        }
         Ok(messages)
     }
 
@@ -14261,5 +14341,241 @@ mod w1_v4_rows_tests {
         store.insert("peer", "t", false, 1, None, None, Some("m"), None, None, None, None, RowV4 { blob_pin: None, ext: Some(&map) }).unwrap();
         let json: String = store.conn.query_row("SELECT signed_ext FROM messages WHERE message_id = 'm'", [], |r| r.get(0)).unwrap();
         assert_eq!(json, r#"{"k":"v:1","z":"2"}"#);
+    }
+}
+
+// e15-t3 local scroll-up paging
+#[cfg(test)]
+mod tests_t3_local_paging {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const T: i64 = 1_700_000_000_000;
+
+    fn open() -> MessageStore {
+        MessageStore::open(":memory:", &"ab".repeat(32)).expect("open in-memory store")
+    }
+
+    fn post(s: &MessageStore, mid: &str, sender: &str, ts: i64) {
+        s.insert_channel_message("srv", "ch", sender, "x", false, ts, None, None, Some(mid), None, None, None, None, RowV4::NONE).unwrap();
+    }
+
+    fn mids(rows: &[StoredChannelMessage]) -> Vec<String> {
+        rows.iter().map(|r| r.message_id.clone().unwrap_or_default()).collect()
+    }
+
+    /// Walks from the first load to the top, one page at a time, as the pane does.
+    fn walk_up(s: &MessageStore, first: usize, page: i32) -> Vec<String> {
+        let held = s.load_channel_messages("srv", "ch", first as i32).unwrap();
+        let mut cursor = (held[0].timestamp, held[0].message_id.clone());
+        let mut out = mids(&held);
+        loop {
+            let older = s.load_channel_messages_page("srv", "ch", cursor.0, cursor.1.as_deref(), true, page).unwrap();
+            let Some(top) = older.first() else { return out };
+            cursor = (top.timestamp, top.message_id.clone());
+            out.splice(0..0, mids(&older));
+        }
+    }
+
+    fn walk_down(s: &MessageStore, from: (i64, &str), page: i32) -> Vec<String> {
+        let mut cursor = (from.0, Some(from.1.to_string()));
+        let mut out = vec![from.1.to_string()];
+        loop {
+            let newer = s.load_channel_messages_page("srv", "ch", cursor.0, cursor.1.as_deref(), false, page).unwrap();
+            let Some(last) = newer.last() else { return out };
+            cursor = (last.timestamp, last.message_id.clone());
+            out.extend(mids(&newer));
+        }
+    }
+
+    fn everything(s: &MessageStore) -> Vec<String> {
+        mids(&s.load_channel_messages("srv", "ch", 1_000_000).unwrap())
+    }
+
+    /// Pages cut inside one millisecond (250 rows from two senders) walk it row by row,
+    /// up and down, each row once and in the first load's order.
+    #[test]
+    fn local_page_walks_ties_at_one_timestamp() {
+        let s = open();
+        for i in 0..10 {
+            post(&s, &format!("low{i:02}"), "a", T + i);
+        }
+        for i in 0..250 {
+            post(&s, &format!("tie{i:03}"), if i % 3 == 0 { "b" } else { "a" }, T + 100);
+        }
+        for i in 0..10 {
+            post(&s, &format!("top{i:02}"), "a", T + 200 + i);
+        }
+        let all = everything(&s);
+        assert_eq!(all.len(), 270);
+        for (first, page) in [(50, 37), (15, 100), (1, 1), (200, 7)] {
+            assert_eq!(walk_up(&s, first, page), all, "up from {first} by {page}");
+        }
+        let oldest = s.load_channel_messages_page("srv", "ch", i64::MIN, None, false, 1).unwrap();
+        assert_eq!(mids(&oldest), vec!["low00"]);
+        for page in [1, 37, 500] {
+            assert_eq!(walk_down(&s, (oldest[0].timestamp, "low00"), page), all, "down by {page}");
+        }
+    }
+
+    /// The first load and a full walk of pages agree with the whole channel in order,
+    /// whatever the page size: no row lost or doubled where they meet.
+    #[test]
+    fn local_page_chains_meet_the_initial_load() {
+        let s = open();
+        for i in 0..1_000i64 {
+            post(&s, &format!("m{i:04}"), &format!("p{}", i % 7), T + i / 3);
+        }
+        let all = everything(&s);
+        assert_eq!(all.len(), 1_000);
+        assert_eq!(walk_up(&s, 200, 100), all);
+        assert_eq!(walk_up(&s, 200, 99), all);
+    }
+
+    /// Hidden rows never come in a page, the first load's filter; a row hidden after it
+    /// was shown still names where the next page starts.
+    #[test]
+    fn local_page_skips_hidden_rows() {
+        let s = open();
+        for i in 0..30 {
+            post(&s, &format!("m{i:02}"), "a", T + i);
+        }
+        for i in [5, 10, 11, 20, 29] {
+            assert!(s.hide_channel_message(&format!("m{i:02}"), T + 1_000, None, None).unwrap());
+        }
+        let page = s.load_channel_messages_page("srv", "ch", T + 20, Some("m20"), true, 100).unwrap();
+        assert_eq!(page.len(), 17, "rows 0..19 less the three hidden");
+        assert!(page.iter().all(|r| r.hidden_at.is_none()));
+        assert_eq!(page.last().unwrap().message_id.as_deref(), Some("m19"));
+        let newer = s.load_channel_messages_page("srv", "ch", T + 9, Some("m09"), false, 100).unwrap();
+        assert_eq!(mids(&newer), ["m12", "m13", "m14", "m15", "m16", "m17", "m18", "m19", "m21", "m22", "m23", "m24", "m25", "m26", "m27", "m28"]);
+    }
+
+    /// A clear deletes what it took, so no page reaches below it.
+    #[test]
+    fn local_page_never_crosses_a_clear() {
+        let s = open();
+        for i in 0..50 {
+            post(&s, &format!("old{i:02}"), "a", T + i);
+        }
+        s.clear_history_in(Some("srv"), &[], T + 1_000).unwrap();
+        s.finish_cleared_history().unwrap();
+        for i in 0..30 {
+            post(&s, &format!("new{i:02}"), "a", T + 2_000 + i);
+        }
+        assert_eq!(everything(&s).len(), 30);
+        let page = s.load_channel_messages_page("srv", "ch", T + 2_029, Some("new29"), true, 500).unwrap();
+        assert_eq!(page.len(), 29);
+        assert!(page.iter().all(|r| r.timestamp >= T + 2_000));
+        assert!(s.load_channel_messages_page("srv", "ch", T + 2_000, Some("new00"), true, 500).unwrap().is_empty());
+        // Even a cursor naming a time under the floor finds nothing there.
+        assert!(s.load_channel_messages_page("srv", "ch", T + 49, Some("old49"), true, 500).unwrap().is_empty());
+    }
+
+    /// A cursor row that is gone (or never named) pages from its time inclusive: a row of
+    /// the same millisecond may come twice, never not at all.
+    #[test]
+    fn local_page_cursor_gone_falls_back_to_time() {
+        let s = open();
+        for i in 0..5 {
+            post(&s, &format!("a{i}"), "a", T + i);
+        }
+        for i in 0..3 {
+            post(&s, &format!("tie{i}"), "b", T + 10);
+        }
+        post(&s, "gone", "c", T + 10);
+        s.conn.execute("DELETE FROM channel_messages WHERE message_id = 'gone'", []).unwrap();
+        let page = s.load_channel_messages_page("srv", "ch", T + 10, Some("gone"), true, 100).unwrap();
+        assert_eq!(mids(&page), ["a0", "a1", "a2", "a3", "a4", "tie0", "tie1", "tie2"]);
+        let none = s.load_channel_messages_page("srv", "ch", T + 10, None, false, 100).unwrap();
+        assert_eq!(mids(&none), ["tie0", "tie1", "tie2"]);
+        // The limit holds and the page is the rows nearest the cursor.
+        let near = s.load_channel_messages_page("srv", "ch", T + 10, None, true, 2).unwrap();
+        assert_eq!(mids(&near), ["tie1", "tie2"]);
+    }
+
+    fn vm_ops(store: &MessageStore, f: impl FnOnce()) -> u64 {
+        extern "C" fn count_ops(ctx: *mut std::ffi::c_void) -> std::ffi::c_int {
+            // SAFETY: `ctx` is the counter below, alive for the handler's lifetime.
+            unsafe { (*(ctx as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+            0
+        }
+        let counter = AtomicU64::new(0);
+        // SAFETY: the handler is removed before `counter` goes out of scope.
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(store.conn.handle(), 100, Some(count_ops), &counter as *const AtomicU64 as *mut std::ffi::c_void);
+        }
+        f();
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(store.conn.handle(), 0, None, std::ptr::null_mut()) };
+        counter.load(Ordering::Relaxed)
+    }
+
+    fn plan(s: &MessageStore, sql: &str, args: &[&dyn rusqlite::ToSql]) -> String {
+        s.conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(args, |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    /// The first load keeps the plan it had before the shared order (nullable message id
+    /// folded to ''), and a page walks the time index from its cursor: the same work at
+    /// the top of 100k rows as near their bottom, no scan, no whole sort.
+    #[test]
+    fn local_page_costs_the_same_at_any_depth() {
+        let s = open();
+        s.begin_transaction().unwrap();
+        for i in 0..100_000i64 {
+            let ts = T + i * 3 + (i % 2);
+            s.insert_channel_message("srv", "ch", &format!("a{:03}", i % 100), "x", false, ts, None, None, Some(&format!("m{i:06}")), None, None, Some(ts * 1000), None, RowV4::NONE).unwrap();
+            if i % 10 == 0 {
+                s.insert_channel_message("srv", "other", "a", "x", false, ts, None, None, Some(&format!("o{i:06}")), None, None, None, None, RowV4::NONE).unwrap();
+            }
+        }
+        s.commit_transaction().unwrap();
+        let load = |order: &str| format!(
+            "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+             WHERE server_id = ?1 AND channel_id = ?2 AND hidden_at IS NULL ORDER BY {order} LIMIT ?3"
+        );
+        let before = "timestamp DESC, COALESCE(order_us, timestamp * 1000) DESC, sender_id DESC, message_id DESC, id DESC";
+        let args: [&dyn rusqlite::ToSql; 3] = [&"srv", &"ch", &200i64];
+        // The first load before T3 sorted the whole channel (a bare ORDER BY, planned on
+        // idx_channel_msgs_updated); folding the nullable id into the order alone moves nothing.
+        let old_plan = plan(&s, &load(before), &args);
+        assert_eq!(plan(&s, &load(CHANNEL_LOAD_ORDER_DESC), &args), old_plan, "the order fold moved the plan");
+        hollow_log!("[t3] first load plan before: {old_plan}");
+        let first_plan = plan(&s, &channel_page_sql(true, false), &[&"srv", &"ch", &i64::MAX, &200i64]);
+        assert!(first_plan.contains("USING INDEX idx_channel_msgs (server_id=? AND channel_id=? AND timestamp"), "first load: {first_plan}");
+        assert!(!first_plan.contains("USE TEMP B-TREE FOR ORDER BY"), "first load sorts whole: {first_plan}");
+        for older in [true, false] {
+            for cursor in [true, false] {
+                let sql = channel_page_sql(older, cursor);
+                let p = if cursor {
+                    plan(&s, &sql, &[&"srv", &"ch", &T, &200i64, &(T * 1000), &"a000", &"m000000", &1i64])
+                } else {
+                    plan(&s, &sql, &[&"srv", &"ch", &T, &200i64])
+                };
+                assert!(p.contains("USING INDEX idx_channel_msgs (server_id=? AND channel_id=? AND timestamp"), "page {older}/{cursor}: {p}");
+                assert!(!p.contains("USE TEMP B-TREE FOR ORDER BY"), "page {older}/{cursor} sorts whole: {p}");
+                assert!(!p.starts_with("SCAN"), "page {older}/{cursor} scans: {p}");
+            }
+        }
+        let at = |mid: &str, older: bool| {
+            let row = s.conn.query_row("SELECT timestamp FROM channel_messages WHERE message_id = ?1", [mid], |r| r.get::<_, i64>(0)).unwrap();
+            vm_ops(&s, || {
+                let page = s.load_channel_messages_page("srv", "ch", row, Some(mid), older, 100).unwrap();
+                assert_eq!(page.len(), 100);
+            })
+        };
+        let (top, bottom) = (at("m099800", true), at("m000500", true));
+        assert!(bottom < top * 2 && top < bottom * 2, "an older page costs {top} ops at the top, {bottom} near the bottom");
+        let (low, high) = (at("m000500", false), at("m099000", false));
+        assert!(low < high * 2 && high < low * 2, "a newer page costs {low} ops near the bottom, {high} at the top");
+        let first = vm_ops(&s, || assert_eq!(s.load_channel_messages("srv", "ch", 100).unwrap().len(), 100));
+        assert!(first < top * 2 && top < first * 2, "a page costs {top} ops, the first load {first}");
+        hollow_log!("[t3] local page of 100 at 100k rows: top {top} ops, bottom {bottom} ops, first load {first} ops");
     }
 }

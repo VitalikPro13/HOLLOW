@@ -245,17 +245,81 @@ Updates the `FileAttachment` on an existing message in-memory. Matches by `fileA
 **Provider:** `channelChatProvider` — `NotifierProvider<ChannelChatNotifier, Map<String, List<ChannelChatMessage>>>`
 **State shape:** `Map<String, List<ChannelChatMessage>>` where key is `"serverId:channelId"` and value is a chronologically sorted list of messages.
 
-### Constants
+### Constants (scroll-up paging, 0.15 T3)
 
-- `_maxMessages = 200` — same cap as DM provider.
+- `firstLoad = 200`: rows a pane holds when it opens (`loadHistory`, `mergeFromDb` floor).
+- `pageSize = 100`: rows one scroll-up (or scroll-back-down) page reads from THIS device.
+- `softCap = 1000`: rows a pane keeps around what is on screen once scrolling stops.
+- `hardCap = 2000`: nothing grows past it (`loadOlder`/`loadNewer` refuse, `_addMessage`/`mergeFromDb` trim). It holds only for a channel a pane shows: live arrivals into any other channel keep the old 200-row bound (`firstLoad`), or 50 busy channels would hold 100k rows.
+- `heldCap = 200`: arrivals held while the window is detached.
+
+### Window (`channelWindowProvider`, `ChannelWindow`)
+
+Per key, where the rows in memory sit within what this device holds: `olderDone` (the oldest
+local row is in memory; `onLocalHistoryTop` ran), `detached` (the newest rows were let go
+while reading far back, so the list's bottom is NOT the newest message), loading flags,
+`resetSeq` (moves on every reopen, jump back to the newest or pane close; panes jump to the
+bottom on it; a page or merge in flight for an older generation lands nowhere). It comes from
+ONE notifier-wide counter that only rises for the life of the process, so a window dropped by
+`clearServerCache` and started again never reuses an old number. `topReached` (how often
+scrolling reached the local top). While detached, `liveEndId` (the newest row let go, for
+mark-as-read) and `ownPastEndMs` (the newest own post let go, for slow mode). Kept in its own
+provider so panes listen without rebuilding per row.
+
+### Reading "the newest" while detached
+
+The bottom of a detached list is a row far back. Anything that means "the newest message"
+asks the notifier, never `list.last`: `latestIdOf(sid, cid)` (every mark-as-read: the channel
+and server menus, the phone channel actions, channel selection, both panes; the newest held
+arrival, else `liveEndId`) and `newestOwnAt(sid, cid)` (both panes' slow-mode countdown).
+Up-to-edit (#103) on desktop first resets to the newest rows, then picks the post. A source
+scan in `channel_scroll_up_paging_test` checks every `markChannelSeen` in `lib/src/ui`.
+
+### Scroll-up paging (local only; nothing on the wire)
+
+- `loadOlder(sid, cid)`: FFI `load_channel_messages_before(sid, cid, ts, mid, 100)` from the
+  oldest row in memory (keyset on the first load's ORDER, `storage/messages.rs`
+  `load_channel_messages_page`), deduped by message id (an id-less row by sender, time and
+  text), put on top. A short page (or one adding nothing) sets `olderDone` and calls
+  `onLocalHistoryTop` ONCE.
+- `onLocalHistoryTop(sid, cid, {oldestTs, oldestMid})`: THE hook for history beyond this
+  device (HISTORY_SYNC_PLAN §4): T2's hole fill and T5's peek start here. Re-armed by a
+  reset, a trim of the oldest rows, or a sync merge.
+- `trim(sid, cid, start, end)`: the pane's idle trim; letting the newest rows go sets
+  `detached`, letting the oldest go clears `olderDone`. The pager picks the range in DISPLAY
+  terms (`ChannelPager.trimRange`): every row on screen, and more than `nearRows` SHOWN rows
+  on each side it cuts. A blocked sender's run counts as nothing there; cutting by raw rows
+  put the screen back within reach of the top and paging re-read the same run forever.
+- `loadNewer(sid, cid)`: only while detached; `load_channel_messages_after` from the newest
+  row in memory BY TIME (a late arrival from a clock behind can sit after it in arrival
+  order). A short page is the live end: `detached` clears, and only own posts the node has
+  not stored yet come over from the held list (stored arrivals ride the forward pages, a
+  deleted one does not come back). Then the window is merged once by range (`mergeFromDb`):
+  a late arrival from a sender whose clock is behind sits inside the window, below the
+  forward cursor, where no forward page reaches it.
+- Pages check, after their await, that the window generation AND the row they started from
+  are unchanged (a merge or trim moving the top or bottom drops the page; the next scroll
+  re-asks).
+- `resetToNewest(sid, cid)`: `loadHistory(reopen: true, sync: false)`; the pill, the rail's
+  jump and an own send while detached use it.
+- `paneOpened`/`paneClosed`/`openChannelsOf`: panes register (with a `reader` naming the row
+  on screen, for merges); the last close lets the paged rows go and moves the generation
+  (microtask, safe from `dispose`).
 
 ### _key(serverId, channelId)
 
 Returns `'$serverId:$channelId'` — the composite key for state lookup.
 
-### _addMessage(serverId, channelId, message)
+### _addMessage(serverId, channelId, message, {persisted})
 
-Same pattern as DM's `_addMessage`: timestamp-ordered insert (O(1) append for the newest-message common case, walk-back for out-of-order), trims if > 200, shallow-copies state.
+Plain append in ARRIVAL order (never sorted by the sender's clock), deduped by message id
+first, trimmed past `hardCap` (open pane) or `firstLoad` (no pane). While the window is
+`detached` nothing is appended (it would sit after a gap): the row is held (`_hold`,
+`heldCap`; rows the node already stored, `persisted`, are dropped first; an own unsent post
+never), and an own post (`persisted: false`) resets the window to the newest so the sender
+sees it. `applyDelete` removes a held row too. An arrival from a sender whose clock is
+behind sits at the bottom in arrival order but older in the DB: if a trim lets it go, no
+forward page reads it again (it is below the cursor); the range merge at the live end does.
 
 ### sendMessage(serverId, channelId, text, {replyToMid?, linkPreview?})
 
@@ -315,7 +379,7 @@ Same remove-and-cleanup pattern as DM.
 **Full history load with sync request.**
 
 1. **Fires sync request first:** Calls `network_api.requestChannelSync(serverId, channelId)` (non-awaited, fire-and-forget). This asks connected peers to send any messages the local node is missing. New messages arrive later via `MessageSyncCompleted` -> cache clear -> reload cycle.
-2. Loads from DB via `storageService.loadChannelMessages(serverId, channelId, limit: 200)`.
+2. Loads from DB via `storageService.loadChannelMessages(serverId, channelId, limit: 200)`. `reopen: true` (a pane opening) drops carried rows OLDER than a full page and starts a new window generation, so every open starts at 200 rows; without it (a file landed) a detached window is left alone.
 3. Bulk-loads reactions via `storage_api.loadReactions(messageIds)`.
 4. Loads file attachments via `storage_api.getFileMetadata(fileId)` for each unique fileId.
 5. Maps to `ChannelChatMessage` objects with reactions and file attachments.
@@ -337,12 +401,13 @@ Reloads ONLY reactions from DB for current in-memory messages.
 
 Unlike `loadHistory()`, this method preserves live-delivered messages that arrived between sync completion and the reload. Used after `MessageSyncCompleted` to incorporate synced messages without losing real-time ones.
 
-1. Loads up to 200 messages from DB with full reaction and file attachment hydration (same pattern as `loadHistory`).
-2. Builds a set of DB message IDs for deduplication.
-3. Identifies "live-only" messages: in-memory messages whose `messageId` is NOT in the DB result set.
-4. Merges: all DB messages + live-only messages.
-5. Sorts by timestamp ascending.
-6. Caps at `_maxMessages` (200), trimming oldest if needed.
+Merges by RANGE, never by count (T2's hole fills land INSIDE a reader's window, page after page, so this is the hot path):
+1. From the row a pane has on screen (`reader`; else the bottom), reads up to the window's oldest row (pages of 500, at most `hardCap / 2`) and down to its bottom (the live end, or a detached window's bottom row), at most `hardCap` in all.
+2. Only rows not already in memory are hydrated (files, reply targets); one batched reactions read covers the range; rows in memory take the DB's text, edit, signature, link card and reactions, and stay the same object when nothing moved.
+3. Live-only rows (in memory, not in the read, not deleted) stay. Past `hardCap` the far ends are let go: the top re-arms scrolling up, the bottom detaches the window (own posts let go are held for the live end).
+4. Stable sort by timestamp. Rows a sync landed above the window's top are not read: `olderDone` clears, so scrolling up finds them.
+5. Written against the window as it is AFTER the reads: a reset drops the merge, a trim, a page on top or a detach reads again (bounded), so `resetSeq` never goes back and a trim is never undone.
+With a list empty it reads the newest `firstLoad` rows. The panes keep the top row on screen in place across it (`ChannelPager.holdPlace`).
 
 **When to use `mergeFromDb()` vs `loadHistory()`:**
 - `loadHistory()` — initial channel open. Fires sync request.
@@ -350,7 +415,7 @@ Unlike `loadHistory()`, this method preserves live-delivered messages that arriv
 
 ### clearServerCache(serverId)
 
-Removes ALL channel message lists for the given server. Uses `removeWhere` with prefix match `'$serverId:'`.
+Removes ALL channel message lists for the given server. Uses `removeWhere` with prefix match `'$serverId:'`. `keepOpen: true` (the `MessageSyncCompleted` handler) keeps channels a pane shows, which it merges instead (`mergeFromDb` per open channel), so a person reading far back keeps their place while a history fill lands page after page. A Clear messages (storage_provider) keeps the default: everything goes.
 
 ### addFileMessage(serverId, channelId, messageId, fileName, sizeBytes, ext, isImage, localPath, {text, albumId})
 

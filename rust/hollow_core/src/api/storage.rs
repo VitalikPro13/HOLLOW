@@ -930,27 +930,71 @@ pub fn load_channel_messages(
 
     let rows = ms.load_channel_messages(&server_id, &channel_id, limit)?;
     drop(guard);
-    Ok(rows
-        .into_iter()
-        .map(|r| StoredChannelMessage {
-            id: r.id,
-            server_id: r.server_id,
-            channel_id: r.channel_id,
-            sender_id: r.sender_id,
-            text: r.text,
-            is_mine: r.is_mine,
-            timestamp: r.timestamp,
-            signature: r.signature,
-            public_key: r.public_key,
-            message_id: r.message_id,
-            edited_at: r.edited_at,
-            hidden_at: r.hidden_at,
-            reply_to_mid: r.reply_to_mid,
-            file_id: r.file_id,
-            link_preview: r.link_preview.map(Into::into),
-            album_id: r.album_id,
-        })
-        .collect())
+    Ok(rows.into_iter().map(channel_row_to_ffi).collect())
+}
+
+/// The `limit` channel messages just older than the row the pane shows at its top
+/// (`before_mid`, at `before_ts`), oldest-first, from this device only. Same rows and
+/// filter as [`load_channel_messages`]; nothing leaves the device.
+#[frb]
+pub fn load_channel_messages_before(
+    server_id: String,
+    channel_id: String,
+    before_ts: i64,
+    before_mid: Option<String>,
+    limit: i32,
+) -> Result<Vec<StoredChannelMessage>, String> {
+    channel_page(&server_id, &channel_id, before_ts, before_mid.as_deref(), true, limit)
+}
+
+/// The `limit` channel messages just newer than the row the pane shows at its bottom,
+/// oldest-first, for a pane whose newest rows were let go while reading far back.
+#[frb]
+pub fn load_channel_messages_after(
+    server_id: String,
+    channel_id: String,
+    after_ts: i64,
+    after_mid: Option<String>,
+    limit: i32,
+) -> Result<Vec<StoredChannelMessage>, String> {
+    channel_page(&server_id, &channel_id, after_ts, after_mid.as_deref(), false, limit)
+}
+
+fn channel_page(
+    server_id: &str,
+    channel_id: &str,
+    cursor_ts: i64,
+    cursor_mid: Option<&str>,
+    older: bool,
+    limit: i32,
+) -> Result<Vec<StoredChannelMessage>, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let rows = ms.load_channel_messages_page(server_id, channel_id, cursor_ts, cursor_mid, older, limit)?;
+    drop(guard);
+    Ok(rows.into_iter().map(channel_row_to_ffi).collect())
+}
+
+fn channel_row_to_ffi(r: crate::storage::messages::StoredChannelMessage) -> StoredChannelMessage {
+    StoredChannelMessage {
+        id: r.id,
+        server_id: r.server_id,
+        channel_id: r.channel_id,
+        sender_id: r.sender_id,
+        text: r.text,
+        is_mine: r.is_mine,
+        timestamp: r.timestamp,
+        signature: r.signature,
+        public_key: r.public_key,
+        message_id: r.message_id,
+        edited_at: r.edited_at,
+        hidden_at: r.hidden_at,
+        reply_to_mid: r.reply_to_mid,
+        file_id: r.file_id,
+        link_preview: r.link_preview.map(Into::into),
+        album_id: r.album_id,
+    }
 }
 
 // ── File sharing storage FFI ────────────────────────────────────

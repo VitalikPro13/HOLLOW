@@ -967,13 +967,16 @@ class EventStreamNotifier extends Notifier<bool> {
         final selectedChannel = ref.read(selectedChannelProvider);
         if (newMessageCount > 0) {
           // New messages arrived: clear the cache so the next view loads fresh from DB.
-          ref
-              .read(channelChatProvider.notifier)
-              .clearServerCache(serverId);
-          if (selectedServer == serverId && selectedChannel != null) {
-            ref
-                .read(channelChatProvider.notifier)
-                .mergeFromDb(serverId, selectedChannel);
+          // A channel some pane shows is merged instead, so a person reading far back
+          // keeps their place while a history fill lands page after page.
+          final chats = ref.read(channelChatProvider.notifier);
+          chats.clearServerCache(serverId, keepOpen: true);
+          for (final channel in {
+            ...chats.openChannelsOf(serverId),
+            if (selectedServer == serverId && selectedChannel != null)
+              selectedChannel,
+          }) {
+            chats.mergeFromDb(serverId, channel);
           }
         } else if (selectedServer == serverId && selectedChannel != null) {
           // No new messages, but reactions may have synced; refresh those only.
