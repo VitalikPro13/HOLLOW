@@ -437,6 +437,19 @@ const CHANNEL_FTS_TRIGGERS: &str = "
         INSERT INTO channel_messages_fts(rowid, text) VALUES (new.id, new.text);
     END;";
 
+/// A newest-first page of channel rows ([`MessageStore::channel_page_before`]).
+pub(crate) struct NewestPage {
+    /// Oldest first.
+    pub(crate) rows: Vec<StoredChannelMessage>,
+    /// Rows remain below the page's bottom in the stretch.
+    pub(crate) more_below: bool,
+}
+
+/// The time index, keyed to the message id inside a millisecond so a newest-first page
+/// seeks a (timestamp, message id) cursor in any crowd of rows, never sorts it.
+const CHANNEL_TIME_INDEX: &str =
+    "CREATE INDEX idx_channel_msgs ON channel_messages (server_id, channel_id, timestamp, message_id)";
+
 /// What a channel's history still lacks: every sender's rows from `from` up to `below`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelHole {
@@ -2324,6 +2337,9 @@ impl MessageStore {
                 false
             }
         };
+        if let Err(e) = Self::upgrade_channel_time_index(&conn) {
+            crate::hollow_log!("[HOLLOW] channel time index kept its old form for now: {e}");
+        }
 
         let auto_vac: i32 = conn
             .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
@@ -2399,7 +2415,7 @@ impl MessageStore {
                 conn.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name = 'channel_messages'", [seq])
                     .map_err(|e| format!("sequence: {e}"))?;
             }
-            run("time index", "CREATE INDEX idx_channel_msgs ON channel_messages (server_id, channel_id, timestamp)")?;
+            run("time index", CHANNEL_TIME_INDEX)?;
             run("id index", CHANNEL_MID_INDEX)?;
             run("sender index", CHANNEL_SENDER_INDEX)?;
             if has("updated_at") {
@@ -4611,6 +4627,77 @@ impl MessageStore {
         collect_rows(rows, "messages_since")
     }
 
+    /// The newest rows of `[floor, ..)` strictly below the cursor `below` = (timestamp,
+    /// message id; `None` = below the timestamp alone) in (timestamp, message id) order,
+    /// oldest first, hidden rows included. Both keys are signed and the id is unique, so
+    /// every holder walks the same order. Reads stop at `limit` rows or once `cost`
+    /// passes `max_bytes` (the first row rides whatever it costs); either sets
+    /// `more_below`. Rows with no message id have no place in the order and ride no page.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn channel_page_before(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        floor: i64,
+        below: Option<(i64, Option<&str>)>,
+        limit: usize,
+        max_bytes: usize,
+        cost: &dyn Fn(&StoredChannelMessage) -> usize,
+    ) -> Result<NewestPage, String> {
+        let mut out = NewestPage { rows: Vec::new(), more_below: false };
+        if limit == 0 {
+            return Ok(out);
+        }
+        let cursor = if below.is_some() { "AND (timestamp, message_id) < (?4, ?5)" } else { "" };
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND message_id IS NOT NULL
+                   AND timestamp >= ?3 {cursor}
+                 ORDER BY timestamp DESC, message_id DESC LIMIT ?6",
+            ))
+            .map_err(|e| format!("Failed to prepare newest-first query: {e}"))?;
+        let (top, mid) = below.map_or((i64::MAX, ""), |(ts, mid)| (ts, mid.unwrap_or("")));
+        let mut rows = stmt
+            .query(params![server_id, channel_id, floor, top, mid, (limit + 1) as i64])
+            .map_err(|e| format!("Failed to query newest-first: {e}"))?;
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next().map_err(|e| format!("Failed to read newest-first: {e}"))? {
+            let m = channel_message_from_row(row).map_err(|e| format!("Failed to read newest-first row: {e}"))?;
+            bytes = bytes.saturating_add(cost(&m));
+            if out.rows.len() == limit || (bytes > max_bytes && !out.rows.is_empty()) {
+                out.more_below = true;
+                break;
+            }
+            out.rows.push(m);
+        }
+        out.rows.reverse();
+        Ok(out)
+    }
+
+    /// Give the time index its message-id key (an older database has the timestamp
+    /// alone). Runs in the startup window, never in `open()`, as it reads every row;
+    /// one transaction, so a crash keeps the old index and the next start tries again.
+    /// Until then every page is still right, only a crowded millisecond costs more.
+    pub(crate) fn upgrade_channel_time_index(conn: &Connection) -> Result<bool, String> {
+        let columns = |name: &str| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM pragma_index_info(?1)", [name], |r| r.get(0)).unwrap_or(0)
+        };
+        let has_mid: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('channel_messages') WHERE name = 'message_id'")
+            .and_then(|mut s| s.exists([]))
+            .unwrap_or(false);
+        if !has_mid || has_content_key(conn) || columns("idx_channel_msgs") == 4 {
+            return Ok(false);
+        }
+        in_write_tx(conn, |conn| {
+            conn.execute_batch(&format!("DROP INDEX IF EXISTS idx_channel_msgs; {CHANNEL_TIME_INDEX};"))
+                .map_err(|e| format!("time index: {e}"))
+        })?;
+        Ok(true)
+    }
+
     /// A page of a public channel for the guest browser, newest first then
     /// reversed. Deleted rows never leave: their text is evidence for members
     /// (Rat Files), not for a stranger who was never there.
@@ -5035,7 +5122,7 @@ impl MessageStore {
         rows.extend(collect_rows(found, "per_sender")?);
 
         rows.sort_by(|a, b| {
-            let key = |m: &StoredChannelMessage| (m.timestamp, m.order_us.unwrap_or(m.timestamp * 1000));
+            let key = |m: &StoredChannelMessage| (m.timestamp, m.order_us.unwrap_or(m.timestamp.saturating_mul(1000)));
             key(a).cmp(&key(b)).then_with(|| a.message_id.cmp(&b.message_id)).then_with(|| a.id.cmp(&b.id))
         });
         rows.truncate(limit as usize);
@@ -12612,7 +12699,7 @@ mod w2c_review_cases {
             panic!("a channel ask")
         };
         let (env, _) = crate::node::sync_handler::build_channel_sync_batch(
-            &o, "srv", "ch", since_timestamp, &sender_timestamps, gap.as_ref(), false, None,
+            &o, "srv", "ch", since_timestamp, &sender_timestamps, gap.as_ref(), false, None, Default::default(),
         )
         .unwrap();
         let crate::node::types::MessageEnvelope::ChannelSyncBatch { messages, .. } = env else { panic!("a batch") };
@@ -12912,7 +12999,7 @@ mod w2c_round2 {
     }
 
     fn answer(holder: &MessageStore, since: i64, marks: &HashMap<String, i64>) -> (Page, Vec<SyncMessageItem>) {
-        let (env, _) = build_channel_sync_batch(holder, "srv", "ch", since, marks, None, false, None).unwrap();
+        let (env, _) = build_channel_sync_batch(holder, "srv", "ch", since, marks, None, false, None, Default::default()).unwrap();
         let MessageEnvelope::ChannelSyncBatch { messages, has_more, .. } = env else { panic!("a batch") };
         (Page::of(has_more, ChannelPageEnd::of(&messages).as_ref()), messages)
     }
@@ -13002,7 +13089,7 @@ mod w2c_round2 {
         post(&us, "bob", "later", T + 3 * day);
         let gap = us.channel_gap_anchor("srv", "ch").expect("a digest behind the newest post");
         assert!(gap.from < exact && gap.days.iter().any(|d| d.n == 1), "the digest stops at the floor: {gap:?}");
-        let (env, _) = build_channel_sync_batch(&responder, "srv", "ch", T + 3 * day, &HashMap::new(), Some(&gap), true, None).unwrap();
+        let (env, _) = build_channel_sync_batch(&responder, "srv", "ch", T + 3 * day, &HashMap::new(), Some(&gap), true, None, Default::default()).unwrap();
         let MessageEnvelope::ChannelSyncBatch { messages, .. } = env else { panic!("a batch") };
         assert!(messages.iter().any(|m| m.mid.as_deref() == Some("slow")), "the digest never brings the slow clock's post");
         let served: Vec<SyncMessageItem> = serde_json::from_value(serde_json::json!([
@@ -13170,7 +13257,7 @@ mod w2c_round2 {
         let past = marks(&[("alice", floor + 5_000)]);
         let with_gap = |from: i64| {
             let gap = crate::node::types::GapDigest { from, until: floor + 10_000, days: Vec::new() };
-            let (env, _) = build_channel_sync_batch(&holder, "srv", "ch", 0, &past, Some(&gap), false, None).unwrap();
+            let (env, _) = build_channel_sync_batch(&holder, "srv", "ch", 0, &past, Some(&gap), false, None, Default::default()).unwrap();
             let MessageEnvelope::ChannelSyncBatch { messages, has_more, .. } = env else { panic!("a batch") };
             Page::of(has_more, ChannelPageEnd::of(&messages).as_ref())
         };
@@ -13210,7 +13297,7 @@ mod w3_ar39 {
     }
 
     fn answer(holder: &MessageStore, since: i64, marks: &HashMap<String, i64>, gap: Option<&GapDigest>, partial_ok: bool) -> MessageEnvelope {
-        build_channel_sync_batch(holder, "srv", "ch", since, marks, gap, partial_ok, None).unwrap().0
+        build_channel_sync_batch(holder, "srv", "ch", since, marks, gap, partial_ok, None, Default::default()).unwrap().0
     }
 
     /// A holder that cleared (floor at T + 3000, posts at T + 5000 on).
@@ -13384,7 +13471,7 @@ mod w3_ar39 {
             post(&full, "alice", &format!("f{i}"), T + i * 1_000);
         }
         post(&full, "alice", "top", T + 600_000);
-        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", since_timestamp, &sender_timestamps, None, true, until).unwrap();
+        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", since_timestamp, &sender_timestamps, None, true, until, Default::default()).unwrap();
         let MessageEnvelope::ChannelSyncBatch { messages, has_more, held_from, .. } = env else { panic!("a batch") };
         assert_eq!((messages.len(), Page::of(has_more, ChannelPageEnd::of(&messages).as_ref()), held_from), (200, Page::Next(T + 199_000), None));
         let HavenMessage::ChannelSyncRequest { sender_timestamps, until: next_until, since_timestamp, .. } =
@@ -13394,7 +13481,7 @@ mod w3_ar39 {
         };
         assert_eq!(next_until, until, "the next page of a hole ask lost its bound");
         assert_eq!(since_timestamp, T + 199_000, "a hole's next page jumped to where we vouch");
-        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", since_timestamp, &sender_timestamps, None, true, next_until).unwrap();
+        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", since_timestamp, &sender_timestamps, None, true, next_until, Default::default()).unwrap();
         let (rows, more, _) = served(&env);
         assert!(rows.iter().all(|ts| *ts < T + 500_000) && rows.last() == Some(&(T + 250_000)), "{rows:?}");
         assert_eq!(more, None, "the page past the hole's top asked for more");
@@ -13470,10 +13557,10 @@ mod w3_ar39 {
         for i in 0..5 {
             post(&full, "alice", &format!("m{i}"), T + i * 1_000);
         }
-        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", -1, &HashMap::new(), None, true, Some(T + 3_000)).unwrap();
+        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", -1, &HashMap::new(), None, true, Some(T + 3_000), Default::default()).unwrap();
         assert_eq!(served(&env), (vec![T, T + 1_000, T + 2_000], None, None));
         let gap = GapDigest { from: T, until: T + 5_000, days: Vec::new() };
-        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", 0, &marks(&[("alice", T + 4_000)]), Some(&gap), true, Some(T + 2_000)).unwrap();
+        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", 0, &marks(&[("alice", T + 4_000)]), Some(&gap), true, Some(T + 2_000), Default::default()).unwrap();
         assert_eq!(served(&env).0, vec![T, T + 1_000], "a gap row past until");
     }
 
@@ -13626,5 +13713,197 @@ mod tests_t17_name_color {
         assert!(ms.set_name_color("p", "1:555555", signed("b", "P2"), 11).unwrap(), "a stale signature won the tie");
         assert_eq!(color(), "1:555555");
         assert!(!ms.set_name_color("p", "1:666666", signed("a", "P2"), 11).unwrap(), "the tie still holds for this profile");
+    }
+}
+
+// t1-history-sync
+#[cfg(test)]
+mod t1_storage {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const T: i64 = 1_000_000_000_000;
+    const KEY: &str = "abababababababababababababababababababababababababababababababab";
+    const NO_BYTE_CAP: usize = usize::MAX;
+
+    fn open() -> MessageStore {
+        MessageStore::open(":memory:", KEY).unwrap()
+    }
+
+    fn post(store: &MessageStore, mid: &str, ts: i64) {
+        store.insert_channel_message("srv", "ch", "al", mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None).unwrap();
+    }
+
+    fn one(_: &StoredChannelMessage) -> usize {
+        1
+    }
+
+    fn mids(page: &NewestPage) -> Vec<String> {
+        page.rows.iter().filter_map(|m| m.message_id.clone()).collect()
+    }
+
+    fn index_columns(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn.prepare("SELECT name FROM pragma_index_info('idx_channel_msgs') ORDER BY seqno").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    /// The read of `channel_page_before` with a cursor.
+    fn page_sql() -> String {
+        format!(
+            "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+             WHERE server_id = ?1 AND channel_id = ?2 AND message_id IS NOT NULL
+               AND timestamp >= ?3 AND (timestamp, message_id) < (?4, ?5)
+             ORDER BY timestamp DESC, message_id DESC LIMIT ?6"
+        )
+    }
+
+    fn plan(conn: &Connection) -> String {
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", page_sql()))
+            .unwrap()
+            .query_map(params!["srv", "ch", 0i64, T, "m", 201i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        plan.join(" | ")
+    }
+
+    /// The cursor reads strictly below (timestamp, message id), the read stops at its
+    /// limit or byte cap (keeping the first row), and rows with no id never ride.
+    #[test]
+    fn desc_page_reads_below_its_cursor_and_stops_at_its_caps() {
+        let s = open();
+        for i in 0..5 {
+            post(&s, &format!("a{i}"), T);
+        }
+        post(&s, "b0", T + 1);
+        s.insert_channel_message("srv", "ch", "al", "no id", false, T + 2, None, None, None, None, None, None, None).unwrap();
+        let page = s.channel_page_before("srv", "ch", 0, None, 10, NO_BYTE_CAP, &one).unwrap();
+        assert_eq!((mids(&page), page.more_below), (vec!["a0", "a1", "a2", "a3", "a4", "b0"].into_iter().map(String::from).collect::<Vec<_>>(), false));
+        let page = s.channel_page_before("srv", "ch", 0, Some((T, Some("a3"))), 10, NO_BYTE_CAP, &one).unwrap();
+        assert_eq!(mids(&page), vec!["a0", "a1", "a2"]);
+        let page = s.channel_page_before("srv", "ch", 0, Some((T + 1, None)), 2, NO_BYTE_CAP, &one).unwrap();
+        assert_eq!((mids(&page), page.more_below), (vec!["a3".to_string(), "a4".to_string()], true));
+        let page = s.channel_page_before("srv", "ch", 0, None, 10, 2, &one).unwrap();
+        assert_eq!((mids(&page), page.more_below), (vec!["a4".to_string(), "b0".to_string()], true), "the byte cap");
+        let page = s.channel_page_before("srv", "ch", 0, None, 10, 0, &one).unwrap();
+        assert_eq!((mids(&page), page.more_below), (vec!["b0".to_string()], true), "the first row rides past the cap");
+        let page = s.channel_page_before("srv", "ch", T + 1, Some((T + 1, Some("c"))), 10, NO_BYTE_CAP, &one).unwrap();
+        assert_eq!((mids(&page), page.more_below), (vec!["b0".to_string()], false), "the floor, inclusive");
+        let page = s.channel_page_before("srv", "ch", T + 1, Some((T + 1, None)), 10, NO_BYTE_CAP, &one).unwrap();
+        assert!(page.rows.is_empty() && !page.more_below);
+    }
+
+    fn vm_ops(store: &MessageStore, f: impl FnOnce()) -> u64 {
+        extern "C" fn count_ops(ctx: *mut std::ffi::c_void) -> std::ffi::c_int {
+            // SAFETY: `ctx` is the counter below, alive for the handler's lifetime.
+            unsafe { (*(ctx as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+            0
+        }
+        let counter = AtomicU64::new(0);
+        // SAFETY: the handler is removed before `counter` goes out of scope.
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(store.conn.handle(), 100, Some(count_ops), &counter as *const AtomicU64 as *mut std::ffi::c_void);
+        }
+        f();
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(store.conn.handle(), 0, None, std::ptr::null_mut()) };
+        counter.load(Ordering::Relaxed)
+    }
+
+    /// A newest-first page seeks its cursor on the time index: the same work at the top of
+    /// 100k rows, near their bottom and deep inside a 5,000-row millisecond; no scan, no
+    /// sort.
+    #[test]
+    fn desc_page_costs_the_same_at_any_depth() {
+        let s = open();
+        s.begin_transaction().unwrap();
+        for i in 0..100_000i64 {
+            let ts = T + i * 3 + (i % 2);
+            s.insert_channel_message("srv", "ch", &format!("a{:03}", i % 100), "x", false, ts, None, None, Some(&format!("m{i:06}")), None, None, Some(ts * 1000), None).unwrap();
+            if i % 10 == 0 {
+                s.insert_channel_message("srv", "other", "a", "x", false, ts, None, None, Some(&format!("o{i:06}")), None, None, None, None).unwrap();
+            }
+        }
+        let crowd = T + 150_001;
+        for i in 0..5_000 {
+            s.insert_channel_message("srv", "ch", "c", "x", false, crowd, None, None, Some(&format!("c{i:05}")), None, None, Some(crowd * 1000), None).unwrap();
+        }
+        s.commit_transaction().unwrap();
+        assert!(MessageStore::upgrade_channel_time_index(&s.conn).unwrap());
+        let plan = plan(&s.conn);
+        assert!(plan.contains("USING INDEX idx_channel_msgs (server_id=? AND channel_id=? AND timestamp>? AND (timestamp,message_id)<(?,?))"), "plan: {plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "the page sorts: {plan}");
+        let at = |below: Option<(i64, Option<&str>)>| {
+            let started = std::time::Instant::now();
+            let ops = vm_ops(&s, || {
+                let page = s.channel_page_before("srv", "ch", 0, below, 200, NO_BYTE_CAP, &one).unwrap();
+                assert_eq!(page.rows.len(), 200);
+                assert!(page.more_below);
+            });
+            (ops, started.elapsed())
+        };
+        let (top, top_t) = at(None);
+        let (bottom, bottom_t) = at(Some((T + 3 * 1_000, None)));
+        let (crowd_low, crowd_t) = at(Some((crowd, Some("c00300"))));
+        let (crowd_high, _) = at(Some((crowd, Some("c04900"))));
+        for (what, ops) in [("near the bottom", bottom), ("deep in the crowd", crowd_low), ("high in the crowd", crowd_high)] {
+            assert!(ops < top * 2 && top < ops * 2, "a page costs {top} ops at the top, {ops} {what}");
+        }
+        hollow_log!("[t1] newest-first page of 200 at 100k rows: top {top} ops {top_t:?}, bottom {bottom} ops {bottom_t:?}, crowd {crowd_low} ops {crowd_t:?}");
+    }
+
+    /// The startup window gives an old database's time index its message-id key once
+    /// (twice is a no-op), keeps every row, and the page plan then seeks; a process that
+    /// never runs the window (push fetch, the NSE) serves the very same pages on the old
+    /// index, only slower; a failed upgrade keeps the old index usable.
+    #[test]
+    fn old_time_index_upgrades_in_the_startup_window() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("messages.db");
+        let path = db.to_str().unwrap();
+        let walk = |s: &MessageStore| {
+            let mut below: Option<(i64, Option<String>)> = None;
+            let mut seen = Vec::new();
+            loop {
+                let page = s.channel_page_before("srv", "ch", 0, below.as_ref().map(|(t, m)| (*t, m.as_deref())), 7, NO_BYTE_CAP, &one).unwrap();
+                seen.extend(mids(&page).into_iter().rev());
+                if !page.more_below {
+                    return seen;
+                }
+                let bottom = &page.rows[0];
+                below = Some((bottom.timestamp, bottom.message_id.clone()));
+            }
+        };
+        let old_walk = {
+            let s = MessageStore::open(path, KEY).unwrap();
+            for i in 0..40 {
+                post(&s, &format!("m{:02}", 39 - i), T + i / 9);
+            }
+            assert_eq!(index_columns(&s.conn), ["server_id", "channel_id", "timestamp"], "precondition: open() makes the old form");
+            assert!(!plan(&s.conn).contains("(timestamp,message_id)<(?,?)"));
+            walk(&s)
+        };
+        assert_eq!(old_walk.len(), 40);
+        // A writer holding the database: the upgrade fails whole and the old index stays.
+        {
+            let blocker = Connection::open(path).unwrap();
+            blocker.execute_batch(&format!("PRAGMA key = \"x'{KEY}'\"; BEGIN IMMEDIATE;")).unwrap();
+            let conn = Connection::open(path).unwrap();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{KEY}'\"; PRAGMA busy_timeout = 0;")).unwrap();
+            assert!(MessageStore::upgrade_channel_time_index(&conn).is_err());
+            blocker.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(index_columns(&conn), ["server_id", "channel_id", "timestamp"]);
+        }
+        for _ in 0..2 {
+            MessageStore::migrate_auto_vacuum_once(path, KEY).unwrap();
+        }
+        let s = MessageStore::open(path, KEY).unwrap();
+        assert_eq!(index_columns(&s.conn), ["server_id", "channel_id", "timestamp", "message_id"]);
+        assert!(!MessageStore::upgrade_channel_time_index(&s.conn).unwrap(), "a second upgrade did work");
+        let plan = plan(&s.conn);
+        assert!(plan.contains("(timestamp,message_id)<(?,?)") && !plan.contains("TEMP B-TREE"), "plan: {plan}");
+        let count: i64 = s.conn.query_row("SELECT COUNT(*) FROM channel_messages", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 40);
+        assert_eq!(walk(&s), old_walk, "the two index forms serve different pages");
     }
 }

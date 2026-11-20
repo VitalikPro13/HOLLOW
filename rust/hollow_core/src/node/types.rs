@@ -2152,6 +2152,20 @@ pub(crate) enum HavenMessage {
         /// still lacks. An older responder serves past it, which costs only bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<i64>,
+        /// Serve the NEWEST rows of the stretch `[since + 1, until)` first; watermarks and
+        /// the gap digest are ignored. See `sync_handler::PageShape`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest_first: bool,
+        /// Rows per newest-first page, clamped to 20..=200; ascending pages stay 200.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u16>,
+        /// A row the asker holds: no row below it is wanted from any sender, named or not.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_row: Option<i64>,
+        /// The message id of the row at `until` a newest-first page ended on: the next
+        /// page is the rows strictly below (until, until_mid). Without it, below `until`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_mid: Option<String>,
     },
 
     #[serde(rename = "dm_sync_req")]
@@ -3823,6 +3837,11 @@ pub(crate) enum MessageEnvelope {
         /// every kind of partial holder; see `MessageStore::channel_held_from`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         held_from: Option<i64>,
+        /// Echo of a newest-first ask. Then `has_more` = rows below the page's bottom within
+        /// the stretch, `held_from` rides only the page that reached it, and neither = the
+        /// stretch's start.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest_first: bool,
     },
     /// DM sync batch — carries missed DMs from the sender.
     #[serde(rename = "dm_sync")]

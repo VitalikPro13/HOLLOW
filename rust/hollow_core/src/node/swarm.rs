@@ -7832,71 +7832,12 @@ async fn send_dm_sync_reply(
     }
 }
 
-/// Pack stored DM messages into wire `DmSyncItem`s, joining each message's
-/// reactions and file metadata in two batch queries. Shared by the friend
-/// `DmSyncRequest` responder and the multi-device sibling backfill responder.
+/// Pack stored DM messages into one wire page: see `sync_handler::dm_sync_items`.
 fn build_dm_sync_items(
     store: &crate::storage::MessageStore,
     messages: &[crate::storage::messages::StoredMessage],
 ) -> super::sync_handler::SyncPage<DmSyncItem> {
-    let msg_ids: Vec<String> = messages.iter().filter_map(|m| m.message_id.clone()).collect();
-    let reactions_map = store.load_reactions_for_sync(&msg_ids).unwrap_or_default();
-    let file_ids: Vec<&str> = messages.iter().filter_map(|m| m.file_id.as_deref()).collect();
-    let file_meta_map = store.get_file_metadata_batch(&file_ids).unwrap_or_default();
-
-    let mut budget = super::sync_handler::PreviewBudget::new();
-    let mut items: Vec<DmSyncItem> = Vec::with_capacity(messages.len());
-    let mut truncated = false;
-
-    for m in messages {
-        // Budget spent → END the page (the caller flags `has_more`), never
-        // pack a message without the card it was signed with. See
-        // `sync_handler::SYNC_PREVIEW_BUDGET_BYTES`.
-        if let Some(lp) = &m.link_preview {
-            if !budget.fits(lp, items.len()) {
-                hollow_log!(
-                    "[HOLLOW-SYNC] Preview budget spent after {} DM(s) — cutting the page short (has_more)",
-                    items.len()
-                );
-                truncated = true;
-                break;
-            }
-        }
-        let reactions = m.message_id.as_ref()
-            .and_then(|mid| reactions_map.get(mid))
-            .map(|rs| rs.iter().map(|(e, p, ts, sig, pk)| SyncReactionItem {
-                e: e.clone(), p: p.clone(), ts: *ts, sig: sig.clone(), pk: pk.clone(), dev: None,
-            }).collect())
-            .unwrap_or_default();
-        let file_meta = m.file_id.as_ref().and_then(|fid| {
-            file_meta_map.get(fid.as_str()).map(|f| SyncFileMetaItem::from_stored(f, f.sender_id.clone()))
-        });
-        // Deletion proof rides with the hidden flag (REJECT-ABSENT on apply).
-        let (hidden_at, hidden_sig, hidden_pk) = message_ops::deletion_proof_fields(
-            store, m.hidden_at, m.message_id.as_deref(),
-        );
-        items.push(DmSyncItem {
-            t: m.text.clone(),
-            ts: m.timestamp,
-            mine: m.is_mine,
-            sig: m.signature.clone(),
-            pk: m.public_key.clone(),
-            mid: m.message_id.clone(),
-            edited_at: m.edited_at,
-            reply_to: m.reply_to_mid.clone(),
-            file_id: m.file_id.clone(),
-            file_meta,
-            hidden_at,
-            hidden_sig,
-            hidden_pk,
-            order_us: m.order_us,
-            lp_digest: m.link_preview.as_ref().map(crypto_handler::link_preview_digest),
-            album: m.album_id.clone(),
-            lp: m.link_preview.clone().map(Box::new),
-            reactions,
-        });
-    }
-    super::sync_handler::SyncPage { items, truncated }
+    super::sync_handler::dm_sync_items(store, messages)
 }
 
 /// Act on rosters followed from the store (another process changed them): drop the
@@ -10690,8 +10631,14 @@ async fn handle_incoming_request_inner(
                         db_path, db_passphrase,
                     ).await;
                 }
-                Ok(MessageEnvelope::ChannelSyncBatch { sid, cid, mut messages, total, has_more, held_from, .. }) => {
+                Ok(MessageEnvelope::ChannelSyncBatch { sid, cid, mut messages, total, has_more, held_from, newest_first, .. }) => {
                     hollow_log!("[HOLLOW-SYNC] Received {} sync messages for {cid} in {sid} (total: {total}, has_more: {has_more:?}, held_from: {held_from:?})", messages.len());
+                    // No newest-first ask is ever sent yet, so such a page is one we never asked
+                    // for; landed without its hole it would make us look like a full holder.
+                    if newest_first {
+                        hollow_log!("[HOLLOW-SYNC] Dropped a newest-first page of {cid} from {peer_str}: not asked");
+                        return;
+                    }
                     if !crypto_handler::channel_backfill_allowed_from(server_states.get(&sid), peer_str, &cid) {
                         return;
                     }
@@ -13148,7 +13095,8 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until } => {
+        HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid } => {
+            let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid };
 
             // A current member who may see the channel, and nobody else: the page carries
             // deleted rows with their text, which members keep as evidence. A public
@@ -13160,20 +13108,20 @@ async fn handle_incoming_request_inner(
 
             // The same ask from this peer within 2 s is answered once (parallel sync
             // triggers on its side); the ask for the next page differs and is answered.
-            let ask = super::sync_handler::channel_sync_ask_key(since_timestamp, &sender_timestamps, gap.as_ref(), until);
+            let ask = super::sync_handler::channel_sync_ask_key(since_timestamp, &sender_timestamps, gap.as_ref(), until, &shape);
             let resp_dedup_key = format!("{server_id}:{channel_id}:resp:{peer_str}:{ask:x}");
             if channel_sync_sent.get(&resp_dedup_key).is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
                 return;
             }
             channel_sync_sent.insert(resp_dedup_key, std::time::Instant::now());
 
-            hollow_log!("[HOLLOW-SYNC] ChannelSyncRequest from {peer_str} for {channel_id} in {server_id} since {since_timestamp} (per-sender: {} entries, gap={})", sender_timestamps.len(), gap.is_some());
+            hollow_log!("[HOLLOW-SYNC] ChannelSyncRequest from {peer_str} for {channel_id} in {server_id} since {since_timestamp} (per-sender: {} entries, gap={}, {})", sender_timestamps.len(), gap.is_some(), shape.describe());
 
             if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
                 // Per-sender sync when watermarks were sent, legacy single-timestamp
                 // fallback otherwise — shared with the MLS/Olm responders.
                 if let Ok((envelope, count)) = super::sync_handler::build_channel_sync_batch(
-                    &store, &server_id, &channel_id, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until,
+                    &store, &server_id, &channel_id, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, shape,
                 ) {
                     hollow_log!("[HOLLOW-SYNC] Sending {count} sync messages for {channel_id}");
                     // Over Olm, never MLS: a peer that asked before its Welcome cannot
@@ -13750,8 +13698,9 @@ async fn handle_incoming_request_inner(
                                 );
                             }
 
-                            MessageEnvelope::ChannelSyncBatch { sid, cid, mut messages, total, has_more, held_from, .. } => {
-                                if crypto_handler::channel_backfill_allowed_from(server_states.get(&sid), &sender_master, &cid) {
+                            MessageEnvelope::ChannelSyncBatch { sid, cid, mut messages, total, has_more, held_from, newest_first, .. } => {
+                                // Never asked for yet: see the Olm arm.
+                                if !newest_first && crypto_handler::channel_backfill_allowed_from(server_states.get(&sid), &sender_master, &cid) {
                                     let page_end = if has_more == Some(true) { sync_handler::ChannelPageEnd::of(&messages) } else { None };
                                     crypto_handler::backfill_filter(server_states.get(&sid), &cid, &mut messages);
                                     let landed = match crate::storage::MessageStore::lease(db_path, db_passphrase) {
@@ -15669,78 +15618,14 @@ async fn handle_incoming_request_inner(
                         let Some(below_floor) = super::sync_handler::guest_page_bounded(&store, &server_id, &channel_id, &mut msgs, limit as usize) else {
                             return;
                         };
-                        let msg_ids: Vec<String> = msgs.iter().filter_map(|m| m.message_id.clone()).collect();
-                        let reactions_map = store.load_reactions_for_sync(&msg_ids).unwrap_or_default();
-                        let file_ids: Vec<&str> = msgs.iter().filter_map(|m| m.file_id.as_deref()).collect();
-                        let file_meta_map = store.get_file_metadata_batch(&file_ids).unwrap_or_default();
-                        let mids: Vec<&str> = msg_ids.iter().map(String::as_str).collect();
-                        let proofs = store.channel_post_proofs(&mids);
-
-                        let mut budget = super::sync_handler::PreviewBudget::new();
-                        let mut items: Vec<SyncMessageItem> = Vec::with_capacity(msgs.len());
-                        let mut truncated = false;
-
-                        for m in msgs.iter() {
-                            // Same rule as the member responders: cut the page rather
-                            // than serve a message stripped of the card its signature
-                            // covers. This page walks BACKWARDS, so the tail is the oldest.
-                            if let Some(lp) = &m.link_preview {
-                                if !budget.fits(lp, items.len()) {
-                                    hollow_log!(
-                                        "[HOLLOW-SYNC] Preview budget spent after {} guest item(s) — cutting the page short (has_more)",
-                                        items.len()
-                                    );
-                                    truncated = true;
-                                    break;
-                                }
-                            }
-                            let reactions = m.message_id.as_ref()
-                                .and_then(|mid| reactions_map.get(mid))
-                                .map(|rs| rs.iter().map(|(e, p, ts, sig, pk)| SyncReactionItem {
-                                    e: e.clone(), p: p.clone(), ts: *ts, sig: sig.clone(), pk: pk.clone(), dev: None,
-                                }).collect())
-                                .unwrap_or_default();
-                            let file_meta = m.file_id.as_ref().and_then(|fid| {
-                                file_meta_map.get(fid.as_str()).map(|f| SyncFileMetaItem::from_stored(f, m.sender_id.clone()))
-                            });
-                            // Deletion proof rides with the hidden flag — guests
-                            // verify it item-locally (REJECT-ABSENT, 0.8.4).
-                            let (hidden_at, hidden_sig, hidden_pk) = message_ops::deletion_proof_fields(
-                                &store, m.hidden_at, m.message_id.as_deref(),
-                            );
-                            items.push(SyncMessageItem {
-                                s: m.sender_id.clone(),
-                                t: m.text.clone(),
-                                ts: m.timestamp,
-                                sig: m.signature.clone(),
-                                pk: m.public_key.clone(),
-                                mid: m.message_id.clone(),
-                                edited_at: m.edited_at,
-                                reply_to: m.reply_to_mid.clone(),
-                                file_id: m.file_id.clone(),
-                                file_meta,
-                                hidden_at,
-                                hidden_sig,
-                                hidden_pk,
-                                order_us: m.order_us,
-                                lp_digest: m.link_preview.as_ref().map(crypto_handler::link_preview_digest),
-                                album: m.album_id.clone(),
-                                lp: m.link_preview.clone().map(Box::new),
-                                reactions,
-                                dev: m.message_id.as_ref().and_then(|mid| proofs.get(mid)).cloned().map(Box::new),
-                                hidden_dev: None,
-                                lp_dev: None,
-                            });
-                        }
-                        // A guest cannot judge a post's device: we serve only what our own
-                        // ingest would take (section 13).
-                        super::sync_handler::attach_change_proofs(&store, &mut items);
-                        super::post_proof::filter_page(Some(state), &server_id, &channel_id, &mut items, "served public");
-                        let has_more = truncated || msgs.len() as i32 >= limit || below_floor;
-
+                        let super::sync_handler::SyncPage { mut items, truncated } =
+                            super::sync_handler::guest_page_items(&store, state, &server_id, &channel_id, &msgs);
                         let unique_senders: std::collections::HashSet<&str> = items.iter().map(|m| m.s.as_str()).collect();
                         let own = super::profile_card::own_card(master_keypair, db_path, db_passphrase);
                         let sender_cards = super::profile_card::cards_for_guest(&store, unique_senders, own.as_ref());
+                        // The cards ride the same frame as the page.
+                        let cut = super::sync_handler::fit_guest_page(&mut items, &sender_cards);
+                        let has_more = truncated || cut || msgs.len() as i32 >= limit || below_floor;
 
                         let resp = HavenMessage::PublicChannelSyncResponse {
                             server_id: server_id.clone(),

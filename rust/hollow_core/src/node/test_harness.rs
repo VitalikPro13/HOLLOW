@@ -557,6 +557,7 @@ static CARRIED_LABELS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, supe
 /// tests keep naming, reading and re-sending those frames after they moved inside Olm.
 pub(crate) fn label_carried_frame(frame: &[u8], plaintext: &str) {
     note_sealed_channel_batch(frame, plaintext);
+    t1_history::note_sealed_page(frame, plaintext);
     t14_deny::note_olm(frame, plaintext);
     let Ok(super::types::MessageEnvelope::Carried { msg, .. }) = serde_json::from_str(plaintext) else { return };
     if let super::types::HavenMessage::CrdtOpBroadcast { op_json, .. } = msg.as_ref()
@@ -27919,7 +27920,7 @@ async fn restricted_channel_history_and_files_never_reach_a_non_qualifier() {
         since_timestamp: 0,
         sender_timestamps: HashMap::new(),
         gap: None,
-        partial_ok: false, until: None,
+        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None,
     })
     .unwrap();
     for frame in [retired_probe_resp, req] {
@@ -42138,7 +42139,7 @@ fn signed_channel_batch(
     let path = dir.path().join("batch.db");
     let store = crate::storage::MessageStore::open(path.to_str().unwrap(), "scratch").expect("scratch store");
     plant_signed_channel_row(&store, signer_tag, server_id, channel_id, false, ts, mid, text);
-    super::sync_handler::build_channel_sync_batch(&store, server_id, channel_id, 0, &HashMap::new(), None, false, None)
+    super::sync_handler::build_channel_sync_batch(&store, server_id, channel_id, 0, &HashMap::new(), None, false, None, Default::default())
         .expect("a batch")
         .0
 }
@@ -53035,7 +53036,7 @@ async fn a_channel_backfill_event_reports_a_committed_row() {
     // The joiner loses the rows, and the owner's leaf serves the page again over MLS.
     assert!(reader.prune_channel_messages_in_range(&server_id, 0, i64::MAX).unwrap() > TRAILING as u32, "the joiner drops its rows");
     drain_events(&mut j);
-    let batch = super::sync_handler::build_channel_sync_batch(&o.store(), &server_id, &general, 0, &HashMap::new(), None, false, None)
+    let batch = super::sync_handler::build_channel_sync_batch(&o.store(), &server_id, &general, 0, &HashMap::new(), None, false, None, Default::default())
         .expect("a batch")
         .0;
     let mut hostile = hostile_mls_copy(&o, o_tag, &server_id).await;
@@ -56916,6 +56917,7 @@ async fn g13w3_pages_nobody_asked_for_never_keep_a_channel_ask() {
         has_more: None,
         target: None,
         held_from: None,
+        newest_first: false,
     };
     let before = (g13w3_channel_asks_to(&l, &o.device_id).await, g13w3_channel_asks_to(&l, &k.device_id).await);
     let (mut asked_both, mut lost_first_ask, mut got) = (None, false, false);
@@ -56994,6 +56996,7 @@ async fn g13w3_a_page_nobody_asked_for_is_never_followed() {
         has_more: Some(true),
         target: Some(l_device.clone()),
         held_from: None,
+        newest_first: false,
     };
     for (lane, end) in [("Olm", 7_000_002i64), ("MLS", 8_000_002)] {
         if lane == "Olm" {
@@ -60302,7 +60305,7 @@ async fn w2c_cleared_history_stays_cleared_and_stays_on_other_members() {
         since_timestamp: nth,
         sender_timestamps: HashMap::new(),
         gap: None,
-        partial_ok: false, until: None,
+        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None,
     };
     let answered = async |relay: &MockRelay, j: &mut TestNode, o: &mut TestNode, ask: super::types::HavenMessage, tag: &str| {
         relay.hold_direct(&o.device_id, &j.device_id);
@@ -62331,7 +62334,7 @@ async fn a_non_member_channel_sync_ask_gets_no_deleted_text() {
             since_timestamp,
             sender_timestamps: HashMap::new(),
             gap: None,
-            partial_ok: false, until: None,
+            partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None,
         };
         carry_as(&g, &o, ask).await;
     }
@@ -62721,7 +62724,7 @@ async fn w3ar39_a_cleared_holder_and_a_late_joiner_answer_alike() {
     for (since, marks) in [(-1, HashMap::new()), (0, returner), (0, up_to_date)] {
         for partial_ok in [true, false] {
             let page = |n: &TestNode| {
-                let (env, _) = super::sync_handler::build_channel_sync_batch(&n.store(), &server_id, &general, since, &marks, None, partial_ok, None).unwrap();
+                let (env, _) = super::sync_handler::build_channel_sync_batch(&n.store(), &server_id, &general, since, &marks, None, partial_ok, None, Default::default()).unwrap();
                 serde_json::to_string(&env).unwrap()
             };
             assert_eq!(page(&k), page(&j), "a cleared member and a late joiner answer {marks:?} ({partial_ok}) apart");
@@ -64489,6 +64492,7 @@ async fn w3c1g_a_retired_devices_later_posts_stay_out_of_backfill() {
             has_more: None,
             target: None,
             held_from: None,
+            newest_first: false,
         },
     )
     .await;
@@ -64639,7 +64643,7 @@ async fn w3c1h_an_edit_from_a_removed_device_is_refused_after_the_cut() {
     olm_envelope_as(
         &d2,
         &j,
-        super::types::MessageEnvelope::ChannelSyncBatch { sid: server_id.clone(), cid: general.clone(), messages: page, total: 2, has_more: None, target: None, held_from: None },
+        super::types::MessageEnvelope::ChannelSyncBatch { sid: server_id.clone(), cid: general.clone(), messages: page, total: 2, has_more: None, target: None, held_from: None, newest_first: false },
     )
     .await;
     assert!(wait_until(15, async || text("w3c1h-sib").as_deref() == Some("sibling backfill")).await, "a counted device's edit lands by backfill");
@@ -64979,7 +64983,7 @@ async fn t14c_a_removed_devices_changes_are_refused_after_the_cut() {
     olm_envelope_as(
         &d2,
         &j,
-        super::types::MessageEnvelope::ChannelSyncBatch { sid: server_id.clone(), cid: general.clone(), messages: vec![del, reacted, cardbf], total: 3, has_more: None, target: None, held_from: None },
+        super::types::MessageEnvelope::ChannelSyncBatch { sid: server_id.clone(), cid: general.clone(), messages: vec![del, reacted, cardbf], total: 3, has_more: None, target: None, held_from: None, newest_first: false },
     )
     .await;
     assert!(wait_until(15, async || reactors("t14c-react").contains(&"x4".to_string())).await, "a counted device's reaction lands by backfill");
@@ -71795,5 +71799,344 @@ async fn t0_baseline_history_sync() {
     }
     for n in list("HOLLOW_T0_RETURNS", &[500, 2_000, 10_000]) {
         t0_return_run(1_000, n, max_secs).await;
+    }
+}
+
+// t1-history-sync: the responder half of the newest-first join
+mod t1_history {
+    use super::*;
+    use super::super::types::{HavenMessage, MessageEnvelope};
+
+    /// Whole channel sync pages the nodes sealed into Olm, by ciphertext (test only).
+    static SEALED_PAGES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, MessageEnvelope>>> =
+        std::sync::LazyLock::new(Default::default);
+
+    pub(super) fn note_sealed_page(frame: &[u8], plaintext: &str) {
+        let Ok(env @ MessageEnvelope::ChannelSyncBatch { .. }) = serde_json::from_str::<MessageEnvelope>(plaintext) else { return };
+        if let Ok(HavenMessage::Encrypted { body, .. }) = serde_json::from_slice(super::super::frame_auth::unchecked_body(frame)) {
+            SEALED_PAGES.lock().unwrap_or_else(|p| p.into_inner()).insert(body, env);
+        }
+    }
+
+    /// One newest-first page as the wiretap saw it go from one device to another.
+    #[derive(Debug, Clone)]
+    struct Sent {
+        cid: String,
+        ts: Vec<i64>,
+        mids: Vec<String>,
+        has_more: Option<bool>,
+        held_from: Option<i64>,
+    }
+
+    /// The newest-first pages `from` sealed to `to`, oldest first.
+    fn newest_first_pages(relay: &MockRelay, from: &TestNode, to: &TestNode) -> Vec<Sent> {
+        let pages = SEALED_PAGES.lock().unwrap_or_else(|p| p.into_inner());
+        relay
+            .wiretap()
+            .frames
+            .iter()
+            .filter(|f| f.from == from.device_id && f.to.as_deref() == Some(to.device_id.as_str()))
+            .filter_map(|f| match serde_json::from_slice::<HavenMessage>(&f.body) {
+                Ok(HavenMessage::Encrypted { body, .. }) => pages.get(&body).cloned(),
+                _ => None,
+            })
+            .filter_map(|env| match env {
+                MessageEnvelope::ChannelSyncBatch { cid, messages, has_more, held_from, newest_first: true, .. } => Some(Sent {
+                    cid,
+                    ts: messages.iter().map(|m| m.ts).collect(),
+                    mids: messages.iter().filter_map(|m| m.mid.clone()).collect(),
+                    has_more,
+                    held_from,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn desc_ask(server_id: &str, channel_id: &str, until: Option<i64>, limit: u16) -> HavenMessage {
+        cursor_ask(server_id, channel_id, until, None, limit)
+    }
+
+    /// A newest-first ask below the cursor (`until`, `until_mid`).
+    fn cursor_ask(server_id: &str, channel_id: &str, until: Option<i64>, until_mid: Option<String>, limit: u16) -> HavenMessage {
+        HavenMessage::ChannelSyncRequest {
+            server_id: server_id.to_string(),
+            channel_id: channel_id.to_string(),
+            since_timestamp: -1,
+            sender_timestamps: HashMap::new(),
+            gap: None,
+            partial_ok: true,
+            until,
+            newest_first: true,
+            limit: Some(limit),
+            from_row: None,
+            until_mid,
+        }
+    }
+
+    /// `asker` asks `holder` once and waits for the newest-first page it answers with.
+    async fn ask_page(relay: &MockRelay, asker: &TestNode, holder: &TestNode, ask: HavenMessage, cid: &str) -> Sent {
+        let before = newest_first_pages(relay, holder, asker).len();
+        carry_as(asker, holder, ask).await;
+        assert!(
+            wait_until(20, async || newest_first_pages(relay, holder, asker).len() > before).await,
+            "the holder never answered the newest-first ask",
+        );
+        let page = newest_first_pages(relay, holder, asker).remove(before);
+        assert_eq!(page.cid, cid);
+        page
+    }
+
+    async fn join(node: &mut TestNode, server_id: &str, who: &str) {
+        node.cmd_tx
+            .send(NodeCommand::JoinServer {
+                server_id: server_id.to_string(),
+                twitch_proof_json: None,
+                nsfw_confirmed: false,
+                owner_pin: None,
+                join_key: invite_key(server_id),
+            })
+            .await
+            .unwrap();
+        let joined = wait_event(node, std::time::Duration::from_secs(15), |ev| {
+            matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if sid == server_id)
+        })
+        .await;
+        assert!(joined, "{who} joins the server");
+    }
+
+    fn setup() -> crate::test_tmp::TestDir {
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        global_tmp
+    }
+
+    /// A member's newest-first ask, carried over Olm through the responder's gates, gets
+    /// the channel's newest page first, then the page below it down to the start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn t1h_a_members_descending_ask_gets_the_newest_page() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        relay.start_wiretap();
+        const O_MASTER: u8 = 140;
+        const C_MASTER: u8 = 141;
+        let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
+        let c_master = NativeKeypair::from_secret_bytes(&seed_bytes(C_MASTER)).peer_id();
+        let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&c_master]).await;
+        let mut c = spawn_node_with_friends(&relay, C_MASTER, C_MASTER, &[&o_master]).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        let server_id = create_server_and_wait(&mut o, "Long History").await;
+        let general = general_channel_of(&server_id);
+        join(&mut c, &server_id, "C").await;
+        expect_olm_confirmed(&o, &c, 30).await;
+
+        let t = super::super::types::now_ms() - 10 * 86_400_000;
+        let rows: Vec<(i64, String)> = (0..250).map(|i| (t + i * 10, format!("t1-row-{i:03}"))).collect();
+        plant_signed_channel_rows(&o.store(), O_MASTER, &server_id, &general, &rows);
+
+        let top = ask_page(&relay, &c, &o, desc_ask(&server_id, &general, None, 100), &general).await;
+        assert_eq!(top.ts, (150..250).map(|i| t + i * 10).collect::<Vec<_>>(), "not the newest 100 rows, oldest first");
+        assert_eq!((top.has_more, top.held_from), (Some(true), None));
+        let mut until = (top.ts[0], top.mids.first().cloned());
+        let mut pages = vec![top];
+        loop {
+            let page = ask_page(&relay, &c, &o, cursor_ask(&server_id, &general, Some(until.0), until.1.clone(), 100), &general).await;
+            let last = page.has_more != Some(true);
+            assert_eq!(page.held_from, None, "a full holder vouches for all of it");
+            if let (Some(ts), Some(mid)) = (page.ts.first(), page.mids.first()) {
+                until = (*ts, Some(mid.clone()));
+            }
+            pages.push(page);
+            if last {
+                break;
+            }
+            assert!(pages.len() < 10, "the pages never reached the start");
+        }
+        let planted: std::collections::BTreeSet<String> = rows.iter().map(|(_, m)| m.clone()).collect();
+        let served: std::collections::BTreeSet<String> = pages.iter().flat_map(|p| p.mids.clone()).filter(|m| m.starts_with("t1-row-")).collect();
+        assert_eq!(served, planted, "the pages left a planted row out");
+        assert_eq!(pages.len(), 3, "100 + 100 + the last 50 and the founding rows");
+    }
+
+    /// Newest-first asks for a restricted channel from a member who may not see it, and
+    /// from a stranger with an Olm session, get nothing; the Admin's same ask is answered
+    /// and the member's ask for a channel it sees is too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn t1h_descending_asks_from_a_non_qualifier_or_a_stranger_get_nothing() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        relay.start_wiretap();
+        const O_MASTER: u8 = 142; // owner
+        const B_MASTER: u8 = 143; // plain Member
+        const C_MASTER: u8 = 144; // Admin
+        const X_MASTER: u8 = 145; // the owner's friend, never a member
+        let id = |tag: u8| NativeKeypair::from_secret_bytes(&seed_bytes(tag)).peer_id();
+        let (o_master, b_master, c_master, x_master) = (id(O_MASTER), id(B_MASTER), id(C_MASTER), id(X_MASTER));
+        let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&b_master, &c_master, &x_master]).await;
+        let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&o_master]).await;
+        let mut c = spawn_node_with_friends(&relay, C_MASTER, C_MASTER, &[&o_master]).await;
+        let x = spawn_node_with_friends(&relay, X_MASTER, X_MASTER, &[&o_master]).await;
+        for n in [&b, &c, &x] {
+            expect_dm_pair_ready(&relay, &o, n, 25).await;
+        }
+        let server_id = create_server_and_wait(&mut o, "Vault Server").await;
+        let general = general_channel_of(&server_id);
+        join(&mut b, &server_id, "B").await;
+        join(&mut c, &server_id, "C").await;
+        expect_olm_confirmed(&o, &b, 30).await;
+        expect_olm_confirmed(&o, &c, 30).await;
+        expect_olm_confirmed(&o, &x, 30).await;
+        o.cmd_tx
+            .send(NodeCommand::ChangeRole { server_id: server_id.clone(), peer_id: c_master.clone(), new_role: "admin".to_string() })
+            .await
+            .unwrap();
+        assert!(
+            wait_until(20, async || o.live_role(&server_id, &c_master).await == crate::crdt::operations::MemberRole::Admin).await,
+            "C must be Admin",
+        );
+        let vault = crate::node::new_channel_id(&server_id);
+        o.cmd_tx
+            .send(NodeCommand::CreateChannel {
+                server_id: server_id.clone(),
+                channel_id: vault.clone(),
+                name: "vault".to_string(),
+                category: None,
+                channel_type: "text".to_string(),
+            })
+            .await
+            .unwrap();
+        o.cmd_tx
+            .send(NodeCommand::SetChannelVisibility { server_id: server_id.clone(), channel_id: vault.clone(), visibility: "admin".to_string() })
+            .await
+            .unwrap();
+        assert!(
+            wait_until(20, async || o.live_server_state(&server_id).await.is_some_and(|s| {
+                s.channels.contains_key(&vault) && !s.can_see_channel(&b_master, &vault) && s.can_see_channel(&c_master, &vault)
+            }))
+            .await,
+            "the owner must hold the vault as Admin-only",
+        );
+        let t = super::super::types::now_ms() - 86_400_000;
+        let rows: Vec<(i64, String)> = (0..30).map(|i| (t + i, format!("t1-vault-{i:02}"))).collect();
+        plant_signed_channel_rows(&o.store(), O_MASTER, &server_id, &vault, &rows);
+        plant_signed_channel_rows(&o.store(), O_MASTER, &server_id, &general, &[(t, "t1-general".to_string())]);
+
+        // The Admin's ask proves the owner willing and able, through the same path.
+        let shown = ask_page(&relay, &c, &o, desc_ask(&server_id, &vault, None, 20), &vault).await;
+        assert_eq!(shown.mids.len(), 20);
+        // The plain member is not over-blocked from a channel it sees.
+        let general_page = ask_page(&relay, &b, &o, desc_ask(&server_id, &general, None, 20), &general).await;
+        assert!(general_page.mids.contains(&"t1-general".to_string()));
+
+        for (round, (asker, who)) in [(&b, "a member who may not see the channel"), (&x, "a stranger")].into_iter().enumerate() {
+            carry_as(asker, &o, desc_ask(&server_id, &vault, None, 20)).await;
+            carry_as(asker, &o, desc_ask(&server_id, &vault, Some(t + 25), 200)).await;
+            // The Admin's ask in the same window: the owner was answering all along.
+            // (A different `until` each round, or the responder's de-dup answers it once.)
+            let _ = ask_page(&relay, &c, &o, desc_ask(&server_id, &vault, Some(t + 10 + round as i64), 20), &vault).await;
+            sleep_ms(1_000).await;
+            let leaked: Vec<Sent> = newest_first_pages(&relay, &o, asker).into_iter().filter(|p| p.cid == vault).collect();
+            assert!(leaked.is_empty(), "{who} was served the restricted channel: {leaked:?}");
+            assert!(
+                channel_batch_rows_sent(&relay, &o, asker).iter().all(|m| !m.mid.as_deref().unwrap_or("").starts_with("t1-vault-")),
+                "{who} got a vault row on any page",
+            );
+        }
+    }
+
+    /// A holder whose history of a channel begins later (a hole below X) answers a
+    /// newest-first ask down to X, and only the page that reached it says `held_from: X`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn t1h_a_partial_holder_answers_a_descending_ask_with_held_from() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        relay.start_wiretap();
+        const O_MASTER: u8 = 146;
+        const C_MASTER: u8 = 147;
+        let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
+        let c_master = NativeKeypair::from_secret_bytes(&seed_bytes(C_MASTER)).peer_id();
+        let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&c_master]).await;
+        let mut c = spawn_node_with_friends(&relay, C_MASTER, C_MASTER, &[&o_master]).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        let server_id = create_server_and_wait(&mut o, "Partial Holder").await;
+        let general = general_channel_of(&server_id);
+        join(&mut c, &server_id, "C").await;
+        expect_olm_confirmed(&o, &c, 30).await;
+
+        let t = super::super::types::now_ms() - 10 * 86_400_000;
+        let rows: Vec<(i64, String)> = (0..250).map(|i| (t + i * 10, format!("t1-held-{i:03}"))).collect();
+        let x = t + 500;
+        {
+            let store = o.store();
+            plant_signed_channel_rows(&store, O_MASTER, &server_id, &general, &rows);
+            store
+                .conn_for_test()
+                .execute(
+                    "INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES (?1, ?2, ?3, 0)",
+                    rusqlite::params![server_id, general, x],
+                )
+                .unwrap();
+            assert_eq!(store.channel_held_from(&server_id, &general), Some(x), "precondition: the holder vouches from X");
+        }
+        let top = ask_page(&relay, &c, &o, desc_ask(&server_id, &general, None, 100), &general).await;
+        assert_eq!((top.ts.len(), top.has_more, top.held_from), (100, Some(true), None), "held_from on a page with more below");
+        let bottom = ask_page(&relay, &c, &o, desc_ask(&server_id, &general, Some(top.ts[0]), 100), &general).await;
+        assert_eq!(bottom.has_more, None);
+        assert_eq!(bottom.held_from, Some(x), "the page reaching X must say where the holder vouches from");
+        assert!(bottom.ts.iter().all(|ts| *ts >= x), "a row below X was served");
+        assert_eq!(top.ts.len() + bottom.ts.len(), 200, "every row from X on, once");
+        let below = ask_page(&relay, &c, &o, desc_ask(&server_id, &general, Some(x), 100), &general).await;
+        assert_eq!((below.ts.len(), below.has_more, below.held_from), (0, None, Some(x)), "a stretch wholly below X");
+    }
+
+    /// A crowded millisecond (more rows than a page) walks down through Olm, the swarm
+    /// arm and the responder by each page's (timestamp, message id) cursor: every row
+    /// once, and the history below it is reached.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn t1h_a_crowded_millisecond_walks_down_by_its_cursor() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        relay.start_wiretap();
+        const O_MASTER: u8 = 148;
+        const C_MASTER: u8 = 149;
+        let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
+        let c_master = NativeKeypair::from_secret_bytes(&seed_bytes(C_MASTER)).peer_id();
+        let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&c_master]).await;
+        let mut c = spawn_node_with_friends(&relay, C_MASTER, C_MASTER, &[&o_master]).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        let server_id = create_server_and_wait(&mut o, "Crowded").await;
+        let general = general_channel_of(&server_id);
+        join(&mut c, &server_id, "C").await;
+        expect_olm_confirmed(&o, &c, 30).await;
+
+        let t = super::super::types::now_ms() - 10 * 86_400_000;
+        let mut rows: Vec<(i64, String)> = (0..5).map(|i| (t + i, format!("t1h-old-{i}"))).collect();
+        rows.extend((0..230).map(|i| (t + 100, format!("t1h-crowd-{i:03}"))));
+        rows.extend((0..5).map(|i| (t + 200 + i, format!("t1h-new-{i}"))));
+        plant_signed_channel_rows(&o.store(), O_MASTER, &server_id, &general, &rows);
+
+        let mut cursor: (Option<i64>, Option<String>) = (None, None);
+        let mut served: Vec<String> = Vec::new();
+        for _ in 0..10 {
+            let page = ask_page(&relay, &c, &o, cursor_ask(&server_id, &general, cursor.0, cursor.1.clone(), 100), &general).await;
+            served.extend(page.mids.iter().rev().cloned());
+            if page.has_more != Some(true) {
+                break;
+            }
+            cursor = (page.ts.first().copied(), page.mids.first().cloned());
+        }
+        let planted: Vec<String> = served.iter().filter(|m| m.starts_with("t1h-")).cloned().collect();
+        let unique: std::collections::BTreeSet<&String> = planted.iter().collect();
+        assert_eq!(unique.len(), planted.len(), "a row came twice");
+        assert_eq!(planted.len(), rows.len(), "the walk left a planted row out");
+        assert_eq!(planted.last().map(String::as_str), Some("t1h-old-0"), "the history below the crowd was never reached");
     }
 }

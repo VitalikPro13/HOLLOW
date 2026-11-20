@@ -637,13 +637,151 @@ fn preview_wire_cost(lp: &LinkPreviewRef) -> usize {
         + lp.site_name.len()
 }
 
+/// JSON one sync page may carry. An Olm answer travels as base64 (4/3), so this is a
+/// 32 MiB frame: half the relay's 64 MiB `maxPayloadLength`, with room for the Olm,
+/// carry and seal wrappers (a few hundred bytes) many times over. Only planted heavy
+/// rows reach it: an honest page of 200 posts is ~100 KiB, of cards ~12 MiB.
+pub(crate) const SYNC_PAGE_WIRE_BYTES: usize = 24 * 1024 * 1024;
+
+/// What a page's envelope adds around its items (ids, counts, flags).
+const PAGE_ENVELOPE_SLACK: usize = 4 * 1024;
+
+/// Serialized length of `value`, counted without building the string.
+fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
+/// An item of a sync page: the reactions are the one part that may be left behind.
+pub(crate) trait PageItem: serde::Serialize {
+    fn reactions_mut(&mut self) -> &mut Vec<SyncReactionItem>;
+}
+
+impl PageItem for SyncMessageItem {
+    fn reactions_mut(&mut self) -> &mut Vec<SyncReactionItem> {
+        &mut self.reactions
+    }
+}
+
+impl PageItem for DmSyncItem {
+    fn reactions_mut(&mut self) -> &mut Vec<SyncReactionItem> {
+        &mut self.reactions
+    }
+}
+
+/// Cut a packed page (items in wire order) to `budget` bytes of JSON, keeping the end
+/// the page's next ask does not reach again: the oldest items, or the newest when
+/// `keep_newest`. The kept end's first item always rides, so every page moves its walk
+/// on; when that one item alone passes the budget its reactions are cut to fit (every
+/// row reached the store under the body and card caps, so only reactions grow a row
+/// that far). True when an item was left out.
+pub(crate) fn fit_page<T: PageItem>(items: &mut Vec<T>, budget: usize, keep_newest: bool) -> bool {
+    let n = items.len();
+    let mut used = PAGE_ENVELOPE_SLACK;
+    let mut kept = 0;
+    while kept < n {
+        let i = if keep_newest { n - 1 - kept } else { kept };
+        let len = json_len(&items[i]) + 1;
+        if used + len > budget {
+            if kept == 0 {
+                trim_reactions(&mut items[i], budget.saturating_sub(used));
+                kept = 1;
+            }
+            break;
+        }
+        used += len;
+        kept += 1;
+    }
+    if kept == n {
+        return false;
+    }
+    hollow_log!("[HOLLOW-SYNC] Page past {budget} bytes after {kept} of {n} item(s): cutting it short (has_more)");
+    if keep_newest {
+        items.drain(..n - kept);
+    } else {
+        items.truncate(kept);
+    }
+    true
+}
+
+/// Keep the reactions (stored order) that fit `room` bytes with the rest of the item.
+fn trim_reactions<T: PageItem>(item: &mut T, room: usize) {
+    let reactions = std::mem::take(item.reactions_mut());
+    let total = reactions.len();
+    let mut used = json_len(&*item) + 16;
+    for r in reactions {
+        let len = json_len(&r) + 1;
+        if used + len > room {
+            break;
+        }
+        used += len;
+        item.reactions_mut().push(r);
+    }
+    hollow_log!("[HOLLOW-SYNC] A lone item passed the page budget: {} of {total} reaction(s) ride", item.reactions_mut().len());
+}
+
+/// Which rows of a page (oldest first) the preview budget lets through, and whether it
+/// cut any: spent from the oldest row, or from the newest when `keep_newest`, keeping
+/// that end.
+fn preview_cut(
+    messages: &[crate::storage::messages::StoredChannelMessage],
+    keep_newest: bool,
+) -> (std::ops::Range<usize>, bool) {
+    let n = messages.len();
+    let mut budget = PreviewBudget::new();
+    let order: Box<dyn Iterator<Item = usize>> = if keep_newest { Box::new((0..n).rev()) } else { Box::new(0..n) };
+    for (packed, i) in order.enumerate() {
+        let Some(lp) = &messages[i].link_preview else { continue };
+        if budget.fits(lp, packed) {
+            continue;
+        }
+        hollow_log!("[HOLLOW-SYNC] Preview budget spent after {packed} item(s) — cutting the page short (has_more)");
+        return (if keep_newest { i + 1..n } else { 0..i }, true);
+    }
+    (0..n, false)
+}
+
 /// Pack stored channel messages into wire `SyncMessageItem`s, joining in each
-/// message's reactions and file metadata via two batch queries. The channel twin
-/// of `build_dm_sync_items`, shared by every channel-sync responder.
+/// message's reactions and file metadata via two batch queries, and cut the page to
+/// its preview and wire budgets. Shared by every channel-sync responder.
 pub(crate) fn channel_sync_items(
     store: &crate::storage::MessageStore,
     messages: &[crate::storage::messages::StoredChannelMessage],
 ) -> SyncPage<SyncMessageItem> {
+    channel_page_items(store, messages, false)
+}
+
+/// [`channel_sync_items`], keeping the newest rows when `keep_newest` (a page whose next
+/// ask is below it).
+fn channel_page_items(
+    store: &crate::storage::MessageStore,
+    messages: &[crate::storage::messages::StoredChannelMessage],
+    keep_newest: bool,
+) -> SyncPage<SyncMessageItem> {
+    let (kept, preview_cut_short) = preview_cut(messages, keep_newest);
+    let messages = &messages[kept];
+    let mut items = channel_items(store, messages);
+    let truncated = fit_page(&mut items, SYNC_PAGE_WIRE_BYTES, keep_newest) || preview_cut_short;
+    SyncPage { items, truncated }
+}
+
+/// Wire items for stored channel rows, every one of them, with their reactions, file
+/// metadata and proofs.
+pub(crate) fn channel_items(
+    store: &crate::storage::MessageStore,
+    messages: &[crate::storage::messages::StoredChannelMessage],
+) -> Vec<SyncMessageItem> {
     let msg_ids: Vec<String> = messages.iter().filter_map(|m| m.message_id.clone()).collect();
     let reactions_map = store.load_reactions_for_sync(&msg_ids).unwrap_or_default();
     let file_ids: Vec<&str> = messages.iter().filter_map(|m| m.file_id.as_deref()).collect();
@@ -651,23 +789,10 @@ pub(crate) fn channel_sync_items(
     let mids: Vec<&str> = msg_ids.iter().map(String::as_str).collect();
     let proofs = store.channel_post_proofs(&mids);
 
-    let mut budget = PreviewBudget::new();
+    // The page is cut where a card no longer fits, never packed with the card dropped
+    // (see the budget note above).
     let mut items: Vec<SyncMessageItem> = Vec::with_capacity(messages.len());
-    let mut truncated = false;
-
     for m in messages {
-        // Cut the page here when this message's card no longer fits — never
-        // pack the message and drop its card (see the budget note above).
-        if let Some(lp) = &m.link_preview {
-            if !budget.fits(lp, items.len()) {
-                hollow_log!(
-                    "[HOLLOW-SYNC] Preview budget spent after {} item(s) — cutting the page short (has_more)",
-                    items.len()
-                );
-                truncated = true;
-                break;
-            }
-        }
         let reactions = m.message_id.as_ref()
             .and_then(|mid| reactions_map.get(mid))
             .map(|rs| rs.iter().map(|(e, p, ts, sig, pk)| SyncReactionItem {
@@ -707,7 +832,145 @@ pub(crate) fn channel_sync_items(
         });
     }
     attach_change_proofs(store, &mut items);
+    items
+}
+
+/// Pack stored DM messages into wire `DmSyncItem`s, joining each message's
+/// reactions and file metadata in two batch queries, and cut the page to its preview
+/// and wire budgets (oldest kept: every DM page's next ask starts at its end). Shared by
+/// the friend `DmSyncRequest` responder, its gap re-serve and the sibling backfill.
+pub(crate) fn dm_sync_items(
+    store: &crate::storage::MessageStore,
+    messages: &[crate::storage::messages::StoredMessage],
+) -> SyncPage<DmSyncItem> {
+    let msg_ids: Vec<String> = messages.iter().filter_map(|m| m.message_id.clone()).collect();
+    let reactions_map = store.load_reactions_for_sync(&msg_ids).unwrap_or_default();
+    let file_ids: Vec<&str> = messages.iter().filter_map(|m| m.file_id.as_deref()).collect();
+    let file_meta_map = store.get_file_metadata_batch(&file_ids).unwrap_or_default();
+
+    let mut budget = PreviewBudget::new();
+    let mut items: Vec<DmSyncItem> = Vec::with_capacity(messages.len());
+    let mut truncated = false;
+
+    for m in messages {
+        // Budget spent → END the page (the caller flags `has_more`), never
+        // pack a message without the card it was signed with. See
+        // `SYNC_PREVIEW_BUDGET_BYTES`.
+        if let Some(lp) = &m.link_preview
+            && !budget.fits(lp, items.len())
+        {
+            hollow_log!(
+                "[HOLLOW-SYNC] Preview budget spent after {} DM(s) — cutting the page short (has_more)",
+                items.len()
+            );
+            truncated = true;
+            break;
+        }
+        let reactions = m.message_id.as_ref()
+            .and_then(|mid| reactions_map.get(mid))
+            .map(|rs| rs.iter().map(|(e, p, ts, sig, pk)| SyncReactionItem {
+                e: e.clone(), p: p.clone(), ts: *ts, sig: sig.clone(), pk: pk.clone(), dev: None,
+            }).collect())
+            .unwrap_or_default();
+        let file_meta = m.file_id.as_ref().and_then(|fid| {
+            file_meta_map.get(fid.as_str()).map(|f| SyncFileMetaItem::from_stored(f, f.sender_id.clone()))
+        });
+        // Deletion proof rides with the hidden flag (REJECT-ABSENT on apply).
+        let (hidden_at, hidden_sig, hidden_pk) = super::message_ops::deletion_proof_fields(
+            store, m.hidden_at, m.message_id.as_deref(),
+        );
+        items.push(DmSyncItem {
+            t: m.text.clone(),
+            ts: m.timestamp,
+            mine: m.is_mine,
+            sig: m.signature.clone(),
+            pk: m.public_key.clone(),
+            mid: m.message_id.clone(),
+            edited_at: m.edited_at,
+            reply_to: m.reply_to_mid.clone(),
+            file_id: m.file_id.clone(),
+            file_meta,
+            hidden_at,
+            hidden_sig,
+            hidden_pk,
+            order_us: m.order_us,
+            lp_digest: m.link_preview.as_ref().map(super::crypto_handler::link_preview_digest),
+            album: m.album_id.clone(),
+            lp: m.link_preview.clone().map(Box::new),
+            reactions,
+        });
+    }
+    let truncated = fit_page(&mut items, SYNC_PAGE_WIRE_BYTES, false) || truncated;
     SyncPage { items, truncated }
+}
+
+/// A guest's page of a public channel (rows oldest first, as read): preview and wire
+/// budgets spent from the NEWEST row, as the guest walks down from the page's oldest;
+/// only what our own ingest would take (section 13).
+pub(crate) fn guest_page_items(
+    store: &crate::storage::MessageStore,
+    state: &ServerState,
+    sid: &str,
+    cid: &str,
+    msgs: &[crate::storage::messages::StoredChannelMessage],
+) -> SyncPage<SyncMessageItem> {
+    let (kept, preview_cut_short) = preview_cut(msgs, true);
+    let msgs = &msgs[kept];
+    let msg_ids: Vec<String> = msgs.iter().filter_map(|m| m.message_id.clone()).collect();
+    let reactions_map = store.load_reactions_for_sync(&msg_ids).unwrap_or_default();
+    let file_ids: Vec<&str> = msgs.iter().filter_map(|m| m.file_id.as_deref()).collect();
+    let file_meta_map = store.get_file_metadata_batch(&file_ids).unwrap_or_default();
+    let mids: Vec<&str> = msg_ids.iter().map(String::as_str).collect();
+    let proofs = store.channel_post_proofs(&mids);
+    let mut items: Vec<SyncMessageItem> = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        let reactions = m.message_id.as_ref()
+            .and_then(|mid| reactions_map.get(mid))
+            .map(|rs| rs.iter().map(|(e, p, ts, sig, pk)| SyncReactionItem {
+                e: e.clone(), p: p.clone(), ts: *ts, sig: sig.clone(), pk: pk.clone(), dev: None,
+            }).collect())
+            .unwrap_or_default();
+        let file_meta = m.file_id.as_ref().and_then(|fid| {
+            file_meta_map.get(fid.as_str()).map(|f| SyncFileMetaItem::from_stored(f, m.sender_id.clone()))
+        });
+        // Deletion proof rides with the hidden flag: guests verify it item-locally
+        // (REJECT-ABSENT, 0.8.4).
+        let (hidden_at, hidden_sig, hidden_pk) = super::message_ops::deletion_proof_fields(
+            store, m.hidden_at, m.message_id.as_deref(),
+        );
+        items.push(SyncMessageItem {
+            s: m.sender_id.clone(),
+            t: m.text.clone(),
+            ts: m.timestamp,
+            sig: m.signature.clone(),
+            pk: m.public_key.clone(),
+            mid: m.message_id.clone(),
+            edited_at: m.edited_at,
+            reply_to: m.reply_to_mid.clone(),
+            file_id: m.file_id.clone(),
+            file_meta,
+            hidden_at,
+            hidden_sig,
+            hidden_pk,
+            order_us: m.order_us,
+            lp_digest: m.link_preview.as_ref().map(super::crypto_handler::link_preview_digest),
+            album: m.album_id.clone(),
+            lp: m.link_preview.clone().map(Box::new),
+            reactions,
+            dev: m.message_id.as_ref().and_then(|mid| proofs.get(mid)).cloned().map(Box::new),
+            hidden_dev: None,
+            lp_dev: None,
+        });
+    }
+    attach_change_proofs(store, &mut items);
+    super::post_proof::filter_page(Some(state), sid, cid, &mut items, "served public");
+    let truncated = fit_page(&mut items, SYNC_PAGE_WIRE_BYTES, true) || preview_cut_short;
+    SyncPage { items, truncated }
+}
+
+/// Cut a guest page so it fits one frame with the sender cards riding it.
+pub(crate) fn fit_guest_page<C: serde::Serialize>(items: &mut Vec<SyncMessageItem>, cards: &C) -> bool {
+    fit_page(items, SYNC_PAGE_WIRE_BYTES.saturating_sub(json_len(cards)), true)
 }
 
 /// Serve each change riding a page with the device proof its row keeps.
@@ -752,6 +1015,10 @@ pub(crate) fn channel_sync_request(
         gap: if with_gap { store.channel_gap_anchor(server_id, channel_id) } else { None },
         partial_ok: true,
         until: None,
+        newest_first: false,
+        limit: None,
+        from_row: None,
+        until_mid: None,
     }
 }
 
@@ -773,6 +1040,10 @@ pub(crate) fn channel_hole_request(
         gap: None,
         partial_ok: true,
         until: (hole.below != i64::MAX).then_some(hole.below),
+        newest_first: false,
+        limit: None,
+        from_row: None,
+        until_mid: None,
     })
 }
 
@@ -849,25 +1120,83 @@ pub(crate) fn channel_next_page_request(
         gap: None,
         partial_ok: true,
         until,
+        newest_first: false,
+        limit: None,
+        from_row: None,
+        until_mid: None,
+    }
+}
+
+/// Rows in one channel sync page; a newest-first ask may ask for fewer.
+pub(crate) const CHANNEL_PAGE_ROWS: usize = 200;
+
+/// The fewest rows a newest-first ask is served per page.
+const NEWEST_FIRST_MIN_ROWS: usize = 20;
+
+/// How a channel sync ask wants its page cut: oldest first from its watermarks (the
+/// default, every catch-up), or the newest rows of its stretch first, below the cursor
+/// (`until`, `until_mid`) when it names one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PageShape {
+    pub(crate) newest_first: bool,
+    pub(crate) limit: Option<u16>,
+    pub(crate) from_row: Option<i64>,
+    pub(crate) until_mid: Option<String>,
+}
+
+impl PageShape {
+    /// Rows per page: a newest-first ask's limit, clamped; ascending pages stay at
+    /// [`CHANNEL_PAGE_ROWS`], whose inclusive watermarks need the full page to move on.
+    pub(crate) fn rows(&self) -> usize {
+        match (self.newest_first, self.limit) {
+            (true, Some(limit)) => usize::from(limit).clamp(NEWEST_FIRST_MIN_ROWS, CHANNEL_PAGE_ROWS),
+            _ => CHANNEL_PAGE_ROWS,
+        }
+    }
+
+    /// The first row a newest-first ask wants: past `since`, at or past `from_row`.
+    fn asked_from(&self, since: i64) -> i64 {
+        since.saturating_add(1).max(self.from_row.unwrap_or(i64::MIN))
+    }
+
+    /// A cursor id names a row only in a message id's shape; empty is the lowest id.
+    fn cursor_well_formed(&self) -> bool {
+        self.until_mid.as_deref().is_none_or(|m| m.is_empty() || super::crypto_handler::is_signed_id_shape(m))
+    }
+
+    /// For the swarm's log line: the shape without the peer's cursor string.
+    pub(crate) fn describe(&self) -> String {
+        format!("newest_first={} limit={:?} from_row={:?} cursor_id={}", self.newest_first, self.limit, self.from_row, self.until_mid.is_some())
     }
 }
 
 /// What tells two channel sync asks apart for the responder's de-dup: a repeat of one
-/// ask is answered once, the ask for the next page is answered too.
+/// ask is answered once, the ask for the next page is answered too. Only what shapes
+/// the page counts, so equivalent asks share a key.
 pub(crate) fn channel_sync_ask_key(
     since_timestamp: i64,
     sender_timestamps: &HashMap<String, i64>,
     gap: Option<&GapDigest>,
     until: Option<i64>,
+    shape: &PageShape,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if shape.newest_first {
+        "newest_first".hash(&mut hasher);
+        shape.asked_from(since_timestamp).hash(&mut hasher);
+        until.hash(&mut hasher);
+        until.and(shape.until_mid.as_deref()).hash(&mut hasher);
+        shape.rows().hash(&mut hasher);
+        return hasher.finish();
+    }
     let mut senders: Vec<(&String, &i64)> = sender_timestamps.iter().collect();
     senders.sort();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
     since_timestamp.hash(&mut hasher);
     senders.hash(&mut hasher);
     serde_json::to_string(&gap).unwrap_or_default().hash(&mut hasher);
     until.hash(&mut hasher);
+    shape.from_row.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -985,7 +1314,22 @@ pub(crate) fn build_channel_sync_batch(
     gap: Option<&GapDigest>,
     partial_ok: bool,
     until: Option<i64>,
+    shape: PageShape,
 ) -> Result<(MessageEnvelope, usize), String> {
+    if shape.newest_first {
+        return newest_first_page(store, sid, cid, since_timestamp, until, &shape);
+    }
+    // A row the asker holds: nothing below it is served, to a sender it names or not.
+    let bounded;
+    let (since_timestamp, sender_timestamps, gap) = match shape.from_row {
+        None => (since_timestamp, sender_timestamps, gap.cloned()),
+        Some(row) => {
+            bounded = store.channel_marks_from(sid, cid, row, since_timestamp, sender_timestamps)?;
+            let gap = gap.filter(|g| g.until > row).map(|g| GapDigest { from: g.from.max(row), ..g.clone() });
+            (since_timestamp.max(row.saturating_sub(1)), &bounded, gap)
+        }
+    };
+    let gap = gap.as_ref();
     let served = match store.channel_held_from(sid, cid) {
         None => Served { since: since_timestamp, marks: std::borrow::Cow::Borrowed(sender_timestamps), gap: gap.cloned(), held_from: None, bounded: false },
         Some(held) => {
@@ -1001,6 +1345,7 @@ pub(crate) fn build_channel_sync_batch(
                     has_more: Some(true),
                     target: None,
                     held_from: None,
+                    newest_first: false,
                 };
                 return Ok((below, 0));
             }
@@ -1083,6 +1428,48 @@ pub(crate) fn build_channel_sync_batch(
         has_more,
         target: None,
         held_from: served.held_from,
+        newest_first: false,
+    }, count))
+}
+
+/// The newest rows of the stretch `[max(since + 1, from_row), until)` a newest-first ask
+/// names, strictly below its cursor (`until`, `until_mid`), from where this holder vouches
+/// (`channel_held_from`), oldest first inside the page; hidden rows ride as on every
+/// member page (HOL-SEC-194). The next page asks below this one's first item, so a page
+/// may end at any row. `held_from` rides only the page that reached it, so "more below",
+/// "ask another holder below X" and "the stretch starts here" never meet on one page.
+fn newest_first_page(
+    store: &crate::storage::MessageStore,
+    sid: &str,
+    cid: &str,
+    since: i64,
+    until: Option<i64>,
+    shape: &PageShape,
+) -> Result<(MessageEnvelope, usize), String> {
+    if !shape.cursor_well_formed() {
+        return Err("a newest-first cursor that names no message id".to_string());
+    }
+    let asked_from = shape.asked_from(since);
+    let held = store.channel_held_from(sid, cid);
+    let floor = held.map_or(asked_from, |x| asked_from.max(x));
+    let below = until.map(|ts| (ts, shape.until_mid.as_deref()));
+    // The text and card a row carries never serialize smaller, so the read stops no
+    // earlier than the wire cut would.
+    let read_cost = |m: &crate::storage::messages::StoredChannelMessage| m.text.len() + m.link_preview.as_ref().map_or(0, preview_wire_cost);
+    let page = store.channel_page_before(sid, cid, floor, below, shape.rows(), SYNC_PAGE_WIRE_BYTES, &read_cost)?;
+    let SyncPage { items, truncated } = channel_page_items(store, &page.rows, true);
+    let more = truncated || page.more_below;
+    let count = items.len();
+    Ok((MessageEnvelope::ChannelSyncBatch {
+        sid: sid.to_string(),
+        cid: cid.to_string(),
+        messages: items,
+        // Only this page: a count of the stretch would cost more the deeper it reaches.
+        total: count as u32,
+        has_more: more.then_some(true),
+        target: None,
+        held_from: held.filter(|x| !more && asked_from < *x),
+        newest_first: true,
     }, count))
 }
 
@@ -5260,10 +5647,10 @@ mod tests {
         let same = HashMap::from([("b".to_string(), 2), ("a".to_string(), 1)]);
         let next = HashMap::from([("a".to_string(), 5), ("b".to_string(), 5)]);
         let gap = GapDigest { from: 1, until: 2, days: Vec::new() };
-        assert_eq!(channel_sync_ask_key(0, &first, None, None), channel_sync_ask_key(0, &same, None, None));
-        assert_ne!(channel_sync_ask_key(0, &first, None, None), channel_sync_ask_key(0, &next, None, None));
-        assert_ne!(channel_sync_ask_key(0, &first, None, None), channel_sync_ask_key(0, &first, Some(&gap), None));
-        assert_ne!(channel_sync_ask_key(0, &first, None, None), channel_sync_ask_key(1, &first, None, None));
+        assert_eq!(channel_sync_ask_key(0, &first, None, None, &PageShape::default()), channel_sync_ask_key(0, &same, None, None, &PageShape::default()));
+        assert_ne!(channel_sync_ask_key(0, &first, None, None, &PageShape::default()), channel_sync_ask_key(0, &next, None, None, &PageShape::default()));
+        assert_ne!(channel_sync_ask_key(0, &first, None, None, &PageShape::default()), channel_sync_ask_key(0, &first, Some(&gap), None, &PageShape::default()));
+        assert_ne!(channel_sync_ask_key(0, &first, None, None, &PageShape::default()), channel_sync_ask_key(1, &first, None, None, &PageShape::default()));
     }
 
     #[test]
@@ -5289,7 +5676,7 @@ mod tests {
             assert_eq!(has_more, Some(true));
             messages.into_iter().filter_map(|m| m.mid).collect()
         };
-        let (page, _) = build_channel_sync_batch(&store, "srv", "ch", 0, &watermarks, Some(&theirs), false, None).unwrap();
+        let (page, _) = build_channel_sync_batch(&store, "srv", "ch", 0, &watermarks, Some(&theirs), false, None, Default::default()).unwrap();
         let page = mids(page);
         assert!(page.contains(&"before-end".to_string()), "a gap row inside the page stays");
         assert!(!page.contains(&"past-end".to_string()), "a gap row past the page's end waits for the next page");
@@ -5306,7 +5693,7 @@ mod tests {
             channel_row(&store, if i % 3 == 0 { "a" } else { "b" }, 1_000 + i, &format!("r{i}"));
         }
         let batch = |since: i64, wm: &HashMap<String, i64>| {
-            let (env, _) = build_channel_sync_batch(&store, "srv", "ch", since, wm, None, false, None).unwrap();
+            let (env, _) = build_channel_sync_batch(&store, "srv", "ch", since, wm, None, false, None, Default::default()).unwrap();
             let MessageEnvelope::ChannelSyncBatch { messages, total, has_more, .. } = env else { panic!("a batch") };
             (messages.len(), total, has_more, messages.iter().map(|m| m.ts).max().unwrap_or(0))
         };
@@ -5492,7 +5879,7 @@ mod w3_gp1 {
         }
         holder.set_channel_message_hidden("old-gone", 11 * DAY).unwrap();
         let HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, .. } = channel_sync_request(&asker, "srv", "ch", true) else { panic!("an ask") };
-        let (env, _) = build_channel_sync_batch(&holder, "srv", "ch", since_timestamp, &sender_timestamps, gap.as_ref(), false, None).unwrap();
+        let (env, _) = build_channel_sync_batch(&holder, "srv", "ch", since_timestamp, &sender_timestamps, gap.as_ref(), false, None, Default::default()).unwrap();
         let MessageEnvelope::ChannelSyncBatch { messages, .. } = env else { panic!("a batch") };
         assert!(
             messages.iter().any(|m| m.mid.as_deref() == Some("old-gone") && m.t == "t-old-gone" && m.hidden_at.is_some()),
@@ -5548,7 +5935,7 @@ mod w3_ar39 {
     }
 
     fn joiner_page(holder: &MessageStore, partial_ok: bool) -> MessageEnvelope {
-        build_channel_sync_batch(holder, "srv", "ch", -1, &HashMap::new(), None, partial_ok, None).unwrap().0
+        build_channel_sync_batch(holder, "srv", "ch", -1, &HashMap::new(), None, partial_ok, None, Default::default()).unwrap().0
     }
 
     fn holders(device: &str) -> Vec<Holder> {
@@ -5560,7 +5947,7 @@ mod w3_ar39 {
         let asked = asks.start("srv", "ch", &holders(device), std::time::Instant::now()).expect("an ask");
         assert_eq!(asked, device);
         let HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, partial_ok, until, .. } = channel_sync_request(asker, "srv", "ch", true) else { panic!() };
-        let (env, _) = build_channel_sync_batch(holder, "srv", "ch", since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until).unwrap();
+        let (env, _) = build_channel_sync_batch(holder, "srv", "ch", since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, Default::default()).unwrap();
         let MessageEnvelope::ChannelSyncBatch { messages, has_more, held_from, .. } = env else { panic!() };
         let end = if has_more == Some(true) { ChannelPageEnd::of(&messages) } else { None };
         (land_channel_page(asker, asks, "srv", "ch", device, true, &messages, has_more, held_from, end, "us"), held_from)
@@ -5677,7 +6064,7 @@ mod w3_ar39 {
         assert_eq!(moved, vec![("srv".into(), "ch".into(), "o2".into(), Kind::Hole)], "the hole goes to the holder not short of it");
         let ask = channel_hole_request(&j, "srv", "ch").unwrap();
         let HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, partial_ok, until, .. } = ask else { panic!() };
-        let (env, _) = build_channel_sync_batch(&o2, "srv", "ch", since_timestamp, &sender_timestamps, None, partial_ok, until).unwrap();
+        let (env, _) = build_channel_sync_batch(&o2, "srv", "ch", since_timestamp, &sender_timestamps, None, partial_ok, until, Default::default()).unwrap();
         let MessageEnvelope::ChannelSyncBatch { messages, has_more, held_from, .. } = env else { panic!() };
         let landed = land_channel_page(&j, &mut asks, "srv", "ch", "o2", true, &messages, has_more, held_from, None, "us");
         assert!(!landed.heard.filled);
@@ -5693,7 +6080,7 @@ mod w3_ar39 {
 
     fn catch_up_page(asker: &MessageStore, holder: &MessageStore) -> MessageEnvelope {
         let HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, partial_ok, until, .. } = channel_sync_request(asker, "srv", "ch", true) else { panic!() };
-        build_channel_sync_batch(holder, "srv", "ch", since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until).unwrap().0
+        build_channel_sync_batch(holder, "srv", "ch", since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, Default::default()).unwrap().0
     }
 
     /// A device that cleared a channel and was away takes the posts made after its clear
@@ -5916,5 +6303,665 @@ mod roster_ask_tests {
             assert_eq!(server_id, &sid);
             assert_eq!(x.as_ref().map(|x| x.rosters_wanted.clone()), Some(vec![member.clone()]));
         }
+    }
+}
+
+// t1-history-sync
+#[cfg(test)]
+mod t1 {
+    use super::*;
+    use crate::storage::MessageStore;
+
+    const T: i64 = 1_000_000_000_000;
+    /// The relay's maxPayloadLength; an Olm answer is base64 of the JSON.
+    const RELAY_FRAME: usize = 64 * 1024 * 1024;
+
+    fn open() -> MessageStore {
+        MessageStore::open(":memory:", &"ab".repeat(32)).unwrap()
+    }
+
+    fn post(store: &MessageStore, sender: &str, mid: &str, ts: i64) {
+        store.insert_channel_message("srv", "ch", sender, mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None).unwrap();
+    }
+
+    fn post_text(store: &MessageStore, mid: &str, text: &str, ts: i64) {
+        store.insert_channel_message("srv", "ch", "al", text, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None).unwrap();
+    }
+
+    fn desc(limit: Option<u16>) -> PageShape {
+        PageShape { newest_first: true, limit, ..PageShape::default() }
+    }
+
+    struct Got {
+        ts: Vec<i64>,
+        mids: Vec<String>,
+        has_more: Option<bool>,
+        held_from: Option<i64>,
+        newest_first: bool,
+        total: u32,
+        wire: usize,
+    }
+
+    impl Got {
+        /// The cursor of the page below this one: its oldest row.
+        fn below(&self) -> (Option<i64>, Option<String>) {
+            (self.ts.first().copied(), self.mids.first().cloned())
+        }
+    }
+
+    fn page(store: &MessageStore, since: i64, until: Option<i64>, shape: PageShape) -> Got {
+        let (env, count) = build_channel_sync_batch(store, "srv", "ch", since, &HashMap::new(), None, true, until, shape).unwrap();
+        let wire = serde_json::to_string(&env).unwrap().len();
+        let MessageEnvelope::ChannelSyncBatch { messages, has_more, held_from, newest_first, total, .. } = env else { panic!("a batch") };
+        assert_eq!(count, messages.len());
+        Got {
+            ts: messages.iter().map(|m| m.ts).collect(),
+            mids: messages.iter().filter_map(|m| m.mid.clone()).collect(),
+            has_more,
+            held_from,
+            newest_first,
+            total,
+            wire,
+        }
+    }
+
+    /// One newest-first page below the cursor (`until`, `until_mid`).
+    fn below(store: &MessageStore, cursor: (Option<i64>, Option<String>), limit: u16) -> Got {
+        page(store, -1, cursor.0, PageShape { until_mid: cursor.1, ..desc(Some(limit)) })
+    }
+
+    /// Walk a channel newest-first to its start, by each page's cursor; every page fits
+    /// one relay frame. The served (ts, mid) pairs, newest page first.
+    fn walk(store: &MessageStore, limit: u16) -> Vec<(i64, String)> {
+        let mut cursor = (None, None);
+        let mut seen = Vec::new();
+        for _ in 0..10_000 {
+            let got = below(store, cursor.clone(), limit);
+            assert!(got.wire <= SYNC_PAGE_WIRE_BYTES && got.wire * 4 / 3 <= RELAY_FRAME / 2, "a page of {} JSON bytes", got.wire);
+            assert!(got.ts.windows(2).all(|w| w[0] <= w[1]), "oldest first inside the page");
+            let mut rows: Vec<(i64, String)> = got.ts.iter().copied().zip(got.mids.iter().cloned()).collect();
+            rows.reverse();
+            seen.extend(rows);
+            if got.has_more != Some(true) {
+                return seen;
+            }
+            assert!(!got.ts.is_empty(), "a page with more to come and no row below {cursor:?}");
+            cursor = got.below();
+        }
+        panic!("the walk never ended");
+    }
+
+    /// A newest-first ask gets the stretch's newest rows, oldest first inside the page, and
+    /// walks down page by page to the stretch's start, which says so with neither flag.
+    #[test]
+    fn desc_pages_walk_down_from_the_newest_row() {
+        let s = open();
+        for i in 0..500 {
+            post(&s, &format!("a{}", i % 7), &format!("m{i:03}"), T + i);
+        }
+        let top = page(&s, -1, None, desc(Some(100)));
+        assert_eq!(top.ts, (T + 400..T + 500).collect::<Vec<_>>());
+        assert_eq!((top.has_more, top.held_from, top.newest_first, top.total), (Some(true), None, true, 100));
+        let next = below(&s, top.below(), 100);
+        assert_eq!(next.ts, (T + 300..T + 400).collect::<Vec<_>>());
+        let last = page(&s, -1, Some(T + 100), desc(Some(100)));
+        assert_eq!(last.ts, (T..T + 100).collect::<Vec<_>>());
+        assert_eq!((last.has_more, last.held_from), (None, None), "the channel's start");
+        let stretch = page(&s, T + 49, Some(T + 100), desc(Some(100)));
+        assert_eq!(stretch.ts, (T + 50..T + 100).collect::<Vec<_>>());
+        assert_eq!((stretch.has_more, stretch.held_from), (None, None), "the stretch's start");
+        // Ascending asks are answered exactly as before.
+        let asc = page(&s, -1, None, PageShape::default());
+        assert_eq!(asc.ts, (T..T + 200).collect::<Vec<_>>());
+        assert!(!asc.newest_first);
+    }
+
+    /// Finding 1: a page may end inside one crowded millisecond, and the next page, below
+    /// its (timestamp, message id) cursor, takes the rest of that millisecond: every row
+    /// once, none skipped, at any limit.
+    #[test]
+    fn desc_page_walks_one_crowded_millisecond_by_its_cursor() {
+        let s = open();
+        for i in 0..10 {
+            post(&s, "al", &format!("old{i}"), T + i);
+        }
+        for i in 0..300 {
+            post(&s, &format!("a{}", i % 5), &format!("tie{i:03}"), T + 100);
+        }
+        for i in 0..15 {
+            post(&s, "al", &format!("new{i:02}"), T + 200 + i);
+        }
+        let mut all: Vec<(i64, String)> = Vec::new();
+        for i in 0..10 {
+            all.push((T + i, format!("old{i}")));
+        }
+        for i in 0..300 {
+            all.push((T + 100, format!("tie{i:03}")));
+        }
+        for i in 0..15 {
+            all.push((T + 200 + i, format!("new{i:02}")));
+        }
+        all.sort();
+        all.reverse();
+        for limit in [20, 37, 100, 200] {
+            assert_eq!(walk(&s, limit), all, "limit {limit}");
+        }
+        // The page that ends inside the millisecond says more follows, and a cursor at its
+        // last row starts the next page right below that row.
+        let top = below(&s, (None, None), 20);
+        assert_eq!(top.ts.iter().filter(|t| **t == T + 100).count(), 5, "the page ends at its limit, inside the millisecond");
+        assert_eq!(top.has_more, Some(true));
+        let next = below(&s, top.below(), 20);
+        assert_eq!(next.mids.last().map(String::as_str), Some("tie294"));
+        // A cursor naming the timestamp alone is strictly below it, as before.
+        let ts_only = below(&s, (Some(T + 100), None), 20);
+        assert_eq!(ts_only.ts, (T..T + 10).collect::<Vec<_>>());
+        // The empty id is the lowest of its millisecond: nothing at it is skipped.
+        assert_eq!(below(&s, (Some(T + 100), Some(String::new())), 20).ts, ts_only.ts);
+    }
+
+    /// A cursor that names no message id gets no page; the empty id and ids of the shape
+    /// the signing checks allow are answered.
+    #[test]
+    fn a_malformed_cursor_gets_no_page() {
+        let s = open();
+        post(&s, "al", "m1", T);
+        for bad in ["a:b", "with space", &"x".repeat(65), "é"] {
+            let shape = PageShape { until_mid: Some(bad.to_string()), ..desc(Some(20)) };
+            assert!(build_channel_sync_batch(&s, "srv", "ch", -1, &HashMap::new(), None, true, Some(T + 1), shape).is_err(), "{bad:?} was answered");
+        }
+        for good in ["", "m1", "0123-abcd_EF"] {
+            let shape = PageShape { until_mid: Some(good.to_string()), ..desc(Some(20)) };
+            assert!(build_channel_sync_batch(&s, "srv", "ch", -1, &HashMap::new(), None, true, Some(T + 1), shape).is_ok(), "{good:?} was refused");
+        }
+        // An ascending ask never reads the cursor.
+        let shape = PageShape { until_mid: Some("a:b".to_string()), ..PageShape::default() };
+        assert!(build_channel_sync_batch(&s, "srv", "ch", -1, &HashMap::new(), None, true, None, shape).is_ok());
+    }
+
+    /// Hidden rows ride a newest-first page as on every member page (HOL-SEC-194).
+    #[test]
+    fn desc_page_carries_deleted_rows() {
+        let s = open();
+        for i in 0..30 {
+            post(&s, "al", &format!("m{i:02}"), T + i);
+        }
+        s.set_channel_message_hidden("m29", T + 100).unwrap();
+        let got = page(&s, -1, None, desc(Some(20)));
+        assert!(got.mids.contains(&"m29".to_string()), "a deleted row was left out");
+    }
+
+    #[test]
+    fn desc_limit_is_clamped() {
+        let s = open();
+        for i in 0..300 {
+            post(&s, "al", &format!("m{i:03}"), T + i);
+        }
+        for (limit, rows) in [(Some(1), 20), (Some(19), 20), (Some(20), 20), (Some(100), 100), (Some(200), 200), (Some(201), 200), (Some(u16::MAX), 200), (None, 200)] {
+            assert_eq!(page(&s, -1, None, desc(limit)).ts.len(), rows, "limit {limit:?}");
+        }
+        assert_eq!(PageShape { limit: Some(20), ..PageShape::default() }.rows(), CHANNEL_PAGE_ROWS, "ascending pages stay whole");
+    }
+
+    /// Finding 4: the de-dup key describes the page that will be served, so equivalent
+    /// asks share one and different pages never do.
+    #[test]
+    fn ask_key_hashes_the_effective_shape() {
+        let marks = HashMap::from([("a".to_string(), 1)]);
+        let other = HashMap::from([("b".to_string(), 9)]);
+        let gap = GapDigest { from: 1, until: 2, days: Vec::new() };
+        let key = |since: i64, m: &HashMap<String, i64>, g: Option<&GapDigest>, until: Option<i64>, shape: PageShape| channel_sync_ask_key(since, m, g, until, &shape);
+        let cur = |mid: &str| PageShape { until_mid: Some(mid.to_string()), ..desc(Some(100)) };
+        let asc = PageShape::default();
+        // Equivalent newest-first asks: the limit as clamped, marks and gap unread.
+        assert_eq!(key(0, &marks, None, None, desc(Some(1))), key(0, &marks, None, None, desc(Some(20))));
+        assert_eq!(key(0, &marks, None, None, desc(Some(500))), key(0, &marks, None, None, desc(None)));
+        assert_eq!(key(0, &marks, None, Some(9), cur("m1")), key(0, &other, Some(&gap), Some(9), cur("m1")));
+        assert_eq!(key(4, &marks, None, None, PageShape { from_row: Some(3), ..desc(None) }), key(4, &marks, None, None, desc(None)), "from_row below since changes nothing");
+        assert_eq!(key(0, &marks, None, None, cur("m1")), key(0, &marks, None, None, desc(Some(100))), "a cursor id without until is no cursor");
+        // Equivalent ascending asks: the limit and cursor id unread.
+        assert_eq!(key(0, &marks, None, None, PageShape { limit: Some(30), until_mid: Some("x".into()), ..asc.clone() }), key(0, &marks, None, None, asc.clone()));
+        // Different pages.
+        let pages = [
+            key(0, &marks, None, None, asc.clone()),
+            key(0, &marks, None, None, desc(None)),
+            key(0, &marks, None, None, desc(Some(100))),
+            key(0, &marks, None, Some(9), desc(Some(100))),
+            key(0, &marks, None, Some(9), cur("m1")),
+            key(0, &marks, None, Some(9), cur("m2")),
+            key(0, &marks, None, Some(10), cur("m1")),
+            key(5, &marks, None, None, desc(None)),
+            key(0, &marks, None, None, PageShape { from_row: Some(7), ..desc(None) }),
+            key(0, &marks, None, None, PageShape { from_row: Some(7), ..asc.clone() }),
+            key(0, &other, None, None, asc.clone()),
+            key(0, &marks, Some(&gap), None, asc.clone()),
+            key(0, &marks, None, Some(9), asc.clone()),
+            key(1, &marks, None, None, asc.clone()),
+        ];
+        for (i, a) in pages.iter().enumerate() {
+            for (j, b) in pages.iter().enumerate().skip(i + 1) {
+                assert_ne!(a, b, "asks {i} and {j} de-dup against each other");
+            }
+        }
+    }
+
+    /// An ascending catch-up naming one sender gets no row below `from_row` of any sender,
+    /// the unnamed ones included, where without it the unnamed one is served in full.
+    #[test]
+    fn from_row_bounds_unnamed_senders() {
+        let s = open();
+        for i in 0..10 {
+            post(&s, "named", &format!("n{i}"), T + i);
+            post(&s, "unnamed", &format!("u{i}"), T + i);
+        }
+        let ask = |marks: &HashMap<String, i64>, since: i64, from_row: Option<i64>| {
+            let shape = PageShape { from_row, ..PageShape::default() };
+            let (env, _) = build_channel_sync_batch(&s, "srv", "ch", since, marks, None, true, None, shape).unwrap();
+            let MessageEnvelope::ChannelSyncBatch { messages, .. } = env else { panic!() };
+            messages.into_iter().map(|m| (m.s, m.ts)).collect::<Vec<_>>()
+        };
+        let named_low = HashMap::from([("named".to_string(), T + 5)]);
+        assert!(ask(&named_low, T + 5, None).contains(&("unnamed".into(), T)), "precondition: today an unnamed sender is served in full");
+        let bounded = ask(&named_low, T + 5, Some(T + 7));
+        assert!(!bounded.is_empty());
+        assert!(bounded.iter().all(|(_, ts)| *ts >= T + 7), "a row below from_row: {bounded:?}");
+        assert!(bounded.iter().any(|(s, _)| s == "unnamed"), "the unnamed sender is still served from it");
+        // A sender named below it, and an ask naming none, are bounded alike.
+        let named_lower = HashMap::from([("named".to_string(), T)]);
+        assert!(ask(&named_lower, T, Some(T + 7)).iter().all(|(_, ts)| *ts >= T + 7));
+        assert!(ask(&HashMap::new(), -1, Some(T + 7)).iter().all(|(_, ts)| *ts >= T + 7));
+        // On a newest-first ask it bounds the stretch's start.
+        let got = page(&s, -1, None, PageShape { from_row: Some(T + 7), ..desc(Some(100)) });
+        assert_eq!(got.ts.iter().min(), Some(&(T + 7)));
+        assert_eq!(got.has_more, None);
+    }
+
+    fn card(bytes: usize) -> String {
+        serde_json::json!({ "url": "https://example.com", "thumb_webp_b64": "A".repeat(bytes) }).to_string()
+    }
+
+    /// The preview budget cuts a newest-first page at its OLDEST end, so the page stays a
+    /// contiguous top slice; the cut may land inside a millisecond, and the next page below
+    /// the cursor takes the rest of it.
+    #[test]
+    fn preview_budget_cuts_a_desc_page_at_its_bottom() {
+        let s = open();
+        // Two rows per millisecond, each with a 40 KB card: 2 MiB lets about 52 through.
+        let mut all = Vec::new();
+        for i in 0..150 {
+            let (mid, ts) = (format!("m{i:03}"), T + i / 2);
+            post(&s, "al", &mid, ts);
+            s.update_channel_link_preview(&mid, &card(40 * 1024)).unwrap();
+            all.push((ts, mid));
+        }
+        let got = page(&s, -1, None, desc(Some(200)));
+        assert_eq!(got.has_more, Some(true), "a cut page says more follows");
+        assert_eq!(got.held_from, None);
+        assert!(got.ts.len() < 150 && got.ts.len() >= 50, "{} rows", got.ts.len());
+        assert_eq!(*got.ts.last().unwrap(), T + 74, "the newest row was cut");
+        let mut top: Vec<(i64, String)> = all.clone();
+        top.sort();
+        assert_eq!(got.mids, top[150 - got.mids.len()..].iter().map(|(_, m)| m.clone()).collect::<Vec<_>>(), "not a contiguous top slice");
+        all.sort();
+        all.reverse();
+        assert_eq!(walk(&s, 200), all, "the walk lost or repeated a row at a seam");
+        // An ascending page still keeps its oldest rows.
+        let asc = page(&s, -1, None, PageShape::default());
+        assert_eq!(asc.ts[0], T);
+        assert_eq!(asc.has_more, Some(true));
+    }
+
+    /// A partial holder (a clear's floor, a hole, both) serves a newest-first ask only down
+    /// to its X and says so on the page that reached it, never on a page with more below.
+    #[test]
+    fn desc_page_from_a_partial_holder_stops_at_x() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        // Floor: held rows up to T + 990 and cleared them, then the newer rows arrived.
+        let cleared = MessageStore::open(tmp.path().join("cleared.db").to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        for i in 0..100 {
+            post(&cleared, &format!("a{}", i % 3), &format!("m{i:03}"), T + i * 10);
+        }
+        cleared.clear_channel_history(T + 995).unwrap();
+        for i in 0..300 {
+            post(&cleared, &format!("a{}", i % 3), &format!("m{i:03}"), T + i * 10);
+        }
+        assert_eq!(cleared.channel_held_from("srv", "ch"), Some(T + 1_000), "precondition: X past the floor");
+        // Hole: a holder vouching only from T + 1500 on, though it also holds older rows.
+        let holed = MessageStore::open(tmp.path().join("holed.db").to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        for i in 0..300 {
+            post(&holed, &format!("a{}", i % 3), &format!("m{i:03}"), T + i * 10);
+        }
+        holed.conn_for_test().execute("INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES ('srv', 'ch', ?1, 0)", [T + 1_500]).unwrap();
+        for (store, x) in [(&cleared, cleared.channel_held_from("srv", "ch").unwrap()), (&holed, T + 1_500)] {
+            assert_eq!(store.channel_held_from("srv", "ch"), Some(x));
+            let mut cursor = (None, None);
+            let mut seen = Vec::new();
+            loop {
+                let got = below(store, cursor.clone(), 40);
+                assert!(got.ts.iter().all(|t| *t >= x), "a row below X {x}");
+                seen.extend(got.ts.clone());
+                if got.has_more == Some(true) {
+                    assert_eq!(got.held_from, None, "held_from on a page with more below");
+                    cursor = got.below();
+                    continue;
+                }
+                assert_eq!(got.held_from, Some(x), "the page reaching X must say so");
+                break;
+            }
+            seen.sort();
+            assert_eq!(seen, (0..300).map(|i| T + i * 10).filter(|t| *t >= x).collect::<Vec<_>>());
+            // A stretch wholly above X is a full answer; one wholly below it says X at once.
+            let above = page(store, x + 100, None, desc(Some(200)));
+            assert_eq!((above.has_more, above.held_from), (None, None));
+            let below_x = page(store, -1, Some(x), desc(Some(200)));
+            assert_eq!((below_x.ts.len(), below_x.has_more, below_x.held_from), (0, None, Some(x)));
+        }
+        // Holding nothing of the channel at or past the mark: no rows, X = i64::MAX.
+        let empty = MessageStore::open(tmp.path().join("e.db").to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        empty.conn_for_test().execute("INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES ('srv', 'ch', ?1, 0)", [T]).unwrap();
+        let none = page(&empty, -1, None, desc(None));
+        assert_eq!((none.ts.len(), none.has_more, none.held_from), (0, None, Some(i64::MAX)));
+    }
+
+    /// A newest-first page is answered by the new branch, never as an ascending page that
+    /// happens to name the same stretch; the wire keeps old asks byte-identical.
+    #[test]
+    fn newest_first_fields_ride_only_when_set() {
+        let s = open();
+        let ask = channel_sync_request(&s, "srv", "ch", true);
+        let wire = serde_json::to_string(&ask).unwrap();
+        for field in ["newest_first", "\"limit\"", "from_row", "until_mid"] {
+            assert!(!wire.contains(field), "{field} on an ascending ask: {wire}");
+        }
+        let HavenMessage::ChannelSyncRequest { newest_first, limit, from_row, until_mid, .. } = serde_json::from_str(&wire).unwrap() else { panic!() };
+        assert_eq!((newest_first, limit, from_row, until_mid), (false, None, None, None));
+        let desc_wire = r#"{"type":"ch_sync_req","server_id":"srv","channel_id":"ch","since_timestamp":-1,"until":9,"newest_first":true,"limit":100,"from_row":7,"until_mid":"m1"}"#;
+        let HavenMessage::ChannelSyncRequest { newest_first, limit, from_row, until_mid, .. } = serde_json::from_str(desc_wire).unwrap() else { panic!() };
+        assert_eq!((newest_first, limit, from_row, until_mid.as_deref()), (true, Some(100), Some(7), Some("m1")));
+        let (env, _) = build_channel_sync_batch(&s, "srv", "ch", -1, &HashMap::new(), None, true, None, PageShape::default()).unwrap();
+        assert!(!serde_json::to_string(&env).unwrap().contains("newest_first"));
+        let (env, _) = build_channel_sync_batch(&s, "srv", "ch", -1, &HashMap::new(), None, true, None, desc(None)).unwrap();
+        assert!(serde_json::to_string(&env).unwrap().contains("\"newest_first\":true"));
+    }
+
+    /// Both batch receive arms drop a newest-first page: no such ask is sent before T2,
+    /// so any is unasked, and landed without its hole it makes a joiner a "full" holder.
+    #[test]
+    fn unasked_newest_first_pages_are_dropped_in_both_arms() {
+        let swarm = include_str!("swarm.rs").replace("\r\n", "\n");
+        let olm = swarm.find("Ok(MessageEnvelope::ChannelSyncBatch { sid, cid, mut messages, total, has_more, held_from, newest_first, .. }) => {").expect("the Olm arm");
+        let olm_land = olm + swarm[olm..].find("land_channel_page(").expect("lands");
+        assert!(swarm[olm..olm_land].contains("if newest_first {") && swarm[olm..olm_land].contains("return;"), "the Olm arm lands newest-first pages");
+        let mls = swarm.find(" MessageEnvelope::ChannelSyncBatch { sid, cid, mut messages, total, has_more, held_from, newest_first, .. } => {").expect("the MLS arm");
+        let mls_land = mls + swarm[mls..].find("land_channel_page(").expect("lands");
+        assert!(swarm[mls..mls_land].contains("if !newest_first && "), "the MLS arm lands newest-first pages");
+    }
+
+    fn react(store: &MessageStore, mid: &str, n: usize, sig_bytes: usize) {
+        let sig = "s".repeat(sig_bytes);
+        store.begin_transaction().unwrap();
+        for i in 0..n {
+            store
+                .conn_for_test()
+                .execute(
+                    "INSERT INTO message_reactions (message_id, emoji, peer_id, added_at, signature, public_key) VALUES (?1, ?2, ?3, ?4, ?5, 'pk')",
+                    rusqlite::params![mid, format!("e{i}"), format!("p{i:06}"), T + i as i64, sig],
+                )
+                .unwrap();
+        }
+        store.commit_transaction().unwrap();
+    }
+
+    /// Finding 2 (HOL-SEC-240): reactions count toward a page's wire size, so a page of
+    /// heavily reacted rows is cut to one frame, and the walk below it serves every row.
+    #[test]
+    fn reactions_count_toward_the_wire_budget() {
+        let s = open();
+        let mut all = Vec::new();
+        for i in 0..40 {
+            let mid = format!("m{i:02}");
+            post(&s, "al", &mid, T + i);
+            react(&s, &mid, 100, 10_000);
+            all.push((T + i, mid));
+        }
+        let got = page(&s, -1, None, desc(Some(200)));
+        assert!(got.wire <= SYNC_PAGE_WIRE_BYTES, "a page of {} JSON bytes", got.wire);
+        assert!(got.ts.len() < 40, "the page was not cut: {} rows", got.ts.len());
+        assert_eq!(got.has_more, Some(true));
+        all.reverse();
+        assert_eq!(walk(&s, 200), all);
+        // The same on an ascending page.
+        let asc = page(&s, -1, None, PageShape::default());
+        assert!(asc.wire <= SYNC_PAGE_WIRE_BYTES && asc.ts.len() < 40 && asc.has_more == Some(true), "{} bytes", asc.wire);
+    }
+
+    /// A row too big for any page by itself (its reactions alone pass the budget) rides
+    /// alone with the reactions that fit, and the walk goes on below it.
+    #[test]
+    fn t1f_a_row_past_the_page_budget_rides_alone() {
+        let s = open();
+        post(&s, "al", "older", T - 1);
+        post(&s, "al", "flooded", T);
+        react(&s, "flooded", 3_000, 10_000);
+        let got = page(&s, -1, None, desc(Some(200)));
+        assert_eq!(got.mids, vec!["flooded".to_string()]);
+        assert_eq!(got.has_more, Some(true));
+        assert!(got.wire <= SYNC_PAGE_WIRE_BYTES, "a page of {} JSON bytes", got.wire);
+        let (env, _) = build_channel_sync_batch(&s, "srv", "ch", -1, &HashMap::new(), None, true, None, desc(Some(200))).unwrap();
+        let MessageEnvelope::ChannelSyncBatch { messages, .. } = env else { panic!() };
+        let kept = messages[0].reactions.len();
+        assert!(kept > 1_000 && kept < 3_000, "{kept} reactions rode");
+        let next = below(&s, got.below(), 200);
+        assert_eq!((next.mids, next.has_more), (vec!["older".to_string()], None));
+        // Ascending: the row still rides, so the page is never empty.
+        let asc = page(&s, T - 1, None, PageShape::default());
+        assert_eq!(asc.mids, vec!["flooded".to_string()]);
+        assert!(asc.wire <= SYNC_PAGE_WIRE_BYTES);
+    }
+
+    /// Finding 2 for DM pages: a page of rows at the body cap in control characters is cut
+    /// to the wire budget, keeps its oldest rows, and says more follows.
+    #[test]
+    fn a_dm_page_fits_the_wire_budget() {
+        let s = open();
+        let text = "\u{1}".repeat(crate::node::crypto_handler::MAX_MESSAGE_BYTES);
+        s.begin_transaction().unwrap();
+        for i in 0..200 {
+            s.insert("bob", &text, true, T + i, None, None, Some(&format!("d{i:03}")), None, None, None, None).unwrap();
+        }
+        s.commit_transaction().unwrap();
+        let rows = s.get_dm_messages_since("bob", 0, 200).unwrap();
+        assert_eq!(rows.len(), 200);
+        let SyncPage { items, truncated } = dm_sync_items(&s, &rows);
+        let wire = serde_json::to_string(&MessageEnvelope::DmSyncBatch { messages: items.clone(), has_more: Some(true) }).unwrap().len();
+        assert!(truncated, "a {wire}-byte page was not cut");
+        assert!(wire <= SYNC_PAGE_WIRE_BYTES, "a DM page of {wire} JSON bytes");
+        assert_eq!(items[0].ts, T, "the oldest rows are kept");
+        assert!(items.windows(2).all(|w| w[1].ts == w[0].ts + 1), "not a contiguous slice");
+    }
+
+    /// Finding 2 for guest pages: the page and its sender cards fit one frame, and the
+    /// newest rows are kept, as the guest walks down from the page's oldest.
+    #[test]
+    fn a_guest_page_fits_the_wire_budget() {
+        let s = open();
+        let text = "\u{1}".repeat(crate::node::crypto_handler::MAX_MESSAGE_BYTES);
+        s.begin_transaction().unwrap();
+        for i in 0..50 {
+            post_text(&s, &format!("g{i:02}"), &text, T + i);
+        }
+        s.commit_transaction().unwrap();
+        for i in 0..50 {
+            react(&s, &format!("g{i:02}"), 30, 5_000);
+        }
+        let state = ServerState::new("srv".into(), "S".into(), "owner".into());
+        let msgs = s.get_visible_channel_messages_before("srv", "ch", i64::MAX, 50).unwrap();
+        assert_eq!(msgs.len(), 50);
+        let SyncPage { mut items, truncated } = guest_page_items(&s, &state, "srv", "ch", &msgs);
+        assert!(truncated, "the guest page was not cut");
+        assert_eq!(items.last().map(|m| m.ts), Some(T + 49), "the newest row was cut");
+        let cards: HashMap<String, String> = HashMap::from([("al".to_string(), "c".repeat(4 * 1024 * 1024))]);
+        let before = items.len();
+        assert!(fit_guest_page(&mut items, &cards), "the cards took no room");
+        assert!(items.len() < before);
+        let wire = serde_json::to_string(&HavenMessage::PublicChannelSyncResponse {
+            server_id: "srv".into(),
+            channel_id: "ch".into(),
+            messages: items.clone(),
+            has_more: true,
+            sender_cards: HashMap::new(),
+        })
+        .unwrap()
+        .len()
+            + serde_json::to_string(&cards).unwrap().len();
+        assert!(wire <= SYNC_PAGE_WIRE_BYTES, "a guest frame of {wire} bytes");
+        assert_eq!(items.last().map(|m| m.ts), Some(T + 49));
+    }
+
+    /// The cut counts each item's commas and the envelope around the items: a page cut
+    /// to a budget a hair over its items still fits once wrapped.
+    #[test]
+    fn fit_page_counts_the_envelope_and_commas() {
+        let item = |i: i64| SyncMessageItem { s: "al".into(), t: "x".repeat(3_000), ts: T + i, mid: Some(format!("m{i}")), ..serde_json::from_str(r#"{"s":"","t":"","ts":0}"#).unwrap() };
+        let items: Vec<SyncMessageItem> = (0..10).map(item).collect();
+        let lens: Vec<usize> = items.iter().map(json_len).collect();
+        assert_eq!(lens[0], serde_json::to_string(&items[0]).unwrap().len(), "json_len counts the serialized bytes");
+        // Room for three items with their commas, but not for the envelope too.
+        let budget = lens[..3].iter().sum::<usize>() + 3 + 64;
+        let mut cut = items.clone();
+        assert!(fit_page(&mut cut, budget, false));
+        let env = MessageEnvelope::ChannelSyncBatch { sid: "srv".into(), cid: "ch".into(), messages: cut.clone(), total: 0, has_more: Some(true), target: None, held_from: None, newest_first: false };
+        assert!(serde_json::to_string(&env).unwrap().len() <= budget, "{} items do not fit {budget} bytes once wrapped", cut.len());
+        // With the envelope's room the commas still count: ten items need ten of them.
+        let exact = PAGE_ENVELOPE_SLACK + lens.iter().sum::<usize>() + lens.len();
+        let mut all = items.clone();
+        assert!(!fit_page(&mut all, exact, false), "a page that fits was cut");
+        let mut short = items.clone();
+        assert!(fit_page(&mut short, exact - 1, false), "the commas were not counted");
+        assert_eq!(short.len(), 9);
+        let mut newest = items.clone();
+        assert!(fit_page(&mut newest, exact - 1, true));
+        assert_eq!(newest.first().map(|m| m.ts), Some(T + 1), "keep_newest drops the oldest");
+    }
+
+    /// The swarm arms use the page packers: the guest page is cut with its cards and the
+    /// cut reaches `has_more`; every DM page goes through `dm_sync_items`; the responder
+    /// passes the ask's cursor id into the shape.
+    #[test]
+    fn the_swarm_arms_cut_every_page() {
+        let swarm = include_str!("swarm.rs").replace("\r\n", "\n");
+        let guest = swarm.find("HavenMessage::PublicChannelSyncRequest { server_id, channel_id, before_timestamp } => {").expect("the guest arm");
+        let guest_end = guest + swarm[guest..].find("HavenMessage::PublicChannelSyncResponse {").expect("its answer");
+        let arm = &swarm[guest..guest_end];
+        assert!(arm.contains("guest_page_items(&store, state, &server_id, &channel_id, &msgs)"), "the guest page is not packed by guest_page_items");
+        assert!(arm.contains("let cut = super::sync_handler::fit_guest_page(&mut items, &sender_cards);"), "the guest page is not cut with its cards");
+        assert!(arm.contains("let has_more = truncated || cut ||"), "a cut guest page does not say more follows");
+        let dm = swarm.find("fn build_dm_sync_items(").expect("the DM packer");
+        let dm_end = dm + swarm[dm..].find("\n}\n").expect("its end");
+        assert!(swarm[dm..dm_end].contains("super::sync_handler::dm_sync_items(store, messages)"), "a DM page skips the wire cut");
+        assert!(swarm.contains("let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid };"), "the cursor id never reaches the responder");
+    }
+}
+
+// t1 hostile review (B/t1-review): the findings' proofs, adapted to the composite cursor.
+#[cfg(test)]
+mod t1rev {
+    use super::*;
+    use crate::storage::MessageStore;
+
+    const T: i64 = 1_000_000_000_000;
+    /// The relay's maxPayloadLength; an Olm answer is base64 of the JSON, so the JSON
+    /// must stay under three quarters of it before any seal overhead.
+    const RELAY_FRAME: usize = 64 * 1024 * 1024;
+
+    fn open() -> MessageStore {
+        MessageStore::open(":memory:", &"ab".repeat(32)).unwrap()
+    }
+
+    fn post(store: &MessageStore, mid: &str, text: &str, ts: i64) {
+        store.insert_channel_message("srv", "ch", "al", text, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None).unwrap();
+    }
+
+    fn desc(limit: u16, until_mid: Option<String>) -> PageShape {
+        PageShape { newest_first: true, limit: Some(limit), until_mid, ..PageShape::default() }
+    }
+
+    /// Walk newest-first by each page's (timestamp, message id) cursor; every page must fit
+    /// one relay frame. The mids served, newest first.
+    fn walk(s: &MessageStore, limit: u16) -> Vec<String> {
+        let (mut until, mut until_mid) = (None, None);
+        let mut seen = Vec::new();
+        for _ in 0..1_000 {
+            let (env, _) = build_channel_sync_batch(s, "srv", "ch", -1, &HashMap::new(), None, true, until, desc(limit, until_mid.clone())).unwrap();
+            let wire = serde_json::to_string(&env).unwrap().len();
+            assert!(wire * 4 / 3 < RELAY_FRAME, "a newest-first page of {wire} JSON bytes (about {} base64) passes the relay's 64 MiB frame", wire * 4 / 3);
+            let MessageEnvelope::ChannelSyncBatch { messages, has_more, .. } = env else { panic!() };
+            seen.extend(messages.iter().rev().filter_map(|m| m.mid.clone()));
+            if has_more != Some(true) {
+                return seen;
+            }
+            let Some(bottom) = messages.first() else {
+                panic!("Stuck below {until:?}/{until_mid:?}: no rows and more to come");
+            };
+            (until, until_mid) = (Some(bottom.ts), bottom.mid.clone());
+        }
+        panic!("the walk never ended");
+    }
+
+    /// Every newest-first page fits one relay frame once serialized, even when one
+    /// millisecond holds rows whose text escapes to six bytes a character.
+    #[test]
+    fn t1rev_a_closed_millisecond_page_fits_one_relay_frame() {
+        let s = open();
+        s.begin_transaction().unwrap();
+        post(&s, "top", "x", T + 1);
+        let text = "\u{1}".repeat(crate::node::crypto_handler::MAX_MESSAGE_BYTES);
+        for i in 0..200 {
+            post(&s, &format!("tie{i:04}"), &text, T);
+        }
+        s.commit_transaction().unwrap();
+        let seen = walk(&s, 200);
+        assert_eq!(seen.len(), 201, "the walk lost or repeated a row");
+        assert_eq!(seen[0], "top");
+    }
+
+    /// Pre-existing, for comparison: an ascending page of 200 rows at the body cap.
+    #[test]
+    fn t1rev_preexisting_an_ascending_page_fits_one_relay_frame() {
+        let s = open();
+        s.begin_transaction().unwrap();
+        let text = "\u{1}".repeat(crate::node::crypto_handler::MAX_MESSAGE_BYTES);
+        for i in 0..200 {
+            post(&s, &format!("m{i:03}"), &text, T + i);
+        }
+        s.commit_transaction().unwrap();
+        let (env, count) = build_channel_sync_batch(&s, "srv", "ch", -1, &HashMap::new(), None, true, None, PageShape::default()).unwrap();
+        assert!(count > 0 && count < 200, "{count} rows");
+        let wire = serde_json::to_string(&env).unwrap().len();
+        assert!(wire * 4 / 3 < RELAY_FRAME, "an ascending page of {wire} JSON bytes passes the relay's 64 MiB frame");
+        let MessageEnvelope::ChannelSyncBatch { has_more, .. } = env else { panic!() };
+        assert_eq!(has_more, Some(true), "a cut page must say more follows");
+    }
+
+    /// One member's 260 posts stamped at one past millisecond (about 17 MB) must not make
+    /// every holder's history below it unreachable to a newest-first walk.
+    #[test]
+    fn t1rev_one_heavy_millisecond_never_hides_the_history_below_it() {
+        let s = open();
+        s.begin_transaction().unwrap();
+        for i in 0..10 {
+            post(&s, &format!("old{i}"), "old", T + i);
+        }
+        let text = "a".repeat(crate::node::crypto_handler::MAX_MESSAGE_BYTES);
+        for i in 0..260 {
+            post(&s, &format!("heavy{i:03}"), &text, T + 1_000);
+        }
+        for i in 0..5 {
+            post(&s, &format!("new{i}"), "new", T + 2_000 + i);
+        }
+        s.commit_transaction().unwrap();
+        let seen = walk(&s, 100);
+        assert!(seen.contains(&"old0".to_string()), "the walk never reached the oldest row");
+        assert_eq!(seen.len(), 275);
     }
 }

@@ -51,18 +51,19 @@ Non-goals: changing the default ("All" stays: full history on every member is de
 - `newest_first: bool` (`serde(default)`, skipped when false): serve the newest rows of the stretch `[since+1, until)`; no `until` = the channel's newest.
 - `limit: Option<u16>`: clamped to 20..=200; the tail ask uses 100.
 - `from_row: Option<i64>`: on catch-up asks, serve no row below this to any sender, named or not. Always a row the asker holds (its X), never the window bound or a floor. Removes the page of "unnamed sender served in full" every catch-up from a later-starting device costs today.
+- `until_mid: Option<String>` (T1 fix round, Nov 20): with `until`, the cursor of a newest-first page: the message id of the row it ended on, so the next page is the rows strictly below (`until`, `until_mid`) in (timestamp, message id) order. Both are signed and the id is unique, so every holder walks the same order and a page ends at any row: no tie-close, no tie cap, no `Stuck`. The asker takes it from the page's FIRST item. A cursor id of the wrong shape gets no page.
 
-`MessageEnvelope::ChannelSyncBatch` (`types.rs:3810`) gains `newest_first: bool` as an echo. On an echoed page: `has_more: Some(true)` = more rows below the page's bottom within the stretch; `None` with `held_from: None` = nothing held below the bottom (the channel's start within the stretch); `held_from: Some(X)` keeps its AR-39 meaning.
+`MessageEnvelope::ChannelSyncBatch` (`types.rs:3810`) gains `newest_first: bool` as an echo. On an echoed page: `has_more: Some(true)` = more rows below the page's bottom within the stretch; `None` with `held_from: None` = nothing held below the bottom (the channel's start within the stretch); `held_from: Some(X)` keeps its AR-39 meaning, but rides only the page that reached X (no rows left between X and the bottom), never a page with `has_more`, so the three answers never meet on one page and `note_top_page` never lowers a hole past unserved rows (T1, lead Nov 19).
 
 **Compatibility: part of the 0.15 clean break (Vitalik, Nov 19).** 0.15 already drops compatibility (tmp3 "THE PLAN": relay drops 0.13 compat and non-pv:2 presence, kick residual, AR-41), so this plan keeps no 0.14 ascending path: delete the ascending join and the bottom-up hole fill; no per-session "who echoed" bookkeeping. Fields still carry `#[serde(default)]` where a struct is persisted. If the 0.15 break is ever narrowed so 0.14 peers stay on servers, the way back is a fallback (a 0.14 responder answers ascending, the asker continues as a catch-up chain).
 
 ### 3.2 Responder (one place: `build_channel_sync_batch`, `sync_handler.rs:976`, called only from `swarm.rs:13151`)
 
-- Branch after the `sync_partner` gate and after `channel_held_from`: `WHERE server_id, channel_id AND timestamp >= max(since+1, X) AND timestamp < until ORDER BY timestamp DESC LIMIT limit+1` on `idx_channel_msgs` (`messages.rs:1266`).
-- Close ties at the bottom: include every row stamped at the bottom timestamp, capped at 1,000; past the cap the page goes out as `Stuck` (HOL-SEC-185 residual, unchanged). Without it a hole top cut mid-millisecond loses rows.
+- Branch after the `sync_partner` gate and after `channel_held_from`: `WHERE server_id, channel_id AND message_id IS NOT NULL AND timestamp >= max(since+1, X) AND (timestamp, message_id) < (until, until_mid) ORDER BY timestamp DESC, message_id DESC LIMIT limit+1`, seeking `idx_channel_msgs (server_id, channel_id, timestamp, message_id)` (the `message_id` key added in the startup window), streamed and stopped at the page's byte budget too.
+- No tie-close: the composite cursor lets a page end inside a millisecond, and the next page takes the rest of it (T1 fix round; HOL-SEC-185's tie-break residual is closed for newest-first pages).
 - Rows ascending inside the page; hidden rows included (evidence, HOL-SEC-194).
-- Preview budget: `channel_sync_items` (`sync_handler.rs:643`) cuts at the newest end; a descending page must cut at the oldest end so it stays a contiguous top slice.
-- De-dup key: `channel_sync_ask_key` (`sync_handler.rs:857`) must hash `newest_first`, `limit`, `from_row`, else a descending and an ascending ask with the same watermarks de-dup against each other (`swarm.rs:13139-13144`).
+- Preview budget: `channel_sync_items` (`sync_handler.rs:643`) cuts at the newest end; a descending page must cut at the oldest end so it stays a contiguous top slice. Every page (channel both ways, DM, guest) is then cut to `SYNC_PAGE_WIRE_BYTES` (24 MiB of JSON) counted item by item, reactions included (HOL-SEC-240).
+- De-dup key: `channel_sync_ask_key` (`sync_handler.rs:857`) hashes the effective shape (`newest_first`, the clamped `limit`, the asked-from row, the cursor), else a descending and an ascending ask with the same watermarks de-dup against each other (`swarm.rs:13139-13144`).
 - `from_row` on ascending asks: `get_channel_messages_since_per_sender` serves unnamed senders from `from_row`.
 
 ### 3.3 Asker
@@ -121,9 +122,9 @@ DMs are 1:1 and usually small; a linked device gets the database whole at link t
 
 1. **One serving path.** Descending pages and peeks are `ChannelSyncRequest` variants answered only in `build_channel_sync_batch` behind `sync_partner` (members only, `can_see_channel`, not revoked, HOL-SEC-194). Guests keep `PublicChannelSyncRequest` (no hidden rows). `holders_among` picks only entitled holders; restricted-channel asks never go to a non-qualifier, and a non-qualifier's ask is refused before any DB read.
 2. **One receive path.** `channel_backfill_allowed_from`, `backfill_filter`, signature verification, then the window gate and `floor_refuses` at the one insert (peeks: the same checks, no insert). Cleared history never returns, RAM included.
-3. **Bounded state.** Asked-sets, peeks and the RAM cache capped; `history_fill` state derived from the database (at most one hole and one mark per held channel); tie-close capped at 1,000; responder de-dup map already pruned (`swarm.rs:6939`); pacing stays `frame_budget`; nothing a stranger sends creates a row (holes and marks move only from our own asks' landed rows or our own setting).
+3. **Bounded state.** Asked-sets, peeks and the RAM cache capped; `history_fill` state derived from the database (at most one hole and one mark per held channel); pages bounded by their serialized size (24 MiB, HOL-SEC-240); responder de-dup map already pruned (`swarm.rs:6939`); pacing stays `frame_budget`; nothing a stranger sends creates a row (holes and marks move only from our own asks' landed rows or our own setting).
 4. **No new relay metadata.** Same Carried Olm frames, same room; the window value never leaves the device; asks name only held rows (X). An asked member can infer roughly where our history starts: the existing AR-39 residual, more frequent with windows (document in §65).
-5. **Residuals.** A holder omitting rows while answering whole (B1 L2), reduced for start claims by the two-identity check; more than 1,000 rows in one millisecond still get `Stuck`.
+5. **Residuals.** A holder omitting rows while answering whole (B1 L2), reduced for start claims by the two-identity check; an ascending or DM page whose one millisecond outweighs a page still stalls, and guest pages page by timestamp alone (HOL-SEC-185 class); newest-first pages walk any millisecond by their cursor.
 
 ## 9. G. Measurements, tests, tracks
 
@@ -131,14 +132,14 @@ DMs are 1:1 and usually small; a linked device gets the database whole at link t
 
 **Harness tests:** `hs_a_joiner_lands_the_newest_page_first`, `hs_background_fill_takes_one_copy_and_closes_the_hole`, `hs_fill_resumes_after_a_restart_without_refetching`, `hs_a_start_claim_waits_for_a_second_identity`, `hs_a_windowed_member_vouches_only_from_its_window`, `hs_a_windowed_member_never_stores_rows_below_its_window` (sync, live, push, unnamed senders), `hs_widening_the_window_fetches_the_rest`, `hs_a_window_absorbing_a_hole_keeps_its_mark`, `hs_peeked_rows_reach_dart_and_never_the_db`, `hs_an_unasked_peek_page_is_dropped`, `hs_a_cleared_floor_beats_the_window_and_the_peek`, `hs_restricted_pages_never_reach_a_non_qualifier` (extend `restricted_channel_history_and_files_never_reach_a_non_qualifier` with descending asks, peeks and a stranger socket).
 
-**Unit tests:** `desc_page_closes_ties_at_its_bottom`, `desc_page_costs_the_same_at_any_depth`, `ask_key_tells_desc_from_asc`, `preview_budget_cuts_a_desc_page_at_its_bottom`, `window_mark_feeds_channel_held_from`, `young_channel_gets_no_window_mark`, `from_row_bounds_unnamed_senders`, `history_fill` priority and pacing, archive `manifest_states_where_history_begins`; widget tests for the export notice, empty state and settings card.
+**Unit tests:** `desc_page_walks_one_crowded_millisecond_by_its_cursor`, `desc_page_costs_the_same_at_any_depth`, `ask_key_hashes_the_effective_shape`, `preview_budget_cuts_a_desc_page_at_its_bottom`, `window_mark_feeds_channel_held_from`, `young_channel_gets_no_window_mark`, `from_row_bounds_unnamed_senders`, `history_fill` priority and pacing, archive `manifest_states_where_history_begins`; widget tests for the export notice, empty state and settings card.
 
 **Tracks (dependencies only):**
 
 | Track | Scope | Agent | Depends on |
 |---|---|---|---|
 | T0 | Baseline measurements | runner | none |
-| T1 | Wire fields, descending responder, tie-close, `from_row`, ask key; delete the ascending join path (0.15 clean break) | builder-secure | none (T0 for numbers) |
+| T1 | Wire fields, descending responder, composite cursor, `from_row`, ask key, page wire budget; delete the ascending join path (0.15 clean break) | builder-secure | none (T0 for numbers) |
 | T2 | Tail-first asker, `note_top_page`, `ChannelAsks` descending chains, start-claim check, `history_fill` | builder-secure | T1 |
 | T3 | Local scroll-up paging (FFI + pane) | builder | none; remote half needs T2 |
 | T4 | Window: setting FFI, marks, insert gate, prune, absorb and widen, retention fix | builder-secure | T1; widen fill needs T2 |

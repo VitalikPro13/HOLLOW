@@ -393,7 +393,7 @@ These are the plaintext variants used before MLS is established or as fallback. 
 
 ### Channel Sync
 
-- **`ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until }`** (0.14 AR-39: `partial_ok` = the asker honours a page's `held_from`; `until` = nothing at or after this is wanted, the ask for a stretch it still lacks; the batch answer carries `held_from`): `"ch_sync_req"`: request channel messages since timestamp. `sender_timestamps: HashMap<String, i64>` for per-sender sync (empty = legacy fallback). `gap: Option<GapDigest>` (`#[serde(default)]`, #90) = what the requester holds behind its watermarks; the MLS twin `ChannelSyncReq` carries the same field.
+- **`ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid }`** (0.15 history sync T1, all `serde(default)` and skipped at their default: `newest_first` = serve the newest rows of `[since + 1, until)` first, watermarks and gap ignored; `limit` = rows per newest-first page, clamped 20..=200, ascending pages stay 200; `from_row` = a row the asker holds, nothing below it is served to any sender; `until_mid` = the message id of the row at `until` a newest-first page ended on, so the next page is the rows strictly below (`until`, `until_mid`) in (timestamp, message id) order, a malformed id gets no page; see `rust_sync_handler.md`) (0.14 AR-39: `partial_ok` = the asker honours a page's `held_from`; `until` = nothing at or after this is wanted, the ask for a stretch it still lacks; the batch answer carries `held_from`): `"ch_sync_req"`: request channel messages since timestamp. `sender_timestamps: HashMap<String, i64>` for per-sender sync (empty = legacy fallback). `gap: Option<GapDigest>` (`#[serde(default)]`, #90) = what the requester holds behind its watermarks; the MLS twin `ChannelSyncReq` carries the same field.
 - **`ChannelSyncProbe { server_id, channel_id, our_latest, msg_count }`** — `"ch_sync_probe"` — lightweight probe asking "what's your latest timestamp for this channel?" Used to skip channels with no new messages before full sync.
 - **`ChannelSyncProbeResponse { server_id, channel_id, their_latest, msg_count }`** — `"ch_sync_probe_resp"` — response to a sync probe with the peer's latest timestamp and count.
 - **`DmSyncRequest { since_timestamp, both_directions, gap }`** — `"dm_sync_req"` — request missed DMs from a peer since timestamp; `gap: Option<GapDigest>` (#90) covers the rows behind it. `DmSiblingSyncRequest` carries `gaps: HashMap<convo, GapDigest>`.
@@ -554,6 +554,9 @@ Many variants include a `target: Option<String>` field — when present, only th
   - `total` — total messages available since requested timestamp (for progress indication)
   - `has_more: Option<bool>` — if true, more messages available; receiver should send follow-up request
   - `target: Option<String>` — only the targeted peer processes this batch
+  - `held_from: Option<i64>` — the row this holder vouches from (AR-39)
+  - `newest_first: bool` — echo of a newest-first ask (0.15, skipped when false): `has_more` = rows below the page's first item, `held_from` only on the page that reached it, neither = the stretch's start; the next cursor is the first item's (`ts`, `mid`)
+  - Every channel, DM and guest page is cut to `sync_handler::SYNC_PAGE_WIRE_BYTES` (24 MiB of JSON, half the relay frame after Olm base64) by `fit_page`, reactions counted; a cut sets `has_more` (HOL-SEC-240)
 
 - **`DmSyncBatch` (`"dm_sync"`)** — batch of synced DMs.
   - `messages: Vec<DmSyncItem>` — the synced DMs
