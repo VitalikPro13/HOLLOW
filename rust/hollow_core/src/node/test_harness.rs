@@ -71445,6 +71445,7 @@ fn t0_serve(store: &crate::storage::MessageStore, sid: &str, cid: &str, ask: &su
         let started = std::time::Instant::now();
         let (page, count) = super::sync_handler::build_channel_sync_batch(
             store, sid, cid, *since_timestamp, sender_timestamps, gap.as_ref(), *partial_ok, *until,
+            Default::default(),
         )
         .expect("serve a page");
         times.push(started.elapsed().as_secs_f64() * 1000.0);
@@ -71475,6 +71476,10 @@ fn t0_bottom_and_top_asks(sid: &str, cid: &str, rows: &[T0Row], authors: &[(Nati
         gap: None,
         partial_ok: true,
         until: None,
+        newest_first: false,
+        limit: None,
+        from_row: None,
+        until_mid: None,
     };
     (bottom, top)
 }
