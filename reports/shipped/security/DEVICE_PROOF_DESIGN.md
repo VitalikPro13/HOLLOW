@@ -765,7 +765,8 @@ Order of steps on the remover, per server where the device has ops:
 2. `DeviceRetired` chunks naming every op of that device the remover FOLDED and the base
    does not dominate (the base and its parent included, if that device wrote them).
    Parked, held, own-kept or unread ops are never listed (C2). `posts_until_ms` = the
-   newest timestamp among that device's posts the remover holds.
+   later of the newest timestamp among that device's posts the remover holds and the
+   removal time (AR-41, 0.15; section 13).
 3. If our identity is a mod or above there, move the lock (section 12).
 4. Re-sign the device's counting removals (8.5), then sign and publish the removal.
 
@@ -2316,9 +2317,16 @@ Channel and public channel posts are master-signed (`crypto_handler::sign_messag
      is at or above the post's timestamp;
   3. the post is dated before the base's `cp_cut` (N9: one clock per lineage, copied and
      checked, so neither a rival early checkpoint nor a late one moves it).
-- **Retire** writes the newest date of what that device proved that the remover holds:
-  its posts and edits and every change proof below, each at the date the gate judged it
-  (decided 2026-11-06).
+- **Retire** writes the later of the removal time and the newest date of what that
+  device proved that the remover holds: its posts and edits and every change proof
+  below, each at the date the gate judged it (decided 2026-11-06). The removal time is
+  there as lost or stolen writes T (AR-41, Vitalik 2026-11-19, option b, widened to every
+  retire 2026-11-20; `node/retire_window.rs`): no mark proves a remover holds every row,
+  since a hole or floor mark records what a device vouches for, not what it holds. It is
+  stamped at the first removal command, kept in the held retire record over a restart,
+  and carried by the late mint; a late mint never writes below what our retires hold. The
+  newest held post alone (the precise window) needs a positive per-channel completeness
+  record (session B track T9).
   **Lost or stolen** writes T: posts dated before T keep arriving by backfill, later ones do
   not (decided 2026-11-01).
 - **Changes riding a post (decided 2026-11-06, close all in 0.14).** A deletion, a link

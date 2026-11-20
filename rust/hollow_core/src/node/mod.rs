@@ -70,6 +70,7 @@ pub(crate) mod relay_session;
 pub(crate) mod resolver;
 pub(crate) mod restore_flow;
 pub(crate) mod retire_round;
+pub(crate) mod retire_window;
 pub(crate) mod ring_auth;
 pub(crate) mod room_bounds;
 pub(crate) mod roster_book;

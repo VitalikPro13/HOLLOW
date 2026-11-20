@@ -1872,9 +1872,14 @@ async fn run_event_loop(
                                 &server_states, &mut crdt_resync, &mut frame_budget, &ws_cmd_tx, &ws_room_peers,
                                 &local_peer_str, &device_peer_id, &target, lost_t_ms.map(|t| t as u64),
                             );
-                            let removal = super::retire_round::Removal { device: target.clone(), with_dependents, lost_t_ms };
-                            if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
-                                super::retire_round::save_held(&store, &removal);
+                            let store = crate::storage::MessageStore::lease(&db_path, &db_passphrase).ok();
+                            // AR-41: a retire keeps the removal time of its first command, a restart's too.
+                            let removed_ms = lost_t_ms.is_none().then(|| {
+                                store.as_deref().and_then(|s| super::retire_round::held_removed_ms(s, &target)).unwrap_or_else(super::types::now_ms)
+                            });
+                            let removal = super::retire_round::Removal { device: target.clone(), with_dependents, lost_t_ms, removed_ms };
+                            if let Some(store) = store.as_deref() {
+                                super::retire_round::save_held(store, &removal);
                             }
                             if retire_rounds.start(removal, asked, std::time::Instant::now()).is_none() {
                                 continue;
@@ -1882,7 +1887,8 @@ async fn run_event_loop(
                         }
                         if mode == super::roster_book::RemoveMode::Retire {
                             let posts = crate::storage::MessageStore::lease(&db_path, &db_passphrase).ok();
-                            let posts_of = |sid: &str| posts.as_ref().and_then(|s| s.newest_post_of_device(sid, &local_peer_str, &target));
+                            let removed_ms = posts.as_deref().and_then(|s| super::retire_round::held_removed_ms(s, &target)).unwrap_or_else(super::types::now_ms);
+                            let posts_of = |sid: &str| Some(super::retire_window::retire_window(posts.as_deref(), sid, &local_peer_str, &target, removed_ms));
                             sync_handler::retire_device_ops(
                                 &mut server_states, &mut mls, &ws_cmd_tx, &ws_room_peers, &mut gossip_overlays,
                                 &event_tx, &local_peer_str, &device_keypair, &target, None, &posts_of, &crypto_store, &crdt_store,
@@ -6337,9 +6343,9 @@ async fn run_event_loop(
                                 retire_rounds.resume(vec![r], std::time::Instant::now());
                             }
                         }
-                        super::retire_round::RetireStep::Again { server, device } => {
+                        super::retire_round::RetireStep::Again { server, device, removed_ms } => {
                             let posts = crate::storage::MessageStore::lease(&db_path, &db_passphrase).ok();
-                            let posts_of = |sid: &str| posts.as_ref().and_then(|s| s.newest_post_of_device(sid, &local_peer_str, &device));
+                            let posts_of = |sid: &str| Some(super::retire_window::retire_window(posts.as_deref(), sid, &local_peer_str, &device, removed_ms));
                             sync_handler::retire_device_ops(
                                 &mut server_states, &mut mls, &ws_cmd_tx, &ws_room_peers, &mut gossip_overlays,
                                 &event_tx, &local_peer_str, &device_keypair, &device, Some(&server), &posts_of, &crypto_store, &crdt_store,

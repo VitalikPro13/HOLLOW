@@ -28172,7 +28172,8 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // from a refused answer) and one settle on a running holder's DB, whose own catch-up
     // can rewrite the proof a test sets (5.5 s; scan 1247.9 s).
     // 2026-11-19: t18-archive's unopened-channel test added one spawn stagger (1.2 s; scan 1249.2 s).
-    const BUDGET_MS: u64 = 1_249_200;
+    // 2026-11-20: a15-ar41's setup added two spawn staggers (3.0 s; scan 1252.2 s).
+    const BUDGET_MS: u64 = 1_252_200;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -63199,6 +63200,7 @@ async fn w3c1_a_retire_held_when_the_app_quits_finishes_after_the_restart() {
         .unwrap();
     sleep_ms(1500).await;
     assert_eq!(verdict_at_j(&j).await, Some(crate::crdt::authority::DeviceVerdict::Counted), "precondition: the round holds the removal");
+    let stamped = super::retire_round::held_removed_ms(&d2.store(), &d1_id).expect("the held retire keeps its removal time");
 
     let d2 = restart_node(&relay, d2, m_tag, d2_tag).await;
     relay.release_direct(&d2.device_id, &j.device_id);
@@ -63212,6 +63214,10 @@ async fn w3c1_a_retire_held_when_the_app_quits_finishes_after_the_restart() {
         }))
         .await,
         "as a retire, after its round",
+    );
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_some_and(|s| ar41_window(&s, &m_id, &d1_id) == Some(stamped))).await,
+        "AR-41: with the removal time stamped before the restart",
     );
     assert!(
         wait_until(10, async || d2.store().load_settings_with_prefix(super::retire_round::HELD_PREFIX).is_ok_and(|v| v.is_empty())).await,
@@ -64449,20 +64455,7 @@ async fn w3c1g_a_retired_devices_later_posts_stay_out_of_backfill() {
         wait_until(15, async || proof_at(&j) == Some(d1_id.clone()) && proof_at(&d2) == Some(d1_id.clone())).await,
         "the post reaches the member and the sibling with the laptop's proof",
     );
-    let window = d2.store().newest_post_of_device(&server_id, &m_id, &d1_id).expect("the sibling holds the laptop's post");
-
-    d2.cmd_tx
-        .send(NodeCommand::RevokeDevice { device_peer_id: d1_id.clone(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false })
-        .await
-        .unwrap();
-    let retired = |s: &ServerState| {
-        s.op_log.iter().any(|o| o.author == m_id && matches!(&o.payload, crate::crdt::operations::CrdtPayload::DeviceRetired { device, posts_until_ms, .. } if *device == d1_id && *posts_until_ms == Some(window)))
-            && !s.authority.counts(&m_id, &d1_id)
-    };
-    assert!(
-        wait_until(30, async || j.live_server_state(&server_id).await.is_some_and(|s| retired(&s))).await,
-        "the member holds the removal and the retire carrying the laptop's newest post",
-    );
+    let window = w3c1h_retire(&d2, &j, &server_id, &m_id, &d1_id).await;
 
     let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
     let item = |mid: &str, ts: i64, by: Option<u8>| {
@@ -64526,18 +64519,19 @@ async fn w3c1h_post(node: &TestNode, at: &[&TestNode], sid: &str, cid: &str, mid
     }
 }
 
-/// Retire `d1` from `d2` and wait until `j` folds it with the window of d1's newest post.
+/// Retire `d1` from `d2` and wait until `j` folds it; the window it returns is the later
+/// of d1's newest post and the removal time (AR-41).
 async fn w3c1h_retire(d2: &TestNode, j: &TestNode, sid: &str, m_id: &str, d1_id: &str) -> i64 {
-    let window = d2.store().newest_post_of_device(sid, m_id, d1_id).expect("the sibling holds the laptop's post");
+    let newest = d2.store().newest_post_of_device(sid, m_id, d1_id).expect("the sibling holds the laptop's post");
+    let before = super::types::now_ms();
     d2.cmd_tx
         .send(NodeCommand::RevokeDevice { device_peer_id: d1_id.into(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false })
         .await
         .unwrap();
-    let retired = |s: &ServerState| {
-        s.op_log.iter().any(|o| o.author == m_id && matches!(&o.payload, crate::crdt::operations::CrdtPayload::DeviceRetired { device, posts_until_ms, .. } if device == d1_id && *posts_until_ms == Some(window)))
-            && !s.authority.counts(m_id, d1_id)
-    };
-    assert!(wait_until(30, async || j.live_server_state(sid).await.is_some_and(|s| retired(&s))).await, "the member folds the retire with the laptop's window");
+    let retired = |s: &ServerState| ar41_window(s, m_id, d1_id).is_some_and(|w| w >= newest.max(before)) && !s.authority.counts(m_id, d1_id);
+    assert!(wait_until(30, async || j.live_server_state(sid).await.is_some_and(|s| retired(&s))).await, "the member folds the retire with the removal time");
+    let window = j.live_server_state(sid).await.and_then(|s| ar41_window(&s, m_id, d1_id)).expect("the retire's window");
+    assert!(window <= super::types::now_ms(), "the window is never dated after the removal");
     window
 }
 
@@ -70655,4 +70649,217 @@ async fn t15_a_rejoin_without_a_clock_lead_signs_the_0140_ask() {
     assert!(wait_until(15, async || m.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await, "M counts J again");
     assert!(wait_until(20, async || o.mls_members(&server_id).await.contains(&jd)).await, "J's leaf is committed again");
     assert!(wait_until(15, async || m.mls_members(&server_id).await.contains(&jd)).await, "M holds J's leaf");
+}
+
+// a15-ar41
+/// `w3c1_cut_server_by` with J as the owner, also seeded as a friend of `k_tag`, so a
+/// third identity can join later.
+async fn ar41_server(tags: [u8; 7], k_tag: u8) -> W3c1Cut {
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag] = tags;
+    let master = tag_kp(m_tag);
+    let m_id = master.peer_id();
+    let (d1_id, d2_id) = (tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
+    let (j_master, k_master) = (tag_kp(j_tag).peer_id(), tag_kp(k_tag).peer_id());
+    super::resolver::seed_self(&m_id, &[d1_id.clone(), d2_id.clone()]);
+    let mut roster = crate::identity::roster::Roster::genesis(&master, &tag_kp(r_tag), &tag_kp(d1_tag), super::roster_book::now_ms());
+    roster.add_vouch(crate::identity::roster::sign_vouch(&tag_kp(d1_tag), &m_id, &roster.base(), &d2_id));
+    roster.add_consent(crate::identity::roster::sign_consent(&tag_kp(d2_tag), &m_id));
+    let d1 = spawn_node_seeded(&relay, m_tag, d1_tag, &[&j_master], Some(roster.clone())).await;
+    sleep_ms(1500).await;
+    let d2 = spawn_node_seeded(&relay, m_tag, d2_tag, &[&j_master], Some(roster)).await;
+    sleep_ms(1500).await;
+    super::resolver::seed_self(&j_master, &[tag_kp(jd_tag).peer_id()]);
+    let j_roster = crate::identity::roster::Roster::genesis(&tag_kp(j_tag), &tag_kp(jr_tag), &tag_kp(jd_tag), super::roster_book::now_ms());
+    let mut j = spawn_node_seeded(&relay, j_tag, jd_tag, &[&m_id, &k_master], Some(j_roster)).await;
+    expect_siblings_ready(&relay, &d1, &d2, 15).await;
+    expect_dm_pair_ready(&relay, &d1, &j, 15).await;
+    expect_dm_pair_ready(&relay, &d2, &j, 15).await;
+    let server_id = ar41_new_server(&mut j, &[&d1, &d2], "Cut").await;
+    W3c1Cut { relay, master, d1, d2, j, server_id, _tmp: global_tmp }
+}
+
+/// A server `owner` founds with the cut in force, `members` joined.
+async fn ar41_new_server(owner: &mut TestNode, members: &[&TestNode], name: &str) -> String {
+    let server_id = create_server_and_wait(owner, name).await;
+    assert!(owner.live_server_state(&server_id).await.is_some_and(|s| s.cut), "the cut is in force");
+    for n in members {
+        n.cmd_tx
+            .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+            .await
+            .unwrap();
+        let joiner = n.master_id.clone();
+        assert!(
+            wait_until(30, async || n.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&joiner) && s.cut)).await,
+            "{} holds {name}, cut in force",
+            n.device_id,
+        );
+    }
+    server_id
+}
+
+/// A post of `master` in `cid` dated `ts`, proven by device `dev_tag`, as a sync item.
+fn ar41_item(master: &NativeKeypair, sid: &str, cid: &str, mid: &str, ts: i64, dev_tag: u8) -> super::types::SyncMessageItem {
+    use base64::Engine as _;
+    let m_id = master.peer_id();
+    let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None };
+    let (sig, pk) = super::crypto_handler::sign_message_versioned(master, &pk, "ch", &format!("{sid}:{cid}"), &m_id, ts, &x, mid);
+    let mut it: super::types::SyncMessageItem =
+        serde_json::from_value(serde_json::json!({ "s": m_id, "t": mid, "ts": ts, "mid": mid, "order_us": ts * 1000, "sig": sig, "pk": pk })).unwrap();
+    it.dev = super::post_proof::sign(&tag_kp(dev_tag), &super::post_proof::Version { sid, cid, sender: &m_id, ts, edited_at: None, text: mid, x: &x });
+    it
+}
+
+/// The retired laptop's post `mid`, made while it counted, reaches the owner `j` alone
+/// (carried by `by` as a sync page), so the remover never holds it.
+async fn ar41_post_only_to(by: &TestNode, j: &TestNode, master: &NativeKeypair, sid: &str, cid: &str, mid: &str, dev_tag: u8) -> i64 {
+    let ts = super::types::now_ms();
+    let page = vec![ar41_item(master, sid, cid, mid, ts, dev_tag)];
+    olm_envelope_as(
+        by,
+        j,
+        super::types::MessageEnvelope::ChannelSyncBatch { sid: sid.into(), cid: cid.into(), messages: page, total: 1, has_more: None, target: None, held_from: None },
+    )
+    .await;
+    assert!(wait_until(15, async || j.store().channel_message_exists(mid)).await, "the owner holds {mid}");
+    ts
+}
+
+/// Retire `d1` from `d2` and wait until `j` holds the removal in each of `sids`.
+async fn ar41_retire(d2: &TestNode, j: &TestNode, sids: &[&str], m_id: &str, d1_id: &str) {
+    d2.cmd_tx
+        .send(NodeCommand::RevokeDevice { device_peer_id: d1_id.into(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false })
+        .await
+        .unwrap();
+    for sid in sids {
+        assert!(
+            wait_until(30, async || j.live_server_state(sid).await.is_some_and(|s| !s.authority.counts(m_id, d1_id))).await,
+            "the owner holds the removal in {sid}",
+        );
+    }
+}
+
+/// The newest post window `m_id`'s retires of `d1_id` carry in `s`.
+fn ar41_window(s: &ServerState, m_id: &str, d1_id: &str) -> Option<i64> {
+    s.op_log
+        .iter()
+        .filter_map(|o| match &o.payload {
+            crate::crdt::operations::CrdtPayload::DeviceRetired { device, posts_until_ms, .. } if o.author == m_id && device == d1_id => *posts_until_ms,
+            _ => None,
+        })
+        .max()
+}
+
+/// AR-41 (0.15): a retire's post window is the later of the newest post the remover holds
+/// and the removal time. A sibling holding rows and no history mark, yet missing a post of
+/// the retired laptop (back from away, a catch-up not finished), keeps that post counting,
+/// so a member joining afterwards still backfills it; nothing dated after the removal counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn ar41_a_returning_sibling_missing_rows_retires_with_the_removal_time() {
+    let _g = test_guard();
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag, k_tag] = [52u8, 53, 54, 55, 56, 57, 58, 59];
+    let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } = ar41_server([m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag], k_tag).await;
+    let (m_id, d1_id, d2_id) = (master.peer_id(), tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
+    let general = general_channel_of(&server_id);
+    w3c1h_post(&d2, &[&j], &server_id, &general, "ar41a-own", &d2_id).await;
+    let early = ar41_post_only_to(&d2, &j, &master, &server_id, &general, "ar41a-early", d1_tag).await;
+    assert!(!d2.store().channel_message_exists("ar41a-early"), "precondition: the remover lacks the laptop's post");
+    assert_eq!(d2.store().channel_held_from(&server_id, &general), None, "precondition: no mark says it lacks a row");
+
+    let before = super::types::now_ms();
+    ar41_retire(&d2, &j, &[&server_id], &m_id, &d1_id).await;
+    let after = super::types::now_ms();
+    let allowed = async |ts: i64| j.live_server_state(&server_id).await.is_some_and(|s| s.post_allowed(&m_id, Some(&d1_id), ts));
+    assert!(wait_until(15, async || allowed(early).await).await, "the retire's window reaches the laptop's post the remover lacks");
+    let window = j.live_server_state(&server_id).await.and_then(|s| ar41_window(&s, &m_id, &d1_id)).expect("the retire's window");
+    assert!((before..=after).contains(&window), "the window is the removal time: {before} <= {window} <= {after}");
+    assert!(!allowed(after + 1).await, "nothing the laptop dates after the removal counts");
+    drop(d1);
+
+    let k_master = tag_kp(k_tag).peer_id();
+    let k = spawn_node_with_friends(&relay, k_tag, k_tag, &[&j.master_id]).await;
+    expect_dm_pair_ready(&relay, &k, &j, 15).await;
+    k.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(wait_until(30, async || k.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&k_master))).await, "K joins");
+    assert!(wait_until(60, async || k.store().channel_message_exists("ar41a-own")).await, "K backfills the channel");
+    assert!(
+        wait_until(60, async || k.store().channel_message_exists("ar41a-early")).await,
+        "K backfills the retired laptop's earlier post the remover never held",
+    );
+    drop(d2);
+}
+
+/// AR-41: a sibling holding the laptop's post still writes the removal time (the later
+/// date), and nothing dated after it counts. A round that heard one identity mints again
+/// when a second identity's round ends, with the same removal time: it writes a window only
+/// past what the first mint wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn ar41_a_retire_and_its_late_mint_write_the_removal_time() {
+    let _g = test_guard();
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag, k_tag] = [108u8, 116, 119, 98, 115, 117, 118, 99];
+    let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } = ar41_server([m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag], k_tag).await;
+    let (m_id, d1_id) = (master.peer_id(), tag_kp(d1_tag).peer_id());
+    let general = general_channel_of(&server_id);
+    let k_master = tag_kp(k_tag).peer_id();
+    let k = spawn_node_with_friends(&relay, k_tag, k_tag, &[&j.master_id]).await;
+    expect_dm_pair_ready(&relay, &k, &j, 15).await;
+    k.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(wait_until(30, async || k.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&k_master))).await, "K joins");
+    w3c1h_post(&d1, &[&j, &d2], &server_id, &general, "ar41b-post", &d1_id).await;
+    let newest = d2.store().newest_post_of_device(&server_id, &m_id, &d1_id).expect("the remover holds the laptop's post");
+
+    // K is away for the retire, so its round hears J alone.
+    k.crdt_committed().await;
+    relay.set_online(&k.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&k.device_id)).await, "K is away");
+    let before = super::types::now_ms();
+    ar41_retire(&d2, &j, &[&server_id], &m_id, &d1_id).await;
+    let after = super::types::now_ms();
+    let allowed = async |ts: i64| j.live_server_state(&server_id).await.is_some_and(|s| s.post_allowed(&m_id, Some(&d1_id), ts));
+    assert!(wait_until(15, async || j.live_server_state(&server_id).await.and_then(|s| ar41_window(&s, &m_id, &d1_id)).is_some_and(|w| w >= before)).await, "the removal time");
+    let window = j.live_server_state(&server_id).await.and_then(|s| ar41_window(&s, &m_id, &d1_id)).expect("the retire's window");
+    assert!(newest < before && (before..=after).contains(&window), "the later of the post {newest} and the removal: {before} <= {window} <= {after}");
+    assert!(allowed(newest).await && allowed(window).await, "the laptop's posts until the removal count");
+    assert!(!allowed(after + 1).await, "nothing it dates after the removal counts");
+
+    // A later date the remover now holds for the laptop (planted: the gate would refuse
+    // such a post live), so the late mint has a window to write past the first one.
+    let later = after + 1;
+    let x = super::crypto_handler::SignedExtras { mid: Some("ar41b-later"), reply_to: None, file_id: None, order_us: Some(later * 1000), lp_digest: None, album: None };
+    let dev = super::post_proof::sign(&tag_kp(d1_tag), &super::post_proof::Version { sid: &server_id, cid: &general, sender: &m_id, ts: later, edited_at: None, text: "ar41b-later", x: &x }).expect("proof");
+    d2.store()
+        .insert_channel_message(&server_id, &general, &m_id, "ar41b-later", false, later, None, None, Some("ar41b-later"), None, None, Some(later * 1000), None)
+        .unwrap();
+    d2.store().set_channel_post_proof("ar41b-later", &dev).unwrap();
+
+    // K comes back: the remover's round with it is a second identity's, so it mints again.
+    let k = restart_node(&relay, k, k_tag, k_tag).await;
+    assert!(
+        wait_until(40, async || d2.live_server_state(&server_id).await.and_then(|s| ar41_window(&s, &m_id, &d1_id)) == Some(later)).await,
+        "the late mint writes the later date",
+    );
+    let state = d2.live_server_state(&server_id).await.expect("the remover holds the server");
+    let mut windows: Vec<i64> = state
+        .op_log
+        .iter()
+        .filter_map(|o| match &o.payload {
+            crate::crdt::operations::CrdtPayload::DeviceRetired { device, posts_until_ms, .. } if o.author == m_id && *device == d1_id => *posts_until_ms,
+            _ => None,
+        })
+        .collect();
+    windows.sort_unstable();
+    windows.dedup();
+    assert_eq!(windows, vec![window, later], "the first mint at the removal time, the late one at the later date");
+    drop((d1, k));
 }

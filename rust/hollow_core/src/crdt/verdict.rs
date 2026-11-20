@@ -159,8 +159,9 @@ impl ServerState {
     /// included, in chunks of `MAX_RETIRED_REFS` sorted refs. Parked, held and unread ops
     /// are never named, nor ops a counted retire of `me`'s for `device` held here already
     /// names (a round that mints again names only what it gained).
-    /// `posts_until` = the newest date of `device`'s posts here (section 13), carried by
-    /// every chunk, and alone in one when it moved past what our retires hold.
+    /// `posts_until` = the retire's post window here (section 13, AR-41); every chunk
+    /// carries the later of it and what our retires hold, and it rides alone in one when
+    /// it moved past that.
     pub(crate) fn retire_payloads(&self, me: &str, device: &str, posts_until: Option<i64>) -> Vec<CrdtPayload> {
         let parent = self.stored.iter().filter(|(_, k)| matches!(k, super::fold::RowKind::Parent)).map(|(o, _)| o);
         let held = self.op_log.iter().chain(self.stored.iter().map(|(o, _)| o)).chain(self.held.iter().map(|(o, _)| o));
@@ -184,7 +185,7 @@ impl ServerState {
             .collect();
         refs.sort();
         refs.dedup();
-        let posts_until_ms = posts_until.or(window_held);
+        let posts_until_ms = posts_until.max(window_held);
         let mut out: Vec<CrdtPayload> = refs
             .chunks(super::operations::MAX_RETIRED_REFS)
             .map(|c| CrdtPayload::DeviceRetired { device: device.to_string(), ops: c.to_vec(), posts_until_ms, restore: None })
@@ -1294,6 +1295,24 @@ pub(crate) mod tests {
         assert!(r.post_allowed(&member, None, cut - 1), "a post dated before the lineage's cut clock");
         assert!(!r.post_allowed(&member, None, cut), "and none at or after it");
         assert!(!r.post_allowed(&member, Some(&phone), cut), "a removed device past its window and the cut");
+    }
+
+    /// AR-41 finding 3: a late mint after a removal-time window never carries a narrower
+    /// date on its chunks.
+    #[test]
+    fn review_a_late_mint_never_carries_a_window_below_the_held_one() {
+        let (mut owner, founding) = owner_on(true);
+        let (_, nick, _, mut laptop) = phone_then_laptop(&mut owner, &founding);
+        let (member, phone) = (keys(MEMBER).1, keys(MEMBER_PHONE).1);
+        for p in laptop.retire_payloads(&member, &phone, Some(9_000)) {
+            laptop.author_checked(p).expect("first mint: the removal time");
+        }
+        laptop.ingest_remote(std::slice::from_ref(&nick));
+        let late = laptop.retire_payloads(&member, &phone, Some(900));
+        assert!(!late.is_empty(), "precondition: the late mint names what it gained");
+        assert!(late.iter().all(|p| matches!(p, P::DeviceRetired { posts_until_ms: Some(w), .. } if *w >= 9_000)), "{late:?}");
+        let none = laptop.retire_payloads(&member, &phone, None);
+        assert!(none.iter().all(|p| matches!(p, P::DeviceRetired { posts_until_ms: Some(9_000), .. })), "no window given keeps the held one: {none:?}");
     }
 
     /// A retire carries the newest date of the device's posts: on every chunk, alone when
