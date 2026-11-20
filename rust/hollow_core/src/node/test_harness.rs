@@ -28173,7 +28173,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // can rewrite the proof a test sets (5.5 s; scan 1247.9 s).
     // 2026-11-19: t18-archive's unopened-channel test added one spawn stagger (1.2 s; scan 1249.2 s).
     // 2026-11-20: a15-ar41's setup added two spawn staggers (3.0 s; scan 1252.2 s).
-    const BUDGET_MS: u64 = 1_252_200;
+    // 2026-11-20: a15-kick's sibling-announced join test added one spawn stagger (1.5 s;
+    // merged with a15-ar41, scan about 1253.7 s).
+    const BUDGET_MS: u64 = 1_253_800;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -70862,4 +70864,416 @@ async fn ar41_a_retire_and_its_late_mint_write_the_removal_time() {
     windows.dedup();
     assert_eq!(windows, vec![window, later], "the first mint at the removal time, the late one at the later date");
     drop((d1, k));
+}
+
+// a15-kick
+
+/// The kicked member's last closer, as the owner's fold holds it.
+async fn a15_kick_closer(o: &TestNode, server_id: &str, master: &str) -> Option<crate::crdt::hlc::HlcTimestamp> {
+    o.live_server_state(server_id).await.and_then(|s| s.left_by(master).cloned())
+}
+
+/// The ask of the newest admission of `master` in `node`'s log.
+async fn a15_kick_admitting_ask(node: &TestNode, server_id: &str, master: &str) -> Option<crate::crdt::operations::JoinAsk> {
+    node.live_server_state(server_id).await.and_then(|s| {
+        s.op_log.iter().rev().find_map(|op| match &op.payload {
+            crate::crdt::operations::CrdtPayload::MemberAdded { peer_id, ask: Some(ask), .. } if peer_id == master => Some(ask.clone()),
+            _ => None,
+        })
+    })
+}
+
+/// a15-kick (the HOL-SEC-207 residual): members fold a kick like a leave, so a kicked
+/// member's rejoin must be newer than the kick. Here the kicker's clock runs 120 s ahead
+/// of J's: J's device notes the removal as it tears the server down, stamps its ask past
+/// it and names it, and the owner admits it at once (live gate and fold). Before, J asked
+/// at its own wall clock, behind the kick, and was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_kicked_member_rejoins_behind_the_kickers_clock() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 142, 143, 144).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let ahead = 120_000u64;
+    let renamed = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::ServerRenamed { new_name: "From ahead".into() },
+        ahead, Some(&o.master_kp),
+    );
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[renamed])).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.name() == "From ahead")).await,
+        "precondition: the owner's clock witnessed the op from ahead",
+    );
+    let jm = j.master_id.clone();
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: server_id.clone(), peer_id: jm.clone() }).await.unwrap();
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J hears the kick and drops the server",
+    );
+    let kick = a15_kick_closer(&o, &server_id, &jm).await.expect("the owner holds J's removal");
+    assert!(kick.physical_ms > crate::crdt::hlc::wall_clock_ms() + ahead / 2, "precondition: the kick is stamped ahead of J's wall clock");
+
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_until(20, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await,
+        "a kicked member's honest rejoin was refused because the kicker's clock ran ahead",
+    );
+    let ask = a15_kick_admitting_ask(&o, &server_id, &jm).await.expect("the rejoin's admission carries J's ask");
+    // Interop: a kick is not named in the signed ask (0.14.0 reads only ask2/ask1); it comes
+    // back with the first release that drops 0.14.x interop (a15-kick option A).
+    assert!(ask.follows.is_none() && ask.reads_as_0140(&server_id, &jm), "the rejoin after a kick is no 0.14.0 ask");
+    assert!(ask.at > kick.physical_ms as i64, "the rejoin is stamped past the kick");
+    assert!(expect_joined(&mut j, &server_id, 20).await, "J completes its rejoin");
+}
+
+/// a15-kick (reviewer test `review207_a_first_join_spare_after_a_kick`): a member holding
+/// a spare of J's FIRST join's ask (a re-ask made before the kick, naming no leave) authors
+/// J's admission on it after the owner kicked J. The owner's fold refuses it; the same
+/// member's admission on an ask J made after the kick, naming it, lands on the same path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "fold floor on a removal ships with the first release that drops 0.14.x interop (a15-kick option A)"]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_member_readmits_no_kicked_member_on_a_spare_ask() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 145, 146, 150).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let jm = j.master_id.clone();
+    let key = invite_key(&server_id);
+    let spare_at = super::types::now_ms();
+    let spare = crate::crdt::operations::JoinAsk::sign_rejoin(&server_id, spare_at, key.as_deref(), None, spare_at, &j.master_kp).unwrap();
+    assert!(spare.follows.is_none(), "precondition: a first join's ask names nothing");
+
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: server_id.clone(), peer_id: jm.clone() }).await.unwrap();
+    assert!(
+        wait_until(15, async || a15_kick_closer(&o, &server_id, &jm).await.is_some()).await,
+        "precondition: the owner kicked J",
+    );
+    let kick = a15_kick_closer(&o, &server_id, &jm).await.unwrap();
+    assert!(spare_at <= kick.physical_ms as i64, "precondition: the spare was made before the kick");
+
+    let admit = |ask| crate::crdt::operations::CrdtPayload::MemberAdded {
+        peer_id: jm.clone(), display_name: "j".into(), follow: None, ask: Some(ask),
+    };
+    let past = (kick.physical_ms + 1_000).saturating_sub(crate::crdt::hlc::wall_clock_ms());
+    let readmit = forge_crdt_op(&server_id, &m.master_id, admit(spare), past, Some(&m.master_kp));
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[readmit])).await;
+    // The control follows on the same path, so once it lands the spare was judged first:
+    // had the spare re-admitted J, the control would only repeat that span.
+    let after_at = (kick.physical_ms as i64 + 1).max(super::types::now_ms());
+    let after = crate::crdt::operations::JoinAsk::sign_rejoin(&server_id, after_at, key.as_deref(), Some(&kick), after_at, &j.master_kp).unwrap();
+    let control = forge_crdt_op(&server_id, &m.master_id, admit(after), past + 1_000, Some(&m.master_kp));
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[control])).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await,
+        "control: an ask made after the kick is admitted on the same path",
+    );
+    let opened_by = o.live_server_state(&server_id).await
+        .and_then(|s| s.member_record.get(&jm).and_then(|spans| spans.last()).map(|span| span.asked_at));
+    assert_eq!(opened_by, Some(after_at), "a member re-admitted a kicked member on a spare ask made before the kick");
+}
+
+/// a15-kick (the HOL-SEC-207 restart residual): a rejoin after a kick from a clock 120 s
+/// ahead, cut short by a restart, is restored with a copy that names the kick for the live
+/// gate and an ask still stamped past it (a 0.14.0 ask while 0.14.x interop lasts).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_rejoin_restored_after_a_restart_names_its_kick() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const J: u8 = 151;
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 147, 148, J).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let ahead = 120_000u64;
+    let renamed = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::ServerRenamed { new_name: "From ahead".into() },
+        ahead, Some(&o.master_kp),
+    );
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[renamed])).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.name() == "From ahead")).await,
+        "precondition: the owner's clock witnessed the op from ahead",
+    );
+    let jm = j.master_id.clone();
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: server_id.clone(), peer_id: jm.clone() }).await.unwrap();
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J hears the kick and drops the server",
+    );
+    let kick = a15_kick_closer(&o, &server_id, &jm).await.expect("the owner holds J's removal");
+    assert!(kick.physical_ms > crate::crdt::hlc::wall_clock_ms() + ahead / 2, "precondition: the kick is stamped ahead of J's wall clock");
+    assert!(
+        wait_until(15, async || relay.topic_registered(&server_id, super::types::JOIN_TOPIC)).await,
+        "the owner registers the join ring before it goes dark",
+    );
+    go_offline(&relay, &o, &server_id).await;
+    go_offline(&relay, &m, &server_id).await;
+
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(wait_until(10, async || !j.pending_joins().is_empty()).await, "the rejoin is persisted at once");
+    assert_eq!(ring_requests_from(&relay, &server_id, &j.device_id), 0, "it parks only once its live window ends");
+    let j = restart_node(&relay, j, J, J).await;
+    expect_ring_request(&relay, &server_id, &j.device_id, 1).await;
+    let copy = join_ring(&relay, &server_id).into_iter().find_map(|(from, msg)| match msg {
+        super::types::HavenMessage::ServerJoinRequest { ask, follows_leave, .. } if from == j.device_id => Some((ask, follows_leave)),
+        _ => None,
+    });
+    let (ask, follows_leave) = copy.expect("J's parked copy");
+    assert_eq!(follows_leave, Some(kick.clone()), "the restored copy names the kick for the live gate");
+    let ask = ask.expect("the restored copy carries J's ask");
+    assert!(ask.verifies(&server_id, &jm));
+    assert!(ask.at > kick.physical_ms as i64, "the ask restored after a restart is not stamped past the kick");
+    // Interop: a kick is not named in the signed ask (0.14.0 reads only ask2/ask1); it comes
+    // back with the first release that drops 0.14.x interop (a15-kick option A).
+    assert!(ask.follows.is_none() && ask.reads_as_0140(&server_id, &jm), "the restored ask after a kick is no 0.14.0 ask");
+}
+
+/// a15-kick: a member kicked while away learns the kick from catch-up sync on its return
+/// (HOL-SEC-114), notes it as it drops the server, and its rejoin names the kick and is
+/// stamped past it though the kicker's clock ran 120 s ahead of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_member_kicked_while_away_rejoins_behind_the_kickers_clock() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 152, 153, 154).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let ahead = 120_000u64;
+    let renamed = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::ServerRenamed { new_name: "From ahead".into() },
+        ahead, Some(&o.master_kp),
+    );
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[renamed])).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.name() == "From ahead")).await,
+        "precondition: the owner's clock witnessed the op from ahead",
+    );
+    let jm = j.master_id.clone();
+    go_offline(&relay, &j, &server_id).await;
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: server_id.clone(), peer_id: jm.clone() }).await.unwrap();
+    assert!(
+        wait_until(15, async || a15_kick_closer(&o, &server_id, &jm).await.is_some()).await,
+        "precondition: the owner kicked J",
+    );
+    let kick = a15_kick_closer(&o, &server_id, &jm).await.unwrap();
+    // Only catch-up sync may deliver: nothing the relay kept for the absent device.
+    relay.expire_mailbox(&j.device_id);
+    relay.set_online(&j.device_id, true);
+    assert!(
+        wait_until(30, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J learns the kick on its return and drops the server",
+    );
+
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_until(20, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await,
+        "a member kicked while away was refused its rejoin behind the kicker's clock",
+    );
+    let ask = a15_kick_admitting_ask(&o, &server_id, &jm).await.expect("the rejoin's admission carries J's ask");
+    // Interop: a kick is not named in the signed ask (0.14.0 reads only ask2/ask1); it comes
+    // back with the first release that drops 0.14.x interop (a15-kick option A).
+    assert!(ask.follows.is_none() && ask.reads_as_0140(&server_id, &jm), "the rejoin after a kick is no 0.14.0 ask");
+    assert!(ask.at > kick.physical_ms as i64, "the rejoin is stamped past the kick");
+}
+
+/// a15-kick: a removal that reaches the kicked device only inside the server's MLS group
+/// (a member relaying the kicker's signed op) takes the MLS teardown, which notes the kick
+/// too, so the rejoin names it and is stamped past it though the kick ran 120 s ahead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_kick_heard_over_mls_is_noted_for_the_rejoin() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 155, 156, 157).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    assert!(
+        wait_until(30, async || {
+            let (me, je) = (m.mls_epoch(&server_id).await, j.mls_epoch(&server_id).await);
+            me.is_some() && me == je && m.mls_members(&server_id).await.contains(&j.device_id)
+        })
+        .await,
+        "precondition: M and J share the server group",
+    );
+    let jm = j.master_id.clone();
+    let removal = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id: jm.clone(), seen: None },
+        120_000, Some(&o.master_kp),
+    );
+    mls_envelope_as(&m, &server_id, super::types::MessageEnvelope::CrdtOp {
+        sid: server_id.clone(), op_json: serde_json::to_string(&removal).unwrap(),
+    })
+    .await;
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J hears the kick over MLS and drops the server",
+    );
+    assert!(
+        wait_until(15, async || a15_kick_closer(&o, &server_id, &jm).await == Some(removal.hlc.clone())).await,
+        "precondition: the owner folds the same removal",
+    );
+
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_until(20, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await,
+        "a member kicked over MLS was refused its rejoin behind the kicker's clock",
+    );
+    let ask = a15_kick_admitting_ask(&o, &server_id, &jm).await.expect("the rejoin's admission carries J's ask");
+    // Interop: a kick is not named in the signed ask (0.14.0 reads only ask2/ask1); it comes
+    // back with the first release that drops 0.14.x interop (a15-kick option A).
+    assert!(ask.follows.is_none() && ask.reads_as_0140(&server_id, &jm), "the rejoin after a kick is no 0.14.0 ask");
+    assert!(ask.at > removal.hlc.physical_ms as i64, "the rejoin is stamped past the kick");
+}
+
+/// a15-kick fix round: a kick only J heard (the owner and M never did) leaves J's leave
+/// book holding the kick op. J's rejoin is answered by the owner's stale membership; the
+/// join folds the kick in, so it does not complete on the membership the kick ended and
+/// the book keeps the kick. Once the owner holds the kick, J's next ask is admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_membership_from_before_the_kick_answers_no_rejoin() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 158, 159, 160).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let jm = j.master_id.clone();
+    let kick = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id: jm.clone(), seen: None },
+        0, Some(&o.master_kp),
+    );
+    send_as(&relay, &server_id, &o, &j, sync_response(&server_id, std::slice::from_ref(&kick))).await;
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J hears the kick and drops the server",
+    );
+    assert!(wait_until(10, async || t14_book_holds(&j, "left", &server_id)).await, "precondition: J notes the kick");
+    assert!(
+        o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm)),
+        "precondition: the owner never heard the kick",
+    );
+
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    let joined = wait_event(&mut j, std::time::Duration::from_secs(12), |ev| {
+        matches!(ev, NetworkEvent::ServerJoined { server_id: s, .. } if *s == server_id)
+    })
+    .await;
+    assert!(!joined, "J's rejoin completed on a membership from before its kick");
+    assert!(t14_book_holds(&j, "left", &server_id), "a membership from before the kick dropped J's note of it");
+
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, std::slice::from_ref(&kick))).await;
+    assert!(
+        wait_until(10, async || {
+            o.live_server_state(&server_id).await
+                .is_some_and(|s| s.member_record.get(&jm).and_then(|r| r.first()).is_some_and(|span| span.until_ms != u64::MAX))
+        })
+        .await,
+        "precondition: the owner folds the kick",
+    );
+    // The person asks again ("Request again" on the pending tile).
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_until(40, async || {
+            o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm) && s.member_record.get(&jm).is_some_and(|r| r.len() >= 2))
+        })
+        .await,
+        "control: once the owner holds the kick, J's next ask is admitted",
+    );
+    assert!(expect_joined(&mut j, &server_id, 20).await, "control: J completes its rejoin");
+}
+
+/// a15-kick re-review: a kick only sibling C heard (the owner and sibling B never did)
+/// leaves C's book holding it. B announces the server to C; the owner's stale membership
+/// answers C's sibling join, and folding the kick shows us out. A removal says nothing of a
+/// rejoin B may have made after it, so C's join waits on instead of ending as for a leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_kick_ends_no_join_a_sibling_announced() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O: u8 = 161;
+    const M: u8 = 162;
+    const B: u8 = 163;
+    const C: u8 = 164;
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(M)).peer_id();
+    let b_dev = NativeKeypair::from_secret_bytes(&seed_bytes(B)).peer_id();
+    let c_dev = NativeKeypair::from_secret_bytes(&seed_bytes(C)).peer_id();
+    super::resolver::seed_self(&m_master, &[b_dev.clone(), c_dev.clone()]);
+    let mut o = spawn_node_with_friends(&relay, O, O, &[]).await;
+    let mut b = spawn_node_with_friends(&relay, M, B, &[]).await;
+    // Spawn stagger (see `session_server_pair`; counted in BUDGET_MS).
+    sleep_ms(1500).await;
+    let mut c = spawn_node_with_friends(&relay, M, C, &[]).await;
+    expect_siblings_counted(&[&b, &c], &m_master, &[&b_dev, &c_dev], 20).await;
+    expect_olm_confirmed(&b, &c, 20).await;
+    let sid = create_server_and_wait(&mut o, "Kicked sibling").await;
+    b.cmd_tx.send(g1_join_cmd(&sid)).await.unwrap();
+    assert!(
+        wait_event(&mut b, std::time::Duration::from_secs(10), |ev| {
+            matches!(ev, NetworkEvent::ServerJoined { server_id: s, .. } if *s == sid)
+        })
+        .await,
+        "B never joined",
+    );
+    assert!(
+        wait_until(10, async || c.live_server_state(&sid).await.is_some_and(|s| s.is_member(&m_master))).await,
+        "precondition: C holds the server",
+    );
+
+    let kick = forge_crdt_op(
+        &sid, &o.master_id, crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id: m_master.clone(), seen: None },
+        0, Some(&o.master_kp),
+    );
+    send_as(&relay, &sid, &o, &c, sync_response(&sid, std::slice::from_ref(&kick))).await;
+    assert!(wait_until(15, async || g13_dropped(&c, &sid).await).await, "precondition: C hears the kick and drops the server");
+    assert!(wait_until(10, async || t14_book_holds(&c, "left", &sid)).await, "precondition: C notes the kick");
+    assert!(
+        o.live_server_state(&sid).await.is_some_and(|s| s.is_member(&m_master)),
+        "precondition: the owner never heard the kick",
+    );
+
+    drain_events(&mut c);
+    let announce = super::types::HavenMessage::SiblingServerAnnounce {
+        server_id: sid.clone(),
+        owner: Some(o.master_id.clone()),
+        join_key: invite_key(&sid),
+        fresh: true,
+    };
+    carry_as(&b, &c, announce).await;
+    let joined = wait_event(&mut c, std::time::Duration::from_secs(12), |ev| {
+        matches!(ev, NetworkEvent::ServerJoined { server_id: s, .. } if *s == sid)
+    })
+    .await;
+    assert!(!joined, "C joined on a membership from before its kick");
+    assert!(relay.room_devices(&sid).contains(&c.device_id), "a kick ended the join a sibling announced");
+    assert!(t14_book_holds(&c, "left", &sid), "C dropped its note of the kick");
 }

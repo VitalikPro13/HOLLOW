@@ -208,7 +208,7 @@ fn a_reverted_kick_reopens_the_span_unless_the_member_moved_on() {
     assert!(undone.is_member(&member), "the span is open again");
     assert!(!apply_revert(&mut undone, &r, &ElementKey::Remove(member.clone()), &kick.hlc), "an item applies once");
 
-    let ask = super::super::operations::JoinAsk::sign(&w.owner.server_id, 2, &keys(MEMBER).0);
+    let ask = super::super::operations::JoinAsk::sign(&w.owner.server_id, kick.hlc.physical_ms as i64 + 1, &keys(MEMBER).0);
     w.owner.author_checked(P::MemberAdded { peer_id: member.clone(), display_name: "m".into(), follow: None, ask: Some(ask) }).expect("the owner admits it again");
     let mut rejoined = w.owner.clone();
     assert!(!apply_revert(&mut rejoined, &r, &ElementKey::Remove(member.clone()), &kick.hlc), "an honest rejoin since: the kick item stays");
