@@ -131,6 +131,12 @@ pub(crate) struct ArchiveMessage {
     pub album_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<ArchiveReaction>,
+    /// Signed blob commitment (hollow-msg4); a commitment, never a blob id or key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_pin: Option<String>,
+    /// Signed extension map (hollow-msg4).
+    #[serde(default, rename = "msg_ext", skip_serializing_if = "Option::is_none")]
+    pub ext: Option<crate::node::signed_ext::SignedExt>,
 }
 
 /// A reaction attached to a message (inline in `ArchiveMessage`).

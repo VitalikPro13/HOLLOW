@@ -89,7 +89,7 @@ fn write_zip_fixtures() {
     with_store(|s| {
         s.insert_channel_message(
             SERVER, CHANNEL, &keypair.peer_id(), "hello **zip**", true, 1_700_000_000_000,
-            None, None, Some("mid-zip-1"), None, Some(FILE_ID), Some(1_700_000_000_000_000), None,
+            None, None, Some("mid-zip-1"), None, Some(FILE_ID), Some(1_700_000_000_000_000), None, crate::storage::messages::RowV4::NONE
         )
         .unwrap();
         s.insert_file_metadata(

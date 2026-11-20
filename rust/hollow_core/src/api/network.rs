@@ -2005,7 +2005,7 @@ pub struct MessageProofV2 {
     pub has_signature: bool,
     pub valid: bool,
     /// 2 = verified against the v2 payload, 3 = against the v3 (album) payload,
-    /// 0 = did not verify. `1` (legacy v1, text
+    /// 4 = against the v4 (blob pin or extension map) payload, 0 = did not verify. `1` (legacy v1, text
     /// only) is no longer produced; the variant stays out of the contract rather than
     /// out of the range so old Dart builds that switch on `== 2` keep behaving.
     pub sig_version: i32,
@@ -2023,6 +2023,10 @@ pub struct MessageProofV2 {
     pub album_id: Option<String>,
     pub signature_b64: Option<String>,
     pub public_key_b64: Option<String>,
+    /// The v4 blob commitment, for the exported proof JSON.
+    pub blob_pin: Option<String>,
+    /// The v4 extension map as its signed JSON object (names in signed order).
+    pub ext_json: Option<String>,
 }
 
 /// v2 verification for the Message Proof dialog (no v1 fallback since 0.8.5).
@@ -2050,40 +2054,50 @@ pub fn verify_message_proof_v2(
         .map_err(|e| format!("Data dir: {e}"))?
         .join("messages.db");
     let store = MessageStore::open(db_path.to_str().ok_or("Invalid path encoding")?, &passphrase)?;
+    message_proof_of(&store, &msg_type, &context, &sender_peer_id, &message_id)
+}
+
+/// [`verify_message_proof_v2`] over the row `message_id` holds in `store`.
+fn message_proof_of(
+    store: &MessageStore,
+    msg_type: &str,
+    context: &str,
+    sender_peer_id: &str,
+    message_id: &str,
+) -> Result<MessageProofV2, String> {
     let row = if msg_type == "dm" {
-        store.get_dm_message_sig_row(&message_id)
+        store.get_dm_message_sig_row(message_id)
     } else {
-        store.get_channel_message_sig_row(&message_id)
+        store.get_channel_message_sig_row(message_id)
     }
     .ok_or("Message not found")?;
 
     let lp_digest = row.link_preview.as_ref()
         .map(crate::node::crypto_handler::link_preview_digest);
     let extras = crate::node::crypto_handler::SignedExtras {
-        mid: Some(&message_id),
+        mid: Some(message_id),
         reply_to: row.reply_to_mid.as_deref(),
         file_id: row.file_id.as_deref(),
         order_us: row.order_us,
         lp_digest: lp_digest.as_deref(),
-        album: row.album_id.as_deref(),
+        album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
     };
     let ts = row.edited_at.unwrap_or(row.timestamp);
     let v2 = crate::node::crypto_handler::message_signing_payload_v2(
-        &msg_type, &context, &sender_peer_id, ts, &extras, &row.text,
+        msg_type, context, sender_peer_id, ts, &extras, &row.text,
     );
     let has_signature = row.signature.is_some() && row.public_key.is_some();
     // v2 or nothing: a row signed by an old build reports sig_version 0 and displays
     // as unverified, because the v1 grammar covered text only and accepting it here
     // would let a grafted file_id, reply_to or preview show as VERIFIED.
-    let album = row.album_id.as_deref().filter(|a| !a.is_empty());
     // The one verify point every receive path uses, so the proof holds the same rules.
     let valid = has_signature
         && crate::node::crypto_handler::verify_message_signature_v2(
-            &sender_peer_id, row.signature.as_deref(), row.public_key.as_deref(), &msg_type,
-            &context, ts, &extras, &row.text, &mut crate::node::crypto_handler::PkCache::new(),
+            sender_peer_id, row.signature.as_deref(), row.public_key.as_deref(), msg_type,
+            context, ts, &extras, &row.text, &mut crate::node::crypto_handler::PkCache::new(),
         );
-    let version = if album.is_some() { 3 } else { 2 };
-    let (sig_version, canonical_payload) = (if valid { version } else { 0 }, v2);
+    let version = crate::node::crypto_handler::signature_version(&extras);
+    let (sig_version, canonical_payload) = (if valid { i32::from(version) } else { 0 }, v2);
     Ok(MessageProofV2 {
         has_signature,
         valid,
@@ -2099,6 +2113,8 @@ pub fn verify_message_proof_v2(
         album_id: row.album_id,
         signature_b64: row.signature,
         public_key_b64: row.public_key,
+        blob_pin: row.blob_pin.clone(),
+        ext_json: row.ext.as_ref().and_then(|e| serde_json::to_string(e).ok()),
     })
 }
 
@@ -4654,5 +4670,45 @@ mod tests_t17_name_color {
             None, None, None, None, None, None, Some("1:ff0000,00ff00".into()),
         );
         assert_ne!(ok, Err("That name colour can't be used".to_string()));
+    }
+}
+
+// w1 fix round: the proof dialog's FFI on a v4 row.
+#[cfg(test)]
+mod w1_proof_tests {
+    use super::*;
+    use crate::node::crypto_handler::{sign_message_versioned, SignedExtras};
+    use crate::node::signed_ext::SignedExt;
+    use base64::Engine as _;
+
+    /// The proof of a v4 post reports version 4, the pin, and the map as JSON in the
+    /// order the signature reads it (names sorted by bytes); with the pin dropped from
+    /// the row it no longer verifies and reports version 0.
+    #[test]
+    fn w1_the_proof_ffi_reports_v4_with_the_map_in_signed_order() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = MessageStore::open(tmp.path().join("m.db").to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let k = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[233; 32]);
+        let a = k.peer_id();
+        let pk = base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf());
+        let (pin, fid) = ("ab".repeat(32), "f1".repeat(32));
+        let map = SignedExt::from_pairs([("a_first", "1"), ("b_second", "2"), ("z_last", "3")]);
+        let text = format!("[file:{fid}]");
+        let x = SignedExtras { mid: Some("w1-proof"), file_id: Some(&fid), order_us: Some(1_000_000), blob_pin: Some(&pin), ext: Some(&map), ..Default::default() };
+        let insert = |mid: &str, v4: crate::storage::messages::RowV4| {
+            let (sig, spk) = sign_message_versioned(&k, &pk, "ch", "srv:ch", &a, 1_000, &SignedExtras { mid: Some(mid), ..x }, &text);
+            store.insert_channel_message("srv", "ch", &a, &text, false, 1_000, sig.as_deref(), spk.as_deref(), Some(mid), None, Some(&fid), Some(1_000_000), None, v4).unwrap();
+        };
+        insert("w1-proof", crate::storage::messages::RowV4::of(&x));
+        let proof = message_proof_of(&store, "ch", "srv:ch", &a, "w1-proof").unwrap();
+        assert!(proof.valid, "the v4 row verifies");
+        assert_eq!(proof.sig_version, 4);
+        assert_eq!(proof.blob_pin.as_deref(), Some(pin.as_str()));
+        assert_eq!(proof.ext_json.as_deref(), Some(r#"{"a_first":"1","b_second":"2","z_last":"3"}"#), "the map in signed order");
+        assert!(proof.canonical_payload.starts_with("hollow-msg4:"), "the v4 payload: {}", proof.canonical_payload);
+
+        insert("w1-proof-unpinned", crate::storage::messages::RowV4 { blob_pin: None, ext: Some(&map) });
+        let stripped = message_proof_of(&store, "ch", "srv:ch", &a, "w1-proof-unpinned").unwrap();
+        assert!(!stripped.valid && stripped.sig_version == 0, "a row that lost its pin proves nothing");
     }
 }

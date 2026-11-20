@@ -20330,7 +20330,7 @@ async fn late_link_preview_lands_on_recipient_and_sibling_without_marking_edited
             file_id: row.file_id.as_deref(),
             order_us: row.order_us,
             lp_digest: Some(&digest),
-            album: None,
+            album: None, blob_pin: None, ext: None
         };
         // A DM signature binds the RECIPIENT's master as context, and every
         // side reconstructs that same value — the sender from who it sent to,
@@ -20466,7 +20466,7 @@ async fn clearing_a_link_preview_re_signs_and_propagates() {
             file_id: row.file_id.as_deref(),
             order_us: row.order_us,
             lp_digest: None,
-            album: None,
+            album: None, blob_pin: None, ext: None
         };
         let ctx = a_master.clone(); // the recipient's master, on both sides
         assert!(
@@ -20631,7 +20631,7 @@ async fn backfilled_member_gets_link_preview_through_channel_sync() {
         file_id: row.file_id.as_deref(),
         order_us: row.order_us,
         lp_digest: Some(&digest),
-        album: None,
+        album: None, blob_pin: None, ext: None
     };
     assert!(
         crate::node::crypto_handler::verify_message_signature_v2(
@@ -20763,7 +20763,7 @@ fn assert_album_row_verifies(
         file_id: row.file_id.as_deref(),
         order_us: row.order_us,
         lp_digest: lp_digest.as_deref(),
-        album: row.album_id.as_deref(),
+        album: row.album_id.as_deref(), blob_pin: None, ext: None
     };
     assert!(
         crate::node::crypto_handler::verify_message_signature_v2(
@@ -21049,7 +21049,7 @@ async fn freshly_linked_device_backfills_dm_link_previews_from_its_sibling() {
         file_id: row.file_id.as_deref(),
         order_us: row.order_us,
         lp_digest: Some(&digest),
-        album: None,
+        album: None, blob_pin: None, ext: None
     };
     assert!(
         crate::node::crypto_handler::verify_message_signature_v2(
@@ -21096,7 +21096,7 @@ fn plant_signed_dm(
         file_id: None,
         order_us: Some(order_us),
         lp_digest: None,
-        album: None,
+        album: None, blob_pin: None, ext: None
     };
     let (sig, pk) = super::crypto_handler::sign_message_versioned(
         &kp, &pk_b64, "dm", recipient_master, &kp.peer_id(), ts, &extras, text,
@@ -21104,7 +21104,7 @@ fn plant_signed_dm(
     node.store()
         .insert(
             convo, text, is_mine, ts, sig.as_deref(), pk.as_deref(), Some(mid),
-            None, None, Some(order_us), None,
+            None, None, Some(order_us), None, crate::storage::messages::RowV4::NONE
         )
         .expect("plant dm row");
 }
@@ -21330,7 +21330,7 @@ fn plant_signed_channel_row(
         file_id: None,
         order_us: Some(order_us),
         lp_digest: None,
-        album: None,
+        album: None, blob_pin: None, ext: None
     };
     let (sig, pk) = super::crypto_handler::sign_message_versioned(
         &kp, &pk_b64, "ch", &format!("{server_id}:{channel_id}"), &kp.peer_id(), ts, &extras, text,
@@ -21338,7 +21338,7 @@ fn plant_signed_channel_row(
     store
         .insert_channel_message(
             server_id, channel_id, &kp.peer_id(), text, is_mine, ts, sig.as_deref(),
-            pk.as_deref(), Some(mid), None, None, Some(order_us), None,
+            pk.as_deref(), Some(mid), None, None, Some(order_us), None, crate::storage::messages::RowV4::NONE
         )
         .expect("plant channel row");
 }
@@ -28173,7 +28173,13 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // from a refused answer) and one settle on a running holder's DB, whose own catch-up
     // can rewrite the proof a test sets (5.5 s; scan 1247.9 s).
     // 2026-11-19: t18-archive's unopened-channel test added one spawn stagger (1.2 s; scan 1249.2 s).
-    const BUDGET_MS: u64 = 1_249_200;
+    // 2026-11-20: session B's 0.15 blocks, after their pollable settles became waits and
+    // barriers: e15-dmcheck 8.3 s (one absence, no bytes streamed; four spawn staggers;
+    // three advert windows), e15-t0 7.05 s (an #[ignore]d benchmark: two start-up settles
+    // kept out of its meter, its coordinator window, two in-flight-page absences, one
+    // 50 ms poll step), t1-history 1.0 s (one absence, no restricted page leaks), w1 10.2 s
+    // (six spawn staggers, three advert windows) (26.55 s; scan 1275.7 s).
+    const BUDGET_MS: u64 = 1_275_700;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -30069,8 +30075,8 @@ async fn read_markers_reach_siblings_on_verify_and_live() {
     // B has read a DM up to ts 4000 before C ever exists.
     {
         let store = b.store();
-        store.insert("friend_master", "one", false, 3000, None, None, Some("f1"), None, None, None, None).unwrap();
-        store.insert("friend_master", "two", false, 4000, None, None, Some("f2"), None, None, None, None).unwrap();
+        store.insert("friend_master", "one", false, 3000, None, None, Some("f1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert("friend_master", "two", false, 4000, None, None, Some("f2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.save_setting("seen:dm:friend_master", "f2").unwrap();
     }
 
@@ -38480,7 +38486,7 @@ async fn c24_the_sibling_lane_rides_olm() {
     let mut b = spawn_node_with_friends(&relay, M_MASTER, B_DEV, &[&f_master]).await;
     {
         let store = b.store();
-        store.insert(&f_master, "hi", false, 4000, None, None, Some("canary-read-mid"), None, None, None, None).unwrap();
+        store.insert(&f_master, "hi", false, 4000, None, None, Some("canary-read-mid"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.save_setting(&format!("seen:dm:{f_master}"), "canary-read-mid").unwrap();
         store.merge_personal_emote_entry("canaryemote", "", false, "", 10).unwrap();
     }
@@ -43531,7 +43537,7 @@ fn plant_signed_dm_rows(
             &kp, &pk_b64, "dm", recipient_master, &kp.peer_id(), *ts, &extras, &text,
         );
         store
-            .insert(convo, &text, is_mine, *ts, sig.as_deref(), pk.as_deref(), Some(mid), None, None, Some(ts * 1000), None)
+            .insert(convo, &text, is_mine, *ts, sig.as_deref(), pk.as_deref(), Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE)
             .expect("plant dm row");
     }
     store.commit_transaction().expect("commit");
@@ -46443,7 +46449,7 @@ async fn a_dm_stored_without_a_mid_takes_its_synced_copy_once() {
             plant_signed_dm(&n1, signer, recipient, &f_master, ours, ts, mid, text);
         }
         n2.store()
-            .insert(&f_master, text, ours, ts, Some("old-sig"), Some("old-pk"), None, None, None, None, None)
+            .insert(&f_master, text, ours, ts, Some("old-sig"), Some("old-pk"), None, None, None, None, None, crate::storage::messages::RowV4::NONE)
             .expect("plant a mid-less row");
     }
     let thread = |n: &TestNode| -> Vec<(String, Option<String>)> {
@@ -49759,7 +49765,7 @@ fn signed_live_post(signer_tag: u8, server_id: &str, channel_id: &str, mid: &str
         file_id: None,
         order_us: Some(order_us),
         lp_digest: None,
-        album: None,
+        album: None, blob_pin: None, ext: None
     };
     let (sig, pk) = super::crypto_handler::sign_message_versioned(
         &kp, &pk_b64, "ch", &format!("{server_id}:{channel_id}"), &kp.peer_id(), ts, &extras, text,
@@ -49778,7 +49784,7 @@ fn signed_live_post(signer_tag: u8, server_id: &str, channel_id: &str, mid: &str
             link_preview: None,
             order_us: Some(order_us),
             album: None,
-            dev: None,
+            dev: None, blob_pin: None, msg_ext: None
         }),
     }
 }
@@ -51407,7 +51413,7 @@ fn ar29_signed_dm(from: &TestNode, to_master: &str, mid: &str, text: &str, rd: O
             convo: None,
             order_us: Some(order_us),
             album: None,
-            rd,
+            rd, blob_pin: None, msg_ext: None
         }),
     }
 }
@@ -52107,7 +52113,7 @@ async fn d_small_own_rows(c: &TestNode, b: &TestNode, master: &NativeKeypair, ta
     let me = master.peer_id();
     let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
     let extras = super::crypto_handler::SignedExtras {
-        mid: Some(&sync_mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None,
+        mid: Some(&sync_mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None
     };
     let (sig, pk) = super::crypto_handler::sign_message_versioned(master, &pk, "dm", &me, &me, ts, &extras, "planted");
     let item: DmSyncItem = serde_json::from_value(serde_json::json!({
@@ -52137,7 +52143,7 @@ async fn authz_a_removed_but_still_linked_device_is_refused_every_sibling_answer
     expect_siblings_ready(&relay, &b, &c, 15).await;
     let room = format!("inbox:{}", b.master_id);
     b.store()
-        .insert(&friend, "kept", true, super::types::now_ms(), None, None, Some("d-small-kept"), None, None, None, None)
+        .insert(&friend, "kept", true, super::types::now_ms(), None, None, Some("d-small-kept"), None, None, None, None, crate::storage::messages::RowV4::NONE)
         .unwrap();
     // The arrival convergence trades lists both ways for a while; it must end first.
     let mut seen = (0usize, std::time::Instant::now());
@@ -64469,7 +64475,7 @@ async fn w3c1g_a_retired_devices_later_posts_stay_out_of_backfill() {
 
     let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
     let item = |mid: &str, ts: i64, by: Option<u8>| {
-        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None };
+        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, pk) = super::crypto_handler::sign_message_versioned(&master, &pk, "ch", &format!("{server_id}:{general}"), &m_id, ts, &x, mid);
         let mut it: super::types::SyncMessageItem = serde_json::from_value(serde_json::json!({ "s": m_id, "t": mid, "ts": ts, "mid": mid, "order_us": ts * 1000, "sig": sig, "pk": pk })).unwrap();
         it.dev = by.and_then(|t| super::post_proof::sign(&tag_kp(t), &super::post_proof::Version { sid: &server_id, cid: &general, sender: &m_id, ts, edited_at: None, text: mid, x: &x }));
@@ -64511,7 +64517,7 @@ async fn w3c1g_a_retired_devices_later_posts_stay_out_of_backfill() {
 fn w3c1h_edit(node: &TestNode, master: &NativeKeypair, tag: Option<u8>, sid: &str, cid: &str, mid: &str, at: i64, text: &str) -> (Option<String>, Option<String>, Option<Box<crate::crdt::operations::DevProof>>, i64) {
     use base64::Engine as _;
     let row = node.store().get_channel_message_sig_row(mid).expect("the node holds the post");
-    let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None };
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
     let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
     let (sig, pk) = super::crypto_handler::sign_message_versioned(master, &pk, "ch", &format!("{sid}:{cid}"), &master.peer_id(), at, &x, text);
     let version = super::post_proof::Version { sid, cid, sender: &master.peer_id(), ts: row.timestamp, edited_at: Some(at), text, x: &x };
@@ -64580,13 +64586,13 @@ async fn w3c1h_an_edit_from_a_removed_device_is_refused_after_the_cut() {
     {
         use base64::Engine as _;
         let ts = super::types::now_ms();
-        let x = super::crypto_handler::SignedExtras { mid: Some("w3c1h-olm"), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None };
+        let x = super::crypto_handler::SignedExtras { mid: Some("w3c1h-olm"), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
         let (sig, pk) = super::crypto_handler::sign_message_versioned(&master, &pk, "ch", &format!("{server_id}:{general}"), &m_id, ts, &x, "by olm");
         let dev = super::post_proof::sign(&tag_kp(d2_tag), &super::post_proof::Version { sid: &server_id, cid: &general, sender: &m_id, ts, edited_at: None, text: "by olm", x: &x });
         let inner = super::types::ChannelMessagePayload {
             sid: server_id.clone(), cid: general.clone(), text: "by olm".into(), ts, sig, pk, mid: Some("w3c1h-olm".into()),
-            reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None, dev,
+            reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None, dev, blob_pin: None, msg_ext: None
         };
         olm_envelope_as(&d2, &j, super::types::MessageEnvelope::ChannelMessage { inner: Box::new(inner) }).await;
         assert!(wait_until(15, async || text("w3c1h-olm").is_some()).await, "a counted device's post lands through the Olm arm with its proof");
@@ -64688,11 +64694,11 @@ async fn w3c1h_a_public_answer_serves_only_what_a_counted_device_proves() {
     // Rows a stale replica took in before it learned of the retire.
     let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
     let plant = |mid: &str, ts: i64, by: Option<u8>| {
-        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None };
+        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, pk) = super::crypto_handler::sign_message_versioned(&master, &pk, "ch", &format!("{server_id}:{general}"), &m_id, ts, &x, mid);
         let store = j.store();
         store
-            .insert_channel_message(&server_id, &general, &m_id, mid, false, ts, sig.as_deref(), pk.as_deref(), Some(mid), None, None, Some(ts * 1000), None)
+            .insert_channel_message(&server_id, &general, &m_id, mid, false, ts, sig.as_deref(), pk.as_deref(), Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE)
             .unwrap();
         let version = super::post_proof::Version { sid: &server_id, cid: &general, sender: &m_id, ts, edited_at: None, text: mid, x: &x };
         if let Some(dev) = by.and_then(|t| super::post_proof::sign(&tag_kp(t), &version)) {
@@ -64906,7 +64912,7 @@ async fn t14c_a_removed_devices_changes_are_refused_after_the_cut() {
     };
     let delete = |mid: &'static str, tag: u8, at: i64| {
         let (order_us, _, text, _, _) = extras(mid, None);
-        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us, lp_digest: None, album: None };
+        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, pk) = super::crypto_handler::sign_message_versioned(&master, &pk, "ch-delete", &ctx, &m_id, at, &x, &text);
         (sig, pk, change(tag, mid, at, ChangeKind::Delete))
     };
@@ -64921,7 +64927,7 @@ async fn t14c_a_removed_devices_changes_are_refused_after_the_cut() {
     let carded = |mid: &'static str, lp: &super::types::LinkPreviewRef, tag: u8, at: i64| {
         let digest = super::crypto_handler::link_preview_digest(lp);
         let (order_us, ts, text, _, _) = extras(mid, None);
-        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us, lp_digest: Some(&digest), album: None };
+        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us, lp_digest: Some(&digest), album: None, blob_pin: None, ext: None };
         let (sig, pk) = super::crypto_handler::sign_message_versioned(&master, &pk, "ch", &ctx, &m_id, ts, &x, &text);
         let dev = super::post_proof::sign_card(&tag_kp(tag), &Change { sid: &server_id, cid: &general, signer: &m_id, mid, at, kind: ChangeKind::Card { lp_digest: &digest } });
         (ts, sig, pk, dev)
@@ -64959,7 +64965,7 @@ async fn t14c_a_removed_devices_changes_are_refused_after_the_cut() {
     // sibling's in the same page.
     let item = |mid: &'static str| {
         let r = row(mid);
-        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: r.order_us, lp_digest: None, album: None };
+        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: r.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, spk) = super::crypto_handler::sign_message_versioned(&master, &pk, "ch", &ctx, &m_id, r.timestamp, &x, &r.text);
         let mut it: super::types::SyncMessageItem = serde_json::from_value(serde_json::json!({
             "s": m_id, "t": r.text, "ts": r.timestamp, "mid": mid, "order_us": r.order_us, "sig": sig, "pk": spk,
@@ -70847,7 +70853,7 @@ async fn dmc_expect_silence(relay: &MockRelay, holder: &mut TestNode, asker: &mu
     .await;
     assert!(asked, "precondition: {who}'s ask for {fid} never left");
     settle_round_trip(relay, asker, holder, &format!("dmc-{who}")).await;
-    sleep_ms(500).await;
+    sleep_ms(500).await; // ABSENCE: no bytes stream to the asker
     assert!(relay.stream_opens(&holder.device_id, &asker.device_id).is_empty(), "{who} was streamed the bytes of {fid}");
     let told = holder
         .carried_to(&asker.device_id)
@@ -71030,8 +71036,8 @@ async fn dmc_dm_edit_history_stays_where_the_edits_were_seen() {
     let (a_master, b_master) = (tag_kp(DMC_A).peer_id(), tag_kp(DMC_B).peer_id());
     dmc_seed_identity(DMC_A, &[DMC_A1, DMC_A2]);
     dmc_seed_identity(DMC_B, &[DMC_B1, DMC_B2]);
-    let a1 = spawn_node_full(&relay, DMC_A, DMC_A1, &[&b_master], Some(&[DMC_A1, DMC_A2])).await;
-    let a2 = spawn_node_full(&relay, DMC_A, DMC_A2, &[&b_master], Some(&[DMC_A1, DMC_A2])).await;
+    let mut a1 = spawn_node_full(&relay, DMC_A, DMC_A1, &[&b_master], Some(&[DMC_A1, DMC_A2])).await;
+    let mut a2 = spawn_node_full(&relay, DMC_A, DMC_A2, &[&b_master], Some(&[DMC_A1, DMC_A2])).await;
     sleep_ms(1200).await; // spawn stagger
     let b1 = spawn_node_full(&relay, DMC_B, DMC_B1, &[&a_master], Some(&[DMC_B1, DMC_B2])).await;
     expect_dm_pair_ready(&relay, &a1, &b1, 20).await;
@@ -71065,7 +71071,10 @@ async fn dmc_dm_edit_history_stays_where_the_edits_were_seen() {
     }
     a1.cmd_tx.send(NodeCommand::DeleteDmMessage { peer_id: b_master.clone(), message_id: "dmc-ed-del".into() }).await.unwrap();
     assert!(wait_until(15, async || dmc_all_deleted(&b1, "messages", &["dmc-ed-del"])).await, "B takes the deletion live");
-    sleep_ms(500).await;
+    // Whatever else our device sent has reached the relay, and our sibling has handled
+    // everything it was handed.
+    drain_and_settle(&relay, &mut a1, "dmc-ed").await;
+    flush_frames(&relay, &mut a2).await;
     assert_eq!(dmc_row(&a2, "messages", "dmc-ed").map(|r| r.text).as_deref(), Some(first), "precondition: our sibling missed the edits");
     assert!(!dmc_all_deleted(&a2, "messages", &["dmc-ed-del"]), "precondition: our sibling missed the deletion");
     relay.release_direct(&a1.device_id, &a2.device_id);
@@ -71407,13 +71416,15 @@ fn t0_plant(
                 order_us: Some(order_us),
                 lp_digest: digest.as_deref(),
                 album: None,
+                blob_pin: None,
+                ext: None,
             };
             let ctx = format!("{server_id}:{cid}");
             let (sig, pk) = super::crypto_handler::sign_message_versioned(kp, pk_b64, "ch", &ctx, &kp.peer_id(), ts, &extras, &text);
             store
                 .insert_channel_message(
                     server_id, cid, &kp.peer_id(), &text, false, ts, sig.as_deref(), pk.as_deref(), Some(&mid), None, None,
-                    Some(order_us), None,
+                    Some(order_us), None, crate::storage::messages::RowV4::NONE,
                 )
                 .expect("plant row");
             if let Some(card) = &card {
@@ -71664,7 +71675,7 @@ async fn t0_join_run(n: usize, channels: usize, max_secs: u64) -> serde_json::Va
     let (top_ms, top_rows, _) = t0_serve(&o.store(), &server_id, &opened, &top);
 
     let mut j = spawn_node_with_friends(&relay, T0_J, T0_J, &[]).await;
-    sleep_ms(1_000).await;
+    sleep_ms(1_000).await; // settle: the new device's start-up traffic stays out of the meter
     drain_events(&mut j);
     relay.reset_meter();
     j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
@@ -71727,7 +71738,7 @@ async fn t0_return_run(base: usize, n: usize, max_secs: u64) -> serde_json::Valu
     let rows = t0_plant(&o.store(), &server_id, &cids, &authors, 0, base, start, step, "b");
 
     let mut r = spawn_node_with_friends(&relay, T0_R, T0_R, &[]).await;
-    sleep_ms(1_000).await;
+    sleep_ms(1_000).await; // settle: the new device's start-up traffic stays out of the meter
     r.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
     let w0 = t0_wait(&mut r, &mut [&mut o], &server_id, &t0_newest_50(&rows, &general), 0, base, true, max_secs).await;
     assert!(w0.landed >= base, "the returning member never took the history before leaving: {}", w0.landed);
@@ -71736,7 +71747,7 @@ async fn t0_return_run(base: usize, n: usize, max_secs: u64) -> serde_json::Valu
     for _ in 0..32 {
         drain_events(&mut r);
         drain_events(&mut o);
-        sleep_ms(1_000).await;
+        sleep_ms(1_000).await; // the coordinator window has no probe: a return inside it asks nothing
     }
     // Away past the relay's grace: R comes back on a fresh session and catches up.
     relay.suspend(&r.device_id);
@@ -72043,7 +72054,7 @@ mod t1_history {
             // The Admin's ask in the same window: the owner was answering all along.
             // (A different `until` each round, or the responder's de-dup answers it once.)
             let _ = ask_page(&relay, &c, &o, desc_ask(&server_id, &vault, Some(t + 10 + round as i64), 20), &vault).await;
-            sleep_ms(1_000).await;
+            sleep_ms(1_000).await; // ABSENCE: no page of the restricted channel reaches the asker
             let leaked: Vec<Sent> = newest_first_pages(&relay, &o, asker).into_iter().filter(|p| p.cid == vault).collect();
             assert!(leaked.is_empty(), "{who} was served the restricted channel: {leaked:?}");
             assert!(
@@ -72144,4 +72155,681 @@ mod t1_history {
         assert_eq!(planted.len(), rows.len(), "the walk left a planted row out");
         assert_eq!(planted.last().map(String::as_str), Some("t1h-old-0"), "the history below the crowd was never reached");
     }
+}
+
+// w1-storage-node-wire: real hollow-msg4 messages (blob pin + extension map) through every live and catch-up path.
+
+const W1_SALT: [u8; 16] = [9; 16];
+
+fn w1_pin(tag: u8) -> String {
+    super::crypto_handler::blob_pin(&W1_SALT, &format!("{tag:02x}").repeat(32), 4_096 + u64::from(tag))
+}
+
+fn w1_ext() -> super::signed_ext::SignedExt {
+    super::signed_ext::SignedExt::from_pairs([("w1_future", "kept: as signed")])
+}
+
+/// The row keeps the v4 fields it was sent with and verifies under its v4 signature,
+/// so this device can re-serve it and be believed.
+fn w1_assert_v4_row(row: &crate::storage::messages::MessageSigRow, mid: &str, signer: &str, ty: &str, ctx: &str, pin: Option<&str>) {
+    assert_eq!(row.blob_pin.as_deref(), pin, "{mid}: the blob pin persisted");
+    assert_eq!(row.ext.as_ref(), Some(&w1_ext()), "{mid}: the extension map persisted");
+    let lp = row.link_preview.as_ref().map(super::crypto_handler::link_preview_digest);
+    let x = super::crypto_handler::SignedExtras {
+        mid: Some(mid), reply_to: row.reply_to_mid.as_deref(), file_id: row.file_id.as_deref(), order_us: row.order_us,
+        lp_digest: lp.as_deref(), album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
+    };
+    assert_eq!(super::crypto_handler::signature_version(&x), 4, "{mid}: a v4 row");
+    assert!(
+        super::crypto_handler::verify_message_signature_v2(
+            signer, row.signature.as_deref(), row.public_key.as_deref(), ty, ctx,
+            row.edited_at.unwrap_or(row.timestamp), &x, &row.text, &mut super::crypto_handler::PkCache::new(),
+        ),
+        "{mid}: the row verifies under its v4 signature"
+    );
+}
+
+/// Sends one file whose message carries a pin (when `tag` is set) and the map.
+#[allow(clippy::too_many_arguments)]
+async fn w1_send_file(node: &TestNode, dir: &std::path::Path, peer_id: Option<String>, server_id: Option<String>, channel_id: Option<String>, mid: &str, tag: Option<u8>) {
+    super::signed_ext::test_sign::attach(mid, tag.map(w1_pin), Some(w1_ext()));
+    let src = dir.join(format!("{mid}.txt"));
+    tokio::fs::write(&src, format!("w1 file {mid}")).await.expect("write file");
+    node.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id, server_id, channel_id, file_path: src.to_str().unwrap().to_string(), message_id: mid.to_string(),
+            message_text: String::new(), vthumb: None, override_width: None, override_height: None, share_ref: None,
+            voice: false, poster: None, album: None,
+        })))
+        .await
+        .unwrap();
+}
+
+/// A DM over Olm: a v4 file and a v4 text arrive live, a v4 file reaches a friend who
+/// was offline, and the author's edit and delete of v4 rows apply on the friend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_v4_dms_verify_live_after_an_absence_and_through_edit_and_delete() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 146;
+    const B_MASTER: u8 = 147;
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    sleep_ms(1000).await; // the auto-download advert has no probe
+    drain_events(&mut a);
+    drain_events(&mut b);
+    let arrived = |mid: &'static str| move |ev: &NetworkEvent| matches!(ev, NetworkEvent::MessageReceived { message_id, .. } if message_id == mid);
+
+    w1_send_file(&a, global_tmp.path(), Some(b_master.clone()), None, None, "w1-dm-f0", Some(1)).await;
+    assert!(wait_event(&mut b, std::time::Duration::from_secs(10), arrived("w1-dm-f0")).await, "the v4 file message arrives live");
+    w1_assert_v4_row(&b.store().get_dm_message_sig_row("w1-dm-f0").expect("receiver row"), "w1-dm-f0", &a_master, "dm", &b_master, Some(&w1_pin(1)));
+    w1_assert_v4_row(&a.store().get_dm_message_sig_row("w1-dm-f0").expect("sender row"), "w1-dm-f0", &a_master, "dm", &b_master, Some(&w1_pin(1)));
+
+    super::signed_ext::test_sign::attach("w1-dm-t0", None, Some(w1_ext()));
+    a.cmd_tx
+        .send(NodeCommand::SendMessage { peer_id: b_master.clone(), text: "a text with a map".into(), message_id: "w1-dm-t0".into(), reply_to_mid: None, link_preview: None })
+        .await
+        .unwrap();
+    assert!(wait_event(&mut b, std::time::Duration::from_secs(10), arrived("w1-dm-t0")).await, "the v4 text arrives live");
+    w1_assert_v4_row(&b.store().get_dm_message_sig_row("w1-dm-t0").unwrap(), "w1-dm-t0", &a_master, "dm", &b_master, None);
+
+    relay.set_online(&b.device_id, false);
+    assert!(wait_until(10, async || !a.sees_peer(&b.device_id).await).await, "A sees B leave");
+    w1_send_file(&a, global_tmp.path(), Some(b_master.clone()), None, None, "w1-dm-f1", Some(2)).await;
+    // The file goes out while the friend is away: A stores it and hands the relay all it queued.
+    assert!(wait_until(10, async || a.store().dm_message_exists("w1-dm-f1")).await, "A sends the file while B is away");
+    drain_and_settle(&relay, &mut a, "w1-away").await;
+    relay.set_online(&b.device_id, true);
+    assert!(wait_event(&mut b, std::time::Duration::from_secs(25), arrived("w1-dm-f1")).await, "the v4 file reaches the friend back from away");
+    w1_assert_v4_row(&b.store().get_dm_message_sig_row("w1-dm-f1").unwrap(), "w1-dm-f1", &a_master, "dm", &b_master, Some(&w1_pin(2)));
+
+    a.cmd_tx
+        .send(NodeCommand::EditDmMessage { peer_id: b_master.clone(), message_id: "w1-dm-t0".into(), new_text: "edited, still v4".into() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(15, async || b.store().get_dm_message_sig_row("w1-dm-t0").is_some_and(|r| r.text == "edited, still v4")).await,
+        "the edit of a v4 row applies on the friend"
+    );
+    w1_assert_v4_row(&b.store().get_dm_message_sig_row("w1-dm-t0").unwrap(), "w1-dm-t0", &a_master, "dm", &b_master, None);
+
+    a.cmd_tx
+        .send(NodeCommand::DeleteDmMessage { peer_id: b_master.clone(), message_id: "w1-dm-f0".into() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(15, async || b.store().deleted_message_ids(&["w1-dm-f0".to_string()]).is_ok_and(|d| d.len() == 1)).await,
+        "the delete of a v4 row applies on the friend"
+    );
+    drop((a, b));
+}
+
+/// A device linked after the send backfills a v4 DM from its sibling
+/// (`DmSiblingSyncBatch`), and the row it lands still verifies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_a_linked_device_backfills_a_v4_dm_from_its_sibling() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 146;
+    const M_MASTER: u8 = 147;
+    const B_DEV: u8 = 148;
+    const C_DEV: u8 = 149;
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER)).peer_id();
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(M_MASTER)).peer_id();
+    let b_dev = NativeKeypair::from_secret_bytes(&seed_bytes(B_DEV)).peer_id();
+    let c_dev = NativeKeypair::from_secret_bytes(&seed_bytes(C_DEV)).peer_id();
+    super::resolver::seed_self(&m_master, std::slice::from_ref(&b_dev));
+    super::resolver::update_many(&m_master, [b_dev.as_str()]);
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&m_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let mut b = spawn_node_with_friends(&relay, M_MASTER, B_DEV, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    sleep_ms(1000).await; // the auto-download advert has no probe
+    drain_events(&mut a);
+    drain_events(&mut b);
+
+    w1_send_file(&b, global_tmp.path(), Some(a_master.clone()), None, None, "w1-sib-f0", Some(3)).await;
+    assert!(
+        wait_event(&mut a, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::MessageReceived { message_id, .. } if message_id == "w1-sib-f0")).await,
+        "the friend hears the v4 file"
+    );
+    w1_assert_v4_row(&a.store().get_dm_message_sig_row("w1-sib-f0").unwrap(), "w1-sib-f0", &m_master, "dm", &a_master, Some(&w1_pin(3)));
+
+    super::resolver::seed_self(&m_master, &[b_dev.clone(), c_dev.clone()]);
+    super::resolver::update_many(&m_master, [b_dev.as_str(), c_dev.as_str()]);
+    let c = spawn_node_full(&relay, M_MASTER, C_DEV, &[&a_master], Some(&[B_DEV])).await;
+    assert!(
+        wait_until(20, async || c.store().get_dm_message_sig_row("w1-sib-f0").is_some()).await,
+        "the linked device backfills the v4 DM from its sibling"
+    );
+    w1_assert_v4_row(&c.store().get_dm_message_sig_row("w1-sib-f0").unwrap(), "w1-sib-f0", &m_master, "dm", &a_master, Some(&w1_pin(3)));
+    drop((a, b, c));
+}
+
+/// A v4 post (a map, no file) signed and device-proven by `tag` (device = master),
+/// as the Olm channel arm receives it; `strip` drops the map on the way.
+fn w1_olm_post(tag: u8, sid: &str, cid: &str, mid: &str, strip: bool) -> super::types::MessageEnvelope {
+    use base64::Engine as _;
+    let kp = NativeKeypair::from_secret_bytes(&seed_bytes(tag));
+    let (me, map, ts) = (kp.peer_id(), w1_ext(), super::types::now_ms());
+    let text = "by the olm arm";
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(ts * 1000), ext: Some(&map), ..Default::default() };
+    let pk = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
+    let (sig, pk) = super::crypto_handler::sign_message_versioned(&kp, &pk, "ch", &format!("{sid}:{cid}"), &me, ts, &x, text);
+    let dev = super::post_proof::sign(&kp, &super::post_proof::Version { sid, cid, sender: &me, ts, edited_at: None, text, x: &x });
+    super::types::MessageEnvelope::ChannelMessage {
+        inner: Box::new(super::types::ChannelMessagePayload {
+            sid: sid.into(), cid: cid.into(), text: text.into(), ts, sig, pk, mid: Some(mid.into()), reply_to: None, file_id: None,
+            link_preview: None, order_us: Some(ts * 1000), album: None, dev, blob_pin: None, msg_ext: (!strip).then(|| Box::new(map)),
+        }),
+    }
+}
+
+/// A server channel over MLS: a live member stores v4 posts (a file with a pin, a
+/// text with a map), a member joining later backfills them through channel sync,
+/// and the author's edit of a v4 post applies on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_v4_channel_posts_reach_live_and_backfilled_members() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O_MASTER: u8 = 148;
+    const J_MASTER: u8 = 149;
+    const K_MASTER: u8 = 150;
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
+    let j_master = NativeKeypair::from_secret_bytes(&seed_bytes(J_MASTER)).peer_id();
+    let k_master = NativeKeypair::from_secret_bytes(&seed_bytes(K_MASTER)).peer_id();
+    let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&j_master, &k_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let mut j = spawn_node_with_friends(&relay, J_MASTER, J_MASTER, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &j, 15).await;
+    let server_id = create_server_and_wait(&mut o, "W1 Server").await;
+    let general = general_channel_of(&server_id);
+    j.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(8), |ev| matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)).await,
+        "J joins"
+    );
+    expect_mls_group(&[&o, &j], &server_id, 15).await;
+    drain_events(&mut o);
+    drain_events(&mut j);
+    let ctx = format!("{server_id}:{general}");
+
+    w1_send_file(&o, global_tmp.path(), None, Some(server_id.clone()), Some(general.clone()), "w1-ch-f0", Some(4)).await;
+    super::signed_ext::test_sign::attach("w1-ch-t0", None, Some(w1_ext()));
+    o.cmd_tx
+        .send(NodeCommand::SendChannelMessage { server_id: server_id.clone(), channel_id: general.clone(), text: "a post with a map".into(), message_id: "w1-ch-t0".into(), reply_to_mid: None, link_preview: None })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(15, async || ["w1-ch-f0", "w1-ch-t0"].iter().all(|m| j.store().get_channel_message_sig_row(m).is_some())).await,
+        "both v4 posts reach the live member"
+    );
+    for (mid, pin) in [("w1-ch-f0", Some(w1_pin(4))), ("w1-ch-t0", None)] {
+        w1_assert_v4_row(&j.store().get_channel_message_sig_row(mid).unwrap(), mid, &o_master, "ch", &ctx, pin.as_deref());
+        w1_assert_v4_row(&o.store().get_channel_message_sig_row(mid).unwrap(), mid, &o_master, "ch", &ctx, pin.as_deref());
+    }
+
+    // The Olm arm alone: the author's own store never holds these, so no sync brings them.
+    olm_envelope_as(&o, &j, w1_olm_post(O_MASTER, &server_id, &general, "w1-ch-olm-stripped", true)).await;
+    olm_envelope_as(&o, &j, w1_olm_post(O_MASTER, &server_id, &general, "w1-ch-olm", false)).await;
+    assert!(
+        wait_until(15, async || j.store().get_channel_message_sig_row("w1-ch-olm").is_some()).await,
+        "a v4 post lands through the Olm channel arm"
+    );
+    w1_assert_v4_row(&j.store().get_channel_message_sig_row("w1-ch-olm").unwrap(), "w1-ch-olm", &o_master, "ch", &ctx, None);
+    assert!(j.store().get_channel_message_sig_row("w1-ch-olm-stripped").is_none(), "a post with its map stripped is refused");
+
+    let mut k = spawn_node_with_friends(&relay, K_MASTER, K_MASTER, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &k, 15).await;
+    k.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(
+        wait_event(&mut k, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)).await,
+        "K joins late"
+    );
+    assert!(
+        wait_until(25, async || ["w1-ch-f0", "w1-ch-t0"].iter().all(|m| k.store().get_channel_message_sig_row(m).is_some())).await,
+        "the late member backfills both v4 posts"
+    );
+    for (mid, pin) in [("w1-ch-f0", Some(w1_pin(4))), ("w1-ch-t0", None)] {
+        w1_assert_v4_row(&k.store().get_channel_message_sig_row(mid).unwrap(), mid, &o_master, "ch", &ctx, pin.as_deref());
+    }
+
+    // The edit rides MLS, so the late member must hold its leaf first.
+    expect_mls_group(&[&o, &j, &k], &server_id, 20).await;
+    o.cmd_tx
+        .send(NodeCommand::EditChannelMessage { server_id: server_id.clone(), channel_id: general.clone(), message_id: "w1-ch-t0".into(), new_text: "edited post".into() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(15, async || [&j, &k].iter().all(|n| n.store().get_channel_message_sig_row("w1-ch-t0").is_some_and(|r| r.text == "edited post"))).await,
+        "the edit of a v4 post applies on every member"
+    );
+    for n in [&j, &k] {
+        w1_assert_v4_row(&n.store().get_channel_message_sig_row("w1-ch-t0").unwrap(), "w1-ch-t0", &o_master, "ch", &ctx, None);
+    }
+    drop((o, j, k));
+}
+
+/// The Olm lane: a device that holds no leaf yet posts a v4 message through the
+/// carried fallback, and its sibling and a friend keep it whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_a_leafless_devices_v4_post_rides_the_olm_lane_whole() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O_MASTER: u8 = 193;
+    const O_DEV1: u8 = 194;
+    const O_DEV2: u8 = 195;
+    const C_MASTER: u8 = 196;
+    const C_DEV: u8 = 197;
+    let (o_master, c_master) = (tag_kp(O_MASTER).peer_id(), tag_kp(C_MASTER).peer_id());
+    let (o_dev1, c_dev) = (tag_kp(O_DEV1).peer_id(), tag_kp(C_DEV).peer_id());
+    let o_dev2 = tag_kp(O_DEV2).peer_id();
+    let now = super::roster_book::now_ms();
+    let o_roster = protected_roster(O_MASTER, &[O_DEV1, O_DEV2], now - 60_000);
+    let o1 = spawn_node_seeded(&relay, O_MASTER, O_DEV1, &[&c_master], Some(o_roster.clone())).await;
+    let mut c = spawn_node_seeded(&relay, C_MASTER, C_DEV, &[&o_master], Some(protected_roster(C_MASTER, &[C_DEV], now - 60_000))).await;
+    let mut o1 = o1;
+    let server_id = create_server_and_wait(&mut o1, "W1 Leafless").await;
+    let general = general_channel_of(&server_id);
+    c.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(
+        wait_event(&mut c, std::time::Duration::from_secs(20), |ev| matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)).await,
+        "the friend joins"
+    );
+    expect_mls_group(&[&o1, &c], &server_id, 20).await;
+    for target in [&o_dev1, &c_dev] {
+        relay.hold_direct(&o_dev2, target);
+    }
+    let o2 = spawn_node_seeded(&relay, O_MASTER, O_DEV2, &[&c_master], Some(o_roster)).await;
+    let pump = || {
+        for target in [&o_dev1, &c_dev] {
+            relay.discard_held_kind(&o_dev2, target, "mls_kp");
+            for kind in relay.held_kinds(&o_dev2, target) {
+                relay.release_held_kind(&o_dev2, target, &kind);
+            }
+        }
+    };
+    assert!(
+        wait_until(30, async || {
+            pump();
+            o2.raw_crdt_member_keys(&server_id).contains(&c_master)
+        })
+        .await,
+        "the new device learns the server from its sibling"
+    );
+    super::signed_ext::test_sign::attach("w1-leafless", None, Some(w1_ext()));
+    o2.cmd_tx
+        .send(NodeCommand::SendChannelMessage { server_id: server_id.clone(), channel_id: general.clone(), text: "before my leaf".into(), message_id: "w1-leafless".into(), reply_to_mid: None, link_preview: None })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(30, async || {
+            pump();
+            [&o1, &c].iter().all(|n| n.store().get_channel_message_sig_row("w1-leafless").is_some())
+        })
+        .await,
+        "the sibling and the friend both store the leafless device's v4 post"
+    );
+    let ctx = format!("{server_id}:{general}");
+    for n in [&o1, &c] {
+        w1_assert_v4_row(&n.store().get_channel_message_sig_row("w1-leafless").unwrap(), "w1-leafless", &o_master, "ch", &ctx, None);
+    }
+    assert!(!o1.mls_members(&server_id).await.contains(&o2.device_id), "it posted without a leaf");
+    drop((o1, o2, c));
+}
+
+/// The live header sentinel: a captionless offline image's header builds the DM row,
+/// so it keeps the header's v4 fields and is refused when one is stripped on the way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_an_offline_images_header_row_keeps_its_v4_fields_and_refuses_a_stripped_pin() {
+    use base64::Engine as _;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 146;
+    const B_MASTER: u8 = 147;
+    let a_kp = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER));
+    let a_master = a_kp.peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+    let a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    let a_pk = base64::engine::general_purpose::STANDARD.encode(a_kp.public_key_protobuf());
+    // `empty`: a v2 header whose wire pin is "" and that carries no map.
+    let header = |mid: &str, tag: u8, strip: bool, empty: bool| {
+        let plain = format!("w1 image {mid}").into_bytes();
+        let sha = super::file_commit::sha256_hex(&plain);
+        let fid = super::file_commit::file_id_for(&super::file_commit::FileCommit {
+            author: &a_master, mid, size: plain.len() as u64, sha256: &sha, name: "p.png", ext: "png", vthumb: None,
+        });
+        let (pin, map, ts) = (if empty { String::new() } else { w1_pin(tag) }, w1_ext(), super::types::now_ms());
+        let x = super::crypto_handler::SignedExtras {
+            mid: Some(mid), file_id: Some(&fid), order_us: Some(ts * 1000), blob_pin: Some(&pin), ext: (!empty).then_some(&map), ..Default::default()
+        };
+        let (sig, pk) = super::crypto_handler::sign_message_versioned(&a_kp, &a_pk, "dm", &b_master, &a_master, ts, &x, &format!("[file:{fid}]"));
+        assert!(sig.is_some(), "the test signs the sentinel");
+        let sealed = crate::vault::pipeline::aes_encrypt(&plain).expect("seal");
+        let header: super::types::FileHeaderPayload = serde_json::from_value(serde_json::json!({
+            "fid": fid, "name": "p.png", "ext": "png", "mime": "image/png", "size": plain.len(), "chunks": 1, "img": true,
+            "mid": mid, "ts": ts, "sig": sig, "pk": pk, "order_us": ts * 1000, "author": a_master, "sha256": sha,
+            "aes_key": hex::encode(sealed.key), "aes_nonce": hex::encode(sealed.nonce),
+            "inline_bytes": base64::engine::general_purpose::STANDARD.encode(&sealed.ciphertext),
+            "blob_pin": (if strip { None } else { Some(pin.clone()) }), "msg_ext": (!empty).then_some(&map),
+        }))
+        .expect("header");
+        (super::types::MessageEnvelope::FileHeader { inner: Box::new(header) }, pin)
+    };
+
+    let (stripped, _) = header("w1-img-stripped", 5, true, false);
+    olm_envelope_as(&a, &b, stripped).await;
+    let (whole, pin) = header("w1-img-whole", 6, false, false);
+    olm_envelope_as(&a, &b, whole).await;
+    let (empty, _) = header("w1-img-empty", 8, false, true);
+    olm_envelope_as(&a, &b, empty).await;
+    assert!(
+        wait_until(15, async || b.store().get_dm_message_sig_row("w1-img-whole").is_some()).await,
+        "the whole header builds the sentinel row"
+    );
+    w1_assert_v4_row(&b.store().get_dm_message_sig_row("w1-img-whole").unwrap(), "w1-img-whole", &a_master, "dm", &b_master, Some(&pin));
+    assert!(b.store().get_dm_message_sig_row("w1-img-stripped").is_none(), "a header with its pin stripped builds no row");
+    assert!(wait_until(15, async || b.store().get_dm_message_sig_row("w1-img-empty").is_some()).await, "the v2 header with an empty pin builds its row");
+    assert_eq!(b.store().get_dm_message_sig_row("w1-img-empty").unwrap().blob_pin, None, "no empty pin is stored");
+    drop((a, b));
+}
+
+// w1-fix: the review round's v4 cases (held DM rows, the public live arm, the guest).
+
+/// `text` signed by `kp` as a DM to `to` with these extras; `(sig, pk)`.
+fn w1_dm_sig(kp: &NativeKeypair, to: &str, ts: i64, x: &super::crypto_handler::SignedExtras, text: &str) -> (Option<String>, Option<String>) {
+    use base64::Engine as _;
+    let pk = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
+    super::crypto_handler::sign_message_versioned(kp, &pk, "dm", to, &kp.peer_id(), ts, x, text)
+}
+
+/// One DM sync item by the friend, as its own store would serve it (`mine` = the
+/// responder's view).
+#[allow(clippy::too_many_arguments)]
+fn w1_dm_item(kp: &NativeKeypair, to: &str, mine: bool, mid: &str, ts: i64, order_us: i64, edited_at: Option<i64>, text: &str, pin: Option<&str>, map: Option<&super::signed_ext::SignedExt>) -> super::types::DmSyncItem {
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(order_us), blob_pin: pin, ext: map, ..Default::default() };
+    let (sig, pk) = w1_dm_sig(kp, to, edited_at.unwrap_or(ts), &x, text);
+    let mut it: super::types::DmSyncItem =
+        serde_json::from_value(serde_json::json!({ "t": text, "ts": ts, "mine": mine, "mid": mid, "order_us": order_us })).expect("item");
+    (it.sig, it.pk, it.edited_at) = (sig, pk, edited_at);
+    it.blob_pin = pin.map(|p| Box::new(p.to_owned()));
+    it.msg_ext = map.map(|m| Box::new(m.clone()));
+    it
+}
+
+/// The friend's DM sync arm and a sibling's backfill arm leave a held v4 DM alone when
+/// a copy binds another map (its edit never moves onto the row), take an honest edit,
+/// and every DM insert (live, friend sync, sibling sync) stores a wire pin of "" as none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_a_synced_dm_with_another_map_leaves_the_held_row() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 151;
+    const M_MASTER: u8 = 152;
+    const B_DEV: u8 = 153;
+    const C_DEV: u8 = 154;
+    let a_kp = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER));
+    let a_master = a_kp.peer_id();
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(M_MASTER)).peer_id();
+    let b_dev = NativeKeypair::from_secret_bytes(&seed_bytes(B_DEV)).peer_id();
+    let c_dev = NativeKeypair::from_secret_bytes(&seed_bytes(C_DEV)).peer_id();
+    super::resolver::seed_self(&m_master, &[b_dev.clone(), c_dev.clone()]);
+    super::resolver::update_many(&m_master, [b_dev.as_str(), c_dev.as_str()]);
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&m_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let mut b = spawn_node_with_friends(&relay, M_MASTER, B_DEV, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    sleep_ms(1000).await; // the auto-download advert has no probe
+    drain_events(&mut a);
+    drain_events(&mut b);
+
+    super::signed_ext::test_sign::attach("w1-held", None, Some(w1_ext()));
+    a.cmd_tx
+        .send(NodeCommand::SendMessage { peer_id: m_master.clone(), text: "held words".into(), message_id: "w1-held".into(), reply_to_mid: None, link_preview: None })
+        .await
+        .unwrap();
+    assert!(wait_until(15, async || b.store().get_dm_message_sig_row("w1-held").is_some()).await, "the v4 DM arrives");
+    let held = b.store().get_dm_message_sig_row("w1-held").unwrap();
+    let (ts, order_us) = (held.timestamp, held.order_us.expect("a sender stamp"));
+    w1_assert_v4_row(&held, "w1-held", &a_master, "dm", &m_master, None);
+    let other = super::signed_ext::SignedExt::from_pairs([("w1_future", "another version")]);
+
+    // A live DM whose wire pin is "".
+    let now = super::types::now_ms();
+    let x = super::crypto_handler::SignedExtras { mid: Some("w1-empty-live"), order_us: Some(now * 1000), blob_pin: Some(""), ..Default::default() };
+    let (sig, pk) = w1_dm_sig(&a_kp, &m_master, now, &x, "live, empty pin");
+    let live: super::types::DirectMessagePayload = serde_json::from_value(serde_json::json!({
+        "text": "live, empty pin", "ts": now, "sig": sig, "pk": pk, "mid": "w1-empty-live", "order_us": now * 1000, "blob_pin": "",
+    }))
+    .expect("payload");
+    olm_envelope_as(&a, &b, super::types::MessageEnvelope::DirectMessage { inner: Box::new(live) }).await;
+
+    // The friend's sync arm.
+    let edit_at = now + 1;
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None };
+    olm_envelope_as(&a, &b, batch(vec![
+        w1_dm_item(&a_kp, &m_master, true, "w1-held", ts, order_us, Some(edit_at), "rewritten by sync", None, Some(&other)),
+        w1_dm_item(&a_kp, &m_master, true, "w1-empty-sync", now, now * 1000, None, "sync, empty pin", Some(""), None),
+    ]))
+    .await;
+    assert!(
+        wait_until(15, async || ["w1-empty-live", "w1-empty-sync"].iter().all(|m| b.store().get_dm_message_sig_row(m).is_some())).await,
+        "the v2 DMs with an empty wire pin land"
+    );
+    for mid in ["w1-empty-live", "w1-empty-sync"] {
+        assert_eq!(b.store().get_dm_message_sig_row(mid).unwrap().blob_pin, None, "{mid}: no empty pin is stored");
+    }
+    let row = b.store().get_dm_message_sig_row("w1-held").unwrap();
+    assert_eq!(row.text, "held words", "a friend's copy binding another map never edits the held row");
+    w1_assert_v4_row(&row, "w1-held", &a_master, "dm", &m_master, None);
+
+    // A sibling's backfill arm.
+    let c = spawn_node_full(&relay, M_MASTER, C_DEV, &[&a_master], Some(&[B_DEV])).await;
+    expect_olm_confirmed(&c, &b, 30).await;
+    olm_envelope_as(&c, &b, super::types::MessageEnvelope::DmSiblingSyncBatch {
+        convo: a_master.clone(),
+        messages: vec![
+            w1_dm_item(&a_kp, &m_master, false, "w1-held", ts, order_us, Some(edit_at), "rewritten by a sibling", None, Some(&other)),
+            w1_dm_item(&a_kp, &m_master, false, "w1-empty-sib", now, now * 1000, None, "sibling, empty pin", Some(""), None),
+        ],
+        has_more: None,
+    })
+    .await;
+    assert!(wait_until(15, async || b.store().get_dm_message_sig_row("w1-empty-sib").is_some()).await, "the sibling's v2 DM lands");
+    assert_eq!(b.store().get_dm_message_sig_row("w1-empty-sib").unwrap().blob_pin, None, "sibling: no empty pin is stored");
+    let row = b.store().get_dm_message_sig_row("w1-held").unwrap();
+    assert_eq!(row.text, "held words", "a sibling's copy binding another map never edits the held row");
+    w1_assert_v4_row(&row, "w1-held", &a_master, "dm", &m_master, None);
+
+    // The guard is not a wall: the author's edit under the row's own map applies.
+    olm_envelope_as(&a, &b, batch(vec![w1_dm_item(&a_kp, &m_master, true, "w1-held", ts, order_us, Some(edit_at), "an honest edit", None, Some(&w1_ext()))])).await;
+    assert!(
+        wait_until(15, async || b.store().get_dm_message_sig_row("w1-held").is_some_and(|r| r.text == "an honest edit")).await,
+        "an edit binding the held map applies through sync"
+    );
+    w1_assert_v4_row(&b.store().get_dm_message_sig_row("w1-held").unwrap(), "w1-held", &a_master, "dm", &m_master, None);
+    drop((a, b, c));
+}
+
+/// A public channel with a member `j` and the owner `o` holding it.
+async fn w1_public_server(relay: &MockRelay, o: &mut TestNode, j: &mut TestNode) -> (String, String) {
+    let server_id = create_server_and_wait(o, "W1 Public").await;
+    let general = general_channel_of(&server_id);
+    j.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(
+        wait_event(j, std::time::Duration::from_secs(8), |ev| matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)).await,
+        "J joins"
+    );
+    expect_mls_group(&[o, j], &server_id, 15).await;
+    o.cmd_tx
+        .send(NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: general.clone(), is_public: true })
+        .await
+        .unwrap();
+    for n in [&*o, &*j] {
+        assert!(
+            wait_until(10, async || n.live_server_state(&server_id).await.is_some_and(|s| s.is_channel_public(&general))).await,
+            "the channel goes public"
+        );
+    }
+    let _ = relay;
+    (server_id, general)
+}
+
+/// The node's live public-channel arm (`PublicChannelMessage`): a member stores a v4
+/// post whole with its proof, and refuses the same post with its map stripped. The
+/// author's store never holds these posts, so nothing but the arm can land them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_a_v4_public_post_lands_through_the_live_public_arm() {
+    use base64::Engine as _;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O_MASTER: u8 = 155;
+    const J_MASTER: u8 = 156;
+    let o_kp = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER));
+    let o_master = o_kp.peer_id();
+    let j_master = NativeKeypair::from_secret_bytes(&seed_bytes(J_MASTER)).peer_id();
+    let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&j_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let mut j = spawn_node_with_friends(&relay, J_MASTER, J_MASTER, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &j, 15).await;
+    let (server_id, general) = w1_public_server(&relay, &mut o, &mut j).await;
+    let ctx = format!("{server_id}:{general}");
+    let o_pk = base64::engine::general_purpose::STANDARD.encode(o_kp.public_key_protobuf());
+    let post = |mid: &str, strip: bool| {
+        let (map, ts) = (w1_ext(), super::types::now_ms());
+        let x = super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(ts * 1000), ext: Some(&map), ..Default::default() };
+        let (sig, pk) = super::crypto_handler::sign_message_versioned(&o_kp, &o_pk, "ch", &ctx, &o_master, ts, &x, "a public v4 post");
+        let dev = super::post_proof::sign(&o_kp, &super::post_proof::Version { sid: &server_id, cid: &general, sender: &o_master, ts, edited_at: None, text: "a public v4 post", x: &x });
+        super::types::HavenMessage::PublicChannelMessage {
+            server_id: server_id.clone(), channel_id: general.clone(), text: "a public v4 post".into(), ts, sig, pk, mid: mid.into(),
+            reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None, file_meta: None, dev,
+            blob_pin: None, msg_ext: (!strip).then(|| Box::new(map)),
+        }
+    };
+    send_as(&relay, &server_id, &o, &j, post("w1-pub-stripped", true)).await;
+    send_as(&relay, &server_id, &o, &j, post("w1-pub-live", false)).await;
+    assert!(
+        wait_until(15, async || j.store().get_channel_message_sig_row("w1-pub-live").is_some()).await,
+        "the v4 public post lands through the live arm"
+    );
+    w1_assert_v4_row(&j.store().get_channel_message_sig_row("w1-pub-live").unwrap(), "w1-pub-live", &o_master, "ch", &ctx, None);
+    assert!(j.store().get_channel_message_sig_row("w1-pub-stripped").is_none(), "a public post with its map stripped is refused");
+    drop((o, j));
+}
+
+/// A guest reads a public channel's v4 posts (a text with a map, a file with a pin)
+/// from the holder's guest page, and honours a v4 post's deletion only as its author
+/// signed it, over the post's map.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_a_guest_syncs_a_v4_public_post_and_its_deletion() {
+    use base64::Engine as _;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O_MASTER: u8 = 157;
+    const G_MASTER: u8 = 158;
+    let o_kp = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER));
+    let o_master = o_kp.peer_id();
+    let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[]).await;
+    let mut g = spawn_node_with_friends(&relay, G_MASTER, G_MASTER, &[]).await; // a stranger: never a member
+    let server_id = create_server_and_wait(&mut o, "W1 Guest").await;
+    let general = general_channel_of(&server_id);
+    let ctx = format!("{server_id}:{general}");
+    o.cmd_tx
+        .send(NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: general.clone(), is_public: true })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_channel_public(&general))).await,
+        "the channel goes public"
+    );
+    super::signed_ext::test_sign::attach("w1-guest-t", None, Some(w1_ext()));
+    o.cmd_tx
+        .send(NodeCommand::SendChannelMessage { server_id: server_id.clone(), channel_id: general.clone(), text: "a v4 post for guests".into(), message_id: "w1-guest-t".into(), reply_to_mid: None, link_preview: None })
+        .await
+        .unwrap();
+    w1_send_file(&o, global_tmp.path(), None, Some(server_id.clone()), Some(general.clone()), "w1-guest-f", Some(7)).await;
+    assert!(
+        wait_until(15, async || ["w1-guest-t", "w1-guest-f"].iter().all(|m| o.store().get_channel_message_sig_row(m).is_some())).await,
+        "the owner holds both v4 posts"
+    );
+    g.cmd_tx.send(NodeCommand::RequestPublicChannels { server_id: server_id.clone() }).await.unwrap();
+    assert!(wait_until(10, async || relay.room_devices(&server_id).contains(&g.device_id)).await, "the stranger is in the room");
+    let page = guest_page(&mut g, &server_id, &general).await;
+    for mid in ["w1-guest-t", "w1-guest-f"] {
+        assert!(page.iter().any(|m| m.message_id.as_deref() == Some(mid)), "the guest takes v4 post {mid} from the page");
+    }
+
+    // A page carrying the post's deletion, sent by hand: the holder's guest page leaves
+    // deleted posts out. (A deletion with the map stripped: message_ops w1_fix_tests.)
+    let row = o.store().get_channel_message_sig_row("w1-guest-t").unwrap();
+    let o_pk = base64::engine::general_purpose::STANDARD.encode(o_kp.public_key_protobuf());
+    let deleted_page = || {
+        let map = w1_ext();
+        let x = super::crypto_handler::SignedExtras { mid: Some("w1-guest-t"), order_us: row.order_us, ext: Some(&map), ..Default::default() };
+        let hidden_at = row.timestamp + 5;
+        let (hidden_sig, hidden_pk) = super::crypto_handler::sign_message_versioned(&o_kp, &o_pk, "ch-delete", &ctx, &o_master, hidden_at, &x, &row.text);
+        let mut it: super::types::SyncMessageItem = serde_json::from_value(serde_json::json!({
+            "s": o_master, "t": row.text, "ts": row.timestamp, "mid": "w1-guest-t", "order_us": row.order_us,
+        }))
+        .expect("item");
+        (it.sig, it.pk, it.hidden_at, it.hidden_sig, it.hidden_pk) = (row.signature.clone(), row.public_key.clone(), Some(hidden_at), hidden_sig, hidden_pk);
+        it.msg_ext = Some(Box::new(map));
+        super::types::HavenMessage::PublicChannelSyncResponse {
+            server_id: server_id.clone(), channel_id: general.clone(), messages: vec![it], has_more: false, sender_cards: Default::default(),
+        }
+    };
+    send_as(&relay, &server_id, &o, &g, deleted_page()).await;
+    let mut shown = None;
+    wait_event(&mut g, std::time::Duration::from_secs(10), |ev| {
+        if let NetworkEvent::PublicChannelSyncReceived { messages, .. } = ev {
+            shown = messages.iter().find(|m| m.message_id.as_deref() == Some("w1-guest-t")).map(|m| m.hidden_at);
+        }
+        shown.is_some()
+    })
+    .await;
+    assert!(matches!(shown, Some(Some(_))), "the guest honours the deletion signed over the v4 post: {shown:?}");
+    drop((o, g));
 }

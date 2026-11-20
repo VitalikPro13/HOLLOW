@@ -167,6 +167,10 @@ pub(crate) struct StoredMessage {
     pub order_us: Option<i64>,
     /// Signed album grouping id, `None` for a standalone message.
     pub album_id: Option<String>,
+    /// Signed v4 blob commitment, `None` without one.
+    pub blob_pin: Option<String>,
+    /// Signed v4 extension map, `None` without one.
+    pub ext: Option<crate::node::signed_ext::SignedExt>,
 }
 
 /// A stored channel message.
@@ -192,6 +196,10 @@ pub(crate) struct StoredChannelMessage {
     pub order_us: Option<i64>,
     /// Signed album grouping id, `None` for a standalone message.
     pub album_id: Option<String>,
+    /// Signed v4 blob commitment, `None` without one.
+    pub blob_pin: Option<String>,
+    /// Signed v4 extension map, `None` without one.
+    pub ext: Option<crate::node::signed_ext::SignedExt>,
 }
 
 /// One message row's signature-relevant fields (v2 message signing). Not a display
@@ -207,6 +215,10 @@ pub(crate) struct MessageSigRow {
     pub order_us: Option<i64>,
     pub link_preview: Option<crate::node::LinkPreviewRef>,
     pub album_id: Option<String>,
+    /// Signed v4 blob commitment, `None` without one.
+    pub blob_pin: Option<String>,
+    /// Signed v4 extension map, `None` without one.
+    pub ext: Option<crate::node::signed_ext::SignedExt>,
 }
 
 /// A channel message's place and claimed author, for the sync row-mutation guard.
@@ -864,10 +876,10 @@ pub(crate) type MlsRow = (String, Vec<u8>, zeroize::Zeroizing<Vec<u8>>);
 pub(crate) type MlsIdentityRow = (zeroize::Zeroizing<Vec<u8>>, Vec<u8>, Option<zeroize::Zeroizing<Vec<u8>>>);
 
 /// Column list every DM-message query selects, in [`dm_message_from_row`] order.
-const DM_MSG_COLS: &str = "id, peer_id, text, is_mine, timestamp, signature, public_key, message_id, edited_at, hidden_at, reply_to_mid, file_id, link_preview_json, order_us, album_id";
+const DM_MSG_COLS: &str = "id, peer_id, text, is_mine, timestamp, signature, public_key, message_id, edited_at, hidden_at, reply_to_mid, file_id, link_preview_json, order_us, album_id, blob_pin, signed_ext";
 
 /// Column list every channel-message query selects, in [`channel_message_from_row`] order.
-const CHANNEL_MSG_COLS: &str = "id, server_id, channel_id, sender_id, text, is_mine, timestamp, signature, public_key, message_id, edited_at, hidden_at, reply_to_mid, file_id, link_preview_json, order_us, album_id";
+const CHANNEL_MSG_COLS: &str = "id, server_id, channel_id, sender_id, text, is_mine, timestamp, signature, public_key, message_id, edited_at, hidden_at, reply_to_mid, file_id, link_preview_json, order_us, album_id, blob_pin, signed_ext";
 
 /// The column tail shared by DM and channel message rows, in select order.
 struct MsgTail {
@@ -884,6 +896,48 @@ struct MsgTail {
     link_preview: Option<crate::node::LinkPreviewRef>,
     order_us: Option<i64>,
     album_id: Option<String>,
+    blob_pin: Option<String>,
+    ext: Option<crate::node::signed_ext::SignedExt>,
+}
+
+/// A stored extension map; rows keep only maps that verified, so one that no
+/// longer parses is dropped (its row then fails verification, never passes).
+fn parse_signed_ext(json: Option<String>) -> Option<crate::node::signed_ext::SignedExt> {
+    json.and_then(|j| serde_json::from_str(&j).ok())
+}
+
+/// A row's v4 fields as an insert writes them, the map as its canonical JSON.
+fn signed_ext_json(ext: Option<&crate::node::signed_ext::SignedExt>) -> Option<String> {
+    ext.filter(|e| !e.is_empty()).and_then(|e| serde_json::to_string(e).ok())
+}
+
+/// The v4 fields an insert stores with a message row ([`RowV4::NONE`] for v2/v3).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct RowV4<'a> {
+    pub blob_pin: Option<&'a str>,
+    pub ext: Option<&'a crate::node::signed_ext::SignedExt>,
+}
+
+impl<'a> RowV4<'a> {
+    #[cfg(test)]
+    pub(crate) const NONE: RowV4<'static> = RowV4 { blob_pin: None, ext: None };
+
+    /// The v4 fields a verified signature bound.
+    pub(crate) fn of(x: &crate::node::crypto_handler::SignedExtras<'a>) -> Self {
+        Self::new(x.blob_pin, x.ext)
+    }
+
+    /// The v4 fields as a message, a header or a row carries them. An empty pin or map
+    /// is absent, as the signature reads it.
+    pub(crate) fn new(blob_pin: Option<&'a str>, ext: Option<&'a crate::node::signed_ext::SignedExt>) -> Self {
+        Self { blob_pin: blob_pin.filter(|p| !p.is_empty()), ext: ext.filter(|e| !e.is_empty()) }
+    }
+
+    /// Whether `row` holds these v4 fields. A signature binding others speaks for
+    /// another version of the message and never moves onto the row.
+    pub(crate) fn held_by(self, row: &MessageSigRow) -> bool {
+        self == RowV4::new(row.blob_pin.as_deref(), row.ext.as_ref())
+    }
 }
 
 /// Read the shared message-column tail starting at column index `base` (2 for DM
@@ -904,6 +958,8 @@ fn msg_tail_from_row(row: &rusqlite::Row<'_>, base: usize) -> rusqlite::Result<M
             .and_then(|s| serde_json::from_str(&s).ok()),
         order_us: row.get(base + 11)?,
         album_id: row.get(base + 12)?,
+        blob_pin: row.get(base + 13)?,
+        ext: parse_signed_ext(row.get(base + 14)?),
     })
 }
 
@@ -926,6 +982,8 @@ fn dm_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessag
         link_preview: t.link_preview,
         order_us: t.order_us,
         album_id: t.album_id,
+        blob_pin: t.blob_pin,
+        ext: t.ext,
     })
 }
 
@@ -1059,6 +1117,8 @@ fn channel_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredC
         link_preview: t.link_preview,
         order_us: t.order_us,
         album_id: t.album_id,
+        blob_pin: t.blob_pin,
+        ext: t.ext,
     })
 }
 
@@ -1601,6 +1661,12 @@ impl MessageStore {
         // bound by the v3 message signature.
         migrate(conn, "ALTER TABLE messages ADD COLUMN album_id TEXT;");
         migrate(conn, "ALTER TABLE channel_messages ADD COLUMN album_id TEXT;");
+        // hollow-msg4 (storage nodes W1): the signed blob commitment and extension map,
+        // kept so the row re-serves and re-verifies under its v4 signature.
+        migrate(conn, "ALTER TABLE messages ADD COLUMN blob_pin TEXT;");
+        migrate(conn, "ALTER TABLE messages ADD COLUMN signed_ext TEXT;");
+        migrate(conn, "ALTER TABLE channel_messages ADD COLUMN blob_pin TEXT;");
+        migrate(conn, "ALTER TABLE channel_messages ADD COLUMN signed_ext TEXT;");
         // The device proof of a post (DEVICE_PROOF_DESIGN section 13), served back with it.
         migrate(conn, "ALTER TABLE channel_messages ADD COLUMN dev_device TEXT;");
         migrate(conn, "ALTER TABLE channel_messages ADD COLUMN dev_sig TEXT;");
@@ -2550,12 +2616,13 @@ impl MessageStore {
                      signature = COALESCE(?4, signature),
                      public_key = COALESCE(?5, public_key),
                      reply_to_mid = ?6, file_id = ?7, order_us = ?8, album_id = ?9,
-                     updated_at = ?10
+                     updated_at = ?10, blob_pin = ?12, signed_ext = ?13
                  WHERE id = ?11",
                 params![
                     message_id, new_text, edited_at, signature, public_key,
                     extras.reply_to, extras.file_id, order_us, extras.album,
                     edited_at.unwrap_or(timestamp), row_id,
+                    RowV4::of(extras).blob_pin, signed_ext_json(RowV4::of(extras).ext),
                 ],
             )
             .map_err(|e| format!("Failed to reconcile DM row: {e}"))?;
@@ -2627,6 +2694,7 @@ impl MessageStore {
         file_id: Option<&str>,
         order_us: Option<i64>,
         album_id: Option<&str>,
+        v4: RowV4<'_>,
     ) -> Result<i64, String> {
         let order_us = order_us.unwrap_or(timestamp.saturating_mul(1000));
         // Every persisted stamp advances the Lamport send clock, so our NEXT send stamps
@@ -2635,8 +2703,8 @@ impl MessageStore {
         crate::chat_clock::observe(order_us.max(timestamp.saturating_mul(1000)));
         let rows = self.conn
             .execute(
-                "INSERT OR IGNORE INTO messages (peer_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![peer_id, text, is_mine as i32, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id],
+                "INSERT OR IGNORE INTO messages (peer_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, blob_pin, signed_ext) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![peer_id, text, is_mine as i32, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, v4.blob_pin, signed_ext_json(v4.ext)],
             )
             .map_err(|e| format!("Failed to insert message: {e}"))?;
         if rows > 0 {
@@ -3835,10 +3903,11 @@ impl MessageStore {
         file_id: Option<&str>,
         order_us: Option<i64>,
         album_id: Option<&str>,
+        v4: RowV4<'_>,
     ) -> Result<usize, String> {
         self.insert_channel_message_judged(
             server_id, channel_id, sender_id, text, is_mine, timestamp, signature, public_key,
-            message_id, reply_to_mid, file_id, order_us, album_id,
+            message_id, reply_to_mid, file_id, order_us, album_id, v4,
         )
         .map(|outcome| usize::from(outcome == ChannelInsert::Stored))
     }
@@ -3860,6 +3929,7 @@ impl MessageStore {
         file_id: Option<&str>,
         order_us: Option<i64>,
         album_id: Option<&str>,
+        v4: RowV4<'_>,
     ) -> Result<ChannelInsert, String> {
         let order_us = order_us.unwrap_or(timestamp.saturating_mul(1000));
         // Lamport chat clock — see [`Self::insert`] and chat_clock.rs.
@@ -3870,12 +3940,12 @@ impl MessageStore {
         let rows = self.conn
             .execute(
                 &format!(
-                    "INSERT OR IGNORE INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id)
-                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+                    "INSERT OR IGNORE INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, blob_pin, signed_ext)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?15, ?16
                      WHERE NOT {}",
                     floor_refuses_sql("?1", "?2", "?6", "?14"),
                 ),
-                params![server_id, channel_id, sender_id, text, is_mine as i32, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, hash],
+                params![server_id, channel_id, sender_id, text, is_mine as i32, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, hash, v4.blob_pin, signed_ext_json(v4.ext)],
             )
             .map_err(|e| format!("Failed to insert channel message: {e}"))?;
         if rows > 0 {
@@ -6602,7 +6672,7 @@ impl MessageStore {
             .query_row(
                 &format!(
                     "SELECT text, timestamp, signature, public_key, edited_at, \
-                     reply_to_mid, file_id, order_us, link_preview_json, album_id \
+                     reply_to_mid, file_id, order_us, link_preview_json, album_id, blob_pin, signed_ext \
                      FROM {table} WHERE message_id = ?1"
                 ),
                 params![message_id],
@@ -6620,6 +6690,8 @@ impl MessageStore {
                             .get::<_, Option<String>>(8)?
                             .and_then(|json| serde_json::from_str(&json).ok()),
                         album_id: row.get(9)?,
+                        blob_pin: row.get(10)?,
+                        ext: parse_signed_ext(row.get(11)?),
                     })
                 },
             )
@@ -7259,7 +7331,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT cm.id, cm.server_id, cm.channel_id, cm.sender_id, cm.text, cm.is_mine, cm.timestamp, cm.signature, cm.public_key, cm.message_id, cm.edited_at, cm.hidden_at, cm.reply_to_mid, cm.file_id, cm.link_preview_json, cm.order_us, cm.album_id
+                "SELECT cm.id, cm.server_id, cm.channel_id, cm.sender_id, cm.text, cm.is_mine, cm.timestamp, cm.signature, cm.public_key, cm.message_id, cm.edited_at, cm.hidden_at, cm.reply_to_mid, cm.file_id, cm.link_preview_json, cm.order_us, cm.album_id, cm.blob_pin, cm.signed_ext
                  FROM channel_messages cm
                  JOIN channel_messages_fts fts ON cm.id = fts.rowid
                  WHERE fts.text MATCH ?3 AND cm.server_id = ?1 AND cm.channel_id = ?2 AND cm.hidden_at IS NULL
@@ -7289,7 +7361,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT m.id, m.peer_id, m.text, m.is_mine, m.timestamp, m.signature, m.public_key, m.message_id, m.edited_at, m.hidden_at, m.reply_to_mid, m.file_id, m.link_preview_json, m.order_us, m.album_id
+                "SELECT m.id, m.peer_id, m.text, m.is_mine, m.timestamp, m.signature, m.public_key, m.message_id, m.edited_at, m.hidden_at, m.reply_to_mid, m.file_id, m.link_preview_json, m.order_us, m.album_id, m.blob_pin, m.signed_ext
                  FROM messages m
                  JOIN messages_fts fts ON m.id = fts.rowid
                  WHERE fts.text MATCH ?2 AND m.peer_id = ?1 AND m.hidden_at IS NULL
@@ -10513,7 +10585,7 @@ mod tests {
         let key = "ab".repeat(32);
         let keeper = MessageStore::open(&path, &key).unwrap();
         MessageStore::open(&path, &key).unwrap()
-            .insert_channel_message("s", "c", "al", "hi", false, 1, None, None, Some("m1"), None, None, None, None)
+            .insert_channel_message("s", "c", "al", "hi", false, 1, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE)
             .unwrap();
         assert!(MessageStore::open(&path, &key).unwrap().channel_message_exists("m1"), "seen by the next open");
         drop(keeper);
@@ -10526,7 +10598,7 @@ mod tests {
     fn guest_pages_leave_deleted_messages_out() {
         let store = mem_store();
         for (mid, ts) in [("kept", 1_000), ("deleted", 2_000)] {
-            store.insert_channel_message("s", "c", "al", mid, false, ts, None, None, Some(mid), None, None, None, None).unwrap();
+            store.insert_channel_message("s", "c", "al", mid, false, ts, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         }
         store.set_channel_message_hidden("deleted", 3_000).unwrap();
         let page = store.get_visible_channel_messages_before("s", "c", i64::MAX, 50).unwrap();
@@ -10560,7 +10632,7 @@ mod tests {
     fn call_records_never_reach_the_dm_message_readers() {
         let store = mem_store();
         let convo = "mira";
-        store.insert(convo, "hello", false, 1_000, None, None, Some("m1"), None, None, None, None).unwrap();
+        store.insert(convo, "hello", false, 1_000, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let digest_before = store.dm_gap_digest(convo, 0, 10_000_000).unwrap();
 
         let mut incoming = call("c1", convo, 5_000, "missed");
@@ -10590,12 +10662,12 @@ mod tests {
         let store = mem_store();
         let convo = "friend_master";
         // Three messages WE sent to the friend, three the friend sent to us.
-        store.insert(convo, "mine 1", true, 100, None, None, Some("m1"), None, None, None, None).unwrap();
-        store.insert(convo, "theirs 1", false, 110, None, None, Some("t1"), None, None, None, None).unwrap();
-        store.insert(convo, "mine 2", true, 120, None, None, Some("m2"), None, None, None, None).unwrap();
-        store.insert(convo, "theirs 2", false, 130, None, None, Some("t2"), None, None, None, None).unwrap();
-        store.insert(convo, "mine 3", true, 140, None, None, Some("m3"), None, None, None, None).unwrap();
-        store.insert(convo, "theirs 3", false, 150, None, None, Some("t3"), None, None, None, None).unwrap();
+        store.insert(convo, "mine 1", true, 100, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(convo, "theirs 1", false, 110, None, None, Some("t1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(convo, "mine 2", true, 120, None, None, Some("m2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(convo, "theirs 2", false, 130, None, None, Some("t2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(convo, "mine 3", true, 140, None, None, Some("m3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(convo, "theirs 3", false, 150, None, None, Some("t3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
 
         // Friend path (one-directional): only the messages WE sent.
         let friend = store.get_dm_messages_since(convo, 0, 200).unwrap();
@@ -10624,10 +10696,10 @@ mod tests {
     #[test]
     fn deleted_message_ids_names_only_hidden_rows() {
         let store = mem_store();
-        store.insert("friend", "dm kept", false, 100, None, None, Some("dk"), None, None, None, None).unwrap();
-        store.insert("friend", "dm gone", false, 101, None, None, Some("dg"), None, None, None, None).unwrap();
-        store.insert_channel_message("s", "c", "peer", "ch gone", false, 102, None, None, Some("cg"), None, None, None, None).unwrap();
-        store.insert_channel_message("s", "c", "peer", "ch synced", false, 103, None, None, Some("cs"), None, None, None, None).unwrap();
+        store.insert("friend", "dm kept", false, 100, None, None, Some("dk"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert("friend", "dm gone", false, 101, None, None, Some("dg"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert_channel_message("s", "c", "peer", "ch gone", false, 102, None, None, Some("cg"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert_channel_message("s", "c", "peer", "ch synced", false, 103, None, None, Some("cs"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.hide_dm_message("dg", 200, None, None).unwrap();
         store.hide_channel_message("cg", 201, None, None).unwrap();
         store.set_channel_message_hidden("cs", 202).unwrap();
@@ -10642,8 +10714,8 @@ mod tests {
     #[test]
     fn deletion_proof_load_and_verified_setter_idempotency() {
         let store = mem_store();
-        store.insert_channel_message("s", "c", "peer", "msg a", false, 100, None, None, Some("ma"), None, None, None, None).unwrap();
-        store.insert_channel_message("s", "c", "peer", "msg b", false, 110, None, None, Some("mb"), None, None, None, None).unwrap();
+        store.insert_channel_message("s", "c", "peer", "msg a", false, 100, None, None, Some("ma"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert_channel_message("s", "c", "peer", "msg b", false, 110, None, None, Some("mb"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
 
         // A local (real) delete stores the proof; the loader returns it.
         store.hide_channel_message("ma", 200, Some("sig-a"), Some("pk-a")).unwrap();
@@ -10658,7 +10730,7 @@ mod tests {
 
         // Verified sync setter: hides + stores the proof ONCE — a re-apply
         // (sync overlap) must not add a second, competing evidence row.
-        store.insert("friend", "dm msg", false, 120, None, None, Some("md"), None, None, None, None).unwrap();
+        store.insert("friend", "dm msg", false, 120, None, None, Some("md"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.set_dm_message_hidden_verified("md", 220, "sig-d", "pk-d").unwrap();
         store.set_dm_message_hidden_verified("md", 220, "sig-DIFFERENT", "pk-DIFFERENT").unwrap();
         assert_eq!(store.get_dm_message_hidden_at("md"), Some(220));
@@ -10729,7 +10801,7 @@ mod tests {
     #[test]
     fn authz_an_older_edit_never_reverts_a_newer_one() {
         let store = mem_store();
-        store.insert("peer", "v1", false, 1_000, None, None, Some("m1"), None, None, None, None).unwrap();
+        store.insert("peer", "v1", false, 1_000, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert!(store.edit_dm_message("m1", "v2", 2_000, None, None).unwrap());
         assert!(store.edit_dm_message("m1", "v3", 3_000, None, None).unwrap());
         assert!(
@@ -10745,8 +10817,8 @@ mod tests {
     #[test]
     fn an_edit_inside_an_open_batch_applies() {
         let store = mem_store();
-        store.insert("peer", "v1", false, 1_000, None, None, Some("m1"), None, None, None, None).unwrap();
-        store.insert_channel_message("s", "c", "peer", "c1", false, 1_000, None, None, Some("m2"), None, None, None, None).unwrap();
+        store.insert("peer", "v1", false, 1_000, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert_channel_message("s", "c", "peer", "c1", false, 1_000, None, None, Some("m2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.begin_transaction().unwrap();
         assert!(store.edit_dm_message("m1", "v2", 2_000, None, None).unwrap(), "a DM edit inside a batch");
         assert!(store.edit_channel_message("m2", "c2", 2_000, None, None, None).unwrap(), "a channel edit inside a batch");
@@ -10808,7 +10880,7 @@ mod tests {
     #[test]
     fn authz_an_older_card_never_replaces_a_newer_one() {
         let store = mem_store();
-        store.insert("peer", "see https://a", false, 1_000, None, None, Some("m1"), None, None, None, None).unwrap();
+        store.insert("peer", "see https://a", false, 1_000, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let card = |title: &str| format!(r#"{{"url":"https://a","title":"{title}"}}"#);
         let title = || store.get_dm_message_sig_row("m1").unwrap().link_preview.map(|c| c.title);
         let set = |t: &str, at: Option<i64>| store.update_link_preview_and_sig("m1", Some(&card(t)), None, None, at).unwrap();
@@ -10883,8 +10955,8 @@ mod tests {
         let store = mem_store();
         let convo = "friend_master";
         // Our latest OUTGOING is newer than the latest INCOMING.
-        store.insert(convo, "theirs", false, 100, None, None, Some("t1"), None, None, None, None).unwrap();
-        store.insert(convo, "mine newer", true, 200, None, None, Some("m1"), None, None, None, None).unwrap();
+        store.insert(convo, "theirs", false, 100, None, None, Some("t1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(convo, "mine newer", true, 200, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
 
         // is_mine=0-only high-water stops at the incoming message.
         assert_eq!(store.get_latest_dm_timestamp(convo).unwrap(), Some(100));
@@ -10901,11 +10973,11 @@ mod tests {
         let day = DAY_MS;
         let since = 10 * day;
         for store in [&full, &partial] {
-            store.insert(convo, "day2", true, 2 * day + 5, None, None, Some("a"), None, None, None, None).unwrap();
-            store.insert(convo, "day3 theirs", false, 3 * day + 5, None, None, Some("b"), None, None, None, None).unwrap();
-            store.insert(convo, "newest", false, since + 5, None, None, Some("z"), None, None, None, None).unwrap();
+            store.insert(convo, "day2", true, 2 * day + 5, None, None, Some("a"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+            store.insert(convo, "day3 theirs", false, 3 * day + 5, None, None, Some("b"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+            store.insert(convo, "newest", false, since + 5, None, None, Some("z"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         }
-        full.insert(convo, "day3 missed", true, 3 * day + 9, None, None, Some("c"), None, None, None, None).unwrap();
+        full.insert(convo, "day3 missed", true, 3 * day + 9, None, None, Some("c"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
 
         let theirs = partial.dm_gap_digest(convo, day, since).unwrap();
         assert_eq!(theirs.days.len(), 2, "one entry per non-empty day");
@@ -10938,7 +11010,7 @@ mod tests {
     fn gap_digest_wider_than_the_window_is_ignored() {
         let store = mem_store();
         let convo = "friend_master";
-        store.insert(convo, "old", true, DAY_MS, None, None, Some("a"), None, None, None, None).unwrap();
+        store.insert(convo, "old", true, DAY_MS, None, None, Some("a"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let empty = |from, until| crate::node::types::GapDigest { from, until, days: Vec::new() };
         let too_wide = empty(0, SYNC_GAP_MAX_SPAN_MS + 2 * DAY_MS);
         assert!(store.get_dm_gap_messages(convo, &too_wide, false, 200).unwrap().is_empty());
@@ -10957,10 +11029,10 @@ mod tests {
         let (full, partial) = (mem_store(), mem_store());
         let newest = 10 * DAY_MS;
         for store in [&full, &partial] {
-            store.insert_channel_message("s", "c", "alice", "early", false, 2 * DAY_MS, None, None, Some("e"), None, None, None, None).unwrap();
-            store.insert_channel_message("s", "c", "bob", "newest", false, newest, None, None, Some("n"), None, None, None, None).unwrap();
+            store.insert_channel_message("s", "c", "alice", "early", false, 2 * DAY_MS, None, None, Some("e"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+            store.insert_channel_message("s", "c", "bob", "newest", false, newest, None, None, Some("n"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         }
-        full.insert_channel_message("s", "c", "alice", "missed", false, 3 * DAY_MS, None, None, Some("m"), None, None, None, None).unwrap();
+        full.insert_channel_message("s", "c", "alice", "missed", false, 3 * DAY_MS, None, None, Some("m"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
 
         let theirs = partial.channel_gap_anchor("s", "c").expect("history behind the newest row");
         assert_eq!(theirs.until, newest - SYNC_LOOKBACK_MS);
@@ -10988,7 +11060,7 @@ mod tests {
         // True send order: P1,P2,P3 then A1,A2,A3 — strictly increasing order_us.
         let send = |sender: &str, text: &str, mid: &str, ous: i64| {
             store.insert_channel_message(sid, cid, sender, text, false, ms,
-                None, None, Some(mid), None, None, Some(ous), None).unwrap();
+                None, None, Some(mid), None, None, Some(ous), None, crate::storage::messages::RowV4::NONE).unwrap();
         };
         send(pixel, "P1", "p1", ms * 1000 + 10);
         send(pixel, "P2", "p2", ms * 1000 + 20);
@@ -11019,7 +11091,7 @@ mod tests {
         let dm = |first: &str, second: &str| {
             let store = mem_store();
             for mid in [first, second] {
-                store.insert("peer", mid, false, ms, None, None, Some(mid), None, None, Some(ous), None).unwrap();
+                store.insert("peer", mid, false, ms, None, None, Some(mid), None, None, Some(ous), None, crate::storage::messages::RowV4::NONE).unwrap();
             }
             store.load_for_peer("peer", 10).unwrap().into_iter().map(|m| m.text).collect::<Vec<_>>()
         };
@@ -11027,7 +11099,7 @@ mod tests {
         let channel = |first: &str, second: &str| {
             let store = mem_store();
             for mid in [first, second] {
-                store.insert_channel_message("s", "c", "master", mid, false, ms, None, None, Some(mid), None, None, Some(ous), None).unwrap();
+                store.insert_channel_message("s", "c", "master", mid, false, ms, None, None, Some(mid), None, None, Some(ous), None, crate::storage::messages::RowV4::NONE).unwrap();
             }
             store.load_channel_messages("s", "c", 10).unwrap().into_iter().map(|m| m.text).collect::<Vec<_>>()
         };
@@ -11042,9 +11114,9 @@ mod tests {
         let (sid, cid) = ("s1", "c1");
         // Distinct timestamps, NULL order_us (legacy rows) → ordered by timestamp.
         store.insert_channel_message(sid, cid, "x", "first", false, 100,
-            None, None, Some("m1"), None, None, None, None).unwrap();
+            None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "y", "second", false, 200,
-            None, None, Some("m2"), None, None, None, None).unwrap();
+            None, None, Some("m2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let order: Vec<String> = store
             .load_channel_messages(sid, cid, 100)
             .unwrap()
@@ -11063,13 +11135,13 @@ mod tests {
 
         // DM: seen row at ts=1000.
         let peer = "friend_master";
-        store.insert(peer, "seen", false, 1000, None, None, Some("seen"), None, None, None, None).unwrap();
+        store.insert(peer, "seen", false, 1000, None, None, Some("seen"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         // Same-ms burst sibling (higher rowid, same millisecond) — NOT unread.
-        store.insert(peer, "same-ms", false, 1000, None, None, Some("m2"), None, None, None, None).unwrap();
+        store.insert(peer, "same-ms", false, 1000, None, None, Some("m2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         // Sync backfill: OLDER timestamp, higher rowid — NOT unread.
-        store.insert(peer, "backfill", false, 500, None, None, Some("m3"), None, None, None, None).unwrap();
+        store.insert(peer, "backfill", false, 500, None, None, Some("m3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         // Genuinely newer — unread.
-        store.insert(peer, "newer", false, 2000, None, None, Some("m4"), None, None, None, None).unwrap();
+        store.insert(peer, "newer", false, 2000, None, None, Some("m4"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_unread_dm(peer, "seen"), 1, "only the strictly-newer message is unread");
         // Missing seen row → 0, never count-everything.
         assert_eq!(store.count_unread_dm(peer, "no-such-mid"), 0);
@@ -11077,13 +11149,13 @@ mod tests {
         // Channel: same shape.
         let (sid, cid) = ("s-unread", "c-unread");
         store.insert_channel_message(sid, cid, "al", "seen", false, 1000,
-            None, None, Some("ch-seen"), None, None, None, None).unwrap();
+            None, None, Some("ch-seen"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "al", "same-ms", false, 1000,
-            None, None, Some("ch2"), None, None, None, None).unwrap();
+            None, None, Some("ch2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "al", "backfill", false, 500,
-            None, None, Some("ch3"), None, None, None, None).unwrap();
+            None, None, Some("ch3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "al", "newer", false, 2000,
-            None, None, Some("ch4"), None, None, None, None).unwrap();
+            None, None, Some("ch4"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_unread_channel(sid, cid, "ch-seen"), 1);
         assert_eq!(store.count_unread_channel(sid, cid, "gone"), 0);
         let (total, _) = store.count_unread_channel_with_mentions(sid, cid, Some("ch-seen"), &[]);
@@ -11096,10 +11168,10 @@ mod tests {
     fn own_message_floors_unread_counts() {
         let store = mem_store();
         let peer = "friend_master";
-        store.insert(peer, "theirs-old", false, 1000, None, None, Some("t1"), None, None, None, None).unwrap();
-        store.insert(peer, "theirs-2", false, 1500, None, None, Some("t2"), None, None, None, None).unwrap();
-        store.insert(peer, "mine", true, 2000, None, None, Some("m1"), None, None, None, None).unwrap();
-        store.insert(peer, "theirs-new", false, 3000, None, None, Some("t3"), None, None, None, None).unwrap();
+        store.insert(peer, "theirs-old", false, 1000, None, None, Some("t1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(peer, "theirs-2", false, 1500, None, None, Some("t2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(peer, "mine", true, 2000, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(peer, "theirs-new", false, 3000, None, None, Some("t3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         // Pointer at the oldest row, yet only the message after our reply counts.
         assert_eq!(store.count_unread_dm(peer, "t1"), 1);
         // Never opened on this device: same floor.
@@ -11107,11 +11179,11 @@ mod tests {
 
         let (sid, cid) = ("s-floor", "c-floor");
         store.insert_channel_message(sid, cid, "al", "theirs", false, 1000,
-            None, None, Some("c1"), None, None, None, None).unwrap();
+            None, None, Some("c1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "me", "mine", true, 2000,
-            None, None, Some("c2"), None, None, None, None).unwrap();
+            None, None, Some("c2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "al", "@everyone later", false, 3000,
-            None, None, Some("c3"), None, None, None, None).unwrap();
+            None, None, Some("c3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_unread_channel(sid, cid, "c1"), 1);
         assert_eq!(store.count_all_unread_channel(sid, cid), 1);
         let (total, mentions) = store.count_unread_channel_with_mentions(
@@ -11127,9 +11199,9 @@ mod tests {
     fn remote_read_marker_advances_by_time_and_never_regresses() {
         let store = mem_store();
         let peer = "friend_master";
-        store.insert(peer, "a", false, 1000, None, None, Some("d1"), None, None, None, None).unwrap();
-        store.insert(peer, "b", false, 2000, None, None, Some("d2"), None, None, None, None).unwrap();
-        store.insert(peer, "c", false, 3000, None, None, Some("d3"), None, None, None, None).unwrap();
+        store.insert(peer, "a", false, 1000, None, None, Some("d1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(peer, "b", false, 2000, None, None, Some("d2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(peer, "c", false, 3000, None, None, Some("d3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let key = format!("dm:{peer}");
 
         // The sibling read a row we do not hold (ts 2500): the newest row at or
@@ -11144,23 +11216,23 @@ mod tests {
         // Forward again: the pointer lands on the newest row, the mark keeps 9000
         // so a row backfilled later at 4000 stays read.
         assert_eq!(store.apply_remote_read_marker(&key, 9000).unwrap(), Some("d3".into()));
-        store.insert(peer, "late", false, 4000, None, None, Some("d4"), None, None, None, None).unwrap();
+        store.insert(peer, "late", false, 4000, None, None, Some("d4"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_unread_dm(peer, "d3"), 0);
         assert_eq!(store.read_marker_floor(&key), Some(9000));
-        store.insert(peer, "after", false, 9500, None, None, Some("d5"), None, None, None, None).unwrap();
+        store.insert(peer, "after", false, 9500, None, None, Some("d5"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_unread_dm(peer, "d3"), 1);
         // Earlier than every local row and no pointer yet: the mark alone is
         // kept, and the count without a pointer floors on it.
         assert_eq!(store.apply_remote_read_marker("dm:nobody", 5).unwrap(), Some(String::new()));
-        store.insert("nobody", "x", false, 3, None, None, Some("n1"), None, None, None, None).unwrap();
-        store.insert("nobody", "y", false, 8, None, None, Some("n2"), None, None, None, None).unwrap();
+        store.insert("nobody", "x", false, 3, None, None, Some("n1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert("nobody", "y", false, 8, None, None, Some("n2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_all_unread_dm("nobody"), 1);
 
         let (sid, cid) = ("s-rm", "c-rm");
         store.insert_channel_message(sid, cid, "al", "x", false, 100,
-            None, None, Some("k1"), None, None, None, None).unwrap();
+            None, None, Some("k1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "al", "y", false, 200,
-            None, None, Some("k2"), None, None, None, None).unwrap();
+            None, None, Some("k2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let ch_key = format!("ch:{sid}:{cid}");
         assert_eq!(store.apply_remote_read_marker(&ch_key, 150).unwrap(), Some("k1".into()));
         assert!(store.apply_remote_read_marker("bogus:key", 1).is_err());
@@ -11365,7 +11437,7 @@ mod tests {
         let store = mem_store();
         for (fid, mid, ts) in [("f1", "m1", 1000), ("f2", "m2", 2000), ("f3", "m3", 3000)] {
             store
-                .insert("alice", "[file:x]", false, ts, None, None, Some(mid), None, Some(fid), None, None)
+                .insert("alice", "[file:x]", false, ts, None, None, Some(mid), None, Some(fid), None, None, crate::storage::messages::RowV4::NONE)
                 .unwrap();
             // created_at is deliberately identical and far in the future.
             insert_media_row(&store, fid, "dm", "alice", "png", true, 9999, Some(mid), true);
@@ -11391,17 +11463,17 @@ mod tests {
     fn media_list_excludes_files_of_hidden_messages() {
         let store = mem_store();
         store
-            .insert("alice", "[file:x]", false, 1000, None, None, Some("m_gone"), None, Some("f_gone"), None, None)
+            .insert("alice", "[file:x]", false, 1000, None, None, Some("m_gone"), None, Some("f_gone"), None, None, crate::storage::messages::RowV4::NONE)
             .unwrap();
         store
-            .insert("alice", "[file:x]", false, 1100, None, None, Some("m_ok"), None, Some("f_ok"), None, None)
+            .insert("alice", "[file:x]", false, 1100, None, None, Some("m_ok"), None, Some("f_ok"), None, None, crate::storage::messages::RowV4::NONE)
             .unwrap();
         insert_media_row(&store, "f_gone", "dm", "alice", "png", true, 1000, Some("m_gone"), true);
         insert_media_row(&store, "f_ok", "dm", "alice", "png", true, 1100, Some("m_ok"), true);
         store.set_dm_message_hidden("m_gone", 5000).unwrap();
 
         store
-            .insert_channel_message("s1", "c1", "sender", "[file:x]", false, 1200, None, None, Some("cm_gone"), None, Some("f_ch"), None, None)
+            .insert_channel_message("s1", "c1", "sender", "[file:x]", false, 1200, None, None, Some("cm_gone"), None, Some("f_ch"), None, None, crate::storage::messages::RowV4::NONE)
             .unwrap();
         insert_media_row(&store, "f_ch", "channel", "s1:c1", "png", true, 1200, Some("cm_gone"), true);
         store.set_channel_message_hidden("cm_gone", 5000).unwrap();
@@ -11502,7 +11574,7 @@ mod fs_review_tests {
     const TS: i64 = 1_791_548_513_366;
 
     fn extras(mid: &str) -> SignedExtras<'_> {
-        SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: None, lp_digest: None, album: None }
+        SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: None, lp_digest: None, album: None, blob_pin: None, ext: None }
     }
 
     fn store() -> MessageStore {
@@ -11515,7 +11587,7 @@ mod fs_review_tests {
     fn a_same_millisecond_dm_is_never_reconciled_onto_another_message() {
         let store = store();
         store
-            .insert("friend", "dm burst-1", false, TS, Some("sig1"), Some("pk"), Some("burst-1"), None, Some("file-1"), None, None)
+            .insert("friend", "dm burst-1", false, TS, Some("sig1"), Some("pk"), Some("burst-1"), None, Some("file-1"), None, None, crate::storage::messages::RowV4::NONE)
             .expect("first DM");
         let merged = store
             .reconcile_dm_by_timestamp("friend", false, "dm burst-2", TS, None, Some("sig2"), Some("pk"), &extras("burst-2"))
@@ -11530,7 +11602,7 @@ mod fs_review_tests {
     fn a_row_without_a_mid_takes_its_synced_copy_whole() {
         let store = store();
         store
-            .insert("friend", "hello", false, TS, Some("old-sig"), Some("pk"), None, Some("stale-reply"), Some("stale-file"), None, None)
+            .insert("friend", "hello", false, TS, Some("old-sig"), Some("pk"), None, Some("stale-reply"), Some("stale-file"), None, None, crate::storage::messages::RowV4::NONE)
             .expect("legacy DM");
         let item = SignedExtras {
             mid: Some("m-1"),
@@ -11538,7 +11610,7 @@ mod fs_review_tests {
             file_id: Some("file-1"),
             order_us: Some(TS * 1000 + 7),
             lp_digest: None,
-            album: None,
+            album: None, blob_pin: None, ext: None
         };
         let merged = store
             .reconcile_dm_by_timestamp("friend", false, "hello", TS, None, Some("sig"), Some("pk"), &item)
@@ -11561,10 +11633,10 @@ mod fs_review_tests {
     fn a_synced_dm_never_reconciles_onto_a_row_of_the_other_direction() {
         let store = store();
         store
-            .insert("friend", "theirs", false, TS, Some("sig-a"), Some("pk-a"), None, None, None, None, None)
+            .insert("friend", "theirs", false, TS, Some("sig-a"), Some("pk-a"), None, None, None, None, None, crate::storage::messages::RowV4::NONE)
             .expect("their DM");
         store
-            .insert("friend", "ours", true, TS + 1, Some("sig-b"), Some("pk-b"), None, None, None, None, None)
+            .insert("friend", "ours", true, TS + 1, Some("sig-b"), Some("pk-b"), None, None, None, None, None, crate::storage::messages::RowV4::NONE)
             .expect("our DM");
         let ours_onto_theirs = store
             .reconcile_dm_by_timestamp("friend", true, "mine", TS, None, Some("sig"), Some("pk"), &extras("m-ours"))
@@ -11934,7 +12006,7 @@ mod g13w3_sync_cost {
             let sender = if quiet { format!("quiet{}", rng.below(5)) } else { format!("author{:03}", rng.below(senders)) };
             let order_us = ts * 1000 + rng.below(1000) as i64;
             store
-                .insert_channel_message("srv", "ch", &sender, &format!("post {i}"), false, ts, None, None, Some(&format!("m{i:06}")), None, None, Some(order_us), None)
+                .insert_channel_message("srv", "ch", &sender, &format!("post {i}"), false, ts, None, None, Some(&format!("m{i:06}")), None, None, Some(order_us), None, crate::storage::messages::RowV4::NONE)
                 .unwrap();
         }
         store.commit_transaction().unwrap();
@@ -12220,7 +12292,7 @@ mod w2c_storage {
 
     fn post(store: &MessageStore, ch: &str, sender: &str, ts: i64, text: &str, mid: &str) -> usize {
         store
-            .insert_channel_message("srv", ch, sender, text, false, ts, None, None, Some(mid), None, None, None, None)
+            .insert_channel_message("srv", ch, sender, text, false, ts, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE)
             .unwrap()
     }
 
@@ -12298,7 +12370,7 @@ mod w2c_storage {
         assert_eq!(post(&store, "ch", "alice", 1_000, "first", "m1"), 1);
         assert_eq!(post(&store, "ch", "alice", 1_000, "edited copy", "m1"), 0, "a second row took the same id");
         assert_eq!(post(&store, "other", "alice", 5_000, "elsewhere", "m1"), 0, "a second row took the same id");
-        let legacy = |ts: i64| store.insert_channel_message("srv", "ch", "x", "no id", false, ts, None, None, None, None, None, None, None).unwrap();
+        let legacy = |ts: i64| store.insert_channel_message("srv", "ch", "x", "no id", false, ts, None, None, None, None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!((legacy(1), legacy(1)), (1, 1), "rows without an id are not keyed");
     }
 
@@ -12498,7 +12570,7 @@ mod w2c_storage {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let store = file_store(tmp.path());
         post(&store, "ch", "alice", 1_000, "with a file", "cm1");
-        store.insert("friend", "a dm", false, 1_000, None, None, Some("dm1"), None, None, None, None).unwrap();
+        store.insert("friend", "a dm", false, 1_000, None, None, Some("dm1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert!(store.add_reaction("cm1", "+1", "bob", 1_100, None, None).unwrap());
         assert!(store.add_reaction("dm1", "+1", "friend", 1_100, None, None).unwrap());
         store
@@ -12575,7 +12647,7 @@ mod w2c_storage {
                 let mid = format!("{:08x}-0000-4000-8000-{:012x}", i, i);
                 let text = format!("message {i} with an ordinary amount of text in it, about a line long");
                 store
-                    .insert_channel_message("srv", &format!("ch{}", i % 8), &format!("12D3KooWsender{:04}", i % 300), &text, false, 1_700_000_000_000 + i * 1_000, Some(&"s".repeat(88)), Some(&"p".repeat(60)), Some(&mid), None, None, None, None)
+                    .insert_channel_message("srv", &format!("ch{}", i % 8), &format!("12D3KooWsender{:04}", i % 300), &text, false, 1_700_000_000_000 + i * 1_000, Some(&"s".repeat(88)), Some(&"p".repeat(60)), Some(&mid), None, None, None, None, crate::storage::messages::RowV4::NONE)
                     .unwrap();
                 store.conn.execute("UPDATE channel_messages SET link_preview_json = ?1 WHERE message_id = ?2", params![card, mid]).unwrap();
             }
@@ -12642,7 +12714,7 @@ mod w2c_review_cases {
 
     fn post(store: &MessageStore, sender: &str, ts: i64, text: &str, mid: &str) -> usize {
         store
-            .insert_channel_message("srv", "ch", sender, text, false, ts, None, None, Some(mid), None, None, None, None)
+            .insert_channel_message("srv", "ch", sender, text, false, ts, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE)
             .unwrap()
     }
 
@@ -12722,12 +12794,12 @@ mod w2c_review_cases {
         let (a, b) = (alice.peer_id(), bob.peer_id());
         let (mid, ts, text) = ("5b1c2f0e-0000-4000-8000-000000000001", 1_000i64, "cleared");
         store
-            .insert_channel_message("srv", "ch", &a, text, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None)
+            .insert_channel_message("srv", "ch", &a, text, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE)
             .unwrap();
         store.clear_channel_history(10_000).unwrap();
 
         let extras = crate::node::crypto_handler::SignedExtras {
-            mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None,
+            mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None
         };
         let (sig, pk) = crate::node::crypto_handler::sign_message_versioned(&alice, &pk_b64(&alice), "ch", "srv:ch", &a, ts, &extras, text);
         let (rsig, rpk) = crate::node::crypto_handler::sign_message(&bob, &pk_b64(&bob), &format!("reaction:{mid}:+1:{}", ts + 5));
@@ -12753,7 +12825,7 @@ mod w2c_review_cases {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let store = file_store(tmp.path(), "messages.db");
         post(&store, "alice", 1_000, "channel post", "shared");
-        store.insert("friend", "a dm", false, 1_000, None, None, Some("shared"), None, None, None, None).unwrap();
+        store.insert("friend", "a dm", false, 1_000, None, None, Some("shared"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store
             .conn
             .execute_batch(
@@ -12785,7 +12857,7 @@ mod w2c_floors {
     }
 
     fn post(store: &MessageStore, sid: &str, ch: &str, ts: i64, mid: Option<&str>) -> usize {
-        store.insert_channel_message(sid, ch, "alice", "x", false, ts, None, None, mid, None, None, None, None).unwrap()
+        store.insert_channel_message(sid, ch, "alice", "x", false, ts, None, None, mid, None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap()
     }
 
     fn count(store: &MessageStore, sql: &str) -> i64 {
@@ -12983,7 +13055,7 @@ mod w2c_round2 {
     }
 
     fn post_in(store: &MessageStore, ch: &str, sender: &str, mid: &str, ts: i64) -> usize {
-        store.insert_channel_message("srv", ch, sender, mid, false, ts, None, None, Some(mid), None, None, None, None).unwrap()
+        store.insert_channel_message("srv", ch, sender, mid, false, ts, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap()
     }
 
     fn post(store: &MessageStore, sender: &str, mid: &str, ts: i64) -> usize {
@@ -13284,7 +13356,7 @@ mod w3_ar39 {
     }
 
     fn post(store: &MessageStore, sender: &str, mid: &str, ts: i64) {
-        store.insert_channel_message("srv", "ch", sender, mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None).unwrap();
+        store.insert_channel_message("srv", "ch", sender, mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
     }
 
     fn marks(pairs: &[(&str, i64)]) -> HashMap<String, i64> {
@@ -13629,7 +13701,7 @@ mod w3_ar39 {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let a = store(tmp.path(), "a.db");
         let put = |sid: &str, cid: &str, mid: &str, ts: i64| {
-            a.insert_channel_message(sid, cid, "alice", mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None).unwrap();
+            a.insert_channel_message(sid, cid, "alice", mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
         };
         for (sid, cid) in [("srv", "ch"), ("srv", "other"), ("srv2", "ch")] {
             a.note_held_page(sid, cid, T, false, &[T], false, T + 1_000).unwrap();
@@ -13731,7 +13803,7 @@ mod t1_storage {
     }
 
     fn post(store: &MessageStore, mid: &str, ts: i64) {
-        store.insert_channel_message("srv", "ch", "al", mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None).unwrap();
+        store.insert_channel_message("srv", "ch", "al", mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, RowV4::NONE).unwrap();
     }
 
     fn one(_: &StoredChannelMessage) -> usize {
@@ -13777,7 +13849,7 @@ mod t1_storage {
             post(&s, &format!("a{i}"), T);
         }
         post(&s, "b0", T + 1);
-        s.insert_channel_message("srv", "ch", "al", "no id", false, T + 2, None, None, None, None, None, None, None).unwrap();
+        s.insert_channel_message("srv", "ch", "al", "no id", false, T + 2, None, None, None, None, None, None, None, RowV4::NONE).unwrap();
         let page = s.channel_page_before("srv", "ch", 0, None, 10, NO_BYTE_CAP, &one).unwrap();
         assert_eq!((mids(&page), page.more_below), (vec!["a0", "a1", "a2", "a3", "a4", "b0"].into_iter().map(String::from).collect::<Vec<_>>(), false));
         let page = s.channel_page_before("srv", "ch", 0, Some((T, Some("a3"))), 10, NO_BYTE_CAP, &one).unwrap();
@@ -13819,14 +13891,14 @@ mod t1_storage {
         s.begin_transaction().unwrap();
         for i in 0..100_000i64 {
             let ts = T + i * 3 + (i % 2);
-            s.insert_channel_message("srv", "ch", &format!("a{:03}", i % 100), "x", false, ts, None, None, Some(&format!("m{i:06}")), None, None, Some(ts * 1000), None).unwrap();
+            s.insert_channel_message("srv", "ch", &format!("a{:03}", i % 100), "x", false, ts, None, None, Some(&format!("m{i:06}")), None, None, Some(ts * 1000), None, RowV4::NONE).unwrap();
             if i % 10 == 0 {
-                s.insert_channel_message("srv", "other", "a", "x", false, ts, None, None, Some(&format!("o{i:06}")), None, None, None, None).unwrap();
+                s.insert_channel_message("srv", "other", "a", "x", false, ts, None, None, Some(&format!("o{i:06}")), None, None, None, None, RowV4::NONE).unwrap();
             }
         }
         let crowd = T + 150_001;
         for i in 0..5_000 {
-            s.insert_channel_message("srv", "ch", "c", "x", false, crowd, None, None, Some(&format!("c{i:05}")), None, None, Some(crowd * 1000), None).unwrap();
+            s.insert_channel_message("srv", "ch", "c", "x", false, crowd, None, None, Some(&format!("c{i:05}")), None, None, Some(crowd * 1000), None, RowV4::NONE).unwrap();
         }
         s.commit_transaction().unwrap();
         assert!(MessageStore::upgrade_channel_time_index(&s.conn).unwrap());
@@ -13905,5 +13977,75 @@ mod t1_storage {
         let count: i64 = s.conn.query_row("SELECT COUNT(*) FROM channel_messages", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 40);
         assert_eq!(walk(&s), old_walk, "the two index forms serve different pages");
+    }
+}
+
+// w1: hollow-msg4 rows keep their blob commitment and extension map.
+#[cfg(test)]
+mod w1_v4_rows_tests {
+    use super::*;
+    use crate::node::signed_ext::SignedExt;
+
+    fn ext() -> SignedExt {
+        SignedExt::from_pairs([("k", "v:1"), ("z", "2")])
+    }
+
+    /// A 0.14 database (no v4 columns) opens, keeps its rows, and stores and serves
+    /// back a v4 row's pin and map on both message tables.
+    #[test]
+    fn w1_an_old_database_gains_the_v4_columns_and_rows_keep_them() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("m.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        {
+            let store = MessageStore::open(&path, &pass).unwrap();
+            store.insert("peer", "old dm", true, 1_000, None, None, Some("old-dm"), None, None, None, None, RowV4::NONE).unwrap();
+            store.insert_channel_message("s", "c", "peer", "old ch", true, 1_000, None, None, Some("old-ch"), None, None, None, None, RowV4::NONE).unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{pass}'\";")).unwrap();
+            for table in ["messages", "channel_messages"] {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} DROP COLUMN blob_pin; ALTER TABLE {table} DROP COLUMN signed_ext;"
+                )).unwrap();
+            }
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
+        // A new path, as a fresh process sees it: the schema runs once per path per process.
+        let upgraded = tmp.path().join("old.db").to_string_lossy().into_owned();
+        std::fs::copy(&path, &upgraded).unwrap();
+        let store = MessageStore::open(&upgraded, &pass).unwrap();
+        let old = store.get_dm_message_sig_row("old-dm").expect("an old row survives the migration");
+        assert_eq!((old.blob_pin, old.ext), (None, None));
+
+        let (pin, map) = ("ab".repeat(32), ext());
+        let v4 = RowV4 { blob_pin: Some(&pin), ext: Some(&map) };
+        store.insert("peer", "new dm", false, 2_000, None, None, Some("v4-dm"), None, Some("f"), Some(2_000_000), None, v4).unwrap();
+        store.insert_channel_message("s", "c", "peer", "new ch", false, 2_000, None, None, Some("v4-ch"), None, Some("f"), None, None, v4).unwrap();
+        for row in [store.get_dm_message_sig_row("v4-dm").unwrap(), store.get_channel_message_sig_row("v4-ch").unwrap()] {
+            assert_eq!(row.blob_pin.as_deref(), Some(pin.as_str()));
+            assert_eq!(row.ext.as_ref(), Some(&map));
+        }
+        let page = store.get_channel_messages_since("s", "c", 0, 10).unwrap();
+        let served = page.iter().find(|m| m.message_id.as_deref() == Some("v4-ch")).unwrap();
+        assert_eq!((served.blob_pin.as_deref(), served.ext.as_ref()), (Some(pin.as_str()), Some(&map)), "a channel page re-serves them");
+        store.insert("peer", "mine", true, 3_000, None, None, Some("v4-mine"), None, Some("f"), None, None, v4).unwrap();
+        let dms = store.get_dm_messages_since("peer", 0, 10).unwrap();
+        let served = dms.iter().find(|m| m.message_id.as_deref() == Some("v4-mine")).unwrap();
+        assert_eq!((served.blob_pin.as_deref(), served.ext.as_ref()), (Some(pin.as_str()), Some(&map)), "a DM page re-serves them");
+    }
+
+    /// A map is stored exactly as it verified, never re-sorted: what we serve back is
+    /// what the author signed.
+    #[test]
+    fn w1_a_stored_map_keeps_its_bytes() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("m.db").to_string_lossy().into_owned();
+        let store = MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        let map = ext();
+        store.insert("peer", "t", false, 1, None, None, Some("m"), None, None, None, None, RowV4 { blob_pin: None, ext: Some(&map) }).unwrap();
+        let json: String = store.conn.query_row("SELECT signed_ext FROM messages WHERE message_id = 'm'", [], |r| r.get(0)).unwrap();
+        assert_eq!(json, r#"{"k":"v:1","z":"2"}"#);
     }
 }

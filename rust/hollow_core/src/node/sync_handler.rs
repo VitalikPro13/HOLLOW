@@ -828,7 +828,7 @@ pub(crate) fn channel_items(
             reactions,
             dev: m.message_id.as_ref().and_then(|mid| proofs.get(mid)).cloned().map(Box::new),
             hidden_dev: None,
-            lp_dev: None,
+            lp_dev: None, blob_pin: m.blob_pin.clone().map(Box::new), msg_ext: m.ext.clone().map(Box::new),
         });
     }
     attach_change_proofs(store, &mut items);
@@ -897,7 +897,7 @@ pub(crate) fn dm_sync_items(
             lp_digest: m.link_preview.as_ref().map(super::crypto_handler::link_preview_digest),
             album: m.album_id.clone(),
             lp: m.link_preview.clone().map(Box::new),
-            reactions,
+            reactions, blob_pin: m.blob_pin.clone().map(Box::new), msg_ext: m.ext.clone().map(Box::new),
         });
     }
     let truncated = fit_page(&mut items, SYNC_PAGE_WIRE_BYTES, false) || truncated;
@@ -959,7 +959,7 @@ pub(crate) fn guest_page_items(
             reactions,
             dev: m.message_id.as_ref().and_then(|mid| proofs.get(mid)).cloned().map(Box::new),
             hidden_dev: None,
-            lp_dev: None,
+            lp_dev: None, blob_pin: m.blob_pin.clone().map(Box::new), msg_ext: m.ext.clone().map(Box::new),
         });
     }
     attach_change_proofs(store, &mut items);
@@ -5300,7 +5300,7 @@ fn verify_sync_item_sig(
         file_id: msg.file_id.as_deref(),
         order_us: msg.order_us,
         lp_digest: lp_digest.as_deref(),
-        album: msg.album.as_deref(),
+        album: msg.album.as_deref(), blob_pin: msg.blob_pin.as_deref().map(String::as_str), ext: msg.msg_ext.as_deref(),
     };
     super::crypto_handler::check_backfill_signature(
         &msg.s, "ch", &format!("{sid}:{cid}"),
@@ -5332,7 +5332,7 @@ fn upsert_synced_channel_message(
             sid, cid, &msg.s, &msg.t, is_mine, msg.ts,
             msg.sig.as_deref(), msg.pk.as_deref(), msg.mid.as_deref(),
             msg.reply_to.as_deref(), msg.file_id.as_deref(), msg.order_us,
-            msg.album.as_deref(),
+            msg.album.as_deref(), crate::storage::messages::RowV4::new(msg.blob_pin.as_deref().map(String::as_str), msg.msg_ext.as_deref()),
         ) {
             if let (Some(dev), Some(mid)) = (super::post_proof::item_proof(sid, cid, msg), &msg.mid) {
                 let _ = store.set_channel_post_proof(mid, dev);
@@ -5395,13 +5395,14 @@ fn adopt_post_proof(store: &crate::storage::MessageStore, sid: &str, cid: &str, 
     }
 }
 
-/// Whether a synced item names the post `row` holds: the same date and slots.
+/// Whether a synced item names the post `row` holds: the same date, slots and v4 fields.
 fn item_matches_row(msg: &SyncMessageItem, row: &crate::storage::messages::MessageSigRow) -> bool {
     row.timestamp == msg.ts
         && row.reply_to_mid == msg.reply_to
         && row.file_id == msg.file_id
         && row.order_us == msg.order_us
         && row.album_id == msg.album
+        && crate::storage::messages::RowV4::new(msg.blob_pin.as_deref().map(String::as_str), msg.msg_ext.as_deref()).held_by(row)
 }
 
 /// Land the card a verified item carries on channel row `mid`: within its bounds,
@@ -5552,7 +5553,7 @@ mod tests {
 
     fn channel_row(store: &crate::storage::MessageStore, sender: &str, ts: i64, mid: &str) {
         store
-            .insert_channel_message("srv", "ch", sender, "x", false, ts, Some("sig"), Some("pk"), Some(mid), None, None, None, None)
+            .insert_channel_message("srv", "ch", sender, "x", false, ts, Some("sig"), Some("pk"), Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE)
             .unwrap();
     }
 
@@ -5602,7 +5603,7 @@ mod tests {
     fn a_sibling_page_names_every_other_conversation_past_its_end() {
         let store = store();
         for convo in ["a", "b", "c"] {
-            store.insert(convo, "x", true, 1, None, None, Some(&format!("m-{convo}")), None, None, None, None).unwrap();
+            store.insert(convo, "x", true, 1, None, None, Some(&format!("m-{convo}")), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         }
         let HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps } = sibling_next_page_request(&store, "b", 5) else {
             panic!("a sibling ask");
@@ -5875,7 +5876,7 @@ mod w3_gp1 {
         let open = || crate::storage::MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
         let (holder, asker) = (open(), open());
         for (mid, ts) in [("old-kept", 10 * DAY), ("old-gone", 10 * DAY + 5), ("new-kept", 100 * DAY)] {
-            holder.insert_channel_message("srv", "ch", "al", &format!("t-{mid}"), false, ts, Some("sig"), Some("pk"), Some(mid), None, None, None, None).unwrap();
+            holder.insert_channel_message("srv", "ch", "al", &format!("t-{mid}"), false, ts, Some("sig"), Some("pk"), Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         }
         holder.set_channel_message_hidden("old-gone", 11 * DAY).unwrap();
         let HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, .. } = channel_sync_request(&asker, "srv", "ch", true) else { panic!("an ask") };
@@ -5911,7 +5912,7 @@ mod w3_ar39 {
     /// A row as its author signed it.
     fn signed(k: &NativeKeypair, mid: &str, ts: i64) -> SyncMessageItem {
         let pk = base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf());
-        let extras = SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None };
+        let extras = SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, pk) = super::super::crypto_handler::sign_message_versioned(k, &pk, "ch", "srv:ch", &k.peer_id(), ts, &extras, mid);
         serde_json::from_value(serde_json::json!({
             "s": k.peer_id(), "t": mid, "ts": ts, "mid": mid, "sig": sig, "pk": pk, "order_us": ts * 1000,
@@ -5921,12 +5922,12 @@ mod w3_ar39 {
 
     fn put(store: &MessageStore, m: &SyncMessageItem) {
         store
-            .insert_channel_message("srv", "ch", &m.s, &m.t, false, m.ts, m.sig.as_deref(), m.pk.as_deref(), m.mid.as_deref(), None, None, m.order_us, None)
+            .insert_channel_message("srv", "ch", &m.s, &m.t, false, m.ts, m.sig.as_deref(), m.pk.as_deref(), m.mid.as_deref(), None, None, m.order_us, None, crate::storage::messages::RowV4::NONE)
             .unwrap();
     }
 
     fn post(store: &MessageStore, sender: &str, mid: &str, ts: i64) {
-        store.insert_channel_message("srv", "ch", sender, mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None).unwrap();
+        store.insert_channel_message("srv", "ch", sender, mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
     }
 
     fn rows_of(env: &MessageEnvelope) -> (usize, Option<bool>, Option<i64>) {
@@ -6321,11 +6322,11 @@ mod t1 {
     }
 
     fn post(store: &MessageStore, sender: &str, mid: &str, ts: i64) {
-        store.insert_channel_message("srv", "ch", sender, mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None).unwrap();
+        store.insert_channel_message("srv", "ch", sender, mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
     }
 
     fn post_text(store: &MessageStore, mid: &str, text: &str, ts: i64) {
-        store.insert_channel_message("srv", "ch", "al", text, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None).unwrap();
+        store.insert_channel_message("srv", "ch", "al", text, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
     }
 
     fn desc(limit: Option<u16>) -> PageShape {
@@ -6767,7 +6768,7 @@ mod t1 {
         let text = "\u{1}".repeat(crate::node::crypto_handler::MAX_MESSAGE_BYTES);
         s.begin_transaction().unwrap();
         for i in 0..200 {
-            s.insert("bob", &text, true, T + i, None, None, Some(&format!("d{i:03}")), None, None, None, None).unwrap();
+            s.insert("bob", &text, true, T + i, None, None, Some(&format!("d{i:03}")), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         }
         s.commit_transaction().unwrap();
         let rows = s.get_dm_messages_since("bob", 0, 200).unwrap();
@@ -6879,7 +6880,7 @@ mod t1rev {
     }
 
     fn post(store: &MessageStore, mid: &str, text: &str, ts: i64) {
-        store.insert_channel_message("srv", "ch", "al", text, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None).unwrap();
+        store.insert_channel_message("srv", "ch", "al", text, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
     }
 
     fn desc(limit: u16, until_mid: Option<String>) -> PageShape {
@@ -6963,5 +6964,136 @@ mod t1rev {
         let seen = walk(&s, 100);
         assert!(seen.contains(&"old0".to_string()), "the walk never reached the oldest row");
         assert_eq!(seen.len(), 275);
+    }
+}
+
+// w1 review: a synced item names the held post only if its v4 fields match too.
+#[cfg(test)]
+mod w1_review_tests {
+    use super::*;
+    use crate::identity::native_identity::NativeKeypair;
+    use crate::node::crypto_handler::{sign_message_versioned, verify_message_signature_v2, SignedExtras};
+    use crate::node::signed_ext::SignedExt;
+    use crate::storage::messages::RowV4;
+
+    fn row_verifies(store: &crate::storage::MessageStore, signer: &str, mid: &str) -> bool {
+        let r = store.get_channel_message_sig_row(mid).unwrap();
+        let x = SignedExtras {
+            mid: Some(mid), reply_to: r.reply_to_mid.as_deref(), file_id: r.file_id.as_deref(), order_us: r.order_us,
+            lp_digest: None, album: r.album_id.as_deref(), blob_pin: r.blob_pin.as_deref(), ext: r.ext.as_ref(),
+        };
+        verify_message_signature_v2(signer, r.signature.as_deref(), r.public_key.as_deref(), "ch", "srv:ch",
+            r.edited_at.unwrap_or(r.timestamp), &x, &r.text, &mut PkCache::new())
+    }
+
+    /// The held row carries pin P (or map M); a synced edit of the same mid whose
+    /// signature binds a different pin (or map) is another version of the post and
+    /// must be refused, as `item_matches_row` refuses one with another file or album.
+    #[test]
+    fn w1_review_a_synced_edit_with_another_pin_or_map_is_not_the_held_post() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = crate::storage::MessageStore::open(tmp.path().join("m.db").to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let k = NativeKeypair::from_secret_bytes(&[77; 32]);
+        let a = k.peer_id();
+        let pk = base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf());
+        let fid = "f1".repeat(32);
+        let (pin, other_pin) = ("ab".repeat(32), "cd".repeat(32));
+        let (map, other_map) = (SignedExt::from_pairs([("k", "v")]), SignedExt::from_pairs([("k", "w")]));
+        let ts = 1_000i64;
+        for (mid, held, item) in [
+            ("w1r-pin", (Some(pin.as_str()), None), (Some(other_pin.as_str()), None)),
+            ("w1r-map", (None, Some(&map)), (None, Some(&other_map))),
+        ] {
+            let text = format!("[file:{fid}]");
+            let x = SignedExtras { mid: Some(mid), file_id: Some(&fid), order_us: Some(ts * 1000), blob_pin: held.0, ext: held.1, ..Default::default() };
+            let (sig, spk) = sign_message_versioned(&k, &pk, "ch", "srv:ch", &a, ts, &x, &text);
+            store.insert_channel_message("srv", "ch", &a, &text, false, ts, sig.as_deref(), spk.as_deref(), Some(mid), None, Some(&fid), Some(ts * 1000), None, RowV4::of(&x)).unwrap();
+            assert!(row_verifies(&store, &a, mid), "precondition: the held v4 row verifies");
+
+            let y = SignedExtras { blob_pin: item.0, ext: item.1, ..x };
+            let (esig, epk) = sign_message_versioned(&k, &pk, "ch", "srv:ch", &a, 2_000, &y, "edited");
+            let synced = SyncMessageItem {
+                s: a.clone(), t: "edited".into(), ts, sig: esig, pk: epk, mid: Some(mid.into()), edited_at: Some(2_000),
+                reply_to: None, file_id: Some(fid.clone()), file_meta: None, hidden_at: None, hidden_sig: None, hidden_pk: None,
+                order_us: Some(ts * 1000), lp_digest: None, album: None, lp: None, dev: None, reactions: Vec::new(), hidden_dev: None,
+                lp_dev: None, blob_pin: item.0.map(|p| Box::new(p.to_owned())), msg_ext: item.1.map(|m| Box::new(m.clone())),
+            };
+            let (_, _, accepted) = ingest_synced_channel_item_judged(&store, "srv", "ch", &synced, "someone-else", &mut PkCache::new());
+            assert!(row_verifies(&store, &a, mid), "{mid}: the held row must still verify under its own fields");
+            assert!(!accepted, "{mid}: an item binding other v4 fields is another version of the post");
+        }
+        crate::node::resolver::clear_all();
+    }
+}
+
+// w1 fix round: a row stores no empty pin.
+#[cfg(test)]
+mod w1_fix_tests {
+    use super::*;
+    use crate::identity::native_identity::NativeKeypair;
+    use crate::node::crypto_handler::{sign_message_versioned, SignedExtras};
+
+    /// A synced item whose wire pin is "" verifies as v2 (an empty pin is absent) and
+    /// lands as a row holding no pin, as every other insert stores it.
+    #[test]
+    fn w1_an_empty_pin_is_stored_as_none() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = crate::storage::MessageStore::open(tmp.path().join("m.db").to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let k = NativeKeypair::from_secret_bytes(&[78; 32]);
+        let a = k.peer_id();
+        let pk = base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf());
+        let x = SignedExtras { mid: Some("w1-empty"), order_us: Some(1_000_000), blob_pin: Some(""), ..Default::default() };
+        assert_eq!(crate::node::crypto_handler::signature_version(&x), 2, "an empty pin is absent");
+        let (sig, spk) = sign_message_versioned(&k, &pk, "ch", "srv:ch", &a, 1_000, &x, "hi");
+        let item = SyncMessageItem {
+            s: a.clone(), t: "hi".into(), ts: 1_000, sig, pk: spk, mid: Some("w1-empty".into()), edited_at: None,
+            reply_to: None, file_id: None, file_meta: None, hidden_at: None, hidden_sig: None, hidden_pk: None,
+            order_us: Some(1_000_000), lp_digest: None, album: None, lp: None, dev: None, reactions: Vec::new(), hidden_dev: None,
+            lp_dev: None, blob_pin: Some(Box::new(String::new())), msg_ext: None,
+        };
+        let (inserted, _, accepted) = ingest_synced_channel_item_judged(&store, "srv", "ch", &item, "someone-else", &mut PkCache::new());
+        assert!(accepted && inserted == 1, "the v2 item lands");
+        assert_eq!(store.get_channel_message_sig_row("w1-empty").unwrap().blob_pin, None, "no empty pin is stored");
+        crate::node::resolver::clear_all();
+    }
+}
+
+// e15-w1-merge: the page cut counts the v4 fields W1 added to every item.
+#[cfg(test)]
+mod w1m_tests {
+    use super::*;
+    use crate::node::signed_ext::{SignedExt, MAX_EXT_ENTRIES, MAX_EXT_VALUE};
+
+    fn ext() -> Box<SignedExt> {
+        Box::new(SignedExt::from_pairs((0..MAX_EXT_ENTRIES).map(|i| (format!("k{i:02}"), "v".repeat(MAX_EXT_VALUE)))))
+    }
+
+    /// A budget that holds three bare items holds fewer once each carries a pin and a
+    /// full map: the cut measures what goes on the wire, not the text alone.
+    #[test]
+    fn w1m_fit_page_counts_the_pin_and_the_map() {
+        let bare = |i: i64| SyncMessageItem { s: "al".into(), t: "x".repeat(3_000), ts: i, mid: Some(format!("m{i}")), ..serde_json::from_str(r#"{"s":"","t":"","ts":0}"#).unwrap() };
+        let budget = PAGE_ENVELOPE_SLACK + (0..3).map(|i| json_len(&bare(i)) + 1).sum::<usize>();
+        let mut plain: Vec<SyncMessageItem> = (0..10).map(bare).collect();
+        assert!(fit_page(&mut plain, budget, false));
+        assert_eq!(plain.len(), 3);
+        let mut v4: Vec<SyncMessageItem> = (0..10)
+            .map(|i| SyncMessageItem { blob_pin: Some(Box::new("ab".repeat(32))), msg_ext: Some(ext()), ..bare(i) })
+            .collect();
+        assert!(fit_page(&mut v4, budget, false));
+        assert!(v4.len() < 3, "{} v4 items kept in a budget for three bare ones", v4.len());
+        assert!(PAGE_ENVELOPE_SLACK + v4.iter().map(|m| json_len(m) + 1).sum::<usize>() <= budget || v4.len() == 1);
+
+        let dm = |i: i64| DmSyncItem { t: "x".repeat(3_000), ts: i, mid: Some(format!("d{i}")), ..serde_json::from_str(r#"{"t":"","ts":0,"mine":false}"#).unwrap() };
+        let budget = PAGE_ENVELOPE_SLACK + (0..3).map(|i| json_len(&dm(i)) + 1).sum::<usize>();
+        let mut v4: Vec<DmSyncItem> = (0..10)
+            .map(|i| DmSyncItem { blob_pin: Some(Box::new("ab".repeat(32))), msg_ext: Some(ext()), ..dm(i) })
+            .collect();
+        assert!(fit_page(&mut v4, budget, false));
+        assert!(v4.len() < 3, "{} v4 DM items kept in a budget for three bare ones", v4.len());
     }
 }

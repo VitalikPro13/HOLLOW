@@ -293,12 +293,24 @@ pub(crate) struct SignedExtras<'a> {
     pub lp_digest: Option<&'a str>,
     /// Album grouping id; `Some("")` is treated as absent.
     pub album: Option<&'a str>,
+    /// The storage-node blob commitment ([`blob_pin`]); `Some("")` is treated as absent.
+    pub blob_pin: Option<&'a str>,
+    /// The signed extension map; an empty one is absent.
+    pub ext: Option<&'a crate::node::signed_ext::SignedExt>,
 }
 
 impl SignedExtras<'_> {
     /// The album id that selects the v3 payload, with empty normalised to none.
     fn album(&self) -> Option<&str> {
         self.album.filter(|a| !a.is_empty())
+    }
+
+    fn blob_pin(&self) -> Option<&str> {
+        self.blob_pin.filter(|p| !p.is_empty())
+    }
+
+    fn ext(&self) -> Option<&crate::node::signed_ext::SignedExt> {
+        self.ext.filter(|e| !e.is_empty())
     }
 
     /// Whether every slot that sits before `text` in the payload has its shape. A
@@ -311,7 +323,95 @@ impl SignedExtras<'_> {
             && id_ok(self.file_id)
             && self.lp_digest.is_none_or(|d| d.is_empty() || is_lp_digest_shape(d))
             && self.album().is_none_or(is_album_id_shape)
+            && self.blob_pin().is_none_or(|p| {
+                is_hex64(p)
+                    && self.mid.is_some_and(|m| !m.is_empty())
+                    && self.file_id.is_some_and(crate::node::file_commit::is_committed_id)
+            })
+            && self.ext().is_none_or(|e| e.canonical())
     }
+
+    /// Bytes the v4 body rule counts besides the text.
+    fn ext_bytes(&self) -> usize {
+        self.ext().map_or(0, |e| e.byte_len())
+    }
+}
+
+/// Which payload a message signs: 4 when it carries a blob pin or a non-empty
+/// extension map, else 3 when it carries an album, else 2. The ONE selector, so
+/// signer, verifier and the proof view can never disagree.
+pub(crate) fn signature_version(extras: &SignedExtras) -> u8 {
+    if extras.blob_pin().is_some() || extras.ext().is_some() {
+        4
+    } else if extras.album().is_some() {
+        3
+    } else {
+        2
+    }
+}
+
+/// The commitment a message signs for a storage-node blob: SHA-256 over
+/// `"hollow-blob-pin1" || salt || u64_le(len id) || id || u64_le(8) || u64_le(size)`,
+/// lowercase hex. The salt rides only in the key-carrying BlobRef, so someone who
+/// learns a blob id elsewhere cannot test a post or an archive for it.
+#[cfg_attr(not(test), allow(dead_code))] // phase 1 compares a BlobRef against it
+pub(crate) fn blob_pin(salt: &[u8; 16], id: &str, size: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"hollow-blob-pin1");
+    h.update(salt);
+    h.update((id.len() as u64).to_le_bytes());
+    h.update(id.as_bytes());
+    h.update(8u64.to_le_bytes());
+    h.update(size.to_le_bytes());
+    hex::encode(h.finalize())
+}
+
+/// The v4 extras digest: lowercase hex SHA-256 over every PRESENT field as
+/// `u64_le(len name) || name || u64_le(len value) || value`, sorted by name bytes.
+/// Typed names: `album, blob, file_id, lp, order_us, reply_to` (strings present iff
+/// non-empty, integers in decimal, `lp` the [`link_preview_digest`], `blob` the
+/// [`blob_pin`]), plus every extension entry under its own name. Callers check
+/// [`SignedExtras::well_formed`] first, which keeps extension names off the typed
+/// ones and the map canonical, so sorting here never reorders a map that verifies.
+pub(crate) fn extras_digest(extras: &SignedExtras) -> String {
+    digest_v4(extras, true)
+}
+
+/// [`extras_digest`] without `lp`: what a v4 device proof binds, since a link card
+/// attached later changes `lp` and carries its own proof.
+pub(crate) fn dev_extras_digest(extras: &SignedExtras) -> String {
+    digest_v4(extras, false)
+}
+
+fn digest_v4(x: &SignedExtras, with_lp: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let order_us = x.order_us.map(|n| n.to_string());
+    let typed = [
+        ("album", x.album()),
+        ("blob", x.blob_pin()),
+        ("file_id", x.file_id.filter(|s| !s.is_empty())),
+        ("lp", x.lp_digest.filter(|s| !s.is_empty() && with_lp)),
+        ("order_us", order_us.as_deref()),
+        ("reply_to", x.reply_to.filter(|s| !s.is_empty())),
+    ];
+    let mut pairs: Vec<(&str, &str)> = typed.into_iter().filter_map(|(n, v)| v.map(|v| (n, v))).collect();
+    if let Some(e) = x.ext() {
+        pairs.extend(e.entries().iter().map(|(n, v)| (n.as_str(), v.as_str())));
+    }
+    pairs.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut h = Sha256::new();
+    for (name, value) in pairs {
+        h.update((name.len() as u64).to_le_bytes());
+        h.update(name.as_bytes());
+        h.update((value.len() as u64).to_le_bytes());
+        h.update(value.as_bytes());
+    }
+    hex::encode(h.finalize())
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// True for a message or file id as a signed payload carries it: 1 to 64 of
@@ -346,6 +446,10 @@ pub(crate) fn is_album_id_shape(s: &str) -> bool {
 /// signer and verifier alike), so `text` stays LAST and the layout is unambiguous.
 /// The two prefixes differ, so stripping or adding an album can never keep a
 /// signature valid.
+/// v4 when the message carries a blob pin or extension map ([`signature_version`]):
+///   hollow-msg4:{type}:{context}:{sender}:{ts}:{mid}:{extras_digest}:{text}
+/// where [`extras_digest`] binds every optional field, so later fields need no new
+/// version. Its prefix differs too, so no signature moves between v2, v3 and v4.
 pub(crate) fn message_signing_payload_v2(
     msg_type: &str,
     context: &str,
@@ -359,6 +463,10 @@ pub(crate) fn message_signing_payload_v2(
     let file_id = extras.file_id.unwrap_or("");
     let order_us = extras.order_us.map(|n| n.to_string()).unwrap_or_default();
     let lp = extras.lp_digest.unwrap_or("");
+    if signature_version(extras) == 4 {
+        let digest = extras_digest(extras);
+        return format!("hollow-msg4:{msg_type}:{context}:{sender}:{ts}:{mid}:{digest}:{text}");
+    }
     match extras.album() {
         Some(album) => format!(
             "hollow-msg3:{msg_type}:{context}:{sender}:{ts}:{mid}:{reply_to}:{file_id}:{order_us}:{lp}:{album}:{text}"
@@ -383,6 +491,10 @@ pub(crate) fn sign_message_versioned(
 ) -> (Option<String>, Option<String>) {
     if !extras.well_formed() {
         hollow_log!("[HOLLOW-SECURITY] Refused to sign a {msg_type} message with a malformed id or preview digest");
+        return (None, None);
+    }
+    if extras.ext().is_some() && !message_body_fits_with(text, extras) {
+        hollow_log!("[HOLLOW-SECURITY] Refused to sign a {msg_type} message over the {MAX_MESSAGE_BYTES}-byte limit");
         return (None, None);
     }
     let payload = message_signing_payload_v2(msg_type, context, sender, ts, extras, text);
@@ -414,8 +526,8 @@ pub(crate) fn verify_message_signature_v2(
         hollow_log!("[HOLLOW-SECURITY] Dropped a {msg_type} message with a malformed id or preview digest");
         return false;
     }
-    if !message_body_fits(text) {
-        hollow_log!("[HOLLOW-SECURITY] Dropped a {msg_type} message of {} bytes, over the {MAX_MESSAGE_BYTES}-byte limit", text.len());
+    if !message_body_fits_with(text, extras) {
+        hollow_log!("[HOLLOW-SECURITY] Dropped a {msg_type} message of {} bytes, over the {MAX_MESSAGE_BYTES}-byte limit", text.len() + extras.ext_bytes());
         return false;
     }
     if !message_ts_fits(ts) {
@@ -1271,6 +1383,11 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// signature, so it would fail on every device we serve it to.
 pub(crate) fn message_body_fits(text: &str) -> bool {
     text.len() <= MAX_MESSAGE_BYTES
+}
+
+/// [`message_body_fits`] counting a v4 extension map's names and values with the text.
+fn message_body_fits_with(text: &str, extras: &SignedExtras) -> bool {
+    text.len().saturating_add(extras.ext_bytes()) <= MAX_MESSAGE_BYTES
 }
 
 /// How far past our clock a message may be dated. Relay auth no longer bounds clocks
@@ -5167,7 +5284,7 @@ mod tests {
             file_id: Some("file-1"),
             order_us: Some(42),
             lp_digest: Some(&preview_digest),
-            album: None,
+            album: None, blob_pin: None, ext: None
         };
         let payload = message_signing_payload_v2("dm", "recipient", &a_id, 1_000, &extras, "hi");
         let (sig, pk) = sign_message(&a, &a_pk, &payload);
@@ -5237,7 +5354,7 @@ mod tests {
     fn no_album_payload_is_byte_identical_v2() {
         let extras = SignedExtras {
             mid: Some("m"), reply_to: Some("r"), file_id: Some("f"),
-            order_us: Some(7), lp_digest: Some("d"), album: None,
+            order_us: Some(7), lp_digest: Some("d"), album: None, blob_pin: None, ext: None
         };
         let expected = "hollow-msg2:dm:ctx:snd:5:m:r:f:7:d:a:b";
         assert_eq!(message_signing_payload_v2("dm", "ctx", "snd", 5, &extras, "a:b"), expected);
@@ -5431,7 +5548,7 @@ mod tests {
             text: "t".into(), ts: 1, sig: None, pk: None, mid: Some("m".into()),
             reply_to: None, file_id: None, link_preview: None, convo: None,
             order_us: Some(5), album: Some(ALBUM.into()),
-            rd: None,
+            rd: None, blob_pin: None, msg_ext: None
         };
         let json = serde_json::to_string(&new_dm).unwrap();
         let old_view: PreAlbumDm = serde_json::from_str(&json).expect("an old struct ignores album");
@@ -5492,7 +5609,7 @@ mod tests {
         let extras = SignedExtras {
             mid: Some("mid"), reply_to: None, file_id: Some("fid"),
             order_us: Some(7), lp_digest: Some(&preview_digest),
-            album: None,
+            album: None, blob_pin: None, ext: None
         };
         let (sig, pk) = sign_message_versioned(
             &a, &a_pk, "dm", "recipient", &a_id, 500, &extras, "payload",
@@ -5726,7 +5843,7 @@ mod tests {
         let extras = SignedExtras {
             mid: Some("mid-edit"), reply_to: Some("parent-1"),
             file_id: None, order_us: Some(1_000_042), lp_digest: None,
-            album: None,
+            album: None, blob_pin: None, ext: None
         };
         let edit_payload = message_signing_payload_v2("ch", "srv:chan", &a_id, edit_ts, &extras, "edited text");
         let (sig, pk) = sign_message(&a, &a_pk, &edit_payload);
@@ -5771,7 +5888,7 @@ mod tests {
         let extras = SignedExtras {
             mid: Some("mid-rt"), reply_to: None, file_id: Some("file-rt"),
             order_us: Some(777), lp_digest: None,
-            album: None,
+            album: None, blob_pin: None, ext: None
         };
         let (sig, pk) = sign_message_versioned(
             &a, &a_pk, "ch", "srv:chan", &a_id, 3_000, &extras, "round trip",
@@ -6543,9 +6660,11 @@ mod tests {
         }
         // Section 13: a guest cannot judge a post's device, so the public answer serves
         // only what our own gate takes, and every live arm hands the proof to the ingest.
-        let served = between(&swarm, "HavenMessage::PublicChannelSyncRequest { server_id, channel_id, before_timestamp } => {", "HavenMessage::PublicChannelSyncResponse {");
-        assert!(served.contains("post_proof::filter_page("), "swarm.rs: the public sync answer serves posts or changes no device proves");
-        assert!(served.contains("attach_change_proofs("), "swarm.rs: the public sync answer serves changes without their proofs");
+        let arm = between(&swarm, "HavenMessage::PublicChannelSyncRequest { server_id, channel_id, before_timestamp } => {", "HavenMessage::PublicChannelSyncResponse {");
+        assert!(arm.contains("sync_handler::guest_page_items("), "swarm.rs: the public sync answer packs its own page");
+        let served = between(&read("sync_handler.rs"), "pub(crate) fn guest_page_items(", "\n}\n");
+        assert!(served.contains("post_proof::filter_page("), "sync_handler.rs: the public sync answer serves posts or changes no device proves");
+        assert!(served.contains("attach_change_proofs("), "sync_handler.rs: the public sync answer serves changes without their proofs");
         for handler in ["handle_envelope_delete_message(", "handle_envelope_add_reaction(", "handle_envelope_remove_reaction(", "handle_envelope_link_preview_set("] {
             assert!(between(&ops, &format!("pub(crate) async fn {handler}"), "\n}\n").contains("post_proof::change_refused("), "message_ops.rs: {handler} is not judged by its device");
         }
@@ -6651,7 +6770,7 @@ mod tests {
             inner: Box::new(ChannelMessagePayload {
                 sid: sid.into(), cid: cid.into(), text: "hi".into(), ts: 1, sig: None, pk: None,
                 mid: Some("m".into()), reply_to: None, file_id: None, link_preview: None,
-                order_us: Some(1_000), album: None, dev: None,
+                order_us: Some(1_000), album: None, dev: None, blob_pin: None, msg_ext: None
             }),
         };
 
@@ -7666,5 +7785,254 @@ mod standing_golden_tests {
             }
         }
         assert!(bypass.is_empty(), "KeyPackages sent around carry_key_package (roster_check::gate) at swarm.rs lines {bypass:?}");
+    }
+}
+
+// w1: hollow-msg4 (storage-node blob pin and extension map bound into the signature).
+#[cfg(test)]
+mod w1_msg4_tests {
+    use super::*;
+    use crate::node::signed_ext::SignedExt;
+
+    const ALBUM: &str = "3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f";
+    const MB: u64 = 1_048_576;
+    /// The digests and payloads below were computed by an independent Python
+    /// implementation of the documented encoding (`.team/kat2.py` in the W1 track).
+    const PIN: &str = "5fbbb498795d48b052d4bb2d36cf9bdf979d52bd527e92b2f7a1707100d95740";
+
+    fn kp(seed: u8) -> crate::identity::native_identity::NativeKeypair {
+        crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[seed; 32])
+    }
+
+    fn pk_b64(k: &crate::identity::native_identity::NativeKeypair) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf())
+    }
+
+    fn fid() -> String {
+        "f1".repeat(32)
+    }
+
+    fn salt() -> [u8; 16] {
+        std::array::from_fn(|i| i as u8)
+    }
+
+    fn v4<'a>(pin: &'a str, file: Option<&'a str>) -> SignedExtras<'a> {
+        SignedExtras { mid: Some("m1"), file_id: file, order_us: Some(7), blob_pin: Some(pin), ..Default::default() }
+    }
+
+    #[test]
+    fn w1_blob_pin_kat() {
+        assert_eq!(blob_pin(&salt(), &"b10b".repeat(16), MB), PIN);
+        assert_ne!(blob_pin(&[0; 16], &"b10b".repeat(16), MB), PIN, "the salt is bound");
+        assert_ne!(blob_pin(&salt(), &"b10b".repeat(16), MB + 1), PIN, "the size is bound");
+    }
+
+    /// Every typed field present plus two extension entries (one holding a colon).
+    #[test]
+    fn w1_msg4_kat_every_field() {
+        let (f, lp) = (fid(), "ab".repeat(32));
+        let ext = SignedExt::from_pairs([("caption_lang", "en"), ("zz_future", "x:y")]);
+        let x = SignedExtras {
+            mid: Some("m1"),
+            reply_to: Some("r1"),
+            file_id: Some(&f),
+            order_us: Some(7),
+            lp_digest: Some(&lp),
+            album: Some(ALBUM),
+            blob_pin: Some(PIN),
+            ext: Some(&ext),
+        };
+        let digest = "a8f93d18b3fe35302cbf0d5d74a7a5b588d7cc42238015f84c02c8677ab36792";
+        assert!(x.well_formed());
+        assert_eq!(extras_digest(&x), digest);
+        assert_eq!(
+            message_signing_payload_v2("ch", "srv:chan", "snd", 5, &x, "a:b"),
+            format!("hollow-msg4:ch:srv:chan:snd:5:m1:{digest}:a:b"),
+        );
+    }
+
+    /// Only the blob fields (the pin and the committed file id it requires).
+    #[test]
+    fn w1_msg4_kat_blob_only() {
+        let f = fid();
+        let x = SignedExtras { mid: Some("m1"), file_id: Some(&f), blob_pin: Some(PIN), ..Default::default() };
+        assert!(x.well_formed());
+        assert_eq!(
+            message_signing_payload_v2("dm", "rcpt", "snd", 5, &x, "[file:f1]"),
+            "hollow-msg4:dm:rcpt:snd:5:m1:32a8bfc437b42195cd0d193a6e40d76e5c94a3b4dca3d417ab3455ce7f24c18d:[file:f1]",
+        );
+    }
+
+    /// The map digest alone: a text message whose only optional field is the map.
+    #[test]
+    fn w1_msg4_kat_ext_map() {
+        let ext = SignedExt::from_pairs([("a", "1"), ("b_2", "two")]);
+        let x = SignedExtras { mid: Some("m1"), ext: Some(&ext), ..Default::default() };
+        assert!(x.well_formed());
+        assert_eq!(signature_version(&x), 4);
+        assert_eq!(extras_digest(&x), "2b78b998baee3a72cb47e4d1e9b59ae83e8602e6fb1c905403bc31eda4fcfcb8");
+    }
+
+    /// Empty strings and an empty map are absent fields, exactly as in v2.
+    #[test]
+    fn w1_empty_strings_are_absent_fields() {
+        let f = fid();
+        let base = v4(PIN, Some(&f));
+        let empty_map = SignedExt::default();
+        let empties = SignedExtras { reply_to: Some(""), lp_digest: Some(""), album: Some(""), ext: Some(&empty_map), ..base };
+        assert_eq!(extras_digest(&base), extras_digest(&empties));
+        let no_pin = SignedExtras { blob_pin: Some(""), ext: Some(&empty_map), ..base };
+        assert_eq!(signature_version(&no_pin), 2, "an empty pin and map select no v4");
+    }
+
+    /// No value can borrow another field's name or boundary.
+    #[test]
+    fn w1_digest_binds_each_value_to_its_name() {
+        let f = fid();
+        let base = v4(PIN, Some(&f));
+        let as_reply = SignedExtras { reply_to: Some(&f), file_id: None, blob_pin: None, ..base };
+        let mut as_file = as_reply;
+        as_file.reply_to = None;
+        as_file.file_id = Some(&f);
+        assert_ne!(extras_digest(&as_reply), extras_digest(&as_file));
+        let a = SignedExt::from_pairs([("a", "bc")]);
+        let b = SignedExt::from_pairs([("ab", "c")]);
+        assert_ne!(
+            extras_digest(&SignedExtras { ext: Some(&a), ..base }),
+            extras_digest(&SignedExtras { ext: Some(&b), ..base }),
+            "a name/value boundary cannot move",
+        );
+    }
+
+    /// Messages without a pin or map keep their exact v2 and v3 bytes.
+    #[test]
+    fn w1_no_pin_keeps_v2_and_v3_bytes() {
+        let x = SignedExtras {
+            mid: Some("m"), reply_to: Some("r"), file_id: Some("f"),
+            order_us: Some(7), lp_digest: Some("d"), album: None, blob_pin: None, ext: None,
+        };
+        assert_eq!(message_signing_payload_v2("dm", "ctx", "snd", 5, &x, "a:b"), "hollow-msg2:dm:ctx:snd:5:m:r:f:7:d:a:b");
+        let v3 = SignedExtras { album: Some(ALBUM), ..x };
+        assert_eq!(
+            message_signing_payload_v2("dm", "ctx", "snd", 5, &v3, "a:b"),
+            format!("hollow-msg3:dm:ctx:snd:5:m:r:f:7:d:{ALBUM}:a:b"),
+        );
+        assert_eq!((signature_version(&x), signature_version(&v3)), (2, 3));
+        let f = fid();
+        assert_eq!(signature_version(&v4(PIN, Some(&f))), 4);
+        assert_eq!(signature_version(&SignedExtras { album: Some(ALBUM), ..v4(PIN, Some(&f)) }), 4);
+    }
+
+    /// No downgrade or confusion: a v4 signature never verifies as v2/v3 and the
+    /// reverse, and the pin, the album, the file and every map entry are covered.
+    #[test]
+    fn w1_v4_round_trips_and_resists_downgrade_and_confusion() {
+        let a = kp(41);
+        let (a_id, a_pk) = (a.peer_id(), pk_b64(&a));
+        let mut cache = PkCache::new();
+        let (f, other_f) = (fid(), "e2".repeat(32));
+        let other_pin = blob_pin(&salt(), &"c0de".repeat(16), MB);
+        let ext = SignedExt::from_pairs([("k", "v")]);
+        let ext_changed = SignedExt::from_pairs([("k", "w")]);
+        let ext_more = SignedExt::from_pairs([("k", "v"), ("l", "v")]);
+        let text = "[file:f1]";
+        let verify = |x: &SignedExtras, sig: &Option<String>, pk: &Option<String>, cache: &mut PkCache| {
+            verify_message_signature_v2(&a_id, sig.as_deref(), pk.as_deref(), "ch", "srv:chan", 9, x, text, cache)
+        };
+        let sign = |x: &SignedExtras| sign_message_versioned(&a, &a_pk, "ch", "srv:chan", &a_id, 9, x, text);
+
+        let plain = v4(PIN, Some(&f));
+        let with_album = SignedExtras { album: Some(ALBUM), ..plain };
+        let with_ext = SignedExtras { ext: Some(&ext), ..plain };
+        let ext_only = SignedExtras { blob_pin: None, ext: Some(&ext), ..plain };
+        for signed in [plain, with_album, with_ext, ext_only] {
+            let (sig, pk) = sign(&signed);
+            assert!(sig.is_some());
+            assert!(verify(&signed, &sig, &pk, &mut cache), "v4 round trip");
+            let stripped = SignedExtras { blob_pin: None, ext: None, ..signed };
+            assert!(!verify(&stripped, &sig, &pk, &mut cache), "a v4 signature must not verify as v2/v3");
+            if signed.blob_pin.is_some() {
+                let repinned = SignedExtras { blob_pin: Some(&other_pin), ..signed };
+                assert!(!verify(&repinned, &sig, &pk, &mut cache), "the pin is covered");
+                let unpinned = SignedExtras { blob_pin: None, ext: Some(&ext), ..signed };
+                assert!(!verify(&unpinned, &sig, &pk, &mut cache), "dropping the pin while v4 stays");
+            } else {
+                let pinned = SignedExtras { blob_pin: Some(PIN), ..signed };
+                assert!(!verify(&pinned, &sig, &pk, &mut cache), "adding a pin to a v4 signature");
+            }
+            let album_moved = SignedExtras { album: if signed.album.is_some() { None } else { Some(ALBUM) }, ..signed };
+            assert!(!verify(&album_moved, &sig, &pk, &mut cache), "the album is covered inside v4");
+            let refiled = SignedExtras { file_id: Some(&other_f), ..signed };
+            assert!(!verify(&refiled, &sig, &pk, &mut cache), "file_id is covered inside v4");
+            for e in [&ext_changed, &ext_more] {
+                assert!(!verify(&SignedExtras { ext: Some(e), ..signed }, &sig, &pk, &mut cache), "every map entry is covered");
+            }
+        }
+
+        // A v2 or v3 signature never verifies once a pin or a map is added.
+        for old in [SignedExtras { blob_pin: None, ..plain }, SignedExtras { blob_pin: None, ..with_album }] {
+            let (sig, pk) = sign(&old);
+            assert!(verify(&old, &sig, &pk, &mut cache));
+            assert!(!verify(&SignedExtras { blob_pin: Some(PIN), ..old }, &sig, &pk, &mut cache), "a pin added to v2/v3");
+            assert!(!verify(&SignedExtras { ext: Some(&ext), ..old }, &sig, &pk, &mut cache), "a map added to v2/v3");
+        }
+    }
+
+    /// Each malformed slot fails even under a signature over those exact bytes, and
+    /// the signer refuses to make one.
+    #[test]
+    fn w1_malformed_v4_slots_are_rejected_even_when_signed() {
+        let a = kp(42);
+        let (a_id, a_pk) = (a.peer_id(), pk_b64(&a));
+        let mut cache = PkCache::new();
+        let f = fid();
+        let (upper, short, long, nonhex) = (PIN.to_uppercase(), &PIN[1..], format!("{PIN}0"), format!("{}g", &PIN[1..]));
+        let dup = serde_json::from_str::<SignedExt>(r#"{"k":"1","k":"2"}"#).unwrap();
+        let unsorted = SignedExt::from_pairs([("l", "1"), ("k", "2")]);
+        let reserved = SignedExt::from_pairs([("album", ALBUM)]);
+        let too_many = SignedExt::from_pairs((0..17).map(|i| (format!("n{i:02}"), "v")));
+        let empty_value = SignedExt::from_pairs([("k", "")]);
+        let cases = [
+            ("uppercase pin", v4(&upper, Some(&f))),
+            ("short pin", v4(short, Some(&f))),
+            ("long pin", v4(&long, Some(&f))),
+            ("non-hex pin", v4(&nonhex, Some(&f))),
+            ("pin without a file", v4(PIN, None)),
+            ("pin with an uncommitted file", v4(PIN, Some("f1"))),
+            ("pin without a mid", SignedExtras { mid: None, ..v4(PIN, Some(&f)) }),
+            ("pin with an empty mid", SignedExtras { mid: Some(""), ..v4(PIN, Some(&f)) }),
+            ("duplicate name", SignedExtras { ext: Some(&dup), ..v4(PIN, Some(&f)) }),
+            ("unsorted names", SignedExtras { ext: Some(&unsorted), ..v4(PIN, Some(&f)) }),
+            ("reserved name", SignedExtras { ext: Some(&reserved), ..v4(PIN, Some(&f)) }),
+            ("17 entries", SignedExtras { ext: Some(&too_many), ..v4(PIN, Some(&f)) }),
+            ("empty value", SignedExtras { ext: Some(&empty_value), ..v4(PIN, Some(&f)) }),
+        ];
+        for (what, bad) in cases {
+            assert!(!bad.well_formed(), "{what}");
+            let payload = message_signing_payload_v2("dm", "rcpt", &a_id, 3, &bad, "x");
+            let (sig, pk) = sign_message(&a, &a_pk, &payload);
+            assert!(!verify_message_signature_v2(
+                &a_id, sig.as_deref(), pk.as_deref(), "dm", "rcpt", 3, &bad, "x", &mut cache,
+            ), "{what} must reject");
+            assert_eq!(sign_message_versioned(&a, &a_pk, "dm", "rcpt", &a_id, 3, &bad, "x"), (None, None), "the signer refuses {what}");
+        }
+    }
+
+    /// The map's bytes count toward the body limit, on both sides.
+    #[test]
+    fn w1_text_and_map_share_the_body_limit() {
+        let a = kp(43);
+        let (a_id, a_pk) = (a.peer_id(), pk_b64(&a));
+        let ext = SignedExt::from_pairs([("k", "v".repeat(1000))]);
+        let x = SignedExtras { mid: Some("m1"), ext: Some(&ext), ..Default::default() };
+        let fits = "t".repeat(MAX_MESSAGE_BYTES - ext.byte_len());
+        let over = format!("{fits}t");
+        let (sig, pk) = sign_message_versioned(&a, &a_pk, "dm", "rcpt", &a_id, 3, &x, &fits);
+        assert!(verify_message_signature_v2(&a_id, sig.as_deref(), pk.as_deref(), "dm", "rcpt", 3, &x, &fits, &mut PkCache::new()));
+        assert_eq!(sign_message_versioned(&a, &a_pk, "dm", "rcpt", &a_id, 3, &x, &over), (None, None));
+        let payload = message_signing_payload_v2("dm", "rcpt", &a_id, 3, &x, &over);
+        let (sig, pk) = sign_message(&a, &a_pk, &payload);
+        assert!(!verify_message_signature_v2(&a_id, sig.as_deref(), pk.as_deref(), "dm", "rcpt", 3, &x, &over, &mut PkCache::new()));
     }
 }

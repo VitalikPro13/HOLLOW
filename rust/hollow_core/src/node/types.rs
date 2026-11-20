@@ -302,6 +302,13 @@ pub struct PersonalEmoteEntry {
 #[allow(clippy::box_collection)]
 pub(crate) type BoxedAlbumId = Box<String>;
 
+/// A v4 blob pin behind one pointer, for the same reason as [`BoxedAlbumId`].
+#[allow(clippy::box_collection)]
+pub(crate) type BoxedPin = Box<String>;
+
+/// A v4 extension map behind one pointer.
+pub(crate) type BoxedExt = Box<super::signed_ext::SignedExt>;
+
 /// Events emitted by the network node.
 pub(crate) enum NetworkEvent {
     PeerDiscovered { peer: DiscoveredPeer },
@@ -2819,11 +2826,19 @@ pub(crate) enum HavenMessage {
         /// (never bytes). The v2 signature binds `file_id`, not this blob, so receivers
         /// require `file_meta.fid == file_id`; members ignore it entirely and take
         /// their metadata from the MLS header.
+        /// Boxed: this variant is the enum's largest (serde-transparent, wire unchanged).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_meta: Option<SyncFileMetaItem>,
+        file_meta: Option<Box<SyncFileMetaItem>>,
         /// The sending device's proof of the post (`post_proof`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dev: Option<Box<crate::crdt::operations::DevProof>>,
+        /// Storage-node blob commitment (`crypto_handler::blob_pin`), bound by the v4
+        /// message signature. Never a blob id or key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blob_pin: Option<BoxedPin>,
+        /// Signed extension map, bound by the v4 message signature.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        msg_ext: Option<BoxedExt>,
     },
 
     #[serde(rename = "pub_ch_edit")]
@@ -3656,6 +3671,13 @@ pub(crate) struct DirectMessagePayload {
     /// them. `None` from a 0.12.1 sender: unknown, never a mismatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rd: Option<RosterDigests>,
+    /// Storage-node blob commitment (`crypto_handler::blob_pin`), bound by the v4
+    /// message signature. Never a blob id or key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_pin: Option<BoxedPin>,
+    /// Signed extension map, bound by the v4 message signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_ext: Option<BoxedExt>,
 }
 
 /// What a DM's sender holds of the two rosters in its conversation: `own` its own
@@ -3701,6 +3723,13 @@ pub(crate) struct ChannelMessagePayload {
     /// The sending device's proof of the post (`post_proof`, DEVICE_PROOF_DESIGN 13).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev: Option<Box<crate::crdt::operations::DevProof>>,
+    /// Storage-node blob commitment (`crypto_handler::blob_pin`), bound by the v4
+    /// message signature. Never a blob id or key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_pin: Option<BoxedPin>,
+    /// Signed extension map, bound by the v4 message signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_ext: Option<BoxedExt>,
 }
 
 /// What a meeting host's frame proves about its sender: the meeting id hashes from
@@ -3785,6 +3814,13 @@ pub(crate) struct FileHeaderPayload {
     /// The author device's proof of the card's metadata (`post_proof`, channel files).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta_dev: Option<Box<crate::crdt::operations::DevProof>>,
+    /// The companion message's v4 fields: a row built from this header (the
+    /// captionless and offline paths) verifies and re-serves with them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_pin: Option<BoxedPin>,
+    /// Signed extension map, bound by the v4 message signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_ext: Option<BoxedExt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5425,6 +5461,13 @@ pub(crate) struct SyncMessageItem {
     /// The device proof of `lp`, with the card's date (`post_proof::Change`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lp_dev: Option<Box<CardProof>>,
+    /// Storage-node blob commitment (`crypto_handler::blob_pin`), bound by the v4
+    /// message signature. Never a blob id or key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_pin: Option<BoxedPin>,
+    /// Signed extension map, bound by the v4 message signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_ext: Option<BoxedExt>,
 }
 
 /// A device's proof of a link card on a channel post, with the date it signed: cards
@@ -5743,6 +5786,13 @@ pub(crate) struct DmSyncItem {
     /// Reactions on this message (synced alongside the message).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<SyncReactionItem>,
+    /// Storage-node blob commitment (`crypto_handler::blob_pin`), bound by the v4
+    /// message signature. Never a blob id or key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_pin: Option<BoxedPin>,
+    /// Signed extension map, bound by the v4 message signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_ext: Option<BoxedExt>,
 }
 
 // ---------------------------------------------------------------------------

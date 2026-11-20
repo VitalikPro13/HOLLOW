@@ -10617,7 +10617,7 @@ async fn handle_incoming_request_inner(
             }
             match envelope {
                 Ok(MessageEnvelope::ChannelMessage { inner }) => {
-                    let ChannelMessagePayload { sid, cid, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev } = *inner;
+                    let ChannelMessagePayload { sid, cid, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev, blob_pin, msg_ext } = *inner;
                     // The Olm fallback (no MLS group yet, offline replay) takes the same ingest
                     // as MLS, with the sender's DEVICE resolved to the MASTER that signs it.
                     let Some(state) = server_states.get(&sid) else {
@@ -10627,7 +10627,7 @@ async fn handle_incoming_request_inner(
                     message_ops::handle_envelope_channel_message(
                         event_tx, bundle_keypair, Some(state), slow_mode_clock, local_peer_str,
                         super::resolver::resolve(peer_str), sid, cid, text, ts,
-                        sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev,
+                        sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev, (blob_pin, msg_ext),
                         db_path, db_passphrase,
                     ).await;
                 }
@@ -10701,7 +10701,7 @@ async fn handle_incoming_request_inner(
                     }
                 }
                 Ok(MessageEnvelope::DirectMessage { inner }) => {
-                    let DirectMessagePayload { text: msg_text, ts, sig, pk, mid, reply_to, file_id, link_preview, convo, order_us, album, rd } = *inner;
+                    let DirectMessagePayload { text: msg_text, ts, sig, pk, mid, reply_to, file_id, link_preview, convo, order_us, album, rd, blob_pin, msg_ext } = *inner;
 
                     // Multi-device: attribute the DM to the sender's MASTER, so messages from any
                     // of a friend's devices land in the single DM thread and our own other-device
@@ -10755,7 +10755,7 @@ async fn handle_incoming_request_inner(
                             file_id: file_id.as_deref(),
                             order_us,
                             lp_digest: lp_digest.as_deref(),
-                            album: album.as_deref(),
+                            album: album.as_deref(), blob_pin: blob_pin.as_deref().map(String::as_str), ext: msg_ext.as_deref(),
                         };
                         if !crypto_handler::verify_message_signature_v2(
                             signer_m, sig.as_deref(), pk.as_deref(),
@@ -10789,7 +10789,7 @@ async fn handle_incoming_request_inner(
                                 match store.insert(
                                     &convo_peer, &msg_text, is_own_device, ts,
                                     sig.as_deref(), pk.as_deref(), mid.as_deref(),
-                                    reply_to.as_deref(), file_id.as_deref(), order_us, album.as_deref(),
+                                    reply_to.as_deref(), file_id.as_deref(), order_us, album.as_deref(), crate::storage::messages::RowV4::new(blob_pin.as_deref().map(String::as_str), msg_ext.as_deref()),
                                 ) {
                                     Ok(0) => { is_new = false; } // Duplicate (legacy no-mid row)
                                     Ok(_) => {}
@@ -10908,7 +10908,7 @@ async fn handle_incoming_request_inner(
                                 file_id: msg.file_id.as_deref(),
                                 order_us: msg.order_us,
                                 lp_digest: lp_digest.as_deref(),
-                                album: msg.album.as_deref(),
+                                album: msg.album.as_deref(), blob_pin: msg.blob_pin.as_deref().map(String::as_str), ext: msg.msg_ext.as_deref(),
                             };
                             let sig_check = check_backfill_signature(
                                 sender_m, "dm", recipient_m,
@@ -10926,6 +10926,10 @@ async fn handle_incoming_request_inner(
                             }
                             let scope = message_ops::RowScope::Dm { convo: &convo_peer, is_mine };
                             if !message_ops::change_may_touch_row(&store, &scope, msg.mid.as_deref()) {
+                                continue;
+                            }
+                            if !message_ops::copy_names_held_dm_row(&store, msg.mid.as_deref(), crate::storage::messages::RowV4::of(&extras)) {
+                                hollow_log!("[HOLLOW-SECURITY] REJECTED synced DM {:?} from {peer_str}: its v4 fields differ from the message we hold", msg.mid);
                                 continue;
                             }
 
@@ -10963,7 +10967,7 @@ async fn handle_incoming_request_inner(
                                     &convo_peer, &msg.t, is_mine, msg.ts,
                                     msg.sig.as_deref(), msg.pk.as_deref(), msg.mid.as_deref(),
                                     msg.reply_to.as_deref(), msg.file_id.as_deref(), msg.order_us,
-                                    msg.album.as_deref(),
+                                    msg.album.as_deref(), crate::storage::messages::RowV4::of(&extras),
                                 ) {
                                     Ok(id) if id > 0 => {
                                         new_count += 1;
@@ -11149,7 +11153,7 @@ async fn handle_incoming_request_inner(
                                 file_id: msg.file_id.as_deref(),
                                 order_us: msg.order_us,
                                 lp_digest: lp_digest.as_deref(),
-                                album: msg.album.as_deref(),
+                                album: msg.album.as_deref(), blob_pin: msg.blob_pin.as_deref().map(String::as_str), ext: msg.msg_ext.as_deref(),
                             };
                             let sig_check = check_backfill_signature(
                                 sender_m, "dm", recipient_m,
@@ -11165,6 +11169,10 @@ async fn handle_incoming_request_inner(
                             }
                             let scope = message_ops::RowScope::Dm { convo: &convo_peer, is_mine: msg.mine };
                             if !message_ops::change_may_touch_row(&store, &scope, msg.mid.as_deref()) {
+                                continue;
+                            }
+                            if !message_ops::copy_names_held_dm_row(&store, msg.mid.as_deref(), crate::storage::messages::RowV4::of(&extras)) {
+                                hollow_log!("[HOLLOW-SECURITY] REJECTED sibling DM {:?} from {peer_str}: its v4 fields differ from the message we hold", msg.mid);
                                 continue;
                             }
 
@@ -11196,7 +11204,7 @@ async fn handle_incoming_request_inner(
                                     &convo_peer, &msg.t, msg.mine, msg.ts,
                                     msg.sig.as_deref(), msg.pk.as_deref(), msg.mid.as_deref(),
                                     msg.reply_to.as_deref(), msg.file_id.as_deref(), msg.order_us,
-                                    msg.album.as_deref(),
+                                    msg.album.as_deref(), crate::storage::messages::RowV4::of(&extras),
                                 ) {
                                     Ok(id) if id > 0 => {
                                         new_count += 1;
@@ -11456,7 +11464,7 @@ async fn handle_incoming_request_inner(
                 }
                 // -- File transfer receive handlers --
                 Ok(MessageEnvelope::FileHeader { inner }) => {
-                    let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, sig, pk, aes_key, aes_nonce, vthumb, share_ref, order_us, album, inline_bytes, thumb, voice, author, sha256, meta_dev, .. } = *inner;
+                    let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, sig, pk, aes_key, aes_nonce, vthumb, share_ref, order_us, album, inline_bytes, thumb, voice, author, sha256, meta_dev, blob_pin, msg_ext, .. } = *inner;
                     // Envelope-borne thumb: image blur placeholder or video
                     // poster, size-capped — see accept_header_thumb.
                     let thumb = file_handler::accept_header_thumb(thumb, img, &mime);
@@ -11702,7 +11710,7 @@ async fn handle_incoming_request_inner(
                                             file_id: Some(&fid),
                                             order_us,
                                             lp_digest: None,
-                                            album: album.as_deref(),
+                                            album: album.as_deref(), blob_pin: blob_pin.as_deref().map(String::as_str), ext: msg_ext.as_deref(),
                                         };
                                         check_backfill_signature(
                                             &dm_convo, "dm", master_peer_str, ts, None,
@@ -11720,7 +11728,7 @@ async fn handle_incoming_request_inner(
                                             &dm_convo, &sentinel_text, false, ts,
                                             sig.as_deref(), pk.as_deref(),
                                             mid.as_deref(), None, Some(&fid), order_us,
-                                            album.as_deref(),
+                                            album.as_deref(), crate::storage::messages::RowV4::new(blob_pin.as_deref().map(String::as_str), msg_ext.as_deref()),
                                         );
                                     }
                                 }
@@ -13481,12 +13489,12 @@ async fn handle_incoming_request_inner(
 
                         match envelope {
                             MessageEnvelope::ChannelMessage { inner } => {
-                                let ChannelMessagePayload { sid, cid, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev } = *inner;
+                                let ChannelMessagePayload { sid, cid, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev, blob_pin, msg_ext } = *inner;
                                 let mod_state = server_states.get(&sid);
                                 message_ops::handle_envelope_channel_message(
                                     event_tx, bundle_keypair, mod_state, slow_mode_clock, &local_peer,
                                     sender_master.clone(), sid, cid, text, ts,
-                                    sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev,
+                                    sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev, (blob_pin, msg_ext),
                                     db_path, db_passphrase,
                                 ).await;
                             }
@@ -13534,6 +13542,7 @@ async fn handle_incoming_request_inner(
                                 ).await;
                             }
                             MessageEnvelope::FileHeader { inner } => {
+                                // A server header builds no message row, so its v4 fields go unread.
                                 let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, aes_key, aes_nonce, vthumb, share_ref, thumb, voice, author, sha256, meta_dev, .. } = *inner;
                                 file_handler::handle_envelope_file_header(
                                     server_states, pending_file_streams, pending_shard_streams,
@@ -15399,7 +15408,7 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::PublicChannelMessage { server_id, channel_id, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, file_meta, dev } => {
+        HavenMessage::PublicChannelMessage { server_id, channel_id, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, file_meta, dev, blob_pin, msg_ext } => {
             if peer_str == local_peer_str
                 || !message_ops::public_frame_accepted(
                     server_states.get(&server_id), guest_rooms.contains(&server_id),
@@ -15422,7 +15431,7 @@ async fn handle_incoming_request_inner(
                 &event_tx, &bundle_keypair, server_states.get(&server_id), slow_mode_clock, &local_peer_str,
                 sender_master.clone(),
                 server_id.clone(), channel_id.clone(), text, ts, sig, pk,
-                Some(mid.clone()), reply_to, file_id.clone(), link_preview, order_us, album.map(|a| *a), dev,
+                Some(mid.clone()), reply_to, file_id.clone(), link_preview, order_us, album.map(|a| *a), dev, (blob_pin, msg_ext),
                 store, db_passphrase,
             ).await;
             // GUEST live file card: we cannot decrypt the MLS FileHeader that
@@ -16283,7 +16292,7 @@ async fn handle_incoming_request_inner(
                                             // is persisted to rehydrate from.
                                             voice: false,
                                             author: served_author.clone(),
-                                            sha256: file_meta.sha256.clone(),
+                                            sha256: file_meta.sha256.clone(), blob_pin: None, msg_ext: None,
                                         }),
                                     };
                                     let header_json = serde_json::to_string(&header).unwrap_or_default();

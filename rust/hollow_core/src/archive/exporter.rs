@@ -229,6 +229,8 @@ fn dm_target_data(
                 lp_digest: m.link_preview.as_ref()
                     .map(crate::node::crypto_handler::link_preview_digest),
                 album_id: m.album_id,
+                blob_pin: m.blob_pin,
+                ext: m.ext,
                 reactions: Vec::new(),
             }
         })
@@ -275,6 +277,8 @@ fn channel_target_data(
                 lp_digest: m.link_preview.as_ref()
                     .map(crate::node::crypto_handler::link_preview_digest),
                 album_id: m.album_id,
+                blob_pin: m.blob_pin,
+                ext: m.ext,
                 reactions: Vec::new(),
             }
         })
@@ -323,6 +327,8 @@ fn server_target_data(
                 lp_digest: m.link_preview.as_ref()
                     .map(crate::node::crypto_handler::link_preview_digest),
                 album_id: m.album_id,
+                blob_pin: m.blob_pin,
+                ext: m.ext,
                 reactions: Vec::new(),
             });
         }

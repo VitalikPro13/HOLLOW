@@ -190,6 +190,13 @@ class _MessageProofDialogContentState
           if (v2.orderUs != null) 'order_us': v2.orderUs,
           if (v2.lpDigest != null) 'link_preview_digest': v2.lpDigest,
           if (v2.albumId != null) 'album': v2.albumId,
+          if (v2.blobPin != null) 'blob_pin': v2.blobPin,
+          if (v2.extJson != null)
+            'ext': [
+              for (final e
+                  in (jsonDecode(v2.extJson!) as Map<String, dynamic>).entries)
+                [e.key, e.value],
+            ],
         },
         'sender': {
           'peer_id': proof.senderPeerId,
@@ -201,7 +208,11 @@ class _MessageProofDialogContentState
         },
         'signature': {
           'algorithm': 'Ed25519',
-          'payload_version': v2.albumId != null ? 3 : 2,
+          'payload_version': v2.canonicalPayload.startsWith('hollow-msg4:')
+              ? 4
+              : v2.albumId != null
+                  ? 3
+                  : 2,
           'canonical_payload': v2.canonicalPayload,
           'signature_base64': v2.signatureB64,
         },
@@ -210,7 +221,7 @@ class _MessageProofDialogContentState
             '1. Base64-decode the public_key to get the protobuf-wrapped Ed25519 pubkey (36 bytes: header 08 01 12 20 + 32-byte key)',
             '2. Extract the raw 32-byte Ed25519 public key (bytes 4..36)',
             '3. Base64-decode the signature to get the 64-byte Ed25519 signature',
-            '4. Rebuild the payload: hollow-msg2:{type}:{context}:{sender}:{timestamp_ms}:{message_id}:{reply_to}:{file_id}:{order_us}:{link_preview_digest}:{text} (absent fields = empty string), or for a message with an album hollow-msg3:{type}:{context}:{sender}:{timestamp_ms}:{message_id}:{reply_to}:{file_id}:{order_us}:{link_preview_digest}:{album}:{text}, and check it equals canonical_payload',
+            '4. Rebuild the payload: hollow-msg2:{type}:{context}:{sender}:{timestamp_ms}:{message_id}:{reply_to}:{file_id}:{order_us}:{link_preview_digest}:{text} (absent fields = empty string), or for a message with an album hollow-msg3:{type}:{context}:{sender}:{timestamp_ms}:{message_id}:{reply_to}:{file_id}:{order_us}:{link_preview_digest}:{album}:{text}, or for a message with blob_pin or ext hollow-msg4:{type}:{context}:{sender}:{timestamp_ms}:{message_id}:{extras_digest}:{text}, and check it equals canonical_payload. extras_digest is the lowercase hex SHA-256 over every non-empty field as a name and a value, sorted by name, each name and each value written as its UTF-8 byte length (8 bytes, little-endian) then its bytes. The names are album, blob (the blob_pin), file_id, lp (the link_preview_digest), order_us (in decimal), reply_to, and each ext entry under its own name.',
             '5. Verify: Ed25519_verify(public_key, signature, canonical_payload.as_bytes())',
             '6. Derive PeerId: Identity-multihash(protobuf_pubkey) -> Base58btc -> must match sender.peer_id',
           ],

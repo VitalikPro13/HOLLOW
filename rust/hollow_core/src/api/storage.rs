@@ -5965,7 +5965,7 @@ mod w2c_clear_files {
         let key = "ab".repeat(32);
         {
             let ms = MessageStore::open(db.to_str().unwrap(), &key).unwrap();
-            ms.insert_channel_message("srv", "ch", "alice", "x", false, 1_000, None, None, Some("cm1"), None, None, None, None).unwrap();
+            ms.insert_channel_message("srv", "ch", "alice", "x", false, 1_000, None, None, Some("cm1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
             ms.insert_file_metadata("f1abcdef", "a", "png", "image/png", 5, 1, true, None, None, Some("cm1"), "channel", "srv:ch", "alice", false, 1_000, None, None, None)
                 .unwrap();
             assert_eq!(ms.clear_channel_history(10_000).unwrap().files.len(), 1);
@@ -5998,7 +5998,7 @@ mod w2c_clear_files {
         let key = "ab".repeat(32);
         let ms = MessageStore::open(db.to_str().unwrap(), &key).unwrap();
         for (mid, fid) in [("cm1", "f1abcdef"), ("cm2", "f2abcdef"), ("cm3", "f3abcdef")] {
-            ms.insert_channel_message("srv", "ch", "alice", "x", false, 1_000, None, None, Some(mid), None, None, None, None).unwrap();
+            ms.insert_channel_message("srv", "ch", "alice", "x", false, 1_000, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
             ms.insert_file_metadata(fid, "a", "png", "image/png", 5, 1, true, None, None, Some(mid), "channel", "srv:ch", "alice", false, 1_000, None, None, None)
                 .unwrap();
         }

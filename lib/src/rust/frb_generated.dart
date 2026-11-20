@@ -19357,8 +19357,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   MessageProofV2 dco_decode_message_proof_v_2(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 14)
-      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
+    if (arr.length != 16)
+      throw Exception('unexpected arr length: expect 16 but see ${arr.length}');
     return MessageProofV2(
       hasSignature: dco_decode_bool(arr[0]),
       valid: dco_decode_bool(arr[1]),
@@ -19374,6 +19374,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       albumId: dco_decode_opt_String(arr[11]),
       signatureB64: dco_decode_opt_String(arr[12]),
       publicKeyB64: dco_decode_opt_String(arr[13]),
+      blobPin: dco_decode_opt_String(arr[14]),
+      extJson: dco_decode_opt_String(arr[15]),
     );
   }
 
@@ -23628,6 +23630,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_albumId = sse_decode_opt_String(deserializer);
     var var_signatureB64 = sse_decode_opt_String(deserializer);
     var var_publicKeyB64 = sse_decode_opt_String(deserializer);
+    var var_blobPin = sse_decode_opt_String(deserializer);
+    var var_extJson = sse_decode_opt_String(deserializer);
     return MessageProofV2(
       hasSignature: var_hasSignature,
       valid: var_valid,
@@ -23643,6 +23647,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       albumId: var_albumId,
       signatureB64: var_signatureB64,
       publicKeyB64: var_publicKeyB64,
+      blobPin: var_blobPin,
+      extJson: var_extJson,
     );
   }
 
@@ -28300,6 +28306,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_String(self.albumId, serializer);
     sse_encode_opt_String(self.signatureB64, serializer);
     sse_encode_opt_String(self.publicKeyB64, serializer);
+    sse_encode_opt_String(self.blobPin, serializer);
+    sse_encode_opt_String(self.extJson, serializer);
   }
 
   @protected

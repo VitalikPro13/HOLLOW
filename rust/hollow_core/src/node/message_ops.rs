@@ -27,6 +27,8 @@ pub(crate) struct RowExtras {
     pub order_us: Option<i64>,
     pub lp_digest: Option<String>,
     pub album: Option<String>,
+    pub blob_pin: Option<String>,
+    pub ext: Option<crate::node::signed_ext::SignedExt>,
 }
 
 impl RowExtras {
@@ -40,7 +42,7 @@ impl RowExtras {
 
     fn from_row(row: Option<crate::storage::messages::MessageSigRow>) -> Self {
         let Some(r) = row else {
-            return Self { text: None, timestamp: None, reply_to: None, file_id: None, order_us: None, lp_digest: None, album: None };
+            return Self { text: None, timestamp: None, reply_to: None, file_id: None, order_us: None, lp_digest: None, album: None, blob_pin: None, ext: None };
         };
         Self {
             lp_digest: r.link_preview.as_ref().map(link_preview_digest),
@@ -50,6 +52,8 @@ impl RowExtras {
             file_id: r.file_id,
             order_us: r.order_us,
             album: r.album_id,
+            blob_pin: r.blob_pin,
+            ext: r.ext,
         }
     }
 
@@ -61,6 +65,8 @@ impl RowExtras {
             order_us: self.order_us,
             lp_digest: self.lp_digest.as_deref(),
             album: self.album.as_deref(),
+            blob_pin: self.blob_pin.as_deref(),
+            ext: self.ext.as_ref(),
         }
     }
 }
@@ -218,7 +224,7 @@ pub(crate) fn guest_item_accepted(
         file_id: m.file_id.as_deref(),
         order_us: m.order_us,
         lp_digest: lp_digest.as_deref(),
-        album: m.album.as_deref(),
+        album: m.album.as_deref(), blob_pin: m.blob_pin.as_deref().map(String::as_str), ext: m.msg_ext.as_deref(),
     };
     let verdict = super::crypto_handler::check_backfill_signature(
         &super::resolver::resolve(&m.s), "ch", &format!("{sid}:{cid}"),
@@ -257,7 +263,7 @@ pub(crate) fn verified_guest_hidden_at(
         file_id: m.file_id.as_deref(),
         order_us: m.order_us,
         lp_digest: lp_digest.as_deref(),
-        album: m.album.as_deref(),
+        album: m.album.as_deref(), blob_pin: m.blob_pin.as_deref().map(String::as_str), ext: m.msg_ext.as_deref(),
     };
     verify_message_signature_v2(
         &signer, Some(sig), Some(pk), "ch-delete", &format!("{sid}:{cid}"),
@@ -306,6 +312,7 @@ pub(crate) async fn handle_send_message(
     // The v2 signature binds the structured fields exactly as they ride the
     // envelope below, so the receiver reconstructs them from what it persists.
     let lp_digest = link_preview.as_ref().map(link_preview_digest);
+    let (blob_pin, msg_ext) = super::signed_ext::new_send_v4(&message_id);
     let extras = SignedExtras {
         mid: Some(&message_id),
         reply_to: reply_to_mid.as_deref(),
@@ -313,6 +320,8 @@ pub(crate) async fn handle_send_message(
         order_us: Some(dm_order_us),
         lp_digest: lp_digest.as_deref(),
         album: None,
+        blob_pin: blob_pin.as_deref(),
+        ext: msg_ext.as_ref(),
     };
     let (sig, pk) = sign_message_versioned(
         bundle_keypair, pub_key_b64, "dm", &peer_id_str, &local_peer,
@@ -334,6 +343,8 @@ pub(crate) async fn handle_send_message(
             order_us: Some(dm_order_us),
             album: None,
             rd: rd.clone(),
+            blob_pin: blob_pin.clone().map(Box::new),
+            msg_ext: msg_ext.clone().map(Box::new),
         }),
     };
     let envelope_json = serde_json::to_string(&build_dm(None))
@@ -350,6 +361,7 @@ pub(crate) async fn handle_send_message(
                 &peer_id_str, &text, true, dm_timestamp,
                 sig.as_deref(), pk.as_deref(), Some(&message_id),
                 reply_to_mid.as_deref(), None, Some(dm_order_us), None,
+                crate::storage::messages::RowV4::of(&extras),
             );
             if let Some(lp) = &link_preview {
                 if let Ok(lp_json) = serde_json::to_string(lp) {
@@ -866,6 +878,7 @@ pub(crate) async fn handle_send_channel_message(
     // the MLS envelope and the public-channel plaintext both carry
     // mid/reply_to/link_preview/order_us.
     let lp_digest = link_preview.as_ref().map(link_preview_digest);
+    let (blob_pin, msg_ext) = super::signed_ext::new_send_v4(&message_id);
     let extras = SignedExtras {
         mid: Some(&message_id),
         reply_to: reply_to_mid.as_deref(),
@@ -873,6 +886,8 @@ pub(crate) async fn handle_send_channel_message(
         order_us: Some(order_us),
         lp_digest: lp_digest.as_deref(),
         album: None,
+        blob_pin: blob_pin.as_deref(),
+        ext: msg_ext.as_ref(),
     };
     let (sig, pk) = sign_message_versioned(
         bundle_keypair, pub_key_b64, "ch", &format!("{}:{}", server_id, channel_id),
@@ -907,6 +922,8 @@ pub(crate) async fn handle_send_channel_message(
             album: None,
             file_meta: None,
             dev: dev.clone(),
+            blob_pin: blob_pin.clone().map(Box::new),
+            msg_ext: msg_ext.clone().map(Box::new),
         };
         send_public_channel_msg(ws_cmd_tx, server, &channel_id, &msg).map(|data| (data, None))
     } else {
@@ -925,6 +942,8 @@ pub(crate) async fn handle_send_channel_message(
                 order_us: Some(order_us),
                 album: None,
                 dev: dev.clone(),
+                blob_pin: blob_pin.clone().map(Box::new),
+                msg_ext: msg_ext.clone().map(Box::new),
             }),
         };
         broadcast_channel_envelope(
@@ -1000,6 +1019,7 @@ pub(crate) async fn handle_send_channel_message(
         &server_id, &channel_id, &local_peer, &text, timestamp,
         sig.as_deref(), pk.as_deref(), &message_id,
         reply_to_mid.as_deref(), order_us, &link_preview, dev.as_deref(),
+        crate::storage::messages::RowV4::of(&extras),
         db_path, db_passphrase,
     );
 
@@ -1379,6 +1399,7 @@ fn persist_sent_channel_message(
     order_us: i64,
     link_preview: &Option<LinkPreviewRef>,
     dev: Option<&crate::crdt::operations::DevProof>,
+    v4: crate::storage::messages::RowV4<'_>,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -1388,7 +1409,7 @@ fn persist_sent_channel_message(
     let stored = store.insert_channel_message(
         server_id, channel_id, local_peer, text, true, timestamp,
         sig, pk, Some(message_id),
-        reply_to_mid, None, Some(order_us), None,
+        reply_to_mid, None, Some(order_us), None, v4,
     );
     if let (Ok(1), Some(dev)) = (stored, dev) {
         let _ = store.set_channel_post_proof(message_id, dev);
@@ -1654,6 +1675,8 @@ fn rewrite_pending_entry_if_edited(
             order_us: inner.order_us, // preserve original ordering on edit
             album: inner.album.clone(),
             rd: inner.rd.clone(),
+            blob_pin: inner.blob_pin.clone(),
+            msg_ext: inner.msg_ext.clone(),
         }),
     };
     if let Ok(json) = serde_json::to_string(&updated) {
@@ -1704,7 +1727,7 @@ fn sign_attached_preview(
         file_id: row.file_id.as_deref(),
         order_us: row.order_us,
         lp_digest: lp_digest.as_deref(),
-        album: row.album_id.as_deref(),
+        album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
     };
     let ts = row.edited_at.unwrap_or(row.timestamp);
     let (sig, pk) = sign_message_versioned(
@@ -1858,6 +1881,13 @@ fn peer_id_of_public_key(pk_b64: &str) -> Option<String> {
     use base64::Engine as _;
     let bytes = base64::engine::general_purpose::STANDARD.decode(pk_b64).ok()?;
     crate::identity::native_identity::NativeKeypair::peer_id_from_pubkey_protobuf(&bytes)
+}
+
+/// Whether a verified copy of DM `mid` speaks for the row we hold: there is none, or
+/// it binds the same v4 fields. A copy binding another pin or map is another version
+/// of the message, so neither its edit, its card nor its signature reaches the row.
+pub(crate) fn copy_names_held_dm_row(store: &crate::storage::MessageStore, mid: Option<&str>, v4: crate::storage::messages::RowV4<'_>) -> bool {
+    mid.and_then(|m| store.get_dm_message_sig_row(m)).is_none_or(|row| v4.held_by(&row))
 }
 
 /// Land the card riding a VERIFIED sync item on its row.
@@ -2678,6 +2708,7 @@ pub(crate) async fn handle_envelope_channel_message(
     order_us: Option<i64>,
     album: Option<String>,
     dev: Option<Box<crate::crdt::operations::DevProof>>,
+    v4: (Option<super::types::BoxedPin>, Option<super::types::BoxedExt>),
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -2701,6 +2732,8 @@ pub(crate) async fn handle_envelope_channel_message(
         order_us,
         lp_digest: lp_digest.as_deref(),
         album: album.as_deref(),
+        blob_pin: v4.0.as_deref().map(String::as_str),
+        ext: v4.1.as_deref(),
     };
     if channel_sig_rejected(
         &sender_peer_id, &sid, &cid, ts, &text, sig.as_deref(), pk.as_deref(), &extras,
@@ -2731,6 +2764,7 @@ pub(crate) async fn handle_envelope_channel_message(
         &sid, &cid, &sender_peer_id, &text, is_mine, ts,
         sig.as_deref(), pk.as_deref(), mid.as_deref(),
         reply_to.as_deref(), file_id.as_deref(), order_us, album.as_deref(),
+        crate::storage::messages::RowV4::of(&extras),
         &link_preview, dev.as_deref(), db_path, db_passphrase,
     ) else {
         // Store-open failure — the message is silently gone otherwise; log
@@ -3003,6 +3037,7 @@ fn persist_incoming_channel_message(
     file_id: Option<&str>,
     order_us: Option<i64>,
     album: Option<&str>,
+    v4: crate::storage::messages::RowV4<'_>,
     link_preview: &Option<LinkPreviewRef>,
     dev: Option<&crate::crdt::operations::DevProof>,
     db_path: &str,
@@ -3023,7 +3058,7 @@ fn persist_incoming_channel_message(
     } else {
         store.insert_channel_message_judged(
             sid, cid, sender_peer_id, text, is_mine, ts,
-            sig, pk, mid, reply_to, file_id, order_us, album,
+            sig, pk, mid, reply_to, file_id, order_us, album, v4,
         ).unwrap_or(ChannelInsert::Duplicate)
     };
     // A duplicate still gives a proof-less row the proof of the version it holds.
@@ -3031,6 +3066,7 @@ fn persist_incoming_channel_message(
         store.get_channel_message_sig_row(m).is_some_and(|r| {
             r.edited_at.is_none() && r.text == text && r.timestamp == ts && r.reply_to_mid.as_deref() == reply_to
                 && r.file_id.as_deref() == file_id && r.order_us == order_us && r.album_id.as_deref() == album
+                && r.blob_pin.as_deref() == v4.blob_pin && r.ext.as_ref() == v4.ext
         })
     };
     if let (Some(dev), Some(message_id)) = (dev, mid)
@@ -3198,7 +3234,7 @@ pub(crate) async fn handle_envelope_link_preview_set(
         file_id: row.file_id.as_deref(),
         order_us: row.order_us,
         lp_digest: lp_digest.as_deref(),
-        album: row.album_id.as_deref(),
+        album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
     };
     let msg_type = if is_channel { "ch" } else { "dm" };
     if !verify_message_signature_v2(
@@ -3662,7 +3698,7 @@ mod tests {
         store.insert_channel_message(
             sid, cid, &author_id, "to be deleted", false, 1_000,
             None, None, Some(mid), None, None, Some(1_000_000),
-            None,
+            None, crate::storage::messages::RowV4::NONE
         ).unwrap();
         let mut cache = PkCache::new();
 
@@ -3718,7 +3754,7 @@ mod tests {
         let mut cache = PkCache::new();
 
         // THEIR message (our is_mine=false): their proof (ctx = us) hides it.
-        store.insert(&them_id, "their message", false, 1_000, None, None, Some("dm-1"), None, None, None, None).unwrap();
+        store.insert(&them_id, "their message", false, 1_000, None, None, Some("dm-1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let row = RowExtras::load_dm(&store, "dm-1");
         let (sig, pk) = sign_message_versioned(
             &them, &them_pk, "dm-delete", &us_id, &them_id, 2_000,
@@ -3731,7 +3767,7 @@ mod tests {
 
         // OUR message (is_mine=true): the friend signs a "deletion" of it with
         // their own key, and the row says WE authored it, so it must be rejected.
-        store.insert(&them_id, "our message", true, 3_000, None, None, Some("dm-2"), None, None, None, None).unwrap();
+        store.insert(&them_id, "our message", true, 3_000, None, None, Some("dm-2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let row2 = RowExtras::load_dm(&store, "dm-2");
         let text2 = row2.text.clone().unwrap_or_default();
         let (esig, epk) = sign_message_versioned(
@@ -3760,8 +3796,8 @@ mod tests {
     #[test]
     fn deletion_proof_fields_serves_only_signed_proofs() {
         let store = mem_store();
-        store.insert_channel_message("s", "c", "peer-a", "signed del", false, 1_000, None, None, Some("m-signed"), None, None, None, None).unwrap();
-        store.insert_channel_message("s", "c", "peer-a", "legacy del", false, 1_100, None, None, Some("m-legacy"), None, None, None, None).unwrap();
+        store.insert_channel_message("s", "c", "peer-a", "signed del", false, 1_000, None, None, Some("m-signed"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert_channel_message("s", "c", "peer-a", "legacy del", false, 1_100, None, None, Some("m-legacy"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.hide_channel_message("m-signed", 2_000, Some("SIG"), Some("PK")).unwrap();
         store.set_channel_message_hidden("m-legacy", 2_100).unwrap();
 
@@ -3788,7 +3824,7 @@ mod tests {
         let extras = SignedExtras {
             mid: Some("g-1"), reply_to: None, file_id: None,
             order_us: Some(42), lp_digest: None,
-            album: None,
+            album: None, blob_pin: None, ext: None
         };
         let (sig, pk) = sign_message_versioned(
             &author, &author_pk, "ch-delete", &format!("{sid}:{cid}"),
@@ -3813,7 +3849,7 @@ mod tests {
             lp: None,
             reactions: Vec::new(),
             dev: None,
-            album: None,
+            album: None, blob_pin: None, msg_ext: None
         };
         let mut cache = PkCache::new();
         assert_eq!(verified_guest_hidden_at(&item, sid, cid, &mut cache), Some(5_000));
@@ -3845,7 +3881,7 @@ mod tests {
         let extras = SignedExtras {
             mid: Some(mid), reply_to: None, file_id: None,
             order_us: Some(ts * 1000), lp_digest: None,
-            album: None,
+            album: None, blob_pin: None, ext: None
         };
         let (sig, pk) = sign_message_versioned(
             signer, &pk_b64(signer), "ch", &format!("{sid}:{cid}"),
@@ -3870,7 +3906,7 @@ mod tests {
             lp: None,
             reactions: Vec::new(),
             dev: None,
-            album: None,
+            album: None, blob_pin: None, msg_ext: None
         }
     }
 
@@ -3919,7 +3955,7 @@ mod tests {
         let extras = SignedExtras {
             mid: Some(mid), reply_to: None, file_id: None,
             order_us: Some(ts * 1000), lp_digest: Some(&digest),
-            album: None,
+            album: None, blob_pin: None, ext: None
         };
         let (sig, pk) = sign_message_versioned(
             &author, &pk_b64(&author), "ch", &format!("{sid}:{cid}"),
@@ -3946,7 +3982,7 @@ mod tests {
             lp: Some(Box::new(card.clone())),
             reactions: Vec::new(),
             dev: None,
-            album: None,
+            album: None, blob_pin: None, msg_ext: None
         };
 
         let verdict = |it: &crate::node::types::SyncMessageItem| {
@@ -3957,7 +3993,7 @@ mod tests {
                 mid: it.mid.as_deref(), reply_to: it.reply_to.as_deref(),
                 file_id: it.file_id.as_deref(), order_us: it.order_us,
                 lp_digest: d.as_deref(),
-                album: None,
+                album: None, blob_pin: None, ext: None
             };
             crate::node::crypto_handler::check_backfill_signature(
                 &it.s, "ch", &format!("{sid}:{cid}"),
@@ -4122,7 +4158,7 @@ mod tests {
         let digest = lp.map(link_preview_digest);
         let extras = SignedExtras {
             mid: Some(mid), reply_to: None, file_id,
-            order_us: Some(ts * 1000), lp_digest: digest.as_deref(), album: None,
+            order_us: Some(ts * 1000), lp_digest: digest.as_deref(), album: None, blob_pin: None, ext: None
         };
         let (sig, pk) = sign_message_versioned(
             k, &pk_b64(k), "ch", &format!("{sid}:{cid}"), &k.peer_id(),
@@ -4134,7 +4170,7 @@ mod tests {
             file_id: file_id.map(str::to_string), file_meta: None,
             hidden_at: None, hidden_sig: None, hidden_pk: None,
             order_us: Some(ts * 1000), lp_digest: digest, lp: lp.map(|c| Box::new(c.clone())),
-            reactions: Vec::new(), album: None, dev: None,
+            reactions: Vec::new(), album: None, dev: None, blob_pin: None, msg_ext: None
         }
     }
 
@@ -4251,7 +4287,7 @@ mod tests {
         let item = own_channel_item(&bob, sid, cid, mid, "hello", 1_000, None, None, None);
         store.insert_channel_message(
             sid, cid, &ghost.peer_id(), "hello", false, 1_000,
-            item.sig.as_deref(), item.pk.as_deref(), Some(mid), None, None, Some(1_000_000), None,
+            item.sig.as_deref(), item.pk.as_deref(), Some(mid), None, None, Some(1_000_000), None, crate::storage::messages::RowV4::NONE
         ).unwrap();
         crate::node::sync_handler::ingest_synced_channel_item(
             &store, sid, cid, &item, &kp(113).peer_id(), &mut PkCache::new(),
@@ -4264,8 +4300,8 @@ mod tests {
         let _g = crate::node::resolver::test_lock();
         let store = mem_store();
         let (bob, mallory) = (kp(121).peer_id(), kp(122).peer_id());
-        store.insert(&bob, "from bob", false, 1_000, None, None, Some("dm-b"), None, None, None, None).unwrap();
-        store.insert(&bob, "to bob", true, 1_100, None, None, Some("dm-a"), None, None, None, None).unwrap();
+        store.insert(&bob, "from bob", false, 1_000, None, None, Some("dm-b"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(&bob, "to bob", true, 1_100, None, None, Some("dm-a"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let may = |convo: &str, is_mine: bool, mid: &str| change_may_touch_row(
             &store, &RowScope::Dm { convo, is_mine }, Some(mid),
         );
@@ -4360,8 +4396,8 @@ mod tests {
         let (a, b) = (alice.peer_id(), bob.peer_id());
         {
             let store = open(&path, &pass);
-            store.insert(&b, "from bob", false, 1_000, None, None, Some("b1"), None, None, Some(1_000_000), None).unwrap();
-            store.insert(&b, "to bob", true, 1_100, None, None, Some("a1"), None, None, Some(1_100_000), None).unwrap();
+            store.insert(&b, "from bob", false, 1_000, None, None, Some("b1"), None, None, Some(1_000_000), None, crate::storage::messages::RowV4::NONE).unwrap();
+            store.insert(&b, "to bob", true, 1_100, None, None, Some("a1"), None, None, Some(1_100_000), None, crate::storage::messages::RowV4::NONE).unwrap();
         }
         let row = |mid: &str| open(&path, &pass).get_dm_message_sig_row(mid).unwrap();
 
@@ -4398,9 +4434,9 @@ mod tests {
         let _g = crate::node::resolver::test_lock();
         let store = mem_store();
         let (a, b, m) = (kp(141).peer_id(), kp(142).peer_id(), kp(143).peer_id());
-        store.insert(&b, "from bob", false, 1_000, None, None, Some("b1"), None, None, None, None).unwrap();
-        store.insert(&b, "to bob", true, 1_100, None, None, Some("a1"), None, None, None, None).unwrap();
-        store.insert_channel_message("srv", "chan", &b, "hi", false, 1_200, None, None, Some("c1"), None, None, None, None).unwrap();
+        store.insert(&b, "from bob", false, 1_000, None, None, Some("b1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(&b, "to bob", true, 1_100, None, None, Some("a1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert_channel_message("srv", "chan", &b, "hi", false, 1_200, None, None, Some("c1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert!(!dm_reaction_target_ok(&store, "b1", &m, &a), "another conversation's row");
         assert!(!dm_reaction_target_ok(&store, "c1", &b, &a), "a channel message");
         assert!(!dm_reaction_target_ok(&store, "gone", &b, &a), "no row");
@@ -4417,8 +4453,8 @@ mod tests {
         crate::node::blocklist::clear_for_test();
         let store = mem_store();
         let (a, b) = (kp(144).peer_id(), kp(145).peer_id());
-        store.insert(&b, "from bob", false, 1_000, None, None, Some("b1"), None, None, None, None).unwrap();
-        store.insert(&b, "to bob", true, 1_100, None, None, Some("a1"), None, None, None, None).unwrap();
+        store.insert(&b, "from bob", false, 1_000, None, None, Some("b1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(&b, "to bob", true, 1_100, None, None, Some("a1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert!(live_dm_change(&store, "b1", &b, &a).is_some());
         assert!(dm_reaction_target_ok(&store, "b1", &b, &a));
 
@@ -4443,7 +4479,7 @@ mod tests {
         crate::node::resolver::clear_for_test();
         let store = mem_store();
         let (a, b, gone, sib) = (kp(146).peer_id(), kp(147).peer_id(), kp(148).peer_id(), kp(149).peer_id());
-        store.insert(&b, "to bob", true, 1_100, None, None, Some("a1"), None, None, None, None).unwrap();
+        store.insert(&b, "to bob", true, 1_100, None, None, Some("a1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         crate::node::resolver::seed_self(&a, &[gone.clone(), sib.clone()]);
         assert!(live_dm_change(&store, "a1", &gone, &a).is_some(), "control: a sibling changes our row");
         assert!(dm_reaction_target_ok(&store, "a1", &gone, &a), "control: a sibling reacts");
@@ -4470,7 +4506,7 @@ mod tests {
         let (a, b, m) = (alice.peer_id(), bob.peer_id(), mallory.peer_id());
         let (sid, cid) = ("srv-a", "chan-a");
         open(&path, &pass).insert_channel_message(
-            sid, cid, &b, "hello", false, 1_000, None, None, Some("c1"), None, None, Some(1_000_000), None,
+            sid, cid, &b, "hello", false, 1_000, None, None, Some("c1"), None, None, Some(1_000_000), None, crate::storage::messages::RowV4::NONE
         ).unwrap();
         let text = || open(&path, &pass).get_channel_message_sig_row("c1").unwrap().text;
         let (tx, _rx) = mpsc::channel(64);
@@ -4520,7 +4556,7 @@ mod tests {
         let (b, m) = (bob.peer_id(), mallory.peer_id());
         let (sid, cid) = ("srv-a", "chan-a");
         open(&path, &pass).insert_channel_message(
-            sid, cid, &b, "hello", false, 1_000, None, None, Some("c1"), None, None, Some(1_000_000), None,
+            sid, cid, &b, "hello", false, 1_000, None, None, Some("c1"), None, None, Some(1_000_000), None, crate::storage::messages::RowV4::NONE
         ).unwrap();
         let (tx, mut rx) = mpsc::channel(64);
         let place = || (Some(sid.to_string()), Some(cid.to_string()));
@@ -4615,14 +4651,14 @@ mod tests {
         ] {
             let extras = SignedExtras {
                 mid: Some(mid), reply_to: None, file_id: None, order_us: Some(1_000_000),
-                lp_digest: None, album: None,
+                lp_digest: None, album: None, blob_pin: None, ext: None
             };
             let (sig, pk) = sign_message_versioned(
                 k, &pk_b64(k), "ch", &format!("srv-c:{cid}"), &k.peer_id(), 1_000, &extras, "hello",
             );
             handle_envelope_channel_message(
                 &tx, k, Some(&state), &mut SlowModeClock::default(), &local, k.peer_id(), "srv-c".into(), cid.into(),
-                "hello".into(), 1_000, sig, pk, Some(mid.into()), None, None, None, Some(1_000_000), None, None,
+                "hello".into(), 1_000, sig, pk, Some(mid.into()), None, None, None, Some(1_000_000), None, None, Default::default(),
                 &path, &pass,
             ).await;
         }
@@ -4656,7 +4692,7 @@ mod tests {
         let store = open(path, pass);
         for (cid, author, mid) in [("general", bob.peer_id(), "r1"), ("staff", owner, "r2")] {
             store.insert_channel_message(
-                "srv-r", cid, &author, "hello", false, 1_000, None, None, Some(mid), None, None, Some(1_000_000), None,
+                "srv-r", cid, &author, "hello", false, 1_000, None, None, Some(mid), None, None, Some(1_000_000), None, crate::storage::messages::RowV4::NONE
             ).unwrap();
         }
         state
@@ -4728,7 +4764,7 @@ mod tests {
         let store = mem_store();
         let (alice, bob, mallory) = (kp(231), kp(232), kp(233));
         let (a, b, m) = (alice.peer_id(), bob.peer_id(), mallory.peer_id());
-        store.insert(&b, "from bob", false, 1_000, None, None, Some("b1"), None, None, None, None).unwrap();
+        store.insert(&b, "from bob", false, 1_000, None, None, Some("b1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let items: Vec<_> = [(&alice, &a), (&bob, &b), (&mallory, &m)]
             .into_iter()
             .map(|(k, id)| reaction_item(Some(k), id, "b1", "\u{1F44D}", 2_000))
@@ -4776,7 +4812,7 @@ mod tests {
             let (sig, pk) = sign_message_versioned(&bob, &pk_b64(&bob), "ch", "srv-f:general", &b, ts, &extras, mid);
             handle_envelope_channel_message(
                 &tx, &us, Some(&state), &mut clock, &a, b.clone(), "srv-f".into(), "general".into(),
-                mid.into(), ts, sig, pk, Some(mid.into()), None, None, None, Some(ts * 1000), None, None,
+                mid.into(), ts, sig, pk, Some(mid.into()), None, None, None, Some(ts * 1000), None, None, Default::default(),
                 &path, &pass,
             ).await;
         }
@@ -4818,7 +4854,7 @@ mod tests {
             let (sig, pk) = sign_message_versioned(&bob, &pk_b64(&bob), "ch", "srv-d:general", &b, 1_000, &extras, text);
             handle_envelope_channel_message(
                 &tx, &us, Some(&state), &mut SlowModeClock::default(), &a, b.clone(), "srv-d".into(), "general".into(),
-                text.clone(), 1_000, sig, pk, Some(mid.into()), None, None, None, Some(1_000_000), None, None,
+                text.clone(), 1_000, sig, pk, Some(mid.into()), None, None, None, Some(1_000_000), None, None, Default::default(),
                 &path, &pass,
             ).await;
         }
@@ -4832,7 +4868,7 @@ mod tests {
         ).await;
         assert_eq!(channel_text("fits").as_ref(), Some(&long), "an oversized edit leaves the row alone");
 
-        open(&path, &pass).insert(&b, "from bob", false, 1_000, None, None, Some("b1"), None, None, Some(1_000_000), None).unwrap();
+        open(&path, &pass).insert(&b, "from bob", false, 1_000, None, None, Some("b1"), None, None, Some(1_000_000), None, crate::storage::messages::RowV4::NONE).unwrap();
         live_dm_edit(&path, &pass, &bob, &a, &a, "b1", &over).await;
         assert_eq!(open(&path, &pass).get_dm_message_sig_row("b1").unwrap().text, "from bob");
 
@@ -4901,11 +4937,11 @@ mod w2c_cleared {
     async fn deliver(tx: &mpsc::Sender<NetworkEvent>, k: &NativeKeypair, local: &str, mid: &str, ts: i64, path: &str, pass: &str) {
         use base64::Engine as _;
         let pk = base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf());
-        let extras = SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None };
+        let extras = SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, pk) = sign_message_versioned(k, &pk, "ch", "srv:ch", &k.peer_id(), ts, &extras, "hello");
         handle_envelope_channel_message(
             tx, k, None, &mut SlowModeClock::default(), local, k.peer_id(), "srv".into(), "ch".into(),
-            "hello".into(), ts, sig, pk, Some(mid.into()), None, None, None, Some(ts * 1000), None, None, path, pass,
+            "hello".into(), ts, sig, pk, Some(mid.into()), None, None, None, Some(ts * 1000), None, None, Default::default(), path, pass,
         ).await;
     }
 
@@ -4923,7 +4959,7 @@ mod w2c_cleared {
         let t = 10 * SKEW;
         {
             let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
-            store.insert_channel_message("srv", "ch", &alice.peer_id(), "hello", false, t, None, None, Some("m1"), None, None, None, None).unwrap();
+            store.insert_channel_message("srv", "ch", &alice.peer_id(), "hello", false, t, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
             store.clear_channel_history(t + 5_000).unwrap();
         }
         let (tx, mut rx) = mpsc::channel(16);
@@ -4964,5 +5000,170 @@ mod w2c_cleared {
         let api = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("api").join("network.rs");
         let start = std::fs::read_to_string(api).expect("read network.rs");
         assert!(start.contains("super::storage::finish_interrupted_clear(&store);"), "network.rs: a clear cut short never finishes");
+    }
+}
+
+// w1: a DM queued for an offline friend keeps its v4 fields through every rewrite.
+#[cfg(test)]
+mod w1_pending_tests {
+    use super::*;
+    use crate::node::signed_ext::SignedExt;
+
+    fn queued(pin: &str, map: &SignedExt) -> String {
+        serde_json::to_string(&MessageEnvelope::DirectMessage {
+            inner: Box::new(DirectMessagePayload {
+                text: "[file:f]".into(), ts: 1, sig: Some("s".into()), pk: Some("p".into()), mid: Some("w1-q".into()),
+                reply_to: None, file_id: Some("f".into()), link_preview: None, convo: None, order_us: Some(1_000),
+                album: None, rd: None, blob_pin: Some(Box::new(pin.into())), msg_ext: Some(Box::new(map.clone())),
+            }),
+        })
+        .unwrap()
+    }
+
+    fn fields(entry: &str) -> (Option<String>, Option<SignedExt>, String) {
+        let Ok(MessageEnvelope::DirectMessage { inner }) = serde_json::from_str::<MessageEnvelope>(entry) else { panic!("a DM") };
+        (inner.blob_pin.map(|p| *p), inner.msg_ext.map(|e| *e), inner.text)
+    }
+
+    /// A rewrite that dropped them would ship a v4 signature over v2 fields, and every
+    /// receiver would drop the edit or card.
+    #[test]
+    fn w1_queued_edit_and_card_rewrites_keep_the_pin_and_map() {
+        let (pin, map) = ("ab".repeat(32), SignedExt::from_pairs([("k", "v")]));
+        let mut entry = queued(&pin, &map);
+        rewrite_pending_entry_if_edited(&mut entry, "w1-q", "edited", 2, &Some("s2".into()), &Some("p".into()));
+        assert_eq!(fields(&entry), (Some(pin.clone()), Some(map.clone()), "edited".into()));
+        let mut entries = [queued(&pin, &map)];
+        rewrite_pending_dm_preview(entries.iter_mut(), "w1-q", None, &Some("s3".into()), &Some("p".into()));
+        assert_eq!(fields(&entries[0]), (Some(pin), Some(map), "[file:f]".into()));
+    }
+
+    /// A guest (public-channel sync) keeps a v4 item whole and drops one whose pin
+    /// or map a relay stripped or swapped on the plaintext page.
+    #[test]
+    fn w1_a_guest_takes_a_v4_item_only_as_signed() {
+        let _g = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let author = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[221; 32]);
+        let a = author.peer_id();
+        use base64::Engine as _;
+        let pk = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
+        let (pin, fid, map) = ("ef".repeat(32), "f1".repeat(32), SignedExt::from_pairs([("k", "v")]));
+        let text = format!("[file:{fid}]");
+        let x = SignedExtras { mid: Some("w1-g"), file_id: Some(&fid), order_us: Some(5_000), blob_pin: Some(&pin), ext: Some(&map), ..Default::default() };
+        let (sig, spk) = sign_message_versioned(&author, &pk, "ch", "s:c", &a, 5, &x, &text);
+        let item = |pin: Option<&str>, map: Option<&SignedExt>| crate::node::types::SyncMessageItem {
+            s: a.clone(), t: text.clone(), ts: 5, sig: sig.clone(), pk: spk.clone(), mid: Some("w1-g".into()), edited_at: None,
+            reply_to: None, file_id: Some(fid.clone()), file_meta: None, hidden_at: None, hidden_sig: None, hidden_pk: None,
+            order_us: Some(5_000), lp_digest: None, album: None, lp: None, dev: None, reactions: Vec::new(), hidden_dev: None,
+            lp_dev: None, blob_pin: pin.map(|p| Box::new(p.to_owned())), msg_ext: map.map(|m| Box::new(m.clone())),
+        };
+        let mut cache = PkCache::new();
+        assert!(guest_item_accepted(&item(Some(&pin), Some(&map)), "s", "c", &mut cache));
+        assert!(!guest_item_accepted(&item(None, Some(&map)), "s", "c", &mut cache), "pin stripped");
+        assert!(!guest_item_accepted(&item(Some(&pin), None), "s", "c", &mut cache), "map stripped");
+        assert!(!guest_item_accepted(&item(Some(&"00".repeat(32)), Some(&map)), "s", "c", &mut cache), "pin swapped");
+        super::super::resolver::clear_all();
+    }
+}
+
+// w1 fix round: the live card and the guest's deletion check on v4 posts.
+#[cfg(test)]
+mod w1_fix_tests {
+    use super::*;
+    use crate::identity::native_identity::NativeKeypair;
+    use crate::node::signed_ext::SignedExt;
+    use crate::storage::messages::RowV4;
+    use base64::Engine as _;
+
+    fn pk_b64(k: &NativeKeypair) -> String {
+        base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf())
+    }
+
+    fn card() -> LinkPreviewRef {
+        LinkPreviewRef {
+            url: "https://example.com/".into(), title: "T".into(), description: String::new(), domain: "example.com".into(),
+            site_name: String::new(), thumb_webp_b64: None, thumb_w: None, thumb_h: None, rich: None,
+        }
+    }
+
+    /// The author re-signs its v4 post for a card (`sign_attached_preview`, over the
+    /// row's pin and map) and a member holding the post takes it live: the card lands
+    /// and the row verifies with it. A card signed over the row with its pin left out
+    /// is refused.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn w1_a_live_card_on_a_v4_channel_post_lands_and_verifies() {
+        let _g = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let (author_path, member_path) = (tmp.path().join("a.db").to_string_lossy().into_owned(), tmp.path().join("m.db").to_string_lossy().into_owned());
+        let pass = "ab".repeat(32);
+        let author = NativeKeypair::from_secret_bytes(&[231; 32]);
+        let a = author.peer_id();
+        let (pin, fid, map) = ("ab".repeat(32), "f1".repeat(32), SignedExt::from_pairs([("k", "v")]));
+        let text = format!("[file:{fid}]");
+        let x = SignedExtras { mid: Some("w1-card"), file_id: Some(&fid), order_us: Some(1_000_000), blob_pin: Some(&pin), ext: Some(&map), ..Default::default() };
+        let (sig, spk) = sign_message_versioned(&author, &pk_b64(&author), "ch", "srv:ch", &a, 1_000, &x, &text);
+        for path in [&author_path, &member_path] {
+            crate::storage::MessageStore::open(path, &pass).unwrap()
+                .insert_channel_message("srv", "ch", &a, &text, false, 1_000, sig.as_deref(), spk.as_deref(), Some("w1-card"), None, Some(&fid), Some(1_000_000), None, RowV4::of(&x))
+                .unwrap();
+        }
+        let held = crate::storage::MessageStore::open(&author_path, &pass).unwrap().get_channel_message_sig_row("w1-card").unwrap();
+        let lp = card();
+        let deliver = |att: AttachSig| {
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let (member_path, pass, a, lp) = (member_path.clone(), pass.clone(), a.clone(), lp.clone());
+            async move {
+                handle_envelope_link_preview_set(
+                    &tx, None, &a, "local-member", "w1-card".into(), Some(Box::new(lp)), att.ts, att.sig, att.pk,
+                    Some("srv".into()), Some("ch".into()), None, super::super::frame_auth::now_ms(), &member_path, &pass,
+                )
+                .await;
+            }
+        };
+
+        let unpinned = crate::storage::messages::MessageSigRow { blob_pin: None, ..crate::storage::MessageStore::open(&author_path, &pass).unwrap().get_channel_message_sig_row("w1-card").unwrap() };
+        deliver(sign_attached_preview(&unpinned, Some(&lp), &author, &pk_b64(&author), "ch", "srv:ch", &a, "w1-card")).await;
+        let member = crate::storage::MessageStore::open(&member_path, &pass).unwrap();
+        assert_eq!(member.get_channel_message_sig_row("w1-card").unwrap().link_preview, None, "a card signed without the row's pin");
+
+        deliver(sign_attached_preview(&held, Some(&lp), &author, &pk_b64(&author), "ch", "srv:ch", &a, "w1-card")).await;
+        let row = member.get_channel_message_sig_row("w1-card").unwrap();
+        assert_eq!(row.link_preview.as_ref(), Some(&lp), "the author's card on its v4 post lands live");
+        let digest = link_preview_digest(&lp);
+        let rx = SignedExtras { lp_digest: Some(&digest), ..x };
+        assert!(
+            verify_message_signature_v2(&a, row.signature.as_deref(), row.public_key.as_deref(), "ch", "srv:ch", row.edited_at.unwrap_or(row.timestamp), &rx, &row.text, &mut PkCache::new()),
+            "the carded v4 row verifies"
+        );
+        assert_eq!((row.blob_pin.as_deref(), row.ext.as_ref()), (Some(pin.as_str()), Some(&map)));
+        super::super::resolver::clear_all();
+    }
+
+    /// A guest honours the deletion of a v4 public post only as its author signed it:
+    /// over the post's pin and map. A page with either stripped keeps no hidden flag.
+    #[test]
+    fn w1_a_guest_honours_a_v4_deletion_only_as_signed() {
+        let _g = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let author = NativeKeypair::from_secret_bytes(&[232; 32]);
+        let a = author.peer_id();
+        let (pin, fid, map) = ("ab".repeat(32), "f1".repeat(32), SignedExt::from_pairs([("k", "v")]));
+        let text = format!("[file:{fid}]");
+        let x = SignedExtras { mid: Some("w1-gdel"), file_id: Some(&fid), order_us: Some(4_000_000), blob_pin: Some(&pin), ext: Some(&map), ..Default::default() };
+        let (hsig, hpk) = sign_message_versioned(&author, &pk_b64(&author), "ch-delete", "s:c", &a, 5_000, &x, &text);
+        let item = |keep_pin: bool, keep_map: bool| crate::node::types::SyncMessageItem {
+            s: a.clone(), t: text.clone(), ts: 4_000, sig: None, pk: None, mid: Some("w1-gdel".into()), edited_at: None,
+            reply_to: None, file_id: Some(fid.clone()), file_meta: None, hidden_at: Some(5_000), hidden_sig: hsig.clone(), hidden_pk: hpk.clone(),
+            order_us: Some(4_000_000), lp_digest: None, album: None, lp: None, dev: None, reactions: Vec::new(), hidden_dev: None,
+            lp_dev: None, blob_pin: keep_pin.then(|| Box::new(pin.clone())), msg_ext: keep_map.then(|| Box::new(map.clone())),
+        };
+        let mut cache = PkCache::new();
+        assert_eq!(verified_guest_hidden_at(&item(true, true), "s", "c", &mut cache), Some(5_000));
+        assert_eq!(verified_guest_hidden_at(&item(false, true), "s", "c", &mut cache), None, "pin stripped");
+        assert_eq!(verified_guest_hidden_at(&item(true, false), "s", "c", &mut cache), None, "map stripped");
+        super::super::resolver::clear_all();
     }
 }

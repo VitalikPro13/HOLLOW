@@ -1105,9 +1105,11 @@ pub(crate) async fn finish_send_file(
 
     // Sign using the canonical payload format, which must match
     // verify_message_signature on the receive path.
+    let (blob_pin, msg_ext) = super::signed_ext::new_send_v4(&message_id);
+    let v4 = crate::storage::messages::RowV4::new(blob_pin.as_deref(), msg_ext.as_ref());
     let (sig, pk) = sign_file_message(
         &peer_id, &server_id, &channel_id, &local_peer, timestamp,
-        &signing_payload_text, &message_id, &file_id, order_us, album.as_deref(),
+        &signing_payload_text, &message_id, &file_id, order_us, album.as_deref(), v4,
         bundle_keypair, pub_key_b64,
     );
 
@@ -1119,7 +1121,7 @@ pub(crate) async fn finish_send_file(
         persist_sent_dm_row(
             db_path, db_passphrase, &peer_str, &signing_payload_text,
             timestamp, sig.as_deref(), pk.as_deref(), &message_id, &file_id, order_us,
-            album.as_deref(),
+            album.as_deref(), v4,
         );
 
         let msg = DmFileMsg {
@@ -1131,6 +1133,7 @@ pub(crate) async fn finish_send_file(
             file_id: &file_id,
             order_us,
             album: album.as_deref(),
+            v4,
             final_data: &final_data,
             original_name: &original_name,
             final_ext: &final_ext,
@@ -1170,6 +1173,8 @@ pub(crate) async fn finish_send_file(
             order_us: Some(order_us),
             lp_digest: None,
             album: album.as_deref(),
+            blob_pin: v4.blob_pin,
+            ext: v4.ext,
         };
         let dev = super::post_proof::sign(device_keypair, &super::post_proof::Version {
             sid: &sid, cid: &cid, sender: &local_peer, ts: timestamp, edited_at: None, text: &signing_payload_text, x: &extras,
@@ -1182,7 +1187,7 @@ pub(crate) async fn finish_send_file(
         // Channel path — broadcast via MLS.
         send_channel_file(
             &sid, &cid, &signing_payload_text, timestamp, &sig, &pk, &dev, &meta_dev,
-            &message_id, &file_id, order_us, album.as_deref(), &final_data,
+            &message_id, &file_id, order_us, album.as_deref(), v4, &final_data,
             &original_name, &final_ext, &final_mime, file_size, &sha256,
             is_image, width, height, &vthumb, &thumb, voice, &share_ref, &local_peer, device_peer_id,
             event_tx, server_states, olm, crypto_store, mls,
@@ -1208,6 +1213,7 @@ fn sign_file_message(
     file_id: &str,
     order_us: i64,
     album: Option<&str>,
+    v4: crate::storage::messages::RowV4<'_>,
     bundle_keypair: &crate::identity::native_identity::NativeKeypair,
     pub_key_b64: &str,
 ) -> (Option<String>, Option<String>) {
@@ -1218,6 +1224,8 @@ fn sign_file_message(
         order_us: Some(order_us),
         lp_digest: None,
         album,
+        blob_pin: v4.blob_pin,
+        ext: v4.ext,
     };
     if let Some(peer_str) = peer_id {
         // DM: context = recipient, sender = local
@@ -1295,12 +1303,13 @@ fn persist_sent_dm_row(
     file_id: &str,
     order_us: i64,
     album: Option<&str>,
+    v4: crate::storage::messages::RowV4<'_>,
 ) {
     if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
         let _ = store.insert(
             peer_str, text, true, timestamp,
             sig, pk, Some(message_id),
-            None, Some(file_id), Some(order_us), album,
+            None, Some(file_id), Some(order_us), album, v4,
         );
     }
 }
@@ -1317,6 +1326,7 @@ struct DmFileMsg<'a> {
     file_id: &'a str,
     order_us: i64,
     album: Option<&'a str>,
+    v4: crate::storage::messages::RowV4<'a>,
     final_data: &'a [u8],
     original_name: &'a str,
     final_ext: &'a str,
@@ -1357,6 +1367,8 @@ pub(crate) struct HeldFileDm {
     file_id: String,
     order_us: i64,
     album: Option<String>,
+    blob_pin: Option<String>,
+    msg_ext: Option<crate::node::signed_ext::SignedExt>,
     final_data: Vec<u8>,
     original_name: String,
     final_ext: String,
@@ -1390,6 +1402,8 @@ impl HeldFileDm {
             file_id: m.file_id.to_string(),
             order_us: m.order_us,
             album: m.album.map(str::to_string),
+            blob_pin: m.v4.blob_pin.map(str::to_string),
+            msg_ext: m.v4.ext.cloned(),
             final_data: m.final_data.to_vec(),
             original_name: m.original_name.to_string(),
             final_ext: m.final_ext.to_string(),
@@ -1422,6 +1436,7 @@ impl HeldFileDm {
             file_id: &self.file_id,
             order_us: self.order_us,
             album: self.album.as_deref(),
+            v4: crate::storage::messages::RowV4::new(self.blob_pin.as_deref(), self.msg_ext.as_ref()),
             final_data: &self.final_data,
             original_name: &self.original_name,
             final_ext: &self.final_ext,
@@ -1503,6 +1518,8 @@ fn build_dm_file_header(
             share_ref: msg.share_ref.clone(),
             order_us: Some(msg.order_us),
             album: msg.album.map(str::to_owned),
+            blob_pin: msg.v4.blob_pin.map(|p| Box::new(p.to_owned())),
+            msg_ext: msg.v4.ext.map(|e| Box::new(e.clone())),
             inline_bytes,
             thumb: msg.thumb.clone(),
             voice: msg.voice,
@@ -1689,6 +1706,8 @@ async fn send_dm_file_to_device(
             order_us: Some(msg.order_us),
             album: msg.album.map(str::to_owned),
             rd: msg.rd.clone(),
+            blob_pin: msg.v4.blob_pin.map(|p| Box::new(p.to_owned())),
+            msg_ext: msg.v4.ext.map(|e| Box::new(e.clone())),
         }),
     };
     let envelope_json = serde_json::to_string(&envelope)
@@ -1948,13 +1967,14 @@ fn persist_sent_channel_row(
     file_id: &str,
     order_us: i64,
     album: Option<&str>,
+    v4: crate::storage::messages::RowV4<'_>,
     dev: Option<&crate::crdt::operations::DevProof>,
 ) {
     if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
         let stored = store.insert_channel_message(
             sid, cid, local_peer, text, true, timestamp,
             sig, pk, Some(message_id),
-            None, Some(file_id), Some(order_us), album,
+            None, Some(file_id), Some(order_us), album, v4,
         );
         if let (Ok(1), Some(dev)) = (stored, dev) {
             let _ = store.set_channel_post_proof(message_id, dev);
@@ -1979,6 +1999,7 @@ async fn send_channel_file(
     file_id: &str,
     order_us: i64,
     album: Option<&str>,
+    v4: crate::storage::messages::RowV4<'_>,
     final_data: &[u8],
     original_name: &str,
     final_ext: &str,
@@ -2022,12 +2043,14 @@ async fn send_channel_file(
             order_us: Some(order_us),
             album: album.map(str::to_owned),
             dev: dev.clone(),
+            blob_pin: v4.blob_pin.map(|p| Box::new(p.to_owned())),
+            msg_ext: v4.ext.map(|e| Box::new(e.clone())),
         }),
     };
 
     persist_sent_channel_row(
         db_path, db_passphrase, sid, cid, local_peer, signing_payload_text,
-        timestamp, sig.as_deref(), pk.as_deref(), message_id, file_id, order_us, album, dev.as_deref(),
+        timestamp, sig.as_deref(), pk.as_deref(), message_id, file_id, order_us, album, v4, dev.as_deref(),
     );
     if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
         let digest = super::post_proof::file_meta_digest(file_id, final_mime, is_image, width, height, thumb.as_deref());
@@ -2060,7 +2083,7 @@ async fn send_channel_file(
             link_preview: None,
             order_us: Some(order_us),
             album: album.map(|a| Box::new(a.to_owned())),
-            file_meta: Some(super::types::SyncFileMetaItem {
+            file_meta: Some(Box::new(super::types::SyncFileMetaItem {
                 fid: file_id.to_string(),
                 name: original_name.to_string(),
                 ext: final_ext.to_string(),
@@ -2076,8 +2099,10 @@ async fn send_channel_file(
                 thumb: thumb.clone(),
                 sha256: Some(sha256.to_string()),
                 dev: meta_dev.clone(),
-            }),
+            })),
             dev: dev.clone(),
+            blob_pin: v4.blob_pin.map(|p| Box::new(p.to_owned())),
+            msg_ext: v4.ext.map(|e| Box::new(e.clone())),
         };
         if let Some(server) = server_states.get(sid) {
             super::message_ops::send_public_channel_msg(ws_cmd_tx, server, cid, &msg);
@@ -2135,6 +2160,8 @@ async fn send_channel_file(
             author: Some(local_peer.to_string()),
             sha256: Some(sha256.to_string()),
             meta_dev: meta_dev.clone(),
+            blob_pin: None,
+            msg_ext: None,
         }),
     };
     let header_json = serde_json::to_string(&header).unwrap_or_default();
@@ -4560,7 +4587,7 @@ mod tests {
         state.apply_op(&op).unwrap();
         let states = HashMap::from([("srv".to_string(), state)]);
         let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
-        store.insert_channel_message("srv", "srv-general", &bob, "a file", false, 1, None, None, Some("m1"), None, None, None, None).unwrap();
+        store.insert_channel_message("srv", "srv-general", &bob, "a file", false, 1, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.clear_channel_history(10_000).unwrap();
         let (mut pending, mut early) = (HashMap::new(), HashMap::new());
         deliver_header(&states, &mut pending, &mut early, &bob, "f9", &path, &pass).await;

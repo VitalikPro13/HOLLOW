@@ -9,7 +9,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 import 'showcase.dart';
 part 'network.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `a_node_runs`, `event_forwarding_task`, `flat`, `get_event_rx`, `get_http_runtime`, `get_license_key`, `get_node`, `get_relay_domain`, `get_runtime`, `import_hollowpack_bytes`, `import_verified_pack`, `open_local_store`, `openable_card_url`, `push_channel_meta_in`, `push_profile_in`, `reads_persisted_server_state`, `refuse_oversized_message`, `send_node_command`, `store_profile_media`, `to_ffi_event`
+// These functions are ignored because they are not marked as `pub`: `a_node_runs`, `event_forwarding_task`, `flat`, `get_event_rx`, `get_http_runtime`, `get_license_key`, `get_node`, `get_relay_domain`, `get_runtime`, `import_hollowpack_bytes`, `import_verified_pack`, `message_proof_of`, `open_local_store`, `openable_card_url`, `push_channel_meta_in`, `push_profile_in`, `reads_persisted_server_state`, `refuse_oversized_message`, `send_node_command`, `store_profile_media`, `to_ffi_event`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventFeed`, `NodeState`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
 
@@ -1626,7 +1626,7 @@ class MessageProofV2 {
   final bool valid;
 
   /// 2 = verified against the v2 payload, 3 = against the v3 (album) payload,
-  /// 0 = did not verify. `1` (legacy v1, text
+  /// 4 = against the v4 (blob pin or extension map) payload, 0 = did not verify. `1` (legacy v1, text
   /// only) is no longer produced; the variant stays out of the contract rather than
   /// out of the range so old Dart builds that switch on `== 2` keep behaving.
   final int sigVersion;
@@ -1647,6 +1647,12 @@ class MessageProofV2 {
   final String? signatureB64;
   final String? publicKeyB64;
 
+  /// The v4 blob commitment, for the exported proof JSON.
+  final String? blobPin;
+
+  /// The v4 extension map as its signed JSON object (names in signed order).
+  final String? extJson;
+
   const MessageProofV2({
     required this.hasSignature,
     required this.valid,
@@ -1662,6 +1668,8 @@ class MessageProofV2 {
     this.albumId,
     this.signatureB64,
     this.publicKeyB64,
+    this.blobPin,
+    this.extJson,
   });
 
   @override
@@ -1679,7 +1687,9 @@ class MessageProofV2 {
       lpDigest.hashCode ^
       albumId.hashCode ^
       signatureB64.hashCode ^
-      publicKeyB64.hashCode;
+      publicKeyB64.hashCode ^
+      blobPin.hashCode ^
+      extJson.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1699,7 +1709,9 @@ class MessageProofV2 {
           lpDigest == other.lpDigest &&
           albumId == other.albumId &&
           signatureB64 == other.signatureB64 &&
-          publicKeyB64 == other.publicKeyB64;
+          publicKeyB64 == other.publicKeyB64 &&
+          blobPin == other.blobPin &&
+          extJson == other.extJson;
 }
 
 @freezed

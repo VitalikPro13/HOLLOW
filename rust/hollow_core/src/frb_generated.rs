@@ -19074,6 +19074,8 @@ impl SseDecode for crate::api::network::MessageProofV2 {
         let mut var_albumId = <Option<String>>::sse_decode(deserializer);
         let mut var_signatureB64 = <Option<String>>::sse_decode(deserializer);
         let mut var_publicKeyB64 = <Option<String>>::sse_decode(deserializer);
+        let mut var_blobPin = <Option<String>>::sse_decode(deserializer);
+        let mut var_extJson = <Option<String>>::sse_decode(deserializer);
         return crate::api::network::MessageProofV2 {
             has_signature: var_hasSignature,
             valid: var_valid,
@@ -19089,6 +19091,8 @@ impl SseDecode for crate::api::network::MessageProofV2 {
             album_id: var_albumId,
             signature_b64: var_signatureB64,
             public_key_b64: var_publicKeyB64,
+            blob_pin: var_blobPin,
+            ext_json: var_extJson,
         };
     }
 }
@@ -24864,6 +24868,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::MessageProofV2 {
             self.album_id.into_into_dart().into_dart(),
             self.signature_b64.into_into_dart().into_dart(),
             self.public_key_b64.into_into_dart().into_dart(),
+            self.blob_pin.into_into_dart().into_dart(),
+            self.ext_json.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -29504,6 +29510,8 @@ impl SseEncode for crate::api::network::MessageProofV2 {
         <Option<String>>::sse_encode(self.album_id, serializer);
         <Option<String>>::sse_encode(self.signature_b64, serializer);
         <Option<String>>::sse_encode(self.public_key_b64, serializer);
+        <Option<String>>::sse_encode(self.blob_pin, serializer);
+        <Option<String>>::sse_encode(self.ext_json, serializer);
     }
 }
 

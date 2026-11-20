@@ -571,7 +571,7 @@ mod tests {
                 convo: None,
                 order_us: None,
                 album: None,
-                rd: None,
+                rd: None, blob_pin: None, msg_ext: None
             }),
         })
         .unwrap()

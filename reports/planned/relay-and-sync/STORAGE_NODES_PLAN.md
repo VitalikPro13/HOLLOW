@@ -137,6 +137,7 @@ BlobRef {
   id:     String,        // 64 hex, the blob id
   key:    String,        // 64 hex, the blob key (only ever inside MLS/Olm)
   nonce:  String,        // 16 hex, the nonce prefix
+  salt:   String,        // 32 hex, the pin salt (the message signs blob_pin(salt, id, size))
   size:   u64,           // plaintext bytes
   scope:  "server" | "personal",
   nodes:  Vec<String>,   // node ids the sender placed it on (a hint, not authority)
@@ -145,16 +146,23 @@ BlobRef {
 
 The existing fields stay. A receiver that knows `blob` can fetch from nodes; one that does not falls back to today's paths. The `blob` field is inside the MLS or Olm payload, so the relay never sees it.
 
-**Signing (decided: extend).** The blob id and its size are bound into the message signature, so no holder can later point a message at different bytes. Rather than a new prefix per new field (v3 exists only for `album`), v4 ends the per-field versions:
+**Signing (decided: extend; frozen in 0.15 by W1, receive side).** No holder can later point a message at different bytes, and later fields need no new version:
 
 ```
 hollow-msg4:{type}:{context}:{sender}:{ts}:{mid}:{extras_digest}:{text}
-extras_digest = hex SHA-256 over length-prefixed (name, value) pairs, sorted by name,
-                for every present optional field: reply_to, file_id, order_us, lp,
-                album, blob_id, blob_size, and any field added later
+extras_digest = lowercase hex SHA-256 over every PRESENT (name, value) pair, sorted by
+                name bytes, each written u64_le(len) || bytes: album, blob, file_id, lp,
+                order_us, reply_to, plus every entry of the extension map `ext`
+blob          = blob_pin(salt, id, size) = SHA-256("hollow-blob-pin1" || salt(16) ||
+                u64_le(len id) || id || u64_le(8) || u64_le(size)), 64 lowercase hex
 ```
 
-`sign_message_versioned` signs v4 whenever the message carries any field v2 and v3 cannot express (today: a blob), v3 when only an album is present, v2 otherwise, so every existing message stays byte-identical. The verifier picks the version from which fields the payload carries, as v3 does. A future field joins the digest without a new version. Length prefixes make field boundaries unambiguous, so no shape restriction is needed on values inside the digest.
+- **The message signs a salted commitment, never the blob id.** Messages, sync items, rows and archives carry only `blob_pin` (wire name; `blob` stays free for the BlobRef). The 16-byte salt rides ONLY inside the key-carrying `BlobRef` (add `salt: String`, 32 hex, next to `key`/`nonce`), never on a public frame, so someone who learns a blob id elsewhere cannot test a public post or an archive for it. Phase 1 recomputes `blob_pin(salt, id, size)` from the BlobRef and uses the blob only on an exact match with the signed row.
+- **Extension map `ext`** (wire `msg_ext`): at most 16 entries, names `[a-z0-9_]{1,32}` strictly increasing (sorted, no duplicates) as they arrived, values 1 to 1,024 bytes, none of `album, blob, file_id, lp, mid, order_us, reply_to`; text plus map within 64 KiB. Signer and verifier refuse a non-canonical map and never re-sort it. A future field joins as an `ext` entry with no version bump; 0.15 verifies and keeps it.
+- **Selection:** v4 iff a pin or a non-empty map is present, else v3 iff album, else v2; v2/v3 bytes unchanged. A pin requires a non-empty mid and a committed file id.
+- **Device proofs:** a v4 post or edit proves under `hollow-msg-dev2` / `hollow-edit-dev2` over the extras digest without `lp`; v2/v3 keep dev1, and no proof crosses between them.
+- **Header-built rows:** `FileHeaderPayload` carries `blob_pin` and `msg_ext` too, since the captionless and offline image paths build and verify the message row from the header.
+- **Phase 1 rules (from the W1 review, not built in 0.15):** the row that binds a BlobRef is the one whose mid is the file's committed mid and whose author is the id's author, never any row naming the file id; a malformed, unknown or unbound BlobRef is STRIPPED, never refusing the header or item that carries it; no `BlobRef` on any Relay-lane type (`PublicChannelMessage`, `PublicChannelSyncResponse`; make it unwritable by type, with a `c24_*` wiretap test) and none on `PublicFileHeader` (guests stay on member-served bytes); `header_size_refused` must let a node-only large file's card land; reads recompute the pin at every serve, `set_file_blob` is one conditional statement, `blob_json` dies with a hidden, expired or cleared file.
 
 ### 4.3 Local storage
 
@@ -520,7 +528,7 @@ Decided in the follow-up the same day:
 - `lib/src/ui/chat/file_card_status.dart`: the two node captions.
 - `lib/src/core/providers/file_transfer_provider.dart`: background placement instead of the vault upload when the pool is healthy.
 - Settings > Privacy: the global node default; per-conversation settings: the node choice; the first-connection dialog.
-- `node/crypto_handler.rs`: `hollow-msg4` with the extras digest; `SignedExtras` gains `blob_id` and `blob_size`.
+- `node/crypto_handler.rs`: `hollow-msg4` with the extras digest; `SignedExtras` gains `blob_pin` and `ext` (built in 0.15 by W1, receive side; see 4.2).
 - Server settings: extra copies (0 to 5), blocked file types. Node settings (operator): file size limit (34 MB minimum, 500 MB default, no maximum).
 - Wiki `security_write_gates.md`: rows for registry ingest, pass grants, blob ingest.
 - `WHITEPAPER.md`: a storage nodes section (format, passes, what nodes learn).

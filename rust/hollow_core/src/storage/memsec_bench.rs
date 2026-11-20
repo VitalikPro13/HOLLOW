@@ -62,7 +62,7 @@ fn memsec_bench() {
             next += 1;
             let mid = format!("{next:032x}");
             store
-                .insert_channel_message("srv", "general", "sender", &text, false, 1_700_000_000_000 + next as i64, Some(&sig), Some("pk"), Some(&mid), None, None, None, None)
+                .insert_channel_message("srv", "general", "sender", &text, false, 1_700_000_000_000 + next as i64, Some(&sig), Some("pk"), Some(&mid), None, None, None, None, crate::storage::messages::RowV4::NONE)
                 .unwrap();
         }
         store.commit_transaction().unwrap();
