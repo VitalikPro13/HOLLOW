@@ -64,24 +64,75 @@ three choices. The setup asks which one you want.
 offers and add a subdomain. You get a name like `myrelay.duckdns.org` and a
 token, a long code at the top of the page. The setup keeps the name pointing at
 your server, so if the server ever gets a new IP address, nobody has to type
-anything new. The certificate comes through DNS, so port 80 stays closed.
+anything new, and calls follow it too (see [A new address](#a-new-address)). The
+certificate comes through DNS, so port 80 stays closed.
 
 **The server's bare IP address.** Nothing to sign up for. Port 80 has to stay
 open, because that is how Let's Encrypt checks an IP address. The certificate
-lasts six days and renews on its own. If the server's address ever changes,
-every member has to type the new one by hand.
+lasts six days and renews on its own. A bare IP address only works if your
+provider gives you a fixed address. If it changes, use DuckDNS or your own domain,
+because every member would have to type the new address by hand.
 
 **A domain you own.** Point the domain's A record at your server before you run
-the setup. Port 80 has to stay open for the certificate.
+the setup. Port 80 has to stay open for the certificate. If your router or a
+dynamic DNS service keeps the record current, calls follow a new address too.
 
 The relay always listens on port 443, so the address never carries a port.
+
+### A new address
+
+TURN (for calls) and the media forwarder tell the apps the server's public
+address. With a DuckDNS name or your own domain, the setup checks every five
+minutes where the name points. It asks the server's own DNS servers, never
+`/etc/hosts` and never a public resolver. When the name points somewhere new,
+TURN and the forwarder move there once the new address proves to be this
+server. The setup connects to it, and the far end has to answer with your
+relay's own certificate key and with your TURN server's secret. A DNS answer
+alone never moves them, so a forged one cannot send TURN traffic to someone
+else's machine. A relay with the media forwarder but no TURN has no TURN secret
+to check at the new address, so the forwarder moves only to an address the
+server itself holds; behind a router you confirm a new address yourself with
+**Change a setting**, then the address.
+
+Some home routers can't connect from inside the network to their own public
+address, so the check can't run from the server. Then the setup takes nothing
+new. It drops the old address, which someone else may have by then, only after
+half an hour in which every check agrees: the server no longer has that address,
+your relay doesn't answer there, DNS keeps naming the same new address, and
+something other than DNS says the server moved. For a DuckDNS name that is
+DuckDNS itself, which saw the server's updates come from the new address. For
+your own domain it is the server having reached your relay at the old address
+before, because behind a router that never lets the server reach itself a failed
+check proves nothing. Such a domain keeps the old address. In both cases calls
+that need TURN fail until you confirm the new address. Run
+`sudo hollow-relay-setup`, choose **Change a setting**, then the address. The
+setup's check names both addresses (see [Check it](#check-it)).
+
+If your router or a Pi-hole answers your relay's name with a LAN address for
+machines at home, the setup ignores those answers and changes nothing, even
+after the public address changes. Then confirm a new address yourself the same
+way.
+
+The setup manages these addresses itself, in `turn.env`, `turn-port-lock.env`,
+`forwarder.toml` and the Docker setup's `.env`, so it puts back any hand edit of
+them within five minutes. To set an address, use **Change a setting**.
+
+A relay only your home network uses, at a LAN address you typed, isn't
+followed. Give that machine a fixed address in your router instead.
 
 ## Prepare a server
 
 ### Which system
 
 The setup supports **Ubuntu 22.04 or newer** and **Debian 12 or newer**, on
-x86_64 or ARM64 (aarch64). It checks this first and stops on anything else.
+x86_64 or ARM64 (aarch64), and systems built on them: Linux Mint 21 or newer,
+LMDE 6, Pop!_OS 22.04, Zorin OS 17, elementary OS 7 and others that name their
+Ubuntu or Debian release in `/etc/os-release`. It checks this first, says which
+base it found ("Linux Mint 22, based on Ubuntu 24.04"), and stops on anything
+else. On such a system Docker comes from the base's repository and the daily
+security updates from the base's security archive, which one of the system's
+software sources has to serve (the check says when none does). Removing the
+relay takes that update setting back out.
 
 We recommend Debian 12 or 13, because it is lighter. On the same small test
 machine (1 CPU, 2 GB), a fresh Debian 13 used about 80 MB less memory than a
@@ -667,6 +718,12 @@ one. `FORWARDER_PORTS` stays empty until you add the forwarder in step 9, then
 coturn from starting without the lock. After you change an address or a range,
 run `sudo systemctl restart hollow-turn-port-lock`.
 
+Addresses set by hand stay as you set them. If the server's public address
+changes, edit `turn.env`, `turn-port-lock.env` and `forwarder.toml` again and
+restart coturn, the lock and the forwarder. The setup can take over a relay set
+up by hand (see [Already running a relay?](#already-running-a-relay)), and then
+it follows a new address for you.
+
 **8. Push for Android.** The push sender needs Node.js 22 or newer, from
 [NodeSource](https://github.com/nodesource/distributions) or
 [nodejs.org](https://nodejs.org), since the distribution packages are usually
@@ -756,9 +813,14 @@ TURN may relay only to this machine's own address, but coturn has no setting
 for which ports on it a call may reach. So whenever TURN is on, the setup adds
 the TURN port lock, `deploy/turn-port-lock.sh`. It adds a firewall rule that
 keeps TURN to coturn's relay ports and the forwarder's, and reserves those ports
-so no other program's connections land in them. coturn doesn't start without the
-lock, and a timer loads it again every minute in case anything clears the
-firewall. Keep other services out of ports 49152 to 65535. With the lock in
+from the moment the machine starts, so no other program's connections land in
+them. Ports you reserved yourself stay reserved. coturn doesn't start without the lock, and a timer loads it again every
+minute in case anything clears the firewall. Keep other services out of ports
+49152 to 65535. A program that was already running when you turned TURN on can
+still hold a port there. Desktop systems such as Linux Mint run avahi-daemon,
+which finds devices on the local network, and the setup restarts it so it picks
+another port. For anything else, the host checks name the program and its process
+number, and for a system service the command that restarts it. With the lock in
 place, a Hollow app running on the relay machine itself can't use TURN, because
 coturn's replies to it are dropped, though its direct connections still work.
 The host checks look for the lock.
@@ -807,16 +869,26 @@ carries no message content, only a note that something is waiting, and the app
 then collects the message from the relay itself.
 
 **Android.** Your relay sends wake-ups through UnifiedPush, which needs no
-accounts or keys. Each person installs a UnifiedPush app on their phone,
-[ntfy](https://ntfy.sh) being the common one, then picks it in Hollow under
-Settings > Notifications > Push delivery > Wake-up service. The wake-up is
-encrypted to that phone before it leaves your relay, so the ntfy server only
-sees that some app got a push. People who leave it on Google get no wake-ups on
-your relay, because only the official relay holds Hollow's Google credentials.
+accounts or keys. You don't need an ntfy server of your own. The ntfy app uses
+the public server at ntfy.sh by default. Each person with an Android phone does
+this once:
 
-The push sender only sends to public addresses. If your ntfy server sits on the
-same private network as the relay, the Docker setup can allow it with
-`UNIFIEDPUSH_ALLOW_PRIVATE=1` in the `push` service's environment.
+1. Install [ntfy](https://ntfy.sh) from the Play Store or F-Droid, and open it
+   once.
+2. In Hollow on the phone, go to Settings > Notifications > Push delivery >
+   Wake-up service and tap **ntfy**. This section is only in the Android app.
+
+The wake-up is encrypted to that phone before it leaves your relay, so the ntfy
+server only sees that some app got a push. People who leave Wake-up service on
+Google get no wake-ups on your relay, because only the official relay holds
+Hollow's Google credentials. For the same reason, **Fall back to Google** can't
+wake a phone on your relay when ntfy stops working.
+
+Running your own ntfy server is optional, and ntfy's own guide covers it at
+[docs.ntfy.sh/install](https://docs.ntfy.sh/install/). The push sender only
+sends to public addresses. If your ntfy server sits on the same private network
+as the relay, the Docker setup can allow it with `UNIFIEDPUSH_ALLOW_PRIVATE=1`
+in the `push` service's environment.
 
 **iPhone.** iPhone notifications don't work on a self-hosted relay. Apple only
 delivers notifications signed with the key from Hollow's Apple Developer
@@ -1046,16 +1118,21 @@ tells the app what this relay offers:
 If both answer without a certificate warning, your relay is live.
 
 On the server, the host checks look at each service's account, who can read its
-secrets, how tight its sandbox is, whether anything could reach the disk, and
-SSH. They change nothing. The setup runs them at the end and from
-**Check the machine again**. To run them yourself:
+secrets, how tight its sandbox is, whether anything could reach the disk, whether
+TURN and the forwarder use the address your relay's name points at, and SSH. They
+change nothing. The setup runs them at the end and from **Check the machine
+again**. To run them yourself:
 
 ```bash
 sudo bash /usr/local/lib/hollow-relay/installer/deploy/check-host.sh
 ```
 
 (or `sudo bash relay-uws/deploy/check-host.sh` from your clone). Every line
-should say `ok`. SSH password logins that are still on show as a `FAIL`. On a
+should say `ok`. SSH password logins that are still on show as a `FAIL`. Linux
+Mint lets every account run a few of its own maintenance tools with `sudo`. The
+checks accept exactly those, and only for a service whose sandbox keeps it from
+using `sudo` at all, while no `sudo` setting changes what those tools run. Any other `sudo` rule fails, and the line names it and the
+file it comes from. On a
 Docker setup the services aren't under systemd, so the checks cover the machine
 itself, and the containers' limits come from the compose file.
 
@@ -1174,6 +1251,20 @@ complains about, remove the `--no-stdout-log` line from
 `/usr/local/lib/hollow-relay/installer`), restart coturn, read its log, and put
 the line back.
 
+**Calls fail after the server's public address changed.** With a DuckDNS name or
+your own domain, TURN and the forwarder follow a new address within minutes,
+once it proves to be this server (see [A new address](#a-new-address)). If they
+don't, run `sudo bash /usr/local/lib/hollow-relay/installer/deploy/check-host.sh`
+and read its **Public address** lines, which name the address TURN uses and where
+your name points. `sudo journalctl -u hollow-address-follow` says why a new
+address wasn't taken. The usual reasons: a router that can't connect to its own
+public address from inside, a router or Pi-hole that answers your name with a
+LAN address, or a name that points at a proxy in front of the server rather than
+at the server itself. Then run `sudo hollow-relay-setup`, choose
+**Change a setting**, then the address. With a bare IP address nothing follows,
+so members have to type the new address. If you set up Docker by hand, put the
+new address in `PUBLIC_IP` in `.env` and run `docker compose up -d`.
+
 **SSH password logins stayed on.** The setup turns them off only after a key
 login you confirmed, and the summary says which step didn't happen. Run
 `sudo hollow-relay-setup` and choose **Turn SSH password logins off** to try
@@ -1209,7 +1300,7 @@ own firewall in front of the server, open them there too.
 | Report counts and their key | `/var/lib/hollow-relay/` |
 | The forwarder's identity | `/var/lib/hollow-forwarder/` |
 | The push sender | `/opt/hollow-push/` |
-| Services | `hollow-relay`, `hollow-coturn`, `hollow-push`, `hollow-forwarder`, `hollow-duckdns.timer` |
+| Services | `hollow-relay`, `hollow-coturn`, `hollow-push`, `hollow-forwarder`, `hollow-duckdns.timer`, `hollow-address-follow.timer` |
 | The Docker setup | `/opt/hollow-relay-docker`, compose project `hollow-relay` |
 
 Every file that holds a secret can be read by root alone, or by root and the one

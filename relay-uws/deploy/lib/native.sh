@@ -864,7 +864,49 @@ duckdns_remove() {
         run_ok systemctl disable --now hollow-duckdns.timer
     fi
     run rm -f "$UNIT_DIR/hollow-duckdns.service" "$UNIT_DIR/hollow-duckdns.timer"
-    run rm -rf "$DDNS_ETC"
+    run rm -rf "$DDNS_ETC" /run/hollow-duckdns
+}
+
+# ---------------------------------------------------------------- the address follower
+
+# A new public address that the relay's name points at, once proven to be this machine,
+# reaches coturn, the TURN port lock and the forwarder (deploy/address-follow.sh,
+# HOL-SEC-214). Both setups, after conf_save: it reads install.conf.
+FOLLOW_UNITS="hollow-address-follow.service hollow-address-follow.timer"
+FOLLOW_TIMER=hollow-address-follow.timer
+FOLLOW_USER=hollow-addr
+
+follow_apply() {
+    local u
+    if ! bash "$DEPLOY/address-follow.sh" wanted "$CFG_ADDRESS" "${CFG_TURN:-no}" "${CFG_FORWARDER:-no}" \
+        "${CFG_PUBLIC_IP:-}" "${CFG_PUBLIC_IP_FIXED:-no}"; then
+        follow_remove
+        return 0
+    fi
+    step "Following a new address of $CFG_HOST"
+    # Its lookups and its TURN proof (deploy/address-probe.py).
+    apt_install python3 || die "python3, which the address follower needs, could not be installed."
+    ensure_account "$FOLLOW_USER"
+    for u in $FOLLOW_UNITS; do put_file "$UNIT_DIR/$u" 0644 root root <"$DEPLOY/$u"; done
+    run systemctl daemon-reload
+    run systemctl enable --quiet --now "$FOLLOW_TIMER"
+    say "  when $CFG_HOST points at a new address that proves to be this machine, TURN and the forwarder take it within minutes"
+}
+
+follow_remove() {
+    local u gone=0
+    if unit_exists "$FOLLOW_TIMER"; then run_ok systemctl disable --now "$FOLLOW_TIMER"; fi
+    for u in $FOLLOW_UNITS; do
+        [ -e "$UNIT_DIR/$u" ] || continue
+        run rm -f "$UNIT_DIR/$u"
+        gone=1
+    done
+    [ "$gone" = 1 ] && run systemctl daemon-reload
+    # Its RAM stamps and the restarts it still owed: the setup's own run restarts what changed.
+    [ ! -d /run/hollow-address ] || run rm -rf /run/hollow-address
+    if getent passwd "$FOLLOW_USER" >/dev/null; then run_ok userdel "$FOLLOW_USER"; fi
+    if getent group "$FOLLOW_USER" >/dev/null; then run_ok groupdel "$FOLLOW_USER"; fi
+    return 0
 }
 
 # ---------------------------------------------------------------- certificate
@@ -1053,7 +1095,7 @@ resolver_allow() {
 
 render_forwarder_toml() {
     sed -e "s|^relay_domain = .*|relay_domain = \"$CFG_HOST\"|" \
-        -e "s|^public_ip = .*|public_ip = \"$CFG_PUBLIC_IP\"|" \
+        -e "s|^public_ip = .*|public_ip = \"$(turn_public_ip)\"|" \
         -e '/^# install.sh writes this file/d' \
         "$DEPLOY/forwarder.toml.example"
 }
@@ -1162,8 +1204,8 @@ relay_settings() {
 render_turn_env() {
     echo "# Written by install.sh. Root only."
     printf 'TURN_SECRET=%s\n' "$TURN_SECRET_VALUE"
-    printf 'PUBLIC_IP=%s\n' "$CFG_PUBLIC_IP"
-    printf 'PUBLIC_IPV6=%s\n' "$CFG_PUBLIC_IPV6"
+    printf 'PUBLIC_IP=%s\n' "$(turn_public_ip)"
+    printf 'PUBLIC_IPV6=%s\n' "$(turn_public_ipv6)"
     # The unit's sandbox refuses the capability call ip(8) makes, so coturn
     # cannot look its own address up behind NAT.
     printf 'LOCAL_IP=%s\n' "${PF_LOCAL_IP:-}"
@@ -1216,6 +1258,8 @@ LOCK_TIMER=hollow-turn-port-lock-refresh.timer
 LOCK_UNITS="hollow-turn-port-lock.service hollow-turn-port-lock-refresh.service hollow-turn-port-lock-refresh.timer"
 LOCK_DROPIN_DIR=$UNIT_DIR/hollow-coturn.service.d
 LOCK_DROPIN=$LOCK_DROPIN_DIR/hollow-port-lock.conf
+# The ports' reservation for every boot, which the lock writes (its SYSCTL_FILE).
+LOCK_SYSCTL=/etc/sysctl.d/zz-hollow-turn-ports.conf
 # coturn-start.sh's --min-port and --max-port.
 TURN_RELAY_PORTS=49152-65535
 
@@ -1223,12 +1267,14 @@ TURN_RELAY_PORTS=49152-65535
 # finds the lock and coturn disagree: the public IPv4 (this machine's own when
 # none is set), this machine's own one behind NAT, and the public IPv6.
 turn_lock_peers() {
-    local own=${PF_LOCAL_IP:-} ip
+    local own=${PF_LOCAL_IP:-} ip v6
     [ -n "$own" ] || own=$(local_ipv4)
-    ip=${CFG_PUBLIC_IP:-$own}
+    ip=$(turn_public_ip)
+    v6=$(turn_public_ipv6)
+    ip=${ip:-$own}
     printf '%s' "$ip"
     if [ -n "$own" ] && [ "$own" != "$ip" ]; then printf ' %s' "$own"; fi
-    if [ -n "${CFG_PUBLIC_IPV6:-}" ]; then printf ' %s' "$CFG_PUBLIC_IPV6"; fi
+    if [ -n "$v6" ]; then printf ' %s' "$v6"; fi
     return 0
 }
 
@@ -1279,6 +1325,31 @@ turn_lock_apply() {
     fi
     run systemctl start "$LOCK_TIMER"
     say "  TURN reaches this machine only on ports ${TURN_RELAY_PORTS/-/ to }$( [ "$CFG_FORWARDER" = yes ] && echo " and ${FWD_PORTS/:/ to }")"
+    turn_lock_move_avahi
+}
+
+# avahi-daemon (mDNS discovery, on desktop systems such as Linux Mint) opens two random UDP
+# ports when it starts. One that started before the ports were reserved can hold one among
+# TURN's, where TURN reaches it. Restarting it is harmless (it announces the machine on the
+# local network again a moment later) and puts it on a port outside them; no other
+# program is restarted, check-host names those.
+turn_lock_move_avahi() {
+    local pid line port lo hi r hit=0
+    unit_active avahi-daemon.service || return 0
+    pid=$(systemctl show -p MainPID --value avahi-daemon.service 2>/dev/null)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 0
+    while read -r line; do
+        port=$(awk '{ print $4 }' <<<"$line")
+        port=${port##*:}
+        [[ $port =~ ^[0-9]+$ ]] || continue
+        for r in "$TURN_RELAY_PORTS" $( [ "$CFG_FORWARDER" = yes ] && echo "${FWD_PORTS/:/-}"); do
+            lo=${r%-*} hi=${r#*-}
+            if ((port >= lo && port <= hi)); then hit=1; fi
+        done
+    done < <(ss -Hulnp 2>/dev/null | grep -E ",pid=$pid,fd=[0-9]+\)\)[[:space:]]*$")
+    [ "$hit" = 1 ] || return 0
+    run_ok systemctl restart avahi-daemon.service
+    [ "$DRY_RUN" = 1 ] || say "  Restarted avahi-daemon, which held a port among TURN's"
 }
 
 lock_dropin_remove() {
@@ -1289,7 +1360,7 @@ lock_dropin_remove() {
 
 lock_present() {
     local u
-    [ -e "$LOCK_BIN" ] || [ -e "$LOCK_ENV" ] || [ -e "$LOCK_DROPIN" ] && return 0
+    [ -e "$LOCK_BIN" ] || [ -e "$LOCK_ENV" ] || [ -e "$LOCK_DROPIN" ] || [ -e "$LOCK_SYSCTL" ] && return 0
     for u in $LOCK_UNITS; do [ -e "$UNIT_DIR/$u" ] && return 0; done
     return 1
 }
@@ -1309,7 +1380,7 @@ turn_lock_remove() {
     fi
     lock_dropin_remove
     for u in $LOCK_UNITS; do run rm -f "$UNIT_DIR/$u"; done
-    run rm -f "$LOCK_ENV" "$LOCK_BIN"
+    run rm -f "$LOCK_ENV" "$LOCK_BIN" "$LOCK_SYSCTL"
     run systemctl daemon-reload
 }
 
@@ -1704,6 +1775,7 @@ native_apply() {
         run_ok systemctl try-restart hollow-coturn
     fi
     conf_save
+    follow_apply
     step "Checking the relay answers"
     wait_for_relay || die "the relay did not answer on 127.0.0.1. See: journalctl -u hollow-relay -e"
     if [ "$DRY_RUN" = 0 ]; then
@@ -1723,6 +1795,7 @@ native_uninstall() {
         unit_exists "$u" && run_ok systemctl disable --now "$u"
         run rm -f "$UNIT_DIR/$u" "$UNIT_DIR/$u.service"
     done
+    follow_remove
     turn_lock_remove
     cake_remove
     run systemctl daemon-reload
