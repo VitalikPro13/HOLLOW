@@ -170,9 +170,14 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   (pointer moved from CLAUDE.md).
 - A surface that would say "offline" reads `linkDownProvider`: a relay refusal reads "Refused
   by this relay" and opens the refusal dialog, never "offline" (874767c6).
-- A chat empty state claims where a channel starts only after both the cleared and the
-  begins-later reads answered: "Older messages were cleared from this device.", "Older
-  messages aren't on this device yet.", else "This is the beginning of the channel." (AR-39).
+- A chat empty state claims where a channel starts only after the coverage read answered
+  (`channelHistoryCoverageProvider`): "Older messages were cleared from this device.", "Older
+  messages aren't on this device yet.", no line for a window or a reason this build does not
+  know, else "This is the beginning of the channel." (AR-39). The Archive's viewers and export
+  dialog read the same coverage (one `HistoryNoticeRow`; this device's copy never says older
+  messages are absent, since older rows can be listed under it); an imported archive's
+  statement is always worded as the archive's claim, never this device's knowledge
+  (`archive_history_banner.dart`).
 - Desktop's channel-topic subscribe listener microtask-defers past the server-switch
   selection batch (the channel is written BEFORE the server); subscribes ALWAYS go through
   `subscribeChannelTopics()`. Moved from CLAUDE.md (`feedback_channel_topic_subscriptions`).

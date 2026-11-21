@@ -330,6 +330,29 @@ pub fn channel_history_begins_later(server_id: String, channel_id: String) -> Re
     Ok(ms.channel_history_begins_later(&server_id, &channel_id))
 }
 
+/// Where this device's history of a channel begins, when it lacks the channel's start.
+pub struct ChannelHistoryCoverage {
+    /// The oldest message this device holds the channel from (ms); `None` when it holds
+    /// none past where it lacks history.
+    pub history_from: Option<i64>,
+    /// "cleared" or "joined_later"; the archive's `history_reason` takes the same values.
+    pub history_reason: String,
+}
+
+/// Where this device's history of a channel begins when it knows it lacks the start,
+/// `None` when it knows of no gap at the start. Only where it begins: a gap in the middle
+/// is never claimed.
+#[frb]
+pub fn channel_history_coverage(server_id: String, channel_id: String) -> Result<Option<ChannelHistoryCoverage>, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    Ok(ms.channel_history_coverage(&server_id, &channel_id)?.map(|c| ChannelHistoryCoverage {
+        history_from: c.from,
+        history_reason: c.reason.as_str().to_string(),
+    }))
+}
+
 /// A peer's still as Dart may paint it: through the image check, or nothing (AR-28).
 fn shown(bytes: Option<Vec<u8>>) -> Option<Vec<u8>> {
     crate::node::image_gate::shown(bytes)

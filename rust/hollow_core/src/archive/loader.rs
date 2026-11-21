@@ -432,6 +432,8 @@ pub(crate) fn verify_archive(zip_bytes: &[u8]) -> Result<VerifyResult, String> {
         channel_name: loaded.manifest.channel_name.clone(),
         server_name: loaded.manifest.server_name.clone(),
         channels: loaded.manifest.channels.clone(),
+        history_from: loaded.manifest.history_from,
+        history_reason: loaded.manifest.history_reason.clone(),
     })
 }
 

@@ -18,6 +18,7 @@ import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/archive/archive_message_viewer.dart'
     show archiveLoadError, jumpToArchiveDate, toggleArchiveSearch;
 import 'package:hollow/src/ui/archive/shared/archive_message_list.dart';
+import 'package:hollow/src/ui/archive/shared/archive_history_banner.dart';
 import 'package:hollow/src/ui/archive/shared/archive_sender_filter.dart';
 import 'package:hollow/src/ui/archive/shared/archive_toolbar.dart';
 import 'package:hollow/src/ui/archive/shared/archive_verification_banner.dart';
@@ -189,6 +190,8 @@ class _MobileImportedArchiveViewerRouteState
               _setSender(null);
             },
           ),
+        if (prep.historyText != null)
+          ArchiveHistoryBanner(text: prep.historyText!),
         if (searchOpen)
           ArchiveListSearchBar(
             texts: [for (final m in shown) m.$2],

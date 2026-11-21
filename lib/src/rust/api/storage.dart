@@ -93,6 +93,17 @@ Future<bool> channelHistoryBeginsLater({
   channelId: channelId,
 );
 
+/// Where this device's history of a channel begins when it knows it lacks the start,
+/// `None` when it knows of no gap at the start. Only where it begins: a gap in the middle
+/// is never claimed.
+Future<ChannelHistoryCoverage?> channelHistoryCoverage({
+  required String serverId,
+  required String channelId,
+}) => RustLib.instance.api.crateApiStorageChannelHistoryCoverage(
+  serverId: serverId,
+  channelId: channelId,
+);
+
 /// Get a profile for a specific peer (or ourselves). Returns None if no profile stored.
 Future<UserProfile?> getProfile({required String peerId}) =>
     RustLib.instance.api.crateApiStorageGetProfile(peerId: peerId);
@@ -581,6 +592,29 @@ class CallRecord {
           startedAt == other.startedAt &&
           connectedAt == other.connectedAt &&
           endedAt == other.endedAt;
+}
+
+/// Where this device's history of a channel begins, when it lacks the channel's start.
+class ChannelHistoryCoverage {
+  /// The oldest message this device holds the channel from (ms); `None` when it holds
+  /// none past where it lacks history.
+  final PlatformInt64? historyFrom;
+
+  /// "cleared" or "joined_later"; the archive's `history_reason` takes the same values.
+  final String historyReason;
+
+  const ChannelHistoryCoverage({this.historyFrom, required this.historyReason});
+
+  @override
+  int get hashCode => historyFrom.hashCode ^ historyReason.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ChannelHistoryCoverage &&
+          runtimeType == other.runtimeType &&
+          historyFrom == other.historyFrom &&
+          historyReason == other.historyReason;
 }
 
 /// What "Clear server messages" took away.

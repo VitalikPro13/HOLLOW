@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `bundle_manifest_refused`, `card_is_creators`, `check_shard_bundle`, `held_server_state`
+// These functions are ignored because they are not marked as `pub`: `bundle_manifest_refused`, `card_is_creators`, `channel_info_ffi`, `check_shard_bundle`, `held_server_state`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CheckedBundle`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`
 
@@ -90,15 +90,25 @@ class ArchiveChannelInfoFfi {
   final String channelName;
   final int messageCount;
 
+  /// As [`ArchiveVerifyResult::history_from`], per channel.
+  final PlatformInt64? historyFrom;
+  final String? historyReason;
+
   const ArchiveChannelInfoFfi({
     required this.channelId,
     required this.channelName,
     required this.messageCount,
+    this.historyFrom,
+    this.historyReason,
   });
 
   @override
   int get hashCode =>
-      channelId.hashCode ^ channelName.hashCode ^ messageCount.hashCode;
+      channelId.hashCode ^
+      channelName.hashCode ^
+      messageCount.hashCode ^
+      historyFrom.hashCode ^
+      historyReason.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -107,7 +117,9 @@ class ArchiveChannelInfoFfi {
           runtimeType == other.runtimeType &&
           channelId == other.channelId &&
           channelName == other.channelName &&
-          messageCount == other.messageCount;
+          messageCount == other.messageCount &&
+          historyFrom == other.historyFrom &&
+          historyReason == other.historyReason;
 }
 
 /// Full loaded archive data for the POV viewer.
@@ -539,6 +551,14 @@ class ArchiveVerifyResult {
   final String? serverName;
   final List<ArchiveChannelInfoFfi> channels;
 
+  /// Channel archives: where the exporting device's history began, as the archive states
+  /// it (the exporter's claim, signed with the archive). `None` with no reason = no known
+  /// gap at the start, never a claim the channel is whole.
+  final PlatformInt64? historyFrom;
+
+  /// "cleared", "joined_later", "window" or "other" (anything else the file names).
+  final String? historyReason;
+
   const ArchiveVerifyResult({
     required this.archiveType,
     required this.exporterPeerId,
@@ -555,6 +575,8 @@ class ArchiveVerifyResult {
     this.channelName,
     this.serverName,
     required this.channels,
+    this.historyFrom,
+    this.historyReason,
   });
 
   @override
@@ -573,7 +595,9 @@ class ArchiveVerifyResult {
       channelId.hashCode ^
       channelName.hashCode ^
       serverName.hashCode ^
-      channels.hashCode;
+      channels.hashCode ^
+      historyFrom.hashCode ^
+      historyReason.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -594,7 +618,9 @@ class ArchiveVerifyResult {
           channelId == other.channelId &&
           channelName == other.channelName &&
           serverName == other.serverName &&
-          channels == other.channels;
+          channels == other.channels &&
+          historyFrom == other.historyFrom &&
+          historyReason == other.historyReason;
 }
 
 /// Result of importing a `.hollow-shards` bundle.

@@ -8,6 +8,7 @@ import 'package:hollow/src/core/message_tokens.dart'
     show assetTokenRegex, emoteTokenRegex;
 import 'package:hollow/src/core/models/call_record.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
+import 'package:hollow/src/core/models/history_statement.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/relay_denial_provider.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
@@ -1280,20 +1281,25 @@ class _ChannelConversationStart extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    // Until both are read (or when one cannot be), claim nothing about where
-    // the channel starts: after a clear or a late join, other members hold more.
-    final key = (serverId, channelId);
-    final cleared = ref.watch(channelHistoryClearedProvider(key)).valueOrNull;
-    final later = ref.watch(channelHistoryBeginsLaterProvider(key)).valueOrNull;
+    // Until the coverage is read (or when it cannot be), claim nothing about
+    // where the channel starts: after a clear or a late join, other members
+    // hold more.
+    final coverage =
+        ref.watch(channelHistoryCoverageProvider((serverId, channelId)));
     return HollowEmptyState(
       glyph: isVoice ? LucideIcons.volume2 : LucideIcons.hash,
       title: isVoice ? 'Welcome to $channelName' : 'Welcome to #$channelName',
-      description: switch ((cleared, later)) {
-        (true, _) => 'Older messages were cleared from this device.',
-        (false, true) => "Older messages aren't on this device yet.",
-        (false, false) => 'This is the beginning of the channel.',
-        _ => null,
-      },
+      description: coverage.hasError || !coverage.hasValue
+          ? null
+          : switch (coverage.value?.reason) {
+              null => 'This is the beginning of the channel.',
+              HistoryReason.cleared =>
+                'Older messages were cleared from this device.',
+              HistoryReason.joinedLater =>
+                "Older messages aren't on this device yet.",
+              // No line yet: the window's copy ships with its setting.
+              HistoryReason.window || HistoryReason.other => null,
+            },
     );
   }
 }

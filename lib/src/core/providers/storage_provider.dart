@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/models/history_statement.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/services/at_rest.dart';
@@ -62,19 +63,18 @@ final atRestStatusProvider = StreamProvider.autoDispose<AtRestStatus>((ref) {
   return controller.stream;
 });
 
-/// Whether this device cleared a channel's history (server, channel).
-final channelHistoryClearedProvider =
-    FutureProvider.autoDispose.family<bool, (String, String)>(
-  (ref, key) => storage_api.channelHistoryCleared(
-      serverId: key.$1, channelId: key.$2),
-);
-
-/// Whether this device's history of a channel begins later than the channel's
-/// and the rest has not arrived yet (server, channel).
-final channelHistoryBeginsLaterProvider =
-    FutureProvider.autoDispose.family<bool, (String, String)>(
-  (ref, key) => storage_api.channelHistoryBeginsLater(
-      serverId: key.$1, channelId: key.$2),
+/// Where this device's history of a channel begins (server, channel), `null`
+/// when it knows of no gap at the start: after a clear or a late join it lacks
+/// the start, which other members still hold.
+final channelHistoryCoverageProvider =
+    FutureProvider.autoDispose.family<HistoryStatement?, (String, String)>(
+  (ref, key) async {
+    final c = await storage_api.channelHistoryCoverage(
+        serverId: key.$1, channelId: key.$2);
+    return c == null
+        ? null
+        : HistoryStatement.fromWire(c.historyFrom?.toInt(), c.historyReason);
+  },
 );
 
 /// Actions for the Storage Manager: clear cached file bytes, enforce the files
@@ -144,7 +144,7 @@ class StorageActions {
       );
     } finally {
       _refresh();
-      _ref.invalidate(channelHistoryClearedProvider);
+      _ref.invalidate(channelHistoryCoverageProvider);
       final chats = _ref.read(channelChatProvider.notifier);
       final servers = serverId == null
           ? _ref.read(serverListProvider).keys.toList()

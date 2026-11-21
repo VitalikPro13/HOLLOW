@@ -490,6 +490,36 @@ pub struct ChannelHole {
     pub from: i64,
 }
 
+/// Why this device's history of a channel begins later than the channel's. A new reason
+/// (the history window) is a new value here and in the archive's `history_reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryReason {
+    /// Our own clear: its floor is the line.
+    Cleared,
+    /// A late join or a copy of a device that cleared it: an open hole.
+    JoinedLater,
+}
+
+impl HistoryReason {
+    /// The value an archive manifest and the FFI carry.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HistoryReason::Cleared => "cleared",
+            HistoryReason::JoinedLater => "joined_later",
+        }
+    }
+}
+
+/// Where this device's history of a channel begins, for a device lacking the start. Only
+/// where it begins: a gap in the middle is not knowable and never claimed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryCoverage {
+    /// The oldest row this device vouches from (`channel_held_from`); `None` when it holds
+    /// none past its mark.
+    pub from: Option<i64>,
+    pub reason: HistoryReason,
+}
+
 /// Rows one history-clear transaction deletes, so the node's writers never wait on
 /// the whole clear.
 const CLEAR_BATCH_ROWS: i64 = 2000;
@@ -2589,6 +2619,31 @@ impl MessageStore {
             .map_err(|e| format!("WAL checkpoint failed: {e}"))
     }
 
+    /// Runs `f` inside one read transaction, so every read in it sees the same state of
+    /// the database whatever other connections commit meanwhile (WAL). Under a rollback
+    /// journal it would hold a shared lock against every writer until `f` returns. Inside
+    /// a transaction already open, `f` runs in that one.
+    pub fn in_read_snapshot<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if !self.conn.is_autocommit() {
+            return f();
+        }
+        self.conn
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(|e| format!("Failed to begin a read snapshot: {e}"))?;
+        // Ends the snapshot on every way out, an unwind included, so the connection
+        // never stays pinned to an old state.
+        struct End<'a>(&'a Connection);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                if !self.0.is_autocommit() {
+                    let _ = self.0.execute_batch("ROLLBACK");
+                }
+            }
+        }
+        let _end = End(&self.conn);
+        f()
+    }
+
     /// True while a transaction this connection began is still open, or a statement
     /// still holds a read open (a snapshot later reads would keep seeing).
     pub(crate) fn in_transaction(&self) -> bool {
@@ -4511,7 +4566,13 @@ impl MessageStore {
     /// and one whose history begins later (a late join, a return, a copy): the value
     /// names a row the page serves or the asker holds, never the clear or the hole.
     pub fn channel_held_from(&self, server_id: &str, channel_id: &str) -> Option<i64> {
-        let mark: i64 = self
+        // Unreadable: lacking everything, never vouching for what we may not hold.
+        self.try_channel_held_from(server_id, channel_id).unwrap_or(Some(i64::MAX))
+    }
+
+    /// [`Self::channel_held_from`], with a read error as an error.
+    fn try_channel_held_from(&self, server_id: &str, channel_id: &str) -> rusqlite::Result<Option<i64>> {
+        let Some(mark) = self
             .conn
             .prepare_cached(
                 "SELECT MAX(m) FROM (
@@ -4523,15 +4584,15 @@ impl MessageStore {
                      SELECT below FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2
                  )",
             )
-            .and_then(|mut s| s.query_row(params![server_id, channel_id, CLEAR_SKEW_MS], |r| r.get::<_, Option<i64>>(0)))
-            // Unreadable: lacking everything, never vouching for what we may not hold.
-            .unwrap_or(Some(i64::MAX))?;
+            .and_then(|mut s| s.query_row(params![server_id, channel_id, CLEAR_SKEW_MS], |r| r.get::<_, Option<i64>>(0)))?
+        else {
+            return Ok(None);
+        };
         let oldest: Option<i64> = self
             .conn
             .prepare_cached("SELECT MIN(timestamp) FROM channel_messages WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3")
-            .and_then(|mut s| s.query_row(params![server_id, channel_id, mark], |r| r.get(0)))
-            .unwrap_or(None);
-        Some(oldest.unwrap_or(i64::MAX))
+            .and_then(|mut s| s.query_row(params![server_id, channel_id, mark], |r| r.get(0)))?;
+        Ok(Some(oldest.unwrap_or(i64::MAX)))
     }
 
     /// Whether a channel sync ask wants a row before `held_from`: a plain `since` (an ask
@@ -4692,6 +4753,22 @@ impl MessageStore {
         self.channel_hole_open(server_id, channel_id) && self.channel_floor(server_id, channel_id).is_none()
     }
 
+    /// Where this device's history of a channel begins when it knows it lacks the start,
+    /// `None` when it knows of no gap at the start (never proof it holds the channel whole).
+    /// A read error is an error, never a reason it does not know.
+    pub fn channel_history_coverage(&self, server_id: &str, channel_id: &str) -> Result<Option<HistoryCoverage>, String> {
+        let read = |e: rusqlite::Error| format!("Failed to read where channel history begins: {e}");
+        let Some(held) = self.try_channel_held_from(server_id, channel_id).map_err(read)? else {
+            return Ok(None);
+        };
+        let reason = if self.try_channel_floor(server_id, channel_id).map_err(read)?.is_some() {
+            HistoryReason::Cleared
+        } else {
+            HistoryReason::JoinedLater
+        };
+        Ok(Some(HistoryCoverage { from: (held != i64::MAX).then_some(held), reason }))
+    }
+
     /// The senders a catch-up ask of a channel names, with their newest rows. A device
     /// that cleared the channel counts what it cleared as held, so it asks exactly as it
     /// would have without the clear; a device whose history begins later names only the
@@ -4769,10 +4846,14 @@ impl MessageStore {
 
     /// Where this device cleared a channel's history, if it did.
     pub fn channel_floor(&self, server_id: &str, channel_id: &str) -> Option<i64> {
+        self.try_channel_floor(server_id, channel_id).unwrap_or(None)
+    }
+
+    /// [`Self::channel_floor`], with a read error as an error.
+    fn try_channel_floor(&self, server_id: &str, channel_id: &str) -> rusqlite::Result<Option<i64>> {
         self.conn
             .prepare_cached("SELECT floor_ts FROM channel_floors WHERE server_id = ?1 AND channel_id = ?2")
-            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)))
-            .ok()
+            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)).optional())
     }
 
     /// Latest timestamp of the LOCAL user's own channel messages (`is_mine = 1`, so it
@@ -14604,5 +14685,74 @@ mod tests_t3_local_paging {
         let first = vm_ops(&s, || assert_eq!(s.load_channel_messages("srv", "ch", 100).unwrap().len(), 100));
         assert!(first < top * 2 && top < first * 2, "a page costs {top} ops, the first load {first}");
         hollow_log!("[t3] local page of 100 at 100k rows: top {top} ops, bottom {bottom} ops, first load {first} ops");
+    }
+}
+
+// t6-archive-honesty
+#[cfg(test)]
+mod t6_history_coverage {
+    use super::*;
+
+    const KEY: &str = "abababababababababababababababababababababababababababababababab";
+    const T: i64 = 100 * CLEAR_SKEW_MS;
+
+    fn store(tmp: &std::path::Path, name: &str) -> MessageStore {
+        MessageStore::open(tmp.join(name).to_str().unwrap(), KEY).unwrap()
+    }
+
+    fn post(store: &MessageStore, ch: &str, mid: &str, ts: i64) {
+        store.insert_channel_message("srv", ch, "alice", mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, RowV4::NONE).unwrap();
+    }
+
+    /// A channel held whole states nothing; a clear names its floor's first row after it, a
+    /// late join the oldest row it vouches from, and a mark holding nothing past it no date.
+    #[test]
+    fn t6_coverage_says_where_history_begins_and_why() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let whole = store(tmp.path(), "whole.db");
+        post(&whole, "ch", "m1", T);
+        assert_eq!(whole.channel_history_coverage("srv", "ch").unwrap(), None, "a whole channel claimed a later start");
+
+        let cleared = store(tmp.path(), "cleared.db");
+        post(&cleared, "ch", "m1", T);
+        cleared.clear_channel_history(T + 1_000).unwrap();
+        assert_eq!(
+            cleared.channel_history_coverage("srv", "ch").unwrap(),
+            Some(HistoryCoverage { from: None, reason: HistoryReason::Cleared }),
+            "a clear holding nothing after it names no date"
+        );
+        post(&cleared, "ch", "m2", T + 50_000);
+        assert_eq!(
+            cleared.channel_history_coverage("srv", "ch").unwrap(),
+            Some(HistoryCoverage { from: Some(T + 50_000), reason: HistoryReason::Cleared })
+        );
+
+        let late = store(tmp.path(), "late.db");
+        late.note_held_page("srv", "ch", T + 5_000, false, &[T + 7_000, T + 6_000], false, T + 20_000).unwrap();
+        post(&late, "ch", "m6", T + 6_000);
+        post(&late, "ch", "m7", T + 7_000);
+        assert_eq!(
+            late.channel_history_coverage("srv", "ch").unwrap(),
+            Some(HistoryCoverage { from: Some(T + 6_000), reason: HistoryReason::JoinedLater })
+        );
+        assert_eq!(late.channel_history_coverage("srv", "other").unwrap(), None, "another channel took the hole");
+        late.close_channel_hole("srv", "ch").unwrap();
+        assert_eq!(late.channel_history_coverage("srv", "ch").unwrap(), None, "a filled hole still claimed a later start");
+    }
+
+    /// A read that fails is an error, never a reason: an unreadable floor once read as a
+    /// late join, an unreadable hole table as lacking everything, and the export signed it.
+    #[test]
+    fn t6_coverage_fails_on_a_read_error() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let floor = store(tmp.path(), "floor.db");
+        post(&floor, "ch", "m1", T);
+        floor.conn.execute("INSERT INTO channel_floors (server_id, channel_id, floor_ts) VALUES ('srv', 'ch', 'not a time')", []).unwrap();
+        assert!(floor.channel_history_coverage("srv", "ch").is_err(), "an unreadable floor gave a reason");
+
+        let holes = store(tmp.path(), "holes.db");
+        post(&holes, "ch", "m1", T);
+        holes.conn.execute_batch("DROP TABLE channel_sync_holes").unwrap();
+        assert!(holes.channel_history_coverage("srv", "ch").is_err(), "an unreadable mark gave a reason");
     }
 }

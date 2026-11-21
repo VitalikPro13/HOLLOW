@@ -15,25 +15,25 @@ import '../helpers/test_app.dart';
 class _Api implements RustLibApi {
   final cleared = <String>{};
   final later = <String>{};
+  final reasons = <String, String>{};
   Object? readError;
-  Object? laterError;
 
   @override
-  Future<bool> crateApiStorageChannelHistoryBeginsLater({
-    required String serverId,
-    required String channelId,
-  }) async {
-    if (laterError != null) throw laterError!;
-    return later.contains('$serverId/$channelId');
-  }
-
-  @override
-  Future<bool> crateApiStorageChannelHistoryCleared({
+  Future<storage_api.ChannelHistoryCoverage?>
+      crateApiStorageChannelHistoryCoverage({
     required String serverId,
     required String channelId,
   }) async {
     if (readError != null) throw readError!;
-    return cleared.contains('$serverId/$channelId');
+    final key = '$serverId/$channelId';
+    final reason = cleared.contains(key)
+        ? 'cleared'
+        : later.contains(key)
+            ? 'joined_later'
+            : reasons[key];
+    return reason == null
+        ? null
+        : storage_api.ChannelHistoryCoverage(historyReason: reason);
   }
 
   @override
@@ -84,8 +84,8 @@ void main() {
   setUp(() {
     _api.cleared.clear();
     _api.later.clear();
+    _api.reasons.clear();
     _api.readError = null;
-    _api.laterError = null;
   });
 
   testWidgets('a channel never cleared here starts here', (tester) async {
@@ -124,21 +124,21 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('a clear outranks a late start', (tester) async {
-    _api.cleared.add('srv/general');
-    _api.later.add('srv/general');
-    await _pump(tester);
-    expect(find.text(_clearedLine), findsOneWidget);
-    expect(find.text(_laterLine), findsNothing);
-  });
-
-  testWidgets('a late-start read that fails claims nothing about the start',
+  testWidgets('a history window claims nothing until its line ships',
       (tester) async {
-    _api.laterError = 'Message store is not open';
+    _api.reasons['srv/general'] = 'window';
     await _pump(tester);
     expect(find.text('Welcome to #general'), findsOneWidget);
     expect(find.text(_beginning), findsNothing);
+    expect(find.text(_clearedLine), findsNothing);
     expect(find.text(_laterLine), findsNothing);
+  });
+
+  testWidgets('a reason this build does not know claims nothing about the start',
+      (tester) async {
+    _api.reasons['srv/general'] = 'something_newer';
+    await _pump(tester);
+    expect(find.text(_beginning), findsNothing);
   });
 
   testWidgets('a read that fails claims nothing about the start',

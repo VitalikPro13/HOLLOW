@@ -10,6 +10,8 @@ import 'package:hollow/src/core/providers/archive_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
+import 'package:hollow/src/core/providers/storage_provider.dart'
+    show channelHistoryCoverageProvider;
 import 'package:hollow/src/core/reduce_motion.dart';
 import 'package:hollow/src/core/time_labels.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
@@ -17,6 +19,7 @@ import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/ui/archive/archive_message_viewer.dart'
     show archiveLoadError, jumpToArchiveDate, toggleArchiveSearch;
 import 'package:hollow/src/ui/archive/shared/archive_message_list.dart';
+import 'package:hollow/src/ui/archive/shared/archive_history_banner.dart';
 import 'package:hollow/src/ui/archive/shared/archive_sender_filter.dart';
 import 'package:hollow/src/ui/archive/shared/archive_toolbar.dart';
 import 'package:hollow/src/ui/components/hollow_avatar.dart';
@@ -191,6 +194,9 @@ class _MobileArchiveViewerRouteState
     final messagesAsync = ref.watch(archiveChannelMessagesProvider(key));
     final filterSender = ref.watch(archiveFilterSenderProvider);
     final searchOpen = ref.watch(archiveMessageSearchOpenProvider);
+    final coverage = ref
+        .watch(channelHistoryCoverageProvider((serverId, channelId)))
+        .valueOrNull;
 
     var channelName = channelId;
     var serverName = serverId;
@@ -250,6 +256,8 @@ class _MobileArchiveViewerRouteState
             messageCount: allMessages.length,
           ),
         ),
+        if (coverage != null)
+          ArchiveHistoryBanner(text: localHistoryText(coverage)),
         if (searchOpen)
           ArchiveListSearchBar(
             texts: [for (final m in filtered) m.text],

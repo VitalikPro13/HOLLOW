@@ -37,6 +37,58 @@ pub(crate) struct ArchiveChannelInfo {
     pub channel_id: String,
     pub channel_name: String,
     pub message_count: u32,
+    /// Where the exporting device's history of this channel began, when it knew it lacked
+    /// the start (see [`ArchiveManifest::history_from`]).
+    #[serde(default, deserialize_with = "lenient_history_from", skip_serializing_if = "Option::is_none")]
+    pub history_from: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_history_reason", skip_serializing_if = "Option::is_none")]
+    pub history_reason: Option<String>,
+}
+
+/// The reasons a viewer names; any other a manifest carries shows as [`OTHER_HISTORY_REASON`].
+const SHOWN_HISTORY_REASONS: [&str; 3] = ["cleared", "joined_later", "window"];
+pub(crate) const OTHER_HISTORY_REASON: &str = "other";
+/// Dart's `DateTime` range in milliseconds: a date past it would throw in the viewer.
+const MAX_SHOWN_HISTORY_MS: i64 = 8_640_000_000_000_000;
+/// How far past its own export time a statement's date may sit (a clock a little ahead).
+const HISTORY_PAST_EXPORT_MS: i64 = 24 * 60 * 60 * 1000;
+/// What a `history_from` / `history_reason` this build cannot read loads as: never written,
+/// and shown as reason "other" with no date. Absent would read as no statement.
+const UNREADABLE_HISTORY_FROM: i64 = i64::MIN;
+const UNREADABLE_HISTORY_REASON: &str = "\u{0}unreadable";
+
+/// An archive is evidence, so a statement field this build cannot read (a float, a
+/// string, a number past i64) loads as unreadable rather than refusing the whole archive;
+/// the signature still covers the raw bytes.
+fn lenient_history_from<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    Ok(Option::<serde_json::Value>::deserialize(d)?.map(|v| v.as_i64().unwrap_or(UNREADABLE_HISTORY_FROM)))
+}
+
+/// As [`lenient_history_from`], for the reason.
+fn lenient_history_reason<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<serde_json::Value>::deserialize(d)?.map(|v| match v {
+        serde_json::Value::String(r) => r,
+        _ => UNREADABLE_HISTORY_REASON.to_string(),
+    }))
+}
+
+/// A history statement from an archive (someone else's file) as Dart may show it: a reason
+/// from the allowlist or "other", a date only inside the range Dart can format and no later
+/// than a day past the archive's own export time. A field the loader could not read shows
+/// as "other" with no date. `None` when the archive states nothing.
+pub(crate) fn shown_history(from: Option<i64>, reason: Option<&str>, export_timestamp: i64) -> (Option<i64>, Option<String>) {
+    if from.is_none() && reason.is_none() {
+        return (None, None);
+    }
+    if from == Some(UNREADABLE_HISTORY_FROM) || reason == Some(UNREADABLE_HISTORY_REASON) {
+        return (None, Some(OTHER_HISTORY_REASON.to_string()));
+    }
+    let reason = reason
+        .filter(|r| SHOWN_HISTORY_REASONS.contains(r))
+        .unwrap_or(OTHER_HISTORY_REASON);
+    let latest = MAX_SHOWN_HISTORY_MS.min(export_timestamp.saturating_add(HISTORY_PAST_EXPORT_MS));
+    let from = from.filter(|ms| (1..=latest).contains(ms));
+    (from, Some(reason.to_string()))
 }
 
 /// File attachment inclusion mode.
@@ -94,6 +146,16 @@ pub(crate) struct ArchiveManifest {
     pub channels: Vec<ArchiveChannelInfo>,
     /// All unique sender peer_ids in the conversation.
     pub participants: Vec<String>,
+    /// Channel archives: the oldest row the exporting device vouched from when it knew it
+    /// lacked the channel's start (`channel_held_from`); server archives state it per
+    /// channel. Only where history began, never a gap; signed with the manifest. Absent =
+    /// no known gap at the start, never proof the channel was held whole (a 0.14 archive
+    /// states nothing either).
+    #[serde(default, deserialize_with = "lenient_history_from", skip_serializing_if = "Option::is_none")]
+    pub history_from: Option<i64>,
+    /// Why it began later: "cleared", "joined_later" (and "window" from T4).
+    #[serde(default, deserialize_with = "lenient_history_reason", skip_serializing_if = "Option::is_none")]
+    pub history_reason: Option<String>,
 }
 
 /// A single message (`messages/{message_id}.json`).
@@ -276,4 +338,6 @@ pub(crate) struct VerifyResult {
     // Server (multi-channel)
     pub server_name: Option<String>,
     pub channels: Vec<ArchiveChannelInfo>,
+    pub history_from: Option<i64>,
+    pub history_reason: Option<String>,
 }
