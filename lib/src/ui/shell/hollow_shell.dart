@@ -170,6 +170,7 @@ import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/wallpaper_backdrop.dart';
 
 const _kDesktopBreakpoint = 1024.0;
+const _kDefaultProfileNoteKey = 'default_profile_note_shown';
 const _kTabletBreakpoint = 600.0;
 
 /// Main application shell.
@@ -677,6 +678,9 @@ class _HollowShellState extends ConsumerState<HollowShell>
     final done = Completer<void>();
     _startOffers = done.future;
     try {
+      // First: the offers below concern the identity this copy runs on, and the
+      // person may want the other one.
+      await _noteDefaultProfileLeftBehind();
       await _askTermsAgreement();
       await _offerPhraseUpgrade();
       await _offerProtection();
@@ -686,6 +690,30 @@ class _HollowShellState extends ConsumerState<HollowShell>
     } finally {
       done.complete();
     }
+  }
+
+  /// #155: this copy runs on the folder beside the app while the person's earlier
+  /// identity sits in the Default profile. Said once per profile, never above the
+  /// app lock's cover.
+  Future<void> _noteDefaultProfileLeftBehind() async {
+    await _untilUnlocked();
+    final defaultRoot = defaultProfileLeftBehind();
+    if (!mounted || defaultRoot == null) return;
+    final shown = await storage_api
+        .loadSetting(key: _kDefaultProfileNoteKey)
+        .catchError((_) => null);
+    if (shown != null || !mounted) return;
+    await storage_api
+        .saveSetting(key: _kDefaultProfileNoteKey, value: '1')
+        .catchError((_) {});
+    if (!mounted) return;
+    network_api
+        .logFromDart(message: '[PORTABLE] the Default profile holds another identity; told the person once')
+        .catchError((_) {});
+    await showHollowDialog<void>(
+      context: context,
+      builder: (_) => DefaultProfileNoteDialog(defaultRoot: defaultRoot),
+    );
   }
 
   /// An identity made before Welcome asked for the Terms agrees once, never
