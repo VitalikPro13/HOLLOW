@@ -3,6 +3,7 @@ pub(crate) mod assets;
 pub(crate) mod at_rest;
 pub(crate) mod at_rest_server;
 pub(crate) mod authority_view;
+pub(crate) mod blob;
 pub(crate) mod blocklist;
 pub(crate) mod call_book;
 pub(crate) mod conference;

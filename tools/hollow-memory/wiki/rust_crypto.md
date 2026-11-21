@@ -782,6 +782,7 @@ On startup, `MlsManager::load_from(store, group_keys)` restores the rows (laid o
 | DM encryption | 1:1 DMs | Olm Double Ratchet (Curve25519) | PreKey bundle (identity + OTK) | vodozemac |
 | Server encryption | Server channels | MLS (X25519 + AES-128-GCM) | KeyPackage + Welcome | OpenMLS 0.9 |
 | Voice/video encryption | Media streams | SFrame (AES-128-GCM) | Derived from MLS epoch secret | Custom (export_secret) |
+| Storage-node blobs (0.16) | Files on storage nodes | AES-256-GCM, 1 MiB chunks, key-committed index | Fresh key per file, carried in the MLS/Olm FileHeader | aes-gcm (`node/blob.rs`) |
 
 ### Key Security Properties
 
@@ -798,6 +799,8 @@ On startup, `MlsManager::load_from(store, group_keys)` restores the rows (laid o
 - `merge_pending_commit` MUST be called by the committer after broadcasting any add/remove commit. Without it, the committer's group state is inconsistent.
 - `remove_group` MUST delete from OpenMLS provider storage (not just the HashMap) to avoid `GroupAlreadyExists` on re-join.
 - All MLS encrypted messages in a server room are broadcast to ALL members — targeted messages still encrypt for the whole group to keep ratchets in sync, with a `target` field for selective processing.
+- **Storage-node blobs (`node/blob.rs`, hollow-blob1, track S1):** AES-GCM is not key-committing, so the `.idx` object starts with `SHA-256("hollow-blob-commit1" || key || prefix || stored_len)` and the blob id hashes the whole index: the signed pin then fixes the one key that opens the blob (a two-key ciphertext vector in `tests/blob_vectors.json` proves the hole and the refusal). Readers check index shape, id, size, commitment in that order (the node's faults before the BlobRef's, `BlobError::fault()`), then each chunk's hash BEFORE GCM. Senders pad with Padme (`padded_len`, zero bytes, checked); readers take only the padded or the exact length. The only production way to seal under an existing key is `BlobOpener::reseal`, which checks each chunk against the pinned index before the sink sees it. Vectors come from an independent Python script and are shared with hollow-blobd; regenerate both sides together.
+- The `zeroize` features of aes-gcm, aes, ghash and polyval are on (Cargo.toml), so every AES-GCM cipher in the crate wipes its round keys on drop; polyval's aarch64 PMULL backend still keeps H (upstream TODO).
 - CryptoStore persistence is fire-and-forget — if the blocking thread crashes, crypto state is lost on restart but the in-memory OlmManager continues functioning.
 
 ---

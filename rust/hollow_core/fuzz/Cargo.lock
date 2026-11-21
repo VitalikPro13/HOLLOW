@@ -46,6 +46,7 @@ dependencies = [
  "cfg-if",
  "cipher 0.4.4",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -72,6 +73,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1625,6 +1627,7 @@ checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
 dependencies = [
  "opaque-debug",
  "polyval",
+ "zeroize",
 ]
 
 [[package]]
@@ -1836,6 +1839,7 @@ dependencies = [
 name = "hollow_core"
 version = "0.1.0"
 dependencies = [
+ "aes 0.8.4",
  "aes-gcm",
  "argon2",
  "base64 0.22.1",
@@ -1850,6 +1854,7 @@ dependencies = [
  "flutter_rust_bridge",
  "futures-util",
  "getrandom 0.3.4",
+ "ghash",
  "hex",
  "hkdf 0.12.4",
  "hmac 0.12.1",
@@ -1865,6 +1870,7 @@ dependencies = [
  "openmls_rust_crypto",
  "openmls_traits",
  "p256",
+ "polyval",
  "reed-solomon-erasure",
  "reqwest",
  "rusqlite",
@@ -3561,6 +3567,7 @@ dependencies = [
  "cpufeatures 0.2.17",
  "opaque-debug",
  "universal-hash 0.5.1",
+ "zeroize",
 ]
 
 [[package]]
