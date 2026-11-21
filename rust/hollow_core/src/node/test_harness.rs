@@ -28181,7 +28181,13 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // (six spawn staggers, three advert windows) (26.55 s; scan 1275.7 s).
     // 2026-11-20: e15-sec242's three harness tests share one trio helper: one spawn
     // stagger and one advert window (2.2 s); e15-sec241 adds none (scan 1277.9 s).
-    const BUDGET_MS: u64 = 1_277_900;
+    // 2026-11-21: e16-s3's storage node offer tests add three absence proofs, offers a
+    // device must never hold (nobody granted, a friend not picked, a friend device that
+    // only waited seven days) (3.3 s; scan 1281.2 s).
+    // 2026-11-21: e16-s3's fix round adopts the review's echo test, one absence (our own
+    // device that only waited never gets the offer, 1.5 s); its push-fetch start test
+    // waits on events only (1281.2 + 1.5 = 1282.7 s).
+    const BUDGET_MS: u64 = 1_282_700;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -73173,4 +73179,374 @@ async fn sec242_a_drained_dm_takes_later_synced_changes() {
         assert!(wait_until(15, async || b.store().get_dm_message_hidden_at(m).is_some()).await, "{arm}: the author's deletion lands on the drained row");
     }
     drop((a, b, c));
+}
+
+// e16-s3: storage node offers between friends (design V2 B)
+
+/// D3: our node reaches only the friends we picked, only inside Olm; the friend's
+/// accept reaches us and our sibling, which also learns our settings and offers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s3_offer_reaches_only_granted_friends_over_olm_and_the_accept_returns() {
+    use super::node_offer::OwnBody;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    const O_MASTER: u8 = 201;
+    const O1_DEV: u8 = 202;
+    const O2_DEV: u8 = 203;
+    const B_MASTER: u8 = 204;
+    const B_DEV: u8 = 205;
+    const C_MASTER: u8 = 206;
+    const C_DEV: u8 = 207;
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+    let c_master = NativeKeypair::from_secret_bytes(&seed_bytes(C_MASTER)).peer_id();
+
+    let o1 = spawn_node_full(&relay, O_MASTER, O1_DEV, &[&b_master, &c_master], Some(&[O1_DEV, O2_DEV])).await;
+    let o2 = spawn_node_full(&relay, O_MASTER, O2_DEV, &[&b_master, &c_master], Some(&[O1_DEV, O2_DEV])).await;
+    let b = spawn_node_with_friends(&relay, B_MASTER, B_DEV, &[&o_master]).await;
+    let c = spawn_node_with_friends(&relay, C_MASTER, C_DEV, &[&o_master]).await;
+    expect_siblings_ready(&relay, &o1, &o2, 20).await;
+    expect_dm_pair_ready(&relay, &o1, &b, 20).await;
+    expect_dm_pair_ready(&relay, &o1, &c, 20).await;
+    for (who, master, dev) in [(&b, &o_master, &o1.device_id), (&c, &o_master, &o1.device_id), (&o1, &b_master, &b.device_id)] {
+        assert!(
+            wait_until(20, async || who.known_devices(master).contains(dev)).await,
+            "rosters must be known first",
+        );
+    }
+
+    let canary_host = "canary-s3-node.example.com";
+    let set = |body: OwnBody| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (NodeCommand::NodeOwnSet { body, reply: tx }, rx)
+    };
+    let (cmd, rx) = set(OwnBody::Node { endpoint: format!("https://{canary_host}/"), key: "ab".repeat(32), removed: false });
+    o1.cmd_tx.send(cmd).await.unwrap();
+    assert_eq!(rx.await.unwrap(), Ok(()));
+    sleep_ms(1000).await; // absence: no offer while nobody is granted
+    assert!(b.store().node_in_get(&o_master).is_none(), "a node alone offers nobody");
+
+    let (cmd, rx) = set(OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()] });
+    o1.cmd_tx.send(cmd).await.unwrap();
+    assert_eq!(rx.await.unwrap(), Ok(()));
+    let offered = wait_until(20, async || {
+        b.store().node_in_get(&o_master).and_then(|r| r.offer()).and_then(|o| o.node).is_some()
+    })
+    .await;
+    assert!(offered, "B, picked, holds the offer");
+    sleep_ms(800).await; // absence: C's copy would have landed with B's
+    assert!(c.store().node_in_get(&o_master).is_none(), "C was not picked and holds nothing");
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    b.cmd_tx.send(NodeCommand::NodeOfferAnswer { owner: o_master.clone(), accept: true, reply: tx }).await.unwrap();
+    assert_eq!(rx.await.unwrap(), Ok(()));
+    for owner_dev in [&o1, &o2] {
+        let accepted = wait_until(20, async || {
+            owner_dev.store().node_out_get(&b_master).and_then(|r| r.choice()).is_some_and(|c| c.accept)
+        })
+        .await;
+        assert!(accepted, "the accept reaches {}", owner_dev.device_id);
+    }
+    assert!(
+        super::node_offer::own_node(&o2.store(), &o_master).is_some_and(|n| n.endpoint.contains(canary_host)),
+        "our sibling learns our node",
+    );
+
+    let tap = relay.wiretap();
+    assert_eq!(tap.lane_leaks(), Vec::<String>::new(), "an Olm-only message reached the relay in the clear");
+    assert_eq!(tap.readable(canary_host), Vec::<String>::new(), "the relay read the node address");
+}
+
+/// B13: a kind this build does not know, inside Olm, is dropped after the decrypt and the
+/// session lives on: the next DM lands with no re-key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s3_an_unknown_carried_kind_is_dropped_and_the_session_lives() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(211)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(213)).peer_id();
+    let a = spawn_node_with_friends(&relay, 211, 212, &[&b_master]).await;
+    let b = spawn_node_with_friends(&relay, 213, 214, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 20).await;
+    a.cmd_tx
+        .send(NodeCommand::SendMessage { peer_id: b_master.clone(), text: "first".into(), message_id: "s3-u1".into(), reply_to_mid: None, link_preview: None })
+        .await
+        .unwrap();
+    assert!(wait_until(20, async || b.dm_thread(&a_master).len() == 1).await, "the session is up");
+    let future = serde_json::json!({ "t": "carried", "at_ms": super::frame_auth::now_ms(), "msg": { "type": "node_offer_v9", "x": 1 } });
+    a.cmd_tx.send(NodeCommand::TestEnvelopeJson { device: b.device_id.clone(), json: future.to_string() }).await.unwrap();
+    a.cmd_tx
+        .send(NodeCommand::SendMessage { peer_id: b_master.clone(), text: "after".into(), message_id: "s3-u2".into(), reply_to_mid: None, link_preview: None })
+        .await
+        .unwrap();
+    assert!(wait_until(20, async || b.dm_thread(&a_master).len() == 2).await, "the DM after the unknown kind lands");
+}
+
+/// Lead decision on N4: the node address reaches only friend devices the roster's
+/// authority counts. A restored backup of the friend that matured by the seven-day wait
+/// is a member at the owner and knows the owner, yet never receives the offer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s3_an_offer_skips_a_friend_device_admitted_only_by_waiting() {
+    use super::node_offer::OwnBody;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O_MASTER: u8 = 215;
+    const O_DEV: u8 = 216;
+    const F_MASTER: u8 = 217;
+    const F1_DEV: u8 = 218;
+    const FT_DEV: u8 = 219;
+    let o_master = tag_kp(O_MASTER).peer_id();
+    let f_master = tag_kp(F_MASTER).peer_id();
+    let ft_dev = tag_kp(FT_DEV).peer_id();
+    let now = super::roster_book::now_ms();
+
+    let f1 = spawn_node_seeded(&relay, F_MASTER, F1_DEV, &[&o_master], Some(protected_roster(F_MASTER, &[F1_DEV], now - 60_000))).await;
+    let o = spawn_node_with_friends(&relay, O_MASTER, O_DEV, &[&f_master]).await;
+    expect_dm_pair_ready(&relay, &o, &f1, 20).await;
+    assert!(wait_until(20, async || o.known_devices(&f_master) == vec![f1.device_id.clone()]).await, "O holds F's roster first");
+    let restored = super::roster_book::load(&f1.store(), &f_master).expect("F's roster");
+    let ft = spawn_node_seeded(&relay, F_MASTER, FT_DEV, &[&o_master], Some(restored)).await;
+    assert!(
+        wait_until(20, async || pending_seen(&o.store(), &f_master).contains_key(&ft_dev)).await,
+        "O starts its clock on the restored device's request",
+    );
+    for n in [&o, &f1, &ft] {
+        backdate_pending(&n.store(), &f_master, &ft_dev, now - EIGHT_DAYS_MS);
+    }
+    f1.cmd_tx
+        .send(NodeCommand::UpdateProfile {
+            display_name: "Friend".to_string(),
+            status: "seven days on".to_string(),
+            about_me: String::new(),
+            avatar_bytes: None,
+            banner_bytes: None,
+            twitch_username: String::new(),
+            showcase_board: None,
+            showcase_assets: None,
+            avatar_frame: None,
+            avatar_anim: None,
+            banner_anim: None,
+            support_creds: None,
+            name_color: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(20, async || o.store().device_links_for(&f_master).unwrap_or_default().contains(&ft_dev)).await,
+        "control: O's fold now places the restored device",
+    );
+    // A backup restored from F1 holds what F1 held: O's roster too, so it would take an offer.
+    let o_roster = super::roster_book::load(&o.store(), &o_master).expect("O's roster");
+    super::roster_book::merge_for_test(&ft.store(), &o_roster, &f_master, &ft_dev);
+    assert!(super::node_offer::counted_for(&ft.store(), &o_master, &o.device_id), "control: it would take O's offer");
+
+    for body in [
+        OwnBody::Node { endpoint: "https://wait-s3-node.example.com/".into(), key: "cd".repeat(32), removed: false },
+        OwnBody::Grants { mode: "all".into(), picks: Vec::new() },
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        o.cmd_tx.send(NodeCommand::NodeOwnSet { body, reply: tx }).await.unwrap();
+        assert_eq!(rx.await.unwrap(), Ok(()));
+    }
+    assert!(
+        wait_until(20, async || f1.store().node_in_get(&o_master).and_then(|r| r.offer()).and_then(|x| x.node).is_some()).await,
+        "the counted device holds the offer",
+    );
+    sleep_ms(1500).await; // absence: FT's copy would have landed with F1's
+    assert!(ft.store().node_in_get(&o_master).is_none(), "the device that only waited never got the address");
+    drop((o, f1, ft));
+}
+
+/// F1: a friend's accept that wakes the owner's phone is read by the push fetch, which
+/// takes this room's buffer from the relay once: the fetch keeps it, so the owner sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s3_push_fetch_keeps_a_friends_choice_for_the_owner() {
+    use super::node_offer::OwnBody;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    const O_MASTER: u8 = 222;
+    const O_DEV: u8 = 223;
+    const B_MASTER: u8 = 224;
+    const B_DEV: u8 = 225;
+    let o_master = tag_kp(O_MASTER).peer_id();
+    let b_master = tag_kp(B_MASTER).peer_id();
+    relay.set_recording(&tag_kp(B_DEV).peer_id(), true);
+    let o = spawn_node_with_friends(&relay, O_MASTER, O_DEV, &[&b_master]).await;
+    let b = spawn_node_with_friends(&relay, B_MASTER, B_DEV, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &b, 20).await;
+    assert!(wait_until(20, async || b.known_devices(&o_master).contains(&o.device_id)).await);
+    assert!(wait_until(20, async || o.known_devices(&b_master).contains(&b.device_id)).await);
+    for body in [
+        OwnBody::Node { endpoint: "https://fetch-s3-node.example.com/".into(), key: "ef".repeat(32), removed: false },
+        OwnBody::Grants { mode: "all".into(), picks: Vec::new() },
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        o.cmd_tx.send(NodeCommand::NodeOwnSet { body, reply: tx }).await.unwrap();
+        assert_eq!(rx.await.unwrap(), Ok(()));
+    }
+    assert!(wait_until(20, async || b.store().node_in_get(&o_master).and_then(|r| r.offer()).is_some()).await, "B holds the offer");
+
+    // The owner's phone sleeps: what B sends it waits at the relay for the fetch.
+    relay.hold_direct(&b.device_id, &o.device_id);
+    let since = olm_frames_for(&relay, &b.device_id, &o).len();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    b.cmd_tx.send(NodeCommand::NodeOfferAnswer { owner: o_master.clone(), accept: true, reply: tx }).await.unwrap();
+    assert_eq!(rx.await.unwrap(), Ok(()));
+    assert!(wait_until(10, async || olm_frames_for(&relay, &b.device_id, &o).len() > since).await, "the accept went out");
+    let choice = |n: &TestNode| n.store().node_out_get(&b_master).and_then(|r| r.choice());
+    assert!(choice(&o).is_none(), "control: the app never saw the held accept");
+    let mut fetch = push_fetch_of(&o);
+    push_fetch_reads(&relay, &b, &o, &mut fetch, since).await;
+    assert!(choice(&o).is_some_and(|c| c.accept), "the push fetch kept the accept");
+    drop(fetch);
+    relay.discard_held_kind(&b.device_id, &o.device_id, "encrypted");
+    drop((o, b));
+}
+
+// e16-s3 hostile review (adopted)
+
+/// N03: our own echo of a node offer (fan_out_dm_envelope's sibling leg) reaches only
+/// own devices our roster's authority counts. A restored backup of OURS that matured by
+/// the seven-day wait gets ordinary DM echoes (control) but never the offer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s3r_an_offer_echo_skips_an_own_device_admitted_only_by_waiting() {
+    use super::node_offer::OwnBody;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O_MASTER: u8 = 231;
+    const O1_DEV: u8 = 232;
+    const OT_DEV: u8 = 233;
+    const F_MASTER: u8 = 234;
+    const F_DEV: u8 = 235;
+    let o_master = tag_kp(O_MASTER).peer_id();
+    let f_master = tag_kp(F_MASTER).peer_id();
+    let ot_dev = tag_kp(OT_DEV).peer_id();
+    let now = super::roster_book::now_ms();
+
+    let o1 = spawn_node_seeded(&relay, O_MASTER, O1_DEV, &[&f_master], Some(protected_roster(O_MASTER, &[O1_DEV], now - 60_000))).await;
+    let f = spawn_node_with_friends(&relay, F_MASTER, F_DEV, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o1, &f, 20).await;
+    assert!(wait_until(20, async || f.known_devices(&o_master).contains(&o1.device_id)).await, "F holds O's roster first");
+    let restored = super::roster_book::load(&o1.store(), &o_master).expect("O's roster");
+    let ot = spawn_node_seeded(&relay, O_MASTER, OT_DEV, &[&f_master], Some(restored.clone())).await;
+    assert!(
+        wait_until(20, async || pending_seen(&o1.store(), &o_master).contains_key(&ot_dev)).await,
+        "O1 starts its clock on the restored device's request",
+    );
+    for n in [&o1, &f, &ot] {
+        backdate_pending(&n.store(), &o_master, &ot_dev, now - EIGHT_DAYS_MS);
+    }
+    // O1 folds its own roster again on its own (backdated) clock: the matured device is ours.
+    let held = super::roster_book::load(&o1.store(), &o_master).expect("O1's roster");
+    super::roster_book::merge_for_test(&o1.store(), &held, &o_master, &o1.device_id);
+    assert!(
+        wait_until(20, async || o1.store().device_links_for(&o_master).unwrap_or_default().contains(&ot_dev)).await,
+        "control: O1's fold places the restored device",
+    );
+    assert!(
+        !super::node_offer::counted_for(&o1.store(), &o_master, &ot_dev),
+        "control: authority() does not count it",
+    );
+
+    // Control: an ordinary DM from O1 to F echoes to the matured device.
+    o1.cmd_tx
+        .send(NodeCommand::SendMessage { peer_id: f_master.clone(), text: "echo control".into(), message_id: "s3r-e1".into(), reply_to_mid: None, link_preview: None })
+        .await
+        .unwrap();
+    assert!(wait_until(20, async || f.dm_thread(&o_master).iter().any(|b| b.text == "echo control")).await, "F gets the DM");
+    let echoed = wait_until(20, async || ot.dm_thread(&f_master).iter().any(|b| b.text == "echo control")).await;
+    assert!(echoed, "control: the matured own device gets ordinary DM echoes");
+
+    for body in [
+        OwnBody::Node { endpoint: "https://echo-s3r-node.example.com/".into(), key: "c3".repeat(32), removed: false },
+        OwnBody::Grants { mode: "all".into(), picks: Vec::new() },
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        o1.cmd_tx.send(NodeCommand::NodeOwnSet { body, reply: tx }).await.unwrap();
+        assert_eq!(rx.await.unwrap(), Ok(()));
+    }
+    assert!(
+        wait_until(20, async || f.store().node_in_get(&o_master).and_then(|r| r.offer()).and_then(|x| x.node).is_some()).await,
+        "F holds the offer",
+    );
+    sleep_ms(1500).await; // absence: OT's echo would have landed with F's copy
+    assert!(ot.store().node_out_get(&f_master).is_none(), "our own device that only waited never got the node address");
+    assert!(super::node_offer::own_node(&ot.store(), &o_master).is_none(), "nor our node setting");
+    drop((o1, f, ot));
+}
+
+// e16-s3 fix round
+
+/// B9, F1: an offer the push fetch kept while the friend's app was closed is answered
+/// when the app starts (here by its default, always), not at its first periodic pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s3_after_a_push_fetch_the_app_answers_a_kept_offer() {
+    use super::node_offer::OwnBody;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O_MASTER: u8 = 236;
+    const O_DEV: u8 = 237;
+    const B_MASTER: u8 = 238;
+    const B_DEV: u8 = 239;
+    let o_master = tag_kp(O_MASTER).peer_id();
+    let b_master = tag_kp(B_MASTER).peer_id();
+    relay.set_recording(&tag_kp(O_DEV).peer_id(), true);
+    let o = spawn_node_with_friends(&relay, O_MASTER, O_DEV, &[&b_master]).await;
+    let b = spawn_node_with_friends(&relay, B_MASTER, B_DEV, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &b, 20).await;
+    assert!(wait_until(20, async || b.known_devices(&o_master).contains(&o.device_id)).await);
+    assert!(wait_until(20, async || o.known_devices(&b_master).contains(&b.device_id)).await);
+    let set = |node: &TestNode, body: OwnBody| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cmd_tx = node.cmd_tx.clone();
+        async move {
+            cmd_tx.send(NodeCommand::NodeOwnSet { body, reply: tx }).await.unwrap();
+            assert_eq!(rx.await.unwrap(), Ok(()));
+        }
+    };
+    set(&b, OwnBody::Default { value: "always".into() }).await;
+
+    // The friend's phone sleeps: the offer waits at the relay for its push fetch.
+    relay.hold_direct(&o.device_id, &b.device_id);
+    let since = olm_frames_for(&relay, &o.device_id, &b).len();
+    set(&o, OwnBody::Node { endpoint: "https://start-s3-node.example.com/".into(), key: "a1".repeat(32), removed: false }).await;
+    set(&o, OwnBody::Grants { mode: "all".into(), picks: Vec::new() }).await;
+    assert!(wait_until(10, async || olm_frames_for(&relay, &o.device_id, &b).len() > since).await, "the offer went out");
+    assert!(b.store().node_in_get(&o_master).is_none(), "control: the app never saw the held offer");
+    let mut fetch = push_fetch_of(&b);
+    push_fetch_reads(&relay, &o, &b, &mut fetch, since).await;
+    assert!(b.store().node_in_get(&o_master).and_then(|r| r.offer()).is_some(), "the push fetch kept the offer");
+    assert_eq!(super::node_offer::dirty_owners(&b.store()), vec![o_master.clone()], "and noted it for the app");
+    drop(fetch);
+    relay.discard_held_kind(&o.device_id, &b.device_id, "encrypted");
+
+    let b = restart_node(&relay, b, B_MASTER, B_DEV).await;
+    let answered = wait_until(20, async || {
+        o.store().node_out_get(&b_master).as_ref().and_then(super::node_offer::current_choice).is_some_and(|c| c.accept)
+    })
+    .await;
+    assert!(answered, "the app answered the kept offer at its start");
+    drop((o, b));
 }

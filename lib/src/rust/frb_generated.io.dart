@@ -26,6 +26,7 @@ import 'api/showcase.dart';
 import 'api/simple.dart';
 import 'api/stickers.dart';
 import 'api/storage.dart';
+import 'api/storage_node.dart';
 import 'api/twitch.dart';
 import 'api/updater.dart';
 import 'api/verification.dart';
@@ -137,6 +138,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   NetworkEvent dco_decode_box_autoadd_network_event(dynamic raw);
+
+  @protected
+  OwnNodeFfi dco_decode_box_autoadd_own_node_ffi(dynamic raw);
 
   @protected
   PushChannelMeta dco_decode_box_autoadd_push_channel_meta(dynamic raw);
@@ -258,6 +262,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   IdentityInfo dco_decode_identity_info(dynamic raw);
 
   @protected
+  IncomingOfferFfi dco_decode_incoming_offer_ffi(dynamic raw);
+
+  @protected
   KeptRedeemCode dco_decode_kept_redeem_code(dynamic raw);
 
   @protected
@@ -344,6 +351,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<HollowpackFile> dco_decode_list_hollowpack_file(dynamic raw);
+
+  @protected
+  List<IncomingOfferFfi> dco_decode_list_incoming_offer_ffi(dynamic raw);
 
   @protected
   List<KeptRedeemCode> dco_decode_list_kept_redeem_code(dynamic raw);
@@ -511,6 +521,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   NetworkEvent dco_decode_network_event(dynamic raw);
 
   @protected
+  NodeGrantsFfi dco_decode_node_grants_ffi(dynamic raw);
+
+  @protected
+  NodeLinkFfi dco_decode_node_link_ffi(dynamic raw);
+
+  @protected
   Map<String, String>? dco_decode_opt_Map_String_String_None(dynamic raw);
 
   @protected
@@ -536,6 +552,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   NetworkEvent? dco_decode_opt_box_autoadd_network_event(dynamic raw);
+
+  @protected
+  OwnNodeFfi? dco_decode_opt_box_autoadd_own_node_ffi(dynamic raw);
 
   @protected
   PushChannelMeta? dco_decode_opt_box_autoadd_push_channel_meta(dynamic raw);
@@ -594,6 +613,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   OverlaySettingsFfi dco_decode_overlay_settings_ffi(dynamic raw);
+
+  @protected
+  OwnNodeFfi dco_decode_own_node_ffi(dynamic raw);
 
   @protected
   OwnSupportCred dco_decode_own_support_cred(dynamic raw);
@@ -952,6 +974,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  OwnNodeFfi sse_decode_box_autoadd_own_node_ffi(SseDeserializer deserializer);
+
+  @protected
   PushChannelMeta sse_decode_box_autoadd_push_channel_meta(
     SseDeserializer deserializer,
   );
@@ -1089,6 +1114,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   IdentityInfo sse_decode_identity_info(SseDeserializer deserializer);
 
   @protected
+  IncomingOfferFfi sse_decode_incoming_offer_ffi(SseDeserializer deserializer);
+
+  @protected
   KeptRedeemCode sse_decode_kept_redeem_code(SseDeserializer deserializer);
 
   @protected
@@ -1201,6 +1229,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<HollowpackFile> sse_decode_list_hollowpack_file(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<IncomingOfferFfi> sse_decode_list_incoming_offer_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1426,6 +1459,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   NetworkEvent sse_decode_network_event(SseDeserializer deserializer);
 
   @protected
+  NodeGrantsFfi sse_decode_node_grants_ffi(SseDeserializer deserializer);
+
+  @protected
+  NodeLinkFfi sse_decode_node_link_ffi(SseDeserializer deserializer);
+
+  @protected
   Map<String, String>? sse_decode_opt_Map_String_String_None(
     SseDeserializer deserializer,
   );
@@ -1461,6 +1500,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   NetworkEvent? sse_decode_opt_box_autoadd_network_event(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  OwnNodeFfi? sse_decode_opt_box_autoadd_own_node_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1543,6 +1587,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   OverlaySettingsFfi sse_decode_overlay_settings_ffi(
     SseDeserializer deserializer,
   );
+
+  @protected
+  OwnNodeFfi sse_decode_own_node_ffi(SseDeserializer deserializer);
 
   @protected
   OwnSupportCred sse_decode_own_support_cred(SseDeserializer deserializer);
@@ -1973,6 +2020,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_own_node_ffi(
+    OwnNodeFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_push_channel_meta(
     PushChannelMeta self,
     SseSerializer serializer,
@@ -2162,6 +2215,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_identity_info(IdentityInfo self, SseSerializer serializer);
 
   @protected
+  void sse_encode_incoming_offer_ffi(
+    IncomingOfferFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_kept_redeem_code(
     KeptRedeemCode self,
     SseSerializer serializer,
@@ -2311,6 +2370,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_hollowpack_file(
     List<HollowpackFile> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_incoming_offer_ffi(
+    List<IncomingOfferFfi> self,
     SseSerializer serializer,
   );
 
@@ -2606,6 +2671,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_network_event(NetworkEvent self, SseSerializer serializer);
 
   @protected
+  void sse_encode_node_grants_ffi(NodeGrantsFfi self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_node_link_ffi(NodeLinkFfi self, SseSerializer serializer);
+
+  @protected
   void sse_encode_opt_Map_String_String_None(
     Map<String, String>? self,
     SseSerializer serializer,
@@ -2650,6 +2721,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_network_event(
     NetworkEvent? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_own_node_ffi(
+    OwnNodeFfi? self,
     SseSerializer serializer,
   );
 
@@ -2757,6 +2834,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     OverlaySettingsFfi self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_own_node_ffi(OwnNodeFfi self, SseSerializer serializer);
 
   @protected
   void sse_encode_own_support_cred(

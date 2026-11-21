@@ -1,0 +1,603 @@
+//! The client half of our personal storage node (design V2 A2-A4, A12): the node's own
+//! clock as a challenge-signed /status tells it, a pass per node minted in RAM, and the
+//! roster pusher, so the node judges every write by the roster our devices count now.
+//! The HTTP client is track S4's, behind [`NodeTransport`].
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+
+use super::hbp_auth;
+use super::node_offer::{self, NodeAddr};
+use super::types::NetworkEvent;
+use crate::identity::native_identity::NativeKeypair;
+use crate::identity::roster::{Roster, MAX_ROSTER_BYTES};
+use crate::storage::MessageStore;
+
+/// A fresh status's clock offset stands this long; then the next request reads it again.
+const CLOCK_FRESH_MS: i64 = 10 * 60 * 1000;
+/// Passes are minted for 30 days and minted again under 7 days left (A4).
+const PASS_LIFE_S: i64 = 30 * 86_400;
+const PASS_RENEW_S: i64 = 7 * 86_400;
+/// At most one roster pull per node this often (N8).
+const PULL_EVERY_MS: i64 = 10 * 60 * 1000;
+/// Pushes that failed are tried again after this, doubling up to 30 min (A3).
+const RETRY_FIRST_MS: i64 = 30 * 1000;
+const RETRY_MAX_MS: i64 = 30 * 60 * 1000;
+/// Largest /status body read.
+const MAX_STATUS_BYTES: usize = 64 * 1024;
+/// Pushes to an old node (one we no longer use) per day, so one that never answers is
+/// not asked every half hour for a month.
+pub(crate) const OLD_NODE_TRIES_PER_DAY: i64 = 3;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+// -- Transport --
+
+/// One request to a node. Headers are only ours; the transport adds nothing that is signed.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // read by S4's client
+pub(crate) struct NodeRequest {
+    pub endpoint: String,
+    pub method: &'static str,
+    pub path: String,
+    pub query: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// Our own node: S4's address judge is skipped for it, never for a friend's (B2).
+    pub own: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NodeReply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl NodeReply {
+    /// A header present exactly once, by case-insensitive name.
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        let mut it = self.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name));
+        let first = it.next()?;
+        it.next().is_none().then_some(first.1.as_str())
+    }
+}
+
+pub(crate) type NodeFuture<'a> = Pin<Box<dyn Future<Output = Result<NodeReply, String>> + Send + 'a>>;
+
+/// What talks HTTP to a node. S4's contract (B2, F7): redirects off, every resolved
+/// address judged and the connection pinned to it, for every friend-sourced node; an
+/// error names no endpoint, key or blob id (it reaches `hollow_log!`).
+pub(crate) trait NodeTransport: Send + Sync {
+    fn send(&self, req: NodeRequest) -> NodeFuture<'_>;
+}
+
+fn transport_slot() -> &'static RwLock<Option<Arc<dyn NodeTransport>>> {
+    static SLOT: OnceLock<RwLock<Option<Arc<dyn NodeTransport>>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+/// Plug the HTTP client in (S4); until then the pusher has nothing to talk through.
+#[allow(dead_code)] // S4 sets it at node start
+pub(crate) fn set_transport(t: Option<Arc<dyn NodeTransport>>) {
+    if let Ok(mut slot) = transport_slot().write() {
+        *slot = t;
+    }
+}
+
+fn transport() -> Option<Arc<dyn NodeTransport>> {
+    transport_slot().read().ok()?.clone()
+}
+
+fn local_ms() -> i64 {
+    super::types::now_ms()
+}
+
+fn target_key(node: &NodeAddr) -> String {
+    format!("{}|{}", node.endpoint, node.key)
+}
+
+// -- The node's clock (A4) --
+
+#[derive(Clone, Copy, Debug)]
+struct Clock {
+    offset_s: i64,
+    at_ms: i64,
+}
+
+fn clocks() -> &'static Mutex<HashMap<String, Clock>> {
+    static CLOCKS: OnceLock<Mutex<HashMap<String, Clock>>> = OnceLock::new();
+    CLOCKS.get_or_init(Default::default)
+}
+
+/// A /status the node signed for our own challenge.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // the status S8 shows
+pub(crate) struct FreshStatus {
+    pub body: serde_json::Value,
+    pub node_now_s: i64,
+}
+
+fn decimal(s: &str) -> Option<i64> {
+    if s.is_empty() || s.len() > 18 || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn lower_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N || s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    hex::decode(s).ok()?.try_into().ok()
+}
+
+/// GET /status with a fresh challenge. Counted fresh only when the node echoes OUR
+/// challenge under the key we hold, so a replayed status never is (F6); its time sets
+/// the offset every later request stamps by, whatever this device's clock says.
+pub(crate) async fn fresh_status(t: &dyn NodeTransport, node: &NodeAddr, own: bool) -> Result<FreshStatus, String> {
+    let key = node.key_bytes().ok_or("The storage node key is not valid")?;
+    let mut challenge = [0u8; 16];
+    getrandom::fill(&mut challenge).map_err(|e| format!("RNG failed: {e}"))?;
+    let sent = local_ms();
+    let reply = t
+        .send(NodeRequest {
+            endpoint: node.endpoint.clone(),
+            method: "GET",
+            path: "/status".into(),
+            query: format!("c={}", hex::encode(challenge)),
+            headers: Vec::new(),
+            body: Vec::new(),
+            own,
+        })
+        .await?;
+    let received = local_ms();
+    if reply.status != 200 || reply.body.len() > MAX_STATUS_BYTES {
+        return Err(format!("The storage node answered {}", reply.status));
+    }
+    let node_now_s = reply.header("hbp-time").and_then(decimal).ok_or("The storage node sent no time")?;
+    let sig = reply.header("hbp-sig").and_then(lower_hex::<64>).ok_or("The storage node status is not signed")?;
+    if !hbp_auth::status_fresh(&key, &challenge, node_now_s, &reply.body, &sig) {
+        return Err("The storage node status is not signed by this node for our challenge".into());
+    }
+    let body = serde_json::from_slice(&reply.body).map_err(|_| "The storage node status does not read")?;
+    let midpoint_s = sent.saturating_add(received.saturating_sub(sent) / 2) / 1000;
+    let clock = Clock { offset_s: node_now_s.saturating_sub(midpoint_s), at_ms: received };
+    if let Ok(mut c) = clocks().lock() {
+        c.insert(target_key(node), clock);
+    }
+    Ok(FreshStatus { body, node_now_s })
+}
+
+/// The node's time now, from a fresh status's offset; `None` once it is stale.
+fn node_now_s(node: &NodeAddr) -> Option<i64> {
+    let now = local_ms();
+    let c = *clocks().lock().ok()?.get(&target_key(node))?;
+    (now.saturating_sub(c.at_ms) < CLOCK_FRESH_MS && now >= c.at_ms).then(|| (now / 1000).saturating_add(c.offset_s))
+}
+
+fn forget_clock(node: &NodeAddr) {
+    if let Ok(mut c) = clocks().lock() {
+        c.remove(&target_key(node));
+    }
+}
+
+async fn node_time(t: &dyn NodeTransport, node: &NodeAddr, own: bool) -> Result<i64, String> {
+    if let Some(now) = node_now_s(node) {
+        return Ok(now);
+    }
+    fresh_status(t, node, own).await?;
+    node_now_s(node).ok_or_else(|| "The storage node clock is unknown".into())
+}
+
+// -- Passes (A4, A5): self-issued, RAM only --
+
+fn passes() -> &'static Mutex<HashMap<(String, String), hbp_auth::Pass>> {
+    static PASSES: OnceLock<Mutex<HashMap<(String, String), hbp_auth::Pass>>> = OnceLock::new();
+    PASSES.get_or_init(Default::default)
+}
+
+/// This device's pass for `node_key` in `scope`, in node time; minted again under a week left.
+fn pass_for(device: &NativeKeypair, scope: &str, node_key: &[u8; 32], node_now: i64) -> Result<String, String> {
+    let k = (device.peer_id(), format!("{}|{}", hex::encode(node_key), scope));
+    let mut held = passes().lock().map_err(|_| "pass lock")?;
+    if let Some(p) = held.get(&k)
+        && p.iat <= node_now
+        && p.exp.saturating_sub(node_now) >= PASS_RENEW_S
+    {
+        return Ok(hbp_auth::encode_pass(p));
+    }
+    let mut n = [0u8; hbp_auth::NONCE_LEN];
+    getrandom::fill(&mut n).map_err(|e| format!("RNG failed: {e}"))?;
+    let p = hbp_auth::mint_personal_pass(device, node_key, scope, node_now, node_now.saturating_add(PASS_LIFE_S), n);
+    let wire = hbp_auth::encode_pass(&p);
+    held.insert(k, p);
+    Ok(wire)
+}
+
+/// The `Hbp-*` headers of one request. The ONLY place request bytes are signed: their
+/// layout is `hbp_auth`'s, so S2's next copy of it changes this call alone.
+#[allow(clippy::too_many_arguments)]
+fn signed_headers(
+    device: &NativeKeypair,
+    node_key: &[u8; 32],
+    pass_wire: &str,
+    method: &str,
+    path: &str,
+    query: &str,
+    content_length: u64,
+    body_binding: Option<[u8; 32]>,
+    hbp_time: i64,
+) -> Result<Vec<(String, String)>, String> {
+    let pass = hbp_auth::parse_pass(pass_wire).map_err(|_| "pass")?;
+    let mut nonce = [0u8; hbp_auth::NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|e| format!("RNG failed: {e}"))?;
+    let msg = hbp_auth::req_bytes(
+        node_key,
+        method,
+        path,
+        query,
+        content_length,
+        body_binding.as_ref(),
+        hbp_time,
+        &nonce,
+        &hbp_auth::pass_hash(&pass),
+    );
+    let mut h = vec![
+        ("Hbp-Pass".to_string(), pass_wire.to_string()),
+        ("Hbp-Sig".to_string(), hex::encode(device.sign(&msg))),
+        ("Hbp-Time".to_string(), hbp_time.to_string()),
+        ("Hbp-Nonce".to_string(), hex::encode(nonce)),
+    ];
+    if let Some(b) = body_binding {
+        h.push(("Hbp-Body".to_string(), hex::encode(b)));
+    }
+    Ok(h)
+}
+
+/// One signed admin request to our node in `scope`, stamped in node time. A refusal for
+/// the time reads the clock again and tries once more (A4); so does a change that raced
+/// the node's operator (503 "retry"), under a new nonce.
+async fn admin_request(
+    t: &dyn NodeTransport,
+    device: &NativeKeypair,
+    scope: &str,
+    node: &NodeAddr,
+    method: &'static str,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<NodeReply, String> {
+    let key = node.key_bytes().ok_or("The storage node key is not valid")?;
+    let binding = (method == "POST").then(|| <[u8; 32]>::from(Sha256::digest(&body)));
+    for attempt in 0..2 {
+        let now = node_time(t, node, true).await?;
+        let pass = pass_for(device, scope, &key, now)?;
+        let headers = signed_headers(device, &key, &pass, method, path, "", body.len() as u64, binding, now)?;
+        let reply = t
+            .send(NodeRequest {
+                endpoint: node.endpoint.clone(),
+                method,
+                path: path.to_string(),
+                query: String::new(),
+                headers,
+                body: body.clone(),
+                own: true,
+            })
+            .await?;
+        let says = |word: &[u8]| reply.body.windows(word.len()).any(|w| w == word);
+        if attempt == 0 && reply.status == 401 && says(b"time") {
+            forget_clock(node);
+            continue;
+        }
+        if attempt == 0 && reply.status == 503 && says(b"retry") {
+            continue;
+        }
+        return Ok(reply);
+    }
+    Err("The storage node refused it twice".into())
+}
+
+fn refused(reply: &NodeReply) -> String {
+    let code: String = String::from_utf8_lossy(&reply.body).chars().filter(|c| c.is_ascii_graphic()).take(40).collect();
+    format!("The storage node refused it ({} {code})", reply.status)
+}
+
+// -- Claim, push, pull (A2, A3) --
+
+/// Claim a fresh node with its setup token. The key is trusted on first use (Q12): the
+/// caller shows its fingerprint against what `hollow-blobd setup-token` printed.
+#[allow(dead_code)] // the claim FFI comes with S4's client
+pub(crate) async fn claim(
+    t: &dyn NodeTransport,
+    device: &NativeKeypair,
+    endpoint: &str,
+    token_hex: &str,
+    roster: &Roster,
+) -> Result<NodeAddr, String> {
+    if super::node_addr::endpoint_canonical(endpoint, false).as_deref() != Ok(endpoint) {
+        return Err("This storage node address is not valid".into());
+    }
+    let reply = t
+        .send(NodeRequest {
+            endpoint: endpoint.to_string(),
+            method: "GET",
+            path: "/status".into(),
+            query: String::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            own: true,
+        })
+        .await?;
+    let shown: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|_| "The storage node status does not read")?;
+    let key = shown.get("node").and_then(|v| v.as_str()).and_then(lower_hex::<32>).ok_or("The storage node sent no key")?;
+    let node = NodeAddr { key: hex::encode(key), endpoint: endpoint.to_string() };
+    // The first status was unsigned for us; this one proves the key it named.
+    fresh_status(t, &node, true).await?;
+    let body = serde_json::to_vec(&serde_json::json!({ "token": token_hex, "roster": roster })).map_err(|e| e.to_string())?;
+    let reply = admin_request(t, device, &hbp_auth::personal_scope(&roster.master), &node, "POST", "/admin/claim", body).await?;
+    if reply.status != 200 {
+        return Err(refused(&reply));
+    }
+    Ok(node)
+}
+
+/// Push our roster to one node; the node's digest after its merge.
+pub(crate) async fn push_roster(t: &dyn NodeTransport, device: &NativeKeypair, node: &NodeAddr, roster: &Roster) -> Result<String, String> {
+    let body = serde_json::to_vec(roster).map_err(|e| e.to_string())?;
+    if body.len() > MAX_ROSTER_BYTES {
+        return Err("Our roster is over the size a node takes".into());
+    }
+    let reply = admin_request(t, device, &hbp_auth::personal_scope(&roster.master), node, "POST", "/admin/roster", body).await?;
+    if reply.status != 200 {
+        return Err(refused(&reply));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|_| "The storage node answer does not read")?;
+    v.get("digest").and_then(|d| d.as_str()).map(str::to_string).ok_or_else(|| "The storage node sent no digest".into())
+}
+
+/// The roster our node holds, at most once per node per [`PULL_EVERY_MS`] (N8).
+pub(crate) async fn pull_roster(t: &dyn NodeTransport, device: &NativeKeypair, master: &str, node: &NodeAddr) -> Result<Option<Roster>, String> {
+    static PULLED: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    let now = local_ms();
+    {
+        let mut pulled = PULLED.get_or_init(Default::default).lock().map_err(|_| "pull lock")?;
+        let k = format!("{}|{}", device.peer_id(), target_key(node));
+        if pulled.get(&k).is_some_and(|at| now.saturating_sub(*at) < PULL_EVERY_MS) {
+            return Ok(None);
+        }
+        pulled.insert(k, now);
+    }
+    let reply = admin_request(t, device, &hbp_auth::personal_scope(master), node, "GET", "/admin/roster", Vec::new()).await?;
+    if reply.status != 200 {
+        return Err(refused(&reply));
+    }
+    if reply.body.len() > MAX_ROSTER_BYTES {
+        return Err("The storage node's roster is over the size we read".into());
+    }
+    serde_json::from_slice(&reply.body).map(Some).map_err(|_| "The storage node's roster does not read".into())
+}
+
+/// A roster our node served, merged as an own-roster carry with no transport sender
+/// (N8): nobody's news is attributed to it and it starts no first sight, so its
+/// pending joins are left out (they wait on what our own devices showed us).
+pub(crate) async fn ingest_node_served(
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    local_master: &str,
+    local_device: &str,
+    served: Roster,
+    db_path: &str,
+    db_passphrase: &str,
+) -> bool {
+    if served.master != local_master {
+        return false;
+    }
+    let served = Roster { pendings: Vec::new(), ..served };
+    super::roster_book::ingest(event_tx, ws_cmd_tx, local_master, local_device, "", Some(served), db_path, db_passphrase)
+        .await
+        .changed
+}
+
+// -- The pusher (A3) --
+
+/// One node a push is due to: our current node when it lacks our roster, or a node we
+/// used within 30 days that lacks one of our removals (F4), while a device that named it
+/// still counts and its tries for the day are not spent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PushTarget {
+    pub node: NodeAddr,
+    pub current: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PushPlan {
+    pub roster: Roster,
+    pub digest: String,
+    /// Sorted, comma-joined devices our roster's authority removed.
+    pub removed: String,
+    pub targets: Vec<PushTarget>,
+}
+
+fn removed_set(s: &str) -> BTreeSet<&str> {
+    s.split(',').filter(|d| !d.is_empty()).collect()
+}
+
+/// What this device should push now. Only a device our roster counts pushes (any
+/// other is refused by the node anyway); every counted device runs this, so a removal
+/// reaches the node from whichever survives. An old node only a since-removed device
+/// named is no target: F4 is for the real node, and the removed device's own box would
+/// learn our roster and our devices' addresses for a month.
+pub(crate) fn push_plan(store: &MessageStore, local_master: &str, local_device: &str, now_ms: i64) -> Option<PushPlan> {
+    if !node_offer::counted_for(store, local_master, local_device) {
+        return None;
+    }
+    let roster = super::roster_book::load(store, local_master)?;
+    let authority = roster.authority();
+    let digest = roster.digest();
+    let removed = authority.removed.keys().cloned().collect::<Vec<_>>().join(",");
+    let current = node_offer::own_effective(store, local_master, node_offer::KIND_NODE).and_then(|s| match s.body {
+        node_offer::OwnBody::Node { endpoint, key, removed: false } => Some((NodeAddr { key, endpoint }, s.by)),
+        _ => None,
+    });
+    if let Some((node, by)) = &current {
+        let _ = store.node_seen_note(&node.endpoint, &node.key, by, now_ms, now_ms);
+    }
+    let held = removed_set(&removed);
+    let targets = store
+        .node_seen_list(now_ms)
+        .into_iter()
+        .filter_map(|row| {
+            let node = NodeAddr { key: row.key.clone(), endpoint: row.endpoint.clone() };
+            let is_current = current.as_ref().is_some_and(|(c, _)| *c == node);
+            let due = if is_current {
+                row.pushed_digest != digest
+            } else {
+                !held.is_subset(&removed_set(&row.pushed_removed))
+                    && row.signers.iter().any(|by| node_offer::counted_for(store, local_master, by))
+                    && old_node_tries_left(&row, now_ms)
+            };
+            (due && node.key_bytes().is_some()).then_some(PushTarget { node, current: is_current })
+        })
+        .collect();
+    Some(PushPlan { roster, digest, removed, targets })
+}
+
+fn old_node_tries_left(row: &crate::storage::messages::node_store::SeenNode, now_ms: i64) -> bool {
+    let window_over = now_ms.saturating_sub(row.tries_from) >= DAY_MS || now_ms < row.tries_from;
+    window_over || row.tries < OLD_NODE_TRIES_PER_DAY
+}
+
+/// Per (device, node): the roster revision last tried, when to try again, the wait.
+type Retries = Mutex<HashMap<String, (u64, i64, i64)>>;
+
+fn retries() -> &'static Retries {
+    static RETRIES: OnceLock<Retries> = OnceLock::new();
+    RETRIES.get_or_init(Default::default)
+}
+
+/// Whether to try `k` now: at once when our roster moved since the last try, else
+/// after the backoff.
+fn may_try(k: &str, revision: u64, now: i64) -> bool {
+    retries().lock().is_ok_and(|r| r.get(k).is_none_or(|(rev, next, _)| *rev != revision || now >= *next))
+}
+
+fn tried(k: &str, revision: u64, now: i64, ok: bool) {
+    if let Ok(mut r) = retries().lock() {
+        if ok {
+            r.remove(k);
+            return;
+        }
+        let wait = r.get(k).map_or(RETRY_FIRST_MS, |(_, _, w)| w.saturating_mul(2).min(RETRY_MAX_MS));
+        r.insert(k.to_string(), (revision, now.saturating_add(wait), wait));
+    }
+}
+
+/// A node told us (`Hbp-Roster`) that it holds another roster than ours: push to it on
+/// the next tick, whatever the backoff (S4 calls this from every authenticated answer).
+#[allow(dead_code)] // S4
+pub(crate) fn note_node_digest(local_device: &str, node: &NodeAddr, node_digest: &str, ours: &str) {
+    if node_digest != ours
+        && let Ok(mut r) = retries().lock()
+    {
+        r.remove(&format!("{local_device}|{}", target_key(node)));
+    }
+}
+
+/// One pass of the pusher: every due node, our current one pulled from too when its
+/// merge holds more than ours. Returns how many pushes the nodes confirmed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_pusher(
+    t: &dyn NodeTransport,
+    device: &NativeKeypair,
+    local_master: &str,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    db_path: &str,
+    db_passphrase: &str,
+) -> usize {
+    let local_device = device.peer_id();
+    let now = local_ms();
+    let revision = super::roster_book::revision(local_master);
+    let Some(plan) = MessageStore::lease(db_path, db_passphrase).ok().and_then(|s| push_plan(&s, local_master, &local_device, now)) else {
+        return 0;
+    };
+    let mut confirmed = 0;
+    for target in plan.targets {
+        let k = format!("{local_device}|{}", target_key(&target.node));
+        if !may_try(&k, revision, now) {
+            continue;
+        }
+        if !target.current
+            && let Ok(store) = MessageStore::lease(db_path, db_passphrase)
+        {
+            let _ = store.node_seen_tried(&target.node.endpoint, &target.node.key, now, DAY_MS);
+        }
+        match push_roster(t, device, &target.node, &plan.roster).await {
+            Ok(node_digest) => {
+                tried(&k, revision, now, true);
+                confirmed += 1;
+                if let Ok(store) = MessageStore::lease(db_path, db_passphrase) {
+                    let _ = store.node_seen_pushed(&target.node.endpoint, &target.node.key, &plan.digest, &plan.removed);
+                }
+                // The node's merge holds statements we lack (a sibling's removal we missed).
+                if target.current
+                    && node_digest != plan.digest
+                    && let Ok(Some(served)) = pull_roster(t, device, local_master, &target.node).await
+                {
+                    ingest_node_served(event_tx, ws_cmd_tx, local_master, &local_device, served, db_path, db_passphrase).await;
+                }
+            }
+            Err(e) => {
+                tried(&k, revision, now, false);
+                hollow_log!("[HOLLOW-NODE] A roster push to a storage node failed: {e}");
+            }
+        }
+    }
+    confirmed
+}
+
+fn running() -> &'static Mutex<HashSet<String>> {
+    static RUNNING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    RUNNING.get_or_init(Default::default)
+}
+
+// TODO(S4): NodeHealth sending (design V2 B11) needs S4's transport for both verdicts:
+// owner side, a `fresh_status` of our node saying it accepts plus HEAD on up to 3 recent
+// blobs placed for that DM (hourly at most); friend side, `usable()` plus a fresh status
+// or a verified chunk within 24 h (one /status per 6 h, only after accepting). Send
+// `HavenMessage::NodeHealth` when a verdict changes and on a 6-hour timer that ignores the
+// UI, only to online devices of the other identity the roster counts (`NoSession::Drop`,
+// never on DM open, N6). The receive gate is `node_offer::take_health`.
+
+/// The event loop's timer: start one pusher pass in the background unless one of this
+/// device's runs, so the loop never waits on a node. Nothing runs without a transport.
+pub(crate) fn tick(
+    device: &NativeKeypair,
+    local_master: &str,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    let Some(t) = transport() else { return };
+    let me = device.peer_id();
+    if !running().lock().is_ok_and(|mut r| r.insert(me.clone())) {
+        return;
+    }
+    let (device, master, event_tx, ws_cmd_tx) = (device.clone(), local_master.to_string(), event_tx.clone(), ws_cmd_tx.clone());
+    let (db_path, db_passphrase) = (db_path.to_string(), db_passphrase.to_string());
+    tokio::spawn(async move {
+        run_pusher(&*t, &device, &master, &event_tx, &ws_cmd_tx, &db_path, &db_passphrase).await;
+        if let Ok(mut r) = running().lock() {
+            r.remove(&me);
+        }
+    });
+}
+
+#[cfg(test)]
+#[path = "storage_nodes_tests.rs"]
+pub(crate) mod tests;

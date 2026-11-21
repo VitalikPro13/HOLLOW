@@ -436,6 +436,10 @@ pub(super) fn on_verified_sibling(
         &HavenMessage::SiblingCallState { presence: own_call.cloned(), ask: true },
         super::olm_lane::NoSession::Queue,
     );
+    // Our storage node settings and the offers and choices we hold (S3), page by page.
+    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
+        super::node_offer_wire::send_book_to(ws_cmd_tx, peer_id, local_peer_str, &store);
+    }
 }
 
 /// Our relay streams to `device` end: it came back on a fresh session, so its receive
@@ -1421,6 +1425,15 @@ async fn run_event_loop(
     // What this computer last told the relay to silence on our siblings, at which roster.
     let mut sib_sent: Option<(super::age_gate::SiblingMute, u64)> = None;
     age_gate_timer.tick().await; // consume immediate first tick
+    // Storage node offers due (B4: grants, withdraws, re-signs) and default answers.
+    let mut node_offer_timer = tokio::time::interval(Duration::from_secs(300));
+    // Our roster to our storage node (A3): at start, after it moves, and while a node lacks it.
+    let mut storage_node_timer = tokio::time::interval(Duration::from_secs(30));
+    // The first periodic pass waits a full period, so a device back from away signs no
+    // offers on its stale view before its siblings' books land (N4).
+    node_offer_timer.tick().await;
+    // Offers the push fetch kept while the app was closed are answered now (B9, F1).
+    super::node_offer_wire::answer_after_fetch(&cmd_tx, &db_path, &db_passphrase);
 
     let mut rebootstrap_timer = tokio::time::interval(Duration::from_secs(30));
     rebootstrap_timer.tick().await; // consume immediate first tick
@@ -2921,9 +2934,11 @@ async fn run_event_loop(
                             &mut pending_friend_accepts,
                             &db_path, &db_passphrase,
                         ).await;
+                        let _ = cmd_tx.try_send(NodeCommand::NodeOffersReconcile { why: super::node_offer_wire::NodeReconcile::Local });
                     }
 
                     NodeCommand::BlockChanged { master, blocked } => {
+                        let _ = cmd_tx.try_send(NodeCommand::NodeOffersReconcile { why: super::node_offer_wire::NodeReconcile::Local });
                         social::handle_block_changed(
                             &ws_cmd_tx, &mut pending_messages, &local_peer_str, &master, blocked,
                             &db_path, &db_passphrase,
@@ -2932,6 +2947,19 @@ async fn run_event_loop(
                         if let Ok(Some(entry)) = tokio::task::spawn_blocking(move || social::own_block_entry(&m, &db, &pass)).await {
                             social::share_block_with_siblings(&ws_cmd_tx, &ws_room_peers, &local_peer_str, &device_peer_id, entry);
                         }
+                    }
+
+                    // -- Storage node offers (S3), built in their own frame --
+                    cmd @ (NodeCommand::NodeOwnSet { .. }
+                    | NodeCommand::NodeOfferAnswer { .. }
+                    | NodeCommand::NodeOffersReconcile { .. }
+                    | NodeCommand::NodeOfferResend { .. }) => {
+                        super::node_offer_wire::command_step(
+                            cmd, &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &cmd_tx, &ws_room_peers,
+                            &mut pending_messages, &mut key_request_in_flight, &local_peer_str, &device_keypair,
+                            &device_peer_id, &db_path, &db_passphrase,
+                        )
+                        .await;
                     }
 
                     NodeCommand::SendTypingIndicator { server_id, channel_id } => {
@@ -4284,6 +4312,9 @@ async fn run_event_loop(
                         {
                             file_senders_back.insert(peer_id.clone(), std::time::Instant::now());
                         }
+                        // A friend that never answered our storage node offer gets it again (B4),
+                        // at most daily per friend; outside `is_new` on purpose.
+                        super::node_offer_wire::friend_device_joined(&cmd_tx, &local_peer_str, &peer_id, &room);
                         carry_unseen_ops(&mut crdt_resync, &server_states, &ws_cmd_tx, &ws_room_peers, &local_peer_str, &room);
                         hand_unsent_ops(
                             &mut crdt_resync.unsent, &server_states, &denials, &mut frame_budget, &ws_cmd_tx, &ws_room_peers,
@@ -7672,6 +7703,12 @@ async fn run_event_loop(
             // it (a flag, a gate change, a join not caught up yet), and tells Dart.
             // A computer re-tells the relay what to silence on our other devices when the
             // set, the choice or our roster moved (a flag, a join or leave, a sibling's entry).
+            _ = node_offer_timer.tick() => {
+                let _ = cmd_tx.try_send(NodeCommand::NodeOffersReconcile { why: super::node_offer_wire::NodeReconcile::Timer });
+            }
+            _ = storage_node_timer.tick() => {
+                super::storage_nodes::tick(&device_keypair, &local_peer_str, &event_tx, &ws_cmd_tx, &db_path, &db_passphrase);
+            }
             _ = age_gate_timer.tick() => {
                 arm_started = Some(("timer", "age_gate", std::time::Instant::now()));
                 if super::age_gate::Platform::current() == super::age_gate::Platform::Desktop {
@@ -13339,6 +13376,24 @@ async fn handle_incoming_request_inner(
 
         HavenMessage::AgeGateSync { entry } => {
             take_sibling_age_gate(event_tx, peer_str, local_peer_str, entry, frame_ts_ms, db_path, db_passphrase).await;
+        }
+
+        // -- Storage node offers (S3): gates in `node_offer`, Olm only by lane --
+        HavenMessage::NodeOffer { stmt } => {
+            Box::pin(super::node_offer_wire::on_offer(
+                event_tx, ws_cmd_tx, ws_room_peers, device_keypair, local_peer_str, peer_str, *stmt, frame_ts_ms,
+                db_path, db_passphrase,
+            ))
+            .await;
+        }
+        HavenMessage::NodeChoice { stmt } => {
+            Box::pin(super::node_offer_wire::on_choice(event_tx, local_peer_str, peer_str, *stmt, frame_ts_ms, db_path, db_passphrase)).await;
+        }
+        HavenMessage::NodeBookSync { book } => {
+            Box::pin(super::node_offer_wire::on_book(event_tx, local_peer_str, peer_str, *book, frame_ts_ms, db_path, db_passphrase)).await;
+        }
+        HavenMessage::NodeHealth { note } => {
+            Box::pin(super::node_offer_wire::on_health(event_tx, local_peer_str, peer_str, *note, db_path, db_passphrase)).await;
         }
 
         // -- MLS message handlers --

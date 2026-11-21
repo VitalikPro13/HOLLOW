@@ -539,6 +539,16 @@ pub enum NetworkEvent {
     // -- Stream overlay server (#97) --
     OverlayPortChanged { port: u16 },
     OverlayStreamsChanged { open: u32 },
+    // -- Storage node offers --
+    /// A friend offered its storage node; show the offer (notification and chat card).
+    NodeOfferReceived { owner: String },
+    /// The storage node link with `peer` changed: re-read `node_link_status`.
+    NodeLinkChanged { peer: String },
+    /// Our storage node was changed on another of our devices.
+    OwnNodeChanged { by_device: String },
+    /// `friend` answered a storage node offer we never made. The friend's word only, at
+    /// most once per friend a day: the alert says the friend reported it.
+    NodeForeignOffer { friend: String },
 }
 
 /// FFI mirror of `node::types::ReadMarker`: one conversation's read pointer.
@@ -1479,6 +1489,10 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::OverlayFieldChanged { master } => NetworkEvent::OverlayFieldChanged { master },
         node::NetworkEvent::OverlayPortChanged { port } => NetworkEvent::OverlayPortChanged { port },
         node::NetworkEvent::OverlayStreamsChanged { open } => NetworkEvent::OverlayStreamsChanged { open },
+        node::NetworkEvent::NodeOfferReceived { owner } => NetworkEvent::NodeOfferReceived { owner },
+        node::NetworkEvent::NodeLinkChanged { peer } => NetworkEvent::NodeLinkChanged { peer },
+        node::NetworkEvent::OwnNodeChanged { by_device } => NetworkEvent::OwnNodeChanged { by_device },
+        node::NetworkEvent::NodeForeignOffer { friend } => NetworkEvent::NodeForeignOffer { friend },
     }
 }
 

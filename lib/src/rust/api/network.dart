@@ -2579,6 +2579,23 @@ sealed class NetworkEvent with _$NetworkEvent {
       NetworkEvent_OverlayPortChanged;
   const factory NetworkEvent.overlayStreamsChanged({required int open}) =
       NetworkEvent_OverlayStreamsChanged;
+
+  /// A friend offered its storage node; show the offer (notification and chat card).
+  const factory NetworkEvent.nodeOfferReceived({required String owner}) =
+      NetworkEvent_NodeOfferReceived;
+
+  /// The storage node link with `peer` changed: re-read `node_link_status`.
+  const factory NetworkEvent.nodeLinkChanged({required String peer}) =
+      NetworkEvent_NodeLinkChanged;
+
+  /// Our storage node was changed on another of our devices.
+  const factory NetworkEvent.ownNodeChanged({required String byDevice}) =
+      NetworkEvent_OwnNodeChanged;
+
+  /// `friend` answered a storage node offer we never made. The friend's word only, at
+  /// most once per friend a day: the alert says the friend reported it.
+  const factory NetworkEvent.nodeForeignOffer({required String friend}) =
+      NetworkEvent_NodeForeignOffer;
 }
 
 /// A piece of imported shop art and who made it.

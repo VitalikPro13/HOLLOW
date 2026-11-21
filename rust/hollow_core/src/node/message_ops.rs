@@ -462,6 +462,10 @@ pub(crate) async fn fan_out_dm_envelope(
     {
         return;
     }
+    // A storage node offer names an endpoint: only devices the roster counts get it (S3).
+    let recipient_devices = super::node_offer_wire::offer_envelope_audience(
+        envelope_json, recipient_master, recipient_devices, db_path, db_passphrase,
+    );
     for device_peer in &recipient_devices {
         send_dm_to_device(
             olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
@@ -493,6 +497,9 @@ pub(crate) async fn fan_out_dm_envelope(
         }
     }
     siblings.remove(&own_master);
+    let siblings = super::node_offer_wire::offer_envelope_audience(
+        sibling_json, &own_master, siblings.into_iter().collect(), db_path, db_passphrase,
+    );
     for sibling in &siblings {
         if recipient_devices.contains(sibling) {
             continue;

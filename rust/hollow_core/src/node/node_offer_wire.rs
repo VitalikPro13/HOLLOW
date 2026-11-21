@@ -1,0 +1,527 @@
+//! Moving storage node offers on the wire: what the node sends after a person's choice,
+//! a grant change or a roster change, and how it answers what arrives. The gates and
+//! rows are `node_offer`'s; this file only signs, routes and tells the app.
+
+use std::collections::HashMap;
+
+use tokio::sync::mpsc;
+
+use super::node_offer::{self as no, Ingested, NodeChoiceStmt, NodeOfferStmt, OwnBody};
+use super::olm_lane::{self, NoSession};
+use super::types::{HavenMessage, NetworkEvent};
+use crate::identity::native_identity::NativeKeypair;
+use crate::storage::MessageStore;
+
+type WsCmdTx = tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>;
+type RoomPeers = HashMap<String, std::collections::HashSet<String>>;
+
+/// Why a reconcile pass runs, which decides who signs offers in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeReconcile {
+    /// The person changed something on THIS device: it signs what is due.
+    Local,
+    /// The periodic pass: only our lowest counted online device signs offers (B4), so
+    /// siblings do not each re-sign the same withdraw or re-offer.
+    Timer,
+    /// The app started after a push fetch kept offers: answers and re-answers only, no
+    /// offers before this device's view has caught up with its siblings.
+    AnswersOnly,
+}
+
+/// One thing to send: a carried envelope (JSON) to another identity through the DM
+/// fan-out (its roster gate, its devices, and our own devices as the echo), or to our
+/// own devices only.
+#[derive(Debug)]
+pub(crate) enum Out {
+    ToIdentity { master: String, json: String },
+    ToOwnDevices { msg: Box<HavenMessage> },
+}
+
+fn carried(msg: &HavenMessage) -> Option<String> {
+    olm_lane::carried_json(msg)
+}
+
+/// The stamp of an own setting: past every own setting of that kind we hold.
+fn own_stamp(store: &MessageStore, kind: &str) -> i64 {
+    let held = store.node_own_list(kind).iter().map(|(_, at, _)| *at).max().unwrap_or(0);
+    let now = super::frame_auth::change_stamp_ms();
+    now.max(held.saturating_add(1).min(super::frame_auth::stamp_ceiling(now)))
+}
+
+/// A person changed one of our own node settings on this device.
+pub(crate) fn set_own(store: &MessageStore, device: &NativeKeypair, local_master: &str, body: OwnBody) -> Result<Vec<Out>, String> {
+    let kind = body.kind();
+    let stmt = no::sign_own(device, local_master, body, own_stamp(store, kind));
+    if !matches!(no::ingest_own(store, local_master, &device.peer_id(), &stmt, super::frame_auth::seal_stamp_ms()), Ingested::Stored { .. } | Ingested::Held { .. }) {
+        return Err("This setting could not be saved".into());
+    }
+    let book = no::NodeBook { own: vec![stmt], ..Default::default() };
+    Ok(vec![Out::ToOwnDevices { msg: Box::new(HavenMessage::NodeBookSync { book: Box::new(book) }) }])
+}
+
+/// Every offer and withdraw due now (design V2 B4), signed, recorded and routed.
+pub(crate) fn reconcile(store: &MessageStore, device: &NativeKeypair, local_master: &str, db_path: &str, db_passphrase: &str) -> Vec<Out> {
+    forget_ended(store);
+    let mut out = Vec::new();
+    for (friend, node, held_at) in no::offers_due(store, local_master) {
+        let at = no::next_stamp(&friend, held_at, db_path, db_passphrase);
+        let stmt = no::sign_offer(device, local_master, &friend, at, node);
+        no::record_sent_offer(store, &stmt);
+        if let Some(json) = carried(&HavenMessage::NodeOffer { stmt: Box::new(stmt) }) {
+            out.push(Out::ToIdentity { master: friend, json });
+        }
+    }
+    out
+}
+
+/// Our identity's answer to `owner`'s current offer, made on this device.
+pub(crate) fn answer(
+    store: &MessageStore,
+    device: &NativeKeypair,
+    local_master: &str,
+    owner: &str,
+    accept: bool,
+    db_path: &str,
+    db_passphrase: &str,
+) -> Result<Vec<Out>, String> {
+    let row = store.node_in_get(owner).ok_or("No storage node was offered")?;
+    let offer = row.offer().filter(|o| o.node.as_ref().and_then(|n| n.digest()).is_some()).ok_or("This storage node offer was withdrawn")?;
+    let held_at = row.choice().map_or(0, |c| c.at);
+    let at = no::next_stamp(owner, held_at, db_path, db_passphrase);
+    let stmt = no::sign_choice(device, local_master, owner, &offer, accept, at);
+    no::record_own_choice(store, &stmt);
+    Ok(carried(&HavenMessage::NodeChoice { stmt: Box::new(stmt) })
+        .map(|json| Out::ToIdentity { master: owner.to_string(), json })
+        .into_iter()
+        .collect())
+}
+
+/// Unanswered offers under our default: `always` and `never` answer now; `ask` returns
+/// the owners whose dialog may show (at most one per owner a day, N11).
+pub(crate) fn defaults_due(
+    store: &MessageStore,
+    device: &NativeKeypair,
+    local_master: &str,
+    db_path: &str,
+    db_passphrase: &str,
+    now_ms: i64,
+) -> (Vec<Out>, Vec<String>) {
+    let default = no::offer_default(store, local_master);
+    let mut out = Vec::new();
+    let mut ask = Vec::new();
+    for offer in no::unanswered(store) {
+        match default.as_str() {
+            "always" | "never" => {
+                if let Ok(sent) = answer(store, device, local_master, &offer.owner, default == "always", db_path, db_passphrase) {
+                    out.extend(sent);
+                }
+            }
+            _ => {
+                if no::throttle_daily(&format!("ask:{}", offer.owner), now_ms) {
+                    ask.push(offer.owner);
+                }
+            }
+        }
+    }
+    (out, ask)
+}
+
+/// Our current statement to `friend` again (B4): a live offer it has not answered, or
+/// a withdraw while it is younger than [`no::WITHDRAW_KEEP_MS`].
+pub(crate) fn resend_for(store: &MessageStore, friend: &str, now_ms: i64) -> Option<Out> {
+    let row = store.node_out_get(friend)?;
+    let offer = row.offer()?;
+    if no::current_choice(&row).is_some() {
+        return None;
+    }
+    if offer.node.is_none() && now_ms.saturating_sub(offer.at) > no::WITHDRAW_KEEP_MS {
+        return None;
+    }
+    carried(&HavenMessage::NodeOffer { stmt: Box::new(offer) }).map(|json| Out::ToIdentity { master: friend.to_string(), json })
+}
+
+/// Our book for one sibling, page by page, through our own inbox so an absent one gets it.
+/// It names node endpoints, so only a sibling our roster's authority counts gets it.
+pub(crate) fn send_book_to(ws_cmd_tx: &WsCmdTx, sibling: &str, local_master: &str, store: &MessageStore) {
+    if no::endpoint_audience(store, local_master, [sibling.to_string()]).is_empty() {
+        return;
+    }
+    let inbox = format!("inbox:{local_master}");
+    for page in no::book_pages(store) {
+        olm_lane::carry(ws_cmd_tx, sibling, Some(&inbox), &HavenMessage::NodeBookSync { book: Box::new(page) }, NoSession::Queue);
+    }
+}
+
+/// A choice to `other`'s counted devices through our DM room. Choices carry no address,
+/// so the direct carry is enough (no roster gate needed).
+fn carry_to_counted(ws_cmd_tx: &WsCmdTx, store: &MessageStore, local_master: &str, other: &str, msg: &HavenMessage) {
+    let room = super::dm_room::dm_room_code(local_master, other);
+    for d in super::resolver::devices_for(other) {
+        if no::counted_for(store, other, &d) {
+            olm_lane::carry(ws_cmd_tx, &d, Some(&room), msg, NoSession::Queue);
+        }
+    }
+}
+
+/// [`carry_to_counted`], and the same choice to our own devices.
+fn carry_choice(ws_cmd_tx: &WsCmdTx, room_peers: &RoomPeers, store: &MessageStore, local_master: &str, local_device: &str, other: &str, msg: &HavenMessage) {
+    carry_to_counted(ws_cmd_tx, store, local_master, other, msg);
+    olm_lane::carry_to_every_own_device(ws_cmd_tx, room_peers, local_master, local_device, msg);
+}
+
+/// Whether this device signs offers in a periodic pass: it counts, and no counted own
+/// device online now has a lower id (B4, N4).
+pub(crate) fn leads_offers(store: &MessageStore, room_peers: &RoomPeers, local_master: &str, local_device: &str) -> bool {
+    no::counted_for(store, local_master, local_device)
+        && super::crypto_handler::online_devices_for(room_peers, local_master)
+            .iter()
+            .filter(|d| d.as_str() != local_device && no::counted_for(store, local_master, d))
+            .all(|d| d.as_str() > local_device)
+}
+
+/// Our current answer to each owner the push fetch saw offer again (F1): it could not
+/// answer, so the app does, once per owner a day. Unanswered offers are `defaults_due`'s.
+pub(crate) fn reanswers_after_fetch(store: &MessageStore, now_ms: i64) -> Vec<Out> {
+    let mut out = Vec::new();
+    for owner in no::take_offer_dirty(store) {
+        let Some(choice) = store.node_in_get(&owner).as_ref().and_then(no::current_choice) else { continue };
+        if !no::throttle_daily(&format!("reanswer:{owner}"), now_ms) {
+            continue;
+        }
+        if let Some(json) = carried(&HavenMessage::NodeChoice { stmt: Box::new(choice) }) {
+            out.push(Out::ToIdentity { master: owner, json });
+        }
+    }
+    out
+}
+
+/// The answers we owe now (defaults), carried from a receive handler.
+fn carry_outs(ws_cmd_tx: &WsCmdTx, room_peers: &RoomPeers, store: &MessageStore, local_master: &str, local_device: &str, outs: Vec<Out>) {
+    for o in outs {
+        let Out::ToIdentity { master, json } = o else { continue };
+        if let Ok(super::types::MessageEnvelope::Carried { msg, .. }) = serde_json::from_str(&json) {
+            carry_choice(ws_cmd_tx, room_peers, store, local_master, local_device, &master, &msg);
+        }
+    }
+}
+
+/// A `NodeOffer` arrived (Olm, from `sender`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn on_offer(
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &WsCmdTx,
+    room_peers: &RoomPeers,
+    device: &NativeKeypair,
+    local_master: &str,
+    sender: &str,
+    stmt: NodeOfferStmt,
+    frame_ts_ms: i64,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
+    let other = if stmt.owner == local_master { stmt.friend.clone() } else { stmt.owner.clone() };
+    match no::ingest_offer(&store, local_master, sender, &stmt, frame_ts_ms) {
+        Ingested::Stored { answer_due } => {
+            let _ = event_tx.send(NetworkEvent::NodeLinkChanged { peer: other.clone() }).await;
+            if answer_due && stmt.friend == local_master {
+                let now = super::types::now_ms();
+                let (outs, ask) = defaults_due(&store, device, local_master, db_path, db_passphrase, now);
+                carry_outs(ws_cmd_tx, room_peers, &store, local_master, &device.peer_id(), outs);
+                for owner in ask {
+                    let _ = event_tx.send(NetworkEvent::NodeOfferReceived { owner }).await;
+                }
+            }
+        }
+        // The owner re-sent an offer we answered: our answer goes to ITS counted devices,
+        // never to the sender alone, which may be our own sibling forwarding the offer.
+        Ingested::Held { reanswer: Some(choice) } => {
+            if stmt.friend == local_master && no::throttle_daily(&format!("reanswer:{other}"), super::types::now_ms()) {
+                carry_to_counted(ws_cmd_tx, &store, local_master, &other, &HavenMessage::NodeChoice { stmt: Box::new(choice) });
+            }
+        }
+        Ingested::Held { reanswer: None } => {}
+        Ingested::Foreign => {}
+        Ingested::Refused(why) => hollow_log!("[HOLLOW-SECURITY] Dropped a storage node offer from {sender}: {why}"),
+    }
+}
+
+/// A `NodeChoice` arrived.
+pub(crate) async fn on_choice(
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    local_master: &str,
+    sender: &str,
+    stmt: NodeChoiceStmt,
+    frame_ts_ms: i64,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
+    let other = if stmt.owner == local_master { stmt.friend.clone() } else { stmt.owner.clone() };
+    match no::ingest_choice(&store, local_master, sender, &stmt, frame_ts_ms) {
+        Ingested::Stored { .. } => {
+            let _ = event_tx.send(NetworkEvent::NodeLinkChanged { peer: other }).await;
+        }
+        Ingested::Foreign => {
+            if no::record_foreign_node_offer(&store, &other, super::types::now_ms()) {
+                hollow_log!("[HOLLOW-SECURITY] A friend answered a storage node offer our devices never made: alerting");
+                let _ = event_tx.send(NetworkEvent::NodeForeignOffer { friend: other }).await;
+            }
+        }
+        Ingested::Held { .. } => {}
+        Ingested::Refused(why) => hollow_log!("[HOLLOW-SECURITY] Dropped a storage node choice from {sender}: {why}"),
+    }
+}
+
+/// A `NodeBookSync` page from one of our own devices.
+pub(crate) async fn on_book(
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    local_master: &str,
+    sender: &str,
+    book: no::NodeBook,
+    frame_ts_ms: i64,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
+    let before = no::own_node(&store, local_master);
+    if !no::ingest_book(&store, local_master, sender, &book, frame_ts_ms) {
+        return;
+    }
+    if no::own_node(&store, local_master) != before {
+        let _ = event_tx.send(NetworkEvent::OwnNodeChanged { by_device: sender.to_string() }).await;
+    }
+    let mut peers: Vec<String> = book.offers.iter().map(|o| if o.owner == local_master { o.friend.clone() } else { o.owner.clone() }).collect();
+    peers.extend(book.choices.iter().map(|c| if c.owner == local_master { c.friend.clone() } else { c.owner.clone() }));
+    peers.sort();
+    peers.dedup();
+    for peer in peers {
+        let _ = event_tx.send(NetworkEvent::NodeLinkChanged { peer }).await;
+    }
+}
+
+/// A `NodeHealth` note.
+pub(crate) async fn on_health(
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    local_master: &str,
+    sender: &str,
+    note: no::NodeHealthNote,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
+    if let Some(peer) = no::take_health(&store, local_master, sender, &note, super::types::now_ms()) {
+        let _ = event_tx.send(NetworkEvent::NodeLinkChanged { peer }).await;
+    }
+}
+
+/// The push fetch's part (gates 1 and 2): keep what verifies, send nothing. An offer
+/// the app must answer, or answer again, is noted for its next start (B9).
+pub(crate) fn fetch_keep(store: &MessageStore, local_master: &str, sender: &str, msg: &HavenMessage, at_ms: i64) {
+    match msg {
+        HavenMessage::NodeOffer { stmt } if stmt.friend == local_master => {
+            if matches!(
+                no::ingest_offer(store, local_master, sender, stmt, at_ms),
+                Ingested::Stored { answer_due: true } | Ingested::Held { reanswer: Some(_) }
+            ) {
+                no::note_offer_dirty(store, &stmt.owner);
+            }
+        }
+        HavenMessage::NodeOffer { stmt } => {
+            no::ingest_offer(store, local_master, sender, stmt, at_ms);
+        }
+        HavenMessage::NodeChoice { stmt }
+            if stmt.owner == local_master && no::ingest_choice(store, local_master, sender, stmt, at_ms) == Ingested::Foreign =>
+        {
+            no::record_foreign_node_offer(store, &stmt.friend, super::types::now_ms());
+        }
+        _ => {}
+    }
+}
+
+type CmdTx = mpsc::Sender<super::types::NodeCommand>;
+
+/// The event loop's storage node commands, each future built here: a debug poll frame
+/// keeps a copy of every future built in it, and the event loop's sits near the bottom
+/// of the worker stack (`swarm::BoxedStep`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn command_step<'a>(
+    cmd: super::types::NodeCommand,
+    olm: &'a mut crate::crypto::OlmManager,
+    crypto_store: &'a crate::crypto::CryptoStore,
+    event_tx: &'a mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &'a WsCmdTx,
+    cmd_tx: &'a CmdTx,
+    room_peers: &'a RoomPeers,
+    pending_messages: &'a mut HashMap<String, Vec<String>>,
+    key_request_in_flight: &'a mut HashMap<String, std::time::Instant>,
+    local_master: &'a str,
+    device: &'a NativeKeypair,
+    device_peer_id: &'a str,
+    db_path: &'a str,
+    db_passphrase: &'a str,
+) -> super::swarm::BoxedStep<'a> {
+    use super::types::NodeCommand;
+    Box::pin(async move {
+        let lease = || MessageStore::lease(db_path, db_passphrase);
+        let mut after = None;
+        let (outs, reply, ask) = match cmd {
+            NodeCommand::NodeOwnSet { body, reply } => {
+                let outs = lease().and_then(|store| set_own(&store, device, local_master, body));
+                if outs.is_ok() {
+                    after = Some(NodeCommand::NodeOffersReconcile { why: NodeReconcile::Local });
+                }
+                (outs, Some(reply), Vec::new())
+            }
+            NodeCommand::NodeOfferAnswer { owner, accept, reply } => {
+                let outs = lease().and_then(|store| answer(&store, device, local_master, &owner, accept, db_path, db_passphrase));
+                if outs.is_ok() {
+                    let _ = event_tx.send(NetworkEvent::NodeLinkChanged { peer: owner }).await;
+                }
+                (outs, Some(reply), Vec::new())
+            }
+            NodeCommand::NodeOffersReconcile { why } => match lease() {
+                Ok(store) => {
+                    let signs = match why {
+                        NodeReconcile::Local => true,
+                        NodeReconcile::Timer => leads_offers(&store, room_peers, local_master, device_peer_id),
+                        NodeReconcile::AnswersOnly => false,
+                    };
+                    let mut outs = if signs { reconcile(&store, device, local_master, db_path, db_passphrase) } else { Vec::new() };
+                    let now = super::types::now_ms();
+                    let (answers, ask) = defaults_due(&store, device, local_master, db_path, db_passphrase, now);
+                    outs.extend(answers);
+                    outs.extend(reanswers_after_fetch(&store, now));
+                    (Ok(outs), None, ask)
+                }
+                Err(_) => (Ok(Vec::new()), None, Vec::new()),
+            },
+            // The daily throttle is spent only on a statement actually due.
+            NodeCommand::NodeOfferResend { friend } => {
+                let now = super::types::now_ms();
+                let out = lease()
+                    .ok()
+                    .and_then(|store| resend_for(&store, &friend, now))
+                    .filter(|_| no::throttle_daily(&format!("resend:{friend}"), now));
+                (Ok(out.into_iter().collect()), None, Vec::new())
+            }
+            _ => return,
+        };
+        let ok = outs.as_ref().map(|_| ()).map_err(Clone::clone);
+        if let Ok(outs) = outs {
+            Box::pin(send_outs(
+                olm, crypto_store, event_tx, ws_cmd_tx, cmd_tx, room_peers, pending_messages, key_request_in_flight,
+                local_master, device, device_peer_id, outs, db_path, db_passphrase,
+            ))
+            .await;
+        }
+        if let Some(next) = after {
+            let _ = cmd_tx.try_send(next);
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(ok);
+        }
+        for owner in ask {
+            let _ = event_tx.send(NetworkEvent::NodeOfferReceived { owner }).await;
+        }
+    })
+}
+
+/// At start: offers the push fetch kept while the app was closed are answered now.
+pub(crate) fn answer_after_fetch(cmd_tx: &CmdTx, db_path: &str, db_passphrase: &str) {
+    if MessageStore::lease(db_path, db_passphrase).is_ok_and(|s| !no::dirty_owners(&s).is_empty()) {
+        let _ = cmd_tx.try_send(super::types::NodeCommand::NodeOffersReconcile { why: NodeReconcile::AnswersOnly });
+    }
+}
+
+/// A device of a friend joined our DM room: our offer to that friend may be due again.
+pub(crate) fn friend_device_joined(cmd_tx: &CmdTx, local_master: &str, device: &str, room: &str) {
+    let friend = super::resolver::resolve(device);
+    if friend != local_master && room == super::dm_room::dm_room_code(local_master, &friend) {
+        let _ = cmd_tx.try_send(super::types::NodeCommand::NodeOfferResend { friend });
+    }
+}
+
+/// Send what [`reconcile`], [`answer`], [`set_own`] or [`resend_for`] produced: to another
+/// identity through the DM fan-out (its roster gate, N4; our own devices get the echo),
+/// to our own devices through our inbox.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_outs(
+    olm: &mut crate::crypto::OlmManager,
+    crypto_store: &crate::crypto::CryptoStore,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &WsCmdTx,
+    cmd_tx: &mpsc::Sender<super::types::NodeCommand>,
+    room_peers: &RoomPeers,
+    pending_messages: &mut HashMap<String, Vec<String>>,
+    key_request_in_flight: &mut HashMap<String, std::time::Instant>,
+    local_master: &str,
+    device: &NativeKeypair,
+    device_peer_id: &str,
+    outs: Vec<Out>,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    for o in outs {
+        match o {
+            Out::ToIdentity { master, json } => {
+                super::message_ops::fan_out_dm_envelope(
+                    olm, crypto_store, event_tx, ws_cmd_tx, cmd_tx, room_peers, pending_messages, key_request_in_flight,
+                    local_master, device, device_peer_id, &master, &json, None, db_path, db_passphrase,
+                )
+                .await;
+            }
+            Out::ToOwnDevices { msg } => {
+                if let Ok(store) = MessageStore::lease(db_path, db_passphrase) {
+                    carry_to_counted_own_devices(ws_cmd_tx, room_peers, &store, local_master, device_peer_id, &msg);
+                }
+            }
+        }
+    }
+}
+
+/// [`olm_lane::carry_to_every_own_device`] for what names a node endpoint: only our own
+/// devices our roster's authority counts (present directly, the rest via our inbox).
+pub(crate) fn carry_to_counted_own_devices(ws_cmd_tx: &WsCmdTx, room_peers: &RoomPeers, store: &MessageStore, local_master: &str, local_device: &str, msg: &HavenMessage) {
+    let Some(json) = carried(msg) else { return };
+    let present = super::crypto_handler::online_devices_for(room_peers, local_master);
+    let inbox = format!("inbox:{local_master}");
+    let ours = super::resolver::devices_for(local_master).into_iter().chain(present.iter().cloned()).filter(|d| d != local_device);
+    let mut targets = no::endpoint_audience(store, local_master, ours);
+    targets.sort();
+    targets.dedup();
+    for device in targets {
+        let room = (!present.contains(&device)).then_some(inbox.as_str());
+        olm_lane::carry_json(ws_cmd_tx, &device, room, json.clone(), NoSession::Queue);
+    }
+}
+
+/// The devices a DM fan-out may hand `envelope_json` to: all of `devices`, unless it is
+/// a node offer, which reaches only the devices of `identity` its roster counts.
+pub(crate) fn offer_envelope_audience(envelope_json: &str, identity: &str, devices: Vec<String>, db_path: &str, db_passphrase: &str) -> Vec<String> {
+    let is_offer = envelope_json.contains("\"node_offer\"")
+        && matches!(
+            serde_json::from_str::<super::types::MessageEnvelope>(envelope_json),
+            Ok(super::types::MessageEnvelope::Carried { msg, .. }) if matches!(*msg, HavenMessage::NodeOffer { .. })
+        );
+    if !is_offer {
+        return devices;
+    }
+    match MessageStore::lease(db_path, db_passphrase) {
+        Ok(store) => no::endpoint_audience(&store, identity, devices),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Forget offers from identities that are no longer accepted, unblocked friends, and our
+/// withdrawn offers to former friends once nothing needs them.
+pub(crate) fn forget_ended(store: &MessageStore) {
+    no::forget_withdrawn(store, super::types::now_ms());
+    for row in store.node_in_list() {
+        let ended = super::blocklist::is_blocked(&row.friend)
+            || store.get_friend_status(&row.friend).ok().flatten().as_deref() != Some("accepted");
+        if ended {
+            let _ = store.node_in_delete(&row.friend);
+        }
+    }
+}

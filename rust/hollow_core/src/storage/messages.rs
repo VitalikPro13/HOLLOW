@@ -2329,6 +2329,9 @@ impl MessageStore {
                 pk           TEXT NOT NULL
             )")?;
 
+        // Storage node offers and own node settings (storage nodes phase 1, S3).
+        node_store::create_tables(conn)?;
+
         Ok(())
     }
 
@@ -14606,3 +14609,7 @@ mod tests_t3_local_paging {
         hollow_log!("[t3] local page of 100 at 100k rows: top {top} ops, bottom {bottom} ops, first load {first} ops");
     }
 }
+
+// Storage node offers and own node settings (S3), a child module for the private connection.
+#[path = "node_store.rs"]
+pub(crate) mod node_store;

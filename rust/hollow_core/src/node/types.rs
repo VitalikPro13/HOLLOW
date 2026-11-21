@@ -710,6 +710,16 @@ pub(crate) enum NetworkEvent {
     OverlayPortChanged { port: u16 },
     /// How many overlay pages hold an event stream open right now.
     OverlayStreamsChanged { open: u32 },
+    // -- Storage node offers (S3) --
+    /// A friend offered its storage node and our default is to ask.
+    NodeOfferReceived { owner: String },
+    /// Something about the node link with `peer` changed: an offer, a choice or health.
+    NodeLinkChanged { peer: String },
+    /// Our own storage node setting changed on another of our devices.
+    OwnNodeChanged { by_device: String },
+    /// `friend` answered a storage node offer this identity never made: the friend's
+    /// word, raised at most once per friend a day (F10).
+    NodeForeignOffer { friend: String },
 }
 
 /// Lightweight ShareEntry for streaming lists to Dart; the persisted row is
@@ -1617,6 +1627,16 @@ pub(crate) enum NodeCommand {
         put_back: Vec<String>,
         reply: tokio::sync::oneshot::Sender<Result<crate::crdt::refold_write::Outcomes, String>>,
     },
+    // -- Storage node offers (S3, `node_offer_wire`) --
+    /// One of our own node settings changed on this device.
+    NodeOwnSet { body: super::node_offer::OwnBody, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
+    /// Our identity's answer to `owner`'s offer, chosen on this device.
+    NodeOfferAnswer { owner: String, accept: bool, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
+    /// Send every offer, withdraw and default answer that is due; `why` decides whether
+    /// this device signs offers in this pass.
+    NodeOffersReconcile { why: super::node_offer_wire::NodeReconcile },
+    /// Send `friend` our current offer again: its device came back and never answered.
+    NodeOfferResend { friend: String },
 }
 
 impl NodeCommand {
@@ -1807,6 +1827,10 @@ impl NodeCommand {
             Self::ChooseRestore { .. } => "ChooseRestore",
             Self::RefoldReviews { .. } => "RefoldReviews",
             Self::AnswerRefold { .. } => "AnswerRefold",
+            Self::NodeOwnSet { .. } => "NodeOwnSet",
+            Self::NodeOfferAnswer { .. } => "NodeOfferAnswer",
+            Self::NodeOffersReconcile { .. } => "NodeOffersReconcile",
+            Self::NodeOfferResend { .. } => "NodeOfferResend",
         }
     }
 }
@@ -3610,6 +3634,40 @@ pub(crate) enum HavenMessage {
         nonce: String,
         ct: String,
     },
+
+    // -- Storage node offers (storage nodes phase 1, S3, `node_offer`) --
+
+    /// An owner's device offers its storage node to one friend, or withdraws it (no
+    /// node); also forwarded between our own devices. Olm only: the endpoint and the
+    /// node key never reach the relay.
+    #[serde(rename = "node_offer")]
+    NodeOffer {
+        #[serde(default)]
+        stmt: Box<super::node_offer::NodeOfferStmt>,
+    },
+
+    /// A friend's device accepts or declines one exact node address; also forwarded
+    /// between our own devices.
+    #[serde(rename = "node_choice")]
+    NodeChoice {
+        #[serde(default)]
+        stmt: Box<super::node_offer::NodeChoiceStmt>,
+    },
+
+    /// Our own node settings and the offers and choices we hold, for our own devices
+    /// only; one page of at most `node_offer::MAX_BOOK_BYTES`.
+    #[serde(rename = "node_book")]
+    NodeBookSync {
+        #[serde(default)]
+        book: Box<super::node_offer::NodeBook>,
+    },
+
+    /// One side's verdict on a node link it shares with the receiver; RAM only.
+    #[serde(rename = "node_health")]
+    NodeHealth {
+        #[serde(default)]
+        note: Box<super::node_offer::NodeHealthNote>,
+    },
 }
 
 // -- Hollow Share manifest --
@@ -4714,6 +4772,11 @@ impl HavenMessage {
             // Late from our inbox is its point; the stamp orders it and the Olm ratchet
             // refuses a replay.
             | Self::AgeGateSync { .. }
+            // Signed and stamped statements, judged newest-wins by a counted signer:
+            // late from a buffer or a sibling's book is what they are for.
+            | Self::NodeOffer { .. }
+            | Self::NodeChoice { .. }
+            | Self::NodeBookSync { .. }
             | Self::ShareManifestResponse { .. } => false,
             Self::KeyRequest { .. }
             | Self::KeyBundle { .. }
@@ -4811,7 +4874,8 @@ impl HavenMessage {
             | Self::ShareHave { .. }
             | Self::ShareChunkRequest { .. }
             | Self::ShareChunkResponse { .. }
-            | Self::ShareSealed { .. } => true,
+            | Self::ShareSealed { .. }
+            | Self::NodeHealth { .. } => true,
         }
     }
 
@@ -4873,7 +4937,11 @@ impl HavenMessage {
             | Self::MlsKeyPackage { .. }
             | Self::MlsKeyPackageForward { .. }
             | Self::MlsKeyPackageAck { .. }
-            | Self::SyncResponse { .. } => Lane::Carried,
+            | Self::SyncResponse { .. }
+            | Self::NodeOffer { .. }
+            | Self::NodeChoice { .. }
+            | Self::NodeBookSync { .. }
+            | Self::NodeHealth { .. } => Lane::Carried,
             Self::ServerJoinRequest { .. }
             | Self::ServerStateSnapshot { .. }
             | Self::ServerJoinRejected { .. }
@@ -5104,7 +5172,12 @@ impl HavenMessage {
             | Self::ShareHave { .. }
             | Self::ShareChunkRequest { .. }
             | Self::ShareChunkResponse { .. }
-            | Self::ShareSealed { .. } => None,
+            | Self::ShareSealed { .. }
+            // Personal: between friends and our own devices, about no server.
+            | Self::NodeOffer { .. }
+            | Self::NodeChoice { .. }
+            | Self::NodeBookSync { .. }
+            | Self::NodeHealth { .. } => None,
         }
     }
 }

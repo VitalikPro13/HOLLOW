@@ -33,6 +33,18 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   `project_support_credentials_phase2`, `project_twitch_signed_credential`; wiki
   `hollowpack`, `support_credentials`.
 
+## Storage nodes, client side (0.16, track S3)
+
+Gates and tests: `security_write_gates.md` section 80 (the node itself: section 79). Traps:
+- Anything naming a node endpoint (an offer, a NodeBook page, an own node setting) goes only to devices `Roster::authority()` counts (`node_offer::endpoint_audience`), never by the DM fan-out's or `devices_for`'s list alone: those hold devices that only waited seven days.
+- The node's clock comes only from a `/status` signed over OUR challenge (`storage_nodes::fresh_status`); `Hbp-Time` and pass times are node time, so a skewed phone still writes. Passes live in RAM, one per device and node, minted again under 7 days left.
+- Request bytes are signed in ONE place, `storage_nodes::signed_headers`, over `hbp_auth::req_bytes` (S2's file, copied unchanged; never edit it here).
+- The pusher (`storage_nodes::tick` on a 30 s timer, a background task per device) sends our roster to the current node while it lacks it and to a node used in 30 days (`node_endpoints_seen`) that lacks a removal, while a device that named it still counts (three tries a day); it needs `storage_nodes::set_transport` (S4's HTTP client), and does nothing until one is set. A served roster lands with no transport sender and no pending joins (`ingest_node_served`).
+- An answer (`NodeChoiceStmt`) names the exact offer it answers (`offer_hash`); read answers only through `node_offer::current_choice`, never `row.choice()` with an address compare: an answer to a withdrawn offer of the same address answers nothing, and a re-signed offer is asked about again.
+- An old node (not our current one) is pushed to only while a device that named it still counts, at most three times a day; a removed device's own node gets nothing.
+- Periodic offer passes sign only on our lowest counted online device and start a full period after launch; the person's own change signs on the device it was made on.
+- Log lines name no endpoint, node key or blob id.
+
 ## File transfer mechanics
 
 - A pushed SERVER-CHANNEL file registers its stream only for a channel ON SCREEN on this

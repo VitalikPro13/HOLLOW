@@ -2243,6 +2243,14 @@ class EventStreamNotifier extends Notifier<bool> {
             NetworkEvent_OverlayStreamsChanged():
         applyOverlayEvent(ref.read, event);
 
+      // Storage node offers: the offer notice, chat card and node status come with
+      // the storage node UI (track S8).
+      case NetworkEvent_NodeOfferReceived() ||
+            NetworkEvent_NodeLinkChanged() ||
+            NetworkEvent_OwnNodeChanged() ||
+            NetworkEvent_NodeForeignOffer():
+        break;
+
     }
     } catch (e, st) {
       debugPrint('[HOLLOW] Unhandled dispatch error: $e\n$st');

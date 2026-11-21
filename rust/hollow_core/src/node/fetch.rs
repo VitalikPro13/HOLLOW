@@ -1057,12 +1057,24 @@ fn try_decrypt_dm(
                 }
                 // A roster trade the app would answer (AR-29): its key is spent here, so
                 // keep what verifies and leave the answer to the app.
-                Ok(MessageEnvelope::Carried { msg, .. }) => {
-                    if let HavenMessage::RosterSync { roster, reply, .. } = *msg {
-                        persist_olm_read(olm, crypto_store, from, sealed_at);
-                        crate::node::roster_reach::fetch_roster(
-                            db_path, db_passphrase, local_master, local_peer_id, from, roster, reply,
-                        );
+                Ok(MessageEnvelope::Carried { msg, at_ms }) => {
+                    match *msg {
+                        HavenMessage::RosterSync { roster, reply, .. } => {
+                            persist_olm_read(olm, crypto_store, from, sealed_at);
+                            crate::node::roster_reach::fetch_roster(
+                                db_path, db_passphrase, local_master, local_peer_id, from, roster, reply,
+                            );
+                        }
+                        // The relay hands the fetch this room's buffer once: a storage node
+                        // offer or choice it dropped would never reach the app (F1). Kept
+                        // through the app's own gates; the app answers at its next start.
+                        node_msg @ (HavenMessage::NodeOffer { .. } | HavenMessage::NodeChoice { .. }) => {
+                            persist_olm_read(olm, crypto_store, from, sealed_at);
+                            if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
+                                crate::node::node_offer_wire::fetch_keep(&store, local_master, from, &node_msg, at_ms.min(sealed_at));
+                            }
+                        }
+                        _ => {}
                     }
                     None
                 }
