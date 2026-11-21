@@ -27920,7 +27920,7 @@ async fn restricted_channel_history_and_files_never_reach_a_non_qualifier() {
         since_timestamp: 0,
         sender_timestamps: HashMap::new(),
         gap: None,
-        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None,
+        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None,
     })
     .unwrap();
     for frame in [retired_probe_resp, req] {
@@ -42198,7 +42198,11 @@ async fn authz_both_batch_arms_take_backfill_only_from_a_reader() {
     );
     send_envelope_as(&v, &o, &signed_channel_batch(V, &server_id, &staff, ts, "ch02-olm-staff", "into staff")).await;
     send_envelope_as(&v, &o, &signed_channel_batch(V, &server_id, &general, ts, "ch02-olm-general", "into general")).await;
-    assert!(wait_until(10, async || holds(&o, &general, "into general")).await, "control: a reader's Olm batch lands");
+    // T2: a page lands only as the answer to an ask of ours (the asked-set, before any
+    // write), so neither unasked page lands, a reader's included; the sender gate's
+    // control is `hs_a_device_removed_mid_fill_lands_nothing_and_claims_nothing`.
+    flush_frames(&relay, &mut o).await;
+    assert!(!holds(&o, &general, "into general"), "an unasked Olm batch landed");
     assert!(!holds(&o, &staff, "into staff"), "an Olm batch from a member who cannot read the channel landed");
 
     // MLS: C's own leaf, used the way a modified client would.
@@ -42209,7 +42213,8 @@ async fn authz_both_batch_arms_take_backfill_only_from_a_reader() {
         frame(&HavenMessage::MlsChannelMessage { server_id: server_id.clone(), body: b64(&ct), channel_id: None })
     };
     relay.inject_direct(&server_id, &c.device_id, &o.device_id, from_c("ch02-mls-member", "while a member", ts));
-    assert!(wait_until(10, async || holds(&o, &general, "while a member")).await, "control: a member's MLS batch lands");
+    flush_frames(&relay, &mut o).await;
+    assert!(!holds(&o, &general, "while a member"), "a sync page over MLS landed (pages ride Olm only)");
 
     // The owner's state drops C, and C never hears of it. The owner's next tick takes
     // C's leaf out, but the past epochs it keeps still read a frame from that leaf.
@@ -43839,19 +43844,13 @@ async fn a_return_to_a_server_of_many_channels_stays_inside_the_bucket() {
         .filter(|(_, c)| c.channel_type == crate::crdt::server_state::ChannelType::Text)
         .map(|(cid, _)| cid.clone())
         .collect();
-    // The join's own channel sync is over before the return: one finished sync per channel.
-    let mut synced = 0;
-    assert!(
-        wait_event(&mut j, std::time::Duration::from_secs(40), |ev| {
-            if matches!(ev, NetworkEvent::MessageSyncCompleted { server_id: sid, .. } if *sid == server_id) {
-                synced += 1;
-            }
-            synced >= text_channels.len()
-        })
-        .await,
-        "J's join synced {synced} of {} channels",
-        text_channels.len(),
-    );
+    // The join's own history is in before the return: every channel's tail answered (T2
+    // batches completions per server, so they are no count of channels).
+    let taken = |j: &TestNode| {
+        let store = j.store();
+        text_channels.iter().all(|c| store.channel_hole(&server_id, c).is_none_or(|h| !h.eager() || h.claimed_by.is_some()))
+    };
+    assert!(wait_until(60, async || { drain_events(&mut j); taken(&j) }).await, "J's join never took every channel's tail");
 
     // A post in every channel that J never had.
     let now = super::types::now_ms();
@@ -56766,9 +56765,11 @@ async fn g13w3_opening_a_channel_while_joining_takes_one_copy_of_its_history() {
     sleep_ms(5_000).await; // ABSENCE: no second copy still on its way
     let second = relay.meter().unwrap().bytes_out;
     let asks = g13w3_channel_asks_to(&l, &o.device_id).await + g13w3_channel_asks_to(&l, &k.device_id).await;
+    // The newest page and the fill below it, plus one catch-up from a second person after
+    // the tail (its holder's newest rows may be stale); the creator's word ends the fill.
     let pages = (ROWS / 200 + 1) as usize;
     crate::hollow_log!("[g13w3] joining with one holder: {one_copy} relay bytes; with two and an open: {second}");
-    assert!(asks <= pages + 2, "L asked {asks} pages of a {pages}-page history");
+    assert!(asks <= pages + 1, "L asked {asks} pages of a {pages}-page history");
     // The owner that added L does not ask a member that joined this minute for the
     // channel either: L would only send back what it just took.
     assert_eq!(g13w3_channel_asks_to(&o, &l.device_id).await, 0, "the owner asked its new member for the history");
@@ -56800,6 +56801,12 @@ async fn g13w3_a_silent_channel_holder_hands_the_ask_to_the_next() {
     expect_mls_leaf(&o, &server_id, &l.device_id, 15).await;
     expect_mls_leaf(&o, &server_id, &k.device_id, 15).await;
 
+    // L's join took the empty channel from its creator: its start is known.
+    assert!(
+        wait_until(20, async || l.store().channel_start_confirmed(&server_id, &general)).await,
+        "precondition: L's join-time tail ended: {:?}",
+        l.store().channel_hole(&server_id, &general),
+    );
     // O and K hold the history; L, already a member, holds none of it.
     let start = super::types::now_ms() - 60_000;
     for node in [&o, &k] {
@@ -56930,7 +56937,7 @@ async fn g13w3_pages_nobody_asked_for_never_keep_a_channel_ask() {
         has_more: None,
         target: None,
         held_from: None,
-        newest_first: false,
+        newest_first: false, ask: None,
     };
     let before = (g13w3_channel_asks_to(&l, &o.device_id).await, g13w3_channel_asks_to(&l, &k.device_id).await);
     let (mut asked_both, mut lost_first_ask, mut got) = (None, false, false);
@@ -57009,7 +57016,7 @@ async fn g13w3_a_page_nobody_asked_for_is_never_followed() {
         has_more: Some(true),
         target: Some(l_device.clone()),
         held_from: None,
-        newest_first: false,
+        newest_first: false, ask: None,
     };
     for (lane, end) in [("Olm", 7_000_002i64), ("MLS", 8_000_002)] {
         if lane == "Olm" {
@@ -60297,7 +60304,7 @@ async fn w2c_cleared_history_stays_cleared_and_stays_on_other_members() {
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
     const O: u8 = 236;
-    let (mut o, mut j, server_id) = session_server_pair(&relay, O, 238).await;
+    let (o, mut j, server_id) = session_server_pair(&relay, O, 238).await;
     let general = general_channel_of(&server_id);
 
     let founded = o
@@ -60308,30 +60315,23 @@ async fn w2c_cleared_history_stays_cleared_and_stays_on_other_members() {
     const ROWS: i64 = 40;
     let rows: Vec<(i64, String)> = (0..ROWS).map(|i| (founded + 1 + i, format!("w2c-old-{i}"))).collect();
     assert!(wait_until(5, async || founded + ROWS < super::types::now_ms()).await, "the server is older than its rows");
+    assert!(t2_start_known(&j, &server_id, &general).await, "precondition: J's join took the empty channel from its creator");
     plant_signed_channel_rows(&o.store(), O, &server_id, &general, &rows);
     let planted = |n: &TestNode| n.channel_messages(&server_id, &general).iter().filter(|m| m.text.starts_with("paged w2c-old-")).count();
-    // An ask that names no sender: a responder serves the whole history. `nth` keeps two
-    // such asks apart for the responder's repeat check.
-    let ask_all = |nth: i64| super::types::HavenMessage::ChannelSyncRequest {
+    // An ask that names no sender: a responder serves the whole history.
+    let ask_all = super::types::HavenMessage::ChannelSyncRequest {
         server_id: server_id.clone(),
         channel_id: general.clone(),
-        since_timestamp: nth,
+        since_timestamp: -1,
         sender_timestamps: HashMap::new(),
         gap: None,
-        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None,
+        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None,
     };
-    let answered = async |relay: &MockRelay, j: &mut TestNode, o: &mut TestNode, ask: super::types::HavenMessage, tag: &str| {
-        relay.hold_direct(&o.device_id, &j.device_id);
-        send_envelope_as(j, o, &carried(ask)).await;
-        assert!(wait_until(10, async || !relay.held_kinds(&o.device_id, &j.device_id).is_empty()).await, "{tag}: O never answered J");
-        relay.release_held(&o.device_id, &j.device_id);
-        settle_round_trip(relay, j, o, tag).await;
-    };
-
-    answered(&relay, &mut j, &mut o, ask_all(1), "w2c-first").await;
+    let open = || NodeCommand::RequestChannelSync { server_id: server_id.clone(), channel_id: general.clone() };
     assert!(
         wait_until(30, async || {
             drain_events(&mut j);
+            let _ = j.cmd_tx.send(open()).await;
             planted(&j) == ROWS as usize
         })
         .await,
@@ -60348,12 +60348,40 @@ async fn w2c_cleared_history_stays_cleared_and_stays_on_other_members() {
     // ask it sent before the clear, so it names nothing of the clear.
     let ask = super::sync_handler::channel_sync_request(&j.store(), &server_id, &general, true);
     assert_eq!(serde_json::to_value(&ask).unwrap(), before, "J asks unlike it did before its clear");
-    answered(&relay, &mut j, &mut o, ask, "w2c-catch-up").await;
-    assert_eq!(planted(&j), 0, "J's catch-up brought cleared history back");
 
-    // O serving everything anyway lands nothing older than the clear.
-    answered(&relay, &mut j, &mut o, ask_all(2), "w2c-served-all").await;
-    assert_eq!(planted(&j), 0, "history served anyway was stored again");
+    // O answers J's next two asks: as its node would, then with the whole history anyway.
+    // The first vouches from a later row, so J asks again rather than resting.
+    super::legacy_014::keep_silent(&o.device_id, true);
+    let mut used: Vec<u64> = Vec::new();
+    for (round, tag) in ["w2c-catch-up", "w2c-served-all"].into_iter().enumerate() {
+        let mut next = None;
+        let asked = wait_until(30, async || {
+            drain_events(&mut j);
+            let fresh = t2_history::asks(&j, &o, &general).await.into_iter().find(|a| t2_history::nonce(a).is_some_and(|n| !used.contains(&n)));
+            next = fresh;
+            if next.is_none() {
+                let _ = j.cmd_tx.send(open()).await;
+            }
+            next.is_some()
+        })
+        .await;
+        assert!(asked, "{tag}: J never asked O");
+        let ask = next.unwrap();
+        let n = t2_history::nonce(&ask).unwrap();
+        used.push(n);
+        let page = if round == 0 { t2_history::answer(&o, &ask) } else { t2_history::answer(&o, &ask_all) };
+        let page = match t2_history::with_page_ask(page, Some(n)) {
+            super::types::MessageEnvelope::ChannelSyncBatch { sid, cid, messages, total, target, newest_first, ask, .. } => {
+                let held_from = (round == 0).then_some(super::types::now_ms());
+                super::types::MessageEnvelope::ChannelSyncBatch { sid, cid, messages, total, has_more: None, target, held_from, newest_first, ask }
+            }
+            other => other,
+        };
+        send_envelope_as(&o, &j, &page).await;
+        flush_frames(&relay, &mut j).await;
+        assert_eq!(planted(&j), 0, "{tag}: history J cleared was stored again");
+    }
+    super::legacy_014::keep_silent(&o.device_id, false);
     assert_eq!(planted(&o), ROWS as usize, "the clear reached O's history");
 
     o.cmd_tx
@@ -60369,6 +60397,19 @@ async fn w2c_cleared_history_stays_cleared_and_stays_on_other_members() {
         "a post after the clear never reached J",
     );
     assert_eq!(planted(&j), 0, "a later post brought cleared history back");
+}
+
+/// Wait (20 s) until `node` knows where `cid` starts: its join's tail ended at the
+/// channel's creator (or two identities), so it holds the channel whole from then on.
+/// `node`'s join took `cid` whole (its start is confirmed) and every catch-up that owed
+/// or opened has ended (S1 after the tail, a welcoming sibling's): rows planted after
+/// this reach it only by a later ask.
+async fn t2_start_known(node: &TestNode, sid: &str, cid: &str) -> bool {
+    let key = format!("{sid}/{cid}");
+    wait_until(20, async || {
+        node.store().channel_start_confirmed(sid, cid) && node.debug_snapshot().await.is_some_and(|s| !s.channel_catch_ups.contains(&key))
+    })
+    .await
 }
 
 // w2-c round 2
@@ -60459,6 +60500,18 @@ async fn w2c_a_cleared_holder_never_ends_a_returning_members_catch_up() {
     join_and_wait(&mut j, &server_id).await;
     expect_mls_leaf(&o, &server_id, &k.device_id, 15).await;
     expect_mls_leaf(&o, &server_id, &j.device_id, 15).await;
+    for n in [&k, &j] {
+        assert!(t2_start_known(n, &server_id, &general).await, "precondition: a member's join took the empty channel whole");
+    }
+    // J's join ends with one catch-up from a member other than the one whose word ended
+    // its tail (T2): it ends before any history exists or K is hidden, so K is never
+    // counted as tried for the catch-up the scenario is about.
+    assert!(wait_until(10, async || g13w3_channel_asks_to(&j, &k.device_id).await >= 1).await, "precondition: J checked its tail with K");
+    let key = format!("{server_id}/{general}");
+    assert!(
+        wait_until(10, async || j.debug_snapshot().await.is_some_and(|s| !s.channel_catch_ups.contains(&key))).await,
+        "precondition: J's check of its tail ended",
+    );
 
     // J held the first half before it went away; O and K hold all of it, then O clears.
     let start = super::types::now_ms() - 60_000;
@@ -62347,7 +62400,7 @@ async fn a_non_member_channel_sync_ask_gets_no_deleted_text() {
             since_timestamp,
             sender_timestamps: HashMap::new(),
             gap: None,
-            partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None,
+            partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None,
         };
         carry_as(&g, &o, ask).await;
     }
@@ -62667,9 +62720,11 @@ async fn w3ar39_everyone_cleared(relay: &MockRelay, tags: (u8, u8, u8), returnin
     let general = general_channel_of(&server_id);
     join_and_wait(&mut k, &server_id).await;
     expect_mls_leaf(&o, &server_id, &k.device_id, 15).await;
+    assert!(t2_start_known(&k, &server_id, &general).await, "precondition: K's join took the empty channel whole");
     if returning {
         join_and_wait(&mut j, &server_id).await;
         expect_mls_leaf(&o, &server_id, &j.device_id, 15).await;
+        assert!(t2_start_known(&j, &server_id, &general).await, "precondition: J's join took the empty channel whole");
     }
     let start = super::types::now_ms() - 30_000;
     w3ar39_plant(&[&o, &k], o_tag, &o.device_id, &server_id, &general, start, "h", 0..100);
@@ -62716,7 +62771,8 @@ async fn w3ar39_a_joiner_takes_every_post_the_cleared_holders_still_hold() {
     let all = w3ar39_sync_until(&mut [&mut j, &mut o, &mut k], 0, &server_id, &general, "p", 250, 40).await;
     assert!(all, "J took {} of the 250 posts the cleared holders hold", w3ar39_rows(&j, &server_id, &general, "p"));
     let hole = j.store().channel_hole(&server_id, &general);
-    assert!(hole.as_ref().is_some_and(|h| h.from == 0), "J forgot it lacks the history below them: {hole:?}");
+    // Top-down: the hole stands below the oldest post J took and reaches the channel's start.
+    assert!(hole.as_ref().is_some_and(|h| !h.eager() && h.from == i64::MIN), "J forgot it lacks the history below them: {hole:?}");
 }
 
 /// The uniformity probe: a member that cleared and a member that joined after every
@@ -62769,6 +62825,9 @@ async fn w3ar39_a_full_holder_back_later_fills_what_a_cleared_holder_lacked() {
     join_and_wait(&mut j, &server_id).await;
     expect_mls_leaf(&o, &server_id, &k.device_id, 15).await;
     expect_mls_leaf(&o, &server_id, &j.device_id, 15).await;
+    for n in [&k, &j] {
+        assert!(t2_start_known(n, &server_id, &general).await, "precondition: a member's join took the empty channel whole");
+    }
     let start = super::types::now_ms() - 30_000;
     w3ar39_plant(&[&o, &k], o_tag, &o.device_id, &server_id, &general, start, "h", 0..300);
     w3ar39_plant(&[&j], o_tag, &o.device_id, &server_id, &general, start, "h", 0..150);
@@ -64435,6 +64494,28 @@ async fn t14d_an_owner_node_refolds_a_members_lost_lane_on_its_own() {
     drop(d1);
 }
 
+/// Serve `messages` as `holder`'s answer to the next catch-up of `cid` that `asker`
+/// sends it: a page nobody asked for lands nothing, so the test keeps `holder` silent,
+/// opens the channel on `asker` until it asks, and answers that ask with these items.
+async fn w3c1_backfill(asker: &TestNode, holder: &TestNode, sid: &str, cid: &str, messages: Vec<super::types::SyncMessageItem>) {
+    let seen: Vec<u64> = t2_history::asks(asker, holder, cid).await.iter().filter_map(t2_history::nonce).collect();
+    super::legacy_014::keep_silent(&holder.device_id, true);
+    let mut nonce = None;
+    let asked = wait_until(30, async || {
+        nonce = t2_history::asks(asker, holder, cid).await.iter().filter_map(t2_history::nonce).find(|n| !seen.contains(n));
+        if nonce.is_none() {
+            let _ = asker.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.into(), channel_id: cid.into() }).await;
+        }
+        nonce.is_some()
+    })
+    .await;
+    super::legacy_014::keep_silent(&holder.device_id, false);
+    assert!(asked, "{} never asked {} for {cid}", asker.device_id, holder.device_id);
+    let total = messages.len() as u32;
+    let page = super::types::MessageEnvelope::ChannelSyncBatch { sid: sid.into(), cid: cid.into(), messages, total, has_more: None, target: None, held_from: None, newest_first: false, ask: nonce };
+    olm_envelope_as(holder, asker, page).await;
+}
+
 // w3-c1g
 /// Section 13 (DEVICE_PROOF_DESIGN): a post names its device. Past the cut a backfilled
 /// page keeps a retired device's posts only up to the window its sibling's retire wrote
@@ -64494,21 +64575,7 @@ async fn w3c1g_a_retired_devices_later_posts_stay_out_of_backfill() {
         item("w3c1g-sib", window + 1_000, Some(d2_tag)),
         item("w3c1g-bare", window - 1_000, None),
     ];
-    olm_envelope_as(
-        &d2,
-        &j,
-        super::types::MessageEnvelope::ChannelSyncBatch {
-            sid: server_id.clone(),
-            cid: general.clone(),
-            messages: page,
-            total: 4,
-            has_more: None,
-            target: None,
-            held_from: None,
-            newest_first: false,
-        },
-    )
-    .await;
+    w3c1_backfill(&j, &d2, &server_id, &general, page).await;
     let has = |mid: &str| j.store().channel_message_exists(mid);
     assert!(wait_until(15, async || has("w3c1g-old") && has("w3c1g-sib")).await, "a post inside the window and a counted device's post land");
     sleep_ms(500).await;
@@ -64653,12 +64720,7 @@ async fn w3c1h_an_edit_from_a_removed_device_is_refused_after_the_cut() {
         it
     };
     let page = vec![item("w3c1h-post", d1_tag, window + 7_000, "rewritten by backfill"), item("w3c1h-sib", d2_tag, window + 8_000, "sibling backfill")];
-    olm_envelope_as(
-        &d2,
-        &j,
-        super::types::MessageEnvelope::ChannelSyncBatch { sid: server_id.clone(), cid: general.clone(), messages: page, total: 2, has_more: None, target: None, held_from: None, newest_first: false },
-    )
-    .await;
+    w3c1_backfill(&j, &d2, &server_id, &general, page).await;
     assert!(wait_until(15, async || text("w3c1h-sib").as_deref() == Some("sibling backfill")).await, "a counted device's edit lands by backfill");
     assert_eq!(text("w3c1h-post").as_deref(), Some("w3c1h-post"), "a replica carried the retired device's edit past its window");
     assert_eq!(j.store().channel_post_proofs(&["w3c1h-sib"]).get("w3c1h-sib").map(|d| d.device.clone()), Some(d2_id.clone()), "the backfilled edit keeps its proof");
@@ -64993,12 +65055,7 @@ async fn t14c_a_removed_devices_changes_are_refused_after_the_cut() {
     let lp = card("served by a stale replica");
     let (_, csig, cpk, cdev) = carded("t14c-bf-card", &lp, d1_tag, window + 12_000);
     (cardbf.sig, cardbf.pk, cardbf.lp_digest, cardbf.lp, cardbf.lp_dev) = (csig, cpk, Some(super::crypto_handler::link_preview_digest(&lp)), Some(Box::new(lp)), cdev);
-    olm_envelope_as(
-        &d2,
-        &j,
-        super::types::MessageEnvelope::ChannelSyncBatch { sid: server_id.clone(), cid: general.clone(), messages: vec![del, reacted, cardbf], total: 3, has_more: None, target: None, held_from: None, newest_first: false },
-    )
-    .await;
+    w3c1_backfill(&j, &d2, &server_id, &general, vec![del, reacted, cardbf]).await;
     assert!(wait_until(15, async || reactors("t14c-react").contains(&"x4".to_string())).await, "a counted device's reaction lands by backfill");
     assert!(reactors("t14c-react").contains(&"x2".to_string()), "the retired device removed a reaction live past its window");
     assert!(!reactors("t14c-react").contains(&"x3".to_string()), "a replica carried the retired device's reaction past its window");
@@ -71449,6 +71506,9 @@ fn t0_plant(
         }
         store.commit_transaction().expect("commit");
     }
+    // A device's time index carries the message id from its first start (the startup
+    // window); a test store has the form `open()` makes until upgraded (F1).
+    store.upgrade_time_index_for_test();
     out
 }
 
@@ -71498,6 +71558,8 @@ fn t0_bottom_and_top_asks(sid: &str, cid: &str, rows: &[T0Row], authors: &[(Nati
         limit: None,
         from_row: None,
         until_mid: None,
+        after_mid: None,
+        ask: None,
     };
     (bottom, top)
 }
@@ -71894,6 +71956,8 @@ mod t1_history {
             limit: Some(limit),
             from_row: None,
             until_mid,
+            after_mid: None,
+            ask: None,
         }
     }
 
@@ -72853,7 +72917,7 @@ async fn sec241_an_id_less_post_served_twice_by_sync_never_grows_the_holder() {
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
-    let (o, m, _x, server_id) = three_member_server(&relay, 241, 242, 243).await;
+    let (o, m, x, server_id) = three_member_server(&relay, 241, 242, 243).await;
     let general = general_channel_of(&server_id);
     let master = NativeKeypair::from_secret_bytes(&seed_bytes(242));
     let (m_id, m_pk) = (master.peer_id(), base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf()));
@@ -72863,15 +72927,44 @@ async fn sec241_an_id_less_post_served_twice_by_sync_never_grows_the_holder() {
         serde_json::from_value(serde_json::json!({ "s": m_id, "t": text, "ts": ts, "mid": mid, "order_us": ts * 1000, "sig": sig, "pk": pk }))
             .unwrap()
     };
+    // O holds the channel (no tail to take), so its open asks a catch-up; M and X stay
+    // silent and the test answers each ask O sends them, as the device it went to.
+    let now = super::types::now_ms();
+    plant_signed_channel_row(&o.store(), 241, &server_id, &general, true, now - 6_000, "sec241-held", "held");
+    super::legacy_014::keep_silent(&m.device_id, true);
+    super::legacy_014::keep_silent(&x.device_id, true);
     let rows = || o.store().count_channel_messages(&server_id, &general);
     let before = rows();
-    let now = super::types::now_ms();
     let id_less = item(None, now - 5_000, "no id");
+    let mut answered: Vec<u64> = Vec::new();
     for round in 0..2u32 {
+        let mut next: Option<(&TestNode, u64)> = None;
+        let found = wait_until(20, async || {
+            for holder in [&m, &x] {
+                // Only a catch-up: O's own tail of the channel, sent while it held nothing,
+                // may still be open to a silent holder.
+                for ask in t2_history::asks(&o, holder, &general).await.into_iter().filter(|a| matches!(a, super::types::HavenMessage::ChannelSyncRequest { newest_first: false, .. })) {
+                    if let Some(n) = t2_history::nonce(&ask).filter(|n| !answered.contains(n)) {
+                        next = Some((holder, n));
+                        return true;
+                    }
+                }
+            }
+            if round == 0 {
+                let _ = o.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: server_id.clone(), channel_id: general.clone() }).await;
+            }
+            false
+        })
+        .await;
+        assert!(found, "round {round}: O never asked M or X");
+        let (holder, n) = next.unwrap();
+        answered.push(n);
         let honest = format!("sec241-honest-{round}");
         let page = vec![id_less.clone(), item(Some(&honest), now - 4_000 + i64::from(round), "honest")];
+        // The first answer vouches only from a later row, so O hands the ask on to the other.
+        let held_from = (round == 0).then_some(now - 1_000);
         olm_envelope_as(
-            &m,
+            holder,
             &o,
             super::types::MessageEnvelope::ChannelSyncBatch {
                 sid: server_id.clone(),
@@ -72880,14 +72973,16 @@ async fn sec241_an_id_less_post_served_twice_by_sync_never_grows_the_holder() {
                 total: 2,
                 has_more: None,
                 target: None,
-                held_from: None,
-                newest_first: false,
+                held_from,
+                newest_first: false, ask: Some(n),
             },
         )
         .await;
         assert!(wait_until(15, async || o.store().channel_message_exists(&honest)).await, "round {round}: the honest post riding the page never landed");
         assert_eq!(rows(), before + round + 1, "round {round}: the id-less post grew the holder's table");
     }
+    super::legacy_014::keep_silent(&m.device_id, false);
+    super::legacy_014::keep_silent(&x.device_id, false);
 }
 
 // e15-sec242: a held DM row takes a synced copy's edit, card or signature only when the copy names every field it holds.
@@ -73734,3 +73829,487 @@ async fn int5_a_paged_dm_catch_up_is_asked_back_once_per_ask_beside_a_channel_ca
         o_asks.len(),
     );
 }
+
+// e15-t2: the asker half of the newest-first join (HISTORY_SYNC_PLAN 3.1)
+mod t2_history {
+    use super::*;
+    use super::super::types::{HavenMessage, MessageEnvelope};
+    use crate::storage::messages::ChannelHole;
+
+    fn setup() -> crate::test_tmp::TestDir {
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        global_tmp
+    }
+
+    fn master(tag: u8) -> String {
+        NativeKeypair::from_secret_bytes(&seed_bytes(tag)).peer_id()
+    }
+
+    async fn join(node: &mut TestNode, server_id: &str) {
+        node.cmd_tx.send(join_cmd(server_id)).await.unwrap();
+        assert!(expect_joined(node, server_id, 20).await, "the member joins");
+    }
+
+    /// `n` rows of `cid` signed by `tag`, two minutes old (inside its member span), in
+    /// every store given.
+    fn plant(nodes: &[&TestNode], tag: u8, sid: &str, cid: &str, n: usize, prefix: &str) -> Vec<String> {
+        plant_at(nodes, tag, sid, cid, n, prefix, super::super::types::now_ms() - 120_000)
+    }
+
+    /// Rows eight minutes old: older than a join's mark (its span start less the drift,
+    /// so a device holding them opens no hole), inside the founder's span.
+    fn plant_old(nodes: &[&TestNode], tag: u8, sid: &str, cid: &str, n: usize, prefix: &str) -> Vec<String> {
+        plant_at(nodes, tag, sid, cid, n, prefix, super::super::types::now_ms() - 8 * 60_000)
+    }
+
+    fn plant_at(nodes: &[&TestNode], tag: u8, sid: &str, cid: &str, n: usize, prefix: &str, t: i64) -> Vec<String> {
+        let rows: Vec<(i64, String)> = (0..n).map(|i| (t + i as i64 * 10, format!("{prefix}-{i:04}"))).collect();
+        for node in nodes {
+            plant_signed_channel_rows(&node.store(), tag, sid, cid, &rows);
+        }
+        rows.into_iter().map(|(_, mid)| mid).collect()
+    }
+
+    fn held(node: &TestNode, mids: &[String]) -> usize {
+        let store = node.store();
+        mids.iter().filter(|m| store.channel_message_exists(m)).count()
+    }
+
+    fn hole(node: &TestNode, sid: &str, cid: &str) -> Option<ChannelHole> {
+        node.store().channel_hole(sid, cid)
+    }
+
+    /// The channel sync asks `from` carried to `to` for `cid`, oldest first.
+    pub(super) async fn asks(from: &TestNode, to: &TestNode, cid: &str) -> Vec<HavenMessage> {
+        from.debug_snapshot()
+            .await
+            .map(|s| s.carried)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(device, _)| *device == to.device_id)
+            .filter_map(|(_, json)| match serde_json::from_str::<MessageEnvelope>(&json) {
+                Ok(MessageEnvelope::Carried { msg, .. }) => Some(*msg),
+                _ => None,
+            })
+            .filter(|m| matches!(m, HavenMessage::ChannelSyncRequest { channel_id, .. } if channel_id == cid))
+            .collect()
+    }
+
+    fn is_tail(m: &HavenMessage) -> bool {
+        matches!(m, HavenMessage::ChannelSyncRequest { newest_first: true, until: None, .. })
+    }
+
+    /// An ascending ask from the channel's start: the deleted ascending join.
+    fn walks_from_the_start(m: &HavenMessage) -> bool {
+        matches!(m, HavenMessage::ChannelSyncRequest { newest_first: false, after_mid: None, since_timestamp, sender_timestamps, .. }
+            if *since_timestamp <= 0 && sender_timestamps.is_empty())
+    }
+
+    pub(super) fn nonce(m: &HavenMessage) -> Option<u64> {
+        match m {
+            HavenMessage::ChannelSyncRequest { ask, .. } => *ask,
+            _ => None,
+        }
+    }
+
+    /// `holder`'s own answer to `ask`, as its responder builds it.
+    pub(super) fn answer(holder: &TestNode, ask: &HavenMessage) -> MessageEnvelope {
+        super::super::sync_handler::answer_request(&holder.store(), ask)
+    }
+
+    pub(super) fn with_page_ask(mut env: MessageEnvelope, nonce: Option<u64>) -> MessageEnvelope {
+        if let MessageEnvelope::ChannelSyncBatch { ask, .. } = &mut env {
+            *ask = nonce;
+        }
+        env
+    }
+
+    /// O founds a server and J becomes its friend; neither has joined anything yet.
+    async fn pair(relay: &MockRelay, o_tag: u8, j_tag: u8) -> (TestNode, TestNode, String, String) {
+        pair_with(relay, o_tag, j_tag, &[]).await
+    }
+
+    /// As [`pair`], O also befriending the identities of `more`.
+    async fn pair_with(relay: &MockRelay, o_tag: u8, j_tag: u8, more: &[u8]) -> (TestNode, TestNode, String, String) {
+        let friends: Vec<String> = std::iter::once(j_tag).chain(more.iter().copied()).map(master).collect();
+        let friends: Vec<&str> = friends.iter().map(String::as_str).collect();
+        let mut o = spawn_node_with_friends(relay, o_tag, o_tag, &friends).await;
+        let j = spawn_node_with_friends(relay, j_tag, j_tag, &[&master(o_tag)]).await;
+        expect_dm_pair_ready(relay, &o, &j, 25).await;
+        let server_id = create_server_and_wait(&mut o, "Newest First").await;
+        let general = general_channel_of(&server_id);
+        (o, j, server_id, general)
+    }
+
+    /// The joiner's first ask of a channel is its newest page; no ask walks it from its
+    /// start; the background fill then takes the whole history. The founder made #general,
+    /// so its word on where the channel starts counts alone: no hole, a known row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_joiner_lands_the_newest_page_first_and_the_creators_word_ends_it() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair(&relay, 240, 241).await;
+        let mids = plant(&[&o], 240, &sid, &general, 600, "t2a");
+        join(&mut j, &sid).await;
+        assert!(wait_until(40, async || held(&j, &mids) == mids.len()).await, "the fill took {} of {} rows", held(&j, &mids), mids.len());
+        let sent = asks(&j, &o, &general).await;
+        assert!(sent.first().is_some_and(is_tail), "the first ask was not the newest page: {:?}", sent.first());
+        assert!(!sent.iter().any(walks_from_the_start), "the joiner walked the channel from its start");
+        assert!(sent.iter().all(|m| nonce(m).is_some()), "an ask went out without its nonce");
+        assert!(
+            wait_until(20, async || j.store().channel_start_known_by(&sid, &general).as_deref() == Some(crate::storage::messages::KNOWN_CREATOR)).await,
+            "the creator's word did not end the fill: {:?}",
+            hole(&j, &sid, &general),
+        );
+        assert!(hole(&j, &sid, &general).is_none() && !j.store().channel_history_begins_later(&sid, &general));
+        assert_eq!(j.store().channel_held_from(&sid, &general), None, "a confirmed member does not answer as a full holder");
+    }
+
+    /// A start told by someone other than the channel's creator still needs a second
+    /// identity: with the creator silent and one other holder online, it stays a claim.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_claim_from_anyone_but_the_creator_needs_a_second_identity() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair_with(&relay, 230, 231, &[232]).await;
+        let mut c = spawn_node_with_friends(&relay, 232, 232, &[&o.master_id]).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        let mids = plant_old(&[&o, &c], 230, &sid, &general, 120, "t2n");
+        join(&mut c, &sid).await;
+        assert!(hole(&c, &sid, &general).is_none(), "precondition: C holds the history whole");
+        super::super::legacy_014::keep_silent(&o.device_id, true);
+        join(&mut j, &sid).await;
+        assert!(wait_until(40, async || held(&j, &mids) == mids.len()).await, "the fill took {} of {} rows", held(&j, &mids), mids.len());
+        let claimed = wait_until(30, async || hole(&j, &sid, &general).is_some_and(|h| h.claimed_by.as_deref() == Some(c.master_id.as_str()))).await;
+        let known = j.store().channel_start_confirmed(&sid, &general);
+        super::super::legacy_014::keep_silent(&o.device_id, false);
+        assert!(claimed, "C's word was not kept as its claim: {:?}", hole(&j, &sid, &general));
+        assert!(!known, "a member who did not make the channel confirmed its start alone");
+    }
+
+    /// The founder plus three joiners in turn: each joiner's start is confirmed by the
+    /// founder's word, and each then answers as a full holder (it can confirm others).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_on_a_founded_server_every_joiner_is_confirmed_by_the_founder() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut a, sid, general) = pair_with(&relay, 233, 234, &[235, 236]).await;
+        let mut b = spawn_node_with_friends(&relay, 235, 235, &[&o.master_id]).await;
+        let mut c = spawn_node_with_friends(&relay, 236, 236, &[&o.master_id]).await;
+        expect_dm_pair_ready(&relay, &o, &b, 25).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        let mids = plant(&[&o], 233, &sid, &general, 60, "t2f");
+        for n in [&mut a, &mut b, &mut c] {
+            join(n, &sid).await;
+            assert!(wait_until(30, async || held(n, &mids) == mids.len()).await, "{} took {} of {} rows", n.device_id, held(n, &mids), mids.len());
+            assert!(
+                wait_until(20, async || n.store().channel_start_confirmed(&sid, &general)).await,
+                "{}'s start was never confirmed: {:?}",
+                n.device_id,
+                hole(n, &sid, &general),
+            );
+            assert!(hole(n, &sid, &general).is_none(), "a confirmed joiner kept a hole");
+            assert_eq!(n.store().channel_held_from(&sid, &general), None, "a confirmed joiner answers as a partial holder");
+        }
+    }
+
+    /// With the creator silent, a start one member who holds the channel whole claims
+    /// waits for a second such identity; its word confirms it, the hole closes and the
+    /// device knows it holds the channel (source "start2").
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_start_claim_waits_for_a_second_identity_and_closes_the_hole() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (mut o, mut j, sid, general) = pair_with(&relay, 242, 243, &[244, 237]).await;
+        let mut c = spawn_node_with_friends(&relay, 244, 244, &[&o.master_id, &j.master_id]).await;
+        let mut d = spawn_node_with_friends(&relay, 237, 237, &[&o.master_id, &j.master_id]).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        expect_dm_pair_ready(&relay, &o, &d, 25).await;
+        // C and D hold the history before they join: they open no hole and stand whole.
+        let mids = plant_old(&[&o, &c, &d], 242, &sid, &general, 300, "t2b");
+        for n in [&mut c, &mut d] {
+            join(n, &sid).await;
+            assert!(hole(n, &sid, &general).is_none(), "a member holding the history got a hole");
+        }
+        drain_events(&mut o);
+        super::super::legacy_014::keep_silent(&o.device_id, true);
+        join(&mut j, &sid).await;
+        let took = wait_until(40, async || held(&j, &mids) == mids.len()).await;
+        let known = wait_until(30, async || j.store().channel_start_known_by(&sid, &general).is_some()).await;
+        super::super::legacy_014::keep_silent(&o.device_id, false);
+        assert!(took, "the fill took {} of {} rows", held(&j, &mids), mids.len());
+        assert!(known, "two identities never confirmed the start: {:?}", hole(&j, &sid, &general));
+        assert_eq!(j.store().channel_start_known_by(&sid, &general).as_deref(), Some(crate::storage::messages::KNOWN_START2));
+        assert!(hole(&j, &sid, &general).is_none() && !j.store().channel_history_begins_later(&sid, &general));
+    }
+
+    /// Pages O sends J that J never asked for, that answer an ask already answered, that
+    /// reach outside the ask, or that carry a forged row at the bottom: none lands
+    /// anything beyond the real rows of the one asked page, and the forged row never
+    /// places the hole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_unasked_second_and_forged_pages_land_nowhere() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair(&relay, 245, 246).await;
+        let mids = plant(&[&o], 245, &sid, &general, 150, "t2c");
+        super::super::legacy_014::keep_silent(&o.device_id, true);
+        join(&mut j, &sid).await;
+        assert!(wait_until(20, async || asks(&j, &o, &general).await.iter().any(is_tail)).await, "J never asked for the tail");
+        let tail = asks(&j, &o, &general).await.into_iter().find(is_tail).unwrap();
+        assert!(hole(&j, &sid, &general).is_some_and(|h| h.eager()), "precondition: an eager hole");
+        let real = answer(&o, &tail);
+
+        // A nonce J never sent, and an empty channel's worth of nothing asked.
+        send_envelope_as(&o, &j, &with_page_ask(real.clone(), Some(nonce(&tail).unwrap() ^ 1))).await;
+        // ABSENCE: the barrier behind the page shows J handled it.
+        flush_frames(&relay, &mut j).await;
+        assert_eq!(held(&j, &mids), 0, "an unasked page landed");
+        assert!(hole(&j, &sid, &general).is_some_and(|h| h.eager()), "an unasked page moved the hole");
+
+        // The asked page, its bottom row forged: the real rows land, the forged one does
+        // not, and the hole stands at the oldest row that landed.
+        let MessageEnvelope::ChannelSyncBatch { mut messages, .. } = real.clone() else { panic!() };
+        messages.sort_by_key(|m| m.ts);
+        let forged_mid = messages[0].mid.clone().unwrap();
+        messages[0].t = "not what was signed".into();
+        let MessageEnvelope::ChannelSyncBatch { sid: s, cid, total, has_more, target, held_from, newest_first, ask, .. } = real.clone() else { panic!() };
+        let forged = MessageEnvelope::ChannelSyncBatch { sid: s, cid, messages: messages.clone(), total, has_more, target, held_from, newest_first, ask };
+        send_envelope_as(&o, &j, &forged).await;
+        assert!(wait_until(10, async || held(&j, &mids) > 0).await, "the asked page never landed");
+        assert!(!j.store().channel_message_exists(&forged_mid), "the forged row landed");
+        let second = messages.iter().filter(|m| m.mid.as_deref() != Some(forged_mid.as_str())).min_by_key(|m| m.ts).unwrap();
+        assert!(
+            wait_until(5, async || hole(&j, &sid, &general).is_some_and(|h| h.below == second.ts)).await,
+            "the hole stands at {:?}, not the oldest landed row {}",
+            hole(&j, &sid, &general),
+            second.ts,
+        );
+
+        // The same ask answered again, now with the forged row repaired: it is closed.
+        send_envelope_as(&o, &j, &real).await;
+        flush_frames(&relay, &mut j).await; // ABSENCE: J handled the page
+        assert!(!j.store().channel_message_exists(&forged_mid), "a second page to one ask landed");
+        super::super::legacy_014::keep_silent(&o.device_id, false);
+    }
+
+    /// HOL-SEC-243: a key one roster removed while another roster still counts it
+    /// resolves to a member again; its page to an ask we sent it lands nothing, moves no
+    /// hole and claims nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_device_removed_mid_fill_lands_nothing_and_claims_nothing() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair(&relay, 247, 248).await;
+        let mids = plant(&[&o], 247, &sid, &general, 50, "t2d");
+        super::super::legacy_014::keep_silent(&o.device_id, true);
+        join(&mut j, &sid).await;
+        assert!(wait_until(20, async || asks(&j, &o, &general).await.iter().any(is_tail)).await, "J never asked for the tail");
+        let tail = asks(&j, &o, &general).await.into_iter().find(is_tail).unwrap();
+        let page = answer(&o, &tail);
+        let device = o.device_id.clone();
+        super::super::resolver::mark_revoked_by("t2-remover", std::slice::from_ref(&device));
+        super::super::resolver::update_many(&o.master_id, [device.as_str()]);
+        assert!(super::super::resolver::is_revoked(&device) && super::super::resolver::resolve(&device) == o.master_id, "precondition");
+        send_envelope_as(&o, &j, &page).await;
+        flush_frames(&relay, &mut j).await; // ABSENCE: J handled the page
+        let (landed, after) = (held(&j, &mids), hole(&j, &sid, &general));
+        super::super::resolver::unmark_revoked(std::slice::from_ref(&device));
+        assert_eq!(landed, 0, "a removed key's page landed");
+        assert!(after.is_some_and(|h| h.eager() && h.claimed_by.is_none()), "a removed key's page moved or claimed the hole");
+        // Control: the refused page closed no ask; from the device as it stands now it lands.
+        send_envelope_as(&o, &j, &page).await;
+        assert!(wait_until(10, async || held(&j, &mids) > 0).await, "control: the same page from a counted device lands");
+        super::super::legacy_014::keep_silent(&o.device_id, false);
+    }
+
+    /// Q1: a 0.15 peer that strips its nonce gets exactly a 0.14 app's treatment: its
+    /// page answers no descending ask (dropped, the hole unmoved), it is asked no
+    /// descending page again this session, and the channel is walked the old way from
+    /// it into a CLAIMED hole, never a confirmed one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_stripped_nonce_gets_nothing_an_old_app_would_not() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair(&relay, 249, 250).await;
+        let mids = plant(&[&o], 249, &sid, &general, 120, "t2e");
+        super::super::legacy_014::keep_silent(&o.device_id, true);
+        join(&mut j, &sid).await;
+        assert!(wait_until(20, async || asks(&j, &o, &general).await.iter().any(is_tail)).await, "J never asked for the tail");
+        let tail = asks(&j, &o, &general).await.into_iter().find(is_tail).unwrap();
+        send_envelope_as(&o, &j, &with_page_ask(answer(&o, &tail), None)).await;
+        assert!(
+            wait_until(15, async || asks(&j, &o, &general).await.iter().any(walks_from_the_start)).await,
+            "the stripped page did not mark the peer as an old app (no old walk asked)",
+        );
+        assert_eq!(held(&j, &mids), 0, "a page without a nonce landed on a descending ask");
+        assert!(hole(&j, &sid, &general).is_some_and(|h| h.eager() && h.claimed_by.is_none()), "a stripped page moved the hole");
+        let sent = asks(&j, &o, &general).await;
+        let walk_at = sent.iter().position(walks_from_the_start).unwrap();
+        assert!(!sent[walk_at..].iter().any(|m| matches!(m, HavenMessage::ChannelSyncRequest { newest_first: true, .. })), "an old app was asked a descending page");
+        // Now it answers as an old app: ascending, no nonce. The walk lands into a claim.
+        super::super::legacy_014::act_as_old_app(&o.device_id, true);
+        super::super::legacy_014::keep_silent(&o.device_id, false);
+        let walk = sent[walk_at].clone();
+        send_envelope_as(&o, &j, &with_page_ask(super::super::sync_handler::answer_request(&o.store(), &walk), None)).await;
+        assert!(wait_until(20, async || held(&j, &mids) == mids.len()).await, "the old walk took {} of {}", held(&j, &mids), mids.len());
+        assert!(
+            wait_until(10, async || hole(&j, &sid, &general).is_some_and(|h| h.claimed_by.as_deref() == Some(o.master_id.as_str()))).await,
+            "the old walk's start was not kept as a claim: {:?}",
+            hole(&j, &sid, &general),
+        );
+        assert!(!j.store().channel_start_confirmed(&sid, &general));
+        super::super::legacy_014::act_as_old_app(&o.device_id, false);
+    }
+
+    /// Q1 (a): a member's catch-up from a 0.14 app still lands (its pages carry no nonce
+    /// and ignore the cursor) and opens no hole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_014_holders_catch_up_still_lands() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair(&relay, 251, 252).await;
+        // J holds the start before it joins: a returning member, not a joiner.
+        let old = plant_old(&[&o, &j], 251, &sid, &general, 20, "t2f-old");
+        join(&mut j, &sid).await;
+        assert!(hole(&j, &sid, &general).is_none(), "precondition: a member holding the history");
+        super::super::legacy_014::act_as_old_app(&o.device_id, true);
+        let new = plant(&[&o], 251, &sid, &general, 450, "t2f-new");
+        j.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.clone(), channel_id: general.clone() }).await.unwrap();
+        assert!(wait_until(30, async || held(&j, &new) == new.len()).await, "an old app's catch-up landed {} of {}", held(&j, &new), new.len());
+        assert_eq!(held(&j, &old), old.len());
+        assert!(hole(&j, &sid, &general).is_none(), "an old app's catch-up opened a hole");
+        super::super::legacy_014::act_as_old_app(&o.device_id, false);
+    }
+
+    /// Q1 (b): a server whose only holder online is a 0.14 app is joined by the old walk
+    /// into a claimed hole; (c) with a 0.15 holder online too the join is newest first
+    /// and walks nothing from the start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_014_only_server_joins_by_the_old_walk_and_a_mixed_one_newest_first() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair_with(&relay, 253, 254, &[255, 0xE0]).await;
+        let t0 = super::super::types::now_ms() - 8 * 60_000;
+        let mids = plant_at(&[&o], 253, &sid, &general, 250, "t2g", t0);
+        super::super::legacy_014::act_as_old_app(&o.device_id, true);
+        join(&mut j, &sid).await;
+        assert!(wait_until(40, async || held(&j, &mids) == mids.len()).await, "the old walk took {} of {}", held(&j, &mids), mids.len());
+        assert!(asks(&j, &o, &general).await.iter().any(walks_from_the_start), "no old walk was asked");
+        assert!(
+            wait_until(10, async || hole(&j, &sid, &general).is_some_and(|h| h.claimed_by.as_deref() == Some(o.master_id.as_str()))).await,
+            "the old walk's start was not kept as a claim: {:?}",
+            hole(&j, &sid, &general),
+        );
+        assert!(!j.store().channel_start_confirmed(&sid, &general));
+
+        // (c) A third member joins while O is old and C (0.15, holding all) is online.
+        let mut c = spawn_node_with_friends(&relay, 255, 255, &[&o.master_id, &j.master_id]).await;
+        let mut k = spawn_node_with_friends(&relay, 0xE0, 0xE0, &[&o.master_id, &c.master_id]).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        expect_dm_pair_ready(&relay, &o, &k, 25).await;
+        plant_at(&[&c], 253, &sid, &general, 250, "t2g", t0);
+        join(&mut c, &sid).await;
+        join(&mut k, &sid).await;
+        assert!(
+            wait_until(40, async || held(&k, &mids) == mids.len()).await,
+            "the mixed join took {} of {}: missing {:?}, hole {:?}",
+            held(&k, &mids),
+            mids.len(),
+            { let s = k.store(); mids.iter().filter(|m| !s.channel_message_exists(m)).cloned().collect::<Vec<_>>() },
+            hole(&k, &sid, &general),
+        );
+        let walked = asks(&k, &c, &general).await.iter().any(walks_from_the_start) || asks(&k, &o, &general).await.iter().any(walks_from_the_start);
+        assert!(!walked, "a mixed join walked the channel from its start");
+        super::super::legacy_014::act_as_old_app(&o.device_id, false);
+    }
+
+    /// Session A's case: a live post lands before the joiner's history; the hole still
+    /// opens and the joiner vouches from that live row (its X), never more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn a_joiner_with_a_live_row_first_still_opens_a_hole() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (mut o, mut j, sid, general) = pair(&relay, 0xE1, 0xE2).await;
+        plant(&[&o], 0xE1, &sid, &general, 40, "t2h");
+        super::super::legacy_014::keep_silent(&o.device_id, true);
+        join(&mut j, &sid).await;
+        expect_mls_group(&[&o, &j], &sid, 30).await;
+        o.cmd_tx
+            .send(NodeCommand::SendChannelMessage { server_id: sid.clone(), channel_id: general.clone(), text: "live first".into(), message_id: "t2h-live".into(), reply_to_mid: None, link_preview: None })
+            .await
+            .unwrap();
+        assert!(wait_until(20, async || j.channel_messages(&sid, &general).iter().any(|m| m.text == "live first")).await, "the live post never came");
+        let live = j.channel_messages(&sid, &general).into_iter().find(|m| m.text == "live first").unwrap();
+        let h = hole(&j, &sid, &general).expect("the joiner's hole stays open");
+        assert!(h.eager(), "a live row moved the hole: {h:?}");
+        assert_eq!(j.store().channel_held_from(&sid, &general), Some(live.timestamp), "the joiner vouches from somewhere other than its live row");
+        super::super::legacy_014::keep_silent(&o.device_id, false);
+        drain_events(&mut o);
+    }
+
+    /// A member who cannot see a restricted channel never asks for it, and nobody
+    /// answers it a page of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_channel_we_cannot_see_is_never_tailed() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair(&relay, 0xE3, 0xE4).await;
+        let staff = crate::node::new_channel_id(&sid);
+        o.cmd_tx
+            .send(NodeCommand::CreateChannel { server_id: sid.clone(), channel_id: staff.clone(), name: "staff".into(), category: None, channel_type: "text".into() })
+            .await
+            .unwrap();
+        o.cmd_tx.send(NodeCommand::SetChannelVisibility { server_id: sid.clone(), channel_id: staff.clone(), visibility: "admin".into() }).await.unwrap();
+        assert!(wait_until(10, async || o.live_server_state(&sid).await.is_some_and(|s| s.channels.contains_key(&staff))).await);
+        let secret = plant(&[&o], 0xE3, &sid, &staff, 30, "t2i");
+        let open = plant(&[&o], 0xE3, &sid, &general, 30, "t2j");
+        join(&mut j, &sid).await;
+        assert!(wait_until(30, async || held(&j, &open) == open.len()).await, "the visible channel never filled");
+        assert!(asks(&j, &o, &staff).await.is_empty(), "a channel J cannot see was asked for");
+        assert_eq!(held(&j, &secret), 0);
+        assert!(hole(&j, &sid, &staff).is_none(), "a channel J cannot see got a hole");
+    }
+
+    // e15-t2 fix round
+    /// t14c: a founder's sibling whose Welcome came from the founder device asks that
+    /// device for a catch-up once its tail is answered. The founder holds what it sent
+    /// before the sibling's leaf, yet no tail or S1 ask ever reaches our own identity, so
+    /// without it a post sent in that window reached the sibling only if another member
+    /// happened to hold it when asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_sibling_welcomed_by_its_own_device_catches_up_from_it() {
+        let _g = test_guard();
+        let W3c1Cut { relay: _relay, master: _m, d1, d2, j, server_id, _tmp } = w3c1_cut_server([0xE5, 0xE6, 0xE7, 0xE8, 0xE9]).await;
+        let general = general_channel_of(&server_id);
+        let caught_up = async || asks(&d2, &d1, &general).await.iter().any(|m| matches!(m, HavenMessage::ChannelSyncRequest { newest_first: false, .. }));
+        assert!(wait_until(30, caught_up).await, "the sibling never asked the device that welcomed it");
+        assert!(!asks(&d2, &d1, &general).await.iter().any(is_tail), "a tail went to our own identity");
+        drop(j);
+    }
+}
+

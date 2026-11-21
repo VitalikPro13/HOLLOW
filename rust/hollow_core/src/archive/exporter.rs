@@ -832,7 +832,7 @@ mod t6_archive_history {
         post(&s, "cleared", "c0", T);
         s.clear_history_in(Some("srv"), &[("srv".into(), "cleared".into())], T + 1_000).unwrap();
         post(&s, "cleared", "c1", T + 60_000);
-        s.note_held_page("srv", "late", T + 5_000, false, &[T + 6_000], false, T + 20_000).unwrap();
+        s.open_top_holes("srv", &["late".into()], T + 5_000, T + 5_000).unwrap();
         post(&s, "late", "l1", T + 6_000);
         post(&s, "whole", "w1", T);
         s
@@ -1092,10 +1092,10 @@ mod t6_archive_history {
         BETWEEN_READS.with(|h| *h.borrow_mut() = None);
     }
 
-    /// A late joiner's channel: a hole below `T + 6_000` and one row there.
+    /// A late joiner's channel: a hole taken from the top at `T + 5_000` and one row there.
     fn late_joiner(path: &Path) -> MessageStore {
         let s = store_at(path);
-        s.note_held_page("srv", "ch", T + 5_000, false, &[T + 6_000], false, T + 20_000).unwrap();
+        s.open_top_holes("srv", &["ch".into()], T + 5_000, T + 5_000).unwrap();
         post(&s, "ch", "l1", T + 6_000);
         s
     }
@@ -1103,7 +1103,7 @@ mod t6_archive_history {
     /// The hole's last page, landed by another connection: older rows, the hole closed.
     fn fill_the_hole(other: &MessageStore) {
         post(other, "ch", "l0", T + 1_000);
-        other.note_held_page("srv", "ch", T + 1_000, true, &[T + 1_000], true, T + 30_000).unwrap();
+        other.note_top_page("srv", "ch", true, false, Some((T + 1_000, "l0"))).unwrap();
         other.close_channel_hole("srv", "ch").unwrap();
     }
 

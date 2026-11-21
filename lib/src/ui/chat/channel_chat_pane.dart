@@ -2807,6 +2807,7 @@ class _SyncIndicatorState extends ConsumerState<_SyncIndicator> {
     final hollow = HollowTheme.of(context);
     final syncStatus = ref.watch(serverSyncStatusProvider(widget.serverId));
     final progress = ref.watch(syncProgressProvider)[widget.serverId];
+    final older = progress?.olderChannels.contains(widget.channelId) ?? false;
 
     Widget line(Widget mark, String label, Color color) => Row(
           mainAxisSize: MainAxisSize.min,
@@ -2817,6 +2818,12 @@ class _SyncIndicatorState extends ConsumerState<_SyncIndicator> {
           ],
         );
 
+    if (older &&
+        syncStatus != ServerSyncStatus.failed &&
+        syncStatus != ServerSyncStatus.retrying) {
+      return line(
+          const HollowSpinner(), 'Loading older messages', hollow.textSecondary);
+    }
     switch (syncStatus) {
       case ServerSyncStatus.syncing:
         return line(

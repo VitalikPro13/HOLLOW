@@ -103,6 +103,7 @@ import 'package:hollow/src/ui/mobile/mobile_profile_sheet.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/providers/pinned_provider.dart';
+import 'package:hollow/src/core/providers/sync_progress_provider.dart';
 import 'package:hollow/src/core/providers/system_notification_provider.dart';
 import 'package:hollow/src/core/services/push_notification_service.dart';
 import 'package:hollow/src/ui/shell/clock_skew_banner.dart';
@@ -2065,7 +2066,15 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   Widget _buildSyncIndicator(HollowTheme hollow) {
     final status = ref.watch(serverSyncStatusProvider(widget.serverId!));
+    final older = ref
+            .watch(syncProgressProvider)[widget.serverId!]
+            ?.olderChannels
+            .contains(widget.channelId) ??
+        false;
     switch (status) {
+      case _ when older &&
+          status != ServerSyncStatus.failed &&
+          status != ServerSyncStatus.retrying:
       case ServerSyncStatus.syncing:
       case ServerSyncStatus.retrying:
         final isRetrying = status == ServerSyncStatus.retrying;
@@ -2081,7 +2090,11 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
               HollowSpinner(color: isRetrying ? hollow.warning : null),
               const SizedBox(width: HollowSpacing.sm),
               Text(
-                isRetrying ? 'Retrying sync...' : 'Syncing...',
+                isRetrying
+                    ? 'Retrying sync...'
+                    : older
+                        ? 'Loading older messages'
+                        : 'Syncing...',
                 style: HollowTypography.caption.copyWith(
                   color: isRetrying ? hollow.warning : hollow.textSecondary,
                 ),

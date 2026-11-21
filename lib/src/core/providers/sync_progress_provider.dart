@@ -29,7 +29,14 @@ final isPeerSyncingProvider = Provider.family<bool, String>((ref, peerId) {
 class SyncProgress {
   final int receivedCount;
   final int totalCount;
-  const SyncProgress({this.receivedCount = 0, this.totalCount = 0});
+
+  /// Channels whose older history (pages below what the device holds) is
+  /// arriving, until the server's next sync completion.
+  final Set<String> olderChannels;
+  const SyncProgress(
+      {this.receivedCount = 0,
+      this.totalCount = 0,
+      this.olderChannels = const {}});
 }
 
 /// Per-server sync progress accumulator.
@@ -37,16 +44,30 @@ class SyncProgressNotifier extends Notifier<Map<String, SyncProgress>> {
   @override
   Map<String, SyncProgress> build() => {};
 
-  void updateProgress(String serverId, int received, int total) {
+  /// [olderChannel] names a page of older history: it never counts toward the
+  /// catch-up's "of N", it only marks the channel as loading older messages.
+  void updateProgress(String serverId, int received, int total,
+      {String? olderChannel}) {
     final current = state[serverId] ?? const SyncProgress();
     state = {
       ...state,
-      serverId: SyncProgress(
-        receivedCount: current.receivedCount + received,
-        totalCount: current.totalCount + total,
-      ),
+      serverId: olderChannel == null
+          ? SyncProgress(
+              receivedCount: current.receivedCount + received,
+              totalCount: current.totalCount + total,
+              olderChannels: current.olderChannels,
+            )
+          : SyncProgress(
+              receivedCount: current.receivedCount,
+              totalCount: current.totalCount,
+              olderChannels: {...current.olderChannels, olderChannel},
+            ),
     };
   }
+
+  /// Whether older history of [channelId] is arriving.
+  bool loadingOlder(String serverId, String channelId) =>
+      state[serverId]?.olderChannels.contains(channelId) ?? false;
 
   void clearServer(String serverId) {
     state = Map.of(state)..remove(serverId);

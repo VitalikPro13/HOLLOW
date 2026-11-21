@@ -2673,6 +2673,9 @@ async fn run_event_loop(
                         ).await { continue; }
                     }
 
+                    NodeCommand::RequestOlderChannelHistory { server_id, channel_id } => {
+                        channel_asks.history.want_older(&server_id, &channel_id, std::time::Instant::now());
+                    }
                     NodeCommand::RequestChannelSync { server_id, channel_id } => {
                         if sync_handler::handle_request_channel_sync(
                             &server_states, &event_tx, &ws_cmd_tx,
@@ -3940,6 +3943,7 @@ async fn run_event_loop(
                         snap.digest_busy = crdt_resync.op_sync.busy();
                         snap.denied_rooms = denials.rooms();
                         snap.unsent_marks = server_states.keys().filter(|s| crdt_resync.unsent.marked(s)).cloned().collect();
+                        snap.channel_catch_ups = channel_asks.catch_ups();
                         if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
                             snap.device_links = store.get_all_device_links().unwrap_or_default();
                         }
@@ -4220,6 +4224,10 @@ async fn run_event_loop(
                         // peers re-advertise on rejoin (issue #41 pre-negotiation).
                         peer_auto_dl.clear();
                         relay_catchup_done.clear();
+                        // Sync-gating state of the dead session: only here, never on Suspended
+                        // (which keeps everything); both only forget, the asks go out later.
+                        sync_coordinator.went_away();
+                        channel_asks.went_away(std::time::Instant::now());
                         join_hold.went_away(&server_states);
                         crdt_resync.op_sync.went_away();
                         // A new socket means a fresh mailbox replay burst, so the
@@ -6668,11 +6676,9 @@ async fn run_event_loop(
                                 |device| peer_is_reachable(&ws_room_peers, device),
                             );
                             for (peer_id_str, cid) in &asks {
-                                channel_asks.asked_aside(&server_id, cid, peer_id_str, std::time::Instant::now());
-                                super::olm_lane::carry(
-                                    &ws_cmd_tx, peer_id_str, None,
-                                    &sync_handler::channel_sync_request(&store, &server_id, cid, true),
-                                    super::olm_lane::NoSession::Queue,
+                                sync_handler::send_catch_up(
+                                    &mut channel_asks, &store, &ws_cmd_tx, &mut sync_handler::Via::Carry,
+                                    &server_id, cid, peer_id_str, super::channel_asks::Slot::Aside,
                                 );
                             }
                         }
@@ -6763,6 +6769,10 @@ async fn run_event_loop(
                         match retried {
                             Some(Ok(crate::crypto::Verdict::Accept)) => {
                                 hollow_log!("[HOLLOW-MLS] Held Welcome for {group_key} now passes, joined");
+                                // B2: a held Welcome opens no hole, even for the join it answers.
+                                if channel_id.is_none() {
+                                    channel_asks.history.take_joined(&server_id);
+                                }
                                 let sync_peer = crate::node::crypto_handler::mls_sync_partner(
                                     server_states.get(&server_id), sender.as_ref(), None,
                                 );
@@ -7024,18 +7034,21 @@ async fn run_event_loop(
                     let state = server_states.get(server_id);
                     for (channel_id, _) in channels {
                         let (Some(state), Some(store)) = (state, sync_store.as_ref()) else { continue };
+                        // A channel taken from the top gets its tail instead (history_fill).
+                        if !sync_handler::catch_up_wanted(store, &channel_asks, server_id, channel_id) {
+                            continue;
+                        }
                         let holders = super::channel_asks::holders_among(state, peers.iter(), channel_id);
                         let Some(holder) = channel_asks.start_catch_up(server_id, channel_id, &holders, std::time::Instant::now()) else {
                             continue;
                         };
-
-                        // A ChannelSyncRequest over Olm rather than an MLS ChannelProbe: an MLS
-                        // probe silently fails at a stale epoch after reconnection, so sync never
-                        // completes. The response handler uses MLS if available, Olm otherwise.
-                        let request = sync_handler::channel_sync_request(store, server_id, channel_id, true);
-                        // One ask per channel: paced, as a server of many channels would
-                        // overrun the peer's bucket.
-                        super::frame_budget::pace_carried(&mut frame_budget, &ws_cmd_tx, &device_peer_id, &holder, &request);
+                        // Over Olm rather than an MLS ChannelProbe: an MLS probe silently fails
+                        // at a stale epoch after reconnection. One ask per channel, paced, as a
+                        // server of many channels would overrun the peer's bucket.
+                        sync_handler::send_catch_up(
+                            &mut channel_asks, store, &ws_cmd_tx, &mut sync_handler::Via::Paced(&mut frame_budget, &device_peer_id),
+                            server_id, channel_id, &holder, super::channel_asks::Slot::Catch,
+                        );
                     }
 
                     let _ = event_tx.send(NetworkEvent::MessageSyncStarted {
@@ -7053,7 +7066,20 @@ async fn run_event_loop(
                             .unwrap_or_default()
                     },
                 );
-                sync_handler::ask_channel_holders(&mut frame_budget, &ws_cmd_tx, &device_peer_id, moved, &db_path, &db_passphrase);
+                if !moved.is_empty()
+                    && let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase)
+                {
+                    for (sid, cid, holder) in moved {
+                        sync_handler::send_catch_up(
+                            &mut channel_asks, &store, &ws_cmd_tx, &mut sync_handler::Via::Paced(&mut frame_budget, &device_peer_id),
+                            &sid, &cid, &holder, super::channel_asks::Slot::Catch,
+                        );
+                    }
+                }
+                drive_history_fill(
+                    &mut channel_asks, &server_states, &ws_room_peers, &mls, &local_peer_str, &device_peer_id,
+                    &ws_cmd_tx, &mut frame_budget, &event_tx, &db_path, &db_passphrase,
+                ).await;
 
                 sync_coordinator.cleanup_stale();
 
@@ -7073,10 +7099,11 @@ async fn run_event_loop(
                             continue;
                         }
                         // Beside any catch-up in flight: that one may have been refused the post.
-                        channel_asks.asked_aside(&sid, &cid, &device, std::time::Instant::now());
                         hollow_log!("[HOLLOW-SYNC] A roster asked for a refused post landed: catching up {cid} in {sid} from {device}");
-                        let request = sync_handler::channel_sync_request(&store, &sid, &cid, true);
-                        super::frame_budget::pace_carried(&mut frame_budget, &ws_cmd_tx, &device_peer_id, &device, &request);
+                        sync_handler::send_catch_up(
+                            &mut channel_asks, &store, &ws_cmd_tx, &mut sync_handler::Via::Paced(&mut frame_budget, &device_peer_id),
+                            &sid, &cid, &device, super::channel_asks::Slot::Aside,
+                        );
                     }
                 }
                 for (device, ask) in crdt_resync.take_roster_asks() {
@@ -8941,11 +8968,9 @@ fn ask_sender_for_channels(
     }
     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
     for cid in &sync_cids {
-        channel_asks.asked_aside(server_id, cid, peer_str, std::time::Instant::now());
-        super::olm_lane::carry(
-            ws_cmd_tx, peer_str, None,
-            &super::sync_handler::channel_sync_request(&store, server_id, cid, true),
-            super::olm_lane::NoSession::Queue,
+        super::sync_handler::send_catch_up(
+            channel_asks, &store, ws_cmd_tx, &mut super::sync_handler::Via::Carry,
+            server_id, cid, peer_str, super::channel_asks::Slot::Aside,
         );
     }
     hollow_log!("[HOLLOW-MLS] Requested immediate sync from {peer_str} for {} channel(s) in {group_key}", sync_cids.len());
@@ -9081,23 +9106,165 @@ async fn after_welcome_joined(
                 Some(cid) => vec![cid.clone()],
                 None => state.channels.keys().cloned().collect(),
             };
-            // The member whose Welcome let us in is asked first, unless an ask of the
-            // channel is already under way (opening it while the join completed).
-            let now = std::time::Instant::now();
-            for cid in sync_cids
-                .iter()
-                .filter(|c| state.can_see_channel(&peer_master, c) && channel_asks.start_with(server_id, c, sync_peer, &peer_master, now))
-            {
-                super::olm_lane::carry(
-                    ws_cmd_tx, sync_peer, None,
-                    &super::sync_handler::channel_sync_request(&store, server_id, cid, true),
-                    super::olm_lane::NoSession::Queue,
-                );
+            // B2: the first server Welcome after a join this process completed may open
+            // holes for channels added since; a repair, a subgroup or a meeting never does.
+            if channel_id.is_none() && !super::conference::is_conference_sid(server_id) && channel_asks.history.take_joined(server_id) {
+                open_join_holes(&store, state, server_id, local_peer_str);
             }
+            // Channels taken from the top get their tail from the welcomer first
+            // (history_fill); the rest catch up from it.
+            channel_asks.history.prefer(server_id, sync_peer, &peer_master);
+            let now = std::time::Instant::now();
+            let wanted: Vec<&String> = sync_cids
+                .iter()
+                .filter(|c| state.can_see_channel(&peer_master, c) && super::sync_handler::catch_up_wanted(&store, channel_asks, server_id, c))
+                .collect();
+            let catch: Vec<&String> = wanted.into_iter().filter(|c| channel_asks.start_with(server_id, c, sync_peer, &peer_master, now)).collect();
+            let mut sent = std::collections::HashSet::new();
+            for cid in catch {
+                if super::sync_handler::send_catch_up(
+                    channel_asks, &store, ws_cmd_tx, &mut super::sync_handler::Via::Carry,
+                    server_id, cid, sync_peer, super::channel_asks::Slot::Catch,
+                ) {
+                    sent.insert(cid.clone());
+                }
+            }
+            super::sync_handler::owe_own_welcomer(channel_asks, state, server_id, sync_peer, local_peer_str, &sync_cids, &sent);
         }
     }
 }
 
+
+/// One pass of the newest-first history fill (HISTORY_SYNC_PLAN §3.3), from the 100 ms
+/// sync tick: read servers whose channels changed, open holes for channels we just came
+/// to see, move silent fills on, close start claims nobody else can confirm, send what
+/// `history_fill` wants now, and tell Dart what landed in batches.
+#[allow(clippy::too_many_arguments)]
+async fn drive_history_fill(
+    channel_asks: &mut super::channel_asks::ChannelAsks,
+    server_states: &HashMap<String, ServerState>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    mls: &Option<MlsManager>,
+    local_peer_str: &str,
+    device_peer_id: &str,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    frame_budget: &mut super::frame_budget::FrameBudget,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    use super::channel_asks::DescKind;
+    let now = std::time::Instant::now();
+    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
+    let held: Vec<String> = server_states
+        .iter()
+        .filter(|(sid, s)| !super::conference::is_conference_sid(sid) && !s.is_deleted() && s.is_member(local_peer_str))
+        .map(|(sid, _)| sid.clone())
+        .collect();
+    channel_asks.set_cap(server_states.values().map(|s| s.channels.len()).sum());
+    channel_asks.history.retain_servers(&held);
+    let ready = |sid: &str| {
+        ws_room_peers.get(sid).is_some_and(|p| !p.is_empty()) && mls.as_ref().is_some_and(|m| m.has_group(sid))
+    };
+    let holders_of = |sid: &str, cid: &str| {
+        server_states.get(sid).map(|state| super::channel_asks::holders(ws_room_peers, state, local_peer_str, cid)).unwrap_or_default()
+    };
+    let room_sig = |sid: &str| super::sync_handler::room_sig(ws_room_peers, sid);
+    for sid in channel_asks.history.scans_due(now, &ready, &held) {
+        let Some(state) = server_states.get(&sid) else { continue };
+        let views = super::sync_handler::fill_views(&store, state, &sid, local_peer_str);
+        let gained = channel_asks.history.scan(&sid, views, now);
+        if !gained.is_empty() {
+            // S8: a channel we just came to see and hold nothing of is taken from the top.
+            let drift = i64::try_from(crate::crdt::hlc::MAX_DRIFT_MS).unwrap_or(i64::MAX);
+            let live_from = super::types::now_ms().saturating_sub(drift);
+            if store.open_top_holes(&sid, &gained, i64::MAX, live_from).is_ok_and(|opened| !opened.is_empty()) {
+                channel_asks.history.dirty(&sid);
+            }
+        }
+        // S3: a start one identity claimed is asked to be confirmed once per session.
+        for (cid, by, top) in super::sync_handler::claimed_holes(&store, state, &sid) {
+            if !channel_asks.history.is_settled(&sid, &cid) && channel_asks.claim_of(&sid, &cid).is_none() {
+                let creator = super::sync_handler::channel_creator(state, &cid);
+                if let super::channel_asks::ClaimStep::Confirmed(how, witnesses) = channel_asks.claim(&sid, &cid, &by, top.clone(), creator.as_deref(), now) {
+                    super::sync_handler::confirm_start(&store, channel_asks, &sid, &cid, how, &witnesses, top.as_ref());
+                }
+            }
+        }
+    }
+    for moved in channel_asks.sweep_fills(now, &|d| super::channel_asks::reachable(ws_room_peers, d), &holders_of) {
+        if moved.device.is_none() && moved.kind == DescKind::Tail {
+            // 0.14-interop (L3): the holders left are all old apps: the old walk.
+            let holders = holders_of(&moved.sid, &moved.cid);
+            let mut via = super::sync_handler::Via::Paced(frame_budget, device_peer_id);
+            if super::legacy_014::start_walk(channel_asks, &store, ws_cmd_tx, &mut via, &moved.sid, &moved.cid, &holders, now) {
+                channel_asks.history.settle(&moved.sid, &moved.cid, None);
+            } else {
+                channel_asks.history.settle(&moved.sid, &moved.cid, Some(room_sig(&moved.sid)));
+                super::sync_handler::catch_since_join(channel_asks, &store, &moved.sid, &moved.cid);
+            }
+        } else {
+            channel_asks.history.dirty(&moved.sid);
+        }
+    }
+    let listed = |sid: &str| ws_room_peers.contains_key(sid);
+    for (sid, cid, claim) in channel_asks.claims_due(now, &listed, &holders_of) {
+        if store.channel_hole(&sid, &cid).is_some() {
+            let _ = store.claim_channel_hole(&sid, &cid, &claim.by, super::types::now_ms());
+        }
+        hollow_log!("[HOLLOW-SYNC] The start of {cid} in {sid} stands on one member's word: nobody else online to confirm it");
+        channel_asks.history.settle(&sid, &cid, None);
+    }
+    let mobile = super::age_gate::Platform::current() != super::age_gate::Platform::Desktop;
+    let mut history = std::mem::take(&mut channel_asks.history);
+    let wanted = {
+        let asks = &*channel_asks;
+        history.tick(&super::history_fill::Tick {
+            now,
+            mobile,
+            backgrounded: super::ws_client::backgrounded(),
+            ready: &ready,
+            on_screen: &|sid, cid| super::on_screen::channel_on_screen(sid, Some(cid)),
+            catch_in_flight: &|sid, cid| asks.catch_in_flight(sid, cid, now),
+            fill_in_flight: &|sid, cid| asks.fill_in_flight(sid, cid, now),
+            tail_in_flight: &|sid, cid| asks.fill_in_flight(sid, cid, now) && asks.fill_kind(sid, cid) == Some(DescKind::Tail),
+            claim_pending: &|sid, cid| asks.claim_of(sid, cid).is_some(),
+            holders_sig: &room_sig,
+        })
+    };
+    channel_asks.history = history;
+    for ask in wanted {
+        let Some(state) = server_states.get(&ask.sid) else { continue };
+        let mut via = super::sync_handler::Via::Paced(frame_budget, device_peer_id);
+        super::sync_handler::dispatch_fill_ask(channel_asks, &store, state, ws_room_peers, local_peer_str, ws_cmd_tx, &mut via, ask, now);
+    }
+    for (server_id, new_message_count) in channel_asks.history.flush(now, mobile) {
+        let _ = event_tx.send(NetworkEvent::MessageSyncCompleted { server_id, new_message_count }).await;
+    }
+}
+
+/// B2: open an eager hole in every channel of `server_id` we may read and hold no row
+/// of from before our join: we know we lack its history. Never a meeting.
+fn open_join_holes(store: &crate::storage::MessageStore, state: &ServerState, server_id: &str, local_peer_str: &str) {
+    if super::conference::is_conference_sid(server_id) {
+        return;
+    }
+    // A span-less (count-capped legacy) membership cannot tell old rows from new: none.
+    let Some(since) = state.member_since(local_peer_str) else { return };
+    let drift = i64::try_from(crate::crdt::hlc::MAX_DRIFT_MS).unwrap_or(i64::MAX);
+    let joined = i64::try_from(since).unwrap_or(i64::MAX).saturating_sub(drift);
+    let channels: Vec<String> = state
+        .channels
+        .keys()
+        .filter(|c| super::sync_handler::fill_visible(state, server_id, local_peer_str, c))
+        .cloned()
+        .collect();
+    match store.open_top_holes(server_id, &channels, joined, joined) {
+        Ok(opened) if !opened.is_empty() => hollow_log!("[HOLLOW-SYNC] Taking {} channel(s) of {server_id} from the top", opened.len()),
+        Ok(_) => {}
+        Err(e) => hollow_log!("[HOLLOW-SYNC] Could not mark what {server_id} lacks: {e}"),
+    }
+}
 
 /// Handle an incoming request from a peer, as a boxed future. Not an `async fn`: the
 /// body's future (the union of every arm) is built in this short frame and boxed, so
@@ -9225,6 +9392,7 @@ async fn handle_sync_response(
     gossip_overlays: &mut HashMap<String, super::gossip::GossipOverlay>,
     voice_channel_participants: &mut HashMap<String, std::collections::HashSet<String>>,
     voice_channel_gossip_mode: &mut HashMap<String, bool>,
+    channel_asks: &mut super::channel_asks::ChannelAsks,
     db_path: &str,
     db_passphrase: &str,
     local_peer_str: &str,
@@ -9435,6 +9603,13 @@ async fn handle_sync_response(
                     if let Some(completed) = pending_server_joins.remove(&server_id) {
                         // A member again: a leave of ours from before must never land.
                         leave_book.drop_pending(&server_id);
+                        // B2: we know we lack this server's history: every channel we may
+                        // read and hold nothing of from before the join is taken from the
+                        // top, before any live row can make us look whole.
+                        if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
+                            open_join_holes(&store, state, &server_id, local_peer_str);
+                        }
+                        channel_asks.history.joined(&server_id);
                         let server_name = state.name().to_string();
                         hollow_log!("[HOLLOW-CRDT] Server join completed: {server_id}");
                         // An op a member authored while our admission was in flight
@@ -10637,73 +10812,38 @@ async fn handle_incoming_request_inner(
                         db_path, db_passphrase,
                     ).await;
                 }
-                Ok(MessageEnvelope::ChannelSyncBatch { sid, cid, mut messages, total, has_more, held_from, newest_first, .. }) => {
+                Ok(MessageEnvelope::ChannelSyncBatch { sid, cid, messages, total, has_more, held_from, ask, .. }) => {
                     hollow_log!("[HOLLOW-SYNC] Received {} sync messages for {cid} in {sid} (total: {total}, has_more: {has_more:?}, held_from: {held_from:?})", messages.len());
-                    // No newest-first ask is ever sent yet, so such a page is one we never asked
-                    // for; landed without its hole it would make us look like a full holder.
-                    if newest_first {
-                        hollow_log!("[HOLLOW-SYNC] Dropped a newest-first page of {cid} from {peer_str}: not asked");
-                        return;
-                    }
-                    if !crypto_handler::channel_backfill_allowed_from(server_states.get(&sid), peer_str, &cid) {
-                        return;
-                    }
-                    let page_end = if has_more == Some(true) { super::sync_handler::ChannelPageEnd::of(&messages) } else { None };
-                    crypto_handler::backfill_filter(server_states.get(&sid), &cid, &mut messages);
-                    let received_count = messages.len() as u32;
                     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
-                    let known = super::sync_handler::channel_known(server_states.get(&sid), &cid);
-                    let landed = super::sync_handler::land_channel_page(
-                        &store, channel_asks, &sid, &cid, peer_str, known, &messages, has_more, held_from, page_end, local_peer_str,
-                    );
-                    let heard = landed.heard;
-                    let new_count = landed.new_count;
+                    let page = super::sync_handler::IncomingPage { messages, total, has_more, held_from, ask };
+                    let on_screen = super::on_screen::channel_on_screen(&sid, Some(&cid));
+                    let Some(landed) = super::sync_handler::receive_channel_page(
+                        &store, channel_asks, server_states.get(&sid), &sid, &cid, peer_str, local_peer_str, page, on_screen,
+                    ) else {
+                        return;
+                    };
                     // After the commit: Dart re-reads the rows these name.
                     for ev in landed.events {
                         let _ = event_tx.send(ev).await;
                     }
-                    if has_more == Some(true) {
-                        match landed.page_end {
-                            Some(end) => {
-                                hollow_log!("[HOLLOW-SYNC] Requesting next page for {cid} in {sid}");
-                                super::olm_lane::carry(
-                                    ws_cmd_tx, peer_str, None,
-                                    &super::sync_handler::channel_next_page_request(&store, &sid, &cid, end, landed.until),
-                                    super::olm_lane::NoSession::Queue,
-                                );
-                            }
-                            None => hollow_log!("[HOLLOW-SYNC] Not following the channel page for {cid} from {peer_str}; the next catch-up takes the rest"),
-                        }
+                    if let Some((device, next)) = landed.next {
+                        hollow_log!("[HOLLOW-SYNC] Requesting next page for {cid} in {sid}");
+                        super::olm_lane::carry(ws_cmd_tx, &device, None, &next, super::olm_lane::NoSession::Queue);
                     }
-                    if let Some(kind) = heard.again {
-                        super::olm_lane::carry(
-                            ws_cmd_tx, peer_str, None,
-                            &super::sync_handler::channel_ask_of(&store, &sid, &cid, kind),
-                            super::olm_lane::NoSession::Queue,
-                        );
-                    }
-
-                    // Emit progress so the UI can show "Syncing 47/120...". The progress line adds
-                    // up every page, so only a chain's first page brings what is left to sync.
-                    let total_count = if heard.continued { 0 } else { total };
-                    if total_count > 0 || (heard.continued && received_count > 0) {
+                    if let Some((received_count, total_count, older)) = landed.progress {
                         let _ = event_tx.send(NetworkEvent::MessageSyncProgress {
                             server_id: sid.clone(),
                             channel_id: cid.clone(),
                             received_count,
                             total_count,
+                            older,
                         }).await;
                     }
-
-                    // Only emit completion when there are no more pages.
-                    if has_more != Some(true) {
+                    if landed.completed {
                         let _ = event_tx.send(NetworkEvent::MessageSyncCompleted {
                             server_id: sid.clone(),
-                            new_message_count: new_count,
+                            new_message_count: landed.new_count,
                         }).await;
-
-                        // File sync happens from the Dart side after a delay
-                        // to avoid interfering with the message sync pipeline.
                     }
                 }
                 Ok(MessageEnvelope::DirectMessage { inner }) => {
@@ -12437,7 +12577,7 @@ async fn handle_incoming_request_inner(
                 server_states, bundle_keypair, device_keypair, master_peer_str, device_peer_id,
                 pending_server_joins, leave_book, awaiting_mls_after_parked_join, mls, mls_bootstrap_requested,
                 mls_welcome_grace, ws_cmd_tx, ws_room_peers, gossip_overlays, voice_channel_participants,
-                voice_channel_gossip_mode, db_path, db_passphrase, local_peer_str, peer_str, server_id, ops_json,
+                voice_channel_gossip_mode, channel_asks, db_path, db_passphrase, local_peer_str, peer_str, server_id, ops_json,
                 nonce, page, digest, x,
             ))
             .await;
@@ -13109,8 +13249,14 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid } => {
-            let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid };
+        HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask } => {
+            let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask };
+            #[cfg(test)] // 0.14-interop: a simulated old app reads only what 0.14 knew.
+            let shape = super::legacy_014::as_old_app(device_peer_id, shape);
+            #[cfg(test)]
+            if super::legacy_014::is_silent(device_peer_id) {
+                return;
+            }
 
             // A current member who may see the channel, and nobody else: the page carries
             // deleted rows with their text, which members keep as evidence. A public
@@ -13729,28 +13875,10 @@ async fn handle_incoming_request_inner(
                                 );
                             }
 
-                            MessageEnvelope::ChannelSyncBatch { sid, cid, mut messages, total, has_more, held_from, newest_first, .. } => {
-                                // Never asked for yet: see the Olm arm.
-                                if !newest_first && crypto_handler::channel_backfill_allowed_from(server_states.get(&sid), &sender_master, &cid) {
-                                    let page_end = if has_more == Some(true) { sync_handler::ChannelPageEnd::of(&messages) } else { None };
-                                    crypto_handler::backfill_filter(server_states.get(&sid), &cid, &mut messages);
-                                    let landed = match crate::storage::MessageStore::lease(db_path, db_passphrase) {
-                                        Ok(store) => {
-                                            let known = sync_handler::channel_known(server_states.get(&sid), &cid);
-                                            Some(sync_handler::land_channel_page(
-                                                &store, channel_asks, &sid, &cid, &sender_peer_id, known, &messages, has_more, held_from, page_end, &local_peer,
-                                            ))
-                                        }
-                                        Err(_) => None,
-                                    };
-                                    if let Some(landed) = landed {
-                                        sync_handler::handle_envelope_channel_sync_batch(
-                                            event_tx, ws_cmd_tx, &sender_peer_id,
-                                            sid, cid, has_more, landed,
-                                            db_path, db_passphrase,
-                                        ).await;
-                                    }
-                                }
+                            // Sync pages ride Olm only (the responder never sends one over MLS):
+                            // one landing site, one set of gates.
+                            MessageEnvelope::ChannelSyncBatch { .. } => {
+                                hollow_log!("[HOLLOW-SECURITY] Dropped a channel sync page from leaf {sender_peer_id} sent over MLS");
                             }
 
                             // -- Vault envelopes via MLS --

@@ -220,7 +220,7 @@ pub enum NetworkEvent {
     MessageSyncStarted { server_id: String, peer_id: String },
     MessageSyncCompleted { server_id: String, new_message_count: u32 },
     MessageSyncFailed { server_id: String, error: String },
-    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32 },
+    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool },
     RoleChanged { server_id: String, peer_id: String, new_role: String },
     DmSyncCompleted { peer_id: String, new_message_count: u32 },
     // -- Profile events (Phase 3.5) --
@@ -809,7 +809,7 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::MessageSyncFailed { server_id, error } => {
             hollow_log!("[HOLLOW] Message sync failed for {server_id}: {error}");
         }
-        node::NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count } => {
+        node::NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, .. } => {
             hollow_log!("[HOLLOW] Sync progress for {channel_id} in {server_id}: {received_count}/{total_count}");
         }
         node::NetworkEvent::RoleChanged { server_id, peer_id, new_role } => {
@@ -1017,8 +1017,8 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::MessageSyncFailed { server_id, error } => {
             NetworkEvent::MessageSyncFailed { server_id, error }
         }
-        node::NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count } => {
-            NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count }
+        node::NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, older } => {
+            NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, older }
         }
         node::NetworkEvent::RoleChanged { server_id, peer_id, new_role } => {
             NetworkEvent::RoleChanged { server_id, peer_id, new_role }
@@ -3343,6 +3343,19 @@ pub fn request_channel_sync(server_id: String, channel_id: String) -> Result<(),
     .map_err(|e| format!("Failed to send command: {e}"))?;
 
     Ok(())
+}
+
+/// The channel pane reached the top of the rows this device holds: ask other members
+/// for the page below it now, when the channel's history here begins later.
+#[frb]
+pub fn request_older_channel_history(server_id: String, channel_id: String) -> Result<(), String> {
+    let node = get_node();
+    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    drop(guard);
+    get_runtime()
+        .block_on(cmd_tx.send(node::NodeCommand::RequestOlderChannelHistory { server_id, channel_id }))
+        .map_err(|e| format!("Failed to send command: {e}"))
 }
 
 /// Notify all connected peers that we are shutting down, so they update state at

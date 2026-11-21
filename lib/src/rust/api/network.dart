@@ -646,6 +646,16 @@ Future<void> requestChannelSync({
   channelId: channelId,
 );
 
+/// The channel pane reached the top of the rows this device holds: ask other members
+/// for the page below it now, when the channel's history here begins later.
+Future<void> requestOlderChannelHistory({
+  required String serverId,
+  required String channelId,
+}) => RustLib.instance.api.crateApiNetworkRequestOlderChannelHistory(
+  serverId: serverId,
+  channelId: channelId,
+);
+
 /// Notify all connected peers that we are shutting down, so they update state at
 /// once. Call before closing the app.
 /// Update our profile: save to the DB and broadcast to connected peers.
@@ -1870,6 +1880,7 @@ sealed class NetworkEvent with _$NetworkEvent {
     required String channelId,
     required int receivedCount,
     required int totalCount,
+    required bool older,
   }) = NetworkEvent_MessageSyncProgress;
   const factory NetworkEvent.roleChanged({
     required String serverId,

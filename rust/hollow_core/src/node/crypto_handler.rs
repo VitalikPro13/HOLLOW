@@ -1823,22 +1823,6 @@ pub(crate) fn channel_readable_by(
         && state.can_see_channel(&master, channel_id)
 }
 
-/// Whether `sender` may BACKFILL `channel_id` to us: a current member who can
-/// read it. Stricter than [`channel_readable_by`], which also lets guests read a
-/// public channel: a guest may read history, never write it into ours.
-pub(crate) fn channel_backfill_allowed_from(
-    state: Option<&crate::crdt::server_state::ServerState>,
-    sender_peer_id: &str,
-    channel_id: &str,
-) -> bool {
-    let master = super::resolver::resolve(sender_peer_id);
-    let allowed = state.is_some_and(|s| s.is_member(&master) && s.can_see_channel(&master, channel_id));
-    if !allowed {
-        hollow_log!("[HOLLOW-SECURITY] REJECTED channel backfill for {channel_id} from {sender_peer_id}: not a member who can read it");
-    }
-    allowed
-}
-
 /// Whether `peer` may be asked to sync what we hold of a server, one channel of it or
 /// its op log, or be served a channel's sync page: a device of a current member who can
 /// read that channel. Our request names what we hold, and a frame that fails to decrypt
@@ -6649,15 +6633,15 @@ mod tests {
         }
         assert!(between(&ops, "fn live_change_dropped(", "\n}").contains("live_channel_change_refusal("));
         assert!(between(&ops, "pub(crate) fn live_channel_post_refusal(", "\n}").contains("live_channel_change_refusal("));
-        for (arm, until) in [
-            ("Ok(MessageEnvelope::ChannelSyncBatch {", "land_channel_page("),
-            (" MessageEnvelope::ChannelSyncBatch {", "land_channel_page("),
-        ] {
-            let body = between(&swarm, arm, until);
-            assert!(body.contains("channel_backfill_allowed_from("), "swarm.rs: {arm} takes backfill from anyone");
-            assert!(body.contains("backfill_filter("), "swarm.rs: {arm} skips the author and reactor filter");
-            assert!(body.contains("channel_known("), "swarm.rs: {arm} notes a hole for a channel the server lacks");
+        // Channel sync pages land in ONE place, behind the sender gate (HOL-SEC-243), the
+        // author and reactor filter and the server's channel list; over MLS they land nothing.
+        assert!(between(&swarm, "Ok(MessageEnvelope::ChannelSyncBatch {", "Ok(MessageEnvelope::DirectMessage").contains("sync_handler::receive_channel_page("), "swarm.rs: the Olm batch arm lands pages its own way");
+        assert!(!between(&swarm, " MessageEnvelope::ChannelSyncBatch { .. } => {", "MessageEnvelope::ShardDelete").contains("sync_handler::"), "swarm.rs: the MLS batch arm lands pages");
+        let receive = between(&read("sync_handler.rs"), "pub(crate) fn receive_channel_page(", "\n}");
+        for gate in ["page_sender_allowed(", "backfill_filter(", "channel_known("] {
+            assert!(receive.contains(gate), "sync_handler.rs: receive_channel_page skips {gate}");
         }
+        assert!(between(&read("sync_handler.rs"), "pub(crate) fn page_sender_allowed(", "\n}").contains("sync_partner("), "sync_handler.rs: pages land from a revoked key");
         // Section 13: a guest cannot judge a post's device, so the public answer serves
         // only what our own gate takes, and every live arm hands the proof to the ingest.
         let arm = between(&swarm, "HavenMessage::PublicChannelSyncRequest { server_id, channel_id, before_timestamp } => {", "HavenMessage::PublicChannelSyncResponse {");

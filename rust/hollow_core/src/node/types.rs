@@ -367,7 +367,7 @@ pub(crate) enum NetworkEvent {
     MessageSyncStarted { server_id: String, peer_id: String },
     MessageSyncCompleted { server_id: String, new_message_count: u32 },
     MessageSyncFailed { server_id: String, error: String },
-    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32 },
+    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool },
     RoleChanged { server_id: String, peer_id: String, new_role: String },
     DmSyncCompleted { peer_id: String, new_message_count: u32 },
     // -- Profile events --
@@ -1617,6 +1617,9 @@ pub(crate) enum NodeCommand {
         put_back: Vec<String>,
         reply: tokio::sync::oneshot::Sender<Result<crate::crdt::refold_write::Outcomes, String>>,
     },
+    /// The channel pane reached the top of what this device holds: ask the hole's next
+    /// page now (HISTORY_SYNC_PLAN §3.3, priority 2).
+    RequestOlderChannelHistory { server_id: String, channel_id: String },
 }
 
 impl NodeCommand {
@@ -1807,6 +1810,7 @@ impl NodeCommand {
             Self::ChooseRestore { .. } => "ChooseRestore",
             Self::RefoldReviews { .. } => "RefoldReviews",
             Self::AnswerRefold { .. } => "AnswerRefold",
+            Self::RequestOlderChannelHistory { .. } => "RequestOlderChannelHistory",
         }
     }
 }
@@ -1868,6 +1872,8 @@ pub(crate) struct DebugSnapshotReply {
     /// Every (device, master) link in this node's own store, read over its pooled
     /// connection so a poll never opens a second one.
     pub device_links: Vec<(String, String)>,
+    /// "server/channel" of every channel catch-up not yet ended (`ChannelAsks`).
+    pub channel_catch_ups: Vec<String>,
 }
 
 // -- Wire protocol types (v2: encrypted) --
@@ -2173,6 +2179,15 @@ pub(crate) enum HavenMessage {
         /// page is the rows strictly below (until, until_mid). Without it, below `until`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until_mid: Option<String>,
+        /// An ascending NEXT page's keyset cursor: the rows strictly after (since_timestamp,
+        /// after_mid) in (timestamp, message id) order, so a crowded millisecond pages
+        /// through. "" = the whole of `since_timestamp` again. Refused with newest_first or until.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_mid: Option<String>,
+        /// The asker's nonce for this ask, echoed on every page answering it: a page counts
+        /// only against the ask it names (the asked-set), and only once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<u64>,
     },
 
     #[serde(rename = "dm_sync_req")]
@@ -3878,6 +3893,10 @@ pub(crate) enum MessageEnvelope {
         /// stretch's start.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         newest_first: bool,
+        /// Echo of the ask's nonce (`ChannelSyncRequest.ask`). A page without one comes from
+        /// an app older than 0.15 and answers at most an ascending catch-up (0.14 interop).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<u64>,
     },
     /// DM sync batch — carries missed DMs from the sender.
     #[serde(rename = "dm_sync")]
@@ -5826,6 +5845,13 @@ pub(crate) struct SyncCoordinator {
 }
 
 impl SyncCoordinator {
+    /// The relay session ended: every pending catch-up is dropped, dispatched or not, so
+    /// the peers of the next session set off a new one (T0: a session back within the
+    /// 30 s a dispatched entry lives asked no catch-up at all).
+    pub(crate) fn went_away(&mut self) {
+        self.pending.clear();
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             pending: HashMap::new(),

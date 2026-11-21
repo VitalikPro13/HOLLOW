@@ -3215,6 +3215,8 @@ mod tests {
             store.save_mls_state(&save).unwrap();
             store.save_setting("recovery_mnemonic", "abandon abandon about").unwrap();
             store.save_setting("kept", "yes").unwrap();
+            // T2: what this device knew it held whole is no copy's to claim.
+            store.confirm_channel_start("srv", "ch", &["a".into(), "b".into()], None, 1).unwrap();
             store.wal_checkpoint().unwrap();
         }
         let secrets = |path: &std::path::Path| {
@@ -3235,6 +3237,9 @@ mod tests {
             if store.load_setting("recovery_mnemonic").unwrap().is_some() {
                 left.push("recovery phrase");
             }
+            if store.channel_start_confirmed("srv", "ch") {
+                left.push("a known channel start");
+            }
             assert_eq!(store.load_setting("kept").unwrap().as_deref(), Some("yes"), "everything else travels");
             left
         };
@@ -3248,7 +3253,7 @@ mod tests {
         let exported_path = out.path().join("exported.db");
         std::fs::write(&exported_path, exported).unwrap();
         assert_eq!(secrets(&exported_path), Vec::<&str>::new(), "the export carries device secrets");
-        assert_eq!(secrets(&db).len(), 5, "the live database keeps its own");
+        assert_eq!(secrets(&db).len(), 6, "the live database keeps its own");
 
         // A transfer's temp file never travels, and what does an import takes back whole.
         std::fs::create_dir_all(tmp.path().join("files")).unwrap();

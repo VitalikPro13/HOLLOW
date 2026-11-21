@@ -998,7 +998,8 @@ pub(crate) fn attach_change_proofs(store: &crate::storage::MessageStore, items: 
 /// The ChannelSyncRequest for everything we may be missing in one channel:
 /// per-sender watermarks plus the digest of what we hold behind them. A
 /// pagination follow-up passes `with_gap = false`, since the first page already
-/// carried the rows behind the watermarks.
+/// carried the rows behind the watermarks. `from_row` names where we vouch from, so
+/// a sender the ask does not name is not served from the channel's start.
 pub(crate) fn channel_sync_request(
     store: &crate::storage::MessageStore,
     server_id: &str,
@@ -1017,113 +1018,114 @@ pub(crate) fn channel_sync_request(
         until: None,
         newest_first: false,
         limit: None,
-        from_row: None,
+        // A cleared device asks as it would have without the clear: a first page never
+        // names where the clear lies (AR-39); a device lacking older history names X.
+        from_row: if store.channel_floor(server_id, channel_id).is_some() { None } else { catch_up_from_row(store, server_id, channel_id) },
         until_mid: None,
+        after_mid: None,
+        ask: None,
     }
 }
 
-/// The ask for what a channel still lacks below its hole, `None` without one: every
-/// sender we hold from where the hole starts (one we never met, in full), up to the top.
-/// A gap digest would only serve rows of the hole again.
-pub(crate) fn channel_hole_request(
+/// Where a catch-up wants rows from: the row this device vouches from (a clear counted
+/// as held asks from the oldest row it took), `None` for a device lacking nothing. An
+/// eager hole holding no row yet asks from its mark: what came since the join, never a
+/// walk from the channel's start.
+fn catch_up_from_row(store: &crate::storage::MessageStore, server_id: &str, channel_id: &str) -> Option<i64> {
+    match store.channel_page_start(server_id, channel_id) {
+        Some(i64::MAX) => store.channel_hole(server_id, channel_id).filter(|h| h.eager()).and_then(|h| h.live_from),
+        held => held,
+    }
+}
+
+/// A channel sync ask carrying our nonce.
+pub(crate) fn with_ask(mut msg: HavenMessage, nonce: u64) -> HavenMessage {
+    if let HavenMessage::ChannelSyncRequest { ask, .. } = &mut msg {
+        *ask = Some(nonce);
+    }
+    msg
+}
+
+/// A descending ask: the newest `limit` rows of the channel strictly below `below`
+/// (none = the newest), down to the hole's stretch floor when it has one (N1).
+pub(crate) fn channel_desc_request(
     store: &crate::storage::MessageStore,
     server_id: &str,
     channel_id: &str,
-) -> Option<HavenMessage> {
-    let hole = store.channel_hole(server_id, channel_id)?;
-    let from = hole.from.max(0);
-    Some(HavenMessage::ChannelSyncRequest {
+    below: Option<(i64, Option<String>)>,
+    limit: u16,
+    nonce: u64,
+) -> HavenMessage {
+    let floor = store.channel_hole(server_id, channel_id).map_or(i64::MIN, |h| h.from);
+    let (until, until_mid) = match below {
+        Some((ts, mid)) => (Some(ts), mid),
+        None => (None, None),
+    };
+    HavenMessage::ChannelSyncRequest {
         server_id: server_id.to_string(),
         channel_id: channel_id.to_string(),
-        since_timestamp: from - 1,
-        sender_timestamps: store.channel_sender_ids(server_id, channel_id).unwrap_or_default().into_iter().map(|s| (s, from)).collect(),
+        since_timestamp: floor.saturating_sub(1),
+        sender_timestamps: HashMap::new(),
         gap: None,
         partial_ok: true,
-        until: (hole.below != i64::MAX).then_some(hole.below),
-        newest_first: false,
-        limit: None,
+        until,
+        newest_first: true,
+        limit: Some(limit),
         from_row: None,
-        until_mid: None,
-    })
-}
-
-/// The ask of `kind` for one channel; a hole served meanwhile asks as a catch-up.
-pub(crate) fn channel_ask_of(
-    store: &crate::storage::MessageStore,
-    server_id: &str,
-    channel_id: &str,
-    kind: super::channel_asks::Kind,
-) -> HavenMessage {
-    match kind {
-        super::channel_asks::Kind::Hole => channel_hole_request(store, server_id, channel_id),
-        super::channel_asks::Kind::Catch => None,
-    }
-    .unwrap_or_else(|| channel_sync_request(store, server_id, channel_id, true))
-}
-
-/// Where a channel sync page ended, read before anything in it is filtered out: the
-/// next page continues from the page the responder served, not from what we kept.
-pub(crate) struct ChannelPageEnd {
-    last: i64,
-    senders: std::collections::BTreeSet<String>,
-}
-
-impl ChannelPageEnd {
-    /// The newest timestamp the page served.
-    pub(crate) fn last(&self) -> i64 {
-        self.last
-    }
-
-    /// `None` when a page from this end would serve the whole page again (one
-    /// millisecond fills it): paging stops there and the next catch-up takes the rest.
-    pub(crate) fn of(items: &[SyncMessageItem]) -> Option<Self> {
-        let last = items.iter().map(|m| m.ts).max()?;
-        items
-            .iter()
-            .any(|m| m.ts < last)
-            .then(|| Self { last, senders: items.iter().map(|m| m.s.clone()).collect() })
+        until_mid,
+        after_mid: None,
+        ask: Some(nonce),
     }
 }
 
-/// The next page of a channel sync: every sender from where the page ended. Our own
-/// watermarks are no cursor here: a post that arrived while paging moves its sender's
-/// past rows not served yet, and their lookback holds a busy page in place. A sender
-/// the ask does not name is served in full, which past this page is only rows at or
-/// after its end.
+/// Where an ascending page ended, read before anything in it is filtered out: the next
+/// page continues strictly after the newest (timestamp, id) the responder served. A first
+/// page (asked from watermarks) continues from its newest millisecond inclusive (`""`),
+/// as rows of it may not all have fit.
+pub(crate) fn asc_page_end(items: &[SyncMessageItem], keyset: bool) -> Option<(i64, String)> {
+    let newest = items.iter().filter_map(|m| m.mid.as_ref().map(|mid| (m.ts, mid.clone()))).max()?;
+    Some(if keyset { newest } else { (newest.0, String::new()) })
+}
+
+/// The first served row of a descending page: the cursor of the page below it.
+pub(crate) fn desc_page_next(items: &[SyncMessageItem]) -> Option<(i64, String)> {
+    items.iter().filter_map(|m| m.mid.as_ref().map(|mid| (m.ts, mid.clone()))).min()
+}
+
+/// The next page of a catch-up: every row strictly after `after` in (timestamp, id)
+/// order, from where we vouch. Our watermarks are no cursor here: a post that arrived
+/// while paging moves its sender past rows not served yet. An `old_app` (0.14-interop)
+/// reads no cursor id and serves strictly after `since`, so it is asked as 0.14 asked:
+/// every sender we hold from the cursor's millisecond on, inclusive.
 pub(crate) fn channel_next_page_request(
     store: &crate::storage::MessageStore,
     server_id: &str,
     channel_id: &str,
-    end: ChannelPageEnd,
-    // The hole's top, for a page of the ask for a hole.
-    until: Option<i64>,
+    after: (i64, String),
+    nonce: u64,
+    old_app: bool,
 ) -> HavenMessage {
-    // A catch-up page that served a sender in full from below where our history starts
-    // goes on from there: below it is our hole, asked for by itself, or rows we never held
-    // before a clear, which the floor refuses.
-    let from = match (until, store.channel_page_start(server_id, channel_id)) {
-        (None, Some(start)) => end.last.max(start),
-        _ => end.last,
+    let sender_timestamps = if old_app {
+        store.get_per_sender_timestamps(server_id, channel_id).unwrap_or_default().into_keys().map(|sender| (sender, after.0)).collect()
+    } else {
+        HashMap::new()
     };
-    let mut sender_timestamps: HashMap<String, i64> = store
-        .get_per_sender_timestamps(server_id, channel_id)
-        .unwrap_or_default()
-        .into_keys()
-        .map(|sender| (sender, from))
-        .collect();
-    sender_timestamps.extend(end.senders.into_iter().map(|sender| (sender, from)));
     HavenMessage::ChannelSyncRequest {
         server_id: server_id.to_string(),
         channel_id: channel_id.to_string(),
-        since_timestamp: from,
+        since_timestamp: if old_app && sender_timestamps.is_empty() { after.0.saturating_sub(1) } else { after.0 },
         sender_timestamps,
         gap: None,
         partial_ok: true,
-        until,
+        until: None,
         newest_first: false,
         limit: None,
-        from_row: None,
+        // Named only where it cuts the page: a cleared device past it asks as it would
+        // have without the clear (AR-39).
+        from_row: catch_up_from_row(store, server_id, channel_id).filter(|x| *x > after.0),
         until_mid: None,
+        after_mid: (!old_app).then_some(after.1),
+        ask: Some(nonce),
     }
 }
 
@@ -1142,6 +1144,10 @@ pub(crate) struct PageShape {
     pub(crate) limit: Option<u16>,
     pub(crate) from_row: Option<i64>,
     pub(crate) until_mid: Option<String>,
+    /// An ascending next page's keyset cursor id (with `since`).
+    pub(crate) after_mid: Option<String>,
+    /// The asker's nonce, echoed on the page; never part of what the page holds.
+    pub(crate) ask: Option<u64>,
 }
 
 impl PageShape {
@@ -1161,12 +1167,16 @@ impl PageShape {
 
     /// A cursor id names a row only in a message id's shape; empty is the lowest id.
     fn cursor_well_formed(&self) -> bool {
-        self.until_mid.as_deref().is_none_or(|m| m.is_empty() || super::crypto_handler::is_signed_id_shape(m))
+        let ok = |m: Option<&str>| m.is_none_or(|m| m.is_empty() || super::crypto_handler::is_signed_id_shape(m));
+        ok(self.until_mid.as_deref()) && ok(self.after_mid.as_deref())
     }
 
     /// For the swarm's log line: the shape without the peer's cursor string.
     pub(crate) fn describe(&self) -> String {
-        format!("newest_first={} limit={:?} from_row={:?} cursor_id={}", self.newest_first, self.limit, self.from_row, self.until_mid.is_some())
+        format!(
+            "newest_first={} limit={:?} from_row={:?} cursor_id={} keyset={}",
+            self.newest_first, self.limit, self.from_row, self.until_mid.is_some(), self.after_mid.is_some()
+        )
     }
 }
 
@@ -1197,6 +1207,7 @@ pub(crate) fn channel_sync_ask_key(
     serde_json::to_string(&gap).unwrap_or_default().hash(&mut hasher);
     until.hash(&mut hasher);
     shape.from_row.hash(&mut hasher);
+    shape.after_mid.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1348,8 +1359,15 @@ pub(crate) fn build_channel_sync_batch(
     until: Option<i64>,
     shape: PageShape,
 ) -> Result<(MessageEnvelope, usize), String> {
+    // A keyset cursor walks one direction only, and never a bounded stretch.
+    if shape.after_mid.is_some() && (shape.newest_first || until.is_some()) {
+        return Err("a keyset cursor on a newest-first or bounded ask".to_string());
+    }
     if shape.newest_first {
         return newest_first_page(store, sid, cid, since_timestamp, until, &shape);
+    }
+    if shape.after_mid.is_some() {
+        return keyset_page(store, sid, cid, since_timestamp, &shape);
     }
     // A row the asker holds: nothing below it is served, to a sender it names or not.
     let bounded;
@@ -1378,6 +1396,7 @@ pub(crate) fn build_channel_sync_batch(
                     target: None,
                     held_from: None,
                     newest_first: false,
+                    ask: shape.ask,
                 };
                 return Ok((below, 0));
             }
@@ -1461,6 +1480,7 @@ pub(crate) fn build_channel_sync_batch(
         target: None,
         held_from: served.held_from,
         newest_first: false,
+        ask: shape.ask,
     }, count))
 }
 
@@ -1502,6 +1522,42 @@ fn newest_first_page(
         target: None,
         held_from: held.filter(|x| !more && asked_from < *x),
         newest_first: true,
+        ask: shape.ask,
+    }, count))
+}
+
+/// An ascending next page by its keyset cursor: the rows strictly after (since,
+/// after_mid) in (timestamp, message id) order, from where this holder vouches and
+/// from the asker's `from_row`, so any millisecond, however crowded, pages through.
+/// `held_from` = the ask reached below where we vouch.
+fn keyset_page(
+    store: &crate::storage::MessageStore,
+    sid: &str,
+    cid: &str,
+    since: i64,
+    shape: &PageShape,
+) -> Result<(MessageEnvelope, usize), String> {
+    if !shape.cursor_well_formed() {
+        return Err("a keyset cursor that names no message id".to_string());
+    }
+    let held = store.channel_held_from(sid, cid);
+    let floor = held.unwrap_or(i64::MIN).max(shape.from_row.unwrap_or(i64::MIN));
+    let after = (since, shape.after_mid.as_deref().unwrap_or(""));
+    let read_cost = |m: &crate::storage::messages::StoredChannelMessage| m.text.len() + m.link_preview.as_ref().map_or(0, preview_wire_cost);
+    let page = store.channel_page_after(sid, cid, floor, after, CHANNEL_PAGE_ROWS, SYNC_PAGE_WIRE_BYTES, &read_cost)?;
+    let SyncPage { items, truncated } = channel_page_items(store, &page.rows, false);
+    let more = truncated || page.more_below;
+    let count = items.len();
+    Ok((MessageEnvelope::ChannelSyncBatch {
+        sid: sid.to_string(),
+        cid: cid.to_string(),
+        messages: items,
+        total: count as u32,
+        has_more: more.then_some(true),
+        target: None,
+        held_from: held.filter(|x| since < *x),
+        newest_first: false,
+        ask: shape.ask,
     }, count))
 }
 
@@ -4674,44 +4730,329 @@ pub(crate) async fn handle_request_channel_sync(
     db_path: &str,
     db_passphrase: &str,
 ) -> bool {
-    // On-demand sync when user opens a channel.
-    // Dedup: skip if already synced this channel recently.
+    let _ = bundle_keypair;
+    // The open channel's tail and scroll-up page go first (history_fill); its catch-up
+    // goes now, unless the channel must be taken from the top.
+    channel_asks.history.open(&server_id, &channel_id);
     let dedup_key = format!("{server_id}:{channel_id}");
     if channel_sync_sent.get(&dedup_key).is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
         return true;
     }
     channel_sync_sent.insert(dedup_key, std::time::Instant::now());
-    if let Some(state) = server_states.get(&server_id) {
+    if let Some(state) = server_states.get(&server_id)
+        && let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase)
+        && catch_up_wanted(&store, channel_asks, &server_id, &channel_id)
+    {
         let holders = super::channel_asks::holders(ws_room_peers, state, local_peer_str, &channel_id);
         if let Some(holder) = channel_asks.start(&server_id, &channel_id, &holders, std::time::Instant::now()) {
-            let kind = super::channel_asks::Kind::Catch;
-            ask_channel_holders(frame_budget, ws_cmd_tx, device_peer_id, vec![(server_id, channel_id, holder, kind)], db_path, db_passphrase);
+            let mut via = Via::Paced(frame_budget, device_peer_id);
+            send_catch_up(channel_asks, &store, ws_cmd_tx, &mut via, &server_id, &channel_id, &holder, super::channel_asks::Slot::Catch);
         }
     }
     false
 }
 
-/// Send each `(server, channel, holder, kind)` the ask for what we miss in that channel,
-/// paced to the holder's bucket: a sweep can move several asks to one holder at once.
-pub(crate) fn ask_channel_holders(
-    frame_budget: &mut super::frame_budget::FrameBudget,
+/// How an ask leaves: carried at once, or paced to the holder's bucket (a sweep or a
+/// catch-up round can ask one holder for many channels).
+pub(crate) enum Via<'a> {
+    Carry,
+    Paced(&'a mut super::frame_budget::FrameBudget, &'a str),
+}
+
+pub(crate) fn send_via(ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>, via: &mut Via, device: &str, msg: &HavenMessage) {
+    match via {
+        Via::Carry => super::olm_lane::carry(ws_cmd_tx, device, None, msg, super::olm_lane::NoSession::Queue),
+        Via::Paced(budget, own) => super::frame_budget::pace_carried(budget, ws_cmd_tx, own, device, msg),
+    }
+}
+
+/// Whether this device must take a channel from the top (its newest page first): no
+/// floor, no confirmed start, and an eager hole nobody claimed, or nothing held at all.
+pub(crate) fn needs_tail(store: &crate::storage::MessageStore, server_id: &str, channel_id: &str) -> bool {
+    if store.channel_floor(server_id, channel_id).is_some() || store.channel_start_confirmed(server_id, channel_id) {
+        return false;
+    }
+    match store.channel_hole(server_id, channel_id) {
+        Some(hole) => hole.eager() && hole.claimed_by.is_none(),
+        None => !store.channel_holds_rows(server_id, channel_id).unwrap_or(true),
+    }
+}
+
+/// Whether a catch-up (ascending, from our watermarks) may be asked for a channel: never
+/// for one taken from the top, as from nothing it would walk the whole history oldest
+/// first (the deleted ascending join), unless its tail ended this session (the channel
+/// was empty or its start claimed): then a catch-up brings only what came since. An
+/// eager hole whose tail was answered (a claim, or nobody whole to ask) catches up too:
+/// it asks only from where it began (`catch_up_from_row`), so posts we missed since the
+/// join still come when no holder can give us the top.
+pub(crate) fn catch_up_wanted(store: &crate::storage::MessageStore, asks: &super::channel_asks::ChannelAsks, server_id: &str, channel_id: &str) -> bool {
+    if !needs_tail(store, server_id, channel_id) || asks.history.tail_ended(server_id, channel_id) {
+        return true;
+    }
+    let answered = asks.history.is_settled(server_id, channel_id) || asks.claim_of(server_id, channel_id).is_some();
+    answered && store.channel_hole(server_id, channel_id).is_some_and(|h| h.eager() && h.live_from.is_some())
+}
+
+/// Ask `device` for what we miss in a channel since our watermarks, recorded in the
+/// asked-set first: an ask whose answer we could not judge never goes out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_catch_up(
+    asks: &mut super::channel_asks::ChannelAsks,
+    store: &crate::storage::MessageStore,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
-    device_peer_id: &str,
-    asks: Vec<(String, String, String, super::channel_asks::Kind)>,
-    db_path: &str,
-    db_passphrase: &str,
+    via: &mut Via,
+    server_id: &str,
+    channel_id: &str,
+    device: &str,
+    slot: super::channel_asks::Slot,
+) -> bool {
+    use super::channel_asks::{Shape, Slot};
+    if !catch_up_wanted(store, asks, server_id, channel_id) {
+        if slot == Slot::Catch {
+            asks.drop_catch(server_id, channel_id);
+        }
+        return false;
+    }
+    let request = channel_sync_request(store, server_id, channel_id, true);
+    let HavenMessage::ChannelSyncRequest { from_row, .. } = &request else { return false };
+    let shape = Shape::Asc { after: None, from_row: *from_row, walk: false };
+    let Some(nonce) = asks.record(server_id, channel_id, device, slot, shape, None, std::time::Instant::now()) else {
+        if slot == Slot::Catch {
+            asks.drop_catch(server_id, channel_id);
+        }
+        return false;
+    };
+    hollow_log!("[HOLLOW-SYNC] Asking {device} to catch up channel {channel_id} in {server_id}");
+    send_via(ws_cmd_tx, via, device, &with_ask(request, nonce));
+    true
+}
+
+/// Ask `device` for a descending page of a channel below `below` (none = the newest).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_desc(
+    asks: &mut super::channel_asks::ChannelAsks,
+    store: &crate::storage::MessageStore,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    via: &mut Via,
+    server_id: &str,
+    channel_id: &str,
+    device: &str,
+    kind: super::channel_asks::DescKind,
+    below: Option<(i64, String)>,
+    contiguous: bool,
+) -> bool {
+    use super::channel_asks::{DescKind, Shape, Slot};
+    let hole = store.channel_hole(server_id, channel_id);
+    let floor = store.channel_floor(server_id, channel_id);
+    let (held_nothing, held_oldest) = if kind == DescKind::Tail {
+        match &hole {
+            None => {
+                let oldest = store.channel_oldest_row(server_id, channel_id, i64::MIN);
+                (oldest.is_none() && floor.is_none(), oldest.map(|o| o.0))
+            }
+            Some(h) if h.eager() => (false, store.channel_held_from(server_id, channel_id).filter(|x| *x != i64::MAX)),
+            Some(_) => (false, None),
+        }
+    } else {
+        (false, None)
+    };
+    let limit = match kind {
+        DescKind::Fill => super::history_fill::FILL_LIMIT,
+        DescKind::Tail | DescKind::Up | DescKind::Confirm => super::history_fill::TAIL_LIMIT,
+    };
+    let shape = Shape::Desc { below: below.clone(), kind, contiguous, held_nothing, held_oldest, limit };
+    let chain = asks.fill_chain(server_id, channel_id).filter(|c| c.device == device && kind != DescKind::Tail);
+    let Some(nonce) = asks.record(server_id, channel_id, device, Slot::Fill, shape, chain.as_ref(), std::time::Instant::now()) else {
+        return false;
+    };
+    hollow_log!("[HOLLOW-SYNC] Asking {device} for older history of {channel_id} in {server_id} ({kind:?})");
+    let cursor = below.map(|(ts, mid)| (ts, Some(mid).filter(|m| !m.is_empty())));
+    send_via(ws_cmd_tx, via, device, &channel_desc_request(store, server_id, channel_id, cursor, limit, nonce));
+    true
+}
+
+/// One ask the scheduler wants, made: whom to ask is decided here (`channel_asks`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_fill_ask(
+    asks: &mut super::channel_asks::ChannelAsks,
+    store: &crate::storage::MessageStore,
+    state: &ServerState,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    local_peer_str: &str,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    via: &mut Via,
+    ask: super::history_fill::FillAsk,
+    now: std::time::Instant,
 ) {
-    if asks.is_empty() {
+    use super::channel_asks::{DescKind, Slot};
+    use super::history_fill::Want;
+    let super::history_fill::FillAsk { sid, cid, want } = ask;
+    let holders = super::channel_asks::holders(ws_room_peers, state, local_peer_str, &cid);
+    let sig = room_sig(ws_room_peers, &sid);
+    match want {
+        Want::Tail => {
+            if !needs_tail(store, &sid, &cid) {
+                return;
+            }
+            let prefer = asks
+                .history
+                .preferred(&sid)
+                .and_then(|(device, _)| holders.iter().find(|h| h.device == device).cloned());
+            match asks.start_fill(&sid, &cid, DescKind::Tail, None, &holders, prefer.as_ref(), &[], now) {
+                Some(device) => {
+                    send_desc(asks, store, ws_cmd_tx, via, &sid, &cid, &device, DescKind::Tail, None, true);
+                }
+                // 0.14-interop (L3): only old apps can answer.
+                None if super::legacy_014::start_walk(asks, store, ws_cmd_tx, via, &sid, &cid, &holders, now) => {
+                    asks.history.settle(&sid, &cid, None);
+                }
+                None if asks.fill_kind(&sid, &cid).is_none() => {
+                    asks.history.settle(&sid, &cid, Some(sig));
+                    catch_since_join(asks, store, &sid, &cid);
+                }
+                None => {}
+            }
+        }
+        Want::Up | Want::Fill => {
+            let Some(hole) = store.channel_hole(&sid, &cid).filter(|h| !h.eager() && h.claimed_by.is_none()) else { return };
+            let top = hole.top().map(|(ts, mid)| (ts, mid.unwrap_or_default()));
+            let kind = if want == Want::Up { DescKind::Up } else { DescKind::Fill };
+            let Some(device) = asks.start_fill(&sid, &cid, kind, top.clone(), &holders, None, &[], now) else { return };
+            let (below, contiguous) = asks.fill_next(&sid, &cid).unwrap_or((top, true));
+            send_desc(asks, store, ws_cmd_tx, via, &sid, &cid, &device, kind, below, contiguous);
+        }
+        Want::Confirm => {
+            let rank = |masters: Vec<String>| super::standing::rank_masters(state, masters);
+            let Some(claim) = asks.claim_of(&sid, &cid).cloned() else { return };
+            let Some(confirmer) = asks.confirmer(&sid, &cid, &holders, &rank, now) else { return };
+            asks.end_fill(&sid, &cid);
+            asks.claim_tried(&sid, &cid, &confirmer.master);
+            let exclude = vec![claim.by.clone()];
+            if let Some(device) = asks.start_fill(&sid, &cid, DescKind::Confirm, claim.top.clone(), &holders, Some(&confirmer), &exclude, now) {
+                send_desc(asks, store, ws_cmd_tx, via, &sid, &cid, &device, DescKind::Confirm, claim.top, true);
+            }
+        }
+        Want::CatchBut(but) => {
+            let sent = asks
+                .start_catch_up_but(&sid, &cid, &holders, &but, now)
+                .is_some_and(|device| send_catch_up(asks, store, ws_cmd_tx, via, &sid, &cid, &device, Slot::Catch));
+            if !sent {
+                hollow_log!("[HOLLOW-SYNC] No second member online to check the tail of {cid}: it stands on one holder's word");
+                asks.history.catch_unsent(&sid, &cid);
+            }
+        }
+        Want::CatchFrom(device) => {
+            // Only our own sibling is ever owed (the Welcome site); gone or no longer a
+            // reader, the next session's sync covers it.
+            let ok = super::resolver::same_identity(&device, local_peer_str)
+                && !super::resolver::is_bare_master(&device)
+                && super::channel_asks::reachable(ws_room_peers, &device)
+                && super::crypto_handler::sync_partner(Some(state), &device, Some(&cid));
+            if ok && asks.start_from(&sid, &cid, &device, local_peer_str, now) {
+                send_catch_up(asks, store, ws_cmd_tx, via, &sid, &cid, &device, Slot::Catch);
+            }
+        }
+    }
+}
+
+/// A Welcome from our own sibling: it holds what it sent before our leaf, yet no tail or
+/// S1 ask ever reaches our own identity, so each channel we may read that it did not
+/// just catch up owes one catch-up from it, once the tail no longer waits.
+pub(crate) fn owe_own_welcomer(
+    asks: &mut super::channel_asks::ChannelAsks,
+    state: &ServerState,
+    server_id: &str,
+    welcomer: &str,
+    local_master: &str,
+    channels: &[String],
+    sent: &std::collections::HashSet<String>,
+) {
+    if !super::resolver::same_identity(welcomer, local_master) || super::conference::is_conference_sid(server_id) {
         return;
     }
-    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
-    for (server_id, channel_id, holder, kind) in asks {
-        hollow_log!("[HOLLOW-SYNC] Asking {holder} for channel {channel_id} in {server_id} ({kind:?})");
-        super::frame_budget::pace_carried(
-            frame_budget, ws_cmd_tx, device_peer_id, &holder,
-            &channel_ask_of(&store, &server_id, &channel_id, kind),
-        );
+    for cid in channels.iter().filter(|c| !sent.contains(*c) && fill_visible(state, server_id, local_master, c)) {
+        asks.history.owe_welcomer(server_id, cid, welcomer);
     }
+}
+
+/// A tail ended with nobody whole to ask while its hole is still eager: one catch-up of
+/// what came since the join (posts sent before our MLS leaf reached us), from anyone.
+pub(crate) fn catch_since_join(asks: &mut super::channel_asks::ChannelAsks, store: &crate::storage::MessageStore, server_id: &str, channel_id: &str) {
+    if store.channel_hole(server_id, channel_id).is_some_and(|h| h.eager() && h.live_from.is_some()) {
+        asks.history.catch_after_tail(server_id, channel_id, &[]);
+    }
+}
+
+/// The clock skew a peer's stamp may carry, as a mark's margin.
+fn max_drift_ms() -> i64 {
+    i64::try_from(crate::crdt::hlc::MAX_DRIFT_MS).unwrap_or(i64::MAX)
+}
+
+/// Whether we may read a channel's history: a member who can see it, never a meeting
+/// (its chat lives in RAM). History of anything else is never asked for.
+pub(crate) fn fill_visible(state: &ServerState, server_id: &str, local_master: &str, channel_id: &str) -> bool {
+    !super::conference::is_conference_sid(server_id)
+        && state.is_member(local_master)
+        && super::crypto_handler::channel_readable_by(state, local_master, channel_id)
+}
+
+/// A server's channels as `history_fill` needs them, in the server's channel order.
+pub(crate) fn fill_views(
+    store: &crate::storage::MessageStore,
+    state: &ServerState,
+    server_id: &str,
+    local_master: &str,
+) -> Vec<super::history_fill::ChannelView> {
+    let mut order: Vec<String> = state
+        .channel_layout
+        .iter()
+        .filter_map(|item| match item {
+            crate::crdt::server_state::ChannelLayoutItem::Channel { channel_id } if state.channels.contains_key(channel_id) => Some(channel_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut rest: Vec<String> = state.channels.keys().filter(|c| !order.contains(c)).cloned().collect();
+    rest.sort();
+    order.extend(rest);
+    order
+        .into_iter()
+        .map(|cid| {
+            let visible = fill_visible(state, server_id, local_master, &cid);
+            let hole = store.channel_hole(server_id, &cid);
+            super::history_fill::ChannelView {
+                tail: visible && needs_tail(store, server_id, &cid),
+                hole: visible && hole.is_some_and(|h| !h.eager() && h.claimed_by.is_none()),
+                visible,
+                cid,
+            }
+        })
+        .collect()
+}
+
+/// A channel whose start one identity claimed (S3): (channel, claimant, the top).
+pub(crate) type ClaimedHole = (String, String, Option<(i64, String)>);
+
+pub(crate) fn claimed_holes(store: &crate::storage::MessageStore, state: &ServerState, server_id: &str) -> Vec<ClaimedHole> {
+    state
+        .channels
+        .keys()
+        .filter_map(|cid| {
+            let hole = store.channel_hole(server_id, cid)?;
+            let by = hole.claimed_by.clone()?;
+            Some((cid.clone(), by, hole.top().map(|(ts, mid)| (ts, mid.unwrap_or_default()))))
+        })
+        .collect()
+}
+
+/// A fingerprint of who is in a server's room now: a tail that found nobody to ask is
+/// tried again once it changes.
+pub(crate) fn room_sig(ws_room_peers: &HashMap<String, std::collections::HashSet<String>>, server_id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut peers: Vec<&String> = ws_room_peers.get(server_id).map(|p| p.iter().collect()).unwrap_or_default();
+    peers.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    peers.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Whether a server has the channel a page names: an owner passes the read check for
@@ -4720,82 +5061,400 @@ pub(crate) fn channel_known(state: Option<&ServerState>, cid: &str) -> bool {
     state.is_some_and(|s| s.channels.contains_key(cid))
 }
 
-/// One channel sync page once landed: what it stored, whether to follow it (the end to
-/// follow from), the hole's top to bound that next page by, and what the ask does next.
+/// A holder's answer to `request`, built exactly as the swarm's responder builds it.
+#[cfg(test)]
+pub(crate) fn answer_request(holder: &crate::storage::MessageStore, request: &HavenMessage) -> MessageEnvelope {
+    let HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask } = request.clone() else {
+        panic!("a channel sync request")
+    };
+    let shape = PageShape { newest_first, limit, from_row, until_mid, after_mid, ask };
+    build_channel_sync_batch(holder, &server_id, &channel_id, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, shape).expect("a page").0
+}
+
+/// How the asker takes an ascending page (`ChannelAsks::hear_asc`), for tests: `Last`
+/// ends the ask, `Next` follows the same holder, `Stuck` moves to another.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AscPage {
+    Last,
+    Next,
+    Stuck,
+}
+
+#[cfg(test)]
+impl AscPage {
+    pub(crate) fn of(has_more: Option<bool>, held_from: Option<i64>, items: &[SyncMessageItem]) -> Self {
+        match (has_more == Some(true), held_from) {
+            (true, _) if asc_page_end(items, true).is_some() => AscPage::Next,
+            (true, _) | (false, Some(_)) => AscPage::Stuck,
+            (false, None) => AscPage::Last,
+        }
+    }
+}
+
+/// A channel sync page as it arrived.
+pub(crate) struct IncomingPage {
+    pub(crate) messages: Vec<SyncMessageItem>,
+    pub(crate) total: u32,
+    pub(crate) has_more: Option<bool>,
+    pub(crate) held_from: Option<i64>,
+    pub(crate) ask: Option<u64>,
+}
+
+/// What a landed page asks of the swarm: events to emit (after the commit), the next
+/// ask to send, the progress line and whether a catch-up chain ended.
+#[derive(Default)]
 pub(crate) struct PageLanded {
     pub(crate) new_count: u32,
     pub(crate) events: Vec<NetworkEvent>,
-    pub(crate) page_end: Option<ChannelPageEnd>,
-    pub(crate) until: Option<i64>,
-    pub(crate) heard: super::channel_asks::Heard,
+    pub(crate) next: Option<(String, HavenMessage)>,
+    /// (received, total, older)
+    pub(crate) progress: Option<(u32, u32, bool)>,
+    /// An ascending chain ended: emit its completion now (descending pages complete in
+    /// batches, `HistoryFill::flush`).
+    pub(crate) completed: bool,
 }
 
-/// Land one channel sync page from `from` in one transaction (one fsync, not one per
-/// row). What it vouches for is noted in the same transaction, before its rows can move
-/// a watermark, and only from a page of an ask we opened, of a channel the server has
-/// (`channel_known`), with the rows ingest accepted. `messages` are filtered already;
-/// `page_end` is where the page ended as served.
+/// Whether every served item lies where its ask asked: past an ascending keyset cursor
+/// and its `from_row`, strictly below a descending cursor, and every keyed item names an
+/// id. A page reaching outside its ask lands nothing.
+fn page_fits_ask(shape: &super::channel_asks::Shape, items: &[SyncMessageItem]) -> bool {
+    use super::channel_asks::Shape;
+    fn keyed(m: &SyncMessageItem) -> Option<(i64, &str)> {
+        m.mid.as_deref().map(|mid| (m.ts, mid))
+    }
+    match shape {
+        Shape::Asc { after, from_row, .. } => items.iter().all(|m| {
+            from_row.is_none_or(|r| m.ts >= r)
+                && after.as_ref().is_none_or(|(ts, mid)| keyed(m).is_some_and(|k| k > (*ts, mid.as_str())))
+        }),
+        Shape::Desc { below, .. } => items
+            .iter()
+            .all(|m| keyed(m).is_some_and(|k| below.as_ref().is_none_or(|(ts, mid)| k < (*ts, mid.as_str())))),
+    }
+}
+
+/// Whether `from` may backfill `cid` into our history: a device of a current member who
+/// can read it, never a revoked key (a removed device another roster still counts
+/// resolves to that member again, HOL-SEC-243) and never a bare master id. Stricter than
+/// [`super::crypto_handler::channel_readable_by`]: a guest reads history, never writes it.
+pub(crate) fn page_sender_allowed(state: Option<&ServerState>, from: &str, cid: &str) -> bool {
+    super::crypto_handler::sync_partner(state, from, Some(cid)) && !super::resolver::is_bare_master(from)
+}
+
+/// Who created a channel, as our CRDT state folded it (never a field from a page): the
+/// author of the `ChannelAdded` op that made it as it stands, or for the #general a
+/// founding seeds (no op adds it), the server's owner. `None` when we hold no such op
+/// (it sits in a snapshot base) or that identity is no longer a member: a creator who
+/// left, was kicked, banned or removed confirms nothing (the start-confirmation rule,
+/// `channel_asks::confirms`).
+pub(crate) fn channel_creator(state: &ServerState, cid: &str) -> Option<String> {
+    use crate::crdt::operations::CrdtPayload;
+    let created = state.stamps.channels.get(cid).and_then(|s| s.created.clone());
+    let added = created.as_ref().and_then(|at| {
+        state
+            .every_held()
+            .find(|op| op.hlc == *at && matches!(&op.payload, CrdtPayload::ChannelAdded { channel_id, .. } if channel_id == cid))
+            .map(|op| op.author.clone())
+    });
+    let seeded = || {
+        let general = format!("{}-general", &state.server_id[..8.min(state.server_id.len())]);
+        (cid == general).then(|| state.current_owner()).flatten()
+    };
+    // Not once that identity has left, been kicked or banned: its membership now must
+    // reach back to when the channel was made.
+    let unbroken = |m: &String| {
+        let Some(at) = created.as_ref() else { return true };
+        state
+            .member_record
+            .get(m)
+            .and_then(|spans| spans.last())
+            .filter(|span| span.until_ms == u64::MAX)
+            .is_some_and(|span| span.from_hlc.as_ref().map_or(span.from_ms <= at.physical_ms, |from| from <= at))
+    };
+    added.or_else(seeded).filter(|m| state.is_member(m) && !state.is_banned(m) && unbroken(m))
+}
+
+/// Whether THIS device made the channel: the creator is our identity (a member since, as
+/// `channel_creator` judges) and the device proof of the op that made it (the
+/// `ChannelAdded`, or the founding for a seeded #general) names this device's key. Only
+/// then does holding nothing of it mean holding it whole; a sibling, or anyone holding a
+/// proof-less op, holds nothing it can vouch for (B2).
+pub(crate) fn channel_made_here(state: &ServerState, cid: &str, local_master: &str) -> bool {
+    use crate::crdt::operations::CrdtPayload;
+    let Some(device) = state.device_signer().map(|k| k.peer_id()) else { return false };
+    if channel_creator(state, cid).as_deref() != Some(local_master) {
+        return false;
+    }
+    let general = format!("{}-general", &state.server_id[..8.min(state.server_id.len())]);
+    let created = state.stamps.channels.get(cid).and_then(|s| s.created.clone());
+    let made = |op: &&crate::crdt::operations::CrdtOp| match &op.payload {
+        CrdtPayload::ChannelAdded { channel_id, .. } => channel_id == cid && created.as_ref() == Some(&op.hlc),
+        CrdtPayload::ServerCreated { .. } => cid == general && created.is_none(),
+        _ => false,
+    };
+    state.every_held().filter(|op| op.author == local_master).find(made).and_then(|op| op.proven_device()) == Some(device.as_str())
+}
+
+/// Land a channel sync page from `from`: every page is judged by the ask it names (its
+/// nonce) and must lie inside that ask; one from a device that is not a sync partner
+/// now (a removed, revoked or bare master key) or that names no ask of ours lands
+/// nothing (HOL-SEC-243, the asked-set). Descending pages move the hole (only by rows
+/// that landed, only down) and make start claims; ascending ones catch up.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn land_channel_page(
+pub(crate) fn receive_channel_page(
     store: &crate::storage::MessageStore,
-    channel_asks: &mut super::channel_asks::ChannelAsks,
+    asks: &mut super::channel_asks::ChannelAsks,
+    state: Option<&ServerState>,
     sid: &str,
     cid: &str,
     from: &str,
-    channel_known: bool,
-    messages: &[SyncMessageItem],
-    has_more: Option<bool>,
-    held_from: Option<i64>,
-    page_end: Option<ChannelPageEnd>,
+    local_peer: &str,
+    mut page: IncomingPage,
+    on_screen: bool,
+) -> Option<PageLanded> {
+    use super::channel_asks::{DescPage, Shape};
+    let now = std::time::Instant::now();
+    if !page_sender_allowed(state, from, cid) {
+        hollow_log!("[HOLLOW-SECURITY] Dropped a sync page of {cid} from {from}: not a member device who may read it");
+        return None;
+    }
+    if !channel_known(state, cid) {
+        return None;
+    }
+    if !state.is_some_and(|s| fill_visible(s, sid, local_peer, cid)) {
+        hollow_log!("[HOLLOW-SYNC] Dropped a sync page of {cid}: we may no longer read it");
+        return None;
+    }
+    let legacy = page.ask.is_none();
+    let taken = match page.ask {
+        Some(nonce) => asks.take(sid, cid, from, nonce, now),
+        None => super::legacy_014::take(asks, sid, cid, from, now),
+    };
+    let Some(taken) = taken else {
+        hollow_log!("[HOLLOW-SYNC] Dropped a page of {cid} from {from}: it answers no ask of ours");
+        return None;
+    };
+    if legacy {
+        // 0.14-interop (L1): an old app ignores from_row and the keyset cursor.
+        super::legacy_014::trim_to_ask(&taken.asked.shape, &mut page.messages);
+    }
+    let fits = page_fits_ask(&taken.asked.shape, &page.messages)
+        && !matches!(&taken.asked.shape, Shape::Desc { held_oldest: Some(o), kind: super::channel_asks::DescKind::Tail, .. }
+            if page.messages.iter().map(|m| m.ts).max().is_some_and(|newest| newest < *o));
+    if !fits {
+        hollow_log!("[HOLLOW-SECURITY] Dropped a page of {cid} from {from}: it reaches outside what we asked");
+        if matches!(taken.asked.shape, Shape::Desc { .. }) {
+            asks.hear_desc(&taken, &DescPage::HandOn, now);
+        }
+        return None;
+    }
+    match taken.asked.shape.clone() {
+        Shape::Asc { after, from_row, walk } => {
+            let served = page.messages.len();
+            // 0.14-interop: an old app's next page starts at the cursor's millisecond, as
+            // its order inside one is not ours; a page that moved no cursor is not followed.
+            let old_app = asks.is_legacy(from);
+            let next = asc_page_end(&page.messages, after.is_some() && !old_app).filter(|n| after.as_ref().is_none_or(|a| n > a));
+            let mut landed = land_rows(store, state, sid, cid, &mut page.messages, local_peer);
+            let has_more = page.has_more == Some(true);
+            let heard = asks.hear_asc(&taken, served, has_more, page.held_from, next, now);
+            if let Some(after) = heard.follow {
+                let shape = Shape::Asc { after: Some(after.clone()), from_row, walk };
+                if let Some(nonce) = asks.record(sid, cid, from, taken.asked.slot, shape, Some(&taken.asked), now) {
+                    landed.next = Some((from.to_string(), channel_next_page_request(store, sid, cid, after, nonce, old_app)));
+                }
+            }
+            if walk && !has_more && page.held_from.is_none() {
+                super::legacy_014::finish_walk(store, sid, cid, &super::resolver::resolve(from));
+            }
+            // The progress line adds up every page, so only a chain's first page brings
+            // what is left to sync.
+            let total = if heard.continued { 0 } else { page.total };
+            if total > 0 || (heard.continued && served > 0) {
+                landed.progress = Some((page.messages.len() as u32, total, false));
+            }
+            landed.completed = !has_more;
+            Some(landed)
+        }
+        Shape::Desc { kind, contiguous, held_nothing, limit, .. } => {
+            use super::channel_asks::DescKind;
+            let served = page.messages.len();
+            let first = desc_page_next(&page.messages);
+            let full = served >= usize::from(limit)
+                || page.messages.iter().map(|m| json_len(m) + 1).sum::<usize>() >= SYNC_PAGE_WIRE_BYTES / 2;
+            super::crypto_handler::backfill_filter(state, cid, &mut page.messages);
+            // A page with nothing more below says where its millisecond ends: the hole's top
+            // then lies at a millisecond's edge, as a cleared holder's would (AR-39).
+            let end_from = desc_end_from(page.has_more, page.held_from);
+            let held_nothing = held_nothing && kind == DescKind::Tail;
+            // A start claimed of a tail sent while we held nothing still needs a hole to
+            // claim: what lands later (live, or a confirm's rows) vouches only from then.
+            // Not for a channel THIS device made: holding nothing of it, it holds it whole,
+            // and the creator's word must stay a full holder's (a founder's).
+            let starts = page.has_more != Some(true) && page.held_from.is_none() && contiguous;
+            let ours = state.is_some_and(|s| channel_made_here(s, cid, local_peer));
+            let eager_from = (held_nothing && starts && !ours).then(|| taken.asked.sent_ms().saturating_sub(max_drift_ms()));
+            let (new_count, events, bottom) = land_desc_rows(store, sid, cid, &page.messages, local_peer, contiguous, held_nothing, end_from, eager_from);
+            let outcome = match (page.has_more == Some(true), page.held_from) {
+                (true, _) => match first {
+                    Some(next) if full => DescPage::More(next),
+                    _ => DescPage::HandOn,
+                },
+                (false, Some(_)) => DescPage::Short,
+                (false, None) if contiguous => DescPage::Start,
+                (false, None) => DescPage::HandOn,
+            };
+            asks.hear_desc(&taken, &outcome, now);
+            let by = super::resolver::resolve(from);
+            let hole = store.channel_hole(sid, cid);
+            let top = hole.as_ref().and_then(|h| h.top()).map(|(ts, mid)| (ts, mid.unwrap_or_default()));
+            if kind == DescKind::Confirm && bottom.is_some() {
+                // Rows below the claimed top: the claim was wrong.
+                asks.end_claim(sid, cid);
+                let _ = store.unclaim_channel_hole(sid, cid);
+                asks.history.dirty(sid);
+            } else if outcome == DescPage::Start && hole.as_ref().is_some_and(|h| h.from > 0) {
+                // N1: an old hole's stretch reached its floor: below it the channel is held.
+                // A floor at 0 (pre-T2 holes, a scrubbed copy's) is the channel's start,
+                // claimed like any other (S1).
+                let _ = store.close_channel_hole(sid, cid);
+                asks.end_fill(sid, cid);
+                asks.history.dirty(sid);
+            } else if outcome == DescPage::Start && (hole.is_some() || held_nothing || kind == DescKind::Confirm) {
+                let creator = state.and_then(|s| channel_creator(s, cid));
+                match asks.claim(sid, cid, &by, top.clone(), creator.as_deref(), now) {
+                    super::channel_asks::ClaimStep::Confirmed(how, witnesses) => {
+                        confirm_start(store, asks, sid, cid, how, &witnesses, top.as_ref());
+                    }
+                    super::channel_asks::ClaimStep::NeedConfirm => asks.history.dirty(sid),
+                }
+            }
+            if kind == DescKind::Tail && (bottom.is_some() || outcome == DescPage::Start) && hole.is_some() {
+                // S1-2, and an empty start claimed while the hole is eager: what came since
+                // the join, from a person other than the claimant.
+                asks.history.catch_after_tail(sid, cid, std::slice::from_ref(&by));
+            }
+            let urgency = match kind {
+                DescKind::Up => super::history_fill::Urgency::Now,
+                _ if on_screen => super::history_fill::Urgency::Now,
+                DescKind::Tail => super::history_fill::Urgency::Tail,
+                DescKind::Fill | DescKind::Confirm => super::history_fill::Urgency::Background,
+            };
+            asks.history.landed(sid, new_count, urgency, now);
+            Some(PageLanded {
+                new_count,
+                events,
+                next: None,
+                progress: (!page.messages.is_empty()).then_some((page.messages.len() as u32, 0, true)),
+                completed: false,
+            })
+        }
+    }
+}
+
+/// A start confirmed (by the channel's creator or two identities): the hole closes and
+/// the device knows it holds the channel whole, so it answers as a full holder.
+pub(crate) fn confirm_start(
+    store: &crate::storage::MessageStore,
+    asks: &mut super::channel_asks::ChannelAsks,
+    sid: &str,
+    cid: &str,
+    how: super::channel_asks::Confirmation,
+    witnesses: &[String],
+    top: Option<&(i64, String)>,
+) {
+    use crate::storage::messages::{KNOWN_CREATOR, KNOWN_START2};
+    let source = match how {
+        super::channel_asks::Confirmation::Creator => KNOWN_CREATOR,
+        super::channel_asks::Confirmation::Two => KNOWN_START2,
+    };
+    hollow_log!("[HOLLOW-SYNC] Where {cid} starts is confirmed ({source}): its history here is whole");
+    let top = top.map(|(ts, mid)| (*ts, mid.as_str()));
+    let _ = store.confirm_channel_start_by(sid, cid, source, witnesses, top, super::types::now_ms());
+    asks.end_fill(sid, cid);
+    asks.end_claim(sid, cid);
+    asks.history.settle(sid, cid, None);
+}
+
+/// Land an ascending page's rows in one transaction (one fsync, not one per row).
+fn land_rows(
+    store: &crate::storage::MessageStore,
+    state: Option<&ServerState>,
+    sid: &str,
+    cid: &str,
+    messages: &mut Vec<SyncMessageItem>,
     local_peer: &str,
 ) -> PageLanded {
-    use super::channel_asks::{Kind, Page};
-    let now = std::time::Instant::now();
-    let asked = channel_asks.page_held(sid, cid, from, held_from, now);
-    let (held, kind) = asked.unwrap_or((None, Kind::Catch));
+    super::crypto_handler::backfill_filter(state, cid, messages);
     let _ = store.begin_transaction();
-    let before = store.channel_holds_rows(sid, cid);
     let mut pk_cache = PkCache::new();
-    let (mut new_count, mut events, mut landed) = (0u32, Vec::new(), Vec::new());
+    let (mut new_count, mut events) = (0u32, Vec::new());
+    for msg in messages.iter() {
+        let (inserted, item_events, _) = ingest_synced_channel_item_judged(store, sid, cid, msg, local_peer, &mut pk_cache);
+        new_count += inserted;
+        events.extend(item_events);
+    }
+    if let Err(e) = store.commit_transaction() {
+        hollow_log!("[HOLLOW-SYNC] Dropped a page of {cid}: {e}");
+        let _ = store.rollback_transaction();
+        return PageLanded::default();
+    }
+    PageLanded { new_count, events, ..PageLanded::default() }
+}
+
+/// Where a descending page with nothing more below is whole from: the holder's
+/// `held_from` (a partial holder whose own top lies inside a millisecond vouches from
+/// the next one), or every row when it vouches from the start; `None` while more lies
+/// below.
+fn desc_end_from(has_more: Option<bool>, held_from: Option<i64>) -> Option<i64> {
+    (has_more != Some(true)).then(|| held_from.unwrap_or(i64::MIN))
+}
+
+/// Land a descending page's rows and move the hole in the same transaction, before any
+/// watermark can move: only by the oldest row ingest ACCEPTED (a forged or filtered row
+/// places nothing), only down, only on a contiguous chain. A page landing no row opens
+/// an eager hole vouching from `eager_from` when given. Returns that row.
+#[allow(clippy::too_many_arguments)]
+fn land_desc_rows(
+    store: &crate::storage::MessageStore,
+    sid: &str,
+    cid: &str,
+    messages: &[SyncMessageItem],
+    local_peer: &str,
+    contiguous: bool,
+    held_nothing: bool,
+    end_from: Option<i64>,
+    eager_from: Option<i64>,
+) -> (u32, Vec<NetworkEvent>, Option<(i64, String)>) {
+    let _ = store.begin_transaction();
+    let mut pk_cache = PkCache::new();
+    let (mut new_count, mut events, mut bottom): (u32, Vec<NetworkEvent>, Option<(i64, String)>) = (0, Vec::new(), None);
     for msg in messages {
         let (inserted, item_events, accepted) = ingest_synced_channel_item_judged(store, sid, cid, msg, local_peer, &mut pk_cache);
         new_count += inserted;
         events.extend(item_events);
-        if accepted {
-            landed.push(msg.ts);
+        if let (true, Some(mid)) = (accepted, msg.mid.as_ref()) {
+            let row = (msg.ts, mid.clone());
+            if bottom.as_ref().is_none_or(|b| row < *b) {
+                bottom = Some(row);
+            }
         }
     }
-    let noted = match held.filter(|_| asked.is_some() && channel_known) {
-        Some(held) => before.and_then(|before| {
-            store.note_held_page(sid, cid, held, before, &landed, kind == Kind::Hole, super::types::now_ms())
-        }),
-        None => Ok(()),
+    let whole_ms = |ts: i64| end_from.is_some_and(|from| ts >= from);
+    let top = bottom.as_ref().map(|(ts, mid)| (*ts, if whole_ms(*ts) { "" } else { mid.as_str() }));
+    let noted = match (bottom.is_none(), eager_from) {
+        (true, Some(live_from)) => store.open_top_holes(sid, &[cid.to_string()], i64::MIN, live_from).map(|_| None),
+        _ => store.note_top_page(sid, cid, contiguous, held_nothing, top),
     };
-    // Unnoted, its rows would move watermarks past what we lack: the page goes whole.
-    let land = match noted.and_then(|()| store.commit_transaction()) {
-        Ok(()) => true,
+    match noted.and_then(|_| store.commit_transaction()) {
+        Ok(()) => (new_count, events, bottom),
         Err(e) => {
             hollow_log!("[HOLLOW-SYNC] Dropped a page of {cid}: {e}");
             let _ = store.rollback_transaction();
-            false
+            (0, Vec::new(), None)
         }
-    };
-    if !land {
-        new_count = 0;
-        events.clear();
     }
-    let hole = store.channel_hole(sid, cid).map(|h| h.below);
-    let page = Page::of(has_more, page_end.as_ref());
-    let heard = channel_asks.hear(sid, cid, from, page, held, hole, now);
-    // After the rows: a crash between leaves the hole, asked for again.
-    if land && heard.filled {
-        let _ = store.close_channel_hole(sid, cid);
-    } else if let (true, Kind::Hole, None, Page::Next(end), Some(top)) = (land, kind, held, page, landed.iter().max()) {
-        // Filled only up to the newest row that landed: a forged row fills nothing.
-        let _ = store.raise_channel_hole(sid, cid, end.min(*top));
-    }
-    let until = (kind == Kind::Hole).then(|| store.channel_hole(sid, cid).map(|h| h.below)).flatten();
-    PageLanded { new_count, events, page_end: page_end.filter(|_| heard.follow && land), until, heard }
 }
 
 // ── 13. UpdateChannelLayout ───────────────────────────────────────────
@@ -5204,54 +5863,8 @@ async fn emit_crdt_apply_event(
     }
 }
 
-/// Handle `MessageEnvelope::ChannelSyncBatch` (MLS path), once [`land_channel_page`]
-/// landed it: emit its events, follow it, and ask what the ask asks next.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_envelope_channel_sync_batch(
-    event_tx: &mpsc::Sender<NetworkEvent>,
-    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
-    sender_peer_id: &str,
-    sid: String,
-    cid: String,
-    has_more: Option<bool>,
-    landed: PageLanded,
-    db_path: &str,
-    db_passphrase: &str,
-) {
-    // After the commit: Dart re-reads the rows these name.
-    for ev in landed.events {
-        let _ = event_tx.send(ev).await;
-    }
-    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
-    if has_more == Some(true) {
-        match landed.page_end {
-            Some(end) => super::olm_lane::carry(
-                ws_cmd_tx, sender_peer_id, None,
-                &channel_next_page_request(&store, &sid, &cid, end, landed.until),
-                super::olm_lane::NoSession::Queue,
-            ),
-            None => hollow_log!("[HOLLOW-SYNC] Not following the channel page for {cid} from {sender_peer_id}; the next catch-up takes the rest"),
-        }
-    }
-    if let Some(kind) = landed.heard.again {
-        super::olm_lane::carry(
-            ws_cmd_tx, sender_peer_id, None,
-            &channel_ask_of(&store, &sid, &cid, kind),
-            super::olm_lane::NoSession::Queue,
-        );
-    }
-    if has_more != Some(true) {
-        let _ = event_tx.send(NetworkEvent::MessageSyncCompleted {
-            server_id: sid,
-            new_message_count: landed.new_count,
-        }).await;
-    }
-}
-
-/// One `ChannelSyncBatch` item, for both transports: verify, guard the row it
-/// names, then insert or update it with everything riding it. Returns (1 when a
-/// NEW row was inserted, else 0; the events to emit). Synchronous because holding
-/// a `&MessageStore` across an await would un-Send the caller's future.
+/// [`ingest_synced_channel_item_judged`] without the verdict, for tests.
+#[cfg(test)]
 pub(crate) fn ingest_synced_channel_item(
     store: &crate::storage::MessageStore,
     sid: &str,
@@ -5264,8 +5877,11 @@ pub(crate) fn ingest_synced_channel_item(
     (inserted, events)
 }
 
-/// [`ingest_synced_channel_item`], and whether the item passed every gate (a row we
-/// already held included): only such a row may say where a page vouches from.
+/// One `ChannelSyncBatch` item: verify, guard the row it names, then insert or update
+/// it with everything riding it. Returns (1 when a NEW row was inserted, else 0; the
+/// events to emit; whether the item passed every gate, a row we already held included:
+/// only such a row may say where a page vouches from). Synchronous because holding a
+/// `&MessageStore` across an await would un-Send the caller's future.
 pub(crate) fn ingest_synced_channel_item_judged(
     store: &crate::storage::MessageStore,
     sid: &str,
@@ -5667,29 +6283,36 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_page_end_needs_two_timestamps() {
-        assert!(ChannelPageEnd::of(&[]).is_none());
-        let one_ms: Vec<SyncMessageItem> = (0..200).map(|_| channel_item("x", 9)).collect();
-        assert!(ChannelPageEnd::of(&one_ms).is_none(), "one millisecond fills the page");
-        assert!(ChannelPageEnd::of(&[channel_item("x", 8), channel_item("x", 9)]).is_some());
+    fn an_ascending_page_ends_at_its_newest_row() {
+        let keyed = |sender: &str, ts: i64| -> SyncMessageItem {
+            serde_json::from_value(serde_json::json!({ "s": sender, "t": "x", "ts": ts, "mid": format!("m{sender}{ts}") })).unwrap()
+        };
+        assert!(asc_page_end(&[], false).is_none());
+        assert!(asc_page_end(&[channel_item("x", 8)], true).is_none(), "a row without an id is no cursor");
+        let page = [keyed("x", 8), keyed("y", 9)];
+        // A first page continues inside its newest millisecond: rows of it may not all fit.
+        assert_eq!(asc_page_end(&page, false), Some((9, String::new())));
+        // A keyset page continues strictly after its newest (timestamp, id).
+        let (ts, mid) = asc_page_end(&page, true).expect("an end");
+        assert_eq!(ts, 9);
+        assert_eq!(Some(mid), page[1].mid.clone());
+        let one_ms: Vec<SyncMessageItem> = (0..200).map(|i| keyed(&format!("s{i}"), 9)).collect();
+        assert!(asc_page_end(&one_ms, true).is_some(), "one crowded millisecond still has a cursor");
     }
 
     #[test]
-    fn the_next_channel_page_starts_every_sender_at_the_page_end() {
+    fn the_next_channel_page_continues_after_the_page_end_by_its_keyset() {
         let store = store();
         channel_row(&store, "known", 3, "m1");
         // A live post far newer than the page: its sender's watermark is no cursor.
         channel_row(&store, "live", 10_000_000, "m2");
-        let end = ChannelPageEnd::of(&[channel_item("live", 4), channel_item("paged", 6)]).unwrap();
-        let HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, .. } =
-            channel_next_page_request(&store, "srv", "ch", end, None)
+        let HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, after_mid, ask, newest_first, .. } =
+            channel_next_page_request(&store, "srv", "ch", (6, "m6".into()), 42, false)
         else {
             panic!("a channel ask");
         };
-        assert_eq!(since_timestamp, 6);
-        let mut named: Vec<(String, i64)> = sender_timestamps.into_iter().collect();
-        named.sort();
-        assert_eq!(named, vec![("known".into(), 6), ("live".into(), 6), ("paged".into(), 6)]);
+        assert_eq!((since_timestamp, after_mid.as_deref(), ask, newest_first), (6, Some("m6"), Some(42), false));
+        assert!(sender_timestamps.is_empty(), "a keyset page names no sender");
         assert!(gap.is_none(), "the first page carried the digest");
     }
 
@@ -5945,7 +6568,6 @@ mod w3_gp1 {
 mod w3_ar39 {
     use super::*;
     use crate::identity::native_identity::NativeKeypair;
-    use crate::node::channel_asks::{ChannelAsks, Holder, Standing};
     use crate::node::crypto_handler::SignedExtras;
     use crate::storage::MessageStore;
 
@@ -5990,40 +6612,12 @@ mod w3_ar39 {
         build_channel_sync_batch(holder, "srv", "ch", -1, &HashMap::new(), None, partial_ok, None, Default::default()).unwrap().0
     }
 
-    fn holders(device: &str) -> Vec<Holder> {
-        vec![Holder { device: device.into(), master: device.into(), standing: Standing::Established }]
-    }
-
-    /// `asker` asks `holder` once and lands its first page as the swarm does.
-    fn ask_and_land(asker: &MessageStore, asks: &mut ChannelAsks, holder: &MessageStore, device: &str) -> (PageLanded, Option<i64>) {
-        let asked = asks.start("srv", "ch", &holders(device), std::time::Instant::now()).expect("an ask");
-        assert_eq!(asked, device);
-        let HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, partial_ok, until, .. } = channel_sync_request(asker, "srv", "ch", true) else { panic!() };
-        let (env, _) = build_channel_sync_batch(holder, "srv", "ch", since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, Default::default()).unwrap();
-        let MessageEnvelope::ChannelSyncBatch { messages, has_more, held_from, .. } = env else { panic!() };
-        let end = if has_more == Some(true) { ChannelPageEnd::of(&messages) } else { None };
-        (land_channel_page(asker, asks, "srv", "ch", device, true, &messages, has_more, held_from, end, "us"), held_from)
-    }
-
-    /// A page nobody asked for, carrying `held_from` and a forged row, changes nothing
-    /// about what a full holder serves: only a chain we opened is noted.
-    #[test]
-    fn ar39_an_unasked_forged_page_never_changes_what_a_holder_serves() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let v = store(tmp.path(), "v.db");
-        for i in 0..100 {
-            post(&v, "alice", &format!("h{i}"), T + i);
-        }
-        let mut forged = signed(&kp(7), "forged", T + 500);
-        forged.t = "not what was signed".into();
-        let mut asks = ChannelAsks::with_seed(1);
-        let empty = store(tmp.path(), "nothing.db");
-        for target in [&v, &empty] {
-            land_channel_page(target, &mut asks, "srv", "ch", "mallory", true, std::slice::from_ref(&forged), None, Some(T + 500), None, "us");
-            assert!(target.channel_hole("srv", "ch").is_none(), "an unasked page opened a hole");
-        }
-        assert_eq!(rows_of(&joiner_page(&v, true)), (100, None, None));
-        assert_eq!(rows_of(&joiner_page(&v, false)), (100, None, None));
+    /// `asker` asks `holder` for a catch-up and lands its first page as the swarm does
+    /// (a legacy server's founder judges nothing, so the gates pass every author).
+    fn land_asc(asker: &MessageStore, holder: &MessageStore) -> (PageLanded, Option<i64>) {
+        let state = ServerState::new("srv".into(), "srv".into(), "owner".into());
+        let MessageEnvelope::ChannelSyncBatch { mut messages, held_from, .. } = answer_request(holder, &channel_sync_request(asker, "srv", "ch", true)) else { panic!() };
+        (land_rows(asker, Some(&state), "srv", "ch", &mut messages, "us"), held_from)
     }
 
     /// Of a page we asked for, only a row ingest accepted says where our history starts:
@@ -6031,30 +6625,58 @@ mod w3_ar39 {
     #[test]
     fn ar39_only_rows_ingest_accepted_place_a_hole() {
         let tmp = crate::test_tmp::tempdir().unwrap();
-        let (o, j) = (store(tmp.path(), "o.db"), store(tmp.path(), "j.db"));
+        let j = store(tmp.path(), "j.db");
         let alice = kp(11);
         let real = signed(&alice, "real", T + 900);
-        put(&o, &real);
         let mut forged = signed(&alice, "forged", T + 500);
         forged.t = "tampered".into();
-        let mut asks = ChannelAsks::with_seed(2);
-        asks.start("srv", "ch", &holders("o"), std::time::Instant::now()).unwrap();
-        let page = vec![forged, real];
-        let landed = land_channel_page(&j, &mut asks, "srv", "ch", "o", true, &page, None, Some(T + 500), None, "us");
-        assert_eq!(landed.new_count, 1);
-        assert_eq!(j.channel_hole("srv", "ch").map(|h| h.below), Some(T + 900), "a forged row placed the hole");
-        assert_eq!(j.channel_held_from("srv", "ch"), Some(T + 900));
+        assert_eq!(j.open_top_holes("srv", &["ch".into()], T, T).unwrap(), vec!["ch".to_string()]);
+        let (landed, _, bottom) = land_desc_rows(&j, "srv", "ch", &[real, forged], "us", true, false, None, None);
+        assert_eq!(landed, 1);
+        assert_eq!(bottom, Some((T + 900, "real".into())));
+        let hole = j.channel_hole("srv", "ch").expect("the hole stays");
+        assert_eq!((hole.below, hole.below_mid.as_deref()), (T + 900, Some("real")), "a forged row placed the hole");
     }
 
-    /// A channel the server does not have (an owner may send one) never gets a hole row.
+    /// AR-39 uniformity: a page with nothing more below (the holder's end, or where it
+    /// vouches from) leaves the hole's top at its bottom row's millisecond edge, so the
+    /// device vouches from that row as a cleared holder would; a page with more below keeps
+    /// the composite top (rows of that millisecond below the cursor may still be missing).
     #[test]
-    fn ar39_a_made_up_channel_gets_no_hole() {
+    fn an_end_page_puts_the_top_at_a_milliseconds_edge() {
         let tmp = crate::test_tmp::tempdir().unwrap();
-        let j = store(tmp.path(), "j.db");
-        let mut asks = ChannelAsks::with_seed(3);
-        asks.start("srv", "ch", &holders("o"), std::time::Instant::now()).unwrap();
-        land_channel_page(&j, &mut asks, "srv", "ch", "o", false, &[], None, Some(T), None, "us");
-        assert!(j.channel_hole("srv", "ch").is_none(), "a channel the server lacks got a hole");
+        let alice = kp(11);
+        for (end_from, mid, from) in [(None, Some("p"), T + 950), (Some(i64::MIN), None, T + 900), (Some(T + 900), None, T + 900), (Some(T + 901), Some("p"), T + 950)] {
+            let j = store(tmp.path(), &format!("j{from}{}.db", end_from.unwrap_or(0)));
+            j.open_top_holes("srv", &["ch".into()], T, T).unwrap();
+            land_desc_rows(&j, "srv", "ch", &[signed(&alice, "p", T + 900), signed(&alice, "q", T + 950)], "us", true, false, end_from, None);
+            let hole = j.channel_hole("srv", "ch").expect("the hole stays");
+            assert_eq!((hole.below, hole.below_mid.as_deref().filter(|m| !m.is_empty())), (T + 900, mid), "end_from {end_from:?}");
+            assert_eq!(j.channel_held_from("srv", "ch"), Some(from), "end_from {end_from:?}");
+        }
+    }
+
+    /// A short page from a partial holder whose own top lies inside a millisecond: its
+    /// bottom row in that millisecond keeps the composite top (rows of it below that row
+    /// may still be missing); a page reaching the start puts the top at the edge.
+    #[test]
+    fn a_short_page_inside_a_millisecond_keeps_the_composite_top() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let alice = kp(11);
+        for (held_from, mid) in [(Some(T + 901), Some("q")), (None, None)] {
+            let j = store(tmp.path(), &format!("short{}.db", held_from.unwrap_or(0)));
+            j.open_top_holes("srv", &["ch".into()], T, T).unwrap();
+            let end_from = desc_end_from(None, held_from);
+            land_desc_rows(&j, "srv", "ch", &[signed(&alice, "q", T + 900), signed(&alice, "r", T + 950)], "us", true, false, end_from, None);
+            let hole = j.channel_hole("srv", "ch").expect("the hole stays");
+            assert_eq!((hole.below, hole.below_mid.as_deref().filter(|m| !m.is_empty())), (T + 900, mid), "held_from {held_from:?}");
+        }
+        assert_eq!(desc_end_from(Some(true), Some(T)), None, "a page with more below says where it is whole from");
+    }
+
+    /// A channel the server does not have (an owner may send one) is never landed.
+    #[test]
+    fn ar39_a_made_up_channel_is_not_known() {
         let state = ServerState::new("srv".into(), "srv".into(), "owner".into());
         let general = state.channels.keys().next().cloned().expect("a founding channel");
         assert!(!channel_known(Some(&state), "ch") && !channel_known(None, &general));
@@ -6079,8 +6701,7 @@ mod w3_ar39 {
         put(&o, &p2);
         put(&base, &p1);
         put(&base, &p2);
-        let mut asks = ChannelAsks::with_seed(4);
-        let (landed, held) = ask_and_land(&k, &mut asks, &o, "o");
+        let (landed, held) = land_asc(&k, &o);
         assert_eq!((landed.new_count, held), (2, Some(T + 400_000)), "precondition: a partial page");
         assert!(k.channel_hole("srv", "ch").is_none(), "a full holder opened a hole");
         assert_eq!(k.channel_held_from("srv", "ch"), None);
@@ -6089,38 +6710,6 @@ mod w3_ar39 {
             assert_eq!(rows_of(&ours).0, 102);
             assert_eq!(serde_json::to_string(&ours).unwrap(), serde_json::to_string(&theirs).unwrap(), "it answers an asker unlike a full holder (partial_ok {partial_ok})");
         }
-    }
-
-    /// A device whose history begins later (it held nothing) lands a partial page and opens
-    /// a hole there, inside the page's own transaction; a hole page vouching for part keeps it.
-    #[test]
-    fn ar39_a_late_joiner_lacks_what_lies_below_a_partial_page() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let (o, j) = (store(tmp.path(), "o.db"), store(tmp.path(), "j.db"));
-        post(&o, "alice", "old", T);
-        o.clear_channel_history(T + 1).unwrap();
-        put(&o, &signed(&kp(31), "p1", T + 400_000));
-        let mut asks = ChannelAsks::with_seed(5);
-        let (landed, held) = ask_and_land(&j, &mut asks, &o, "o");
-        assert_eq!((landed.new_count, held), (1, Some(T + 400_000)));
-        assert_eq!(j.channel_hole("srv", "ch").map(|h| h.below), Some(T + 400_000));
-        assert!(j.channel_history_begins_later("srv", "ch"));
-        assert_eq!(rows_of(&joiner_page(&j, false)), (0, Some(true), None), "it answers an older asker as a partial holder");
-        // The hole ask goes to a second cleared holder, which vouches for part again.
-        let o2 = store(tmp.path(), "o2.db");
-        post(&o2, "alice", "old", T);
-        o2.clear_channel_history(T + 1).unwrap();
-        put(&o2, &signed(&kp(31), "p1", T + 400_000));
-        let two = |_: &str, _: &str| [holders("o"), holders("o2")].concat();
-        let moved = asks.sweep_asks(std::time::Instant::now() + std::time::Duration::from_secs(2), &|_| true, &two);
-        assert_eq!(moved, vec![("srv".into(), "ch".into(), "o2".into(), Kind::Hole)], "the hole goes to the holder not short of it");
-        let ask = channel_hole_request(&j, "srv", "ch").unwrap();
-        let HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, partial_ok, until, .. } = ask else { panic!() };
-        let (env, _) = build_channel_sync_batch(&o2, "srv", "ch", since_timestamp, &sender_timestamps, None, partial_ok, until, Default::default()).unwrap();
-        let MessageEnvelope::ChannelSyncBatch { messages, has_more, held_from, .. } = env else { panic!() };
-        let landed = land_channel_page(&j, &mut asks, "srv", "ch", "o2", true, &messages, has_more, held_from, None, "us");
-        assert!(!landed.heard.filled);
-        assert!(j.channel_hole_open("srv", "ch"), "a partial answer filled the hole");
     }
 
     const DAY: i64 = 86_400_000;
@@ -6173,8 +6762,7 @@ mod w3_ar39 {
             s.clear_channel_history(T + 1).unwrap();
         }
         put(&o, &signed(&kp(31), "p1", T + 400_000));
-        let mut asks = ChannelAsks::with_seed(6);
-        let (landed, held) = ask_and_land(&a, &mut asks, &o, "o");
+        let (landed, held) = land_asc(&a, &o);
         assert_eq!((landed.new_count, held), (1, Some(T + 400_000)), "precondition: a partial page landed");
         assert!(a.channel_hole("srv", "ch").is_none() && !a.channel_history_begins_later("srv", "ch"), "a cleared device opened a hole");
     }
@@ -6218,8 +6806,8 @@ mod w3_ar39 {
         assert_eq!(ask(&a), ask(&b), "a cleared device asks unlike the device it was");
         let HavenMessage::ChannelSyncRequest { gap, .. } = channel_sync_request(&a, "srv", "ch", true) else { panic!() };
         assert!(gap.is_some_and(|g| g.until < floor && g.from < floor - 29 * DAY), "the digest does not reach below its first new post");
-        let end = || ChannelPageEnd::of(&[item("erin", floor - DAY), item("erin", floor - DAY + 5)]).unwrap();
-        let next = |s: &MessageStore| serde_json::to_value(channel_next_page_request(s, "srv", "ch", end(), None)).unwrap();
+        let end = || asc_page_end(&[item("erin", floor - DAY), item("erin", floor - DAY + 5)], true).unwrap();
+        let next = |s: &MessageStore| serde_json::to_value(channel_next_page_request(s, "srv", "ch", end(), 7, false)).unwrap();
         assert_eq!(next(&a), next(&b), "a cleared device's next page differs from the device it was");
     }
 
@@ -6236,59 +6824,16 @@ mod w3_ar39 {
         let floor = a.channel_floor("srv", "ch").unwrap();
         post(&a, "alice", "p1", T + 2_000_000);
         a.scrub_device_secrets().unwrap();
-        let Some(HavenMessage::ChannelSyncRequest { until, since_timestamp, sender_timestamps, .. }) = channel_hole_request(&a, "srv", "ch") else { panic!("a hole ask") };
+        let top = a.channel_hole("srv", "ch").and_then(|h| h.top()).expect("a hole below a row");
+        let HavenMessage::ChannelSyncRequest { until, until_mid, newest_first, sender_timestamps, .. } = channel_desc_request(&a, "srv", "ch", Some(top), 100, 1) else { panic!("a hole ask") };
         assert_eq!(until, Some(T + 2_000_000), "the copy's hole ask names until {until:?}, the floor is {floor}");
-        assert!(since_timestamp == -1 && sender_timestamps.values().all(|t| *t == 0));
-    }
-
-    /// A hole page from a holder lacking part of what we lack keeps the hole open, and
-    /// one that served it whole closes it once its rows are in.
-    #[test]
-    fn ar39_a_hole_closes_only_on_a_whole_answer() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let k = store(tmp.path(), "k.db");
-        k.note_held_page("srv", "ch", T + 500_000, false, &[T + 500_000], false, T + 900_000).unwrap();
-        post(&k, "alice", "a9", T + 500_000);
-        let mut asks = ChannelAsks::with_seed(6);
-        let device = asks.start("srv", "ch", &holders("o"), std::time::Instant::now()).unwrap();
-        let heard = land_channel_page(&k, &mut asks, "srv", "ch", &device, true, &[], None, None, None, "us").heard;
-        assert_eq!(heard.again, Some(Kind::Hole), "the whole catch-up hands the hole to the same holder");
-        let landed = land_channel_page(&k, &mut asks, "srv", "ch", &device, true, &[], None, Some(T + 500_000), None, "us");
-        assert!(!landed.heard.filled && k.channel_hole_open("srv", "ch"), "a partial answer filled the hole");
-        let mut asks = ChannelAsks::with_seed(6);
-        let device = asks.start("srv", "ch", &holders("p"), std::time::Instant::now()).unwrap();
-        land_channel_page(&k, &mut asks, "srv", "ch", &device, true, &[], None, None, None, "us");
-        let landed = land_channel_page(&k, &mut asks, "srv", "ch", &device, true, &[], None, None, None, "us");
-        assert!(landed.heard.filled && !k.channel_hole_open("srv", "ch"), "a whole answer left the hole open");
-    }
-
-    /// A full page of the hole's own ask raises the hole's bottom once its rows are in; a
-    /// partial one never does.
-    #[test]
-    fn ar39_a_hole_page_keeps_its_progress() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let k = store(tmp.path(), "k.db");
-        k.note_held_page("srv", "ch", 50_000 + T, false, &[50_000 + T], false, T + 90_000).unwrap();
-        let mut asks = ChannelAsks::with_seed(7);
-        let device = asks.start("srv", "ch", &holders("h"), std::time::Instant::now()).unwrap();
-        land_channel_page(&k, &mut asks, "srv", "ch", &device, true, &[], None, None, None, "us");
-        let carol = kp(41);
-        let mut forged = signed(&carol, "c3", T + 300);
-        forged.t = "tampered".into();
-        let page = vec![signed(&carol, "c1", T + 100), signed(&carol, "c2", T + 200), forged];
-        let landed = land_channel_page(&k, &mut asks, "srv", "ch", &device, true, &page, Some(true), None, ChannelPageEnd::of(&page), "us");
-        assert_eq!(landed.until, Some(T + 50_000), "a hole page's next page lost its bound");
-        assert_eq!(k.channel_hole("srv", "ch").map(|h| h.from), Some(T + 200), "the hole's bottom moved past what the page landed");
-        let page = vec![signed(&carol, "c4", T + 400), signed(&carol, "c5", T + 500)];
-        land_channel_page(&k, &mut asks, "srv", "ch", &device, true, &page, Some(true), Some(T + 400), ChannelPageEnd::of(&page), "us");
-        assert_eq!(k.channel_hole("srv", "ch").map(|h| h.from), Some(T + 200), "a partial page filled the hole below it");
+        assert!(newest_first && until_mid.is_none() && sender_timestamps.is_empty());
     }
 
     fn item(sender: &str, ts: i64) -> SyncMessageItem {
         serde_json::from_value(serde_json::json!({ "s": sender, "t": "x", "ts": ts, "mid": format!("m{ts}") })).unwrap()
     }
 
-    use crate::node::channel_asks::Kind;
 }
 
 #[cfg(test)]
@@ -6736,17 +7281,30 @@ mod t1 {
         assert!(serde_json::to_string(&env).unwrap().contains("\"newest_first\":true"));
     }
 
-    /// Both batch receive arms drop a newest-first page: no such ask is sent before T2,
-    /// so any is unasked, and landed without its hole it makes a joiner a "full" holder.
+    /// One landing site: the Olm arm hands every page to `receive_channel_page`, which
+    /// judges it by the ask it names; a page over MLS lands nothing (N2).
     #[test]
-    fn unasked_newest_first_pages_are_dropped_in_both_arms() {
+    fn channel_pages_land_only_through_the_asked_set() {
         let swarm = include_str!("swarm.rs").replace("\r\n", "\n");
-        let olm = swarm.find("Ok(MessageEnvelope::ChannelSyncBatch { sid, cid, mut messages, total, has_more, held_from, newest_first, .. }) => {").expect("the Olm arm");
-        let olm_land = olm + swarm[olm..].find("land_channel_page(").expect("lands");
-        assert!(swarm[olm..olm_land].contains("if newest_first {") && swarm[olm..olm_land].contains("return;"), "the Olm arm lands newest-first pages");
-        let mls = swarm.find(" MessageEnvelope::ChannelSyncBatch { sid, cid, mut messages, total, has_more, held_from, newest_first, .. } => {").expect("the MLS arm");
-        let mls_land = mls + swarm[mls..].find("land_channel_page(").expect("lands");
-        assert!(swarm[mls..mls_land].contains("if !newest_first && "), "the MLS arm lands newest-first pages");
+        let olm = swarm.find("Ok(MessageEnvelope::ChannelSyncBatch {").expect("the Olm arm");
+        let olm_end = olm + swarm[olm..].find("Ok(MessageEnvelope::DirectMessage").expect("the next arm");
+        assert!(swarm[olm..olm_end].contains("receive_channel_page("), "the Olm arm lands pages its own way");
+        let mls = swarm.find(" MessageEnvelope::ChannelSyncBatch { .. } => {").expect("the MLS arm");
+        let mls_end = mls + swarm[mls..].find("\n                            }\n").expect("its end");
+        let mls_arm = &swarm[mls..mls_end];
+        assert!(!mls_arm.contains("ingest") && !mls_arm.contains("land") && !mls_arm.contains("receive_channel_page("), "the MLS arm lands pages");
+        assert_eq!(swarm.matches("receive_channel_page(").count(), 1, "a second landing site");
+        let me = include_str!("sync_handler.rs").replace("\r\n", "\n");
+        let body = &me[me.find("pub(crate) fn receive_channel_page(").expect("the receiver")..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        for gate in ["page_sender_allowed(", "channel_known(", "asks.take(", "legacy_014::take(", "page_fits_ask(", "backfill_filter(", "land_rows("] {
+            assert!(body.contains(gate), "receive_channel_page skips {gate}");
+        }
+        let asc = &me[me.find("fn land_rows(").expect("the ascending landing")..];
+        assert!(asc[..asc.find("\n}\n").unwrap()].contains("backfill_filter("), "ascending pages skip the author filter");
+        let gate = &me[me.find("pub(crate) fn page_sender_allowed(").expect("the gate")..];
+        let gate = &gate[..gate.find("\n}\n").unwrap()];
+        assert!(gate.contains("sync_partner(") && gate.contains("!super::resolver::is_bare_master("), "the sender gate lost a check");
     }
 
     fn react(store: &MessageStore, mid: &str, n: usize, sig_bytes: usize) {
@@ -6882,7 +7440,7 @@ mod t1 {
         let budget = lens[..3].iter().sum::<usize>() + 3 + 64;
         let mut cut = items.clone();
         assert!(fit_page(&mut cut, budget, false));
-        let env = MessageEnvelope::ChannelSyncBatch { sid: "srv".into(), cid: "ch".into(), messages: cut.clone(), total: 0, has_more: Some(true), target: None, held_from: None, newest_first: false };
+        let env = MessageEnvelope::ChannelSyncBatch { sid: "srv".into(), cid: "ch".into(), messages: cut.clone(), total: 0, has_more: Some(true), target: None, held_from: None, newest_first: false, ask: None };
         assert!(serde_json::to_string(&env).unwrap().len() <= budget, "{} items do not fit {budget} bytes once wrapped", cut.len());
         // With the envelope's room the commas still count: ten items need ten of them.
         let exact = PAGE_ENVELOPE_SLACK + lens.iter().sum::<usize>() + lens.len();
@@ -6911,7 +7469,7 @@ mod t1 {
         let dm = swarm.find("fn build_dm_sync_items(").expect("the DM packer");
         let dm_end = dm + swarm[dm..].find("\n}\n").expect("its end");
         assert!(swarm[dm..dm_end].contains("super::sync_handler::dm_sync_items(store, messages)"), "a DM page skips the wire cut");
-        assert!(swarm.contains("let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid };"), "the cursor id never reaches the responder");
+        assert!(swarm.contains("let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask };"), "the cursor id never reaches the responder");
     }
 }
 
@@ -7333,5 +7891,811 @@ mod sec242_tests {
 
         s.insert_channel_message("srv", "ch", &a, "unsigned", false, T + 1, None, None, Some("ns-unsigned"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(s.get_channel_message_sig_row("ns-unsigned").unwrap().order_us, Some((T + 1) * 1000), "an unsigned post keeps the ordering default");
+    }
+}
+
+#[cfg(test)]
+mod t2 {
+    use super::*;
+    use crate::crdt::server_state::ServerState;
+    use crate::node::channel_asks::{DescKind, Shape};
+    use crate::node::resolver;
+    use crate::storage::MessageStore;
+
+    fn open() -> MessageStore {
+        MessageStore::open(":memory:", &"ab".repeat(32)).expect("open in-memory store")
+    }
+
+    fn post(store: &MessageStore, mid: &str, ts: i64) {
+        store.insert_channel_message("srv", "ch", "alice", "x", false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
+    }
+
+    fn keyset_ask(store: &MessageStore, after: (i64, &str), nonce: u64) -> HavenMessage {
+        channel_next_page_request(store, "srv", "ch", (after.0, after.1.to_string()), nonce, false)
+    }
+
+    fn page(env: &MessageEnvelope) -> (Vec<String>, Option<bool>, Option<i64>, Option<u64>) {
+        let MessageEnvelope::ChannelSyncBatch { messages, has_more, held_from, ask, .. } = env else { panic!("a batch") };
+        (messages.iter().filter_map(|m| m.mid.clone()).collect(), *has_more, *held_from, *ask)
+    }
+
+    fn item(ts: i64, mid: &str) -> SyncMessageItem {
+        serde_json::from_value(serde_json::json!({ "s": "a", "t": "x", "ts": ts, "mid": mid })).unwrap()
+    }
+
+    /// 300 rows in one millisecond: the keyset walk serves each exactly once and ends.
+    #[test]
+    fn asc_keyset_walks_a_crowded_millisecond() {
+        let s = open();
+        for i in 0..300 {
+            post(&s, &format!("m{i:03}"), 5_000);
+        }
+        let holder = open();
+        for i in 0..300 {
+            post(&holder, &format!("m{i:03}"), 5_000);
+        }
+        let mut seen = Vec::new();
+        let mut env = answer_request(&holder, &channel_sync_request(&open(), "srv", "ch", true));
+        loop {
+            let (mids, more, _, _) = page(&env);
+            seen.extend(mids.clone());
+            if more != Some(true) {
+                break;
+            }
+            let end = asc_page_end(&match &env { MessageEnvelope::ChannelSyncBatch { messages, .. } => messages.clone(), _ => unreachable!() }, true).unwrap();
+            env = answer_request(&holder, &keyset_ask(&s, (end.0, &end.1), 1));
+            assert!(seen.len() <= 300, "the walk re-served rows");
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 300, "rows of a crowded millisecond were lost");
+    }
+
+    /// A keyset page serves strictly after its cursor, never below `from_row` nor below
+    /// where the holder vouches from.
+    #[test]
+    fn asc_keyset_respects_x_and_from_row() {
+        let holder = open();
+        for (i, ts) in [100, 200, 200, 300, 400].into_iter().enumerate() {
+            post(&holder, &format!("m{i}"), ts);
+        }
+        let ask = |after: (i64, &str), from_row: Option<i64>| {
+            let mut msg = keyset_ask(&open(), after, 9);
+            if let HavenMessage::ChannelSyncRequest { from_row: f, .. } = &mut msg {
+                *f = from_row;
+            }
+            page(&answer_request(&holder, &msg)).0
+        };
+        assert_eq!(ask((200, "m1"), None), vec!["m2", "m3", "m4"], "strictly after (200, m1)");
+        assert_eq!(ask((0, ""), Some(300)), vec!["m3", "m4"], "below from_row");
+        holder.open_top_holes("srv", &["ch".into()], 0, 0).unwrap();
+        holder.note_top_page("srv", "ch", true, false, Some((300, "m3"))).unwrap();
+        assert_eq!(holder.channel_held_from("srv", "ch"), Some(400));
+        let (mids, _, held, _) = page(&answer_request(&holder, &keyset_ask(&open(), (0, ""), 9)));
+        assert_eq!((mids, held), (vec!["m4".to_string()], Some(400)), "a holder lacking older rows served past where it vouches");
+    }
+
+    /// N4: a keyset cursor never rides a newest-first or bounded ask, and names a message
+    /// id or nothing; such asks get no page.
+    #[test]
+    fn after_mid_with_newest_first_or_until_or_a_bad_id_gets_no_page() {
+        let holder = open();
+        post(&holder, "m1", 100);
+        let shape = |after: &str, newest_first: bool| PageShape { newest_first, limit: Some(50), after_mid: Some(after.into()), ..PageShape::default() };
+        let build = |shape: PageShape, until: Option<i64>| build_channel_sync_batch(&holder, "srv", "ch", 0, &HashMap::new(), None, true, until, shape);
+        assert!(build(shape("m1", true), None).is_err(), "newest_first with a keyset cursor");
+        assert!(build(shape("m1", false), Some(500)).is_err(), "until with a keyset cursor");
+        assert!(build(shape("not an id!", false), None).is_err(), "a malformed cursor id");
+        assert!(build(shape(&"x".repeat(65), false), None).is_err(), "an oversized cursor id");
+        assert!(build(shape("m0", false), None).is_ok());
+    }
+
+    #[test]
+    fn the_page_echoes_the_ask_nonce_and_the_key_ignores_it() {
+        let holder = open();
+        post(&holder, "m1", 100);
+        for msg in [
+            with_ask(channel_sync_request(&open(), "srv", "ch", true), 77),
+            channel_desc_request(&holder, "srv", "ch", None, 50, 77),
+            keyset_ask(&open(), (0, ""), 77),
+        ] {
+            assert_eq!(page(&answer_request(&holder, &msg)).3, Some(77), "a page lost its ask's nonce");
+        }
+        assert_eq!(page(&answer_request(&holder, &channel_sync_request(&open(), "srv", "ch", true))).3, None);
+        let key = |after: Option<&str>, ask: Option<u64>| {
+            let shape = PageShape { after_mid: after.map(str::to_string), ask, ..PageShape::default() };
+            channel_sync_ask_key(5, &HashMap::new(), None, None, &shape)
+        };
+        assert_ne!(key(Some("a"), None), key(Some("b"), None), "two keyset pages de-duped as one");
+        assert_eq!(key(Some("a"), Some(1)), key(Some("a"), Some(2)), "a re-ask's nonce defeats the de-dup");
+    }
+
+    /// N4: a keyset page cut by the wire budget says more follows.
+    #[test]
+    fn keyset_cut_says_more() {
+        let holder = open();
+        let big = "y".repeat(SYNC_PAGE_WIRE_BYTES / 8);
+        for i in 0..20 {
+            holder.insert_channel_message("srv", "ch", "alice", &big, false, 100 + i, None, None, Some(&format!("m{i:02}")), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        }
+        let (mids, more, _, _) = page(&answer_request(&holder, &keyset_ask(&open(), (0, ""), 1)));
+        assert!(mids.len() < 20 && more == Some(true), "a cut keyset page said it was the last ({} rows)", mids.len());
+    }
+
+    /// Every served item lies inside its ask: past an ascending cursor and `from_row`,
+    /// strictly below a descending cursor, and keyed by an id where the shape needs one.
+    #[test]
+    fn page_fits_ask_per_shape() {
+        let asc = |after: Option<(i64, &str)>, from_row: Option<i64>| Shape::Asc { after: after.map(|(t, m)| (t, m.to_string())), from_row, walk: false };
+        let desc = |below: Option<(i64, &str)>| Shape::Desc { below: below.map(|(t, m)| (t, m.to_string())), kind: DescKind::Fill, contiguous: true, held_nothing: false, held_oldest: None, limit: 100 };
+        assert!(page_fits_ask(&asc(None, None), &[item(1, "a")]));
+        assert!(page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "c"), item(6, "a")]));
+        assert!(!page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "b")]), "the cursor row itself");
+        assert!(!page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "a")]), "below the cursor in its millisecond");
+        assert!(!page_fits_ask(&asc(None, Some(10)), &[item(9, "z")]), "below from_row");
+        let mut unkeyed = item(6, "a");
+        unkeyed.mid = None;
+        assert!(!page_fits_ask(&asc(Some((5, "b")), None), std::slice::from_ref(&unkeyed)), "an id-less row past a keyset cursor");
+        assert!(page_fits_ask(&desc(Some((5, "b"))), &[item(5, "a"), item(4, "z")]));
+        assert!(!page_fits_ask(&desc(Some((5, "b"))), &[item(5, "b")]), "the descending cursor row");
+        assert!(!page_fits_ask(&desc(Some((5, "b"))), &[item(6, "a")]), "above the descending cursor");
+        assert!(!page_fits_ask(&desc(None), &[unkeyed]), "an id-less row on a descending page");
+    }
+
+    /// Q1: 0.14.x reads every 0.15 ask and page (it ignores fields it does not know), and
+    /// 0.15 reads 0.14's: the structs below are 0.14.x's shapes, frozen.
+    #[test]
+    fn frozen_014_shapes_read_every_new_request_and_batch() {
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct OldRequest {
+            server_id: String,
+            channel_id: String,
+            since_timestamp: i64,
+            #[serde(default)]
+            sender_timestamps: HashMap<String, i64>,
+            #[serde(default)]
+            gap: Option<GapDigest>,
+            #[serde(default)]
+            partial_ok: bool,
+            #[serde(default)]
+            until: Option<i64>,
+        }
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct OldBatch {
+            sid: String,
+            cid: String,
+            messages: Vec<serde_json::Value>,
+            #[serde(default)]
+            total: u32,
+            #[serde(default)]
+            has_more: Option<bool>,
+            #[serde(default)]
+            held_from: Option<i64>,
+        }
+        let holder = open();
+        post(&holder, "m1", 100);
+        let asks = [
+            with_ask(channel_sync_request(&holder, "srv", "ch", true), 3),
+            channel_desc_request(&holder, "srv", "ch", Some((200, Some("m9".into()))), 100, 4),
+            keyset_ask(&holder, (50, "m0"), 5),
+        ];
+        for msg in &asks {
+            let json = serde_json::to_value(msg).unwrap();
+            let old: OldRequest = serde_json::from_value(json.clone()).expect("0.14 reads a 0.15 ask");
+            assert_eq!((old.server_id.as_str(), old.channel_id.as_str()), ("srv", "ch"));
+            let env = answer_request(&holder, msg);
+            let old: OldBatch = serde_json::from_value(serde_json::to_value(&env).unwrap()).expect("0.14 reads a 0.15 page");
+            assert_eq!(old.sid, "srv");
+        }
+        // 0.14's own ask and page parse here with every new field at its default.
+        let old_ask = r#"{"type":"ch_sync_req","server_id":"srv","channel_id":"ch","since_timestamp":0,"partial_ok":true}"#;
+        let HavenMessage::ChannelSyncRequest { after_mid, ask, newest_first, .. } = serde_json::from_str(old_ask).unwrap() else { panic!() };
+        assert_eq!((after_mid, ask, newest_first), (None, None, false));
+        let old_page = r#"{"t":"ch_sync","sid":"srv","cid":"ch","messages":[],"total":0}"#;
+        let MessageEnvelope::ChannelSyncBatch { ask, .. } = serde_json::from_str(old_page).unwrap() else { panic!() };
+        assert_eq!(ask, None);
+        // An ask without a nonce, or a cursor, never carries the field on the wire.
+        let plain = serde_json::to_string(&channel_sync_request(&holder, "srv", "ch", true)).unwrap();
+        assert!(!plain.contains("\"ask\"") && !plain.contains("after_mid"), "{plain}");
+    }
+
+    fn server_with_member() -> (ServerState, String, String) {
+        use crate::crdt::operations::{CrdtPayload, JoinAsk};
+        use crate::crdt::testkeys::keys;
+        let (kp, owner, pk) = keys(1);
+        let (mut state, _) = ServerState::found("S".into(), owner.clone(), kp, pk);
+        let sid = state.server_id.clone();
+        let member = keys(2).1;
+        let ask = JoinAsk::sign(&sid, 1, &keys(2).0);
+        state
+            .author_checked(CrdtPayload::MemberAdded { peer_id: member.clone(), display_name: "m".into(), follow: None, ask: Some(ask) })
+            .expect("the owner admits");
+        (state, owner, member)
+    }
+
+    /// HOL-SEC-243: a key one roster removed while another member's roster still counts
+    /// it resolves to that member again; its sync pages must still land nowhere.
+    #[test]
+    fn pre_channel_backfill_gate_refuses_a_key_another_roster_removed() {
+        let _g = resolver::test_lock();
+        let (state, _owner, member) = server_with_member();
+        let general = format!("{}-general", &state.server_id[..8]);
+        let device = "t2-hs243-device".to_string();
+        resolver::update_many(&member, [device.as_str()]);
+        resolver::mark_revoked_by("t2-hs243-remover", std::slice::from_ref(&device));
+        // The counting roster's next fold links it again.
+        resolver::update_many(&member, [device.as_str()]);
+        assert!(resolver::is_revoked(&device) && resolver::resolve(&device) == member, "precondition");
+        let allowed = super::page_sender_allowed(Some(&state), &device, &general);
+        resolver::unmark_revoked(std::slice::from_ref(&device));
+        resolver::forget(&device);
+        assert!(!allowed, "a page from a removed key landed");
+    }
+
+    /// Session A's conditions on the two `went_away` lines: only in the `SessionLost`
+    /// arm, never on `Suspended` (it keeps everything) nor a resumed session's gap; neither
+    /// can send (no sender reaches them), so reconnect work stays outside the arm.
+    #[test]
+    fn session_lost_forgets_sync_gating_state_and_nothing_else_does() {
+        let swarm = include_str!("swarm.rs").replace("\r\n", "\n");
+        let arm = |name: &str| {
+            let at = swarm.find(&format!("                    WsEvent::{name} ")).expect("the arm");
+            let rest = &swarm[at + 30..];
+            rest[..rest.find("WsEvent::").unwrap_or(rest.len())].to_string()
+        };
+        let lost = arm("SessionLost");
+        assert!(lost.contains("sync_coordinator.went_away();") && lost.contains("channel_asks.went_away("), "SessionLost forgets the dead session's sync gating");
+        let calls = |text: &str| text.contains("sync_coordinator.went_away") || text.contains("channel_asks.went_away");
+        assert!(!calls(&arm("Suspended")), "a suspended session lost its sync gating");
+        assert!(!calls(&arm("Resumed")), "a resumed session lost its sync gating");
+        let me = include_str!("sync_handler.rs").replace("\r\n", "\n");
+        let gap = &me[me.find("pub(crate) async fn repair_after_gap(").expect("the gap repair")..];
+        assert!(!gap[..gap.find("\n}\n").unwrap()].contains("sync_coordinator.went_away"), "the gap repair forgets sync gating");
+        let asks = include_str!("channel_asks.rs");
+        assert!(asks.contains("pub(crate) fn went_away(&mut self, now: Instant) {"), "ChannelAsks::went_away takes a sender");
+        let types = include_str!("types.rs").replace("\r\n", "\n");
+        assert!(types.contains("pub(crate) fn went_away(&mut self) {\n        self.pending.clear();\n    }"), "SyncCoordinator::went_away does more than forget");
+    }
+
+    /// A channel taken from the top catches up only once its tail was answered (a claim,
+    /// or nobody whole to ask), and then asks only from its eager hole's mark (what came
+    /// since the join), never the walk from the start; a hole the tail lowered catches up
+    /// as any partial holder does.
+    #[test]
+    fn an_eager_hole_catches_up_only_after_its_tail_and_only_since_the_join() {
+        use super::super::channel_asks::ChannelAsks;
+        let s = open();
+        assert_eq!(s.open_top_holes("srv", &["ch".into()], 1_000, 1_000).unwrap(), vec!["ch".to_string()]);
+        let mut asks = ChannelAsks::with_seed(3);
+        assert!(!catch_up_wanted(&s, &asks, "srv", "ch"), "a catch-up raced the tail");
+        asks.claim("srv", "ch", "m1", None, None, std::time::Instant::now());
+        assert!(catch_up_wanted(&s, &asks, "srv", "ch"), "a pending claim kept the posts since the join away");
+        let mut nobody = ChannelAsks::with_seed(4);
+        nobody.history.settle("srv", "ch", Some(7));
+        assert!(catch_up_wanted(&s, &nobody, "srv", "ch"), "a tail with nobody whole kept the posts since the join away");
+        let HavenMessage::ChannelSyncRequest { from_row, .. } = channel_sync_request(&s, "srv", "ch", true) else { panic!() };
+        assert_eq!(from_row, Some(1_000), "an eager hole holding nothing asked from the channel's start");
+        let mut sink = ChannelAsks::with_seed(5);
+        catch_since_join(&mut sink, &s, "srv", "ch");
+        let now = std::time::Instant::now();
+        let ready = |_: &str| true;
+        let no = |_: &str, _: &str| false;
+        let sig = |_: &str| 0u64;
+        let wanted = sink.history.tick(&super::super::history_fill::Tick {
+            now, mobile: false, backgrounded: false, ready: &ready, on_screen: &no, catch_in_flight: &no,
+            fill_in_flight: &no, tail_in_flight: &no, claim_pending: &no, holders_sig: &sig,
+        });
+        assert!(wanted.iter().any(|a| a.want == super::super::history_fill::Want::CatchBut(Vec::new())), "a tail that ended with nobody owed no catch-up: {wanted:?}");
+    }
+
+    /// "Creator counts" reads the creator from the folded state alone (no page field
+    /// names one): the author of the add that made the channel, the owner for the #general
+    /// a founding seeds, nobody for a channel we hold no add of, and nobody once that
+    /// identity is no longer a member.
+    #[test]
+    fn the_channel_creator_comes_from_the_folded_state_and_must_still_be_a_member() {
+        use crate::crdt::operations::CrdtPayload;
+        let (mut state, owner, member) = server_with_member();
+        let general = format!("{}-general", &state.server_id[..8]);
+        assert_eq!(super::channel_creator(&state, &general), Some(owner.clone()), "the founder made #general");
+        let mut add = state.create_op(CrdtPayload::ChannelAdded { channel_id: "made".into(), name: "made".into(), category: None, channel_type: String::new() });
+        add.author = member.clone();
+        state.apply_op(&add).unwrap();
+        assert_eq!(super::channel_creator(&state, "made"), Some(member.clone()));
+        assert_eq!(super::channel_creator(&state, "unknown"), None, "a channel we hold no add of has a creator");
+        // Removed and made again: the creator is whoever made it as it stands.
+        let mut first = state.create_op(CrdtPayload::ChannelAdded { channel_id: "again".into(), name: "again".into(), category: None, channel_type: String::new() });
+        first.author = member.clone();
+        state.apply_op(&first).unwrap();
+        let removed = state.create_op(CrdtPayload::ChannelRemoved { channel_id: "again".into() });
+        state.apply_op(&removed).unwrap();
+        let again = state.create_op(CrdtPayload::ChannelAdded { channel_id: "again".into(), name: "again".into(), category: None, channel_type: String::new() });
+        assert_eq!(again.author, owner, "precondition: the owner makes it again");
+        state.apply_op(&again).unwrap();
+        assert_eq!(super::channel_creator(&state, "again"), Some(owner.clone()), "a channel made again names its first maker");
+        let mut left = state.create_op(CrdtPayload::MemberRemoved { peer_id: member.clone(), seen: None });
+        left.author = member.clone();
+        state.apply_op(&left).unwrap();
+        assert!(!state.is_member(&member), "precondition: the creator left");
+        assert_eq!(super::channel_creator(&state, "made"), None, "a creator who left still confirms");
+        // N4: "not once that identity has left": admitted again, it still confirms nothing.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let ask = crate::crdt::operations::JoinAsk::sign(&state.server_id, crate::node::types::now_ms(), &crate::crdt::testkeys::keys(2).0);
+        state
+            .author_checked(CrdtPayload::MemberAdded { peer_id: member.clone(), display_name: "m".into(), follow: None, ask: Some(ask) })
+            .expect("the owner admits the creator again");
+        assert!(state.is_member(&member), "precondition: the creator is back");
+        assert_eq!(super::channel_creator(&state, "made"), None, "a creator back after a leave confirms alone again");
+        assert_eq!(super::channel_creator(&state, &general), Some(owner.clone()), "the founder's #general");
+    }
+
+    fn tick_now(history: &mut crate::node::history_fill::HistoryFill) -> Vec<crate::node::history_fill::FillAsk> {
+        let ready = |_: &str| true;
+        let no = |_: &str, _: &str| false;
+        let sig = |_: &str| 0u64;
+        history.tick(&crate::node::history_fill::Tick {
+            now: std::time::Instant::now(), mobile: false, backgrounded: false, ready: &ready, on_screen: &no, catch_in_flight: &no,
+            fill_in_flight: &no, tail_in_flight: &no, claim_pending: &no, holders_sig: &sig,
+        })
+    }
+
+    /// An eager hole without its mark (no `live_from`; this build opens none) never
+    /// catches up: from no mark a catch-up would walk the channel from its start.
+    #[test]
+    fn an_eager_hole_without_its_mark_never_catches_up() {
+        use crate::node::channel_asks::ChannelAsks;
+        let s = open();
+        s.open_top_holes("srv", &["ch".into()], 1_000, 1_000).unwrap();
+        s.conn_execute_for_test("UPDATE channel_sync_holes SET live_from = NULL");
+        assert!(s.channel_hole("srv", "ch").is_some_and(|h| h.eager() && h.live_from.is_none()), "precondition");
+        let mut nobody = ChannelAsks::with_seed(6);
+        nobody.history.settle("srv", "ch", Some(7));
+        assert!(!catch_up_wanted(&s, &nobody, "srv", "ch"), "a mark-less eager hole caught up after a tail with nobody");
+        let mut claimed = ChannelAsks::with_seed(7);
+        claimed.claim("srv", "ch", "m1", None, None, std::time::Instant::now());
+        assert!(!catch_up_wanted(&s, &claimed, "srv", "ch"), "a mark-less eager hole caught up after a claim");
+        let mut sink = ChannelAsks::with_seed(8);
+        catch_since_join(&mut sink, &s, "srv", "ch");
+        assert!(tick_now(&mut sink.history).is_empty(), "a mark-less eager hole owed a catch-up");
+    }
+
+    /// The tail of an eager hole with nobody online to ask still owes one catch-up of what
+    /// came since the join (posts sent before our leaf reached us), from anyone.
+    #[test]
+    fn a_tail_with_nobody_to_ask_owes_a_catch_up_since_the_join() {
+        use crate::node::channel_asks::ChannelAsks;
+        use crate::node::history_fill::{FillAsk, Want};
+        let (state, owner, _member) = server_with_member();
+        let sid = state.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        let s = open();
+        assert_eq!(s.open_top_holes(&sid, std::slice::from_ref(&general), 1_000, 1_000).unwrap(), vec![general.clone()]);
+        let mut asks = ChannelAsks::with_seed(11);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ask = FillAsk { sid: sid.clone(), cid: general.clone(), want: Want::Tail };
+        dispatch_fill_ask(&mut asks, &s, &state, &HashMap::new(), &owner, &tx, &mut Via::Carry, ask, std::time::Instant::now());
+        assert!(asks.history.is_settled(&sid, &general), "precondition: a tail with nobody to ask is settled");
+        let wanted = tick_now(&mut asks.history);
+        assert!(wanted.iter().any(|a| a.cid == general && a.want == Want::CatchBut(Vec::new())), "a tail with nobody owed no catch-up: {wanted:?}");
+    }
+
+    /// t14c: a Welcome from our own sibling owes its catch-up for each channel we may
+    /// read that it did not just catch up; another identity's Welcome owes nothing (its
+    /// device is asked for tails and by S1).
+    #[test]
+    fn only_our_own_siblings_welcome_owes_a_catch_up() {
+        use crate::crdt::operations::CrdtPayload;
+        use crate::node::channel_asks::ChannelAsks;
+        use crate::node::history_fill::Want;
+        let _g = resolver::test_lock();
+        let (mut state, owner, member) = server_with_member();
+        let sid = state.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        state.author_checked(CrdtPayload::ChannelAdded { channel_id: "other".into(), name: "o".into(), category: None, channel_type: String::new() }).unwrap();
+        state.author_checked(CrdtPayload::ChannelAdded { channel_id: "caught".into(), name: "c".into(), category: None, channel_type: String::new() }).unwrap();
+        let sibling = "t2-welcomer-sibling".to_string();
+        resolver::update_many(&member, [sibling.as_str()]);
+        let channels = vec![general.clone(), "other".to_string(), "caught".to_string(), "nope".to_string()];
+        let sent: std::collections::HashSet<String> = ["caught".to_string()].into();
+        let owed = |welcomer: &str| {
+            let mut asks = ChannelAsks::with_seed(22);
+            let views = ["other", "caught", "nope"].iter().map(|c| crate::node::history_fill::ChannelView { cid: c.to_string(), visible: true, tail: false, hole: false });
+            asks.history.scan(&sid, std::iter::once(crate::node::history_fill::ChannelView { cid: general.clone(), visible: true, tail: false, hole: false }).chain(views).collect(), std::time::Instant::now());
+            super::owe_own_welcomer(&mut asks, &state, &sid, welcomer, &member, &channels, &sent);
+            let mut got: Vec<(String, Want)> = tick_now(&mut asks.history).into_iter().map(|a| (a.cid, a.want)).collect();
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            got
+        };
+        let want = |c: &str| (c.to_string(), Want::CatchFrom(sibling.clone()));
+        assert_eq!(owed(&sibling), vec![want(&general), want("other")], "our sibling's Welcome owes each readable channel it did not just catch up");
+        assert!(owed(&owner).is_empty(), "another identity's Welcome owed a catch-up");
+    }
+
+    /// t14c: the owed catch-up of the sibling whose Welcome let us in goes only to a
+    /// device of our own identity in the room that may read the channel; never to a
+    /// device of another identity (that one is asked by S1 under its rules).
+    #[test]
+    fn the_welcoming_siblings_catch_up_goes_only_to_our_own_device() {
+        use crate::node::channel_asks::ChannelAsks;
+        use crate::node::history_fill::{FillAsk, Want};
+        let _g = resolver::test_lock();
+        let (state, owner, member) = server_with_member();
+        let sid = state.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        let sibling = "t2-welcoming-sibling".to_string();
+        resolver::update_many(&owner, [sibling.as_str()]);
+        let s = open();
+        s.insert_channel_message(&sid, &general, &member, "x", false, 5_000, None, None, Some("held-1"), None, None, Some(5_000_000), None, crate::storage::messages::RowV4::NONE).unwrap();
+        let mut room: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+        room.insert(sid.clone(), [member.clone()].into());
+        let mut asks = ChannelAsks::with_seed(21);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut send = |asks: &mut ChannelAsks, room: &HashMap<String, std::collections::HashSet<String>>, device: &str| {
+            let ask = FillAsk { sid: sid.clone(), cid: general.clone(), want: Want::CatchFrom(device.to_string()) };
+            dispatch_fill_ask(asks, &s, &state, room, &owner, &tx, &mut Via::Carry, ask, std::time::Instant::now());
+            let mut to = Vec::new();
+            while let Ok(crate::node::ws_client::WsCommand::Carry { device, .. }) = rx.try_recv() {
+                to.push(device);
+            }
+            to
+        };
+        assert!(send(&mut asks, &room, &member).is_empty(), "another identity's device was asked as our welcomer");
+        assert!(send(&mut asks, &room, &sibling).is_empty(), "a sibling out of the room was asked");
+        room.get_mut(&sid).unwrap().insert(sibling.clone());
+        // A catch-up from the member just ended: that member may lack what our sibling
+        // sent before our leaf, so it holds the sibling's ask back for nothing.
+        let now = std::time::Instant::now();
+        let holder = crate::node::channel_asks::Holder { device: member.clone(), master: member.clone(), standing: crate::node::channel_asks::Standing::Established };
+        asks.start_catch_up(&sid, &general, std::slice::from_ref(&holder), now).expect("the member is asked");
+        let shape = Shape::Asc { after: None, from_row: None, walk: false };
+        let nonce = asks.record(&sid, &general, &member, crate::node::channel_asks::Slot::Catch, shape, None, now).expect("recorded");
+        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce) };
+        receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false).expect("the member's answer");
+        assert!(asks.catch_ups().is_empty(), "precondition: the member's catch-up ended");
+        assert_eq!(send(&mut asks, &room, &sibling), vec![sibling.clone()], "the welcoming sibling owed no catch-up");
+    }
+
+    /// An empty start claimed while the hole is still eager (the claimant says there is
+    /// nothing, we hold nothing from before the join): what came since the join is still
+    /// owed, from a person other than the claimant.
+    #[test]
+    fn an_empty_start_on_an_eager_hole_owes_a_catch_up_from_someone_else() {
+        use crate::node::channel_asks::{ChannelAsks, Slot};
+        use crate::node::history_fill::Want;
+        let _g = resolver::test_lock();
+        let (state, owner, member) = server_with_member();
+        let sid = state.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        let s = open();
+        s.open_top_holes(&sid, std::slice::from_ref(&general), 1_000, 1_000).unwrap();
+        let mut asks = ChannelAsks::with_seed(12);
+        let shape = Shape::Desc { below: None, kind: DescKind::Tail, contiguous: true, held_nothing: false, held_oldest: None, limit: 50 };
+        let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, std::time::Instant::now()).expect("recorded");
+        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce) };
+        let landed = receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false);
+        assert!(landed.is_some(), "the answer to our own ask landed nowhere");
+        assert!(asks.claim_of(&sid, &general).is_some_and(|c| c.by == member), "precondition: the empty start is the member's claim");
+        let wanted = tick_now(&mut asks.history);
+        assert!(wanted.iter().any(|a| a.want == Want::CatchBut(vec![member.clone()])), "an empty start owed no catch-up: {wanted:?}");
+    }
+
+    /// A bare master id (one its held roster does not count as a device) backfills
+    /// nothing, though it resolves to a member.
+    #[test]
+    fn pre_channel_backfill_gate_refuses_a_bare_master() {
+        let _g = resolver::test_lock();
+        let (state, _owner, member) = server_with_member();
+        let general = format!("{}-general", &state.server_id[..8]);
+        assert!(super::page_sender_allowed(Some(&state), &member, &general), "precondition: a member id with no roster held may");
+        resolver::note_roster(&member);
+        let allowed = super::page_sender_allowed(Some(&state), &member, &general);
+        resolver::forget_for_test(&member);
+        assert!(!allowed, "a page from a bare master id landed");
+    }
+
+    /// N3: a page that says more lies below but is neither full nor cut by size hands
+    /// the fill on; a holder dripping thin pages is never followed down.
+    #[test]
+    fn a_thin_has_more_page_hands_the_fill_on() {
+        use crate::node::channel_asks::{ChannelAsks, Holder, Slot, Standing};
+        use crate::node::history_fill::FILL_LIMIT;
+        let _g = resolver::test_lock();
+        let (state, owner, member) = server_with_member();
+        let sid = state.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        let s = open();
+        let now = std::time::Instant::now();
+        let holder = Holder { device: member.clone(), master: member.clone(), standing: Standing::Established };
+        let top = Some((9_000, "m9".to_string()));
+        for (rows, followed) in [(1usize, false), (usize::from(FILL_LIMIT), true)] {
+            let mut asks = ChannelAsks::with_seed(13);
+            let picked = asks.start_fill(&sid, &general, DescKind::Fill, top.clone(), std::slice::from_ref(&holder), Some(&holder), &[], now);
+            assert_eq!(picked.as_deref(), Some(member.as_str()), "precondition: the member holds the fill");
+            let shape = Shape::Desc { below: top.clone(), kind: DescKind::Fill, contiguous: true, held_nothing: false, held_oldest: None, limit: FILL_LIMIT };
+            let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, now).expect("recorded");
+            let messages = (0..rows).map(|i| item(8_000 - i64::try_from(i).unwrap(), &format!("r{i:04}"))).collect();
+            let page = IncomingPage { messages, total: 0, has_more: Some(true), held_from: None, ask: Some(nonce) };
+            receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false);
+            assert_eq!(asks.fill_next(&sid, &general).is_some(), followed, "{rows} rows with more below");
+        }
+    }
+
+    /// S1: a tail asked while we hold rows of the channel must reach them: a page whose
+    /// newest row is older than our oldest held one lands nothing.
+    #[test]
+    fn a_tail_page_below_everything_we_hold_lands_nothing() {
+        use crate::node::channel_asks::{ChannelAsks, Slot};
+        let _g = resolver::test_lock();
+        let (state, owner, member) = server_with_member();
+        let sid = state.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        let s = open();
+        for (newest, lands) in [(4_999, false), (5_000, true)] {
+            let mut asks = ChannelAsks::with_seed(14);
+            let shape = Shape::Desc { below: None, kind: DescKind::Tail, contiguous: true, held_nothing: false, held_oldest: Some(5_000), limit: 100 };
+            let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, std::time::Instant::now()).expect("recorded");
+            let page = IncomingPage { messages: vec![item(newest, "n1"), item(newest - 10, "n0")], total: 0, has_more: None, held_from: None, ask: Some(nonce) };
+            let landed = receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false);
+            assert_eq!(landed.is_some(), lands, "a tail page whose newest row is at {newest}");
+        }
+    }
+
+    /// S1: a hole whose stretch reaches the channel's start (all_from 0 or NULL: every
+    /// hole from before T2, and the hole a scrubbed copy is given for what its clear took)
+    /// closes only as an eager one does: one non-creator member's empty start is a claim.
+    #[test]
+    fn a_hole_from_the_channels_start_closes_only_on_a_confirmed_claim() {
+        use crate::node::channel_asks::{ChannelAsks, Holder, Slot, Standing};
+        let _g = resolver::test_lock();
+        let (state, owner, member) = server_with_member();
+        let sid = state.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        let now_ms = crate::node::types::now_ms();
+        let pre_t2 = |s: &MessageStore| {
+            s.conn_execute_for_test(&format!("INSERT INTO channel_sync_holes (server_id, channel_id, below) VALUES ('{sid}', '{general}', {})", now_ms - 1_000));
+        };
+        let scrubbed = |s: &MessageStore| {
+            s.insert_channel_message(&sid, &general, "alice", "x", false, now_ms - 9_000, None, None, Some("before-clear"), None, None, Some((now_ms - 9_000) * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
+            s.clear_channel_history(now_ms - 5_000).unwrap();
+            s.insert_channel_message(&sid, &general, "alice", "x", false, now_ms - 1_000, None, None, Some("after-clear"), None, None, Some((now_ms - 1_000) * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
+            s.scrub_device_secrets().unwrap();
+        };
+        for (name, make) in [("pre-T2", &pre_t2 as &dyn Fn(&MessageStore)), ("scrubbed", &scrubbed)] {
+            let s = open();
+            make(&s);
+            let hole = s.channel_hole(&sid, &general).unwrap_or_else(|| panic!("precondition: a {name} hole"));
+            assert!(hole.from <= 0 && !hole.eager(), "precondition: a {name} hole reaching the start: {hole:?}");
+            let mut asks = ChannelAsks::with_seed(15);
+            let now = std::time::Instant::now();
+            let top = hole.top().map(|(ts, mid)| (ts, mid.unwrap_or_default()));
+            let holder = Holder { device: member.clone(), master: member.clone(), standing: Standing::Established };
+            asks.start_fill(&sid, &general, DescKind::Fill, top.clone(), std::slice::from_ref(&holder), Some(&holder), &[], now).expect("the member holds the fill");
+            let shape = Shape::Desc { below: top, kind: DescKind::Fill, contiguous: true, held_nothing: false, held_oldest: None, limit: 50 };
+            let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, now).expect("recorded");
+            let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce) };
+            receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false).expect("our fill's answer");
+            assert!(s.channel_hole(&sid, &general).is_some(), "one non-creator member closed a {name} hole alone");
+            assert!(asks.claim_of(&sid, &general).is_some_and(|c| c.by == member), "a {name} hole's empty start is no claim");
+        }
+    }
+
+    /// S3 (0.14-interop): an old app reads no cursor id, so each next page asks from the
+    /// last page's millisecond on and the rows of it the old app serves again are kept
+    /// (its order inside a millisecond is not ours); a page moving no cursor ends there.
+    #[test]
+    fn an_old_apps_next_page_starts_at_the_cursors_millisecond() {
+        use crate::node::channel_asks::{ChannelAsks, Holder, Slot, Standing};
+        let _g = resolver::test_lock();
+        let (state, owner, member) = server_with_member();
+        let sid = state.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        let s = open();
+        let mut asks = ChannelAsks::with_seed(16);
+        let now = std::time::Instant::now();
+        let holder = Holder { device: member.clone(), master: member.clone(), standing: Standing::Established };
+        asks.start_catch_up(&sid, &general, std::slice::from_ref(&holder), now).expect("the member is asked");
+        asks.record(&sid, &general, &member, Slot::Catch, Shape::Asc { after: None, from_row: None, walk: false }, None, now).expect("recorded");
+        let mut serve = |items: Vec<SyncMessageItem>| {
+            let page = IncomingPage { messages: items, total: 0, has_more: Some(true), held_from: None, ask: None };
+            receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false).expect("an old app's page")
+        };
+        let base = i64::try_from(state.member_since(&member).expect("the member's span")).unwrap() + 1;
+        let by = |ts: i64, mid: &str| {
+            serde_json::from_value::<SyncMessageItem>(serde_json::json!({ "s": member, "t": "x", "ts": base + ts, "mid": mid })).unwrap()
+        };
+        let item = by;
+        let mut first: Vec<SyncMessageItem> = (0..199).map(|i| item(1_000 + i, &format!("a{i:03}"))).collect();
+        first.push(item(5_000, "z9"));
+        let asked = |landed: &PageLanded| match &landed.next {
+            Some((_, HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, after_mid, .. })) => {
+                Some((*since_timestamp, sender_timestamps.values().all(|ts| *ts == since_timestamp + 1), after_mid.clone()))
+            }
+            _ => None,
+        };
+        let landed = serve(first);
+        assert_eq!(asked(&landed), Some((base + 4_999, true, None)), "an old app was asked strictly after the cursor's millisecond");
+        // It serves that millisecond again, in its own order, and goes on.
+        let landed = serve(vec![item(5_000, "z9"), item(5_000, "z1"), item(6_000, "y9")]);
+        assert_eq!(landed.progress.map(|p| p.0), Some(3), "rows of the cursor's millisecond were left out");
+        assert_eq!(asked(&landed), Some((base + 5_999, true, None)));
+        let landed = serve(vec![item(6_000, "y5"), item(6_000, "y9"), item(7_000, "x1")]);
+        assert_eq!(landed.progress.map(|p| p.0), Some(3), "rows of a keyset cursor's millisecond below its id were left out");
+        // A page that moves no cursor: nothing more from this holder.
+        let landed = serve(vec![item(7_000, "x1"), item(7_000, "x2")]);
+        assert!(landed.next.is_none(), "an old app's page that moved no cursor was followed");
+    }
+
+    /// N5: a page lands only while we may still read the channel; one already on its way
+    /// when we lost the channel lands nothing.
+    #[test]
+    fn a_page_lands_only_while_we_may_still_read_the_channel() {
+        use crate::crdt::operations::{CrdtPayload, JoinAsk};
+        use crate::node::channel_asks::{ChannelAsks, Slot};
+        let _g = resolver::test_lock();
+        let (mut state, _owner, member) = server_with_member();
+        let sid = state.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        let us = crate::crdt::testkeys::keys(3).1;
+        let ask = JoinAsk::sign(&sid, 1, &crate::crdt::testkeys::keys(3).0);
+        state.author_checked(CrdtPayload::MemberAdded { peer_id: us.clone(), display_name: "u".into(), follow: None, ask: Some(ask) }).expect("the owner admits us");
+        let s = open();
+        let mut asks = ChannelAsks::with_seed(17);
+        let land = |state: &ServerState, asks: &mut ChannelAsks| {
+            let shape = Shape::Asc { after: None, from_row: None, walk: false };
+            let nonce = asks.record(&sid, &general, &member, Slot::Aside, shape, None, std::time::Instant::now()).expect("recorded");
+            let page = IncomingPage { messages: vec![item(5_000, "p1")], total: 1, has_more: None, held_from: None, ask: Some(nonce) };
+            receive_channel_page(&s, asks, Some(state), &sid, &general, &member, &us, page, false).is_some()
+        };
+        assert!(land(&state, &mut asks), "precondition: a member's page lands");
+        state.author_checked(CrdtPayload::MemberRemoved { peer_id: us.clone(), seen: None }).expect("the owner kicks us");
+        assert!(!land(&state, &mut asks), "a page landed after we lost the channel");
+    }
+
+    /// A founder's state as its founding device holds it: every op carries that device's
+    /// proof (the founding, and a channel `made` on it).
+    fn founded_on_a_device() -> (ServerState, String, String) {
+        use crate::crdt::operations::{CrdtPayload, JoinAsk};
+        use crate::crdt::server_state::Founder;
+        use crate::crdt::testkeys::keys;
+        let (kp, owner, pk) = keys(1);
+        let (phone_kp, phone, _) = keys(5);
+        let (mut state, _) = ServerState::found_on("S".into(), owner.clone(), Founder { device_peer_id: &phone, device: Some(&phone_kp), r_pub: None }, kp, pk);
+        let sid = state.server_id.clone();
+        let member = keys(2).1;
+        let ask = JoinAsk::sign(&sid, 1, &keys(2).0);
+        state
+            .author_checked(CrdtPayload::MemberAdded { peer_id: member.clone(), display_name: "m".into(), follow: None, ask: Some(ask) })
+            .expect("the owner admits");
+        state
+            .author_checked(CrdtPayload::ChannelAdded { channel_id: "made".into(), name: "made".into(), category: None, channel_type: String::new() })
+            .expect("the owner adds a channel");
+        (state, owner, member)
+    }
+
+    /// The empty Start a stale member gives a held-nothing tail of `cid`; returns the store.
+    fn empty_start_to(state: &ServerState, cid: &str, from: &str, local: &str, seed: u64) -> crate::storage::MessageStore {
+        use crate::node::channel_asks::{ChannelAsks, Slot};
+        let sid = state.server_id.clone();
+        let s = open();
+        let mut asks = ChannelAsks::with_seed(seed);
+        let shape = Shape::Desc { below: None, kind: DescKind::Tail, contiguous: true, held_nothing: true, held_oldest: None, limit: 50 };
+        let nonce = asks.record(&sid, cid, from, Slot::Fill, shape, None, std::time::Instant::now()).expect("recorded");
+        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce) };
+        receive_channel_page(&s, &mut asks, Some(state), &sid, cid, from, local, page, false).expect("our tail's answer");
+        s
+    }
+
+    /// B2's eager hole is never opened on a channel THIS device made (the founding's
+    /// #general, a channel it added): holding nothing of it, it holds it whole, and a
+    /// founder that answered Short for its own channels could confirm no joiner (the
+    /// creator's word). Anyone else's channel takes the hole (`rev_t2_tests::rev_a_*`,
+    /// `rev_e_*`), and so does a sibling of the creator (below).
+    #[test]
+    fn an_empty_start_on_our_own_channel_opens_no_hole() {
+        let _g = resolver::test_lock();
+        let (state, owner, member) = founded_on_a_device();
+        let sid = state.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        for cid in [general.as_str(), "made"] {
+            assert_eq!(super::channel_creator(&state, cid).as_deref(), Some(owner.as_str()), "precondition: we made {cid}");
+            assert!(super::channel_made_here(&state, cid, &owner), "precondition: this device made {cid}");
+            let s = empty_start_to(&state, cid, &member, &owner, 18);
+            assert!(s.channel_hole(&sid, cid).is_none(), "the creating device took {cid} from the top");
+            assert_eq!(s.channel_held_from(&sid, cid), None, "the creating device answers {cid} as a full holder no more");
+        }
+    }
+
+    /// Lead's B2 decision: only the device that made a channel is spared the hole. A
+    /// sibling of the creator holding nothing of it, told "empty" by a stale member, gets
+    /// the eager hole like anyone else, and a live post later never makes it a full holder.
+    /// A proof-less making op (a master-only signer) spares nobody either.
+    #[test]
+    fn an_empty_start_to_the_creators_empty_sibling_opens_a_hole() {
+        let _g = resolver::test_lock();
+        let (founder, owner, member) = founded_on_a_device();
+        let sid = founder.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        let mut sibling = founder.clone();
+        sibling.set_device_signer(crate::crdt::testkeys::keys(6).0);
+        let (mut legacy, legacy_owner, legacy_member) = server_with_member();
+        legacy.set_device_signer(crate::crdt::testkeys::keys(5).0);
+        let legacy_general = format!("{}-general", &legacy.server_id[..8]);
+        let cases = [(&sibling, general.as_str(), &owner, &member), (&sibling, "made", &owner, &member), (&legacy, legacy_general.as_str(), &legacy_owner, &legacy_member)];
+        for (n, (state, cid, local, from)) in cases.into_iter().enumerate() {
+            let sid = state.server_id.clone();
+            assert_eq!(super::channel_creator(state, cid).as_deref(), Some(local.as_str()), "precondition {n}: our identity made {cid}");
+            assert!(!super::channel_made_here(state, cid, local), "case {n}: this device did not make {cid}");
+            let sent = crate::node::types::now_ms();
+            let s = empty_start_to(state, cid, from, local, 40 + n as u64);
+            let live_from = s.channel_hole(&sid, cid).and_then(|h| h.live_from).unwrap_or_else(|| panic!("case {n}: no eager hole on {cid}"));
+            s.insert_channel_message(&sid, cid, "alice", "x", false, sent + 1_000, None, None, Some("live-1"), None, None, Some((sent + 1_000) * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
+            assert!(live_from <= sent, "case {n}: the mark is after the tail");
+            assert_eq!(s.channel_held_from(&sid, cid), Some(sent + 1_000), "case {n}: a live post made {cid} look held whole");
+        }
+    }
+
+    /// `channel_made_here` is the device AND the identity: a member's own device made
+    /// "u-made" and holds it, until that identity leaves; admitted again, that device no
+    /// longer counts as having held it since (it may have missed posts while out).
+    #[test]
+    fn a_channel_is_made_here_only_by_its_device_while_its_identity_stays() {
+        use crate::crdt::operations::{CrdtPayload, JoinAsk};
+        use crate::crdt::testkeys::keys;
+        let (state, owner, member) = server_with_member();
+        let (mkp, _, mpk) = keys(2);
+        let (dkp, dev, _) = keys(7);
+        let mut ours = state.clone();
+        ours.set_hlc(crate::crdt::hlc::Hlc::for_device(member.clone(), &dev));
+        ours.set_signer(mkp, mpk);
+        ours.set_device_signer(dkp);
+        let add = ours.create_op(CrdtPayload::ChannelAdded { channel_id: "u-made".into(), name: "u".into(), category: None, channel_type: String::new() });
+        assert_eq!(add.proven_device(), Some(dev.as_str()), "precondition: the add carries our device's proof");
+        ours.apply_op(&add).unwrap();
+        assert!(super::channel_made_here(&ours, "u-made", &member), "the member's own device made it");
+        assert!(!super::channel_made_here(&ours, "u-made", &owner), "another identity made it here");
+        let mut left = ours.create_op(CrdtPayload::MemberRemoved { peer_id: member.clone(), seen: None });
+        left.author = member.clone();
+        ours.apply_op(&left).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let ask = JoinAsk::sign(&ours.server_id, crate::node::types::now_ms(), &keys(2).0);
+        let mut back = ours.create_op(CrdtPayload::MemberAdded { peer_id: member.clone(), display_name: "m".into(), follow: None, ask: Some(ask) });
+        back.author = owner.clone();
+        ours.apply_op(&back).unwrap();
+        assert!(ours.is_member(&member), "precondition: the member is back");
+        assert!(!super::channel_made_here(&ours, "u-made", &member), "a device whose identity left still holds its channel whole");
+    }
+
+    /// B2: the eager hole an empty start gives a tail sent while we held nothing vouches
+    /// only from when that tail went out (less the clock skew): a row older than that,
+    /// landed by anything since, is no row we know we hold from its time on.
+    #[test]
+    fn an_empty_start_of_a_held_nothing_tail_vouches_only_from_the_tail() {
+        use crate::node::channel_asks::{ChannelAsks, Slot};
+        let _g = resolver::test_lock();
+        let (state, _owner, member) = server_with_member();
+        let sid = state.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        let us = crate::crdt::testkeys::keys(3).1;
+        let mut state = state;
+        let ask = crate::crdt::operations::JoinAsk::sign(&sid, 1, &crate::crdt::testkeys::keys(3).0);
+        state
+            .author_checked(crate::crdt::operations::CrdtPayload::MemberAdded { peer_id: us.clone(), display_name: "u".into(), follow: None, ask: Some(ask) })
+            .expect("the owner admits us");
+        let s = open();
+        let mut asks = ChannelAsks::with_seed(19);
+        let sent = crate::node::types::now_ms();
+        let shape = Shape::Desc { below: None, kind: DescKind::Tail, contiguous: true, held_nothing: true, held_oldest: None, limit: 50 };
+        let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, std::time::Instant::now()).expect("recorded");
+        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce) };
+        receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &us, page, false).expect("our tail's answer");
+        let live_from = s.channel_hole(&sid, &general).and_then(|h| h.live_from).expect("an eager hole with its mark");
+        let drift = i64::try_from(crate::crdt::hlc::MAX_DRIFT_MS).unwrap();
+        assert!((sent - drift - 1_000..=sent - drift + 1_000).contains(&live_from), "the mark is not the tail's time less the skew: {live_from} vs {sent}");
+        let row = |mid: &str, ts: i64| s.insert_channel_message(&sid, &general, "alice", "x", false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
+        row("old", sent - drift - 60_000);
+        row("new", sent + 1_000);
+        assert_eq!(s.channel_held_from(&sid, &general), Some(sent + 1_000), "a row from before the tail was vouched for");
     }
 }

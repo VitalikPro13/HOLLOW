@@ -449,6 +449,13 @@ pub(crate) fn is_row_message_id(mid: Option<&str>) -> bool {
 /// receiver older than that stores every copy it is served (HOL-SEC-241).
 const SERVED_CHANNEL_ROW: &str = "message_id IS NOT NULL AND message_id <> ''";
 
+/// What an ascending page from `since` counts. Index-only once the time index carries
+/// the message id (`upgrade_channel_time_index`); on the timestamp-only form it reads
+/// every row (F1).
+fn served_count_since_sql() -> String {
+    format!("SELECT COUNT(*) FROM channel_messages WHERE server_id = ?1 AND channel_id = ?2 AND timestamp > ?3 AND {SERVED_CHANNEL_ROW}")
+}
+
 /// App setting marking that [`MessageStore::collapse_id_less_channel_copies`] ran.
 const ID_LESS_COLLAPSED_KEY: &str = "sec241_id_less_collapsed";
 
@@ -483,11 +490,34 @@ pub(crate) struct NewestPage {
 const CHANNEL_TIME_INDEX: &str =
     "CREATE INDEX idx_channel_msgs ON channel_messages (server_id, channel_id, timestamp, message_id)";
 
+/// `channel_history_known.source`: two identities confirmed the start.
+pub const KNOWN_START2: &str = "start2";
+/// `channel_history_known.source`: the channel's creator confirmed it alone.
+pub const KNOWN_CREATOR: &str = "creator";
+
 /// What a channel's history still lacks: every sender's rows from `from` up to `below`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelHole {
     pub below: i64,
     pub from: i64,
+    /// With `below`, the composite top: the hole lacks rows strictly below (below, mid).
+    pub below_mid: Option<String>,
+    /// The identity whose unconfirmed start claim stopped the fill here.
+    pub claimed_by: Option<String>,
+    /// An eager hole's mark: what came since we joined (or came to see the channel).
+    pub live_from: Option<i64>,
+}
+
+impl ChannelHole {
+    /// Taken from the top, not yet narrowed by any landed row.
+    pub fn eager(&self) -> bool {
+        self.below == i64::MAX
+    }
+
+    /// The top as a cursor; `None` for an eager hole (no cursor = the newest).
+    pub fn top(&self) -> Option<(i64, Option<String>)> {
+        (!self.eager()).then(|| (self.below, self.below_mid.clone().filter(|m| !m.is_empty())))
+    }
 }
 
 /// Why this device's history of a channel begins later than the channel's. A new reason
@@ -1801,7 +1831,7 @@ impl MessageStore {
         ddl(conn, "idx_cleared_ids_ts",
             "CREATE INDEX IF NOT EXISTS idx_cleared_ids_ts ON channel_cleared_ids (server_id, channel_id, ts)")?;
         // What a channel's history lacks when it begins here later than the channel's
-        // (`note_held_page`, a copy's floors): every sender from `all_from` to `below`,
+        // (`open_top_holes` / `note_top_page`, a copy's floors): every sender from `all_from` to `below`,
         // asked for by itself until a holder serves it whole.
         ddl(conn, "channel_sync_holes table",
             "CREATE TABLE IF NOT EXISTS channel_sync_holes (
@@ -1811,6 +1841,28 @@ impl MessageStore {
                 all_from   INTEGER,
                 PRIMARY KEY (server_id, channel_id)
             )")?;
+        // The newest-first fill (T2): `below_mid` = the hole's top is the composite
+        // (below, below_mid), NULL = strictly below `below`; `live_from` = an EAGER hole's
+        // (below = i64::MAX) vouching mark, the join; `claimed_by` = one identity said the
+        // channel starts at the top and no second one has confirmed it yet.
+        migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN below_mid TEXT;");
+        migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN live_from INTEGER;");
+        migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN claimed_by TEXT;");
+        migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN claimed_at INTEGER;");
+        // What this device KNOWS it holds of a channel, one row per source ('start2': two
+        // identities confirmed the channel's start). Written only by our own confirmed
+        // asks, never copied to another install, forgotten with any new hole or clear.
+        ddl(conn, "channel_history_known table",
+            "CREATE TABLE IF NOT EXISTS channel_history_known (
+                server_id  TEXT    NOT NULL,
+                channel_id TEXT    NOT NULL,
+                source     TEXT    NOT NULL,
+                witnesses  TEXT    NOT NULL,
+                top_ts     INTEGER NOT NULL,
+                top_mid    TEXT,
+                at_ms      INTEGER NOT NULL,
+                PRIMARY KEY (server_id, channel_id, source)
+            ) WITHOUT ROWID")?;
         // What a clear took, as the asks of a cleared channel still count it held
         // (`count_cleared_batch`): each sender's newest stamp, the id hashes of the
         // newest rows one by one (a digest may end among them), the rest per UTC day as
@@ -3719,9 +3771,11 @@ impl MessageStore {
         self.conn
             .execute("DELETE FROM floor_pending WHERE server_id = ?1", params![server_id])
             .map_err(|e| format!("Failed to delete the recovery row: {e}"))?;
-        // A hole would ask the server's members for history after we left it; what a clear
-        // counted goes with it (a floor without it asks as a device whose history begins later).
-        for table in ["channel_sync_holes", "channel_cleared_senders", "channel_cleared_tail", "channel_cleared_days", "channel_cleared_devices"] {
+        // The rows stay, so their holes stay too: a rejoin must vouch only from where its
+        // history here begins, never as a full holder (inert while we hold no server: the
+        // fill reads held servers only). What a clear counted, and what we knew we held
+        // whole, go (a floor without the counts asks as a device whose history begins later).
+        for table in ["channel_history_known", "channel_cleared_senders", "channel_cleared_tail", "channel_cleared_days", "channel_cleared_devices"] {
             self.conn
                 .execute(&format!("DELETE FROM {table} WHERE server_id = ?1"), params![server_id])
                 .map_err(|e| format!("Failed to delete server holes: {e}"))?;
@@ -4339,14 +4393,19 @@ impl MessageStore {
             for (sid, cid, floor, old_exact) in floors {
                 remember_cleared_ids(conn, &sid, &cid, floor, old_exact).map_err(err("cleared ids"))?;
             }
-            // A clear's floor is its line: a hole would ask for what it threw away.
-            conn.execute(
-                "DELETE FROM channel_sync_holes WHERE EXISTS (SELECT 1 FROM channel_floors f
-                     WHERE f.server_id = channel_sync_holes.server_id AND f.channel_id = channel_sync_holes.channel_id)",
-                [],
-            )
-            .map(|_| ())
-            .map_err(err("holes"))
+            // A clear's floor is its line: a hole would ask for what it threw away, and
+            // what the device knew it held is gone.
+            for table in ["channel_sync_holes", "channel_history_known"] {
+                conn.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE EXISTS (SELECT 1 FROM channel_floors f
+                             WHERE f.server_id = {table}.server_id AND f.channel_id = {table}.channel_id)"
+                    ),
+                    [],
+                )
+                .map_err(err("holes"))?;
+            }
+            Ok(())
         })
         .map_err(|e| format!("Failed to mark the cleared history: {e}"))?;
         self.finish_cleared_history()
@@ -4581,7 +4640,13 @@ impl MessageStore {
                            AND k.ts > f.floor_ts AND k.ts <= f.floor_ts + ?3), f.floor_ts)) + 1 AS m
                      FROM channel_floors f WHERE f.server_id = ?1 AND f.channel_id = ?2
                      UNION ALL
-                     SELECT below FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2
+                     -- A top inside a millisecond vouches from the next one (rows of its
+                     -- own millisecond below the cursor may be missing); an eager hole
+                     -- vouches from its first row since the join.
+                     SELECT CASE WHEN below = 9223372036854775807 THEN COALESCE(live_from, below)
+                                 WHEN COALESCE(below_mid, '') <> '' THEN below + 1
+                                 ELSE below END
+                     FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2
                  )",
             )
             .and_then(|mut s| s.query_row(params![server_id, channel_id, CLEAR_SKEW_MS], |r| r.get::<_, Option<i64>>(0)))?
@@ -4649,8 +4714,14 @@ impl MessageStore {
     /// channel's: every sender's rows from `from` up to `below`.
     pub fn channel_hole(&self, server_id: &str, channel_id: &str) -> Option<ChannelHole> {
         self.conn
-            .prepare_cached("SELECT below, COALESCE(all_from, 0) FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2")
-            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| Ok(ChannelHole { below: r.get(0)?, from: r.get(1)? })))
+            .prepare_cached(
+                "SELECT below, COALESCE(all_from, 0), below_mid, claimed_by, live_from FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2",
+            )
+            .and_then(|mut s| {
+                s.query_row(params![server_id, channel_id], |r| {
+                    Ok(ChannelHole { below: r.get(0)?, from: r.get(1)?, below_mid: r.get(2)?, claimed_by: r.get(3)?, live_from: r.get(4)? })
+                })
+            })
             .ok()
     }
 
@@ -4662,7 +4733,7 @@ impl MessageStore {
             .map_err(|e| format!("Failed to close a channel hole: {e}"))
     }
 
-    /// Whether any row of a channel is held, for [`Self::note_held_page`].
+    /// Whether any row of a channel is held, for `sync_handler::needs_tail`.
     pub fn channel_holds_rows(&self, server_id: &str, channel_id: &str) -> Result<bool, String> {
         self.conn
             .prepare_cached("SELECT EXISTS (SELECT 1 FROM channel_messages WHERE server_id = ?1 AND channel_id = ?2)")
@@ -4670,69 +4741,210 @@ impl MessageStore {
             .map_err(|e| format!("Failed to read a channel: {e}"))
     }
 
-    /// A page of our own ask that vouched only from `held`, in the transaction landing its
-    /// rows (`landed` = the stamps of the rows ingest accepted), before any watermark
-    /// moves. Only a device that held no row of the channel before the page and never
-    /// cleared it opens a hole; one holding anything judges what it lacks by the gap
-    /// digest, as for any watermark a live post moved, and keeps vouching for all it
-    /// holds. A page of the hole's own ask narrows it to the oldest row it landed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn note_held_page(
+    /// Open an EAGER hole (take the channel from the top) in each of `channel_ids` that
+    /// has no floor, no hole and no row older than `older_than`: a device that just
+    /// joined holds nothing of the history yet, whatever posts land live first. It vouches
+    /// only from its first row at or after `live_from`. Returns the channels it opened.
+    pub fn open_top_holes(&self, server_id: &str, channel_ids: &[String], older_than: i64, live_from: i64) -> Result<Vec<String>, String> {
+        let err = |e: rusqlite::Error| format!("Failed to open a channel hole: {e}");
+        let mut opened = Vec::new();
+        for cid in channel_ids {
+            let n = self
+                .conn
+                .execute(
+                    "INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from, live_from)
+                     SELECT ?1, ?2, ?3, ?4, ?5
+                     WHERE NOT EXISTS (SELECT 1 FROM channel_floors WHERE server_id = ?1 AND channel_id = ?2)
+                       AND NOT EXISTS (SELECT 1 FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2)
+                       AND NOT EXISTS (SELECT 1 FROM channel_messages WHERE server_id = ?1 AND channel_id = ?2 AND timestamp < ?6)",
+                    params![server_id, cid, i64::MAX, i64::MIN, live_from, older_than],
+                )
+                .map_err(err)?;
+            if n > 0 {
+                self.forget_channel_known(server_id, cid)?;
+                opened.push(cid.clone());
+            }
+        }
+        Ok(opened)
+    }
+
+    /// A descending page of our own ask landed (in its transaction, after its rows):
+    /// `bottom` = the oldest row ingest ACCEPTED, `contiguous` = the ask's chain reached
+    /// down from at or above the hole's top. Only such a page moves a hole, only down.
+    /// A tail sent while we held nothing (`held_nothing`) opens the hole at its bottom
+    /// instead. A cleared channel never has one. Returns the hole after.
+    pub fn note_top_page(
         &self,
         server_id: &str,
         channel_id: &str,
-        held: i64,
-        held_rows_before: bool,
-        landed: &[i64],
-        answers_hole: bool,
-        now_ms: i64,
-    ) -> Result<(), String> {
+        contiguous: bool,
+        held_nothing: bool,
+        bottom: Option<(i64, &str)>,
+    ) -> Result<Option<ChannelHole>, String> {
+        let err = |e: rusqlite::Error| format!("Failed to note a channel page: {e}");
+        if self.channel_floor(server_id, channel_id).is_some() {
+            return Ok(None);
+        }
+        let (Some((ts, mid)), true) = (bottom, contiguous) else { return Ok(self.channel_hole(server_id, channel_id)) };
+        match self.channel_hole(server_id, channel_id) {
+            Some(hole) => {
+                let lower = hole.eager() || (ts, mid) < (hole.below, hole.below_mid.as_deref().unwrap_or(""));
+                if lower {
+                    self.conn
+                        .execute(
+                            "UPDATE channel_sync_holes SET below = ?3, below_mid = ?4, live_from = NULL WHERE server_id = ?1 AND channel_id = ?2",
+                            params![server_id, channel_id, ts, mid],
+                        )
+                        .map_err(err)?;
+                    self.drop_filled_hole(server_id, channel_id)?;
+                }
+            }
+            None if held_nothing => {
+                self.conn
+                    .execute(
+                        "INSERT INTO channel_sync_holes (server_id, channel_id, below, below_mid, all_from) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![server_id, channel_id, ts, mid, i64::MIN],
+                    )
+                    .map_err(err)?;
+                self.forget_channel_known(server_id, channel_id)?;
+            }
+            None => {}
+        }
+        Ok(self.channel_hole(server_id, channel_id))
+    }
+
+    /// One identity said the channel starts at the hole's top and nobody else could be
+    /// asked: the hole stays, so this device keeps saying where it vouches from and never
+    /// confirms anyone's claim, and is asked to confirm again later.
+    pub fn claim_channel_hole(&self, server_id: &str, channel_id: &str, by: &str, at_ms: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE channel_sync_holes SET claimed_by = ?3, claimed_at = ?4 WHERE server_id = ?1 AND channel_id = ?2",
+                params![server_id, channel_id, by, at_ms],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("Failed to keep a start claim: {e}"))
+    }
+
+    /// 0.14-interop: an old app's whole walk ended at `top`: the hole (opened if none)
+    /// stands there, claimed by `by`, waiting for a 0.15 member to confirm.
+    pub fn claim_hole_at(&self, server_id: &str, channel_id: &str, top: (i64, &str), by: &str, at_ms: i64) -> Result<(), String> {
         if self.channel_floor(server_id, channel_id).is_some() {
             return Ok(());
         }
-        let held = if held == i64::MAX { now_ms } else { held.min(now_ms.saturating_add(CLEAR_SKEW_MS)) };
-        let first = landed.iter().copied().filter(|ts| *ts >= held).min();
-        let err = |e: rusqlite::Error| format!("Failed to note a channel hole: {e}");
-        match self.channel_hole(server_id, channel_id) {
-            Some(hole) if answers_hole => {
-                let Some(first) = first.filter(|f| *f < hole.below) else { return Ok(()) };
-                self.conn
-                    .execute(
-                        "UPDATE channel_sync_holes SET below = ?3 WHERE server_id = ?1 AND channel_id = ?2",
-                        params![server_id, channel_id, first],
-                    )
-                    .map_err(err)?;
-                self.drop_filled_hole(server_id, channel_id)
-            }
-            Some(_) => Ok(()),
-            None if held_rows_before => Ok(()),
-            None => self
-                .conn
-                .execute(
-                    "INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES (?1, ?2, ?3, 0)",
-                    params![server_id, channel_id, first.unwrap_or(held)],
-                )
+        in_write_tx(&self.conn, |conn| {
+            let err = |e: rusqlite::Error| format!("Failed to keep a claimed start: {e}");
+            conn.execute(
+                "INSERT INTO channel_sync_holes (server_id, channel_id, below, below_mid, all_from, claimed_by, claimed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(server_id, channel_id) DO UPDATE SET below = MIN(below, excluded.below),
+                     below_mid = CASE WHEN excluded.below <= below THEN excluded.below_mid ELSE below_mid END,
+                     live_from = NULL, claimed_by = excluded.claimed_by, claimed_at = excluded.claimed_at",
+                params![server_id, channel_id, top.0, top.1, i64::MIN, by, at_ms],
+            )
+            .map_err(err)?;
+            conn.execute("DELETE FROM channel_history_known WHERE server_id = ?1 AND channel_id = ?2", params![server_id, channel_id])
                 .map(|_| ())
-                .map_err(err),
-        }
+                .map_err(err)
+        })
     }
 
-    /// A page of the hole's own ask that vouched for all it served ends at `end`: below
-    /// it the hole is filled, so an ask cut short later starts there, not again from below.
-    pub fn raise_channel_hole(&self, server_id: &str, channel_id: &str, end: i64) -> Result<(), String> {
+    /// A holder served rows below a claimed top: the claim was wrong, the fill goes on.
+    pub fn unclaim_channel_hole(&self, server_id: &str, channel_id: &str) -> Result<(), String> {
         self.conn
             .execute(
-                "UPDATE channel_sync_holes SET all_from = MAX(COALESCE(all_from, 0), ?3) WHERE server_id = ?1 AND channel_id = ?2",
-                params![server_id, channel_id, end],
+                "UPDATE channel_sync_holes SET claimed_by = NULL, claimed_at = NULL WHERE server_id = ?1 AND channel_id = ?2",
+                params![server_id, channel_id],
             )
-            .map_err(|e| format!("Failed to raise a channel hole: {e}"))?;
-        self.drop_filled_hole(server_id, channel_id)
+            .map(|_| ())
+            .map_err(|e| format!("Failed to drop a start claim: {e}"))
     }
 
+    /// Two identities said the channel starts at `top` (`None` = it holds nothing): the
+    /// hole closes and the device knows it holds the channel from its start. `witnesses`
+    /// are evidence only.
+    pub fn confirm_channel_start(&self, server_id: &str, channel_id: &str, witnesses: &[String], top: Option<(i64, &str)>, at_ms: i64) -> Result<(), String> {
+        self.confirm_channel_start_by(server_id, channel_id, KNOWN_START2, witnesses, top, at_ms)
+    }
+
+    /// [`Self::confirm_channel_start`] naming how it was confirmed: [`KNOWN_START2`] (two
+    /// identities) or [`KNOWN_CREATOR`] (the channel's creator alone).
+    pub fn confirm_channel_start_by(&self, server_id: &str, channel_id: &str, source: &'static str, witnesses: &[String], top: Option<(i64, &str)>, at_ms: i64) -> Result<(), String> {
+        if self.channel_floor(server_id, channel_id).is_some() {
+            return Ok(());
+        }
+        let mut names = witnesses.to_vec();
+        names.sort();
+        names.dedup();
+        let (top_ts, top_mid) = top.map_or((i64::MAX, None), |(ts, mid)| (ts, Some(mid)));
+        in_write_tx(&self.conn, |conn| {
+            let err = |e: rusqlite::Error| format!("Failed to confirm a channel's start: {e}");
+            conn.execute("DELETE FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2", params![server_id, channel_id])
+                .map_err(err)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO channel_history_known (server_id, channel_id, source, witnesses, top_ts, top_mid, at_ms)
+                 VALUES (?1, ?2, ?7, ?3, ?4, ?5, ?6)",
+                params![server_id, channel_id, names.join(","), top_ts, top_mid, at_ms, source],
+            )
+            .map(|_| ())
+            .map_err(err)
+        })
+    }
+
+    /// How where this channel starts was confirmed here ([`KNOWN_START2`], [`KNOWN_CREATOR`]).
+    pub fn channel_start_known_by(&self, server_id: &str, channel_id: &str) -> Option<String> {
+        self.conn
+            .prepare_cached("SELECT source FROM channel_history_known WHERE server_id = ?1 AND channel_id = ?2 AND source IN ('start2', 'creator')")
+            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)))
+            .ok()
+    }
+
+    /// Whether two identities, or the channel's creator, confirmed where this channel
+    /// starts on this device.
+    pub fn channel_start_confirmed(&self, server_id: &str, channel_id: &str) -> bool {
+        self.conn
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM channel_history_known WHERE server_id = ?1 AND channel_id = ?2 AND source IN ('start2', 'creator'))")
+            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)))
+            .unwrap_or(false)
+    }
+
+    /// Every record of what this device knew it held of a channel goes: a new hole means
+    /// it lacks part of it.
+    pub fn forget_channel_known(&self, server_id: &str, channel_id: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM channel_history_known WHERE server_id = ?1 AND channel_id = ?2", params![server_id, channel_id])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to forget a channel's record: {e}"))
+    }
+
+    /// Every channel's record goes: a database copied from a kept file may be older than
+    /// what its records say it held (a repair puts one back).
+    pub fn forget_every_channel_known(&self) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM channel_history_known", [])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to forget what a copy knew: {e}"))
+    }
+
+    /// The oldest held row of a channel at or after `from`, as a cursor.
+    pub fn channel_oldest_row(&self, server_id: &str, channel_id: &str, from: i64) -> Option<(i64, String)> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT timestamp, message_id FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND {SERVED_CHANNEL_ROW} AND timestamp >= ?3
+                 ORDER BY timestamp, message_id LIMIT 1"
+            ))
+            .and_then(|mut s| s.query_row(params![server_id, channel_id, from], |r| Ok((r.get(0)?, r.get(1)?))))
+            .ok()
+    }
+
+    /// Delete a hole that lacks nothing any more: below its stretch's floor, or at it with
+    /// no millisecond cursor.
     fn drop_filled_hole(&self, server_id: &str, channel_id: &str) -> Result<(), String> {
         self.conn
             .execute(
-                "DELETE FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2 AND COALESCE(all_from, 0) >= below",
+                "DELETE FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2
+                   AND (below < COALESCE(all_from, 0) OR (below = COALESCE(all_from, 0) AND COALESCE(below_mid, '') = ''))",
                 params![server_id, channel_id],
             )
             .map(|_| ())
@@ -4990,6 +5202,50 @@ impl MessageStore {
         Ok(out)
     }
 
+    /// The oldest rows at or after `floor` strictly after the cursor `after` = (timestamp,
+    /// message id; "" = the whole millisecond) in (timestamp, message id) order: the keyset
+    /// next page of a catch-up, the mirror of [`Self::channel_page_before`] on the same
+    /// index. `more_below` here = more rows after the page.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn channel_page_after(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        floor: i64,
+        after: (i64, &str),
+        limit: usize,
+        max_bytes: usize,
+        cost: &dyn Fn(&StoredChannelMessage) -> usize,
+    ) -> Result<NewestPage, String> {
+        let mut out = NewestPage { rows: Vec::new(), more_below: false };
+        if limit == 0 {
+            return Ok(out);
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND {SERVED_CHANNEL_ROW}
+                   AND timestamp >= ?3 AND (timestamp, message_id) > (?4, ?5)
+                 ORDER BY timestamp ASC, message_id ASC LIMIT ?6",
+            ))
+            .map_err(|e| format!("Failed to prepare keyset query: {e}"))?;
+        let mut rows = stmt
+            .query(params![server_id, channel_id, floor, after.0, after.1, (limit + 1) as i64])
+            .map_err(|e| format!("Failed to query keyset page: {e}"))?;
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next().map_err(|e| format!("Failed to read keyset page: {e}"))? {
+            let m = channel_message_from_row(row).map_err(|e| format!("Failed to read keyset row: {e}"))?;
+            bytes = bytes.saturating_add(cost(&m));
+            if out.rows.len() == limit || (bytes > max_bytes && !out.rows.is_empty()) {
+                out.more_below = true;
+                break;
+            }
+            out.rows.push(m);
+        }
+        Ok(out)
+    }
+
     /// Give the time index its message-id key (an older database has the timestamp
     /// alone). Runs in the startup window, never in `open()`, as it reads every row;
     /// one transaction, so a crash keeps the old index and the next start tries again.
@@ -5096,10 +5352,7 @@ impl MessageStore {
         let count: i64 = self
             .conn
             .query_row(
-                &format!(
-                    "SELECT COUNT(*) FROM channel_messages
-                     WHERE server_id = ?1 AND channel_id = ?2 AND timestamp > ?3 AND {SERVED_CHANNEL_ROW}"
-                ),
+                &served_count_since_sql(),
                 params![server_id, channel_id, since_timestamp],
                 |row| row.get(0),
             )
@@ -5617,6 +5870,13 @@ impl MessageStore {
         self.conn.execute_batch(sql).unwrap();
     }
 
+    /// TEST-ONLY: what the startup window does to an existing database's indexes
+    /// (`upgrade_channel_time_index`): a store planted by a test then reads as a device's.
+    #[cfg(test)]
+    pub fn upgrade_time_index_for_test(&self) -> bool {
+        Self::upgrade_channel_time_index(&self.conn).expect("the time index upgrade")
+    }
+
     /// TEST-ONLY: lose every stored MLS row.
     #[cfg(test)]
     pub fn delete_mls_rows_for_test(&self) {
@@ -5691,6 +5951,7 @@ impl MessageStore {
                  DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install');
                  DELETE FROM app_settings WHERE key >= 'age_consent:' AND key < 'age_consent;';
                  DELETE FROM image_verdicts;
+                 DELETE FROM channel_history_known;
                  DELETE FROM channel_floors;
                  DELETE FROM channel_cleared_ids;
                  DELETE FROM channel_cleared_senders;
@@ -13164,15 +13425,13 @@ mod w2c_review_cases {
         .unwrap();
         assert_eq!(post(&j, "xavier", 100, "never held by J", "x1"), 0);
         assert_eq!(post(&j, "xavier", 200, "never held by J", "x2"), 0);
-        let end = crate::node::sync_handler::ChannelPageEnd::of(&served).unwrap();
-        let ask = crate::node::sync_handler::channel_next_page_request(&j, "srv", "ch", end, None);
-        let crate::node::types::HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, .. } = ask else {
+        let end = crate::node::sync_handler::asc_page_end(&served, false).unwrap();
+        let ask = crate::node::sync_handler::channel_next_page_request(&j, "srv", "ch", end, 1, false);
+        let crate::node::types::HavenMessage::ChannelSyncRequest { sender_timestamps, .. } = &ask else {
             panic!("a channel ask")
         };
-        let (env, _) = crate::node::sync_handler::build_channel_sync_batch(
-            &o, "srv", "ch", since_timestamp, &sender_timestamps, gap.as_ref(), false, None, Default::default(),
-        )
-        .unwrap();
+        let sender_timestamps = sender_timestamps.clone();
+        let env = crate::node::sync_handler::answer_request(&o, &ask);
         let crate::node::types::MessageEnvelope::ChannelSyncBatch { messages, .. } = env else { panic!("a batch") };
         // Only the skew window below the floor comes again, and J refuses it by id.
         assert!(messages.iter().all(|m| m.ts > t + 5_000 - CLEAR_SKEW_MS), "the next page re-served history past the skew; J asked {sender_timestamps:?}");
@@ -13442,8 +13701,7 @@ mod w2c_floors {
 #[cfg(test)]
 mod w2c_round2 {
     use super::*;
-    use crate::node::channel_asks::Page;
-    use crate::node::sync_handler::{build_channel_sync_batch, channel_next_page_request, channel_sync_request, ChannelPageEnd};
+    use crate::node::sync_handler::{asc_page_end, build_channel_sync_batch, channel_next_page_request, channel_sync_request, AscPage as Page};
     use crate::node::types::{HavenMessage, MessageEnvelope, SyncMessageItem};
 
     const KEY: &str = "abababababababababababababababababababababababababababababababab";
@@ -13472,7 +13730,7 @@ mod w2c_round2 {
     fn answer(holder: &MessageStore, since: i64, marks: &HashMap<String, i64>) -> (Page, Vec<SyncMessageItem>) {
         let (env, _) = build_channel_sync_batch(holder, "srv", "ch", since, marks, None, false, None, Default::default()).unwrap();
         let MessageEnvelope::ChannelSyncBatch { messages, has_more, .. } = env else { panic!("a batch") };
-        (Page::of(has_more, ChannelPageEnd::of(&messages).as_ref()), messages)
+        (Page::of(has_more, None, &messages), messages)
     }
 
     fn marks(pairs: &[(&str, i64)]) -> HashMap<String, i64> {
@@ -13568,12 +13826,12 @@ mod w2c_round2 {
             { "s": "xavier", "t": "x", "ts": 200, "mid": "x2" },
         ]))
         .unwrap();
-        let HavenMessage::ChannelSyncRequest { since_timestamp, .. } =
-            channel_next_page_request(&us, "srv", "ch", ChannelPageEnd::of(&served).unwrap(), None)
+        let HavenMessage::ChannelSyncRequest { from_row, .. } =
+            channel_next_page_request(&us, "srv", "ch", asc_page_end(&served, false).unwrap(), 1, false)
         else {
             panic!("a channel ask")
         };
-        assert_eq!(since_timestamp, T, "a next page asks again for what the clear took");
+        assert_eq!(from_row, Some(T), "a next page asks again for what the clear took");
     }
 
     /// A member whose clock runs ahead posted just before the clear: the post is stamped
@@ -13730,7 +13988,7 @@ mod w2c_round2 {
             let gap = crate::node::types::GapDigest { from, until: floor + 10_000, days: Vec::new() };
             let (env, _) = build_channel_sync_batch(&holder, "srv", "ch", 0, &past, Some(&gap), false, None, Default::default()).unwrap();
             let MessageEnvelope::ChannelSyncBatch { messages, has_more, .. } = env else { panic!("a batch") };
-            Page::of(has_more, ChannelPageEnd::of(&messages).as_ref())
+            Page::of(has_more, None, &messages)
         };
         assert_eq!(with_gap(floor), Page::Stuck, "a gap at the floor was answered as complete");
         // The holder vouches from its oldest row past the floor (AR-39).
@@ -13743,8 +14001,7 @@ mod w2c_round2 {
 #[cfg(test)]
 mod w3_ar39 {
     use super::*;
-    use crate::node::channel_asks::Page;
-    use crate::node::sync_handler::{build_channel_sync_batch, channel_hole_request, channel_next_page_request, ChannelPageEnd};
+    use crate::node::sync_handler::{build_channel_sync_batch, channel_desc_request, AscPage as Page};
     use crate::node::types::{GapDigest, HavenMessage, MessageEnvelope, SyncMessageItem};
 
     const KEY: &str = "abababababababababababababababababababababababababababababababab";
@@ -13772,6 +14029,13 @@ mod w3_ar39 {
     }
 
     /// A holder that cleared (floor at T + 3000, posts at T + 5000 on).
+    /// A hole lacking every sender's rows from `all_from` up to `below`.
+    fn hole(s: &MessageStore, sid: &str, cid: &str, below: i64, all_from: i64) {
+        s.conn
+            .execute("INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES (?1, ?2, ?3, ?4)", params![sid, cid, below, all_from])
+            .unwrap();
+    }
+
     fn cleared(tmp: &std::path::Path) -> MessageStore {
         let a = store(tmp, "cleared.db");
         for i in 0..4 {
@@ -13788,12 +14052,11 @@ mod w3_ar39 {
     /// the ask was cut short.
     fn late(tmp: &std::path::Path) -> MessageStore {
         let j = store(tmp, "late.db");
-        j.note_held_page("srv", "ch", T + 5_000, false, &[T + 5_000, T + 6_000], false, T + 20_000).unwrap();
+        hole(&j, "srv", "ch", T + 5_000, T - 40_000);
         post(&j, "alice", "p1", T + 5_000);
         post(&j, "bob", "p2", T + 6_000);
         post(&j, "alice", "older", T - 50_000);
         post(&j, "gone", "gone", T - 40_000);
-        j.raise_channel_hole("srv", "ch", T - 40_000).unwrap();
         j
     }
 
@@ -13855,7 +14118,7 @@ mod w3_ar39 {
         let (a, j) = (cleared(tmp.path()), late(tmp.path()));
         for holder in [&a, &j] {
             let (rows, more, held) = served(&answer(holder, -1, &HashMap::new(), None, false));
-            assert_eq!((rows.len(), Page::of(more, None), held), (0, Page::Stuck, None));
+            assert_eq!((rows.len(), Page::of(more, held, &[]), held), (0, Page::Stuck, None));
         }
         // An older asker's request parses as one that does not honour it.
         let old = r#"{"type":"ch_sync_req","server_id":"srv","channel_id":"ch","since_timestamp":0}"#;
@@ -13874,9 +14137,10 @@ mod w3_ar39 {
         #[derive(serde::Deserialize)]
         #[allow(dead_code)]
         struct OlderAsk { server_id: String, channel_id: String, since_timestamp: i64, #[serde(default)] sender_timestamps: HashMap<String, i64> }
-        let ask = channel_hole_request(&j, "srv", "ch").expect("the late holder's hole");
+        let top = j.channel_hole("srv", "ch").and_then(|h| h.top());
+        let ask = channel_desc_request(&j, "srv", "ch", top, 200, 7);
         let ask = serde_json::to_value(&ask).unwrap();
-        assert!(ask.get("partial_ok").is_some() && ask.get("until").is_some());
+        assert!(ask.get("partial_ok").is_some() && ask.get("until").is_some() && ask.get("ask").is_some());
         assert!(serde_json::from_value::<OlderAsk>(ask).is_ok(), "an older peer cannot read a hole ask");
     }
 
@@ -13894,90 +14158,6 @@ mod w3_ar39 {
         }
         let gap = GapDigest { from: T + 5_000, until: T + 9_000, days: Vec::new() };
         assert_eq!(served(&answer(&a, 0, &past, Some(&gap), true)).2, None, "a digest from where it vouches");
-    }
-
-    /// Only a device that held no row of the channel, and never cleared it, opens a hole:
-    /// one holding anything keeps vouching for all it holds (a member catching up from a
-    /// cleared one included), and gap repair stays the gap digest's job.
-    #[test]
-    fn ar39_only_a_device_holding_nothing_opens_a_hole() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let k = store(tmp.path(), "k.db");
-        post(&k, "alice", "a", T);
-        k.note_held_page("srv", "ch", T + 5_000, true, &[T + 5_000, T + 9_000], false, T + 20_000).unwrap();
-        assert!(k.channel_hole("srv", "ch").is_none(), "a device holding rows opened a hole");
-        assert_eq!(k.channel_held_from("srv", "ch"), None);
-        // Holding nothing: everything below the oldest row the page landed.
-        let joiner = store(tmp.path(), "joiner.db");
-        joiner.note_held_page("srv", "ch", T + 5_000, false, &[T + 7_000, T + 6_000, T + 1_000], false, T + 20_000).unwrap();
-        assert_eq!(joiner.channel_hole("srv", "ch"), Some(ChannelHole { below: T + 6_000, from: 0 }), "the oldest row it landed from where the page vouches");
-        let empty = store(tmp.path(), "empty.db");
-        empty.note_held_page("srv", "ch", i64::MAX, false, &[], false, T + 20_000).unwrap();
-        assert_eq!(empty.channel_hole("srv", "ch").map(|h| h.below), Some(T + 20_000));
-        assert_eq!(empty.channel_held_from("srv", "ch"), Some(i64::MAX), "a device holding nothing new serves as one lacking it");
-        // A cleared device: its floor is its line.
-        let cleared = store(tmp.path(), "cleared.db");
-        post(&cleared, "alice", "x", T);
-        cleared.clear_channel_history(T + 1).unwrap();
-        cleared.note_held_page("srv", "ch", T + 5_000, false, &[T + 5_000], false, T + 20_000).unwrap();
-        assert!(cleared.channel_hole("srv", "ch").is_none(), "a cleared device opened a hole below its floor");
-    }
-
-    /// The ask for a hole names every sender we hold from where the hole starts and stops
-    /// at its top; a full holder's answer ends there, and its next page keeps the bound.
-    #[test]
-    fn ar39_a_hole_is_asked_for_by_itself() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let k = store(tmp.path(), "k.db");
-        k.note_held_page("srv", "ch", T + 500_000, false, &[T + 500_000], false, T + 900_000).unwrap();
-        post(&k, "alice", "a9", T + 500_000);
-        post(&k, "bob", "b9", T + 600_000);
-        let Some(HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, partial_ok, until, .. }) = channel_hole_request(&k, "srv", "ch") else {
-            panic!("a hole ask")
-        };
-        assert_eq!((since_timestamp, gap, partial_ok, until), (-1, None, true, Some(T + 500_000)));
-        assert_eq!(sender_timestamps, marks(&[("alice", 0), ("bob", 0)]));
-        let full = store(tmp.path(), "full.db");
-        for i in 0..=250 {
-            post(&full, "alice", &format!("f{i}"), T + i * 1_000);
-        }
-        post(&full, "alice", "top", T + 600_000);
-        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", since_timestamp, &sender_timestamps, None, true, until, Default::default()).unwrap();
-        let MessageEnvelope::ChannelSyncBatch { messages, has_more, held_from, .. } = env else { panic!("a batch") };
-        assert_eq!((messages.len(), Page::of(has_more, ChannelPageEnd::of(&messages).as_ref()), held_from), (200, Page::Next(T + 199_000), None));
-        let HavenMessage::ChannelSyncRequest { sender_timestamps, until: next_until, since_timestamp, .. } =
-            channel_next_page_request(&k, "srv", "ch", ChannelPageEnd::of(&messages).unwrap(), until)
-        else {
-            panic!("a next page")
-        };
-        assert_eq!(next_until, until, "the next page of a hole ask lost its bound");
-        assert_eq!(since_timestamp, T + 199_000, "a hole's next page jumped to where we vouch");
-        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", since_timestamp, &sender_timestamps, None, true, next_until, Default::default()).unwrap();
-        let (rows, more, _) = served(&env);
-        assert!(rows.iter().all(|ts| *ts < T + 500_000) && rows.last() == Some(&(T + 250_000)), "{rows:?}");
-        assert_eq!(more, None, "the page past the hole's top asked for more");
-    }
-
-    /// An answer to the hole's own ask narrows it only to a row it landed; a catch-up page
-    /// never moves it, and a page vouching for all of it closes it once its rows are in.
-    #[test]
-    fn ar39_an_answer_to_the_hole_narrows_it() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let k = store(tmp.path(), "k.db");
-        k.note_held_page("srv", "ch", T + 500_000, false, &[T + 500_000], false, T + 900_000).unwrap();
-        post(&k, "alice", "a5", T + 500_000);
-        k.note_held_page("srv", "ch", T + 400_000, true, &[T + 450_000, T + 420_000], true, T + 900_000).unwrap();
-        assert_eq!(k.channel_hole("srv", "ch").map(|h| h.below), Some(T + 420_000), "narrowed to the oldest row it landed");
-        k.note_held_page("srv", "ch", T + 100_000, true, &[], true, T + 900_000).unwrap();
-        assert_eq!(k.channel_hole("srv", "ch").map(|h| h.below), Some(T + 420_000), "a page landing nothing narrowed it");
-        k.note_held_page("srv", "ch", T + 100_000, true, &[T + 150_000], false, T + 900_000).unwrap();
-        assert_eq!(k.channel_hole("srv", "ch").map(|h| h.below), Some(T + 420_000), "a catch-up page moved it");
-        k.raise_channel_hole("srv", "ch", T + 420_000).unwrap();
-        assert!(k.channel_hole("srv", "ch").is_none(), "a hole filled to its top is gone");
-        // A page vouching from far ahead of our clock opens no hole past it.
-        let j = store(tmp.path(), "j.db");
-        j.note_held_page("srv", "ch", T + 90 * DAY_MS, false, &[], false, T + 900_000).unwrap();
-        assert_eq!(j.channel_hole("srv", "ch").unwrap().below, T + 900_000 + CLEAR_SKEW_MS);
     }
 
     /// Where a cleared device vouches from counts the rows its clear took by id ahead of
@@ -14004,7 +14184,7 @@ mod w3_ar39 {
         let a = cleared(tmp.path());
         a.scrub_device_secrets().unwrap();
         assert_eq!(a.channel_floor("srv", "ch"), None);
-        assert_eq!(a.channel_hole("srv", "ch"), Some(ChannelHole { below: T + 5_000, from: 0 }), "the copy's hole names its oldest row, never the floor");
+        assert_eq!(a.channel_hole("srv", "ch"), Some(ChannelHole { below: T + 5_000, from: 0, below_mid: None, claimed_by: None, live_from: None }), "the copy's hole names its oldest row, never the floor");
         assert_eq!(a.channel_held_from("srv", "ch"), Some(T + 5_000));
         assert!(a.channel_history_begins_later("srv", "ch"));
         let j = late(tmp.path());
@@ -14016,8 +14196,10 @@ mod w3_ar39 {
         e.clear_channel_history(T + 1).unwrap();
         e.scrub_device_secrets().unwrap();
         assert_eq!(e.channel_hole("srv", "ch").map(|h| h.below), Some(i64::MAX));
-        let Some(HavenMessage::ChannelSyncRequest { until, since_timestamp, .. }) = channel_hole_request(&e, "srv", "ch") else { panic!("a hole ask") };
-        assert_eq!((until, since_timestamp), (None, -1));
+        assert_eq!(e.channel_held_from("srv", "ch"), Some(i64::MAX), "a copy holding nothing past the floor vouches for nothing");
+        let top = e.channel_hole("srv", "ch").and_then(|h| h.top());
+        let HavenMessage::ChannelSyncRequest { until, newest_first, .. } = channel_desc_request(&e, "srv", "ch", top, 100, 1) else { panic!("a tail") };
+        assert_eq!((until, newest_first), (None, true), "its fill starts from the top");
     }
 
     /// `until` ends a full holder's page there, as the last.
@@ -14048,21 +14230,6 @@ mod w3_ar39 {
         };
         assert_eq!(page(&a), page(&j));
         assert_eq!(page(&j), (vec![T + 5_000, T + 6_000], Some(true)));
-    }
-
-    /// A full holder's pages of the hole ask fill it from below as they land, so an ask
-    /// cut short (a dropped socket, a holder's tenure) never asks for the filled part again.
-    #[test]
-    fn ar39_pages_filling_a_hole_keep_their_progress() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let j = store(tmp.path(), "j.db");
-        j.note_held_page("srv", "ch", i64::MAX, false, &[], false, T + 900_000).unwrap();
-        post(&j, "alice", "a9", T + 800_000);
-        j.raise_channel_hole("srv", "ch", T + 200_000).unwrap();
-        let Some(HavenMessage::ChannelSyncRequest { sender_timestamps, until, .. }) = channel_hole_request(&j, "srv", "ch") else { panic!("a hole ask") };
-        assert_eq!((sender_timestamps, until), (marks(&[("alice", T + 200_000)]), Some(T + 900_000)));
-        j.raise_channel_hole("srv", "ch", T + 900_000).unwrap();
-        assert!(j.channel_hole("srv", "ch").is_none(), "a hole filled to its top is gone");
     }
 
     fn count_of(store: &MessageStore, sql: &str) -> i64 {
@@ -14096,19 +14263,20 @@ mod w3_ar39 {
     /// reach `delete_server_state`); a clear drops the holes of the channels it floors, and
     /// a copy of the database keeps none of the counts.
     #[test]
-    fn ar39_holes_and_cleared_counts_go_with_the_server() {
+    fn ar39_holes_stay_with_their_rows_and_cleared_counts_go_with_the_server() {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let a = store(tmp.path(), "a.db");
         let put = |sid: &str, cid: &str, mid: &str, ts: i64| {
             a.insert_channel_message(sid, cid, "alice", mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
         };
         for (sid, cid) in [("srv", "ch"), ("srv", "other"), ("srv2", "ch")] {
-            a.note_held_page(sid, cid, T, false, &[T], false, T + 1_000).unwrap();
+            hole(&a, sid, cid, T, 0);
             put(sid, cid, &format!("{sid}-{cid}"), T);
         }
         assert!(a.channel_hole_open("srv", "ch"), "precondition: holes");
         a.delete_server_state("srv").unwrap();
-        assert!(!a.channel_hole_open("srv", "ch") && !a.channel_hole_open("srv", "other"), "a server's holes outlived it");
+        // The rows stay with a leave, so their holes stay too (a rejoin vouches only from them).
+        assert!(a.channel_hole_open("srv", "ch") && a.channel_hole_open("srv", "other"), "a leave dropped holes and kept their rows");
         assert!(a.channel_hole_open("srv2", "ch"));
         a.clear_history_in(Some("srv2"), &[], T + 2_000).unwrap();
         assert!(!a.channel_hole_open("srv2", "ch"), "a clear kept a hole below its floor");
@@ -14728,7 +14896,7 @@ mod t6_history_coverage {
         );
 
         let late = store(tmp.path(), "late.db");
-        late.note_held_page("srv", "ch", T + 5_000, false, &[T + 7_000, T + 6_000], false, T + 20_000).unwrap();
+        late.open_top_holes("srv", &["ch".into()], T + 5_000, T + 5_000).unwrap();
         post(&late, "ch", "m6", T + 6_000);
         post(&late, "ch", "m7", T + 7_000);
         assert_eq!(
@@ -14756,3 +14924,271 @@ mod t6_history_coverage {
         assert!(holes.channel_history_coverage("srv", "ch").is_err(), "an unreadable mark gave a reason");
     }
 }
+
+// e15-t2: holes taken from the top, start claims and what a device knows it holds.
+#[cfg(test)]
+mod t2_storage {
+    use super::*;
+    use crate::node::sync_handler::{answer_request, channel_desc_request};
+    use crate::node::types::MessageEnvelope;
+
+    const T: i64 = 1_700_000_000_000;
+
+    fn open() -> MessageStore {
+        MessageStore::open(":memory:", &"ab".repeat(32)).expect("open in-memory store")
+    }
+
+    fn post(s: &MessageStore, mid: &str, ts: i64) {
+        s.insert_channel_message("srv", "ch", "alice", "x", false, ts, None, None, Some(mid), None, None, None, None, RowV4::NONE).unwrap();
+    }
+
+    fn eager(s: &MessageStore, join: i64) -> Vec<String> {
+        s.open_top_holes("srv", &["ch".to_string()], join, join).unwrap()
+    }
+
+    /// F1: what an empty ascending ask's page counts (`total`, and whether more follows)
+    /// reads only the time index once it carries the message id, as every device's does
+    /// after its first start; the timestamp-only form reads every row.
+    #[test]
+    fn the_served_count_reads_only_the_time_index() {
+        let s = open();
+        post(&s, "m1", T);
+        let plan = |s: &MessageStore| -> String {
+            let mut stmt = s.conn.prepare(&format!("EXPLAIN QUERY PLAN {}", served_count_since_sql())).unwrap();
+            stmt.query_map(params!["srv", "ch", 0], |r| r.get::<_, String>(3)).unwrap().map(|r| r.unwrap()).collect::<Vec<_>>().join(" | ")
+        };
+        assert!(!plan(&s).contains("COVERING INDEX"), "precondition: open() makes the timestamp-only form: {}", plan(&s));
+        assert!(s.upgrade_time_index_for_test());
+        assert!(plan(&s).contains("USING COVERING INDEX idx_channel_msgs"), "the served count reads rows: {}", plan(&s));
+        assert_eq!(s.count_channel_messages_since("srv", "ch", 0).unwrap(), 1);
+    }
+
+    fn top(s: &MessageStore) -> Option<(i64, Option<String>)> {
+        s.channel_hole("srv", "ch").map(|h| (h.below, h.below_mid))
+    }
+
+    fn known(s: &MessageStore) -> bool {
+        s.channel_start_confirmed("srv", "ch")
+    }
+
+    fn confirm(s: &MessageStore) {
+        s.confirm_channel_start("srv", "ch", &["m2".into(), "m1".into()], Some((T, "a")), T).unwrap();
+        assert!(known(s), "precondition: a known row");
+    }
+
+    #[test]
+    fn an_eager_hole_vouches_from_its_oldest_held_row() {
+        let s = open();
+        assert_eq!(eager(&s, T), vec!["ch".to_string()]);
+        assert!(s.channel_hole("srv", "ch").unwrap().eager());
+        assert_eq!(s.channel_held_from("srv", "ch"), Some(i64::MAX), "an eager hole holding nothing vouches for nothing");
+        post(&s, "live2", T + 20);
+        post(&s, "live1", T + 10);
+        assert_eq!(s.channel_held_from("srv", "ch"), Some(T + 10), "a joiner serves every live row it holds");
+        assert!(s.channel_history_begins_later("srv", "ch"));
+    }
+
+    #[test]
+    fn a_backdated_row_below_live_from_vouches_nothing() {
+        let s = open();
+        eager(&s, T);
+        post(&s, "backdated", T - 5);
+        assert_eq!(s.channel_held_from("srv", "ch"), Some(i64::MAX), "a backdated live post moved X below rows we never had");
+        post(&s, "live", T + 10);
+        assert_eq!(s.channel_held_from("srv", "ch"), Some(T + 10));
+    }
+
+    #[test]
+    fn open_top_holes_skips_floors_holes_and_older_rows() {
+        let s = open();
+        post(&s, "old", T - 1);
+        assert!(eager(&s, T).is_empty(), "a device holding older rows got a hole");
+        let fresh = open();
+        post(&fresh, "live", T + 1);
+        assert_eq!(eager(&fresh, T), vec!["ch".to_string()], "a live row first kept the hole shut");
+        assert!(eager(&fresh, T).is_empty(), "a second hole over the first");
+        let cleared = open();
+        post(&cleared, "c", T - 100);
+        cleared.clear_channel_history(T + 5).unwrap();
+        assert!(eager(&cleared, T + 10).is_empty() && cleared.channel_hole("srv", "ch").is_none(), "a cleared channel got a hole");
+    }
+
+    #[test]
+    fn note_top_page_lowers_never_raises_and_only_on_a_contiguous_chain() {
+        let s = open();
+        eager(&s, T);
+        assert!(s.note_top_page("srv", "ch", false, false, Some((T - 50, "b"))).unwrap().unwrap().eager(), "a non-contiguous page moved the hole");
+        s.note_top_page("srv", "ch", true, false, Some((T - 50, "b"))).unwrap();
+        assert_eq!(top(&s), Some((T - 50, Some("b".into()))));
+        s.note_top_page("srv", "ch", true, false, Some((T - 10, "z"))).unwrap();
+        assert_eq!(top(&s), Some((T - 50, Some("b".into()))), "a page raised the hole");
+        s.note_top_page("srv", "ch", true, false, Some((T - 50, "a"))).unwrap();
+        assert_eq!(top(&s), Some((T - 50, Some("a".into()))), "the composite top went down inside its millisecond");
+        s.note_top_page("srv", "ch", true, false, None).unwrap();
+        assert_eq!(top(&s), Some((T - 50, Some("a".into()))), "a page landing nothing moved the hole");
+    }
+
+    #[test]
+    fn composite_top_vouches_from_the_next_millisecond() {
+        let s = open();
+        eager(&s, T);
+        post(&s, "a", T - 50);
+        post(&s, "b", T - 49);
+        s.note_top_page("srv", "ch", true, false, Some((T - 50, "a"))).unwrap();
+        assert_eq!(s.channel_held_from("srv", "ch"), Some(T - 49), "rows of the top's millisecond below its id may be missing");
+        // An old hole without an id lacks rows strictly below `below`.
+        let legacy = open();
+        legacy.conn.execute("INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES ('srv', 'ch', ?1, 0)", params![T - 50]).unwrap();
+        post(&legacy, "a", T - 50);
+        assert_eq!(legacy.channel_held_from("srv", "ch"), Some(T - 50));
+    }
+
+    #[test]
+    fn a_tail_sent_holding_nothing_opens_the_hole_at_its_landed_bottom() {
+        let s = open();
+        assert!(s.note_top_page("srv", "ch", true, false, Some((T, "b"))).unwrap().is_none(), "a device holding rows got a hole from a page");
+        let hole = s.note_top_page("srv", "ch", true, true, Some((T, "b"))).unwrap().expect("a hole at the bottom");
+        assert_eq!((hole.below, hole.below_mid.as_deref(), hole.from), (T, Some("b"), i64::MIN));
+    }
+
+    #[test]
+    fn an_empty_start_opens_nothing() {
+        let s = open();
+        assert!(s.note_top_page("srv", "ch", true, true, None).unwrap().is_none());
+        assert!(!s.channel_hole_open("srv", "ch"));
+    }
+
+    #[test]
+    fn a_claimed_hole_keeps_serving_and_says_held_from() {
+        let s = open();
+        eager(&s, T);
+        post(&s, "a", T - 50);
+        post(&s, "b", T + 10);
+        s.note_top_page("srv", "ch", true, false, Some((T - 50, "a"))).unwrap();
+        s.claim_channel_hole("srv", "ch", "m1", T).unwrap();
+        assert_eq!(s.channel_hole("srv", "ch").unwrap().claimed_by.as_deref(), Some("m1"));
+        let MessageEnvelope::ChannelSyncBatch { messages, held_from, has_more, .. } = answer_request(&s, &channel_desc_request(&s, "srv", "ch", None, 100, 1)) else { panic!("a page") };
+        assert_eq!(held_from, Some(T + 10), "a claimed device answered as a whole holder");
+        assert!(!messages.is_empty() && has_more != Some(true));
+        s.unclaim_channel_hole("srv", "ch").unwrap();
+        assert!(s.channel_hole("srv", "ch").unwrap().claimed_by.is_none());
+    }
+
+    #[test]
+    fn a_confirmed_start_closes_the_hole_and_keeps_a_known_row() {
+        let s = open();
+        eager(&s, T);
+        s.confirm_channel_start("srv", "ch", &["m2".into(), "m1".into(), "m1".into()], None, T).unwrap();
+        assert!(known(&s) && !s.channel_hole_open("srv", "ch"));
+        let witnesses: String = s.conn.query_row("SELECT witnesses FROM channel_history_known", [], |r| r.get(0)).unwrap();
+        assert_eq!(witnesses, "m1,m2");
+        // A cleared channel keeps its floor as its line and no record.
+        let cleared = open();
+        post(&cleared, "c", T - 100);
+        cleared.clear_channel_history(T).unwrap();
+        cleared.confirm_channel_start("srv", "ch", &["m1".into(), "m2".into()], None, T).unwrap();
+        assert!(!known(&cleared));
+    }
+
+    #[test]
+    fn a_new_hole_forgets_the_known_row() {
+        let s = open();
+        confirm(&s);
+        eager(&s, T);
+        assert!(!known(&s), "an eager hole kept the record");
+        let t = open();
+        confirm(&t);
+        t.note_top_page("srv", "ch", true, true, Some((T, "b"))).unwrap();
+        assert!(!known(&t), "a tail's hole kept the record");
+        let u = open();
+        confirm(&u);
+        u.claim_hole_at("srv", "ch", (T, "b"), "m1", T).unwrap();
+        assert!(!known(&u), "an old app's walk kept the record");
+    }
+
+    #[test]
+    fn a_clear_forgets_the_known_row() {
+        let s = open();
+        post(&s, "a", T - 100);
+        confirm(&s);
+        s.clear_channel_history(T).unwrap();
+        assert!(!known(&s));
+    }
+
+    #[test]
+    fn server_delete_forgets_the_known_row() {
+        let s = open();
+        confirm(&s);
+        s.delete_server_state("srv").unwrap();
+        assert!(!known(&s));
+    }
+
+    /// A late joiner's hole outlives a leave with its rows: back in, it still vouches only
+    /// from where its history here begins, and a rejoin opens no second hole over it.
+    #[test]
+    fn a_late_joiner_who_leaves_and_rejoins_still_vouches_only_from_its_start() {
+        let s = open();
+        eager(&s, T);
+        post(&s, "a", T - 50);
+        post(&s, "b", T - 40);
+        s.note_top_page("srv", "ch", true, false, Some((T - 50, "a"))).unwrap();
+        let before = s.channel_held_from("srv", "ch");
+        assert_eq!(before, Some(T - 40));
+        s.delete_server_state("srv").unwrap();
+        assert!(s.channel_hole("srv", "ch").is_some_and(|h| h.below == T - 50), "a leave dropped the hole and kept the rows");
+        assert!(eager(&s, T + 1_000).is_empty(), "a rejoin opened a second hole");
+        assert_eq!(s.channel_held_from("srv", "ch"), before, "a rejoiner vouches as a full holder");
+        assert!(s.channel_history_begins_later("srv", "ch"));
+    }
+
+    #[test]
+    fn scrub_device_secrets_drops_known_rows() {
+        let s = open();
+        confirm(&s);
+        s.scrub_device_secrets().unwrap();
+        assert!(!known(&s), "a copy says it holds a channel whole");
+        let r = open();
+        confirm(&r);
+        r.forget_every_channel_known().unwrap();
+        assert!(!known(&r));
+    }
+
+    /// N1: an old hole's fill asks only down to its stretch floor (the last page of that
+    /// stretch closes it, `receive_channel_page`).
+    #[test]
+    fn legacy_hole_with_all_from_stops_at_its_floor() {
+        let s = open();
+        s.conn.execute("INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES ('srv', 'ch', ?1, ?2)", params![T, T - 100]).unwrap();
+        let crate::node::types::HavenMessage::ChannelSyncRequest { since_timestamp, .. } = channel_desc_request(&s, "srv", "ch", Some((T, None)), 100, 1) else { panic!() };
+        assert_eq!(since_timestamp, T - 101);
+        s.note_top_page("srv", "ch", true, false, Some((T - 100, "a"))).unwrap();
+        assert!(s.channel_hole_open("srv", "ch"), "rows of the floor's millisecond below the cursor may be missing");
+        assert!(s.channel_hole("srv", "ch").is_some_and(|h| h.from == T - 100 && !h.eager()));
+    }
+
+    #[test]
+    fn hole_columns_migration_keeps_old_rows() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("old.db");
+        let key = "ab".repeat(32);
+        {
+            let s = MessageStore::open(path.to_str().unwrap(), &key).unwrap();
+            s.conn
+                .execute_batch(
+                    "DROP TABLE channel_sync_holes; DROP TABLE channel_history_known;
+                     CREATE TABLE channel_sync_holes (server_id TEXT NOT NULL, channel_id TEXT NOT NULL, below INTEGER NOT NULL, all_from INTEGER, PRIMARY KEY (server_id, channel_id));",
+                )
+                .unwrap();
+            s.conn.execute("INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES ('srv', 'ch', ?1, 0)", params![T]).unwrap();
+            post(&s, "a", T);
+            // The schema runs once per path per process: run it as an upgrade would.
+            MessageStore::init_schema(&s.conn).expect("the schema over a pre-T2 database");
+        }
+        let s = MessageStore::open(path.to_str().unwrap(), &key).unwrap();
+        let hole = s.channel_hole("srv", "ch").expect("the old hole survives");
+        assert_eq!((hole.below, hole.from, hole.below_mid, hole.claimed_by), (T, 0, None, None));
+        assert_eq!(s.channel_held_from("srv", "ch"), Some(T), "an old hole vouches as before");
+        assert!(!known(&s));
+    }
+}
+

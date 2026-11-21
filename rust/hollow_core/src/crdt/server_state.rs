@@ -4158,7 +4158,7 @@ mod tests {
     #[test]
     fn authz_channel_backfill_only_from_a_member_who_can_read_it() {
         let _g = crate::node::resolver::test_lock();
-        let allowed = crate::node::crypto_handler::channel_backfill_allowed_from;
+        let allowed = crate::node::sync_handler::page_sender_allowed;
         let mut s = label_gate_fixture();
         assert!(allowed(Some(&s), "member", "ch"));
         assert!(!allowed(Some(&s), "stranger", "ch"));

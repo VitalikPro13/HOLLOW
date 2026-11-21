@@ -709,7 +709,12 @@ class ChannelChatNotifier
   /// only after something re-arms it (a reset, a trim of the oldest rows, a sync merge).
   /// Local paging sends nothing; the hole fill (T2) and the peek (T5) start here.
   void onLocalHistoryTop(String serverId, String channelId,
-      {required int? oldestTs, required String? oldestMid}) {}
+      {required int? oldestTs, required String? oldestMid}) {
+    // The node asks the page below its hole now, once per hole page (it dedups).
+    network_api
+        .requestOlderChannelHistory(serverId: serverId, channelId: channelId)
+        .catchError((_) {});
+  }
 
   /// Reads the page of this device's rows just newer than the newest one in memory and
   /// appends it (scrolling back down after [trim] let the newest rows go). A short page

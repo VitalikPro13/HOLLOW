@@ -1024,7 +1024,11 @@ class EventStreamNotifier extends Notifier<bool> {
                 : ServerSyncStatus.failed);
 
       case NetworkEvent_MessageSyncProgress(
-            :final serverId, :final channelId, :final receivedCount, :final totalCount):
+            :final serverId,
+            :final channelId,
+            :final receivedCount,
+            :final totalCount,
+            :final older):
         debugPrint(
             '[HOLLOW] Sync progress: $receivedCount/$totalCount for $channelId in $serverId');
         // Reset sync timeout — progress is happening.
@@ -1040,7 +1044,8 @@ class EventStreamNotifier extends Notifier<bool> {
           _syncTimeouts.remove(serverId);
         });
         ref.read(syncProgressProvider.notifier).updateProgress(
-            serverId, receivedCount, totalCount);
+            serverId, receivedCount, totalCount,
+            olderChannel: older ? channelId : null);
 
       case NetworkEvent_RoleChanged(:final serverId, :final peerId, :final newRole):
         debugPrint('[HOLLOW] Role changed: $peerId is now $newRole in $serverId');
