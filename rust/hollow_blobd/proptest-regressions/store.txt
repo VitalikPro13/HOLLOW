@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4e834837083ed09093025549e87b46822b103e43c2af0597a7fdb218aa5a4035 # shrinks to sizes = [1, 1, 3, 30, 1, 104, 349, 3], quota = 349, commits = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true, false, false, false, true, true, true, false, true, true, true, false, false, false, true, true, false, false, true, true, true, false, false, true, false, true, false, false, true, true]
+cc 050fa71c1554365982d63cbcf73d5a077368af1aec47521960fbf780a9689226 # shrinks to blobs = [(0, 0, Some(0)), (0, 0, None)]
