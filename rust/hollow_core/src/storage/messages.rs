@@ -573,6 +573,49 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// A hidden message's files keep no blob ref and no placement job.
+fn drop_blobs_of_message(conn: &Connection, message_id: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM blob_placements WHERE file_id IN (SELECT file_id FROM files WHERE message_id = ?1)",
+        params![message_id],
+    )
+    .map_err(|e| format!("Failed to drop placements: {e}"))?;
+    conn.execute("UPDATE files SET blob_json = NULL WHERE message_id = ?1", params![message_id])
+        .map(|_| ())
+        .map_err(|e| format!("Failed to drop blob refs: {e}"))
+}
+
+/// [`drop_blobs_of_message`] once the hide itself landed: a failure is logged, never returned,
+/// so the caller still announces the deletion (a ref left behind binds nothing, as
+/// `bound_blob` needs the row not hidden).
+fn drop_blobs_after_hide(conn: &Connection, message_id: &str) {
+    if let Err(e) = drop_blobs_of_message(conn, message_id) {
+        crate::hollow_log!("[HOLLOW-STORAGE] {e} for a hidden message; its ref binds nothing");
+    }
+}
+
+/// What [`MessageStore::set_file_blob`] binds.
+pub(crate) struct BlobBind<'a> {
+    pub fid: &'a str,
+    pub json: &'a str,
+    pub size: u64,
+    pub mid: &'a str,
+    /// The card's owner as stored (the master the committed id names).
+    pub author: &'a str,
+    pub pin: &'a str,
+    pub local_master: &'a str,
+    /// The supplier is a counted device of `author` (the no-row branch needs it).
+    pub from_author: bool,
+}
+
+/// A held blob ref and what it must bind to.
+pub(crate) struct BlobCandidate {
+    pub json: String,
+    pub size: u64,
+    pub mid: String,
+    pub author: String,
+}
+
 /// Run `body` in one `BEGIN IMMEDIATE` transaction: committed whole, or rolled back
 /// whole on any error.
 fn in_write_tx<T>(conn: &Connection, body: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
@@ -1733,6 +1776,23 @@ impl MessageStore {
         migrate(conn, "ALTER TABLE message_deletions ADD COLUMN dev TEXT;");
         migrate(conn, "ALTER TABLE message_reactions ADD COLUMN dev TEXT;");
         migrate(conn, "ALTER TABLE files ADD COLUMN meta_dev TEXT;");
+        // Storage-node blob ref (track S5). Read only by `blob_candidate`, written only by
+        // `set_file_blob` / `set_own_file_blob`; never in FILE_COLS, so no card load carries a key.
+        migrate(conn, "ALTER TABLE files ADD COLUMN blob_json TEXT;");
+        migrate(conn, "ALTER TABLE files ADD COLUMN blob_dead INTEGER;");
+        // 1 = an over-limit DM card that landed only because a ref named it (`node_only`). NULL on
+        // every older row: a card that never saw a ref keeps its peer pulls.
+        migrate(conn, "ALTER TABLE files ADD COLUMN node_only INTEGER;");
+        ddl(conn, "blob_placements table",
+            "CREATE TABLE IF NOT EXISTS blob_placements (
+                file_id   TEXT PRIMARY KEY,
+                node_id   TEXT NOT NULL,
+                idx       BLOB NOT NULL,
+                state     TEXT NOT NULL,
+                tries     INTEGER NOT NULL DEFAULT 0,
+                next_at   INTEGER,
+                placed_at INTEGER
+            )")?;
 
         // updated_at tracks the last edit or delete, so sync queries catch changes to old
         // messages they would otherwise miss.
@@ -5039,13 +5099,29 @@ impl MessageStore {
     /// Delete DM messages older than `before_timestamp` for a specific peer.
     /// Returns the number of deleted rows.
     pub fn prune_dm_messages_before(&self, peer_id: &str, before_timestamp: i64) -> Result<u32, String> {
-        let deleted = self.conn
-            .execute(
-                "DELETE FROM messages WHERE peer_id = ?1 AND timestamp < ?2",
+        in_write_tx(&self.conn, |conn| {
+            // A ref dies with the row that pinned it, for good: with the row gone, the no-row
+            // branch of `set_file_blob` would otherwise take a replayed author header's key back.
+            conn.execute(
+                "DELETE FROM blob_placements WHERE file_id IN (SELECT f.file_id FROM files f JOIN messages m
+                    ON m.message_id = f.message_id WHERE f.context_type = 'dm' AND m.peer_id = ?1 AND m.timestamp < ?2)",
                 params![peer_id, before_timestamp],
             )
-            .map_err(|e| format!("Failed to prune DM messages: {e}"))?;
-        Ok(deleted as u32)
+            .map_err(|e| format!("Failed to drop pruned placements: {e}"))?;
+            conn.execute(
+                "UPDATE files SET blob_json = NULL, blob_dead = 1 WHERE context_type = 'dm' AND message_id IN
+                    (SELECT message_id FROM messages WHERE peer_id = ?1 AND timestamp < ?2)",
+                params![peer_id, before_timestamp],
+            )
+            .map_err(|e| format!("Failed to drop pruned blob refs: {e}"))?;
+            let deleted = conn
+                .execute(
+                    "DELETE FROM messages WHERE peer_id = ?1 AND timestamp < ?2",
+                    params![peer_id, before_timestamp],
+                )
+                .map_err(|e| format!("Failed to prune DM messages: {e}"))?;
+            Ok(deleted as u32)
+        })
     }
 
     /// Delete channel messages in a time range for a server, so retention is
@@ -7084,6 +7160,8 @@ impl MessageStore {
             )
             .map_err(|e| format!("Failed to insert deletion record: {e}"))?;
 
+        // Not a transaction of its own: sync ingest may already hold one. A ref outliving its
+        // hide for a moment binds nothing (bound_blob needs the row not hidden).
         let rows = self
             .conn
             .execute(
@@ -7091,6 +7169,7 @@ impl MessageStore {
                 params![deleted_at, message_id],
             )
             .map_err(|e| format!("Failed to hide {table} row: {e}"))?;
+        drop_blobs_after_hide(&self.conn, message_id);
 
         Ok(rows > 0)
     }
@@ -7114,6 +7193,7 @@ impl MessageStore {
                 params![hidden_at, message_id],
             )
             .map_err(|e| format!("Failed to set {table} hidden_at: {e}"))?;
+        drop_blobs_after_hide(&self.conn, message_id);
         Ok(())
     }
 
@@ -9513,6 +9593,114 @@ impl MessageStore {
             )
             .map_err(|e| format!("Failed to set share ref: {e}"))?;
         Ok(())
+    }
+
+    /// Keep a received blob ref, in ONE statement (the app and the push fetch share the DB):
+    /// only for the DM card of `fid` whose committed mid, author and size it names, never over
+    /// a held or dead ref or an expired file, and only when the author's own v4 row for that mid
+    /// (not hidden) pins exactly this ref, or, before any row exists, when the author supplies it.
+    pub(crate) fn set_file_blob(&self, b: &BlobBind<'_>) -> Result<bool, String> {
+        let n = self.conn.execute(
+            "UPDATE files SET blob_json = ?1
+              WHERE file_id = ?2 AND context_type = 'dm'
+                AND blob_json IS NULL AND blob_dead IS NULL AND expired_at IS NULL
+                AND size_bytes = ?3 AND message_id = ?4 AND sender_id = ?5
+                AND (EXISTS (SELECT 1 FROM messages m
+                              WHERE m.message_id = ?4 AND m.blob_pin = ?6 AND m.hidden_at IS NULL
+                                AND ((m.is_mine = 1 AND ?5 = ?7) OR (m.is_mine = 0 AND m.peer_id = ?5)))
+                     OR (?8 = 1 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ?4)))",
+            params![b.json, b.fid, b.size as i64, b.mid, b.author, b.pin, b.local_master, b.from_author as i64],
+        ).map_err(|e| format!("Failed to set blob ref: {e}"))?;
+        Ok(n > 0)
+    }
+
+    /// Our own sent file's ref and its placement job, in ONE transaction, before the DM row is
+    /// written: a crash after it leaves a ref no row pins, which binds nothing.
+    pub(crate) fn set_own_file_blob(&self, fid: &str, json: &str, node_id: &str, idx: &[u8]) -> Result<bool, String> {
+        in_write_tx(&self.conn, |conn| {
+            let n = conn.execute(
+                "UPDATE files SET blob_json = ?2 WHERE file_id = ?1 AND context_type = 'dm'
+                   AND blob_json IS NULL AND blob_dead IS NULL",
+                params![fid, json],
+            ).map_err(|e| e.to_string())?;
+            if n > 0 {
+                conn.execute(
+                    "INSERT OR REPLACE INTO blob_placements (file_id, node_id, idx, state) VALUES (?1, ?2, ?3, 'queued')",
+                    params![fid, node_id, idx],
+                ).map_err(|e| e.to_string())?;
+            }
+            Ok(n > 0)
+        })
+    }
+
+    /// The held ref of `fid` with what it must bind to, unless it is dead or the file expired.
+    pub(crate) fn blob_candidate(&self, fid: &str) -> Option<BlobCandidate> {
+        self.conn.query_row(
+            "SELECT blob_json, size_bytes, message_id, sender_id FROM files
+              WHERE file_id = ?1 AND context_type = 'dm' AND blob_json IS NOT NULL
+                AND blob_dead IS NULL AND expired_at IS NULL AND message_id IS NOT NULL",
+            params![fid],
+            |r| Ok(BlobCandidate { json: r.get(0)?, size: r.get::<_, i64>(1)? as u64, mid: r.get(2)?, author: r.get(3)? }),
+        ).ok()
+    }
+
+    /// Whether `author`'s own DM row `mid` (not hidden) pins `pin`.
+    pub(crate) fn dm_row_pins(&self, mid: &str, author: &str, local_master: &str, pin: &str) -> bool {
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages m
+                WHERE m.message_id = ?1 AND m.blob_pin = ?2 AND m.hidden_at IS NULL
+                  AND ((m.is_mine = 1 AND ?3 = ?4) OR (m.is_mine = 0 AND m.peer_id = ?3)))",
+            params![mid, pin, author, local_master],
+            |r| r.get::<_, bool>(0),
+        ).unwrap_or(false)
+    }
+
+    /// A ref failed as its author's fault: it and its placement go, and none binds again.
+    pub(crate) fn kill_file_blob(&self, fid: &str) -> Result<(), String> {
+        in_write_tx(&self.conn, |conn| {
+            conn.execute("UPDATE files SET blob_json = NULL, blob_dead = 1 WHERE file_id = ?1", params![fid])
+                .map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM blob_placements WHERE file_id = ?1", params![fid]).map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Record that `fid`'s card is node-only: a DM card over `limit` with no Share.
+    pub(crate) fn mark_file_node_only(&self, fid: &str, limit: u64) -> Result<bool, String> {
+        self.conn.execute(
+            "UPDATE files SET node_only = 1 WHERE file_id = ?1 AND context_type = 'dm'
+               AND share_ref_json IS NULL AND size_bytes > ?2",
+            params![fid, limit as i64],
+        ).map(|n| n > 0).map_err(|e| format!("Failed to mark a node-only card: {e}"))
+    }
+
+    /// Whether `fid`'s card was marked node-only and still is one (a DM card over `limit`, no Share).
+    pub(crate) fn file_node_only(&self, fid: &str, limit: u64) -> bool {
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM files WHERE file_id = ?1 AND node_only = 1 AND context_type = 'dm'
+                AND share_ref_json IS NULL AND size_bytes > ?2)",
+            params![fid, limit as i64],
+            |r| r.get::<_, bool>(0),
+        ).unwrap_or(false)
+    }
+
+    /// Our placement job for `fid`: (node id, index bytes, state).
+    pub(crate) fn blob_placement(&self, fid: &str) -> Option<(String, Vec<u8>, String)> {
+        self.conn.query_row(
+            "SELECT node_id, idx, state FROM blob_placements WHERE file_id = ?1",
+            params![fid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).ok()
+    }
+
+    /// Record a placement outcome; a job a hide removed stays removed.
+    pub(crate) fn blob_placed(&self, fid: &str, state: &str, now_ms: i64) -> Result<(), String> {
+        self.conn.execute(
+            "UPDATE blob_placements SET state = ?2, tries = tries + 1,
+                    placed_at = CASE WHEN ?2 = 'placed' THEN ?3 ELSE placed_at END
+              WHERE file_id = ?1",
+            params![fid, state, now_ms],
+        ).map(|_| ()).map_err(|e| format!("Failed to record placement: {e}"))
     }
 
     /// Mark a file as fully received.

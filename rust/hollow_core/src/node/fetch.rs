@@ -1210,6 +1210,28 @@ fn try_decrypt_dm(
                         &convo, local_master, mid, lp, ts, sig, pk, sealed_at, db_path, db_passphrase,
                     )
                 }
+                // A DM header with a blob ref: a card the fetch landed (an offline image) binds
+                // its ref here through the live gate, against the sealed sender device; a header
+                // it did not land is kept for the app, whose live arm lands and binds it
+                // (HOL-SEC-244 replay). A shown or refused header is never kept: its inline
+                // bytes would fill the sender's share of the DM budget.
+                Ok(MessageEnvelope::FileHeader { inner }) if inner.sid.is_none() && inner.blob.is_some() => 'blob: {
+                    let passes = crate::storage::MessageStore::lease(db_path, db_passphrase)
+                        .is_ok_and(|store| !file_header_refused_in_fetch(&convo, &inner, &store));
+                    if !passes {
+                        break 'blob None;
+                    }
+                    let (fid, size, blob) = (inner.fid.clone(), inner.size, inner.blob.clone());
+                    let shown = handle_file_header(&convo, local_master, *inner, db_path, db_passphrase);
+                    let landed = crate::storage::MessageStore::lease(db_path, db_passphrase)
+                        .ok()
+                        .filter(|store| store.get_file_metadata(&fid).ok().flatten().is_some());
+                    let Some(store) = landed else {
+                        return (shown, Keep::Opened { body, plaintext }, new_session);
+                    };
+                    crate::node::blob_ref::ingest_header(&store, local_master, from, &fid, None, size, &blob, true);
+                    shown
+                }
                 Ok(MessageEnvelope::FileHeader { inner }) => {
                     handle_file_header(&convo, local_master, *inner, db_path, db_passphrase)
                 }
@@ -1605,6 +1627,32 @@ fn handle_edit_message(
     })
 }
 
+/// The live header gate: a DM header only, within the size limit, from the owner of any card we
+/// already hold and as its file id commits. Logs why when it refuses.
+fn file_header_refused_in_fetch(convo: &str, p: &FileHeaderPayload, store: &crate::storage::MessageStore) -> bool {
+    if p.sid.is_some() {
+        return true;
+    }
+    if let Some(reason) = crate::node::file_handler::header_size_refused(
+        &std::collections::HashMap::new(), None, p.size, p.share_ref.is_some(),
+        crate::node::blob_ref::node_backed(&p.blob, p.sid.as_deref(), p.size),
+        p.inline_bytes.as_ref().map_or(0, String::len),
+    ) {
+        hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {} from {convo} in fetch (size {}): {reason}", p.fid, p.size);
+        return true;
+    }
+    if let Some(reason) = crate::node::file_handler::file_header_refused(
+        store, &std::collections::HashMap::new(), &p.fid, None, None, convo, false,
+    ).or_else(|| crate::node::file_commit::header_claim_refused(
+        &p.fid, p.author.as_deref(), p.mid.as_deref(), p.size, p.sha256.as_deref(),
+        &p.name, &p.ext, p.vthumb.as_ref(), convo, false,
+    )) {
+        hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {} from {convo} in fetch: {reason}", p.fid);
+        return true;
+    }
+    false
+}
+
 /// Handle a decrypted FileHeader envelope. An offline image DM inlines its
 /// AES-encrypted bytes here, so decrypting and writing them with COMPLETE
 /// metadata is what makes the message render as a real image with no live
@@ -1617,30 +1665,9 @@ fn handle_file_header(
     db_path: &str,
     db_passphrase: &str,
 ) -> Option<FetchedDm> {
-    // The live header gate: a DM header only, from the owner of any card we already
-    // hold, and never for bytes already on disk.
-    if p.sid.is_some() {
-        return None;
-    }
-    if let Some(reason) = crate::node::file_handler::header_size_refused(
-        &std::collections::HashMap::new(), None, p.size, p.share_ref.is_some(),
-        p.inline_bytes.as_ref().map_or(0, String::len),
-    ) {
-        hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {} from {convo} in fetch (size {}): {reason}", p.fid, p.size);
-        return None;
-    }
     {
         let store = crate::storage::MessageStore::open(db_path, db_passphrase).ok()?;
-        if let Some(reason) = crate::node::file_handler::file_header_refused(
-            &store, &std::collections::HashMap::new(), &p.fid, None, None, convo, false,
-        ).or_else(|| crate::node::file_commit::header_claim_refused(
-            &p.fid, p.author.as_deref(), p.mid.as_deref(), p.size, p.sha256.as_deref(),
-            &p.name, &p.ext, p.vthumb.as_ref(), convo, false,
-        )) {
-            hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {} from {convo} in fetch: {reason}", p.fid);
-            return None;
-        }
-        if crate::node::file_handler::file_bytes_on_disk(&store, &p.fid) {
+        if file_header_refused_in_fetch(convo, &p, &store) || crate::node::file_handler::file_bytes_on_disk(&store, &p.fid) {
             return None;
         }
     }
@@ -2281,6 +2308,103 @@ mod tests {
         assert!(matches!(push.read(&typing), (None, Keep::No)), "a live-only envelope is never kept");
         let dm = push.dm("s244-dm", None);
         assert!(matches!(push.read(&dm), (Some(_), Keep::No)), "a DM the fetch shows is not kept again");
+    }
+
+    /// Review S5: a friend's blob-backed photo posts the fetch already showed (card and
+    /// inline bytes landed) are not kept for the app, so they never fill that friend's share
+    /// of the DM budget and evict its earlier kept deletion.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn s5rev_a_friends_photo_posts_never_evict_its_kept_deletion() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = b3_push();
+        let b1 = push.b1.clone();
+        let room = "s5rev-dm-room";
+        let olm_frame = |push: &mut B3Push, env: &MessageEnvelope| -> HavenMessage {
+            let json = serde_json::to_string(env).unwrap();
+            let (mt, ct) = push.b1_olm.encrypt(&push.a_dev, json.as_bytes()).unwrap();
+            crate::node::crypto_handler::encrypted_frame(&push.b1_olm, mt, &ct)
+        };
+        let deletion = MessageEnvelope::DeleteMessage { mid: "s5rev-old".into(), ts: 5, sig: None, pk: None, sid: None, cid: None, dev: None };
+        let msg = olm_frame(&mut push, &deletion);
+        let kept_deletion = sec244_feed(&mut push, room, None, &b1, &msg);
+        assert_eq!(push.store().fetch_kept_for(room, crate::node::frame_auth::now_ms()).unwrap().len(), 1, "premise: the deletion is kept");
+        let (_, sealed) = crate::node::blob_send::seal_for_send(b"x", true);
+        let node = crate::node::node_offer::NodeAddr { key: "cd".repeat(32), endpoint: "https://n.example".into() };
+        let r = crate::node::blob_send::blob_ref_for(&sealed.unwrap(), &node).unwrap();
+        let b = push.bm.peer_id();
+        for i in 0..9u32 {
+            let plain = vec![i as u8; 300_000];
+            let (mid, sha) = (format!("s5rev-img-{i}"), crate::node::file_commit::sha256_hex(&plain));
+            let fid = crate::node::file_commit::file_id_for(&crate::node::file_commit::FileCommit {
+                author: &b, mid: &mid, size: plain.len() as u64, sha256: &sha, name: "p.webp", ext: "webp", vthumb: None,
+            });
+            // The last one names its committed id without the commitment: refused, so not kept either.
+            let honest = i < 8;
+            let enc = crate::vault::pipeline::aes_encrypt(&plain).unwrap();
+            let header = crate::node::types::FileHeaderPayload {
+                fid: fid.clone(), name: "p.webp".into(), ext: "webp".into(), mime: "image/webp".into(), size: plain.len() as u64,
+                chunks: 0, img: true, w: None, h: None, mid: Some(mid), sid: None, cid: None, ts: 2_000, sig: None,
+                pk: None, aes_key: Some(hex::encode(enc.key)), aes_nonce: Some(hex::encode(enc.nonce)), target: None, vthumb: None,
+                share_ref: None, blob: Some(Box::new(r.clone())), order_us: Some(2_000_000), album: None,
+                inline_bytes: Some(base64::engine::general_purpose::STANDARD.encode(&enc.ciphertext)),
+                thumb: None, voice: false, author: honest.then(|| b.clone()), sha256: honest.then_some(sha),
+                meta_dev: None, blob_pin: None, msg_ext: None,
+            };
+            let msg = olm_frame(&mut push, &MessageEnvelope::FileHeader { inner: Box::new(header) });
+            sec244_feed(&mut push, room, None, &b1, &msg);
+            assert_eq!(push.store().get_file_metadata(&fid).unwrap().is_some(), honest, "premise: the fetch landed photo {i} or refused it");
+        }
+        let kept = push.store().take_fetch_kept(room, crate::node::frame_auth::now_ms()).unwrap();
+        assert!(kept.iter().any(|k| k.frame == kept_deletion), "the friend's photo posts evicted its kept deletion");
+        assert_eq!(kept.len(), 1, "a header the fetch showed or refused is kept for the app too");
+    }
+
+    /// S5 fix round: an offline image the fetch landed binds its blob ref in the fetch, through
+    /// the live gate (the sealed sender device, the author's v4 row), and leaves the app nothing.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn s5rev_the_fetch_binds_the_ref_of_an_image_it_landed() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = b3_push();
+        let (b1, bm) = (push.b1.clone(), push.bm.clone());
+        let b = bm.peer_id();
+        let room = "s5rev-dm-bind";
+        let plain = b"an offline photo, blob-backed".repeat(64);
+        let (mid, name, ext) = ("s5rev-bind-0123456789abcdef0123", "p.webp", "webp");
+        let sha = crate::node::file_commit::sha256_hex(&plain);
+        let fid = crate::node::file_commit::file_id_for(&crate::node::file_commit::FileCommit {
+            author: &b, mid, size: plain.len() as u64, sha256: &sha, name, ext, vthumb: None,
+        });
+        let (_, sealed) = crate::node::blob_send::seal_for_send(&plain, true);
+        let node = crate::node::node_offer::NodeAddr { key: "cd".repeat(32), endpoint: "https://n.example".into() };
+        let r = crate::node::blob_send::blob_ref_for(&sealed.unwrap(), &node).unwrap();
+        let pin = r.pin().unwrap();
+        let text = format!("[file:{fid}]");
+        let x = SignedExtras { mid: Some(mid), file_id: Some(&fid), order_us: Some(2_000_000), blob_pin: Some(&pin), ..SignedExtras::default() };
+        let (sig, pk) = sign_message_versioned(&bm, &pk_b64(&bm), "dm", &push.a, &b, 2_000, &x, &text);
+        let enc = crate::vault::pipeline::aes_encrypt(&plain).unwrap();
+        let header = crate::node::types::FileHeaderPayload {
+            fid: fid.clone(), name: name.into(), ext: ext.into(), mime: "image/webp".into(), size: plain.len() as u64, chunks: 0,
+            img: true, w: None, h: None, mid: Some(mid.into()), sid: None, cid: None, ts: 2_000, sig, pk,
+            aes_key: Some(hex::encode(enc.key)), aes_nonce: Some(hex::encode(enc.nonce)), target: None, vthumb: None,
+            share_ref: None, blob: Some(Box::new(r.clone())), order_us: Some(2_000_000), album: None,
+            inline_bytes: Some(base64::engine::general_purpose::STANDARD.encode(&enc.ciphertext)), thumb: None, voice: false,
+            author: Some(b.clone()), sha256: Some(sha), meta_dev: None, blob_pin: Some(Box::new(pin.clone())), msg_ext: None,
+        };
+        let json = serde_json::to_string(&MessageEnvelope::FileHeader { inner: Box::new(header) }).unwrap();
+        let (mt, ct) = push.b1_olm.encrypt(&push.a_dev, json.as_bytes()).unwrap();
+        let msg = crate::node::crypto_handler::encrypted_frame(&push.b1_olm, mt, &ct);
+        sec244_feed(&mut push, room, None, &b1, &msg);
+        let store = push.store();
+        assert!(store.get_file_metadata(&fid).unwrap().is_some(), "premise: the fetch landed the card");
+        assert_eq!(store.get_dm_message_sig_row(mid).and_then(|row| row.blob_pin), Some(pin), "premise: the author's v4 row");
+        assert_eq!(crate::node::blob_ref::bound_blob(&store, &push.a, &fid), Some(r), "the fetch binds the ref");
+        assert!(store.fetch_kept_for(room, crate::node::frame_auth::now_ms()).unwrap().is_empty(), "and keeps nothing for the app");
     }
 
     /// `msg` sealed by `b1` for Alice's device in `room`, handed to the push fetch as the
@@ -3343,7 +3467,7 @@ mod w1_fetch_tests {
         let header = |blob_pin: Option<String>| FileHeaderPayload {
             fid: f.clone(), name: "p.webp".into(), ext: "webp".into(), mime: "image/webp".into(), size: 10, chunks: 0,
             img: true, w: None, h: None, mid: Some("w1-img".into()), sid: None, cid: None, ts: 2_000, sig: sig.clone(),
-            pk: pk.clone(), aes_key: None, aes_nonce: None, target: None, vthumb: None, share_ref: None,
+            pk: pk.clone(), aes_key: None, aes_nonce: None, target: None, vthumb: None, share_ref: None, blob: None,
             order_us: Some(2_000_000), album: None, inline_bytes: None, thumb: None, voice: false, author: None,
             sha256: None, meta_dev: None, blob_pin: blob_pin.map(Box::new), msg_ext: None,
         };
@@ -3466,7 +3590,7 @@ mod w1_fetch_tests {
         let header = FileHeaderPayload {
             fid: f.clone(), name: "p.webp".into(), ext: "webp".into(), mime: "image/webp".into(), size: 10, chunks: 0,
             img: true, w: None, h: None, mid: Some("w1-cap".into()), sid: None, cid: None, ts: 2_000, sig, pk,
-            aes_key: None, aes_nonce: None, target: None, vthumb: None, share_ref: None,
+            aes_key: None, aes_nonce: None, target: None, vthumb: None, share_ref: None, blob: None,
             order_us: Some(2_000_000), album: None, inline_bytes: None, thumb: None, voice: false, author: None,
             sha256: None, meta_dev: None, blob_pin: Some(Box::new(held_pin.clone())), msg_ext: None,
         };
@@ -3545,7 +3669,7 @@ mod sec242_fetch_tests {
         let header = FileHeaderPayload {
             fid: f.clone(), name: "p.webp".into(), ext: "webp".into(), mime: "image/webp".into(), size: 10, chunks: 0,
             img: true, w: None, h: None, mid: Some("s242-cap".into()), sid: None, cid: None, ts: 2_000, sig, pk,
-            aes_key: None, aes_nonce: None, target: None, vthumb: None, share_ref: None,
+            aes_key: None, aes_nonce: None, target: None, vthumb: None, share_ref: None, blob: None,
             order_us: Some(2_000_000), album: Some(album.into()), inline_bytes: None, thumb: None, voice: false, author: None,
             sha256: None, meta_dev: None, blob_pin: None, msg_ext: None,
         };

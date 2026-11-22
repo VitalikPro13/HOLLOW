@@ -45,6 +45,18 @@ Gates and tests: `security_write_gates.md` section 82 (the node itself: section 
 - Periodic offer passes sign only on our lowest counted online device and start a full period after launch; the person's own change signs on the device it was made on.
 - Log lines name no endpoint, node key or blob id.
 
+## Storage node blobs (0.16, track S5)
+
+Gates and tests: `security_write_gates.md` section 84. Traps:
+- A blob ref is a claim: it is used only through `blob_ref::bound_blob` (pin recomputed against the author's own v4 row at every read). Never read `files.blob_json` anywhere else and never add it to FILE_COLS or StoredFile (source guard).
+- A bad ref is STRIPPED (`blob_ref::lenient`, `ingest_*`), never a refusal of its header, card or item; any new carrier of a `blob` slot uses `deserialize_with = "blob_ref::lenient"`.
+- The supply rule and the serve rule are the same rule: a holder serves a ref only to devices that would accept it from that holder (`serve_for`); keep them in step.
+- A new Relay-lane carrier of a file card uses `PublicFileMeta` / `PublicSyncItem`, never `SyncFileMetaItem`.
+- v4 only behind `blob_send::sends_allowed(device)` (the relay's stated floor on THIS session); a seal and the file id come from ONE pass (`seal_for_send`).
+- A node-only card (`blob_ref::node_only`) takes bytes only from a node: every new peer-bytes path asks it. Node-only is a RECORDED mark (`files.node_only`, set where a ref landed the card), never "over the limit and no share ref": a Share card synced by catch-up has no share ref and must stay pullable.
+- Our own post's placement job goes to the placer only after its DM row is written; the placer re-checks `bound_blob` first.
+- The relay floor (`blob_send::note_relay_floor`) is written only by the main node's session: the push fetch logs in as the same device.
+
 ## File transfer mechanics
 
 - A pushed SERVER-CHANNEL file registers its stream only for a channel ON SCREEN on this
