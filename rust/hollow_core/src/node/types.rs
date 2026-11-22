@@ -2855,7 +2855,7 @@ pub(crate) enum HavenMessage {
         /// their metadata from the MLS header.
         /// Boxed: this variant is the enum's largest (serde-transparent, wire unchanged).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_meta: Option<Box<SyncFileMetaItem>>,
+        file_meta: Option<Box<PublicFileMeta>>,
         /// The sending device's proof of the post (`post_proof`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dev: Option<Box<crate::crdt::operations::DevProof>>,
@@ -2988,7 +2988,7 @@ pub(crate) enum HavenMessage {
         server_id: String,
         channel_id: String,
         #[serde(default)]
-        messages: Vec<SyncMessageItem>,
+        messages: Vec<PublicSyncItem>,
         #[serde(default)]
         has_more: bool,
         /// Each sender's own signed card, keyed by master: the only names a guest shows.
@@ -3882,6 +3882,10 @@ pub(crate) struct FileHeaderPayload {
     /// Signed extension map, bound by the v4 message signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msg_ext: Option<BoxedExt>,
+    /// The storage-node blob ref (DM headers only, inside Olm): kept only once it binds to
+    /// the author's v4 row (`blob_ref`); a malformed one reads as none.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::blob_ref::lenient")]
+    pub blob: Option<Box<super::blob_ref::BlobRef>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5607,6 +5611,50 @@ pub(crate) struct SyncFileMetaItem {
     /// The author device's proof of what the file id does not commit to (`post_proof`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev: Option<Box<crate::crdt::operations::DevProof>>,
+    /// The storage-node blob ref, attached only by `blob_ref::serve_for` (DM sync).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::blob_ref::lenient")]
+    pub blob: Option<Box<super::blob_ref::BlobRef>>,
+}
+
+/// A file card on a Relay-lane frame (public posts, guest sync): it can never hold a blob ref,
+/// whichever way it was made (W1 review H3). `From` is the only constructor and strips it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "SyncFileMetaItem")]
+pub(crate) struct PublicFileMeta(SyncFileMetaItem);
+
+impl From<SyncFileMetaItem> for PublicFileMeta {
+    fn from(mut card: SyncFileMetaItem) -> Self {
+        card.blob = None;
+        Self(card)
+    }
+}
+
+impl std::ops::Deref for PublicFileMeta {
+    type Target = SyncFileMetaItem;
+    fn deref(&self) -> &SyncFileMetaItem {
+        &self.0
+    }
+}
+
+/// A sync item on a Relay-lane frame (guest sync): its card can never hold a blob ref.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "SyncMessageItem")]
+pub(crate) struct PublicSyncItem(SyncMessageItem);
+
+impl From<SyncMessageItem> for PublicSyncItem {
+    fn from(mut item: SyncMessageItem) -> Self {
+        if let Some(card) = item.file_meta.as_mut() {
+            card.blob = None;
+        }
+        Self(item)
+    }
+}
+
+impl std::ops::Deref for PublicSyncItem {
+    type Target = SyncMessageItem;
+    fn deref(&self) -> &SyncMessageItem {
+        &self.0
+    }
 }
 
 impl SyncFileMetaItem {
@@ -5628,6 +5676,7 @@ impl SyncFileMetaItem {
             thumb: f.thumb_b64.clone(),
             sha256: f.sha256.clone(),
             dev: None,
+            blob: None,
         }
     }
 }

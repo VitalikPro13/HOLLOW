@@ -28223,7 +28223,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // of asks, no ask after it, and no ask back to a stranger (4.5 s); i151 added two absence
     // proofs, an owner's kick that never reaches another relay and a home an owner's second
     // start never names again (4.5 s) (1282.7 + 9.0 = 1291.7 s).
-    const BUDGET_MS: u64 = 1_291_700;
+    // 2026-11-22 (e16-s5): one absence proof, an ungranted friend's card landing with no blob
+    // ref (0.8 s) (1291.7 + 0.8 = 1292.5 s).
+    const BUDGET_MS: u64 = 1_292_500;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -72863,7 +72865,7 @@ async fn w1_a_guest_syncs_a_v4_public_post_and_its_deletion() {
         (it.sig, it.pk, it.hidden_at, it.hidden_sig, it.hidden_pk) = (row.signature.clone(), row.public_key.clone(), Some(hidden_at), hidden_sig, hidden_pk);
         it.msg_ext = Some(Box::new(map));
         super::types::HavenMessage::PublicChannelSyncResponse {
-            server_id: server_id.clone(), channel_id: general.clone(), messages: vec![it], has_more: false, sender_cards: Default::default(),
+            server_id: server_id.clone(), channel_id: general.clone(), messages: vec![it.into()], has_more: false, sender_cards: Default::default(),
         }
     };
     send_as(&relay, &server_id, &o, &g, deleted_page()).await;
@@ -74805,4 +74807,400 @@ async fn i151_the_owner_names_a_missing_home_once() {
     // ABSENCE: a second start names nothing again (one batch tick is 2 s).
     sleep_ms(2500).await;
     assert_eq!(stamps(&o), 1, "and never again");
+}
+
+// e16-s5: storage-node blob refs on the wire and the v4 producer (DM posts only)
+
+/// Records each placement job a node hands over, per device.
+struct S5Placer(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl super::blob_send::BlobPlacer for S5Placer {
+    fn place(&self, job: super::blob_send::PlaceJob) -> super::blob_send::PlaceFuture {
+        self.0.lock().unwrap().push(job.fid.clone());
+        Box::pin(async {})
+    }
+}
+
+/// Clears the placers and relay floors a test set on its devices, also when the test fails
+/// (another test may reuse the device tag).
+struct S5Reset(Vec<String>);
+
+impl Drop for S5Reset {
+    fn drop(&mut self) {
+        for d in &self.0 {
+            super::blob_send::set_placer(d, None);
+            super::blob_send::note_relay_floor(d, None);
+        }
+    }
+}
+
+/// The file id a DM file send of `body` under `name` commits to.
+fn s5_fid(author: &str, mid: &str, name: &str, body: &[u8]) -> String {
+    super::file_commit::file_id_for(&super::file_commit::FileCommit {
+        author, mid, size: body.len() as u64, sha256: &super::file_commit::sha256_hex(body),
+        name, ext: name.rsplit('.').next().unwrap(), vthumb: None,
+    })
+}
+
+async fn s5_send(node: &TestNode, dir: &std::path::Path, to: &str, mid: &str) -> (String, Vec<u8>) {
+    let name = format!("{mid}.txt");
+    let body = format!("s5 file body {mid}").into_bytes();
+    let src = dir.join(&name);
+    tokio::fs::write(&src, &body).await.expect("write file");
+    node.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: Some(to.to_string()), server_id: None, channel_id: None, file_path: src.to_str().unwrap().to_string(),
+            message_id: mid.to_string(), message_text: String::new(), vthumb: None, override_width: None,
+            override_height: None, share_ref: None, voice: false, poster: None, album: None,
+        })))
+        .await
+        .unwrap();
+    (name, body)
+}
+
+/// Phase 1 end to end: a blob post signs v4 only behind the relay floor; its ref reaches our
+/// siblings (live echo and a cold sibling's backfill) and the friend we grant our node to,
+/// never a friend we did not grant; the relay reads no blob id, key or salt; placement gets
+/// one job per post; only the author's or our own counted devices supply a ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s5_a_blob_post_reaches_siblings_and_granted_friends_only() {
+    use super::node_offer::OwnBody;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    const O_MASTER: u8 = 241;
+    const O1_DEV: u8 = 242;
+    const O2_DEV: u8 = 243;
+    const O3_DEV: u8 = 244;
+    const B_MASTER: u8 = 245;
+    const B_DEV: u8 = 246;
+    const C_MASTER: u8 = 247;
+    const C_DEV: u8 = 248;
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+    let c_master = NativeKeypair::from_secret_bytes(&seed_bytes(C_MASTER)).peer_id();
+    let siblings = [O1_DEV, O2_DEV, O3_DEV];
+    let o1 = spawn_node_full(&relay, O_MASTER, O1_DEV, &[&b_master, &c_master], Some(&siblings)).await;
+    let o2 = spawn_node_full(&relay, O_MASTER, O2_DEV, &[&b_master, &c_master], Some(&siblings)).await;
+    let b = spawn_node_with_friends(&relay, B_MASTER, B_DEV, &[&o_master]).await;
+    let c = spawn_node_with_friends(&relay, C_MASTER, C_DEV, &[&o_master]).await;
+    expect_siblings_ready(&relay, &o1, &o2, 20).await;
+    expect_dm_pair_ready(&relay, &o1, &b, 20).await;
+    expect_dm_pair_ready(&relay, &o1, &c, 20).await;
+    for (who, master, dev) in [(&b, &o_master, &o1.device_id), (&c, &o_master, &o1.device_id), (&o1, &b_master, &b.device_id), (&o1, &c_master, &c.device_id)] {
+        assert!(wait_until(20, async || who.known_devices(master).contains(dev)).await, "rosters must be known first");
+    }
+    let set = |body: OwnBody| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (NodeCommand::NodeOwnSet { body, reply: tx }, rx)
+    };
+    let (cmd, rx) = set(OwnBody::Node { endpoint: "https://s5-node.example.com/".into(), key: "ab".repeat(32), removed: false });
+    o1.cmd_tx.send(cmd).await.unwrap();
+    assert_eq!(rx.await.unwrap(), Ok(()));
+    let (cmd, rx) = set(OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()] });
+    o1.cmd_tx.send(cmd).await.unwrap();
+    assert_eq!(rx.await.unwrap(), Ok(()));
+    let _reset = S5Reset(vec![o1.device_id.clone()]);
+    let jobs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    super::blob_send::set_placer(&o1.device_id, Some(std::sync::Arc::new(S5Placer(jobs.clone()))));
+
+    // No floor from the relay: the post stays v2 and nothing is sealed.
+    super::blob_send::note_relay_floor(&o1.device_id, None);
+    let (n0, body0) = s5_send(&o1, global_tmp.path(), &b_master, "s5-f0").await;
+    let fid0 = s5_fid(&o_master, "s5-f0", &n0, &body0);
+    assert!(wait_until(15, async || b.store().get_dm_message_sig_row("s5-f0").is_some()).await, "the plain post lands");
+    assert_eq!(b.store().get_dm_message_sig_row("s5-f0").unwrap().blob_pin, None, "no floor, no pin");
+    assert!(o1.store().blob_placement(&fid0).is_none() && super::blob_ref::bound_blob(&o1.store(), &o_master, &fid0).is_none());
+
+    // The relay keeps old builds out: a blob post.
+    super::blob_send::note_relay_floor(&o1.device_id, Some(super::blob_send::V4_FLOOR));
+    let (n1, body1) = s5_send(&o1, global_tmp.path(), &b_master, "s5-f1").await;
+    let (n2, body2) = s5_send(&o1, global_tmp.path(), &c_master, "s5-f2").await;
+    let (fid1, fid2) = (s5_fid(&o_master, "s5-f1", &n1, &body1), s5_fid(&o_master, "s5-f2", &n2, &body2));
+    assert!(wait_until(10, async || super::blob_ref::bound_blob(&o1.store(), &o_master, &fid1).is_some()).await, "the sender binds its own ref");
+    let ours = super::blob_ref::bound_blob(&o1.store(), &o_master, &fid1).unwrap();
+    assert!(wait_until(10, async || super::blob_ref::bound_blob(&o1.store(), &o_master, &fid2).is_some()).await, "the second post's ref");
+    let ours2 = super::blob_ref::bound_blob(&o1.store(), &o_master, &fid2).unwrap();
+    assert_eq!(o1.store().get_dm_message_sig_row("s5-f1").unwrap().blob_pin, ours.pin(), "the row signs the ref's pin");
+    assert!(
+        wait_until(20, async || super::blob_ref::bound_blob(&b.store(), &b_master, &fid1).as_ref() == Some(&ours)).await,
+        "the granted friend binds the ref",
+    );
+    assert_eq!(b.store().get_dm_message_sig_row("s5-f1").unwrap().blob_pin, ours.pin());
+    assert!(
+        wait_until(20, async || super::blob_ref::bound_blob(&o2.store(), &o_master, &fid1).as_ref() == Some(&ours)).await,
+        "our live sibling binds it from the echo",
+    );
+    assert!(wait_until(20, async || c.store().get_dm_message_sig_row("s5-f2").is_some()).await, "C gets the v4 post");
+    assert_eq!(c.store().get_dm_message_sig_row("s5-f2").unwrap().blob_pin, ours2.pin(), "the pin rides to everyone");
+    assert!(wait_until(10, async || c.store().get_file_metadata(&fid2).ok().flatten().is_some()).await, "C gets the card");
+    sleep_ms(800).await; // absence: a ref would have landed with the card
+    assert!(super::blob_ref::bound_blob(&c.store(), &c_master, &fid2).is_none(), "a friend we never granted gets no ref");
+    let mut placed = jobs.lock().unwrap().clone();
+    placed.sort();
+    let mut want = vec![fid1.clone(), fid2.clone()];
+    want.sort();
+    assert_eq!(placed, want, "one placement job per blob post");
+
+    // A ref reaches counted devices only, never the bare master id.
+    let targets = [b_master.clone(), b.device_id.clone(), o_master.clone(), o2.device_id.clone(), c.device_id.clone()];
+    let got = super::blob_send::ref_targets(&o1.store(), &o_master, &b_master, targets.iter());
+    let mut got: Vec<String> = got.into_iter().collect();
+    got.sort();
+    let mut want = vec![b.device_id.clone(), o2.device_id.clone()];
+    want.sort();
+    assert_eq!(got, want, "counted devices of ours and of the granted partner only");
+
+    // Serving binds the card to the row it rides and the target to that row's conversation.
+    let row_of = |mid: &str| {
+        o1.store().get_dm_messages_since(&b_master, 0, 100).unwrap().into_iter().find(|m| m.message_id.as_deref() == Some(mid)).unwrap()
+    };
+    let card1 = o1.store().get_file_metadata(&fid1).unwrap().unwrap();
+    let serve = |row: &crate::storage::messages::StoredMessage, to: &str| super::blob_ref::serve_for(&o1.store(), &o_master, &card1, row, to);
+    assert_eq!(serve(&row_of("s5-f1"), &o2.device_id).as_deref(), Some(&ours), "to our counted sibling");
+    assert_eq!(serve(&row_of("s5-f1"), &b.device_id).as_deref(), Some(&ours), "to the granted partner of this conversation");
+    assert!(serve(&row_of("s5-f1"), &c.device_id).is_none(), "never to another friend");
+    assert!(serve(&row_of("s5-f1"), &b_master).is_none(), "never to a bare master id");
+    let mut other_mid = row_of("s5-f1");
+    other_mid.message_id = Some("s5-not-the-post".into());
+    assert!(serve(&other_mid, &o2.device_id).is_none(), "a row that is not the card's post serves no ref");
+    let mut other_convo = row_of("s5-f1");
+    other_convo.peer_id = c_master.clone();
+    assert!(serve(&other_convo, &c.device_id).is_none(), "a row of another conversation serves its partner no ref");
+    let mut other_author = row_of("s5-f1");
+    other_author.is_mine = false;
+    assert!(serve(&other_author, &o2.device_id).is_none(), "a row by someone else serves no ref");
+
+    // Supply: on C's store only the author's counted device supplies a ref, never a third party.
+    let r2 = Some(Box::new(ours2.clone()));
+    super::blob_ref::ingest_header(&c.store(), &c_master, &o1.device_id, &fid2, Some("srv"), ours2.size, &r2, true);
+    assert!(super::blob_ref::bound_blob(&c.store(), &c_master, &fid2).is_none(), "a channel carrier binds nothing");
+    super::blob_ref::ingest_header(&c.store(), &c_master, &b.device_id, &fid2, None, ours2.size, &r2, true);
+    assert!(super::blob_ref::bound_blob(&c.store(), &c_master, &fid2).is_none(), "another friend cannot hand C the author's ref");
+    super::blob_ref::ingest_header(&c.store(), &c_master, &o_master, &fid2, None, ours2.size, &r2, true);
+    assert!(super::blob_ref::bound_blob(&c.store(), &c_master, &fid2).is_none(), "the bare master supplies nothing");
+    super::blob_ref::ingest_header(&c.store(), &c_master, &o1.device_id, &fid2, None, ours2.size, &r2, true);
+    assert_eq!(super::blob_ref::bound_blob(&c.store(), &c_master, &fid2), Some(ours2.clone()), "the author's counted device does");
+
+    // A cold sibling fills from backfill: the ref rides the sibling page and binds. (The
+    // backfill throttle is process-wide in the harness; O2's own ask must not hold O3's back.)
+    super::crypto_handler::reset_sibling_backfill_cooldown();
+    let o3 = spawn_node_full(&relay, O_MASTER, O3_DEV, &[&b_master, &c_master], Some(&siblings)).await;
+    assert!(
+        wait_until(40, async || super::blob_ref::bound_blob(&o3.store(), &o_master, &fid1).as_ref() == Some(&ours)).await,
+        "a cold sibling binds our ref from its backfill",
+    );
+
+    let tap = relay.wiretap();
+    assert_eq!(tap.lane_leaks(), Vec::<String>::new(), "an Olm-only message reached the relay in the clear");
+    for (what, secret) in [("blob id", ours.id.clone()), ("key", ours.key.to_string()), ("salt", ours.salt.clone()), ("nonce", ours.nonce.clone())] {
+        assert_eq!(tap.readable(&secret), Vec::<String>::new(), "the relay read the {what}");
+    }
+}
+
+/// A node-only card (over the send limit, a ref, no Share) lands, takes no stream and is never
+/// pulled from a peer; the same header with no ref is refused by size as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s5_a_node_only_card_takes_no_pulled_stream_over_the_limit() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(251)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(253)).peer_id();
+    let o = spawn_node_with_friends(&relay, 251, 252, &[&b_master]).await;
+    let mut b = spawn_node_with_friends(&relay, 253, 254, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &b, 20).await;
+    assert!(wait_until(20, async || b.known_devices(&o_master).contains(&o.device_id)).await);
+    let size = super::file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+    let header = |mid: &str, with_ref: bool| {
+        let sha = "ab".repeat(32);
+        let fid = super::file_commit::file_id_for(&super::file_commit::FileCommit {
+            author: &o_master, mid, size, sha256: &sha, name: "big.bin", ext: "bin", vthumb: None,
+        });
+        let (_, sealed) = super::blob_send::seal_for_send(b"x", true);
+        let node = super::node_offer::NodeAddr { key: "cd".repeat(32), endpoint: "https://n.example".into() };
+        let mut r = super::blob_send::blob_ref_for(&sealed.unwrap(), &node).unwrap();
+        r.size = size;
+        let json = serde_json::json!({
+            "t": "file_hdr", "fid": fid, "name": "big.bin", "ext": "bin", "mime": "application/octet-stream",
+            "size": size, "chunks": 0, "mid": mid, "ts": 5, "author": o_master, "sha256": sha,
+            "aes_key": "11".repeat(32), "aes_nonce": "22".repeat(12),
+            "blob": if with_ref { serde_json::to_value(&r).unwrap() } else { serde_json::Value::Null },
+        });
+        (fid, json.to_string())
+    };
+    let (big, json) = header("s5-big-0123456789abcdef01234567", true);
+    let (bare, bare_json) = header("s5-bare-123456789abcdef01234567", false);
+    for json in [json, bare_json] {
+        o.cmd_tx.send(NodeCommand::TestEnvelopeJson { device: b.device_id.clone(), json }).await.unwrap();
+    }
+    assert!(wait_until(15, async || b.store().get_file_metadata(&big).ok().flatten().is_some()).await, "the node-only card lands");
+    assert!(super::blob_ref::node_only(&b.store(), &big), "and is node-only");
+    assert!(b.store().get_file_metadata(&bare).unwrap().is_none(), "with no ref the header is refused by size");
+    drain_events(&mut b);
+    b.cmd_tx.send(NodeCommand::RequestFile { file_id: big.clone(), peer_id: o_master.clone(), chunks: vec![] }).await.unwrap();
+    let refused = wait_event(&mut b, std::time::Duration::from_secs(10), |ev| {
+        matches!(ev, NetworkEvent::FileFailed { file_id, error } if *file_id == big && error == "node_only")
+    })
+    .await;
+    assert!(refused, "a pull of a node-only card asks no peer");
+}
+
+// e16-s5 fix round: the code review's tests
+
+/// Records, at handover, whether each job's post already binds (the placer contract's first re-check).
+struct S5RevPlacer(std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>);
+
+impl super::blob_send::BlobPlacer for S5RevPlacer {
+    fn place(&self, job: super::blob_send::PlaceJob) -> super::blob_send::PlaceFuture {
+        let bound = crate::storage::MessageStore::lease(&job.db_path, &job.db_passphrase)
+            .ok()
+            .is_some_and(|s| super::blob_ref::bound_blob(&s, &job.local_master, &job.fid).is_some());
+        self.0.lock().unwrap().push((job.fid.clone(), bound));
+        Box::pin(async {})
+    }
+}
+
+/// O (node owner, granted B) and B, distinct device ids, both rosters known, the relay floor on.
+async fn s5rev_owner_and_friend(relay: &MockRelay, tags: [u8; 4]) -> (TestNode, TestNode, String, String) {
+    use super::node_offer::OwnBody;
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(tags[0])).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(tags[2])).peer_id();
+    relay.set_recording(&tag_kp(tags[1]).peer_id(), true);
+    let o = spawn_node_with_friends(relay, tags[0], tags[1], &[&b_master]).await;
+    let b = spawn_node_with_friends(relay, tags[2], tags[3], &[&o_master]).await;
+    expect_dm_pair_ready(relay, &o, &b, 20).await;
+    assert!(wait_until(20, async || b.known_devices(&o_master).contains(&o.device_id)).await, "B knows O's roster");
+    assert!(wait_until(20, async || o.known_devices(&b_master).contains(&b.device_id)).await, "O knows B's roster");
+    for body in [
+        OwnBody::Node { endpoint: "https://s5rev-node.example.com/".into(), key: "ab".repeat(32), removed: false },
+        OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()] },
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        o.cmd_tx.send(NodeCommand::NodeOwnSet { body, reply: tx }).await.unwrap();
+        assert_eq!(rx.await.unwrap(), Ok(()));
+    }
+    super::blob_send::note_relay_floor(&o.device_id, Some(super::blob_send::V4_FLOOR));
+    (o, b, o_master, b_master)
+}
+
+/// Rev 2 F2: B's phone is asleep when O posts a (non-image) file; its push fetch takes the
+/// relay's copies. The app, back, must hold the card and the bound ref from the kept header
+/// alone (O no longer grants B, so no catch-up can hand the ref over).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn s5rev_push_fetch_keeps_a_blob_header_for_the_app_which_binds_it() {
+    use super::node_offer::OwnBody;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let tags = [211, 212, 213, 214];
+    let (o, b, o_master, b_master) = s5rev_owner_and_friend(&relay, tags).await;
+    let _reset = S5Reset(vec![o.device_id.clone()]);
+    relay.hold_direct(&o.device_id, &b.device_id);
+    let since = olm_frames_for(&relay, &o.device_id, &b).len();
+    let (name, body) = s5_send(&o, global_tmp.path(), &b_master, "s5rev-f1").await;
+    let fid = s5_fid(&o_master, "s5rev-f1", &name, &body);
+    assert!(wait_until(15, async || super::blob_ref::bound_blob(&o.store(), &o_master, &fid).is_some()).await, "O binds its own ref");
+    let ours = super::blob_ref::bound_blob(&o.store(), &o_master, &fid).unwrap();
+    assert!(wait_until(15, async || olm_frames_for(&relay, &o.device_id, &b).len() >= since + 2).await, "O sent the post and its header");
+    let mut fetch = push_fetch_of(&b);
+    push_fetch_reads(&relay, &o, &b, &mut fetch, since).await;
+    drop(fetch);
+    assert!(b.store().get_dm_message_sig_row("s5rev-f1").is_some(), "the fetch stored the post");
+    assert!(b.store().fetch_kept_count() >= 1, "the fetch kept the blob header for the app");
+    relay.discard_held_kind(&o.device_id, &b.device_id, "encrypted");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    o.cmd_tx.send(NodeCommand::NodeOwnSet { body: OwnBody::Grants { mode: "none".into(), picks: vec![] }, reply: tx }).await.unwrap();
+    assert_eq!(rx.await.unwrap(), Ok(()));
+    let b = restart_node(&relay, b, tags[2], tags[3]).await;
+    relay.release_held(&o.device_id, &b.device_id);
+    assert!(wait_until(20, async || b.store().get_file_metadata(&fid).ok().flatten().is_some()).await, "the replayed header lands the card");
+    assert!(
+        wait_until(20, async || super::blob_ref::bound_blob(&b.store(), &b_master, &fid).as_ref() == Some(&ours)).await,
+        "the replayed header binds the ref",
+    );
+    assert_eq!(b.store().fetch_kept_count(), 0, "the kept header was replayed");
+}
+
+/// The placer contract re-checks `bound_blob` before its first byte; the job must not reach the
+/// placer before the post row that makes it bind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn s5rev_a_placement_job_is_handed_over_only_once_its_post_binds() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let tags = [215, 216, 217, 218];
+    let (o, _b, o_master, b_master) = s5rev_owner_and_friend(&relay, tags).await;
+    let _reset = S5Reset(vec![o.device_id.clone()]);
+    let jobs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    super::blob_send::set_placer(&o.device_id, Some(std::sync::Arc::new(S5RevPlacer(jobs.clone()))));
+    let (name, body) = s5_send(&o, global_tmp.path(), &b_master, "s5rev-p1").await;
+    let fid = s5_fid(&o_master, "s5rev-p1", &name, &body);
+    assert!(wait_until(15, async || !jobs.lock().unwrap().is_empty()).await, "the post was handed to the placer");
+    let got = jobs.lock().unwrap().clone();
+    assert_eq!(got, vec![(fid, true)], "the placer got the job before its post bound (it would drop it)");
+}
+
+/// No storage node at all: a share-backed DM file over the send limit whose card reached B by
+/// DM catch-up (the live header was lost, as when a push fetch spends it) has no share_ref and
+/// never carried a blob ref, so it is no node-only card: B's pull must still ask O.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn s5rev_a_synced_share_card_over_the_limit_is_still_pulled() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let (oa, od, ba, bd) = (219u8, 220u8, 221u8, 222u8);
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(oa)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(ba)).peer_id();
+    let o = spawn_node_with_friends(&relay, oa, od, &[&b_master]).await;
+    let b = spawn_node_with_friends(&relay, ba, bd, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &b, 20).await;
+    relay.set_recording(&o.device_id, true);
+    relay.hold_direct(&o.device_id, &b.device_id);
+    let since = olm_frames_for(&relay, &o.device_id, &b).len();
+    let mid = "s5rev-share-1";
+    let name = format!("{mid}.bin");
+    let body = vec![7u8; (super::file_transfer::DEFAULT_MAX_FILE_SIZE + 1) as usize];
+    let src = global_tmp.path().join(&name);
+    tokio::fs::write(&src, &body).await.unwrap();
+    let share = super::types::ShareRef { root_hash: "ab".repeat(32), key: "cd".repeat(32) };
+    o.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: Some(b_master.clone()), server_id: None, channel_id: None, file_path: src.to_str().unwrap().to_string(),
+            message_id: mid.to_string(), message_text: String::new(), vthumb: None, override_width: None,
+            override_height: None, share_ref: Some(share), voice: false, poster: None, album: None,
+        })))
+        .await
+        .unwrap();
+    let fid = s5_fid(&o_master, mid, &name, &body);
+    assert!(wait_until(30, async || o.store().get_dm_message_sig_row(mid).is_some()).await, "O stored its post");
+    assert!(wait_until(15, async || olm_frames_for(&relay, &o.device_id, &b).len() >= since + 2).await, "O sent the post and its header");
+    relay.discard_held_kind(&o.device_id, &b.device_id, "encrypted");
+    let mut b = restart_node(&relay, b, ba, bd).await;
+    relay.release_held(&o.device_id, &b.device_id);
+    assert!(wait_until(30, async || b.store().get_file_metadata(&fid).ok().flatten().is_some()).await, "catch-up brings the card");
+    let row = b.store().get_file_metadata(&fid).unwrap().unwrap();
+    assert!(row.share_ref.is_none(), "premise: a synced card carries no share_ref");
+    drain_events(&mut b);
+    b.cmd_tx.send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: o_master.clone(), chunks: vec![] }).await.unwrap();
+    let refused = wait_event(&mut b, std::time::Duration::from_secs(8), |ev| {
+        matches!(ev, NetworkEvent::FileFailed { file_id, error } if *file_id == fid && error == "node_only")
+    })
+    .await;
+    assert!(!refused, "a share card that never carried a blob ref was refused as node-only");
+    assert!(!super::blob_ref::node_only(&b.store(), &fid), "node_only fires on a card no blob ref ever named");
 }

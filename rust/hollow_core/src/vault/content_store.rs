@@ -886,6 +886,10 @@ impl ContentStore {
                 rusqlite::params![file_id, expired_at],
             )
             .map_err(|e| format!("Failed to mark file expired: {e}"))?;
+        // Its storage-node ref dies with it. Separate and best effort: a store the message
+        // schema never ran on has no such column.
+        let _ = self.conn.execute("UPDATE files SET blob_json = NULL WHERE file_id = ?1", rusqlite::params![file_id]);
+        let _ = self.conn.execute("DELETE FROM blob_placements WHERE file_id = ?1", rusqlite::params![file_id]);
         Ok(updated > 0)
     }
 

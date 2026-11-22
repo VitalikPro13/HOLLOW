@@ -1017,9 +1017,17 @@ pub(crate) async fn finish_send_file(
     }
 
     let file_size = final_data.len() as u64;
-    let Ok((final_data, sha256)) = tokio::task::spawn_blocking(move || {
-        let sha256 = super::file_commit::sha256_hex(&final_data);
-        (final_data, sha256)
+    // A DM post sealed for our own storage node: the file id hashes the bytes that were sealed.
+    let blob_node = crate::storage::MessageStore::lease(db_path, db_passphrase).ok().and_then(|store| {
+        super::blob_send::wants_blob(
+            &store, local_peer_str, device_peer_id,
+            peer_id.is_some() && server_id.is_none(), share_ref.is_some(), file_size,
+        )
+    });
+    let want_blob = blob_node.is_some();
+    let Ok((final_data, sha256, sealed)) = tokio::task::spawn_blocking(move || {
+        let (sha256, sealed) = super::blob_send::seal_for_send(&final_data, want_blob);
+        (final_data, sha256, sealed)
     })
     .await
     else {
@@ -1085,6 +1093,10 @@ pub(crate) async fn finish_send_file(
         &message_id, ctx_type, &ctx_id, &local_peer, timestamp,
         vthumb.as_ref(), thumb.as_deref(), &sha256, store_full_file, &final_path,
     );
+    let (blob_ref, place_job) = keep_own_blob(
+        sealed, blob_node.as_ref(), &file_id, &final_path, local_peer_str, device_peer_id, db_path, db_passphrase,
+    )
+    .unzip();
 
     // Emit FileCompleted on the sender side too, so the sender's UI reloads from the
     // DB and picks up the real width/height/videoThumb Rust wrote. Without it the
@@ -1105,7 +1117,8 @@ pub(crate) async fn finish_send_file(
 
     // Sign using the canonical payload format, which must match
     // verify_message_signature on the receive path.
-    let (blob_pin, msg_ext) = super::signed_ext::new_send_v4(&message_id);
+    let (hook_pin, msg_ext) = super::signed_ext::new_send_v4(&message_id);
+    let blob_pin = blob_ref.as_ref().and_then(super::blob_ref::BlobRef::pin).or(hook_pin);
     let v4 = crate::storage::messages::RowV4::new(blob_pin.as_deref(), msg_ext.as_ref());
     let (sig, pk) = sign_file_message(
         &peer_id, &server_id, &channel_id, &local_peer, timestamp,
@@ -1123,6 +1136,10 @@ pub(crate) async fn finish_send_file(
             timestamp, sig.as_deref(), pk.as_deref(), &message_id, &file_id, order_us,
             album.as_deref(), v4,
         );
+        // Only now does the post bind, which the placer re-checks before its first byte.
+        if let Some(job) = place_job {
+            super::blob_send::enqueue(job);
+        }
 
         let msg = DmFileMsg {
             signing_payload_text: &signing_payload_text,
@@ -1134,6 +1151,7 @@ pub(crate) async fn finish_send_file(
             order_us,
             album: album.as_deref(),
             v4,
+            blob: blob_ref.as_ref(),
             final_data: &final_data,
             original_name: &original_name,
             final_ext: &final_ext,
@@ -1195,6 +1213,38 @@ pub(crate) async fn finish_send_file(
             gossip_overlays, db_path, db_passphrase,
         ).await;
     }
+}
+
+/// Keep our own sealed post's ref and its placement row (one transaction, before the DM row).
+/// Returns the ref the fan-out attaches and the job to hand the placer once the DM row is in.
+#[allow(clippy::too_many_arguments)]
+fn keep_own_blob(
+    sealed: Option<super::blob_send::SealedSend>,
+    node: Option<&super::node_offer::NodeAddr>,
+    file_id: &str,
+    source: &std::path::Path,
+    local_master: &str,
+    device: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) -> Option<(super::blob_ref::BlobRef, super::blob_send::PlaceJob)> {
+    let (sealed, node) = (sealed?, node?);
+    let r = super::blob_send::blob_ref_for(&sealed, node)?;
+    let json = serde_json::to_string(&r).ok()?;
+    let store = crate::storage::MessageStore::lease(db_path, db_passphrase).ok()?;
+    let kept = store.set_own_file_blob(file_id, &json, &node.node_id()?, sealed.sealed.index.as_bytes());
+    if !matches!(kept, Ok(true)) {
+        hollow_log!("[HOLLOW-FILE] {file_id}: our blob ref was not kept; the post goes without one");
+        return None;
+    }
+    drop(store);
+    let s = sealed.sealed;
+    let job = super::blob_send::PlaceJob {
+        fid: file_id.to_owned(), node: node.clone(), id: s.id, index: s.index, key: s.key, prefix: s.prefix,
+        size: s.size, source: source.to_path_buf(), local_master: local_master.to_owned(),
+        device: device.to_owned(), db_path: db_path.to_owned(), db_passphrase: db_passphrase.to_owned(),
+    };
+    Some((r, job))
 }
 
 /// Sign the file message with the canonical signing payload for its context (DM =
@@ -1317,6 +1367,7 @@ fn persist_sent_dm_row(
 /// Immutable per-message data shared by every DM file fan-out target. Carries
 /// NO node state and NO &mut borrows (see feedback_swarmcontext_borrow) — the
 /// mutable state (olm, pending maps) is passed to each helper individually.
+#[derive(Clone)]
 struct DmFileMsg<'a> {
     signing_payload_text: &'a str,
     timestamp: i64,
@@ -1327,6 +1378,8 @@ struct DmFileMsg<'a> {
     order_us: i64,
     album: Option<&'a str>,
     v4: crate::storage::messages::RowV4<'a>,
+    /// Our blob ref: set per target from `blob_send::ref_targets`, else none.
+    blob: Option<&'a super::blob_ref::BlobRef>,
     final_data: &'a [u8],
     original_name: &'a str,
     final_ext: &'a str,
@@ -1369,6 +1422,7 @@ pub(crate) struct HeldFileDm {
     album: Option<String>,
     blob_pin: Option<String>,
     msg_ext: Option<crate::node::signed_ext::SignedExt>,
+    blob: Option<Box<super::blob_ref::BlobRef>>,
     final_data: Vec<u8>,
     original_name: String,
     final_ext: String,
@@ -1404,6 +1458,7 @@ impl HeldFileDm {
             album: m.album.map(str::to_string),
             blob_pin: m.v4.blob_pin.map(str::to_string),
             msg_ext: m.v4.ext.cloned(),
+            blob: m.blob.cloned().map(Box::new),
             final_data: m.final_data.to_vec(),
             original_name: m.original_name.to_string(),
             final_ext: m.final_ext.to_string(),
@@ -1437,6 +1492,7 @@ impl HeldFileDm {
             order_us: self.order_us,
             album: self.album.as_deref(),
             v4: crate::storage::messages::RowV4::new(self.blob_pin.as_deref(), self.msg_ext.as_ref()),
+            blob: self.blob.as_deref(),
             final_data: &self.final_data,
             original_name: &self.original_name,
             final_ext: &self.final_ext,
@@ -1525,6 +1581,7 @@ fn build_dm_file_header(
             voice: msg.voice,
             author: Some(msg.local_peer_str.to_string()),
             sha256: Some(msg.sha256.to_string()),
+            blob: msg.blob.cloned().map(Box::new),
         }),
     }
 }
@@ -1577,9 +1634,15 @@ async fn send_dm_file_fanout(
         file_targets.len()
     );
 
+    // Judged per target now, on the roster and the grant list as they are (a held send too).
+    let ref_targets = match (msg.blob, crate::storage::MessageStore::lease(db_path, db_passphrase)) {
+        (Some(_), Ok(store)) => super::blob_send::ref_targets(&store, msg.local_peer_str, &recipient_master, &file_targets),
+        _ => Default::default(),
+    };
     for target in &file_targets {
+        let target_msg = DmFileMsg { blob: msg.blob.filter(|_| ref_targets.contains(target)), ..msg.clone() };
         send_dm_file_to_device(
-            target, &recipient_master, &dm_room_f, msg,
+            target, &recipient_master, &dm_room_f, &target_msg,
             olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
             webrtc_peers, pending_webrtc_sends, peer_auto_dl,
         ).await;
@@ -2099,7 +2162,8 @@ async fn send_channel_file(
                 thumb: thumb.clone(),
                 sha256: Some(sha256.to_string()),
                 dev: meta_dev.clone(),
-            })),
+                blob: None,
+            }.into())),
             dev: dev.clone(),
             blob_pin: v4.blob_pin.map(|p| Box::new(p.to_owned())),
             msg_ext: v4.ext.map(|e| Box::new(e.clone())),
@@ -2162,6 +2226,8 @@ async fn send_channel_file(
             meta_dev: meta_dev.clone(),
             blob_pin: None,
             msg_ext: None,
+            // Phase 1 seals no channel post into a blob.
+            blob: None,
         }),
     };
     let header_json = serde_json::to_string(&header).unwrap_or_default();
@@ -2517,9 +2583,21 @@ pub(crate) async fn handle_request_file(
     // Where may this file be pulled from? Read off OUR row, ONE store open on
     // this path (the same inline-open pattern the FileRequest responder uses),
     // and cached in the ask entry from here on.
-    let row = crate::storage::MessageStore::lease(db_path, db_passphrase)
+    let (meta, node_only) = crate::storage::MessageStore::lease(db_path, db_passphrase)
         .ok()
-        .and_then(|store| store.get_file_metadata(&file_id).ok().flatten())
+        .map(|store| (store.get_file_metadata(&file_id).ok().flatten(), super::blob_ref::node_only(&store, &file_id)))
+        .unwrap_or_default();
+    // A node-only card takes no peer bytes on any path: only a storage-node fetch fills it.
+    if node_only {
+        requested_file_receipts.remove(&file_id);
+        hollow_log!("[HOLLOW-FILE] {file_id} is node-only; no peer is asked for it");
+        let _ = event_tx.send(crate::node::NetworkEvent::FileFailed {
+            file_id,
+            error: "node_only".to_string(),
+        }).await;
+        return;
+    }
+    let row = meta
         .and_then(|meta| {
             let sender = super::resolver::resolve(&meta.sender_id);
             match meta.context_type.as_str() {
@@ -2914,12 +2992,15 @@ pub(crate) fn park_early_stream(
 
 /// Why a FileHeader's size may not land, `None` when it may: a declared size over
 /// the server's file limit (the send limit outside a server) unless Share delivers
-/// the file, or inline bytes too long to be such a file, judged before decoding.
+/// the file or a storage node does (`node_backed`: the CARD lands, and its bytes come only from
+/// a node, `blob_ref::node_only`), or inline bytes too long to be such a file, judged before
+/// decoding.
 pub(crate) fn header_size_refused(
     server_states: &HashMap<String, ServerState>,
     sid: Option<&str>,
     size: u64,
     share_backed: bool,
+    node_backed: bool,
     inline_b64_len: usize,
 ) -> Option<&'static str> {
     let max_bytes = sid
@@ -2927,7 +3008,7 @@ pub(crate) fn header_size_refused(
         .and_then(|state| state.settings.get("max_file_size_mb"))
         .and_then(|mb| mb.read().parse::<u64>().ok())
         .map_or(file_transfer::DEFAULT_MAX_FILE_SIZE, |mb| mb.saturating_mul(1024 * 1024));
-    if !share_backed && size > max_bytes {
+    if !share_backed && !(node_backed && sid.is_none()) && size > max_bytes {
         return Some("the file is over the size limit");
     }
     let max_inline_b64 = max_bytes.saturating_add(AES_GCM_TAG).div_ceil(3).saturating_mul(4);
@@ -3863,7 +3944,7 @@ fn mls_file_header_exceeds_cap(
     size: u64,
     sender_peer_id: &str,
 ) -> bool {
-    match header_size_refused(server_states, Some(server_id), size, false, 0) {
+    match header_size_refused(server_states, Some(server_id), size, false, false, 0) {
         Some(reason) => {
             hollow_log!("[HOLLOW-SECURITY] REJECTED MLS FileHeader from {sender_peer_id} (size {size}): {reason}");
             true
@@ -4159,7 +4240,11 @@ mod tests {
         assert!(retired.contains("meta_dev, asked.then_some(fid.as_str()),"), "swarm.rs: a header we did not ask for is judged by the proof we keep");
         assert!(read("file_handler.rs").contains("&meta_digest, meta_dev, None)"), "file_handler.rs: an MLS push is judged by the proof we keep");
         let push = arm(&fetch, "fn handle_file_header(", "inline_bytes.is_some()");
-        assert!(push.contains("file_header_refused(") && push.contains("file_bytes_on_disk("), "fetch.rs: the push header skips the gate");
+        assert!(push.contains("file_header_refused_in_fetch(") && push.contains("file_bytes_on_disk("), "fetch.rs: the push header skips the gate");
+        let blob_arm = arm(&fetch, "inner.blob.is_some() => 'blob: {", "handle_file_header(");
+        assert!(blob_arm.contains("file_header_refused_in_fetch("), "fetch.rs: the push blob header is kept before its gate");
+        let push = arm(&fetch, "fn file_header_refused_in_fetch(", "\n}");
+        assert!(push.contains("file_handler::file_header_refused(") && push.contains("header_claim_refused("), "fetch.rs: the push gate skips the owner or claim check");
         let sized = arm(&swarm, "Ok(MessageEnvelope::FileHeader { inner }) => {", "insert_file_metadata(");
         assert!(sized.contains("file_handler::header_size_refused("), "A-T06: the Olm header arm skips the size gate");
         assert!(push.contains("header_size_refused("), "A-T06: the push header skips the size gate");
@@ -4181,16 +4266,16 @@ mod tests {
         let none = HashMap::new();
         let limit = file_transfer::DEFAULT_MAX_FILE_SIZE;
         let b64_len = |ciphertext: u64| (ciphertext.div_ceil(3) * 4) as usize;
-        assert_eq!(header_size_refused(&none, None, limit, false, b64_len(limit + 16)), None);
-        assert_eq!(header_size_refused(&none, None, limit + 1, false, 0), Some("the file is over the size limit"));
-        assert_eq!(header_size_refused(&none, None, limit + 1, true, 0), None, "Share delivers any size");
+        assert_eq!(header_size_refused(&none, None, limit, false, false, b64_len(limit + 16)), None);
+        assert_eq!(header_size_refused(&none, None, limit + 1, false, false, 0), Some("the file is over the size limit"));
+        assert_eq!(header_size_refused(&none, None, limit + 1, true, false, 0), None, "Share delivers any size");
         let one_group_over = b64_len(limit + 16) + 4;
         assert_eq!(
-            header_size_refused(&none, None, 1, false, one_group_over),
+            header_size_refused(&none, None, 1, false, false, one_group_over),
             Some("the inline bytes are over the size limit"),
             "A-T06: inline bytes past the limit under a claimed size of 1",
         );
-        assert_eq!(header_size_refused(&none, None, 1, true, one_group_over), Some("the inline bytes are over the size limit"));
+        assert_eq!(header_size_refused(&none, None, 1, true, false, one_group_over), Some("the inline bytes are over the size limit"));
     }
 
     fn pending_header(sender: &str, size: u64) -> PendingFileStream {
@@ -4608,7 +4693,7 @@ mod tests {
         let fid = super::super::file_commit::file_id_for(&super::super::file_commit::FileCommit {
             author: "bob", mid: "m1", size: 7, sha256: &sha, name: "invoice.pdf", ext: "pdf", vthumb: None,
         });
-        let card = super::super::types::SyncFileMetaItem { dev: None,
+        let card = super::super::types::SyncFileMetaItem { dev: None, blob: None,
             fid: fid.clone(), name: "invoice.pdf".into(), ext: "pdf".into(), mime: "application/pdf".into(),
             size: 7, img: false, w: None, h: None, mid: Some("m1".into()), ts: 1, sender: "bob".into(),
             vthumb: None, thumb: None, sha256: Some(sha.clone()),

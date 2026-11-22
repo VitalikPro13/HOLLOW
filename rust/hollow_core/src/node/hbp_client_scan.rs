@@ -24,6 +24,8 @@ const FORBIDDEN_TEXT: &[&str] = &["Hbp-Pass", "Hbp-Sig", "Hbp-Nonce", "hbp-pass"
 /// Files where every blob, pass and node lives: their log lines may format only these.
 const STORAGE_FILES: &[&str] = &[
     "node/blob.rs",
+    "node/blob_ref.rs",
+    "node/blob_send.rs",
     "node/hbp_client.rs",
     "node/hbp_auth.rs",
     "node/storage_nodes.rs",
@@ -35,7 +37,8 @@ const STORAGE_FILES: &[&str] = &[
 ];
 /// No `e` or `err`: a storage file's error is mapped to a kind (`HbpError`, a String the
 /// transport made) and logged as `why`, so a reqwest error never reaches a log line.
-const STORAGE_ALLOWED: &[&str] = &["why", "sender", "n", "count", "code", "status"];
+/// `fid` is the self-certifying file id every file log line names, never a blob id.
+const STORAGE_ALLOWED: &[&str] = &["why", "sender", "n", "count", "code", "status", "fid"];
 
 /// The macro call as source text, spelled so no other scan of this file reads it as one.
 const CALL: &str = concat!("hollow", "_log!(");

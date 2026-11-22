@@ -880,6 +880,23 @@ pub(crate) fn dm_sync_items(
     store: &crate::storage::MessageStore,
     messages: &[crate::storage::messages::StoredMessage],
 ) -> SyncPage<DmSyncItem> {
+    dm_sync_items_for(store, messages, None)
+}
+
+/// Who a DM page is served to, so a card may carry its blob ref (`blob_ref::serve_for`).
+#[derive(Clone, Copy)]
+pub(crate) struct ServeTo<'a> {
+    pub local_master: &'a str,
+    pub device: &'a str,
+}
+
+/// [`dm_sync_items`] for one requesting device: a card carries its blob ref only where
+/// `blob_ref::serve_for` admits that device.
+pub(crate) fn dm_sync_items_for(
+    store: &crate::storage::MessageStore,
+    messages: &[crate::storage::messages::StoredMessage],
+    to: Option<ServeTo<'_>>,
+) -> SyncPage<DmSyncItem> {
     let msg_ids: Vec<String> = messages.iter().filter_map(|m| m.message_id.clone()).collect();
     let reactions_map = store.load_reactions_for_sync(&msg_ids).unwrap_or_default();
     let file_ids: Vec<&str> = messages.iter().filter_map(|m| m.file_id.as_deref()).collect();
@@ -910,7 +927,11 @@ pub(crate) fn dm_sync_items(
             }).collect())
             .unwrap_or_default();
         let file_meta = m.file_id.as_ref().and_then(|fid| {
-            file_meta_map.get(fid.as_str()).map(|f| SyncFileMetaItem::from_stored(f, f.sender_id.clone()))
+            file_meta_map.get(fid.as_str()).map(|f| {
+                let mut card = SyncFileMetaItem::from_stored(f, f.sender_id.clone());
+                card.blob = to.and_then(|to| super::blob_ref::serve_for(store, to.local_master, f, m, to.device));
+                card
+            })
         });
         // Deletion proof rides with the hidden flag (REJECT-ABSENT on apply).
         let (hidden_at, hidden_sig, hidden_pk) = super::message_ops::deletion_proof_fields(
@@ -6901,7 +6922,7 @@ mod t1 {
         let wire = serde_json::to_string(&HavenMessage::PublicChannelSyncResponse {
             server_id: "srv".into(),
             channel_id: "ch".into(),
-            messages: items.clone(),
+            messages: items.iter().cloned().map(crate::node::types::PublicSyncItem::from).collect(),
             has_more: true,
             sender_cards: HashMap::new(),
         })
@@ -6952,7 +6973,7 @@ mod t1 {
         assert!(arm.contains("let has_more = truncated || cut ||"), "a cut guest page does not say more follows");
         let dm = swarm.find("fn build_dm_sync_items(").expect("the DM packer");
         let dm_end = dm + swarm[dm..].find("\n}\n").expect("its end");
-        assert!(swarm[dm..dm_end].contains("super::sync_handler::dm_sync_items(store, messages)"), "a DM page skips the wire cut");
+        assert!(swarm[dm..dm_end].contains("super::sync_handler::dm_sync_items_for(store, messages, to)"), "a DM page skips the wire cut");
         assert!(swarm.contains("let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid };"), "the cursor id never reaches the responder");
     }
 }

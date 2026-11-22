@@ -7911,8 +7911,9 @@ async fn send_dm_sync_reply(
 fn build_dm_sync_items(
     store: &crate::storage::MessageStore,
     messages: &[crate::storage::messages::StoredMessage],
+    to: Option<super::sync_handler::ServeTo<'_>>,
 ) -> super::sync_handler::SyncPage<DmSyncItem> {
-    super::sync_handler::dm_sync_items(store, messages)
+    super::sync_handler::dm_sync_items_for(store, messages, to)
 }
 
 /// Act on rosters followed from the store (another process changed them): drop the
@@ -11144,6 +11145,7 @@ async fn handle_incoming_request_inner(
                                     file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime).as_deref(),
                                     fm.sha256.as_deref(),
                                 );
+                                super::blob_ref::ingest_synced(&store, master_peer_str, peer_str, fm);
                                 events.push(NetworkEvent::FileHeaderReceived {
                                     file_id: fm.fid.clone(),
                                     file_name: fm.name.clone(),
@@ -11380,6 +11382,7 @@ async fn handle_incoming_request_inner(
                                     file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime).as_deref(),
                                     fm.sha256.as_deref(),
                                 );
+                                super::blob_ref::ingest_synced(&store, master_peer_str, peer_str, fm);
                                 events.push(NetworkEvent::FileHeaderReceived {
                                     file_id: fm.fid.clone(),
                                     file_name: fm.name.clone(),
@@ -11558,7 +11561,7 @@ async fn handle_incoming_request_inner(
                 }
                 // -- File transfer receive handlers --
                 Ok(MessageEnvelope::FileHeader { inner }) => {
-                    let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, sig, pk, aes_key, aes_nonce, vthumb, share_ref, order_us, album, inline_bytes, thumb, voice, author, sha256, meta_dev, blob_pin, msg_ext, .. } = *inner;
+                    let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, sig, pk, aes_key, aes_nonce, vthumb, share_ref, order_us, album, inline_bytes, thumb, voice, author, sha256, meta_dev, blob_pin, msg_ext, blob, .. } = *inner;
                     // Envelope-borne thumb: image blur placeholder or video
                     // poster, size-capped — see accept_header_thumb.
                     let thumb = file_handler::accept_header_thumb(thumb, img, &mime);
@@ -11597,6 +11600,12 @@ async fn handle_incoming_request_inner(
                     let Ok(meta_proof) = file_handler::header_meta_judged(
                         &store, server_states, place, &card_owner, ts, &digest, meta_dev, asked.then_some(fid.as_str()),
                     ) else { return };
+                    // A node-only card (a DM file over the send limit a storage node delivers) takes
+                    // its bytes only from a node: no pulled header skips the size gate, no stream, no
+                    // inline write.
+                    let node_backed = super::blob_ref::node_backed(&blob, sid.as_deref(), size);
+                    let node_only_card = super::blob_ref::node_only(&store, &fid)
+                        || (node_backed && share_ref.is_none() && size > file_transfer::DEFAULT_MAX_FILE_SIZE);
                     drop(store);
                     // The stream this header's bytes ride from its sender to us.
                     let stream_id = file_handler::file_stream_id(&fid, peer_str, device_peer_id);
@@ -11611,9 +11620,9 @@ async fn handle_incoming_request_inner(
 
                     // SECURITY: validate file size against the server limit (the send limit for
                     // DMs). Explicit pulls skip it: their fallback re-serve carries no share_ref.
-                    if !explicitly_requested
+                    if (!explicitly_requested || node_only_card)
                         && let Some(reason) = file_handler::header_size_refused(
-                            server_states, sid.as_deref(), size, share_ref.is_some(),
+                            server_states, sid.as_deref(), size, share_ref.is_some(), node_backed,
                             inline_bytes.as_ref().map_or(0, String::len),
                         )
                     {
@@ -11709,6 +11718,7 @@ async fn handle_incoming_request_inner(
                                 let _ = store.set_file_share_ref(&fid, sr);
                             }
                         }
+                        super::blob_ref::ingest_header(&store, master_peer_str, peer_str, &fid, sid.as_deref(), size, &blob, meta_written);
                     }
 
                     let mid_str = mid.clone().unwrap_or_default();
@@ -11760,7 +11770,10 @@ async fn handle_incoming_request_inner(
 
                     // Only a DM header inlines bytes (an offline image).
                     let mut inline_done = false;
-                    if !already_complete && share_ref.is_none() && ctx_type == "dm" {
+                    if node_only_card && let Some(early) = early_file_streams.remove(&stream_id) {
+                        let _ = tokio::fs::remove_file(&early.temp_path).await;
+                    }
+                    if !already_complete && !node_only_card && share_ref.is_none() && ctx_type == "dm" {
                         if let (Some(b64), Some(ak), Some(an)) =
                             (inline_bytes.as_ref(), aes_key.as_ref(), aes_nonce.as_ref())
                         {
@@ -11890,7 +11903,7 @@ async fn handle_incoming_request_inner(
 
                     // If aes_key is present and no share_ref, this is a streamed transfer — register for stream receive.
                     // Share-backed files skip this — Share handles delivery, no P2P binary data.
-                    if !already_complete && !inline_done && auto_ok && share_ref.is_none() && let (Some(ak), Some(an)) = (aes_key, aes_nonce) {
+                    if !already_complete && !inline_done && auto_ok && !node_only_card && share_ref.is_none() && let (Some(ak), Some(an)) = (aes_key, aes_nonce) {
                         // Preserve the retry counter across a re-registration. A DM file fans out
                         // to several of the recipient's devices, and the decrypt-fail auto-retry
                         // also re-sends a FileHeader. Resetting retry_count on every header made
@@ -13278,7 +13291,7 @@ async fn handle_incoming_request_inner(
                     .unwrap_or_default();
                 if !gap_rows.is_empty() {
                     let super::sync_handler::SyncPage { items, .. } =
-                        build_dm_sync_items(&store, &gap_rows);
+                        build_dm_sync_items(&store, &gap_rows, Some(super::sync_handler::ServeTo { local_master: master_peer_str, device: peer_str }));
                     hollow_log!("[HOLLOW-SYNC] Re-serving {} DM(s) behind {since_timestamp} to {peer_str} (convo {convo_peer})", items.len());
                     // Never paginated: whatever did not fit is still missing at the
                     // next sync and is served then.
@@ -13298,7 +13311,7 @@ async fn handle_incoming_request_inner(
                 if let Ok(messages) = messages_result {
                     hollow_log!("[HOLLOW-SYNC] Sending {} DM sync messages to {peer_str} (convo {convo_peer}, both_directions={both_directions})", messages.len());
                     let super::sync_handler::SyncPage { items, truncated } =
-                        build_dm_sync_items(&store, &messages);
+                        build_dm_sync_items(&store, &messages, Some(super::sync_handler::ServeTo { local_master: master_peer_str, device: peer_str }));
 
                     if !items.is_empty() {
                         // `truncated` = the preview budget ended the page
@@ -13374,7 +13387,7 @@ async fn handle_incoming_request_inner(
                     }
                     for (messages, paged) in batches {
                         let super::sync_handler::SyncPage { items, truncated } =
-                            build_dm_sync_items(&store, &messages);
+                            build_dm_sync_items(&store, &messages, Some(super::sync_handler::ServeTo { local_master: master_peer_str, device: peer_str }));
                         // `truncated` = the preview budget cut the page short, so
                         // more remains even when the page is under the limit.
                         let has_more = (paged && (truncated || messages.len() >= 200)).then_some(true);
@@ -13670,7 +13683,8 @@ async fn handle_incoming_request_inner(
                                 ).await;
                             }
                             MessageEnvelope::FileHeader { inner } => {
-                                // A server header builds no message row, so its v4 fields go unread.
+                                // A server header builds no message row, so its v4 fields go unread, and
+                                // phase 1 keeps no blob ref on a channel carrier (`..` drops `blob`).
                                 let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, aes_key, aes_nonce, vthumb, share_ref, thumb, voice, author, sha256, meta_dev, .. } = *inner;
                                 file_handler::handle_envelope_file_header(
                                     server_states, pending_file_streams, pending_shard_streams,
@@ -15577,7 +15591,7 @@ async fn handle_incoming_request_inner(
             // ignore it, and the v2 signature binds `file_id` and not this blob, so
             // require the blob to describe exactly the signed file_id.
             if server_states.get(&server_id).is_none() && guest_rooms.contains(&server_id) {
-                if let Some(fm) = file_meta
+                if let Some(fm) = file_meta.map(|fm| (**fm).clone())
                     .filter(|fm| file_id.as_deref() == Some(fm.fid.as_str()))
                     .filter(|fm| file_handler::synced_card_claim_refused(fm, Some(&mid), &sender_master).is_none())
                 {
@@ -15777,7 +15791,7 @@ async fn handle_incoming_request_inner(
                         let resp = HavenMessage::PublicChannelSyncResponse {
                             server_id: server_id.clone(),
                             channel_id: channel_id.clone(),
-                            messages: items,
+                            messages: items.into_iter().map(super::types::PublicSyncItem::from).collect(),
                             has_more,
                             sender_cards,
                         };
@@ -15833,7 +15847,7 @@ async fn handle_incoming_request_inner(
             // This is the one surface strangers see, so it gets the member-side rule.
             let mut pk_cache = PkCache::new();
             let mut ffi_messages: Vec<GuestSyncMessageFfi> = Vec::with_capacity(messages.len());
-            for m in messages {
+            for m in messages.into_iter().map(|m| (*m).clone()) {
                 if !message_ops::guest_item_accepted(&m, &server_id, &channel_id, &mut pk_cache) {
                     continue;
                 }
@@ -16431,6 +16445,8 @@ async fn handle_incoming_request_inner(
                                             voice: false,
                                             author: served_author.clone(),
                                             sha256: file_meta.sha256.clone(), blob_pin: None, msg_ext: None,
+                                            // A pull answer carries no blob ref in phase 1: we serve the bytes ourselves.
+                                            blob: None,
                                         }),
                                     };
                                     let header_json = serde_json::to_string(&header).unwrap_or_default();
