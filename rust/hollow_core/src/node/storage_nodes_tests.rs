@@ -431,3 +431,72 @@ async fn s3_an_old_node_is_tried_three_times_a_day() {
     assert!(!due(now()), "three tries spent: no more today");
     assert!(due(now() + DAY_MS + 1), "the next day it is a target again");
 }
+
+// e16-s4 fix round
+
+/// A friend re-offering new addresses cannot grow the clock book: past the cap, stale
+/// clocks go first, then the one read longest ago; a held node's clock is replaced in place.
+#[test]
+fn s4r_the_clock_book_is_bounded() {
+    let now = 10 * CLOCK_FRESH_MS;
+    let c = |at_ms| Clock { offset_s: 0, at_ms };
+    let mut book = HashMap::new();
+    // Stale both ways: read too long ago, and stamped after now (never fresh).
+    clock_insert(&mut book, "old".into(), c(now - CLOCK_FRESH_MS - 1), now);
+    clock_insert(&mut book, "ahead".into(), c(now + CLOCK_FRESH_MS), now);
+    for i in 0..CLOCK_CAP - 2 {
+        clock_insert(&mut book, format!("n{i}"), c(now - 1000 + i as i64), now);
+    }
+    assert_eq!(book.len(), CLOCK_CAP);
+    clock_insert(&mut book, "new".into(), c(now), now);
+    assert!(book.len() == CLOCK_CAP - 1 && !book.contains_key("old") && !book.contains_key("ahead") && book.contains_key("n0"), "stale clocks go first");
+    clock_insert(&mut book, "newer".into(), c(now), now);
+    assert!(book.len() == CLOCK_CAP && book.contains_key("n0"));
+    clock_insert(&mut book, "newest".into(), c(now), now);
+    assert!(book.len() == CLOCK_CAP && !book.contains_key("n0") && book.contains_key("n1"), "then the one read longest ago");
+    clock_insert(&mut book, "n5".into(), c(now + 1), now);
+    assert!(book.len() == CLOCK_CAP && book.contains_key("n6"), "a held node's clock is replaced in place");
+    for i in 0..1000 {
+        clock_insert(&mut book, format!("flood{i}"), c(now), now);
+    }
+    assert_eq!(book.len(), CLOCK_CAP);
+}
+
+/// Every fresh status books its clock through the cap: statuses from more nodes than it
+/// holds leave the process book at the cap.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // serializes tests vs the global resolver
+async fn s4r_statuses_from_many_nodes_stay_within_the_clock_cap() {
+    let _g = guard();
+    let nodes = FakeNodes::default();
+    for i in 0..CLOCK_CAP + 40 {
+        let node = nodes.add(&format!("https://n{i}.s4.example.com/"), 51, 0);
+        fresh_status(&nodes, &node, false).await.unwrap();
+        assert!(node_now_s(&node).is_some(), "the newest node's clock is held");
+    }
+    assert!(clocks().lock().unwrap().len() <= CLOCK_CAP);
+}
+
+/// A pusher with no node of ours and none used skips its store lease until one of our
+/// node settings lands, our roster moves or ten minutes pass; with a node it never idles.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // serializes tests vs the global resolver
+async fn s4r_a_pusher_with_no_node_skips_the_store() {
+    let _g = guard();
+    let w = world(Ident::new(93, 1), &[]);
+    let (me, dev) = (w.me.master(), w.me.dev(0));
+    let (db, pass) = paths(&w);
+    let (event_tx, _rx, ws) = channels();
+    let nodes = FakeNodes::default();
+    let rev = || crate::node::roster_book::revision(&me);
+    assert!(!idle(&dev, rev(), local_ms()), "nothing known yet");
+    assert_eq!(run_pusher(&nodes, &w.me.d[0], &me, &event_tx, &ws, &db, &pass).await, 0);
+    assert!(idle(&dev, rev(), local_ms()), "nothing to push: the next ticks skip the store");
+    assert!(!idle(&dev, rev() + 1, local_ms()), "a roster change wakes it");
+    assert!(!idle(&dev, rev(), local_ms() + IDLE_RECHECK_MS), "ten minutes on, it reads the store again");
+    let node = nodes.add("https://mine.s4.example.com/", 52, 0);
+    own(&w, 0, &node, now());
+    assert!(!idle(&dev, rev(), local_ms()), "a node setting wakes it");
+    assert_eq!(run_pusher(&nodes, &w.me.d[0], &me, &event_tx, &ws, &db, &pass).await, 0, "unclaimed: the push fails");
+    assert!(!idle(&dev, rev(), local_ms()), "a pusher with a node never idles");
+}

@@ -829,7 +829,7 @@ async fn s3_a_foreign_offer_alerts_at_most_once_a_day_per_friend() {
     let never = sign_offer(&w.me.d[0], &me, &other.master(), t, Some(addr(20)));
     let msg = crate::node::types::HavenMessage::NodeChoice { stmt: Box::new(sign_choice(&other.d[0], &other.master(), &me, &never, true, t)) };
     super::super::node_offer_wire::fetch_keep(&w.store, &me, &other.dev(0), &msg, t + 10);
-    assert!(!record_foreign_node_offer(&w.store, &other.master(), t + 1), "the push fetch recorded it: the app shares its day");
+    assert!(!record_foreign_node_offer(&w.store, &other.master(), now()), "the push fetch recorded it: the app shares its day");
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     for i in 0..3 {
         let never = sign_offer(&w.me.d[0], &me, &f, t, Some(addr(9 + i)));

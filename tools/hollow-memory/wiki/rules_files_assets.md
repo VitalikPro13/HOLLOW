@@ -33,9 +33,9 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   `project_support_credentials_phase2`, `project_twitch_signed_credential`; wiki
   `hollowpack`, `support_credentials`.
 
-## Storage nodes, client side (0.16, track S3)
+## Storage nodes, client side (0.16, tracks S3, S4)
 
-Gates and tests: `security_write_gates.md` section 82 (the node itself: section 81). Traps:
+Gates and tests: `security_write_gates.md` section 82 (the node itself: section 81; the HTTP client: section 83). Traps:
 - Anything naming a node endpoint (an offer, a NodeBook page, an own node setting) goes only to devices `Roster::authority()` counts (`node_offer::endpoint_audience`), never by the DM fan-out's or `devices_for`'s list alone: those hold devices that only waited seven days.
 - The node's clock comes only from a `/status` signed over OUR challenge (`storage_nodes::fresh_status`); `Hbp-Time` and pass times are node time, so a skewed phone still writes. Passes live in RAM, one per device and node, minted again under 7 days left.
 - Request bytes are signed in ONE place, `storage_nodes::signed_headers`, over `hbp_auth::req_bytes` (S2's file, copied unchanged; never edit it here).
@@ -44,6 +44,10 @@ Gates and tests: `security_write_gates.md` section 82 (the node itself: section 
 - An old node (not our current one) is pushed to only while a device that named it still counts, at most three times a day; a removed device's own node gets nothing.
 - Periodic offer passes sign only on our lowest counted online device and start a full period after launch; the person's own change signs on the device it was made on.
 - Log lines name no endpoint, node key or blob id.
+- Talk to a node ONLY through `node/hbp_client.rs` (S4): it pins judged addresses (a friend's node: public only), never follows redirects, proves the node's key by a challenge-signed status before every use, and hands up only chunks that verified. A new caller passes `NodeTarget { own }` honestly (`own` = our identity's own node; it lifts the address rule only). `ReadFailure::bad_ref()` = strip the BlobRef; `gone_everywhere()` = honest "gone"; anything else = try another way. The pusher's transport is installed at swarm start (`hbp_client::install`, not under `cfg(test)`).
+- The log scan (`hbp_client_scan.rs`) reads every `hollow_log!` in the crate: nowhere `url`, `uri`, `host`, `reqwest` or an `id.hex()`; in the storage files only `why`, `sender`, `n`, `count`, `code`, `status`, never inside a `map_err` closure (map a reqwest error to `HbpError` first; its text names the URL). A new storage-node file (S5, S6) joins `STORAGE_FILES` when it lands; a type carrying an endpoint, key or pass gets a redacted `Debug`.
+- No client-wide read timeout on a node's reqwest client (it runs from the request's start and cuts slow uploads): body reads time out per read (`next_piece`), a range read per chunk at the rate floor.
+- The pusher skips its store lease while this device has no node of its own and none used, until an own node setting lands (`storage_nodes::nodes_moved`, called by `node_offer::ingest_own`), the roster moves, or 10 minutes pass.
 
 ## File transfer mechanics
 

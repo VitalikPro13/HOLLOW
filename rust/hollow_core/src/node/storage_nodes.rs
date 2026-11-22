@@ -6,6 +6,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use sha2::{Digest, Sha256};
@@ -38,7 +39,8 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 // -- Transport --
 
 /// One request to a node. Headers are only ours; the transport adds nothing that is signed.
-#[derive(Clone, Debug)]
+/// Debug names only the method: the endpoint, path and pass headers never reach a log.
+#[derive(Clone)]
 #[allow(dead_code)] // read by S4's client
 pub(crate) struct NodeRequest {
     pub endpoint: String,
@@ -49,6 +51,12 @@ pub(crate) struct NodeRequest {
     pub body: Vec<u8>,
     /// Our own node: S4's address judge is skipped for it, never for a friend's (B2).
     pub own: bool,
+}
+
+impl std::fmt::Debug for NodeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NodeRequest({} ..)", self.method)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -109,9 +117,27 @@ struct Clock {
     at_ms: i64,
 }
 
+/// Node clocks held at once: every node this device reads from or writes to (friends'
+/// too), so a friend re-offering new addresses cannot grow it without end.
+const CLOCK_CAP: usize = 256;
+
 fn clocks() -> &'static Mutex<HashMap<String, Clock>> {
     static CLOCKS: OnceLock<Mutex<HashMap<String, Clock>>> = OnceLock::new();
     CLOCKS.get_or_init(Default::default)
+}
+
+/// Books `c` for `k`. A full book drops its stale clocks first (they are read again
+/// anyway), then the one read longest ago.
+fn clock_insert(book: &mut HashMap<String, Clock>, k: String, c: Clock, now: i64) {
+    if book.len() >= CLOCK_CAP && !book.contains_key(&k) {
+        book.retain(|_, c| now.saturating_sub(c.at_ms) < CLOCK_FRESH_MS && now >= c.at_ms);
+        if book.len() >= CLOCK_CAP
+            && let Some(oldest) = book.iter().min_by_key(|(_, c)| c.at_ms).map(|(k, _)| k.clone())
+        {
+            book.remove(&oldest);
+        }
+    }
+    book.insert(k, c);
 }
 
 /// A /status the node signed for our own challenge.
@@ -136,51 +162,110 @@ fn lower_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     hex::decode(s).ok()?.try_into().ok()
 }
 
-/// GET /status with a fresh challenge. Counted fresh only when the node echoes OUR
-/// challenge under the key we hold, so a replayed status never is (F6); its time sets
-/// the offset every later request stamps by, whatever this device's clock says.
-pub(crate) async fn fresh_status(t: &dyn NodeTransport, node: &NodeAddr, own: bool) -> Result<FreshStatus, String> {
-    let key = node.key_bytes().ok_or("The storage node key is not valid")?;
-    let mut challenge = [0u8; 16];
-    getrandom::fill(&mut challenge).map_err(|e| format!("RNG failed: {e}"))?;
-    let sent = local_ms();
-    let reply = t
-        .send(NodeRequest {
-            endpoint: node.endpoint.clone(),
-            method: "GET",
-            path: "/status".into(),
-            query: format!("c={}", hex::encode(challenge)),
-            headers: Vec::new(),
-            body: Vec::new(),
-            own,
-        })
-        .await?;
-    let received = local_ms();
+/// Why a /status did not count as fresh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StatusFault {
+    /// Not a 200, or a body over [`MAX_STATUS_BYTES`].
+    NotOk(u16),
+    /// No `Hbp-Time` or `Hbp-Sig` in their one shape.
+    Unsigned,
+    /// Not signed by the key we hold over our challenge.
+    NotOurs,
+    /// Signed over our challenge by ANOTHER key, which the body names: the endpoint now
+    /// speaks for a node we never trusted (Q12). Refused like any bad status, and surfaced.
+    KeyChanged,
+    /// Signed, but the body is not JSON.
+    Unreadable,
+}
+
+impl std::fmt::Display for StatusFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StatusFault::NotOk(code) => write!(f, "The storage node answered {code}"),
+            StatusFault::Unsigned => f.write_str("The storage node status is not signed"),
+            StatusFault::NotOurs => f.write_str("The storage node status is not signed by this node for our challenge"),
+            StatusFault::KeyChanged => f.write_str("The storage node now answers with another key"),
+            StatusFault::Unreadable => f.write_str("The storage node status does not read"),
+        }
+    }
+}
+
+/// The request for a /status signed over `challenge`.
+pub(crate) fn status_request(node: &NodeAddr, challenge: &[u8; 16], own: bool) -> NodeRequest {
+    NodeRequest {
+        endpoint: node.endpoint.clone(),
+        method: "GET",
+        path: "/status".into(),
+        query: format!("c={}", hex::encode(challenge)),
+        headers: Vec::new(),
+        body: Vec::new(),
+        own,
+    }
+}
+
+/// Judges a /status answer to [`status_request`] sent at `sent` and answered at
+/// `received` (local ms). Counted fresh only when the node echoes OUR challenge under the
+/// key we hold, so a replayed status never is (F6); its time sets the offset every later
+/// request stamps by, whatever this device's clock says.
+pub(crate) fn judge_status(
+    node: &NodeAddr,
+    challenge: &[u8; 16],
+    sent: i64,
+    received: i64,
+    reply: &NodeReply,
+) -> Result<FreshStatus, StatusFault> {
+    let key = node.key_bytes().ok_or(StatusFault::NotOurs)?;
     if reply.status != 200 || reply.body.len() > MAX_STATUS_BYTES {
-        return Err(format!("The storage node answered {}", reply.status));
+        return Err(StatusFault::NotOk(reply.status));
     }
-    let node_now_s = reply.header("hbp-time").and_then(decimal).ok_or("The storage node sent no time")?;
-    let sig = reply.header("hbp-sig").and_then(lower_hex::<64>).ok_or("The storage node status is not signed")?;
-    if !hbp_auth::status_fresh(&key, &challenge, node_now_s, &reply.body, &sig) {
-        return Err("The storage node status is not signed by this node for our challenge".into());
+    let node_now_s = reply.header("hbp-time").and_then(decimal).ok_or(StatusFault::Unsigned)?;
+    let sig = reply.header("hbp-sig").and_then(lower_hex::<64>).ok_or(StatusFault::Unsigned)?;
+    if !hbp_auth::status_fresh(&key, challenge, node_now_s, &reply.body, &sig) {
+        let named = serde_json::from_slice::<serde_json::Value>(&reply.body)
+            .ok()
+            .and_then(|v| v.get("node").and_then(|k| k.as_str()).and_then(lower_hex::<32>));
+        return Err(match named {
+            Some(other) if other != key && hbp_auth::status_fresh(&other, challenge, node_now_s, &reply.body, &sig) => {
+                StatusFault::KeyChanged
+            }
+            _ => StatusFault::NotOurs,
+        });
     }
-    let body = serde_json::from_slice(&reply.body).map_err(|_| "The storage node status does not read")?;
+    let body = serde_json::from_slice(&reply.body).map_err(|_| StatusFault::Unreadable)?;
     let midpoint_s = sent.saturating_add(received.saturating_sub(sent) / 2) / 1000;
     let clock = Clock { offset_s: node_now_s.saturating_sub(midpoint_s), at_ms: received };
     if let Ok(mut c) = clocks().lock() {
-        c.insert(target_key(node), clock);
+        clock_insert(&mut c, target_key(node), clock, received);
     }
     Ok(FreshStatus { body, node_now_s })
 }
 
+/// A fresh random status challenge.
+pub(crate) fn status_challenge() -> Result<[u8; 16], String> {
+    let mut challenge = [0u8; 16];
+    getrandom::fill(&mut challenge).map_err(|e| format!("RNG failed: {e}"))?;
+    Ok(challenge)
+}
+
+/// GET /status with a fresh challenge, judged by [`judge_status`].
+pub(crate) async fn fresh_status(t: &dyn NodeTransport, node: &NodeAddr, own: bool) -> Result<FreshStatus, String> {
+    if node.key_bytes().is_none() {
+        return Err("The storage node key is not valid".into());
+    }
+    let challenge = status_challenge()?;
+    let sent = local_ms();
+    let reply = t.send(status_request(node, &challenge, own)).await?;
+    judge_status(node, &challenge, sent, local_ms(), &reply).map_err(|f| f.to_string())
+}
+
 /// The node's time now, from a fresh status's offset; `None` once it is stale.
-fn node_now_s(node: &NodeAddr) -> Option<i64> {
+pub(crate) fn node_now_s(node: &NodeAddr) -> Option<i64> {
     let now = local_ms();
     let c = *clocks().lock().ok()?.get(&target_key(node))?;
     (now.saturating_sub(c.at_ms) < CLOCK_FRESH_MS && now >= c.at_ms).then(|| (now / 1000).saturating_add(c.offset_s))
 }
 
-fn forget_clock(node: &NodeAddr) {
+pub(crate) fn forget_clock(node: &NodeAddr) {
     if let Ok(mut c) = clocks().lock() {
         c.remove(&target_key(node));
     }
@@ -257,6 +342,27 @@ fn signed_headers(
         h.push(("Hbp-Body".to_string(), hex::encode(b)));
     }
     Ok(h)
+}
+
+/// The `Hbp-*` headers of one blob write (S4) to `node` in `scope`, stamped in node
+/// time, read again from a fresh status once stale. Blob and part bodies are bound by
+/// their length and the node's own chunk checks, never an `Hbp-Body`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_headers(
+    t: &dyn NodeTransport,
+    device: &NativeKeypair,
+    scope: &str,
+    node: &NodeAddr,
+    own: bool,
+    method: &str,
+    path: &str,
+    query: &str,
+    content_length: u64,
+) -> Result<Vec<(String, String)>, String> {
+    let key = node.key_bytes().ok_or("The storage node key is not valid")?;
+    let now = node_time(t, node, own).await?;
+    let pass = pass_for(device, scope, &key, now)?;
+    signed_headers(device, &key, &pass, method, path, query, content_length, None, now)
 }
 
 /// One signed admin request to our node in `scope`, stamped in node time. A refusal for
@@ -522,7 +628,16 @@ pub(crate) async fn run_pusher(
     let local_device = device.peer_id();
     let now = local_ms();
     let revision = super::roster_book::revision(local_master);
-    let Some(plan) = MessageStore::lease(db_path, db_passphrase).ok().and_then(|s| push_plan(&s, local_master, &local_device, now)) else {
+    let moved = NODES_MOVED.load(Ordering::SeqCst);
+    let Some(plan) = MessageStore::lease(db_path, db_passphrase).ok().and_then(|s| {
+        let plan = push_plan(&s, local_master, &local_device, now);
+        // No node of ours and none used: nothing becomes due until a node setting lands
+        // or the roster moves (`idle`).
+        if plan.is_none() || s.node_seen_list(now).is_empty() {
+            note_idle(&local_device, revision, moved, now);
+        }
+        plan
+    }) else {
         return 0;
     };
     let mut confirmed = 0;
@@ -551,13 +666,48 @@ pub(crate) async fn run_pusher(
                     ingest_node_served(event_tx, ws_cmd_tx, local_master, &local_device, served, db_path, db_passphrase).await;
                 }
             }
-            Err(e) => {
+            Err(why) => {
                 tried(&k, revision, now, false);
-                hollow_log!("[HOLLOW-NODE] A roster push to a storage node failed: {e}");
+                hollow_log!("[HOLLOW-NODE] A roster push to a storage node failed: {why}");
             }
         }
     }
     confirmed
+}
+
+/// Bumped whenever one of our own node settings lands (`node_offer::ingest_own`): the
+/// only way a pusher with no node gets one.
+static NODES_MOVED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn nodes_moved() {
+    NODES_MOVED.fetch_add(1, Ordering::SeqCst);
+}
+
+/// An idle pusher still reads the store this often, whatever moved.
+const IDLE_RECHECK_MS: i64 = 10 * 60 * 1000;
+
+/// Per local device: the (roster revision, node setting count, when) its last pass found
+/// nothing to do at. Local devices only, so it stays a handful.
+type IdleBook = Mutex<HashMap<String, (u64, u64, i64)>>;
+
+fn idle_at() -> &'static IdleBook {
+    static IDLE: OnceLock<IdleBook> = OnceLock::new();
+    IDLE.get_or_init(Default::default)
+}
+
+fn note_idle(local_device: &str, revision: u64, moved: u64, now: i64) {
+    if let Ok(mut i) = idle_at().lock() {
+        i.insert(local_device.to_string(), (revision, moved, now));
+    }
+}
+
+/// Whether the pusher may skip its store lease: its last pass, under ten minutes ago,
+/// found no node, and neither our roster nor our node settings moved since.
+fn idle(local_device: &str, revision: u64, now: i64) -> bool {
+    let moved = NODES_MOVED.load(Ordering::SeqCst);
+    idle_at().lock().is_ok_and(|i| {
+        i.get(local_device).is_some_and(|(r, m, at)| *r == revision && *m == moved && (0..IDLE_RECHECK_MS).contains(&now.saturating_sub(*at)))
+    })
 }
 
 fn running() -> &'static Mutex<HashSet<String>> {
@@ -565,9 +715,9 @@ fn running() -> &'static Mutex<HashSet<String>> {
     RUNNING.get_or_init(Default::default)
 }
 
-// TODO(S4): NodeHealth sending (design V2 B11) needs S4's transport for both verdicts:
-// owner side, a `fresh_status` of our node saying it accepts plus HEAD on up to 3 recent
-// blobs placed for that DM (hourly at most); friend side, `usable()` plus a fresh status
+// TODO(S7): NodeHealth sending (design V2 B11), both verdicts from `hbp_client`:
+// owner side, `probe_health` of our node (a fresh status saying it accepts plus HEAD on up
+// to 3 recent blobs placed for that DM, hourly at most); friend side, `usable()` plus a fresh status
 // or a verified chunk within 24 h (one /status per 6 h, only after accepting). Send
 // `HavenMessage::NodeHealth` when a verdict changes and on a 6-hour timer that ignores the
 // UI, only to online devices of the other identity the roster counts (`NoSession::Drop`,
@@ -585,6 +735,9 @@ pub(crate) fn tick(
 ) {
     let Some(t) = transport() else { return };
     let me = device.peer_id();
+    if idle(&me, super::roster_book::revision(local_master), local_ms()) {
+        return;
+    }
     if !running().lock().is_ok_and(|mut r| r.insert(me.clone())) {
         return;
     }

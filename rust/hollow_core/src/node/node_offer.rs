@@ -97,13 +97,20 @@ pub(crate) fn addr_digest(node_key: &[u8; 32], endpoint: &str) -> String {
 
 // -- Statements --
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Debug names neither field: a node's endpoint and key never reach a log line.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NodeAddr {
     /// Hex of the node's Ed25519 public key.
     #[serde(default)]
     pub key: String,
     #[serde(default)]
     pub endpoint: String,
+}
+
+impl std::fmt::Debug for NodeAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NodeAddr(..)")
+    }
 }
 
 impl NodeAddr {
@@ -616,7 +623,7 @@ pub(crate) fn ingest_own(store: &MessageStore, local_master: &str, sender: &str,
         return Ingested::Held { reanswer: None };
     }
     match store.node_own_add(kind, &s.by, s.at, &json) {
-        Ok(true) => {}
+        Ok(true) => super::storage_nodes::nodes_moved(),
         // Its signer's newer setting of this kind is held: an old replay takes nothing.
         Ok(false) => return Ingested::Held { reanswer: None },
         Err(_) => return Ingested::Refused("store"),

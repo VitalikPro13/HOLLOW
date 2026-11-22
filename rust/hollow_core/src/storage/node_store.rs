@@ -76,8 +76,9 @@ pub(super) fn create_tables(conn: &rusqlite::Connection) -> Result<(), String> {
     Ok(())
 }
 
-/// One node our identity used, with what it last confirmed of our roster.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// One node our identity used, with what it last confirmed of our roster. Debug names no
+/// endpoint or key.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct SeenNode {
     pub endpoint: String,
     pub key: String,
@@ -89,6 +90,12 @@ pub(crate) struct SeenNode {
     pub pushed_removed: String,
     pub tries_from: i64,
     pub tries: i64,
+}
+
+impl std::fmt::Debug for SeenNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SeenNode(.., {} signers, tries {})", self.signers.len(), self.tries)
+    }
 }
 
 /// An offer made to us, or one we made, with the answer to it.

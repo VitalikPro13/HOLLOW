@@ -38,6 +38,7 @@ pub(crate) mod gossip_relay;
 pub(crate) mod guest_view;
 pub(crate) mod happy_eyeballs;
 pub(crate) mod hbp_auth;
+pub(crate) mod hbp_client;
 pub(crate) mod image_check;
 pub(crate) mod image_convert;
 pub(crate) mod image_gate;

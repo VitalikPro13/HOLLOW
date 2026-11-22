@@ -1439,6 +1439,9 @@ async fn run_event_loop(
     let mut node_offer_timer = tokio::time::interval(Duration::from_secs(300));
     // Our roster to our storage node (A3): at start, after it moves, and while a node lacks it.
     let mut storage_node_timer = tokio::time::interval(Duration::from_secs(30));
+    // The pusher talks through the HBP client; harness nodes keep none (they reach no node).
+    #[cfg(not(test))]
+    super::hbp_client::install();
     // The first periodic pass waits a full period, so a device back from away signs no
     // offers on its stale view before its siblings' books land (N4).
     node_offer_timer.tick().await;

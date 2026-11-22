@@ -144,6 +144,13 @@ core-foundation = "0.10"
 tempfile = "3"
 # Paused clocks for the dial race tests (node::happy_eyeballs).
 tokio = { version = "1", features = ["test-util"] }
+# The storage node client (node::hbp_client) is tested over TLS against a scripted node.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+# ...and against the real node in process, which is Unix-only (module `real`).
+[target.'cfg(unix)'.dev-dependencies]
+hollow_blobd = { path = "../hollow_blobd" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)', 'cfg(image_check_standalone)', 'cfg(fuzzing)'] }
