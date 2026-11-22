@@ -1,5 +1,5 @@
 //! Hostile review of T2 (B/t2-rev, Nov 21). Each test asserts the behaviour the design
-//! and R-CH-10 / R-CH-15 promise; a RED test is a finding.
+//! and R-CH-10 / R-CH-16 promise; a RED test is a finding.
 #![cfg(test)]
 
 use std::collections::{HashMap, HashSet};
@@ -126,7 +126,7 @@ fn rev_a_rows_from_a_confirm_on_a_holeless_claim_land_without_a_hole() {
 
 /// B: a hole from before T2 (all_from = 0, the 0.14 note_held_page default, also every
 /// scrub-made hole) is closed by ONE non-creator member's empty start, with no second
-/// identity and no claimed state kept (R-CH-15).
+/// identity and no claimed state kept (R-CH-16).
 #[test]
 fn rev_b_one_member_closes_a_legacy_hole_alone() {
     let _g = resolver::test_lock();
