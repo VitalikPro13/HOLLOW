@@ -3958,6 +3958,11 @@ impl TestNode {
             .unwrap_or(true)
     }
 
+    /// Whether the loop counts `device` in `room`; `false` when it did not answer.
+    pub(crate) async fn sees_in_room(&self, room: &str, device: &str) -> bool {
+        self.debug_snapshot().await.is_some_and(|s| s.rooms.get(room).is_some_and(|peers| peers.iter().any(|p| p == device)))
+    }
+
     /// The live pending join for `server_id` as (`opened_at`, parked); `None` when there
     /// is none or the loop did not reply, so it never reads as "not parked".
     pub(crate) async fn pending_ask(&self, server_id: &str) -> Option<(i64, bool)> {
@@ -63241,12 +63246,27 @@ async fn w3c1_a_retire_held_when_the_app_quits_finishes_after_the_restart() {
     let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } = w3c1_cut_server([m_tag, d1_tag, d2_tag, r_tag, j_tag]).await;
     let (m_id, d1_id) = (master.peer_id(), tag_kp(d1_tag).peer_id());
     let verdict_at_j = async |j: &TestNode| j.live_server_state(&server_id).await.map(|s| s.authority.device_verdict(&m_id, &d1_id));
+    // The round asks only members d2 holds and sees in the server's room: with nobody
+    // to ask, the removal runs at once and nothing is held.
+    let d2_master = d2.master_id.clone();
+    assert!(
+        wait_until(30, async || {
+            d2.live_server_state(&server_id).await.is_some_and(|s| s.cut && s.is_member(&d2_master) && s.is_member(&j.device_id))
+                && d2.sees_in_room(&server_id, &j.device_id).await
+        })
+        .await,
+        "precondition: d2 holds the server past the cut and sees member J in its room",
+    );
     relay.swallow_direct(&d2.device_id, &j.device_id);
     d2.cmd_tx
         .send(NodeCommand::RevokeDevice { device_peer_id: d1_id.clone(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false })
         .await
         .unwrap();
-    sleep_ms(1500).await;
+    assert!(
+        wait_until(10, async || super::retire_round::held_removed_ms(&d2.store(), &d1_id).is_some()).await,
+        "the held retire keeps its removal time",
+    );
+    sleep_ms(1500).await; // absence: the removal J never hears while the round holds it
     assert_eq!(verdict_at_j(&j).await, Some(crate::crdt::authority::DeviceVerdict::Counted), "precondition: the round holds the removal");
     let stamped = super::retire_round::held_removed_ms(&d2.store(), &d1_id).expect("the held retire keeps its removal time");
 

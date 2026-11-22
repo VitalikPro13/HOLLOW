@@ -1843,6 +1843,8 @@ pub(crate) struct DebugSnapshotReply {
     /// own view leads this one, so "the node has noticed a peer leave" has a signal
     /// to poll instead of a sleep.
     pub room_peers: Vec<String>,
+    /// room -> the DEVICE ids the loop believes are in it.
+    pub rooms: std::collections::HashMap<String, Vec<String>>,
     /// Every envelope this node aimed at a device over the Olm lane, oldest first, as
     /// (device, envelope JSON), whether or not a session let it go out.
     pub carried: Vec<(String, String)>,

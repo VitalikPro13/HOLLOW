@@ -3962,6 +3962,7 @@ async fn run_event_loop(
                             peers.extend(set.iter().cloned());
                         }
                         snap.room_peers = peers.into_iter().collect();
+                        snap.rooms = ws_room_peers.iter().map(|(room, set)| (room.clone(), set.iter().cloned().collect())).collect();
                         snap.carried = frame_budget.carried();
                         snap.olm_one_time_keys = olm.stored_one_time_key_count();
                         snap.pending_asks = pending_server_joins
