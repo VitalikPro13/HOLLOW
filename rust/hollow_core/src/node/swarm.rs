@@ -657,7 +657,7 @@ pub(crate) async fn spawn_node(
     };
 
     let loop_device = device_keypair.clone();
-    let handle = tokio::spawn(super::relay_denial::with_denials(super::ws_client::with_relay_domain(ring_domain, super::olm_lane::with_carry_book(super::door_room::with_heard_routes(super::join_stash::with_join_stash(super::lock_keeper::with_loop_device(loop_device, Box::pin(run_event_loop(
+    let handle = tokio::spawn(super::relay_denial::with_denials(super::ws_client::with_relay_domain(super::ws_client::DialedRelay { auth: ring_domain, home: super::home_relay::canonical(&relay_domain).unwrap_or_default() }, super::olm_lane::with_carry_book(super::door_room::with_heard_routes(super::join_stash::with_join_stash(super::lock_keeper::with_loop_device(loop_device, Box::pin(run_event_loop(
         event_tx, cmd_rx, cmd_tx, olm, crypto_store, crdt_store,
         bundle_keypair, device_keypair, ws_cmd_tx, ws_event_rx, master_peer_id.clone(), device_peer_id,
         initial_invisible, db_path, db_passphrase,
@@ -689,6 +689,7 @@ pub(crate) async fn spawn_node_mock(
     initial_invisible: bool,
     db_path: String,
     db_passphrase: String,
+    relay_domain: String,
 ) -> Result<(
     String,
     tokio::task::JoinHandle<()>,
@@ -709,7 +710,7 @@ pub(crate) async fn spawn_node_mock(
     let away = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let metered = db_path.clone();
     let loop_device = device_keypair.clone();
-    let handle = tokio::spawn(super::ws_client::with_test_away(away.clone(), super::relay_denial::with_denials(super::ws_client::with_relay_domain(super::ws_client::HARNESS_RELAY_DOMAIN.to_string(), super::olm_lane::with_carry_book(super::door_room::with_heard_routes(super::join_stash::with_join_stash(super::lock_keeper::with_loop_device(loop_device, crate::storage::store_pool::meter::OnLoop::new(Box::pin(run_event_loop(
+    let handle = tokio::spawn(super::ws_client::with_test_away(away.clone(), super::relay_denial::with_denials(super::ws_client::with_relay_domain(super::ws_client::DialedRelay { home: super::home_relay::canonical(&relay_domain).unwrap_or_default(), auth: relay_domain }, super::olm_lane::with_carry_book(super::door_room::with_heard_routes(super::join_stash::with_join_stash(super::lock_keeper::with_loop_device(loop_device, crate::storage::store_pool::meter::OnLoop::new(Box::pin(run_event_loop(
         event_tx, cmd_rx, cmd_tx, olm, crypto_store, crdt_store,
         bundle_keypair, device_keypair, ws_cmd_tx, ws_event_rx, master_peer_id.clone(), device_peer_id,
         initial_invisible, db_path, db_passphrase,
@@ -800,6 +801,8 @@ async fn run_event_loop(
     // Tracks which peers are in which WS rooms. Key: room_code, Value: set of peer_id strings.
     let mut ws_room_peers: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     let mut bare_presence = super::roster_book::BarePresence::default();
+    // Frames our push fetch took from the relay and left for us (HOL-SEC-244).
+    let mut kept_frames = super::fetch_keep::KeptQueue::new(&db_path, &db_passphrase);
 
     // Embedded peer forwarder: this desktop can serve as a blind packet
     // forwarder for screen shares it watches. Desktop-only and feature-gated.
@@ -1045,6 +1048,10 @@ async fn run_event_loop(
     let (mut server_states, server_rows_read, unreadable_servers) = load_server_states(
         &db_path, &db_passphrase, &local_peer_str, &device_peer_id, &bundle_keypair, &device_keypair, &crdt_store, &ws_cmd_tx,
     );
+    // Before anything else is sent for them: servers that live on another relay.
+    for event in super::home_relay::sync(&server_states, &local_peer_str, &mut None, &ws_cmd_tx) {
+        let _ = event_tx.send(event).await;
+    }
 
     // Ops an older build skipped: read again from what we kept, or fetched again whole.
     // It writes on its own connection, so the canonicalize saves above land first.
@@ -1147,6 +1154,9 @@ async fn run_event_loop(
             None
         }
     };
+    if let Some(m) = mls.as_mut() {
+        m.set_frozen(denials.rooms());
+    }
     // Create MLS identity if none exists: this device's key signs, and the leaf
     // credential carries the master's certificate for the device.
     if mls.is_none() {
@@ -1567,6 +1577,10 @@ async fn run_event_loop(
                 &server_states, &mut voice_channel_participants, &mut voice_channel_gossip_mode,
                 &gossip_overlays, &event_tx, &local_peer_str, &device_peer_id,
             ).await;
+        }
+        // A server that lives on another relay sends nothing here, from this turn on.
+        for event in super::home_relay::sync(&server_states, &local_peer_str, &mut mls, &ws_cmd_tx) {
+            let _ = event_tx.send(event).await;
         }
         // A door that just reached our state proves itself to the relay before
         // anything else goes out.
@@ -3969,7 +3983,7 @@ async fn run_event_loop(
                 }
             }
             // -- WebSocket relay events --
-            Some(ws_event) = ws_event_rx.recv() => {
+            Some((ws_event, mut replay)) = kept_frames.next(&mut ws_event_rx) => {
                 use super::ws_client::WsEvent;
                 arm_started = Some(("ws", ws_event.kind(), std::time::Instant::now()));
                 match ws_event {
@@ -4969,6 +4983,7 @@ async fn run_event_loop(
                             }
                         }
                         ws_room_peers.insert(room.clone(), room_set);
+                        kept_frames.release(&room);
                         carry_unseen_ops(&mut crdt_resync, &server_states, &ws_cmd_tx, &ws_room_peers, &local_peer_str, &room);
                         hand_unsent_ops(
                             &mut crdt_resync.unsent, &server_states, &denials, &mut frame_budget, &ws_cmd_tx, &ws_room_peers,
@@ -5855,6 +5870,9 @@ async fn run_event_loop(
                         let (WsEvent::Message { room, from, data } | WsEvent::DirectMessage { room, from, data }) = ws_frame else {
                             continue;
                         };
+                        // A copy our push fetch saved is taken here, not under the Olm arm,
+                        // where restoring its pickle overran a debug worker's stack.
+                        olm.take_newer_if_answered();
                         // The relay never hands a device its own frames; one that does is
                         // echoing a genuine seal back to us.
                         if from == device_peer_id {
@@ -5866,7 +5884,9 @@ async fn run_event_loop(
                         // sibling's first sync is a legitimate burst far past the bucket,
                         // and every frame lost there is state the new device never gets.
                         // Our bare master id is no device (G1), so it pays like anyone.
-                        let rate_ok = (!super::resolver::is_bare_master(&from)
+                        // A kept frame passed the relay once already, and its own caps bound it.
+                        let rate_ok = replay.is_some()
+                            || (!super::resolver::is_bare_master(&from)
                             && super::resolver::same_identity(&from, &local_peer_str))
                             || match frame_budget.limiter.admit(
                                 &from,
@@ -6265,7 +6285,11 @@ async fn run_event_loop(
                                             frame_ts,
                                         &mut next,
                                         );
-                                        if unwrapped {
+                                        // The Olm frame itself, never what it carries; and only a kept frame
+                                        // pays for the scope, as live traffic runs near the worker stack's end.
+                                        if let Some(opened) = replay.as_mut().and_then(|r| r.opened.take()) {
+                                            super::fetch_keep::OPENED.scope(Some(opened), request).await;
+                                        } else if unwrapped {
                                             super::mls_turns::VIA_FORWARD.scope((), request).await;
                                         } else {
                                             super::join_verdict::OLD_LINK.scope(old_link, request).await;
@@ -6381,6 +6405,11 @@ async fn run_event_loop(
                     &mut gossip_overlays, &event_tx, &local_peer_str, &crypto_store, &crdt_store, &crdt_resync,
                 ).await;
                 sync_handler::author_missing_join_keys(
+                    &mut server_states, &mut mls, &ws_cmd_tx, &ws_room_peers,
+                    &mut gossip_overlays, &event_tx, &local_peer_str, &device_peer_id, &crypto_store, &crdt_store,
+                    &join_hold, &pending_server_joins, &crdt_resync,
+                );
+                sync_handler::author_home_relays(
                     &mut server_states, &mut mls, &ws_cmd_tx, &ws_room_peers,
                     &mut gossip_overlays, &event_tx, &local_peer_str, &device_peer_id, &crypto_store, &crdt_store,
                     &join_hold, &pending_server_joins, &crdt_resync,
@@ -6955,7 +6984,13 @@ async fn run_event_loop(
                     vc_signal_rate_tokens.retain(|_, (_, last)| last.elapsed() < stale);
                     decrypt_fail_cooldown.retain(|_, instant| instant.elapsed() < REKEY_COOLDOWN);
                     channel_sync_sent.retain(|key, instant| {
-                        let keep = if key.starts_with(UNREADABLE_GROUP_NOTED) { MLS_BOOTSTRAP_TIMEOUT } else { Duration::from_secs(30) };
+                        let keep = if key.starts_with(UNREADABLE_GROUP_NOTED) {
+                            MLS_BOOTSTRAP_TIMEOUT
+                        } else if key.starts_with(sync_handler::DM_ASKED_BACK) {
+                            sync_handler::DM_ASK_BACK_GAP
+                        } else {
+                            Duration::from_secs(30)
+                        };
                         instant.elapsed() < keep
                     });
                     // Clean up orphaned early-arrival file streams (5 min TTL).
@@ -8323,10 +8358,14 @@ fn load_server_states(
                                 crdt_store.save_state_snapshot(server_id.clone(), &state);
                                 hollow_log!("[HOLLOW-MULTIDEV] Canonicalized device-keyed members → master for server {server_id}");
                             }
+                            // One that lives on another relay is never joined here (`home_relay`).
+                            let away = super::home_relay::elsewhere(&state).is_some();
                             server_states.insert(server_id.clone(), state);
-                            let _ = ws_cmd_tx.send(super::ws_client::WsCommand::JoinRoom {
-                                room_code: server_id,
-                            });
+                            if !away {
+                                let _ = ws_cmd_tx.send(super::ws_client::WsCommand::JoinRoom {
+                                    room_code: server_id,
+                                });
+                            }
                         }
                         Err(e) => {
                             hollow_log!("Failed to deserialize server {}: {}", server_id, e);
@@ -9519,6 +9558,13 @@ async fn handle_sync_response(
 
                     crdt_store.save_state_snapshot(server_id.clone(), state);
 
+                    // A server that lives on another relay: this join ends here, and
+                    // nothing for it leaves through this relay from now on.
+                    if pending_server_joins.contains_key(&server_id)
+                        && let Some(event) = super::home_relay::settle(&server_id, state, local_peer_str, mls, ws_cmd_tx)
+                    {
+                        let _ = event_tx.send(event).await;
+                    }
                     if let Some(completed) = pending_server_joins.remove(&server_id) {
                         // A member again: a leave of ours from before must never land.
                         leave_book.drop_pending(&server_id);
@@ -10504,7 +10550,13 @@ async fn handle_incoming_request_inner(
                 return;
             }
 
-            let plaintext = if message_type == 0 {
+            // Our push fetch read this very frame and spent its key: what it read stands
+            // in for the decrypt, and the ratchet is left as the fetch saved it.
+            let kept = super::fetch_keep::opened_for(peer_str, &body);
+            let read_by_fetch = kept.is_some();
+            let plaintext = if let Some(plaintext) = kept {
+                plaintext
+            } else if message_type == 0 {
                 let their_identity = match &identity_key {
                     Some(k) => k,
                     None => {
@@ -10684,7 +10736,9 @@ async fn handle_incoming_request_inner(
 
             olm.note_decrypted(peer_str, &ciphertext);
             // The ratchet and the read mark moved; the account is unchanged.
-            persist_olm_read(olm, crypto_store, peer_str, frame_ts_ms);
+            if !read_by_fetch {
+                persist_olm_read(olm, crypto_store, peer_str, frame_ts_ms);
+            }
 
             let text = String::from_utf8_lossy(&plaintext).to_string();
 
@@ -13255,9 +13309,10 @@ async fn handle_incoming_request_inner(
                 // (stored here as is_mine=0) alongside ours, which are otherwise
                 // stranded when that device is offline.
                 let gap_rows = gap
+                    .as_ref()
                     .map(|g| {
                         store
-                            .get_dm_gap_messages(&convo_peer, &g, !both_directions, 200)
+                            .get_dm_gap_messages(&convo_peer, g, !both_directions, 200)
                             .unwrap_or_default()
                     })
                     .unwrap_or_default();
@@ -13301,6 +13356,21 @@ async fn handle_incoming_request_inner(
                             &MessageEnvelope::DmSyncBatch { messages: items, has_more },
                         ).await;
                     }
+                }
+
+                // Ask a friend back, once per ask of its (#152): it may hold rows we lack,
+                // written while we missed its leave and return, and a fresh session only asks.
+                if store.get_friend_status(&convo_peer).ok().flatten().as_deref() == Some("accepted")
+                    && super::sync_handler::should_ask_dm_back(channel_sync_sent, peer_str, since_timestamp, both_directions, gap.as_ref())
+                {
+                    let multi_device = !super::resolver::devices_for(master_peer_str).is_empty();
+                    let (since, gap) = store.dm_sync_anchor(&convo_peer, multi_device);
+                    hollow_log!("[HOLLOW-SYNC] Asking {peer_str} back for DMs since {since} (both={multi_device})");
+                    super::olm_lane::carry(
+                        ws_cmd_tx, peer_str, None,
+                        &HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: multi_device, gap },
+                        super::olm_lane::NoSession::Drop,
+                    );
                 }
             }
         }
@@ -14966,6 +15036,12 @@ async fn handle_incoming_request_inner(
         }
 
         HavenMessage::FriendReject { requested_at, device_list } => {
+            // A reject ends an accepted friendship too (the mutual race below), so it
+            // is judged as a removal before either branch writes anything.
+            if social::removal_sender_refused(peer_str) {
+                hollow_log!("[HOLLOW-SECURITY] REJECTED a friend reject from {peer_str}: a removed device or a bare master id");
+                return;
+            }
             // ATTRIBUTION FIRST. The sender is a DEVICE id and our outgoing request row
             // is keyed by their MASTER, so a raw device-id lookup silently misses it.
             // `resolve()` alone cannot bridge that here: a decline of an ASYNC request
@@ -15065,6 +15141,10 @@ async fn handle_incoming_request_inner(
         }
 
         HavenMessage::FriendRemove { at } => {
+            if social::removal_sender_refused(peer_str) {
+                hollow_log!("[HOLLOW-SECURITY] REJECTED a friend removal from {peer_str}: a removed device or a bare master id");
+                return;
+            }
             // The remover sends from a DEVICE id while the friendship is keyed by their
             // MASTER on our side, so resolve or the DELETE misses and the removal is
             // asymmetric. Delete both keys for any legacy device-stranded row.
@@ -16819,7 +16899,7 @@ async fn handle_incoming_request_inner(
                 return;
             }
             let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
-            let ours = super::ws_client::relay_domain().unwrap_or_default();
+            let ours = super::ws_client::relay_home().unwrap_or_default();
             let friend = super::resolver::resolve(peer_str);
             for entry in super::shared_servers::accepted(&store, db_path, peer_str, &servers) {
                 crdt_resync.union.friend_named(&entry.server_id, &friend, &entry.members);

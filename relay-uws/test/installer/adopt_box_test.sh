@@ -133,6 +133,24 @@ chmod 0755 /snap/bin/certbot
 
 # ---------------------------------------------------------------- old setups
 
+# box_leaf <key out> <cert out> <days>: a certificate for $HOST from the box's
+# own CA, which this box trusts. OpenSSL 4 (Ubuntu 26.10) no longer takes a
+# self-signed certificate as its own anchor.
+box_leaf() {
+    if [ ! -f /srv/box-ca/ca.pem ]; then
+        mkdir -p /srv/box-ca
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 60 -subj "/CN=hollow-box-ca" \
+            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -keyout /srv/box-ca/ca.key -out /srv/box-ca/ca.pem >/dev/null 2>&1
+        cp /srv/box-ca/ca.pem /usr/local/share/ca-certificates/hollow-box-ca.crt && update-ca-certificates >/dev/null 2>&1
+    fi
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$HOST" -keyout "$1" -out "$1.csr" >/dev/null 2>&1
+    printf 'subjectAltName=DNS:%s\nauthorityKeyIdentifier=keyid,issuer\nsubjectKeyIdentifier=hash\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' "$HOST" >"$1.ext"
+    openssl x509 -req -in "$1.csr" -CA /srv/box-ca/ca.pem -CAkey /srv/box-ca/ca.key -CAcreateserial -days "$3" \
+        -extfile "$1.ext" -out "$2" >/dev/null 2>&1
+    rm -f "$1.csr" "$1.ext"
+}
+
 # A self-signed stand-in for the Let's Encrypt lineage the old guide made with
 # certbot certonly --standalone --cert-name relay.
 seed_lineage() {
@@ -362,6 +380,42 @@ seed_old_report_key() {
     head -c 32 /dev/urandom >"$1.key"
     chown "$(stat -c '%U:%G' "$1")" "$1.key"
     chmod 0600 "$1.key"
+}
+
+# follow_docker_check: the address follower's own unit, in its sandbox, moves a real
+# Docker stack to a new address of this machine (HOL-SEC-214).
+follow_docker_check() {
+    local dir=/usr/local/lib/box-dns new=203.0.113.9 env=/opt/hollow-relay-docker/relay-uws/.env c0 c1 dns_pid
+    install -d -m 0755 "$dir"
+    printf '%s\n' "$new" >"$dir/dns-A"
+    cp /etc/resolv.conf "$W/resolv.conf"
+    setsid python3 -I "$T/fake_dns.py" "$dir" 127.0.0.1 53 >/dev/null 2>&1 &
+    dns_pid=$!
+    echo "nameserver 127.0.0.1" >/etc/resolv.conf
+    ip addr add "$new/32" dev lo
+    c0=$(docker inspect -f '{{.Id}}' hollow-relay-coturn-1 2>/dev/null)
+    systemctl start hollow-address-follow.service
+    eq "the follower's own unit runs to the end against a real Docker" "$(systemctl show -p Result --value hollow-address-follow.service)" success
+    [ "$(systemctl show -p Result --value hollow-address-follow.service)" = success ] || journalctl -u hollow-address-follow --no-pager | tail -n 20
+    eq "the stack's settings take this machine's new address" "$(sed -n 's/^PUBLIC_IP=//p' "$env")" "$new"
+    c1=$(docker inspect -f '{{.Id}}' hollow-relay-coturn-1 2>/dev/null)
+    no_ "coturn's container is recreated" test "$c1" = "$c0"
+    has "with the new address" "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' hollow-relay-coturn-1 2>/dev/null)" "PUBLIC_IP=$new"
+    eq "and runs" "$(docker inspect -f '{{.State.Status}}' hollow-relay-coturn-1 2>/dev/null)" running
+    has "the lock lets TURN reach it" "$(sed -n 's/^TURN_PEERS=//p' /etc/hollow-relay/turn-port-lock.env)" "$new"
+    eq "the setup's answer stays" "$(sed -n 's/^public_ip=//p' /etc/hollow-relay/install.conf)" 203.0.113.7
+    ip addr del "$new/32" dev lo
+    kill "$dns_pid" 2>/dev/null
+    cat "$W/resolv.conf" >/etc/resolv.conf
+}
+
+# follower_gone: a take over put back leaves no address follower behind.
+follower_gone() {
+    has "the take over had set up the address follower" "$(flat "$W/setup.out")" "Following a new address of $HOST"
+    no_ "its timer is gone" test -e /etc/systemd/system/hollow-address-follow.timer
+    no_ "and its service" test -e /etc/systemd/system/hollow-address-follow.service
+    no_ "and it runs no more" systemctl is-active --quiet hollow-address-follow.timer
+    no_ "and its account is gone" getent passwd hollow-addr
 }
 
 # check-host on the result: the TURN port lock in place, no report key on the disk.
@@ -613,6 +667,8 @@ rollback)
     done
     no_ "the account hollow-turn is gone" getent passwd hollow-turn
     no_ "and hollow-relay" getent passwd hollow-relay
+    # adopt_rollback_removes_the_follower
+    follower_gone
     eq "coturn runs as before" "$(unit_user hollow-coturn)" hollow
     yes_ "and runs" systemctl is-active --quiet hollow-coturn
     # The processes, not only their units: each runs the old setup again.
@@ -766,10 +822,7 @@ docker|docker-rollback)
     cp "$T/fixtures/docker-compose.0.12.2.yml" "$clone/relay-uws/docker-compose.yml"
     # Its own certificate, which the app would trust: this box trusts it.
     mkdir -p /srv/relay-certs
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 60 -subj "/CN=$HOST" \
-        -addext "subjectAltName=DNS:$HOST" -keyout /srv/relay-certs/privkey.pem -out /srv/relay-certs/fullchain.pem >/dev/null 2>&1
-    cp /srv/relay-certs/fullchain.pem /usr/local/share/ca-certificates/relay-box.crt
-    update-ca-certificates >/dev/null 2>&1
+    box_leaf /srv/relay-certs/privkey.pem /srv/relay-certs/fullchain.pem 60
     TURN_OLD=$(openssl rand -hex 32)
     cat >"$clone/relay-uws/.env" <<EOF
 RELAY_HOST=$HOST
@@ -871,9 +924,7 @@ EOF
         # (CERT_WATCH_SECS=30) with no restart.
         echo "-- a renewed certificate"
         turn_pid=$(docker inspect -f '{{.State.Pid}}' hollow-relay-coturn-1 2>/dev/null)
-        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 6 -subj "/CN=$HOST" \
-            -addext "subjectAltName=DNS:$HOST" -keyout /srv/relay-certs/privkey.pem.new \
-            -out /srv/relay-certs/fullchain.pem.new >/dev/null 2>&1
+        box_leaf /srv/relay-certs/privkey.pem.new /srv/relay-certs/fullchain.pem.new 6
         mv /srv/relay-certs/privkey.pem.new /srv/relay-certs/privkey.pem
         mv /srv/relay-certs/fullchain.pem.new /srv/relay-certs/fullchain.pem
         new_fp=$(openssl x509 -noout -fingerprint -sha256 -in /srv/relay-certs/fullchain.pem | sed 's/.*=//')
@@ -886,6 +937,8 @@ EOF
         yes_ "within 75 seconds" test $(($(date +%s) - renewed)) -le 75
         eq "without a restart" "$(docker inspect -f '{{.State.Pid}} {{.RestartCount}}' hollow-relay-coturn-1 2>/dev/null)" "$turn_pid 0"
         check_host_after
+        # the_follower_follows_a_real_docker_stack_under_its_unit
+        follow_docker_check
     else
         no_ "the setup failed" test "$rc" = 0
         has "and said it put the old relay back" "$out" "The old relay runs again, as it did before."
@@ -900,6 +953,7 @@ EOF
         eq "the old volume keeps its counts" "$(sha "$data/reports.json")" "$REPORTS_SHA"
         no_ "the port lock the take over added is gone" test -e /etc/systemd/system/hollow-turn-port-lock.service
         no_ "with its rule" nft list table inet hollow_turn
+        follower_gone
     fi
     ;;
 

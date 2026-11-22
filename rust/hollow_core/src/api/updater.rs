@@ -11,7 +11,7 @@ use super::network::get_runtime;
 use crate::frb_generated::StreamSink;
 use crate::identity::data_dir;
 
-pub(crate) const APP_VERSION: &str = "0.14.1";
+pub(crate) const APP_VERSION: &str = "0.14.2";
 
 /// The quick-patch number on top of [`APP_VERSION`]: 0 for the release itself, 1 for
 /// the first same-version patch, shown as `0.12.2+1`. Separate from pubspec's `+N`,
@@ -695,7 +695,7 @@ mod integrity_tests {
         fs::create_dir_all(&app).expect("app dir");
         // The platform's later steps may refuse this fake archive; the staging name is
         // chosen before them.
-        let _ = apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), "0.12.2", 1);
+        let _ = apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), "0.12.2", 1, &[]);
         assert!(tmp.path().join("updates").join("staging-0.12.2-b1").exists());
         assert!(!tmp.path().join("updates").join("staging-0.12.2").exists());
     }
@@ -706,7 +706,7 @@ mod integrity_tests {
         let zip = zip_with_one_file(tmp.path());
         let app = tmp.path().join("app");
         fs::create_dir_all(&app).expect("app dir");
-        let r = apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), "0.12.2", MAX_BUILD + 1);
+        let r = apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), "0.12.2", MAX_BUILD + 1, &[]);
         assert!(r.is_err(), "an out-of-range build was applied: {r:?}");
         assert!(!tmp.path().join("updates").exists(), "an out-of-range build staged files");
     }
@@ -720,7 +720,36 @@ pub fn apply_update(
     build: u32,
 ) -> Result<String, String> {
     let data = data_dir()?;
-    apply_update_at(&data, &zip_path, &app_dir, &version, build)
+    apply_update_at(&data, &zip_path, &app_dir, &version, build, &relaunch_args()?)
+}
+
+/// Why an update refused: the relaunch would have dropped one of the app's arguments.
+const UNCARRIED_ARGUMENT: &str = "Hollow was started with an argument the update cannot carry over, so nothing was installed. Start Hollow without it and try again.";
+
+/// This process's argv without argv[0], for the post-update relaunch: dropping
+/// `--portable` brings the app back on a DIFFERENT profile than the user ran.
+fn relaunch_args() -> Result<Vec<String>, String> {
+    carried_args(std::env::args_os().skip(1))
+}
+
+/// An argument that is not Unicode cannot be written into the script, so it
+/// refuses rather than relaunching without it. A `hollow:` link the app was
+/// started with is dropped: it was handled at that start, and a relaunch would
+/// open it again (an invite, a share, a recovery link).
+fn carried_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    let mut kept = Vec::new();
+    for a in args {
+        let a = a.into_string().map_err(|_| UNCARRIED_ARGUMENT.to_string())?;
+        if !is_deep_link(&a) {
+            kept.push(a);
+        }
+    }
+    Ok(kept)
+}
+
+/// The scheme the OS hands a cold start (`hollow.exe "hollow://..."`, `%u` on Linux).
+fn is_deep_link(arg: &str) -> bool {
+    arg.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("hollow:"))
 }
 
 /// A release as the apply paths name it: `tag` in file and folder names, `display`
@@ -739,12 +768,13 @@ fn apply_update_at(
     app_dir: &str,
     version: &str,
     build: u32,
+    relaunch_args: &[String],
 ) -> Result<String, String> {
     if !is_release_version(version) || build > MAX_BUILD {
         return Err("Update version is malformed; nothing was installed.".to_string());
     }
     let rel = ReleaseName { tag: release_tag(version, build), display: release_display(version, build) };
-    apply_update_impl(data, archive_path, app_dir, &rel)
+    apply_update_impl(data, archive_path, app_dir, &rel, relaunch_args)
 }
 
 /// Linux: the download is either the portable tarball or a `.flatpak` bundle,
@@ -756,6 +786,7 @@ fn apply_update_impl(
     archive_path: &str,
     app_dir: &str,
     rel: &ReleaseName,
+    _relaunch_args: &[String],
 ) -> Result<String, String> {
     match linux_install_kind_inner() {
         "flatpak" => apply_update_flatpak(data, archive_path, &rel.display),
@@ -769,6 +800,7 @@ fn apply_update_impl(
     zip_path: &str,
     app_dir: &str,
     rel: &ReleaseName,
+    relaunch_args: &[String],
 ) -> Result<String, String> {
     let staging_dir = data.join("updates").join(format!("staging-{}", rel.tag));
     let version = &rel.display;
@@ -794,12 +826,12 @@ fn apply_update_impl(
         if !status.success() {
             return Err(format!("ditto extraction failed (exit {status})"));
         }
-        return write_macos_update_script(data, staging_str, zip_path, app_dir, version);
+        return write_macos_update_script(data, staging_str, zip_path, app_dir, version, relaunch_args);
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        let _ = (zip_path, app_dir, version);
+        let _ = (zip_path, app_dir, version, relaunch_args);
         return Err("Auto-update is not supported on this platform yet".into());
     }
 
@@ -812,12 +844,69 @@ fn apply_update_impl(
     )?;
     let zip_path_str = bat_quoted_path(&zip_path.replace('/', "\\"))?;
     let app_dir = bat_quoted_path(app_dir)?;
+    // Refused before anything is extracted: an argument the script cannot carry
+    // must never relaunch the app without it.
+    let relaunch = bat_relaunch_line(&format!("{app_dir}\\hollow.exe"), relaunch_args)?;
 
     extract_zip_to(zip_path, &staging_dir)?;
 
     let bat_path = data.join("updates").join("update.bat");
-    let bat_content = format!(
+    let bat_content = update_bat_script(
+        version,
+        &staging_str,
+        &zip_path_str,
+        &app_dir,
+        "hollow.exe",
+        std::process::id(),
+        &relaunch,
+    );
+
+    fs::write(&bat_path, bat_content)
+        .map_err(|e| format!("Failed to write update script: {e}"))?;
+
+    bat_path
+        .to_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| "Bat path is not valid UTF-8".to_string())
+    }
+}
+
+/// What a copy still failing after its retries leaves on screen, before the key press
+/// that tries again (`echo` lines: no characters cmd reads; the path rides quoted).
+#[cfg(any(target_os = "windows", test))]
+const COPY_FAILED_1: &str = "The update could not copy its files, so Hollow has not restarted yet.";
+#[cfg(any(target_os = "windows", test))]
+const COPY_FAILED_2: &str = "The new version is waiting in";
+#[cfg(any(target_os = "windows", test))]
+const COPY_FAILED_3: &str = "Close anything that uses the Hollow folder, then press any key to try again.";
+
+/// How often a failed copy is tried again on its own, two seconds apart, before it asks.
+#[cfg(any(target_os = "windows", test))]
+const COPY_TRIES: u32 = 5;
+
+/// `update.bat`: waits until process `wait_pid` (named `wait_image`, so a reused pid
+/// is not waited on) is gone, copies the staged files over `app_dir`, cleans up and
+/// runs `relaunch`. A copy that fails relaunches nothing (a half-copied app could
+/// start on mismatched parts): it is tried again a few times, then again on each key
+/// press, from the staged files it keeps. Every path argument is already
+/// [`bat_quoted_path`] output. The script is UTF-8, so the code page switches before
+/// the first line that may hold a non-ASCII path, and delayed expansion is off
+/// whatever the registry says, so a `!` in a path or argument stays literal. The
+/// retry delay is `ping`, not `timeout`, which fails at once without console input.
+#[cfg(any(target_os = "windows", test))]
+fn update_bat_script(
+    version: &str,
+    staging_str: &str,
+    zip_path_str: &str,
+    app_dir: &str,
+    wait_image: &str,
+    wait_pid: u32,
+    relaunch: &str,
+) -> String {
+    format!(
         "@echo off\r\n\
+         setlocal DisableDelayedExpansion\r\n\
+         chcp 65001 >NUL\r\n\
          title Hollow Update\r\n\
          echo.\r\n\
          echo   ========================================\r\n\
@@ -826,13 +915,31 @@ fn apply_update_impl(
          echo.\r\n\
          echo   Waiting for Hollow to close...\r\n\
          :wait\r\n\
-         tasklist /FI \"IMAGENAME eq hollow.exe\" 2>NUL | find /I \"hollow.exe\" >NUL\r\n\
+         tasklist /FI \"PID eq {wait_pid}\" /FI \"IMAGENAME eq {wait_image}\" 2>NUL | find /I \"{wait_image}\" >NUL\r\n\
          if %ERRORLEVEL% == 0 (\r\n\
              timeout /t 1 /nobreak >NUL\r\n\
              goto wait\r\n\
          )\r\n\
          echo   Copying files...\r\n\
+         set HOLLOW_COPY_TRIES=0\r\n\
+         :copy\r\n\
          xcopy /E /Y /Q \"{staging_str}\\*\" \"{app_dir}\\\" >NUL\r\n\
+         if not errorlevel 1 goto copied\r\n\
+         set /a HOLLOW_COPY_TRIES+=1\r\n\
+         if %HOLLOW_COPY_TRIES% GEQ {COPY_TRIES} goto copyfailed\r\n\
+         ping -n 3 127.0.0.1 >NUL\r\n\
+         goto copy\r\n\
+         :copyfailed\r\n\
+         echo.\r\n\
+         echo   {COPY_FAILED_1}\r\n\
+         echo   {COPY_FAILED_2} \"{staging_str}\".\r\n\
+         echo   {COPY_FAILED_3}\r\n\
+         echo.\r\n\
+         pause >NUL\r\n\
+         echo   Copying files...\r\n\
+         set HOLLOW_COPY_TRIES=0\r\n\
+         goto copy\r\n\
+         :copied\r\n\
          echo.\r\n\
          echo   Cleaning up...\r\n\
          rd /S /Q \"{staging_str}\" >NUL 2>&1\r\n\
@@ -853,18 +960,37 @@ fn apply_update_impl(
          echo     1...\r\n\
          timeout /t 1 /nobreak >NUL\r\n\
          echo.\r\n\
-         start \"\" \"{app_dir}\\hollow.exe\"\r\n\
+         {relaunch}\r\n\
          exit\r\n"
-    );
+    )
+}
 
-    fs::write(&bat_path, bat_content)
-        .map_err(|e| format!("Failed to write update script: {e}"))?;
-
-    bat_path
-        .to_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "Bat path is not valid UTF-8".to_string())
+/// The `start` line that relaunches `exe_quoted` (already [`bat_quoted_path`]
+/// output) with `args`, each through [`bat_quoted_arg`]; one it cannot carry
+/// refuses the whole update.
+#[cfg(any(target_os = "windows", test))]
+fn bat_relaunch_line(exe_quoted: &str, args: &[String]) -> Result<String, String> {
+    let mut line = format!("start \"\" \"{exe_quoted}\"");
+    for arg in args {
+        line.push(' ');
+        line.push_str(&bat_quoted_arg(arg)?);
     }
+    Ok(line)
+}
+
+/// One argument as cmd hands it to `start` and the app's CommandLineToArgvW
+/// splits it back: inside the quotes cmd reads `& | < > ^ ( )` literally, `%` is
+/// doubled against expansion, and a trailing backslash run is doubled so it
+/// does not escape the closing quote. A quote or a control character would end
+/// the argument or the line, so it refuses.
+#[cfg(any(target_os = "windows", test))]
+fn bat_quoted_arg(arg: &str) -> Result<String, String> {
+    if arg.chars().any(|c| c == '"' || c.is_control()) {
+        return Err(UNCARRIED_ARGUMENT.to_string());
+    }
+    let body = arg.replace('%', "%%");
+    let trailing = body.len() - body.trim_end_matches('\\').len();
+    Ok(format!("\"{body}{}\"", "\\".repeat(trailing)))
 }
 
 /// Builds the `.app`-swap shell script used on macOS.
@@ -872,7 +998,7 @@ fn apply_update_impl(
 /// The zip holds a single `*.app` bundle and `app_dir` is where the running one lives.
 /// The script waits for this process to exit, replaces the bundle via `ditto` (which
 /// preserves structure and signature), clears the quarantine attribute, then
-/// relaunches with `open`.
+/// relaunches with `open`, carrying `relaunch_args` and the data-root override.
 #[cfg(target_os = "macos")]
 fn write_macos_update_script(
     data: &std::path::Path,
@@ -880,6 +1006,7 @@ fn write_macos_update_script(
     zip_path: &str,
     app_dir: &str,
     version: &str,
+    relaunch_args: &[String],
 ) -> Result<String, String> {
     // Locate the single .app bundle inside the staging dir.
     let staging = PathBuf::from(staging_str);
@@ -903,33 +1030,51 @@ fn write_macos_update_script(
         .ok_or("Staged app path is not valid UTF-8")?;
     // Install path: keep the bundle's own name, placed back in app_dir.
     let installed_app = format!("{app_dir}/{bundle_name}");
+    // The swap deletes the old bundle whole; a data root inside it would go with it.
+    // A portable copy keeps `hollow_data` beside the bundle, never in it.
+    if let (Ok(d), Ok(a)) = (fs::canonicalize(data), fs::canonicalize(&installed_app))
+        && d.starts_with(&a)
+    {
+        return Err(DATA_INSIDE_APP.to_string());
+    }
 
     let sh_path = data.join("updates").join("update.sh");
     let log_path = data.join("updates").join("update.log");
     let log_str = log_path.to_str().ok_or("Log path is not valid UTF-8")?;
 
-    // Note: `pgrep -f` on the installed bundle path waits for *this* app to die.
+    let relaunch = macos_relaunch_line(
+        &installed_app,
+        relaunch_args,
+        std::env::var("HOLLOW_DATA_DIR").ok().filter(|v| !v.is_empty()).as_deref(),
+    );
+    let log_q = sh_quote(log_str);
+    let installed_q = sh_quote(&installed_app);
+    let staged_q = sh_quote(staged_app_str);
+    let staging_q = sh_quote(staging_str);
+    let zip_q = sh_quote(zip_path);
+    // `pgrep -f` matches the installed bundle's binaries, so it waits for *this* app.
+    let pgrep_q = sh_quote(&format!("{installed_app}/Contents/MacOS/"));
+    let version_q = sh_quote(&format!("Hollow update -> v{version}"));
     let sh_content = format!(
         "#!/bin/sh\n\
          set -e\n\
-         LOG=\"{log_str}\"\n\
-         echo \"Hollow update -> v{version}\" > \"$LOG\"\n\
+         LOG={log_q}\n\
+         echo {version_q} > \"$LOG\"\n\
          echo \"Waiting for Hollow to close...\" >> \"$LOG\"\n\
-         # Wait until no process is running from the installed bundle.\n\
-         while pgrep -f \"{installed_app}/Contents/MacOS/\" >/dev/null 2>&1; do\n\
+         while pgrep -f {pgrep_q} >/dev/null 2>&1; do\n\
          \tsleep 1\n\
          done\n\
          sleep 1\n\
          echo \"Replacing bundle...\" >> \"$LOG\"\n\
-         rm -rf \"{installed_app}\" >> \"$LOG\" 2>&1 || true\n\
-         /usr/bin/ditto \"{staged_app_str}\" \"{installed_app}\" >> \"$LOG\" 2>&1\n\
+         rm -rf {installed_q} >> \"$LOG\" 2>&1 || true\n\
+         /usr/bin/ditto {staged_q} {installed_q} >> \"$LOG\" 2>&1\n\
          echo \"Clearing quarantine...\" >> \"$LOG\"\n\
-         /usr/bin/xattr -dr com.apple.quarantine \"{installed_app}\" >> \"$LOG\" 2>&1 || true\n\
+         /usr/bin/xattr -dr com.apple.quarantine {installed_q} >> \"$LOG\" 2>&1 || true\n\
          echo \"Cleaning up...\" >> \"$LOG\"\n\
-         rm -rf \"{staging_str}\" >> \"$LOG\" 2>&1 || true\n\
-         rm -f \"{zip_path}\" >> \"$LOG\" 2>&1 || true\n\
+         rm -rf {staging_q} >> \"$LOG\" 2>&1 || true\n\
+         rm -f {zip_q} >> \"$LOG\" 2>&1 || true\n\
          echo \"Relaunching...\" >> \"$LOG\"\n\
-         /usr/bin/open -n \"{installed_app}\" >> \"$LOG\" 2>&1\n\
+         {relaunch} >> \"$LOG\" 2>&1\n\
          exit 0\n"
     );
 
@@ -950,6 +1095,29 @@ fn write_macos_update_script(
         .to_str()
         .map(|s| s.to_string())
         .ok_or_else(|| "Script path is not valid UTF-8".to_string())
+}
+
+/// `open -n` of the installed bundle. LaunchServices starts the app with its
+/// OWN environment and argv, so the original arguments ride `--args` and a
+/// `HOLLOW_DATA_DIR` override rides `--env`: either one lost brings the app
+/// back on a different data root.
+#[cfg(any(target_os = "macos", test))]
+fn macos_relaunch_line(installed_app: &str, args: &[String], data_dir_env: Option<&str>) -> String {
+    let mut line = String::from("/usr/bin/open -n");
+    if let Some(dir) = data_dir_env {
+        line.push_str(" --env ");
+        line.push_str(&sh_quote(&format!("HOLLOW_DATA_DIR={dir}")));
+    }
+    line.push(' ');
+    line.push_str(&sh_quote(installed_app));
+    if !args.is_empty() {
+        line.push_str(" --args");
+        for arg in args {
+            line.push(' ');
+            line.push_str(&sh_quote(arg));
+        }
+    }
+    line
 }
 
 // ── Linux updates ───────────────────────────────────────────────────────────
@@ -975,7 +1143,7 @@ fn linux_install_kind_inner() -> &'static str {
 /// A path as it may sit between the double quotes `update.bat` puts around it: `%`
 /// doubled so cmd does not expand it, refused if it carries a quote or a control
 /// character, which would end the argument or the line.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn bat_quoted_path(path: &str) -> Result<String, String> {
     if path.chars().any(|c| c == '"' || c.is_control()) {
         return Err("An update path holds a character the update script cannot carry".to_string());
@@ -986,7 +1154,7 @@ fn bat_quoted_path(path: &str) -> Result<String, String> {
 /// POSIX single-quoting: wrap in `'…'`, write an embedded `'` as `'\''`. Every
 /// path and argv element baked into a generated script goes through this, so a
 /// space or a quote in a data directory cannot split a command.
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -995,12 +1163,8 @@ fn sh_quote(s: &str) -> String {
 /// that drops `--portable` or `--data-dir` comes back up on a DIFFERENT profile than
 /// the user was running, so every generated relaunch forwards the original arguments.
 #[cfg(target_os = "linux")]
-fn current_args_quoted() -> String {
-    std::env::args()
-        .skip(1)
-        .map(|a| sh_quote(&a))
-        .collect::<Vec<_>>()
-        .join(" ")
+fn current_args_quoted() -> Result<String, String> {
+    Ok(relaunch_args()?.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" "))
 }
 
 #[cfg(target_os = "linux")]
@@ -1054,7 +1218,9 @@ fn apply_update_tarball(
 
     let updates = data.join("updates");
     fs::create_dir_all(&updates).map_err(|e| format!("Failed to create updates dir: {e}"))?;
-    let staging = updates.join(format!("staging-{}", rel.tag));
+    let app_dir = app_dir.trim_end_matches('/');
+    let places = tarball_places(&updates, Path::new(app_dir), &rel.tag)?;
+    let staging = places.staging;
     if staging.exists() {
         fs::remove_dir_all(&staging).map_err(|e| format!("Failed to clean staging dir: {e}"))?;
     }
@@ -1094,6 +1260,15 @@ fn apply_update_tarball(
                 .to_string(),
         );
     };
+    // A build that brought a data folder or a marker would take the person's place in
+    // the swap (#155): it never installs one.
+    for name in BUNDLE_PROFILE_NAMES {
+        let path = bundle.join(name);
+        if path.symlink_metadata().is_ok() {
+            let gone = if path.is_dir() && !path.is_symlink() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+            gone.map_err(|e| format!("The update could not be prepared: {e}. Nothing was installed."))?;
+        }
+    }
 
     let exe = bundle.join("hollow");
     let mode = fs::metadata(&exe)
@@ -1107,8 +1282,7 @@ fn apply_update_tarball(
     }
 
     let bundle_str = bundle.to_str().ok_or("Staged bundle path is not valid UTF-8")?;
-    let log_path = updates.join("update.log");
-    let log_str = log_path.to_str().ok_or("Log path is not valid UTF-8")?;
+    let log_str = places.log.to_str().ok_or("Log path is not valid UTF-8")?;
     let script_path = updates.join("update.sh");
 
     crate::hollow_log!(
@@ -1125,12 +1299,55 @@ fn apply_update_tarball(
         archive_path,
         &rel.display,
         pid,
-        &current_args_quoted(),
+        &current_args_quoted()?,
     );
     write_shell_script(&script_path, &body)
 }
 
+/// Where a tarball update stages the new build and keeps its log.
+#[cfg(target_os = "linux")]
+struct TarballPlaces {
+    staging: PathBuf,
+    log: PathBuf,
+}
+
+/// The swap moves the whole app folder aside, so nothing the script needs may sit in
+/// it: a data root inside it (a portable copy's `hollow_data`) stages beside the app
+/// folder instead. A data root elsewhere inside the app folder would be deleted with
+/// the old build, so that update refuses.
+#[cfg(target_os = "linux")]
+fn tarball_places(updates: &Path, app: &Path, tag: &str) -> Result<TarballPlaces, String> {
+    let real = |p: &Path| {
+        fs::canonicalize(p).map_err(|e| format!("The update could not read {}: {e}. Nothing was installed.", p.display()))
+    };
+    let app_real = real(app)?;
+    let updates_real = real(updates)?;
+    if !updates_real.starts_with(&app_real) {
+        return Ok(TarballPlaces { staging: updates.join(format!("staging-{tag}")), log: updates.join("update.log") });
+    }
+    let portable = app_real.join(BUNDLE_PROFILE_NAMES[0]);
+    if !updates_real.starts_with(&portable) {
+        return Err(DATA_INSIDE_APP.to_string());
+    }
+    let name = app
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("The app folder has no name the update can use. Nothing was installed.")?;
+    Ok(TarballPlaces {
+        staging: app.with_file_name(format!("{name}.update-{tag}")),
+        log: app.with_file_name(format!("{name}.update.log")),
+    })
+}
+
+/// Why an update refused: the data root sits inside the folder an update replaces.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const DATA_INSIDE_APP: &str = "Hollow keeps its data inside the app folder that an update replaces, so nothing was installed. Move the data folder out of the app folder and try again.";
+
 /// The swap script itself.
+///
+/// The person's data folder and markers in the app folder (`BUNDLE_PROFILE_NAMES`)
+/// move from the old build to the new one before it starts and back on a rollback,
+/// and a folder still holding one is never deleted: the script stops instead.
 ///
 /// The relaunch uses `nohup`, not `setsid`: `setsid` FORKS when the calling shell is
 /// already a process group leader, which this one is, so `$!` would be a helper that
@@ -1157,42 +1374,77 @@ fn tarball_update_script(
          NEW={new_q}\n\
          STAGING={staging_q}\n\
          ARCHIVE={archive_q}\n\
+         KEEP='{keep}'\n\
+         note() {{ echo \"$1\" >> \"$LOG\" 2>/dev/null; }}\n\
+         has() {{ [ -e \"$1\" ] || [ -L \"$1\" ]; }}\n\
+         holds_data() {{ for k in $KEEP; do if has \"$1/$k\"; then return 0; fi; done; return 1; }}\n\
+         restore() {{\n\
+         for k in $KEEP; do\n\
+         if has \"$APP/$k\" && ! has \"$OLD/$k\"; then mv \"$APP/$k\" \"$OLD/$k\" >> \"$LOG\" 2>&1; fi\n\
+         done\n\
+         if holds_data \"$APP\"; then\n\
+         note \"could not move the data back, so the new build stays in place with it and the previous one stays in $OLD\"\n\
+         return 1\n\
+         fi\n\
+         rm -rf \"$APP\" >> \"$LOG\" 2>&1\n\
+         mv \"$OLD\" \"$APP\" >> \"$LOG\" 2>&1\n\
+         }}\n\
          echo \"Hollow update to v{version}\" > \"$LOG\"\n\
-         echo \"waiting for pid {pid} to exit\" >> \"$LOG\"\n\
+         note \"waiting for pid {pid} to exit\"\n\
          while kill -0 {pid} 2>/dev/null; do sleep 0.3; done\n\
          sleep 0.5\n\
-         echo \"swapping the bundle\" >> \"$LOG\"\n\
+         if has \"$OLD\"; then\n\
+         if holds_data \"$OLD\"; then\n\
+         note \"an earlier update left data in $OLD, nothing was changed\"\n\
+         exit 1\n\
+         fi\n\
          rm -rf \"$OLD\" >> \"$LOG\" 2>&1\n\
+         fi\n\
+         if holds_data \"$NEW\"; then\n\
+         note \"the new build carries a data folder or marker, nothing was changed\"\n\
+         exit 1\n\
+         fi\n\
+         note \"swapping the bundle\"\n\
          if ! mv \"$APP\" \"$OLD\" >> \"$LOG\" 2>&1; then\n\
-         echo \"could not move the current build aside, nothing was changed\" >> \"$LOG\"\n\
+         note \"could not move the current build aside, nothing was changed\"\n\
          exit 1\n\
          fi\n\
          if ! mv \"$NEW\" \"$APP\" >> \"$LOG\" 2>&1; then\n\
-         echo \"could not move the new build into place, restoring the previous version\" >> \"$LOG\"\n\
+         note \"could not move the new build into place, restoring the previous version\"\n\
          mv \"$OLD\" \"$APP\" >> \"$LOG\" 2>&1\n\
          exit 1\n\
          fi\n\
-         echo \"starting the new build\" >> \"$LOG\"\n\
+         for k in $KEEP; do\n\
+         if has \"$OLD/$k\" && ! mv \"$OLD/$k\" \"$APP/$k\" >> \"$LOG\" 2>&1; then\n\
+         note \"could not move $k into the new build, restoring the previous version\"\n\
+         if restore; then nohup \"$APP/hollow\" {args_quoted} >/dev/null 2>&1 & fi\n\
+         exit 1\n\
+         fi\n\
+         done\n\
+         note \"starting the new build\"\n\
          nohup \"$APP/hollow\" {args_quoted} >/dev/null 2>&1 &\n\
          NEWPID=$!\n\
          sleep 8\n\
          if ! kill -0 \"$NEWPID\" 2>/dev/null; then\n\
-         echo \"new build exited early, restoring previous version\" >> \"$LOG\"\n\
-         rm -rf \"$APP\" >> \"$LOG\" 2>&1\n\
-         mv \"$OLD\" \"$APP\" >> \"$LOG\" 2>&1\n\
-         nohup \"$APP/hollow\" {args_quoted} >/dev/null 2>&1 &\n\
+         note \"new build exited early, restoring previous version\"\n\
+         if restore; then nohup \"$APP/hollow\" {args_quoted} >/dev/null 2>&1 & fi\n\
          exit 1\n\
          fi\n\
+         if holds_data \"$OLD\"; then\n\
+         note \"kept $OLD, it still holds a data folder or marker\"\n\
+         else\n\
          rm -rf \"$OLD\" >> \"$LOG\" 2>&1\n\
+         fi\n\
          rm -rf \"$STAGING\" >> \"$LOG\" 2>&1\n\
          rm -f \"$ARCHIVE\" >> \"$LOG\" 2>&1\n\
-         echo \"updated to v{version}\" >> \"$LOG\"\n\
+         note \"updated to v{version}\"\n\
          exit 0\n",
         log_q = sh_quote(log),
         app_q = sh_quote(app_dir),
         new_q = sh_quote(bundle),
         staging_q = sh_quote(staging),
         archive_q = sh_quote(archive),
+        keep = BUNDLE_PROFILE_NAMES.join(" "),
     )
 }
 
@@ -1348,7 +1600,7 @@ fn apply_update_flatpak(
          rm -f {bundle}\n\
          {recipe}",
         bundle = sh_quote(bundle_path),
-        recipe = flatpak_relaunch_recipe(&info.instance_id, &current_args_quoted()),
+        recipe = flatpak_relaunch_recipe(&info.instance_id, &current_args_quoted()?),
     );
     write_shell_script(&script_path, &body)
 }
@@ -1503,6 +1755,10 @@ pub(crate) fn extract_zip_to(zip_path: &str, staging_dir: &std::path::Path) -> R
         if entry.enclosed_name().is_none() || !inside {
             return Err(format!("Unsafe zip entry path: {name}"));
         }
+        if never_installed(&name) {
+            crate::hollow_log!("[updater] Skipped a data entry the update must not install: {}", crate::log::redact_path(&name));
+            continue;
+        }
 
         if name.ends_with('/') {
             let dir_path = staging_dir.join(&name);
@@ -1521,6 +1777,23 @@ pub(crate) fn extract_zip_to(zip_path: &str, staging_dir: &std::path::Path) -> R
         }
     }
     Ok(())
+}
+
+/// What lives in the app folder but belongs to the person: the portable data folder
+/// and the markers that select it. An update neither brings nor deletes them.
+const BUNDLE_PROFILE_NAMES: [&str; 4] = ["hollow_data", "portable", "portable.txt", "portable.txt.txt"];
+
+/// A portable data folder or a portable marker in an update archive: installing it
+/// would switch the app to another data root on its next start, over a database
+/// the archive brought (#155; 0.12.1 to 0.14.1 shipped one).
+fn never_installed(name: &str) -> bool {
+    let mut parts = name.split('/').filter(|p| !p.is_empty() && *p != ".");
+    let Some(first) = parts.next() else { return false };
+    let first = first.to_ascii_lowercase();
+    if first == BUNDLE_PROFILE_NAMES[0] {
+        return true;
+    }
+    parts.next().is_none() && BUNDLE_PROFILE_NAMES[1..].contains(&first.as_str())
 }
 
 fn detect_common_prefix(archive: &mut zip::ZipArchive<fs::File>) -> Option<String> {
@@ -1543,6 +1816,49 @@ fn detect_common_prefix(archive: &mut zip::ZipArchive<fs::File>) -> Option<Strin
 #[cfg(test)]
 mod extract_zip_tests {
     use std::io::Write;
+
+    fn zip_of(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (name, data) in entries {
+            if name.ends_with('/') {
+                w.add_directory(name.trim_end_matches('/'), zip::write::SimpleFileOptions::default()).unwrap();
+            } else {
+                w.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+                w.write_all(data).unwrap();
+            }
+        }
+        w.finish().unwrap();
+    }
+
+    /// #155: 0.12.1 to 0.14.1 shipped `hollow_data/messages.db`, and installing it
+    /// switched every updated copy to portable mode over a stranger's database.
+    #[test]
+    fn an_update_never_carries_a_data_folder() {
+        for prefix in ["", "Release/"] {
+            let tmp = crate::test_tmp::tempdir().expect("tmp");
+            let zip = tmp.path().join("u.zip");
+            let names = [
+                "hollow.exe", "data/app.so", "hollow_data/", "hollow_data/messages.db", "hollow_data/hollow.lock",
+                "Hollow_Data/identity.key", "portable.txt", "portable", "portable.txt.txt", "PORTABLE.TXT",
+                "data/flutter_assets/portable.txt",
+            ];
+            let entries: Vec<(String, &[u8])> = names.iter().map(|n| (format!("{prefix}{n}"), b"x".as_slice())).collect();
+            let refs: Vec<(&str, &[u8])> = entries.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+            zip_of(&zip, &refs);
+            let staging = tmp.path().join("staging");
+            std::fs::create_dir_all(&staging).unwrap();
+            super::extract_zip_to(zip.to_str().unwrap(), &staging).expect("a legitimate update still installs");
+            assert!(staging.join("hollow.exe").exists() && staging.join("data/app.so").exists(), "{prefix:?}");
+            assert!(staging.join("data/flutter_assets/portable.txt").exists(), "only a marker beside the exe counts");
+            let top: Vec<String> = std::fs::read_dir(&staging)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_lowercase())
+                .collect();
+            for gone in ["hollow_data", "portable.txt", "portable", "portable.txt.txt"] {
+                assert!(!top.contains(&gone.to_string()), "{prefix:?} installed {gone}: {top:?}");
+            }
+        }
+    }
 
     /// Builds a zip the way Compress-Archive does — backslash separators,
     /// zero-byte directory entries with a trailing backslash — and asserts
@@ -1683,7 +1999,7 @@ mod extract_zip_tests {
         }
         let app = tmp.join("app");
         std::fs::create_dir_all(&app).expect("app dir");
-        let r = super::apply_update_at(&tmp, zip_path.to_str().unwrap(), app.to_str().unwrap(), "0.12.0 & calc", 0);
+        let r = super::apply_update_at(&tmp, zip_path.to_str().unwrap(), app.to_str().unwrap(), "0.12.0 & calc", 0, &[]);
         let staged = tmp.join("updates").exists();
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(r.is_err(), "a malformed version was applied: {r:?}");
@@ -1721,7 +2037,6 @@ mod extract_zip_tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn bat_paths_keep_percent_literal_and_refuse_quotes() {
         assert_eq!(
@@ -1783,68 +2098,114 @@ pub fn spawn_relaunch_waiter() -> Result<(), String> {
             return spawn_flatpak_relaunch_waiter();
         }
     }
+    spawn_waiter(std::process::id(), &self_restart_snippet()?)
+}
+
+/// What the waiter runs for THIS process: its exe, its own arguments, and the
+/// data-root override where the relaunch would not inherit it.
+fn self_restart_snippet() -> Result<String, String> {
+    self_restart_snippet_for(std::env::args_os().skip(1))
+}
+
+fn self_restart_snippet_for(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("current_exe failed: {e}"))?;
     let exe = exe
         .to_str()
         .ok_or("Executable path is not valid UTF-8")?
         .to_string();
-    spawn_waiter(std::process::id(), &relaunch_snippet(&exe))
+    let data_dir_env = std::env::var("HOLLOW_DATA_DIR").ok().filter(|v| !v.is_empty());
+    Ok(relaunch_snippet(&exe, &carried_args(args)?, data_dir_env.as_deref()))
 }
 
 /// The platform snippet the waiter runs once the watched pid is gone.
 ///
 /// The original argv is forwarded: a relaunch that drops `--portable` or any other
 /// data-root flag comes back up on a DIFFERENT profile than the user was running.
-fn relaunch_snippet(exe: &str) -> String {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+/// Windows and Linux children inherit `HOLLOW_DATA_DIR`; `open` does not.
+fn relaunch_snippet(exe: &str, args: &[String], data_dir_env: Option<&str>) -> String {
     #[cfg(windows)]
     {
-        // PowerShell single-quoted literals; ' escapes by doubling.
-        let exe_q = exe.replace('\'', "''");
-        if args.is_empty() {
-            format!("Start-Process -FilePath '{exe_q}'")
-        } else {
-            let list = args
-                .iter()
-                .map(|a| format!("'{}'", a.replace('\'', "''")))
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("Start-Process -FilePath '{exe_q}' -ArgumentList {list}")
-        }
+        let _ = data_dir_env;
+        powershell_relaunch(exe, args)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let arg_str = args
-            .iter()
-            .map(|a| sh_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        #[cfg(target_os = "macos")]
-        {
-            // Relaunch the bundle via LaunchServices when running from a .app.
-            match exe.find(".app/") {
-                Some(idx) => {
-                    let bundle = &exe[..idx + 4];
-                    if args.is_empty() {
-                        format!("/usr/bin/open \"{bundle}\"")
-                    } else {
-                        format!("/usr/bin/open \"{bundle}\" --args {arg_str}")
-                    }
-                }
-                None if args.is_empty() => format!("exec \"{exe}\""),
-                None => format!("exec \"{exe}\" {arg_str}"),
-            }
+        // Relaunch the bundle via LaunchServices when running from a .app.
+        match exe.find(".app/") {
+            Some(idx) => macos_relaunch_line(&exe[..idx + 4], args, data_dir_env),
+            None => exec_line(exe, args),
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            if args.is_empty() {
-                format!("exec \"{exe}\"")
-            } else {
-                format!("exec \"{exe}\" {arg_str}")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = data_dir_env;
+        exec_line(exe, args)
+    }
+}
+
+#[cfg(not(windows))]
+fn exec_line(exe: &str, args: &[String]) -> String {
+    let mut line = format!("exec {}", sh_quote(exe));
+    for arg in args {
+        line.push(' ');
+        line.push_str(&sh_quote(arg));
+    }
+    line
+}
+
+/// `Start-Process` with ONE argument string: given a list, Windows PowerShell joins
+/// it with spaces and quotes nothing, so an argument holding a space came back as two.
+#[cfg(any(windows, test))]
+fn powershell_relaunch(exe: &str, args: &[String]) -> String {
+    let mut line = format!("Start-Process -FilePath {}", ps_quote(exe));
+    if !args.is_empty() {
+        let command_line = args.iter().map(|a| argv_quote(a)).collect::<Vec<_>>().join(" ");
+        line.push_str(" -ArgumentList ");
+        line.push_str(&ps_quote(&command_line));
+    }
+    line
+}
+
+/// A PowerShell single-quoted literal. PowerShell also ends such a literal at the
+/// typographic single quotes, so those are doubled as well.
+#[cfg(any(windows, test))]
+fn ps_quote(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+/// One argument quoted so CommandLineToArgvW returns it unchanged: backslashes are
+/// literal except before a quote, where they and the quote are escaped.
+#[cfg(any(windows, test))]
+fn argv_quote(arg: &str) -> String {
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(c);
+                backslashes = 0;
             }
         }
     }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
 }
 
 #[cfg(windows)]
@@ -1885,7 +2246,7 @@ fn spawn_flatpak_relaunch_waiter() -> Result<(), String> {
     let script_path = data.join("updates").join("relaunch.sh");
     let body = format!(
         "#!/bin/sh\n{}",
-        flatpak_relaunch_recipe(&info.instance_id, &current_args_quoted())
+        flatpak_relaunch_recipe(&info.instance_id, &current_args_quoted()?)
     );
     let path = write_shell_script(&script_path, &body)?;
     crate::hollow_log!("[updater] Flatpak self-restart through the host script {}", crate::log::redact_path(&path));
@@ -2252,5 +2613,683 @@ org.freedesktop.portal.Desktop=talk
             new_marker.exists()
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A portable copy: its data folder and marker live in the bundle folder the swap
+    /// moves aside, and the update's own files would have moved with them.
+    struct PortableCopy {
+        tmp: PathBuf,
+        app: PathBuf,
+        archive: PathBuf,
+        new_body: String,
+        new_marker: PathBuf,
+        old_pids: PathBuf,
+        new_pids: PathBuf,
+    }
+
+    fn portable_copy(tag: &str, new_lives: bool) -> PortableCopy {
+        let tmp = unique_tmp(tag);
+        let old_pids = tmp.join("old.pid");
+        let new_pids = tmp.join("new.pid");
+        let new_marker = tmp.join("new-ran");
+        let app = tmp.join("Hollow");
+        fs::create_dir_all(app.join("hollow_data")).expect("create the data folder");
+        write_exec(&app.join("hollow"), &fake_app(&tmp.join("old-ran"), &old_pids, true));
+        fs::write(app.join("hollow_data").join("identity.key"), b"the person's key").unwrap();
+        fs::write(app.join("hollow_data").join("messages.db"), b"the person's messages").unwrap();
+        fs::write(app.join("portable.txt"), b"").unwrap();
+
+        // The new build notes whether the data was in place when it started, and
+        // carries a stray data folder of its own, as 0.12.1 to 0.14.1 did on Windows.
+        let src = tmp.join("src");
+        fs::create_dir_all(src.join("bundle").join("hollow_data")).unwrap();
+        fs::write(src.join("bundle").join("hollow_data").join("messages.db"), b"stray").unwrap();
+        let tail = if new_lives { "exec sleep 60\n" } else { "exit 1\n" };
+        let new_body = format!(
+            "#!/bin/sh\nif [ -f \"$(dirname \"$0\")/hollow_data/identity.key\" ]; then echo data >> {m}; else echo nodata >> {m}; fi\necho $$ >> {p}\n{tail}",
+            m = sh_quote(&new_marker.display().to_string()),
+            p = sh_quote(&new_pids.display().to_string()),
+        );
+        write_exec(&src.join("bundle").join("hollow"), &new_body);
+        // Downloaded where the app puts it: into the data root, inside the bundle folder.
+        fs::create_dir_all(app.join("hollow_data").join("updates")).unwrap();
+        let archive = app.join("hollow_data").join("updates").join("hollow-9.9.9-linux.tar.gz");
+        let tar = Command::new("tar")
+            .args(["czf", archive.to_str().unwrap(), "-C", src.to_str().unwrap(), "bundle"])
+            .status()
+            .expect("run tar");
+        assert!(tar.success(), "could not build the fixture tarball");
+        PortableCopy { tmp, app, archive, new_body, new_marker, old_pids, new_pids }
+    }
+
+    fn run_portable_update(c: &PortableCopy) {
+        let mut child = Command::new(c.app.join("hollow")).spawn().expect("start the fake running Hollow");
+        let script = apply_update_tarball(
+            &c.app.join("hollow_data"),
+            c.archive.to_str().unwrap(),
+            c.app.to_str().unwrap(),
+            &ReleaseName { tag: "9.9.9".into(), display: "9.9.9".into() },
+            child.id(),
+        )
+        .expect("generate the update script");
+        launch_update_script(script).expect("start the update script");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn assert_data_kept(c: &PortableCopy, log: &str) {
+        let data = c.app.join("hollow_data");
+        assert_eq!(fs::read(data.join("identity.key")).ok().as_deref(), Some(&b"the person's key"[..]), "the identity is gone.\nlog:\n{log}");
+        assert_eq!(fs::read(data.join("messages.db")).ok().as_deref(), Some(&b"the person's messages"[..]), "the database is gone or replaced.\nlog:\n{log}");
+        assert!(c.app.join("portable.txt").exists(), "the portable marker is gone.\nlog:\n{log}");
+    }
+
+    /// #155 review: the swap moved the bundle folder aside and deleted it with the
+    /// portable data folder and marker inside.
+    #[test]
+    fn a_tarball_update_keeps_the_portable_data_folder() {
+        let c = portable_copy("portable", true);
+        run_portable_update(&c);
+        let old_dir = c.tmp.join("Hollow.old");
+        let done = poll_until(25, || {
+            read(&c.app.join("hollow")) == c.new_body && c.new_marker.exists() && !old_dir.exists()
+        });
+        let log = read(&c.tmp.join("Hollow.update.log"));
+        kill_recorded_pids(&c.new_pids);
+        kill_recorded_pids(&c.old_pids);
+        assert!(done, "the bundle swap did not complete.\nlog:\n{log}");
+        assert_eq!(read(&c.new_marker).trim(), "data", "the new build started without the data.\nlog:\n{log}");
+        assert_data_kept(&c, &log);
+        assert!(log.contains("updated to v9.9.9"), "log:\n{log}");
+        assert!(!c.tmp.join("Hollow.update-9.9.9").exists(), "the staging folder was not cleaned up");
+        assert!(!c.archive.exists(), "the archive was not cleaned up");
+        let _ = fs::remove_dir_all(&c.tmp);
+    }
+
+    /// A new build that dies early hands the data back to the previous build.
+    #[test]
+    fn a_tarball_rollback_keeps_the_portable_data_folder() {
+        let c = portable_copy("portable_rollback", false);
+        run_portable_update(&c);
+        let old_dir = c.tmp.join("Hollow.old");
+        let done = poll_until(35, || {
+            c.new_marker.exists()
+                && read(&c.old_pids).lines().filter(|l| !l.trim().is_empty()).count() >= 2
+                && !old_dir.exists()
+        });
+        let log = read(&c.tmp.join("Hollow.update.log"));
+        kill_recorded_pids(&c.old_pids);
+        kill_recorded_pids(&c.new_pids);
+        assert!(done, "the update did not roll back.\nlog:\n{log}");
+        assert_ne!(read(&c.app.join("hollow")), c.new_body, "the broken build stayed.\nlog:\n{log}");
+        assert_data_kept(&c, &log);
+        let _ = fs::remove_dir_all(&c.tmp);
+    }
+
+    /// An earlier update that stopped with data still in `<app>.old` keeps it: the
+    /// next update changes nothing rather than clearing that folder.
+    #[test]
+    fn a_tarball_update_never_clears_an_old_build_holding_data() {
+        let c = portable_copy("portable_leftover", true);
+        let left = c.tmp.join("Hollow.old").join("hollow_data");
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("identity.key"), b"an earlier identity").unwrap();
+        run_portable_update(&c);
+        let log_path = c.tmp.join("Hollow.update.log");
+        let stopped = poll_until(20, || read(&log_path).contains("nothing was changed"));
+        let log = read(&log_path);
+        kill_recorded_pids(&c.new_pids);
+        kill_recorded_pids(&c.old_pids);
+        assert!(stopped, "the update went on.\nlog:\n{log}");
+        assert_eq!(fs::read(left.join("identity.key")).ok().as_deref(), Some(&b"an earlier identity"[..]), "log:\n{log}");
+        assert_data_kept(&c, &log);
+        assert_ne!(read(&c.app.join("hollow")), c.new_body, "log:\n{log}");
+        let _ = fs::remove_dir_all(&c.tmp);
+    }
+
+    /// A data root inside the app folder but not its `hollow_data` would go with the
+    /// old build, so that update installs nothing.
+    #[test]
+    fn a_tarball_update_refuses_a_data_root_it_would_delete() {
+        let c = portable_copy("portable_refuse", true);
+        let data = c.app.join("lib").join("my data");
+        fs::create_dir_all(&data).unwrap();
+        let r = apply_update_tarball(
+            &data,
+            c.archive.to_str().unwrap(),
+            c.app.to_str().unwrap(),
+            &ReleaseName { tag: "9.9.9".into(), display: "9.9.9".into() },
+            1,
+        );
+        assert_eq!(r, Err(DATA_INSIDE_APP.to_string()));
+        assert!(!data.join("updates").join("update.sh").exists(), "a script was written");
+        let _ = fs::remove_dir_all(&c.tmp);
+    }
+}
+
+#[cfg(test)]
+mod relaunch_args_tests {
+    use super::{bat_quoted_arg, bat_relaunch_line, macos_relaunch_line, update_bat_script};
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Inside the quotes cmd reads its metacharacters literally; only `%` needs
+    /// doubling, and only a TRAILING backslash run doubles for CommandLineToArgvW.
+    #[test]
+    fn bat_args_are_quoted_for_cmd_and_the_app() {
+        let cases: &[(&str, &str)] = &[
+            ("--portable", r#""--portable""#),
+            ("with space", r#""with space""#),
+            ("%PATH%", r#""%%PATH%%""#),
+            ("50%", r#""50%%""#),
+            ("a&b|c<d>e^f(g)!h!", r#""a&b|c<d>e^f(g)!h!""#),
+            (r"C:\a\b", r#""C:\a\b""#),
+            (r"C:\dir\", r#""C:\dir\\""#),
+            (r"C:\dir\\", r#""C:\dir\\\\""#),
+            ("", r#""""#),
+            ("ünï Віталій 测试 🎮", "\"ünï Віталій 测试 🎮\""),
+        ];
+        for (arg, want) in cases {
+            assert_eq!(bat_quoted_arg(arg).as_deref(), Ok(*want), "{arg:?}");
+        }
+    }
+
+    /// A quote ends cmd's quoted run (everything after it is live) and a control
+    /// character ends the line, so neither is ever written.
+    #[test]
+    fn bat_args_with_a_quote_or_control_character_refuse() {
+        for bad in ["a\"b", "\"", "a\" & calc & \"", "a\r\ncalc", "a\nb", "a\tb", "a\0b", "a\u{1b}b"] {
+            assert!(bat_quoted_arg(bad).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn one_argument_the_script_cannot_carry_refuses_the_relaunch() {
+        let r = bat_relaunch_line(r"C:\App\hollow.exe", &strings(&["--portable", "x\"y"]));
+        assert!(r.is_err(), "relaunch written without an argument: {r:?}");
+    }
+
+    #[test]
+    fn the_update_script_relaunches_with_the_original_arguments() {
+        let line = bat_relaunch_line(r"C:\App\hollow.exe", &strings(&["--portable", "x y", "%TEMP%"])).unwrap();
+        assert_eq!(line, r#"start "" "C:\App\hollow.exe" "--portable" "x y" "%%TEMP%%""#);
+        let bat = update_bat_script("0.14.2", r"C:\D\staging", r"C:\D\u.zip", r"C:\App", "hollow.exe", 4242, &line);
+        let lines: Vec<&str> = bat.split("\r\n").collect();
+        assert!(lines.contains(&line.as_str()), "relaunch line missing:\n{bat}");
+        assert_eq!(lines.iter().filter(|l| l.starts_with("start ")).count(), 1, "{bat}");
+        let pos = |needle: &str| lines.iter().position(|l| l.starts_with(needle)).unwrap();
+        // Both settings must be in force before the first line carrying a path.
+        assert!(pos("setlocal DisableDelayedExpansion") < pos("xcopy"));
+        assert!(pos("chcp 65001") < pos("xcopy"));
+        assert!(pos("xcopy") < pos("start "));
+        // It waits for the process that wrote it, by pid.
+        assert!(lines[pos("tasklist")].contains("/FI \"PID eq 4242\""), "{bat}");
+        // Only a copy that succeeded reaches the relaunch; a failed one loops back to it.
+        assert_eq!(lines[pos("xcopy") + 1], "if not errorlevel 1 goto copied", "{bat}");
+        assert!(pos(":copy") < pos("xcopy") && pos(":copied") < pos("start "), "{bat}");
+        assert_eq!(lines[..pos(":copied")].iter().filter(|l| l.starts_with("start ")).count(), 0);
+        let failed = &lines[pos(":copyfailed")..pos(":copied")];
+        assert_eq!(failed.last(), Some(&"goto copy"), "{bat}");
+        assert!(failed.iter().any(|l| l.contains(r#"waiting in "C:\D\staging"."#)), "the message must name the staged files:\n{bat}");
+    }
+
+    /// The self-restart hands Start-Process ONE command line: as a list, Windows
+    /// PowerShell joins it unquoted and an argument holding a space splits.
+    #[test]
+    fn the_self_restart_keeps_an_argument_with_a_space() {
+        let args = strings(&["--portable", "C:\\My Data\\", "a\"b", "it's", ""]);
+        let line = super::powershell_relaunch(r"C:\Pro'gram\hollow.exe", &args);
+        assert_eq!(
+            line,
+            r#"Start-Process -FilePath 'C:\Pro''gram\hollow.exe' -ArgumentList '"--portable" "C:\My Data\\" "a\"b" "it''s" ""'"#
+        );
+        assert_eq!(super::powershell_relaunch(r"C:\h.exe", &[]), r"Start-Process -FilePath 'C:\h.exe'");
+        assert_eq!(super::ps_quote("a\u{2019}b"), "'a\u{2019}\u{2019}b'");
+    }
+
+    /// The self-restart carries this process's own arguments, each quoted for the
+    /// platform's launcher.
+    #[test]
+    fn the_self_restart_takes_this_processs_own_arguments() {
+        let own: Vec<String> = std::env::args().skip(1).collect();
+        assert!(!own.is_empty(), "the test runner passes arguments, so this proves something");
+        let snippet = super::self_restart_snippet().unwrap();
+        for arg in &own {
+            #[cfg(windows)]
+            let quoted = super::argv_quote(arg).replace('\'', "''");
+            #[cfg(not(windows))]
+            let quoted = super::sh_quote(arg);
+            assert!(snippet.contains(&quoted), "{arg:?} missing from {snippet}");
+        }
+    }
+
+    /// LaunchServices starts a bundle with its own environment, so the override
+    /// must ride `open --env`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_self_restart_keeps_the_data_root_override() {
+        let snippet = super::relaunch_snippet("/Apps/Hollow.app/Contents/MacOS/Hollow", &strings(&["--portable"]), Some("/d/x y"));
+        assert_eq!(snippet, "/usr/bin/open -n --env 'HOLLOW_DATA_DIR=/d/x y' '/Apps/Hollow.app' --args '--portable'");
+    }
+
+    #[test]
+    fn argv_quoting_round_trips_through_the_windows_rules() {
+        let cases: &[(&str, &str)] = &[
+            ("plain", r#""plain""#),
+            ("a b", r#""a b""#),
+            (r"C:\x\", r#""C:\x\\""#),
+            (r#"a"b"#, r#""a\"b""#),
+            (r#"a\"b"#, r#""a\\\"b""#),
+            (r"a\b", r#""a\b""#),
+            ("", r#""""#),
+        ];
+        for (arg, want) in cases {
+            assert_eq!(super::argv_quote(arg), *want, "{arg:?}");
+        }
+    }
+
+    #[test]
+    fn the_relaunch_takes_this_processs_own_arguments() {
+        let own: Vec<String> = std::env::args().skip(1).collect();
+        assert!(!own.is_empty(), "the test runner passes arguments, so this proves something");
+        assert_eq!(super::relaunch_args().unwrap(), own);
+    }
+
+    #[test]
+    fn an_argument_that_is_not_unicode_refuses() {
+        #[cfg(windows)]
+        let bad = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0x61, 0xD800, 0x62])
+        };
+        #[cfg(unix)]
+        let bad = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![b'a', 0xff, b'b'])
+        };
+        let r = super::carried_args(vec!["--portable".into(), bad]);
+        assert!(r.is_err(), "a non-Unicode argument was dropped or mangled: {r:?}");
+        assert_eq!(super::carried_args(vec!["--portable".into()]).unwrap(), vec!["--portable".to_string()]);
+    }
+
+    /// #155 review: a copy started by a `hollow:` link opened it again after every
+    /// update and self-restart.
+    #[test]
+    fn the_relaunch_does_not_replay_a_deep_link() {
+        let argv = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let launched = argv(&["hollow://invite/abc#key=x", "--portable", "HOLLOW:share/1", "Hollow://x"]);
+        assert_eq!(super::carried_args(launched.clone()).unwrap(), strings(&["--portable"]));
+        assert_eq!(super::carried_args(argv(&["hollow:"])).unwrap(), Vec::<String>::new());
+        // Only the scheme counts: a path or value that merely mentions it stays.
+        let kept = strings(&["--data-dir=/x/hollow://y", "hollowx", "hollow", ""]);
+        assert_eq!(super::carried_args(argv(&["--data-dir=/x/hollow://y", "hollowx", "hollow", ""])).unwrap(), kept);
+        let snippet = super::self_restart_snippet_for(launched).unwrap();
+        assert!(!snippet.to_ascii_lowercase().contains("hollow:"), "the self-restart replays the link: {snippet}");
+        assert!(snippet.contains("--portable"), "{snippet}");
+    }
+
+    #[test]
+    fn a_plain_launch_keeps_the_plain_line() {
+        assert_eq!(bat_relaunch_line(r"C:\App\hollow.exe", &[]).unwrap(), r#"start "" "C:\App\hollow.exe""#);
+    }
+
+    #[test]
+    fn the_macos_relaunch_carries_arguments_and_the_data_root_override() {
+        let args = strings(&["--portable", "it's here"]);
+        assert_eq!(
+            macos_relaunch_line("/Applications/Hollow.app", &args, None),
+            r#"/usr/bin/open -n '/Applications/Hollow.app' --args '--portable' 'it'\''s here'"#
+        );
+        assert_eq!(
+            macos_relaunch_line("/Applications/Hollow.app", &[], Some("/tmp/a b")),
+            "/usr/bin/open -n --env 'HOLLOW_DATA_DIR=/tmp/a b' '/Applications/Hollow.app'"
+        );
+    }
+
+    /// What `sh` hands `open`: every argument back exactly, nothing expanded.
+    #[cfg(unix)]
+    #[test]
+    fn the_macos_relaunch_line_parses_back_to_the_same_argv() {
+        let args = strings(&["--portable", "a b", "$HOME", "`id`", "x'y", "\"q\"", "ünï", "", "a;b&c|d"]);
+        let line = macos_relaunch_line("/Apps/My $X.app", &args, Some("/d/$Y"));
+        let probe = line.replacen("/usr/bin/open", "printf '%s\\0'", 1);
+        let out = std::process::Command::new("/bin/sh").args(["-c", &probe]).output().expect("sh");
+        let got: Vec<String> = String::from_utf8(out.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_string)
+            .collect();
+        let mut want = strings(&["-n", "--env", "HOLLOW_DATA_DIR=/d/$Y", "/Apps/My $X.app", "--args"]);
+        want.extend(args);
+        assert_eq!(got, want);
+    }
+}
+
+/// End to end on a real cmd: the generated `update.bat`, with delayed expansion
+/// forced on and the console's own code page, installs into a path full of cmd
+/// metacharacters and relaunches with every argument intact. The "app" is
+/// powershell reporting the argv its CommandLineToArgvW-style parse produced.
+#[cfg(all(test, windows))]
+mod update_bat_tests {
+    use super::{bat_quoted_path, bat_relaunch_line, update_bat_script};
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    fn weird_args() -> Vec<String> {
+        [
+            "--portable", "with space", "%PATH%", "!USERNAME!", "a&b|c<d>e^f", "(paren)", r"C:\trail\",
+            "ünï Віталій 测试", "",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    struct Run {
+        status: std::process::ExitStatus,
+        out: std::path::PathBuf,
+        console: std::path::PathBuf,
+        app: std::path::PathBuf,
+        staging: std::path::PathBuf,
+        zip: std::path::PathBuf,
+    }
+
+    const DUMPER: &str = "$t = $env:HOLLOW_ARGV_OUT + '.tmp'\r\n\
+         [IO.File]::WriteAllText($t, ([Environment]::GetCommandLineArgs() -join \"`n\"), (New-Object Text.UTF8Encoding $false))\r\n\
+         Move-Item -LiteralPath $t -Destination $env:HOLLOW_ARGV_OUT\r\n";
+
+    fn ps_args(dumper: &std::path::Path, extra: &[String]) -> Vec<String> {
+        let mut args: Vec<String> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", dumper.to_str().unwrap()]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        args.extend_from_slice(extra);
+        args
+    }
+
+    /// Writes the real update.bat under `root` (a path full of cmd metacharacters),
+    /// whose "app" is powershell reporting its argv, and starts it the way cmd would
+    /// with delayed expansion forced on. `before` runs once the folders exist and
+    /// returns what must stay alive until the script ends (a lock, a process).
+    fn start_bat<T>(
+        tmp: &std::path::Path,
+        wait: (&str, u32),
+        extra: &[String],
+        before: impl FnOnce(&std::path::Path) -> T,
+    ) -> (std::process::Child, Run, T) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let root = tmp.join("a&b %PATH% !x! ^c (d) Віталій");
+        let staging = root.join("staging");
+        let app = root.join("app");
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&app).unwrap();
+        fs::write(staging.join("marker.txt"), b"new build").unwrap();
+        fs::write(app.join("marker.txt"), b"old build").unwrap();
+        let zip = root.join("u.zip");
+        fs::write(&zip, b"zip").unwrap();
+        let dumper = root.join("dump argv.ps1");
+        fs::write(&dumper, DUMPER).unwrap();
+        let held = before(&app);
+        let out = tmp.join("argv.txt");
+        let ps = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let relaunch = bat_relaunch_line(&bat_quoted_path(ps.to_str().unwrap()).unwrap(), &ps_args(&dumper, extra)).unwrap();
+        let q = |p: &std::path::Path| bat_quoted_path(p.to_str().unwrap()).unwrap();
+        let bat = update_bat_script("9.9.9", &q(&staging), &q(&zip), &q(&app), wait.0, wait.1, &relaunch);
+        let bat_path = tmp.join("update.bat");
+        fs::write(&bat_path, bat).unwrap();
+        let console = tmp.join("console.txt");
+        let child = std::process::Command::new("cmd")
+            .args(["/V:ON", "/C"])
+            .arg(&bat_path)
+            .env("HOLLOW_ARGV_OUT", &out)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            // A pipe nobody writes to: `pause` waits on it until a test "presses a key".
+            .stdin(std::process::Stdio::piped())
+            .stdout(fs::File::create(&console).unwrap())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("run update.bat");
+        let run = Run { status: std::process::ExitStatus::default(), out, console, app, staging, zip };
+        (child, run, held)
+    }
+
+    fn finish(mut child: std::process::Child, mut run: Run) -> Run {
+        run.status = child.wait().unwrap();
+        run
+    }
+
+    fn wait_for(path: &std::path::Path, secs: u64) -> bool {
+        let start = Instant::now();
+        while !path.exists() && start.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        path.exists()
+    }
+
+    fn console(run: &Run) -> String {
+        String::from_utf8_lossy(&fs::read(&run.console).unwrap_or_default()).into_owned()
+    }
+
+    #[test]
+    fn update_bat_relaunches_with_every_argument_intact() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let (child, run, ()) = start_bat(tmp.path(), ("hollow-test-absent.exe", 1), &weird_args(), |_| ());
+        // Its exit code is the last command's (a `timeout` with no console input
+        // fails), so only what the script did counts.
+        let run = finish(child, run);
+        assert!(wait_for(&run.out, 60), "the relaunched app never ran; console:\n{}", console(&run));
+        let dumped = fs::read_to_string(&run.out).unwrap();
+        let got: Vec<&str> = dumped.split('\n').collect();
+        let want = weird_args();
+        assert_eq!(&got[6..], &want.iter().map(String::as_str).collect::<Vec<_>>()[..], "{got:?}");
+        assert_eq!(fs::read(run.app.join("marker.txt")).unwrap(), b"new build", "xcopy did not install");
+        assert!(!run.staging.exists(), "staging was not cleaned up");
+        assert!(!run.zip.exists(), "the zip was not deleted");
+    }
+
+    fn ping(seconds: u32) -> std::process::Child {
+        std::process::Command::new("ping")
+            .args(["-n", &seconds.to_string(), "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// The script waits for the app that wrote it, and only for it: another copy of
+    /// the same program (a second install, a fleet peer) never holds the update.
+    /// Whether `tasklist` can see processes here: over ssh it answers "Access
+    /// denied", the script's wait then ends at once, and this test proves nothing.
+    /// It is run in a desktop session for that reason (b155 proof, round 2).
+    fn tasklist_sees_processes() -> bool {
+        let me = std::process::id().to_string();
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {me}")])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&me))
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn update_bat_waits_for_its_own_process_only() {
+        if !tasklist_sees_processes() {
+            return;
+        }
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let mut other = ping(90);
+        let mut own = ping(6);
+        let (child, run, ()) = start_bat(tmp.path(), ("PING.EXE", own.id()), &[], |_| ());
+        while own.try_wait().unwrap().is_none() {
+            assert!(!run.out.exists(), "relaunched while its own process still ran");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let ok = wait_for(&run.out, 45);
+        let other_alive = other.try_wait().unwrap().is_none();
+        let _ = other.kill();
+        let run = finish(child, run);
+        assert!(ok, "never relaunched after its own process ended; console:\n{}", console(&run));
+        assert!(other_alive, "the relaunch waited for another process of the same name");
+    }
+
+    /// Ends a script a test gave up on, by its pid (its `pause` would wait forever).
+    /// Disarmed (`None`) before the child is reaped, so a reused pid is never hit.
+    struct KillOnDrop(Option<u32>);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .output();
+            }
+        }
+    }
+
+    fn hold_marker(app: &std::path::Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).share_mode(0).open(app.join("marker.txt")).unwrap()
+    }
+
+    fn wait_until(secs: u64, mut ready: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while !ready() && start.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        ready()
+    }
+
+    /// #155 review: a file in use for a moment (a scan, a closing helper) failed the
+    /// whole update. The copy is tried again on its own, with no key pressed.
+    #[test]
+    fn a_copy_blocked_for_a_moment_retries_and_finishes() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let (child, run, lock) = start_bat(tmp.path(), ("hollow-test-absent.exe", 1), &[], hold_marker);
+        let mut kill = KillOnDrop(Some(child.id()));
+        // Held from before the first copy for longer than five tries without a pause
+        // take, and well inside the five tries two seconds apart.
+        let copying = wait_until(60, || console(&run).contains("Copying files"));
+        std::thread::sleep(Duration::from_secs(4));
+        drop(lock);
+        assert!(copying, "the script never reached the copy; console:\n{}", console(&run));
+        let relaunched = wait_for(&run.out, 60);
+        let text = console(&run);
+        assert!(relaunched, "a copy blocked for a moment never finished; console:\n{text}");
+        assert!(!text.contains(super::COPY_FAILED_1), "it asked before trying again:\n{text}");
+        kill.0 = None;
+        let run = finish(child, run);
+        assert_eq!(fs::read(run.app.join("marker.txt")).unwrap(), b"new build", "xcopy did not install");
+        assert!(!run.staging.exists() && !run.zip.exists(), "the update was not cleaned up");
+    }
+
+    /// A copy still failing after its retries starts nothing (a half-copied app could
+    /// start on mismatched parts), keeps its files, names where they are and tries
+    /// again on a key press.
+    #[test]
+    fn a_copy_still_blocked_asks_and_tries_again_on_a_key() {
+        use std::io::Write;
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let (mut child, run, lock) = start_bat(tmp.path(), ("hollow-test-absent.exe", 1), &[], hold_marker);
+        let mut kill = KillOnDrop(Some(child.id()));
+        let asked = wait_until(60, || console(&run).contains(super::COPY_FAILED_3));
+        let text = console(&run);
+        assert!(asked, "a blocked copy never asked; console:\n{text}");
+        assert!(text.contains(super::COPY_FAILED_1) && text.contains(super::COPY_FAILED_2), "console:\n{text}");
+        assert!(!run.out.exists(), "a half-copied app was started; console:\n{text}");
+        assert!(run.zip.exists() && run.staging.exists(), "a failed update threw its files away");
+        drop(lock);
+        child.stdin.as_mut().unwrap().write_all(b"\r\n").unwrap();
+        let relaunched = wait_for(&run.out, 60);
+        let text = console(&run);
+        assert!(relaunched, "a key press did not try again; console:\n{text}");
+        kill.0 = None;
+        let run = finish(child, run);
+        assert_eq!(fs::read(run.app.join("marker.txt")).unwrap(), b"new build", "xcopy did not install");
+    }
+
+    /// The real apply refuses before it writes a script that would drop the argument.
+    #[test]
+    fn apply_refuses_an_argument_the_script_cannot_carry() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let zip = tmp.path().join("update.zip");
+        {
+            use std::io::Write;
+            let mut w = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+            w.start_file("hollow.exe", zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(b"exe").unwrap();
+            w.finish().unwrap();
+        }
+        let app = tmp.path().join("app");
+        fs::create_dir_all(&app).unwrap();
+        let bad = vec!["--portable".to_string(), "x\" & calc & \"".to_string()];
+        let r = super::apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), "0.14.2", 0, &bad);
+        assert!(r.is_err(), "an uncarriable argument was accepted: {r:?}");
+        assert!(!tmp.path().join("updates").join("update.bat").exists(), "a script was written");
+        let staged = tmp.path().join("updates").join("staging-0.14.2").join("hollow.exe");
+        assert!(!staged.exists(), "the update was extracted");
+        let ok = super::apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), "0.14.2", 0, &bad[..1]);
+        let bat = fs::read_to_string(ok.expect("a carriable argument was refused")).unwrap();
+        assert!(bat.contains(r#"\hollow.exe" "--portable""#), "{bat}");
+        assert!(bat.contains(&format!("/FI \"PID eq {}\"", std::process::id())), "it must wait for the app that wrote it:\n{bat}");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_update_script_tests {
+    use std::fs;
+
+    #[test]
+    fn the_macos_update_script_relaunches_with_the_original_arguments() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let staging = tmp.path().join("updates").join("staging-x");
+        fs::create_dir_all(staging.join("Hollow.app").join("Contents")).unwrap();
+        let args = vec!["--portable".to_string(), "a 'b'".to_string()];
+        let path = super::write_macos_update_script(
+            tmp.path(),
+            staging.to_str().unwrap(),
+            "/tmp/u $x.zip",
+            "/Apps/It's here",
+            "0.14.2",
+            &args,
+        )
+        .unwrap();
+        let script = fs::read_to_string(&path).unwrap();
+        assert!(
+            script.contains(r#"/usr/bin/open -n '/Apps/It'\''s here/Hollow.app' --args '--portable' 'a '\''b'\'''"#),
+            "{script}"
+        );
+        let syntax = std::process::Command::new("/bin/sh").args(["-n", &path]).status().unwrap();
+        assert!(syntax.success(), "the script does not parse:\n{script}");
+    }
+
+    /// The swap deletes the old bundle whole, so a data root inside it refuses the
+    /// update; the portable folder beside the bundle is outside what it touches.
+    #[test]
+    fn the_macos_update_never_replaces_a_bundle_holding_the_data() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let apps = tmp.path().join("Apps");
+        let installed = apps.join("Hollow.app");
+        fs::create_dir_all(installed.join("Contents")).unwrap();
+        let inside = installed.join("Contents").join("data");
+        let staging = inside.join("updates").join("staging-x");
+        fs::create_dir_all(staging.join("Hollow.app").join("Contents")).unwrap();
+        let r = super::write_macos_update_script(
+            &inside, staging.to_str().unwrap(), "/tmp/u.zip", apps.to_str().unwrap(), "0.14.2", &[],
+        );
+        assert_eq!(r, Err(super::DATA_INSIDE_APP.to_string()));
+        assert!(!inside.join("updates").join("update.sh").exists(), "a script was written");
+
+        let beside = apps.join("hollow_data");
+        let staging = beside.join("updates").join("staging-x");
+        fs::create_dir_all(staging.join("Hollow.app").join("Contents")).unwrap();
+        let path = super::write_macos_update_script(
+            &beside, staging.to_str().unwrap(), "/tmp/u.zip", apps.to_str().unwrap(), "0.14.2", &[],
+        )
+        .expect("the portable folder beside the bundle refused the update");
+        let script = fs::read_to_string(path).unwrap();
+        let removes: Vec<&str> = script.lines().filter(|l| l.starts_with("rm ")).collect();
+        assert!(removes.iter().all(|l| !l.contains("hollow_data'") && !l.contains("Apps' ")), "{script}");
     }
 }

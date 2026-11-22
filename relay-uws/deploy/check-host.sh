@@ -26,15 +26,235 @@ if [ ${#units[@]} -eq 0 ]; then
     echo "No relay services found under systemd (a Docker setup is checked by its compose file)."
 fi
 
+# Linux Mint's own sudoers.d files let EVERY account run these as root without a password
+# (mintupdate 5.8.8.1 on Mint 21 and 6.1.5.1 on Mint 22: /etc/sudoers.d/mintupdate;
+# mintdrivers 1.8.1 on Mint 22: /etc/sudoers.d/mintdrivers). Each one's source was read, and
+# none runs a command its caller names: mint-refresh-cache updates APT's lists, or with
+# --use-synaptic <window id> starts synaptic with fixed flags; dpkg_lock_check.sh runs fuser
+# on dpkg's lock; synaptic-workaround.py takes only enable|disable and renames root's
+# synaptic.conf; mintdrivers-remove-live-media unmounts /media/mintdrivers and drops its APT
+# source; mintdrivers-load-broadcom-modules swaps the Broadcom wireless modules. They pass
+# only for a unit with NoNewPrivileges=yes, under which sudo cannot raise the service at all.
+MINT_SUDO_TOOLS="/usr/bin/mint-refresh-cache /usr/lib/linuxmint/mintUpdate/dpkg_lock_check.sh
+/usr/lib/linuxmint/mintUpdate/synaptic-workaround.py /usr/bin/mintdrivers-remove-live-media
+/usr/bin/mintdrivers-load-broadcom-modules"
+
+# sudo_rules <`sudo -l -U` output>: the account's rules, one per line, as sudo shows them.
+sudo_rules() { sed -n '/ may run the following commands/,$p' <<<"$1" | sed '1d;s/^[[:space:]]*//;/^$/d'; }
+
+# mint_tool_rule <rule>: true for exactly "(root) NOPASSWD: <one of Mint's tools>".
+mint_tool_rule() {
+    local t
+    for t in $MINT_SUDO_TOOLS; do [ "$1" = "(root) NOPASSWD: $t" ] && return 0; done
+    return 1
+}
+
+# sudo_entry_files <`sudo -ll -U` output> <all|other>: the sudoers files sudo names for the
+# account's rules, every one or only those of rules that are not exactly one of Mint's tools.
+# "?" stands for a rule whose file this sudo does not name (1.9.9 names none), and for any
+# line after the header outside an entry (an LDAP or SSSD role, a format this does not know).
+sudo_entry_files() {
+    awk -v tools="$MINT_SUDO_TOOLS" -v which="$2" '
+    BEGIN { n = split(tools, t, /[ \n]+/); for (i = 1; i <= n; i++) if (t[i] != "") tool[t[i]] = 1 }
+    # Mint-shaped: run as root, no password, one or more of the tools, and nothing else.
+    function flush() {
+        if (inentry && (which == "all" || !mint || !ncmd || !runas || !nopw)) print (file == "" ? "?" : file)
+    }
+    / may run the following commands/ && !inentry { header = 1; next }
+    /^Sudoers entry:/ { flush(); inentry = 1; file = $0; sub(/^Sudoers entry:[ \t]*/, "", file)
+                        mint = 1; ncmd = 0; incmd = 0; runas = 0; nopw = 0; next }
+    /^[ \t]*$/ { next }
+    !inentry { if (header) odd = 1; next }
+    incmd && /^\t/ { c = $0; sub(/^\t+/, "", c); ncmd++; if (!(c in tool)) mint = 0; next }
+    /^    RunAsUsers: / { incmd = 0; if ($0 == "    RunAsUsers: root") runas = 1; else mint = 0; next }
+    /^    Options: / { incmd = 0; if ($0 == "    Options: !authenticate") nopw = 1; else mint = 0; next }
+    /^    Commands:$/ { incmd = 1; next }
+    { mint = 0; incmd = 0 }
+    END { flush(); if (odd || !header) print "?" }' <<<"$1" | sort -u
+}
+
+# sudoers_files <etc dir>: the files sudo reads, /etc/sudoers and sudoers.d but the names
+# it skips (a dot or a trailing ~).
+sudoers_files() {
+    local f
+    echo "$1/sudoers"
+    for f in "$1"/sudoers.d/*; do
+        case ${f##*/} in *.* | *~) continue ;; esac
+        if [ -f "$f" ]; then echo "$f"; fi
+    done
+}
+
+# sudoers_files_for <account> <all|other>: the sudoers files with a rule whose user list
+# names the account, one of its groups or ALL (for a sudo that does not say where a rule
+# came from); with "other", a line that is exactly one of Mint's tools does not count.
+sudoers_files_for() {
+    local who g etc=${SUDOERS_ETC:-/etc} files
+    who=" ALL $1 #$(id -u "$1" 2>/dev/null) "
+    for g in $(id -nG "$1" 2>/dev/null); do who="$who%$g "; done
+    for g in $(id -G "$1" 2>/dev/null); do who="$who%#$g "; done
+    mapfile -t files < <(sudoers_files "$etc")
+    awk -v who="$who" -v tools="$MINT_SUDO_TOOLS" -v which="$2" '
+    BEGIN { n = split(tools, t, /[ \n]+/)
+            for (i = 1; i <= n; i++) if (t[i] != "") { mint["ALL=NOPASSWD:" t[i]] = 1; mint["ALL=(root)NOPASSWD:" t[i]] = 1 } }
+    FNR == 1 { cont = 0 }
+    { buf = cont ? buf $0 : $0 }
+    /\\$/ { sub(/\\$/, "", buf); cont = 1; next }
+    { cont = 0; l = buf; sub(/^[ \t]+/, "", l)
+      if (l == "" || l ~ /^#($|[^0-9])/ || l ~ /^(Defaults|[A-Za-z]+_Alias|@include)/) next
+      split(l, f, /[ \t]+/); rest = substr(l, length(f[1]) + 1); gsub(/[ \t]/, "", rest)
+      if (which == "other" && (rest in mint)) next
+      n = split(f[1], u, ",")
+      for (i = 1; i <= n; i++) if (u[i] != "" && index(who, " " u[i] " ")) { print FILENAME; break } }
+    ' "${files[@]}" 2>/dev/null | sort -u
+}
+
+# risky_default <item>: true for a sudo default that changes what an allowed command runs:
+# the environment it keeps or reads, the PATH its own commands search, its root or directory.
+risky_default() {
+    local v=${1//\\/} stock
+    case "$v" in
+    setenv | '!env_reset' | '!secure_path' | env_keep* | env_check* | env_file* | restricted_env_file* | \
+        runchroot* | runcwd*) return 0 ;;
+    secure_path=*)
+        v=${v#secure_path=}
+        v=${v//\"/}
+        for stock in /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin \
+            /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; do
+            [ "$v" = "$stock" ] && return 1
+        done
+        return 0 ;;
+    esac
+    return 1
+}
+
+# risky_defaults <`sudo -l -U` output>: "<item><tab><file>" for each risky default that
+# applies to the account. sudo lists the ones that match it; sudo-rs lists none, so then
+# every Defaults line in the sudoers files counts. The file is a guess for sudo's list.
+risky_defaults() {
+    local etc=${SUDOERS_ETC:-/etc} items item f line files
+    mapfile -t files < <(sudoers_files "$etc")
+    if grep -q '^Matching Defaults entries for ' <<<"$1"; then
+        items=$(sed -n '/^Matching Defaults entries for /,/^$/p' <<<"$1" | sed '1d;/^$/d' | tr '\n' ' ')
+        while read -r item; do
+            if [ -z "$item" ] || ! risky_default "$item"; then continue; fi
+            f=$(grep -lE "^[[:space:]]*Defaults.*${item%%[=+-]*}" "${files[@]}" 2>/dev/null | paste -sd' ' -)
+            printf '%s\t%s\n' "$item" "${f:-a sudoers file}"
+        done < <(sed 's/,[[:space:]]*/\n/g;s/^[[:space:]]*//;s/[[:space:]]*$//' <<<"$items")
+    else
+        for f in "${files[@]}"; do
+            while read -r line; do
+                line=${line#Defaults}
+                line=${line#*[[:space:]]}
+                while read -r item; do
+                    if [ -n "$item" ] && risky_default "$item"; then printf '%s\t%s\n' "$item" "$f"; fi
+                done < <(sed 's/,[[:space:]]*/\n/g;s/^[[:space:]]*//;s/[[:space:]]*$//' <<<"$line")
+            done < <(grep -E '^[[:space:]]*Defaults' "$f" 2>/dev/null | sed 's/^[[:space:]]*//')
+        done
+    fi
+}
+
+# account_writes <account> <path>: true when the account may change the path, or create it
+# in the nearest directory that exists.
+account_writes() {
+    local p=$2
+    while [ ! -e "$p" ] && [ "$p" != / ]; do p=${p%/*}; p=${p:-/}; done
+    sudo -u "$1" test -w "$p" 2>/dev/null
+}
+
+# sudo_verdict <unit> <account> <unit's NoNewPrivileges> <`sudo -l -U` output> <`sudo -ll -U` output>:
+# nothing when the account has no sudo rule, "mint <tools>" when every rule is one of Mint's
+# tools under NoNewPrivileges, "unknown <line>" for an answer it cannot read, else
+# "bad <the rules, the files they sit in, and why>".
+sudo_verdict() {
+    local unit=$1 user=$2 nnp=$3 rules others files r which=other defaults="" writes="" t first
+    if ! grep -q ' may run the following commands' <<<"$4"; then
+        grep -q ' is not allowed to run sudo' <<<"$4" && return 0
+        # requiretty, a broken sudoers, an unknown sudo: nothing says the account cannot.
+        first=$(sed -n '/[^[:space:]]/{p;q;}' <<<"$4")
+        echo "unknown ${first:-no output}"
+        return 0
+    fi
+    rules=$(sudo_rules "$4")
+    [ "$nnp" = yes ] || which=all
+    others=$(while read -r r; do
+        if [ -n "$r" ] && { [ "$which" = all ] || ! mint_tool_rule "$r"; }; then echo "$r"; fi
+    done <<<"$rules")
+    # Defaults tied to one command (env_keep and the like) change what a tool does.
+    if grep -q "Command-specific defaults" <<<"$4"; then others="${others:-$rules}"; fi
+    # Both of sudo's views must agree: the long one shows each rule's run-as and options whole.
+    grep -q '^Sudoers entry:' <<<"$5" || others="${others:-$rules}"
+    defaults=$(risky_defaults "$4")
+    for t in $MINT_SUDO_TOOLS; do
+        grep -qxF "(root) NOPASSWD: $t" <<<"$rules" || continue
+        if account_writes "$user" "$t"; then
+            writes="$writes${writes:+, }$t"
+        elif [[ ", $writes, " != *", ${t%/*}, "* ]] && account_writes "$user" "${t%/*}"; then
+            writes="$writes${writes:+, }${t%/*}"
+        fi
+    done
+    files=$(sudo_entry_files "$5" "$which")
+    if [ -z "$others" ] && [ -z "$files" ] && [ -z "$defaults" ] && [ -z "$writes" ] && [ -n "$rules" ]; then
+        echo "mint $(sort -u <<<"${rules//(root) NOPASSWD: /}" | grep -c .)"
+        return 0
+    fi
+    [ -n "$others" ] || others=$rules
+    if [ -z "$files" ] || grep -qx '?' <<<"$files"; then
+        files=$( { grep -vx '?' <<<"$files"; sudoers_files_for "$user" "$which"; } | sed '/^$/d' | sort -u)
+    fi
+    printf 'bad %s (%s)' "$(paste -sd';' - <<<"$others" | sed 's/;/; /g')" \
+        "$(if [ -n "$files" ]; then echo "in $(paste -sd' ' - <<<"$files")"; else echo "sudo -ll -U $user shows where"; fi)"
+    if [ -n "$defaults" ]; then
+        printf ', under the sudo defaults %s, which change what those commands run' \
+            "$(awk -F'\t' '{ printf "%s%s (in %s)", (NR > 1 ? ", " : ""), $1, $2 }' <<<"$defaults")"
+    fi
+    if [ -n "$writes" ]; then printf ', and %s can change %s, so it could replace a tool sudo runs as root' "$user" "$writes"; fi
+    if [ "$nnp" != yes ]; then printf ', and %s does not set NoNewPrivileges=yes, which would keep sudo from raising it' "$unit"; fi
+    echo
+}
+
+# The programs the services start find every library they link to: a release
+# upgrade can take away one the ready-made programs were built for (#153).
+if [[ " ${units[*]} " == *" hollow-relay "* ]] || [[ " ${units[*]} " == *" hollow-forwarder "* ]]; then
+    echo "Programs"
+    for u in hollow-relay hollow-forwarder; do
+        [[ " ${units[*]} " == *" $u "* ]] || continue
+        exe=$(systemctl show -p ExecStart --value "$u" | sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -n 1)
+        if [ -z "$exe" ] || [ ! -f "$exe" ]; then
+            bad "$u starts ${exe:-no program}, which is not there"
+            continue
+        fi
+        # ldd lists the libraries; nothing of the program runs.
+        missing=$(LC_ALL=C ldd "$exe" 2>/dev/null | sed -n 's/^[[:space:]]*\([^[:space:]]*\) => not found.*/\1/p' |
+            LC_ALL=C sort -u | paste -sd' ' -)
+        if [ -n "$missing" ]; then
+            bad "$u cannot start, because $exe needs $missing, which this system does not have. To build the programs here, run the setup from your copy of the repository (sudo bash relay-uws/install.sh) and choose Rebuild from this copy"
+        else
+            ok "$u's program $exe finds every library it needs"
+        fi
+    done
+fi
+
 echo "Service accounts"
 for u in "${units[@]}"; do
     user=$(systemctl show -p User --value "$u")
+    verdict=""
+    # Without sudo nobody can use it, nor an account that does not exist now (a DynamicUser
+    # unit that is not running). sudo's messages are translated, so they are read in English,
+    # its errors too (requiretty answers with one).
+    if [ -n "$user" ] && [ "$user" != root ] && command -v sudo >/dev/null 2>&1 && id -u "$user" >/dev/null 2>&1; then
+        verdict=$(sudo_verdict "$u" "$user" "$(systemctl show -p NoNewPrivileges --value "$u")" \
+            "$(LC_ALL=C sudo -l -U "$user" 2>&1)" "$(LC_ALL=C sudo -ll -U "$user" 2>/dev/null)")
+    fi
     if [ -z "$user" ] || [ "$user" = root ]; then
         bad "$u runs as root"
-    elif sudo -l -U "$user" 2>/dev/null | grep -q "may run"; then
-        bad "$u runs as $user, who may use sudo"
+    elif [ "${verdict%% *}" = bad ]; then
+        bad "$u runs as $user, who may use sudo: ${verdict#bad }"
+    elif [ "${verdict%% *}" = unknown ]; then
+        bad "$u runs as $user, and sudo -l -U $user gave no answer this check can read (${verdict#unknown }), so it cannot tell whether $user may use sudo"
     elif id -nG "$user" 2>/dev/null | grep -qwE "sudo|admin|wheel|adm|docker|lxd"; then
         bad "$u runs as $user, a member of $(id -nG "$user")"
+    elif [ "${verdict%% *}" = mint ]; then
+        ok "$u runs as $user, which cannot become root. Linux Mint lets every account run ${verdict#mint } of its own maintenance tools with sudo, which this service's sandbox (NoNewPrivileges) blocks"
     else
         ok "$u runs as $user, which cannot become root"
     fi
@@ -480,6 +700,23 @@ for pid in $turn_pids; do
     fi
 done
 
+# The public address TURN and the forwarder use against where the relay's name points, and
+# the follower that keeps them together (deploy/address-follow.sh, HOL-SEC-214).
+if [ -r /etc/hollow-relay/install.conf ]; then
+    echo "Public address"
+    follow_out=$(bash "$(dirname "$0")/address-follow.sh" check 2>&1)
+    while read -r line; do
+        case "$line" in
+            "ok "*) ok "${line#ok    }" ;;
+            "FAIL "*) bad "${line#FAIL  }" ;;
+            "skip "*) echo "  $line" ;;
+            done) ;;
+            ?*) bad "$line" ;;
+        esac
+    done <<<"$follow_out"
+    [ "$(tail -n 1 <<<"$follow_out")" = "done" ] || bad "the public address check stopped before its end"
+fi
+
 if command -v docker >/dev/null 2>&1; then
     hollow_cids=$(docker ps -q --filter label=com.docker.compose.service 2>/dev/null | while read -r c; do
         docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}} {{.ID}}' "$c" 2>/dev/null
@@ -588,6 +825,26 @@ if command -v fail2ban-client >/dev/null 2>&1; then
     fi
 fi
 
+# check_base_security: on a system built on Ubuntu or Debian (Linux Mint),
+# unattended-upgrades must take the base's security archive, and a software
+# source must serve it, or the packages from the base never get security fixes.
+check_base_security() {
+    local want
+    hollow_os_base
+    [ "$HOLLOW_OS_DERIVED" = 1 ] || return 0
+    want=$(hollow_base_security_dropin "$HOLLOW_OS_BASE" "$HOLLOW_OS_BASE_CODENAME" | sed -n 's/^ *"\(.*\)";$/\1/p' | head -n 1)
+    if apt-config dump Unattended-Upgrade::Origins-Pattern 2>/dev/null | grep -qF "\"$want\""; then
+        ok "security updates come from $HOLLOW_OS_BASE_NAME's archive, which this system is built on"
+    else
+        bad "this system is built on $HOLLOW_OS_BASE_NAME, and unattended-upgrades does not take that archive's security updates (Unattended-Upgrade::Origins-Pattern lacks $want); sudo hollow-relay-setup adds it"
+    fi
+    if hollow_base_security_served "$HOLLOW_OS_BASE" "$HOLLOW_OS_BASE_CODENAME"; then
+        ok "a software source serves $HOLLOW_OS_BASE_NAME's security archive ($HOLLOW_OS_BASE_CODENAME-security)"
+    else
+        bad "no software source serves $HOLLOW_OS_BASE_NAME's security archive ($HOLLOW_OS_BASE_CODENAME-security, apt-cache policy lists none), so the packages from $HOLLOW_OS_BASE_NAME get no security updates; add that archive to the software sources"
+    fi
+}
+
 # Installed is not enough: apt's daily job runs it only when both periodic
 # settings are on (hollow_auto_upgrades in lib/host.sh), and Debian sets neither.
 if command -v unattended-upgrade >/dev/null 2>&1; then
@@ -600,12 +857,30 @@ if command -v unattended-upgrade >/dev/null 2>&1; then
     else
         bad "unattended-upgrades is installed but apt never runs it (APT::Periodic::Update-Package-Lists \"${lists:-unset}\", Unattended-Upgrade \"${upgrade:-unset}\"); sudo dpkg-reconfigure -plow unattended-upgrades turns it on"
     fi
+    # A derivative's own origin brings no security updates (lib/host.sh).
+    if [ -r "$(dirname "$0")/lib/host.sh" ]; then
+        # shellcheck source=lib/host.sh
+        . "$(dirname "$0")/lib/host.sh"
+        check_base_security
+    fi
 fi
 
 echo "SSH"
-sshd_t=$(sshd -T 2>/dev/null)
-if echo "$sshd_t" | grep -qx "passwordauthentication no"; then ok "password logins off"; else bad "SSH password logins are on"; fi
-if echo "$sshd_t" | grep -qx "permitrootlogin yes"; then bad "root may log in over SSH with a password"; else ok "no root password login"; fi
+# Keywords in lower case: OpenSSH 10.5 (Ubuntu 26.10) prints them as written in sshd_config.
+sshd_t=$(sshd -T 2>/dev/null | awk 'NF { $1 = tolower($1); print }')
+if [ -z "$sshd_t" ]; then
+    bad "sshd -T printed no settings, so password and root logins cannot be checked"
+else
+    if echo "$sshd_t" | grep -qx "passwordauthentication no"; then ok "password logins off"; else bad "SSH password logins are on"; fi
+    # Only a setting sshd printed counts as off.
+    root_login=$(echo "$sshd_t" | awk '$1 == "permitrootlogin" { v = $2 } END { print v }')
+    case "$root_login" in
+    yes) bad "root may log in over SSH with a password" ;;
+    no | prohibit-password | without-password | forced-commands-only) ok "no root password login" ;;
+    "") bad "sshd -T printed no PermitRootLogin setting, so root's login cannot be checked" ;;
+    *) bad "sshd -T gives PermitRootLogin $root_login, which this check does not know, so root's login cannot be checked" ;;
+    esac
+fi
 
 echo ""
 if [ "$fail" = 0 ]; then echo "All checks passed."; else echo "Some checks FAILED."; fi
