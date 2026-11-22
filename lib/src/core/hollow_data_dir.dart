@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
+
 import 'package:hollow/src/core/profile_registry.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -7,6 +9,7 @@ String? _cached;
 bool _portable = false;
 bool _pinned = false;
 bool _forcedPortable = false;
+bool _portableByDetection = false;
 
 /// True when the app is running in portable mode: a `portable.txt` marker (or
 /// an already-created `hollow_data` folder) next to the executable moved the
@@ -85,14 +88,12 @@ String? _portableDataRoot(bool forced) {
     }
     if (dataDir.existsSync()) {
       // A bare folder only auto-activates portable when it actually CONTAINS
-      // identity data. A fresh/empty hollow_data next to the exe must NOT hijack
+      // an identity. A fresh/empty hollow_data next to the exe must NOT hijack
       // the default profile (issue #47); it shows as a row in Settings > Profile.
-      const identityMarkers = ['identity.key', 'identity.device', 'messages.db'];
-      final hasData = identityMarkers
-          .any((m) => File('${dataDir.path}$sep$m').existsSync());
-      if (hasData) {
+      if (portableFolderHoldsIdentity(dataDir.path)) {
         portableDetectionNote =
             'existing hollow_data folder with identity data → ${dataDir.path}';
+        _portableByDetection = true;
         return dataDir.path;
       }
       portableDetectionNote =
@@ -106,6 +107,82 @@ String? _portableDataRoot(bool forced) {
     portableDetectionNote = 'detection failed: $e — normal install';
   }
   return null;
+}
+
+/// Whether a `hollow_data` folder beside the exe holds an identity of its own.
+/// A database alone is not one: releases 0.12.1 to 0.14.1 shipped a stray
+/// `hollow_data/messages.db`, and counting it moved every updated copy off the
+/// person's profile onto an empty one (#155).
+bool portableFolderHoldsIdentity(String dir) {
+  final sep = Platform.pathSeparator;
+  return const ['identity.key', 'identity.device']
+      .any((m) => File('$dir$sep$m').existsSync());
+}
+
+/// A file Windows releases 0.12.1 to 0.14.1 shipped in `<app>\hollow_data` (#155):
+/// the build machine's database and lock, byte-identical in every one of them.
+class ShippedStrayFile {
+  final String name;
+  final int size;
+  final String sha256;
+
+  const ShippedStrayFile(this.name, this.size, this.sha256);
+}
+
+/// Taken from the published hollow-0.14.1-win64.zip; 0.12.1 to 0.14.0 carry the same bytes.
+const shippedStrayFiles = [
+  ShippedStrayFile('messages.db', 475136,
+      'c69bfe5028c930ad5e69fab0ae3977f45d269ea758437473707d728d0b0e7499'),
+  ShippedStrayFile('hollow.lock', 5,
+      '9614e2d3d87b46db466fc1ee4d7cbe57ee95a24458c311796db423364a54eff1'),
+];
+
+/// Removes from [dir] what the old releases shipped there: only files whose size
+/// and SHA-256 match [shipped], only while the folder holds no `identity.*` file,
+/// then the folder itself if that left it empty. A database that differs by one
+/// byte is someone's and stays. Returns the names it removed. Never throws.
+List<String> removeShippedStrayData(String dir,
+    {List<ShippedStrayFile> shipped = shippedStrayFiles}) {
+  final removed = <String>[];
+  try {
+    final folder = Directory(dir);
+    if (!folder.existsSync()) return removed;
+    final sep = Platform.pathSeparator;
+    final names = folder
+        .listSync(followLinks: false)
+        .map((e) => e.path.substring(e.path.lastIndexOf(sep) + 1))
+        .toList();
+    if (names.any((n) => n.toLowerCase().startsWith('identity.'))) {
+      return removed;
+    }
+    for (final f in shipped) {
+      final file = File('$dir$sep${f.name}');
+      try {
+        if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
+                FileSystemEntityType.file ||
+            file.lengthSync() != f.size ||
+            sha256.convert(file.readAsBytesSync()).toString() != f.sha256) {
+          continue;
+        }
+        file.deleteSync();
+        removed.add(f.name);
+      } catch (_) {}
+    }
+    if (removed.isNotEmpty && folder.listSync(followLinks: false).isEmpty) {
+      folder.deleteSync();
+    }
+  } catch (_) {}
+  return removed;
+}
+
+/// The OS default profile, when it holds an identity and this launch went to the
+/// folder beside the exe only because that folder holds one too (no flag, marker
+/// or pin chose it). An update of 0.14.1 or older could move a copy there (#155).
+String? defaultProfileLeftBehind() {
+  if (!_portableByDetection) return null;
+  final root = defaultDesktopDataRoot();
+  if (sameProfilePath(root, hollowDataDir)) return null;
+  return profileHasIdentity(root) ? root : null;
 }
 
 /// Must be called once at startup (after WidgetsFlutterBinding.ensureInitialized).
@@ -254,8 +331,10 @@ String nextLaunchRoot() {
   final pin = readProfileRegistrySync().activePath;
   if (pin != null) return pin;
   final bootNote = portableDetectionNote;
+  final bootDetected = _portableByDetection;
   final detected = _portableDataRoot(false);
   portableDetectionNote = bootNote;
+  _portableByDetection = bootDetected;
   return detected ?? defaultDesktopDataRoot();
 }
 

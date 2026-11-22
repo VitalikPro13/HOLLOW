@@ -77,6 +77,9 @@ ask_public_ip() {
         CFG_PUBLIC_IP=$PF_PUBLIC_IP
         CFG_PUBLIC_IP_FIXED=no
     fi
+    # Measured in this run, so DuckDNS has to see the same one (duckdns_point_now).
+    # shellcheck disable=SC2034 # read by duckdns_point_now
+    [ "$CFG_PUBLIC_IP_FIXED" = yes ] || PUBLIC_IP_MEASURED=1
     CFG_PUBLIC_IPV6=$(ans_get public_ipv6 "$PF_PUBLIC_IPV6")
     # It opens coturn's peer lock to that address, so one global address only.
     if [ -n "$CFG_PUBLIC_IPV6" ] && [ "$(ip6_class "$CFG_PUBLIC_IPV6")" != global ]; then
@@ -84,6 +87,9 @@ ask_public_ip() {
     fi
     CFG_DUCKDNS_IP=""
     [ "$CFG_PUBLIC_IP_FIXED" = yes ] && CFG_DUCKDNS_IP=$CFG_PUBLIC_IP
+    # A new answer replaces whatever the address follower moved TURN to.
+    # shellcheck disable=SC2034 # read by conf_save and the renderers
+    CFG_TURN_PUBLIC_IP="" CFG_TURN_PUBLIC_IPV6=""
     return 0
 }
 
@@ -134,7 +140,9 @@ For a domain you own, point its A record at $CFG_PUBLIC_IP first. Port 80 has to
     case "$CFG_ADDRESS" in
     duckdns) ask_duckdns ;;
     ip)
-        ask_valid ip "The IP address" "The relay's address will be this IPv4 address. Press Enter to use the one the internet sees." \
+        ask_valid ip "The IP address" "The relay's address will be this IPv4 address. Press Enter to use the one the internet sees.
+
+A bare IP address only works if your provider gives you a fixed address. If it changes, use DuckDNS or your own domain." \
             "$CFG_PUBLIC_IP" is_public_ip4 "Let's Encrypt certifies only a public IPv4 address, not a private one such as 192.168.1.20."
         CFG_HOST=$UI_REPLY ;;
     domain)
@@ -440,10 +448,12 @@ address_check() {
         fi ;;
     esac
     step "Checking that $CFG_HOST points at $CFG_PUBLIC_IP"
-    if dns_points_at "$CFG_HOST" "$CFG_PUBLIC_IP" 30; then
-        say "  it does"
-        return 0
-    fi
+    local rc=0
+    dns_points_at "$CFG_HOST" "$CFG_PUBLIC_IP" 30 || rc=$?
+    case "$rc" in
+    0) say "  it does"; return 0 ;;
+    2) say "  $(dns_lan_note "$CFG_HOST")"; return 0 ;;
+    esac
     [ "$DRY_RUN" = 1 ] && { say "  it does not yet (${DNS_SEEN:-no answer}); a real run would stop here"; return 0; }
     ADDRESS_WHY="$CFG_HOST points at ${DNS_SEEN:-nothing}, not at this machine ($CFG_PUBLIC_IP). Set its A record to $CFG_PUBLIC_IP at your DNS provider and wait until it shows, then check again. I did not ask Let's Encrypt yet, so no attempt was used up."
     return 1

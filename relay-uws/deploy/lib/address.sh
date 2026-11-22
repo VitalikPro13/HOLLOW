@@ -29,10 +29,11 @@ valid_domain() {
     [[ "$d" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
 }
 
-# duckdns_update <name> <token> <ip or empty>: prints OK or KO. The URL goes to
-# the download program on stdin, so the token never shows in ps.
+# duckdns_update <name> <token> <ip or empty>: prints OK or KO, and after OK the
+# address DuckDNS recorded on the next line. The URL goes to the download program on
+# stdin, so the token never shows in ps.
 duckdns_update() {
-    printf 'https://www.duckdns.org/update?domains=%s&token=%s&ip=%s\n' "$1" "$2" "$3" |
+    printf 'https://www.duckdns.org/update?domains=%s&token=%s&ip=%s&verbose=true\n' "$1" "$2" "$3" |
         net_get - 20 || printf 'FAILED'
 }
 
@@ -77,12 +78,16 @@ duckdns_check_token() {
 }
 
 # Points the DuckDNS name at this machine, after the plan screen, and waits
-# until public DNS shows it.
+# until DNS shows it. Without a pinned address that is the address DuckDNS saw the
+# update come from. For an address this run measured, that has to be the same one:
+# two different ways out of this network leave TURN on an address nothing proved.
+# An address kept from install.conf may be older than the line's new one, which the
+# address follower then moves TURN to once it proves to be this machine.
 duckdns_point_now() {
-    local name=${CFG_HOST%.duckdns.org} resp
+    local name=${CFG_HOST%.duckdns.org} resp want=$CFG_PUBLIC_IP seen rc=0
     step "Pointing $CFG_HOST at ${CFG_DUCKDNS_IP:-this machine}"
     if [ "$DRY_RUN" = 1 ]; then
-        say "  would update $CFG_HOST to ${CFG_DUCKDNS_IP:-the address DuckDNS sees} and wait for public DNS to show $CFG_PUBLIC_IP"
+        say "  would update $CFG_HOST to ${CFG_DUCKDNS_IP:-the address DuckDNS sees} and wait for DNS to show it"
         return 0
     fi
     resp=$(duckdns_update "$name" "$CFG_DUCKDNS_TOKEN" "$CFG_DUCKDNS_IP")
@@ -90,36 +95,58 @@ duckdns_point_now() {
     OK*) ;;
     *) die "DuckDNS refused the update for $CFG_HOST. Check the token and the subdomain on your DuckDNS page, then run the setup again." ;;
     esac
-    if dns_points_at "$CFG_HOST" "$CFG_PUBLIC_IP" 180; then
-        say "  it does"
-        return 0
+    seen=$(printf '%s\n' "$resp" | sed -n 2p)
+    if [ -z "$CFG_DUCKDNS_IP" ] && [ "$(ip4_class "$seen")" = public ] && [ "$seen" != "$CFG_PUBLIC_IP" ]; then
+        [ "${PUBLIC_IP_MEASURED:-0}" = 1 ] &&
+            die "DuckDNS saw this machine at $seen, but the internet saw it at $CFG_PUBLIC_IP a moment ago, so I can't tell which address people reach. Run the setup again in a few minutes. If the two still differ, your network has more than one way out to the internet, and the relay needs the address people reach typed in, at the address question or as public_ip in an answer file."
+        want=$seen
     fi
-    die "$CFG_HOST still points at ${DNS_SEEN:-nothing} after three minutes, not $CFG_PUBLIC_IP. DuckDNS took the update, so public DNS may just be slow. Wait a few minutes and run the setup again."
+    dns_points_at "$CFG_HOST" "$want" 180 || rc=$?
+    case "$rc" in
+    0)
+        say "  it does"
+        [ "$want" = "$CFG_PUBLIC_IP" ] || say "  DuckDNS sees this machine at $want, not $CFG_PUBLIC_IP. TURN and the forwarder move there once it proves to be this machine."
+        return 0 ;;
+    2) say "  $(dns_lan_note "$CFG_HOST")"; return 0 ;;
+    esac
+    die "$CFG_HOST still points at ${DNS_SEEN:-nothing} after three minutes, not $want. DuckDNS took the update, so DNS may just be slow. Wait a few minutes and run the setup again."
 }
 
-# The A records of <name>, one per line, from public DNS-over-HTTPS resolvers
-# rather than this machine's cache, which may hold an old answer.
+# dns_lan_note <name>: what to say when this network's DNS answers only with LAN
+# addresses, as a router or a Pi-hole does for the machines at home.
+dns_lan_note() {
+    printf "this network's DNS answers %s with %s, a LAN address, so the public record can't be checked from here. The certificate step checks it instead." "$1" "$DNS_SEEN"
+}
+
+# The A records of <name>, one per line, from this machine's DNS servers asked as
+# DNS (deploy/address-probe.py): never /etc/hosts, where Debian and Ubuntu name the
+# machine itself, and never a cache that may hold an old answer.
 dns_a() {
-    local name=$1 url out
-    for url in "https://cloudflare-dns.com/dns-query?name=$name&type=A" "https://dns.google/resolve?name=$name&type=A"; do
-        out=$(net_get -H 'accept: application/dns-json' "$url" 8) || continue
-        # Only type 1 (A) answers; a CNAME on the way is followed by the resolver.
-        printf '%s' "$out" | grep -oE '"type": ?1, ?"TTL": ?[0-9]+, ?"data": ?"[0-9.]+"' |
-            sed -E 's/.*"data": ?"([0-9.]+)"/\1/'
-        return 0
+    local out a
+    out=$(timeout 12 python3 -I "$DEPLOY/address-probe.py" dns "$1" A 2>/dev/null) || return 0
+    [ "$(head -n 1 <<<"$out")" = rcode=0 ] || return 0
+    tail -n +2 <<<"$out" | head -n 64 | while read -r a; do
+        [ "$(ip4_class "$a")" = invalid ] || printf '%s\n' "$a"
     done
-    getent ahostsv4 "$name" 2>/dev/null | awk '{print $1}' | sort -u
+    return 0
 }
 
 # dns_points_at <name> <ip> <wait seconds>: waits for the name to resolve to the
-# address, since a fresh record takes a minute to show everywhere.
+# address, since a fresh record takes a minute to show everywhere. Returns 2 at once
+# when every answer is a LAN address, which no wait changes.
 dns_points_at() {
-    local name=$1 ip=$2 wait=${3:-0} t0 got
+    local name=$1 ip=$2 wait=${3:-0} t0 got a lan
     t0=$(date +%s)
     while :; do
         got=$(dns_a "$name" | tr '\n' ' ' || true)
         DNS_SEEN=${got% }
         [[ " $got " == *" $ip "* ]] && return 0
+        lan=0
+        for a in $got; do
+            if [ "$(ip4_class "$a")" = public ]; then lan=0; break; fi
+            lan=1
+        done
+        [ "$lan" = 0 ] || return 2
         [ $(( $(date +%s) - t0 )) -ge "$wait" ] && return 1
         sleep 10
     done

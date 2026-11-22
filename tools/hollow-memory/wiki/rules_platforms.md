@@ -234,11 +234,63 @@ release pipeline is the `release` skill.
   `HOLLOW_TEST_TMP`, else `%TEMP%/hollow-tests`; leftovers named `hollow-test-*` are swept
   after 3 h); a source scan refuses any new `tempfile::`. A dropped harness `TestNode` aborts
   its loop (`AbortOnDrop`). On this box `HOLLOW_TEST_TMP=D:\dev\tmp\hollow-tests`.
+- Test builds never reach the OS's own data folder: `identity::data_dir()` with no override
+  and no `HOLLOW_DATA_DIR` gives a per-process root under the test temp root
+  (`os_data_root`, `test_tmp::process_dir`; test `tests_never_touch_the_real_data_root`).
+  Before #155's review about 120 tests (ws_client wire tests, recovery, vault, the destroy
+  harness journeys, file transfer) wrote `messages.db` and `vault/<id>` into the real
+  `%APPDATA%\hollow` and `~/Library/Application Support/hollow` of whoever ran the suite.
+  Flutter tests get the same through `test/flutter_test_config.dart` (data root and the
+  profile registry anchor in a temp folder; `test/real_profile_isolation_test.dart`); a test
+  that overrides `debugDefaultDesktopDataRoot` restores the PREVIOUS value, never null.
 - Release builds keep stderr quiet (`mirror_to_stderr`: debug builds and the forwarder only):
   the systemd journal would keep a copy no wipe reaches. The log file exists only while an
   identity does and is erased by the wipe. HOL-SEC-156.
 - The updater accepts a manifest version only as three numeric parts (`is_release_version`),
   and Windows script paths go through `bat_quoted_path`. HOL-SEC-147.
+- Every post-update relaunch carries the app's ORIGINAL argv (#155): a relaunch without
+  `--portable` comes back on another profile (with a profiles.json pin, the pinned one; with
+  none and an empty folder, Welcome). Windows quotes each argument with `bat_quoted_arg`
+  (`%` doubled, a trailing `\` run doubled for CommandLineToArgvW) and REFUSES the update for
+  one holding `"` or a control character, before anything is extracted; `update.bat` opens
+  with `setlocal DisableDelayedExpansion` and `chcp 65001` (the file is UTF-8, so a non-ASCII
+  username's paths decode). macOS passes `--args` and a `HOLLOW_DATA_DIR` override as
+  `open --env` (LaunchServices gives the app its own environment), every path `sh_quote`d.
+  Only the RUNNING build's script counts: an update FROM 0.14.1 or older still drops them.
+  `update_bat_tests` runs the real script under `cmd /V:ON` on Windows. A `hollow:` link
+  the app was started with is never carried (`carried_args`): the relaunch would open the
+  invite or share again.
+- `update.bat` waits for the pid that wrote it (`tasklist /FI "PID eq"` plus the image name),
+  never for every `hollow.exe` (another install or profile held updates forever), and a failed
+  `xcopy` relaunches NOTHING (a half-copied app starts on mismatched parts): it tries again 5
+  times 2 s apart, then names the staged folder and tries again on every key press (the
+  copy is idempotent from the kept staging). The delay is `ping`: `timeout` fails at once
+  without console input. Over ssh `tasklist` answers "Access denied", so the pid-wait test
+  returns early there and is run in a desktop session.
+- An update never deletes the person's data in the app folder (#155 review). Linux tarball:
+  the swap moves the whole folder aside, so `hollow_data` and the portable markers move into
+  the new build before it starts and back on a rollback, the update stages beside the folder
+  when the data root is inside it, a folder still holding data is never `rm -rf`'d, and a
+  data root elsewhere inside the folder refuses the update. macOS: refuses when the data
+  root is inside the `.app` (portable data sits beside it). Windows `xcopy` deletes nothing.
+- Windows releases 0.12.1 to 0.14.1 left a stray `<app>\hollow_data` (messages.db 475136
+  bytes, SHA-256 `c69bfe50...`, and `hollow.lock`). The installer (`RemoveShippedStray`) and the
+  app at start (`removeShippedStrayData`, Windows) delete only those exact bytes, only from a
+  folder with no `identity.*`, and the folder if that empties it. Their uninstall logs still
+  list both files, so the uninstaller moves a folder that is someone's profile (an identity,
+  or a database that is not the shipped one) aside at `usUninstall` and back at
+  `usPostUninstall`.
+- The self-restart (`relaunchApp`, `self_restart_snippet`) hands `Start-Process` ONE command
+  line (`argv_quote` + `ps_quote`): as a list, Windows PowerShell joined it unquoted and an
+  argument with a space split. A non-Unicode argv refuses instead of panicking; macOS keeps
+  `HOLLOW_DATA_DIR` via `open --env`.
+- A release never carries profile data (#155): `build_release.ps1` refuses a Release folder
+  holding `hollow_data`, a portable marker, `*.db`/`-wal`/`-shm`, `hollow.lock` or `identity.*`
+  (`release_payload_guard.ps1`, self-test `release_payload_guard_selftest.ps1`, source guard
+  `test/release_payload_guard_test.dart`); `hollow.iss` excludes the same; `extract_zip_to`
+  skips `hollow_data/` and a marker beside the exe. `-SkipSign` builds an unsigned candidate.
+- The Inno installer and uninstaller `taskkill /IM hollow.exe` EVERY copy (a portable one, a
+  fleet peer): hold the `pc-fleet` lease when installing on the PC.
 - Quick patches (0.12.2): the build rides `"build": N` on the version entry and `APP_BUILD`
   beside `APP_VERSION` (never pubspec's `+N`); `version` / `latest` stay three-part forever
   (0.12.1 refuses the whole manifest otherwise). Paths use `release_tag` (`0.12.2-b1`), people

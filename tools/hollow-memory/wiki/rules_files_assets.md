@@ -35,7 +35,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 
 ## Storage nodes, client side (0.16, track S3)
 
-Gates and tests: `security_write_gates.md` section 80 (the node itself: section 79). Traps:
+Gates and tests: `security_write_gates.md` section 82 (the node itself: section 81). Traps:
 - Anything naming a node endpoint (an offer, a NodeBook page, an own node setting) goes only to devices `Roster::authority()` counts (`node_offer::endpoint_audience`), never by the DM fan-out's or `devices_for`'s list alone: those hold devices that only waited seven days.
 - The node's clock comes only from a `/status` signed over OUR challenge (`storage_nodes::fresh_status`); `Hbp-Time` and pass times are node time, so a skewed phone still writes. Passes live in RAM, one per device and node, minted again under 7 days left.
 - Request bytes are signed in ONE place, `storage_nodes::signed_headers`, over `hbp_auth::req_bytes` (S2's file, copied unchanged; never edit it here).
