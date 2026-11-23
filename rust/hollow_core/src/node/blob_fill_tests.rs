@@ -215,7 +215,7 @@ impl Fix {
     async fn ended(&mut self) -> Outcome {
         loop {
             match tokio::time::timeout(Duration::from_secs(30), self.cmds.recv()).await {
-                Ok(Some(NodeCommand::NodeFillEnded { file_id, outcome })) if file_id == self.fid => return outcome,
+                Ok(Some(NodeCommand::NodeFillEnded { file_id, outcome, .. })) if file_id == self.fid => return outcome,
                 Ok(Some(_)) => {}
                 other => panic!("no fill outcome: {}", other.is_ok()),
             }
@@ -634,14 +634,14 @@ async fn s6_a_remote_delete_by_sync_unlinks_the_partial() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s6_the_fill_reports_an_outcome_even_when_it_panics() {
     let (tx, mut rx) = mpsc::channel(4);
-    let g = EndGuard { cmd_tx: tx, device: "d".into(), fid: "f".into(), outcome: None };
+    let g = EndGuard { cmd_tx: tx, device: "d".into(), fid: "f".into(), generation: 9, outcome: None };
     let h = tokio::spawn(async move {
         let _g = g;
         panic!("a fill bug");
     });
     assert!(h.await.is_err());
     match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
-        Ok(Some(NodeCommand::NodeFillEnded { file_id, outcome })) => {
+        Ok(Some(NodeCommand::NodeFillEnded { file_id, outcome, .. })) => {
             assert_eq!(file_id, "f");
             assert_eq!(outcome, Outcome::Local);
         }
@@ -697,7 +697,7 @@ impl Table {
                 negatives: Vec::new(),
                 first_asked_at: now,
                 last_asked_at: Since::At(now),
-                node: NodeAsk { leg, node_only, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0 },
+                node: NodeAsk { leg, node_only, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0, fill_gen: 0 },
             },
         );
     }
@@ -745,13 +745,19 @@ impl Table {
             _ => 0,
         };
         n.leg = NodeLeg::Running;
-        self.ended(f, o).await;
+        n.fill_gen = 77;
+        self.ended_gen(f, o, 77).await;
     }
 
+    /// The end of an EARLIER fill (generation 0 is never a started one).
     async fn ended(&mut self, f: &Fix, o: Outcome) {
+        self.ended_gen(f, o, 0).await;
+    }
+
+    async fn ended_gen(&mut self, f: &Fix, o: Outcome, generation: u64) {
         file_asks::node_fill_ended(
             &self.ws_tx, &self.peers, &self.servers, &f.ctx.event_tx, &mut self.pending, &mut self.receipts, &mut self.declined,
-            &f.fid, o, &f.ctx.local_master, &f.ctx.device,
+            &f.fid, o, generation, &f.ctx.local_master, &f.ctx.device,
         )
         .await;
     }
@@ -1239,4 +1245,78 @@ fn rev_clear_downloads_end_the_pending_asks_first() {
     let swarm = src("node/swarm.rs");
     let arm = swarm.split("NodeCommand::ForgetFileAsks {").nth(1).expect("the swarm arm");
     assert!(arm[..arm.find("}\n").unwrap()].contains("file_asks::forget("), "the arm ends the asks");
+}
+
+/// REV-1b, the gap: the old fill frees its slot, a new tap starts a NEW fill of the same file
+/// (Running), and only then the old fill's end arrives. It must not decide the new leg.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rev_the_end_of_an_old_fill_never_decides_a_new_running_one() {
+    let mut f = Fix::new(Opts { mode: Evil::StallHead, ..Opts::default() }).await;
+    let mut t = Table::new(&f);
+    t.peers.clear();
+    t.upsert(&f, true).await;
+    assert_eq!(t.leg(&f), NodeLeg::Running, "premise: the first tap's fill runs");
+    let old = t.pending[&f.fid].node.fill_gen;
+    // Stop waiting, then the old fill's guard frees its slot before its end is processed.
+    file_asks::cancel(&mut t.pending, &mut t.receipts, &f.fid);
+    with(|b| b.running.remove(&(f.ctx.device.clone(), f.fid.clone())));
+    t.upsert(&f, true).await;
+    assert_eq!(t.leg(&f), NodeLeg::Running, "premise: the new tap started its own fill");
+    let new = t.pending[&f.fid].node.fill_gen;
+    assert_ne!(old, new);
+    t.ended_gen(&f, Outcome::Cancelled, old).await;
+    let leg = t.leg(&f);
+    t.ended_gen(&f, Outcome::Unreachable, new).await;
+    let own_end = t.leg(&f);
+    cancel(&f.ctx.device, &f.fid);
+    for _ in 0..2 {
+        let _ = f.ended().await;
+    }
+    assert_eq!(leg, NodeLeg::Running, "the old fill's end decided the new fill's leg");
+    assert!(matches!(own_end, NodeLeg::Failed { tries: 1, .. }), "the new fill's own end still counts: {own_end:?}");
+}
+
+/// REV-1b: an old fill's guard frees only its OWN slot, never a newer fill's of the same file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // the guard serializes these tests for their whole life
+async fn rev_an_old_fills_guard_leaves_the_new_fills_slot() {
+    let _g = off::guard();
+    reset_for_test();
+    let (tx, mut rx) = mpsc::channel(4);
+    let newer = Arc::new(AtomicBool::new(false));
+    with(|b| b.running.insert(("d".into(), "f".into()), (5, newer.clone())));
+    drop(EndGuard { cmd_tx: tx, device: "d".into(), fid: "f".into(), generation: 4, outcome: Some(Outcome::Cancelled) });
+    match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+        Ok(Some(NodeCommand::NodeFillEnded { generation, .. })) => assert_eq!(generation, 4, "the end names its own fill"),
+        _ => panic!("no end"),
+    }
+    assert!(is_running("d", "f"), "the newer fill's slot survived the old guard");
+    reset_for_test();
+}
+
+/// A-S6-4: the wipe only signals. With a fill in flight and stalled mid-chunk (chunk 0 written,
+/// chunk 1 half read, the node silent), `stop_for_wipe` returns at once, never waiting on the
+/// fill, its node read, a lease or a lock the fill holds; the fill then ends on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wipe_returns_at_once_while_a_fill_is_mid_chunk() {
+    let mut f = Fix::new(Opts { slow: true, ..Opts::default() }).await;
+    *f.xform.lock().unwrap() = Some(Box::new(|n, out| match (n, out) {
+        (1, hbp::Raw::Answer(bytes)) => {
+            let keep = bytes.len() - (super::super::blob::CHUNK_CIPHER as usize / 2);
+            hbp::Raw::Stall(bytes[..keep].to_vec())
+        }
+        (_, o) => o,
+    }));
+    let (ext, size, partial) = play_shape(&f.w.store, &f.ctx.local_master, &f.fid).expect("node-backed");
+    let s = super::super::blob_stream::open(&f.ctx.device, &f.fid, &ext, size, &partial).expect("stream");
+    assert!(start(&f.ctx, &f.fid, true));
+    assert_eq!(s.wait_present(0, Duration::from_secs(4)).await, super::super::blob_stream::Wait::Ready, "premise: mid-chunk");
+    assert!(is_running(&f.ctx.device, &f.fid), "premise: the fill is in flight");
+    let t0 = Instant::now();
+    stop_for_wipe();
+    let took = t0.elapsed();
+    assert!(took < Duration::from_millis(50), "the wipe waited {took:?} on a fill");
+    assert_eq!(s.state(), super::super::blob_stream::State::Revoked, "nothing serves after the wipe");
+    let _ = f.ended().await;
+    reset_for_test();
 }

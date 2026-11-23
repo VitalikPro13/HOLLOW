@@ -105,11 +105,13 @@ pub(crate) struct NodeAsk {
     pub(crate) fill: Option<super::blob_fill::FillCtx>,
     /// The failed tries before the fill now Running, which the leg itself no longer holds.
     pub(crate) tries: u32,
+    /// The generation of the fill now Running (`blob_fill::start_fill`).
+    pub(crate) fill_gen: u64,
 }
 
 impl Default for NodeAsk {
     fn default() -> Self {
-        NodeAsk { leg: NodeLeg::Off, node_only: false, explicit: false, own: false, waits_slot: false, fill: None, tries: 0 }
+        NodeAsk { leg: NodeLeg::Off, node_only: false, explicit: false, own: false, waits_slot: false, fill: None, tries: 0, fill_gen: 0 }
     }
 }
 
@@ -163,7 +165,8 @@ fn node_step(pending: &mut HashMap<String, PendingFileAsk>, file_id: &str, now: 
                         _ => (0, false),
                     };
                     n.leg = NodeLeg::Failed { tries, due: until, no_space };
-                } else if super::blob_fill::start(&fill, file_id, playing(&fill, file_id)) {
+                } else if let Some(generation) = super::blob_fill::start_fill(&fill, file_id, playing(&fill, file_id)) {
+                    n.fill_gen = generation;
                     n.tries = match n.leg {
                         NodeLeg::Failed { tries, .. } => tries,
                         _ => 0,
@@ -601,6 +604,7 @@ fn new_node(pull: &NodePull) -> NodeAsk {
         waits_slot: false,
         fill: Some(pull.fill.clone()),
         tries: 0,
+        fill_gen: 0,
     }
 }
 
@@ -1034,6 +1038,7 @@ pub(crate) async fn node_fill_ended(
     declined_file_ids: &mut super::file_handler::DeclinedFiles,
     file_id: &str,
     outcome: super::blob_fill::Outcome,
+    generation: u64,
     local_master: &str,
     local_device: &str,
 ) {
@@ -1041,8 +1046,9 @@ pub(crate) async fn node_fill_ended(
     let mut retire = false;
     let done = matches!(outcome, Outcome::Complete | Outcome::DoneElsewhere | Outcome::NoPlan(NoPlan::DoneAlready));
     // Only the fill this leg runs decides it: a late end of an earlier (cancelled or evicted)
-    // fill finds the new ask Queued or Ready, and its slot is free for the pick below.
-    if let Some(ask) = pending.get_mut(file_id).filter(|a| done || a.node.leg == NodeLeg::Running) {
+    // fill finds the new ask Queued or Ready, or Running a newer fill of another generation.
+    let ours = |a: &PendingFileAsk| a.node.leg == NodeLeg::Running && a.node.fill_gen == generation;
+    if let Some(ask) = pending.get_mut(file_id).filter(|a| done || ours(a)) {
         let n = &mut ask.node;
         let tries = n.tries;
         let backoff = |tries: u32| Instant::now() + BACKOFF[(tries.saturating_sub(1) as usize).min(BACKOFF.len() - 1)];

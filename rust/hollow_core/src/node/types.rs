@@ -1645,8 +1645,8 @@ pub(crate) enum NodeCommand {
     /// of any size, where `RequestFile` (a sweep) starts one only within the auto-download
     /// size (R-SN-22). Otherwise the same as `RequestFile`.
     RequestFileTapped { file_id: String, peer_id: String, chunks: Vec<u32> },
-    /// A fill task ended; never crosses FFI.
-    NodeFillEnded { file_id: String, outcome: super::blob_fill::Outcome },
+    /// A fill task ended; never crosses FFI. `generation` names the fill (`blob_fill::start_fill`).
+    NodeFillEnded { file_id: String, outcome: super::blob_fill::Outcome, generation: u64 },
     /// "Clear downloads": the pending asks of these files (every file: `None`) end, peer and
     /// node legs alike, so nothing cleared comes back by a retry.
     ForgetFileAsks { file_ids: Option<Vec<String>> },

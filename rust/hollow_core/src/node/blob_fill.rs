@@ -285,8 +285,8 @@ fn landed_elsewhere(store: &crate::storage::MessageStore, fid: &str) {
 
 #[derive(Default)]
 struct Books {
-    /// (device, fid) -> cancel flag of a running fill.
-    running: HashMap<(String, String), Arc<AtomicBool>>,
+    /// (device, fid) -> (generation, cancel flag) of a running fill.
+    running: HashMap<(String, String), (u64, Arc<AtomicBool>)>,
     /// Target book key -> (author, own, down until).
     down: HashMap<String, (String, bool, Instant)>,
     /// Author -> generation of its node offer (bumped on a new offer or own-node change).
@@ -379,13 +379,13 @@ pub(crate) fn has_slot(device: &str, playing: bool) -> bool {
 
 /// Stop a running fill; its partial stays for a resume.
 pub(crate) fn cancel(device: &str, fid: &str) {
-    if let Some(flag) = with(|b| b.running.get(&(device.to_string(), fid.to_string())).cloned()) {
+    if let Some((_, flag)) = with(|b| b.running.get(&(device.to_string(), fid.to_string())).cloned()) {
         flag.store(true, Ordering::SeqCst);
     }
 }
 
 fn cancel_fid(fid: &str) {
-    for flag in with(|b| b.running.iter().filter(|((_, f), _)| f == fid).map(|(_, v)| v.clone()).collect::<Vec<_>>()) {
+    for flag in with(|b| b.running.iter().filter(|((_, f), _)| f == fid).map(|(_, (_, v))| v.clone()).collect::<Vec<_>>()) {
         flag.store(true, Ordering::SeqCst);
     }
 }
@@ -449,7 +449,7 @@ pub(crate) fn forget_download(fid: &str) {
 
 /// "Clear downloads": every fill stops and every partial goes.
 pub(crate) fn forget_all() {
-    for flag in with(|b| b.running.values().cloned().collect::<Vec<_>>()) {
+    for flag in with(|b| b.running.values().map(|(_, f)| f.clone()).collect::<Vec<_>>()) {
         flag.store(true, Ordering::SeqCst);
     }
     super::blob_stream::revoke_all();
@@ -462,10 +462,11 @@ pub(crate) fn forget_all() {
     }
 }
 
-/// The wipe: nothing fills, leases or writes again in this process.
+/// The wipe: nothing fills, leases or writes again in this process. It only signals: a fill
+/// sees its flag at its next window and the wipe never waits for it (no network wait).
 pub(crate) fn stop_for_wipe() {
     STOPPED.store(true, Ordering::SeqCst);
-    for flag in with(|b| b.running.values().cloned().collect::<Vec<_>>()) {
+    for flag in with(|b| b.running.values().map(|(_, f)| f.clone()).collect::<Vec<_>>()) {
         flag.store(true, Ordering::SeqCst);
     }
     super::blob_stream::revoke_all();
@@ -498,7 +499,7 @@ fn run_after_mark_hook(s: &crate::storage::MessageStore) {
 #[cfg(test)]
 pub(crate) fn occupy_slot_for_test(device: &str, fid: &str) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
-    with(|b| b.running.insert((device.to_string(), fid.to_string()), flag.clone()));
+    with(|b| b.running.insert((device.to_string(), fid.to_string()), (0, flag.clone())));
     flag
 }
 
@@ -620,19 +621,26 @@ struct EndGuard {
     cmd_tx: mpsc::Sender<NodeCommand>,
     device: String,
     fid: String,
+    generation: u64,
     outcome: Option<Outcome>,
 }
 
 impl Drop for EndGuard {
     fn drop(&mut self) {
-        with(|b| b.running.remove(&(self.device.clone(), self.fid.clone())));
+        let key = (self.device.clone(), self.fid.clone());
+        // Only our own slot: a newer fill of the same file may hold it already.
+        with(|b| {
+            if b.running.get(&key).is_some_and(|(g, _)| *g == self.generation) {
+                b.running.remove(&key);
+            }
+        });
         if let Some(s) = super::blob_stream::find(&self.device, &self.fid)
             && s.state() == super::blob_stream::State::Live
         {
             s.detach();
         }
         let outcome = self.outcome.take().unwrap_or(Outcome::Local);
-        let cmd = NodeCommand::NodeFillEnded { file_id: std::mem::take(&mut self.fid), outcome };
+        let cmd = NodeCommand::NodeFillEnded { file_id: std::mem::take(&mut self.fid), outcome, generation: self.generation };
         // Never dropped for a full queue: a leg left Running would hold its ask forever.
         match tokio::runtime::Handle::try_current() {
             Ok(h) => {
@@ -650,24 +658,34 @@ impl Drop for EndGuard {
 
 /// Start a fill for `fid` when the device has a slot; false when it has none (or the fill
 /// already runs).
+#[cfg(test)]
 pub(crate) fn start(ctx: &FillCtx, fid: &str, playing: bool) -> bool {
+    start_fill(ctx, fid, playing).is_some()
+}
+
+static FILL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// [`start`], returning the started fill's generation: its `NodeFillEnded` carries it, so the
+/// ask table applies an end only to the fill its leg runs now.
+pub(crate) fn start_fill(ctx: &FillCtx, fid: &str, playing: bool) -> Option<u64> {
     if stopped() || client_for(&ctx.device).is_none() {
-        return false;
+        return None;
     }
     let flag = Arc::new(AtomicBool::new(false));
+    let generation = FILL_GEN.fetch_add(1, Ordering::SeqCst);
     let started = with(|b| {
         let key = (ctx.device.clone(), fid.to_string());
         let n = b.running.keys().filter(|(d, _)| *d == ctx.device).count();
         if b.running.contains_key(&key) || n >= FILLS_PER_DEVICE + if playing { PLAY_SLOTS } else { 0 } {
             return false;
         }
-        b.running.insert(key, flag.clone());
+        b.running.insert(key, (generation, flag.clone()));
         true
     });
     if !started {
-        return false;
+        return None;
     }
-    let guard = EndGuard { cmd_tx: ctx.cmd_tx.clone(), device: ctx.device.clone(), fid: fid.to_string(), outcome: None };
+    let guard = EndGuard { cmd_tx: ctx.cmd_tx.clone(), device: ctx.device.clone(), fid: fid.to_string(), generation, outcome: None };
     let (ctx, fid) = (ctx.clone(), fid.to_string());
     tokio::spawn(async move {
         let mut guard = guard;
@@ -675,7 +693,7 @@ pub(crate) fn start(ctx: &FillCtx, fid: &str, playing: bool) -> bool {
         log_end(&fid, outcome_name(&outcome));
         guard.outcome = Some(outcome);
     });
-    true
+    Some(generation)
 }
 
 /// Whether a device has a node client at all (no client = no leg, as harness nodes).

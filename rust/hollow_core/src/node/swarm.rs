@@ -3259,11 +3259,11 @@ async fn run_event_loop(
                         ).await;
                     }
 
-                    NodeCommand::NodeFillEnded { file_id, outcome } => {
+                    NodeCommand::NodeFillEnded { file_id, outcome, generation } => {
                         Box::pin(file_asks::node_fill_ended(
                             &ws_cmd_tx, &ws_room_peers, &server_states, &event_tx,
                             &mut pending_file_asks, &mut requested_file_receipts, &mut declined_file_ids,
-                            &file_id, outcome, &local_peer_str, &device_peer_id,
+                            &file_id, outcome, generation, &local_peer_str, &device_peer_id,
                         ))
                         .await;
                     }
