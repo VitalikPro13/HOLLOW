@@ -240,8 +240,8 @@ pub fn record_key(server_id: &str, owner: &str) -> String {
 ///   link without a proof is never dead.
 /// - An owner-signed link the relay does not hold must be made by an owner device
 ///   the fold counts, and may reset a fork by at most `RESET_STEP` past the newest.
-/// - A link after one with a device proof, and any link with one, is taken new only
-///   from a counted device; 0.13 links without proofs extend 0.13 links.
+/// - Every new link is taken only from a counted device, also on a chain held from
+///   before device proofs, whose links are still read (HOL-SEC-210).
 /// - A shorter chain ending in the same lock compacts it. A frozen newest lock (past
 ///   `FROZEN_FROM`) is no lock: a counted owner device starts over.
 #[cfg(test)]
@@ -269,7 +269,7 @@ pub fn relay_put(
         };
         let mut prev = &stored[at];
         for link in submitted {
-            if !extends(server_id, prev, link) || ((prev.dev.is_some() || link.dev.is_some()) && !made_counted(link)) {
+            if !extends(server_id, prev, link) || !made_counted(link) {
                 return None;
             }
             prev = link;
@@ -282,12 +282,11 @@ pub fn relay_put(
     let owner = verify_chain(server_id, submitted, None)?;
     let stored = if stored.last().is_some_and(|t| t.n > FROZEN_FROM) { &[] } else { stored };
     let held_n = stored.last().map_or(0, |t| t.n);
-    for pair in std::iter::once((None, first)).chain(submitted.windows(2).map(|w| (Some(&w[0]), &w[1]))) {
-        let (prev, link) = pair;
+    // Every link past the held newest is new: all of them when nothing is held, or the
+    // newest is frozen.
+    for link in submitted {
         let new_base = link.is_base() && !stored.contains(link);
-        let new_next = !link.is_base()
-            && link.n > held_n
-            && (link.dev.is_some() || prev.is_some_and(|p| p.dev.is_some()));
+        let new_next = !link.is_base() && link.n > held_n;
         if (new_base || new_next) && !made_counted(link) {
             return None;
         }
@@ -752,7 +751,33 @@ mod tests {
         let old: Vec<LockLink> = links.iter().cloned().map(bare).collect();
         assert!(relay_put(&server, &[], &old, &both).is_none(), "a 0.13 base is no base on this relay");
         let next = bare(mint_successor(&server, &old[1], &locks[1].change, &owner.peer_id(), &owner_dev()).unwrap().link);
-        assert!(relay_put(&server, &old, std::slice::from_ref(&next), &counting(&[])).is_some(), "but a 0.13 link extends a 0.13 one");
+        assert!(relay_put(&server, &old, std::slice::from_ref(&next), &both).is_none(), "nor does a 0.13 link extend a 0.13 one (HOL-SEC-210)");
+    }
+
+    /// HOL-SEC-210: a chain the relay holds from before device proofs (0.13) takes no new
+    /// link without one, so an old change key alone, a removed device's among them, moves
+    /// nothing. The held links are still read: the chain republishes and compacts as before.
+    #[test]
+    fn a_link_without_a_proof_never_extends_a_held_chain() {
+        let owner = kp(1);
+        let (server, nonce) = genesis(&owner);
+        let (links, locks) = chain(&server, &owner, &nonce, 3);
+        let both = owner_counted(&owner);
+        let held: Vec<LockLink> = links.iter().cloned().map(bare).collect();
+        let next = mint_successor(&server, &held[2], &locks[2].change, &kp(6).peer_id(), &mod_dev()).unwrap().link;
+        let proofless = bare(next.clone());
+        let with = |head: &[LockLink], last: &LockLink| [head.to_vec(), vec![last.clone()]].concat();
+        assert!(relay_put(&server, &held, std::slice::from_ref(&proofless), &both).is_none(), "a link without a proof does not extend it");
+        assert!(relay_put(&server, &held, &with(&held, &proofless), &both).is_none(), "nor as the end of the whole chain");
+        assert!(relay_put(&server, &held[..2], &with(&held[2..], &proofless), &both).is_none(), "nor two of them past an older lock");
+        assert!(relay_put(&server, &held[..2], &with(&held, &proofless), &both).is_none(), "nor two at the end of the whole chain");
+        assert_eq!(relay_put(&server, &held, std::slice::from_ref(&next), &both), Some(with(&held, &next)), "a counted device's link extends it");
+        assert_eq!(relay_put(&server, &held, &with(&held, &next), &both).and_then(|c| c.last().cloned()), Some(next.clone()), "and ends the whole chain");
+        assert_eq!(relay_put(&server, &held, &held, &both), Some(held.clone()), "the held chain is still read: putting it back keeps it");
+        let compact = owner_signed(&server, &held[2], &owner, Some(&nonce), &owner_dev());
+        assert_eq!(relay_put(&server, &held, std::slice::from_ref(&compact), &both).map(|c| c.len()), Some(1), "a counted owner device compacts it");
+        let removed = counting(&[(&owner, &owner_dev())]);
+        assert!(relay_put(&server, &held, std::slice::from_ref(&next), &removed).is_none(), "a removed device's proved link moves nothing either");
     }
 
     #[test]

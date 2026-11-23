@@ -501,7 +501,8 @@ mod tests {
             op_at(1, &sid, t + 2, CrdtPayload::MemberBanned { peer_id: id(5), seen: None }),
             op_at(1, &sid, t + 3, add(&sid, 3, 1)),
             op_at(1, &sid, t + 4, CrdtPayload::MemberRemoved { peer_id: id(3), seen: None }),
-            op_at(1, &sid, t + 5, add(&sid, 3, 2)),
+            // Its own ask, made after the kick.
+            op_at(1, &sid, t + 5, add(&sid, 3, (t + 5) as i64)),
             op_at(1, &sid, t + 6, add(&sid, 4, 1)),
             op_at(1, &sid, t + 7, CrdtPayload::MemberBanned { peer_id: id(4), seen: None }),
         ]);

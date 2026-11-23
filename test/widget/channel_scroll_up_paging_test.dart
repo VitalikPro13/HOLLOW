@@ -17,7 +17,11 @@ import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
+import 'package:hollow/src/core/providers/connection_status_provider.dart';
+import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
+import 'package:hollow/src/core/providers/sync_progress_provider.dart';
+import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
@@ -48,6 +52,15 @@ class _Db implements RustLibApi {
 
   /// While set, every page read waits for it (a read in flight).
   Completer<void>? gate;
+
+  /// Asks for history beyond this device (the scroll-up hook).
+  int olderAsks = 0;
+
+  @override
+  Future<void> crateApiNetworkRequestOlderChannelHistory(
+      {required String serverId, required String channelId}) async {
+    olderAsks++;
+  }
 
   void fill(int n, {String Function(int i)? sender}) {
     final start = rows.length;
@@ -125,6 +138,11 @@ class _Db implements RustLibApi {
 
 class _QuietTray extends FlutterLocalNotificationsPlatform {}
 
+class _Online extends OnlineIdentitiesNotifier {
+  @override
+  Set<String> build() => {kFriendPeerId1};
+}
+
 class _Blocked extends BlockedUsersNotifier {
   @override
   Set<String> build() => {_blocked};
@@ -133,7 +151,7 @@ class _Blocked extends BlockedUsersNotifier {
 final _db = _Db();
 
 Future<ProviderContainer> _pump(WidgetTester tester,
-    {required bool phone, bool blocked = false}) async {
+    {required bool phone, bool blocked = false, bool roomOnline = false}) async {
   tester.view.physicalSize =
       phone ? const Size(400, 800) : const Size(1280, 800);
   tester.view.devicePixelRatio = 1.0;
@@ -146,6 +164,21 @@ Future<ProviderContainer> _pump(WidgetTester tester,
       selectedChannelProvider.overrideWith((_) => kChannelId1),
       channelChatProvider.overrideWith(ChannelChatNotifier.new),
       if (blocked) blockedUsersProvider.overrideWith(_Blocked.new),
+      // A member online in the server's room: the desktop header shows sync
+      // work only then (older pages come only from someone online).
+      if (roomOnline) ...[
+        overallConnectionProvider.overrideWithValue(OverallConnection.connected),
+        onlineIdentitiesProvider.overrideWith(_Online.new),
+        serverMembersProvider(kServerId1).overrideWith((_) async => [
+              const crdt_api.MemberFfi(
+                  peerId: kFriendPeerId1,
+                  displayName: 'friend',
+                  role: 'member',
+                  nickname: '',
+                  twitchUsername: '',
+                  labels: []),
+            ]),
+      ],
     ]),
     child: MaterialApp(
       theme: HollowThemeData.dark(),
@@ -291,6 +324,7 @@ void main() {
     _db.files.clear();
     _db.fileReads = 0;
     _db.gate = null;
+    _db.olderAsks = 0;
   });
 
   group('frozenLenAfter', () {
@@ -339,6 +373,8 @@ void main() {
       }
       expect(_window(c).topReached, 1);
       expect(_db.pages, pages, reason: 'kept reading past the oldest row');
+      expect(_db.olderAsks, 1,
+          reason: 'the top asks the node for older history once per fire');
       // A sync completing (cache clear, then a merge) keeps the rows read back.
       final chats = c.read(channelChatProvider.notifier);
       chats.clearServerCache(kServerId1, keepOpen: true);
@@ -347,6 +383,22 @@ void main() {
       expect(_rows(c).length, 700, reason: 'a sync threw the scroll-up away');
       expect(_rows(c).first.messageId, 'mid0');
       _expectEachOnce(_rows(c));
+    });
+
+    testWidgets('$where: older history arriving says so in the channel',
+        (tester) async {
+      _db.fill(10);
+      final c = await _pump(tester, phone: phone, roomOnline: true);
+      expect(find.text('Loading older messages'), findsNothing);
+      c.read(syncProgressProvider.notifier).updateProgress(kServerId1, 100, 0,
+          olderChannel: kChannelId1);
+      await tester.pump();
+      expect(find.text('Loading older messages'), findsOneWidget);
+      expect(c.read(syncProgressProvider)[kServerId1]!.totalCount, 0,
+          reason: 'older pages counted toward the catch-up');
+      c.read(syncProgressProvider.notifier).clearServer(kServerId1);
+      await tester.pump();
+      expect(find.text('Loading older messages'), findsNothing);
     });
 
     testWidgets('$where: about 1,000 rows stay in memory, and scrolling back loads forward',

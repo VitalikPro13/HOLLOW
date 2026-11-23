@@ -128,6 +128,19 @@ shell, and every onboarding step would fail looking for a screen already behind 
 stamps a fixture if onboarding finished: a half-onboarded directory looks like a fixture and fails
 every later run.
 
+### Long-lived fixtures (the one exception to delete-in-cleanup)
+
+Some journeys need history older than a fleet run can make: a history window peek needs posts
+more than 7 days old, and a post dated before its author joined is refused on every receive path
+(`backfill_author_allowed`, by design), so a backdating seed op cannot stand in. The lead approves
+each such fixture by name; it lives OUTSIDE every fleet and cleanup path with a README naming what
+it is, when it was made, the earliest drive date and the steps. Only these are kept:
+
+- **`t5-peek-fixture`** (Nov 23 2026, track e15-t5, for T8): identities `n` (holder) and `o`
+  (later windowed) on the test relay hollowtest.duckdns.org, 160 posts in #general.
+  Data roots `D:\dev\fixtures\t5-peek\{n,o}` on the PC + `README.txt` there (restore with
+  `robocopy`, boot with `-Live -ReuseData`). Drive on Dec 1 2026 or later; delete after T8.
+
 ### When a stable identity is the bug (`-Fresh` / `-KeepIdentities`)
 
 Stable identities are what makes a scenario cheap, and they are exactly wrong for the friend
@@ -273,7 +286,8 @@ scrim, which also works).
 
 - **The fleet talks only to servers the fleet creates.** These are real identities on the real
   relay writing real CRDT ops. A fleet peer joining one of Vitalik's servers pollutes his data and
-  replicates it to his phone. Create it in `steps`, delete it in `cleanup`.
+  replicates it to his phone. Create it in `steps`, delete it in `cleanup` (the only exceptions
+  are the lead-approved "Long-lived fixtures" above).
 - **Put `${RUN}` in every message you send.** It is unique per run. The relay's availability cache
   holds undelivered traffic for three days and the fixture identities are STABLE across runs, so a
   `wait_for` on a fixed string can be satisfied by an EARLIER run's message — passing before the

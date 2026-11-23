@@ -8,9 +8,11 @@ import 'package:hollow/src/core/message_tokens.dart'
     show assetTokenRegex, emoteTokenRegex;
 import 'package:hollow/src/core/models/call_record.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
+import 'package:hollow/src/core/models/history_statement.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/relay_denial_provider.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
+import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/time_labels.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
@@ -23,6 +25,7 @@ import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/animations/hollow_curves.dart';
+import 'package:hollow/src/ui/chat/channel_peek_section.dart';
 import 'package:hollow/src/ui/chat/message_row.dart'
     show CallRecordRow, kMessageAvatarSize, kMessageIndent;
 import 'package:hollow/src/ui/chat/emote_composer.dart';
@@ -1280,20 +1283,58 @@ class _ChannelConversationStart extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    // Until both are read (or when one cannot be), claim nothing about where
-    // the channel starts: after a clear or a late join, other members hold more.
-    final key = (serverId, channelId);
-    final cleared = ref.watch(channelHistoryClearedProvider(key)).valueOrNull;
-    final later = ref.watch(channelHistoryBeginsLaterProvider(key)).valueOrNull;
+    // Until the coverage is read (or when it cannot be), claim nothing about
+    // where the channel starts: after a clear or a late join, other members
+    // hold more.
+    final coverage =
+        ref.watch(channelHistoryCoverageProvider((serverId, channelId)));
+    final windowed = !coverage.hasError &&
+        coverage.hasValue &&
+        coverage.value?.reason == HistoryReason.window &&
+        !isVoice;
+    // T5: older messages stay on other members' devices; one tap shows them from
+    // memory, never stored here.
+    final peek = windowed
+        ? ref.watch(channelPeekProvider.select((m) => m[ChannelPeekNotifier.keyOf(serverId, channelId)]))
+        : null;
+    final told = switch (peek?.older) {
+      PeekStatus.nobody => PeekCopy.nobody,
+      PeekStatus.notKept => PeekCopy.notKept,
+      PeekStatus.start => PeekCopy.start,
+      PeekStatus.boundCleared => PeekCopy.cleared,
+      _ => null,
+    };
     return HollowEmptyState(
       glyph: isVoice ? LucideIcons.volume2 : LucideIcons.hash,
       title: isVoice ? 'Welcome to $channelName' : 'Welcome to #$channelName',
-      description: switch ((cleared, later)) {
-        (true, _) => 'Older messages were cleared from this device.',
-        (false, true) => "Older messages aren't on this device yet.",
-        (false, false) => 'This is the beginning of the channel.',
-        _ => null,
-      },
+      // Only a device that keeps a window can peek, and not once the node said it may
+      // not here: the action never sits on screen doing nothing.
+      action: !windowed ||
+              !ref.watch(peekWindowedProvider)() ||
+              peek?.older == PeekStatus.start ||
+              peek?.older == PeekStatus.unavailable
+          ? null
+          : HollowButton(
+              loading: peek?.older == PeekStatus.loading,
+              onPressed: () => ref
+                  .read(channelPeekProvider.notifier)
+                  .loadOlder(serverId, channelId, again: true),
+              child: const Text(PeekCopy.showOlder),
+            ),
+      description: told ?? (coverage.hasError || !coverage.hasValue
+          ? null
+          : switch (coverage.value?.reason) {
+              null => 'This is the beginning of the channel.',
+              HistoryReason.cleared =>
+                'Older messages were cleared from this device.',
+              HistoryReason.joinedLater =>
+                "Older messages aren't on this device yet.",
+              HistoryReason.window =>
+                "Older messages aren't kept on this device.",
+              HistoryReason.retention =>
+                "This server doesn't keep older messages.",
+              HistoryReason.other => null,
+            }),
     );
   }
 }

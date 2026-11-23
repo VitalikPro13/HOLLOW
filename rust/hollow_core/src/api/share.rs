@@ -217,8 +217,15 @@ pub fn share_keep_and_seed(root_hash: String) -> Result<String, String> {
             .map_err(|e| format!("create files dir: {e}"))?;
 
         let file_name = old.file_name()
-            .ok_or("Invalid file path")?;
-        let new_path = files_dir.join(file_name);
+            .ok_or("Invalid file path")?
+            .to_string_lossy()
+            .to_string();
+        // The name is the sender's and files/ holds other attachments: a move
+        // onto one would replace its bytes and retire its key (HOL-SEC-256).
+        let new_path = node::share_handler::unique_final_path(&files_dir, &file_name);
+        if new_path.exists() {
+            return Err("No free file name to keep the share under".to_string());
+        }
 
         // A move, not a copy: the at-rest uid lives in the header, so two copies
         // would share one key row and deleting either would orphan the other.
@@ -241,4 +248,100 @@ pub fn share_keep_and_seed(root_hash: String) -> Result<String, String> {
     }
 
     Ok(new_path_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::at_rest;
+
+    /// A share's file name is the sender's, so the file of a share kept out of
+    /// the vault cache lands under its own name in files/, never onto an
+    /// attachment already there (HOL-SEC-256).
+    #[test]
+    fn keep_and_seed_never_replaces_an_existing_file() {
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        let _s = crate::api::storage::store_test_lock();
+        crate::api::storage::set_test_store(
+            crate::storage::MessageStore::open(":memory:", &"ab".repeat(32)).expect("store"),
+        );
+        at_rest::reset_for_test();
+        at_rest::init(&dir.path().join("messages.db").to_string_lossy(), &"7a".repeat(32)).expect("ring");
+
+        let root = dir.path();
+        let attachment = root.join("files").join("deadbeef.mp4");
+        at_rest::write_all(&attachment, b"someone else's attachment").expect("attachment");
+        let cached = root.join("vault_cache").join("deadbeef.mp4");
+        at_rest::write_all(&cached, b"the share's bytes").expect("share file");
+        let root_hash = "ab".repeat(32);
+        {
+            let store = crate::api::storage::get_store();
+            let guard = store.lock().unwrap();
+            guard.as_ref().unwrap().upsert_share(
+                &root_hash, "deadbeef.mp4", "mp4", "video/mp4", 17, 1024, 1, "{}", &[7u8; 32],
+                "hollow://share/x", "complete", false, Some(&cached.to_string_lossy()), None, 0,
+                Some("server"), Some("channel"),
+            ).expect("share row");
+        }
+
+        let kept = share_keep_and_seed(root_hash.clone()).expect("the share is kept");
+        let kept = std::path::PathBuf::from(kept);
+        let outcome = (
+            at_rest::read_all(&attachment),
+            at_rest::read_all(&kept),
+            kept.parent().map(|p| p.to_path_buf()),
+        );
+        at_rest::reset_for_test();
+        unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
+
+        assert_ne!(kept, attachment, "the kept share must not take the attachment's path");
+        assert_eq!(outcome.0.as_deref(), Ok(&b"someone else's attachment"[..]), "the attachment's bytes never change");
+        assert_eq!(outcome.1.as_deref(), Ok(&b"the share's bytes"[..]), "the kept file holds the share");
+        assert_eq!(outcome.2.as_deref(), Some(root.join("files").as_path()), "kept in files/");
+    }
+
+    /// With every collision name taken the keep is refused, never landed on one.
+    #[test]
+    fn keep_and_seed_refuses_when_no_free_name_is_left() {
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        let _s = crate::api::storage::store_test_lock();
+        crate::api::storage::set_test_store(
+            crate::storage::MessageStore::open(":memory:", &"ab".repeat(32)).expect("store"),
+        );
+        at_rest::reset_for_test();
+        at_rest::init(&dir.path().join("messages.db").to_string_lossy(), &"7b".repeat(32)).expect("ring");
+
+        let files = dir.path().join("files");
+        std::fs::create_dir_all(&files).expect("files");
+        std::fs::write(files.join("x.mp4"), b"taken").expect("taken");
+        for i in 1..1000 {
+            std::fs::write(files.join(format!("x ({i}).mp4")), b"taken").expect("taken");
+        }
+        let cached = dir.path().join("vault_cache").join("x.mp4");
+        at_rest::write_all(&cached, b"the share's bytes").expect("share file");
+        let root_hash = "cd".repeat(32);
+        {
+            let store = crate::api::storage::get_store();
+            let guard = store.lock().unwrap();
+            guard.as_ref().unwrap().upsert_share(
+                &root_hash, "x.mp4", "mp4", "video/mp4", 17, 1024, 1, "{}", &[7u8; 32],
+                "hollow://share/x", "complete", false, Some(&cached.to_string_lossy()), None, 0,
+                Some("server"), Some("channel"),
+            ).expect("share row");
+        }
+
+        let kept = share_keep_and_seed(root_hash);
+        let last = std::fs::read(files.join("x (999).mp4"));
+        let still_cached = cached.exists();
+        at_rest::reset_for_test();
+        unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
+
+        assert!(kept.is_err(), "no free name: the keep is refused, got {kept:?}");
+        assert_eq!(last.as_deref().ok(), Some(&b"taken"[..]), "no taken name is replaced");
+        assert!(still_cached, "the share stays where it was");
+    }
 }

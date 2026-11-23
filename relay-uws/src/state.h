@@ -31,6 +31,7 @@
 #include "roster_book.h"
 #include "measure.h"
 #include "breaker.h"
+#include "old_clients.h"
 #include "send_budget.h"
 
 // No soft backpressure — let uWebSockets buffer handle delivery.
@@ -560,6 +561,8 @@ struct RelayState {
     breaker::Limits breaker_limits = breaker::DEFAULT;
     std::string breaker_key;
     breaker::CooldownBook cooldowns;
+    // Devices refused as apps before 0.14 (old_clients.h), under `breaker_key`.
+    old_clients::Book old_clients;
     breaker::StartPools start_pools;
     breaker::CleanSeen clean_seen;
     // Every payer's stranger count, in one byte budget (HIGH 1).

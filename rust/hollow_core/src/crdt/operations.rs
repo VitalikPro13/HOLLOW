@@ -270,16 +270,18 @@ pub struct JoinAsk {
     /// so an admission after an invite reset tells the old link from the new one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// The joiner's own leave this ask follows, signed (`hollow-join-ask3`): an ask made
-    /// before a later leave of ours never re-admits us, in the fold as well as live.
+    /// The leave or removal that ended the joiner's last membership, signed
+    /// (`hollow-join-ask3`): an ask made before a later one never re-admits us, in the
+    /// fold as well as live. Named only by a rejoin whose stamp leads its wall clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follows: Option<AskFollows>,
 }
 
-/// What a rejoin's ask names of the leave before it (w2-d follow-up, HOL-SEC-207).
+/// What a rejoin's ask names of the leave or removal before it (w2-d follow-up, HOL-SEC-207).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskFollows {
-    /// The leave that ended our membership as members fold it (`LeaveBook::ask_floor`).
+    /// The leave or removal that ended our membership as members fold it
+    /// (`LeaveBook::ask_floor`).
     pub leave: super::hlc::HlcTimestamp,
     /// Our wall clock when the ask was signed: `at` may sit past the wall by a clock
     /// lead, so an ask whose named leave was followed by another counts by this instead.
@@ -337,8 +339,8 @@ impl JoinAsk {
     }
 
     /// `keypair`'s ask to join `server_id` at `at`, with the invite key `key` (none when
-    /// `None`; `None` back when `key` is no key) and, for a rejoin, the leave of ours it
-    /// follows, signed at our wall clock `made`. The leave is named only when `at` leads
+    /// `None`; `None` back when `key` is no key) and, for a rejoin, the leave or removal it
+    /// follows, signed at our wall clock `made`. The closer is named only when `at` leads
     /// `made`: an ask stamped at or before the wall clock signs the exact 0.14.0 bytes.
     pub fn sign_rejoin(
         server_id: &str,
@@ -353,11 +355,15 @@ impl JoinAsk {
             None => None,
         };
         // A 0.14.0 replica keeps an ask3 admission unread and never counts the joiner, so
-        // ask3 only where the old rule cannot judge: a stamp past our own wall clock (an
-        // ask stamped at or before its signing is judged by that stamp, HOL-SEC-207). A
-        // leave clock whose actor is no peer id is no leave of ours: the ask names none.
+        // ask3 only where the stamp cannot judge: a stamp past our own wall clock (an ask
+        // stamped at or before its signing is newer than no later leave of ours, HOL-SEC-207),
+        // and only for a leave of our own identity (its clock's actor is our master). A kick
+        // is not named while 0.14.x interop lasts: the ask is stamped past it and stays ask2
+        // (named again with the first release that drops 0.14.x interop, a15-kick option A).
+        let ours = keypair.peer_id();
         let follows = follows
             .filter(|_| at > made)
+            .filter(|leave| leave.actor == ours)
             .filter(|leave| crate::node::witness::peer_id_shape(&leave.actor))
             .map(|leave| AskFollows { leave: leave.clone(), made });
         Some(Self::sign_full(server_id, at, key, follows, keypair))
@@ -1044,6 +1050,14 @@ mod tests {
         assert_eq!(led.follows.as_ref().map(|f| (&f.leave, f.made)), Some((&leave, 4)), "a lead names the leave");
         assert!(led.verifies("srv", &carol.1));
         assert!(!led.reads_as_0140("srv", &carol.1), "control: a 0.14.0 replica reads no ask3");
+        // a15-kick option A: a removal by someone else is never named while 0.14.x interop
+        // lasts, lead or not (naming it comes back when interop ends).
+        let kick = super::super::hlc::HlcTimestamp { physical_ms: 9, counter: 2, actor: crate::crdt::testkeys::keys(32).1 };
+        for made in [4, 5] {
+            let after_kick = JoinAsk::sign_rejoin("srv", 5, Some(&key), Some(&kick), made, &carol.0).unwrap();
+            assert!(after_kick.follows.is_none(), "made {made}: a rejoin after a kick named the kick");
+            assert!(after_kick.reads_as_0140("srv", &carol.1), "made {made}: a 0.14.0 replica cannot read a rejoin after a kick");
+        }
     }
 
     /// HOL-SEC-143 for the leave a rejoin names: its actor is a peer id, so no field of the

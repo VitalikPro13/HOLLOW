@@ -776,6 +776,11 @@ static void snapshot_tests() {
     st.nickname_expiry["gone_nick"] = 1000;
     st.nickname_to_peer["no_session"] = "12D3KooWSomeoneElse";
     st.peer_to_nickname["12D3KooWSomeoneElse"] = "no_session";
+    // a joined with batches; b came back from an earlier restart and has not joined since;
+    // c's socket took single frames (an admitted app before 0.14).
+    a.presence_v = 2;
+    b.restored_pv = 2;
+    c.presence_v = 1;
     check("the live state is exact before the restart", exact(st));
 
     snapshot::Data d;
@@ -799,6 +804,9 @@ static void snapshot_tests() {
               ra.grace_until == now + std::chrono::seconds(300) && r.sessions[peer(3)].restored);
     check("the door nonce and the per-IP slot stay behind",
           ra.door_nonce.empty() && ra.ip_key.empty());
+    check("each comes back with the presence version it had, to judge its resume by, and fixes none yet",
+          ra.restored_pv == 2 && rb.restored_pv == 2 && r.sessions[peer(3)].restored_pv == 1 && ra.presence_v == 0 &&
+              rb.presence_v == 0);
     // A restore numbers the buffers afresh: a mark from before would skip new entries.
     check("so does the mailbox mark: a restored session reads its mailbox again", ra.mailbox_mark == 0);
     check("rooms with owner flags, subscriptions, counters and flags come back",

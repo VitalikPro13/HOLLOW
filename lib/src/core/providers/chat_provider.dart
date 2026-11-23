@@ -5,7 +5,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/deleted_messages_provider.dart';
-import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
@@ -208,22 +207,11 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     state = updated;
   }
 
-  /// Add an emoji reaction to a DM message.
-  /// Enforces 3 distinct emoji limit per user per message.
+  /// Add an emoji reaction to a DM message. A person keeps their three latest
+  /// reactions on a message: a fourth replaces their oldest, which the core
+  /// takes away and reports as removed.
   Future<void> addReaction(
       String peerId, String messageId, String emoji) async {
-    final current = state[peerId];
-    if (current != null) {
-      final localPeerId = ref.read(identityProvider).peerId ?? '';
-      final idx = current.indexWhere((m) => m.messageId == messageId);
-      if (idx != -1) {
-        final msg = current[idx];
-        final myDistinct = msg.reactions.entries
-            .where((e) => e.value.contains(localPeerId) && e.key != emoji)
-            .length;
-        if (myDistinct >= 3) return;
-      }
-    }
     await network_api.addDmReaction(
       peerId: peerId,
       messageId: messageId,

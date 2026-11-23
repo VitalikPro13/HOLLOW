@@ -68,6 +68,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String dco_decode_String(dynamic raw);
 
   @protected
+  EventSink dco_decode_TraitDef_EventSink(dynamic raw);
+
+  @protected
   AgeGateFfi dco_decode_age_gate_ffi(dynamic raw);
 
   @protected
@@ -121,6 +124,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   CallRecord dco_decode_box_autoadd_call_record(dynamic raw);
 
   @protected
+  ChannelHistoryCoverage dco_decode_box_autoadd_channel_history_coverage(
+    dynamic raw,
+  );
+
+  @protected
   DiscoveredPeer dco_decode_box_autoadd_discovered_peer(dynamic raw);
 
   @protected
@@ -128,6 +136,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GuestFileMetaFfi dco_decode_box_autoadd_guest_file_meta_ffi(dynamic raw);
+
+  @protected
+  HistoryCheck dco_decode_box_autoadd_history_check(dynamic raw);
 
   @protected
   HollowpackImport dco_decode_box_autoadd_hollowpack_import(dynamic raw);
@@ -143,6 +154,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   OwnNodeFfi dco_decode_box_autoadd_own_node_ffi(dynamic raw);
+
+  @protected
+  PeekFileFfi dco_decode_box_autoadd_peek_file_ffi(dynamic raw);
 
   @protected
   PushChannelMeta dco_decode_box_autoadd_push_channel_meta(dynamic raw);
@@ -187,6 +201,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ChannelGrantFfi dco_decode_channel_grant_ffi(dynamic raw);
+
+  @protected
+  ChannelHistoryCoverage dco_decode_channel_history_coverage(dynamic raw);
 
   @protected
   ClearedMessages dco_decode_cleared_messages(dynamic raw);
@@ -247,6 +264,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GuestSyncMessageFfi dco_decode_guest_sync_message_ffi(dynamic raw);
+
+  @protected
+  HistoryCheck dco_decode_history_check(dynamic raw);
+
+  @protected
+  HistoryWindowChange dco_decode_history_window_change(dynamic raw);
 
   @protected
   HollowpackFile dco_decode_hollowpack_file(dynamic raw);
@@ -386,6 +409,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<OwnedArt> dco_decode_list_owned_art(dynamic raw);
+
+  @protected
+  List<PeekRowFfi> dco_decode_list_peek_row_ffi(dynamic raw);
 
   @protected
   List<PendingJoinFfi> dco_decode_list_pending_join_ffi(dynamic raw);
@@ -538,10 +564,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
 
   @protected
+  ChannelHistoryCoverage? dco_decode_opt_box_autoadd_channel_history_coverage(
+    dynamic raw,
+  );
+
+  @protected
   GameCardDetails? dco_decode_opt_box_autoadd_game_card_details(dynamic raw);
 
   @protected
   GuestFileMetaFfi? dco_decode_opt_box_autoadd_guest_file_meta_ffi(dynamic raw);
+
+  @protected
+  HistoryCheck? dco_decode_opt_box_autoadd_history_check(dynamic raw);
 
   @protected
   HollowpackImport? dco_decode_opt_box_autoadd_hollowpack_import(dynamic raw);
@@ -557,6 +591,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   OwnNodeFfi? dco_decode_opt_box_autoadd_own_node_ffi(dynamic raw);
+
+  @protected
+  PeekFileFfi? dco_decode_opt_box_autoadd_peek_file_ffi(dynamic raw);
 
   @protected
   PushChannelMeta? dco_decode_opt_box_autoadd_push_channel_meta(dynamic raw);
@@ -624,6 +661,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   OwnedArt dco_decode_owned_art(dynamic raw);
+
+  @protected
+  PeekEndFfi dco_decode_peek_end_ffi(dynamic raw);
+
+  @protected
+  PeekFileFfi dco_decode_peek_file_ffi(dynamic raw);
+
+  @protected
+  PeekRowFfi dco_decode_peek_row_ffi(dynamic raw);
 
   @protected
   PendingJoinFfi dco_decode_pending_join_ffi(dynamic raw);
@@ -943,6 +989,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   CallRecord sse_decode_box_autoadd_call_record(SseDeserializer deserializer);
 
   @protected
+  ChannelHistoryCoverage sse_decode_box_autoadd_channel_history_coverage(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   DiscoveredPeer sse_decode_box_autoadd_discovered_peer(
     SseDeserializer deserializer,
   );
@@ -954,6 +1005,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GuestFileMetaFfi sse_decode_box_autoadd_guest_file_meta_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  HistoryCheck sse_decode_box_autoadd_history_check(
     SseDeserializer deserializer,
   );
 
@@ -977,6 +1033,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   OwnNodeFfi sse_decode_box_autoadd_own_node_ffi(SseDeserializer deserializer);
+
+  @protected
+  PeekFileFfi sse_decode_box_autoadd_peek_file_ffi(
+    SseDeserializer deserializer,
+  );
 
   @protected
   PushChannelMeta sse_decode_box_autoadd_push_channel_meta(
@@ -1035,6 +1096,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ChannelGrantFfi sse_decode_channel_grant_ffi(SseDeserializer deserializer);
+
+  @protected
+  ChannelHistoryCoverage sse_decode_channel_history_coverage(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ClearedMessages sse_decode_cleared_messages(SseDeserializer deserializer);
@@ -1097,6 +1163,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GuestSyncMessageFfi sse_decode_guest_sync_message_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  HistoryCheck sse_decode_history_check(SseDeserializer deserializer);
+
+  @protected
+  HistoryWindowChange sse_decode_history_window_change(
     SseDeserializer deserializer,
   );
 
@@ -1280,6 +1354,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<OwnedArt> sse_decode_list_owned_art(SseDeserializer deserializer);
+
+  @protected
+  List<PeekRowFfi> sse_decode_list_peek_row_ffi(SseDeserializer deserializer);
 
   @protected
   List<PendingJoinFfi> sse_decode_list_pending_join_ffi(
@@ -1478,12 +1555,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
 
   @protected
+  ChannelHistoryCoverage? sse_decode_opt_box_autoadd_channel_history_coverage(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   GameCardDetails? sse_decode_opt_box_autoadd_game_card_details(
     SseDeserializer deserializer,
   );
 
   @protected
   GuestFileMetaFfi? sse_decode_opt_box_autoadd_guest_file_meta_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  HistoryCheck? sse_decode_opt_box_autoadd_history_check(
     SseDeserializer deserializer,
   );
 
@@ -1507,6 +1594,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   OwnNodeFfi? sse_decode_opt_box_autoadd_own_node_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PeekFileFfi? sse_decode_opt_box_autoadd_peek_file_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1598,6 +1690,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   OwnedArt sse_decode_owned_art(SseDeserializer deserializer);
+
+  @protected
+  PeekEndFfi sse_decode_peek_end_ffi(SseDeserializer deserializer);
+
+  @protected
+  PeekFileFfi sse_decode_peek_file_ffi(SseDeserializer deserializer);
+
+  @protected
+  PeekRowFfi sse_decode_peek_row_ffi(SseDeserializer deserializer);
 
   @protected
   PendingJoinFfi sse_decode_pending_join_ffi(SseDeserializer deserializer);
@@ -1980,6 +2081,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_channel_history_coverage(
+    ChannelHistoryCoverage self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_discovered_peer(
     DiscoveredPeer self,
     SseSerializer serializer,
@@ -1994,6 +2101,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_guest_file_meta_ffi(
     GuestFileMetaFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_history_check(
+    HistoryCheck self,
     SseSerializer serializer,
   );
 
@@ -2024,6 +2137,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_own_node_ffi(
     OwnNodeFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_peek_file_ffi(
+    PeekFileFfi self,
     SseSerializer serializer,
   );
 
@@ -2099,6 +2218,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_channel_grant_ffi(
     ChannelGrantFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_channel_history_coverage(
+    ChannelHistoryCoverage self,
     SseSerializer serializer,
   );
 
@@ -2192,6 +2317,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_guest_sync_message_ffi(
     GuestSyncMessageFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_history_check(HistoryCheck self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_history_window_change(
+    HistoryWindowChange self,
     SseSerializer serializer,
   );
 
@@ -2431,6 +2565,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_owned_art(List<OwnedArt> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_peek_row_ffi(
+    List<PeekRowFfi> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_pending_join_ffi(
@@ -2691,6 +2831,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_channel_history_coverage(
+    ChannelHistoryCoverage? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_game_card_details(
     GameCardDetails? self,
     SseSerializer serializer,
@@ -2699,6 +2845,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_guest_file_meta_ffi(
     GuestFileMetaFfi? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_history_check(
+    HistoryCheck? self,
     SseSerializer serializer,
   );
 
@@ -2729,6 +2881,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_own_node_ffi(
     OwnNodeFfi? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_peek_file_ffi(
+    PeekFileFfi? self,
     SseSerializer serializer,
   );
 
@@ -2848,6 +3006,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_owned_art(OwnedArt self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_peek_end_ffi(PeekEndFfi self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_peek_file_ffi(PeekFileFfi self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_peek_row_ffi(PeekRowFfi self, SseSerializer serializer);
 
   @protected
   void sse_encode_pending_join_ffi(

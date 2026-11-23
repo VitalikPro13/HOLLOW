@@ -27,10 +27,10 @@ namespace snapshot {
 // ring shares (`buffers`, `sessions`), 10 the report fingerprints' key
 // (`report_key`), which stays off every disk, 11 each report's address share
 // (`report_shares`, reports.h), 12 the operator denylist in force and the devices learned
-// for its identities (`deny_*`, deny_list.h). An older snapshot still decodes, without the
-// newer fields, so a relay coming up on this build keeps the buffers the previous
-// one handed over.
-static constexpr uint32_t VERSION = 12;
+// for its identities (`deny_*`, deny_list.h), 13 each session record's presence version
+// (`presence_v`), so a relay refusing apps before 0.14 resumes no 0.13 session. An older snapshot still decodes, without the newer fields, so a relay coming
+// up on this build keeps the buffers the previous one handed over.
+static constexpr uint32_t VERSION = 13;
 static constexpr uint32_t MIN_VERSION = 1;
 // One frame can never exceed the relay's maxPayloadLength, so a longer string
 // is corruption, not data.
@@ -174,6 +174,7 @@ struct SessionRec {
     uint64_t sent = 0;
     uint64_t acked = 0;
     std::vector<SessionFrame> frames;
+    uint8_t presence_v = 0;  // v13, one byte per record after the denylist; 0 from an older snapshot
 };
 
 struct Data {
@@ -559,6 +560,9 @@ inline std::string encode(const Data& d) {
         w.count(devices.size());
         for (const auto& dev : devices) w.str(dev);
     }
+    // presence: one byte per session record above, in the same order.
+    w.count(d.sessions.size());
+    for (const auto& s : d.sessions) w.u8(s.presence_v);
 
     w.out.append("HRSE", 4);
     return w.out;
@@ -571,6 +575,8 @@ inline bool decode(std::string_view bytes, Data& out) {
     Data d;
     uint32_t version = 0;
     if (!r.tag("HRSN") || !r.u32(version) || version < MIN_VERSION || version > VERSION) return false;
+    // Where each session record landed in `d.sessions`, SIZE_MAX for one dropped.
+    std::vector<size_t> record_at;
 
     uint32_t n = 0;
     if (!r.count(n)) return false;
@@ -739,8 +745,10 @@ inline bool decode(std::string_view bytes, Data& out) {
             if (!r.str(rec)) return false;
             SessionRec s;
             if (detail::parse_session(rec, d.buffers.size(), s)) {
+                record_at.push_back(d.sessions.size());
                 d.sessions.push_back(std::move(s));
             } else {
+                record_at.push_back(SIZE_MAX);
                 d.sessions_dropped++;
             }
         }
@@ -783,6 +791,15 @@ inline bool decode(std::string_view bytes, Data& out) {
                 devices.push_back(std::move(dev));
             }
             d.deny_learned.push_back({std::move(master), std::move(devices)});
+        }
+    }
+
+    if (version >= 13) {
+        if (!r.count(n) || n != record_at.size()) return false;
+        for (const size_t at : record_at) {
+            uint8_t v = 0;
+            if (!r.u8(v)) return false;
+            if (at != SIZE_MAX) d.sessions[at].presence_v = v;
         }
     }
 

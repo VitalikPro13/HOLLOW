@@ -85,6 +85,7 @@ services:
       - LOGIN_WINDOW_TOTAL=${LOGIN_WINDOW_TOTAL:-}
       - CONNECTED_LIMIT=${CONNECTED_LIMIT:-}
       - BREAKER_MODE=${BREAKER_MODE:-}
+      - OLD_CLIENTS=${OLD_CLIENTS:-}
     command:
       - --port
       - "443"

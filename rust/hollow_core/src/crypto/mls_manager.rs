@@ -1306,9 +1306,9 @@ impl MlsManager {
     }
 
     /// Masters of the group the tree shows unfit to act for it ([`super::mls_rate::unfit`]).
-    pub(crate) fn unfit_masters(&self, group_key: &str, as_committer: bool, is_owner: impl Fn(&str) -> bool) -> HashSet<String> {
+    pub(crate) fn unfit_masters(&self, group_key: &str, duty: super::mls_rate::Duty, is_owner: impl Fn(&str) -> bool) -> HashSet<String> {
         let Ok(epoch) = self.epoch(group_key) else { return HashSet::new() };
-        super::mls_rate::unfit_masters(&self.leaf_records(group_key), epoch, as_committer, is_owner)
+        super::mls_rate::unfit_masters(&self.leaf_records(group_key), epoch, duty, is_owner)
     }
 
     /// Devices whose leaf change in a planned commit must wait, where receivers judge
@@ -2474,6 +2474,14 @@ pub(crate) mod test_keys {
         let device = keypair(device_tag);
         let master = keypair(master_tag);
         (MlsManager::new(&device, &master).unwrap(), device.peer_id())
+    }
+
+    /// `mgr`'s group `group_key` one epoch on: a bound device (tags 3, 4) added and merged.
+    pub(crate) fn advance(mgr: &mut MlsManager, group_key: &str) {
+        let (joiner, device) = bound(3, 4);
+        let kp = joiner.generate_key_package_for(group_key, false).unwrap();
+        mgr.commit_membership(group_key, &[], &[(device, kp)]).unwrap();
+        mgr.merge_pending_commit(group_key).unwrap();
     }
 }
 

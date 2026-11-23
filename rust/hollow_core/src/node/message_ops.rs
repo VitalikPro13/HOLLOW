@@ -5,6 +5,7 @@ use tokio::sync::mpsc;
 use crate::crypto::{CryptoStore, MlsManager, OlmManager};
 use crate::crdt::server_state::ServerState;
 use crate::storage::ChannelInsert;
+use crate::storage::messages::{AddOutcome, StampLimit};
 use super::crypto_handler::{
     link_preview_digest, sign_message, sign_message_versioned,
     verify_message_signature, verify_message_signature_v2, PkCache, SignedExtras,
@@ -142,8 +143,9 @@ pub(crate) fn apply_verified_channel_deletion(
         }
         return false;
     }
-    let _ = store.set_channel_message_hidden_verified(mid, hidden_ts, sig, pk);
-    !already_hidden
+    // Synced: judged by our clock now, so a date refused live lands once it has passed.
+    let landed = store.set_channel_message_hidden_verified(mid, hidden_ts, sig, pk, StampLimit::stored_now());
+    landed == Ok(true) && !already_hidden
 }
 
 /// Inbound half (DM): like [`apply_verified_channel_deletion`], but signer and
@@ -194,8 +196,8 @@ pub(crate) fn apply_verified_dm_deletion(
         }
         return false;
     }
-    let _ = store.set_dm_message_hidden_verified(mid, hidden_ts, sig, pk);
-    !already_hidden
+    let landed = store.set_dm_message_hidden_verified(mid, hidden_ts, sig, pk, StampLimit::stored_now());
+    landed == Ok(true) && !already_hidden
 }
 
 /// Guest-preview half: verify a public-channel sync item's CONTENT signature from
@@ -1500,7 +1502,7 @@ pub(crate) async fn handle_edit_channel_message(
             }));
             let _ = store.edit_channel_message(
                 &message_id, &new_text, edit_timestamp,
-                sig.as_deref(), pk.as_deref(), edev.as_deref(),
+                sig.as_deref(), pk.as_deref(), edev.as_deref(), StampLimit::stored_now(),
             );
         }
     }
@@ -1590,7 +1592,7 @@ pub(crate) async fn handle_edit_dm_message(
             );
             let _ = store.edit_dm_message(
                 &message_id, &new_text, edit_timestamp,
-                sig.as_deref(), pk.as_deref(),
+                sig.as_deref(), pk.as_deref(), StampLimit::stored_now(),
             );
         }
     }
@@ -1877,7 +1879,10 @@ pub(crate) fn dm_reaction_target_ok(
     reactor: &str,
     local_master: &str,
 ) -> bool {
+    // A channel post sharing the id is never a DM target (HOL-SEC-252): the reaction
+    // tables are keyed by id alone.
     let ok = !super::resolver::is_disowned_own_id(reactor, local_master)
+        && !store.channel_message_exists(mid)
         && store.get_dm_message_peer(mid).is_some_and(|peer| {
             super::resolver::same_identity(reactor, local_master)
                 || (super::resolver::same_identity(&peer, reactor) && !super::blocklist::is_blocked(reactor))
@@ -1928,10 +1933,11 @@ pub(crate) fn dm_copy_names_row(x: &SignedExtras<'_>, row: &crate::storage::mess
 /// Mark DM row `mid` edited at `edit_ts` for an edit that brought no new words. Only a
 /// row already holding that edit's signature takes it (a drained edit); on any other
 /// the mark would leave the row verifying under none of its fields.
-pub(crate) fn stamp_same_words_dm_edit(store: &crate::storage::MessageStore, mid: &str, edit_ts: i64, sig: Option<&str>) {
-    if sig.is_some() && store.get_dm_message_sig_row(mid).is_some_and(|row| row.signature.as_deref() == sig) {
-        let _ = store.set_dm_message_edited_at(mid, edit_ts);
-    }
+/// Returns whether the row took the mark; a stamp past `limit` is refused.
+pub(crate) fn stamp_same_words_dm_edit(store: &crate::storage::MessageStore, mid: &str, edit_ts: i64, sig: Option<&str>, limit: StampLimit) -> bool {
+    sig.is_some()
+        && store.get_dm_message_sig_row(mid).is_some_and(|row| row.signature.as_deref() == sig)
+        && store.set_dm_message_edited_at(mid, edit_ts, limit) == Ok(true)
 }
 
 /// Land the card riding a VERIFIED sync item on its row.
@@ -1973,9 +1979,9 @@ pub(crate) fn apply_synced_link_preview(
     }
     let Some(lp_json) = preview_column(Some(lp)) else { return false };
     let applied = if is_channel {
-        store.update_channel_link_preview_and_sig(mid, Some(&lp_json), sig, pk, None)
+        store.update_channel_link_preview_and_sig(mid, Some(&lp_json), sig, pk, None, StampLimit::stored_now())
     } else {
-        store.update_link_preview_and_sig(mid, Some(&lp_json), sig, pk, None)
+        store.update_link_preview_and_sig(mid, Some(&lp_json), sig, pk, None, StampLimit::stored_now())
     };
     matches!(applied, Ok(true))
 }
@@ -2048,7 +2054,7 @@ pub(crate) async fn handle_attach_channel_link_preview(
         };
         let cdev = super::post_proof::sign_card(device_keypair, &change);
         let _ = store.update_channel_link_preview_and_sig(
-            &message_id, lp_json.as_deref(), signed.sig.as_deref(), signed.pk.as_deref(), Some(at),
+            &message_id, lp_json.as_deref(), signed.sig.as_deref(), signed.pk.as_deref(), Some(at), StampLimit::stored_now(),
         );
         let _ = store.set_channel_card_proof(&message_id, cdev.as_deref());
         attached = Some((signed, cdev));
@@ -2138,6 +2144,7 @@ pub(crate) async fn handle_attach_dm_link_preview(
         let _ = store.update_link_preview_and_sig(
             &message_id, lp_json.as_deref(), signed.sig.as_deref(), signed.pk.as_deref(),
             Some(local_card_stamp(store.dm_card_floor(&message_id))),
+            StampLimit::stored_now(),
         );
         attached = Some(signed);
     }
@@ -2276,7 +2283,7 @@ pub(crate) async fn handle_delete_channel_message(
             // Hide in local DB (preserves text in message_deletions table).
             let _ = store.hide_channel_message(
                 &message_id, delete_timestamp,
-                sig.as_deref(), pk.as_deref(),
+                sig.as_deref(), pk.as_deref(), StampLimit::stored_now(),
             );
             if let Some(dev) = cdev.as_deref() {
                 let _ = store.set_deletion_dev(&message_id, dev);
@@ -2361,7 +2368,7 @@ pub(crate) async fn handle_delete_dm_message(
             );
             let _ = store.hide_dm_message(
                 &message_id, delete_timestamp,
-                sig.as_deref(), pk.as_deref(),
+                sig.as_deref(), pk.as_deref(), StampLimit::stored_now(),
             );
         }
     }
@@ -2437,18 +2444,19 @@ pub(crate) async fn handle_add_channel_reaction(
     }
 
     let local_peer = local_peer_str.to_string();
-    let (reaction_ts, sig, pk) = {
+    let (reaction_ts, sig, pk, displaced) = {
         let store = crate::storage::MessageStore::lease(db_path, db_passphrase).ok();
         let reaction_ts = reaction_stamp(store.as_deref(), &message_id, &emoji, &local_peer);
         let signing_payload = format!("reaction:{}:{}:{}", message_id, emoji, reaction_ts);
         let (sig, pk) = sign_message(bundle_keypair, pub_key_b64, &signing_payload);
-        if let Some(store) = store {
-            let _ = store.add_reaction(
-                &message_id, &emoji, &local_peer, reaction_ts,
-                sig.as_deref(), pk.as_deref(),
-            );
-        }
-        (reaction_ts, sig, pk)
+        let displaced = store.and_then(|store| match store.add_reaction(
+            &message_id, &emoji, &local_peer, reaction_ts,
+            sig.as_deref(), pk.as_deref(), StampLimit::stored_now(),
+        ) {
+            Ok(AddOutcome::Added { displaced }) => displaced,
+            _ => None,
+        });
+        (reaction_ts, sig, pk, displaced)
     };
     let cdev = reaction_proof(device_keypair, &server_id, &channel_id, &local_peer, &message_id, &emoji, reaction_ts, true);
     if let (Some(dev), Ok(store)) = (cdev.as_deref(), crate::storage::MessageStore::lease(db_path, db_passphrase)) {
@@ -2480,6 +2488,16 @@ pub(crate) async fn handle_add_channel_reaction(
         ).await;
     }
 
+    if let Some(gone) = displaced {
+        let _ = event_tx.send(NetworkEvent::ChannelReactionRemoved {
+            server_id: server_id.clone(),
+            channel_id: channel_id.clone(),
+            message_id: message_id.clone(),
+            emoji: gone,
+            reactor: local_peer.clone(),
+            removed_at: reaction_ts,
+        }).await;
+    }
     let _ = event_tx.send(NetworkEvent::ChannelReactionAdded {
         server_id,
         channel_id,
@@ -2522,18 +2540,19 @@ pub(crate) async fn handle_add_dm_reaction(
     // the same identity on our other devices (no-op single-device).
     let reactor_master = super::resolver::resolve(&local_peer);
 
-    let (reaction_ts, sig, pk) = {
+    let (reaction_ts, sig, pk, displaced) = {
         let store = crate::storage::MessageStore::lease(db_path, db_passphrase).ok();
         let reaction_ts = reaction_stamp(store.as_deref(), &message_id, &emoji, &reactor_master);
         let signing_payload = format!("reaction:{}:{}:{}", message_id, emoji, reaction_ts);
         let (sig, pk) = sign_message(bundle_keypair, pub_key_b64, &signing_payload);
-        if let Some(store) = store {
-            let _ = store.add_reaction(
-                &message_id, &emoji, &reactor_master, reaction_ts,
-                sig.as_deref(), pk.as_deref(),
-            );
-        }
-        (reaction_ts, sig, pk)
+        let displaced = store.and_then(|store| match store.add_reaction(
+            &message_id, &emoji, &reactor_master, reaction_ts,
+            sig.as_deref(), pk.as_deref(), StampLimit::stored_now(),
+        ) {
+            Ok(AddOutcome::Added { displaced }) => displaced,
+            _ => None,
+        });
+        (reaction_ts, sig, pk, displaced)
     };
 
     let envelope = MessageEnvelope::AddReaction {
@@ -2558,6 +2577,15 @@ pub(crate) async fn handle_add_dm_reaction(
         db_path, db_passphrase,
     ).await;
 
+    if let Some(gone) = displaced {
+        let _ = event_tx.send(NetworkEvent::DmReactionRemoved {
+            peer_id: super::resolver::resolve(&peer_id_str),
+            message_id: message_id.clone(),
+            emoji: gone,
+            reactor: reactor_master.clone(),
+            removed_at: reaction_ts,
+        }).await;
+    }
     let _ = event_tx.send(NetworkEvent::DmReactionAdded {
         peer_id: super::resolver::resolve(&peer_id_str),
         message_id,
@@ -2607,20 +2635,20 @@ pub(crate) async fn handle_remove_channel_reaction(
     };
 
     let local_peer = local_peer_str.to_string();
-    let (remove_ts, sig, pk) = {
+    let (remove_ts, sig, pk, cdev) = {
         let store = crate::storage::MessageStore::lease(db_path, db_passphrase).ok();
         let remove_ts = reaction_stamp(store.as_deref(), &message_id, &emoji, &local_peer);
         let signing_payload = format!("unreaction:{}:{}:{}", message_id, emoji, remove_ts);
         let (sig, pk) = sign_message(bundle_keypair, pub_key_b64, &signing_payload);
+        let cdev = reaction_proof(device_keypair, &server_id, &channel_id, &local_peer, &message_id, &emoji, remove_ts, false);
         if let Some(store) = store {
             let _ = store.remove_reaction(
                 &message_id, &emoji, &local_peer, remove_ts,
-                sig.as_deref(), pk.as_deref(),
+                sig.as_deref(), pk.as_deref(), cdev.as_deref(), StampLimit::stored_now(),
             );
         }
-        (remove_ts, sig, pk)
+        (remove_ts, sig, pk, cdev)
     };
-    let cdev = reaction_proof(device_keypair, &server_id, &channel_id, &local_peer, &message_id, &emoji, remove_ts, false);
 
     if server.is_channel_public(&channel_id) {
         let msg = HavenMessage::PublicChannelRemoveReaction {
@@ -2696,7 +2724,7 @@ pub(crate) async fn handle_remove_dm_reaction(
         if let Some(store) = store {
             let _ = store.remove_reaction(
                 &message_id, &emoji, &reactor_master, remove_ts,
-                sig.as_deref(), pk.as_deref(),
+                sig.as_deref(), pk.as_deref(), None, StampLimit::stored_now(),
             );
         }
         (remove_ts, sig, pk)
@@ -3153,6 +3181,7 @@ pub(crate) async fn handle_envelope_edit_message(
     sid: Option<String>,
     cid: Option<String>,
     dev: Option<Box<crate::crdt::operations::DevProof>>,
+    limit: StampLimit,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -3190,11 +3219,10 @@ pub(crate) async fn handle_envelope_edit_message(
                 return;
             }
             let dev = super::post_proof::verified(dev, &version);
-            let _ = store.edit_channel_message(
+            edit_applied = store.edit_channel_message(
                 &mid, &new_text, ts,
-                sig.as_deref(), pk.as_deref(), dev.as_deref(),
-            );
-            edit_applied = true;
+                sig.as_deref(), pk.as_deref(), dev.as_deref(), limit,
+            ) == Ok(true);
         }
         // sender == None → message not synced yet; sync batch will bring the edited version.
     }
@@ -3319,11 +3347,11 @@ pub(crate) async fn handle_envelope_link_preview_set(
     let lp_json = preview_column(lp.as_deref());
     let applied = if is_channel {
         store.update_channel_link_preview_and_sig(
-            &mid, lp_json.as_deref(), sig.as_deref(), pk.as_deref(), Some(sealed_at),
+            &mid, lp_json.as_deref(), sig.as_deref(), pk.as_deref(), Some(sealed_at), StampLimit::live(sealed_at),
         )
     } else {
         store.update_link_preview_and_sig(
-            &mid, lp_json.as_deref(), sig.as_deref(), pk.as_deref(), Some(sealed_at),
+            &mid, lp_json.as_deref(), sig.as_deref(), pk.as_deref(), Some(sealed_at), StampLimit::live(sealed_at),
         )
     };
     if !matches!(applied, Ok(true)) {
@@ -3360,6 +3388,7 @@ pub(crate) async fn handle_envelope_delete_message(
     sid: Option<String>,
     cid: Option<String>,
     dev: Option<Box<crate::crdt::operations::DevProof>>,
+    limit: StampLimit,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -3388,7 +3417,7 @@ pub(crate) async fn handle_envelope_delete_message(
     if super::post_proof::change_refused(server_state, &change, row.timestamp.unwrap_or(ts), dev.as_deref(), "live") {
         return;
     }
-    if store.hide_channel_message(&mid, ts, sig.as_deref(), pk.as_deref()).is_err() {
+    if store.hide_channel_message(&mid, ts, sig.as_deref(), pk.as_deref(), limit) != Ok(true) {
         return;
     }
     if let Some(dev) = dev.as_deref().filter(|d| super::post_proof::change_proven(Some(d), &change).is_some()) {
@@ -3417,6 +3446,7 @@ pub(crate) async fn handle_envelope_dm_edit(
     ts: i64,
     sig: Option<String>,
     pk: Option<String>,
+    limit: StampLimit,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -3433,7 +3463,9 @@ pub(crate) async fn handle_envelope_dm_edit(
         hollow_log!("[HOLLOW-SECURITY] REJECTED DM edit of {mid} from {sender} (signer {}) — signature verification FAILED", change.signer);
         return;
     }
-    let _ = store.edit_dm_message(&mid, &new_text, ts, sig.as_deref(), pk.as_deref());
+    if store.edit_dm_message(&mid, &new_text, ts, sig.as_deref(), pk.as_deref(), limit) != Ok(true) {
+        return;
+    }
     // Carries sig/pk so the receiver's Proof dialog verifies the edit's signature,
     // not the original's.
     let _ = event_tx.send(NetworkEvent::DmMessageEdited {
@@ -3457,6 +3489,7 @@ pub(crate) async fn handle_envelope_dm_delete(
     ts: i64,
     sig: Option<String>,
     pk: Option<String>,
+    limit: StampLimit,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -3476,7 +3509,9 @@ pub(crate) async fn handle_envelope_dm_delete(
         hollow_log!("[HOLLOW-SECURITY] REJECTED DM delete of {mid} from {sender} (signer {}) — signature verification FAILED", change.signer);
         return;
     }
-    let _ = store.hide_dm_message(&mid, ts, sig.as_deref(), pk.as_deref());
+    if store.hide_dm_message(&mid, ts, sig.as_deref(), pk.as_deref(), limit) != Ok(true) {
+        return;
+    }
     let _ = event_tx.send(NetworkEvent::DmMessageDeleted {
         peer_id: change.convo,
         message_id: mid,
@@ -3501,6 +3536,7 @@ pub(crate) async fn handle_envelope_add_reaction(
     sid: Option<String>,
     cid: Option<String>,
     dev: Option<Box<crate::crdt::operations::DevProof>>,
+    limit: StampLimit,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -3533,15 +3569,27 @@ pub(crate) async fn handle_envelope_add_reaction(
         return;
     }
     let dev = dev.filter(|d| super::post_proof::change_proven(Some(d), &change).is_some());
-    // A refused add (a replay older than its own removal, the per-reactor cap) shows
-    // nothing either, as a removal that removed nothing.
-    if store.add_reaction(&mid, &emoji, peer_str, ts, sig.as_deref(), pk.as_deref()) != Ok(true) {
-        return;
-    }
+    // A refused add (a replay older than its own removal, older than the reactor's
+    // three latest, a stamp past its frame's) shows nothing either.
+    let displaced = match store.add_reaction(&mid, &emoji, peer_str, ts, sig.as_deref(), pk.as_deref(), limit) {
+        Ok(AddOutcome::Added { displaced }) => displaced,
+        Ok(AddOutcome::Replaced) => None,
+        _ => return,
+    };
     if let Some(dev) = dev.as_deref() {
         let _ = store.set_reaction_dev(&mid, &emoji, peer_str, ts, dev);
     }
     drop(store);
+    if let Some(gone) = displaced {
+        let _ = event_tx.send(NetworkEvent::ChannelReactionRemoved {
+            server_id: s_id.clone(),
+            channel_id: c_id.clone(),
+            message_id: mid.clone(),
+            emoji: gone,
+            reactor: peer_str.to_string(),
+            removed_at: ts,
+        }).await;
+    }
     let _ = event_tx.send(NetworkEvent::ChannelReactionAdded {
         server_id: s_id,
         channel_id: c_id,
@@ -3560,32 +3608,103 @@ pub(crate) async fn handle_envelope_add_reaction(
 /// `reaction:{mid}:{emoji}:{ts}` signed by the reactor's MASTER; sync items only
 /// carry ADDITIONS. Absent is refused alongside invalid.
 pub(crate) fn sync_reaction_accepted(mid: &str, r: &super::types::SyncReactionItem) -> bool {
+    sync_reaction_signed(mid, r, "reaction")
+}
+
+/// [`sync_reaction_accepted`] for a synced removal (`SyncMessageItem::unreacts`):
+/// `unreaction:{mid}:{emoji}:{ts}` signed by the reactor's MASTER.
+pub(crate) fn sync_unreaction_accepted(mid: &str, r: &super::types::SyncReactionItem) -> bool {
+    sync_reaction_signed(mid, r, "unreaction")
+}
+
+fn sync_reaction_signed(mid: &str, r: &super::types::SyncReactionItem, kind: &str) -> bool {
     let reactor = super::resolver::resolve(&r.p);
-    let payload = format!("reaction:{}:{}:{}", mid, r.e, r.ts);
+    let payload = format!("{kind}:{}:{}:{}", mid, r.e, r.ts);
     if verify_message_signature(&reactor, r.sig.as_deref(), r.pk.as_deref(), &payload) {
         return true;
     }
     hollow_log!(
-        "[HOLLOW-SECURITY] REJECTED synced reaction {} on {mid} claiming reactor {reactor} — {}",
-        r.e,
+        "[HOLLOW-SECURITY] REJECTED synced {kind} on {mid} claiming reactor {reactor} — {}",
         if r.sig.is_none() && r.pk.is_none() { "NO signature" } else { "signature INVALID" }
     );
     false
 }
 
-/// Store the reactions riding one backfilled DM row (INSERT OR IGNORE): each signed
-/// by its reactor, who must be one of the two parties of the row's conversation.
+/// Store the reactions riding one backfilled DM row: each signed by its reactor, who
+/// must be one of the two parties of the row's conversation.
+#[cfg(test)]
 pub(crate) fn store_synced_dm_reactions(
     store: &crate::storage::MessageStore,
     mid: &str,
     reactions: &[super::types::SyncReactionItem],
     local_master: &str,
 ) {
-    for r in reactions {
-        if sync_reaction_accepted(mid, r) && dm_reaction_target_ok(store, mid, &r.p, local_master) {
-            let _ = store.add_reaction(mid, &r.e, &r.p, r.ts, r.sig.as_deref(), r.pk.as_deref());
+    let convo = store.get_dm_message_peer(mid).unwrap_or_default();
+    let _ = land_synced_dm_reactions(store, &convo, mid, reactions, &[], local_master, StampLimit::stored_now());
+}
+
+/// Whether a SYNCED DM reaction (or removal) by `reactor`, a master as every copy stores
+/// it, may land on `mid`: a DM row (never one whose id a channel post holds, HOL-SEC-252)
+/// whose conversation is the reactor, not blocked, or our own master. Unlike the live
+/// gate this never meets a transport id, so our own master is a party here, not a bare
+/// id (G1 is about frames).
+pub(crate) fn dm_synced_reactor_ok(store: &crate::storage::MessageStore, mid: &str, reactor: &str, local_master: &str) -> bool {
+    let ok = !store.channel_message_exists(mid)
+        && store.get_dm_message_peer(mid).is_some_and(|peer| {
+            reactor == local_master || (reactor == peer && !super::blocklist::is_blocked(reactor))
+        });
+    if !ok {
+        hollow_log!("[HOLLOW-SECURITY] REJECTED synced DM reaction on {mid} by {reactor}: not a party of that conversation");
+    }
+    ok
+}
+
+/// Land the removals, then the adds, riding one backfilled DM row of `convo`
+/// (HOL-SEC-247): each signed by its reactor's master, who must be one of the two
+/// parties (`dm_synced_reactor_ok`, which also refuses a channel post's id), dated
+/// within `limit`. Returns the events of what changed, a displaced reaction included.
+pub(crate) fn land_synced_dm_reactions(
+    store: &crate::storage::MessageStore,
+    convo: &str,
+    mid: &str,
+    reactions: &[super::types::SyncReactionItem],
+    unreacts: &[super::types::SyncReactionItem],
+    local_master: &str,
+    limit: StampLimit,
+) -> Vec<NetworkEvent> {
+    let mut events = Vec::new();
+    let removed = |events: &mut Vec<NetworkEvent>, emoji: String, reactor: &str, at: i64| {
+        events.push(NetworkEvent::DmReactionRemoved {
+            peer_id: convo.to_string(), message_id: mid.to_string(), emoji, reactor: reactor.to_string(), removed_at: at,
+        });
+    };
+    // Before the adds, so a re-add after a removal lands in order.
+    for r in unreacts {
+        let reactor = super::resolver::resolve(&r.p);
+        if !sync_unreaction_accepted(mid, r) || !dm_synced_reactor_ok(store, mid, &reactor, local_master) {
+            continue;
+        }
+        if store.remove_reaction(mid, &r.e, &reactor, r.ts, r.sig.as_deref(), r.pk.as_deref(), None, limit) == Ok(true) {
+            removed(&mut events, r.e.clone(), &reactor, r.ts);
         }
     }
+    for r in reactions {
+        let reactor = super::resolver::resolve(&r.p);
+        if !sync_reaction_accepted(mid, r) || !dm_synced_reactor_ok(store, mid, &reactor, local_master) {
+            continue;
+        }
+        let Ok(outcome) = store.add_reaction(mid, &r.e, &reactor, r.ts, r.sig.as_deref(), r.pk.as_deref(), limit) else { continue };
+        if !outcome.landed() {
+            continue;
+        }
+        if let AddOutcome::Added { displaced: Some(gone) } = outcome {
+            removed(&mut events, gone, &reactor, r.ts);
+        }
+        events.push(NetworkEvent::DmReactionAdded {
+            peer_id: convo.to_string(), message_id: mid.to_string(), emoji: r.e.clone(), reactor, added_at: r.ts,
+        });
+    }
+    events
 }
 
 /// SECURITY: true = drop this LIVE reaction add or remove, signature missing or
@@ -3627,6 +3746,7 @@ pub(crate) async fn handle_envelope_remove_reaction(
     sid: Option<String>,
     cid: Option<String>,
     dev: Option<Box<crate::crdt::operations::DevProof>>,
+    limit: StampLimit,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -3640,8 +3760,9 @@ pub(crate) async fn handle_envelope_remove_reaction(
     };
     let removed = crate::storage::MessageStore::lease(db_path, db_passphrase).is_ok_and(|store| {
         let post_ts = store.get_channel_message_sig_row(&mid).map_or(ts, |r| r.timestamp);
+        let proven = dev.as_deref().filter(|d| super::post_proof::change_proven(Some(d), &change).is_some());
         !super::post_proof::change_refused(server_state, &change, post_ts, dev.as_deref(), "live")
-            && store.remove_reaction(&mid, &emoji, peer_str, ts, sig.as_deref(), pk.as_deref()) == Ok(true)
+            && store.remove_reaction(&mid, &emoji, peer_str, ts, sig.as_deref(), pk.as_deref(), proven, limit) == Ok(true)
     });
     if !removed {
         return;
@@ -3852,7 +3973,7 @@ mod tests {
         let store = mem_store();
         store.insert_channel_message("s", "c", "peer-a", "signed del", false, 1_000, None, None, Some("m-signed"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message("s", "c", "peer-a", "legacy del", false, 1_100, None, None, Some("m-legacy"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
-        store.hide_channel_message("m-signed", 2_000, Some("SIG"), Some("PK")).unwrap();
+        store.hide_channel_message("m-signed", 2_000, Some("SIG"), Some("PK"), crate::storage::messages::StampLimit::stored_now()).unwrap();
         store.set_channel_message_hidden("m-legacy", 2_100).unwrap();
 
         assert_eq!(
@@ -3903,8 +4024,7 @@ mod tests {
             lp: None,
             reactions: Vec::new(),
             dev: None,
-            album: None, blob_pin: None, msg_ext: None
-        };
+            album: None, blob_pin: None, msg_ext: None, unreacts: Vec::new(), };
         let mut cache = PkCache::new();
         assert_eq!(verified_guest_hidden_at(&item, sid, cid, &mut cache), Some(5_000));
 
@@ -3960,8 +4080,7 @@ mod tests {
             lp: None,
             reactions: Vec::new(),
             dev: None,
-            album: None, blob_pin: None, msg_ext: None
-        }
+            album: None, blob_pin: None, msg_ext: None, unreacts: Vec::new(), }
     }
 
     fn reaction_item(
@@ -4036,8 +4155,7 @@ mod tests {
             lp: Some(Box::new(card.clone())),
             reactions: Vec::new(),
             dev: None,
-            album: None, blob_pin: None, msg_ext: None
-        };
+            album: None, blob_pin: None, msg_ext: None, unreacts: Vec::new(), };
 
         let verdict = |it: &crate::node::types::SyncMessageItem| {
             let d = crate::node::crypto_handler::backfill_lp_digest(
@@ -4224,8 +4342,7 @@ mod tests {
             file_id: file_id.map(str::to_string), file_meta: None,
             hidden_at: None, hidden_sig: None, hidden_pk: None,
             order_us: Some(ts * 1000), lp_digest: digest, lp: lp.map(|c| Box::new(c.clone())),
-            reactions: Vec::new(), album: None, dev: None, blob_pin: None, msg_ext: None
-        }
+            reactions: Vec::new(), album: None, dev: None, blob_pin: None, msg_ext: None, unreacts: Vec::new(), }
     }
 
     fn file_meta_for(fid: &str, sender: &str, name: &str) -> crate::node::types::SyncFileMetaItem {
@@ -4413,14 +4530,14 @@ mod tests {
     async fn live_dm_edit(path: &str, pass: &str, k: &NativeKeypair, local: &str, ctx: &str, mid: &str, text: &str) {
         let (sig, pk) = row_sig(path, pass, false, k, "dm", ctx, mid, 5_000, text);
         let (tx, _rx) = mpsc::channel(16);
-        handle_envelope_dm_edit(&tx, &k.peer_id(), local, mid.into(), text.into(), 5_000, sig, pk, path, pass).await;
+        handle_envelope_dm_edit(&tx, &k.peer_id(), local, mid.into(), text.into(), 5_000, sig, pk, crate::storage::messages::StampLimit::stored_now(), path, pass).await;
     }
 
     async fn live_dm_delete(path: &str, pass: &str, k: &NativeKeypair, local: &str, ctx: &str, mid: &str) {
         let current = open(path, pass).get_dm_message_sig_row(mid).unwrap().text;
         let (sig, pk) = row_sig(path, pass, false, k, "dm-delete", ctx, mid, 6_000, &current);
         let (tx, _rx) = mpsc::channel(16);
-        handle_envelope_dm_delete(&tx, &k.peer_id(), local, mid.into(), 6_000, sig, pk, path, pass).await;
+        handle_envelope_dm_delete(&tx, &k.peer_id(), local, mid.into(), 6_000, sig, pk, crate::storage::messages::StampLimit::stored_now(), path, pass).await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4572,13 +4689,13 @@ mod tests {
             let ctx = place.map(|(s, c)| format!("{s}:{c}")).unwrap_or_else(|| ":".to_string());
             let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", &ctx, "c1", 5_000, "moved");
             let (s, c) = named(place);
-            handle_envelope_edit_message(&tx, &bob, None, &b, "c1".into(), "moved".into(), 5_000, sig, pk, s, c, None, &path, &pass).await;
+            handle_envelope_edit_message(&tx, &bob, None, &b, "c1".into(), "moved".into(), 5_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
         }
         assert_eq!(text(), "hello");
 
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch-delete", "srv-b:chan-b", "c1", 6_000, "hello");
         let (s, c) = named(Some(("srv-b", "chan-b")));
-        handle_envelope_delete_message(&tx, &bob, None, &b, "c1".into(), 6_000, sig, pk, s, c, None, &path, &pass).await;
+        handle_envelope_delete_message(&tx, &bob, None, &b, "c1".into(), 6_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
         assert_eq!(open(&path, &pass).get_channel_message_hidden_at("c1"), None);
 
         live_card(&path, &pass, &bob, &a, "srv-b:chan-b", "c1", Some(("srv-b", "chan-b"))).await;
@@ -4587,14 +4704,14 @@ mod tests {
         for (place, emoji) in [(Some(("srv-b", "chan-b")), "elsewhere"), (None, "as a DM"), (Some((sid, cid)), "here")] {
             let (sig, pk) = sign_message(&mallory, &pk_b64(&mallory), &format!("reaction:c1:{emoji}:7000"));
             let (s, c) = named(place);
-            handle_envelope_add_reaction(&tx, &mallory, None, &m, "c1".into(), emoji.into(), 7_000, sig, pk, s, c, None, &path, &pass).await;
+            handle_envelope_add_reaction(&tx, &mallory, None, &m, "c1".into(), emoji.into(), 7_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
         }
         let reactions = open(&path, &pass).load_reactions_for_messages(&["c1".to_string()]).unwrap();
         assert_eq!(reactions.get("c1"), Some(&vec![("here".to_string(), m.clone(), 7_000)]));
 
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", &format!("{sid}:{cid}"), "c1", 5_000, "hello again");
         let (s, c) = named(Some((sid, cid)));
-        handle_envelope_edit_message(&tx, &bob, None, &b, "c1".into(), "hello again".into(), 5_000, sig, pk, s, c, None, &path, &pass).await;
+        handle_envelope_edit_message(&tx, &bob, None, &b, "c1".into(), "hello again".into(), 5_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
         assert_eq!(text(), "hello again");
     }
 
@@ -4618,18 +4735,18 @@ mod tests {
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch-delete", &format!("{sid}:{cid}"), "c1", 6_000, "hello");
         let (s, c) = place();
         let unopenable = format!("{path}-gone/no/such.db");
-        handle_envelope_delete_message(&tx, &bob, None, &b, "c1".into(), 6_000, sig, pk, s, c, None, &unopenable, &pass).await;
+        handle_envelope_delete_message(&tx, &bob, None, &b, "c1".into(), 6_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &unopenable, &pass).await;
         assert!(rx.try_recv().is_err(), "a delete nobody could check reached Dart");
 
         let react = |kind: &str, ts: i64| sign_message(&mallory, &pk_b64(&mallory), &format!("{kind}:c1:here:{ts}"));
         let (sig, pk) = react("reaction", 7_000);
         let (s, c) = place();
-        handle_envelope_add_reaction(&tx, &mallory, None, &m, "c1".into(), "here".into(), 7_000, sig.clone(), pk.clone(), s, c, None, &path, &pass).await;
+        handle_envelope_add_reaction(&tx, &mallory, None, &m, "c1".into(), "here".into(), 7_000, sig.clone(), pk.clone(), s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
         let (usig, upk) = react("unreaction", 8_000);
         let (s, c) = place();
-        handle_envelope_remove_reaction(&tx, &mallory, None, &m, "c1".into(), "here".into(), 8_000, usig, upk, s, c, None, &path, &pass).await;
+        handle_envelope_remove_reaction(&tx, &mallory, None, &m, "c1".into(), "here".into(), 8_000, usig, upk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
         let (s, c) = place();
-        handle_envelope_add_reaction(&tx, &mallory, None, &m, "c1".into(), "here".into(), 7_000, sig, pk, s, c, None, &path, &pass).await;
+        handle_envelope_add_reaction(&tx, &mallory, None, &m, "c1".into(), "here".into(), 7_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
 
         let mut added = 0;
         while let Ok(ev) = rx.try_recv() {
@@ -4768,14 +4885,14 @@ mod tests {
 
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", "srv-r:general", "r1", 5_000, "edited as a member");
         let (s, c) = place();
-        handle_envelope_edit_message(&tx, &us, Some(&state), &b, "r1".into(), "edited as a member".into(), 5_000, sig, pk, s, c, None, &path, &pass).await;
+        handle_envelope_edit_message(&tx, &us, Some(&state), &b, "r1".into(), "edited as a member".into(), 5_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
         assert_eq!(row().text, "edited as a member");
 
         let op = state.create_op(crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id: b.clone(), seen: None });
         state.apply_op(&op).unwrap();
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", "srv-r:general", "r1", 6_000, "edited once removed");
         let (s, c) = place();
-        handle_envelope_edit_message(&tx, &us, Some(&state), &b, "r1".into(), "edited once removed".into(), 6_000, sig, pk, s, c, None, &path, &pass).await;
+        handle_envelope_edit_message(&tx, &us, Some(&state), &b, "r1".into(), "edited once removed".into(), 6_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
         assert_eq!(row().text, "edited as a member", "a removed author rewrote its post live");
 
         let att = card_sig(&path, &pass, true, &bob, "srv-r:general", "r1");
@@ -4802,7 +4919,7 @@ mod tests {
             let (sig, pk) = sign_message(&bob, &pk_b64(&bob), &format!("reaction:{mid}:\u{1F44D}:7000"));
             handle_envelope_add_reaction(
                 &tx, &us, Some(&state), &b, mid.into(), "\u{1F44D}".into(), 7_000, sig, pk,
-                Some("srv-r".into()), Some(cid.into()), None, &path, &pass,
+                Some("srv-r".into()), Some(cid.into()), None, crate::storage::messages::StampLimit::stored_now(), &path, &pass,
             ).await;
         }
         let reactions = open(&path, &pass).load_reactions_for_messages(&["r1".to_string(), "r2".to_string()]).unwrap();
@@ -4918,7 +5035,7 @@ mod tests {
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", "srv-d:general", "fits", 5_000, &over);
         handle_envelope_edit_message(
             &tx, &us, Some(&state), &b, "fits".into(), over.clone(), 5_000, sig, pk,
-            Some("srv-d".into()), Some("general".into()), None, &path, &pass,
+            Some("srv-d".into()), Some("general".into()), None, crate::storage::messages::StampLimit::stored_now(), &path, &pass,
         ).await;
         assert_eq!(channel_text("fits").as_ref(), Some(&long), "an oversized edit leaves the row alone");
 
@@ -5110,8 +5227,7 @@ mod w1_pending_tests {
             s: a.clone(), t: text.clone(), ts: 5, sig: sig.clone(), pk: spk.clone(), mid: Some("w1-g".into()), edited_at: None,
             reply_to: None, file_id: Some(fid.clone()), file_meta: None, hidden_at: None, hidden_sig: None, hidden_pk: None,
             order_us: Some(5_000), lp_digest: None, album: None, lp: None, dev: None, reactions: Vec::new(), hidden_dev: None,
-            lp_dev: None, blob_pin: pin.map(|p| Box::new(p.to_owned())), msg_ext: map.map(|m| Box::new(m.clone())),
-        };
+            lp_dev: None, blob_pin: pin.map(|p| Box::new(p.to_owned())), msg_ext: map.map(|m| Box::new(m.clone())), unreacts: Vec::new(), };
         let mut cache = PkCache::new();
         assert!(guest_item_accepted(&item(Some(&pin), Some(&map)), "s", "c", &mut cache));
         assert!(!guest_item_accepted(&item(None, Some(&map)), "s", "c", &mut cache), "pin stripped");
@@ -5212,8 +5328,7 @@ mod w1_fix_tests {
             s: a.clone(), t: text.clone(), ts: 4_000, sig: None, pk: None, mid: Some("w1-gdel".into()), edited_at: None,
             reply_to: None, file_id: Some(fid.clone()), file_meta: None, hidden_at: Some(5_000), hidden_sig: hsig.clone(), hidden_pk: hpk.clone(),
             order_us: Some(4_000_000), lp_digest: None, album: None, lp: None, dev: None, reactions: Vec::new(), hidden_dev: None,
-            lp_dev: None, blob_pin: keep_pin.then(|| Box::new(pin.clone())), msg_ext: keep_map.then(|| Box::new(map.clone())),
-        };
+            lp_dev: None, blob_pin: keep_pin.then(|| Box::new(pin.clone())), msg_ext: keep_map.then(|| Box::new(map.clone())), unreacts: Vec::new(), };
         let mut cache = PkCache::new();
         assert_eq!(verified_guest_hidden_at(&item(true, true), "s", "c", &mut cache), Some(5_000));
         assert_eq!(verified_guest_hidden_at(&item(false, true), "s", "c", &mut cache), None, "pin stripped");
@@ -5298,7 +5413,7 @@ mod sec242_tests {
         assert_eq!(s.get_dm_message_sig_row("empty-slots").unwrap().reply_to_mid.as_deref(), Some(""));
 
         let rows = s.get_dm_messages_since("al", 0, 50).unwrap();
-        let page = crate::node::sync_handler::dm_sync_items(&s, &rows);
+        let page = crate::node::sync_handler::dm_sync_items(&s, &rows, "");
         assert_eq!(page.items.len(), 6);
         for item in &page.items {
             let x = SignedExtras {
@@ -5340,7 +5455,7 @@ mod sec242_tests {
         let (csig, cpk) = card_at(TS + 1);
         assert!(!apply_synced_link_preview(&s, false, "dt", "words", TS + 1, &lp, csig.as_deref(), cpk.as_deref()), "a card signed over another date");
         let (sig2, _) = sign_message_versioned(&k, &pk, "dm", "us", &a, TS + 5, &x, "words");
-        stamp_same_words_dm_edit(&s, "dt", TS + 5, sig2.as_deref());
+        stamp_same_words_dm_edit(&s, "dt", TS + 5, sig2.as_deref(), StampLimit::stored_now());
         let row = s.get_dm_message_sig_row("dt").unwrap();
         assert_eq!((row.edited_at, row.link_preview.as_ref()), (None, None), "neither a card nor an edit mark over another date lands");
         assert!(verifies(&row, "dt", "dm", "us", &a));
@@ -5350,7 +5465,7 @@ mod sec242_tests {
         assert!(verifies(&s.get_dm_message_sig_row("dt").unwrap(), "dt", "dm", "us", &a));
         // A drained edit: the row came as the edit itself, so its own signature marks it.
         let row = s.get_dm_message_sig_row("dt").unwrap();
-        stamp_same_words_dm_edit(&s, "dt", TS, row.signature.as_deref());
+        stamp_same_words_dm_edit(&s, "dt", TS, row.signature.as_deref(), StampLimit::stored_now());
         let row = s.get_dm_message_sig_row("dt").unwrap();
         assert_eq!(row.edited_at, Some(TS), "the row's own signature marks it edited");
         assert!(verifies(&row, "dt", "dm", "us", &a));
@@ -5469,10 +5584,10 @@ mod sec242_tests {
             let (esig, epk) = sign_message_versioned(&author, &pk, ty, ctx, &a, TS + 10, &x, "edited");
             if channel {
                 s.insert_channel_message("srv", "ch", &a, "words", false, TS, sig.as_deref(), spk.as_deref(), Some(mid), None, None, Some(TS * 1000), None, RowV4::NONE).unwrap();
-                assert_eq!(s.edit_channel_message(mid, "edited", TS + 10, esig.as_deref(), epk.as_deref(), None), Ok(true));
+                assert_eq!(s.edit_channel_message(mid, "edited", TS + 10, esig.as_deref(), epk.as_deref(), None, crate::storage::messages::StampLimit::stored_now()), Ok(true));
             } else {
                 s.insert(&a, "words", false, TS, sig.as_deref(), spk.as_deref(), Some(mid), None, None, Some(TS * 1000), None, RowV4::NONE).unwrap();
-                assert_eq!(s.edit_dm_message(mid, "edited", TS + 10, esig.as_deref(), epk.as_deref()), Ok(true));
+                assert_eq!(s.edit_dm_message(mid, "edited", TS + 10, esig.as_deref(), epk.as_deref(), crate::storage::messages::StampLimit::stored_now()), Ok(true));
             }
             let row = || if channel { s.get_channel_message_sig_row(mid).unwrap() } else { s.get_dm_message_sig_row(mid).unwrap() };
             let deliver = |wire_ts: i64, att: (Option<String>, Option<String>)| {

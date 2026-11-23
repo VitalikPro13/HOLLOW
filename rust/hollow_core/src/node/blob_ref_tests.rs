@@ -441,7 +441,7 @@ fn s5_blob_json_dies_with_a_hidden_message() {
         if hide_by_sync {
             s.set_dm_message_hidden(MID, 9).unwrap();
         } else {
-            s.hide_dm_message(MID, 9, Some("sig"), Some("pk")).unwrap();
+            s.hide_dm_message(MID, 9, Some("sig"), Some("pk"), crate::storage::messages::StampLimit::stored_now()).unwrap();
         }
         assert_eq!(bound_blob(&s, ME, "fid1"), None);
         assert!(s.blob_candidate("fid1").is_none(), "the column itself is cleared");
@@ -501,7 +501,7 @@ fn s5_a_hide_lands_even_when_its_blob_cleanup_fails() {
     card(&s, "fid1", r.size, MID, ME);
     row(&s, MID, AUTHOR, true, Some(&r.pin().unwrap()));
     s.conn_for_test().execute_batch("DROP TABLE blob_placements;").unwrap();
-    assert_eq!(s.hide_dm_message(MID, 9, Some("sig"), Some("pk")), Ok(true), "the hide is reported as landed");
+    assert_eq!(s.hide_dm_message(MID, 9, Some("sig"), Some("pk"), crate::storage::messages::StampLimit::stored_now()), Ok(true), "the hide is reported as landed");
     assert_eq!(s.set_dm_message_hidden(MID, 10), Ok(()));
 }
 

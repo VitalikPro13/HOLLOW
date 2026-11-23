@@ -103,7 +103,7 @@ pub(crate) async fn run(
         backoff = 1;
 
         let (mut write, mut read) = ws.split();
-        let join = serde_json::json!({"type": "join", "room": room}).to_string();
+        let join = ws_client::plain_join_text(&room);
         if bounded_send(&mut write, Message::Text(join.clone().into())).await.is_err() {
             continue;
         }

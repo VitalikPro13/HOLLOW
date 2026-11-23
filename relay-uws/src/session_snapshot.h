@@ -67,6 +67,7 @@ inline void capture(const RelayState& st, snapshot::Data& d) {
         r.share = s.share;
         r.inactive = s.inactive;
         r.in_h = s.in_h;
+        r.presence_v = s.presence_v != 0 ? s.presence_v : s.restored_pv;
         for (const auto& [room, owner] : s.rooms) r.rooms.push_back({room, owner});
         for (const auto& [room, topics] : s.subscriptions) {
             r.subscriptions.push_back({room, std::vector<std::string>(topics.begin(), topics.end())});
@@ -143,6 +144,7 @@ inline std::optional<Pending> judge(snapshot::SessionRec&& r, std::vector<std::s
     s.share = r.share;
     s.inactive = r.inactive;
     s.in_h = r.in_h;
+    s.restored_pv = r.presence_v;
     for (auto& [room, owner] : r.rooms) {
         if (!detail::room_shape(room) || !s.rooms.emplace(std::move(room), owner).second) return std::nullopt;
     }

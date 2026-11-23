@@ -406,7 +406,7 @@ Additionally, `handle_send_file()` skips writing ciphertext to temp file and ski
 **Why:** A bare hidden flag in a sync batch is a forge-a-deletion / censorship primitive: any sync responder (or a relay tampering with a plaintext public-channel batch) could hide arbitrary messages on the victim. Deletes are SELF-ONLY, so verification is a plain author-signature check — but the author MUST be derived from the receiver's row (channel: `get_channel_message_sender` → resolve; DM: `get_dm_message_is_mine` picks signer/ctx), never from item fields the responder controls: trusting the item's `mine` flag would let a friend "delete" YOUR message with THEIR own valid signature.
 
 **Where:**
-- Build (attach proof): `message_ops::deletion_proof_fields()` reads `message_deletions` via `store.load_deletion_proof()`; sites: `sync_handler.rs:channel_sync_items`, `swarm.rs:build_dm_sync_items`, the swarm.rs public-channel sync responder
+- Build (attach proof): `message_ops::deletion_proof_fields()` reads `message_deletions` via `store.load_deletion_proof()`; sites: `sync_handler.rs:channel_sync_items`, `sync_handler.rs:dm_sync_items_for` (every DM page, from `dm_sync.rs`), the swarm.rs public-channel sync responder
 - Apply (verify + store-forward): `sync_handler.rs:apply_sync_item_extras` and the swarm.rs ChannelSyncBatch / DmSyncBatch / DmSiblingSyncBatch arms — all through `apply_verified_*_deletion`, which also ADOPTS the proof (`set_*_hidden_verified`) so the deletion keeps propagating under reject-absent
 - Accepted cost: pre-signing (unsigned) legacy deletions no longer propagate through sync; since 0.8.5 v1 delete sigs no longer verify either
 

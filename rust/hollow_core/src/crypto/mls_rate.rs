@@ -64,18 +64,29 @@ pub(crate) fn others_all_capable(leaves: &[LeafRecord], master: &str) -> bool {
     })
 }
 
+/// What [`unfit_masters`] judges a master fit for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Duty {
+    /// Committing: only a master whose every leaf carries a tally can be unfit, so a
+    /// pre-0.13 device never sees a second committer elected.
+    Commit,
+    /// Answering a catch-up or a repair under standing: the cap alone. Which leaves
+    /// declare is what a missed commit leaves stale, so two sides of a fork would each
+    /// count the other unfit and never probe across.
+    Answer,
+    /// Answering in a Legacy server: also unfit while none of its leaves declares.
+    AnswerLegacy,
+}
+
 /// Masters the tree shows unfit to act for the group (design `g13-s3` 2.5, 7 B), in
 /// one pass: at the cap by their OWN history ([`mls_tally::own_tallies`]; what others
-/// carried for them only caps repairs), or (`as_committer` false) holding no leaf that
-/// declares the tally. As committer only a master whose every leaf carries a tally can
-/// be unfit, so a pre-0.13 device never sees a second committer elected.
-pub(crate) fn unfit_masters(leaves: &[LeafRecord], epoch: u64, as_committer: bool, is_owner: impl Fn(&str) -> bool) -> HashSet<String> {
+/// carried for them only caps repairs), as [`Duty`] narrows it.
+pub(crate) fn unfit_masters(leaves: &[LeafRecord], epoch: u64, duty: Duty, is_owner: impl Fn(&str) -> bool) -> HashSet<String> {
     if leaves.iter().any(|l| l.identity.is_none()) {
         return HashSet::new();
     }
     let incapable: HashSet<&str> = leaves.iter().filter(|l| !l.capable()).filter_map(LeafRecord::master).collect();
     let unreadable: HashSet<&str> = leaves.iter().filter(|l| l.declares && !l.capable()).filter_map(LeafRecord::master).collect();
-    // A 0.14 device whose leaf predates the tally still serves: it refreshes into one.
     let declaring: HashSet<&str> = leaves.iter().filter(|l| l.declares).filter_map(LeafRecord::master).collect();
     mls_tally::own_tallies(leaves, epoch)
         .into_iter()
@@ -87,7 +98,11 @@ pub(crate) fn unfit_masters(leaves: &[LeafRecord], epoch: u64, as_committer: boo
             }
             let all_capable = !incapable.contains(master.as_str());
             let at_cap = capped(tally, epoch);
-            if as_committer { all_capable && at_cap } else { at_cap || !declaring.contains(master.as_str()) }
+            match duty {
+                Duty::Commit => all_capable && at_cap,
+                Duty::Answer => at_cap,
+                Duty::AnswerLegacy => at_cap || !declaring.contains(master.as_str()),
+            }
         })
         .map(|(master, _)| master)
         .collect()
@@ -95,8 +110,8 @@ pub(crate) fn unfit_masters(leaves: &[LeafRecord], epoch: u64, as_committer: boo
 
 /// Whether [`unfit_masters`] names `master`.
 #[cfg(test)]
-pub(crate) fn unfit(leaves: &[LeafRecord], epoch: u64, master: &str, as_committer: bool, is_owner: impl Fn(&str) -> bool) -> bool {
-    unfit_masters(leaves, epoch, as_committer, is_owner).contains(master)
+pub(crate) fn unfit(leaves: &[LeafRecord], epoch: u64, master: &str, duty: Duty, is_owner: impl Fn(&str) -> bool) -> bool {
+    unfit_masters(leaves, epoch, duty, is_owner).contains(master)
 }
 
 /// The histories the committer's leaf already carries for other masters that its
@@ -480,8 +495,8 @@ mod tests {
         ];
         assert!(others_all_capable(&leaves, "victim"));
         for epoch in [w + 10, w + 101] {
-            for as_committer in [false, true] {
-                assert!(!unfit(&leaves, epoch, "victim", as_committer, owner), "unfit at {epoch} (committer {as_committer})");
+            for duty in [Duty::Answer, Duty::AnswerLegacy, Duty::Commit] {
+                assert!(!unfit(&leaves, epoch, "victim", duty, owner), "unfit at {epoch} ({duty:?})");
             }
         }
     }
@@ -492,24 +507,30 @@ mod tests {
         let mut leaves = tree();
         leaves[1] = leaf(1, "m1", "m", vec![9, 8, 7], vec![]);
         leaves[0] = leaf(0, "o1", "owner", vec![9, 8, 7], vec![]);
-        for as_committer in [false, true] {
-            assert_eq!(unfit_masters(&leaves, 10, as_committer, owner), HashSet::from(["m".to_string()]), "committer {as_committer}");
+        for duty in [Duty::Answer, Duty::AnswerLegacy, Duty::Commit] {
+            assert_eq!(unfit_masters(&leaves, 10, duty, owner), HashSet::from(["m".to_string()]), "{duty:?}");
         }
-        assert!(unfit_masters(&leaves, 19, false, owner).is_empty(), "the window passed");
+        assert!(unfit_masters(&leaves, 19, Duty::Answer, owner).is_empty(), "the window passed");
         let mut legacy = leaves.clone();
         let stale = |index: u32, device: &str, master: &str| LeafRecord { tally: None, declares: false, commit_written: false, ..leaf(index, device, master, vec![], vec![]) };
         legacy.push(stale(3, "n2", "n"));
         legacy.push(stale(5, "p1", "p"));
         assert_eq!(
-            unfit_masters(&legacy, 19, false, owner),
+            unfit_masters(&legacy, 19, Duty::AnswerLegacy, owner),
             HashSet::from(["p".to_string()]),
-            "as responder: a master none of whose leaves declares, never one beside its declaring leaf",
+            "a Legacy responder: a master none of whose leaves declares, never one beside its declaring leaf",
         );
-        assert!(unfit_masters(&legacy, 19, true, owner).is_empty(), "never as committer");
-        assert!(unfit_masters(&legacy, 10, false, owner).contains("m"), "another master's pre-0.13 leaf spared m its cap");
+        assert!(
+            unfit_masters(&legacy, 19, Duty::Answer, owner).is_empty(),
+            "under standing a leaf without the tally never makes its master unfit to answer",
+        );
+        assert!(unfit_masters(&legacy, 19, Duty::Commit, owner).is_empty(), "never as committer");
+        for duty in [Duty::Answer, Duty::AnswerLegacy] {
+            assert!(unfit_masters(&legacy, 10, duty, owner).contains("m"), "another master's pre-0.13 leaf spared m its cap ({duty:?})");
+        }
         let mut unbound = leaves.clone();
         unbound.push(LeafRecord { identity: None, ..leaf(4, "x", "x", vec![], vec![]) });
-        assert!(unfit_masters(&unbound, 10, false, owner).is_empty(), "nobody while an unbound leaf sits in the tree");
+        assert!(unfit_masters(&unbound, 10, Duty::Answer, owner).is_empty(), "nobody while an unbound leaf sits in the tree");
     }
 
     /// Review 2, L1: an exempt committer whose history no tally can restate still states

@@ -1,4 +1,5 @@
 import 'package:hollow/src/core/models/channel_chat_message.dart';
+import 'package:hollow/src/core/models/history_statement.dart';
 import 'package:hollow/src/core/time_labels.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/providers/archive_provider.dart'
@@ -7,6 +8,8 @@ import 'package:hollow/src/core/providers/archive_provider.dart'
         convertArchiveChannelMessages,
         convertArchiveDmMessages;
 import 'package:hollow/src/rust/api/archive.dart' as archive_api;
+import 'package:hollow/src/ui/archive/shared/archive_history_banner.dart'
+    show checkLineText, historyNotices, importedHistoryText;
 
 /// All derived state for the imported-archive viewers, as pure data: both call
 /// [prepareImportedArchive] and only render the result.
@@ -36,6 +39,10 @@ class ImportedArchivePrep {
   final String archiveSigText;
   final bool msgSigWarning;
   final String msgSigText;
+  /// What the archive states about where the shown channel's history began
+  /// (its exporter's claim), null when it states no gap at the start: never a
+  /// claim the channel is whole, as a 0.14 archive states nothing either.
+  final String? historyText;
 
   const ImportedArchivePrep({
     required this.isDm,
@@ -57,6 +64,7 @@ class ImportedArchivePrep {
     required this.archiveSigText,
     required this.msgSigWarning,
     required this.msgSigText,
+    required this.historyText,
   });
 }
 
@@ -129,6 +137,34 @@ ImportedArchivePrep prepareImportedArchive({
     }
   }
 
+  // A channel archive states it in its manifest, a server archive per channel.
+  final HistoryStatement? history;
+  final HistoryCheck? check;
+  if (isDm) {
+    history = null;
+    check = null;
+  } else if (isServer) {
+    final info =
+        data.channels.where((c) => c.channelId == activeChannelId).firstOrNull;
+    history = info == null
+        ? null
+        : HistoryStatement.fromWire(
+            info.historyFrom?.toInt(), info.historyReason);
+    check = info == null
+        ? null
+        : HistoryCheck.fromWire(
+            info.historyCheckedFrom?.toInt(), info.historyCheckedAt?.toInt());
+  } else {
+    history =
+        HistoryStatement.fromWire(v.historyFrom?.toInt(), v.historyReason);
+    check = HistoryCheck.fromWire(
+        v.historyCheckedFrom?.toInt(), v.historyCheckedAt?.toInt());
+  }
+  final shownTimes = channelMessages?.map((m) => m.timestamp);
+  final oldestShown = shownTimes == null || shownTimes.isEmpty
+      ? null
+      : shownTimes.reduce((a, b) => a.isBefore(b) ? a : b);
+
   final unfilteredChannelMessages = channelMessages;
   if (filterSender != null && channelMessages != null) {
     channelMessages =
@@ -197,5 +233,9 @@ ImportedArchivePrep prepareImportedArchive({
     archiveSigText: archiveSigText,
     msgSigWarning: msgSigWarning,
     msgSigText: msgSigText,
+    historyText: historyNotices(
+      history == null ? null : importedHistoryText(history),
+      check == null ? null : checkLineText(check, oldestShown),
+    ),
   );
 }

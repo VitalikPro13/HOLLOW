@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
+import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/deleted_messages_provider.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart' show generateMessageId;
 import 'package:hollow/src/core/providers/identity_provider.dart';
@@ -234,23 +235,11 @@ class ChannelChatNotifier
     state = updated;
   }
 
-  /// Add an emoji reaction to a channel message.
-  /// Enforces 3 distinct emoji limit per user per message.
+  /// Add an emoji reaction to a channel message. A person keeps their three
+  /// latest reactions on a post: a fourth replaces their oldest, which the core
+  /// takes away and reports as removed.
   Future<void> addReaction(String serverId, String channelId,
       String messageId, String emoji) async {
-    final key = _key(serverId, channelId);
-    final current = state[key];
-    if (current != null) {
-      final localPeerId = ref.read(identityProvider).peerId ?? '';
-      final idx = current.indexWhere((m) => m.messageId == messageId);
-      if (idx != -1) {
-        final msg = current[idx];
-        final myDistinct = msg.reactions.entries
-            .where((e) => e.value.contains(localPeerId) && e.key != emoji)
-            .length;
-        if (myDistinct >= 3) return;
-      }
-    }
     await network_api.addChannelReaction(
       serverId: serverId,
       channelId: channelId,
@@ -373,6 +362,7 @@ class ChannelChatNotifier
     final key = _key(serverId, channelId);
     _openPanes[key] = (_openPanes[key] ?? 0) + 1;
     if (reader != null) _readers.putIfAbsent(key, () => []).add(reader);
+    ref.read(channelPeekProvider.notifier).paneOpened(serverId, channelId);
   }
 
   /// The last pane of a channel closed: the rows read far back are let go. Safe from
@@ -386,6 +376,14 @@ class ChannelChatNotifier
       if (readers.isEmpty) _readers.remove(key);
     }
     final left = (_openPanes[key] ?? 1) - 1;
+    // Its peek goes with the last pane (deferred: this may run in `dispose`).
+    Future.microtask(() {
+      try {
+        ref.read(channelPeekProvider.notifier).paneClosed(serverId, channelId);
+      } on StateError {
+        // The container went with the pane: nothing to forget.
+      }
+    });
     if (left > 0) {
       _openPanes[key] = left;
       return;
@@ -709,7 +707,12 @@ class ChannelChatNotifier
   /// only after something re-arms it (a reset, a trim of the oldest rows, a sync merge).
   /// Local paging sends nothing; the hole fill (T2) and the peek (T5) start here.
   void onLocalHistoryTop(String serverId, String channelId,
-      {required int? oldestTs, required String? oldestMid}) {}
+      {required int? oldestTs, required String? oldestMid}) {
+    // The node asks the page below its hole now, once per hole page (it dedups).
+    network_api
+        .requestOlderChannelHistory(serverId: serverId, channelId: channelId)
+        .catchError((_) {});
+  }
 
   /// Reads the page of this device's rows just newer than the newest one in memory and
   /// appends it (scrolling back down after [trim] let the newest rows go). A short page
@@ -817,8 +820,11 @@ class ChannelChatNotifier
 
   /// Back to the newest rows (the jump to the newest, or an own send while reading far
   /// back): [ChannelWindow.resetSeq] moves, and the panes jump to the bottom on it.
-  Future<void> resetToNewest(String serverId, String channelId) =>
-      loadHistory(serverId, channelId, reopen: true, sync: false);
+  Future<void> resetToNewest(String serverId, String channelId) {
+    // The stretch a peek showed is far from the newest rows: peeked again when reached.
+    ref.read(channelPeekProvider.notifier).drop(serverId, channelId);
+    return loadHistory(serverId, channelId, reopen: true, sync: false);
+  }
 
   /// Reload reactions from DB for the current in-memory messages.
   /// Does NOT trigger a sync request — safe to call from sync completion.

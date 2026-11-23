@@ -45,8 +45,8 @@ const RETRY_FORK: Duration = Duration::from_secs(600);
 #[cfg(test)]
 const RETRY_FORK: Duration = Duration::from_secs(3);
 /// The longest wait between offers the relay keeps not holding: each miss in a row
-/// doubles the wait, so a relay that never keeps our lock (a 0.13 relay drops the
-/// device proof) hears one offer per this, not one per answer.
+/// doubles the wait, so a relay that never keeps our lock (one that drops the device
+/// proof, or refuses it for any reason) hears one offer per this, not one per answer.
 const RETRY_MAX: Duration = Duration::from_secs(600);
 /// Between two lock moves one identity's device removals cause in one server, so a
 /// member linking and removing its own devices cannot churn the lock. A mod's move
@@ -1091,7 +1091,7 @@ mod tests {
     fn a_relay_that_drops_the_device_proof_hears_fewer_and_fewer_offers() {
         let (mut keeper, state, first) = first_lock_in_flight();
         let server = state.server_id.clone();
-        // A 0.13 relay takes the lock and answers it without the proof it cannot read.
+        // A relay takes the lock and answers it without its device proof.
         let mut stripped = first.link.clone();
         stripped.dev = None;
         let mut waits = Vec::new();

@@ -80,7 +80,9 @@ pub(crate) fn insert(events: &mut Vec<MemberEvent>, e: MemberEvent) -> bool {
 
 /// The spans `events` fold into: an admission opens a span only on an ask newer than every
 /// one that opened a span before and than the member's last own leave before it (HOL-SEC-092,
-/// F9); while open, it only records its author. A removal closes the open span.
+/// F9); while open, it only records its author. A removal closes the open span but sets no
+/// floor for the next ask: 0.14.x replicas fold it so, and a different fold here would split
+/// a mixed server's membership and MLS group (HOL-SEC-207, a15-kick option A).
 pub(crate) fn derive(events: &[MemberEvent]) -> Vec<MemberSpan> {
     let mut spans: Vec<MemberSpan> = Vec::new();
     let mut spent: Option<i64> = None;
@@ -167,6 +169,37 @@ pub(crate) fn from_spans(spans: &[MemberSpan]) -> Vec<MemberEvent> {
 /// inexact.
 fn inexact(ms: u64) -> HlcTimestamp {
     HlcTimestamp { physical_ms: ms, counter: 0, actor: String::new() }
+}
+
+/// v0.14.0-beta's `derive` (`git show v0.14.0-beta:rust/hollow_core/src/crdt/members.rs`),
+/// which every 0.14.x replica still runs, spans counted only: a removal ends a span
+/// but sets no floor for the next ask.
+#[cfg(test)]
+pub(crate) fn spans_0140(events: &[MemberEvent]) -> usize {
+    let (mut spans, mut open, mut spent, mut last_leave) = (0, false, None::<i64>, None::<u64>);
+    for e in events {
+        match e {
+            MemberEvent::Admit { ask, .. } if !open => {
+                if *ask == LEGACY_ASK
+                    || (spent.is_none_or(|s| *ask > s) && last_leave.is_none_or(|l| i128::from(*ask) > i128::from(l)))
+                {
+                    spans += 1;
+                    open = true;
+                    if *ask != LEGACY_ASK {
+                        spent = Some(spent.map_or(*ask, |s| s.max(*ask)));
+                    }
+                }
+            }
+            MemberEvent::Admit { .. } => {}
+            MemberEvent::Leave { at } if open => {
+                open = false;
+                last_leave = Some(at.physical_ms);
+            }
+            MemberEvent::Leave { .. } => {}
+            MemberEvent::Remove { .. } => open = false,
+        }
+    }
+    spans
 }
 
 /// What inserting an admission at its clock does to the record.
@@ -286,5 +319,64 @@ mod tests {
             MemberSpan { from_ms: 60, until_ms: u64::MAX, asked_at: 59, from_hlc: Some(t(60)), admitted: vec![("b".into(), t(60))], until_hlc: None },
         ];
         assert_eq!(derive(&from_spans(&spans)), spans);
+    }
+
+    /// a15-kick (the HOL-SEC-207 residual), deferred: a removal by someone else closes the
+    /// span like the member's own leave, so only an ask newer than it opens the next one.
+    #[test]
+    #[ignore = "fold floor on a removal ships with the first release that drops 0.14.x interop (a15-kick option A)"]
+    fn a_removal_closes_like_a_leave() {
+        let ev = vec![admit(10, 5), MemberEvent::Remove { at: t(20) }, admit(30, 15)];
+        let spans = derive(&ev);
+        assert_eq!(spans.len(), 1, "an ask made before the kick reopened the span");
+        assert_eq!(spans[0].until_ms, 20);
+        let ev = vec![admit(10, 5), MemberEvent::Remove { at: t(20) }, admit(30, 25)];
+        assert_eq!(derive(&ev).len(), 2, "an ask made after the kick opens a new span");
+        let out = vec![admit(10, 5), MemberEvent::Remove { at: t(20) }];
+        assert_eq!(admission(&out, &admit(30, 20)), Admission::Ignored, "an ask stamped at the kick's own millisecond");
+        assert_eq!(admission(&out, &admit(30, 21)), Admission::Opens);
+    }
+
+    /// a15-kick option A (0.14.x interop): this build folds a member's spans exactly as
+    /// v0.14.0-beta does. A kicked member's rejoin with no clock lead signs the 0.14.0 ask,
+    /// which a 0.14.x replica reads whole, and both count it; an ask made before the kick is
+    /// counted by both too (the HOL-SEC-207 residual), so a mixed server never splits.
+    #[test]
+    fn a_rejoin_after_a_kick_without_a_clock_lead_counts_on_a_0140_replica() {
+        let (kp, joiner, _) = crate::crdt::testkeys::keys(2);
+        let key = crate::node::sealed_box::key_to_text(&[7; 32]);
+        let kick = HlcTimestamp { physical_ms: 20, counter: 3, actor: crate::crdt::testkeys::keys(1).1 };
+        // `LeaveBook::ask_floor` stamps the rejoin past the kick; the wall clock is past both.
+        let rejoin = crate::crdt::operations::JoinAsk::sign_rejoin("srv", 21, Some(&key), Some(&kick), 22, &kp).unwrap();
+        assert!(rejoin.follows.is_none(), "a rejoin with no clock lead named the kick (ask3)");
+        assert!(rejoin.reads_as_0140("srv", &joiner), "a 0.14.x replica cannot read the rejoin's ask");
+        let events = |ask: i64| vec![admit(10, 5), MemberEvent::Remove { at: kick.clone() }, admit(30, ask)];
+        assert_eq!(spans_0140(&events(rejoin.at)), 2, "a 0.14.x replica does not count the rejoin");
+        assert_eq!(derive(&events(rejoin.at)).len(), 2, "this build does not count the rejoin");
+
+        let spare = crate::crdt::operations::JoinAsk::sign_rejoin("srv", 15, Some(&key), None, 15, &kp).unwrap();
+        assert!(spare.reads_as_0140("srv", &joiner), "precondition: the 0.14.0 ask2");
+        for ask in [spare.at, 20] {
+            assert_eq!(spans_0140(&events(ask)), 2, "precondition: 0.14.x counts an ask made before the kick");
+            assert_eq!(derive(&events(ask)).len(), 2, "ask {ask}: this build folds a pre-kick ask unlike 0.14.x");
+        }
+        let after_leave = vec![admit(10, 5), MemberEvent::Leave { at: t(20) }, admit(30, 15)];
+        assert_eq!((derive(&after_leave).len(), spans_0140(&after_leave)), (1, 1), "a leave still sets the floor in both");
+    }
+
+    /// Spans a record already holds (persisted before 0.14, or a legacy base) fold back as
+    /// they were, even one opened on an ask older than the end before it; a new admission
+    /// on top of them is judged by today's rule.
+    #[test]
+    #[ignore = "fold floor on a removal ships with the first release that drops 0.14.x interop (a15-kick option A)"]
+    fn a_held_span_opened_before_its_kick_folds_back_unchanged() {
+        let spans = vec![
+            MemberSpan { from_ms: 10, until_ms: 50, asked_at: 5, from_hlc: Some(t(10)), admitted: vec![("b".into(), t(10))], until_hlc: Some(t(50)) },
+            MemberSpan { from_ms: 60, until_ms: 70, asked_at: 40, from_hlc: Some(t(60)), admitted: vec![("b".into(), t(60))], until_hlc: Some(t(70)) },
+        ];
+        let ev = from_spans(&spans);
+        assert_eq!(derive(&ev), spans);
+        assert_eq!(admission(&ev, &admit(80, 45)), Admission::Ignored, "a spare from before the last kick reopened it");
+        assert_eq!(admission(&ev, &admit(80, 71)), Admission::Opens);
     }
 }

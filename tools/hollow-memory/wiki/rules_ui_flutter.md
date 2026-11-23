@@ -159,6 +159,11 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   bottom-pinned, instant post-frame `jumpTo(0,0)` ONLY, scrolled-up reading FREEZES the
   display, `findChildIndexCallback` mandatory (CI-guarded). Extend the shared module,
   never copy it. `feedback_reverse_chat_lists`.
+- A second section in a chat list (the channel peek, T5) composes through a PURE filter
+  (`withPeekedRows` / `peekDisplayRows`), never `_displayMessages`' own side effects (its
+  freeze cut and `_albums`); anything added or cut at the near end of the list re-anchors
+  the row on screen before the frame (`ChannelPager.holdPlace` / `_restore`), and its rows
+  count as seen in `unreadDividerIndex` or the "New" line lands on them.
 - Never wrap `SelectionArea` AROUND a scrolling message list: under `UiScale` the
   selection delegate mis-locates the drag edge, so clicks jump the viewport and
   autoscroll never stops (#35). Scope to ROWS via `selectionMustBeScopedToRows()`.
@@ -183,9 +188,14 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   (pointer moved from CLAUDE.md).
 - A surface that would say "offline" reads `linkDownProvider`: a relay refusal reads "Refused
   by this relay" and opens the refusal dialog, never "offline" (874767c6).
-- A chat empty state claims where a channel starts only after both the cleared and the
-  begins-later reads answered: "Older messages were cleared from this device.", "Older
-  messages aren't on this device yet.", else "This is the beginning of the channel." (AR-39).
+- A chat empty state claims where a channel starts only after the coverage read answered
+  (`channelHistoryCoverageProvider`): "Older messages were cleared from this device.", "Older
+  messages aren't on this device yet.", no line for a window or a reason this build does not
+  know, else "This is the beginning of the channel." (AR-39). The Archive's viewers and export
+  dialog read the same coverage (one `HistoryNoticeRow`; this device's copy never says older
+  messages are absent, since older rows can be listed under it); an imported archive's
+  statement is always worded as the archive's claim, never this device's knowledge
+  (`archive_history_banner.dart`).
 - Desktop's channel-topic subscribe listener microtask-defers past the server-switch
   selection batch (the channel is written BEFORE the server); subscribes ALWAYS go through
   `subscribeChannelTopics()`. Moved from CLAUDE.md (`feedback_channel_topic_subscriptions`).

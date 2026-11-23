@@ -69,20 +69,24 @@ fn make_auth_message(nonce: &str) -> String {
         .unwrap()
         .as_secs();
 
-    // `auth_v2_message` (relay-uws/src/auth_frame.h): a full socket, no license key.
-    let sign_payload = format!("hollow-ws-auth2\n{RELAY_DOMAIN}\n{nonce}\n{peer_id}\n{timestamp}\nfull\n");
+    // `auth_v3_message` (relay-uws/src/auth_frame.h): a full socket asking for a new
+    // session, no license key, as every app since 0.12.1 logs in (a full login without a
+    // session is refused as an older app's, relay old_clients.h).
+    let sign_payload = format!("hollow-ws-auth3\n{RELAY_DOMAIN}\n{nonce}\n{peer_id}\n{timestamp}\nfull\n\nnew\n0");
     let signature = signing_key.sign(sign_payload.as_bytes());
     let sig_b64 = base64::engine::general_purpose::STANDARD.encode(signature.to_bytes());
 
     json!({
         "type": "auth",
-        "v": 2,
+        "v": 3,
         "peer_id": peer_id,
         "public_key": pub_b64,
         "timestamp": timestamp,
         "signature": sig_b64,
         "nonce": nonce,
-        "domain": RELAY_DOMAIN
+        "domain": RELAY_DOMAIN,
+        "session": "new",
+        "in_h": 0
     })
     .to_string()
 }

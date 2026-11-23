@@ -109,6 +109,7 @@ static snapshot::Data sample() {
     a.frames.push_back({7, 3, 0, true, 0, 0, "", 0});
     a.frames.push_back({8, 0, 1, true, 117, 1, "dmroom", 61});
     a.frames.push_back({9, 0, 2, false, 118, 0, "", 62});
+    a.presence_v = 2;
     d.sessions.push_back(a);
     snapshot::SessionRec b;
     b.sid = "ffeeddccbbaa99887766554433221100";
@@ -116,6 +117,7 @@ static snapshot::Data sample() {
     b.sent = 2;
     b.acked = 1;
     b.frames.push_back({2, 0, 0, true, 116, 0, "", 51});
+    b.presence_v = 1;
     d.sessions.push_back(b);
     snapshot::SessionRec c;
     c.sid = "0123456789abcdef0123456789abcdef";
@@ -369,7 +371,7 @@ static bool same(const snapshot::Data& a, const snapshot::Data& b) {
         if (x.sid != y.sid || x.peer_id != y.peer_id || x.share != y.share || x.inactive != y.inactive ||
             x.in_h != y.in_h || x.rooms != y.rooms || x.subscriptions != y.subscriptions ||
             x.has_nickname != y.has_nickname || x.has_link_code != y.has_link_code || x.sent != y.sent ||
-            x.acked != y.acked || x.frames.size() != y.frames.size()) {
+            x.acked != y.acked || x.frames.size() != y.frames.size() || x.presence_v != y.presence_v) {
             return false;
         }
         const auto& n = x.nickname;
@@ -395,9 +397,18 @@ static bool same(const snapshot::Data& a, const snapshot::Data& b) {
     return true;
 }
 
-// The bytes of the v12 denylist section, the last before the end tag.
+// The bytes of the v13 presence section, the last before the end tag.
+static size_t presence_bytes(const snapshot::Data& d) { return 4 + d.sessions.size(); }
+
+// `d` without what v13 added, as a v12 build held it.
+static snapshot::Data without_presence(snapshot::Data d) {
+    for (auto& s : d.sessions) s.presence_v = 0;
+    return d;
+}
+
+// The bytes of the v12 denylist section and the v13 presence section after it.
 static size_t deny_bytes(const snapshot::Data& d) {
-    size_t n = 4;
+    size_t n = 4 + presence_bytes(d);
     for (const auto* list : {&d.deny_servers, &d.deny_identities, &d.deny_networks}) {
         n += 4;
         for (const auto& e : *list) n += 4 + e.size();
@@ -411,6 +422,7 @@ static size_t deny_bytes(const snapshot::Data& d) {
 
 // `d` without what v12 added, as a v11 build held it.
 static snapshot::Data without_deny(snapshot::Data d) {
+    d = without_presence(std::move(d));
     d.deny_servers.clear();
     d.deny_identities.clear();
     d.deny_networks.clear();
@@ -585,6 +597,27 @@ int main() {
         check("a frame keeps its kind, room, binary flag and share",
               out.sessions[0].frames[2].kind == 1 && out.sessions[0].frames[2].room == "dmroom" &&
                   !out.sessions[0].frames[3].binary && out.sessions[0].frames[3].share == 118);
+        check("each session keeps the presence version its socket fixed",
+              out.sessions[0].presence_v == 2 && out.sessions[1].presence_v == 1 && out.sessions[2].presence_v == 0);
+    }
+
+    // The relay that refuses apps before 0.14 takes back what the v12 build running before
+    // it handed over: the same bytes, less the presence versions, under version 12. Its
+    // sessions come back with none, so such a relay resumes none of them (old_clients.h).
+    {
+        snapshot::Data in = sample();
+        std::string bytes = snapshot::encode(in);
+        std::string v12 = bytes.substr(0, bytes.size() - 4 - presence_bytes(in)) + bytes.substr(bytes.size() - 4);
+        v12[4] = 12;
+        snapshot::Data out;
+        check("a v12 snapshot decodes under this reader", snapshot::decode(v12, out));
+        check("and its sessions carry no presence version", out.sessions.size() == 3 &&
+                                                               same(without_presence(in), out));
+        std::string short_count = bytes;
+        short_count[bytes.size() - 4 - presence_bytes(in)] = 2;
+        check("a presence count other than the records' is refused", !snapshot::decode(short_count, out));
+        std::string cut = bytes.substr(0, bytes.size() - 5) + bytes.substr(bytes.size() - 4);
+        check("a presence section cut short is refused", !snapshot::decode(cut, out));
     }
 
     // The relay that holds sessions takes back what the v8 build running before it
@@ -693,7 +726,8 @@ int main() {
         auto drops_first_alone = [&](const std::string& bytes) {
             snapshot::Data out;
             return snapshot::decode(bytes, out) && out.sessions_dropped == 1 && out.sessions.size() == 2 &&
-                   out.sessions[0].peer_id == "12D3KooWTargetTwo" && out.dm_frames() == 4 && out.kills.size() == 2;
+                   out.sessions[0].peer_id == "12D3KooWTargetTwo" && out.dm_frames() == 4 && out.kills.size() == 2 &&
+                   out.sessions[0].presence_v == 1 && out.sessions[1].presence_v == 0;
         };
         check("the record sits in the snapshot once", at != std::string::npos && at >= 4 &&
                                                           good.find(rec, at + 1) == std::string::npos);
@@ -897,7 +931,11 @@ int main() {
         snapshot::Data out;
         check("the v12 fixture decodes under this reader", snapshot::decode(v12, out));
         check("with its denylist and learned device", out.has_deny && same(v12_sample(), out));
-        check("and this build writes it byte for byte", snapshot::encode(v12_sample()) == std::string(v12));
+        // Written now as v13: its version byte and an empty presence section differ.
+        std::string as_v13(v12);
+        as_v13[4] = 13;
+        as_v13.insert(as_v13.size() - 4, std::string(4, '\0'));
+        check("and this build writes it byte for byte, as v13", snapshot::encode(v12_sample()) == as_v13);
     }
 
     // The reserved push-pref entries (push_pref.h) ride the push prefs record as servers

@@ -276,8 +276,8 @@ static void test_dead_links() {
     check("the same link while it counts", join_lock::relay_put(server, stored, {by_mod}, crypto, both).has_value());
     std::vector<LockLink> old{base_link(server, 1, owner, nonce, 1, c1), next_link(server, first, c1, 2, c2)};
     check("a 0.13 base is no base here", !join_lock::relay_put(server, {}, old, crypto, both));
-    check("but a 0.13 link extends a 0.13 one",
-          join_lock::relay_put(server, old, {next_link(server, old[1], c2, 3, c3)}, crypto, nobody).has_value());
+    check("nor does a 0.13 link extend a 0.13 one (HOL-SEC-210)",
+          !join_lock::relay_put(server, old, {next_link(server, old[1], c2, 3, c3)}, crypto, both));
 
     LockLink dark = next_link(server, second, c2, 3, c3, &mod, &md);
     LockLink darker = next_link(server, dark, c3, 4, c4, &mod, &md);
@@ -306,6 +306,38 @@ static void test_dead_links() {
     auto republished = join_lock::relay_put(server, {}, {first, second, dark}, crypto, both);
     check("an honest republish keeps the thief's link its own",
           republished && join_lock::relay_put(server, *republished, {fork}, crypto, mod_removed).has_value());
+}
+
+// HOL-SEC-210: a chain the relay holds from before device proofs (0.13) takes no new link
+// without one, so an old change key alone, a removed device's among them, moves nothing.
+// The held links are still read: the chain republishes and compacts as before.
+static void a_link_without_a_proof_never_extends_a_held_chain() {
+    printf("a link without a proof never extends a held chain\n");
+    Key owner(1), od(21), mod(6), md(22), c1(11), c2(12), c3(13), c4(14);
+    const LockCounted both = counting({{&owner, &od}, {&mod, &md}});
+    std::string nonce = "aa";
+    std::string server = genesis_server_id(derive_peer_id(owner.text), nonce);
+    LockLink b = base_link(server, 1, owner, nonce, 1, c1);
+    LockLink l2 = next_link(server, b, c1, 2, c2);
+    LockLink l3 = next_link(server, l2, c2, 3, c3);
+    const std::vector<LockLink> held{b, l2, l3};
+    LockLink bare = next_link(server, l3, c3, 4, c4);
+    check("a link without a proof does not extend it", !join_lock::relay_put(server, held, {bare}, crypto, both));
+    check("nor as the end of the whole chain", !join_lock::relay_put(server, held, {b, l2, l3, bare}, crypto, both));
+    check("nor two of them past an older lock",
+          !join_lock::relay_put(server, {b, l2}, {l3, bare}, crypto, both) &&
+              !join_lock::relay_put(server, {b, l2}, {b, l2, l3, bare}, crypto, both));
+    LockLink proved = next_link(server, l3, c3, 4, c4, &mod, &md);
+    auto moved = join_lock::relay_put(server, held, {proved}, crypto, both);
+    check("a counted device's link extends it", moved && moved->size() == 4 && moved->back() == proved);
+    auto whole = join_lock::relay_put(server, held, {b, l2, l3, proved}, crypto, both);
+    check("and ends the whole chain", whole && whole->back() == proved);
+    auto same = join_lock::relay_put(server, held, held, crypto, both);
+    check("the held chain is still read: putting it back keeps it", same && *same == held);
+    auto shorter = join_lock::relay_put(server, held, {base_link(server, 3, owner, nonce, 3, c3, &od)}, crypto, both);
+    check("and a counted owner device compacts it", shorter && shorter->size() == 1);
+    check("a removed device's proved link moves nothing either",
+          !join_lock::relay_put(server, held, {proved}, crypto, counting({{&owner, &od}})));
 }
 
 // Only the owner, or the identity whose removed device made every link it replaces,
@@ -468,6 +500,7 @@ int main() {
     test_reset_step();
     test_dead_links();
     test_dead_link_identity();
+    a_link_without_a_proof_never_extends_a_held_chain();
     test_legacy_records();
     test_budget();
     test_shapes();

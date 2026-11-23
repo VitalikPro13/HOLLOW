@@ -291,8 +291,17 @@ pub(crate) fn item_card_proof<'a>(sid: &str, cid: &str, item: &'a super::types::
 
 /// [`item_deletion_proof`] for one of the item's reactions.
 pub(crate) fn item_reaction_proof<'a>(sid: &str, cid: &str, mid: &str, r: &'a super::types::SyncReactionItem) -> Option<&'a DevProof> {
+    item_react_proof(sid, cid, mid, r, true)
+}
+
+/// [`item_deletion_proof`] for one of the item's reaction removals (`unreacts`).
+pub(crate) fn item_unreact_proof<'a>(sid: &str, cid: &str, mid: &str, r: &'a super::types::SyncReactionItem) -> Option<&'a DevProof> {
+    item_react_proof(sid, cid, mid, r, false)
+}
+
+fn item_react_proof<'a>(sid: &str, cid: &str, mid: &str, r: &'a super::types::SyncReactionItem, add: bool) -> Option<&'a DevProof> {
     let dev = r.dev.as_deref()?;
-    change_proven(Some(dev), &Change { sid, cid, signer: &r.p, mid, at: r.ts, kind: ChangeKind::React { emoji: &r.e, add: true } })?;
+    change_proven(Some(dev), &Change { sid, cid, signer: &r.p, mid, at: r.ts, kind: ChangeKind::React { emoji: &r.e, add } })?;
     Some(dev)
 }
 
@@ -311,17 +320,24 @@ pub(crate) fn item_file_proof<'a>(sid: &str, cid: &str, item: &'a super::types::
 /// takes that change too; a refused change is stripped, never the post with it.
 /// Item dates stand for the post's: an item naming a post we hold with another date
 /// never lands (`sync_handler::ingest_synced_channel_item_judged`).
-pub(crate) fn filter_page(state: Option<&ServerState>, sid: &str, cid: &str, items: &mut Vec<super::types::SyncMessageItem>, via: &str) {
-    let Some(state) = state else { return };
+/// Returns whether it dropped an item or stripped a change (the landing is then not
+/// quiet, so no check record stamps on it).
+pub(crate) fn filter_page(state: Option<&ServerState>, sid: &str, cid: &str, items: &mut Vec<super::types::SyncMessageItem>, via: &str) -> bool {
+    let Some(state) = state else { return false };
     let gate = state.post_gate();
+    let before = items.len();
     items.retain(|i| !item_refused(&gate, sid, cid, i, via));
+    let mut touched = items.len() != before;
     for item in items.iter_mut() {
-        strip_refused_changes(&gate, sid, cid, item, via);
+        touched |= strip_refused_changes(&gate, sid, cid, item, via);
     }
+    touched
 }
 
-fn strip_refused_changes(gate: &PostGate, sid: &str, cid: &str, item: &mut super::types::SyncMessageItem, via: &str) {
-    let Some(mid) = item.mid.clone() else { return };
+/// Returns whether it stripped anything.
+fn strip_refused_changes(gate: &PostGate, sid: &str, cid: &str, item: &mut super::types::SyncMessageItem, via: &str) -> bool {
+    let Some(mid) = item.mid.clone() else { return false };
+    let shape = (item.hidden_at, item.lp.is_some(), item.reactions.len(), item.unreacts.len(), item.file_meta.is_some());
     let post_ts = item.ts;
     if let Some(at) = item.hidden_at {
         let c = Change { sid, cid, signer: &item.s, mid: &mid, at, kind: ChangeKind::Delete };
@@ -344,6 +360,11 @@ fn strip_refused_changes(gate: &PostGate, sid: &str, cid: &str, item: &mut super
         let c = Change { sid, cid, signer: &r.p, mid: &mid, at: r.ts, kind: ChangeKind::React { emoji: &r.e, add: true } };
         !change_refused_in(gate, &c, post_ts, r.dev.as_deref(), via)
     });
+    // A removal is the reactor's change too: past a cut only a counted device's counts.
+    item.unreacts.retain(|r| {
+        let c = Change { sid, cid, signer: &r.p, mid: &mid, at: r.ts, kind: ChangeKind::React { emoji: &r.e, add: false } };
+        !change_refused_in(gate, &c, post_ts, r.dev.as_deref(), via)
+    });
     if let Some(fm) = item.file_meta.as_ref() {
         let digest = sync_meta_digest(fm);
         let c = Change { sid, cid, signer: &item.s, mid: &mid, at: post_ts, kind: ChangeKind::FileMeta { digest: &digest } };
@@ -351,6 +372,7 @@ fn strip_refused_changes(gate: &PostGate, sid: &str, cid: &str, item: &mut super
             item.file_meta = None;
         }
     }
+    shape != (item.hidden_at, item.lp.is_some(), item.reactions.len(), item.unreacts.len(), item.file_meta.is_some())
 }
 
 #[cfg(test)]
@@ -410,7 +432,7 @@ mod tests {
             assert_eq!(window(t), None, "precondition: device {t} proved nothing");
         }
 
-        store.hide_channel_message("p1", 5_000, Some("sig"), Some("pk")).unwrap();
+        store.hide_channel_message("p1", 5_000, Some("sig"), Some("pk"), crate::storage::messages::StampLimit::stored_now()).unwrap();
         store.set_deletion_dev("p1", &dev(22)).unwrap();
         assert_eq!(window(22), Some(5_000), "a deletion counts at its own date");
 
@@ -419,7 +441,7 @@ mod tests {
         assert_eq!(window(23), Some(6_000), "a card counts at its own date");
 
         row("srv", &other, "p3", 3_000);
-        assert_eq!(store.add_reaction("p3", "+1", &master, 7_000, Some("sig"), Some("pk")), Ok(true));
+        assert_eq!(store.add_reaction("p3", "+1", &master, 7_000, Some("sig"), Some("pk"), crate::storage::messages::StampLimit::stored_now()).map(|o| o.landed()), Ok(true));
         store.set_reaction_dev("p3", "+1", &master, 7_000, &dev(24)).unwrap();
         assert_eq!(window(24), Some(7_000), "a reaction on another member's post counts for the reactor");
 
@@ -432,14 +454,14 @@ mod tests {
 
         // Another server, another identity's change, a lookalike id: none counts.
         row("other-srv", &master, "q1", 9_000);
-        store.hide_channel_message("q1", 9_500, Some("sig"), Some("pk")).unwrap();
+        store.hide_channel_message("q1", 9_500, Some("sig"), Some("pk"), crate::storage::messages::StampLimit::stored_now()).unwrap();
         store.set_deletion_dev("q1", &dev(22)).unwrap();
         row("srv", &other, "q2", 9_000);
-        store.hide_channel_message("q2", 9_600, Some("sig"), Some("pk")).unwrap();
+        store.hide_channel_message("q2", 9_600, Some("sig"), Some("pk"), crate::storage::messages::StampLimit::stored_now()).unwrap();
         store.set_deletion_dev("q2", &dev(22)).unwrap();
         row("srv", &master, "q3", 9_000);
         store.set_channel_card_proof("q3", Some(&CardProof { device: format!("{}x", keys(23).1), sig: "s".into(), at: 9_700 })).unwrap();
-        assert_eq!(store.add_reaction("p2", "+1", &other, 9_800, Some("sig"), Some("pk")), Ok(true));
+        assert_eq!(store.add_reaction("p2", "+1", &other, 9_800, Some("sig"), Some("pk"), crate::storage::messages::StampLimit::stored_now()).map(|o| o.landed()), Ok(true));
         store.set_reaction_dev("p2", "+1", &other, 9_800, &dev(24)).unwrap();
         assert_eq!((window(22), window(23), window(24)), (Some(5_000), Some(6_000), Some(7_000)), "only this server's, this identity's, this exact device's changes count");
         [21, 22, 23, 24, 26].iter().map(|t| window(*t)).collect()
@@ -620,7 +642,7 @@ mod tests {
             let (sig, spk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, at, &x, words);
             let v = Version { sid: "srv", cid: "ch", sender: &master, ts: 1_000, edited_at: Some(at), text: words, x: &x };
             let dev = by.and_then(|t| sign(&keys(t).0, &v)).map(|d| Box::new(DevProof { device: claim.map_or(d.device.clone(), |c| keys(c).1), sig: d.sig }));
-            handle_envelope_edit_message(&tx, &master_kp, Some(state), &master, "p".into(), words.into(), at, sig, spk, Some("srv".into()), Some("ch".into()), dev, &path, &pass).await;
+            handle_envelope_edit_message(&tx, &master_kp, Some(state), &master, "p".into(), words.into(), at, sig, spk, Some("srv".into()), Some("ch".into()), dev, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
         };
         edit(&cut_state(false), 2_000, "forged", Some(22), Some(21)).await;
         assert_eq!(text().as_deref(), Some("forged"), "before the cut nothing is judged");
@@ -677,7 +699,7 @@ mod tests {
 
         // Live: an edit with no device proof dated before the cut is judged at the post's date.
         let (esig, epk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 6_000, &x, "live words");
-        super::super::message_ops::handle_envelope_edit_message(&tx, &master_kp, Some(&state), &master, "p".into(), "live words".into(), 6_000, esig, epk, Some("srv".into()), Some("ch".into()), None, &path, &pass).await;
+        super::super::message_ops::handle_envelope_edit_message(&tx, &master_kp, Some(&state), &master, "p".into(), "live words".into(), 6_000, esig, epk, Some("srv".into()), Some("ch".into()), None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
         assert_eq!(text().as_deref(), Some("hello"), "precondition: the live arm refuses it");
 
         // Backfill: the same kind of edit, its item claiming a post date before the cut.
@@ -766,6 +788,26 @@ mod tests {
         assert_eq!(judged(&cut_state(true), 21), (true, true, vec!["r1".to_string()], true, None), "a counted device's changes; a proof of another kind proves nothing");
         assert_eq!(judged(&cut_state(false), 22).2.len(), 3, "before the cut nothing is judged");
         assert!(payload_domains_differ(), "each kind signs under its own domain");
+    }
+
+    /// A synced removal is the reactor's change: past the cut only a counted device's
+    /// proof keeps it on the page, under the removal's own domain (M22).
+    #[test]
+    fn a_synced_removal_past_the_cut_needs_a_counted_device() {
+        let master = keys(20).1;
+        let unreact = |tag: u8, e: &str, add: bool| super::super::types::SyncReactionItem {
+            e: e.into(), p: master.clone(), ts: 9, sig: None, pk: None,
+            dev: sign_change(&keys(tag).0, &Change { sid: "srv", cid: "ch", signer: &master, mid: "a", at: 9, kind: ChangeKind::React { emoji: e, add } }),
+        };
+        let judged = |state: &ServerState| {
+            let mut it = item("a", Some(21));
+            it.unreacts = vec![unreact(22, "u1", false), unreact(21, "u2", false), unreact(21, "u3", true)];
+            let mut p = vec![it];
+            let touched = filter_page(Some(state), "srv", "ch", &mut p, "test");
+            (touched, p.pop().expect("the post stays").unreacts.iter().map(|r| r.e.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(judged(&cut_state(true)), (true, vec!["u2".to_string()]), "a removed device's removal, or an add's proof, kept a removal");
+        assert_eq!(judged(&cut_state(false)), (false, vec!["u1".to_string(), "u2".to_string(), "u3".to_string()]), "before the cut nothing is judged");
     }
 
     fn payload_domains_differ() -> bool {
@@ -882,7 +924,7 @@ mod tests {
         let x = SignedExtras { mid: Some("edited"), reply_to: None, file_id: None, order_us: Some(1_000_000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, spk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 1_000, &x, "hi");
         open().insert_channel_message("srv", "ch", &master, "hi", false, 1_000, sig.as_deref(), spk.as_deref(), Some("edited"), None, None, Some(1_000_000), None, crate::storage::messages::RowV4::NONE).unwrap();
-        open().edit_channel_message("edited", "changed", 2_000, None, None, None).unwrap();
+        open().edit_channel_message("edited", "changed", 2_000, None, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap();
         let mut it: super::super::types::SyncMessageItem =
             serde_json::from_value(serde_json::json!({ "s": master, "t": "hi", "ts": 1_000, "mid": "edited", "order_us": 1_000_000, "sig": sig, "pk": spk })).unwrap();
         it.dev = sign(&keys(21).0, &Version { sid: "srv", cid: "ch", sender: &master, ts: 1_000, edited_at: None, text: "hi", x: &x });

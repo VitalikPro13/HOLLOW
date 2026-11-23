@@ -19,6 +19,13 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   before `ZipArchive::new` (HOL-SEC-205). A shards bundle names no sender: manifests only
   fill where none is held, shards land only through the vault's shard-write checks
   (HOL-SEC-206). Wiki `security_write_gates` §73.
+- A history window or retention prune (T4, 0.15) takes a pruned channel row's files the way a
+  clear does and nothing else: `CLEAR_BATCH_DELETE` drops the `files`/`file_chunks` rows of
+  `context_type = 'channel'`, names them in `channel_cleared_files`, and
+  `api::storage::unlink_cleared_files` removes only our own download directly inside
+  `files/` (through `at_rest::remove`) before the names are forgotten. vault_cache/, shards
+  and anything held for other members are never touched; a DM sharing the id keeps its
+  evidence. Wiki `security_write_gates` §82.
 
 ## Packs, support credentials, shop codes (moved from CLAUDE.md, 0.14)
 
@@ -35,7 +42,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 
 ## Storage nodes, client side (0.16, tracks S3, S4)
 
-Gates and tests: `security_write_gates.md` section 82 (the node itself: section 81; the HTTP client: section 83). Traps:
+Gates and tests: `security_write_gates.md` section 87 (the node itself: section 86; the HTTP client: section 88). Traps:
 - Anything naming a node endpoint (an offer, a NodeBook page, an own node setting) goes only to devices `Roster::authority()` counts (`node_offer::endpoint_audience`), never by the DM fan-out's or `devices_for`'s list alone: those hold devices that only waited seven days.
 - The node's clock comes only from a `/status` signed over OUR challenge (`storage_nodes::fresh_status`); `Hbp-Time` and pass times are node time, so a skewed phone still writes. Passes live in RAM, one per device and node, minted again under 7 days left.
 - Request bytes are signed in ONE place, `storage_nodes::signed_headers`, over `hbp_auth::req_bytes` (S2's file, copied unchanged; never edit it here).
@@ -51,7 +58,7 @@ Gates and tests: `security_write_gates.md` section 82 (the node itself: section 
 
 ## Storage node blobs (0.16, track S5)
 
-Gates and tests: `security_write_gates.md` section 84. Traps:
+Gates and tests: `security_write_gates.md` section 89. Traps:
 - A blob ref is a claim: it is used only through `blob_ref::bound_blob` (pin recomputed against the author's own v4 row at every read). Never read `files.blob_json` anywhere else and never add it to FILE_COLS or StoredFile (source guard).
 - A bad ref is STRIPPED (`blob_ref::lenient`, `ingest_*`), never a refusal of its header, card or item; any new carrier of a `blob` slot uses `deserialize_with = "blob_ref::lenient"`.
 - The supply rule and the serve rule are the same rule: a holder serves a ref only to devices that would accept it from that holder (`serve_for`); keep them in step.
@@ -63,7 +70,7 @@ Gates and tests: `security_write_gates.md` section 84. Traps:
 
 ## Storage node fills (0.16, track S6)
 
-Gates and tests: `security_write_gates.md` section 85. Traps:
+Gates and tests: `security_write_gates.md` section 90. Traps:
 - A fill reads its ref only through `bound_blob` (source guard `s6_only_bound_blob_feeds_a_fill`) and re-judges ref, node and block before every window and at completion.
 - A node can never strip a ref: only a Ref fault or bytes whose hash differs from the committed one do. A gate refusal of bytes that hash right is OUR slip (`Local`).
 - The partial's name is bound to (file id, blob key); never reopen a partial for another ref (GCM nonce reuse). The path route refuses only partials and transfer temps by their exact prefixes (`at_rest_server::in_flight_name`); a dot-named user file plays, so never refuse dot-files wholesale (HOL-SEC-254). Only the `~fill/` stream serves a partial.

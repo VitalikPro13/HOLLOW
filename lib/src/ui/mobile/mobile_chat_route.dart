@@ -26,6 +26,7 @@ import 'package:hollow/src/core/moderation_format.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart';
 import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
+import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/relay_domain_provider.dart';
@@ -35,6 +36,7 @@ import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/ui/chat/channel_paging.dart';
+import 'package:hollow/src/ui/chat/channel_peek_section.dart';
 import 'package:hollow/src/ui/chat/relay_denied_notice.dart';
 import 'package:hollow/src/ui/dialogs/report_user_dialog.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
@@ -103,6 +105,7 @@ import 'package:hollow/src/ui/mobile/mobile_profile_sheet.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/providers/pinned_provider.dart';
+import 'package:hollow/src/core/providers/sync_progress_provider.dart';
 import 'package:hollow/src/core/providers/system_notification_provider.dart';
 import 'package:hollow/src/core/services/push_notification_service.dart';
 import 'package:hollow/src/ui/shell/clock_skew_banner.dart';
@@ -296,6 +299,13 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
         scroll: _scrollController,
         positions: _positionsListener,
         alive: () => mounted && !_routeDeactivated,
+        peek: PeekHooks(
+          rows: () => _peek?.rows ?? const [],
+          detached: () => _peek?.detached ?? false,
+          older: () => ref.read(channelPeekProvider.notifier).loadOlder(widget.serverId!, widget.channelId!),
+          newer: () => ref.read(channelPeekProvider.notifier).loadNewer(widget.serverId!, widget.channelId!),
+          trim: (start, end) => ref.read(channelPeekProvider.notifier).trim(widget.serverId!, widget.channelId!, start, end),
+        ),
       );
     }
     // Clear the accumulated push lines and the OS banner, group summary
@@ -458,10 +468,21 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
           .where((m) => !blocked.contains(identityOf(m.senderId)))
           .toList();
       _channelAlbums = collapseChannelAlbums(shown, identityOf: identityOf);
-      return _channelAlbums.display as List<T>;
+      // T5: the peeked rows above the saved ones (their freeze cut and albums untouched).
+      return withPeekedRows(
+        ref,
+        serverId: widget.serverId!,
+        channelId: widget.channelId!,
+        savedDisplay: _channelAlbums.display,
+        savedRaw: messages as List<ChannelChatMessage>,
+        savedAtTop: _window.olderDone || messages.isEmpty,
+      ) as List<T>;
     }
     return visible;
   }
+
+  /// This channel's peek past what the device keeps (T5), if any.
+  ChannelPeek? get _peek => widget.isDm ? null : ref.read(channelPeekProvider)[_channelKey];
 
   int _conversationLength() => widget.isDm
       ? (ref.read(chatProvider)[widget.peerId!]?.length ?? 0)
@@ -2077,7 +2098,15 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   Widget _buildSyncIndicator(HollowTheme hollow) {
     final status = ref.watch(serverSyncStatusProvider(widget.serverId!));
+    final older = ref
+            .watch(syncProgressProvider)[widget.serverId!]
+            ?.olderChannels
+            .contains(widget.channelId) ??
+        false;
     switch (status) {
+      case _ when older &&
+          status != ServerSyncStatus.failed &&
+          status != ServerSyncStatus.retrying:
       case ServerSyncStatus.syncing:
       case ServerSyncStatus.retrying:
         final isRetrying = status == ServerSyncStatus.retrying;
@@ -2093,7 +2122,11 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
               HollowSpinner(color: isRetrying ? hollow.warning : null),
               const SizedBox(width: HollowSpacing.sm),
               Text(
-                isRetrying ? 'Retrying sync...' : 'Syncing...',
+                isRetrying
+                    ? 'Retrying sync...'
+                    : older
+                        ? 'Loading older messages'
+                        : 'Syncing...',
                 style: HollowTypography.caption.copyWith(
                   color: isRetrying ? hollow.warning : hollow.textSecondary,
                 ),
@@ -2171,11 +2204,13 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
     final visit = ref.watch(unreadMarkerProvider)[markerKey];
     final seen = visit?.from;
+    // A peeked row is never unread (T5).
+    final peekIds = _peek?.ids ?? const <String>{};
     final unreadIndex = unreadDividerIndex(
       count: messages.length,
       entrySeenId: seen == null ? null : _albumAnchors[seen] ?? seen,
       messageIdAt: (i) => messageIdOf(messages[i]),
-      isMineAt: (i) => isMine(messages[i]),
+      isMineAt: (i) => isMine(messages[i]) || peekIds.contains(messageIdOf(messages[i])),
       isLiveAt: (i) => visit?.live.contains(messageIdOf(messages[i])) ?? false,
     );
 
@@ -2509,8 +2544,19 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
         ref.watch(channelChatProvider.select((m) => m[_channelKey])) ?? [];
     // Re-runs the blocked-author filter the moment a block lands.
     ref.watch(blockedUsersProvider);
+    ref.watch(channelPeekProvider.select((m) => m[_channelKey]));
     final messages = _displayMessages(allMessages);
     _pager?.shown = messages;
+    // Peeked rows put below the screen keep the row on screen in place; a page that
+    // grew the list looks again.
+    ref.listen<ChannelPeek?>(channelPeekProvider.select((m) => m[_channelKey]), (prev, next) {
+      _pager?.holdPlace();
+      if (prev?.rows.length != next?.rows.length || prev?.nudge != next?.nudge) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && !_routeDeactivated) _pager?.onPositions();
+        });
+      }
+    });
 
     ref.listen(channelChatProvider, _onChannelMessagesChanged);
     ref.listen<ChannelWindow?>(
@@ -2578,6 +2624,9 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     final msg = messages[index];
     final prev = index > 0 ? messages[index - 1] : null;
     final profiles = ref.watch(profileProvider);
+    final peek = _peek;
+    final peekIds = peek?.ids ?? const <String>{};
+    final peeked = peekIds.contains(msg.messageId);
 
     // Grouping collapses each sender to its MASTER, or a person writing from two
     // devices reads as two people under a raw device id.
@@ -2642,7 +2691,17 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     );
 
     final bubble = LongPressMessage(
-      onLongPress: () => _showChannelActions(msg, senderName, localPeerId),
+      // A peeked row is read-only: copy its text, nothing else.
+      onLongPress: peeked
+          ? () => showMobileMessageActions(
+                context: context,
+                messageText: msg.text,
+                senderName: senderName,
+                timestamp: _formatTime(msg.timestamp),
+                isMe: false,
+                onCopy: _copyActionFor(msg.text),
+              )
+          : () => _showChannelActions(msg, senderName, localPeerId),
       child: ChannelMessageBubble(
         message: msg,
         serverId: widget.serverId!,
@@ -2658,7 +2717,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
         onReplyTap: msg.replyToMid == null
             ? null
             : () => _jumpToMessageId(msg.replyToMid!),
-        onToggleReaction: msg.messageId != null
+        onToggleReaction: !peeked && msg.messageId != null
             ? (emoji) => _toggleChannelReaction(msg, emoji)
             : null,
         tileWithPrev: tiling.prev,
@@ -2666,13 +2725,24 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       ),
     );
 
-    return dateSeparatedChatRow(
+    final row = dateSeparatedChatRow(
       rowKey: msg.messageId ?? index,
       timestamp: msg.timestamp,
       prevTimestamp: prev?.timestamp,
       showHeader: showHeader,
       unreadDivider: index == unreadIndex,
       child: bubble,
+    );
+    return peekRow(
+      context,
+      serverId: widget.serverId!,
+      peek: peek,
+      peekIds: peekIds,
+      messages: messages,
+      index: index,
+      row: row,
+      onOlderAgain: () => ref.read(channelPeekProvider.notifier).loadOlder(widget.serverId!, widget.channelId!, again: true),
+      onNewerAgain: () => ref.read(channelPeekProvider.notifier).loadNewer(widget.serverId!, widget.channelId!, again: true),
     );
   }
 

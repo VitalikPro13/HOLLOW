@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/models/history_statement.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
+import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/services/at_rest.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart'
@@ -62,20 +64,50 @@ final atRestStatusProvider = StreamProvider.autoDispose<AtRestStatus>((ref) {
   return controller.stream;
 });
 
-/// Whether this device cleared a channel's history (server, channel).
-final channelHistoryClearedProvider =
-    FutureProvider.autoDispose.family<bool, (String, String)>(
-  (ref, key) => storage_api.channelHistoryCleared(
-      serverId: key.$1, channelId: key.$2),
+/// Where this device's history of a channel begins (server, channel), `null`
+/// when it knows of no gap at the start: after a clear or a late join it lacks
+/// the start, which other members still hold.
+final channelHistoryCoverageProvider =
+    FutureProvider.autoDispose.family<HistoryStatement?, (String, String)>(
+  (ref, key) async {
+    final c = await storage_api.channelHistoryCoverage(
+        serverId: key.$1, channelId: key.$2);
+    return c == null
+        ? null
+        : HistoryStatement.fromWire(c.historyFrom?.toInt(), c.historyReason);
+  },
 );
 
-/// Whether this device's history of a channel begins later than the channel's
-/// and the rest has not arrived yet (server, channel).
-final channelHistoryBeginsLaterProvider =
-    FutureProvider.autoDispose.family<bool, (String, String)>(
-  (ref, key) => storage_api.channelHistoryBeginsLater(
-      serverId: key.$1, channelId: key.$2),
+/// This device's last check of a channel (server, channel) against another
+/// member's copy, for the Archive's line; `null` with none.
+final channelHistoryCheckProvider =
+    FutureProvider.autoDispose.family<HistoryCheck?, (String, String)>(
+  (ref, key) async {
+    final c = await storage_api.channelHistoryCheck(
+        serverId: key.$1, channelId: key.$2);
+    return c == null ? null : HistoryCheck.fromWire(c.from.toInt(), c.at.toInt());
+  },
 );
+
+/// This device's history window in days, `null` = keep everything.
+final historyWindowProvider =
+    AsyncNotifierProvider<HistoryWindowNotifier, int?>(HistoryWindowNotifier.new);
+
+class HistoryWindowNotifier extends AsyncNotifier<int?> {
+  @override
+  Future<int?> build() => storage_api.historyWindow();
+
+  /// Saves at once; a narrower window prunes in the background. Throws on a
+  /// failure so the caller can say so.
+  Future<storage_api.HistoryWindowChange> set(int? days) async {
+    final change = await storage_api.setHistoryWindow(days: days);
+    state = AsyncData(days);
+    ref.read(channelPeekProvider.notifier).dropAll();
+    ref.invalidate(channelHistoryCoverageProvider);
+    ref.invalidate(channelHistoryCheckProvider);
+    return change;
+  }
+}
 
 /// Actions for the Storage Manager: clear cached file bytes, enforce the files
 /// cap, and clear/evict the vault cache. Each refreshes the breakdown. The
@@ -144,13 +176,16 @@ class StorageActions {
       );
     } finally {
       _refresh();
-      _ref.invalidate(channelHistoryClearedProvider);
+      _ref.invalidate(channelHistoryCoverageProvider);
+      _ref.invalidate(channelHistoryCheckProvider);
       final chats = _ref.read(channelChatProvider.notifier);
+      final peeks = _ref.read(channelPeekProvider.notifier);
       final servers = serverId == null
           ? _ref.read(serverListProvider).keys.toList()
           : [serverId];
       for (final id in servers) {
         chats.clearServerCache(id);
+        peeks.dropServer(id);
       }
     }
   }

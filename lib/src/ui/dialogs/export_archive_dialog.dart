@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:hollow/src/core/models/history_statement.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart' show formatBytes;
 import 'package:hollow/src/rust/api/archive.dart' as archive_api;
+import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
@@ -10,8 +13,13 @@ import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_chip_tabs.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
+import 'package:hollow/src/ui/archive/shared/archive_history_banner.dart';
 import 'package:hollow/src/ui/dialogs/export_to_file.dart';
 import 'package:hollow/src/ui/settings/settings_shared.dart';
+
+/// How long the dialog waits for its history notice before it opens, so it
+/// opens at its final size; a slower read holds the notice's place with a line.
+const _historyWait = Duration(milliseconds: 500);
 
 /// Show the export archive dialog for a DM, channel, or server.
 void showExportArchiveDialog(
@@ -27,9 +35,18 @@ void showExportArchiveDialog(
   required String name,
   required int messageCount,
 }) {
-  showHollowDialog(
-    context: context,
-    builder: (dialogContext) => _ExportArchiveDialogContent(
+  final notice = isDm || serverId == null
+      ? null
+      : _HistoryNotice(exportHistoryNotice(
+          serverId: serverId,
+          isServer: isServer,
+          channelId: channelId,
+          channels: channels ?? const [],
+        ));
+  _openWhenRead(
+    context,
+    notice,
+    () => _ExportArchiveDialogContent(
       isDm: isDm,
       isServer: isServer,
       peerId: peerId,
@@ -40,8 +57,85 @@ void showExportArchiveDialog(
       channels: channels,
       name: name,
       messageCount: messageCount,
+      notice: notice,
     ),
-  );
+  ).catchError((_) {});
+}
+
+Future<void> _openWhenRead(BuildContext context, _HistoryNotice? notice,
+    Widget Function() dialog) async {
+  if (notice != null && !notice.answered) {
+    final waited = Completer<void>();
+    final timer = Timer(_historyWait, waited.complete);
+    await Future.any([notice.done, waited.future]);
+    timer.cancel();
+  }
+  if (!context.mounted) return;
+  showHollowDialog(context: context, builder: (_) => dialog());
+}
+
+/// What an export will say about where history begins, null when every
+/// exported channel is known to begin at its start. A channel whose read fails
+/// counts as one that may be missing older messages, never as whole, and never
+/// hides the channels already read.
+Future<String?> exportHistoryNotice({
+  required String serverId,
+  required bool isServer,
+  required String? channelId,
+  required List<Map<String, String>> channels,
+}) async {
+  Future<HistoryStatement?> read(String cid) async {
+    try {
+      final c = await storage_api.channelHistoryCoverage(
+          serverId: serverId, channelId: cid);
+      return c == null
+          ? null
+          : HistoryStatement.fromWire(c.historyFrom?.toInt(), c.historyReason);
+    } catch (_) {
+      return const HistoryStatement(from: null, reason: HistoryReason.other);
+    }
+  }
+
+  if (isServer) {
+    final listed = [
+      for (final ch in channels)
+        if (ch['channel_id'] case final cid?) (cid, ch['channel_name'] ?? cid),
+    ];
+    final statements = await Future.wait([for (final (cid, _) in listed) read(cid)]);
+    final partial = [
+      for (var i = 0; i < listed.length; i++)
+        if (statements[i] != null) listed[i].$2,
+    ];
+    return partial.isEmpty ? null : serverExportNoticeText(partial);
+  }
+  if (channelId == null) return null;
+  try {
+    final c = await storage_api.channelHistoryCoverage(
+        serverId: serverId, channelId: channelId);
+    final s = c == null
+        ? null
+        : HistoryStatement.fromWire(c.historyFrom?.toInt(), c.historyReason);
+    return s == null ? null : channelExportNoticeText(s);
+  } catch (_) {
+    return channelExportUnknownText;
+  }
+}
+
+/// The notice read, started before the dialog opens.
+class _HistoryNotice {
+  _HistoryNotice(Future<String?> read) {
+    done = read.then((t) {
+      text = t;
+      answered = true;
+    }, onError: (Object _) {
+      text = channelExportUnknownText;
+      answered = true;
+    });
+  }
+
+  late final Future<void> done;
+  bool answered = false;
+  String? text;
 }
 
 class _ExportArchiveDialogContent extends StatefulWidget {
@@ -55,6 +149,7 @@ class _ExportArchiveDialogContent extends StatefulWidget {
   final List<Map<String, String>>? channels;
   final String name;
   final int messageCount;
+  final _HistoryNotice? notice;
 
   const _ExportArchiveDialogContent({
     required this.isDm,
@@ -67,6 +162,7 @@ class _ExportArchiveDialogContent extends StatefulWidget {
     this.channels,
     required this.name,
     required this.messageCount,
+    this.notice,
   });
 
   @override
@@ -77,6 +173,17 @@ class _ExportArchiveDialogContent extends StatefulWidget {
 class _ExportArchiveDialogContentState
     extends State<_ExportArchiveDialogContent> with HollowDialogAction {
   String _fileMode = 'full';
+
+  @override
+  void initState() {
+    super.initState();
+    final notice = widget.notice;
+    if (notice != null && !notice.answered) {
+      notice.done.then((_) {
+        if (mounted) setState(() {});
+      });
+    }
+  }
 
   Future<BigInt> _write(String outputPath) {
     if (widget.isServer) {
@@ -140,6 +247,7 @@ class _ExportArchiveDialogContentState
     final modeDescription =
         _fileModes.firstWhere((m) => m.$1 == _fileMode).$3;
     final count = widget.messageCount;
+    final notice = widget.notice;
 
     return HollowDialog(
       title: 'Export ${widget.name}',
@@ -155,6 +263,10 @@ class _ExportArchiveDialogContentState
                   'signed, so anyone can check it came from you.'
               : 'Saves this conversation to one file. The archive is signed, '
                   'so anyone can check it came from you.'),
+          if (notice != null && (!notice.answered || notice.text != null)) ...[
+            const SizedBox(height: HollowSpacing.md),
+            HistoryNoticeRow(text: notice.text),
+          ],
           const SizedBox(height: HollowSpacing.lg),
           const SettingsFieldLabel(label: 'Files'),
           const SizedBox(height: HollowSpacing.sm),

@@ -31,6 +31,9 @@ pub(crate) mod fetch_keep;
 pub(crate) mod frame_auth;
 pub(crate) mod frame_budget;
 pub(crate) mod channel_asks;
+pub(crate) mod history_fill;
+pub(crate) mod history_peek;
+pub(crate) mod legacy_014;
 pub(crate) mod file_asks;
 pub(crate) mod file_commit;
 pub(crate) mod file_handler;
@@ -86,6 +89,7 @@ pub(crate) mod relay_session;
 pub(crate) mod resolver;
 pub(crate) mod restore_flow;
 pub(crate) mod retire_round;
+pub(crate) mod retire_window;
 pub(crate) mod ring_auth;
 pub(crate) mod room_bounds;
 pub(crate) mod roster_book;
@@ -126,6 +130,20 @@ mod presence_e2e;
 mod store_open_floor;
 #[cfg(test)]
 mod test_harness;
+#[cfg(test)]
+mod rev_t2_tests;
+#[cfg(test)]
+mod e15_t9t4_tests;
+#[cfg(test)]
+mod e15_t4_tests;
+#[cfg(test)]
+mod rev_t9t4_tests;
+pub(crate) mod dm_change_asks;
+pub(crate) mod dm_sync;
+#[cfg(test)]
+mod e15_sec247_tests;
+#[cfg(test)]
+mod e15_t5_tests;
 
 pub(crate) use crdt_store::CrdtStore;
 pub(crate) use types::{new_channel_id, CallPresence, DestroyDelegation, DestroyIdentity, LinkPreviewRef, NetworkEvent, NodeCommand, PersonalEmoteEntry, RichCard, SendFilePayload, ShareRef, SignedDeviceList, VaultUploadFilePayload, VideoThumbRef};

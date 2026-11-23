@@ -202,7 +202,8 @@ inline std::string record_key(const std::string& server, const std::string& owne
 //   is the owner; a link without a proof is never dead;
 // - an owner-signed link the relay does not hold needs a counted owner device, and
 //   resets a fork by at most RESET_STEP past the newest;
-// - a new link after one with a device proof, or with one, needs a counted device;
+// - every new link needs a counted device, also on a chain held from before device
+//   proofs, whose links are still read (HOL-SEC-210);
 // - a shorter chain ending in the same lock compacts it; a frozen newest lock gives
 //   way to a counted owner device's new start.
 inline std::optional<std::vector<LockLink>> relay_put(const std::string& server,
@@ -240,8 +241,7 @@ inline std::optional<std::vector<LockLink>> relay_put(const std::string& server,
         }
         const LockLink* prev = &held[at];
         for (const auto& l : submitted) {
-            if (!extends(server, *prev, l, c)) return std::nullopt;
-            if ((prev->has_dev || l.has_dev) && !made_counted(l)) return std::nullopt;
+            if (!extends(server, *prev, l, c) || !made_counted(l)) return std::nullopt;
             prev = &l;
         }
         if (at + 1 + submitted.size() > MAX_CHAIN) return std::nullopt;
@@ -261,7 +261,9 @@ inline std::optional<std::vector<LockLink>> relay_put(const std::string& server,
             new_base = true;
             for (const auto& h : stored) new_base = new_base && !(h == l);
         }
-        bool new_next = !l.is_base() && l.n > held_n && (l.has_dev || (i > 0 && submitted[i - 1].has_dev));
+        // Every link past the held newest is new: all of them when nothing is held, or
+        // the newest is frozen.
+        bool new_next = !l.is_base() && l.n > held_n;
         if ((new_base || new_next) && !made_counted(l)) return std::nullopt;
     }
     if (stored.empty()) return submitted;
