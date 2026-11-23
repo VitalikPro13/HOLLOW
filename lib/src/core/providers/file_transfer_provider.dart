@@ -736,6 +736,15 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     state = updated;
   }
 
+  /// The media budget took these files' bytes (S10): their finished state goes, so
+  /// each card reads its row again and offers the download.
+  void forgetEvicted(List<String> fileIds) {
+    final gone = fileIds.where(state.containsKey).toList();
+    if (gone.isEmpty) return;
+    state = Map<String, FileTransferState>.from(state)
+      ..removeWhere((id, t) => gone.contains(id) && !t.isDownloading);
+  }
+
   void onFileCompleted(String fileId, String diskPath) {
     final current = state[fileId];
     final updated = Map<String, FileTransferState>.from(state);

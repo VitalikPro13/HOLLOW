@@ -250,6 +250,7 @@ final archiveDmMessagesProvider = FutureProvider.autoDispose
           diskPath: info.diskPath,
           videoThumb: info.videoThumb,
           expiredAt: info.expiredAt?.toInt(),
+          evictedAt: info.evictedAt?.toInt(),
         );
       }
     } catch (_) {}
@@ -333,6 +334,7 @@ final archiveChannelMessagesProvider = FutureProvider.autoDispose
           diskPath: info.diskPath,
           videoThumb: info.videoThumb,
           expiredAt: info.expiredAt?.toInt(),
+          evictedAt: info.evictedAt?.toInt(),
         );
       }
     } catch (_) {}

@@ -188,6 +188,7 @@ class _GuestChatPaneState extends ConsumerState<GuestChatPane> {
           serverId: widget.serverId,
           fileId: att.fileId,
           peerHint: msg.senderId,
+          explicit: false,
         ).catchError((_) {});
       }
     });
@@ -223,6 +224,7 @@ class _GuestChatPaneState extends ConsumerState<GuestChatPane> {
         serverId: widget.serverId,
         fileId: att.fileId,
         peerHint: msg.senderId,
+        explicit: true,
       );
     } catch (e) {
       if (mounted) {

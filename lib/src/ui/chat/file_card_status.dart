@@ -50,6 +50,9 @@ class FileCardStatus {
 const String kFileCardExpiredCaption =
     "Removed by this server's retention policy";
 
+/// The media budget removed the bytes to save space (S10); a tap fetches them again.
+const String kFileCardEvictedCaption = 'Removed from this device to save space';
+
 /// Nobody who has the file is reachable: the channel wording, borrowed by a
 /// share-backed file with no seeders.
 const String kFileCardWaitingCaption = 'Waiting for a peer who has this file';
@@ -97,7 +100,8 @@ const String kFileCardNoSpaceCaption =
 /// [nameOf] maps a MASTER identity to a display name and is only ever called
 /// with the availability peer, so a caller may resolve that one profile alone.
 /// Precedence runs most certain first: expired row, then a share-backed file
-/// with no seeders, then Rust's ask walk, then the plain Download button.
+/// with no seeders, then Rust's ask walk, then a file the media budget removed
+/// (only while nothing is live on the row), then the plain Download button.
 /// Idle path only: a transfer in flight draws progress, a complete one content.
 FileCardStatus fileCardStatus({
   required FileAttachment attachment,
@@ -224,6 +228,17 @@ FileCardStatus fileCardStatus({
           caption: kFileCardNoSpaceCaption,
         );
     }
+  }
+
+  // Only with nothing live on the row: once tapped, the walk above speaks.
+  if (attachment.isEvicted &&
+      !isComplete &&
+      transfer?.shareRootHash == null &&
+      (transfer?.chunksReceived ?? 0) == 0) {
+    return const FileCardStatus(
+      control: FileCardControl.download,
+      caption: kFileCardEvictedCaption,
+    );
   }
 
   return const FileCardStatus(control: FileCardControl.download);

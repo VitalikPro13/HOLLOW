@@ -209,6 +209,10 @@ async fn respond(
     let Some(path) = resolve(&req.target, token) else {
         return write_status(stream, 404, "Not Found", keep).await;
     };
+    // Playing: the media budget leaves this file alone while a response is open, and each
+    // request keeps its view fresh (S10).
+    let _serving = crate::node::media_budget::serving(&path);
+    crate::node::media_budget::note_view(&path);
     let Ok(total) = at_rest::plaintext_len(&path) else {
         return write_status(stream, 404, "Not Found", keep).await;
     };
@@ -552,6 +556,41 @@ mod tests {
             reader.read_exact(&mut body).expect("read body");
         }
         (head, body)
+    }
+
+    /// S10: the media budget leaves a file alone while a response streams it, and each
+    /// request keeps its view fresh.
+    #[test]
+    fn s10_server_marks_path_in_use_while_serving() {
+        use crate::node::media_budget::{in_use_for_test, viewed_for_test, MediaKey};
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        at_rest::reset_for_test();
+        let db = dir.path().join("messages.db").to_string_lossy().to_string();
+        at_rest::init(&db, &"5c".repeat(32)).expect("ring");
+        let media = dir.path().join("files").join("clip0011.mp4");
+        at_rest::write_all(&media, &vec![7u8; 24 << 20]).expect("write");
+        let key = MediaKey::File("clip0011".into());
+
+        let url = media_url(&media).expect("url");
+        let rest = url.strip_prefix("http://127.0.0.1:").expect("loopback only");
+        let (port_s, path) = rest.split_once('/').expect("path");
+        let port: u16 = port_s.parse().expect("port");
+        let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        sock.write_all(format!("GET /{path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).expect("send");
+        let mut first = [0u8; 64];
+        sock.read_exact(&mut first).expect("the response starts");
+        // The body is far larger than the socket buffers, so the response stays open.
+        assert!(in_use_for_test(dir.path()).contains(&key), "a file being played is not in use");
+        assert!(viewed_for_test(dir.path(), &key), "playing a file stamps its view");
+        drop(sock);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while in_use_for_test(dir.path()).contains(&key) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!in_use_for_test(dir.path()).contains(&key), "a finished response still pins the file");
+        crate::node::media_budget::forget_all();
     }
 
     #[test]

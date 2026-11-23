@@ -279,6 +279,8 @@ pub(crate) struct StoredFile {
     /// Plaintext SHA-256 a committed file id hashes from (`node::file_commit`), kept
     /// so a card can be re-served with its commitment.
     pub sha256: Option<String>,
+    /// When the media budget took the bytes (ms); `None` once they are back (S10).
+    pub evicted_at: Option<i64>,
 }
 
 /// One sticker of the user's personal vault. `pack` is a free-form group name (`""`
@@ -299,6 +301,8 @@ pub(crate) struct PersonalStickerRow {
 
 /// What a push fetch took from the relay but left for the app (HOL-SEC-244).
 mod fetch_kept;
+mod media_budget;
+pub(crate) use media_budget::{file_completions, BudgetRow};
 pub(crate) use fetch_kept::{KeptFrame, KeptPool};
 mod change_keys;
 mod dm_change_keys;
@@ -1272,7 +1276,7 @@ fn dm_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessag
 }
 
 /// Column list every files query selects, in [`stored_file_from_row`] order.
-const FILE_COLS: &str = "file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, chunks_received, is_image, width, height, message_id, context_type, context_id, sender_id, is_mine, created_at, completed_at, disk_path, hidden_at, video_thumb_json, expired_at, share_ref_json, thumb_b64, sha256";
+const FILE_COLS: &str = "file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, chunks_received, is_image, width, height, message_id, context_type, context_id, sender_id, is_mine, created_at, completed_at, disk_path, hidden_at, video_thumb_json, expired_at, share_ref_json, thumb_b64, sha256, evicted_at";
 
 /// Map one row selected via [`FILE_COLS`] to a StoredFile.
 fn stored_file_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFile> {
@@ -1303,6 +1307,7 @@ fn stored_file_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFile>
             .and_then(|s| serde_json::from_str(&s).ok()),
         thumb_b64: row.get(22)?,
         sha256: row.get(23)?,
+        evicted_at: row.get(24)?,
     })
 }
 
@@ -2612,6 +2617,7 @@ impl MessageStore {
         if let Err(e) = dm_change_keys::upgrade_if_empty(conn) {
             crate::hollow_log!("[HOLLOW] DM change keys wait for the startup window: {e}");
         }
+        media_budget::create(conn)?;
 
         // Storage node offers and own node settings (storage nodes phase 1, S3).
         node_store::create_tables(conn)?;
@@ -6333,6 +6339,8 @@ impl MessageStore {
                  DELETE FROM mls_identity;
                  DELETE FROM mls_storage;
                  DELETE FROM app_settings WHERE key = 'recovery_mnemonic';
+                 DELETE FROM app_settings WHERE key IN ('media_budget_mb', 'media_budget_migrated');
+                 UPDATE files SET viewed_at = NULL, evicted_at = NULL WHERE viewed_at IS NOT NULL OR evicted_at IS NOT NULL;
                  DELETE FROM app_settings WHERE key >= 'retire_held:' AND key < 'retire_held;';
                  DELETE FROM app_settings WHERE key >= 'settle_owed:' AND key < 'settle_owed;';
                  DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install');
@@ -10533,12 +10541,17 @@ impl MessageStore {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
+        // Bytes that landed again are no longer the budget's; their length on disk is
+        // what the budget counts (S10).
+        let disk_bytes = std::fs::metadata(disk_path).ok().map(|m| m.len() as i64);
         self.conn
             .execute(
-                "UPDATE files SET completed_at = ?1, disk_path = ?2 WHERE file_id = ?3",
-                params![now, disk_path, file_id],
+                "UPDATE files SET completed_at = ?1, disk_path = ?2, evicted_at = NULL, disk_bytes = ?4
+                 WHERE file_id = ?3",
+                params![now, disk_path, file_id, disk_bytes],
             )
             .map_err(|e| format!("Failed to mark file complete: {e}"))?;
+        media_budget::note_completion();
         Ok(())
     }
 
@@ -10792,12 +10805,12 @@ impl MessageStore {
                 "SELECT DISTINCT cm.file_id FROM channel_messages cm
                  WHERE cm.file_id IS NOT NULL
                  AND cm.file_id NOT IN (SELECT file_id FROM files WHERE completed_at IS NOT NULL)
-                 AND cm.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL)
+                 AND cm.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL OR evicted_at IS NOT NULL)
                  UNION
                  SELECT DISTINCT m.file_id FROM messages m
                  WHERE m.file_id IS NOT NULL
                  AND m.file_id NOT IN (SELECT file_id FROM files WHERE completed_at IS NOT NULL)
-                 AND m.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL)",
+                 AND m.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL OR evicted_at IS NOT NULL)",
             )
             .map_err(|e| format!("Failed to prepare missing files query: {e}"))?;
 
@@ -10844,7 +10857,7 @@ impl MessageStore {
                  WHERE m.peer_id = ?1
                  AND m.file_id IS NOT NULL
                  AND m.file_id NOT IN (SELECT file_id FROM files WHERE completed_at IS NOT NULL)
-                 AND m.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL)",
+                 AND m.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL OR evicted_at IS NOT NULL)",
             )
             .map_err(|e| format!("Failed to prepare missing DM files query: {e}"))?;
 
@@ -10864,7 +10877,7 @@ impl MessageStore {
                  WHERE cm.server_id = ?1
                  AND cm.file_id IS NOT NULL
                  AND cm.file_id NOT IN (SELECT file_id FROM files WHERE completed_at IS NOT NULL)
-                 AND cm.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL)",
+                 AND cm.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL OR evicted_at IS NOT NULL)",
             )
             .map_err(|e| format!("Failed to prepare missing server files query: {e}"))?;
 
@@ -11179,9 +11192,9 @@ impl MessageStore {
         let n = self
             .conn
             .execute(
-                "UPDATE files SET disk_path = NULL, completed_at = NULL
+                "UPDATE files SET disk_path = NULL, completed_at = NULL, evicted_at = NULL
                  WHERE context_type = ?1 AND context_id = ?2
-                   AND completed_at IS NOT NULL",
+                   AND (completed_at IS NOT NULL OR evicted_at IS NOT NULL)",
                 rusqlite::params![context_type, context_id],
             )
             .map_err(|e| format!("Failed to null disk paths for context: {e}"))?;
@@ -11194,8 +11207,8 @@ impl MessageStore {
         let n = self
             .conn
             .execute(
-                "UPDATE files SET disk_path = NULL, completed_at = NULL
-                 WHERE completed_at IS NOT NULL",
+                "UPDATE files SET disk_path = NULL, completed_at = NULL, evicted_at = NULL
+                 WHERE completed_at IS NOT NULL OR evicted_at IS NOT NULL",
                 [],
             )
             .map_err(|e| format!("Failed to null all disk paths: {e}"))?;
@@ -11213,7 +11226,8 @@ impl MessageStore {
                  WHERE cm.server_id = ?1
                  AND f.is_image = 1
                  AND f.completed_at IS NULL
-                 AND f.expired_at IS NULL",
+                 AND f.expired_at IS NULL
+                 AND f.evicted_at IS NULL",
             )
             .map_err(|e| format!("Failed to prepare missing image files query: {e}"))?;
 

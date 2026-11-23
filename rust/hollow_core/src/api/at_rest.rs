@@ -65,7 +65,10 @@ pub(crate) const IMAGE_NOT_YET: &str = "Hollow is still checking this image";
 /// native codecs paint it with no tap. Errs with [`IMAGE_REFUSED`] otherwise.
 #[frb]
 pub fn read_at_rest_image(path: String) -> Result<Vec<u8>, String> {
-    image_shown(at_rest::read_all(std::path::Path::new(&path))?)
+    let p = std::path::Path::new(&path);
+    let bytes = at_rest::read_all(p)?;
+    crate::node::media_budget::note_view(p);
+    image_shown(bytes)
 }
 
 /// `bytes` once the image check passed them, else the error Dart shows or waits on.
@@ -98,6 +101,7 @@ pub fn remove_at_rest(path: String) -> Result<(), String> {
 
 #[frb]
 pub fn export_at_rest(src_path: String, dest_path: String) -> Result<u64, String> {
+    crate::node::media_budget::note_view(std::path::Path::new(&src_path));
     at_rest::export_to(
         std::path::Path::new(&src_path),
         std::path::Path::new(&dest_path),
@@ -109,9 +113,18 @@ pub fn at_rest_plaintext_len(path: String) -> Result<u64, String> {
     at_rest::plaintext_len(std::path::Path::new(&path))
 }
 
+/// A media player or viewer holds `path` (`held = false` lets it go), so the media
+/// budget leaves it alone. Refresh every minute while held; a hold lapses three minutes
+/// after its last refresh.
+#[frb]
+pub fn hold_media(path: String, held: bool) {
+    crate::node::media_budget::hold(std::path::Path::new(&path), held);
+}
+
 #[frb]
 pub fn at_rest_media_url(path: String) -> Result<String, String> {
     let p = under_data_root(&path)?;
+    crate::node::media_budget::note_view(&p);
     at_rest_server::media_url(&p)
 }
 

@@ -703,6 +703,7 @@ Future<void> startManualAttachmentDownload(
         serverId: serverId,
         fileId: attachment.fileId,
         peerHint: info?.senderId,
+        explicit: true,
       );
     } else {
       final target = contextType == 'dm' ? contextId : info?.senderId;

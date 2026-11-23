@@ -87,6 +87,7 @@ Row:
 
 Status text in idle mode varies:
 - the honest-state caption from `fileCardStatus()` when the bytes are missing and Rust reported why (requesting / waiting / gone / expired); the play/download button then becomes a non-pressable circle (spinner when requesting, cloud-off otherwise)
+- "Removed from this device to save space" (`kFileCardEvictedCaption`) when the media budget took the bytes (`attachment.isEvicted`) and nothing is live on the row; the control stays the plain download, and a tap fetches them again (S10)
 - Vault phase text (e.g. "Collecting shards...") if available
 - `"{bytesReceived} / {formattedSize}"` if downloading with progress
 - `"Downloading... {formattedSize}"` if downloading without progress
@@ -139,7 +140,7 @@ Circular 36x36 container with the accent color. Play icon is nudged 1.5px right 
 ### Two Video Source Types
 
 1. **Vault video** (`attachment.videoThumb != null`): `attachment.diskPath` points to the local `.webp` thumbnail image. The actual video bytes are in the vault and are reconstructed on first play via `vault_download_file`.
-2. **Direct P2P video** (`videoThumb == null`): `attachment.diskPath` is the video file itself. A local thumbnail is extracted to `{file_id}.thumb.webp` next to the video file, for our own videos at once and for received ones after the first tap.
+2. **Direct P2P video** (`videoThumb == null`): `attachment.diskPath` is the video file itself. A local thumbnail is extracted to `<data root>/files/<sha256(absolute path|size|mtime)[:32]>.thumb.webp` (`thumbCachePathFor`), for our own videos at once and for received ones after the first tap.
 
 ### Display Size Calculation
 

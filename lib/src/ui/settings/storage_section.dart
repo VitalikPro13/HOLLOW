@@ -26,6 +26,7 @@ import 'package:hollow/src/ui/components/overlay_anchor.dart';
 import 'package:hollow/src/ui/components/server_avatar.dart';
 import 'package:hollow/src/ui/components/server_name_text.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
+import 'package:hollow/src/ui/settings/storage_settings_cards.dart';
 
 /// The top of Settings > Files & Storage, shared with the phone's settings
 /// tab: what the space holds, a way to clean it up, and each conversation's
@@ -189,8 +190,46 @@ class _SummaryHeader extends StatelessWidget {
           runSpacing: HollowSpacing.xs,
           children: [for (final s in segments) _LegendEntry(segment: s)],
         ),
+        MediaBudgetLines(breakdown: breakdown),
         const _AtRestStatusLine(),
       ],
+    );
+  }
+}
+
+/// What the media budget counts against its limit, and what it never touches (S10).
+class MediaBudgetLines extends StatelessWidget {
+  const MediaBudgetLines({super.key, required this.breakdown});
+  final storage_api.StorageBreakdown breakdown;
+
+  @override
+  Widget build(BuildContext context) {
+    final hollow = HollowTheme.of(context);
+    final server = formatBytes(breakdown.serverMediaBytes.toInt());
+    final limit = breakdown.mediaLimitMb?.toInt();
+    final style = HollowTypography.bodySmall.copyWith(
+      color: hollow.textSecondary,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    return Padding(
+      padding: const EdgeInsets.only(top: HollowSpacing.sm),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            limit == null
+                ? 'Server media uses $server (no limit)'
+                : 'Server media uses $server of ${mediaBudgetLabel(limit)}',
+            style: style,
+          ),
+          Text(
+            'Direct messages and your own posts use '
+            '${formatBytes(breakdown.keptMediaBytes.toInt())}',
+            style: style,
+          ),
+        ],
+      ),
     );
   }
 }

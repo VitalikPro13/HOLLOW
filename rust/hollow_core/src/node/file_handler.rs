@@ -2468,7 +2468,7 @@ pub(crate) async fn reask_dead_file_streams(
     server_states: &HashMap<String, ServerState>,
     event_tx: &tokio::sync::mpsc::Sender<crate::node::NetworkEvent>,
     pending_file_asks: &mut HashMap<String, super::file_asks::PendingFileAsk>,
-    requested_file_receipts: &mut HashMap<String, std::time::Instant>,
+    requested_file_receipts: &mut super::file_asks::FileReceipts,
     declined_file_ids: &mut DeclinedFiles,
     local_peer: &str,
     device_peer_id: &str,
@@ -2576,7 +2576,7 @@ pub(crate) fn handle_request_file<'a>(
     server_states: &'a HashMap<String, ServerState>,
     event_tx: &'a tokio::sync::mpsc::Sender<crate::node::NetworkEvent>,
     pending_file_asks: &'a mut HashMap<String, super::file_asks::PendingFileAsk>,
-    requested_file_receipts: &'a mut HashMap<String, std::time::Instant>,
+    requested_file_receipts: &'a mut super::file_asks::FileReceipts,
     declined_file_ids: &'a mut DeclinedFiles,
     local_peer: &'a str,
     device_peer_id: &'a str,
@@ -2602,7 +2602,7 @@ async fn request_file_inner(
     server_states: &HashMap<String, ServerState>,
     event_tx: &tokio::sync::mpsc::Sender<crate::node::NetworkEvent>,
     pending_file_asks: &mut HashMap<String, super::file_asks::PendingFileAsk>,
-    requested_file_receipts: &mut HashMap<String, std::time::Instant>,
+    requested_file_receipts: &mut super::file_asks::FileReceipts,
     declined_file_ids: &mut DeclinedFiles,
     local_peer: &str,
     device_peer_id: &str,
@@ -2696,6 +2696,7 @@ async fn request_file_inner(
             local_peer,
             device_peer_id,
             node_pull,
+            explicit,
         )
         .await;
         return;
@@ -2971,7 +2972,7 @@ pub(crate) fn stream_ceiling(
     from: &str,
     us: &str,
     pending_file_streams: &HashMap<String, PendingFileStream>,
-    requested_file_receipts: &HashMap<String, std::time::Instant>,
+    requested_file_receipts: &super::file_asks::FileReceipts,
     pending_file_asks: &HashMap<String, super::file_asks::PendingFileAsk>,
     pending_public_file_requests: &HashMap<String, (String, String, std::time::Instant)>,
     pending_link_snapshots: &HashMap<String, LinkSnapshotState>,
@@ -2981,7 +2982,7 @@ pub(crate) fn stream_ceiling(
     match kind {
         StreamKind::File => match expected_file(id, from, us, pending_file_streams, pending_file_asks, pending_public_file_requests) {
             Some((fid, true)) => pending_file_streams.get(&fid).map_or(send_limit, |h| h.size.saturating_add(AES_GCM_TAG)),
-            Some((fid, false)) if requested_file_receipts.get(&fid).is_some_and(|at| at.elapsed() < RECEIPT_TTL) => u64::MAX,
+            Some((fid, false)) if requested_file_receipts.get(&fid).is_some_and(|r| r.at.elapsed() < RECEIPT_TTL) => u64::MAX,
             _ => send_limit,
         },
         StreamKind::Shard { .. } => send_limit + SHARD_HEADER_SLACK,
@@ -3830,7 +3831,7 @@ pub(crate) async fn handle_envelope_file_header(
     // The answer to a guest pull, from the peer we asked (the caller checked the
     // receipt): we hold no membership to judge the channel by.
     from_guest_pull: bool,
-    requested_file_receipts: &mut HashMap<String, std::time::Instant>,
+    requested_file_receipts: &mut super::file_asks::FileReceipts,
     declined_file_ids: &mut DeclinedFiles,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
@@ -3870,7 +3871,9 @@ pub(crate) async fn handle_envelope_file_header(
     // Explicit pull: bypasses the size cap and the auto-download gate (mirrors the
     // DM/Olm header arm in swarm.rs; issue #41). Spent only once every gate below
     // passed, so a refused push leaves the pull's answer its receipt.
-    let explicitly_requested = requested_file_receipts.get(&fid).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300));
+    let receipt = super::file_asks::fresh_receipt(requested_file_receipts, &fid);
+    let explicitly_requested = receipt.is_some();
+    let refill_refused = evicted_refill_refused(&store, &fid, receipt);
 
     if share_ref.is_none()
         && !explicitly_requested
@@ -3938,11 +3941,12 @@ pub(crate) async fn handle_envelope_file_header(
     // are deleted rather than parked. An existing pending stream means a transfer we
     // already accepted, since the decrypt-fail retry re-requests WITHOUT a receipt.
     // A push lands only in the channel on screen (`channel_push_allows`).
-    let auto_ok = explicitly_requested
-        || pending_file_streams.contains_key(&fid)
-        || channel_push_allows(
-            size, &name, &ext, sid.as_deref().unwrap_or(server_id), cid.as_deref(), voice,
-        );
+    let auto_ok = !refill_refused
+        && (explicitly_requested
+            || pending_file_streams.contains_key(&fid)
+            || channel_push_allows(
+                size, &name, &ext, sid.as_deref().unwrap_or(server_id), cid.as_deref(), voice,
+            ));
     if !complete && !auto_ok && share_ref.is_none() && aes_key.is_some() {
         declined_file_ids.insert(&fid, &sender_peer_id);
         if let Some(early) = early_file_streams.remove(&stream_id) {
@@ -3981,10 +3985,22 @@ pub(crate) async fn handle_envelope_file_header(
         server_id: sid.unwrap_or_else(|| server_id.to_string()),
         channel_id: cid.unwrap_or_default(),
         video_thumb: vthumb,
-        // Dart starts a share download from this, so only the card's owner names one.
-        share_ref: share_ref.filter(|_| meta_written),
+        // Dart starts a share download from this, so only the card's owner names one,
+        // and never for bytes the media budget took that no tap asked back.
+        share_ref: share_ref.filter(|_| meta_written && !refill_refused),
         thumb_b64: thumb,
     }).await;
+}
+
+/// Whether a header may NOT refill `fid`: the media budget took its bytes, and only a tap
+/// brings them back (S10). A push, a sweep's pull or a holder re-sending the header leaves
+/// the card as the budget left it: no stream, and no share for Dart to start.
+pub(crate) fn evicted_refill_refused(
+    store: &crate::storage::MessageStore,
+    fid: &str,
+    receipt: Option<super::file_asks::FileReceipt>,
+) -> bool {
+    !receipt.is_some_and(|r| r.tapped) && super::media_budget::refill_needs_tap(store, fid)
 }
 
 /// Size-cap gate for a non-share-backed MLS FileHeader (server-configurable
@@ -4208,7 +4224,7 @@ mod tests {
     ) {
         let (tx, _rx) = mpsc::channel(64);
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut receipts = HashMap::from([(fid.to_string(), std::time::Instant::now())]);
+        let mut receipts = HashMap::from([(fid.to_string(), super::super::file_asks::FileReceipt::now(false))]);
         handle_envelope_file_header(
             states, pending, &mut HashMap::new(), early,
             &crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[9; 32]), &tx,
@@ -4246,7 +4262,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(64);
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let (mut pending, mut early) = (HashMap::new(), HashMap::new());
-        let mut receipts = HashMap::from([("f1".to_string(), std::time::Instant::now())]);
+        let mut receipts = HashMap::from([("f1".to_string(), super::super::file_asks::FileReceipt::now(false))]);
         let mut declined = DeclinedFiles::default();
         declined.insert("f1", "someone");
         for meta_dev in [None, super::super::post_proof::sign_change(&keys(21).0, &card)] {
@@ -4265,6 +4281,78 @@ mod tests {
             assert_eq!(receipts.contains_key("f1"), !proven, "the receipt is spent only by a push that passes");
             assert_eq!(declined.contains("f1"), !proven, "the decline pin clears only for a push that passes");
         }
+    }
+
+    /// S10: bytes the media budget took come back only on a tap. A push, a sweep's
+    /// receipt and a share header leave the evicted card as it is (no stream, no share
+    /// for Dart to start); a tap's receipt refills it.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn s10_an_evicted_row_refills_only_on_a_tapped_receipt() {
+        let _g = super::super::resolver::test_lock();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("evicted.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        let (mut state, _owner) = crate::crdt::testkeys::owned_state("srv", "S", 1);
+        let bob = crate::crdt::testkeys::keys(2).1;
+        let op = state.create_op(crate::crdt::operations::CrdtPayload::MemberAdded {
+            peer_id: bob.clone(), display_name: "b".into(), follow: None, ask: None,
+        });
+        state.apply_op(&op).unwrap();
+        let states = HashMap::from([("srv".to_string(), state)]);
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        store.insert_file_metadata(
+            "f1", "a.png", "png", "image/png", 10, 0, true, None, None, Some("m1"),
+            "channel", "srv:srv-general", &bob, false, 1, None, None, None,
+        ).unwrap();
+        let bytes = tmp.path().join("f1.png");
+        std::fs::write(&bytes, b"done").unwrap();
+        store.mark_file_complete("f1", &bytes.to_string_lossy()).unwrap();
+        assert!(store.mark_file_evicted("f1", &bytes.to_string_lossy(), 5).unwrap());
+        drop(store);
+        let share = super::super::types::ShareRef { root_hash: "ab".repeat(32), key: "cd".repeat(32) };
+
+        let header = |receipt: Option<bool>, share_ref: Option<super::super::types::ShareRef>| {
+            let (states, bob, path, pass) = (&states, bob.clone(), path.clone(), pass.clone());
+            async move {
+                let (tx, mut rx) = mpsc::channel(64);
+                let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut receipts: super::super::file_asks::FileReceipts = receipt
+                    .map(|t| ("f1".to_string(), super::super::file_asks::FileReceipt::now(t)))
+                    .into_iter()
+                    .collect();
+                let mut pending = HashMap::new();
+                handle_envelope_file_header(
+                    states, &mut pending, &mut HashMap::new(), &mut HashMap::new(),
+                    &crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[9; 32]), &tx,
+                    "srv", bob,
+                    "f1".into(), "a.png".into(), "png".into(), "image/png".into(), 10, 0, true, None, None,
+                    Some("m1".into()), Some("srv".into()), Some("srv-general".into()), 1,
+                    Some("11".repeat(32)), Some("22".repeat(12)), None, share_ref, None, false, None, None, None, false,
+                    &mut receipts, &mut DeclinedFiles::default(), &ws_tx, &HashMap::new(),
+                    "us", &path, &pass,
+                ).await;
+                drop(tx);
+                let mut events = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    events.push(ev);
+                }
+                (pending.contains_key("f1"), events)
+            }
+        };
+        let declined = |events: &[NetworkEvent]| events.iter().any(|e| matches!(e, NetworkEvent::FileFailed { error, .. } if error == "auto_download_off"));
+        let share_named = |events: &[NetworkEvent]| events.iter().any(|e| matches!(e, NetworkEvent::FileHeaderReceived { share_ref: Some(_), .. }));
+
+        let (stream, events) = header(None, None).await;
+        assert!(!stream && declined(&events), "a push refilled an evicted file");
+        let (stream, events) = header(Some(false), None).await;
+        assert!(!stream && declined(&events), "a sweep's pull refilled an evicted file");
+        let (_, events) = header(Some(false), Some(share.clone())).await;
+        assert!(!share_named(&events), "Dart was handed a share to start for an evicted file");
+        let (stream, _) = header(Some(true), None).await;
+        assert!(stream, "a tap must bring the bytes back");
+        let (_, events) = header(Some(true), Some(share)).await;
+        assert!(share_named(&events), "a tapped share header names its share");
     }
 
     /// The Olm and push header arms run the same gate before anything else: the
@@ -4513,9 +4601,9 @@ mod tests {
     fn a_stream_ceiling_follows_the_header_the_ask_or_the_link() {
         use ws_stream_transfer::StreamKind;
         let headers = HashMap::from([("hdr".to_string(), pending_header("bob", 100 << 20))]);
-        let mut receipts = HashMap::from([("asked".to_string(), std::time::Instant::now())]);
+        let mut receipts = HashMap::from([("asked".to_string(), super::super::file_asks::FileReceipt::now(false))]);
         if let Some(old) = std::time::Instant::now().checked_sub(RECEIPT_TTL) {
-            receipts.insert("stale".to_string(), old);
+            receipts.insert("stale".to_string(), super::super::file_asks::FileReceipt { at: old, tapped: false });
         }
         let link = LinkSnapshotState {
             passphrase: zeroize::Zeroizing::new("k".into()),
@@ -4533,9 +4621,10 @@ mod tests {
             first_asked_at: now,
             last_asked_at: now.into(),
             node: Default::default(),
+            tapped: false,
         };
         let asks = HashMap::from([("asked".to_string(), ask("bob")), ("stale".to_string(), ask("bob"))]);
-        receipts.insert("guest".to_string(), now);
+        receipts.insert("guest".to_string(), super::super::file_asks::FileReceipt { at: now, tapped: false });
         let guest = HashMap::from([("guest".to_string(), ("srv".to_string(), "carol".to_string(), now))]);
         let ceiling = |kind: &StreamKind, id: &str, from: &str| {
             stream_ceiling(kind, id, from, "us", &headers, &receipts, &asks, &guest, &links)

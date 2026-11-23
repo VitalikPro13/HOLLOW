@@ -53,6 +53,31 @@ pub(crate) enum FileAskContext {
     },
 }
 
+/// An explicit pull's receipt: when it was last stamped, and whether the person tapped
+/// for the file (only a tap refills bytes the media budget took, S10).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FileReceipt {
+    pub(crate) at: Instant,
+    pub(crate) tapped: bool,
+}
+
+impl FileReceipt {
+    pub(crate) fn now(tapped: bool) -> Self {
+        Self { at: Instant::now(), tapped }
+    }
+}
+
+/// Explicit-pull receipts by file id.
+pub(crate) type FileReceipts = HashMap<String, FileReceipt>;
+
+/// How long a receipt lets an answer past the size cap and the auto-download gate.
+pub(crate) const RECEIPT_FRESH: Duration = Duration::from_secs(300);
+
+/// The live receipt for `file_id`, if one was stamped within [`RECEIPT_FRESH`].
+pub(crate) fn fresh_receipt(receipts: &FileReceipts, file_id: &str) -> Option<FileReceipt> {
+    receipts.get(file_id).copied().filter(|r| r.at.elapsed() < RECEIPT_FRESH)
+}
+
 /// One outstanding pull for a file's bytes, kept ACROSS reconnects.
 pub(crate) struct PendingFileAsk {
     pub(crate) context: FileAskContext,
@@ -70,6 +95,8 @@ pub(crate) struct PendingFileAsk {
     pub(crate) last_asked_at: Since,
     /// The storage-node leg (S6).
     pub(crate) node: NodeAsk,
+    /// A tap asked for this file; every dispatch stamps its receipt so (S10).
+    pub(crate) tapped: bool,
 }
 
 /// The storage-node leg of one ask (storage nodes phase 1, S6). RAM only.
@@ -364,7 +391,7 @@ async fn dispatch_one(
     ws_cmd_tx: &mpsc::UnboundedSender<super::ws_client::WsCommand>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     pending: &mut HashMap<String, PendingFileAsk>,
-    requested_file_receipts: &mut HashMap<String, Instant>,
+    requested_file_receipts: &mut FileReceipts,
     declined_file_ids: &mut super::file_handler::DeclinedFiles,
     file_id: &str,
     device: &str,
@@ -374,7 +401,8 @@ async fn dispatch_one(
     // is CLEARED on `WsEvent::SessionLost` and CONSUMED at header time, so a retry
     // that does not re-stamp it has its own answer refused by the auto-download
     // gate. Same for the decline pin: a declined push is what a manual pull is for.
-    requested_file_receipts.insert(file_id.to_string(), Instant::now());
+    let tapped = pending.get(file_id).is_some_and(|a| a.tapped);
+    requested_file_receipts.insert(file_id.to_string(), FileReceipt::now(tapped));
     declined_file_ids.remove(file_id);
 
     super::olm_lane::carry(
@@ -418,7 +446,7 @@ fn advance<'a>(
     server_states: &'a HashMap<String, ServerState>,
     event_tx: &'a mpsc::Sender<NetworkEvent>,
     pending: &'a mut HashMap<String, PendingFileAsk>,
-    requested_file_receipts: &'a mut HashMap<String, Instant>,
+    requested_file_receipts: &'a mut FileReceipts,
     declined_file_ids: &'a mut super::file_handler::DeclinedFiles,
     file_id: &'a str,
     prefer: Option<&'a str>,
@@ -439,7 +467,7 @@ async fn advance_inner(
     server_states: &HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     pending: &mut HashMap<String, PendingFileAsk>,
-    requested_file_receipts: &mut HashMap<String, Instant>,
+    requested_file_receipts: &mut FileReceipts,
     declined_file_ids: &mut super::file_handler::DeclinedFiles,
     file_id: &str,
     prefer: Option<&str>,
@@ -527,7 +555,7 @@ pub(crate) async fn upsert_and_advance(
     server_states: &HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     pending: &mut HashMap<String, PendingFileAsk>,
-    requested_file_receipts: &mut HashMap<String, Instant>,
+    requested_file_receipts: &mut FileReceipts,
     declined_file_ids: &mut super::file_handler::DeclinedFiles,
     file_id: &str,
     context: FileAskContext,
@@ -536,10 +564,12 @@ pub(crate) async fn upsert_and_advance(
     local_master: &str,
     local_device: &str,
     node: Option<NodePull>,
+    tapped: bool,
 ) {
     let now = Instant::now();
     match pending.get_mut(file_id) {
         Some(ask) => {
+            ask.tapped |= tapped;
             if let Some(pull) = node.as_ref() {
                 refresh_node(&mut ask.node, pull);
             }
@@ -573,6 +603,7 @@ pub(crate) async fn upsert_and_advance(
                     first_asked_at: now,
                     last_asked_at: Since::At(now),
                     node: node.as_ref().map(new_node).unwrap_or_default(),
+                    tapped,
                 },
             );
             evict_overflow(pending);
@@ -690,7 +721,7 @@ pub(crate) async fn handle_file_unavailable(
     server_states: &HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     pending: &mut HashMap<String, PendingFileAsk>,
-    requested_file_receipts: &mut HashMap<String, Instant>,
+    requested_file_receipts: &mut FileReceipts,
     declined_file_ids: &mut super::file_handler::DeclinedFiles,
     peer_str: &str,
     file_id: String,
@@ -766,7 +797,7 @@ pub(crate) async fn retry_asks_for_peer(
     server_states: &HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     pending: &mut HashMap<String, PendingFileAsk>,
-    requested_file_receipts: &mut HashMap<String, Instant>,
+    requested_file_receipts: &mut FileReceipts,
     declined_file_ids: &mut super::file_handler::DeclinedFiles,
     room: &str,
     peer_id: &str,
@@ -826,7 +857,7 @@ pub(crate) async fn retry_asks_in_room(
     server_states: &HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     pending: &mut HashMap<String, PendingFileAsk>,
-    requested_file_receipts: &mut HashMap<String, Instant>,
+    requested_file_receipts: &mut FileReceipts,
     declined_file_ids: &mut super::file_handler::DeclinedFiles,
     room: &str,
     local_master: &str,
@@ -880,7 +911,7 @@ pub(crate) async fn retry_stale_asks(
     server_states: &HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     pending: &mut HashMap<String, PendingFileAsk>,
-    requested_file_receipts: &mut HashMap<String, Instant>,
+    requested_file_receipts: &mut FileReceipts,
     declined_file_ids: &mut super::file_handler::DeclinedFiles,
     local_master: &str,
     local_device: &str,
@@ -998,7 +1029,7 @@ pub(crate) fn retire(pending: &mut HashMap<String, PendingFileAsk>, file_id: &st
 /// what the auto-download SETTING did to a push, not what the user did to a request.
 pub(crate) fn cancel(
     pending: &mut HashMap<String, PendingFileAsk>,
-    requested_file_receipts: &mut HashMap<String, Instant>,
+    requested_file_receipts: &mut FileReceipts,
     file_id: &str,
 ) {
     if let Some(ask) = pending.remove(file_id)
@@ -1012,7 +1043,7 @@ pub(crate) fn cancel(
 /// "Clear downloads": every ask of `file_ids` (all of them: `None`) ends as a cancel does.
 pub(crate) fn forget(
     pending: &mut HashMap<String, PendingFileAsk>,
-    requested_file_receipts: &mut HashMap<String, Instant>,
+    requested_file_receipts: &mut FileReceipts,
     file_ids: Option<&[String]>,
 ) {
     let ids: Vec<String> = match file_ids {
@@ -1034,7 +1065,7 @@ pub(crate) async fn node_fill_ended(
     server_states: &HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     pending: &mut HashMap<String, PendingFileAsk>,
-    requested_file_receipts: &mut HashMap<String, Instant>,
+    requested_file_receipts: &mut FileReceipts,
     declined_file_ids: &mut super::file_handler::DeclinedFiles,
     file_id: &str,
     outcome: super::blob_fill::Outcome,

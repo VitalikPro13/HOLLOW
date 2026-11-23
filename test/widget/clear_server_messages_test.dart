@@ -34,6 +34,8 @@ class _Api implements RustLibApi {
     serverMessageCount: messages,
     partialBytes: BigInt.zero,
     partialCount: 0,
+    serverMediaBytes: BigInt.zero,
+    keptMediaBytes: BigInt.zero,
     contexts: const [],
   );
 

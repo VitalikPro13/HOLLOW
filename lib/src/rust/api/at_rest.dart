@@ -45,6 +45,12 @@ Future<BigInt> exportAtRest({
 Future<BigInt> atRestPlaintextLen({required String path}) =>
     RustLib.instance.api.crateApiAtRestAtRestPlaintextLen(path: path);
 
+/// A media player or viewer holds `path` (`held = false` lets it go), so the media
+/// budget leaves it alone. Refresh every minute while held; a hold lapses three minutes
+/// after its last refresh.
+Future<void> holdMedia({required String path, required bool held}) =>
+    RustLib.instance.api.crateApiAtRestHoldMedia(path: path, held: held);
+
 Future<String> atRestMediaUrl({required String path}) =>
     RustLib.instance.api.crateApiAtRestAtRestMediaUrl(path: path);
 

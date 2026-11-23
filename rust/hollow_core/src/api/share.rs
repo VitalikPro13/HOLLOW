@@ -176,19 +176,6 @@ pub fn share_list() -> Result<(), String> {
     Ok(())
 }
 
-/// Evict vault cache files that exceed the 1 GB cap.
-/// `exempt_paths` lists files that should NOT be evicted (e.g. currently playing video).
-/// Returns bytes freed.
-#[frb]
-pub fn evict_vault_cache(exempt_paths: Vec<String>) -> Result<u64, String> {
-    let exempt: std::collections::HashSet<std::path::PathBuf> =
-        exempt_paths.iter().map(std::path::PathBuf::from).collect();
-    crate::vault::pipeline::evict_cache_if_needed(
-        crate::vault::pipeline::VAULT_CACHE_CAP,
-        &exempt,
-    )
-}
-
 /// Move a completed share-backed file out of the vault cache into the files directory
 /// and enable seeding, behind the "Keep & Seed" action. Returns the new path.
 #[frb]

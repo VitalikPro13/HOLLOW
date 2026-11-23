@@ -60,6 +60,7 @@ pub(crate) mod lock_keeper;
 pub(crate) mod link_handler;
 pub(crate) mod link_pake;
 pub(crate) mod link_preview;
+pub(crate) mod media_budget;
 pub(crate) mod media_strip;
 pub(crate) mod member_cap;
 pub(crate) mod message_ops;

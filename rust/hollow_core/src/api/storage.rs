@@ -1094,6 +1094,9 @@ pub struct StoredFileInfo {
     pub completed_at: Option<i64>,
     pub disk_path: Option<String>,
     pub expired_at: Option<i64>,
+    /// When the media budget took the bytes (ms): the card reads "removed from this
+    /// device" and a tap fetches them again. `None` once they are back.
+    pub evicted_at: Option<i64>,
     /// Back-reference to the vault-stored video this file is a thumbnail for, which the
     /// UI uses to draw the play overlay and start the vault download on tap.
     pub video_thumb: Option<crate::api::network::VideoThumbRef>,
@@ -1128,6 +1131,7 @@ fn stored_file_to_ffi(f: crate::storage::messages::StoredFile) -> StoredFileInfo
         completed_at: f.completed_at,
         disk_path: f.disk_path,
         expired_at: f.expired_at,
+        evicted_at: f.evicted_at,
         video_thumb: f.video_thumb.map(crate::api::network::VideoThumbRef::from),
         share_root_hash: f.share_ref.as_ref().map(|s| s.root_hash.clone()),
         share_key_hex: f.share_ref.map(|s| s.key),
@@ -1322,6 +1326,12 @@ pub struct StorageBreakdown {
     /// disk now; not counted in `total_disk_bytes`. "Clear downloads" removes them too.
     pub partial_bytes: u64,
     pub partial_count: u32,
+    /// Server media the media budget counts (S10), by bytes on disk.
+    pub server_media_bytes: u64,
+    /// DMs, Saved messages and our own posts: never removed by the budget.
+    pub kept_media_bytes: u64,
+    /// The media budget in MB; `None` = no limit.
+    pub media_limit_mb: Option<u64>,
 }
 
 /// What "Clear server messages" took away.
@@ -1385,6 +1395,12 @@ pub fn get_storage_breakdown() -> Result<StorageBreakdown, String> {
     };
     let (asset_blob_bytes, asset_blob_count) = ms.asset_blob_usage()?;
     let server_message_count = ms.count_all_channel_messages()?;
+    let (server_media_bytes, kept_media_bytes) = match super::network::get_local_peer_id() {
+        Some(master) => crate::node::media_budget::usage(ms, &master)?,
+        None => (0, 0),
+    };
+    let media_limit_mb = crate::node::media_budget::limit_mb(
+        ms.load_setting(crate::node::media_budget::SETTING)?.as_deref());
 
     Ok(StorageBreakdown {
         total_db_bytes,
@@ -1397,7 +1413,48 @@ pub fn get_storage_breakdown() -> Result<StorageBreakdown, String> {
         contexts,
         partial_bytes,
         partial_count,
+        server_media_bytes,
+        kept_media_bytes,
+        media_limit_mb,
     })
+}
+
+/// The media budget (S10): the limit in MB (`None` = no limit) and whether it is this
+/// platform's default.
+pub struct MediaBudget {
+    pub limit_mb: Option<u64>,
+    pub is_default: bool,
+}
+
+#[frb]
+pub fn media_budget() -> Result<MediaBudget, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let saved = ms.load_setting(crate::node::media_budget::SETTING)?;
+    Ok(MediaBudget {
+        limit_mb: crate::node::media_budget::limit_mb(saved.as_deref()),
+        is_default: saved.is_none(),
+    })
+}
+
+/// Set the media budget (`None` = no limit) and run a pass now. Per device, never synced.
+#[frb]
+pub fn set_media_budget(limit_mb: Option<u64>) -> Result<(), String> {
+    let value = match limit_mb {
+        Some(0) => return Err("The limit must be above zero".to_string()),
+        Some(mb) => mb.to_string(),
+        None => "none".to_string(),
+    };
+    {
+        let store = get_store();
+        let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+        let ms = guard.as_ref().ok_or("Message store is not open")?;
+        ms.save_setting(crate::node::media_budget::SETTING, &value)?;
+    }
+    // A node that is not running reads the setting at its first pass.
+    let _ = super::network::send_node_command(crate::node::NodeCommand::MediaBudgetChanged);
+    Ok(())
 }
 
 /// Clear the history of one server's channels (`server_id`), or of every server
@@ -1663,30 +1720,6 @@ pub fn clear_all_file_bytes() -> Result<u64, String> {
     Ok(freed)
 }
 
-/// Enforce the downloaded-files LRU cap (`files/`), evicting oldest bytes until
-/// under `cap_mb`. Keeps signed headers; nulls the rows whose bytes were
-/// evicted (via `reset_stale_file_paths`). Returns bytes freed.
-#[frb]
-pub fn evict_files_cache(cap_mb: u64, exempt_paths: Vec<String>) -> Result<u64, String> {
-    let exempt: std::collections::HashSet<std::path::PathBuf> =
-        exempt_paths.iter().map(std::path::PathBuf::from).collect();
-    let (_deleted, freed) = crate::vault::pipeline::evict_dir_if_needed(
-        &crate::vault::pipeline::files_dir(),
-        cap_mb.saturating_mul(1024 * 1024),
-        &exempt,
-    )?;
-    // Null rows whose disk_path is now gone so cards render re-downloadable.
-    if freed > 0 {
-        let store = get_store();
-        if let Ok(guard) = store.lock() {
-            if let Some(ms) = guard.as_ref() {
-                let _ = ms.reset_stale_file_paths();
-            }
-        }
-    }
-    Ok(freed)
-}
-
 /// Clear the entire vault cache (`vault_cache/`) — pure cache, no signed headers
 /// live there. Returns bytes freed.
 #[frb]
@@ -1705,57 +1738,17 @@ pub fn clear_vault_cache() -> Result<u64, String> {
     Ok(freed)
 }
 
-/// Enforce the cache caps (files/, vault_cache/ and the asset blob cache) after a
-/// download completes, so the user-set sliders are actually honoured. Returns bytes
-/// freed.
+/// Enforce the emotes and GIFs cap after a download completes. Server media has its
+/// own budget (`node::media_budget`), the only thing that evicts it. Returns bytes freed.
 #[frb]
-pub fn enforce_storage_caps(
-    files_cap_mb: u64,
-    vault_cache_cap_mb: u64,
-    asset_cap_mb: u64,
-    exempt_paths: Vec<String>,
-) -> Result<u64, String> {
-    let exempt: std::collections::HashSet<std::path::PathBuf> =
-        exempt_paths.iter().map(std::path::PathBuf::from).collect();
-
-    let mut freed = 0u64;
-
-    let (_d1, f1) = crate::vault::pipeline::evict_dir_if_needed(
-        &crate::vault::pipeline::files_dir(),
-        files_cap_mb.saturating_mul(1024 * 1024),
-        &exempt,
-    )?;
-    freed += f1;
-    if f1 > 0 {
-        let store = get_store();
-        if let Ok(guard) = store.lock() {
-            if let Some(ms) = guard.as_ref() {
-                let _ = ms.reset_stale_file_paths();
-            }
-        }
-    }
-
-    let f2 = crate::vault::pipeline::evict_cache_if_needed(
-        vault_cache_cap_mb.saturating_mul(1024 * 1024),
-        &exempt,
-    )?;
-    freed += f2;
-
+pub fn enforce_storage_caps(asset_cap_mb: u64) -> Result<u64, String> {
     // Asset blob cache (emotes/stickers/GIFs/banners): LRU by added_at,
     // never evicting hashes still referenced by a personal set or CRDT state.
-    {
-        let store = get_store();
-        if let Ok(guard) = store.lock() {
-            if let Some(ms) = guard.as_ref() {
-                let keep = referenced_asset_hashes(ms);
-                freed += ms
-                    .evict_asset_blobs(asset_cap_mb.saturating_mul(1024 * 1024), &keep)
-                    .unwrap_or(0);
-            }
-        }
-    }
-
-    Ok(freed)
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let keep = referenced_asset_hashes(ms);
+    ms.evict_asset_blobs(asset_cap_mb.saturating_mul(1024 * 1024), &keep)
 }
 
 /// Get file IDs for missing images in a specific server.
@@ -3187,6 +3180,7 @@ mod tests {
             share_ref: None,
             thumb_b64: Some(thumb),
             sha256: None,
+            evicted_at: None,
         };
         let img = image::RgbaImage::from_fn(96, 54, |x, y| image::Rgba([x as u8, y as u8, 9, 255]));
         let mut png = Vec::new();

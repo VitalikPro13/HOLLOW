@@ -82,6 +82,16 @@ class AtRest {
 
   static Future<void> remove(String path) => _remove(path);
 
+  /// Tells the media budget a player or viewer has [path] open (`held: false`
+  /// lets it go). Fire and forget; widget tests set [debugHold].
+  static void hold(String path, bool held) {
+    final hook = debugHold;
+    if (hook != null) return hook(path, held);
+    ffi.holdMedia(path: path, held: held).catchError((Object _) {});
+  }
+
+  static void Function(String path, bool held)? debugHold;
+
   /// Decrypts [srcPath] to [destPath], which is outside the data root and so
   /// stays plaintext.
   static Future<int> exportTo(String srcPath, String destPath) =>

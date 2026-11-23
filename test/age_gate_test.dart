@@ -247,6 +247,8 @@ void main() {
       serverMessageCount: 0,
       partialBytes: BigInt.zero,
       partialCount: 0,
+      serverMediaBytes: BigInt.zero,
+      keptMediaBytes: BigInt.zero,
       contexts: [
         for (final sid in ['hiddensv', 'shownsrv'])
           storage_api.StorageContextUsage(

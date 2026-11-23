@@ -11,12 +11,17 @@ import 'package:hollow/src/core/providers/server_settings_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart';
 import 'package:hollow/src/core/services/recording_service.dart';
+import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
+import 'package:hollow/src/ui/components/hollow_chip.dart';
+import 'package:hollow/src/ui/components/hollow_menu.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
+import 'package:hollow/src/ui/components/overlay_anchor.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 /// The rows of Settings > Files & Storage below its usage summary.
@@ -44,7 +49,7 @@ class StorageDownloadsSection extends StatelessWidget {
       title: 'Downloads',
       children: [
         _AutoDownloadSlider(),
-        _FilesCacheCapSlider(),
+        MediaBudgetRow(),
         _ImageQualityRow(),
       ],
     );
@@ -78,24 +83,71 @@ class _AutoDownloadSlider extends ConsumerWidget {
   }
 }
 
-/// Enforced after each download completes.
-class _FilesCacheCapSlider extends ConsumerWidget {
-  const _FilesCacheCapSlider();
+/// How a media budget reads: an offered limit as whole GB, anything else as itself.
+String mediaBudgetLabel(int? mb) {
+  if (mb == null) return 'No limit';
+  if (mb >= 1024 && mb % 1024 == 0) return '${mb ~/ 1024} GB';
+  return _mbLabel(mb);
+}
+
+/// The server media limit (S10). A menu, not chips: seven options wrap badly on a phone.
+class MediaBudgetRow extends ConsumerWidget {
+  const MediaBudgetRow({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final cap = ref.watch(filesCacheCapProvider).valueOrNull ?? 5120;
-    return SettingsSliderRow(
-      title: 'Keep downloads up to',
-      subtitle: 'The oldest go first. They stay downloadable from the chat.',
-      value: cap.toDouble().clamp(512, 51200),
-      min: 512,
-      max: 51200,
-      divisions: 99,
-      valueLabel: _mbLabel(cap),
-      onChanged: (value) => _save(context,
-          ref.read(filesCacheCapProvider.notifier).setCap(value.round())),
+    final budget = ref.watch(mediaBudgetProvider).valueOrNull;
+    final current = budget?.limitMb;
+    final label = budget == null ? '' : mediaBudgetLabel(current);
+    return SettingsRow(
+      title: 'Server media limit',
+      subtitle: 'Photos, videos and files from your servers that this device '
+          'keeps. Past the limit, Hollow first removes the ones you haven\'t '
+          'opened for the longest time, and you can download them again from '
+          'the chat. Files in direct messages, Saved messages and your own '
+          'posts always stay.',
+      trailing: Builder(
+        builder: (chipContext) => HollowChip(
+          label: label,
+          trailingIcon: LucideIcons.chevronDown,
+          semanticLabel: 'Server media limit, $label',
+          onTap: budget == null
+              ? null
+              : () => showHollowMenu(
+                    context: chipContext,
+                    alignEnd: true,
+                    anchor: overlayAnchorOf(
+                      chipContext,
+                      localOffset: Offset(chipContext.size?.width ?? 0,
+                          (chipContext.size?.height ?? 0) + HollowSpacing.xs),
+                    ),
+                    builder: (_, _) => [
+                      for (final mb in <int?>[...kMediaBudgetOptionsMb, null])
+                        HollowMenuItem(
+                          label: mediaBudgetLabel(mb),
+                          isChecked: mb == current,
+                          onTap: () => _choose(context, ref, mb),
+                        ),
+                    ],
+                  ),
+        ),
+      ),
     );
+  }
+
+  void _choose(BuildContext context, WidgetRef ref, int? mb) {
+    final used = ref.read(storageBreakdownProvider).valueOrNull?.serverMediaBytes;
+    final over =
+        mb != null && used != null && used > BigInt.from(mb) * BigInt.from(1 << 20);
+    _save(
+        context,
+        ref.read(mediaBudgetProvider.notifier).setLimit(mb).then((_) {
+          ref.invalidate(storageBreakdownProvider);
+          if (over && context.mounted) {
+            HollowToast.show(
+                context, 'Trimming server media to ${mediaBudgetLabel(mb)}');
+          }
+        }));
   }
 }
 
@@ -353,32 +405,19 @@ class RecordingsFolderRow extends StatelessWidget {
   }
 }
 
-/// Caches few people tune: vault playback and the emote and GIF images.
+/// The cache few people tune: the emote and GIF images.
 class StorageAdvancedSettings extends ConsumerWidget {
   const StorageAdvancedSettings({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final vaultAsync = ref.watch(vaultCacheCapProvider);
     final assetsAsync = ref.watch(assetCacheCapProvider);
-    final vault = vaultAsync.valueOrNull ?? 1024;
     final assets = assetsAsync.valueOrNull ?? 512;
     return SettingsAdvanced(
-      // Decided again once both caps have loaded, so a changed one opens it.
-      key: ValueKey(vaultAsync.hasValue && assetsAsync.hasValue),
-      initiallyOpen: vault != 1024 || assets != 512,
+      // Decided again once the cap has loaded, so a changed one opens it.
+      key: ValueKey(assetsAsync.hasValue),
+      initiallyOpen: assets != 512,
       children: [
-        SettingsSliderRow(
-          title: 'Vault cache',
-          subtitle: 'Played vault videos and files, oldest cleared first',
-          value: vault.toDouble().clamp(256, 10240),
-          min: 256,
-          max: 10240,
-          divisions: 40,
-          valueLabel: _mbLabel(vault),
-          onChanged: (value) => _save(context,
-              ref.read(vaultCacheCapProvider.notifier).setCap(value.round())),
-        ),
         SettingsSliderRow(
           title: 'Emotes and GIFs',
           subtitle: 'The ones your servers use are always kept',

@@ -68,7 +68,7 @@ CRDT server settings are never secret: every setting change also goes out as a p
 
 ### 1.5 Limits in force
 
-34 MiB direct send (`node/file_transfer.rs:6`), server `max_file_size_mb` default 34 enforced at the sender and both receivers (`file_handler.rs:303,2900`, `swarm.rs:8264`), relay payload 64 MiB, local caches: downloads 5120 MB, vault cache 1024 MB, assets 512 MB, evicted oldest first (`vault/pipeline.rs:307`).
+34 MiB direct send (`node/file_transfer.rs:6`), server `max_file_size_mb` default 34 enforced at the sender and both receivers (`file_handler.rs:303,2900`, `swarm.rs:8264`), relay payload 64 MiB. Local caches: server media up to the per-device media budget (section 20; 25 GB on computers, 10 GB on phones), assets 512 MB. Since 0.16 nothing evicts DMs, Saved messages or our own posts.
 
 ---
 
@@ -749,3 +749,32 @@ Harness with an in-process `hollow-blobd`: A grants B; A sends while B is offlin
 
 - The padding buckets for DM Carried frames (19.4), measured against relay cost.
 - Default caps per grant.
+
+---
+
+## 20. Media budget on each device (track S10; Vitalik, 2026-11-22)
+
+A device keeps the server media it has, up to a limit its owner sets. Text history is not part of this: the "Message history" window (HISTORY_SYNC_PLAN section 4) stays its own setting, default All.
+
+### 20.1 Decisions
+
+39. **Limit per device, default by kind.** 25 GB on computers, 10 GB on phones, choices 2, 5, 10, 25, 50, 100 GB and No limit (Settings > Files & storage > Downloads, "Server media limit"). Never synced to siblings; a linked or restored copy starts at its own default. An older "Keep downloads up to" value below the default is kept, rounded up to the nearest choice; the old vault cache cap is gone.
+40. **What counts.** Completed files in server channels that someone else posted, by their bytes on disk, plus vault reconstructions no message points at. Never DMs, Saved messages or our own posts from any of our devices (a device our roster ever named counts as ours, removed ones included), never Keep & Seed copies or files saved to a folder outside Hollow's data, never emotes, stickers, GIFs or profile media (they keep their own cap).
+41. **What goes first.** The files this person has not opened for the longest time: a stamp is taken when the app shows, plays or saves a file, never when a peer asks for it; a file never opened counts from when it landed. A file opened in the last 10 minutes, held by a player or viewer, or being streamed, sent, downloaded or seeded is never taken. A pass brings use down to 90% of the limit, at most 64 files and 4 GiB at a time, off the event loop.
+42. **Bytes only.** The message and its card stay. The card says "Removed from this device to save space", and only a tap downloads it again, through the ordinary file ask (peers today; the server's node pool once phase 2 places channel files). No sweep, push or guest view brings an evicted file back. The row keeps its blob ref, so phase 2 needs nothing from S10.
+43. **One evictor.** The budget pass is the only thing that removes server media; the old mtime caps over files/ and vault_cache/ are deleted. Clear downloads and the per-conversation clears stay as they are and reset the evicted mark.
+44. **Storage Manager.** Two lines under the usage bar: what server media uses against the limit, and what DMs and our own posts use (never removed automatically).
+
+### 20.2 Interactions
+
+- The history window and server retention delete rows below their bound; the budget removes only bytes of rows that stay, and a row pruned mid-pass is skipped.
+- `retention_files` expiry beats eviction on the card.
+- Node-backed DM files (phase 1) are DMs and are never counted.
+- A holder that evicted a file answers `file_unavail gone` (behind the usual entitlement gate) and the asker moves to the next holder. The author never evicts their own post.
+
+### 20.3 Residuals
+
+- DMs and own posts never shrink by themselves; per-conversation Clear is the tool. The budget does not watch free disk space.
+- A file every member but its author evicted depends on the author being online until phase 2 nodes hold channel files.
+- Orphan bytes no row points at (a Keep & Seed copy moved under its manifest name, an unlink a crash missed) are not counted; Storage Manager Clean up removes them.
+

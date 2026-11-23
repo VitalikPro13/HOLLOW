@@ -92,6 +92,8 @@ Receives: `peer_id` (Some for DM), `server_id`+`channel_id` (Some for channel), 
 
 **Events to Dart:** `NetworkEvent::FileAvailability { file_id, state, peer_id }`, state `requesting` | `waiting` | `gone` | `expired`, `peer_id` the MASTER the state is about. Dart's `lib/src/ui/chat/file_card_status.dart` is the single decision point for caption + control on every file surface.
 
+**Evicted (S10, 0.16).** The media budget (`node/media_budget.rs`) may take the bytes of a server file another member posted: the row keeps its card with `evicted_at` set (in `FILE_COLS`, `StoredFileInfo.evicted_at`), `NetworkEvent::MediaEvicted { file_ids }` (64 per event) makes Dart drop the transfer state and reload the chat. The card says "Removed from this device to save space" with a Download control only while nothing is live on the row (expired and the availability captions win). Only a tap refills it: receipts are `file_asks::FileReceipt { at, tapped }`, both header arms call `evicted_refill_refused`, the swarm drops a non-tapped `RequestFile` / `RequestPublicFile` for an evicted row, and an evicting holder answers `gone`. Wiki `security_write_gates` §91.
+
 **Retention unit bug fixed the same day:** `files.created_at` is MILLISECONDS (`order_us / 1000`), the sweep's cutoff is SECONDS, so `find_expirable_channel_files` never matched and channel-file retention had never fired. It now normalises units and also returns never-fetched rows (marked, not deleted); every `get_missing_*` query skips `expired_at IS NOT NULL`.
 
 Guard tests: `dm_file_request_gets_honest_gone_answer_when_holder_lost_bytes`, `dm_file_request_waits_for_offline_holder_then_fetches_on_return`, `file_unavailable_from_unasked_device_changes_nothing`, `file_unavailable_never_answers_a_non_entitled_requester`, `channel_file_request_rotates_to_next_holder_after_gone`, `expired_answer_is_verified_locally_before_marking_our_row`, `retention_query_includes_never_fetched_rows`, `cancel_file_request_drops_the_queued_ask_and_its_receipt`, plus the older `channel_file_request_reroutes_to_online_holder_when_sender_offline`. Fleet: `scripts/fleet_file_card_states.ps1`.
@@ -467,7 +469,7 @@ On WebRTC failure, `handle_webrtc_transfer_failed()` retries via WSS (sender) or
 | `~/.hollow/files/.stream_send_{stream_id}.tmp` | AES-encrypted ciphertext staged for one data-channel send (`file_stream_id`, session 35) | Deleted on `WebRtcSendComplete`, or after the relay retry |
 | `~/.hollow/files/{file_id}.chunk.{idx}` | Individual chunks during assembly | Deleted after assembly |
 | `~/.hollow/vault/{server_id}/{shard_key}.shard` | Erasure-coded shards (6+ servers) | Retention-based |
-| `~/.hollow/vault_cache/{content_id}.{ext}` | LRU-evicted decrypted cache | 1 GB cap |
+| `~/.hollow/vault_cache/{content_id}.{ext}` | Decrypted cache | Counted in the media budget (S10) |
 
 ---
 

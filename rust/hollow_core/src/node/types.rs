@@ -736,6 +736,10 @@ pub(crate) enum NetworkEvent {
     /// `friend` answered a storage node offer this identity never made: the friend's
     /// word, raised at most once per friend a day (F10).
     NodeForeignOffer { friend: String },
+    // -- Media budget (S10) --
+    /// The media budget took these files' bytes (at most 64 per event); their cards
+    /// now read "removed from this device", and a tap fetches them again.
+    MediaEvicted { file_ids: Vec<String> },
 }
 
 /// Lightweight ShareEntry for streaming lists to Dart; the persisted row is
@@ -1218,7 +1222,8 @@ pub(crate) enum NodeCommand {
     /// peer (`peer_hint` preferred when live), arming the receipt cap. ONE target
     /// only, because each holder re-encrypts with its own AES key and a fan-out
     /// would poison the single header key.
-    RequestPublicFile { server_id: String, file_id: String, peer_hint: Option<String> },
+    /// `explicit` = a tap; only a tap refills bytes the media budget took (S10).
+    RequestPublicFile { server_id: String, file_id: String, peer_hint: Option<String>, explicit: bool },
     LeaveGuestRoom { server_id: String },
     CreateLabel { server_id: String, name: String, color: String, access: bool },
     DeleteLabel { server_id: String, label_id: String },
@@ -1674,6 +1679,11 @@ pub(crate) enum NodeCommand {
     /// "Clear downloads": the pending asks of these files (every file: `None`) end, peer and
     /// node legs alike, so nothing cleared comes back by a retry.
     ForgetFileAsks { file_ids: Option<Vec<String>> },
+    // -- Media budget (S10, `media_budget`) --
+    /// The media budget setting changed: run a pass now.
+    MediaBudgetChanged,
+    /// A media budget pass ended; never crosses FFI.
+    MediaBudgetPassed { outcome: Box<super::media_budget::PassOutcome> },
 }
 
 impl NodeCommand {
@@ -1875,6 +1885,8 @@ impl NodeCommand {
             Self::RequestFileTapped { .. } => "RequestFileTapped",
             Self::NodeFillEnded { .. } => "NodeFillEnded",
             Self::ForgetFileAsks { .. } => "ForgetFileAsks",
+            Self::MediaBudgetChanged => "MediaBudgetChanged",
+            Self::MediaBudgetPassed { .. } => "MediaBudgetPassed",
         }
     }
 }

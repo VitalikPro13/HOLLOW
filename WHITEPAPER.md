@@ -655,6 +655,8 @@ Automatic downloading is a receiver-side policy (a global size threshold with pe
 
 In a server, a pushed file's bytes are kept without a tap only while its channel is on screen on the receiving device. Every member device hears every channel's messages as they are sent, so without this rule an image posted in a channel the person never opened would land on their disk unseen. The app tells its node which server channels it shows, and it shows none while the window is hidden or minimized, while Settings or another full-screen view covers the chat (on a phone, another page opened on top of it), or while the app is in the background or locked. A file pushed into any other channel keeps its card and its embedded thumbnail, and its bytes are discarded on arrival. When the person opens the channel, the files in view are fetched within the same size limit. Voice messages are exempt only in the channel on screen. A phone woken by a push never stores the bytes of a channel file.
 
+Each device also keeps server media within a limit the person sets: 25 GB on a computer and 10 GB on a phone unless they choose another, or no limit. Past the limit, the device removes the bytes of the server files it has gone longest without showing, playing or saving, files never opened first. It stops once it is back under 90% of the limit. The message and its card stay and say the file was removed to save space. Only the person's tap fetches it again; neither a sweep nor a member sending the file again brings it back. Files in direct messages, Saved messages and the person's own posts are never removed or counted. When a file was last opened is recorded only on that device and never leaves it.
+
 As an optimization, a device may advertise its effective threshold for a conversation to its DM peers so that a compliant sender skips transmitting bytes the receiver would discard. This advertisement is a single size value carried in a plaintext control message (comparable to a typing indicator); it contains no content and is advisory only: enforcement never depends on it, and a sender that ignores it merely wastes its own bandwidth against the receiver's local policy. Voice messages, being small and conversational, are exempt from the policy on both sides.
 
 ### 7.5 Re-requests and the Negative Answer
@@ -852,7 +854,7 @@ Shard inventories can also be exported/imported as `.hollow-shards` bundles for 
 ### 9.9 Storage Layout
 
 - Shards: `~/.hollow/vault/{server_id}/{shard_key}.shard`
-- Decrypted cache: `~/.hollow/vault_cache/{content_id}.{ext}` (LRU-evicted, 1 GB cap)
+- Decrypted cache: `~/.hollow/vault_cache/{content_id}.{ext}` (counted in the device's server media limit, §7.4)
 - Full-replication files: `~/.hollow/files/{file_id}.{ext}`
 
 ---

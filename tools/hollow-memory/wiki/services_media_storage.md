@@ -112,6 +112,7 @@ Transcode Opus files to cached PCM WAV via the bundled ffmpeg before handing the
 
 - **Location:** `%APPDATA%/Hollow/audio_cache/` (or `$HOME/Hollow/audio_cache/`)
 - **Key:** Non-crypto hash (multiply-and-add, mod `0x1fffffff`) of `"<inputPath>|<mtime_epoch_ms>"`. Re-downloads with different mtimes invalidate the cache automatically.
+- **Trim (S10):** the media budget pass (`node/media_budget.rs::trim_audio`) removes WAVs named exactly `{hex}_{hex}.wav` untouched for 30 days, then the oldest down to 512 MB, never one touched in the last 10 minutes, each through `at_rest` (key row with it). Not counted in the server media total: a WAV cannot be mapped back to its row, and play rebuilds it from the kept ogg.
 - **Filename pattern:** `{hash_hex8}_{mtime_hex}.wav`
 - **No eviction policy** -- WAV files accumulate until manually cleaned.
 

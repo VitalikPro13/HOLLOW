@@ -98,12 +98,6 @@ Future<void> shareStartFromRef({
 /// Enumerate persisted shares. Result returned via NetworkEvent::ShareList.
 Future<void> shareList() => RustLib.instance.api.crateApiShareShareList();
 
-/// Evict vault cache files that exceed the 1 GB cap.
-/// `exempt_paths` lists files that should NOT be evicted (e.g. currently playing video).
-/// Returns bytes freed.
-Future<BigInt> evictVaultCache({required List<String> exemptPaths}) =>
-    RustLib.instance.api.crateApiShareEvictVaultCache(exemptPaths: exemptPaths);
-
 /// Move a completed share-backed file out of the vault cache into the files directory
 /// and enable seeding, behind the "Keep & Seed" action. Returns the new path.
 Future<String> shareKeepAndSeed({required String rootHash}) =>

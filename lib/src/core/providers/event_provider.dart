@@ -1538,9 +1538,13 @@ class EventStreamNotifier extends Notifier<bool> {
         ref.read(fileTransferProvider.notifier).onFileCompleted(
               fileId, diskPath);
         _reloadChatForFile(fileId);
-        // Enforce the disk caps so the user-set limits are honored. Signed headers
-        // are kept; only the oldest heavy bytes are evicted.
+        // The emotes and GIFs cap; server media has its own budget in Rust.
         _enforceStorageCaps();
+
+      case NetworkEvent_MediaEvicted(:final fileIds):
+        ref.read(fileTransferProvider.notifier).forgetEvicted(fileIds);
+        _reloadChatsForFiles(fileIds);
+        ref.invalidate(storageBreakdownProvider);
 
       case NetworkEvent_FileFailed(:final fileId, :final error):
         debugPrint('[HOLLOW] File failed: $fileId — $error');
@@ -2432,20 +2436,12 @@ class EventStreamNotifier extends Notifier<bool> {
     }
   }
 
-  /// Reload the chat containing this file so the image preview renders, then
-  /// enforce the downloaded-files + vault cache caps. Signed headers are kept,
-  /// so messages stay re-downloadable. Best-effort.
+  /// Enforce the emotes and GIFs cap after a download. Server media has its own
+  /// budget, enforced in Rust. Best-effort.
   void _enforceStorageCaps() {
-    final filesCap = ref.read(filesCacheCapProvider).valueOrNull ?? 5120;
-    final vaultCap = ref.read(vaultCacheCapProvider).valueOrNull ?? 1024;
     final assetCap = ref.read(assetCacheCapProvider).valueOrNull ?? 512;
     storage_api
-        .enforceStorageCaps(
-          filesCapMb: BigInt.from(filesCap),
-          vaultCacheCapMb: BigInt.from(vaultCap),
-          assetCapMb: BigInt.from(assetCap),
-          exemptPaths: const [],
-        )
+        .enforceStorageCaps(assetCapMb: BigInt.from(assetCap))
         .then<void>((freed) {
       if (freed > BigInt.zero) {
         debugPrint('[HOLLOW-STORAGE] cap enforcement freed $freed bytes');
@@ -2453,6 +2449,20 @@ class EventStreamNotifier extends Notifier<bool> {
     }).catchError((Object e) {
       debugPrint('[HOLLOW-STORAGE] enforceStorageCaps failed: $e');
     });
+  }
+
+  /// [_reloadChatForFile] for a batch, each conversation once.
+  Future<void> _reloadChatsForFiles(List<String> fileIds) async {
+    final seen = <String>{};
+    for (final fileId in fileIds) {
+      try {
+        final info = await storage_api.getFileMetadata(fileId: fileId);
+        if (info == null || !seen.add('${info.contextType}|${info.contextId}')) continue;
+        await _reloadChatForFile(fileId);
+      } catch (e) {
+        debugPrint('[HOLLOW] Failed to reload chat for file $fileId: $e');
+      }
+    }
   }
 
   Future<void> _reloadChatForFile(String fileId) async {

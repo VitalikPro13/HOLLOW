@@ -186,6 +186,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int dco_decode_box_autoadd_u_32(dynamic raw);
 
   @protected
+  BigInt dco_decode_box_autoadd_u_64(dynamic raw);
+
+  @protected
   UserProfile dco_decode_box_autoadd_user_profile(dynamic raw);
 
   @protected
@@ -532,6 +535,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<VaultFileStatusFfi> dco_decode_list_vault_file_status_ffi(dynamic raw);
 
   @protected
+  MediaBudget dco_decode_media_budget(dynamic raw);
+
+  @protected
   MediaListItem dco_decode_media_list_item(dynamic raw);
 
   @protected
@@ -623,6 +629,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
+
+  @protected
+  BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
 
   @protected
   UserProfile? dco_decode_opt_box_autoadd_user_profile(dynamic raw);
@@ -1079,6 +1088,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
+  BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
   UserProfile sse_decode_box_autoadd_user_profile(SseDeserializer deserializer);
 
   @protected
@@ -1521,6 +1533,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  MediaBudget sse_decode_media_budget(SseDeserializer deserializer);
+
+  @protected
   MediaListItem sse_decode_media_list_item(SseDeserializer deserializer);
 
   @protected
@@ -1642,6 +1657,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
+  BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
   UserProfile? sse_decode_opt_box_autoadd_user_profile(
@@ -2194,6 +2212,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_user_profile(
@@ -2790,6 +2811,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_media_budget(MediaBudget self, SseSerializer serializer);
+
+  @protected
   void sse_encode_media_list_item(MediaListItem self, SseSerializer serializer);
 
   @protected
@@ -2938,6 +2962,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
 
   @protected
   void sse_encode_opt_box_autoadd_user_profile(

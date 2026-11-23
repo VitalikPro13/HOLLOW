@@ -744,6 +744,23 @@ pub fn remove(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// [`remove`], only while `path` still holds the sealed file `uid` names: a file written
+/// there since the caller judged it (a re-download landing) is left alone. `Ok(false)` =
+/// nothing removed.
+pub(crate) fn remove_if_uid(path: &Path, uid: &[u8; 16]) -> Result<bool, String> {
+    let _swap = swap_lock();
+    if read_header(path).ok().flatten().map(|(h, _)| h.uid) != Some(*uid) {
+        return Ok(false);
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("Failed to delete file: {e}")),
+    }
+    forget_key(uid);
+    Ok(true)
+}
+
 /// Move a file. The uid lives in the header, so a rename costs nothing; a sealed file
 /// it replaces loses its key row with its bytes.
 pub fn rename(from: &Path, to: &Path) -> Result<(), String> {
@@ -966,7 +983,6 @@ pub fn forget_stores() {
 }
 
 /// The uid in a file's header, or `None` for a legacy plaintext file.
-#[cfg(test)]
 pub(crate) fn uid_of(path: &Path) -> Option<[u8; 16]> {
     read_header(path).ok().flatten().map(|(h, _)| h.uid)
 }

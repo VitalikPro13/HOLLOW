@@ -670,7 +670,7 @@ struct Table {
     peers: HashMap<String, HashSet<String>>,
     servers: HashMap<String, crate::crdt::server_state::ServerState>,
     pending: HashMap<String, PendingFileAsk>,
-    receipts: HashMap<String, Instant>,
+    receipts: file_asks::FileReceipts,
     declined: crate::node::file_handler::DeclinedFiles,
 }
 
@@ -698,6 +698,7 @@ impl Table {
                 first_asked_at: now,
                 last_asked_at: Since::At(now),
                 node: NodeAsk { leg, node_only, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0, fill_gen: 0 },
+                tapped: false,
             },
         );
     }
@@ -714,7 +715,7 @@ impl Table {
         let pull = file_asks::NodePull { leg: true, node_only: false, explicit, own: false, fill: f.ctx.clone() };
         file_asks::upsert_and_advance(
             &self.ws_tx, &self.peers, &self.servers, &f.ctx.event_tx, &mut self.pending, &mut self.receipts, &mut self.declined,
-            &f.fid, FileAskContext::Dm { peer: f.friend.master() }, f.author.clone(), None, &f.ctx.local_master, &f.ctx.device, Some(pull),
+            &f.fid, FileAskContext::Dm { peer: f.friend.master() }, f.author.clone(), None, &f.ctx.local_master, &f.ctx.device, Some(pull), explicit,
         )
         .await;
     }
@@ -1226,7 +1227,7 @@ async fn rev_clear_downloads_ends_every_pending_ask() {
     t.peers.clear();
     t.upsert(&f, true).await;
     assert_eq!(t.leg(&f), NodeLeg::Running);
-    t.receipts.insert("other".into(), Instant::now());
+    t.receipts.insert("other".into(), file_asks::FileReceipt::now(false));
     file_asks::forget(&mut t.pending, &mut t.receipts, None);
     assert!(t.pending.is_empty() && t.receipts.is_empty(), "nothing cleared is asked again");
     assert_eq!(f.ended().await, Outcome::Cancelled, "the node fill stops too");

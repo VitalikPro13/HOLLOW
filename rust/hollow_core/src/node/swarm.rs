@@ -849,7 +849,7 @@ async fn run_event_loop(
     // one of these bypasses BOTH the per-context size cap and the auto-download gate
     // (issue #41), because the user asked for exactly these bytes. Consumed on the
     // first matching header, expiring after 5 minutes.
-    let mut requested_file_receipts: std::collections::HashMap<String, std::time::Instant> =
+    let mut requested_file_receipts: super::file_asks::FileReceipts =
         std::collections::HashMap::new();
 
     // Pushed files declined by the auto-download gate this session. Stream bytes
@@ -1555,6 +1555,15 @@ async fn run_event_loop(
     // the top of the NEXT iteration so the `continue;` early-exits scattered
     // through the arms are still covered.
     let mut arm_started: Option<(&'static str, &'static str, std::time::Instant)> = None;
+
+    // The media budget (S10): one pass at a time, off the loop, when one is due.
+    if let Ok(root) = crate::identity::data_dir() {
+        super::media_budget::attach(&root, &db_path, &db_passphrase);
+    }
+    let media_budget_gate = super::media_budget::PassGate::default();
+    let mut media_budget_schedule = super::media_budget::Schedule::new(std::time::Instant::now());
+    let mut media_budget_timer = tokio::time::interval(Duration::from_millis(if cfg!(test) { 250 } else { 5_000 }));
+    media_budget_timer.tick().await;
 
     loop {
         if let Some((arm, name, t0)) = arm_started.take() {
@@ -3293,10 +3302,16 @@ async fn run_event_loop(
 
                     NodeCommand::RequestFile { file_id, peer_id: peer_id_str, chunks }
                     | NodeCommand::RequestFileTapped { file_id, peer_id: peer_id_str, chunks } => {
+                        // Bytes the media budget took come back only on a tap: a sweep's pull
+                        // asks nobody and stamps nothing (S10).
+                        if !tapped && super::media_budget::untapped_refill_refused(&db_path, &db_passphrase, &file_id) {
+                            hollow_log!("[HOLLOW-STORAGE] A sweep asked for a file the media budget took; it waits for a tap");
+                            continue;
+                        }
                         // Explicit pull: the response header must pass the size cap and the
                         // auto-download gate (issue #41). The ask table re-stamps both on every retry,
                         // but the rowless path below never reaches the table, so stamp here.
-                        requested_file_receipts.insert(file_id.clone(), std::time::Instant::now());
+                        requested_file_receipts.insert(file_id.clone(), file_asks::FileReceipt::now(tapped));
                         declined_file_ids.remove(&file_id);
                         file_handler::handle_request_file(
                             file_id, peer_id_str, chunks,
@@ -3336,7 +3351,38 @@ async fn run_event_loop(
                         file_asks::forget(&mut pending_file_asks, &mut requested_file_receipts, file_ids.as_deref());
                     }
 
-                    NodeCommand::RequestPublicFile { server_id, file_id, peer_hint } => {
+                    NodeCommand::MediaBudgetChanged => {
+                        media_budget_schedule.ask();
+                        start_media_budget_pass(
+                            &mut media_budget_schedule, &media_budget_gate,
+                            &pending_file_streams, &pending_file_asks, &pending_public_file_requests,
+                            &pending_webrtc_sends, &share_registry, &cmd_tx,
+                            &local_peer_str, &db_path, &db_passphrase,
+                        );
+                    }
+
+                    NodeCommand::MediaBudgetPassed { outcome } => {
+                        media_budget_schedule.ended(std::time::Instant::now(), outcome.more);
+                        if media_budget_gate.take_again() {
+                            media_budget_schedule.ask();
+                        }
+                        // An evicted hidden share's stored row is gone; its RAM state goes too,
+                        // so a tap starts it from nothing (F14).
+                        for root in &outcome.share_roots {
+                            if let Some(state) = share_registry.remove(root) {
+                                let _ = ws_cmd_tx.send(super::ws_client::WsCommand::LeaveRoom { room_code: state.room_id() });
+                            }
+                        }
+                        for file_ids in outcome.evicted.chunks(64) {
+                            let _ = event_tx.send(NetworkEvent::MediaEvicted { file_ids: file_ids.to_vec() }).await;
+                        }
+                    }
+
+                    NodeCommand::RequestPublicFile { server_id, file_id, peer_hint, explicit } => {
+                        if !explicit && super::media_budget::untapped_refill_refused(&db_path, &db_passphrase, &file_id) {
+                            hollow_log!("[HOLLOW-GUEST] A sweep asked for a file the media budget took; it waits for a tap");
+                            continue;
+                        }
                         // Guest download: pick ONE live room peer, the hint first (usually the message
                         // sender), else any other peer, which may be another guest that will not
                         // answer. Mirrors the emote-rail peer pick.
@@ -3367,7 +3413,7 @@ async fn run_event_loop(
                                 // The answering PublicFileHeader delegates into the
                                 // shared header path — mark it explicitly requested
                                 // so the auto-download gate lets it through.
-                                requested_file_receipts.insert(file_id.clone(), std::time::Instant::now());
+                                requested_file_receipts.insert(file_id.clone(), file_asks::FileReceipt::now(explicit));
                                 hollow_log!("[HOLLOW-GUEST] Requesting public file {file_id} in {server_id} from {t}");
                                 super::olm_lane::carry(
                                     &ws_cmd_tx, &t, Some(&server_id),
@@ -7474,26 +7520,6 @@ async fn run_event_loop(
                             }).await;
                         }
                     }
-
-                    // 4. Cache eviction (user-configurable, default 1 GB)
-                    let cache_cap = {
-                        let store_lock = crate::api::storage::get_store();
-                        store_lock.lock().ok()
-                            .and_then(|guard| guard.as_ref()
-                                .and_then(|store| store.load_setting("vault_cache_cap_mb").ok())
-                                .flatten()
-                                .and_then(|v| v.parse::<u64>().ok())
-                                .map(|mb| mb * 1024 * 1024))
-                            .unwrap_or(crate::vault::pipeline::VAULT_CACHE_CAP)
-                    };
-                    if let Ok(freed) = crate::vault::pipeline::evict_cache_if_needed(
-                        cache_cap,
-                        &std::collections::HashSet::new(),
-                    ) {
-                        if freed > 0 {
-                            hollow_log!("[HOLLOW-VAULT] Cache eviction freed {} bytes", freed);
-                        }
-                    }
                 }
             }
 
@@ -7679,6 +7705,16 @@ async fn run_event_loop(
             _ = roster_show_timer.tick() => {
                 arm_started = Some(("timer", "roster_show", std::time::Instant::now()));
                 super::roster_book::show_relay(&ws_cmd_tx, &local_peer_str, &db_path, &db_passphrase);
+            }
+
+            _ = media_budget_timer.tick() => {
+                arm_started = Some(("timer", "media_budget", std::time::Instant::now()));
+                start_media_budget_pass(
+                    &mut media_budget_schedule, &media_budget_gate,
+                    &pending_file_streams, &pending_file_asks, &pending_public_file_requests,
+                    &pending_webrtc_sends, &share_registry, &cmd_tx,
+                    &local_peer_str, &db_path, &db_passphrase,
+                );
             }
 
             // -- MLS state debounce (2s) --
@@ -9503,7 +9539,7 @@ fn handle_incoming_request(
     overlay_book: &mut super::overlay::OverlayBook,
     pending_file_asks: &mut HashMap<String, file_asks::PendingFileAsk>,
     pending_public_file_requests: &mut HashMap<String, (String, String, std::time::Instant)>,
-    requested_file_receipts: &mut HashMap<String, std::time::Instant>,
+    requested_file_receipts: &mut super::file_asks::FileReceipts,
     declined_file_ids: &mut file_handler::DeclinedFiles,
     peer_auto_dl: &mut HashMap<String, u32>,
     fwd_bridge: FwdBridge<'_>,
@@ -10112,6 +10148,58 @@ pub(super) fn settle_age_gate<'a>(
     }
 }
 
+/// Start a media budget pass off the loop when one is due and none runs (S10). The files
+/// this loop has in flight (streams, asks, sends, live shares) are exempt.
+#[allow(clippy::too_many_arguments)]
+fn start_media_budget_pass(
+    schedule: &mut super::media_budget::Schedule,
+    gate: &super::media_budget::PassGate,
+    pending_file_streams: &HashMap<String, PendingFileStream>,
+    pending_file_asks: &HashMap<String, file_asks::PendingFileAsk>,
+    pending_public_file_requests: &HashMap<String, (String, String, std::time::Instant)>,
+    pending_webrtc_sends: &file_handler::WebrtcSends,
+    share_registry: &super::share_handler::ShareRegistry,
+    cmd_tx: &mpsc::Sender<NodeCommand>,
+    local_master: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    let now = std::time::Instant::now();
+    let completions = crate::storage::file_completions();
+    let Some(due) = schedule.due(now, completions) else { return };
+    let Ok(root) = crate::identity::data_dir() else { return };
+    let Some(guard) = gate.try_start() else { return };
+    schedule.started(now, completions);
+    let live_shares = share_registry
+        .values()
+        .filter(|s| s.seeding || s.writer.is_some() || !s.inflight.is_empty())
+        .filter_map(|s| s.data_path.as_deref());
+    let busy = super::media_budget::busy_keys(
+        &root,
+        pending_file_streams.keys().chain(pending_file_asks.keys()).chain(pending_public_file_requests.keys()),
+        pending_webrtc_sends.values().map(|s| s.path.as_path()).chain(live_shares),
+    );
+    let ctx = super::media_budget::PassCtx {
+        root,
+        db_path: db_path.to_string(),
+        passphrase: db_passphrase.to_string(),
+        master: local_master.to_string(),
+        busy,
+        first_after_boot: due.first_after_boot,
+        draining: due.draining,
+        now_ms: crate::crdt::hlc::wall_clock_ms() as i64,
+    };
+    let tx = cmd_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let outcome = super::media_budget::run_pass(&ctx).unwrap_or_else(|e| {
+            hollow_log!("[HOLLOW-STORAGE] media budget pass failed: {e}");
+            super::media_budget::PassOutcome::default()
+        });
+        drop(guard);
+        let _ = tx.blocking_send(NodeCommand::MediaBudgetPassed { outcome: Box::new(outcome) });
+    });
+}
+
 /// A future boxed in a short non-async frame: the event loop and the request handler
 /// sit near the bottom of the worker stack, and a debug poll frame keeps a copy of
 /// every future built in it, so the age-gate and relay-refusal steps build theirs here.
@@ -10566,7 +10654,7 @@ async fn handle_incoming_request_inner(
     overlay_book: &mut super::overlay::OverlayBook,
     pending_file_asks: &mut HashMap<String, file_asks::PendingFileAsk>,
     pending_public_file_requests: &mut HashMap<String, (String, String, std::time::Instant)>,
-    requested_file_receipts: &mut HashMap<String, std::time::Instant>,
+    requested_file_receipts: &mut super::file_asks::FileReceipts,
     declined_file_ids: &mut file_handler::DeclinedFiles,
     peer_auto_dl: &mut HashMap<String, u32>,
     fwd_bridge: FwdBridge<'_>,
@@ -11393,17 +11481,16 @@ async fn handle_incoming_request_inner(
                     let node_backed = super::blob_ref::node_backed(&blob, sid.as_deref(), size);
                     let node_only_card = super::blob_ref::node_only(&store, &fid)
                         || (node_backed && share_ref.is_none() && size > file_transfer::DEFAULT_MAX_FILE_SIZE);
-                    drop(store);
-                    // The stream this header's bytes ride from its sender to us.
-                    let stream_id = file_handler::file_stream_id(&fid, peer_str, device_peer_id);
-
                     // Explicit pull (manual Download / sweep / guest request)? Bypasses the
                     // size cap AND the auto-download gate: we asked for exactly this file.
                     // The receipt and the ask end only once every gate below passed, so a
                     // refused answer leaves the ask in flight for the sweep to move on.
-                    let explicitly_requested = requested_file_receipts
-                        .get(&fid)
-                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300));
+                    let receipt = file_asks::fresh_receipt(requested_file_receipts, &fid);
+                    let explicitly_requested = receipt.is_some();
+                    let refill_refused = file_handler::evicted_refill_refused(&store, &fid, receipt);
+                    drop(store);
+                    // The stream this header's bytes ride from its sender to us.
+                    let stream_id = file_handler::file_stream_id(&fid, peer_str, device_peer_id);
 
                     // SECURITY: validate file size against the server limit (the send limit for
                     // DMs). Explicit pulls skip it: their fallback re-serve carries no share_ref.
@@ -11545,15 +11632,16 @@ async fn handle_incoming_request_inner(
                         format!("server:{sid_str}")
                     };
                     // A channel push lands only in the channel on screen.
-                    let auto_ok = explicitly_requested
-                        || pending_file_streams.contains_key(&fid)
-                        || if sid_str.is_empty() {
-                            file_handler::auto_download_allows(size, &name, &ext, &auto_dl_key, voice)
-                        } else {
-                            file_handler::channel_push_allows(
-                                size, &name, &ext, &sid_str, Some(cid_str.as_str()), voice,
-                            )
-                        };
+                    let auto_ok = !refill_refused
+                        && (explicitly_requested
+                            || pending_file_streams.contains_key(&fid)
+                            || if sid_str.is_empty() {
+                                file_handler::auto_download_allows(size, &name, &ext, &auto_dl_key, voice)
+                            } else {
+                                file_handler::channel_push_allows(
+                                    size, &name, &ext, &sid_str, Some(cid_str.as_str()), voice,
+                                )
+                            });
 
                     // Only a DM header inlines bytes (an offline image).
                     let mut inline_done = false;
@@ -11755,8 +11843,9 @@ async fn handle_incoming_request_inner(
                         server_id: sid_str,
                         channel_id: cid_str,
                         video_thumb: vthumb,
-                        // Dart starts a share download from this, so only the card's owner names one.
-                        share_ref: share_ref.filter(|_| meta_written),
+                        // Dart starts a share download from this, so only the card's owner names
+                        // one, and never for bytes the media budget took that no tap asked back.
+                        share_ref: share_ref.filter(|_| meta_written && !refill_refused),
                         thumb_b64: thumb,
                     }).await;
                 }

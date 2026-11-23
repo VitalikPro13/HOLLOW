@@ -1476,9 +1476,9 @@ A compatible patch: a phone's `set_push_prefs` gains the reserved entry `~defaul
 | A cut pushed stream asked for again | `file_handler::reask_dead_file_streams` (sender back, stream stalled) | The re-ask is an explicit pull (receipt bypass), so a pushed stream nobody asked for is re-asked only while its push would still be let in: `pushed_stream_may_reask` (a channel's only while that channel is on screen; DMs as before) | harness `t18_a_cut_channel_push_is_asked_again_only_on_screen`; unit `a_cut_channel_push_is_asked_again_only_on_screen` |
 | The decline pins (`declined_file_ids`) | `file_handler::DeclinedFiles`, written by both header arms | Every member's post can add one, so the set is capped at 1024; past the cap the sender identity holding the most entries gives up its oldest (an evicted pin only means its late bytes park as a bounded keyless early stream instead of being deleted) | unit `declined_files_stay_bounded_and_a_flood_evicts_its_own` |
 | A device link's catch-up pull | Dart `recent_files_sweep.selectRecentFilesToFetch` (first launches after a link) | DM files only: never a server channel's file, voice notes included (Vitalik 11-19); a channel's files come with the viewport sweep once it is on screen | `test/recent_files_sweep_test.dart` "no channel file is swept, voice notes included" |
-| A pull from the guest view | `guest_chat_pane.dart` viewport sweep | `guestSweepTakes`: images only, only while the app is on screen (`appOnScreenProvider`: window visible and not minimized, foreground, not locked), within the server limit (`sweepTakes`); re-runs when the app comes back on screen | `test/channel_on_screen_test.dart` "guest view sweep" |
-| A share-backed (>34 MB) channel file auto-started from its header | Dart `event_provider` `FileHeaderReceived` | `shareAutoDownloadScope(channelOnScreen:)`: null (manual Download) unless the channel is on screen | `test/share_auto_download_scope_test.dart` |
-| A pull of declined files when the channel comes on screen | `channel_chat_provider.requestVisibleFiles` from the desktop pane AND (new) the phone route; re-run when the channel turns on screen (`channelsOnScreenProvider.select`) | Runs only for a channel on screen; pulls only within the server limit (`sweepTakes`: off = voice notes only, over the limit = a tap), clears the decline pin first. A pull is an explicit request (receipt bypass) | `test/channel_on_screen_test.dart` sweep group |
+| A pull from the guest view | `guest_chat_pane.dart` viewport sweep | `guestSweepTakes`: images only, only while the app is on screen (`appOnScreenProvider`: window visible and not minimized, foreground, not locked), within the server limit (`sweepTakes`); re-runs when the app comes back on screen. The sweep sends `explicit: false`: a file the media budget took is never asked for (the swarm's `RequestPublicFile` arm drops it, section 91), only a tap (`explicit: true`) | `test/channel_on_screen_test.dart` "guest view sweep"; harness `s10_an_evicted_channel_file_comes_back_only_on_a_tap` |
+| A share-backed (>34 MB) channel file auto-started from its header | Dart `event_provider` `FileHeaderReceived` | `shareAutoDownloadScope(channelOnScreen:)`: null (manual Download) unless the channel is on screen. A file the media budget took reaches Dart with `share_ref` None unless a tap asked for it (both header arms, section 91), so no share starts by itself | `test/share_auto_download_scope_test.dart`; unit `s10_an_evicted_row_refills_only_on_a_tapped_receipt` |
+| A pull of declined files when the channel comes on screen | `channel_chat_provider.requestVisibleFiles` from the desktop pane AND (new) the phone route; re-run when the channel turns on screen (`channelsOnScreenProvider.select`) | Runs only for a channel on screen; pulls only within the server limit (`sweepTakes`: off = voice notes only, over the limit = a tap), clears the decline pin first. A pull is an explicit request (receipt bypass) but not a tap: a file the media budget took is skipped (`viewportSweepWants`), and the swarm drops a non-tapped `RequestFile` for it anyway (section 91) | `test/channel_on_screen_test.dart` sweep group ("a file the media budget removed waits for a tap"); harness `s10_an_evicted_channel_file_comes_back_only_on_a_tap` |
 | Channel file bytes in the push process | `fetch.rs::handle_file_header` | A header naming a server (`sid`) is dropped whole: nothing is on screen there; an MLS FileHeader in a channel wake falls to `_ => None` | `fetch_refuses_a_dm_header_over_the_send_limit` (channel case, mutant killed) |
 
 Left as they were (reported, not new with this change): the header's thumbnail (image blur <=32 px, video poster up to 400 px / 24 KB) is stored with every card, live and from sync, for any channel; vault shards of 6+ member servers; avatar and banner fetches. The SENDER still streams a channel file to every online member device (`replicate_channel_file_full`); the receiver drops it: skipping the send would need a wire change that tells every poster what each member is looking at. See the track report for the poster follow-up design.
@@ -1731,6 +1731,41 @@ Residuals: a friend's node sees our IP (accepted in D3) and which windows we ask
 played a video and where we sought; a node-only file our own desktop already holds cannot reach our phone
 from it (the size gate refuses every peer stream), so after the node evicts it the phone says node_gone.
 Tests: R-SN-17..22 in `audit/requirements.md`.
+
+## 91. Server media the budget removed comes back only on a tap (track e16-s10, 0.16)
+
+Design: session B `e16-s10/.team/DESIGN.txt` (rev 2 applies the hostile design review's F1-F16). Each device
+keeps server channel media other people posted up to `media_budget_mb` (25 GB on computers, 10 GB on phones,
+"none" = no limit; per device, never synced, scrubbed from link and backup copies). Past it one pass
+(`node/media_budget.rs`, off the event loop, one at a time per node) removes the BYTES of the files this person
+went longest without showing, playing or saving, down to 90% of the limit, at most 64 files and 4 GiB a pass;
+the row and its card stay with `files.evicted_at` set. DM, Saved messages and own-post files (any device our
+stored roster ever named, removed ones included) are never counted or removed. It is the only evictor of
+server media: `evict_dir_if_needed`, `evict_cache_if_needed`, `VAULT_CACHE_CAP`, the rebalance arm's
+vault_cache walk and the old `files_cache_cap_mb` / `vault_cache_cap_mb` caps are gone (the keys survive only
+in the one-time migration; source guard `s10_the_budget_is_the_only_media_evictor`).
+
+| Write | Where | Gate |
+|---|---|---|
+| `evicted_at` + `disk_path`/`completed_at` NULL on a row | `media_budget::run_pass` -> `MessageStore::mark_file_evicted` | Only a counted row (`context_type = 'channel'`, complete, unexpired, `is_mine = 0`, sender not in `own_ids`), only by compare-and-set on the path the pass judged (a prune, clear, retention or re-download first = skipped); bytes counted ON DISK (`files.disk_bytes`), never the declared size; never a file in use: the loop's streams, asks, public asks, data-channel sends and live shares (`busy_keys`), an at-rest response streaming it (`media_budget::serving`), a held player (`hold_media`, 64 per root, 3 min), a view within 10 minutes |
+| Unlink of the bytes | `at_rest::remove_if_uid` | Only while the file still carries the at-rest uid read BEFORE the mark (a re-download that landed is left alone), key row with it; files/ only exactly `{fid}.{ext}`, vault_cache only `{content_id}.{ext}` or a row's exact path, audio_cache only `{8hex}_{hex}.wav`; temps and partials never. The crash heal runs on the first pass after boot only, on an exact `{fid}.{ext}` older than its `evicted_at` |
+| A hidden share download's stored share | `run_pass` -> `delete_share` before the unlink; the loop drops its RAM `ShareSwarmState` and leaves its room on `MediaBudgetPassed` | Only the share a counted row's `share_ref` names; a seeding or downloading share is busy and never judged |
+| A refill of an evicted row's bytes | MLS arm `file_handler::handle_envelope_file_header`, Olm arm `swarm.rs` `MessageEnvelope::FileHeader` | `evicted_refill_refused(store, fid, receipt)`: only a fresh receipt a TAP stamped (`FileReceipt.tapped`, from `RequestFileTapped` or `RequestPublicFile { explicit: true }`, re-stamped by every `file_asks` dispatch from `PendingFileAsk.tapped`) lets bytes land; anything else is declined like the on-screen gate (card kept, decline pin, `FileFailed{auto_download_off}`) and `FileHeaderReceived` carries `share_ref` None. The push fetch drops every channel header whole (`file_header_refused_in_fetch`) |
+| An ask for an evicted row | the swarm's `RequestFile` and `RequestPublicFile` command arms | `media_budget::untapped_refill_refused`: a non-tapped request for an evicted row stamps no receipt and asks nobody (never creates a database). Dart's sweeps skip it too (`viewportSweepWants`), as do the four `get_missing_*` queries |
+| `files.viewed_at` | `media_budget::flush_views` (one transaction, never backwards) from the RAM book (4096 keys per root; a full book flushes) | Stamped only at display entry points (`read_at_rest_image`, `at_rest_media_url`, `export_at_rest`, `convert_image_format`, a cached `vault_download_file`, each at-rest server request); never a plain read, a send or a peer's request. Never flushed or passed after a wipe (`alive`: not destroyed here and messages.db exists; `forget_all` in the wipe) |
+| The evicted card | `stored_file_from_row` (`evicted_at` in FILE_COLS) -> Dart `isEvicted` -> `fileCardStatus` | "Removed from this device to save space" with a Download control, only while nothing is live on the row (availability, share state, progress win); expired wins; Clear and `mark_file_complete` reset it |
+
+Tests: harness `s10_an_evicted_channel_file_comes_back_only_on_a_tap` (DM and own post kept, a sweep's and a
+guest-style pull ask nothing, an Olm and an MLS re-push are declined, an evicting holder answers `gone` and the
+asker moves on, a tap refills); unit `s10_an_evicted_row_refills_only_on_a_tapped_receipt` (MLS arm, share_ref),
+`s10_a_sweep_cannot_refill_what_a_tap_must`, the `media_budget::tests` and `storage::messages::media_budget`
+families, `s10_server_marks_path_in_use_while_serving`, `s10_display_reads_stamp_and_plain_reads_do_not`; Dart
+`test/file_card_states_test.dart` (S10 group), `test/widget/media_budget_settings_test.dart`. Requirement R-SN-23.
+
+Residuals: orphan bytes no row names (a Keep & Seed copy, an unlink a crash missed) are no longer swept; Clean
+up is the tool. A member flooding a channel on screen fills the budget and pushes older media out (bounded by
+the on-screen gate and the auto-download limit). The view stamp is the first display per session (ImageCache)
+plus the grace. The budget does not watch free disk space.
 
 ## Related
 

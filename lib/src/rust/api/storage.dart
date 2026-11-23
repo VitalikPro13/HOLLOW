@@ -398,6 +398,13 @@ Future<int> resetStaleFiles() =>
 Future<StorageBreakdown> getStorageBreakdown() =>
     RustLib.instance.api.crateApiStorageGetStorageBreakdown();
 
+Future<MediaBudget> mediaBudget() =>
+    RustLib.instance.api.crateApiStorageMediaBudget();
+
+/// Set the media budget (`None` = no limit) and run a pass now. Per device, never synced.
+Future<void> setMediaBudget({BigInt? limitMb}) =>
+    RustLib.instance.api.crateApiStorageSetMediaBudget(limitMb: limitMb);
+
 /// Clear the history of one server's channels (`server_id`), or of every server
 /// (`None`), from THIS device (Settings > Storage, a server's settings), and keep it
 /// cleared: sync and backfill never store it again (the channel floors). DMs stay,
@@ -425,36 +432,17 @@ Future<BigInt> clearFileBytesForContext({
 Future<BigInt> clearAllFileBytes() =>
     RustLib.instance.api.crateApiStorageClearAllFileBytes();
 
-/// Enforce the downloaded-files LRU cap (`files/`), evicting oldest bytes until
-/// under `cap_mb`. Keeps signed headers; nulls the rows whose bytes were
-/// evicted (via `reset_stale_file_paths`). Returns bytes freed.
-Future<BigInt> evictFilesCache({
-  required BigInt capMb,
-  required List<String> exemptPaths,
-}) => RustLib.instance.api.crateApiStorageEvictFilesCache(
-  capMb: capMb,
-  exemptPaths: exemptPaths,
-);
-
 /// Clear the entire vault cache (`vault_cache/`) — pure cache, no signed headers
 /// live there. Returns bytes freed.
 Future<BigInt> clearVaultCache() =>
     RustLib.instance.api.crateApiStorageClearVaultCache();
 
-/// Enforce the cache caps (files/, vault_cache/ and the asset blob cache) after a
-/// download completes, so the user-set sliders are actually honoured. Returns bytes
-/// freed.
-Future<BigInt> enforceStorageCaps({
-  required BigInt filesCapMb,
-  required BigInt vaultCacheCapMb,
-  required BigInt assetCapMb,
-  required List<String> exemptPaths,
-}) => RustLib.instance.api.crateApiStorageEnforceStorageCaps(
-  filesCapMb: filesCapMb,
-  vaultCacheCapMb: vaultCacheCapMb,
-  assetCapMb: assetCapMb,
-  exemptPaths: exemptPaths,
-);
+/// Enforce the emotes and GIFs cap after a download completes. Server media has its
+/// own budget (`node::media_budget`), the only thing that evicts it. Returns bytes freed.
+Future<BigInt> enforceStorageCaps({required BigInt assetCapMb}) => RustLib
+    .instance
+    .api
+    .crateApiStorageEnforceStorageCaps(assetCapMb: assetCapMb);
 
 /// Get file IDs for missing images in a specific server.
 /// Used for late-joiner image sync in 6+ member servers.
@@ -734,6 +722,26 @@ class HistoryWindowChange {
           widened == other.widened;
 }
 
+/// The media budget (S10): the limit in MB (`None` = no limit) and whether it is this
+/// platform's default.
+class MediaBudget {
+  final BigInt? limitMb;
+  final bool isDefault;
+
+  const MediaBudget({this.limitMb, required this.isDefault});
+
+  @override
+  int get hashCode => limitMb.hashCode ^ isDefault.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MediaBudget &&
+          runtimeType == other.runtimeType &&
+          limitMb == other.limitMb &&
+          isDefault == other.isDefault;
+}
+
 /// One image or video of a conversation, for the media viewer.
 class MediaListItem {
   final StoredFileInfo file;
@@ -831,6 +839,15 @@ class StorageBreakdown {
   final BigInt partialBytes;
   final int partialCount;
 
+  /// Server media the media budget counts (S10), by bytes on disk.
+  final BigInt serverMediaBytes;
+
+  /// DMs, Saved messages and our own posts: never removed by the budget.
+  final BigInt keptMediaBytes;
+
+  /// The media budget in MB; `None` = no limit.
+  final BigInt? mediaLimitMb;
+
   const StorageBreakdown({
     required this.totalDbBytes,
     required this.totalDiskBytes,
@@ -842,6 +859,9 @@ class StorageBreakdown {
     required this.contexts,
     required this.partialBytes,
     required this.partialCount,
+    required this.serverMediaBytes,
+    required this.keptMediaBytes,
+    this.mediaLimitMb,
   });
 
   @override
@@ -855,7 +875,10 @@ class StorageBreakdown {
       serverMessageCount.hashCode ^
       contexts.hashCode ^
       partialBytes.hashCode ^
-      partialCount.hashCode;
+      partialCount.hashCode ^
+      serverMediaBytes.hashCode ^
+      keptMediaBytes.hashCode ^
+      mediaLimitMb.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -871,7 +894,10 @@ class StorageBreakdown {
           serverMessageCount == other.serverMessageCount &&
           contexts == other.contexts &&
           partialBytes == other.partialBytes &&
-          partialCount == other.partialCount;
+          partialCount == other.partialCount &&
+          serverMediaBytes == other.serverMediaBytes &&
+          keptMediaBytes == other.keptMediaBytes &&
+          mediaLimitMb == other.mediaLimitMb;
 }
 
 /// Per-conversation/server disk usage of downloaded files.
@@ -1017,6 +1043,10 @@ class StoredFileInfo {
   final String? diskPath;
   final PlatformInt64? expiredAt;
 
+  /// When the media budget took the bytes (ms): the card reads "removed from this
+  /// device" and a tap fetches them again. `None` once they are back.
+  final PlatformInt64? evictedAt;
+
   /// Back-reference to the vault-stored video this file is a thumbnail for, which the
   /// UI uses to draw the play overlay and start the vault download on tap.
   final VideoThumbRef? videoThumb;
@@ -1052,6 +1082,7 @@ class StoredFileInfo {
     this.completedAt,
     this.diskPath,
     this.expiredAt,
+    this.evictedAt,
     this.videoThumb,
     this.shareRootHash,
     this.shareKeyHex,
@@ -1079,6 +1110,7 @@ class StoredFileInfo {
       completedAt.hashCode ^
       diskPath.hashCode ^
       expiredAt.hashCode ^
+      evictedAt.hashCode ^
       videoThumb.hashCode ^
       shareRootHash.hashCode ^
       shareKeyHex.hashCode ^
@@ -1108,6 +1140,7 @@ class StoredFileInfo {
           completedAt == other.completedAt &&
           diskPath == other.diskPath &&
           expiredAt == other.expiredAt &&
+          evictedAt == other.evictedAt &&
           videoThumb == other.videoThumb &&
           shareRootHash == other.shareRootHash &&
           shareKeyHex == other.shareKeyHex &&

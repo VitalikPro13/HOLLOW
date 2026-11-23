@@ -2667,6 +2667,11 @@ sealed class NetworkEvent with _$NetworkEvent {
   /// most once per friend a day: the alert says the friend reported it.
   const factory NetworkEvent.nodeForeignOffer({required String friend}) =
       NetworkEvent_NodeForeignOffer;
+
+  /// The media budget took these files' bytes: reload their cards (removed from this
+  /// device, a tap fetches them again) and drop their decoded images.
+  const factory NetworkEvent.mediaEvicted({required List<String> fileIds}) =
+      NetworkEvent_MediaEvicted;
 }
 
 /// A piece of imported shop art and who made it.

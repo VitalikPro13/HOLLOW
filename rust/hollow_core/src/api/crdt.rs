@@ -1348,12 +1348,14 @@ pub fn request_public_channel_sync(
 
 /// Guest download of a PUBLIC-channel file (guest mode): asks one room peer
 /// for the bytes. Progress/completion arrive via the normal FileProgress /
-/// FileCompleted events keyed by `file_id`.
+/// FileCompleted events keyed by `file_id`. `explicit` = a tap (the view sweep
+/// passes false): only a tap refills bytes the media budget took.
 #[frb]
 pub fn request_public_file(
     server_id: String,
     file_id: String,
     peer_hint: Option<String>,
+    explicit: bool,
 ) -> Result<(), String> {
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
@@ -1366,6 +1368,7 @@ pub fn request_public_file(
             server_id,
             file_id,
             peer_hint,
+            explicit,
         }),
     )
     .map_err(|e| format!("Failed to send command: {e}"))?;
@@ -1954,6 +1957,7 @@ pub fn vault_download_file(server_id: String, content_id: String) -> Result<Stri
         if let Ok(Some(manifest)) = cs.load_manifest(&content_id) {
             let ext = crate::vault::pipeline::ext_from_filename(&manifest.file_name);
             if let Some(cached_path) = crate::vault::pipeline::check_cache(&content_id, &ext) {
+                crate::node::media_budget::note_view(&cached_path);
                 return Ok(cached_path.to_string_lossy().to_string());
             }
         }

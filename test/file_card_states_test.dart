@@ -23,7 +23,7 @@ void main() {
   const fileId = 'file-1';
   const holder = 'a1b2c3d4e5f6a7b8c9d0';
 
-  FileAttachment attachment({int? expiredAt}) => FileAttachment(
+  FileAttachment attachment({int? expiredAt, int? evictedAt}) => FileAttachment(
         fileId: fileId,
         fileName: 'report.pdf',
         fileExt: 'pdf',
@@ -32,6 +32,7 @@ void main() {
         isImage: false,
         totalChunks: 0,
         expiredAt: expiredAt,
+        evictedAt: evictedAt,
       );
 
   FileTransferState transfer({
@@ -57,9 +58,10 @@ void main() {
 
   FileCardStatus statusFor(FileTransferState? t,
           {int? expiredAt,
+          int? evictedAt,
           String Function(String) nameOf = _namedHolder}) =>
       fileCardStatus(
-        attachment: attachment(expiredAt: expiredAt),
+        attachment: attachment(expiredAt: expiredAt, evictedAt: evictedAt),
         transfer: t,
         nameOf: nameOf,
       );
@@ -452,11 +454,83 @@ void main() {
     });
   });
 
+  group('S10 a file the media budget removed', () {
+    const evicted = 1764000000000;
+    const caption = 'Removed from this device to save space';
+
+    test('nothing live: the caption and a Download control', () {
+      expect(statusFor(null, evictedAt: evicted),
+          const FileCardStatus(
+              control: FileCardControl.download, caption: caption));
+      expect(fileBarAction(attachment: attachment(evictedAt: evicted)),
+          FileBarAction.download);
+      expect(caption.contains('\u2014'), isFalse, reason: 'no em dash');
+    });
+
+    test('once tapped, the ask walk speaks', () {
+      final s = statusFor(
+        transfer(
+          availability: const FileAvailabilityState(
+              state: FileAvailabilityState.requesting, peerId: holder),
+        ),
+        evictedAt: evicted,
+      );
+      expect(s.caption, 'Requesting...');
+    });
+
+    test('a tapped evicted share with no seeders says waiting', () {
+      final s = statusFor(transfer(shareRootHash: 'deadbeef', seeders: 0),
+          evictedAt: evicted);
+      expect(
+          s,
+          const FileCardStatus(
+              control: FileCardControl.retry,
+              caption: 'Waiting for a peer who has this file'));
+    });
+
+    test('share order unchanged for a never-evicted share', () {
+      expect(statusFor(transfer(shareRootHash: 'deadbeef', seeders: 0)).caption,
+          'Waiting for a peer who has this file');
+      expect(statusFor(transfer(shareRootHash: 'deadbeef', seeders: 3)).caption,
+          isNull);
+    });
+
+    test('expired beats evicted', () {
+      expect(statusFor(null, expiredAt: 1757000000, evictedAt: evicted).caption,
+          "Removed by this server's retention policy");
+    });
+
+    test('a file back on disk is not evicted any more', () {
+      final a = attachment(evictedAt: evicted).copyWith(isComplete: true);
+      expect(a.isEvicted, isFalse);
+    });
+
+    test('an eviction drops the finished transfer, a download in flight stays', () {
+      FileTransferState t(String id, {bool done = false, bool busy = false}) => FileTransferState(
+            fileId: id, fileName: 'x', sizeBytes: 1, totalChunks: 1,
+            isComplete: done, isDownloading: busy, diskPath: done ? '/f/$id.jpg' : null);
+      final container = ProviderContainer(overrides: [
+        fileTransferProvider.overrideWith(() => _SeededTransfers({
+              'gone': t('gone', done: true),
+              'busy': t('busy', busy: true),
+              'other': t('other', done: true),
+            })),
+      ]);
+      addTearDown(container.dispose);
+      container.read(fileTransferProvider.notifier).forgetEvicted(['gone', 'busy']);
+      final left = container.read(fileTransferProvider);
+      expect(left.containsKey('gone'), isFalse, reason: 'the card must read its row again');
+      expect(left.containsKey('busy'), isTrue);
+      expect(left.containsKey('other'), isTrue);
+    });
+  });
+
   group('the card itself', () {
     Future<void> pumpCard(
       WidgetTester tester, {
       FileTransferState? row,
       int? expiredAt,
+      int? evictedAt,
     }) async {
       await tester.pumpWidget(
         ProviderScope(
@@ -471,7 +545,8 @@ void main() {
             home: Scaffold(
               body: Center(
                 child: FileAttachmentWidget(
-                    attachment: attachment(expiredAt: expiredAt)),
+                    attachment:
+                        attachment(expiredAt: expiredAt, evictedAt: evictedAt)),
               ),
             ),
           ),
@@ -489,6 +564,16 @@ void main() {
       expect(find.bySemanticsLabel('Download report.pdf'), findsWidgets);
       expect(find.text('Waiting for a peer who has this file'), findsNothing);
       expect(find.byType(CircularProgressIndicator), findsNothing);
+      handle.dispose();
+    });
+
+    testWidgets('S10 evicted: the caption and the Download button',
+        (tester) async {
+      final handle = tester.ensureSemantics();
+      await pumpCard(tester, evictedAt: 1764000000000);
+
+      expect(find.text('Removed from this device to save space'), findsOneWidget);
+      expect(find.bySemanticsLabel('Download report.pdf'), findsWidgets);
       handle.dispose();
     });
 

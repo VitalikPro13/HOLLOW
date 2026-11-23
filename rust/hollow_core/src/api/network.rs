@@ -568,6 +568,10 @@ pub enum NetworkEvent {
     /// `friend` answered a storage node offer we never made. The friend's word only, at
     /// most once per friend a day: the alert says the friend reported it.
     NodeForeignOffer { friend: String },
+    // -- Media budget (S10) --
+    /// The media budget took these files' bytes: reload their cards (removed from this
+    /// device, a tap fetches them again) and drop their decoded images.
+    MediaEvicted { file_ids: Vec<String> },
 }
 
 /// FFI mirror of `node::types::ReadMarker`: one conversation's read pointer.
@@ -1518,6 +1522,7 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::NodeLinkChanged { peer } => NetworkEvent::NodeLinkChanged { peer },
         node::NetworkEvent::OwnNodeChanged { by_device } => NetworkEvent::OwnNodeChanged { by_device },
         node::NetworkEvent::NodeForeignOffer { friend } => NetworkEvent::NodeForeignOffer { friend },
+        node::NetworkEvent::MediaEvicted { file_ids } => NetworkEvent::MediaEvicted { file_ids },
     }
 }
 
@@ -1555,6 +1560,10 @@ pub fn relay_nudge(reason: String) {
 #[frb]
 pub fn relay_set_background(background: bool) {
     crate::node::ws_client::set_background(background);
+    if background {
+        // An app sent away may never come back: the views it showed reach the database now.
+        get_runtime().spawn_blocking(crate::node::media_budget::flush_now);
+    }
 }
 
 /// Flush what is queued and close the relay socket cleanly; the relay holds the
@@ -3957,6 +3966,7 @@ pub fn stop_node() -> Result<(), String> {
     match guard.take() {
         Some(state) => {
             state.handle.abort();
+            crate::node::media_budget::flush_now();
             Ok(())
         }
         None => Err("Node is not running".to_string()),
@@ -4095,7 +4105,9 @@ pub fn convert_image_format(
     source_path: String,
     target_format: String,
 ) -> Result<Vec<u8>, String> {
-    let data = crate::node::at_rest::read_all(std::path::Path::new(&source_path))?;
+    let p = std::path::Path::new(&source_path);
+    let data = crate::node::at_rest::read_all(p)?;
+    crate::node::media_budget::note_view(p);
     crate::node::image_convert::convert_from_webp(&data, &target_format)
 }
 

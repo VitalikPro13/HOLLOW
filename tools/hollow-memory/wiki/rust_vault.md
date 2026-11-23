@@ -172,7 +172,7 @@ Reconstructs a file from its manifest and collected shards:
 
 Decrypted files are cached in `~/.hollow/vault_cache/{content_id}.{ext}`.
 
-- `pipeline:VAULT_CACHE_CAP` — 1 GB hard cap.
+- The vault cache has no cap of its own since 0.16: the media budget (`node/media_budget.rs`) counts and evicts it with the other server media.
 - `pipeline:vault_cache_dir()` — returns path, creates directory if needed.
 - `pipeline:cache_path(content_id, ext)` — deterministic cache file path.
 - `pipeline:check_cache(content_id, ext)` — returns Some(path) if file exists on disk.

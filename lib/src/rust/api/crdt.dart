@@ -489,15 +489,18 @@ Future<void> requestPublicChannelSync({
 
 /// Guest download of a PUBLIC-channel file (guest mode): asks one room peer
 /// for the bytes. Progress/completion arrive via the normal FileProgress /
-/// FileCompleted events keyed by `file_id`.
+/// FileCompleted events keyed by `file_id`. `explicit` = a tap (the view sweep
+/// passes false): only a tap refills bytes the media budget took.
 Future<void> requestPublicFile({
   required String serverId,
   required String fileId,
   String? peerHint,
+  required bool explicit,
 }) => RustLib.instance.api.crateApiCrdtRequestPublicFile(
   serverId: serverId,
   fileId: fileId,
   peerHint: peerHint,
+  explicit: explicit,
 );
 
 /// Leave a guest-mode WS room.

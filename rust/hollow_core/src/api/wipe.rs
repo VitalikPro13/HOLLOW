@@ -409,6 +409,8 @@ fn destroy_with(root: &Path, outside: &Outside) -> Result<(), String> {
     crate::node::overlay_server::stop_for_wipe();
     // Storage-node fills lease the store and write partials: none may recreate either (S6).
     crate::node::blob_fill::stop_for_wipe();
+    // No media budget pass or view flush may write into the erased root (S10).
+    crate::node::media_budget::forget_all();
     // The log goes with the identity, before anything else can add a line to it.
     crate::log::erase();
 

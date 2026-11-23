@@ -18,6 +18,9 @@ class FileAttachment {
   /// for the vault-stored video at [videoThumb.cid], so the UI draws a play button.
   final network_api.VideoThumbRef? videoThumb;
   final int? expiredAt;
+  /// When the media budget removed the bytes to save space (S10); the card stays
+  /// and only a tap fetches them again.
+  final int? evictedAt;
   /// Persisted share swarm reference for share-backed (>34 MB) files —
   /// a manual download rejoins the share instead of a direct FileRequest
   /// (whose response our own size cap would reject). Issue #41.
@@ -43,12 +46,16 @@ class FileAttachment {
     this.diskPath,
     this.videoThumb,
     this.expiredAt,
+    this.evictedAt,
     this.shareRootHash,
     this.shareKeyHex,
     this.thumbB64,
   });
 
   bool get isExpired => expiredAt != null;
+
+  /// Removed by the media budget and not back yet.
+  bool get isEvicted => evictedAt != null && !isComplete;
 
   double get progress =>
       totalChunks > 0 ? chunksReceived / totalChunks : 0;
@@ -67,6 +74,7 @@ class FileAttachment {
     String? diskPath,
     network_api.VideoThumbRef? videoThumb,
     int? expiredAt,
+    int? evictedAt,
     String? shareRootHash,
     String? shareKeyHex,
     String? thumbB64,
@@ -86,6 +94,7 @@ class FileAttachment {
       diskPath: diskPath ?? this.diskPath,
       videoThumb: videoThumb ?? this.videoThumb,
       expiredAt: expiredAt ?? this.expiredAt,
+      evictedAt: evictedAt ?? this.evictedAt,
       shareRootHash: shareRootHash ?? this.shareRootHash,
       shareKeyHex: shareKeyHex ?? this.shareKeyHex,
       thumbB64: thumbB64 ?? this.thumbB64,

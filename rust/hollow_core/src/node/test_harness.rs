@@ -17187,6 +17187,7 @@ async fn file_request_gate_refuses_stranger_and_serves_guest_public() {
             server_id: server_id.clone(),
             file_id: fid.clone(),
             peer_hint: None,
+            explicit: true,
         })
         .await
         .unwrap();
@@ -17412,7 +17413,7 @@ async fn authz_a_guest_takes_a_public_file_header_only_from_the_peer_it_asked() 
     relay.hold_direct(&o.device_id, &g.device_id);
     relay.hold_streams(&o.device_id, &g.device_id);
     g.cmd_tx
-        .send(NodeCommand::RequestPublicFile { server_id: first.clone(), file_id: fid.clone(), peer_hint: Some(o.device_id.clone()) })
+        .send(NodeCommand::RequestPublicFile { server_id: first.clone(), file_id: fid.clone(), peer_hint: Some(o.device_id.clone()), explicit: true })
         .await
         .unwrap();
     assert!(wait_until(20, async || relay.held_stream_count(&o.device_id, &g.device_id) > 0).await, "the owner answers");
@@ -17430,7 +17431,7 @@ async fn authz_a_guest_takes_a_public_file_header_only_from_the_peer_it_asked() 
 
     // G asks the friend, which answers for the other server G browses.
     g.cmd_tx
-        .send(NodeCommand::RequestPublicFile { server_id: first.clone(), file_id: fid2.clone(), peer_hint: Some(m.device_id.clone()) })
+        .send(NodeCommand::RequestPublicFile { server_id: first.clone(), file_id: fid2.clone(), peer_hint: Some(m.device_id.clone()), explicit: true })
         .await
         .unwrap();
     carry_as(&m, &g, header_for(&fid2, &second)).await;
@@ -62551,7 +62552,7 @@ async fn a_stranger_gets_no_file_of_a_deleted_public_post() {
     // The deleted file is asked first, so its answer would come before the kept one's.
     for fid in [&deleted, &kept] {
         g.cmd_tx
-            .send(NodeCommand::RequestPublicFile { server_id: server_id.clone(), file_id: fid.clone(), peer_hint: Some(o.device_id.clone()) })
+            .send(NodeCommand::RequestPublicFile { server_id: server_id.clone(), file_id: fid.clone(), peer_hint: Some(o.device_id.clone()), explicit: true })
             .await
             .unwrap();
     }
@@ -77997,6 +77998,177 @@ async fn a_cleared_download_is_never_asked_again() {
     super::file_handler::set_auto_download_conf(169, std::collections::HashMap::new());
     assert!(!cleared_moved && !late, "B asked again for a file it cleared");
     assert!(b.file_meta(&cleared).is_none_or(|m| m.completed_at.is_none()), "no bytes landed for it");
+}
+
+// e16-s10: the per-device media budget (S10). The harness's nodes share one files folder,
+// so a holder's bytes are written back by hand where a second copy would live.
+
+/// `fid`'s header as its author's device sends it, for a test to re-send.
+fn s10_header_of(author: &TestNode, fid: &str, server_id: &str) -> super::types::MessageEnvelope {
+    let meta = author.file_meta(fid).expect("the author keeps its card");
+    let enc = crate::vault::pipeline::aes_encrypt(b"x").expect("a key");
+    let payload: super::types::FileHeaderPayload = serde_json::from_value(serde_json::json!({
+        "fid": fid, "name": meta.file_name, "ext": meta.file_ext, "mime": meta.mime_type,
+        "size": meta.size_bytes, "chunks": meta.chunk_count, "img": meta.is_image, "ts": meta.created_at,
+        "mid": meta.message_id, "sid": server_id, "cid": general_channel_of(server_id),
+        "aes_key": hex::encode(enc.key), "aes_nonce": hex::encode(enc.nonce),
+        "author": author.master_id.clone(), "sha256": meta.sha256,
+    }))
+    .expect("a header");
+    super::types::MessageEnvelope::FileHeader { inner: Box::new(payload) }
+}
+
+/// Over its budget, B drops the bytes of a server file another member posted and keeps
+/// its own post and its DM files; the card says so. Nothing but a tap brings the bytes
+/// back: a sweep's pull and a guest-style pull ask nobody, a pushed header (Olm or MLS)
+/// is declined, and a holder that evicted answers `gone`, so another asker moves on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn s10_an_evicted_channel_file_comes_back_only_on_a_tap() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    super::file_handler::set_auto_download_conf(169, std::collections::HashMap::new());
+
+    let relay = MockRelay::new();
+    let (mut o, mut a, mut b, server_id) = fanout_trio(&relay, [(201, 202), (203, 204), (205, 206)]).await;
+    let general = general_channel_of(&server_id);
+
+    // O's post lands on A, then on B (one files folder: one writer at a time).
+    let big: Vec<u8> = (0..1_300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 21) as u8).collect();
+    let src = global_tmp.path().join("s10-big.bin");
+    std::fs::write(&src, &big).expect("write the file");
+    relay.hold_streams(&o.device_id, &b.device_id);
+    let x = post_t18_file(&mut o, &server_id, &general, &src, "s10-x", false).await;
+    expect_file_lands(&mut a, &x, &big).await;
+    relay.release_streams(&o.device_id, &b.device_id, true);
+    expect_file_lands(&mut b, &x, &big).await;
+
+    // B's own post and a DM file from O stay whatever the budget says.
+    let own_src = global_tmp.path().join("s10-own.bin");
+    std::fs::write(&own_src, vec![3u8; 20_000]).expect("write the file");
+    let own = post_t18_file(&mut b, &server_id, &general, &own_src, "s10-own", false).await;
+    let dm_src = global_tmp.path().join("s10-dm.bin");
+    std::fs::write(&dm_src, vec![5u8; 20_000]).expect("write the file");
+    o.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: Some(b.master_id.clone()),
+            server_id: None,
+            channel_id: None,
+            file_path: dm_src.to_str().unwrap().to_string(),
+            message_id: "s10-dm".to_string(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            share_ref: None,
+            voice: false,
+            poster: None,
+            album: None,
+        })))
+        .await
+        .unwrap();
+    let mut dm = None;
+    wait_event(&mut b, std::time::Duration::from_secs(20), |ev| {
+        if let NetworkEvent::FileCompleted { file_id, .. } = ev
+            && *file_id != x
+            && *file_id != own
+        {
+            dm = Some(file_id.clone());
+        }
+        dm.is_some()
+    })
+    .await;
+    let dm = dm.expect("B receives O's DM file");
+
+    // Landed an hour ago, never opened: past the on-screen grace.
+    let old = crate::crdt::hlc::wall_clock_ms() as i64 - 3_600_000;
+    for fid in [&x, &own, &dm] {
+        b.store().set_file_budget_marks_for_test(fid, None, Some(old), None);
+    }
+    drain_events(&mut b);
+    b.store().save_setting("media_budget_mb", "1").expect("set the budget");
+    b.cmd_tx.send(NodeCommand::MediaBudgetChanged).await.unwrap();
+    let mut evicted = Vec::new();
+    wait_event(&mut b, std::time::Duration::from_secs(20), |ev| {
+        if let NetworkEvent::MediaEvicted { file_ids } = ev {
+            evicted.extend(file_ids.iter().cloned());
+        }
+        !evicted.is_empty()
+    })
+    .await;
+    assert_eq!(evicted, vec![x.clone()], "the budget took exactly the server file another member posted");
+    let row = b.file_meta(&x).expect("the card stays");
+    assert!(row.evicted_at.is_some() && row.completed_at.is_none() && row.disk_path.is_none(), "the row says the budget took it");
+    for (fid, what) in [(&own, "B's own post"), (&dm, "a DM file")] {
+        let kept = b.file_meta(fid).expect("kept");
+        assert!(kept.completed_at.is_some() && kept.evicted_at.is_none(), "{what} was evicted");
+        assert!(std::path::Path::new(kept.disk_path.as_deref().unwrap()).exists(), "{what} lost its bytes");
+    }
+
+    // O (and A) hold their own copies again.
+    let o_path = o.file_meta(&x).and_then(|m| m.disk_path).expect("the author's copy");
+    crate::node::at_rest::write_all(std::path::Path::new(&o_path), &big).expect("rewrite the author's copy");
+
+    // A sweep's pull and a guest-style pull ask nobody.
+    let stirs = |ev: &NetworkEvent, x: &str| {
+        matches!(ev, NetworkEvent::FileAvailability { file_id, .. } | NetworkEvent::FileFailed { file_id, .. } | NetworkEvent::FileCompleted { file_id, .. } if file_id == x)
+    };
+    b.cmd_tx.send(NodeCommand::RequestFile { file_id: x.clone(), peer_id: o.master_id.clone(), chunks: Vec::new() }).await.unwrap();
+    let asked = wait_event(&mut b, std::time::Duration::from_secs(3), |ev| stirs(ev, &x)).await;
+    assert!(!asked, "a sweep's pull asked for a file the budget took");
+    b.cmd_tx
+        .send(NodeCommand::RequestPublicFile { server_id: server_id.clone(), file_id: x.clone(), peer_hint: Some(o.device_id.clone()), explicit: false })
+        .await
+        .unwrap();
+    let asked = wait_event(&mut b, std::time::Duration::from_secs(3), |ev| stirs(ev, &x)).await;
+    assert!(!asked, "a guest sweep's pull asked for a file the budget took");
+
+    // A header pushed again, over Olm or MLS, is declined: the card stays as the budget left it.
+    for (arm, olm) in [("Olm", true), ("MLS", false)] {
+        drain_events(&mut b);
+        if olm {
+            olm_envelope_as(&o, &b, s10_header_of(&o, &x, &server_id)).await;
+        } else {
+            mls_envelope_as(&o, &server_id, s10_header_of(&o, &x, &server_id)).await;
+        }
+        let declined = wait_event(&mut b, std::time::Duration::from_secs(15), |ev| {
+            matches!(ev, NetworkEvent::FileFailed { file_id, error } if *file_id == x && error == "auto_download_off")
+        })
+        .await;
+        assert!(declined, "the {arm} header arm took a pushed header for an evicted file");
+        assert!(b.file_meta(&x).is_some_and(|m| m.evicted_at.is_some()), "the {arm} push refilled the card");
+    }
+
+    // A asks B first; B no longer holds the bytes, says so, and A's ask moves on to O.
+    a.store().null_disk_path_all().expect("A lets its copy go");
+    drain_events(&mut a);
+    a.cmd_tx
+        .send(NodeCommand::RequestFileTapped { file_id: x.clone(), peer_id: b.device_id.clone(), chunks: Vec::new() })
+        .await
+        .unwrap();
+    let mut seq: Vec<(String, String)> = Vec::new();
+    let done = wait_event(&mut a, std::time::Duration::from_secs(30), |ev| match ev {
+        NetworkEvent::FileAvailability { file_id, state, peer_id } if *file_id == x => {
+            seq.push((state.clone(), peer_id.clone()));
+            false
+        }
+        NetworkEvent::FileCompleted { file_id, .. } if *file_id == x => true,
+        _ => false,
+    })
+    .await;
+    assert!(done, "A never got the file from another holder, states {seq:?}");
+    assert_eq!(seq.first().map(|(s, p)| (s.as_str(), p.as_str())), Some(("requesting", b.master_id.as_str())), "A asked B first: {seq:?}");
+    assert!(seq.iter().any(|(s, p)| s == "requesting" && *p == o.master_id), "B's answer must move the ask on: {seq:?}");
+
+    // A tap brings B's bytes back and clears the mark.
+    b.cmd_tx
+        .send(NodeCommand::RequestFileTapped { file_id: x.clone(), peer_id: o.master_id.clone(), chunks: Vec::new() })
+        .await
+        .unwrap();
+    expect_file_lands(&mut b, &x, &big).await;
+    assert!(b.file_meta(&x).is_some_and(|m| m.evicted_at.is_none()), "bytes that came back are plain again");
+    super::file_handler::set_auto_download_conf(169, std::collections::HashMap::new());
 }
 
 // fix152-dm-catchup-new-relay

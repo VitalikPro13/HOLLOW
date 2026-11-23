@@ -113,8 +113,21 @@ Gates and tests: `security_write_gates.md` section 90. Traps:
 - Sender stream temps (`.stream_send_*.tmp`) are deleted after WS-relay sends unless
   `pending_webrtc_sends` owns them; a boot-time sweep mops orphans.
   `feedback_stream_send_temp_cleanup`.
-- Storage Manager: caps ENFORCED via `enforce_storage_caps` on `FileCompleted`.
-  `project_storage_manager`.
+- Storage Manager: `enforce_storage_caps` on `FileCompleted` enforces the emotes and GIFs cap
+  only; server media has the media budget (below). `project_storage_manager`.
+- **Media budget (0.16, track S10, `node/media_budget.rs`, wiki `security_write_gates` §91):** the
+  ONLY evictor of server media (files/, shares/, vault_cache/; audio_cache trimmed by age and size).
+  Traps: stamp a view only at DISPLAY entry points (`read_at_rest_image`, `at_rest_media_url`,
+  `export_at_rest`, `convert_image_format`, cached `vault_download_file`, each at-rest server
+  request), never in `node/at_rest.rs` (sends and peer requests read too). Mark the row
+  (compare-and-set) THEN remove via `at_rest::remove_if_uid` with the uid read before the mark,
+  never `fs::remove_file`. The exempt set (streams, asks, sends, live shares) is built ON the
+  event loop, the pass runs in `spawn_blocking`. Own posts are judged by identity (`own_ids`: the
+  stored roster's devices, removed ones too), never `is_mine` alone (sibling posts land with
+  `is_mine = 0`). Count `disk_bytes`, never `size_bytes`. An evicted row refills only through a
+  TAP (`FileReceipt.tapped`); a new pull path that is not a tap must stay non-tapped, and a new
+  header arm must call `evicted_refill_refused`. A harness test shares one files folder across
+  nodes: write a holder's copy back by hand after a pass.
 - `get_missing_file_ids()` checks DISK, not just the DB: files can exist without
   `completed_at`.
 - File card wording = ONE helper `file_card_status.dart`, mirrored by the hover bar,
