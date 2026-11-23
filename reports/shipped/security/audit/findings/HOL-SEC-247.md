@@ -41,14 +41,22 @@ we sent, at most 64 per device and conversation, a full book evicting the heavie
 keeps every store read out of the shared book's lock and off the event loop, announces every
 page that wrote a row, keeps a cut page's cursor when the gap page took its rows, settles
 nothing for an item skipped for a future stamp, and writes no file card for an item whose row
-did not land: units `rev_an_echo_settles_only_days_we_compared_and_never_evicts_another_responder`,
+did not land. Every RAM table of the compares (the responder's budget, our sent records,
+chain counts, parked answers and asks, settled days) is bounded and fair by identity the same
+way: a full table drops the first-written key of the identity holding the most (ties: the
+identity that came last), in O(log n), and no write scans a table. Units `rev_an_echo_settles_only_days_we_compared_and_never_evicts_another_responder`,
 `an_echo_settles_only_days_of_the_digest_we_sent`,
 `settled_days_are_bounded_per_conversation_and_a_flood_evicts_only_its_own`,
 `dm_compare_store_reads_never_run_inside_the_book`,
 `rev_rows_a_page_inserted_are_announced_when_its_chain_stops`,
 `rev_a_change_page_emptied_by_the_gap_page_still_names_its_cursor`,
 `rev_a_page_whose_item_was_skipped_for_a_future_stamp_does_not_settle`,
-`a_dm_item_whose_row_did_not_land_writes_no_file_card`.
+`a_dm_item_whose_row_did_not_land_writes_no_file_card`,
+`the_compare_budget_evicts_only_the_flooding_identity`,
+`fresh_identities_flooding_a_table_displace_one_another`,
+`the_chain_counts_evict_only_the_flooding_identity`,
+`parked_answers_evict_only_the_flooding_identity`,
+`sent_records_evict_the_flooding_identitys_oldest`.
 
 ## Residuals
 

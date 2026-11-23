@@ -3,7 +3,8 @@
 //! sent, the days a responder settled with it, the change parts it parks, the cursors a
 //! page said to continue past and the continuations each chain may send. Never
 //! persisted; every table is bounded, and a full one evicts from the identity holding
-//! the most entries, so no friend fills it for another.
+//! the most entries (ties: the identity that came last) in O(log n), so no friend or
+//! stranger fills it for another and no write scans a table.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -163,15 +164,71 @@ impl Book for BookAt<'_> {
     }
 }
 
+/// Who holds how much of a fair table: per identity its weight and its keys in the
+/// order first written. The heaviest sorts last; among equals the identity that came
+/// last, so fresh identities minted to flood a table displace one another first.
+#[derive(Default)]
+struct Load {
+    owners: HashMap<String, Owner>,
+    /// (weight, arrival, identity) of every identity holding something.
+    rank: BTreeSet<(usize, u64, String)>,
+    arrivals: u64,
+}
+
+struct Owner {
+    held: usize,
+    arrival: u64,
+    /// Its keys in the order first written; one dropped since stays until popped.
+    order: VecDeque<Key>,
+}
+
+impl Load {
+    fn held(&self, owner: &str) -> usize {
+        self.owners.get(owner).map_or(0, |o| o.held)
+    }
+
+    /// Set `owner`'s weight; at zero it leaves (its order holds only dropped keys).
+    fn set(&mut self, owner: &str, held: usize) {
+        let Some(o) = self.owners.get_mut(owner) else { return };
+        self.rank.remove(&(o.held, o.arrival, owner.to_string()));
+        o.held = held;
+        if held > 0 {
+            self.rank.insert((held, o.arrival, owner.to_string()));
+        } else {
+            self.owners.remove(owner);
+        }
+    }
+
+    /// Note `k` as written by `owner` (weight unchanged): `live` says which of its keys
+    /// still stand when its order is compacted (amortized O(1)).
+    fn wrote(&mut self, owner: &str, k: &Key, live: impl Fn(&Key) -> bool) {
+        let arrivals = &mut self.arrivals;
+        let o = self.owners.entry(owner.to_string()).or_insert_with(|| {
+            *arrivals += 1;
+            Owner { held: 0, arrival: *arrivals, order: VecDeque::new() }
+        });
+        o.order.push_back(k.clone());
+        if o.order.len() > 2 * o.held + 64 {
+            o.order.retain(|k| live(k));
+        }
+    }
+
+    fn heaviest(&self) -> Option<String> {
+        self.rank.iter().next_back().map(|(_, _, id)| id.clone())
+    }
+
+    fn pop_first(&mut self, owner: &str) -> Option<Key> {
+        self.owners.get_mut(owner).and_then(|o| o.order.pop_front())
+    }
+}
+
 /// The settled days (HOL-SEC-247 review F1): at most [`DM_SETTLED_PER_CONVO`] per
 /// (device, conversation) and [`DM_SETTLED_MAX`] in all; a full book drops the
 /// first-settled conversation of the identity holding the most days, O(log n).
 #[derive(Default)]
 struct SettledBook {
     convos: HashMap<Key, SettledConvo>,
-    owners: HashMap<String, Owner>,
-    /// (days held, identity) of every identity holding one: the heaviest sorts last.
-    load: BTreeSet<(usize, String)>,
+    load: Load,
     len: usize,
 }
 
@@ -180,46 +237,28 @@ struct SettledConvo {
     days: HashMap<(Part, i64), Settled>,
 }
 
-#[derive(Default)]
-struct Owner {
-    held: usize,
-    /// Its conversations in the order first settled; one dropped since stays until popped.
-    order: VecDeque<Key>,
-}
-
 impl SettledBook {
     fn days_of<'a>(&'a self, k: &Key) -> impl Iterator<Item = (&'a (Part, i64), &'a Settled)> + 'a {
         self.convos.get(k).into_iter().flat_map(|c| c.days.iter())
     }
 
     fn count(&mut self, owner: &str, held: usize) {
-        let o = self.owners.entry(owner.to_string()).or_default();
-        self.load.remove(&(o.held, owner.to_string()));
-        self.len = self.len + held - o.held;
-        o.held = held;
-        if held > 0 {
-            self.load.insert((held, owner.to_string()));
-        } else {
-            self.owners.remove(owner);
-        }
-    }
-
-    fn held_by(&self, owner: &str) -> usize {
-        self.owners.get(owner).map_or(0, |o| o.held)
+        self.len = self.len + held - self.load.held(owner);
+        self.load.set(owner, held);
     }
 
     /// Drop the first-settled conversation of the heaviest identity; false when empty.
     fn evict_heaviest(&mut self) -> bool {
-        let Some((_, owner)) = self.load.iter().next_back().cloned() else { return false };
-        while let Some(k) = self.owners.get_mut(&owner).and_then(|o| o.order.pop_front()) {
+        let Some(owner) = self.load.heaviest() else { return false };
+        while let Some(k) = self.load.pop_first(&owner) {
             if self.convos.get(&k).is_some_and(|c| c.owner == owner) {
                 let gone = self.convos.remove(&k).map_or(0, |c| c.days.len());
-                let held = self.held_by(&owner).saturating_sub(gone);
+                let held = self.load.held(&owner).saturating_sub(gone);
                 self.count(&owner, held);
                 return true;
             }
         }
-        // No conversation left to drop: the count was stale.
+        // No conversation left to drop: the weight was stale.
         self.count(&owner, 0);
         true
     }
@@ -236,7 +275,7 @@ impl SettledBook {
             {
                 c.days.remove(&oldest);
                 let owner = c.owner.clone();
-                let held = self.held_by(&owner).saturating_sub(1);
+                let held = self.load.held(&owner).saturating_sub(1);
                 self.count(&owner, held);
             }
         }
@@ -250,19 +289,15 @@ impl SettledBook {
             None => {
                 let owner = super::resolver::resolve(&k.0);
                 self.convos.insert(k.clone(), SettledConvo { owner: owner.clone(), days: HashMap::new() });
-                let o = self.owners.entry(owner.clone()).or_default();
-                o.order.push_back(k.clone());
-                if o.order.len() > 2 * o.held + 64 {
-                    let convos = &self.convos;
-                    o.order.retain(|k| convos.get(k).is_some_and(|c| c.owner == owner));
-                }
+                let convos = &self.convos;
+                self.load.wrote(&owner, k, |k| convos.get(k).is_some_and(|c| c.owner == owner));
                 owner
             }
         };
         if let Some(c) = self.convos.get_mut(k) {
             c.days.insert((part, day), st);
         }
-        let held = self.held_by(&owner) + 1;
+        let held = self.load.held(&owner) + 1;
         self.count(&owner, held);
     }
 
@@ -277,40 +312,140 @@ impl SettledBook {
             !c.days.is_empty()
         });
         for (owner, n) in dropped {
-            let held = self.held_by(&owner).saturating_sub(n);
+            let held = self.load.held(&owner).saturating_sub(n);
             self.count(&owner, held);
         }
+    }
+}
+
+/// A table keyed by (device, conversation), at most `CAP` keys: a full one drops the
+/// first-written key of the identity holding the most keys, O(log n), so a stranger
+/// minting device ids fills only its own share and never costs a scan. Expiry is the
+/// tick's [`DmChangeAsks::prune`].
+pub(crate) struct FairMap<V, const CAP: usize> {
+    map: HashMap<Key, (String, V)>,
+    load: Load,
+}
+
+impl<V, const CAP: usize> Default for FairMap<V, CAP> {
+    fn default() -> Self {
+        Self { map: HashMap::new(), load: Load::default() }
+    }
+}
+
+impl<V, const CAP: usize> FairMap<V, CAP> {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub(crate) fn get(&self, k: &Key) -> Option<&V> {
+        self.map.get(k).map(|(_, v)| v)
+    }
+
+    pub(crate) fn get_mut(&mut self, k: &Key) -> Option<&mut V> {
+        self.map.get_mut(k).map(|(_, v)| v)
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &Key> {
+        self.map.keys()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Key, &V)> {
+        self.map.iter().map(|(k, (_, v))| (k, v))
+    }
+
+    /// Drop the first-written key of the heaviest identity; false when empty.
+    fn evict_heaviest(&mut self) -> bool {
+        let Some(owner) = self.load.heaviest() else { return false };
+        while let Some(k) = self.load.pop_first(&owner) {
+            if self.map.get(&k).is_some_and(|(o, _)| *o == owner) {
+                self.map.remove(&k);
+                let held = self.load.held(&owner).saturating_sub(1);
+                self.load.set(&owner, held);
+                return true;
+            }
+        }
+        // No key left to drop: the weight was stale.
+        self.load.set(&owner, 0);
+        true
+    }
+
+    /// The value under `k`, written with `make` when absent (a full table makes room).
+    pub(crate) fn get_or_insert_with(&mut self, k: Key, make: impl FnOnce() -> V) -> &mut V {
+        if !self.map.contains_key(&k) {
+            while self.map.len() >= CAP {
+                if !self.evict_heaviest() {
+                    break;
+                }
+            }
+            let owner = super::resolver::resolve(&k.0);
+            let map = &self.map;
+            self.load.wrote(&owner, &k, |k| map.get(k).is_some_and(|(w, _)| *w == owner));
+            let held = self.load.held(&owner) + 1;
+            self.load.set(&owner, held);
+            self.map.insert(k.clone(), (owner, make()));
+        }
+        &mut self.map.get_mut(&k).expect("held above").1
+    }
+
+    /// Write `v` under `k`; a key already held keeps its place.
+    pub(crate) fn insert(&mut self, k: Key, v: V) {
+        let mut v = Some(v);
+        let slot = self.get_or_insert_with(k, || v.take().expect("one value"));
+        if let Some(v) = v {
+            *slot = v;
+        }
+    }
+
+    pub(crate) fn remove(&mut self, k: &Key) -> Option<V> {
+        let (owner, v) = self.map.remove(k)?;
+        let held = self.load.held(&owner).saturating_sub(1);
+        self.load.set(&owner, held);
+        Some(v)
+    }
+
+    /// Keep what `keep` says (the tick's expiry; a full scan, never on a write).
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Key, &mut V) -> bool) {
+        let mut dropped: HashMap<String, usize> = HashMap::new();
+        self.map.retain(|k, (owner, v)| {
+            let kept = keep(k, v);
+            if !kept {
+                *dropped.entry(owner.clone()).or_default() += 1;
+            }
+            kept
+        });
+        for (owner, n) in dropped {
+            let held = self.load.held(&owner).saturating_sub(n);
+            self.load.set(&owner, held);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn identities_for_test(&self) -> usize {
+        self.load.owners.len()
     }
 }
 
 #[derive(Default)]
 pub(crate) struct DmChangeAsks {
     nonce: u64,
-    budget: HashMap<Key, Vec<Instant>>,
-    answers: HashMap<Key, ParkedAnswer>,
-    asks: HashMap<Key, ParkedAsk>,
-    sent: HashMap<Key, DmSent>,
+    budget: FairMap<Vec<Instant>, DM_KEYS_MAX>,
+    answers: FairMap<ParkedAnswer, DM_PARKED_MAX>,
+    asks: FairMap<ParkedAsk, DM_PARKED_MAX>,
+    sent: FairMap<DmSent, DM_KEYS_MAX>,
     settled: SettledBook,
-    chains: HashMap<Key, Vec<Instant>>,
+    chains: FairMap<Vec<Instant>, DM_KEYS_MAX>,
     rotation: usize,
     wanted: VecDeque<String>,
 }
 
 fn key(device: &str, convo: &str) -> Key {
     (device.to_string(), convo.to_string())
-}
-
-/// The key of `map` to drop when full: the oldest of the identity holding the most.
-fn heaviest_oldest<V>(map: &HashMap<Key, V>, at: impl Fn(&V) -> Instant) -> Option<Key> {
-    let mut per: HashMap<String, usize> = HashMap::new();
-    for (d, _) in map.keys() {
-        *per.entry(super::resolver::resolve(d)).or_default() += 1;
-    }
-    let heaviest = per.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|(id, _)| id)?;
-    map.iter()
-        .filter(|((d, _), _)| super::resolver::resolve(d) == heaviest)
-        .min_by_key(|(k, v)| (at(v), (*k).clone()))
-        .map(|(k, _)| k.clone())
 }
 
 impl DmChangeAsks {
@@ -325,19 +460,10 @@ impl DmChangeAsks {
     }
 
     /// Whether the responder compares `device`'s change digest of `convo` now (and
-    /// counts it). A full map drops expired keys, then the oldest key of the asker
-    /// identity holding the most, so a newcomer is always served.
+    /// counts it). A full map drops the first key of the asker identity holding the
+    /// most, so a newcomer is always served.
     pub(crate) fn allow(&mut self, device: &str, convo: &str, now: Instant) -> bool {
-        let k = key(device, convo);
-        if !self.budget.contains_key(&k) && self.budget.len() >= DM_KEYS_MAX {
-            self.budget.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW));
-            if self.budget.len() >= DM_KEYS_MAX
-                && let Some(gone) = heaviest_oldest(&self.budget, |s| s.last().copied().unwrap_or(now))
-            {
-                self.budget.remove(&gone);
-            }
-        }
-        let stamps = self.budget.entry(k).or_default();
+        let stamps = self.budget.get_or_insert_with(key(device, convo), Vec::new);
         stamps.retain(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW);
         if stamps.len() >= DM_COMPARE_BUDGET {
             return false;
@@ -348,16 +474,7 @@ impl DmChangeAsks {
 
     /// Park `device`'s change part of `convo` until its keys are ready (newest wins).
     pub(crate) fn park_answer(&mut self, device: &str, convo: &str, answer: ParkedAnswer) {
-        let k = key(device, convo);
-        let now = answer.at;
-        self.answers.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
-        if !self.answers.contains_key(&k)
-            && self.answers.len() >= DM_PARKED_MAX
-            && let Some(gone) = heaviest_oldest(&self.answers, |a| a.at)
-        {
-            self.answers.remove(&gone);
-        }
-        self.answers.insert(k, answer);
+        self.answers.insert(key(device, convo), answer);
         self.want(convo);
     }
 
@@ -385,16 +502,7 @@ impl DmChangeAsks {
 
     /// Park our change-only ask of `convo` to `device` until our keys are ready.
     pub(crate) fn park_ask(&mut self, device: &str, convo: &str, ask: ParkedAsk) {
-        let k = key(device, convo);
-        let now = ask.at;
-        self.asks.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
-        if !self.asks.contains_key(&k)
-            && self.asks.len() >= DM_PARKED_MAX
-            && let Some(gone) = heaviest_oldest(&self.asks, |a| a.at)
-        {
-            self.asks.remove(&gone);
-        }
-        self.asks.insert(k, ask);
+        self.asks.insert(key(device, convo), ask);
         self.want(convo);
     }
 
@@ -407,17 +515,7 @@ impl DmChangeAsks {
 
     /// Remember what we sent `device` about `convo`; the newest ask replaces the record.
     pub(crate) fn record(&mut self, device: &str, convo: &str, sent: DmSent) {
-        let k = key(device, convo);
-        let now = sent.at;
-        if !self.sent.contains_key(&k) && self.sent.len() >= DM_KEYS_MAX {
-            self.sent.retain(|_, r| now.saturating_duration_since(r.at) < DM_SENT_TTL);
-            if self.sent.len() >= DM_KEYS_MAX
-                && let Some(gone) = heaviest_oldest(&self.sent, |r| r.at)
-            {
-                self.sent.remove(&gone);
-            }
-        }
-        self.sent.insert(k, sent);
+        self.sent.insert(key(device, convo), sent);
     }
 
     pub(crate) fn record_of(&self, device: &str, convo: &str) -> Option<&DmSent> {
@@ -512,16 +610,7 @@ impl DmChangeAsks {
     /// Count one continuation of `device`'s compares of `convo` when its rolling window
     /// has room (review N8).
     fn chain_allows(&mut self, device: &str, convo: &str, now: Instant) -> bool {
-        let k = key(device, convo);
-        if !self.chains.contains_key(&k) && self.chains.len() >= DM_KEYS_MAX {
-            self.chains.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < DM_CHAIN_WINDOW));
-            if self.chains.len() >= DM_KEYS_MAX
-                && let Some(gone) = heaviest_oldest(&self.chains, |s| s.last().copied().unwrap_or(now))
-            {
-                self.chains.remove(&gone);
-            }
-        }
-        let stamps = self.chains.entry(k).or_default();
+        let stamps = self.chains.get_or_insert_with(key(device, convo), Vec::new);
         stamps.retain(|t| now.saturating_duration_since(*t) < DM_CHAIN_WINDOW);
         if stamps.len() >= DM_CHAIN_MAX {
             return false;
@@ -621,7 +710,12 @@ impl DmChangeAsks {
 
     /// Nothing parked, recorded or continuing: the tick has no work.
     pub(crate) fn is_idle(&self) -> bool {
-        self.answers.is_empty() && self.asks.is_empty() && !self.sent.values().any(|r| r.parked_at.is_some())
+        self.answers.is_empty() && self.asks.is_empty() && !self.sent.iter().any(|(_, r)| r.parked_at.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_identities_for_test(&self) -> usize {
+        self.budget.identities_for_test()
     }
 
     #[cfg(test)]

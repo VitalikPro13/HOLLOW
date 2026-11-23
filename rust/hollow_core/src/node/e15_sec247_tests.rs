@@ -1226,6 +1226,101 @@ async fn rows_a_sibling_page_inserted_are_announced_while_it_pages_on() {
     assert!(completed, "a row a sibling page inserted was not announced while it paged on");
 }
 
+// ── Every (device, conversation) table: bounded, fair by identity ────────────
+
+/// Honest `h-dev` writes first (the oldest key), then `flood-dev` writes `n` keys.
+fn flood(book: &mut DmChangeAsks, n: usize, mut write: impl FnMut(&mut DmChangeAsks, &str, &str)) {
+    write(book, "h-dev", "h");
+    for i in 0..n {
+        write(book, "flood-dev", &format!("f-{i}"));
+    }
+}
+
+/// The responder's compare budget: a flood keeps the honest asker's count.
+#[test]
+fn the_compare_budget_evicts_only_the_flooding_identity() {
+    use crate::node::dm_change_asks::DM_KEYS_MAX;
+    let _g = clean();
+    let t0 = Instant::now();
+    let mut book = DmChangeAsks::default();
+    for _ in 0..DM_COMPARE_BUDGET {
+        assert!(book.allow("h-dev", "h", t0));
+    }
+    flood(&mut book, DM_KEYS_MAX + 50, |b, d, c| {
+        b.allow(d, c, t0);
+    });
+    assert!(book.sizes()[0] <= DM_KEYS_MAX, "the budget map holds {}", book.sizes()[0]);
+    assert!(!book.allow("h-dev", "h", t0), "a flood evicted another identity's budget");
+}
+
+/// Fresh identities (one key each) displace one another, never an identity that came
+/// before them, and leave nothing behind.
+#[test]
+fn fresh_identities_flooding_a_table_displace_one_another() {
+    use crate::node::dm_change_asks::DM_KEYS_MAX;
+    let _g = clean();
+    let t0 = Instant::now();
+    let mut book = DmChangeAsks::default();
+    for _ in 0..DM_COMPARE_BUDGET {
+        book.allow("h-dev", "h", t0);
+    }
+    for i in 0..(2 * DM_KEYS_MAX) {
+        let d = format!("s-{i:05}");
+        book.allow(&d, &d, t0);
+    }
+    assert!(book.sizes()[0] <= DM_KEYS_MAX);
+    assert!(book.budget_identities_for_test() <= DM_KEYS_MAX, "identities gone keep their bookkeeping");
+    assert!(!book.allow("h-dev", "h", t0), "fresh identities evicted one that came before them");
+}
+
+/// The asker's chain counts: a flood keeps the honest chain's count.
+#[test]
+fn the_chain_counts_evict_only_the_flooding_identity() {
+    use crate::node::dm_change_asks::DM_KEYS_MAX;
+    let _g = clean();
+    let t0 = Instant::now();
+    let mut book = DmChangeAsks::default();
+    for _ in 0..DM_CHAIN_MAX {
+        assert!(book.change_only_allowed("h-dev", "h", t0));
+    }
+    flood(&mut book, DM_KEYS_MAX + 50, |b, d, c| {
+        b.change_only_allowed(d, c, t0);
+    });
+    assert!(book.sizes()[5] <= DM_KEYS_MAX, "the chain map holds {}", book.sizes()[5]);
+    assert!(!book.change_only_allowed("h-dev", "h", t0), "a flood evicted another identity's chain count");
+}
+
+/// The responder's parked answers: a flood keeps the honest one.
+#[test]
+fn parked_answers_evict_only_the_flooding_identity() {
+    use crate::node::dm_change_asks::{ParkedAnswer, DM_PARKED_MAX};
+    let _g = clean();
+    let t0 = Instant::now();
+    let mut book = DmChangeAsks::default();
+    let parked = || ParkedAnswer { changes: digest_of(Vec::new()), changes_after: None, ask: Some(1), sibling: false, at: t0 };
+    flood(&mut book, DM_PARKED_MAX + 50, |b, d, c| b.park_answer(d, c, parked()));
+    assert!(book.sizes()[1] <= DM_PARKED_MAX, "the parked answers hold {}", book.sizes()[1]);
+    let mut always = |_: &str| true;
+    let ready = book.take_ready_answers(&mut always, t0);
+    assert!(ready.iter().any(|(d, _, _)| d == "h-dev"), "a flood evicted another identity's parked answer");
+}
+
+/// The asker's sent records: a flood keeps the honest record, and the flooder loses its
+/// FIRST-written keys, never its newest.
+#[test]
+fn sent_records_evict_the_flooding_identitys_oldest() {
+    use crate::node::dm_change_asks::DM_KEYS_MAX;
+    let _g = clean();
+    let t0 = Instant::now();
+    let mut book = DmChangeAsks::default();
+    let n = DM_KEYS_MAX + 50;
+    flood(&mut book, n, |b, d, c| b.record(d, c, DmSent::new(1, false, false, t0)));
+    assert!(book.sizes()[3] <= DM_KEYS_MAX, "the sent records hold {}", book.sizes()[3]);
+    assert!(book.record_of("h-dev", "h").is_some(), "a flood evicted another identity's record");
+    assert!(book.record_of("flood-dev", &format!("f-{}", n - 1)).is_some(), "the flooder's newest record was evicted");
+    assert!(book.record_of("flood-dev", "f-0").is_none(), "the flooder's oldest record outlived its newest");
+}
+
 // ── Hostile review (rev247): proofs ─────────────────────────────────────────
 mod rev247 {
     use super::*;
