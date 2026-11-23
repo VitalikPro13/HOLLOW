@@ -1866,6 +1866,47 @@ impl ServerState {
         }
     }
 
+    /// The owner re-fold's revert of one pin to R's: R's stamp and pinner, at the stamp's
+    /// place in pin-clock order. False, changing nothing, when R's pin no longer fits
+    /// under the cap here.
+    pub(super) fn put_pin_back(&mut self, channel_id: &str, message_id: &str, r: &ServerState) -> bool {
+        let pinned = r.pinned_messages.get(channel_id).is_some_and(|v| v.iter().any(|m| m == message_id));
+        if pinned && !self.pin_fits(channel_id, message_id) {
+            return false;
+        }
+        let back = r.stamps.pins.get(channel_id).and_then(|x| x.get(message_id)).cloned();
+        let stamps = self.stamps.pins.entry(channel_id.to_string()).or_default();
+        match &back {
+            Some(s) => {
+                stamps.insert(message_id.to_string(), s.clone());
+            }
+            None => {
+                stamps.remove(message_id);
+            }
+        }
+        let pins = self.pinned_messages.entry(channel_id.to_string()).or_default();
+        pins.retain(|m| m != message_id);
+        let by = self.pinned_by.entry(channel_id.to_string()).or_default();
+        by.remove(message_id);
+        if pinned {
+            let pos = back.as_ref().map_or(pins.len(), |at| pins.partition_point(|id| stamps.get(id).is_none_or(|s| s < at)));
+            pins.insert(pos, message_id.to_string());
+            if let Some(p) = r.pinned_by.get(channel_id).and_then(|x| x.get(message_id)) {
+                by.insert(message_id.to_string(), p.clone());
+            }
+        }
+        if pins.is_empty() {
+            self.pinned_messages.remove(channel_id);
+        }
+        if by.is_empty() {
+            self.pinned_by.remove(channel_id);
+        }
+        if stamps.is_empty() {
+            self.stamps.pins.remove(channel_id);
+        }
+        true
+    }
+
     /// Whether pinning `message_id` keeps the channel within [`MAX_PINS_PER_CHANNEL`].
     fn pin_fits(&self, channel_id: &str, message_id: &str) -> bool {
         self.pinned_messages
@@ -1946,6 +1987,12 @@ impl ServerState {
     /// [`MAX_PINS_PER_CHANNEL`], a pinner only for a pin kept (HOL-SEC-258).
     pub(super) fn retain_well_formed_channels(&mut self) {
         self.channels.retain(|id, ch| super::valid_channel_id(id) && ch.channel_id == *id);
+        self.retain_foldable_pins();
+    }
+
+    /// The pins of a state no fold made (a saved legacy state) or that a fold must not
+    /// trust as is, cut to what a fold keeps (HOL-SEC-258).
+    pub(super) fn retain_foldable_pins(&mut self) {
         let channels = &self.channels;
         self.pinned_messages.retain(|c, _| channels.contains_key(c));
         self.stamps.pins.retain(|c, _| channels.contains_key(c));
@@ -2053,8 +2100,8 @@ impl ServerState {
 
     /// The master whose pin of `mid` in `channel_id` stands: the author of the newest pin
     /// op in HLC order. None when it is not pinned, or the pin came from a state that
-    /// recorded no pinner (before 0.15, or a legacy join snapshot). The owner's re-fold
-    /// moves pins alone, so a pinner counts only beside a pin the list holds.
+    /// recorded no pinner (a pin whose op a checkpoint pruned before 0.15, or a legacy
+    /// join snapshot). A pinner counts only beside a pin the list holds.
     #[allow(dead_code)] // The pin-request answer (track T5b) reads it.
     pub fn pin_author(&self, channel_id: &str, mid: &str) -> Option<String> {
         if !self.pinned_messages.get(channel_id).is_some_and(|p| p.iter().any(|m| m == mid)) {
@@ -2457,8 +2504,11 @@ impl ServerState {
                     && self.pin_target_ok(channel_id, message_id)
                     && self.pin_fits(channel_id, message_id)
             }
+            // Only a pin there to take: an unpin of anything else would only leave a stamp.
             CrdtPayload::MessageUnpinned { channel_id, message_id } => {
-                has(Permission::MANAGE_CHANNELS) && self.pin_target_ok(channel_id, message_id)
+                has(Permission::MANAGE_CHANNELS)
+                    && self.pin_target_ok(channel_id, message_id)
+                    && self.pinned_messages.get(channel_id).is_some_and(|p| p.iter().any(|m| m == message_id))
             }
             // A field of a channel that does not exist at the op's point changes nothing,
             // and would stay in every log undecided: refused, so it is parked and expires.

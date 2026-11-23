@@ -773,3 +773,85 @@ fn an_owner_answer_survives_a_restart_until_a_checkpoint_carries_it() {
     assert!(entries[0].valid_answer(&w.owner.server_id).is_some_and(|a| a.undone == vec![ElementKey::Ban(member.clone()).to_key()]));
     assert!(w.owner.settle_refold_answers() && w.owner.refold_answers_json().is_none(), "carried: the stored answer goes");
 }
+
+/// Review HOL-SEC-258: R's pins of a channel the lost lane deleted come back with it.
+#[test]
+fn review258_undoing_a_deletion_brings_the_channels_pins_back() {
+    let mut w = World::new();
+    let two = "c-two".to_string();
+    w.owner.author_checked(P::MessagePinned { channel_id: two.clone(), message_id: "m-r".into() }).expect("the owner pins");
+    w.cp_r = checkpoint(&mut w.owner);
+    let log = log_of(&w.owner);
+    w.phone.ingest_remote(&log);
+    w.laptop.ingest_remote(&log);
+    w.t_ms = i64::try_from(super::super::hlc::wall_clock_ms()).unwrap() - 1;
+    assert_eq!(w.phone.get_pinned_messages(&two), vec!["m-r".to_string()], "precondition: R holds the pin");
+    w.write(false, P::ChannelRemoved { channel_id: two.clone() });
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    let entries = w.refold();
+    w.owner.refold_answers.push(answer_of(&entries[0], &[ElementKey::ChannelExist(two.clone())], &[]));
+    w.refold();
+    assert!(w.owner.channels.contains_key(&two), "the channel is back");
+    assert_eq!(w.owner.get_pinned_messages(&two), vec!["m-r".to_string()], "R's pin comes back with its channel");
+}
+
+/// Review HOL-SEC-258: an AUTO revert of the lane's re-pin puts back R's pinner too.
+#[test]
+fn review258_a_reverted_repin_names_rs_pinner() {
+    let mut w = World::new();
+    let general = w.general.clone();
+    w.owner.author_checked(P::MessagePinned { channel_id: general.clone(), message_id: "m-r".into() }).expect("the owner pins");
+    w.cp_r = checkpoint(&mut w.owner);
+    let log = log_of(&w.owner);
+    w.phone.ingest_remote(&log);
+    w.laptop.ingest_remote(&log);
+    w.t_ms = i64::try_from(super::super::hlc::wall_clock_ms()).unwrap() - 1;
+    w.write(false, P::MessagePinned { channel_id: general.clone(), message_id: "m-r".into() });
+    assert_eq!(w.owner.pin_author(&general, "m-r"), Some(keys(MOD).1), "precondition: the lane's re-pin names MOD");
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    w.refold();
+    assert_eq!(w.owner.get_pinned_messages(&general), vec!["m-r".to_string()]);
+    assert_eq!(w.owner.pin_author(&general, "m-r"), Some(keys(OWNER).1), "the revert puts R's pinner back with R's pin");
+}
+
+/// Review HOL-SEC-258: the lane's unpin reverted brings the pin back with its pinner.
+#[test]
+fn review258_a_reverted_unpin_keeps_a_pinner() {
+    let mut w = World::new();
+    let general = w.general.clone();
+    w.owner.author_checked(P::MessagePinned { channel_id: general.clone(), message_id: "m-r".into() }).expect("the owner pins");
+    w.cp_r = checkpoint(&mut w.owner);
+    let log = log_of(&w.owner);
+    w.phone.ingest_remote(&log);
+    w.laptop.ingest_remote(&log);
+    w.t_ms = i64::try_from(super::super::hlc::wall_clock_ms()).unwrap() - 1;
+    w.write(false, P::MessageUnpinned { channel_id: general.clone(), message_id: "m-r".into() });
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    w.refold();
+    assert_eq!(w.owner.get_pinned_messages(&general), vec!["m-r".to_string()], "the unpin is undone");
+    assert_eq!(w.owner.pin_author(&general, "m-r"), Some(keys(OWNER).1), "and the pin names R's pinner");
+}
+
+/// HOL-SEC-258: undoing a channel the lane made takes the pinners and pin stamps in it too.
+#[test]
+fn undoing_a_channel_the_lane_made_takes_its_pin_state() {
+    let mut w = World::new();
+    let three = "c-three".to_string();
+    w.write(false, P::ChannelAdded { channel_id: three.clone(), name: "three".into(), category: None, channel_type: "text".into() });
+    // Someone else's pin there is no write of the lane, so only the channel's undoing takes it.
+    w.owner.author_checked(P::MessagePinned { channel_id: three.clone(), message_id: "m-o".into() }).expect("the owner pins");
+    assert_eq!(w.owner.pin_author(&three, "m-o"), Some(keys(OWNER).1), "precondition: the owner's pin");
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    let entries = w.refold();
+    if !entries.is_empty() {
+        w.owner.refold_answers.push(answer_of(&entries[0], &[ElementKey::ChannelExist(three.clone())], &[]));
+        w.refold();
+    }
+    let base = &w.owner.base.as_ref().unwrap().state;
+    assert!(!base.channels.contains_key(&three), "the lane's channel is undone");
+    assert!(!base.pinned_by.contains_key(&three) && !base.stamps.pins.contains_key(&three), "and its pin state, in the checkpoint itself");
+}

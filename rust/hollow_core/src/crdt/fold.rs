@@ -26,6 +26,16 @@ const HELD_TTL: Duration = Duration::from_secs(600);
 const CHECKPOINT_AFTER_OPS: usize = 2000;
 pub(super) const CHECKPOINT_MIN_GAP_MS: u64 = 3600 * 1000;
 
+/// The generation of the rules a fold judges by (`op_allowed`, the apply rules, the
+/// whole-state trims). Bump it with every such change: it rides the saved print, so the
+/// first start of a build with new rules refolds every anchored server from its log once.
+/// 1 = HOL-SEC-258 (pins).
+pub(crate) const FOLD_RULES: u32 = 1;
+
+fn rules_print(print: String) -> String {
+    format!("r{FOLD_RULES}/{print}")
+}
+
 /// How long a row a rebuild refuses stays stored, judged again at every rebuild.
 pub(crate) const PARK_MS: u64 = 30 * 24 * 3600 * 1000;
 
@@ -1140,7 +1150,10 @@ impl ServerState {
                     if self.voids_folded(op) {
                         return self.fold_all(keep[i..].to_vec(), out);
                     }
-                    enabling |= enables_others(&op.payload);
+                    enabling |= match &op.payload {
+                        CrdtPayload::MessagePinned { .. } | CrdtPayload::MessageUnpinned { .. } => self.frees_a_held_pin(op),
+                        p => enables_others(p),
+                    };
                     self.cut |= genesis && commits_to_a_key(op, &self.server_id);
                     self.apply_payload(op);
                     self.log_admitted(op.clone());
@@ -2404,6 +2417,8 @@ impl ServerState {
             for gone in self.op_log.drain(..excess) {
                 self.op_log_dedup.remove(&(gone.author, gone.hlc));
             }
+            // A legacy state is never folded again: its pins are trimmed as a base's are.
+            self.retain_foldable_pins();
             return false;
         }
         if checkpointed && self.owner_pin.is_none() {
@@ -2416,8 +2431,10 @@ impl ServerState {
             plan = self.plan(Vec::new(), now_ms);
         }
         let folds = |c: &Class| matches!(c, Class::Founding | Class::Base | Class::Fold);
-        let print = print_of(plan.ops.iter().filter(|e| folds(&e.2)).map(|e| &e.1))
-            + &self.view_print(plan.ops.iter().filter(|e| folds(&e.2)).map(|e| e.0.author.as_str()));
+        let print = rules_print(
+            print_of(plan.ops.iter().filter(|e| folds(&e.2)).map(|e| &e.1))
+                + &self.view_print(plan.ops.iter().filter(|e| folds(&e.2)).map(|e| e.0.author.as_str())),
+        );
         if self.retained_print.as_deref() == Some(print.as_str()) && plan.base.is_some() == self.checkpoint_hlc.is_some() {
             let Plan { mut ops, base, parent, quota, cut, rivals, .. } = plan;
             self.rival_settles = Arc::new(rivals);
@@ -2526,7 +2543,7 @@ impl ServerState {
     /// The fingerprint of the folded log, saved with the state (`lean_snapshot`).
     pub(crate) fn current_print(&self) -> String {
         let hashes: Vec<[u8; 32]> = self.op_log.iter().map(|o| self.content_of(o)).collect();
-        print_of(hashes.iter()) + &self.view_print(self.op_log.iter().map(|o| o.author.as_str()))
+        rules_print(print_of(hashes.iter()) + &self.view_print(self.op_log.iter().map(|o| o.author.as_str())))
     }
 
     /// What the view said about the authors of the folded set (section 10): a restart
@@ -2595,6 +2612,21 @@ impl ServerState {
     /// Rebase on `base`: replace everything materialized with its state.
     fn apply_base(&mut self, base: &Base, author: &str) {
         self.rebase_on((*base.state).clone(), author, &base.covers);
+    }
+
+    /// Whether this pin op can let in a held one of its channel: an unpin frees room for a
+    /// pin, a pin gives an unpin its target (HOL-SEC-258).
+    fn frees_a_held_pin(&self, op: &CrdtOp) -> bool {
+        let (channel, unpin) = match &op.payload {
+            CrdtPayload::MessagePinned { channel_id, .. } => (channel_id, false),
+            CrdtPayload::MessageUnpinned { channel_id, .. } => (channel_id, true),
+            _ => return false,
+        };
+        self.held.iter().any(|(h, _)| match &h.payload {
+            CrdtPayload::MessagePinned { channel_id, .. } => unpin && channel_id == channel,
+            CrdtPayload::MessageUnpinned { channel_id, .. } => !unpin && channel_id == channel,
+            _ => false,
+        })
     }
 
     /// Drop held ops past their time.
@@ -2716,8 +2748,9 @@ fn print_of<'a>(hashes: impl Iterator<Item = &'a [u8; 32]>) -> String {
 }
 
 /// Ops that can make a held op valid: an admission, a grant, a lock link the next one
-/// extends, the join key an ask names, an unpin that frees a capped channel, or the anchor
-/// itself.
+/// extends, the join key an ask names, an unpin that frees a capped channel or a pin an
+/// unpin needs, or the anchor itself. The tail rebuilds on a pin op only for a held one of
+/// its channel (`frees_a_held_pin`).
 pub(super) fn enables_others(payload: &CrdtPayload) -> bool {
     matches!(
         payload,
@@ -2729,6 +2762,7 @@ pub(super) fn enables_others(payload: &CrdtPayload) -> bool {
             | CrdtPayload::LabelCreated { .. }
             | CrdtPayload::LabelUpdated { .. }
             | CrdtPayload::ChannelAdded { .. }
+            | CrdtPayload::MessagePinned { .. }
             | CrdtPayload::MessageUnpinned { .. }
             | CrdtPayload::ServerSettingChanged { .. }
             | CrdtPayload::JoinKeySet { .. }

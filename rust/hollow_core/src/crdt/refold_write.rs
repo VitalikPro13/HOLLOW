@@ -717,6 +717,8 @@ fn revert_channel_existence(snap: &mut ServerState, r: &ServerState, c: &str, la
         snap.channels.remove(c);
         snap.stamps.channels.remove(c);
         snap.pinned_messages.remove(c);
+        snap.pinned_by.remove(c);
+        snap.stamps.pins.remove(c);
         return true;
     };
     let deleted = !snap.channels.contains_key(c);

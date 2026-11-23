@@ -742,21 +742,8 @@ pub fn apply_revert(state: &mut ServerState, r: &ServerState, key: &ElementKey, 
             (st.public, st.set, st.set_vis, st.set_labels) = (back.public, back.set, back.set_vis, back.set_labels);
         }
         K::Pin(c, msg) => {
-            let pinned = r.pinned_messages.get(c).is_some_and(|v| v.contains(msg));
-            let list = state.pinned_messages.entry(c.clone()).or_default();
-            list.retain(|x| x != msg);
-            if pinned {
-                list.push(msg.clone());
-            }
-            let back = r.stamps.pins.get(c).and_then(|x| x.get(msg)).cloned();
-            let per = state.stamps.pins.entry(c.clone()).or_default();
-            match back {
-                Some(s) => {
-                    per.insert(msg.clone(), s);
-                }
-                None => {
-                    per.remove(msg);
-                }
+            if !state.put_pin_back(c, msg, r) {
+                return false;
             }
         }
         K::Layout => {

@@ -10,8 +10,10 @@ Severity:    Low         (Impact L: server state, every replica's copy and every
 Category:    Resource exhaustion / Stale state
 Component:   rust/hollow_core/src/crdt/server_state.rs (op_allowed, write_pin, the
              ChannelRemoved and ServerDeleted arms, retain_well_formed_channels,
-             pin_author), crdt/dominance.rs (the pin arm), crdt/fold.rs
-             (enables_others, accept_join_snapshot), api/crdt.rs (pin_message)
+             retain_foldable_pins, put_pin_back, pin_author), crdt/dominance.rs (the pin
+             arm), crdt/fold.rs (FOLD_RULES, restore, frees_a_held_pin,
+             enables_others, accept_join_snapshot), crdt/refold.rs and
+             refold_write.rs (the pin revert), api/crdt.rs (pin_message)
 Boundary:    TB-2 (peer to device)
 Traces to:   R-CR-01, R-CR-03, R-CR-06, R-CR-19
 Attacker:    a member whose role holds MANAGE_CHANNELS
@@ -44,11 +46,13 @@ the state said whose pin a post was.
   at the op's own point in the fold; a pin of a message already pinned grows nothing and
   passes. A refused pin never evicts an older one. Because the fold judges every op against
   the state just before it in HLC order, every replica holding the same ops refuses the
-  same pin whatever order they arrived in. An unpin is now an op that can let a held pin in
-  (`enables_others`), so a held pin is judged again when an older unpin arrives at the tail.
+  same pin whatever order they arrived in. An unpin folded at the tail judges a held pin of
+  its channel again (and a pin a held unpin of its channel), and only then rebuilds
+  (`frees_a_held_pin`); both stay in `enables_others` for the roster carve-out.
 - **Channel.** A pin or unpin names a channel that exists at its point (refused, so it is
   held or parked and expires, as other channel ops are) and a message id of the shape a
-  post can sign (`is_signed_id_shape`: 1 to 64 bytes of `[A-Za-z0-9_-]`).
+  post can sign (`is_signed_id_shape`: 1 to 64 bytes of `[A-Za-z0-9_-]`). An unpin needs a
+  pin of that message there at its point, so an unpin of anything else leaves no stamp.
 - **Removal.** A channel's removal takes its pins, their stamps and their pinners; a server
   deletion takes all pins. `write_pin` is moot for a channel that is gone or was made again
   after the op's clock, and the base's dominance drops such a pin at the door (the channel
@@ -61,9 +65,24 @@ the state said whose pin a post was.
   master) is the author of the newest pin op in HLC order on that message, read through
   `ServerState::pin_author(channel_id, mid)`. A pin by another member later in HLC order
   names that member; an older one arriving late changes nothing; an unpin removes it. It
-  is state only, no wire change, `#[serde(default)]`, and a state stored before it reads as
-  none. A legacy member's join snapshot names no pinner (pinners come only from pin ops),
-  and `pin_author` answers only beside a pin the list holds.
+  is state only, no wire change, `#[serde(default)]`. The upgrade refold recovers the
+  pinner of every pin whose op the log still holds; a pin whose op an owner checkpoint
+  already pruned, a pin from a 0.14.x owner's checkpoint and a pin from a legacy member's
+  join snapshot stay without a pinner (pinners come only from pin ops). `pin_author`
+  answers only beside a pin the list holds.
+- **Upgrade.** A saved state is restored as is while its saved print matches the log, so
+  a state a 0.14.x build saved would keep its pins. The print now carries `FOLD_RULES`, a
+  generation bumped with every change to `op_allowed`, the apply rules or the whole-state
+  trims: the first start of this build folds every anchored server once from its op log,
+  rebuilding pins, the cap, the trims and `pinned_by` from the pin ops still held. A legacy
+  state, which is never folded, has its pins trimmed on load the way a base's are. Measured
+  on a 500-member server (536 KB state, 602 ops after the newest checkpoint, debug build):
+  the restore took 202 ms with the refold and 201 ms with a matching print, on the
+  existing startup load path.
+- **Owner re-fold.** Putting a lost device's pin write back restores R's stamp and R's
+  pinner together, at the stamp's place in pin-clock order, and gives way (changing
+  nothing) when R's pin no longer fits under the cap; undoing a channel R lacks takes its
+  pins, pinners and pin stamps too.
 - **App.** `pin_message` says why before sending when the channel already holds 50 pins.
 
 ## Interop with 0.14.x
@@ -85,8 +104,11 @@ decision reads pins.
 - A legacy (32-hex, not yet checkpointed) server applies ops in arrival order, as before for
   every rule; the cap holds there at arrival until the owner's checkpoint moves it onto the
   fold (AR-10).
-- Unpin stamps are tombstones and stay as long as the channel does, like every other
-  stamped element; the op log they come from is bounded per author by the fold's quota.
+- Pin stamps are tombstones: a pin and unpin cycle leaves one per message, kept by every
+  later checkpoint while the channel stands. An unpin of a message not pinned is refused,
+  so no stamp comes without a real pin, but the cycles themselves still grow the checkpoint.
+  That growth belongs to HOL-SEC-260 (tombstone churn across checkpoints), whose scope
+  names pins.
 
 ## Tests
 
@@ -95,5 +117,16 @@ decision reads pins.
 `a_removed_channel_keeps_no_pins`, `a_recreated_channel_id_does_not_resurrect_pins`,
 `two_replicas_in_different_orders_agree_on_pins`, `a_backfilled_over_cap_pin_is_not_stored`,
 `a_pin_records_its_pinner_deterministically`,
-`a_repin_by_another_member_names_the_latest_pinner`. No multi-node harness test: every
+`a_repin_by_another_member_names_the_latest_pinner`,
+`review258_a_saved_pre_fix_state_agrees_with_a_fresh_fold`,
+`an_upgraded_replica_refolds_once_and_recovers_pinners`,
+`a_saved_legacy_state_keeps_only_foldable_pins`, `an_unpin_of_a_message_not_pinned_is_refused`,
+`a_tail_pin_op_rebuilds_only_for_a_held_one_of_its_channel`,
+`rebase_keeps_only_well_formed_channels`, `rebase_trims_the_base_pin_lists`,
+`rebase_drops_the_pin_stamps_of_a_gone_channel_only`,
+`rebase_keeps_a_pinner_only_beside_a_kept_pin`, `a_pin_put_back_keeps_its_place_and_the_cap`
+(ignored, by hand: `measure_the_upgrade_refold_of_a_large_server`);
+`crdt::refold_write::tests`: `review258_undoing_a_deletion_brings_the_channels_pins_back`,
+`review258_a_reverted_repin_names_rs_pinner`, `review258_a_reverted_unpin_keeps_a_pinner`,
+`undoing_a_channel_the_lane_made_takes_its_pin_state`. No multi-node harness test: every
 transport hands CRDT ops to the one fold (`ingest_remote`), so no node path differs.
