@@ -13,6 +13,7 @@ import 'package:hollow/src/ui/animations/hollow_curves.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/audio_playback_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
+import 'package:hollow/src/core/services/at_rest.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/video_playback_provider.dart';
 import 'package:hollow/src/core/providers/share_tab_provider.dart';
@@ -236,7 +237,18 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
 
   bool _canPlay() {
     if (_vthumb != null) return true;
-    return _resolveVideoPath() != null;
+    return _resolveVideoPath() != null || _nodeStreamPeer() != null;
+  }
+
+  /// The author whose storage node is filling this video right now, if any:
+  /// Play then streams it from the loopback while chunks arrive.
+  String? _nodeStreamPeer() {
+    final a = ref.read(fileTransferProvider)[widget.attachment.fileId]?.availability;
+    if (a == null) return null;
+    return a.state == FileAvailabilityState.node ||
+            a.state == FileAvailabilityState.ownNode
+        ? a.peerId
+        : null;
   }
 
   /// The user asked for this video, so its bytes may now be decoded.
@@ -247,7 +259,8 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
   }
 
   Future<void> _onPlayTapped({bool fullscreen = false}) async {
-    if (!_canPlay()) return;
+    // A tap while one is preparing would ask Rust for a second stream.
+    if (!_canPlay() || _state == _PlaybackState.preparing) return;
     _markOpened();
     ref.read(currentlyPlayingVideoProvider.notifier).state = _playKey;
 
@@ -264,6 +277,14 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
       videoPath = _resolveVideoPath();
     }
 
+    final nodePeer = videoPath == null ? _nodeStreamPeer() : null;
+    if (nodePeer != null) {
+      final session = await _ensureNodeSession(nodePeer);
+      if (session != null && mounted && fullscreen) {
+        _openFullscreen(session, backToPoster: widget.tileSize != null);
+      }
+      return;
+    }
     if (videoPath == null) return;
 
     final session = await _ensureSession(videoPath);
@@ -357,6 +378,43 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
     } catch (e) {
       debugPrint('[VideoBubble] failed to initialize player: $e');
       if (mounted) setState(() => _state = _PlaybackState.thumbnail);
+      return null;
+    }
+  }
+
+  /// Play on a video a storage node is still filling: Rust hands out the URL
+  /// once the first and last chunks are here; until then the poster and the
+  /// progress stay and Play stays available.
+  Future<MediaPlaybackSession?> _ensureNodeSession(String peer) async {
+    final key = 'node:${widget.attachment.fileId}';
+    final existing = _session;
+    if (existing != null && !existing.isReleased && existing.diskPath == key) {
+      if (mounted) setState(() => _state = _PlaybackState.playing);
+      return existing;
+    }
+    if (mounted) setState(() => _state = _PlaybackState.preparing);
+    try {
+      final url = await AtRest.nodeStreamUrl(widget.attachment.fileId, peer);
+      final session = await MediaPlaybackSession.openUrl(url, key);
+      session.retain(this);
+      if (!mounted) {
+        session.release(this).catchError((Object _) {});
+        return null;
+      }
+      _releaseSession();
+      _session = session;
+      session.addListener(_onSessionChanged);
+      await session.controller.play();
+      if (mounted) setState(() => _state = _PlaybackState.playing);
+      return session;
+    } catch (e) {
+      debugPrint('[VideoBubble] node stream not ready: $e');
+      if (mounted) setState(() => _state = _PlaybackState.thumbnail);
+      // The download finished meanwhile: play the file itself.
+      if ('$e'.contains(AtRest.nodeStreamComplete)) {
+        final path = _resolveVideoPath();
+        if (path != null) return _ensureSession(path);
+      }
       return null;
     }
   }
@@ -512,7 +570,7 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
 
     final isTile = widget.tileSize != null;
     final tapAction = canPlay
-        ? (isTile ? _openInViewer : _onPlayTapped)
+        ? (isTile ? _onTileTapped : _onPlayTapped)
         : (showDownload ? () => widget.onDownload!() : null);
     // A surface that takes no taps must not be announced as a button, nor offer
     // "Download" to a screen reader.
@@ -698,6 +756,18 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
     );
   }
 
+  /// An album cell opens the viewer. A video a storage node is still filling
+  /// has no path for the viewer to open, so the cell opens its node stream and
+  /// hands that to the viewer.
+  void _onTileTapped() {
+    if (_vthumb == null && _resolveVideoPath() == null && _nodeStreamPeer() != null) {
+      _markOpened();
+      unawaited(_onPlayTapped(fullscreen: true));
+      return;
+    }
+    _openInViewer();
+  }
+
   /// Opens the viewer on this video without an inline session: an album
   /// cell is too small to play in, and the viewer opens its own.
   void _openInViewer() {
@@ -718,7 +788,9 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
 
   /// Hands the live session to the viewer. The controller is never disposed
   /// for the handoff, so position and play state survive both ways.
-  void _openFullscreen(MediaPlaybackSession session) {
+  /// [backToPoster]: an album cell, too small to keep playing in, drops the
+  /// session and shows its poster again once the viewer closes.
+  void _openFullscreen(MediaPlaybackSession session, {bool backToPoster = false}) {
     session.attachViewer();
     openMediaViewer(
       context,
@@ -734,6 +806,10 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
     ).then((_) {
       session.releaseViewer();
       restoreAppOrientation();
+      if (backToPoster && mounted && identical(_session, session)) {
+        _releaseSession();
+        setState(() => _state = _PlaybackState.thumbnail);
+      }
     });
   }
 }

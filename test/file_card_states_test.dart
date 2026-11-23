@@ -586,6 +586,47 @@ void main() {
       handle.dispose();
     });
   });
+
+  group('S6 storage node states', () {
+    FileCardStatus node(String state) => statusFor(
+        transfer(availability: FileAvailabilityState(state: state, peerId: holder)));
+    FileBarAction bar(String state) => fileBarAction(
+        attachment: attachment(),
+        transfer: transfer(
+            availability: FileAvailabilityState(state: state, peerId: holder)));
+
+    // (state, control, caption, bar action)
+    final rows = <(String, FileCardControl, String, FileBarAction)>[
+      ('node', FileCardControl.busy, "Downloading from probe-a's storage node", FileBarAction.stopWaiting),
+      ('own_node', FileCardControl.busy, 'Downloading from your storage node', FileBarAction.stopWaiting),
+      ('node_gone', FileCardControl.none, "probe-a's storage node no longer has this file", FileBarAction.tryAgain),
+      ('own_node_gone', FileCardControl.none, 'Your storage node no longer has this file', FileBarAction.tryAgain),
+      ('node_waiting', FileCardControl.none, "probe-a's storage node isn't answering. Hollow will try again.", FileBarAction.stopWaiting),
+      ('own_node_waiting', FileCardControl.none, "Your storage node isn't answering. Hollow will try again.", FileBarAction.stopWaiting),
+      ('node_unreachable', FileCardControl.retry, "probe-a's storage node isn't answering", FileBarAction.tryAgain),
+      ('own_node_unreachable', FileCardControl.retry, "Your storage node isn't answering", FileBarAction.tryAgain),
+      ('node_changed', FileCardControl.none, "probe-a's storage node has a new key. Hollow stopped downloading from it.", FileBarAction.none),
+      ('own_node_changed', FileCardControl.none, 'Your storage node has a new key. Check it in Settings.', FileBarAction.none),
+      ('node_offer', FileCardControl.none, "This file is on probe-a's storage node. To download it, accept their storage offer.", FileBarAction.none),
+      ('broken', FileCardControl.none, "This file is damaged, so Hollow won't download it", FileBarAction.none),
+      ('no_space', FileCardControl.retry, 'Not enough free space to download this file', FileBarAction.tryAgain),
+    ];
+    for (final (state, control, caption, action) in rows) {
+      test('$state: caption, control and bar action', () {
+        expect(node(state), FileCardStatus(control: control, caption: caption));
+        expect(bar(state), action);
+        expect(caption.contains('\u2014'), isFalse, reason: 'no em dash');
+      });
+    }
+
+    test('a retry with no availability is still an ordinary Download', () {
+      expect(
+          fileBarAction(
+              attachment: attachment(),
+              transfer: transfer(shareRootHash: 'deadbeef', seeders: 0)),
+          FileBarAction.download);
+    });
+  });
 }
 
 /// The name a card shows when the profile IS known.

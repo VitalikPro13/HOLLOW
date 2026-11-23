@@ -816,6 +816,30 @@ impl HbpClient {
         self.read(sources, m, Some((start, end)), sink).await.map(|_| ())
     }
 
+    /// Plaintext `start..end` from one source with an index already verified by [`open`]
+    /// (a fill reads many windows of one blob and fetches the index once). The same
+    /// verification as `read_range`: no chunk reaches `sink` before it hashes to the index.
+    ///
+    /// [`open`]: HbpClient::open
+    pub(crate) async fn read_span(
+        &self,
+        target: &NodeTarget,
+        m: &BlobMaterial,
+        opener: &BlobOpener,
+        start: u64,
+        end: u64,
+        sink: &mut (dyn FnMut(&[u8]) -> Result<(), String> + Send),
+    ) -> Result<(), ReadFailure> {
+        let span = opener
+            .geometry()
+            .span(start, end)
+            .map_err(|e| ReadFailure { tried: vec![HbpError::from_blob(e)], delivered: 0 })?;
+        let mut plain = Sha256::new();
+        self.read_chunks(target, opener, &m.id, &span, span.first, sink, &mut plain)
+            .await
+            .map_err(|(at, e)| ReadFailure { tried: vec![e], delivered: delivered_before(&span, at) })
+    }
+
     /// The whole blob, as [`HbpClient::read_range`]; the plaintext SHA-256 for the file
     /// id's completion check.
     pub(crate) async fn read_all(
@@ -1302,4 +1326,4 @@ mod scan;
 
 #[cfg(test)]
 #[path = "hbp_client_tests.rs"]
-mod tests;
+pub(crate) mod tests;

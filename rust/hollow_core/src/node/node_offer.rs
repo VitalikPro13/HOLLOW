@@ -488,6 +488,8 @@ pub(crate) fn ingest_offer(store: &MessageStore, local_master: &str, sender: &st
     // A choice a sibling made before this offer reached us may already name it.
     let hash = offer_hash(s);
     let answer_due = !addr.is_empty() && held.and_then(|h| h.choice()).is_none_or(|c| c.offer != hash);
+    // A fill that met another key at the old address may try the new one (S6).
+    super::blob_fill::note_node_changed(&s.owner);
     Ingested::Stored { answer_due }
 }
 
@@ -634,6 +636,9 @@ pub(crate) fn ingest_own(store: &MessageStore, local_master: &str, sender: &str,
     }
     if let OwnBody::Node { endpoint, key, removed: false } = &s.body {
         let _ = store.node_seen_note(endpoint, key, &s.by, s.at, super::types::now_ms());
+    }
+    if matches!(s.body, OwnBody::Node { .. }) {
+        super::blob_fill::note_node_changed(local_master);
     }
     Ingested::Stored { answer_due: false }
 }

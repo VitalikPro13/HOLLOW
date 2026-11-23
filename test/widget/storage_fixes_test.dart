@@ -58,6 +58,8 @@ class _Api implements RustLibApi {
     assetBlobBytes: BigInt.zero,
     assetBlobCount: 0,
     serverMessageCount: 0,
+    partialBytes: BigInt.zero,
+    partialCount: 0,
     contexts: [
       storage_api.StorageContextUsage(
         contextType: 'channel',

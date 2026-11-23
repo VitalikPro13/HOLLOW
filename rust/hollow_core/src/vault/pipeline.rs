@@ -356,6 +356,11 @@ pub fn evict_dir_if_needed(
     let mut total_size: u64 = 0;
 
     for entry in entries.flatten() {
+        // A storage-node partial is a download in progress, not a cached file: the fill's
+        // space rule and its sweep bound it.
+        if crate::node::blob_fill::is_partial_name(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
         if let Ok(meta) = entry.metadata() {
             if meta.is_file() {
                 let size = meta.len();

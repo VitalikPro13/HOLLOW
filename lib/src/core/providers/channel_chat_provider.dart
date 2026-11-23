@@ -1275,7 +1275,7 @@ class ChannelChatNotifier
       for (final peerId in candidates) {
         try {
           await network_api.requestFileFromPeer(
-              fileId: att.fileId, peerId: peerId, chunks: []);
+              fileId: att.fileId, peerId: peerId, chunks: [], explicit: false);
           break;
         } catch (_) {}
       }

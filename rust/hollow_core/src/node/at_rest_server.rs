@@ -19,6 +19,14 @@ const MAX_HEAD_BYTES: usize = 8 * 1024;
 const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 64;
 const STREAM_PIECE: usize = 1024 * 1024;
+/// How long a fill request waits for the first chunk of its range, and for each later chunk,
+/// before the connection is cut so the player reconnects with a Range (never a 503: AVPlayer
+/// fails an item whose first request gets one). Measured Nov 22 (S6 finding 4): AVPlayer and
+/// ExoPlayer both played through holds of 20 s and reconnected after cuts; holding stalls less.
+pub(crate) const FILL_HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 19 });
+pub(crate) const FILL_CHUNK_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 19 });
+const FILL_ROUTE: &str = "~fill/";
+const RENAME_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn server_slot() -> &'static Mutex<Option<(u16, String)>> {
     static SLOT: OnceLock<Mutex<Option<(u16, String)>>> = OnceLock::new();
@@ -41,6 +49,14 @@ pub fn media_url(path: &Path) -> Result<String, String> {
 
     let (port, token) = ensure_started()?;
     Ok(format!("http://127.0.0.1:{port}/{token}/{}", percent_encode(&rel)))
+}
+
+/// The loopback URL of a storage-node fill stream (`blob_stream`). The extension only picks
+/// the player's demuxer; the entry's own extension sets Content-Type.
+pub(crate) fn fill_url(stream_id: &str, ext: &str) -> Result<String, String> {
+    let (port, token) = ensure_started()?;
+    let ext: String = ext.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    Ok(format!("http://127.0.0.1:{port}/{token}/{FILL_ROUTE}{stream_id}.{ext}"))
 }
 
 fn canonical_root() -> Result<PathBuf, String> {
@@ -169,6 +185,11 @@ async fn respond(
     token: &str,
     keep: bool,
 ) -> std::io::Result<()> {
+    match fill_route(&req.target, token) {
+        FillRoute::NotFill => {}
+        FillRoute::Refused => return write_status(stream, 404, "Not Found", keep).await,
+        FillRoute::Stream(e) => return respond_fill(stream, req, &e, keep).await,
+    }
     let Some(path) = resolve(&req.target, token) else {
         return write_status(stream, 404, "Not Found", keep).await;
     };
@@ -251,9 +272,125 @@ fn resolve(target: &str, token: &str) -> Option<PathBuf> {
     if relp.components().any(|c| !matches!(c, Component::Normal(_))) {
         return None;
     }
+    if relp.components().any(|c| in_flight_name(&c.as_os_str().to_string_lossy())) {
+        return None;
+    }
     let root = canonical_root().ok()?;
     let full = std::fs::canonicalize(root.join(relp)).ok()?;
     full.starts_with(&root).then_some(full)
+}
+
+/// A storage-node partial or a transfer temp, which the path route never serves: a partial
+/// only through its fill stream (verified chunks, revocation honoured), a temp not at all.
+/// Only these exact shapes: any other dot-named file is a user's file and plays.
+fn in_flight_name(name: &str) -> bool {
+    const TEMPS: [&str; 4] = [".stream_send_", ".stream_shard_", ".ws_recv_", ".send_"];
+    super::blob_fill::is_partial_name(name) || (TEMPS.iter().any(|t| name.starts_with(t)) && name.ends_with(".tmp"))
+}
+
+enum FillRoute {
+    NotFill,
+    Refused,
+    Stream(std::sync::Arc<super::blob_stream::FillStream>),
+}
+
+/// `/{token}/~fill/{id}.{ext}`: the token compared in constant time first, then a live or
+/// completed entry by its random id. Any other `~fill/` form is refused.
+fn fill_route(target: &str, token: &str) -> FillRoute {
+    let target = target.split(['?', '#']).next().unwrap_or(target);
+    let Some((given, rel)) = target.strip_prefix('/').and_then(|r| r.split_once('/')) else {
+        return FillRoute::NotFill;
+    };
+    let Some(name) = rel.strip_prefix(FILL_ROUTE) else { return FillRoute::NotFill };
+    if !constant_time_eq(given.as_bytes(), token.as_bytes()) {
+        return FillRoute::Refused;
+    }
+    let id = name.split_once('.').map_or(name, |(id, _)| id);
+    let shaped = id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    match shaped.then(|| super::blob_stream::by_id(id)).flatten() {
+        Some(e) => FillRoute::Stream(e),
+        None => FillRoute::Refused,
+    }
+}
+
+/// Serve a fill stream: only chunks the fill marked present, waiting a bounded time for a
+/// missing one; past the wait, or once the entry is revoked, the connection ends.
+async fn respond_fill(
+    stream: &mut TcpStream,
+    req: &Request,
+    e: &super::blob_stream::FillStream,
+    keep: bool,
+) -> std::io::Result<()> {
+    use super::blob_stream::{Wait, CHUNK};
+    e.touch();
+    let total = e.size;
+    let (start, end, partial) = match req.range.as_deref() {
+        None => (0u64, total.saturating_sub(1), false),
+        Some(spec) => match parse_range(spec, total) {
+            Some(r) => (r.0, r.1, true),
+            None => return write_status(stream, 416, "Range Not Satisfiable", keep).await,
+        },
+    };
+    if total == 0 {
+        return write_status(stream, 404, "Not Found", keep).await;
+    }
+    match e.wait_present((start / CHUNK) as u32, FILL_HEAD_WAIT).await {
+        Wait::Ready => {}
+        Wait::Gone => return write_status(stream, 404, "Not Found", keep).await,
+        Wait::Timeout => return Err(std::io::Error::other("fill head chunk not here yet")),
+    }
+    let len = end - start + 1;
+    let mut head = String::new();
+    if partial {
+        head.push_str("HTTP/1.1 206 Partial Content\r\n");
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+    } else {
+        head.push_str("HTTP/1.1 200 OK\r\n");
+    }
+    head.push_str(&format!("Content-Type: {}\r\n", content_type(Path::new(&format!("x.{}", e.ext())))));
+    head.push_str(&format!("Content-Length: {len}\r\n"));
+    head.push_str("Accept-Ranges: bytes\r\n");
+    head.push_str("Cache-Control: no-store\r\n");
+    head.push_str(if keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" });
+    stream.write_all(head.as_bytes()).await?;
+    if req.head_only {
+        return stream.flush().await;
+    }
+    let mut at = start;
+    while at <= end {
+        let chunk = (at / CHUNK) as u32;
+        if e.wait_present(chunk, FILL_CHUNK_WAIT).await != Wait::Ready {
+            return Err(std::io::Error::other("fill chunk not here in time"));
+        }
+        let chunk_end = (u64::from(chunk) + 1) * CHUNK - 1;
+        let take = ((end.min(chunk_end) - at + 1) as usize).min(STREAM_PIECE);
+        let bytes = read_fill_piece(e, at, take).await?;
+        e.touch();
+        stream.write_all(&bytes).await?;
+        at += bytes.len() as u64;
+    }
+    stream.flush().await
+}
+
+/// One piece of a present chunk. A read that races the rename to the final file waits briefly
+/// for the entry to move and reads its new path once.
+async fn read_fill_piece(e: &super::blob_stream::FillStream, at: u64, take: usize) -> std::io::Result<Vec<u8>> {
+    async fn read(p: PathBuf, at: u64, take: usize) -> Option<Vec<u8>> {
+        match tokio::task::spawn_blocking(move || at_rest::read_range(&p, at, take)).await {
+            Ok(Ok(b)) if b.len() == take => Some(b),
+            _ => None,
+        }
+    }
+    let first = e.path();
+    if let Some(b) = read(first.clone(), at, take).await {
+        return Ok(b);
+    }
+    e.wait_moved(&first, RENAME_GRACE).await;
+    let now = e.path();
+    if now == first || e.state() == super::blob_stream::State::Revoked {
+        return Err(std::io::Error::other("fill read failed"));
+    }
+    read(now, at, take).await.ok_or_else(|| std::io::Error::other("fill read failed"))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

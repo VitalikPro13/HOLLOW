@@ -245,6 +245,8 @@ void main() {
       assetBlobBytes: BigInt.zero,
       assetBlobCount: 0,
       serverMessageCount: 0,
+      partialBytes: BigInt.zero,
+      partialCount: 0,
       contexts: [
         for (final sid in ['hiddensv', 'shownsrv'])
           storage_api.StorageContextUsage(

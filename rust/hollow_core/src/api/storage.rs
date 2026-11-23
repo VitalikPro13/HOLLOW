@@ -1244,6 +1244,10 @@ pub struct StorageBreakdown {
     /// Server channel messages this device holds ("Clear server messages").
     pub server_message_count: u32,
     pub contexts: Vec<StorageContextUsage>,
+    /// Storage-node downloads in progress (`files/.blob_part_*`), by the bytes they take on
+    /// disk now; not counted in `total_disk_bytes`. "Clear downloads" removes them too.
+    pub partial_bytes: u64,
+    pub partial_count: u32,
 }
 
 /// What "Clear server messages" took away.
@@ -1262,7 +1266,10 @@ fn dir_size_bytes(dir: &std::path::Path) -> u64 {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with(".stream_send_") || name.starts_with(".stream_shard_") {
+            if name.starts_with(".stream_send_")
+                || name.starts_with(".stream_shard_")
+                || crate::node::blob_fill::is_partial_name(&name)
+            {
                 continue;
             }
             if let Ok(meta) = entry.metadata() {
@@ -1296,6 +1303,7 @@ pub fn get_storage_breakdown() -> Result<StorageBreakdown, String> {
     }
 
     let total_disk_bytes = dir_size_bytes(&crate::vault::pipeline::files_dir());
+    let (partial_bytes, partial_count) = crate::node::blob_fill::partial_usage();
     let vault_cache_bytes = dir_size_bytes(&crate::vault::pipeline::vault_cache_dir());
     let vault_shard_bytes = {
         let dir = crate::identity::data_dir()?.join("vault");
@@ -1313,6 +1321,8 @@ pub fn get_storage_breakdown() -> Result<StorageBreakdown, String> {
         asset_blob_count,
         server_message_count,
         contexts,
+        partial_bytes,
+        partial_count,
     })
 }
 
@@ -1505,16 +1515,31 @@ pub fn clear_unreferenced_asset_blobs() -> Result<u64, String> {
     ms.clear_asset_blobs_except(&keep)
 }
 
+/// A cleared file's pending ask ends first (peer and node legs), else a retry brings it back.
+/// No node running = no ask to end.
+fn forget_file_asks(file_ids: Option<Vec<String>>) {
+    let _ = crate::api::network::send_node_command(crate::node::NodeCommand::ForgetFileAsks { file_ids });
+}
+
 /// Delete the file bytes for a single conversation/server (keep the signed
 /// FileHeader rows so messages render as re-downloadable). Returns bytes freed.
 #[frb]
 pub fn clear_file_bytes_for_context(context_type: String, context_id: String) -> Result<u64, String> {
     let store = get_store();
+    let fids = {
+        let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+        let ms = guard.as_ref().ok_or("Message store is not open")?;
+        ms.file_ids_for_context(&context_type, &context_id).unwrap_or_default()
+    };
+    forget_file_asks(Some(fids.clone()));
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
 
     let paths = ms.disk_paths_for_context(&context_type, &context_id)?;
     let mut freed = 0u64;
+    for fid in &fids {
+        crate::node::blob_fill::forget_download(fid);
+    }
     for p in &paths {
         let path = std::path::Path::new(p);
         if let Ok(meta) = std::fs::metadata(path) {
@@ -1532,10 +1557,13 @@ pub fn clear_file_bytes_for_context(context_type: String, context_id: String) ->
 /// bytes freed. Removes every file in `files/` then nulls the matching rows.
 #[frb]
 pub fn clear_all_file_bytes() -> Result<u64, String> {
+    forget_file_asks(None);
     let store = get_store();
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
 
+    // Storage-node downloads in progress stop first, so none writes into a removed file.
+    crate::node::blob_fill::forget_all();
     let paths = ms.all_on_disk_paths()?;
     let mut freed = 0u64;
     for p in &paths {

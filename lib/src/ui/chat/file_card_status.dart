@@ -65,6 +65,33 @@ String fileCardOfflineCaption(String name) =>
 /// A holder answered "I do not have it".
 String fileCardGoneCaption(String name) => '$name no longer has this file';
 
+/// Downloading from a storage node: named, since it is the honest half of
+/// "downloading" (shown with the progress).
+String fileCardNodeCaption(String name) => "Downloading from $name's storage node";
+const String kFileCardOwnNodeCaption = 'Downloading from your storage node';
+String fileCardNodeGoneCaption(String name) =>
+    "$name's storage node no longer has this file";
+const String kFileCardOwnNodeGoneCaption =
+    'Your storage node no longer has this file';
+String fileCardNodeWaitingCaption(String name) =>
+    "$name's storage node isn't answering. Hollow will try again.";
+const String kFileCardOwnNodeWaitingCaption =
+    "Your storage node isn't answering. Hollow will try again.";
+String fileCardNodeUnreachableCaption(String name) =>
+    "$name's storage node isn't answering";
+const String kFileCardOwnNodeUnreachableCaption =
+    "Your storage node isn't answering";
+String fileCardNodeChangedCaption(String name) =>
+    "$name's storage node has a new key. Hollow stopped downloading from it.";
+const String kFileCardOwnNodeChangedCaption =
+    'Your storage node has a new key. Check it in Settings.';
+String fileCardNodeOfferCaption(String name) =>
+    "This file is on $name's storage node. To download it, accept their storage offer.";
+const String kFileCardBrokenCaption =
+    "This file is damaged, so Hollow won't download it";
+const String kFileCardNoSpaceCaption =
+    'Not enough free space to download this file';
+
 /// The caption and control for [attachment], given its live [transfer] row.
 ///
 /// [nameOf] maps a MASTER identity to a display name and is only ever called
@@ -130,6 +157,72 @@ FileCardStatus fileCardStatus({
           control: FileCardControl.none,
           caption: kFileCardExpiredCaption,
         );
+      case FileAvailabilityState.node:
+        return FileCardStatus(
+          control: FileCardControl.busy,
+          caption: fileCardNodeCaption(nameOf(peer)),
+        );
+      case FileAvailabilityState.ownNode:
+        return const FileCardStatus(
+          control: FileCardControl.busy,
+          caption: kFileCardOwnNodeCaption,
+        );
+      case FileAvailabilityState.nodeGone:
+        return FileCardStatus(
+          control: FileCardControl.none,
+          caption: fileCardNodeGoneCaption(nameOf(peer)),
+        );
+      case FileAvailabilityState.ownNodeGone:
+        return const FileCardStatus(
+          control: FileCardControl.none,
+          caption: kFileCardOwnNodeGoneCaption,
+        );
+      case FileAvailabilityState.nodeWaiting:
+        return FileCardStatus(
+          control: FileCardControl.none,
+          caption: fileCardNodeWaitingCaption(nameOf(peer)),
+        );
+      case FileAvailabilityState.ownNodeWaiting:
+        return const FileCardStatus(
+          control: FileCardControl.none,
+          caption: kFileCardOwnNodeWaitingCaption,
+        );
+      case FileAvailabilityState.nodeUnreachable:
+        return FileCardStatus(
+          control: FileCardControl.retry,
+          caption: fileCardNodeUnreachableCaption(nameOf(peer)),
+        );
+      case FileAvailabilityState.ownNodeUnreachable:
+        return const FileCardStatus(
+          control: FileCardControl.retry,
+          caption: kFileCardOwnNodeUnreachableCaption,
+        );
+      case FileAvailabilityState.nodeChanged:
+        return FileCardStatus(
+          control: FileCardControl.none,
+          caption: fileCardNodeChangedCaption(nameOf(peer)),
+        );
+      case FileAvailabilityState.ownNodeChanged:
+        return const FileCardStatus(
+          control: FileCardControl.none,
+          caption: kFileCardOwnNodeChangedCaption,
+        );
+      case FileAvailabilityState.nodeOffer:
+        // S8 adds the control that opens the offer.
+        return FileCardStatus(
+          control: FileCardControl.none,
+          caption: fileCardNodeOfferCaption(nameOf(peer)),
+        );
+      case FileAvailabilityState.broken:
+        return const FileCardStatus(
+          control: FileCardControl.none,
+          caption: kFileCardBrokenCaption,
+        );
+      case FileAvailabilityState.noSpace:
+        return const FileCardStatus(
+          control: FileCardControl.retry,
+          caption: kFileCardNoSpaceCaption,
+        );
     }
   }
 
@@ -170,16 +263,25 @@ FileBarAction fileBarAction({
   );
   switch (status.control) {
     case FileCardControl.download:
-    case FileCardControl.retry:
       return FileBarAction.download;
+    case FileCardControl.retry:
+      // A storage node that stopped answering, or a full disk: asking again
+      // is a deliberate retry, not a first download.
+      return transfer?.availability == null
+          ? FileBarAction.download
+          : FileBarAction.tryAgain;
     case FileCardControl.busy:
       return FileBarAction.stopWaiting;
     case FileCardControl.none:
       if (attachment.isExpired) return FileBarAction.none;
       switch (transfer?.availability?.state) {
         case FileAvailabilityState.waiting:
+        case FileAvailabilityState.nodeWaiting:
+        case FileAvailabilityState.ownNodeWaiting:
           return FileBarAction.stopWaiting;
         case FileAvailabilityState.gone:
+        case FileAvailabilityState.nodeGone:
+        case FileAvailabilityState.ownNodeGone:
           return FileBarAction.tryAgain;
         default:
           return FileBarAction.none;

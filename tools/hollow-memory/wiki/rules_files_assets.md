@@ -61,6 +61,22 @@ Gates and tests: `security_write_gates.md` section 84. Traps:
 - Our own post's placement job goes to the placer only after its DM row is written; the placer re-checks `bound_blob` first.
 - The relay floor (`blob_send::note_relay_floor`) is written only by the main node's session: the push fetch logs in as the same device.
 
+## Storage node fills (0.16, track S6)
+
+Gates and tests: `security_write_gates.md` section 85. Traps:
+- A fill reads its ref only through `bound_blob` (source guard `s6_only_bound_blob_feeds_a_fill`) and re-judges ref, node and block before every window and at completion.
+- A node can never strip a ref: only a Ref fault or bytes whose hash differs from the committed one do. A gate refusal of bytes that hash right is OUR slip (`Local`).
+- The partial's name is bound to (file id, blob key); never reopen a partial for another ref (GCM nonce reuse). The path route refuses only partials and transfer temps by their exact prefixes (`at_rest_server::in_flight_name`); a dot-named user file plays, so never refuse dot-files wholesale (HOL-SEC-254). Only the `~fill/` stream serves a partial.
+- A partial whose ref no longer binds (prune, clear, strip, re-pin) is unlinked at the fill's next window (`Halt::Unbound`); a block or withdrawn offer (`Halt::Paused`) keeps it. A file that lands any other way moves its live stream to the final file (`blob_stream::file_landed`, from `to_ffi_event` and the fill's own re-checks), so a player mid-file goes on.
+- A fill's `NodeFillEnded` applies only while its leg is `Running`: a cancelled fill learns of the cancel only at its next window (up to 16 MiB later), and its late end must not decide the new tap's leg. Clear downloads sends `ForgetFileAsks` so neither a peer retry nor a node leg brings a cleared file back.
+- While a node leg runs, no peer is asked (one holder at a time); with no free fill slot the peers go first. Only a TAP (`RequestFileTapped`, Dart `explicit: true`) may start a fill above the auto-download size or reset a backed-off leg.
+- A leg's failed tries live in `NodeAsk.tries` while its fill runs (the leg itself is `Running` then): drop that and a dead node is retried at the first backoff step forever, never reaching `node_unreachable`. A NEW offer (`node_offer::ingest_offer`) or a change of our own node (`ingest_own`) calls `blob_fill::note_node_changed`, which moves the author's generation (re-arming `Changed` legs) and clears its breaker.
+- The harness block `// e16-s6` drives the ladder end to end against a scripted TLS node (`S6Node`: evict, down, tamper, key swap, hold a window); a ref the author never posted is planted with `s6_plant`. `blob_stream::FillStream::url` may start the loopback, which blocks on the runtime: call it off a tokio worker (`node_stream_url` is an async frb fn and runs it in `spawn_blocking`). The fill marks each chunk present inside its sink right after the write (tests use 2-chunk windows, production 16, which hid a per-window delay).
+- `file_asks::advance` and `file_handler::handle_request_file` return boxed futures (`BoxedStep`): the swarm awaits them inline in its RequestFile and retry arms, and the S6 growth of `advance` overflowed the 2 MiB Windows debug worker stack in 19 harness tests (calls, servers, rosters) until they were boxed. Keep new work in them behind that box.
+- Every hide reaches the partial through `drop_blobs_after_hide` -> `blob_fill::forget_partials` (no store access there: it runs inside the hide). The wipe calls `blob_fill::stop_for_wipe`.
+- Play hands the player the loopback URL only once the first and last chunks are here (`node_stream_url`, `READY_WAIT`); the loopback's waits (`FILL_HEAD_WAIT`, `FILL_CHUNK_WAIT`, 19 s, then a CUT, never a 503) come from the player measurements (Nov 23: AVPlayer, ExoPlayer, and fvp on macOS and Windows all hold 20 s and reconnect after a cut, mid-body and after a seek; only AVPlayer fails a 503 on its first request).
+- Under `cfg(test)` a device with no `blob_fill::set_client` gets no node leg, so harness nodes never reach a node.
+
 ## File transfer mechanics
 
 - A pushed SERVER-CHANNEL file registers its stream only for a channel ON SCREEN on this

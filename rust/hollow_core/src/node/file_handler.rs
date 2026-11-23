@@ -2516,6 +2516,7 @@ pub(crate) async fn reask_dead_file_streams(
             ws_cmd_tx, ws_room_peers, server_states, event_tx,
             pending_file_asks, requested_file_receipts, declined_file_ids,
             local_peer, device_peer_id, db_path, db_passphrase,
+            false, None,
         ))
         .await;
     }
@@ -2564,7 +2565,35 @@ pub(crate) fn channel_holder_candidates(
 /// its OWN random AES key while the receiver kept only ONE FileHeader's key: every
 /// other stream then fails AES-GCM decrypt and auto-re-requests, forever.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_request_file(
+///
+/// Boxed: the swarm awaits it inline in its RequestFile arm (Windows debug stacks, 2 MiB).
+pub(crate) fn handle_request_file<'a>(
+    file_id: String,
+    peer_id_str: String,
+    chunks: Vec<u32>,
+    ws_cmd_tx: &'a tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &'a HashMap<String, std::collections::HashSet<String>>,
+    server_states: &'a HashMap<String, ServerState>,
+    event_tx: &'a tokio::sync::mpsc::Sender<crate::node::NetworkEvent>,
+    pending_file_asks: &'a mut HashMap<String, super::file_asks::PendingFileAsk>,
+    requested_file_receipts: &'a mut HashMap<String, std::time::Instant>,
+    declined_file_ids: &'a mut DeclinedFiles,
+    local_peer: &'a str,
+    device_peer_id: &'a str,
+    db_path: &'a str,
+    db_passphrase: &'a str,
+    explicit: bool,
+    // `None` for a re-ask of a cut peer stream: it starts no node leg.
+    cmd_tx: Option<&'a tokio::sync::mpsc::Sender<crate::node::NodeCommand>>,
+) -> super::swarm::BoxedStep<'a> {
+    Box::pin(request_file_inner(
+        file_id, peer_id_str, chunks, ws_cmd_tx, ws_room_peers, server_states, event_tx, pending_file_asks,
+        requested_file_receipts, declined_file_ids, local_peer, device_peer_id, db_path, db_passphrase, explicit, cmd_tx,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_file_inner(
     file_id: String,
     peer_id_str: String,
     chunks: Vec<u32>,
@@ -2579,23 +2608,44 @@ pub(crate) async fn handle_request_file(
     device_peer_id: &str,
     db_path: &str,
     db_passphrase: &str,
+    explicit: bool,
+    cmd_tx: Option<&tokio::sync::mpsc::Sender<crate::node::NodeCommand>>,
 ) {
     // Where may this file be pulled from? Read off OUR row, ONE store open on
     // this path (the same inline-open pattern the FileRequest responder uses),
-    // and cached in the ask entry from here on.
-    let (meta, node_only) = crate::storage::MessageStore::lease(db_path, db_passphrase)
+    // and cached in the ask entry from here on. A storage-node leg (S6) is read
+    // in the same lease; the heavy planning runs in the fill task.
+    let (meta, node_only, has_ref) = crate::storage::MessageStore::lease(db_path, db_passphrase)
         .ok()
-        .map(|store| (store.get_file_metadata(&file_id).ok().flatten(), super::blob_ref::node_only(&store, &file_id)))
+        .map(|store| {
+            (
+                store.get_file_metadata(&file_id).ok().flatten(),
+                super::blob_ref::node_only(&store, &file_id),
+                super::blob_ref::bound_blob(&store, local_peer, &file_id).is_some(),
+            )
+        })
         .unwrap_or_default();
-    // A node-only card takes no peer bytes on any path: only a storage-node fetch fills it.
+    // A node-only card takes no peer bytes on any path: only its node leg fills it.
+    let node_pull = meta.as_ref().filter(|m| m.context_type == "dm").zip(cmd_tx).map(|(m, cmd_tx)| {
+        let author = super::resolver::resolve(&m.sender_id);
+        super::file_asks::NodePull {
+            leg: (has_ref || node_only)
+                && super::blob_fill::leg_allowed(explicit, m.size_bytes, &m.file_name, &m.file_ext, &m.context_id),
+            node_only,
+            explicit,
+            own: author == local_peer,
+            fill: super::blob_fill::FillCtx {
+                local_master: local_peer.to_string(),
+                device: device_peer_id.to_string(),
+                db_path: db_path.to_string(),
+                db_passphrase: db_passphrase.to_string(),
+                event_tx: event_tx.clone(),
+                cmd_tx: cmd_tx.clone(),
+            },
+        }
+    });
     if node_only {
         requested_file_receipts.remove(&file_id);
-        hollow_log!("[HOLLOW-FILE] {file_id} is node-only; no peer is asked for it");
-        let _ = event_tx.send(crate::node::NetworkEvent::FileFailed {
-            file_id,
-            error: "node_only".to_string(),
-        }).await;
-        return;
     }
     let row = meta
         .and_then(|meta| {
@@ -2645,6 +2695,7 @@ pub(crate) async fn handle_request_file(
             prefer.as_deref(),
             local_peer,
             device_peer_id,
+            node_pull,
         )
         .await;
         return;
@@ -4481,6 +4532,7 @@ mod tests {
             negatives: Vec::new(),
             first_asked_at: now,
             last_asked_at: now.into(),
+            node: Default::default(),
         };
         let asks = HashMap::from([("asked".to_string(), ask("bob")), ("stale".to_string(), ask("bob"))]);
         receipts.insert("guest".to_string(), now);

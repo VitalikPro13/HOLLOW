@@ -115,6 +115,75 @@ pub fn at_rest_media_url(path: String) -> Result<String, String> {
     at_rest_server::media_url(&p)
 }
 
+/// What [`node_stream_url`] fails with; Dart matches these.
+#[frb(ignore)]
+pub(crate) const NODE_STREAM_NOT_A_NODE: &str = "not from a node";
+#[frb(ignore)]
+pub(crate) const NODE_STREAM_NOT_YET: &str = "not yet";
+#[frb(ignore)]
+pub(crate) const NODE_STREAM_COMPLETE: &str = "complete";
+
+/// A loopback URL that plays a node-backed DM video while its chunks arrive (storage nodes,
+/// S6). Play is a tap, so this starts (or joins) an EXPLICIT fill, which then runs to
+/// completion while the app is open. The URL comes back only once the first and last chunks
+/// are here (a player's first reads), within `READY_WAIT`; else [`NODE_STREAM_NOT_YET`].
+/// [`NODE_STREAM_COMPLETE`] = play the at-rest file; [`NODE_STREAM_NOT_A_NODE`] = no node holds
+/// this file for us. Async: the wait must not hold one of frb's few pool threads.
+#[frb]
+pub async fn node_stream_url(file_id: String, peer_id: String) -> Result<String, String> {
+    use crate::node::{blob_fill, blob_stream};
+    let blocking_join = |_| NODE_STREAM_NOT_YET.to_string();
+    let stream = match tokio::task::spawn_blocking(move || prepare_node_stream(file_id, peer_id))
+        .await
+        .map_err(blocking_join)??
+    {
+        Prepared::Url(url) => return Ok(url),
+        Prepared::Wait(s) => s,
+    };
+    let waited = tokio::time::timeout(blob_fill::READY_WAIT + std::time::Duration::from_secs(1), stream.wait_ready(blob_fill::READY_WAIT))
+        .await
+        .unwrap_or(blob_stream::Wait::Timeout);
+    match waited {
+        blob_stream::Wait::Ready => tokio::task::spawn_blocking(move || stream.url()).await.map_err(blocking_join)?,
+        blob_stream::Wait::Timeout => Err(NODE_STREAM_NOT_YET.to_string()),
+        blob_stream::Wait::Gone => Err(NODE_STREAM_NOT_A_NODE.to_string()),
+    }
+}
+
+enum Prepared {
+    Url(String),
+    Wait(std::sync::Arc<crate::node::blob_stream::FillStream>),
+}
+
+/// The store, the node command and the loopback start block, so they run off the async
+/// executor (the loopback's start and the command send use the node runtime's `block_on`).
+fn prepare_node_stream(file_id: String, peer_id: String) -> Result<Prepared, String> {
+    use crate::node::{blob_fill, blob_stream};
+    let device = crate::api::network::get_local_device_peer_id().ok_or(NODE_STREAM_NOT_A_NODE)?;
+    let stream = match blob_stream::find(&device, &file_id) {
+        Some(s) if s.state() == blob_stream::State::Complete => return s.url().map(Prepared::Url),
+        Some(s) => s,
+        None => {
+            let master = crate::api::network::get_local_peer_id().ok_or("Node is not running")?;
+            let shape = {
+                let store = crate::api::storage::get_store();
+                let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+                let ms = guard.as_ref().ok_or("Message store is not open")?;
+                blob_fill::play_shape(ms, &master, &file_id)
+            };
+            let (ext, size, partial) = match shape {
+                Ok(v) => v,
+                Err(blob_fill::NoPlan::DoneAlready) => return Err(NODE_STREAM_COMPLETE.to_string()),
+                Err(_) => return Err(NODE_STREAM_NOT_A_NODE.to_string()),
+            };
+            blob_fill::want_stream(&device, &file_id, &ext, size, &partial).ok_or(NODE_STREAM_NOT_YET)?
+        }
+    };
+    stream.touch();
+    crate::api::network::request_file_from_peer(file_id, peer_id, Vec::new(), true)?;
+    Ok(Prepared::Wait(stream))
+}
+
 #[frb]
 pub fn at_rest_status() -> AtRestStatus {
     let s = at_rest::status();
@@ -123,6 +192,24 @@ pub fn at_rest_status() -> AtRestStatus {
 
 #[cfg(test)]
 mod tests {
+    /// Dart's node stream errors match these texts.
+    #[test]
+    fn the_node_stream_texts_are_what_dart_matches() {
+        assert_eq!(super::NODE_STREAM_NOT_A_NODE, "not from a node");
+        assert_eq!(super::NODE_STREAM_NOT_YET, "not yet");
+        assert_eq!(super::NODE_STREAM_COMPLETE, "complete");
+    }
+
+    /// Play's wait for the first chunks runs on frb's async executor, never one of the few
+    /// threads every normal FFI call shares (a few taps would stall the whole app).
+    #[test]
+    fn node_stream_url_holds_no_frb_pool_thread() {
+        let generated = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/frb_generated.rs")).expect("frb_generated.rs");
+        let body = generated.split("fn wire__crate__api__at_rest__node_stream_url_impl").nth(1).expect("the wire fn");
+        let body = &body[..body.find("\nfn ").unwrap_or(body.len())];
+        assert!(body.contains("wrap_async"), "node_stream_url must be an async frb fn");
+    }
+
     /// Dart's `kImageNotYet` matches this text to retry instead of refusing.
     #[test]
     fn the_not_yet_text_is_what_dart_matches() {

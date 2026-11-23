@@ -1640,6 +1640,16 @@ pub(crate) enum NodeCommand {
     NodeOffersReconcile { why: super::node_offer_wire::NodeReconcile },
     /// Send `friend` our current offer again: its device came back and never answered.
     NodeOfferResend { friend: String },
+    // -- Storage node fills (S6, `blob_fill`) --
+    /// A pull the person asked for (a Download or Play tap): it may start a storage-node fill
+    /// of any size, where `RequestFile` (a sweep) starts one only within the auto-download
+    /// size (R-SN-22). Otherwise the same as `RequestFile`.
+    RequestFileTapped { file_id: String, peer_id: String, chunks: Vec<u32> },
+    /// A fill task ended; never crosses FFI.
+    NodeFillEnded { file_id: String, outcome: super::blob_fill::Outcome },
+    /// "Clear downloads": the pending asks of these files (every file: `None`) end, peer and
+    /// node legs alike, so nothing cleared comes back by a retry.
+    ForgetFileAsks { file_ids: Option<Vec<String>> },
 }
 
 impl NodeCommand {
@@ -1834,6 +1844,9 @@ impl NodeCommand {
             Self::NodeOfferAnswer { .. } => "NodeOfferAnswer",
             Self::NodeOffersReconcile { .. } => "NodeOffersReconcile",
             Self::NodeOfferResend { .. } => "NodeOfferResend",
+            Self::RequestFileTapped { .. } => "RequestFileTapped",
+            Self::NodeFillEnded { .. } => "NodeFillEnded",
+            Self::ForgetFileAsks { .. } => "ForgetFileAsks",
         }
     }
 }

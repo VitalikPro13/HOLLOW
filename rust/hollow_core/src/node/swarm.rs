@@ -748,6 +748,10 @@ async fn run_event_loop(
 ) {
     // Warm store connections for this loop's whole life (dropped with it, abort included).
     let _store_pool = crate::storage::store_pool::enable(&db_path, &db_passphrase);
+    // Storage-node partials nobody resumes go at boot and daily (S6). Harness nodes share a
+    // process and a files/ folder, so tests run the sweep themselves.
+    #[cfg(not(test))]
+    super::blob_fill::spawn_sweeper(db_path.clone(), db_passphrase.clone(), local_peer_str.clone());
     let pub_key_proto = bundle_keypair.public_key_protobuf();
     let pub_key_b64 = base64::engine::general_purpose::STANDARD.encode(&pub_key_proto);
 
@@ -1702,6 +1706,7 @@ async fn run_event_loop(
 
             Some(cmd) = cmd_rx.recv() => {
                 arm_started = Some(("cmd", cmd.kind(), std::time::Instant::now()));
+                let tapped = matches!(cmd, NodeCommand::RequestFileTapped { .. });
                 match cmd {
                     NodeCommand::JoinRoom { room_code } => {
                         // If switching rooms, unregister from the old room and clear state.
@@ -3234,7 +3239,8 @@ async fn run_event_loop(
                         );
                     }
 
-                    NodeCommand::RequestFile { file_id, peer_id: peer_id_str, chunks } => {
+                    NodeCommand::RequestFile { file_id, peer_id: peer_id_str, chunks }
+                    | NodeCommand::RequestFileTapped { file_id, peer_id: peer_id_str, chunks } => {
                         // Explicit pull: the response header must pass the size cap and the
                         // auto-download gate (issue #41). The ask table re-stamps both on every retry,
                         // but the rowless path below never reaches the table, so stamp here.
@@ -3249,7 +3255,17 @@ async fn run_event_loop(
                             &mut declined_file_ids,
                             &local_peer_str, &device_peer_id,
                             &db_path, &db_passphrase,
+                            tapped, Some(&cmd_tx),
                         ).await;
+                    }
+
+                    NodeCommand::NodeFillEnded { file_id, outcome } => {
+                        Box::pin(file_asks::node_fill_ended(
+                            &ws_cmd_tx, &ws_room_peers, &server_states, &event_tx,
+                            &mut pending_file_asks, &mut requested_file_receipts, &mut declined_file_ids,
+                            &file_id, outcome, &local_peer_str, &device_peer_id,
+                        ))
+                        .await;
                     }
 
                     NodeCommand::CancelFileRequest { file_id } => {
@@ -3262,6 +3278,10 @@ async fn run_event_loop(
                             &mut requested_file_receipts,
                             &file_id,
                         );
+                    }
+
+                    NodeCommand::ForgetFileAsks { file_ids } => {
+                        file_asks::forget(&mut pending_file_asks, &mut requested_file_receipts, file_ids.as_deref());
                     }
 
                     NodeCommand::RequestPublicFile { server_id, file_id, peer_hint } => {

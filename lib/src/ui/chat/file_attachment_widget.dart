@@ -710,7 +710,7 @@ Future<void> startManualAttachmentDownload(
         throw Exception('no known holder for this file');
       }
       await network_api.requestFileFromPeer(
-          fileId: attachment.fileId, peerId: target, chunks: []);
+          fileId: attachment.fileId, peerId: target, chunks: [], explicit: true);
       announce = false;
     }
     if (announce && context.mounted) {

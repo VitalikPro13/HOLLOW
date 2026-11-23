@@ -831,10 +831,12 @@ Future<void> requestFileFromPeer({
   required String fileId,
   required String peerId,
   required List<int> chunks,
+  required bool explicit,
 }) => RustLib.instance.api.crateApiNetworkRequestFileFromPeer(
   fileId: fileId,
   peerId: peerId,
   chunks: chunks,
+  explicit: explicit,
 );
 
 /// Stop waiting for a file: drop the queued ask and its explicit-pull receipt.

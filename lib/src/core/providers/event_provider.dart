@@ -2360,30 +2360,25 @@ class EventStreamNotifier extends Notifier<bool> {
   Future<void> _requestMissingFilesForDm(String peerId) async {
     await Future.delayed(const Duration(seconds: 1));
     try {
-      // Auto-download off for this DM (#41): the sweep IS the auto-download for
-      // offline-sent files, so skip it and offer a manual Download button. VOICE
-      // NOTES stay exempt, since they behave like text.
-      final gated = effectiveAutoDownloadMbRead(ref, 'dm:$peerId') == 0;
-      var missingIds =
+      // The sweep IS the auto-download for offline-sent files (#41), so it takes
+      // only what the setting takes: nothing over the threshold, nothing at all
+      // when it is off, voice notes exempt. Rust holds a storage-node fill to the
+      // same rule (R-SN-22); a bigger file waits for its Download tap.
+      final mb = effectiveAutoDownloadMbRead(ref, 'dm:$peerId');
+      final candidates =
           await storage_api.getMissingFileIdsForDm(peerId: peerId);
-      if (gated) {
-        final voiceIds = <String>[];
-        for (final id in missingIds) {
-          final info = await storage_api.getFileMetadata(fileId: id);
-          // Name, extension and size must all agree before a gated sweep pulls a
-          // file: the sender picks the name, so on its own it invites smuggling. The
-          // wire header's `voice` flag does not reach Dart yet (isGenuineVoiceNote).
-          if (info != null &&
-              isGenuineVoiceNote(
-                voice: true,
-                name: info.fileName,
-                ext: info.fileExt,
-                sizeBytes: info.sizeBytes.toInt(),
-              )) {
-            voiceIds.add(id);
-          }
+      final missingIds = <String>[];
+      for (final id in candidates) {
+        final info = await storage_api.getFileMetadata(fileId: id);
+        if (info != null &&
+            dmSweepKeeps(
+              name: info.fileName,
+              ext: info.fileExt,
+              sizeBytes: info.sizeBytes.toInt(),
+              thresholdMb: mb,
+            )) {
+          missingIds.add(id);
         }
-        missingIds = voiceIds;
       }
       if (missingIds.isEmpty) return;
       // ONE source per sweep: the conversation peer when reachable, else an online
@@ -2412,6 +2407,7 @@ class EventStreamNotifier extends Notifier<bool> {
             fileId: fileId,
             peerId: source,
             chunks: [],
+            explicit: false,
           );
         } catch (_) {}
         await Future.delayed(const Duration(milliseconds: 100));
@@ -2551,3 +2547,19 @@ class EventStreamNotifier extends Notifier<bool> {
 
 final eventStreamProvider =
     NotifierProvider<EventStreamNotifier, bool>(EventStreamNotifier.new);
+
+/// Whether the DM sync sweep may pull a missing file: the sweep is the
+/// auto-download, so it takes a file the setting takes (at most [thresholdMb]
+/// MiB; nothing when it is 0) or a genuine voice note. The sender picks the
+/// name, so name, extension and size must all agree for the voice exemption.
+bool dmSweepKeeps({
+  required String name,
+  required String ext,
+  required int sizeBytes,
+  required int thresholdMb,
+}) {
+  if (isGenuineVoiceNote(voice: true, name: name, ext: ext, sizeBytes: sizeBytes)) {
+    return true;
+  }
+  return thresholdMb > 0 && sizeBytes <= thresholdMb * 1024 * 1024;
+}

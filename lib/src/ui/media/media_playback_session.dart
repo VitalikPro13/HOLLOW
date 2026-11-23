@@ -46,6 +46,21 @@ class MediaPlaybackSession extends ChangeNotifier {
     return MediaPlaybackSession._(controller, diskPath);
   }
 
+  /// Opens a controller on a loopback [url] that is not an at-rest file yet (a
+  /// storage-node download). [key] stands in for the path in the fullscreen
+  /// handoff.
+  static Future<MediaPlaybackSession> openUrl(String url, String key) async {
+    final controller = VideoPlayerController.networkUrl(Uri.parse(url));
+    try {
+      await controller.initialize();
+    } catch (_) {
+      await controller.dispose();
+      rethrow;
+    }
+    await controller.setLooping(false);
+    return MediaPlaybackSession._(controller, key);
+  }
+
   /// Wraps a controller a test made itself, since [open] needs the at-rest
   /// loopback and a widget test has no FFI.
   @visibleForTesting

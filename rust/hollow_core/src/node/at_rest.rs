@@ -686,6 +686,23 @@ impl Writer {
         self.file.flush().map_err(|e| format!("Failed to flush file: {e}"))
     }
 
+    /// Which chunk slots hold a chunk that opens under this file's key. A slot torn by a
+    /// crash fails to open and reads as absent, so it is written again with the same bytes.
+    pub fn present_chunks(&mut self) -> Result<Vec<bool>, String> {
+        let cs = self.chunk_size as u64;
+        let mut out = Vec::with_capacity(self.chunk_count as usize);
+        for i in 0..self.chunk_count {
+            let len = if i + 1 == self.chunk_count {
+                (self.total_len - i as u64 * cs) as usize
+            } else {
+                cs as usize
+            };
+            let at = HEADER_LEN + i as u64 * (cs + TAG_LEN);
+            out.push(self.sealed_chunk(i, at, len)?.is_some());
+        }
+        Ok(out)
+    }
+
     /// The plaintext already sealed at `index`, or `None` for an untouched slot.
     /// `set_len` zero-fills, and a real tag is never all zeros, so 16 bytes decide
     /// it without reading the chunk.

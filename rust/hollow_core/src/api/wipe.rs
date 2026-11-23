@@ -407,6 +407,8 @@ fn destroy_with(root: &Path, outside: &Outside) -> Result<(), String> {
     crate::identity::encryption::clear_session_key();
     crate::node::at_rest::forget_stores();
     crate::node::overlay_server::stop_for_wipe();
+    // Storage-node fills lease the store and write partials: none may recreate either (S6).
+    crate::node::blob_fill::stop_for_wipe();
     // The log goes with the identity, before anything else can add a line to it.
     crate::log::erase();
 

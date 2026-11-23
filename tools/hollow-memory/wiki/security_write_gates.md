@@ -1607,6 +1607,37 @@ constructor (`From`) drops the ref, deserialization goes through it, nothing wri
 file id only. Residual: a number past f64 range inside the slot fails its whole carrier, as in any
 field (only the frame's builder can write one).
 
+
+## 85. The storage node fetch ladder and local playback (track e16-s6, 0.16, phase 1)
+
+Design: session B `e16-s6/.team/DESIGN.txt` (rev 2 applies the hostile design review's 13 findings). A DM
+file whose card holds a ref that `blob_ref::bound_blob` still binds is filled from its AUTHOR's storage node
+FIRST (`node/blob_fill.rs`, one leg inside the `file_asks` ask): our own node for our own posts, the
+author's for a friend's, only through `node_offer::usable`. Bytes land chunk by verified chunk in a
+key-bound partial (`files/.blob_part_{fid}_{tag}.{ext}`, tag = SHA-256 of the blob id and key) that the
+at-rest loopback can play while it fills (`node/blob_stream.rs`, route `~fill/{stream id}`).
+
+| Write | Where | Gate |
+|---|---|---|
+| A partial file and its key row | `blob_fill::open_partial` | Only after the node served an index `BlobOpener::new` verified; only while `space_ok` (own missing bytes + every live partial's + 256 MiB, rechecked every window); one partial per (fid, tag), never reopened for another ref |
+| Chunks in the partial | the fill's sink -> `at_rest::Writer::write_chunk` (via `block_in_place`, off the runtime worker) | Only chunks `hbp_client::read_span` verified against the index; a torn slot reads as absent (`present_chunks`) and is rewritten with the same bytes; each chunk is marked present for the loopback right after its write, never only when its window ends |
+| Unlink of a partial whose ref stopped binding | `blob_fill::settle` (`Halt::Unbound`) at the next window or at completion | Only when `bound_blob` is gone or names another tag (a prune, a clear, a strip, a re-pin); a block or a withdrawn offer (`Halt::Paused`) keeps it for a resume. The `forgotten` book of hidden fids (4096) evicts its oldest marker only |
+| `mark_file_complete` + rename to the final path | `blob_fill::complete_locked` | `completion_refused_hashed` over `hash_at_rest` of the partial; the ref still binds with the same tag, the node still resolves, the author is not blocked; re-checked after the mark (a racing hide unlinks the file) |
+| `files.blob_dead` (strip) | `blob_fill::failed` on `Fault::Ref`, `complete_locked` on a hash mismatch | Only the author's fault: a Ref fault, or bytes whose SHA-256 differs from the committed one. A node error, our disk, or a gate refusal of bytes that hash right never strips |
+| The fill stream registry (RAM) | `blob_stream::open` | 16 live entries (the idlest unattached one makes room), 256 completed aliases; a random 128-bit id under the process token; a revoked entry is gone at once |
+| A live stream's path moved to a landed file | `blob_stream::file_landed`, from `api::network::to_ffi_event` (every `FileCompleted` Dart sees) and `blob_fill::landed_elsewhere` (plan or window finding the bytes) | Only a final path directly in `files/` (where completions land) is aliased; anything else revokes the stream. The path comes from our own completion code, which hashed the bytes first |
+| The pending asks of cleared files | `NodeCommand::ForgetFileAsks` from `api::storage` Clear downloads (one context or all) -> `file_asks::forget` | Each ask ends as Stop waiting does (node fill cancelled, receipt gone), before the bytes are removed, so no retry brings a cleared file back |
+| A node leg's state after a fill ends | `file_asks::node_fill_ended` | Applied only while the leg is Running (or the file is done): a late end of a cancelled or evicted fill never decides a new tap's leg |
+| Which node a file is fetched from | `blob_fill::target_for`, `still_ours` | Section 82's `usable` row: our accept of that exact offer; re-run before every window |
+| Whether a pull may start a fill | `blob_fill::leg_allowed`, `NodeCommand::RequestFileTapped` | A tap always; a sweep only within the auto-download size (R-SN-22) |
+
+Loopback paths: the path route refuses only the in-flight shapes (`at_rest_server::in_flight_name`: `.blob_part_*`, and `.stream_send_`, `.stream_shard_`, `.ws_recv_`, `.send_` names ending `.tmp`); every other dot-named file is a user's own name and is served (HOL-SEC-254 removed a blanket dot rule; do not add one back). Play (`api::at_rest::node_stream_url`) is an async frb fn: its up-to-45 s wait never holds one of the num_cpus threads every normal FFI call shares, and the bubble ignores a tap while one prepares.
+
+Residuals: a friend's node sees our IP (accepted in D3) and which windows we ask for, so it learns when we
+played a video and where we sought; a node-only file our own desktop already holds cannot reach our phone
+from it (the size gate refuses every peer stream), so after the node evicts it the phone says node_gone.
+Tests: R-SN-17..22 in `audit/requirements.md`.
+
 ## Related
 
 - `feedback_signature_enforcement_not_logging`: verify must REJECT; `if

@@ -25,6 +25,8 @@ const FORBIDDEN_TEXT: &[&str] = &["Hbp-Pass", "Hbp-Sig", "Hbp-Nonce", "hbp-pass"
 const STORAGE_FILES: &[&str] = &[
     "node/blob.rs",
     "node/blob_ref.rs",
+    "node/blob_fill.rs",
+    "node/blob_stream.rs",
     "node/blob_send.rs",
     "node/hbp_client.rs",
     "node/hbp_auth.rs",

@@ -16,10 +16,15 @@ use crate::test_tmp::{tempdir, TestDir};
 
 // ── fixtures ────────────────────────────────────────────────────────────────
 
+/// Mark `t` as answering for another key (the fill tests).
+pub(crate) fn mark_key_changed_for_test(t: &NodeTarget) {
+    super::mark_key_changed(t);
+}
+
 const PUBLIC: &str = "93.184.216.34";
 const LOOP: &str = "127.0.0.1";
 
-struct TlsMat {
+pub(crate) struct TlsMat {
     // The real node's TLS files (module `real`).
     #[cfg_attr(not(unix), allow(dead_code))]
     cert: std::path::PathBuf,
@@ -30,7 +35,7 @@ struct TlsMat {
     _dir: TestDir,
 }
 
-fn tls() -> TlsMat {
+pub(crate) fn tls() -> TlsMat {
     let names = ["localhost", "own.test", "friend.test", "lan.test", "mixed.test", "nas.local", "127.0.0.1"];
     let ck = rcgen::generate_simple_self_signed(names.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
     let dir = tempdir().unwrap();
@@ -48,10 +53,10 @@ fn tls() -> TlsMat {
 }
 
 #[derive(Default)]
-struct MapLookup(Mutex<HashMap<String, Vec<IpAddr>>>);
+pub(crate) struct MapLookup(Mutex<HashMap<String, Vec<IpAddr>>>);
 
 impl MapLookup {
-    fn set(&self, host: &str, ips: &[&str]) {
+    pub(crate) fn set(&self, host: &str, ips: &[&str]) {
         self.0.lock().unwrap().insert(host.into(), ips.iter().map(|i| i.parse().unwrap()).collect());
     }
 }
@@ -64,7 +69,7 @@ impl Lookup for MapLookup {
 }
 
 
-fn quick() -> Timeouts {
+pub(crate) fn quick() -> Timeouts {
     Timeouts {
         connect: Duration::from_secs(1),
         small: Duration::from_secs(2),
@@ -76,7 +81,7 @@ fn quick() -> Timeouts {
 
 /// A client that trusts the test certificate; `friend.test` and every address in
 /// `remap` judged first, then dialled on loopback.
-fn client(t: &TlsMat, lookup: &Arc<MapLookup>, timeouts: Timeouts) -> HbpClient {
+pub(crate) fn client(t: &TlsMat, lookup: &Arc<MapLookup>, timeouts: Timeouts) -> HbpClient {
     lookup.set("own.test", &[LOOP]);
     lookup.set("friend.test", &[PUBLIC]);
     let remap = [(PUBLIC, LOOP), ("10.0.0.9", LOOP), ("192.168.1.4", LOOP)];
@@ -93,11 +98,11 @@ fn writer(me: &Ident, dev: usize) -> Writer {
     Writer { device: me.d[dev].clone(), master: me.master(), roster_digest: Some(me.roster().digest()) }
 }
 
-struct Sealed {
-    plain: Vec<u8>,
-    ct: Arc<Vec<u8>>,
-    index: BlobIndex,
-    m: BlobMaterial,
+pub(crate) struct Sealed {
+    pub(crate) plain: Vec<u8>,
+    pub(crate) ct: Arc<Vec<u8>>,
+    pub(crate) index: BlobIndex,
+    pub(crate) m: BlobMaterial,
 }
 
 fn seal(size: u64, seed: u8) -> Sealed {
@@ -142,7 +147,7 @@ fn sha(b: &[u8]) -> [u8; 32] {
 
 // ── a scripted node ─────────────────────────────────────────────────────────
 
-enum Raw {
+pub(crate) enum Raw {
     Answer(Vec<u8>),
     /// Headers and the first part of a body, then nothing for a minute.
     Stall(Vec<u8>),
@@ -150,15 +155,15 @@ enum Raw {
     Drip(Vec<u8>, Vec<u8>),
 }
 
-type Handler = Arc<dyn Fn(&str) -> Raw + Send + Sync>;
+pub(crate) type Handler = Arc<dyn Fn(&str) -> Raw + Send + Sync>;
 
-struct RawServer {
-    port: u16,
-    accepts: Arc<AtomicUsize>,
-    requests: Arc<Mutex<Vec<String>>>,
+pub(crate) struct RawServer {
+    pub(crate) port: u16,
+    pub(crate) accepts: Arc<AtomicUsize>,
+    pub(crate) requests: Arc<Mutex<Vec<String>>>,
 }
 
-fn http(status: &str, headers: &[(&str, String)], body: &[u8]) -> Vec<u8> {
+pub(crate) fn http(status: &str, headers: &[(&str, String)], body: &[u8]) -> Vec<u8> {
     let mut out = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length")) {
         out.push_str(&format!("Content-Length: {}\r\n", body.len()));
@@ -174,7 +179,7 @@ fn http(status: &str, headers: &[(&str, String)], body: &[u8]) -> Vec<u8> {
 
 /// A TLS server answering every request through `handler`; `None` = accept TCP and
 /// never speak (not even TLS).
-async fn raw_server(t: &TlsMat, handler: Option<Handler>) -> RawServer {
+pub(crate) async fn raw_server(t: &TlsMat, handler: Option<Handler>) -> RawServer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let accepts = Arc::new(AtomicUsize::new(0));
@@ -244,7 +249,7 @@ async fn raw_server(t: &TlsMat, handler: Option<Handler>) -> RawServer {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Evil {
+pub(crate) enum Evil {
     /// Serves the blob as it is.
     Honest,
     BadSig,
@@ -279,7 +284,7 @@ fn unframed(status: &str, headers: &[(&str, String)], body: &[u8]) -> Vec<u8> {
 }
 
 /// A node that serves one blob and lies the way `mode` says; everything else honest.
-fn evil(key: SigningKey, s: &Sealed, mode: Evil) -> Handler {
+pub(crate) fn evil(key: SigningKey, s: &Sealed, mode: Evil) -> Handler {
     let other = SigningKey::from_bytes(&[0x5a; 32]);
     let (index, mut ct, id) = (s.index.as_bytes().to_vec(), Vec::clone(&s.ct), s.m.id.hex());
     if let Evil::Tamper(chunk) = mode {

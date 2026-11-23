@@ -6,7 +6,8 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `image_shown`, `under_data_root`
+// These functions are ignored because they are not marked as `pub`: `image_shown`, `prepare_node_stream`, `under_data_root`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Prepared`
 
 Future<Uint8List> readAtRest({required String path}) =>
     RustLib.instance.api.crateApiAtRestReadAtRest(path: path);
@@ -46,6 +47,20 @@ Future<BigInt> atRestPlaintextLen({required String path}) =>
 
 Future<String> atRestMediaUrl({required String path}) =>
     RustLib.instance.api.crateApiAtRestAtRestMediaUrl(path: path);
+
+/// A loopback URL that plays a node-backed DM video while its chunks arrive (storage nodes,
+/// S6). Play is a tap, so this starts (or joins) an EXPLICIT fill, which then runs to
+/// completion while the app is open. The URL comes back only once the first and last chunks
+/// are here (a player's first reads), within `READY_WAIT`; else [`NODE_STREAM_NOT_YET`].
+/// [`NODE_STREAM_COMPLETE`] = play the at-rest file; [`NODE_STREAM_NOT_A_NODE`] = no node holds
+/// this file for us. Async: the wait must not hold one of frb's few pool threads.
+Future<String> nodeStreamUrl({
+  required String fileId,
+  required String peerId,
+}) => RustLib.instance.api.crateApiAtRestNodeStreamUrl(
+  fileId: fileId,
+  peerId: peerId,
+);
 
 Future<AtRestStatus> atRestStatus() =>
     RustLib.instance.api.crateApiAtRestAtRestStatus();

@@ -30,8 +30,41 @@ class FileAvailabilityState {
   /// The server's retention policy removed it.
   static const String expired = 'expired';
 
-  /// One of [requesting], [waiting], [gone], [expired]. A string because it
-  /// crosses the FFI as one; unknown values render as the old Download button.
+  // Storage nodes (S6). The peer is the file's AUTHOR, whose node it is; the
+  // own_ states are about our own node, so Dart branches on the state string,
+  // never on an id compare.
+
+  /// Downloading from the author's storage node.
+  static const String node = 'node';
+  static const String ownNode = 'own_node';
+
+  /// The node holds nothing for this file.
+  static const String nodeGone = 'node_gone';
+  static const String ownNodeGone = 'own_node_gone';
+
+  /// The node did not answer; Rust tries again on its own.
+  static const String nodeWaiting = 'node_waiting';
+  static const String ownNodeWaiting = 'own_node_waiting';
+
+  /// The automatic retries stopped; only Try again asks again.
+  static const String nodeUnreachable = 'node_unreachable';
+  static const String ownNodeUnreachable = 'own_node_unreachable';
+
+  /// The node answers with another key than the one we trust.
+  static const String nodeChanged = 'node_changed';
+  static const String ownNodeChanged = 'own_node_changed';
+
+  /// Only the author's node holds it and we have not accepted their offer.
+  static const String nodeOffer = 'node_offer';
+
+  /// The node's bytes are not the file the message names: never downloaded.
+  static const String broken = 'broken';
+
+  /// Not enough free space for the download.
+  static const String noSpace = 'no_space';
+
+  /// One of the constants above. A string because it crosses the FFI as one;
+  /// unknown values render as the old Download button.
   final String state;
 
   /// The MASTER identity the state is about (empty when none): the holder

@@ -747,6 +747,10 @@ pub(crate) fn get_http_runtime() -> &'static tokio::runtime::Runtime {
 fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
     match &event {
         node::NetworkEvent::Error { message } => hollow_log!("[HOLLOW] {message}"),
+        // Every landing of a file passes here, so a node stream of it never outlives it.
+        node::NetworkEvent::FileCompleted { file_id, disk_path } => {
+            node::blob_stream::file_landed(file_id, std::path::Path::new(disk_path));
+        }
         node::NetworkEvent::PeerDiscovered { peer } => {
             hollow_log!("[HOLLOW] Peer discovered: {} at {:?}", peer.peer_id, peer.addresses);
         }
@@ -3980,6 +3984,7 @@ pub fn request_file_from_peer(
     file_id: String,
     peer_id: String,
     chunks: Vec<u32>,
+    explicit: bool,
 ) -> Result<(), String> {
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
@@ -3989,10 +3994,11 @@ pub fn request_file_from_peer(
     rt.block_on(
         state
             .cmd_tx
-            .send(node::NodeCommand::RequestFile {
-                file_id,
-                peer_id,
-                chunks,
+            .send(if explicit {
+                // A tap: it may start a storage-node fill of any size (R-SN-22).
+                node::NodeCommand::RequestFileTapped { file_id, peer_id, chunks }
+            } else {
+                node::NodeCommand::RequestFile { file_id, peer_id, chunks }
             }),
     )
     .map_err(|e| format!("Failed to send command: {e}"))?;
@@ -4728,5 +4734,27 @@ mod w1_proof_tests {
         insert("w1-proof-unpinned", crate::storage::messages::RowV4 { blob_pin: None, ext: Some(&map) });
         let stripped = message_proof_of(&store, "ch", "srv:ch", &a, "w1-proof-unpinned").unwrap();
         assert!(!stripped.valid && stripped.sig_version == 0, "a row that lost its pin proves nothing");
+    }
+}
+
+#[cfg(test)]
+mod tests_s6_landing {
+    /// S6: a file's landing reaches Dart through `to_ffi_event`, and so does its node stream:
+    /// a player reading it mid-fill goes on from the final file.
+    #[test]
+    fn s6_every_file_landing_moves_its_node_stream() {
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        let files = crate::vault::pipeline::files_dir();
+        let s = crate::node::blob_stream::open("dev", "s6landing", "mp4", 10, &files.join(".blob_part_s6landing_t.mp4")).expect("stream");
+        let done = files.join("s6landing.mp4");
+        let _ = super::to_ffi_event(crate::node::NetworkEvent::FileCompleted {
+            file_id: "s6landing".into(),
+            disk_path: done.to_string_lossy().into_owned(),
+        });
+        assert_eq!(s.state(), crate::node::blob_stream::State::Complete);
+        assert_eq!(s.path(), done);
+        crate::node::blob_stream::revoke_file("s6landing");
     }
 }

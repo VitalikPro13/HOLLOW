@@ -36,7 +36,12 @@ class _NodeApi implements RustLibApi {
 
   @override
   Future<void> crateApiNetworkRequestFileFromPeer(
-      {required String fileId, required String peerId, required List<int> chunks}) async {
+      {required String fileId,
+      required String peerId,
+      required List<int> chunks,
+      required bool explicit}) async {
+    // A sweep is never a tap: it may not start a storage-node fill over the threshold.
+    expect(explicit, isFalse, reason: 'the recent-files sweep asked as a tap');
     dueAtFirstAsk ??= settings[kRecentFilesSweepDue] ?? '';
     asks.add((fileId, peerId));
   }

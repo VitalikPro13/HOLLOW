@@ -1413,6 +1413,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
         fileId: attachment.fileId,
         peerId: senderId,
         chunks: [],
+        explicit: true,
       );
     } catch (e) {
       if (mounted) {

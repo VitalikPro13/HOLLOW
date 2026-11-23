@@ -742,6 +742,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         fileId: attachment.fileId,
         peerId: senderId,
         chunks: [],
+        explicit: true,
       );
     } catch (e) {
       if (mounted) {

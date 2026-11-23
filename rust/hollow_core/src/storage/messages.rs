@@ -589,8 +589,17 @@ fn drop_blobs_of_message(conn: &Connection, message_id: &str) -> Result<(), Stri
 /// so the caller still announces the deletion (a ref left behind binds nothing, as
 /// `bound_blob` needs the row not hidden).
 fn drop_blobs_after_hide(conn: &Connection, message_id: &str) {
+    // A storage-node download of a hidden post stops and its partial goes now (S6), not at
+    // the next boot sweep. Asked before the refs go, and whatever the drop returns.
+    let fids: Vec<String> = conn
+        .prepare("SELECT file_id FROM files WHERE message_id = ?1")
+        .and_then(|mut st| st.query_map(params![message_id], |r| r.get(0))?.collect())
+        .unwrap_or_default();
     if let Err(e) = drop_blobs_of_message(conn, message_id) {
         crate::hollow_log!("[HOLLOW-STORAGE] {e} for a hidden message; its ref binds nothing");
+    }
+    for fid in &fids {
+        crate::node::blob_fill::forget_partials(fid);
     }
 }
 
@@ -9663,6 +9672,37 @@ impl MessageStore {
             conn.execute("DELETE FROM blob_placements WHERE file_id = ?1", params![fid]).map_err(|e| e.to_string())?;
             Ok(())
         })
+    }
+
+    /// Whether `fid`'s ref was stripped for good (S6 shows the card as broken).
+    pub(crate) fn file_blob_dead(&self, fid: &str) -> bool {
+        self.conn
+            .query_row("SELECT blob_dead FROM files WHERE file_id = ?1", params![fid], |r| r.get::<_, Option<i64>>(0))
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Forget a file's bytes on this device (they were unlinked): the card shows Download.
+    pub(crate) fn forget_file_bytes(&self, fid: &str) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE files SET disk_path = NULL, completed_at = NULL WHERE file_id = ?1", params![fid])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to forget file bytes: {e}"))
+    }
+
+    /// The file ids of one conversation or server (Storage Manager clears their downloads).
+    pub fn file_ids_for_context(&self, context_type: &str, context_id: &str) -> Result<Vec<String>, String> {
+        let mut st = self
+            .conn
+            .prepare("SELECT file_id FROM files WHERE context_type = ?1 AND context_id = ?2")
+            .map_err(|e| format!("Failed to prepare file_ids_for_context: {e}"))?;
+        let ids = st
+            .query_map(params![context_type, context_id], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed to list file ids: {e}"))?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(ids)
     }
 
     /// Record that `fid`'s card is node-only: a DM card over `limit` with no Share.

@@ -87,6 +87,20 @@ class AtRest {
   static Future<int> exportTo(String srcPath, String destPath) =>
       _exportTo(srcPath, destPath);
 
+  /// What [nodeStreamUrl] fails with (Rust `api/at_rest.rs`).
+  static const String nodeStreamNotYet = 'not yet';
+  static const String nodeStreamComplete = 'complete';
+
+  /// A loopback URL that plays a storage-node video while it downloads. The
+  /// tap is explicit: it starts or joins the download, which then finishes.
+  static Future<String> nodeStreamUrl(String fileId, String peerId) =>
+      debugNodeStreamUrl?.call(fileId, peerId) ??
+      ffi.nodeStreamUrl(fileId: fileId, peerId: peerId);
+
+  /// Replaces [nodeStreamUrl] in widget tests, where there is no FFI binding.
+  @visibleForTesting
+  static Future<String> Function(String fileId, String peerId)? debugNodeStreamUrl;
+
   /// A loopback URL for a player that takes a URL and not bytes. The port and
   /// token are new every launch, so the memo lasts only as long as the process.
   static Future<String> mediaUrlFor(String path) {
