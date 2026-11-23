@@ -1093,20 +1093,25 @@ pub(crate) fn channel_sync_request(
         until: None,
         newest_first: false,
         limit: None,
-        // A cleared device asks as it would have without the clear: a first page never
-        // names where the clear lies (AR-39); a device lacking older history names X.
-        // A window binding above the clear names X like any device lacking older history.
-        from_row: if store.channel_floor(server_id, channel_id).is_some() && !store.window_binds(server_id, channel_id) {
-            None
-        } else {
-            catch_up_from_row(store, server_id, channel_id)
-        },
+        from_row: catch_up_ask_from_row(store, server_id, channel_id),
         until_mid: None,
         after_mid: None,
         ask: None,
         gap_after: None,
         changes: None,
         changes_after: None,
+    }
+}
+
+/// The `from_row` a catch-up names; index reads only, so the event loop records it.
+/// A cleared device asks as it would have without the clear: a first page never names
+/// where the clear lies (AR-39); a device lacking older history names X. A window
+/// binding above the clear names X like any device lacking older history.
+pub(crate) fn catch_up_ask_from_row(store: &crate::storage::MessageStore, server_id: &str, channel_id: &str) -> Option<i64> {
+    if store.channel_floor(server_id, channel_id).is_some() && !store.window_binds(server_id, channel_id) {
+        None
+    } else {
+        catch_up_from_row(store, server_id, channel_id)
     }
 }
 
@@ -1351,6 +1356,8 @@ pub(crate) fn dm_next_page_since(items: &[DmSyncItem], strict: bool) -> Option<i
 pub(crate) const DM_ASKED_BACK: &str = "dm_asked_back:";
 /// One ask back per (device, ask) in this window.
 pub(crate) const DM_ASK_BACK_GAP: Duration = Duration::from_secs(60);
+/// Asks back one device gets in [`DM_ASK_BACK_GAP`], whatever its asks say (HOL-SEC-259).
+pub(crate) const DM_ASK_BACKS_PER_GAP: usize = 3;
 
 /// Whether to ask `device` back for its DM rows after answering its catch-up ask; records
 /// the ask back when yes. A friend back in a fresh session (a restart, another relay)
@@ -1360,7 +1367,9 @@ pub(crate) const DM_ASK_BACK_GAP: Duration = Duration::from_secs(60);
 /// Keyed by the device AND its ask (watermark, direction, gap digest): a new session
 /// holding new rows asks with a new anchor and is asked back at once, while two
 /// friends answering each other stop as soon as their rows, and so their anchors,
-/// stop changing.
+/// stop changing. A device-only key blocked a friend's return within the minute. Each
+/// ask back credits the device with pages, so a device varying its asks still gets at
+/// most [`DM_ASK_BACKS_PER_GAP`] a window.
 pub(crate) fn should_ask_dm_back(
     asked: &mut HashMap<String, std::time::Instant>,
     device: &str,
@@ -1372,10 +1381,16 @@ pub(crate) fn should_ask_dm_back(
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (since, both_directions, gap.map(|g| serde_json::to_string(g).unwrap_or_default())).hash(&mut h);
     let key = format!("{DM_ASKED_BACK}{device}:{:016x}", h.finish());
-    if asked.get(&key).is_some_and(|at| at.elapsed() < DM_ASK_BACK_GAP) {
+    let live = |asked: &HashMap<String, std::time::Instant>, k: &str| asked.get(k).is_some_and(|at| at.elapsed() < DM_ASK_BACK_GAP);
+    if live(asked, &key) {
         return false;
     }
-    asked.insert(key, std::time::Instant::now());
+    let Some(slot) = (0..DM_ASK_BACKS_PER_GAP).map(|i| format!("{DM_ASKED_BACK}{device}#{i}")).find(|k| !live(asked, k)) else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    asked.insert(key, now);
+    asked.insert(slot, now);
     true
 }
 
@@ -5061,14 +5076,15 @@ pub(crate) fn catch_up_wanted(store: &crate::storage::MessageStore, asks: &super
 }
 
 /// Ask `device` for what we miss in a channel since our watermarks, recorded in the
-/// asked-set first: an ask whose answer we could not judge never goes out. An ask with
-/// a change compare goes once its digest is built off the event loop
-/// ([`change_digests_step`]).
+/// asked-set first: an ask whose answer we could not judge never goes out. The ask goes
+/// once a blocking job has built it ([`change_digests_step`]): its watermarks, gap digest
+/// and change digest are store scans, never run on the event loop. `_ws_cmd_tx`: the
+/// job's turn of the loop sends it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_catch_up(
     asks: &mut super::channel_asks::ChannelAsks,
     store: &crate::storage::MessageStore,
-    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    _ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     via: &mut Via,
     server_id: &str,
     channel_id: &str,
@@ -5076,17 +5092,15 @@ pub(crate) fn send_catch_up(
     slot: super::channel_asks::Slot,
 ) -> bool {
     use super::channel_asks::{DeferredAsk, Shape, Slot};
-    if !catch_up_wanted(store, asks, server_id, channel_id) {
+    if !catch_up_wanted(store, asks, server_id, channel_id) || asks.compare.deferred_full() {
         if slot == Slot::Catch {
             asks.drop_catch(server_id, channel_id);
         }
         return false;
     }
     let now = std::time::Instant::now();
-    let request = channel_sync_request(store, server_id, channel_id, true);
-    let HavenMessage::ChannelSyncRequest { from_row, .. } = &request else { return false };
-    let from_row = *from_row;
-    let spec = change_spec(asks, store, server_id, channel_id, from_row);
+    let from_row = catch_up_ask_from_row(store, server_id, channel_id);
+    let changes = change_wanted(asks, store, server_id, channel_id);
     let shape = Shape::Asc { after: None, from_row, walk: false };
     let Some(nonce) = asks.record(server_id, channel_id, device, slot, shape, None, now) else {
         if slot == Slot::Catch {
@@ -5096,16 +5110,20 @@ pub(crate) fn send_catch_up(
     };
     asks.compare.begin_chain(device, server_id, channel_id);
     hollow_log!("[HOLLOW-SYNC] Asking {device} to catch up channel {channel_id} in {server_id}");
-    let mut request = with_ask(request, nonce);
-    if let Some(spec) = spec {
-        let deferred = DeferredAsk { nonce, device: device.to_string(), request, spec, change_cursor: None, cont: false, paced: via.is_paced() };
-        match asks.compare.defer(deferred) {
-            Ok(()) => return true,
-            // Too many waiting: this one goes without a compare.
-            Err(back) => request = back.request,
-        }
+    let deferred = DeferredAsk {
+        nonce,
+        device: device.to_string(),
+        sid: server_id.to_string(),
+        cid: channel_id.to_string(),
+        from_row,
+        cont: None,
+        changes,
+        paced: via.is_paced(),
+    };
+    if asks.compare.defer(deferred).is_err() {
+        asks.abandon(nonce);
+        return false;
     }
-    send_via(ws_cmd_tx, via, device, &request);
     true
 }
 
@@ -5242,35 +5260,36 @@ pub(crate) fn keep_prune_step(
     });
 }
 
-/// What our change compare of `sid/cid` covers (HOL-SEC-245), read on the event loop:
-/// `None` while our keys are not ready (the refresher takes the channel first; never an
-/// inline refresh), and never from a cleared device (AR-39: a digest of what it holds
-/// would tell where the clear lies).
-pub(crate) fn change_spec(
-    asks: &mut super::channel_asks::ChannelAsks,
-    store: &crate::storage::MessageStore,
-    sid: &str,
-    cid: &str,
-    from_row: Option<i64>,
-) -> Option<super::channel_asks::ChangeSpec> {
+/// Whether our catch-up of `sid/cid` asks for a change compare (HOL-SEC-245), read on
+/// the event loop: not while our keys are not ready (the refresher takes the channel
+/// first; never an inline refresh), never from a cleared device (AR-39: a digest of what
+/// it holds would tell where the clear lies). The build judges it again.
+pub(crate) fn change_wanted(asks: &mut super::channel_asks::ChannelAsks, store: &crate::storage::MessageStore, sid: &str, cid: &str) -> bool {
     // A cleared device sends none (AR-39) unless its window binds above the clear.
+    if store.channel_floor(sid, cid).is_some() && !store.window_binds(sid, cid) {
+        return false;
+    }
+    if !store.change_keys_ready(sid, cid) {
+        asks.compare.want_keys(sid, cid);
+        return false;
+    }
+    true
+}
+
+/// Our change digest of an ask naming `from_row`: a scan of up to `CHANGE_SCAN_MAX` keyed
+/// rows (twice past the cap), so only ever on a blocking thread. Judged as it is built,
+/// as a clear may have landed since the ask was recorded (AR-39); it names the kept rows
+/// it covers below `from_row`.
+pub(crate) fn change_digest_of(store: &crate::storage::MessageStore, sid: &str, cid: &str, from_row: Option<i64>) -> Option<GapDigest> {
     if store.channel_floor(sid, cid).is_some() && !store.window_binds(sid, cid) {
         return None;
     }
     if !store.change_keys_ready(sid, cid) {
-        asks.compare.want_keys(sid, cid);
         return None;
     }
     let kept = store.kept_rows_from(sid, cid, from_row);
-    Some(super::channel_asks::ChangeSpec { rows: kept.or(from_row), kept })
-}
-
-/// Our change digest for `spec`: a scan of up to `CHANGE_SCAN_MAX` keyed rows (twice past
-/// the cap), so only ever on a blocking thread. It names the kept rows it covers below
-/// the ask's `from_row`.
-pub(crate) fn change_digest_of(store: &crate::storage::MessageStore, sid: &str, cid: &str, spec: &super::channel_asks::ChangeSpec) -> Option<GapDigest> {
-    let mut digest = store.channel_change_ask(sid, cid, spec.rows, super::types::now_ms()).ok().flatten()?;
-    digest.rows_from = spec.kept;
+    let mut digest = store.channel_change_ask(sid, cid, kept.or(from_row), super::types::now_ms()).ok().flatten()?;
+    digest.rows_from = kept;
     Some(digest)
 }
 
@@ -5297,7 +5316,7 @@ fn finish_changes(
     super::channel_asks::CheckAsk { rows_from, gap_ok, changes: digest, cont }
 }
 
-/// TEST-ONLY: [`change_spec`], the digest and [`finish_changes`] inline, as one call.
+/// TEST-ONLY: [`change_wanted`], the digest and [`finish_changes`] inline, as one call.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attach_changes(
@@ -5312,17 +5331,55 @@ pub(crate) fn attach_changes(
     cont: bool,
     now: std::time::Instant,
 ) -> Option<super::channel_asks::CheckAsk> {
-    let spec = change_spec(asks, store, sid, cid, from_row)?;
-    let digest = change_digest_of(store, sid, cid, &spec)?;
+    if !change_wanted(asks, store, sid, cid) {
+        return None;
+    }
+    let digest = change_digest_of(store, sid, cid, from_row)?;
     Some(finish_changes(asks, sid, cid, device, from_row, gap, digest, changes, cont, now))
 }
 
-/// The deferred asks' digests, built on a blocking thread.
-pub(crate) type DigestsDone = Vec<(super::channel_asks::DeferredAsk, Option<GapDigest>)>;
+/// A deferred ask as its job built it: the request (nonce set) and its change digest.
+pub(crate) struct BuiltAsk {
+    pub(crate) request: HavenMessage,
+    pub(crate) digest: Option<GapDigest>,
+}
 
-/// The change digests our asks wait for (HOL-SEC-245), never built on the event loop:
-/// sends the asks a finished job built, then hands the next batch to a blocking thread
-/// (one at a time). Called at every turn of the event loop.
+/// The deferred asks, each built on a blocking thread (`None` = nothing to send).
+pub(crate) type DigestsDone = Vec<(super::channel_asks::DeferredAsk, Option<BuiltAsk>)>;
+
+/// Build a deferred ask from the store as it stands now, as the ask would have been
+/// built at send time. A clear landing while it builds (the floor moved under it) builds
+/// it again, once; `between` runs between the two floor reads (a test seam).
+pub(crate) fn build_deferred_with(store: &crate::storage::MessageStore, d: &super::channel_asks::DeferredAsk, mut between: impl FnMut()) -> Option<BuiltAsk> {
+    for _ in 0..2 {
+        let floor = store.channel_floor(&d.sid, &d.cid);
+        let built = build_deferred_once(store, d);
+        between();
+        if store.channel_floor(&d.sid, &d.cid) == floor {
+            return built;
+        }
+    }
+    None
+}
+
+fn build_deferred_once(store: &crate::storage::MessageStore, d: &super::channel_asks::DeferredAsk) -> Option<BuiltAsk> {
+    let with_gap = d.cont.as_ref().is_none_or(|c| c.gap_cursor.is_some());
+    let mut request = with_ask(channel_sync_request(store, &d.sid, &d.cid, with_gap), d.nonce);
+    let HavenMessage::ChannelSyncRequest { from_row, gap, gap_after, .. } = &mut request else { return None };
+    let digest = if d.changes { change_digest_of(store, &d.sid, &d.cid, *from_row) } else { None };
+    if let Some(c) = &d.cont {
+        *gap_after = c.gap_cursor.clone().filter(|_| gap.is_some()).map(Box::new);
+        // A continuation with no compare left to continue is not sent.
+        if gap_after.is_none() && (digest.is_none() || c.change_cursor.is_none()) {
+            return None;
+        }
+    }
+    Some(BuiltAsk { request, digest })
+}
+
+/// The catch-up asks waiting for their build (HOL-SEC-245), never built on the event
+/// loop: sends the asks a finished job built, then hands the next batch to a blocking
+/// thread (one at a time). Called at every turn of the event loop.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn change_digests_step(
     asks: &mut super::channel_asks::ChannelAsks,
@@ -5346,19 +5403,17 @@ pub(crate) fn change_digests_step(
         let done: DigestsDone = batch
             .into_iter()
             .map(|d| {
-                let digest = store.as_ref().and_then(|store| {
-                    let HavenMessage::ChannelSyncRequest { server_id, channel_id, .. } = &d.request else { return None };
-                    change_digest_of(store, server_id, channel_id, &d.spec)
-                });
-                (d, digest)
+                let built = store.as_ref().and_then(|store| build_deferred_with(store, &d, || {}));
+                (d, built)
             })
             .collect();
         let _ = tx.send(done);
     });
 }
 
-/// Each deferred ask with its digest put on: recorded check, then sent the way it was
-/// asked. One whose record is gone (swept, the channel left) is not sent.
+/// Each built ask, its check recorded, sent the way it was asked. One whose record is
+/// gone (swept, the channel left) is not sent; one that built nothing gives up its
+/// record and its slot.
 pub(crate) fn finish_change_digests(
     asks: &mut super::channel_asks::ChannelAsks,
     done: DigestsDone,
@@ -5367,34 +5422,41 @@ pub(crate) fn finish_change_digests(
     own_device: &str,
 ) {
     let now = std::time::Instant::now();
-    for (mut d, digest) in done {
+    for (d, built) in done {
         if !asks.is_asked(d.nonce) {
             continue;
         }
-        let HavenMessage::ChannelSyncRequest { server_id, channel_id, from_row, gap, changes, changes_after, gap_after, .. } = &mut d.request else { continue };
+        let Some(BuiltAsk { mut request, digest }) = built else {
+            asks.abandon(d.nonce);
+            continue;
+        };
+        let HavenMessage::ChannelSyncRequest { server_id, channel_id, from_row, gap, changes, changes_after, .. } = &mut request else {
+            asks.abandon(d.nonce);
+            continue;
+        };
+        if *from_row != d.from_row {
+            asks.reshape_from_row(d.nonce, *from_row);
+        }
         if let Some(digest) = digest {
-            let check = finish_changes(asks, server_id, channel_id, &d.device, *from_row, gap.as_ref(), digest, changes, d.cont, now);
+            let cont = d.cont.is_some();
+            let check = finish_changes(asks, server_id, channel_id, &d.device, *from_row, gap.as_ref(), digest, changes, cont, now);
             asks.set_check(d.nonce, check);
-            if d.cont {
-                *changes_after = d.change_cursor.take().map(Box::new);
+            if let Some(c) = &d.cont {
+                *changes_after = c.change_cursor.clone().map(Box::new);
             }
         }
-        // A continuation with no compare left to continue is not sent.
-        if d.cont && gap_after.is_none() && changes_after.is_none() {
-            continue;
-        }
         if d.paced {
-            super::frame_budget::pace_carried(budget, ws_cmd_tx, own_device, &d.device, &d.request);
+            super::frame_budget::pace_carried(budget, ws_cmd_tx, own_device, &d.device, &request);
         } else {
-            super::olm_lane::carry(ws_cmd_tx, &d.device, None, &d.request, super::olm_lane::NoSession::Queue);
+            super::olm_lane::carry(ws_cmd_tx, &d.device, None, &request, super::olm_lane::NoSession::Queue);
         }
     }
 }
 
 /// The next continuation of `device`'s compares of `sid/cid`, when its pages said they
 /// continue: fresh digests from the parked cursors, no tail rows. Recorded in the
-/// asked-set like any ask; at most `CHAIN_MAX` per catch-up. One continuing a change
-/// compare is deferred until its digest is built (`None` here; it goes carried).
+/// asked-set like any ask, at most `CHAIN_MAX` per catch-up, and built and sent by the
+/// deferred job.
 fn continuation_ask(
     asks: &mut super::channel_asks::ChannelAsks,
     store: &crate::storage::MessageStore,
@@ -5403,22 +5465,18 @@ fn continuation_ask(
     device: &str,
     chain: &super::channel_asks::Asked,
     now: std::time::Instant,
-) -> Option<HavenMessage> {
-    use super::channel_asks::{DeferredAsk, Shape, Slot};
-    let (gap_cursor, change_cursor) = asks.compare.take_parked(device, sid, cid)?;
-    let mut request = channel_sync_request(store, sid, cid, gap_cursor.is_some());
-    let HavenMessage::ChannelSyncRequest { from_row, gap, gap_after, .. } = &mut request else { return None };
-    let from_row = *from_row;
-    let spec = if change_cursor.is_some() { change_spec(asks, store, sid, cid, from_row) } else { None };
-    if gap.is_none() && spec.is_none() {
-        return None;
+) {
+    use super::channel_asks::{ContParts, DeferredAsk, Shape, Slot};
+    if asks.compare.deferred_full() {
+        return;
     }
-    *gap_after = gap_cursor.filter(|_| gap.is_some()).map(Box::new);
-    let change_cursor = change_cursor.filter(|_| spec.is_some());
-    if gap_after.is_none() && change_cursor.is_none() {
-        return None;
+    let Some((gap_cursor, change_cursor)) = asks.compare.take_parked(device, sid, cid) else { return };
+    let changes = change_cursor.is_some() && change_wanted(asks, store, sid, cid);
+    if gap_cursor.is_none() && !changes {
+        return;
     }
-    let nonce = asks.record(sid, cid, device, Slot::Catch, Shape::Asc { after: None, from_row, walk: false }, Some(chain), now)?;
+    let from_row = catch_up_ask_from_row(store, sid, cid);
+    let Some(nonce) = asks.record(sid, cid, device, Slot::Catch, Shape::Asc { after: None, from_row, walk: false }, Some(chain), now) else { return };
     // Recorded with or without a change compare: its echoes still settle and park.
     asks.set_check(nonce, super::channel_asks::CheckAsk {
         rows_from: i64::MAX,
@@ -5427,16 +5485,10 @@ fn continuation_ask(
         cont: true,
     });
     hollow_log!("[HOLLOW-SYNC] Asking {device} to continue its compare of {cid} in {sid}");
-    let request = with_ask(request, nonce);
-    let Some(spec) = spec else { return Some(request) };
-    let deferred = DeferredAsk { nonce, device: device.to_string(), request, spec, change_cursor, cont: true, paced: false };
-    match asks.compare.defer(deferred) {
-        Ok(()) => None,
-        Err(back) => {
-            // Too many waiting: the gap part goes alone, or nothing.
-            let request = back.request;
-            matches!(&request, HavenMessage::ChannelSyncRequest { gap_after: Some(_), .. }).then_some(request)
-        }
+    let cont = ContParts { gap_cursor, change_cursor: change_cursor.filter(|_| changes) };
+    let deferred = DeferredAsk { nonce, device: device.to_string(), sid: sid.to_string(), cid: cid.to_string(), from_row, cont: Some(cont), changes, paced: false };
+    if asks.compare.defer(deferred).is_err() {
+        asks.abandon(nonce);
     }
 }
 
@@ -6023,10 +6075,8 @@ pub(crate) fn receive_channel_page(
                 if let Some(nonce) = asks.record(sid, cid, from, taken.asked.slot, shape, Some(&taken.asked), now) {
                     landed.next = Some((from.to_string(), channel_next_page_request(store, sid, cid, after, nonce, old_app)));
                 }
-            } else if !old_app
-                && let Some(ask) = continuation_ask(asks, store, sid, cid, from, &taken.asked, now)
-            {
-                landed.next = Some((from.to_string(), ask));
+            } else if !old_app {
+                continuation_ask(asks, store, sid, cid, from, &taken.asked, now);
             }
             if walk && !has_more && page.held_from.is_none() {
                 super::legacy_014::finish_walk(store, sid, cid, &super::resolver::resolve(from));

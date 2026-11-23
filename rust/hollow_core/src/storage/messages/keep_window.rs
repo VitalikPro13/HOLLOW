@@ -233,7 +233,8 @@ impl MessageStore {
     pub(crate) fn keeps_all_but_retention_from(&self, server_id: &str, channel_id: &str, k: i64, now: i64) -> bool {
         self.try_channel_floor(server_id, channel_id).is_ok_and(|f| f.is_none())
             && self.channel_hole(server_id, channel_id).is_none()
-            && self.history_window_days().is_none_or(|d| window_bound(now, d).saturating_sub(KEEP_GRACE_MS) <= k)
+            // The bound itself, never less the grace: the prune takes every row below it.
+            && self.history_window_days().is_none_or(|d| window_bound(now, d) <= k)
     }
 
     /// Whether a row at `ts` falls below what the channel keeps; a refusal raises the mark

@@ -1217,6 +1217,8 @@ async fn rows_a_sibling_page_inserted_are_announced_while_it_pages_on() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
     let (ws_cmd_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut sent_map = HashMap::new();
+    // The sibling answers our backfill ask.
+    crate::node::dm_change_asks::with(&path, |book| book.grant_sibling("sib-dev", Instant::now()));
     dm_sync::receive_sibling_batch(&event_tx, &ws_cmd_tx, &mut sent_map, &path, &pass, "sib-dev", &a(), b(), vec![item], Some(true), (None, None), None).await;
     assert!(MessageStore::open(&path, &pass).unwrap().dm_message_exists("sp-1"), "precondition: the sibling page inserted its row");
     let mut completed = false;

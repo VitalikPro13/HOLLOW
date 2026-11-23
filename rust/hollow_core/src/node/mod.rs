@@ -136,6 +136,8 @@ mod e15_t5_tests;
 mod merged_rev_tests;
 #[cfg(test)]
 mod e15_mfix_tests;
+#[cfg(test)]
+mod rr_mfix_tests;
 
 pub(crate) use crdt_store::CrdtStore;
 pub(crate) use types::{new_channel_id, CallPresence, DestroyDelegation, DestroyIdentity, LinkPreviewRef, NetworkEvent, NodeCommand, PersonalEmoteEntry, RichCard, SendFilePayload, ShareRef, SignedDeviceList, VaultUploadFilePayload, VideoThumbRef};

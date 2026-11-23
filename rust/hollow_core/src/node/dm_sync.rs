@@ -162,7 +162,10 @@ pub(crate) fn dm_sibling_sync_request(store: &MessageStore, asks: &mut impl Book
         keyed.push((convo.clone(), gap));
     }
     let names: Vec<String> = keyed.iter().map(|(c, _)| c.clone()).collect();
-    let (nonce, compared) = asks.with(|asks| (asks.next_nonce(), asks.rotate(&names, DM_SIBLING_COMPARE_MAX)));
+    let (nonce, compared) = asks.with(|asks| {
+        asks.grant_sibling(device, now);
+        (asks.next_nonce(), asks.rotate(&names, DM_SIBLING_COMPARE_MAX))
+    });
     let ours: Vec<(String, OurChanges)> = compared.into_iter().map(|c| {
         let o = read_our_changes(store, &c);
         (c, o)
@@ -241,7 +244,9 @@ pub(crate) fn ready_asks(store: &MessageStore, asks: &mut impl Book, now: Instan
             rec.changes_after = None;
             rec.echoed.1 = false;
             asks.record(&device, &convo, rec);
-            if !p.sibling {
+            if p.sibling {
+                asks.grant_sibling(&device, now);
+            } else {
                 asks.grant_pages(&device, DM_PAGES_PER_ASK, now);
             }
             built.push((device, convo, p, sent, nonce));
@@ -280,7 +285,9 @@ pub(crate) fn due_continuations(store: &MessageStore, asks: &mut impl Book, now:
         due.into_iter()
             .map(|d| {
                 let nonce = asks.next_nonce();
-                if !d.sibling {
+                if d.sibling {
+                    asks.grant_sibling(&d.device, now);
+                } else {
                     asks.grant_pages(&d.device, DM_PAGES_PER_ASK, now);
                 }
                 for c in &d.convos {
@@ -875,9 +882,13 @@ pub(crate) async fn receive_friend_batch(
         let multi_device = !super::resolver::devices_for(local_peer_str).is_empty();
         match super::sync_handler::dm_next_page_since(&messages, multi_device) {
             Some(since) if !super::sync_handler::dm_page_asked(channel_sync_sent, peer_str, &convo, since) => {
-                hollow_log!("[HOLLOW-SYNC] Requesting next DM page from {peer_str} since {since} (both_directions={multi_device})");
-                super::dm_change_asks::with(db_path, |asks| asks.grant_pages(peer_str, 1, Instant::now()));
-                super::olm_lane::carry(ws_cmd_tx, peer_str, None, &dm_next_page_request(since, multi_device), super::olm_lane::NoSession::Queue);
+                // HOL-SEC-259: paced per friend identity; a held ask goes when the window frees.
+                if super::dm_change_asks::with(db_path, |asks| asks.next_page(peer_str, since, multi_device, Instant::now())) {
+                    hollow_log!("[HOLLOW-SYNC] Requesting next DM page from {peer_str} since {since} (both_directions={multi_device})");
+                    super::olm_lane::carry(ws_cmd_tx, peer_str, None, &dm_next_page_request(since, multi_device), super::olm_lane::NoSession::Queue);
+                } else {
+                    hollow_log!("[HOLLOW-SYNC] Holding the next DM page ask to {peer_str} since {since}: its pages this minute are asked");
+                }
             }
             Some(_) => {}
             None => hollow_log!("[HOLLOW-SYNC] DM page from {peer_str} cannot advance; the next catch-up takes the rest"),
@@ -921,6 +932,11 @@ pub(crate) async fn receive_sibling_batch(
         hollow_log!("[HOLLOW-SECURITY] Refused a sibling DM page of {} items from {peer_str}", messages.len());
         return;
     }
+    // Only an answer to an ask of ours lands (HOL-SEC-259's sibling twin), before any verify.
+    if !super::dm_change_asks::with(db_path, |asks| asks.admit_sibling_page(peer_str, Instant::now())) {
+        hollow_log!("[HOLLOW-SECURITY] Refused a sibling DM page from {peer_str}: it answers no ask of ours");
+        return;
+    }
     let cut = cap_dm_page_changes(&mut messages);
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
     let landed = land_dm_items(&store, &messages, &convo, local_peer_str, false, peer_str, cut);
@@ -935,6 +951,7 @@ pub(crate) async fn receive_sibling_batch(
         match super::sync_handler::dm_next_page_since(&messages, true) {
             Some(since) if !super::sync_handler::dm_page_asked(channel_sync_sent, peer_str, &convo, since) => {
                 hollow_log!("[HOLLOW-SYNC] Requesting next sibling DM page for {convo} from {peer_str} since {since}");
+                super::dm_change_asks::with(db_path, |asks| asks.grant_sibling(peer_str, Instant::now()));
                 super::olm_lane::carry(ws_cmd_tx, peer_str, None, &super::sync_handler::sibling_next_page_request(&store, &convo, since), super::olm_lane::NoSession::Queue);
             }
             Some(_) => {}
@@ -966,10 +983,15 @@ pub(crate) async fn run_parked(
     db_passphrase: &str,
 ) {
     let now = Instant::now();
-    let idle = super::dm_change_asks::with(db_path, |asks| {
+    let (idle, due_pages) = super::dm_change_asks::with(db_path, |asks| {
         asks.prune(now);
-        asks.is_idle()
+        let due = asks.due_next_pages(now);
+        (asks.is_idle(), due)
     });
+    for (device, held) in due_pages {
+        hollow_log!("[HOLLOW-SYNC] Requesting the held next DM page from {device} since {}", held.since);
+        super::olm_lane::carry(ws_cmd_tx, &device, None, &dm_next_page_request(held.since, held.both), super::olm_lane::NoSession::Queue);
+    }
     if idle {
         return;
     }

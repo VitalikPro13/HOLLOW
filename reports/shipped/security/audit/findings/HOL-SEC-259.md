@@ -30,27 +30,48 @@ ask of ours since the 0.15 history tracks T1 and T2; DM pages did not.
 
 ## Fix
 
-A DM page lands only as an answer to an ask we sent that device, and only up to a budget, and
-the check runs before any verify. Every DM sync ask we build gives the device it goes to page
-credits (`DmChangeAsks::grant_pages`): four for the routine ask, a change-only ask or a
-continuation, one for the next page of a chain. Credits last 30 minutes and a device holds
-at most 16 at a time. A page from a device with no credit left, or past 24 pages in a minute, is refused
-whole (`DmChangeAsks::admit_page`). A friend that asks us is asked back once per ask, so
-asking us buys a friend more credit; the per-minute limit bounds that, so one device never
-gets more than 24 pages a minute verified. The credits live in the process-wide DM book, keyed
-by device, in a bounded table where a full one drops a key of the identity holding the most.
-A device we never asked writes nothing there.
+A DM page lands only as an answer to an ask we sent that device, and the check runs before
+any verify. Every DM sync ask we build gives the device it goes to page credits
+(`DmChangeAsks::grant_pages`): four for the routine ask, a change-only ask, a continuation or
+an ask back, one for each next page we ask for. Credits last 30 minutes and a device holds at
+most 16 at a time. A page from a device with no credit left is refused whole
+(`DmChangeAsks::admit_page`). Credit alone decides, so a page we asked for is never refused.
 
-0.14.x interop: a 0.14.x friend sends `DmSyncBatch` only when it answers our
-`DmSyncRequest` (at most a gap page and a main page), and 0.15 sends at most four pages for
-one ask (gap, main, change and a parked change part). Neither carries a nonce on its next
-pages, so the credit is counted per device, not per nonce. An honest page is never refused.
-An answer delivered more than 30 minutes after our ask is refused, and the next catch-up asks
-again.
+What a friend can make us verify is bounded where we ask, never where its answers land:
+
+- Next pages are paced per friend IDENTITY (`resolver::resolve`), over all its devices: at
+  most 24 next-page asks a minute (`DmChangeAsks::next_page`). One past that waits in a
+  bounded per-device hold (4) and goes, credited, once the window frees
+  (`due_next_pages`, on the change-key tick); a long honest chain is slowed, never cut.
+- The ask back (#152) that answers a friend's catch-up ask still goes once per ask (a new
+  anchor is asked back at once, or a friend back within the minute is missed), but at most
+  three times a minute per device whatever its `since` or digest (`should_ask_dm_back`,
+  `DM_ASK_BACKS_PER_GAP`), so a friend varying its asks never buys an ask back, and its
+  credit, per request.
+
+So one friend identity gets at most 24 next pages a minute plus four pages per ask of ours
+(routine, ask back, change-only, continuation) to each of its devices. The credits live in the
+process-wide DM book, keyed by device, the pacing keyed by identity, in bounded tables where a
+full one drops a key of the identity holding the most. A device we never asked writes nothing
+there.
+
+Our own devices (`DmSiblingSyncBatch`, re-review follow-up): a sibling page lands only within
+30 minutes of a backfill ask or next page we sent that device (`grant_sibling` /
+`admit_sibling_page`). One sibling ask serves every conversation the sibling holds, so the
+window is a time, not a page count.
+
+0.14.x interop: a 0.14.x friend or sibling sends a DM page only when it answers our ask (at
+most a gap page and a main page per conversation), and 0.15 sends at most four pages for one
+friend ask (gap, main, change and a parked change part). Neither carries a nonce on its next
+pages, so the credit is counted per device, not per nonce. An answer delivered more than 30
+minutes after our ask is refused, and the next catch-up asks again.
 
 Tests: `an_unasked_dm_page_lands_nothing` (RED without the check: the page landed),
-`an_asked_dm_page_and_its_next_pages_land` (a chain of next pages keeps landing),
-`a_device_lands_at_most_its_window_of_pages` (credits refilled by asks never pass the
-per-minute limit; a device never asked is refused). Mutants M15 (a device never asked is
-admitted), M15b (the receive arm skips the check), M16 (no per-minute limit), M17 (a next
-page grants nothing) and M18 (a routine ask grants nothing) are killed.
+`an_asked_dm_page_and_its_next_pages_land`, `a_device_lands_at_most_its_credit`,
+`next_page_asks_to_one_identity_are_paced_to_the_window`,
+`an_ask_back_goes_at_most_a_few_times_per_device_a_window`, `an_unasked_sibling_dm_page_lands_nothing`, and
+the re-review's `rr_an_honest_long_dm_chain_is_never_cut` (RED on the first fix: page 25 of 28
+was refused) and `rr_one_friend_identity_lands_at_most_one_window_over_its_devices` (RED on
+the first fix: 48 pages over two devices). The first fix's per-device window refused honest
+pages and multiplied by the friend's devices; the re-review (Nov 23) replaced it with the
+pacing above.

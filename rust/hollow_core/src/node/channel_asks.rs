@@ -437,6 +437,55 @@ impl ChannelAsks {
         }
     }
 
+    /// An ask recorded but never sent: its record goes, and the slot it held ends, so the
+    /// channel is asked afresh rather than waiting on an answer that cannot come.
+    pub(crate) fn abandon(&mut self, nonce: u64) {
+        let Some(a) = self.asked.remove(&nonce) else { return };
+        let key = (a.sid, a.cid);
+        match a.slot {
+            Slot::Catch => match self.asks.get_mut(&key).filter(|x| x.current == Some(nonce)) {
+                // A stalled catch-up waits for the sweep to move it on, as before the ask.
+                Some(x) if x.stalled => x.current = None,
+                Some(_) => {
+                    self.asks.remove(&key);
+                }
+                None => {}
+            },
+            Slot::Fill => {
+                if let Some(f) = self.fills.get_mut(&key).filter(|f| f.current == Some(nonce)) {
+                    f.current = None;
+                    f.in_flight = false;
+                }
+            }
+            Slot::Aside => {
+                let k = (key.0, key.1, a.device);
+                if self.asides.get(&k) == Some(&nonce) {
+                    self.asides.remove(&k);
+                }
+            }
+        }
+    }
+
+    /// The ascending ask `nonce` went out naming `from_row` (built after it was recorded).
+    pub(crate) fn reshape_from_row(&mut self, nonce: u64, from_row: Option<i64>) {
+        if let Some(Asked { shape: Shape::Asc { from_row: f, .. }, .. }) = self.asked.get_mut(&nonce) {
+            *f = from_row;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn asked_from_row_for_test(&self, nonce: u64) -> Option<Option<i64>> {
+        match self.asked.get(&nonce).map(|a| &a.shape) {
+            Some(Shape::Asc { from_row, .. }) => Some(*from_row),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catch_current_for_test(&self, server_id: &str, channel_id: &str) -> Option<Option<u64>> {
+        self.asks.get(&(server_id.to_string(), channel_id.to_string())).map(|a| a.current)
+    }
+
     /// Size the asked-set from the channels we hold: a catch-up, a fill and room for
     /// asks aside per channel.
     pub(crate) fn set_cap(&mut self, channels: usize) {
@@ -1173,32 +1222,34 @@ pub(crate) struct Compares {
     digest_job: Option<Instant>,
 }
 
-/// What a change compare covers: rows dated from `rows` (the ask's `from_row`, or the
-/// oldest kept row below it, `kept`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ChangeSpec {
-    pub(crate) rows: Option<i64>,
-    pub(crate) kept: Option<i64>,
+/// A continuation's parked cursors, put on the ask the job builds.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ContParts {
+    pub(crate) gap_cursor: Option<crate::node::types::RowCursor>,
+    pub(crate) change_cursor: Option<crate::node::types::RowCursor>,
 }
 
-/// An ask of ours, recorded in the asked-set, that goes once its change digest is built.
+/// A catch-up ask of ours, recorded in the asked-set, that goes once a blocking job has
+/// built it: its watermarks, gap digest and change digest are store scans.
 #[derive(Clone, Debug)]
 pub(crate) struct DeferredAsk {
     pub(crate) nonce: u64,
     pub(crate) device: String,
-    /// The ask as it goes, nonce set, no change digest yet.
-    pub(crate) request: crate::node::types::HavenMessage,
-    pub(crate) spec: ChangeSpec,
-    /// A continuation's parked change cursor, put on with the digest.
-    pub(crate) change_cursor: Option<crate::node::types::RowCursor>,
-    pub(crate) cont: bool,
+    pub(crate) sid: String,
+    pub(crate) cid: String,
+    /// The `from_row` the ask was recorded with; the build may move it.
+    pub(crate) from_row: Option<i64>,
+    /// A continuation's cursors; `None` = a first ask.
+    pub(crate) cont: Option<ContParts>,
+    /// Whether it carries a change compare (judged again when built).
+    pub(crate) changes: bool,
     /// Paced through the frame budget, else carried.
     pub(crate) paced: bool,
 }
 
-/// Asks waiting for a change digest; past it one goes without a compare.
+/// Asks waiting for their build; past it no new catch-up is asked until it drains.
 pub(crate) const DEFERRED_MAX: usize = 1_024;
-/// Digests one blocking job builds.
+/// Asks one blocking job builds.
 pub(crate) const DIGESTS_PER_JOB: usize = 16;
 /// A job silent this long is taken for lost (its asks' records expire on their own).
 const DIGEST_JOB_LOST: Duration = Duration::from_secs(60);
@@ -1319,9 +1370,14 @@ impl Compares {
         self.parked.contains_key(&(device.to_string(), sid.to_string(), cid.to_string()))
     }
 
-    /// Hold an ask until its change digest is built; a full queue hands it back.
+    /// Whether no further ask fits the build queue.
+    pub(crate) fn deferred_full(&self) -> bool {
+        self.deferred.len() >= DEFERRED_MAX
+    }
+
+    /// Hold an ask until a blocking job builds it; a full queue hands it back.
     pub(crate) fn defer(&mut self, ask: DeferredAsk) -> Result<(), Box<DeferredAsk>> {
-        if self.deferred.len() >= DEFERRED_MAX {
+        if self.deferred_full() {
             return Err(Box::new(ask));
         }
         self.deferred.push_back(ask);
