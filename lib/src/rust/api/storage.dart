@@ -619,8 +619,8 @@ class ChannelHistoryCoverage {
   /// none past where it lacks history.
   final PlatformInt64? historyFrom;
 
-  /// "cleared", "joined_later" or "window"; the archive's `history_reason` takes the
-  /// same values.
+  /// "cleared", "joined_later", "window" or "retention"; the archive's `history_reason`
+  /// takes the same values.
   final String historyReason;
 
   const ChannelHistoryCoverage({this.historyFrom, required this.historyReason});

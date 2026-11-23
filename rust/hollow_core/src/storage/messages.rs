@@ -306,7 +306,7 @@ pub(crate) use dm_change_keys::{DM_GAP_PAGE_ROWS, DM_UNREACTS_PER_PARTY};
 mod keep_window;
 pub(crate) use keep_window::{window_bound, KEEP_GRACE_MS};
 #[cfg(test)]
-pub(crate) use keep_window::{retention_arm, trust_clock_for_test};
+pub(crate) use keep_window::{clock_trusted, peer_now, retention_arm, trust_clock_for_test};
 pub(crate) use change_keys::{differing as differing_change_days, CHANGE_PAGE_ROWS, CHANGE_SCAN_MAX, REFRESH_BATCH};
 
 /// Encrypted SQLite message store.
@@ -3792,6 +3792,7 @@ impl MessageStore {
         Ok(crate::node::types::GapDigest {
             from,
             until,
+            rows_from: None,
             days: days
                 .into_iter()
                 .map(|(d, (n, h))| crate::node::types::GapDay { d, n, h })
@@ -4570,7 +4571,9 @@ impl MessageStore {
 
     /// Whether a channel row, or a header, reaction or card riding one, is history this
     /// device does not keep (KEPT_REFUSES): what it cleared, what lies below its window,
-    /// or what its server's retention band covers. A window refusal raises the mark.
+    /// or what its server's retention band covers. The window and the band refuse only a
+    /// row this channel does not hold: one retention keeps (first sight) still takes its
+    /// changes. A window refusal raises the mark.
     pub fn channel_floor_refuses(&self, server_id: &str, channel_id: &str, timestamp: i64, message_id: Option<&str>) -> bool {
         let floor = self.conn
             .prepare_cached(&format!("SELECT {}", floor_refuses_sql("?1", "?2", "?3", "?4")))
@@ -4578,7 +4581,16 @@ impl MessageStore {
                 s.query_row(params![server_id, channel_id, timestamp, message_id.map(cleared_id_hash)], |r| r.get(0))
             })
             .unwrap_or(false);
-        floor || self.keep_refuses(server_id, channel_id, timestamp)
+        floor || (!self.channel_holds_message(server_id, channel_id, message_id) && self.keep_refuses(server_id, channel_id, timestamp))
+    }
+
+    /// Whether `server_id/channel_id` holds the row `message_id` (unreadable = not held).
+    pub(crate) fn channel_holds_message(&self, server_id: &str, channel_id: &str, message_id: Option<&str>) -> bool {
+        let Some(mid) = message_id.filter(|m| !m.is_empty()) else { return false };
+        self.conn
+            .prepare_cached("SELECT 1 FROM channel_messages WHERE message_id = ?1 AND server_id = ?2 AND channel_id = ?3 LIMIT 1")
+            .and_then(|mut s| s.query_row(params![mid, server_id, channel_id], |_| Ok(())).optional())
+            .is_ok_and(|r| r.is_some())
     }
 
     /// Test-only: the connection, for writing a row past every gate.
@@ -11969,7 +11981,7 @@ mod tests {
         let store = mem_store();
         let convo = "friend_master";
         store.insert(convo, "old", true, DAY_MS, None, None, Some("a"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
-        let empty = |from, until| crate::node::types::GapDigest { from, until, days: Vec::new() };
+        let empty = |from, until| crate::node::types::GapDigest { rows_from: None, from, until, days: Vec::new() };
         let too_wide = empty(0, SYNC_GAP_MAX_SPAN_MS + 2 * DAY_MS);
         assert!(store.get_dm_gap_messages(convo, &too_wide, false, 200).unwrap().is_empty());
         assert!(store.get_dm_gap_messages(convo, &empty(5, 5), false, 200).unwrap().is_empty());
@@ -14435,7 +14447,7 @@ mod w2c_round2 {
         post(&holder, "alice", "after", floor + 5_000);
         let past = marks(&[("alice", floor + 5_000)]);
         let with_gap = |from: i64| {
-            let gap = crate::node::types::GapDigest { from, until: floor + 10_000, days: Vec::new() };
+            let gap = crate::node::types::GapDigest { rows_from: None, from, until: floor + 10_000, days: Vec::new() };
             let (env, _) = build_channel_sync_batch(&holder, "srv", "ch", 0, &past, Some(&gap), false, None, Default::default()).unwrap();
             let MessageEnvelope::ChannelSyncBatch { messages, has_more, .. } = env else { panic!("a batch") };
             Page::of(has_more, None, &messages)
@@ -14519,7 +14531,7 @@ mod w3_ar39 {
         let (a, j) = (cleared(tmp.path()), late(tmp.path()));
         assert_eq!(a.channel_held_from("srv", "ch"), Some(T + 5_000));
         assert_eq!(j.channel_held_from("srv", "ch"), Some(T + 5_000));
-        let gap = GapDigest { from: T - 60_000, until: T + 7_000, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: T - 60_000, until: T + 7_000, days: Vec::new() };
         let asks: Vec<(i64, HashMap<String, i64>, Option<&GapDigest>)> = vec![
             (-1, HashMap::new(), None),
             (T - 60_000, HashMap::new(), None),
@@ -14601,12 +14613,12 @@ mod w3_ar39 {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let (a, j) = (cleared(tmp.path()), late(tmp.path()));
         let past = marks(&[("alice", T + 5_000), ("bob", T + 6_000)]);
-        let gap = GapDigest { from: T - 60_000, until: T + 9_000, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: T - 60_000, until: T + 9_000, days: Vec::new() };
         for holder in [&a, &j] {
             let (rows, _, held) = served(&answer(holder, 0, &past, Some(&gap), true));
             assert_eq!((rows, held), (vec![T + 5_000, T + 6_000], Some(T + 5_000)));
         }
-        let gap = GapDigest { from: T + 5_000, until: T + 9_000, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: T + 5_000, until: T + 9_000, days: Vec::new() };
         assert_eq!(served(&answer(&a, 0, &past, Some(&gap), true)).2, None, "a digest from where it vouches");
     }
 
@@ -14662,7 +14674,7 @@ mod w3_ar39 {
         }
         let (env, _) = build_channel_sync_batch(&full, "srv", "ch", -1, &HashMap::new(), None, true, Some(T + 3_000), Default::default()).unwrap();
         assert_eq!(served(&env), (vec![T, T + 1_000, T + 2_000], None, None));
-        let gap = GapDigest { from: T, until: T + 5_000, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: T, until: T + 5_000, days: Vec::new() };
         let (env, _) = build_channel_sync_batch(&full, "srv", "ch", 0, &marks(&[("alice", T + 4_000)]), Some(&gap), true, Some(T + 2_000), Default::default()).unwrap();
         assert_eq!(served(&env).0, vec![T, T + 1_000], "a gap row past until");
     }

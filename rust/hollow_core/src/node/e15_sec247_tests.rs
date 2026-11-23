@@ -657,7 +657,7 @@ fn a_sibling_ask_compares_capped_conversations_in_a_rotation() {
     }
     assert_eq!(seen.len(), n, "a quiet conversation was never compared");
     crate::node::resolver::seed_self(&a(), &["sib-dev".to_string()]);
-    let all: HashMap<String, GapDigest> = s.get_dm_peer_ids().into_iter().map(|c| (c, GapDigest { from: t - HOUR, until: now(), days: Vec::new() })).collect();
+    let all: HashMap<String, GapDigest> = s.get_dm_peer_ids().into_iter().map(|c| (c, GapDigest { rows_from: None, from: t - HOUR, until: now(), days: Vec::new() })).collect();
     let req = SiblingAsk { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: all, changes_after: HashMap::new(), gap_after: HashMap::new(), ask: Some(1) };
     let pages = dm_sync::answer_sibling(&s, &mut DmChangeAsks::default(), "sib-dev", &a(), &req, Instant::now());
     let compared = pages.iter().filter(|p| matches!(p, MessageEnvelope::DmSiblingSyncBatch { changes_seen: Some(_), .. })).count();
@@ -675,7 +675,7 @@ fn a_sibling_continuation_serves_no_since_rows_of_other_conversations() {
     s.conn_for_test().execute("INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id) VALUES ('other-convo', 'x', 0, ?1, 'sc-2')", [t]).unwrap();
     s.ready_dm_change_keys_for_test(&a());
     crate::node::resolver::seed_self(&a(), &["sib-dev".to_string()]);
-    let changes = HashMap::from([(b(), GapDigest { from: t - HOUR, until: now(), days: Vec::new() })]);
+    let changes = HashMap::from([(b(), GapDigest { rows_from: None, from: t - HOUR, until: now(), days: Vec::new() })]);
     let req = SiblingAsk {
         per_convo_since: Vec::new(), gaps: HashMap::new(), changes,
         changes_after: HashMap::from([(b(), RowCursor { ts: i64::MIN, mid: String::new() })]), gap_after: HashMap::new(), ask: Some(9),
@@ -808,9 +808,9 @@ fn a_dm_settle_needs_its_nonce_and_nothing_applied() {
     let t0 = Instant::now();
     let day = GapDay { d: 7, n: 1, h: 5 };
     let theirs = GapDay { d: 7, n: 1, h: 9 };
-    let ours_true = GapDigest { from: 0, until: 10, days: vec![day] };
+    let ours_true = GapDigest { rows_from: None, from: 0, until: 10, days: vec![day] };
     // What we SENT differs from our true entry (an earlier settle substituted it).
-    let sent = GapDigest { from: 0, until: 10, days: vec![GapDay { d: 7, n: 2, h: 2 }] };
+    let sent = GapDigest { rows_from: None, from: 0, until: 10, days: vec![GapDay { d: 7, n: 2, h: 2 }] };
     let nothing = Heard { applied_nothing: true, inserted: false };
     let mut book = DmChangeAsks::default();
     record_with(&mut book, 11, sent.clone(), ours_true.clone(), t0);
@@ -825,7 +825,7 @@ fn a_dm_settle_needs_its_nonce_and_nothing_applied() {
     book.hear("b-dev", &b(), Some(11), None, Some(&echo(vec![theirs], None)), nothing, t0);
     book.apply_settled("b-dev", &b(), Part::Change, &mut probe, &ours_true, t0);
     assert_eq!(probe.days, vec![theirs], "a settled day was compared again");
-    let moved = GapDigest { from: 0, until: 10, days: vec![GapDay { d: 7, n: 1, h: 6 }] };
+    let moved = GapDigest { rows_from: None, from: 0, until: 10, days: vec![GapDay { d: 7, n: 1, h: 6 }] };
     let mut again = moved.clone();
     book.apply_settled("b-dev", &b(), Part::Change, &mut again, &moved, t0);
     assert_eq!(again.days, moved.days, "a day whose copy changed stayed settled");
@@ -837,7 +837,7 @@ fn a_settled_gap_day_needs_nothing_inserted() {
     let t0 = Instant::now();
     let day = GapDay { d: 3, n: 1, h: 1 };
     let theirs = GapDay { d: 3, n: 2, h: 4 };
-    let ours = GapDigest { from: 0, until: 10, days: vec![day] };
+    let ours = GapDigest { rows_from: None, from: 0, until: 10, days: vec![day] };
     let mut book = DmChangeAsks::default();
     let mut rec = DmSent::new(5, false, false, t0);
     rec.sent_gap = Some(ours.clone());
@@ -859,7 +859,7 @@ fn dm_continuations_repeat_the_sent_digest_and_stop_at_the_chain_cap() {
     let _g = clean();
     let s = open();
     let t0 = Instant::now();
-    let sent = GapDigest { from: 0, until: 10, days: vec![GapDay { d: 1, n: 1, h: 1 }] };
+    let sent = GapDigest { rows_from: None, from: 0, until: 10, days: vec![GapDay { d: 1, n: 1, h: 1 }] };
     let mut book = DmChangeAsks::default();
     let mut nonce = 100;
     let mut sent_count = 0;
@@ -1049,7 +1049,7 @@ fn days(range: std::ops::Range<i64>) -> Vec<GapDay> {
 }
 
 fn digest_of(days: Vec<GapDay>) -> GapDigest {
-    GapDigest { from: 0, until: 200 * 24 * HOUR, days }
+    GapDigest { rows_from: None, from: 0, until: 200 * 24 * HOUR, days }
 }
 
 /// F1: only days of the digest we SENT for that part settle; an echo naming more days
@@ -1383,7 +1383,7 @@ mod rev247 {
         let nothing = Heard { applied_nothing: true, inserted: false };
         let mut book = DmChangeAsks::default();
         // Responder X settles day 7 with us.
-        let ours = GapDigest { from: 0, until: 10 * (24 * HOUR), days: vec![GapDay { d: 7, n: 1, h: 5 }] };
+        let ours = GapDigest { rows_from: None, from: 0, until: 10 * (24 * HOUR), days: vec![GapDay { d: 7, n: 1, h: 5 }] };
         let mut rec = DmSent::new(1, false, false, t0);
         rec.sent_changes = Some(ours.clone());
         rec.our_changes = Some(ours.clone());
@@ -1427,7 +1427,7 @@ mod rev247 {
         // The chain to b-dev already ran its DM_CHAIN_MAX continuations this window.
         let t0 = Instant::now();
         let store_a = MessageStore::open(&path, &pass).unwrap();
-        let sent = GapDigest { from: 0, until: 10, days: vec![GapDay { d: 1, n: 1, h: 1 }] };
+        let sent = GapDigest { rows_from: None, from: 0, until: 10, days: vec![GapDay { d: 1, n: 1, h: 1 }] };
         let mut nonce = 100;
         for i in 0..DM_CHAIN_MAX {
             crate::node::dm_change_asks::with(&path, |book| {
@@ -1500,7 +1500,7 @@ mod rev247 {
         assert!(changes.is_some(), "precondition: a change digest");
         let until = now();
         let from = (until - 30 * 24 * HOUR).div_euclid(24 * HOUR) * 24 * HOUR;
-        let fake = GapDigest { from, until, days: (from / (24 * HOUR)..=until / (24 * HOUR)).map(|d| GapDay { d, n: 1, h: 1 }).collect() };
+        let fake = GapDigest { rows_from: None, from, until, days: (from / (24 * HOUR)..=until / (24 * HOUR)).map(|d| GapDay { d, n: 1, h: 1 }).collect() };
         let req = FriendAsk { since: i64::MAX, both: false, gap: None, changes: Some(fake), changes_after: None, gap_after: None, ask: Some(7) };
         let t = Instant::now();
         let answer = dm_sync::answer_friend(&s, &mut DmChangeAsks::default(), "b-dev", &me, &req, Instant::now());

@@ -335,8 +335,8 @@ pub struct ChannelHistoryCoverage {
     /// The oldest message this device holds the channel from (ms); `None` when it holds
     /// none past where it lacks history.
     pub history_from: Option<i64>,
-    /// "cleared", "joined_later" or "window"; the archive's `history_reason` takes the
-    /// same values.
+    /// "cleared", "joined_later", "window" or "retention"; the archive's `history_reason`
+    /// takes the same values.
     pub history_reason: String,
 }
 

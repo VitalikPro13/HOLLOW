@@ -1403,6 +1403,8 @@ async fn run_event_loop(
     let mut sync_coordinator = SyncCoordinator::new();
     let mut channel_asks = super::channel_asks::ChannelAsks::default();
 
+    // Change digests our channel asks wait for, built on a blocking thread (HOL-SEC-245).
+    let (change_digest_tx, mut change_digest_rx) = tokio::sync::mpsc::unbounded_channel::<super::sync_handler::DigestsDone>();
     let mut sync_dispatch_timer = tokio::time::interval(Duration::from_millis(100));
     sync_dispatch_timer.tick().await; // consume immediate first tick
 
@@ -1672,6 +1674,9 @@ async fn run_event_loop(
             }
             loop_stall.check("join_hold", "release", started);
         }
+        super::sync_handler::change_digests_step(
+            &mut channel_asks, &mut change_digest_rx, &change_digest_tx, &ws_cmd_tx, &mut frame_budget, &device_peer_id, &db_path, &db_passphrase,
+        );
         {
             // Paced asks skip the carry stage, so their epoch hints are noted here.
             let epoch_hints = frame_budget.take_epoch_hints();
@@ -12961,12 +12966,12 @@ async fn handle_incoming_request_inner(
 
             hollow_log!("[HOLLOW-SYNC] ChannelSyncRequest from {peer_str} for {channel_id} in {server_id} since {since_timestamp} (per-sender: {} entries, gap={}, {})", sender_timestamps.len(), gap.is_some(), shape.describe());
 
-            if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
+            {
                 // Per-sender sync when watermarks were sent, legacy single-timestamp
                 // fallback otherwise — shared with the MLS/Olm responders.
-                if let Ok((envelope, count)) = super::sync_handler::build_channel_sync_batch(
-                    &store, &server_id, &channel_id, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, shape,
-                ) {
+                if let Some((envelope, count)) = Box::pin(super::sync_handler::build_channel_sync_batch_off_loop(
+                    db_path, db_passphrase, server_id.clone(), channel_id.clone(), since_timestamp, sender_timestamps, gap, partial_ok, until, shape,
+                )).await {
                     hollow_log!("[HOLLOW-SYNC] Sending {count} sync messages for {channel_id}");
                     // Over Olm, never MLS: a peer that asked before its Welcome cannot
                     // read MLS yet. Paced, as a peer asks once per channel and a server

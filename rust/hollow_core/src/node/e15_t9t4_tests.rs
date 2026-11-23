@@ -738,7 +738,7 @@ fn a_skipped_gap_span_echoes_not_compared() {
     }
     let mut req = ask_of(&m);
     if let HavenMessage::ChannelSyncRequest { gap, .. } = &mut req {
-        *gap = Some(GapDigest { from: 0, until: t, days: Vec::new() });
+        *gap = Some(GapDigest { rows_from: None, from: 0, until: t, days: Vec::new() });
     }
     let (_, _, gap_seen, _) = page_of(answer_request(&h, &req));
     assert_eq!(gap_seen, None, "a refused span echoed a compare");
@@ -829,7 +829,7 @@ fn a_full_compare_map_evicts_the_heaviest_asker() {
 }
 
 fn digest(days: &[(i64, u32, u64)]) -> GapDigest {
-    GapDigest { from: 0, until: 10 * DAY, days: days.iter().map(|&(d, n, h)| GapDay { d, n, h }).collect() }
+    GapDigest { rows_from: None, from: 0, until: 10 * DAY, days: days.iter().map(|&(d, n, h)| GapDay { d, n, h }).collect() }
 }
 
 #[test]
@@ -1298,14 +1298,14 @@ fn a_change_echo_settles_only_days_of_the_digest_we_sent() {
 #[test]
 fn a_change_echo_past_its_digest_span_is_read_as_none() {
     use crate::node::channel_asks::{echo_fits, ECHO_DAYS_MAX};
-    let span = GapDigest { from: 10 * DAY, until: 40 * DAY, days: vec![GapDay { d: 12, n: 1, h: 1 }] };
+    let span = GapDigest { rows_from: None, from: 10 * DAY, until: 40 * DAY, days: vec![GapDay { d: 12, n: 1, h: 1 }] };
     let day = |d| GapDay { d, n: 1, h: 7 };
     assert!(echo_fits(&span, &[day(10), day(12), day(39)]), "an honest echo was refused");
     assert!(!echo_fits(&span, &[day(9)]), "a day before the span fit");
     assert!(!echo_fits(&span, &[day(40)]), "a day past the span fit");
     assert!(!echo_fits(&span, &[day(12), day(11)]), "an echo out of order fit");
     assert!(!echo_fits(&span, &[day(12), day(12)]), "a day echoed twice fit");
-    let wide = GapDigest { from: 0, until: 1000 * DAY, days: vec![] };
+    let wide = GapDigest { rows_from: None, from: 0, until: 1000 * DAY, days: vec![] };
     let long: Vec<GapDay> = (0..=ECHO_DAYS_MAX as i64).map(day).collect();
     assert!(!echo_fits(&wide, &long), "an echo past a month fit");
     // Through hear_compares: an echo that does not fit settles nothing and stamps nothing.

@@ -426,6 +426,11 @@ impl ChannelAsks {
     }
 
     /// Record what the catch-up ask `nonce` compared.
+    /// Whether `nonce` still names an ask of ours waiting for its answer.
+    pub(crate) fn is_asked(&self, nonce: u64) -> bool {
+        self.asked.contains_key(&nonce)
+    }
+
     pub(crate) fn set_check(&mut self, nonce: u64, check: CheckAsk) {
         if let Some(a) = self.asked.get_mut(&nonce) {
             a.check = Some(check);
@@ -1162,7 +1167,41 @@ pub(crate) struct Compares {
     settled_order: std::collections::VecDeque<(SettledKey, Instant)>,
     parked: HashMap<DeviceKey, Parked>,
     wanted: std::collections::VecDeque<Key>,
+    /// Our asks recorded and waiting for their change digest, built off the event loop.
+    deferred: std::collections::VecDeque<DeferredAsk>,
+    /// When the blocking job building a batch of them started; one at a time.
+    digest_job: Option<Instant>,
 }
+
+/// What a change compare covers: rows dated from `rows` (the ask's `from_row`, or the
+/// oldest kept row below it, `kept`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChangeSpec {
+    pub(crate) rows: Option<i64>,
+    pub(crate) kept: Option<i64>,
+}
+
+/// An ask of ours, recorded in the asked-set, that goes once its change digest is built.
+#[derive(Clone, Debug)]
+pub(crate) struct DeferredAsk {
+    pub(crate) nonce: u64,
+    pub(crate) device: String,
+    /// The ask as it goes, nonce set, no change digest yet.
+    pub(crate) request: crate::node::types::HavenMessage,
+    pub(crate) spec: ChangeSpec,
+    /// A continuation's parked change cursor, put on with the digest.
+    pub(crate) change_cursor: Option<crate::node::types::RowCursor>,
+    pub(crate) cont: bool,
+    /// Paced through the frame budget, else carried.
+    pub(crate) paced: bool,
+}
+
+/// Asks waiting for a change digest; past it one goes without a compare.
+pub(crate) const DEFERRED_MAX: usize = 1_024;
+/// Digests one blocking job builds.
+pub(crate) const DIGESTS_PER_JOB: usize = 16;
+/// A job silent this long is taken for lost (its asks' records expire on their own).
+const DIGEST_JOB_LOST: Duration = Duration::from_secs(60);
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -1278,6 +1317,41 @@ impl Compares {
     #[cfg(test)]
     pub(crate) fn parked_for_test(&self, device: &str, sid: &str, cid: &str) -> bool {
         self.parked.contains_key(&(device.to_string(), sid.to_string(), cid.to_string()))
+    }
+
+    /// Hold an ask until its change digest is built; a full queue hands it back.
+    pub(crate) fn defer(&mut self, ask: DeferredAsk) -> Result<(), Box<DeferredAsk>> {
+        if self.deferred.len() >= DEFERRED_MAX {
+            return Err(Box::new(ask));
+        }
+        self.deferred.push_back(ask);
+        Ok(())
+    }
+
+    /// The next batch for a blocking job, while none runs.
+    pub(crate) fn take_deferred(&mut self, now: Instant) -> Option<Vec<DeferredAsk>> {
+        if self.deferred.is_empty() || self.digest_job.is_some_and(|at| now.saturating_duration_since(at) < DIGEST_JOB_LOST) {
+            return None;
+        }
+        self.digest_job = Some(now);
+        let n = self.deferred.len().min(DIGESTS_PER_JOB);
+        Some(self.deferred.drain(..n).collect())
+    }
+
+    /// The running job delivered its batch.
+    pub(crate) fn digests_done(&mut self) {
+        self.digest_job = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_len_for_test(&self) -> usize {
+        self.deferred.len()
+    }
+
+    /// TEST-ONLY: the devices the deferred asks go to, taken from the queue.
+    #[cfg(test)]
+    pub(crate) fn take_deferred_devices_for_test(&mut self) -> Vec<String> {
+        self.deferred.drain(..).map(|d| d.device).collect()
     }
 
     /// A new catch-up of `sid/cid` asks `device`: its continuation count starts over.

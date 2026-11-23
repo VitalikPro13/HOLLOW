@@ -14,6 +14,10 @@ use super::types::{ChangeEcho, GapDay, GapDigest, RowCursor};
 /// Change compares a responder answers per (asker device, conversation) a window: a
 /// full continuation chain plus a few routine asks (review N1).
 pub(crate) const DM_COMPARE_BUDGET: usize = DM_CHAIN_MAX + 8;
+/// Change compares a responder answers per asker device a window, over every
+/// conversation: two full sibling asks, so a sibling naming many conversations never
+/// multiplies the per-conversation budget (the channel side's per-device total).
+pub(crate) const DM_DEVICE_COMPARE_BUDGET: usize = 2 * DM_SIBLING_COMPARE_MAX;
 const COMPARE_WINDOW: Duration = Duration::from_secs(60);
 /// Keys of the budget map and of the sent records.
 pub(crate) const DM_KEYS_MAX: usize = 4_096;
@@ -38,8 +42,27 @@ pub(crate) const DM_SIBLING_COMPARE_MAX: usize = 128;
 /// A continuation waits this long for the rest of an ask's part pages.
 pub(crate) const DM_CONTINUE_AFTER: Duration = Duration::from_secs(2);
 const WANTED_MAX: usize = 256;
+/// Pages one ask of ours may bring (HOL-SEC-259): a routine answer's gap, main and change
+/// pages and a change part parked until the responder's keys are fresh.
+pub(crate) const DM_PAGES_PER_ASK: u32 = 4;
+/// Pages a device may hold credit for at once, however often we ask it.
+pub(crate) const DM_PAGE_CREDITS_MAX: u32 = 16;
+/// How long an ask's credit stands: an answer queued for an Olm session comes late.
+pub(crate) const DM_PAGE_ASK_TTL: Duration = Duration::from_secs(30 * 60);
+/// Pages one device lands a window, asked or not: a friend that asks us (and so is asked
+/// back) never buys more page verifies than this.
+pub(crate) const DM_PAGES_PER_WINDOW: usize = 24;
+const DM_PAGE_WINDOW: Duration = Duration::from_secs(60);
 
 type Key = (String, String);
+
+/// The DM pages one device may still send us (HOL-SEC-259).
+#[derive(Debug, Default)]
+pub(crate) struct PageCredit {
+    credits: u32,
+    granted_at: Option<Instant>,
+    admitted: Vec<Instant>,
+}
 
 /// Which compare a page answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -435,6 +458,10 @@ impl<V, const CAP: usize> FairMap<V, CAP> {
 pub(crate) struct DmChangeAsks {
     nonce: u64,
     budget: FairMap<Vec<Instant>, DM_KEYS_MAX>,
+    /// Keyed (device, ""): one asker device's compares over every conversation.
+    per_device: FairMap<Vec<Instant>, DM_KEYS_MAX>,
+    /// Keyed (device, ""): the DM pages we asked a device for (asker side).
+    pages: FairMap<PageCredit, DM_KEYS_MAX>,
     answers: FairMap<ParkedAnswer, DM_PARKED_MAX>,
     asks: FairMap<ParkedAsk, DM_PARKED_MAX>,
     sent: FairMap<DmSent, DM_KEYS_MAX>,
@@ -463,12 +490,47 @@ impl DmChangeAsks {
     /// counts it). A full map drops the first key of the asker identity holding the
     /// most, so a newcomer is always served.
     pub(crate) fn allow(&mut self, device: &str, convo: &str, now: Instant) -> bool {
+        let across = self.per_device.get_or_insert_with(key(device, ""), Vec::new);
+        across.retain(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW);
+        if across.len() >= DM_DEVICE_COMPARE_BUDGET {
+            return false;
+        }
         let stamps = self.budget.get_or_insert_with(key(device, convo), Vec::new);
         stamps.retain(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW);
         if stamps.len() >= DM_COMPARE_BUDGET {
             return false;
         }
         stamps.push(now);
+        if let Some(across) = self.per_device.get_mut(&key(device, "")) {
+            across.push(now);
+        }
+        true
+    }
+
+    /// We sent `device` a DM sync ask: it may answer with up to `n` more pages.
+    pub(crate) fn grant_pages(&mut self, device: &str, n: u32, now: Instant) {
+        let c = self.pages.get_or_insert_with(key(device, ""), PageCredit::default);
+        if c.granted_at.is_none_or(|at| now.saturating_duration_since(at) >= DM_PAGE_ASK_TTL) {
+            c.credits = 0;
+        }
+        c.credits = c.credits.saturating_add(n).min(DM_PAGE_CREDITS_MAX);
+        c.granted_at = Some(now);
+    }
+
+    /// Whether a `DmSyncBatch` from `device` may land (and spends its credit): only an
+    /// answer to an ask of ours, at most [`DM_PAGES_PER_WINDOW`] a window. A device we
+    /// never asked writes nothing here.
+    pub(crate) fn admit_page(&mut self, device: &str, now: Instant) -> bool {
+        let Some(c) = self.pages.get_mut(&key(device, "")) else { return false };
+        if c.granted_at.is_none_or(|at| now.saturating_duration_since(at) >= DM_PAGE_ASK_TTL) {
+            c.credits = 0;
+        }
+        c.admitted.retain(|t| now.saturating_duration_since(*t) < DM_PAGE_WINDOW);
+        if c.credits == 0 || c.admitted.len() >= DM_PAGES_PER_WINDOW {
+            return false;
+        }
+        c.credits -= 1;
+        c.admitted.push(now);
         true
     }
 
@@ -701,6 +763,11 @@ impl DmChangeAsks {
     /// Drop what expired (the swarm's periodic tick).
     pub(crate) fn prune(&mut self, now: Instant) {
         self.budget.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW));
+        self.per_device.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW));
+        self.pages.retain(|_, c| {
+            c.granted_at.is_some_and(|at| now.saturating_duration_since(at) < DM_PAGE_ASK_TTL)
+                || c.admitted.iter().any(|t| now.saturating_duration_since(*t) < DM_PAGE_WINDOW)
+        });
         self.answers.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
         self.asks.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
         self.sent.retain(|_, r| now.saturating_duration_since(r.at) < DM_SENT_TTL);

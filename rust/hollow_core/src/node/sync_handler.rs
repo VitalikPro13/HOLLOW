@@ -1581,13 +1581,26 @@ pub(crate) fn build_channel_sync_batch(
     let mut change_pick: Option<(Compared, Vec<GapDay>)> = None;
     if let Some(theirs) = shape.changes.as_ref().filter(|_| echoes && !shape.changes_refused) {
         // Only where we vouch for everything the asker digests, only from keys already
-        // computed (never here: S6), and never past twice the asker's scan cap.
-        let vouches = held_now.is_none_or(|h| shape.from_row.is_some_and(|r| h <= r));
+        // computed (never here: S6), and never past twice the asker's scan cap. A digest
+        // also covering the asker's kept rows below its `from_row` is compared from there
+        // only by a holder from there, or one only its server's retention bounds.
+        let kept = theirs.rows_from.filter(|k| shape.from_row.is_some_and(|r| *k < r));
+        let (vouches, digest_from, rows_from) = match kept {
+            Some(k) => (
+                held_now.is_none_or(|h| h <= k) || store.keeps_all_but_retention_from(sid, cid, k, super::types::now_ms()),
+                Some(k),
+                k,
+            ),
+            None => (
+                held_now.is_none_or(|h| shape.from_row.is_some_and(|r| h <= r)),
+                shape.from_row,
+                shape.from_row.unwrap_or(i64::MIN).max(held_now.unwrap_or(i64::MIN)),
+            ),
+        };
         if crate::storage::messages::gap_span_ok(theirs) && vouches && store.change_keys_ready(sid, cid) {
             use crate::storage::messages::{differing_change_days, CHANGE_PAGE_ROWS, CHANGE_SCAN_MAX};
-            if let Some(ours) = store.channel_change_digest(sid, cid, shape.from_row, theirs.from, theirs.until, 2 * CHANGE_SCAN_MAX)? {
+            if let Some(ours) = store.channel_change_digest(sid, cid, digest_from, theirs.from, theirs.until, 2 * CHANGE_SCAN_MAX)? {
                 let days = differing_change_days(&ours, theirs);
-                let rows_from = shape.from_row.unwrap_or(i64::MIN).max(held_now.unwrap_or(i64::MIN));
                 let page = store.channel_change_rows(sid, cid, &days, (theirs.from, theirs.until), rows_from, shape.changes_after.as_ref(), CHANGE_PAGE_ROWS)?;
                 let fallback = shape.changes_after.clone().unwrap_or(RowCursor { ts: theirs.from, mid: String::new() });
                 let echo_days = ours.days.iter().filter(|d| days.contains(&d.d)).copied().collect();
@@ -1642,6 +1655,32 @@ pub(crate) fn build_channel_sync_batch(
         gap_seen,
         changes_seen,
     }, count))
+}
+
+/// [`build_channel_sync_batch`] on a blocking thread: the page and its compares are store
+/// scans (up to twice `CHANGE_SCAN_MAX` keyed rows) the event loop never runs. `None`
+/// when the store does not open or the ask is refused.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_channel_sync_batch_off_loop(
+    db_path: &str,
+    db_passphrase: &str,
+    sid: String,
+    cid: String,
+    since_timestamp: i64,
+    sender_timestamps: HashMap<String, i64>,
+    gap: Option<GapDigest>,
+    partial_ok: bool,
+    until: Option<i64>,
+    shape: PageShape,
+) -> Option<(MessageEnvelope, usize)> {
+    let (path, pass) = (db_path.to_string(), db_passphrase.to_string());
+    tokio::task::spawn_blocking(move || {
+        let store = crate::storage::MessageStore::lease(&path, &pass).ok()?;
+        build_channel_sync_batch(&store, &sid, &cid, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, shape).ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The rows one compare (gap or change) selected for a page, in (timestamp, id) order,
@@ -4977,6 +5016,12 @@ pub(crate) enum Via<'a> {
     Paced(&'a mut super::frame_budget::FrameBudget, &'a str),
 }
 
+impl Via<'_> {
+    pub(crate) fn is_paced(&self) -> bool {
+        matches!(self, Via::Paced(..))
+    }
+}
+
 pub(crate) fn send_via(ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>, via: &mut Via, device: &str, msg: &HavenMessage) {
     match via {
         Via::Carry => super::olm_lane::carry(ws_cmd_tx, device, None, msg, super::olm_lane::NoSession::Queue),
@@ -5016,7 +5061,9 @@ pub(crate) fn catch_up_wanted(store: &crate::storage::MessageStore, asks: &super
 }
 
 /// Ask `device` for what we miss in a channel since our watermarks, recorded in the
-/// asked-set first: an ask whose answer we could not judge never goes out.
+/// asked-set first: an ask whose answer we could not judge never goes out. An ask with
+/// a change compare goes once its digest is built off the event loop
+/// ([`change_digests_step`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_catch_up(
     asks: &mut super::channel_asks::ChannelAsks,
@@ -5028,7 +5075,7 @@ pub(crate) fn send_catch_up(
     device: &str,
     slot: super::channel_asks::Slot,
 ) -> bool {
-    use super::channel_asks::{Shape, Slot};
+    use super::channel_asks::{DeferredAsk, Shape, Slot};
     if !catch_up_wanted(store, asks, server_id, channel_id) {
         if slot == Slot::Catch {
             asks.drop_catch(server_id, channel_id);
@@ -5036,10 +5083,10 @@ pub(crate) fn send_catch_up(
         return false;
     }
     let now = std::time::Instant::now();
-    let mut request = channel_sync_request(store, server_id, channel_id, true);
-    let HavenMessage::ChannelSyncRequest { from_row, gap, changes, .. } = &mut request else { return false };
+    let request = channel_sync_request(store, server_id, channel_id, true);
+    let HavenMessage::ChannelSyncRequest { from_row, .. } = &request else { return false };
     let from_row = *from_row;
-    let check = attach_changes(asks, store, server_id, channel_id, device, from_row, gap.as_ref(), changes, false, now);
+    let spec = change_spec(asks, store, server_id, channel_id, from_row);
     let shape = Shape::Asc { after: None, from_row, walk: false };
     let Some(nonce) = asks.record(server_id, channel_id, device, slot, shape, None, now) else {
         if slot == Slot::Catch {
@@ -5048,11 +5095,17 @@ pub(crate) fn send_catch_up(
         return false;
     };
     asks.compare.begin_chain(device, server_id, channel_id);
-    if let Some(check) = check {
-        asks.set_check(nonce, check);
-    }
     hollow_log!("[HOLLOW-SYNC] Asking {device} to catch up channel {channel_id} in {server_id}");
-    send_via(ws_cmd_tx, via, device, &with_ask(request, nonce));
+    let mut request = with_ask(request, nonce);
+    if let Some(spec) = spec {
+        let deferred = DeferredAsk { nonce, device: device.to_string(), request, spec, change_cursor: None, cont: false, paced: via.is_paced() };
+        match asks.compare.defer(deferred) {
+            Ok(()) => return true,
+            // Too many waiting: this one goes without a compare.
+            Err(back) => request = back.request,
+        }
+    }
+    send_via(ws_cmd_tx, via, device, &request);
     true
 }
 
@@ -5189,11 +5242,63 @@ pub(crate) fn keep_prune_step(
     });
 }
 
-/// Put our change digest of `sid/cid` on an ask to `device` (HOL-SEC-245), with every
-/// day it settled with us sent as its own entry; what the ask compares, for its page.
-/// None while our keys are not ready (the refresher takes the channel first; never an
+/// What our change compare of `sid/cid` covers (HOL-SEC-245), read on the event loop:
+/// `None` while our keys are not ready (the refresher takes the channel first; never an
 /// inline refresh), and never from a cleared device (AR-39: a digest of what it holds
 /// would tell where the clear lies).
+pub(crate) fn change_spec(
+    asks: &mut super::channel_asks::ChannelAsks,
+    store: &crate::storage::MessageStore,
+    sid: &str,
+    cid: &str,
+    from_row: Option<i64>,
+) -> Option<super::channel_asks::ChangeSpec> {
+    // A cleared device sends none (AR-39) unless its window binds above the clear.
+    if store.channel_floor(sid, cid).is_some() && !store.window_binds(sid, cid) {
+        return None;
+    }
+    if !store.change_keys_ready(sid, cid) {
+        asks.compare.want_keys(sid, cid);
+        return None;
+    }
+    let kept = store.kept_rows_from(sid, cid, from_row);
+    Some(super::channel_asks::ChangeSpec { rows: kept.or(from_row), kept })
+}
+
+/// Our change digest for `spec`: a scan of up to `CHANGE_SCAN_MAX` keyed rows (twice past
+/// the cap), so only ever on a blocking thread. It names the kept rows it covers below
+/// the ask's `from_row`.
+pub(crate) fn change_digest_of(store: &crate::storage::MessageStore, sid: &str, cid: &str, spec: &super::channel_asks::ChangeSpec) -> Option<GapDigest> {
+    let mut digest = store.channel_change_ask(sid, cid, spec.rows, super::types::now_ms()).ok().flatten()?;
+    digest.rows_from = spec.kept;
+    Some(digest)
+}
+
+/// Put `digest` on an ask to `device`, with every day it settled with us sent as its own
+/// entry; what the ask compares, for its page.
+#[allow(clippy::too_many_arguments)]
+fn finish_changes(
+    asks: &mut super::channel_asks::ChannelAsks,
+    sid: &str,
+    cid: &str,
+    device: &str,
+    from_row: Option<i64>,
+    gap: Option<&GapDigest>,
+    digest: GapDigest,
+    changes: &mut Option<Box<GapDigest>>,
+    cont: bool,
+    now: std::time::Instant,
+) -> super::channel_asks::CheckAsk {
+    let gap_ok = gap.is_some_and(crate::storage::messages::gap_span_ok);
+    let rows_from = gap.map_or(i64::MIN, |g| g.from).max(digest.from).max(from_row.unwrap_or(i64::MIN));
+    let mut sent = digest.clone();
+    asks.compare.apply_settled(device, sid, cid, &mut sent, now);
+    *changes = Some(Box::new(sent));
+    super::channel_asks::CheckAsk { rows_from, gap_ok, changes: digest, cont }
+}
+
+/// TEST-ONLY: [`change_spec`], the digest and [`finish_changes`] inline, as one call.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attach_changes(
     asks: &mut super::channel_asks::ChannelAsks,
@@ -5207,26 +5312,89 @@ pub(crate) fn attach_changes(
     cont: bool,
     now: std::time::Instant,
 ) -> Option<super::channel_asks::CheckAsk> {
-    // A cleared device sends none (AR-39) unless its window binds above the clear.
-    if store.channel_floor(sid, cid).is_some() && !store.window_binds(sid, cid) {
-        return None;
+    let spec = change_spec(asks, store, sid, cid, from_row)?;
+    let digest = change_digest_of(store, sid, cid, &spec)?;
+    Some(finish_changes(asks, sid, cid, device, from_row, gap, digest, changes, cont, now))
+}
+
+/// The deferred asks' digests, built on a blocking thread.
+pub(crate) type DigestsDone = Vec<(super::channel_asks::DeferredAsk, Option<GapDigest>)>;
+
+/// The change digests our asks wait for (HOL-SEC-245), never built on the event loop:
+/// sends the asks a finished job built, then hands the next batch to a blocking thread
+/// (one at a time). Called at every turn of the event loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn change_digests_step(
+    asks: &mut super::channel_asks::ChannelAsks,
+    done_rx: &mut tokio::sync::mpsc::UnboundedReceiver<DigestsDone>,
+    done_tx: &tokio::sync::mpsc::UnboundedSender<DigestsDone>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    budget: &mut super::frame_budget::FrameBudget,
+    own_device: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    while let Ok(done) = done_rx.try_recv() {
+        asks.compare.digests_done();
+        finish_change_digests(asks, done, ws_cmd_tx, budget, own_device);
     }
-    if !store.change_keys_ready(sid, cid) {
-        asks.compare.want_keys(sid, cid);
-        return None;
+    let now = std::time::Instant::now();
+    let Some(batch) = asks.compare.take_deferred(now) else { return };
+    let (path, pass, tx) = (db_path.to_string(), db_passphrase.to_string(), done_tx.clone());
+    tokio::task::spawn_blocking(move || {
+        let store = crate::storage::MessageStore::lease(&path, &pass).ok();
+        let done: DigestsDone = batch
+            .into_iter()
+            .map(|d| {
+                let digest = store.as_ref().and_then(|store| {
+                    let HavenMessage::ChannelSyncRequest { server_id, channel_id, .. } = &d.request else { return None };
+                    change_digest_of(store, server_id, channel_id, &d.spec)
+                });
+                (d, digest)
+            })
+            .collect();
+        let _ = tx.send(done);
+    });
+}
+
+/// Each deferred ask with its digest put on: recorded check, then sent the way it was
+/// asked. One whose record is gone (swept, the channel left) is not sent.
+pub(crate) fn finish_change_digests(
+    asks: &mut super::channel_asks::ChannelAsks,
+    done: DigestsDone,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    budget: &mut super::frame_budget::FrameBudget,
+    own_device: &str,
+) {
+    let now = std::time::Instant::now();
+    for (mut d, digest) in done {
+        if !asks.is_asked(d.nonce) {
+            continue;
+        }
+        let HavenMessage::ChannelSyncRequest { server_id, channel_id, from_row, gap, changes, changes_after, gap_after, .. } = &mut d.request else { continue };
+        if let Some(digest) = digest {
+            let check = finish_changes(asks, server_id, channel_id, &d.device, *from_row, gap.as_ref(), digest, changes, d.cont, now);
+            asks.set_check(d.nonce, check);
+            if d.cont {
+                *changes_after = d.change_cursor.take().map(Box::new);
+            }
+        }
+        // A continuation with no compare left to continue is not sent.
+        if d.cont && gap_after.is_none() && changes_after.is_none() {
+            continue;
+        }
+        if d.paced {
+            super::frame_budget::pace_carried(budget, ws_cmd_tx, own_device, &d.device, &d.request);
+        } else {
+            super::olm_lane::carry(ws_cmd_tx, &d.device, None, &d.request, super::olm_lane::NoSession::Queue);
+        }
     }
-    let digest = store.channel_change_ask(sid, cid, from_row, super::types::now_ms()).ok().flatten()?;
-    let gap_ok = gap.is_some_and(crate::storage::messages::gap_span_ok);
-    let rows_from = gap.map_or(i64::MIN, |g| g.from).max(digest.from).max(from_row.unwrap_or(i64::MIN));
-    let mut sent = digest.clone();
-    asks.compare.apply_settled(device, sid, cid, &mut sent, now);
-    *changes = Some(Box::new(sent));
-    Some(super::channel_asks::CheckAsk { rows_from, gap_ok, changes: digest, cont })
 }
 
 /// The next continuation of `device`'s compares of `sid/cid`, when its pages said they
 /// continue: fresh digests from the parked cursors, no tail rows. Recorded in the
-/// asked-set like any ask; at most `CHAIN_MAX` per catch-up.
+/// asked-set like any ask; at most `CHAIN_MAX` per catch-up. One continuing a change
+/// compare is deferred until its digest is built (`None` here; it goes carried).
 fn continuation_ask(
     asks: &mut super::channel_asks::ChannelAsks,
     store: &crate::storage::MessageStore,
@@ -5236,35 +5404,40 @@ fn continuation_ask(
     chain: &super::channel_asks::Asked,
     now: std::time::Instant,
 ) -> Option<HavenMessage> {
-    use super::channel_asks::{Shape, Slot};
+    use super::channel_asks::{DeferredAsk, Shape, Slot};
     let (gap_cursor, change_cursor) = asks.compare.take_parked(device, sid, cid)?;
     let mut request = channel_sync_request(store, sid, cid, gap_cursor.is_some());
-    let HavenMessage::ChannelSyncRequest { from_row, gap, changes, gap_after, changes_after, .. } = &mut request else { return None };
+    let HavenMessage::ChannelSyncRequest { from_row, gap, gap_after, .. } = &mut request else { return None };
     let from_row = *from_row;
-    let check = if change_cursor.is_some() {
-        attach_changes(asks, store, sid, cid, device, from_row, gap.as_ref(), changes, true, now)
-    } else {
-        None
-    };
-    if gap.is_none() && changes.is_none() {
+    let spec = if change_cursor.is_some() { change_spec(asks, store, sid, cid, from_row) } else { None };
+    if gap.is_none() && spec.is_none() {
         return None;
     }
     *gap_after = gap_cursor.filter(|_| gap.is_some()).map(Box::new);
-    *changes_after = change_cursor.filter(|_| changes.is_some()).map(Box::new);
-    if gap_after.is_none() && changes_after.is_none() {
+    let change_cursor = change_cursor.filter(|_| spec.is_some());
+    if gap_after.is_none() && change_cursor.is_none() {
         return None;
     }
     let nonce = asks.record(sid, cid, device, Slot::Catch, Shape::Asc { after: None, from_row, walk: false }, Some(chain), now)?;
     // Recorded with or without a change compare: its echoes still settle and park.
-    let check = check.unwrap_or(super::channel_asks::CheckAsk {
+    asks.set_check(nonce, super::channel_asks::CheckAsk {
         rows_from: i64::MAX,
         gap_ok: false,
         changes: GapDigest::default(),
         cont: true,
     });
-    asks.set_check(nonce, check);
     hollow_log!("[HOLLOW-SYNC] Asking {device} to continue its compare of {cid} in {sid}");
-    Some(with_ask(request, nonce))
+    let request = with_ask(request, nonce);
+    let Some(spec) = spec else { return Some(request) };
+    let deferred = DeferredAsk { nonce, device: device.to_string(), request, spec, change_cursor, cont: true, paced: false };
+    match asks.compare.defer(deferred) {
+        Ok(()) => None,
+        Err(back) => {
+            // Too many waiting: the gap part goes alone, or nothing.
+            let request = back.request;
+            matches!(&request, HavenMessage::ChannelSyncRequest { gap_after: Some(_), .. }).then_some(request)
+        }
+    }
 }
 
 /// Ask `device` for a descending page of a channel below `below` (none = the newest).
@@ -5657,16 +5830,32 @@ pub(crate) fn bound_guest_page(items: &mut Vec<SyncMessageItem>) -> Option<bool>
 }
 
 /// Whether every served item lies where its ask asked: past an ascending keyset cursor
-/// and its `from_row`, strictly below a descending cursor, and every keyed item names an
-/// id. A page reaching outside its ask lands nothing.
-fn page_fits_ask(shape: &super::channel_asks::Shape, items: &[SyncMessageItem]) -> bool {
+/// and its `from_row` (down to `kept_from` when its change compare covers kept rows below
+/// it), strictly below a descending cursor, and every keyed item names an id. A page
+/// reaching outside its ask lands nothing.
+/// A change compare over our kept rows (below the ask's `from_row`, down to `kept_from`)
+/// lands only changes to rows we hold there: any other row it names is dropped unseen.
+pub(crate) fn drop_unheld_kept(
+    store: &crate::storage::MessageStore,
+    sid: &str,
+    cid: &str,
+    shape: &super::channel_asks::Shape,
+    kept_from: Option<i64>,
+    items: &mut Vec<SyncMessageItem>,
+) {
+    if let (Some(k), super::channel_asks::Shape::Asc { from_row: Some(r), .. }) = (kept_from, shape) {
+        items.retain(|m| m.ts >= *r || m.ts < k || store.channel_holds_message(sid, cid, m.mid.as_deref()));
+    }
+}
+
+pub(crate) fn page_fits_ask(shape: &super::channel_asks::Shape, items: &[SyncMessageItem], kept_from: Option<i64>) -> bool {
     use super::channel_asks::Shape;
     fn keyed(m: &SyncMessageItem) -> Option<(i64, &str)> {
         m.mid.as_deref().map(|mid| (m.ts, mid))
     }
     match shape {
         Shape::Asc { after, from_row, .. } => items.iter().all(|m| {
-            from_row.is_none_or(|r| m.ts >= r)
+            from_row.is_none_or(|r| m.ts >= kept_from.map_or(r, |k| k.min(r)))
                 && after.as_ref().is_none_or(|(ts, mid)| keyed(m).is_some_and(|k| k > (*ts, mid.as_str())))
         }),
         Shape::Desc { below, .. } => items
@@ -5791,7 +5980,9 @@ pub(crate) fn receive_channel_page(
         // 0.14-interop (L1): an old app ignores from_row and the keyset cursor.
         super::legacy_014::trim_to_ask(&taken.asked.shape, &mut page.messages);
     }
-    let fits = page_fits_ask(&taken.asked.shape, &page.messages)
+    let kept_from = taken.asked.check.as_ref().and_then(|c| c.changes.rows_from);
+    drop_unheld_kept(store, sid, cid, &taken.asked.shape, kept_from, &mut page.messages);
+    let fits = page_fits_ask(&taken.asked.shape, &page.messages, kept_from)
         && !matches!(&taken.asked.shape, Shape::Desc { held_oldest: Some(o), kind: super::channel_asks::DescKind::Tail, .. }
             if page.messages.iter().map(|m| m.ts).max().is_some_and(|newest| newest < *o));
     let fits = fits && page.messages.len() <= PAGE_ITEMS_MAX;
@@ -7040,7 +7231,7 @@ mod tests {
         let first = HashMap::from([("a".to_string(), 1), ("b".to_string(), 2)]);
         let same = HashMap::from([("b".to_string(), 2), ("a".to_string(), 1)]);
         let next = HashMap::from([("a".to_string(), 5), ("b".to_string(), 5)]);
-        let gap = GapDigest { from: 1, until: 2, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: 1, until: 2, days: Vec::new() };
         assert_eq!(channel_sync_ask_key(0, &first, None, None, &PageShape::default()), channel_sync_ask_key(0, &same, None, None, &PageShape::default()));
         assert_ne!(channel_sync_ask_key(0, &first, None, None, &PageShape::default()), channel_sync_ask_key(0, &next, None, None, &PageShape::default()));
         assert_ne!(channel_sync_ask_key(0, &first, None, None, &PageShape::default()), channel_sync_ask_key(0, &first, Some(&gap), None, &PageShape::default()));
@@ -7825,7 +8016,7 @@ mod t1 {
     fn ask_key_hashes_the_effective_shape() {
         let marks = HashMap::from([("a".to_string(), 1)]);
         let other = HashMap::from([("b".to_string(), 9)]);
-        let gap = GapDigest { from: 1, until: 2, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: 1, until: 2, days: Vec::new() };
         let key = |since: i64, m: &HashMap<String, i64>, g: Option<&GapDigest>, until: Option<i64>, shape: PageShape| channel_sync_ask_key(since, m, g, until, &shape);
         let cur = |mid: &str| PageShape { until_mid: Some(mid.to_string()), ..desc(Some(100)) };
         let asc = PageShape::default();
@@ -8747,18 +8938,18 @@ mod t2 {
     fn page_fits_ask_per_shape() {
         let asc = |after: Option<(i64, &str)>, from_row: Option<i64>| Shape::Asc { after: after.map(|(t, m)| (t, m.to_string())), from_row, walk: false };
         let desc = |below: Option<(i64, &str)>| Shape::Desc { below: below.map(|(t, m)| (t, m.to_string())), kind: DescKind::Fill, contiguous: true, held_nothing: false, held_oldest: None, limit: 100 };
-        assert!(page_fits_ask(&asc(None, None), &[item(1, "a")]));
-        assert!(page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "c"), item(6, "a")]));
-        assert!(!page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "b")]), "the cursor row itself");
-        assert!(!page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "a")]), "below the cursor in its millisecond");
-        assert!(!page_fits_ask(&asc(None, Some(10)), &[item(9, "z")]), "below from_row");
+        assert!(page_fits_ask(&asc(None, None), &[item(1, "a")], None));
+        assert!(page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "c"), item(6, "a")], None));
+        assert!(!page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "b")], None), "the cursor row itself");
+        assert!(!page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "a")], None), "below the cursor in its millisecond");
+        assert!(!page_fits_ask(&asc(None, Some(10)), &[item(9, "z")], None), "below from_row");
         let mut unkeyed = item(6, "a");
         unkeyed.mid = None;
-        assert!(!page_fits_ask(&asc(Some((5, "b")), None), std::slice::from_ref(&unkeyed)), "an id-less row past a keyset cursor");
-        assert!(page_fits_ask(&desc(Some((5, "b"))), &[item(5, "a"), item(4, "z")]));
-        assert!(!page_fits_ask(&desc(Some((5, "b"))), &[item(5, "b")]), "the descending cursor row");
-        assert!(!page_fits_ask(&desc(Some((5, "b"))), &[item(6, "a")]), "above the descending cursor");
-        assert!(!page_fits_ask(&desc(None), &[unkeyed]), "an id-less row on a descending page");
+        assert!(!page_fits_ask(&asc(Some((5, "b")), None), std::slice::from_ref(&unkeyed), None), "an id-less row past a keyset cursor");
+        assert!(page_fits_ask(&desc(Some((5, "b"))), &[item(5, "a"), item(4, "z")], None));
+        assert!(!page_fits_ask(&desc(Some((5, "b"))), &[item(5, "b")], None), "the descending cursor row");
+        assert!(!page_fits_ask(&desc(Some((5, "b"))), &[item(6, "a")], None), "above the descending cursor");
+        assert!(!page_fits_ask(&desc(None), &[unkeyed], None), "an id-less row on a descending page");
     }
 
     /// Q1: 0.14.x reads every 0.15 ask and page (it ignores fields it does not know), and
@@ -9058,6 +9249,8 @@ mod t2 {
             while let Ok(crate::node::ws_client::WsCommand::Carry { device, .. }) = rx.try_recv() {
                 to.push(device);
             }
+            // An ask waiting for its change digest goes to the device it names.
+            to.extend(asks.compare.take_deferred_devices_for_test());
             to
         };
         assert!(send(&mut asks, &room, &member).is_empty(), "another identity's device was asked as our welcomer");

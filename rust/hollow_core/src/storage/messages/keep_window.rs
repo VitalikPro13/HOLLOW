@@ -30,8 +30,12 @@ pub(crate) const KEEP_GRACE_MS: i64 = DAY_MS;
 /// process run: a clock near real time even when ours jumped ahead.
 static PEER_NOW: AtomicI64 = AtomicI64::new(i64::MIN);
 
+/// Only a row dated within what an honest sender can stamp counts: one member's
+/// future-dated post would otherwise keep [`clock_trusted`] true for the whole run.
 pub(super) fn saw_peer_row(ts: i64) {
-    PEER_NOW.fetch_max(ts, Ordering::Relaxed);
+    if ts <= crate::node::frame_auth::stored_stamp_limit(crate::node::frame_auth::now_ms()) {
+        PEER_NOW.fetch_max(ts, Ordering::Relaxed);
+    }
 }
 
 pub(crate) fn peer_now() -> i64 {
@@ -208,6 +212,28 @@ impl MessageStore {
     /// name only rows from there on, whatever a clear counted.
     pub fn window_binds(&self, server_id: &str, channel_id: &str) -> bool {
         matches!(self.held_arm(server_id, channel_id), Ok(Some((_, HeldArm::Keep))))
+    }
+
+    /// Where a catch-up's change compare starts when this device holds rows below the ask's
+    /// `from_row` while what it keeps binds (rows a server's retention keeps since first
+    /// sight, late copies a prune has yet to take): the oldest such row. `None` with a
+    /// clear (AR-39) or nothing held below.
+    pub(crate) fn kept_rows_from(&self, server_id: &str, channel_id: &str, from_row: Option<i64>) -> Option<i64> {
+        let r = from_row?;
+        if self.channel_floor(server_id, channel_id).is_some() || !self.window_binds(server_id, channel_id) {
+            return None;
+        }
+        self.channel_oldest_row(server_id, channel_id, i64::MIN).map(|(ts, _)| ts).filter(|ts| *ts < r)
+    }
+
+    /// Whether this device answers a change compare over rows from `k` although what it
+    /// keeps binds above it: nothing but its server's retention bounds it there (no clear,
+    /// no hole, no window refusing at or past `k`), so it holds every row from `k` it ever
+    /// held that the same retention, applied alike on every member, did not prune.
+    pub(crate) fn keeps_all_but_retention_from(&self, server_id: &str, channel_id: &str, k: i64, now: i64) -> bool {
+        self.try_channel_floor(server_id, channel_id).is_ok_and(|f| f.is_none())
+            && self.channel_hole(server_id, channel_id).is_none()
+            && self.history_window_days().is_none_or(|d| window_bound(now, d).saturating_sub(KEEP_GRACE_MS) <= k)
     }
 
     /// Whether a row at `ts` falls below what the channel keeps; a refusal raises the mark

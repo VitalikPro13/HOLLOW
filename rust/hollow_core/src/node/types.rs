@@ -5844,6 +5844,11 @@ pub(crate) struct GapDigest {
     pub from: i64,
     pub until: i64,
     pub days: Vec<GapDay>,
+    /// A channel CHANGE digest only: it covers held rows from here, below the ask's
+    /// `from_row` (rows a server's retention keeps since first sight), so a missed change
+    /// to them heals too. Absent = from `from_row`; a gap or DM digest never sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_from: Option<i64>,
 }
 
 /// A position in (timestamp, message id) order: "strictly after" it. `mid` "" sorts

@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use super::crypto_handler::{self, check_backfill_signature, BackfillSig, PkCache};
-use super::dm_change_asks::{Book, BookAt, DmChangeAsks, DmSent, Due, Heard, ParkedAnswer, ParkedAsk, Part, DM_SIBLING_COMPARE_MAX};
+use super::dm_change_asks::{Book, BookAt, DmChangeAsks, DmSent, Due, Heard, ParkedAnswer, ParkedAsk, Part, DM_PAGES_PER_ASK, DM_SIBLING_COMPARE_MAX};
 use super::types::*;
 use super::{file_handler, message_ops};
 use crate::storage::messages::{StampLimit, StoredMessage, CHANGE_PAGE_ROWS, CHANGE_SCAN_MAX, DM_GAP_PAGE_ROWS};
@@ -71,12 +71,14 @@ fn read_our_changes(store: &MessageStore, convo: &str) -> OurChanges {
 pub(crate) fn dm_sync_request(store: &MessageStore, asks: &mut impl Book, device: &str, convo: &str, multi_device: bool, now: Instant) -> HavenMessage {
     let (since, gap) = store.dm_sync_anchor(convo, multi_device);
     if !store.dm_has_keyed_row(convo) {
+        asks.with(|asks| asks.grant_pages(device, DM_PAGES_PER_ASK, now));
         return HavenMessage::DmSyncRequest {
             since_timestamp: since, both_directions: multi_device, gap, changes: None, changes_after: None, gap_after: None, ask: None,
         };
     }
     let ours = read_our_changes(store, convo);
     asks.with(|asks| {
+        asks.grant_pages(device, DM_PAGES_PER_ASK, now);
         let nonce = asks.next_nonce();
         let mut rec = DmSent::new(nonce, false, multi_device, now);
         let gap_sent = gap.clone().map(|mut sent| {
@@ -239,6 +241,9 @@ pub(crate) fn ready_asks(store: &MessageStore, asks: &mut impl Book, now: Instan
             rec.changes_after = None;
             rec.echoed.1 = false;
             asks.record(&device, &convo, rec);
+            if !p.sibling {
+                asks.grant_pages(&device, DM_PAGES_PER_ASK, now);
+            }
             built.push((device, convo, p, sent, nonce));
         }
         built
@@ -275,6 +280,9 @@ pub(crate) fn due_continuations(store: &MessageStore, asks: &mut impl Book, now:
         due.into_iter()
             .map(|d| {
                 let nonce = asks.next_nonce();
+                if !d.sibling {
+                    asks.grant_pages(&d.device, DM_PAGES_PER_ASK, now);
+                }
                 for c in &d.convos {
                     let mut rec = DmSent::new(nonce, d.sibling, d.both, now);
                     rec.sent_gap = c.gap.as_ref().map(|(g, _)| g.clone());
@@ -845,6 +853,12 @@ pub(crate) async fn receive_friend_batch(
         hollow_log!("[HOLLOW-SECURITY] Refused a DM page of {} items from {peer_str}", messages.len());
         return;
     }
+    // HOL-SEC-259: only an answer to an ask of ours lands, and at most a window's worth,
+    // before any verify.
+    if !super::dm_change_asks::with(db_path, |asks| asks.admit_page(peer_str, Instant::now())) {
+        hollow_log!("[HOLLOW-SECURITY] Refused a DM page from {peer_str}: it answers no ask of ours, or past its budget");
+        return;
+    }
     let cut = cap_dm_page_changes(&mut messages);
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
     // `mine` is RESPONDER-relative: a friend's is the opposite of ours, a sibling's the same.
@@ -862,6 +876,7 @@ pub(crate) async fn receive_friend_batch(
         match super::sync_handler::dm_next_page_since(&messages, multi_device) {
             Some(since) if !super::sync_handler::dm_page_asked(channel_sync_sent, peer_str, &convo, since) => {
                 hollow_log!("[HOLLOW-SYNC] Requesting next DM page from {peer_str} since {since} (both_directions={multi_device})");
+                super::dm_change_asks::with(db_path, |asks| asks.grant_pages(peer_str, 1, Instant::now()));
                 super::olm_lane::carry(ws_cmd_tx, peer_str, None, &dm_next_page_request(since, multi_device), super::olm_lane::NoSession::Queue);
             }
             Some(_) => {}
