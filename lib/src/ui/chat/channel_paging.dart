@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:flutter/widgets.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
+import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
 /// The freeze length (a prefix of the raw oldest-first list) that still ends at the
@@ -44,7 +45,11 @@ class ChannelPager {
     required this.scroll,
     required this.positions,
     required this.alive,
+    this.peek,
   });
+
+  /// A windowed device's peek past the rows it keeps (T5); `null` for none.
+  final PeekHooks? peek;
 
   final String serverId;
   final String channelId;
@@ -83,8 +88,14 @@ class ChannelPager {
       if (p.index > maxRev) maxRev = p.index;
     }
     final w = window();
-    if (!w.olderDone && maxRev >= shown.length - 1 - nearRows) {
+    final top = maxRev >= shown.length - 1 - nearRows;
+    final p = peek;
+    if (p != null && p.detached() && minRev <= nearRows) {
+      p.newer();
+    } else if (!w.olderDone && top && raw().isNotEmpty) {
       _older();
+    } else if (p != null && top) {
+      p.older();
     } else if (w.detached && minRev <= nearRows) {
       _newer();
     }
@@ -143,6 +154,59 @@ class ChannelPager {
 
   void _trim() {
     if (_busy || _scrolling || !alive()) return;
+    _trimSaved();
+    _trimPeek();
+  }
+
+  /// The peek cache's slide (T5): about [ChannelChatNotifier.softCap] rows and at most
+  /// [ChannelPeekNotifier.softBytes] around the peeked rows on screen, more than
+  /// [nearRows] shown rows each side; the end farther from the reader goes.
+  void _trimPeek() {
+    final p = peek;
+    if (p == null) return;
+    final rows = p.rows();
+    int bytes(int from, int to) {
+      var sum = 0;
+      for (var i = from; i < to; i++) {
+        sum += ChannelPeekNotifier.bytesOf(rows[i]);
+      }
+      return sum;
+    }
+    if (rows.length <= ChannelChatNotifier.softCap && bytes(0, rows.length) <= ChannelPeekNotifier.softBytes) return;
+    final anchor = _anchor();
+    if (anchor == null) return;
+    final at = <String, int>{
+      for (var i = 0; i < rows.length; i++)
+        if (rows[i].messageId != null) rows[i].messageId!: i,
+    };
+    var lo = rows.length, hi = -1;
+    for (final pos in positions.itemPositions.value) {
+      final i = shown.length - 1 - pos.index;
+      if (i < 0 || i >= shown.length) continue;
+      final j = at[shown[i].messageId];
+      if (j == null) continue;
+      if (j < lo) lo = j;
+      if (j > hi) hi = j;
+    }
+    // Reading the rows kept below: the peeked rows next to them stay.
+    if (hi < 0) lo = hi = rows.length - 1;
+    var (start, end) = trimRange(rows, shown, lo, hi);
+    while (bytes(start, end) > ChannelPeekNotifier.softBytes) {
+      final above = lo - start, below = end - 1 - hi;
+      if (above > nearRows && above >= below) {
+        start++;
+      } else if (below > nearRows) {
+        end--;
+      } else {
+        break;
+      }
+    }
+    if (start == 0 && end == rows.length) return;
+    p.trim(start, end);
+    _restore(anchor);
+  }
+
+  void _trimSaved() {
     final rows = raw();
     const cap = ChannelChatNotifier.softCap;
     if (rows.length <= cap) return;
@@ -261,4 +325,22 @@ class ChannelPager {
     if (i < 0) return;
     scroll.jumpTo(index: next.length - 1 - i, alignment: anchor.edge);
   }
+}
+
+/// What a pager needs of a channel's peek (T5).
+class PeekHooks {
+  const PeekHooks({
+    required this.rows,
+    required this.detached,
+    required this.older,
+    required this.newer,
+    required this.trim,
+  });
+
+  /// The peek cache, oldest first.
+  final List<ChannelChatMessage> Function() rows;
+  final bool Function() detached;
+  final void Function() older;
+  final void Function() newer;
+  final void Function(int start, int end) trim;
 }

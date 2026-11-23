@@ -9,9 +9,10 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 import 'showcase.dart';
 part 'network.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `a_node_runs`, `event_forwarding_task`, `flat`, `get_event_rx`, `get_http_runtime`, `get_license_key`, `get_node`, `get_relay_domain`, `get_runtime`, `import_hollowpack_bytes`, `import_verified_pack`, `message_proof_of`, `open_local_store`, `openable_card_url`, `push_channel_meta_in`, `push_profile_in`, `reads_persisted_server_state`, `refuse_oversized_message`, `send_node_command`, `store_profile_media`, `to_ffi_event`
+// These functions are ignored because they are not marked as `pub`: `a_node_runs`, `event_forwarding_task`, `flat`, `forward_off_loop`, `get_event_rx`, `get_http_runtime`, `get_license_key`, `get_node`, `get_relay_domain`, `get_runtime`, `import_hollowpack_bytes`, `import_verified_pack`, `message_proof_of`, `open_local_store`, `openable_card_url`, `peek_page_ffi`, `push_channel_meta_in`, `push_profile_in`, `reads_persisted_server_state`, `refuse_oversized_message`, `send_node_command`, `store_profile_media`, `to_ffi_event`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventFeed`, `NodeState`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+// These functions are ignored (category: IgnoreBecauseNotAllowedOwner): `push`
 
 Future<void> setLicenseKey({String? key}) =>
     RustLib.instance.api.crateApiNetworkSetLicenseKey(key: key);
@@ -1179,6 +1180,38 @@ Future<void> webrtcBroadcastReceived({
   kind: kind,
   shardIndex: shardIndex,
 );
+
+/// Show a channel's rows past this device's history window (T5): Older below the
+/// oldest peeked row Dart holds (none = below what this device keeps), Newer after the
+/// newest. Exactly one `ChannelOlderPage` answers, naming `request`.
+Future<void> peekChannelHistory({
+  required String serverId,
+  required String channelId,
+  required int request,
+  required bool newer,
+  PlatformInt64? fromTs,
+  String? fromMid,
+}) => RustLib.instance.api.crateApiNetworkPeekChannelHistory(
+  serverId: serverId,
+  channelId: channelId,
+  request: request,
+  newer: newer,
+  fromTs: fromTs,
+  fromMid: fromMid,
+);
+
+/// The pane that showed peeked rows of a channel closed: the node forgets its peek.
+Future<void> peekClosed({
+  required String serverId,
+  required String channelId,
+}) => RustLib.instance.api.crateApiNetworkPeekClosed(
+  serverId: serverId,
+  channelId: channelId,
+);
+
+abstract class EventSink {
+  Future<bool> push({required NetworkEvent event});
+}
 
 /// A local human label for a device (Step 8 Devices panel).
 class DeviceLabel {
@@ -2598,6 +2631,23 @@ sealed class NetworkEvent with _$NetworkEvent {
       NetworkEvent_OverlayPortChanged;
   const factory NetworkEvent.overlayStreamsChanged({required int open}) =
       NetworkEvent_OverlayStreamsChanged;
+
+  /// The one answer to `peek_channel_history`: rows another member keeps past this
+  /// device's history window, read-only and in memory only. `request` = the id the
+  /// call named; `next_*` = where the next peek of this direction continues.
+  const factory NetworkEvent.channelOlderPage({
+    required String serverId,
+    required String channelId,
+    required int request,
+    required bool newer,
+    required List<PeekRowFfi> rows,
+    PlatformInt64? nextTs,
+    String? nextMid,
+    required PeekEndFfi end,
+
+    /// For `Busy`: when to ask again.
+    required int retryMs,
+  }) = NetworkEvent_ChannelOlderPage;
 }
 
 /// A piece of imported shop art and who made it.
@@ -2652,6 +2702,128 @@ class OwnedArt {
           artistUrl == other.artistUrl &&
           license == other.license &&
           importedAt == other.importedAt;
+}
+
+/// How a peek ended, for Dart.
+enum PeekEndFfi {
+  more,
+  start,
+  boundCleared,
+  boundRetention,
+  joined,
+  nobody,
+  notKept,
+  unavailable,
+  busy,
+}
+
+/// A peeked row's file card: never its id, content hash or a path, so nothing in the
+/// app can request, fetch or share the file. `named` false = a stub (the rest empty).
+class PeekFileFfi {
+  final bool named;
+  final String name;
+  final String ext;
+  final String mime;
+  final BigInt size;
+  final bool isImage;
+  final int? width;
+  final int? height;
+
+  const PeekFileFfi({
+    required this.named,
+    required this.name,
+    required this.ext,
+    required this.mime,
+    required this.size,
+    required this.isImage,
+    this.width,
+    this.height,
+  });
+
+  @override
+  int get hashCode =>
+      named.hashCode ^
+      name.hashCode ^
+      ext.hashCode ^
+      mime.hashCode ^
+      size.hashCode ^
+      isImage.hashCode ^
+      width.hashCode ^
+      height.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PeekFileFfi &&
+          runtimeType == other.runtimeType &&
+          named == other.named &&
+          name == other.name &&
+          ext == other.ext &&
+          mime == other.mime &&
+          size == other.size &&
+          isImage == other.isImage &&
+          width == other.width &&
+          height == other.height;
+}
+
+/// A row shown from another member's copy, read-only. `sender_id` is the master.
+class PeekRowFfi {
+  final String senderId;
+  final String text;
+  final PlatformInt64 timestamp;
+  final String messageId;
+  final PlatformInt64? orderUs;
+  final PlatformInt64? editedAt;
+  final String? replyTo;
+  final String? albumId;
+  final List<GuestReactionFfi> reactions;
+  final PeekFileFfi? file;
+  final LinkPreviewRef? linkPreview;
+
+  const PeekRowFfi({
+    required this.senderId,
+    required this.text,
+    required this.timestamp,
+    required this.messageId,
+    this.orderUs,
+    this.editedAt,
+    this.replyTo,
+    this.albumId,
+    required this.reactions,
+    this.file,
+    this.linkPreview,
+  });
+
+  @override
+  int get hashCode =>
+      senderId.hashCode ^
+      text.hashCode ^
+      timestamp.hashCode ^
+      messageId.hashCode ^
+      orderUs.hashCode ^
+      editedAt.hashCode ^
+      replyTo.hashCode ^
+      albumId.hashCode ^
+      reactions.hashCode ^
+      file.hashCode ^
+      linkPreview.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PeekRowFfi &&
+          runtimeType == other.runtimeType &&
+          senderId == other.senderId &&
+          text == other.text &&
+          timestamp == other.timestamp &&
+          messageId == other.messageId &&
+          orderUs == other.orderUs &&
+          editedAt == other.editedAt &&
+          replyTo == other.replyTo &&
+          albumId == other.albumId &&
+          reactions == other.reactions &&
+          file == other.file &&
+          linkPreview == other.linkPreview;
 }
 
 /// A frame blob that has been processed and cached locally, ready to be

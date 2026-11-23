@@ -18,6 +18,7 @@ import 'package:hollow/src/core/moderation_format.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/app_shortcuts_provider.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
+import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
 import 'package:hollow/src/core/providers/link_preview_settings_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
@@ -63,6 +64,7 @@ import 'package:hollow/src/core/providers/emote_provider.dart';
 import 'package:hollow/src/ui/animations/hollow_curves.dart';
 import 'package:hollow/src/ui/chat/pinned_messages.dart';
 import 'package:hollow/src/ui/chat/channel_paging.dart';
+import 'package:hollow/src/ui/chat/channel_peek_section.dart';
 import 'package:hollow/src/ui/chat/chat_pane_shared.dart';
 import 'package:hollow/src/ui/chat/expression_picker.dart';
 import 'package:hollow/src/ui/chat/message_action_bar.dart';
@@ -246,6 +248,13 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         scroll: _itemScrollController,
         positions: _itemPositionsListener,
         alive: () => mounted,
+        peek: PeekHooks(
+          rows: () => _peek?.rows ?? const [],
+          detached: () => _peek?.detached ?? false,
+          older: () => ref.read(channelPeekProvider.notifier).loadOlder(widget.serverId, widget.channelId),
+          newer: () => ref.read(channelPeekProvider.notifier).loadNewer(widget.serverId, widget.channelId),
+          trim: (start, end) => ref.read(channelPeekProvider.notifier).trim(widget.serverId, widget.channelId, start, end),
+        ),
       );
     }
     _loadHistory();
@@ -385,12 +394,25 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   /// Non-null while the user is scrolled up: display list capped here.
   int? _frozenLen;
 
-  /// The displayed messages: the frozen prefix, then blocked senders removed.
+  /// This channel's peek past what the device keeps (T5), if any.
+  ChannelPeek? get _peek => ref.read(channelPeekProvider)[_stateKey];
+
+  /// The displayed messages: the saved ones (below), with the peeked rows above them.
+  List<ChannelChatMessage> _displayMessages(List<ChannelChatMessage> messages) => withPeekedRows(
+        ref,
+        serverId: widget.serverId,
+        channelId: widget.channelId,
+        savedDisplay: _savedDisplay(messages),
+        savedRaw: messages,
+        savedAtTop: _window.olderDone || messages.isEmpty,
+      );
+
+  /// The displayed saved messages: the frozen prefix, then blocked senders removed.
   ///
   /// The freeze cap applies to the RAW list first, because the freeze length is
   /// captured from raw-list growth. Blocked-sender comparison collapses
   /// device to master through the resolver.
-  List<ChannelChatMessage> _displayMessages(List<ChannelChatMessage> messages) {
+  List<ChannelChatMessage> _savedDisplay(List<ChannelChatMessage> messages) {
     final frozen = _frozenLen;
     var visible = (frozen == null || messages.length <= frozen)
         ? messages
@@ -1422,6 +1444,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     // list or the device-to-master links change.
     ref.watch(blockedUsersProvider);
     ref.watch(deviceLinkProvider);
+    ref.watch(channelPeekProvider.select((m) => m[_stateKey]));
     final messages = _displayMessages(allMessages);
     _pager?.shown = messages;
 
@@ -1520,6 +1543,16 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         channelChatProvider, _onMessageListGrowth);
     ref.listen<ChannelWindow?>(
         channelWindowProvider.select((m) => m[_stateKey]), _onWindowChanged);
+    // Peeked rows put below the screen (scrolling back down, the stretch joined) keep
+    // the row on screen in place; a page that grew the list looks again.
+    ref.listen<ChannelPeek?>(channelPeekProvider.select((m) => m[_stateKey]), (prev, next) {
+      _pager?.holdPlace();
+      if (prev?.rows.length != next?.rows.length || prev?.nudge != next?.nudge) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _pager?.onPositions();
+        });
+      }
+    });
     // A block can hide every row in memory: read on until one shows.
     ref.listen(blockedUsersProvider, (_, _) {
       _pager?.revealPastHidden().catchError((_) {});
@@ -1877,11 +1910,13 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     // carries the line (issue #54).
     final visit = ref.watch(unreadMarkerProvider)[
         channelMarkerKey(widget.serverId, widget.channelId)];
+    final peekIds = _peek?.ids ?? const <String>{};
     final unreadIndex = unreadDividerIndex(
       count: messages.length,
       entrySeenId: _albumRowId(visit?.from),
       messageIdAt: (i) => messages[i].messageId,
-      isMineAt: (i) => messages[i].isMe,
+      // A peeked row is never unread (T5).
+      isMineAt: (i) => messages[i].isMe || peekIds.contains(messages[i].messageId),
       isLiveAt: (i) => visit?.live.contains(messages[i].messageId) ?? false,
     );
     return MediaViewerScope(
@@ -1965,6 +2000,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     // below stays in chronological terms.
     final index = messages.length - 1 - revIndex;
     final msg = messages[index];
+    final peek = _peek;
+    final peekIds = peek?.ids ?? const <String>{};
+    final peeked = peekIds.contains(msg.messageId);
     // Grouping collapses each sender to its MASTER, or a person writing from
     // two devices reads as two people; `isMe` folds into the same-master test.
     final links = ref.watch(deviceLinkProvider);
@@ -1978,7 +2016,20 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
           currentSenderId: links.identityOf(msg.senderId),
           previousSenderId: links.identityOf(messages[index - 1].senderId),
         );
-    final wrapper = MessageHoverWrapper(
+    final bubble = _buildBubble(msg, index, showHeader, messages, replyIndexById,
+        localMentionName, localMentionNick,
+        _tilingAt(messages, index, showHeader, links), peeked: peeked);
+    // A peeked row is read-only: copy its text, nothing else.
+    final wrapper = peeked
+        ? MessageHoverWrapper(
+            isMe: false,
+            messageId: msg.messageId,
+            currentText: msg.text,
+            isEditing: false,
+            onCopy: _copyFor(context, msg),
+            child: bubble,
+          )
+        : MessageHoverWrapper(
       isMe: msg.isMe,
       messageId: msg.messageId,
       currentText: msg.text,
@@ -2007,11 +2058,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       onCopyImage: isAlbum ? null : _copyImageFor(context, msg),
       onInfo: _infoFor(context, msg),
       onReport: _reportFor(context, msg, links),
-      child: _buildBubble(msg, index, showHeader, messages, replyIndexById,
-          localMentionName, localMentionNick,
-          _tilingAt(messages, index, showHeader, links)),
+      child: bubble,
     );
-    return dateSeparatedChatRow(
+    final row = dateSeparatedChatRow(
       rowKey: msg.messageId ?? index,
       timestamp: msg.timestamp,
       prevTimestamp: index > 0 ? messages[index - 1].timestamp : null,
@@ -2021,6 +2070,17 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       railGutter: true,
       unreadDivider: index == unreadIndex,
       child: wrapper,
+    );
+    return peekRow(
+      context,
+      serverId: widget.serverId,
+      peek: peek,
+      peekIds: peekIds,
+      messages: messages,
+      index: index,
+      row: row,
+      onOlderAgain: () => ref.read(channelPeekProvider.notifier).loadOlder(widget.serverId, widget.channelId, again: true),
+      onNewerAgain: () => ref.read(channelPeekProvider.notifier).loadNewer(widget.serverId, widget.channelId, again: true),
     );
   }
 
@@ -2065,8 +2125,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     Map<String, int> replyIndexById,
     String localMentionName,
     String? localMentionNick,
-    ({bool prev, bool next}) tiling,
-  ) {
+    ({bool prev, bool next}) tiling, {
+    bool peeked = false,
+  }) {
     String? replySenderId;
     String? replySender;
     String? replyText;
@@ -2115,7 +2176,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       isMentioned: msgMentioned,
       onReplyTap:
           replyIndex != null ? () => _scrollToMessage(replyIndex!) : null,
-      onToggleReaction: msg.messageId != null
+      onToggleReaction: !peeked && msg.messageId != null
           ? (emoji) => _toggleReaction(msg, emoji)
           : null,
       tileWithPrev: tiling.prev,

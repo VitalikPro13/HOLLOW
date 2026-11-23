@@ -159,6 +159,11 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   bottom-pinned, instant post-frame `jumpTo(0,0)` ONLY, scrolled-up reading FREEZES the
   display, `findChildIndexCallback` mandatory (CI-guarded). Extend the shared module,
   never copy it. `feedback_reverse_chat_lists`.
+- A second section in a chat list (the channel peek, T5) composes through a PURE filter
+  (`withPeekedRows` / `peekDisplayRows`), never `_displayMessages`' own side effects (its
+  freeze cut and `_albums`); anything added or cut at the near end of the list re-anchors
+  the row on screen before the frame (`ChannelPager.holdPlace` / `_restore`), and its rows
+  count as seen in `unreadDividerIndex` or the "New" line lands on them.
 - Never wrap `SelectionArea` AROUND a scrolling message list: under `UiScale` the
   selection delegate mis-locates the drag edge, so clicks jump the viewport and
   autoscroll never stops (#35). Scope to ROWS via `selectionMustBeScopedToRows()`.

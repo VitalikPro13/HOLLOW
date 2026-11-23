@@ -126,6 +126,17 @@ fn lift_check(conn: &Connection, server_id: &str, channel_id: Option<&str>, m: i
     .map(|_| ())
 }
 
+/// How far down a peek of a channel may go: rows at or above `lower` (T5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PeekFloor {
+    pub(crate) lower: i64,
+    pub(crate) bound: crate::node::history_peek::PeekBound,
+    /// What an Older ask may name as its lower end: the retention arm (a server's own
+    /// policy) less one, else -1. Never the clear's floor: a responder must not learn
+    /// that or where this device cleared (wiki §65, R-CH-10); the clear is enforced here.
+    pub(crate) since: i64,
+}
+
 /// A window change, for the FFI.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WindowChange {
@@ -218,6 +229,45 @@ impl MessageStore {
             crate::hollow_log!("[HOLLOW-STORAGE] a keep refusal kept no mark: {e}");
         }
         refused
+    }
+
+    /// Where a peek of a channel may reach down to (T5), `None` when this device may not
+    /// peek it: only while its window MARK is what it vouches from, no hole open (that is
+    /// T2's to fill) and no clear's floor or retention arm at or above the mark. Below
+    /// those lies what a clear took or the server no longer keeps, never peeked.
+    pub(crate) fn peek_floor(&self, server_id: &str, channel_id: &str, now: i64) -> Option<PeekFloor> {
+        use crate::node::history_peek::PeekBound;
+        self.history_window_days()?;
+        let mark = self.window_mark(server_id, channel_id)?;
+        if self.channel_hole(server_id, channel_id).is_some() {
+            return None;
+        }
+        // Unreadable: no peek, never a bound read as absent.
+        let floor = self.try_channel_floor(server_id, channel_id).ok()?;
+        let arm = self.retention_band(server_id, now).map(|(_, arm)| arm);
+        if floor.is_some_and(|f| f >= mark) || arm.is_some_and(|a| a >= mark) {
+            return None;
+        }
+        let cleared = floor.map(|f| f.saturating_add(1));
+        let since = arm.map_or(-1, |a| a.saturating_sub(1));
+        Some(match (cleared, arm) {
+            (None, None) => PeekFloor { lower: i64::MIN, bound: PeekBound::None, since },
+            (Some(f), Some(a)) if a > f => PeekFloor { lower: a, bound: PeekBound::Retention, since },
+            (Some(f), _) => PeekFloor { lower: f, bound: PeekBound::Cleared, since },
+            (None, Some(a)) => PeekFloor { lower: a, bound: PeekBound::Retention, since },
+        })
+    }
+
+    /// Whether a peeked row is history this device must never show again: what it
+    /// cleared (its floor and cleared ids) or what its server's retention band covers.
+    /// Reads only: never the window, never a mark (`keep_refuses` raises one).
+    pub(crate) fn peek_refuses(&self, server_id: &str, channel_id: &str, ts: i64, mid: &str, now: i64) -> bool {
+        let floor = self
+            .conn
+            .prepare_cached(&format!("SELECT {}", super::floor_refuses_sql("?1", "?2", "?3", "?4")))
+            .and_then(|mut s| s.query_row(params![server_id, channel_id, ts, super::cleared_id_hash(mid)], |r| r.get(0)))
+            .unwrap_or(true);
+        floor || self.retention_band(server_id, now).is_some_and(|(since, arm)| ts >= since && ts < arm)
     }
 
     /// Note a server first seen on 0.15 (no-op once noted).

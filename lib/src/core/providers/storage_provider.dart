@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/history_statement.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
+import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/services/at_rest.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart'
@@ -101,6 +102,7 @@ class HistoryWindowNotifier extends AsyncNotifier<int?> {
   Future<storage_api.HistoryWindowChange> set(int? days) async {
     final change = await storage_api.setHistoryWindow(days: days);
     state = AsyncData(days);
+    ref.read(channelPeekProvider.notifier).dropAll();
     ref.invalidate(channelHistoryCoverageProvider);
     ref.invalidate(channelHistoryCheckProvider);
     return change;
@@ -177,11 +179,13 @@ class StorageActions {
       _ref.invalidate(channelHistoryCoverageProvider);
       _ref.invalidate(channelHistoryCheckProvider);
       final chats = _ref.read(channelChatProvider.notifier);
+      final peeks = _ref.read(channelPeekProvider.notifier);
       final servers = serverId == null
           ? _ref.read(serverListProvider).keys.toList()
           : [serverId];
       for (final id in servers) {
         chats.clearServerCache(id);
+        peeks.dropServer(id);
       }
     }
   }

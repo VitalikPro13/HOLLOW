@@ -704,6 +704,11 @@ fn cleared_id_hash(mid: &str) -> i64 {
     i64::from_be_bytes(digest[..8].try_into().unwrap_or_default())
 }
 
+#[cfg(test)]
+pub(crate) fn cleared_id_hash_for_test(mid: &str) -> i64 {
+    cleared_id_hash(mid)
+}
+
 /// SQL true for a row this device cleared, given the placeholders of its server,
 /// channel, timestamp and `cleared_id_hash` (NULL for a row without an id).
 fn floor_refuses_sql(sid: &str, cid: &str, ts: &str, hash: &str) -> String {

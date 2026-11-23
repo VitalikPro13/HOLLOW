@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
+import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/deleted_messages_provider.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart' show generateMessageId;
 import 'package:hollow/src/core/providers/identity_provider.dart';
@@ -361,6 +362,7 @@ class ChannelChatNotifier
     final key = _key(serverId, channelId);
     _openPanes[key] = (_openPanes[key] ?? 0) + 1;
     if (reader != null) _readers.putIfAbsent(key, () => []).add(reader);
+    ref.read(channelPeekProvider.notifier).paneOpened(serverId, channelId);
   }
 
   /// The last pane of a channel closed: the rows read far back are let go. Safe from
@@ -374,6 +376,14 @@ class ChannelChatNotifier
       if (readers.isEmpty) _readers.remove(key);
     }
     final left = (_openPanes[key] ?? 1) - 1;
+    // Its peek goes with the last pane (deferred: this may run in `dispose`).
+    Future.microtask(() {
+      try {
+        ref.read(channelPeekProvider.notifier).paneClosed(serverId, channelId);
+      } on StateError {
+        // The container went with the pane: nothing to forget.
+      }
+    });
     if (left > 0) {
       _openPanes[key] = left;
       return;
@@ -810,8 +820,11 @@ class ChannelChatNotifier
 
   /// Back to the newest rows (the jump to the newest, or an own send while reading far
   /// back): [ChannelWindow.resetSeq] moves, and the panes jump to the bottom on it.
-  Future<void> resetToNewest(String serverId, String channelId) =>
-      loadHistory(serverId, channelId, reopen: true, sync: false);
+  Future<void> resetToNewest(String serverId, String channelId) {
+    // The stretch a peek showed is far from the newest rows: peeked again when reached.
+    ref.read(channelPeekProvider.notifier).drop(serverId, channelId);
+    return loadHistory(serverId, channelId, reopen: true, sync: false);
+  }
 
   /// Reload reactions from DB for the current in-memory messages.
   /// Does NOT trigger a sync request — safe to call from sync completion.

@@ -102,7 +102,7 @@ fn rev_a_rows_from_a_confirm_on_a_holeless_claim_land_without_a_hole() {
     let ask = FillAsk { sid: sid.clone(), cid: general.clone(), want: Want::Tail };
     sync_handler::dispatch_fill_ask(&mut asks, &s, &state, &room(&sid, &[&member]), &us(), &tx, &mut Via::Carry, ask, now);
     let tail = sent_nonce(&mut rx, &member);
-    let empty = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(tail), gap_seen: None, changes_seen: None };
+    let empty = IncomingPage { newest_first: false, messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(tail), gap_seen: None, changes_seen: None };
     sync_handler::receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &us(), empty, false).expect("our tail's answer");
     assert!(asks.claim_of(&sid, &general).is_some_and(|c| c.by == member), "precondition: the member's empty start is a claim");
     // The owner comes online: the confirm goes to it.
@@ -113,7 +113,7 @@ fn rev_a_rows_from_a_confirm_on_a_holeless_claim_land_without_a_hole() {
     std::thread::sleep(std::time::Duration::from_millis(30));
     // The owner's newest rows; the channel holds more below them.
     let messages: Vec<SyncMessageItem> = (1..=4).map(|i| signed(&okp, &sid, &general, &format!("rev-a-{i}"), since + i)).collect();
-    let page = IncomingPage { messages, total: 4, has_more: Some(true), held_from: None, ask: Some(confirm), gap_seen: None, changes_seen: None };
+    let page = IncomingPage { newest_first: false, messages, total: 4, has_more: Some(true), held_from: None, ask: Some(confirm), gap_seen: None, changes_seen: None };
     let landed = sync_handler::receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &owner, &us(), page, false).expect("our confirm's answer");
     assert_eq!(landed.new_count, 4, "precondition: the owner's rows landed");
     assert!(asks.claim_of(&sid, &general).is_none(), "precondition: the claim was voided by rows below it");
@@ -124,7 +124,7 @@ fn rev_a_rows_from_a_confirm_on_a_holeless_claim_land_without_a_hole() {
     );
 }
 
-/// B: a hole from before T2 (all_from = 0, the 0.14 note_held_page default, also every
+/// B: a hole from before T2 (all_from = 0, the 0.14 default, also every
 /// scrub-made hole) is closed by ONE non-creator member's empty start, with no second
 /// identity and no claimed state kept (R-CH-16).
 #[test]
@@ -145,7 +145,7 @@ fn rev_b_one_member_closes_a_legacy_hole_alone() {
     let ask = FillAsk { sid: sid.clone(), cid: general.clone(), want: Want::Fill };
     sync_handler::dispatch_fill_ask(&mut asks, &s, &state, &room(&sid, &[&member]), &us(), &tx, &mut Via::Carry, ask, now);
     let fill = sent_nonce(&mut rx, &member);
-    let empty = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(fill), gap_seen: None, changes_seen: None };
+    let empty = IncomingPage { newest_first: false, messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(fill), gap_seen: None, changes_seen: None };
     sync_handler::receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &us(), empty, false).expect("our fill's answer");
     let held = s.channel_held_from(&sid, &general);
     assert!(
@@ -207,7 +207,7 @@ fn rev_e_an_unconfirmed_empty_start_turns_into_a_full_holder_at_the_first_live_p
     let ask = FillAsk { sid: sid.clone(), cid: general.clone(), want: Want::Tail };
     sync_handler::dispatch_fill_ask(&mut asks, &s, &state, &room(&sid, &[&member]), &us(), &tx, &mut Via::Carry, ask, now);
     let tail = sent_nonce(&mut rx, &member);
-    let empty = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(tail), gap_seen: None, changes_seen: None };
+    let empty = IncomingPage { newest_first: false, messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(tail), gap_seen: None, changes_seen: None };
     sync_handler::receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &us(), empty, false).expect("our tail's answer");
     // drive_history_fill's close: listed for a silence, nobody else to confirm.
     let listed = |_: &str| true;

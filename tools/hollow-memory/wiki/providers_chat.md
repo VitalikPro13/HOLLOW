@@ -285,6 +285,21 @@ scan in `channel_scroll_up_paging_test` checks every `markChannelSeen` in `lib/s
 - `onLocalHistoryTop(sid, cid, {oldestTs, oldestMid})`: THE hook for history beyond this
   device (HISTORY_SYNC_PLAN §4): T2's hole fill and T5's peek start here. Re-armed by a
   reset, a trim of the oldest rows, or a sync merge.
+- **The peek (T5, `channel_peek_provider.dart`):** on a windowed device (`historyWindowProvider`
+  not All) the pager, once the saved window has `olderDone` (or holds nothing), asks
+  `channelPeekProvider.loadOlder`; rows another member holds arrive as `ChannelOlderPage`
+  (routed by `event_provider` to `onPage` ONLY: never unread, mentions, notifications,
+  previews, search) and sit in RAM above the saved rows (`withPeekedRows`, a pure filter:
+  blocked senders hidden, saved rows win, the freeze cut and albums stay the saved rows').
+  One open ask per channel (request ids, 90 s belt), a belt inside the asked stretch.
+  THE SLIDE: `ChannelPager._trimPeek` keeps about 1,000 rows / 8 MiB around the screen after
+  scrolling stops (hard 2,000 / 16 MiB, 5,000 / 40 MiB in all); letting the newest peeked
+  rows go sets `detached` (the list then shows only the peeked rows and a gap line), and
+  scrolling back down asks Newer pages until one ends Joined. A peek change runs
+  `holdPlace` before the frame. Dropped on the last `paneClosed`, `resetToNewest`, a window
+  change, a clear (`StorageActions.clearServerMessages`), `ChannelRemoved`, `ServerDeleted`,
+  and access loss (`channelListProvider` `meCanSee` false). Peeked rows are read-only (copy
+  text only), never unread, and carry no `FileAttachment` (a name line at most).
 - `trim(sid, cid, start, end)`: the pane's idle trim; letting the newest rows go sets
   `detached`, letting the oldest go clears `olderDone`. The pager picks the range in DISPLAY
   terms (`ChannelPager.trimRange`): every row on screen, and more than `nearRows` SHOWN rows

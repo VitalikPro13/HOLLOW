@@ -28254,7 +28254,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // epic 4_600 + B's 33_200 (e15 blocks 26.5 s, e15-sec242 2.2 s, int5 4.2 s, e15-t9t4 0.3 s).
     // 2026-11-23: e15-sec247's quiet step: the start-up catch-up's answers back carry no
     // signal of their own once both round trips settled (0.5 s): 1_296_000 + 500.
-    const BUDGET_MS: u64 = 1_296_500;
+    // 2026-11-23: e15-t5 waits out the node's own peek limiter when it answers Busy
+    // (one call site, its 1 s gap): 1_296_500 + 1_000.
+    const BUDGET_MS: u64 = 1_297_500;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -75997,6 +75999,272 @@ mod e15_sec247 {
         }
         let removals: i64 = a.store().conn_for_test().query_row("SELECT COUNT(*) FROM reaction_removals", [], |r| r.get(0)).unwrap();
         assert_eq!(removals, 0, "HOL-SEC-250: a DM removal left evidence on a row outside its conversation");
+    }
+}
+
+// e15-t5: a windowed device peeks past its window from memory (HISTORY_SYNC_PLAN §4).
+mod e15_t5 {
+    use super::*;
+    use super::super::history_peek::{PeekDir, PeekEnd, PeekPage};
+    use super::super::types::{HavenMessage, MessageEnvelope};
+
+    /// The message tables a peek must never touch, row by row (a running node's other
+    /// tables move on their own).
+    fn t5_fingerprint(node: &TestNode) -> Vec<(String, Vec<String>)> {
+        let store = node.store();
+        let conn = store.conn_for_test();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|t: &String| {
+                (t.starts_with("channel_") || ["message_reactions", "reaction_removals", "file_metadata", "message_deletions"].contains(&t.as_str()))
+                    && !t.contains("known")
+                    && !t.contains("change")
+            })
+            .collect();
+        tables
+            .into_iter()
+            .map(|t| {
+                let mut stmt = conn.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
+                let cols = stmt.column_count();
+                let mut rows: Vec<String> = stmt
+                    .query_map([], |r| Ok((0..cols).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>().join("|")))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                rows.sort();
+                (t, rows)
+            })
+            .collect()
+    }
+
+    struct T5 {
+        o: TestNode,
+        m: TestNode,
+        x: TestNode,
+        sid: String,
+        cid: String,
+        /// Rows below M's window, oldest first: (ts, mid).
+        old: Vec<(i64, String)>,
+        /// The oldest row M keeps.
+        kept: (i64, String),
+    }
+
+    /// O, M and X share a server; O and X hold `n_old` older rows and 20 newer ones, M
+    /// keeps a 30-day window whose mark sits at the first newer row, so it holds only
+    /// those. Rows stay inside their author's member span.
+    async fn t5_setup(relay: &MockRelay, tags: (u8, u8, u8), n_old: usize) -> T5 {
+        let (o, m, x, sid) = three_member_server(relay, tags.0, tags.1, tags.2).await;
+        let cid = general_channel_of(&sid);
+        for n in [&o, &m, &x] {
+            assert!(wait_until(30, async || n.store().channel_held_from(&sid, &cid).is_none()).await, "{} never held the channel whole", n.device_id);
+        }
+        let now = super::super::types::now_ms();
+        let old: Vec<(i64, String)> = (0..n_old).map(|i| (now - 6 * 60_000 + i as i64 * 10, format!("t5o-{i:04}"))).collect();
+        let newer: Vec<(i64, String)> = (0..20).map(|i| (now - 60_000 + i as i64 * 10, format!("t5h-{i:04}"))).collect();
+        for n in [&o, &x] {
+            plant_signed_channel_rows(&n.store(), tags.0, &sid, &cid, &old);
+        }
+        for n in [&o, &m, &x] {
+            plant_signed_channel_rows(&n.store(), tags.0, &sid, &cid, &newer);
+        }
+        let kept = newer[0].clone();
+        m.store().set_history_window(Some(30), now).unwrap();
+        m.store()
+            .conn_for_test()
+            .execute("INSERT OR REPLACE INTO channel_window_marks (server_id, channel_id, kept_from) VALUES (?1, ?2, ?3)", rusqlite::params![sid, cid, kept.0])
+            .unwrap();
+        assert!(m.store().peek_floor(&sid, &cid, now).is_some(), "precondition: M may peek");
+        T5 { o, m, x, sid, cid, old, kept }
+    }
+
+    /// Send one peek command and take its one event (waiting out a Busy the node names).
+    async fn t5_peek(t: &mut T5, request: u32, dir: PeekDir, from: Option<(i64, String)>) -> PeekPage {
+        for _ in 0..10 {
+            t.m.cmd_tx
+                .send(NodeCommand::PeekChannelHistory { server_id: t.sid.clone(), channel_id: t.cid.clone(), request, dir, from: from.clone() })
+                .await
+                .unwrap();
+            let mut got = None;
+            let heard = wait_event(&mut t.m, std::time::Duration::from_secs(30), |ev| match ev {
+                NetworkEvent::ChannelOlderPage(p) if p.request == request => {
+                    got = Some((**p).clone());
+                    true
+                }
+                _ => false,
+            })
+            .await;
+            assert!(heard, "peek {request} ended with no event");
+            let page = got.unwrap();
+            match page.end {
+                // The node's own limiter: wait as long as it says (BUDGET: the gap, 1 s).
+                PeekEnd::Busy { retry_ms } => sleep_ms(u64::from(retry_ms)).await, // BUDGET: 1000
+                _ => return page,
+            }
+        }
+        panic!("peek {request} stayed Busy");
+    }
+
+    fn ids(p: &PeekPage) -> Vec<String> {
+        p.rows.iter().map(|r| r.message_id.clone()).collect()
+    }
+
+    /// RED before T5 (no peek): a windowed member scrolling past its window sees the 100
+    /// rows below what it keeps, from another member's copy, and stores none of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn hs_peeked_rows_reach_dart_and_never_the_db() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (176, 177, 178), 150).await;
+        drain_events(&mut t.m);
+        let before = t5_fingerprint(&t.m);
+        let page = t5_peek(&mut t, 1, PeekDir::Older, None).await;
+        let want: Vec<String> = t.old[50..].iter().map(|(_, m)| m.clone()).collect();
+        assert_eq!(ids(&page), want, "the peek did not show the 100 rows below what M keeps");
+        assert!(page.rows.iter().all(|r| (r.timestamp, r.message_id.clone()) < t.kept));
+        assert_eq!(page.end, PeekEnd::More);
+        assert_eq!(page.next, Some(t.old[50].clone()));
+        assert_eq!(t5_fingerprint(&t.m), before, "a peek wrote to the windowed member's store");
+        assert!(want.iter().all(|m| !t.m.store().channel_message_exists(m)), "a peeked row was stored");
+        drop((t.o, t.x));
+    }
+
+    /// Pages that name no live peek of ours, or another device's, never reach Dart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn hs_an_unasked_peek_page_is_dropped() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (179, 180, 181), 120).await;
+        drain_events(&mut t.m);
+        let forged_rows: Vec<(i64, String)> = (0..5).map(|i| (t.old[0].0 - 1_000 + i, format!("t5f-{i:04}"))).collect();
+        let forged = |nonce: Option<u64>, cid: &str| {
+            let holder = crate::storage::MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+            plant_signed_channel_rows(&holder, 181, &t.sid, &t.cid, &forged_rows);
+            let ask = super::super::history_peek::older_request(&t.sid, &t.cid, &t.kept, -1, nonce.unwrap_or(1));
+            let mut env = super::super::sync_handler::answer_request(&holder, &ask);
+            if let MessageEnvelope::ChannelSyncBatch { ask, cid: c, .. } = &mut env {
+                *ask = nonce;
+                *c = cid.to_string();
+            }
+            env
+        };
+        // (a) a random nonce, before any peek.
+        olm_envelope_as(&t.x, &t.m, forged(Some(0x5eed), &t.cid)).await;
+        let leaked = |ev: &NetworkEvent| matches!(ev, NetworkEvent::ChannelOlderPage(p) if p.rows.iter().any(|r| r.message_id.starts_with("t5f-")));
+        assert!(!wait_event(&mut t.m, std::time::Duration::from_secs(3), leaked).await, "a page naming no peek reached Dart");
+        // (b) the live peek's nonce from the device not asked, (d) another channel's page.
+        t.m.cmd_tx
+            .send(NodeCommand::PeekChannelHistory { server_id: t.sid.clone(), channel_id: t.cid.clone(), request: 7, dir: PeekDir::Older, from: None })
+            .await
+            .unwrap();
+        let mut nonce = None;
+        let mut asked = String::new();
+        assert!(
+            wait_until(15, async || {
+                let sent = t.m.debug_snapshot().await.map(|s| s.carried).unwrap_or_default();
+                for (device, json) in sent {
+                    if let Ok(MessageEnvelope::Carried { msg, .. }) = serde_json::from_str::<MessageEnvelope>(&json)
+                        && let HavenMessage::ChannelSyncRequest { newest_first: true, until: Some(u), ask, .. } = *msg
+                        && u == t.kept.0
+                    {
+                        nonce = ask;
+                        asked = device;
+                    }
+                }
+                nonce.is_some()
+            })
+            .await,
+            "the peek never went out"
+        );
+        let other = if asked == t.o.device_id { &t.x } else { &t.o };
+        olm_envelope_as(other, &t.m, forged(nonce, &t.cid)).await;
+        olm_envelope_as(other, &t.m, forged(nonce, "another-channel")).await;
+        let mut genuine = None;
+        let mut leak = false;
+        let ended = wait_event(&mut t.m, std::time::Duration::from_secs(30), |ev| {
+            leak |= leaked(ev);
+            match ev {
+                NetworkEvent::ChannelOlderPage(p) if p.request == 7 => {
+                    genuine = Some((**p).clone());
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await;
+        assert!(ended && !leak, "a page from a device not asked reached Dart");
+        assert_eq!(genuine.unwrap().rows.len(), 100);
+        // (c) a page for a peek already answered.
+        olm_envelope_as(other, &t.m, forged(nonce, &t.cid)).await;
+        assert!(!wait_event(&mut t.m, std::time::Duration::from_secs(3), leaked).await, "a second page for one ask reached Dart");
+        drop((t.o, t.x));
+    }
+
+    /// The slide: walking down page by page to the channel's start (no row twice), then,
+    /// as if Dart let the newest peeked rows go, back up from the 50th until the rows
+    /// join what M keeps. Nothing is stored at any point.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn hs_a_slid_peek_refills_its_gap_and_joins_the_saved_rows() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (182, 183, 184), 250).await;
+        drain_events(&mut t.m);
+        let before = t5_fingerprint(&t.m);
+        let mut seen: Vec<String> = Vec::new();
+        let mut from = None;
+        let mut ends = Vec::new();
+        for request in 1..=5u32 {
+            let page = t5_peek(&mut t, request, PeekDir::Older, from.clone()).await;
+            let mut got = ids(&page);
+            got.extend(seen);
+            seen = got;
+            ends.push(page.end);
+            if page.end != PeekEnd::More {
+                break;
+            }
+            from = page.next;
+        }
+        assert_eq!(ends, vec![PeekEnd::More, PeekEnd::More, PeekEnd::Start], "the walk down did not end at the start");
+        let want: Vec<String> = t.old.iter().map(|(_, m)| m.clone()).collect();
+        assert_eq!(seen, want, "the walk down missed or repeated rows");
+        let n = t.old[49].clone();
+        let up = t5_peek(&mut t, 10, PeekDir::Newer, Some(n)).await;
+        assert_eq!(ids(&up), want[50..].to_vec(), "scrolling back down did not refill the stretch let go");
+        assert_eq!(up.end, PeekEnd::More);
+        let joined = t5_peek(&mut t, 11, PeekDir::Newer, up.next.clone()).await;
+        assert_eq!(joined.end, PeekEnd::Joined, "the refill never met what M keeps");
+        assert!(joined.rows.is_empty(), "rows M keeps were shown from memory");
+        assert_eq!(t5_fingerprint(&t.m), before, "the slide wrote to the windowed member's store");
+        drop((t.o, t.x));
+    }
+
+    /// A clear beats the window: once M clears the channel, it may not peek it at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn hs_a_cleared_floor_beats_the_window_and_the_peek() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (185, 186, 187), 30).await;
+        t.m.store().clear_history_in(Some(&t.sid), &[], super::super::types::now_ms()).unwrap();
+        drain_events(&mut t.m);
+        let page = t5_peek(&mut t, 1, PeekDir::Older, None).await;
+        assert_eq!(page.end, PeekEnd::Unavailable, "a cleared channel peeked");
+        assert!(page.rows.is_empty());
+        drop((t.o, t.x));
     }
 }
 

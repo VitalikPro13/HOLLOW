@@ -2717,6 +2717,7 @@ async fn run_event_loop(
                         channel_asks.history.want_older(&server_id, &channel_id, std::time::Instant::now());
                     }
                     NodeCommand::HistoryWindowChanged => {
+                        channel_asks.peeks.clear_all();
                         for sid in server_states.keys() {
                             channel_asks.history.dirty(sid);
                         }
@@ -2724,6 +2725,19 @@ async fn run_event_loop(
                             server_states.iter().map(|(sid, st)| (sid.clone(), super::sync_handler::server_retention_policy(st))).collect(),
                             &keep_prune_busy, &db_path, &db_passphrase,
                         );
+                    }
+                    NodeCommand::PeekChannelHistory { server_id, channel_id, request, dir, from } => {
+                        let cmd = super::history_peek::Command { sid: server_id, cid: channel_id, request, dir, from };
+                        let told = peek_start(
+                            &mut channel_asks, &server_states, &ws_room_peers, &local_peer_str, &device_peer_id, &guest_rooms,
+                            &ws_cmd_tx, &mut frame_budget, &db_path, &db_passphrase, cmd,
+                        );
+                        if let Some(event) = told {
+                            emit_boxed(&event_tx, event).await;
+                        }
+                    }
+                    NodeCommand::PeekClosed { server_id, channel_id } => {
+                        channel_asks.peeks.close(&server_id, &channel_id);
                     }
                     NodeCommand::RequestChannelSync { server_id, channel_id } => {
                         if sync_handler::handle_request_channel_sync(
@@ -9247,6 +9261,11 @@ async fn drive_history_fill(
             channel_asks.history.dirty(&moved.sid);
         }
     }
+    let room = super::history_peek::Room { ws_room_peers, local_master: local_peer_str, own_device: device_peer_id };
+    let outs = super::history_peek::sweep(channel_asks, &|sid| server_states.get(sid), &room, now);
+    for event in peek_outs(outs, ws_cmd_tx, frame_budget, device_peer_id) {
+        let _ = event_tx.send(event).await;
+    }
     let listed = |sid: &str| ws_room_peers.contains_key(sid);
     for (sid, cid, claim) in channel_asks.claims_due(now, &listed, &holders_of) {
         if store.channel_hole(&sid, &cid).is_some() {
@@ -9281,6 +9300,54 @@ async fn drive_history_fill(
     for (server_id, new_message_count) in channel_asks.history.flush(now, mobile) {
         let _ = event_tx.send(NetworkEvent::MessageSyncCompleted { server_id, new_message_count }).await;
     }
+}
+
+/// A peek command (T5): its ask goes out paced, or its one verdict comes back to emit.
+#[allow(clippy::too_many_arguments)]
+fn peek_start(
+    channel_asks: &mut super::channel_asks::ChannelAsks,
+    server_states: &HashMap<String, ServerState>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    local_peer_str: &str,
+    device_peer_id: &str,
+    guest_rooms: &super::guest_view::GuestView,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    frame_budget: &mut super::frame_budget::FrameBudget,
+    db_path: &str,
+    db_passphrase: &str,
+    cmd: super::history_peek::Command,
+) -> Option<NetworkEvent> {
+    use super::history_peek::{PeekEnd, PeekPage};
+    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else {
+        let page = PeekPage { server_id: cmd.sid, channel_id: cmd.cid, request: cmd.request, dir: cmd.dir, rows: Vec::new(), next: None, end: PeekEnd::Unavailable };
+        return Some(NetworkEvent::ChannelOlderPage(Box::new(page)));
+    };
+    let hidden = super::age_gate::server_hidden_in(&store, super::age_gate::Platform::current(), &cmd.sid);
+    let guest = guest_rooms.contains(&cmd.sid);
+    let room = super::history_peek::Room { ws_room_peers, local_master: local_peer_str, own_device: device_peer_id };
+    let out = super::history_peek::start(channel_asks, &store, server_states.get(&cmd.sid), &room, hidden, guest, cmd, std::time::Instant::now());
+    drop(store);
+    peek_outs(vec![out], ws_cmd_tx, frame_budget, device_peer_id).into_iter().next()
+}
+
+/// Send a peek's asks paced (frame budget, Olm carried) and hand back its events.
+fn peek_outs(
+    outs: Vec<super::history_peek::Out>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    frame_budget: &mut super::frame_budget::FrameBudget,
+    device_peer_id: &str,
+) -> Vec<NetworkEvent> {
+    let mut events = Vec::new();
+    for out in outs {
+        match out {
+            super::history_peek::Out::Ask { device, msg } => {
+                let mut via = super::sync_handler::Via::Paced(frame_budget, device_peer_id);
+                super::sync_handler::send_via(ws_cmd_tx, &mut via, &device, &msg);
+            }
+            super::history_peek::Out::Emit(event) => events.push(*event),
+        }
+    }
+    events
 }
 
 /// B2: open an eager hole in every channel of `server_id` we may read and hold no row
@@ -10871,10 +10938,10 @@ async fn handle_incoming_request_inner(
                         db_path, db_passphrase,
                     ).await;
                 }
-                Ok(MessageEnvelope::ChannelSyncBatch { sid, cid, messages, total, has_more, held_from, ask, gap_seen, changes_seen, .. }) => {
+                Ok(MessageEnvelope::ChannelSyncBatch { sid, cid, messages, total, has_more, held_from, ask, gap_seen, changes_seen, newest_first, .. }) => {
                     hollow_log!("[HOLLOW-SYNC] Received {} sync messages for {cid} in {sid} (total: {total}, has_more: {has_more:?}, held_from: {held_from:?})", messages.len());
                     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
-                    let page = super::sync_handler::IncomingPage { messages, total, has_more, held_from, ask, gap_seen, changes_seen };
+                    let page = super::sync_handler::IncomingPage { messages, total, has_more, held_from, ask, gap_seen, changes_seen, newest_first };
                     let on_screen = super::on_screen::channel_on_screen(&sid, Some(&cid));
                     let Some(landed) = super::sync_handler::receive_channel_page(
                         &store, channel_asks, server_states.get(&sid), &sid, &cid, peer_str, local_peer_str, page, on_screen,

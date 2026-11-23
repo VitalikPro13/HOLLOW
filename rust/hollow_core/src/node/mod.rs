@@ -26,6 +26,7 @@ pub(crate) mod frame_auth;
 pub(crate) mod frame_budget;
 pub(crate) mod channel_asks;
 pub(crate) mod history_fill;
+pub(crate) mod history_peek;
 pub(crate) mod legacy_014;
 pub(crate) mod file_asks;
 pub(crate) mod file_commit;
@@ -129,6 +130,8 @@ pub(crate) mod dm_change_asks;
 pub(crate) mod dm_sync;
 #[cfg(test)]
 mod e15_sec247_tests;
+#[cfg(test)]
+mod e15_t5_tests;
 
 pub(crate) use crdt_store::CrdtStore;
 pub(crate) use types::{new_channel_id, CallPresence, DestroyDelegation, DestroyIdentity, LinkPreviewRef, NetworkEvent, NodeCommand, PersonalEmoteEntry, RichCard, SendFilePayload, ShareRef, SignedDeviceList, VaultUploadFilePayload, VideoThumbRef};

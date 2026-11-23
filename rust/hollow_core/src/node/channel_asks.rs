@@ -265,6 +265,8 @@ pub(crate) struct ChannelAsks {
     /// The change compares (HOL-SEC-245): settled days, parked cursors, channels whose
     /// keys we want soon, and the responder's compare budget.
     pub(crate) compare: Compares,
+    /// Peeks past this device's history window (T5): their own asked-set, never `asked`.
+    pub(crate) peeks: super::history_peek::Peeks,
 }
 
 impl Default for ChannelAsks {
@@ -419,6 +421,7 @@ impl ChannelAsks {
             legacy: HashSet::new(),
             history: super::history_fill::HistoryFill::default(),
             compare: Compares::default(),
+            peeks: super::history_peek::Peeks::default(),
         }
     }
 
@@ -467,7 +470,11 @@ impl ChannelAsks {
         if self.in_flight(&key, now) || just_started {
             return None;
         }
-        let holders: Vec<Holder> = holders.iter().filter(|h| !but.contains(&h.master)).cloned().collect();
+        let holders: Vec<Holder> = holders
+            .iter()
+            .filter(|h| !but.contains(&h.master) && !self.peeks.open_unnamed_to(server_id, channel_id, &h.device, now))
+            .cloned()
+            .collect();
         let (people, picks) = people_in_order(self.seed, &key, &holders);
         if picks == 0 {
             return None;
@@ -532,7 +539,7 @@ impl ChannelAsks {
         );
     }
 
-    fn next_nonce(&mut self) -> u64 {
+    pub(super) fn next_nonce(&mut self) -> u64 {
         self.nonce = self.nonce.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.nonce;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -645,6 +652,22 @@ impl ChannelAsks {
         self.legacy.contains(device)
     }
 
+    /// Whether an ask of ours for this channel still waits on `device`'s answer.
+    pub(crate) fn has_open_ask(&self, server_id: &str, channel_id: &str, device: &str, now: Instant) -> bool {
+        self.asked
+            .values()
+            .any(|a| a.sid == server_id && a.cid == channel_id && a.device == device && now.saturating_duration_since(a.sent_at) < NEXT_PAGE_TTL)
+    }
+
+    /// `holders` in this channel's ask order: each person's first device in turn, then
+    /// their next ones.
+    pub(crate) fn holder_order(&self, server_id: &str, channel_id: &str, holders: &[Holder]) -> Vec<String> {
+        let key = (server_id.to_string(), channel_id.to_string());
+        let (people, _) = people_in_order(self.seed, &key, holders);
+        let depth = people.iter().map(Vec::len).max().unwrap_or(0);
+        (0..depth).flat_map(|i| people.iter().filter_map(move |p| p.get(i).map(|h| h.device.clone()))).collect()
+    }
+
     /// An ascending page of `taken`: its rows, whether more follow and from where.
     pub(crate) fn hear_asc(&mut self, taken: &Taken, rows: usize, has_more: bool, held_from: Option<i64>, next: Option<Cursor>, now: Instant) -> Heard {
         let a = &taken.asked;
@@ -709,7 +732,12 @@ impl ChannelAsks {
             return Some(fill.holder.clone());
         }
         let short = |d: &str| is_short(&self.short, &key, d, &top, now);
-        let ok = |h: &Holder| !short(&h.device) && !self.legacy.contains(&h.device) && !exclude.contains(&h.master);
+        let ok = |h: &Holder| {
+            !short(&h.device)
+                && !self.legacy.contains(&h.device)
+                && !exclude.contains(&h.master)
+                && !self.peeks.open_unnamed_to(server_id, channel_id, &h.device, now)
+        };
         let pick = match prefer.filter(|h| ok(h) && holders.iter().any(|x| x.device == h.device)) {
             Some(h) => h.clone(),
             None => {

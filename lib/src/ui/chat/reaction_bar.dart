@@ -5,6 +5,7 @@ import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/emote_image.dart';
+import 'package:hollow/src/ui/components/hollow_badge.dart';
 import 'package:hollow/src/ui/components/hollow_chip.dart';
 
 /// Reactions below a message, one chip each, sorted by count and then by
@@ -63,20 +64,30 @@ class ReactionBar extends ConsumerWidget {
   Widget _reaction(String emoji, List<String> reactors) {
     final emote = parseEmoteToken(emoji);
     final toggle = onToggleReaction;
+    final glyph = emote != null
+        ? EmoteImage(
+            name: emote.name,
+            hash: emote.hash,
+            size: 16,
+            fallbackStyle: HollowTypography.caption,
+          )
+        : Text(emoji, style: HollowTypography.body);
+    // Nothing to toggle (a peeked, read-only row): a badge, never a chip that
+    // looks pressable.
+    if (toggle == null) {
+      return Semantics(
+        label: 'Reaction ${emote != null ? ':${emote.name}:' : emoji}, ${reactors.length}',
+        excludeSemantics: true,
+        child: HollowBadge('${reactors.length}', leading: glyph),
+      );
+    }
     return HollowChip(
       label: '${reactors.length}',
       selected: reactors.contains(localPeerId),
-      onTap: toggle == null ? null : () => toggle(emoji),
+      onTap: () => toggle(emoji),
       semanticLabel:
           'Reaction ${emote != null ? ':${emote.name}:' : emoji}, ${reactors.length}',
-      leading: emote != null
-          ? EmoteImage(
-              name: emote.name,
-              hash: emote.hash,
-              size: 16,
-              fallbackStyle: HollowTypography.caption,
-            )
-          : Text(emoji, style: HollowTypography.body),
+      leading: glyph,
     );
   }
 }

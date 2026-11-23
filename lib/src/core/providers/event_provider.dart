@@ -20,6 +20,7 @@ import 'package:hollow/src/core/providers/verified_peers_provider.dart';
 import 'package:hollow/src/core/services/destroy_flow.dart';
 import 'package:hollow/src/core/providers/device_link_sync_provider.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
+import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 
@@ -799,6 +800,7 @@ class EventStreamNotifier extends Notifier<bool> {
 
       case NetworkEvent_ServerUpdated(:final serverId):
         debugPrint('[HOLLOW] Server updated: $serverId');
+        ref.read(channelPeekProvider.notifier).recheckAccess(serverId).catchError((_) {});
         // A server flagged while open, or while we sit in its room, leaves at once;
         // any other move in the hidden set reaches us as AgeGateChanged.
         if (ref.read(ageGateModeProvider) != AgeGateMode.desktop &&
@@ -835,8 +837,14 @@ class EventStreamNotifier extends Notifier<bool> {
             .onChannelAdded(serverId, channelId, name, channelType: channelType);
         ref.read(serverListProvider.notifier).onServerUpdated(serverId);
 
+      case NetworkEvent_ChannelOlderPage():
+        // Peeked rows go to the peek cache only: never unread counts, mentions,
+        // notifications, previews, search, read marks or typing.
+        ref.read(channelPeekProvider.notifier).onPage(event);
+
       case NetworkEvent_ChannelRemoved(:final serverId, :final channelId):
         debugPrint('[HOLLOW] Channel removed: $channelId in $serverId');
+        ref.read(channelPeekProvider.notifier).drop(serverId, channelId);
         ref
             .read(channelListProvider.notifier)
             .onChannelRemoved(serverId, channelId);
@@ -853,6 +861,7 @@ class EventStreamNotifier extends Notifier<bool> {
 
       case NetworkEvent_ServerDeleted(:final serverId):
         debugPrint('[HOLLOW] Server deleted: $serverId');
+        ref.read(channelPeekProvider.notifier).dropServer(serverId);
         ref.read(serverListProvider.notifier).onServerDeleted(serverId);
         ref.read(serverStripLayoutProvider.notifier).onServerDeleted(serverId);
         if (ref.read(selectedServerProvider) == serverId) {

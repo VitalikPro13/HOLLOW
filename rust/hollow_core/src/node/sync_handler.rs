@@ -684,7 +684,7 @@ pub(crate) const SYNC_PAGE_WIRE_BYTES: usize = 24 * 1024 * 1024;
 const PAGE_ENVELOPE_SLACK: usize = 4 * 1024;
 
 /// Serialized length of `value`, counted without building the string.
-fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+pub(crate) fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -5541,6 +5541,8 @@ pub(crate) struct IncomingPage {
     pub(crate) ask: Option<u64>,
     pub(crate) gap_seen: Option<Box<GapEcho>>,
     pub(crate) changes_seen: Option<Box<ChangeEcho>>,
+    /// The batch's echo of a newest-first ask: a peek's page must answer its direction.
+    pub(crate) newest_first: bool,
 }
 
 /// What a landed page asks of the swarm: events to emit (after the commit), the next
@@ -5765,11 +5767,22 @@ pub(crate) fn receive_channel_page(
         hollow_log!("[HOLLOW-SYNC] Dropped a sync page of {cid}: we may no longer read it");
         return None;
     }
+    // A peek (T5) has its own asked-set: its page is shown from memory, never stored,
+    // and a fill, tail or catch-up nonce never names one.
+    if let Some(nonce) = page.ask
+        && let Some(peek) = asks.peeks.take(sid, cid, from, nonce, now)
+    {
+        asks.peeks.note_named(from);
+        return Some(super::history_peek::land(store, state, asks, peek, page));
+    }
     let legacy = page.ask.is_none();
     let taken = match page.ask {
         Some(nonce) => asks.take(sid, cid, from, nonce, now),
         None => super::legacy_014::take(asks, sid, cid, from, now),
     };
+    if !legacy && taken.is_some() {
+        asks.peeks.note_named(from);
+    }
     let Some(taken) = taken else {
         hollow_log!("[HOLLOW-SYNC] Dropped a page of {cid} from {from}: it answers no ask of ours");
         return None;
@@ -6587,7 +6600,7 @@ pub(crate) fn ingest_synced_channel_item_judged(
 /// Verify one synced item's signature (cached pubkey parse) under the backfill
 /// rule: `Valid` or the item is dropped. An edited row is verified against its EDIT
 /// signature rather than skipped.
-fn verify_sync_item_sig(
+pub(crate) fn verify_sync_item_sig(
     msg: &SyncMessageItem,
     sid: &str,
     cid: &str,
@@ -9057,7 +9070,7 @@ mod t2 {
         asks.start_catch_up(&sid, &general, std::slice::from_ref(&holder), now).expect("the member is asked");
         let shape = Shape::Asc { after: None, from_row: None, walk: false };
         let nonce = asks.record(&sid, &general, &member, crate::node::channel_asks::Slot::Catch, shape, None, now).expect("recorded");
-        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
+        let page = IncomingPage { newest_first: false, messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
         receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false).expect("the member's answer");
         assert!(asks.catch_ups().is_empty(), "precondition: the member's catch-up ended");
         assert_eq!(send(&mut asks, &room, &sibling), vec![sibling.clone()], "the welcoming sibling owed no catch-up");
@@ -9079,7 +9092,7 @@ mod t2 {
         let mut asks = ChannelAsks::with_seed(12);
         let shape = Shape::Desc { below: None, kind: DescKind::Tail, contiguous: true, held_nothing: false, held_oldest: None, limit: 50 };
         let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, std::time::Instant::now()).expect("recorded");
-        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
+        let page = IncomingPage { newest_first: false, messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
         let landed = receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false);
         assert!(landed.is_some(), "the answer to our own ask landed nowhere");
         assert!(asks.claim_of(&sid, &general).is_some_and(|c| c.by == member), "precondition: the empty start is the member's claim");
@@ -9122,7 +9135,7 @@ mod t2 {
             let shape = Shape::Desc { below: top.clone(), kind: DescKind::Fill, contiguous: true, held_nothing: false, held_oldest: None, limit: FILL_LIMIT };
             let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, now).expect("recorded");
             let messages = (0..rows).map(|i| item(8_000 - i64::try_from(i).unwrap(), &format!("r{i:04}"))).collect();
-            let page = IncomingPage { messages, total: 0, has_more: Some(true), held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
+            let page = IncomingPage { newest_first: false, messages, total: 0, has_more: Some(true), held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
             receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false);
             assert_eq!(asks.fill_next(&sid, &general).is_some(), followed, "{rows} rows with more below");
         }
@@ -9142,7 +9155,7 @@ mod t2 {
             let mut asks = ChannelAsks::with_seed(14);
             let shape = Shape::Desc { below: None, kind: DescKind::Tail, contiguous: true, held_nothing: false, held_oldest: Some(5_000), limit: 100 };
             let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, std::time::Instant::now()).expect("recorded");
-            let page = IncomingPage { messages: vec![item(newest, "n1"), item(newest - 10, "n0")], total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
+            let page = IncomingPage { newest_first: false, messages: vec![item(newest, "n1"), item(newest - 10, "n0")], total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
             let landed = receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false);
             assert_eq!(landed.is_some(), lands, "a tail page whose newest row is at {newest}");
         }
@@ -9180,7 +9193,7 @@ mod t2 {
             asks.start_fill(&sid, &general, DescKind::Fill, top.clone(), std::slice::from_ref(&holder), Some(&holder), &[], now).expect("the member holds the fill");
             let shape = Shape::Desc { below: top, kind: DescKind::Fill, contiguous: true, held_nothing: false, held_oldest: None, limit: 50 };
             let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, now).expect("recorded");
-            let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
+            let page = IncomingPage { newest_first: false, messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
             receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false).expect("our fill's answer");
             assert!(s.channel_hole(&sid, &general).is_some(), "one non-creator member closed a {name} hole alone");
             assert!(asks.claim_of(&sid, &general).is_some_and(|c| c.by == member), "a {name} hole's empty start is no claim");
@@ -9204,7 +9217,7 @@ mod t2 {
         asks.start_catch_up(&sid, &general, std::slice::from_ref(&holder), now).expect("the member is asked");
         asks.record(&sid, &general, &member, Slot::Catch, Shape::Asc { after: None, from_row: None, walk: false }, None, now).expect("recorded");
         let mut serve = |items: Vec<SyncMessageItem>| {
-            let page = IncomingPage { messages: items, total: 0, has_more: Some(true), held_from: None, ask: None, gap_seen: None, changes_seen: None };
+            let page = IncomingPage { newest_first: false, messages: items, total: 0, has_more: Some(true), held_from: None, ask: None, gap_seen: None, changes_seen: None };
             receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false).expect("an old app's page")
         };
         let base = i64::try_from(state.member_since(&member).expect("the member's span")).unwrap() + 1;
@@ -9251,7 +9264,7 @@ mod t2 {
         let land = |state: &ServerState, asks: &mut ChannelAsks| {
             let shape = Shape::Asc { after: None, from_row: None, walk: false };
             let nonce = asks.record(&sid, &general, &member, Slot::Aside, shape, None, std::time::Instant::now()).expect("recorded");
-            let page = IncomingPage { messages: vec![item(5_000, "p1")], total: 1, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
+            let page = IncomingPage { newest_first: false, messages: vec![item(5_000, "p1")], total: 1, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
             receive_channel_page(&s, asks, Some(state), &sid, &general, &member, &us, page, false).is_some()
         };
         assert!(land(&state, &mut asks), "precondition: a member's page lands");
@@ -9288,7 +9301,7 @@ mod t2 {
         let mut asks = ChannelAsks::with_seed(seed);
         let shape = Shape::Desc { below: None, kind: DescKind::Tail, contiguous: true, held_nothing: true, held_oldest: None, limit: 50 };
         let nonce = asks.record(&sid, cid, from, Slot::Fill, shape, None, std::time::Instant::now()).expect("recorded");
-        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
+        let page = IncomingPage { newest_first: false, messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
         receive_channel_page(&s, &mut asks, Some(state), &sid, cid, from, local, page, false).expect("our tail's answer");
         s
     }
@@ -9394,7 +9407,7 @@ mod t2 {
         let sent = crate::node::types::now_ms();
         let shape = Shape::Desc { below: None, kind: DescKind::Tail, contiguous: true, held_nothing: true, held_oldest: None, limit: 50 };
         let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, std::time::Instant::now()).expect("recorded");
-        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
+        let page = IncomingPage { newest_first: false, messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
         receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &us, page, false).expect("our tail's answer");
         let live_from = s.channel_hole(&sid, &general).and_then(|h| h.live_from).expect("an eager hole with its mark");
         let drift = i64::try_from(crate::crdt::hlc::MAX_DRIFT_MS).unwrap();

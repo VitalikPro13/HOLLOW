@@ -129,7 +129,7 @@ fn rev_a_capped_fill_page_never_loses_reactions_for_good() {
     let ask = crate::node::history_fill::FillAsk { sid: sid.clone(), cid: cid.clone(), want: crate::node::history_fill::Want::Tail };
     crate::node::sync_handler::dispatch_fill_ask(&mut asks, &s, &state, &room, &us, &tx, &mut crate::node::sync_handler::Via::Carry, ask, std::time::Instant::now());
     let nonce = sent_nonce(&mut rx, &holder);
-    let page = IncomingPage { messages: items, total: 100, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
+    let page = IncomingPage { messages: items, total: 100, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None, newest_first: false };
     receive_channel_page(&s, &mut asks, Some(&state), &sid, &cid, &holder, &us, page, false).expect("our tail's answer");
     let rows: i64 = s.conn_for_test().query_row("SELECT COUNT(*) FROM channel_messages", [], |r| r.get(0)).unwrap();
     assert!(rows > 0 && rows < 100, "precondition: the page past the budget was cut ({rows} posts landed)");
@@ -175,7 +175,7 @@ fn rev_a_long_change_echo_costs_the_event_loop_nothing() {
     let wire = serde_json::to_vec(&ChangeEcho { days: days.clone(), more: None }).unwrap().len();
     let page = IncomingPage {
         messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce),
-        gap_seen: None, changes_seen: Some(Box::new(ChangeEcho { days, more: None })),
+        gap_seen: None, changes_seen: Some(Box::new(ChangeEcho { days, more: None })), newest_first: false,
     };
     let start = std::time::Instant::now();
     let _ = receive_channel_page(&s, &mut asks, Some(&state), &sid, &cid, &member, &us, page, false);

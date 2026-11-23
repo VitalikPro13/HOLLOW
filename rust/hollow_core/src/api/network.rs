@@ -542,6 +542,22 @@ pub enum NetworkEvent {
     // -- Stream overlay server (#97) --
     OverlayPortChanged { port: u16 },
     OverlayStreamsChanged { open: u32 },
+    // -- History peek (e15-t5) --
+    /// The one answer to `peek_channel_history`: rows another member keeps past this
+    /// device's history window, read-only and in memory only. `request` = the id the
+    /// call named; `next_*` = where the next peek of this direction continues.
+    ChannelOlderPage {
+        server_id: String,
+        channel_id: String,
+        request: u32,
+        newer: bool,
+        rows: Vec<PeekRowFfi>,
+        next_ts: Option<i64>,
+        next_mid: Option<String>,
+        end: PeekEndFfi,
+        /// For `Busy`: when to ask again.
+        retry_ms: u32,
+    },
 }
 
 /// FFI mirror of `node::types::ReadMarker`: one conversation's read pointer.
@@ -1483,6 +1499,7 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::OverlayFieldChanged { master } => NetworkEvent::OverlayFieldChanged { master },
         node::NetworkEvent::OverlayPortChanged { port } => NetworkEvent::OverlayPortChanged { port },
         node::NetworkEvent::OverlayStreamsChanged { open } => NetworkEvent::OverlayStreamsChanged { open },
+        node::NetworkEvent::ChannelOlderPage(page) => peek_page_ffi(*page),
     }
 }
 
@@ -1760,15 +1777,44 @@ fn reads_persisted_server_state(event: &node::NetworkEvent) -> bool {
 /// How long one event may wait on the CRDT actor before it goes to Dart anyway.
 const CRDT_COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Where converted events go: Dart's stream, or a test's channel.
+trait EventSink: Clone + Send + 'static {
+    fn push(&self, event: NetworkEvent) -> bool;
+}
+
+impl EventSink for std::sync::Arc<StreamSink<NetworkEvent>> {
+    fn push(&self, event: NetworkEvent) -> bool {
+        self.add(event).is_ok()
+    }
+}
+
+/// A peek page converts in a task of its own: its card thumbs are decoded and
+/// re-encoded, and no other event waits behind them. `None` = handed off.
+fn forward_off_loop<S: EventSink>(event: node::NetworkEvent, sink: &S) -> Option<node::NetworkEvent> {
+    if !matches!(event, node::NetworkEvent::ChannelOlderPage(_)) {
+        return Some(event);
+    }
+    let sink = sink.clone();
+    tokio::spawn(async move {
+        if let Ok(ffi) = tokio::task::spawn_blocking(move || to_ffi_event(event)).await {
+            sink.push(ffi);
+        }
+    });
+    None
+}
+
 async fn event_forwarding_task(mut feed: EventFeed, sink: StreamSink<NetworkEvent>) {
+    // Shared with the tasks converting peek pages (the sink is not `Clone`).
+    let sink = std::sync::Arc::new(sink);
     while let Some(event) = feed.rx.recv().await {
         // Dart re-reads the server on these. Read before the commit, it shows the
         // state one change behind: a rename appears only with the next one.
         if reads_persisted_server_state(&event) {
             let _ = tokio::time::timeout(CRDT_COMMIT_WAIT, feed.crdt_store.committed()).await;
         }
+        let Some(event) = forward_off_loop(event, &sink) else { continue };
         let ffi_event = to_ffi_event(event);
-        if sink.add(ffi_event).is_err() {
+        if !sink.push(ffi_event) {
             hollow_log!("[HOLLOW] Event stream sink closed, stopping forwarding");
             break;
         }
@@ -4549,6 +4595,123 @@ pub fn webrtc_broadcast_received(
     Ok(())
 }
 
+/// How a peek ended, for Dart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeekEndFfi {
+    More,
+    Start,
+    BoundCleared,
+    BoundRetention,
+    Joined,
+    Nobody,
+    NotKept,
+    Unavailable,
+    Busy,
+}
+
+/// A peeked row's file card: never its id, content hash or a path, so nothing in the
+/// app can request, fetch or share the file. `named` false = a stub (the rest empty).
+pub struct PeekFileFfi {
+    pub named: bool,
+    pub name: String,
+    pub ext: String,
+    pub mime: String,
+    pub size: u64,
+    pub is_image: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// A row shown from another member's copy, read-only. `sender_id` is the master.
+pub struct PeekRowFfi {
+    pub sender_id: String,
+    pub text: String,
+    pub timestamp: i64,
+    pub message_id: String,
+    pub order_us: Option<i64>,
+    pub edited_at: Option<i64>,
+    pub reply_to: Option<String>,
+    pub album_id: Option<String>,
+    pub reactions: Vec<GuestReactionFfi>,
+    pub file: Option<PeekFileFfi>,
+    pub link_preview: Option<LinkPreviewRef>,
+}
+
+fn peek_page_ffi(page: node::history_peek::PeekPage) -> NetworkEvent {
+    use node::history_peek::{PeekBound, PeekDir, PeekEnd, PeekFile};
+    let (end, retry_ms) = match page.end {
+        PeekEnd::More => (PeekEndFfi::More, 0),
+        PeekEnd::Start | PeekEnd::Bound(PeekBound::None) => (PeekEndFfi::Start, 0),
+        PeekEnd::Bound(PeekBound::Cleared) => (PeekEndFfi::BoundCleared, 0),
+        PeekEnd::Bound(PeekBound::Retention) => (PeekEndFfi::BoundRetention, 0),
+        PeekEnd::Joined => (PeekEndFfi::Joined, 0),
+        PeekEnd::Nobody => (PeekEndFfi::Nobody, 0),
+        PeekEnd::NotKept => (PeekEndFfi::NotKept, 0),
+        PeekEnd::Unavailable => (PeekEndFfi::Unavailable, 0),
+        PeekEnd::Busy { retry_ms } => (PeekEndFfi::Busy, retry_ms),
+    };
+    let rows = page
+        .rows
+        .into_iter()
+        .map(|r| PeekRowFfi {
+            sender_id: r.sender_id,
+            text: r.text,
+            timestamp: r.timestamp,
+            message_id: r.message_id,
+            order_us: r.order_us,
+            edited_at: r.edited_at,
+            reply_to: r.reply_to,
+            album_id: r.album_id,
+            reactions: r.reactions.into_iter().map(|x| GuestReactionFfi { emoji: x.emoji, peer_id: x.reactor, added_at: x.added_at }).collect(),
+            file: r.file.map(|f| match f {
+                PeekFile::Named { name, ext, mime, size, is_image, width, height } => PeekFileFfi { named: true, name, ext, mime, size, is_image, width, height },
+                PeekFile::Stub => PeekFileFfi { named: false, name: String::new(), ext: String::new(), mime: String::new(), size: 0, is_image: false, width: None, height: None },
+            }),
+            link_preview: r.link_preview.map(LinkPreviewRef::from),
+        })
+        .collect();
+    let (next_ts, next_mid) = page.next.map_or((None, None), |(ts, mid)| (Some(ts), Some(mid)));
+    NetworkEvent::ChannelOlderPage {
+        server_id: page.server_id,
+        channel_id: page.channel_id,
+        request: page.request,
+        newer: page.dir == PeekDir::Newer,
+        rows,
+        next_ts,
+        next_mid,
+        end,
+        retry_ms,
+    }
+}
+
+/// Show a channel's rows past this device's history window (T5): Older below the
+/// oldest peeked row Dart holds (none = below what this device keeps), Newer after the
+/// newest. Exactly one `ChannelOlderPage` answers, naming `request`.
+#[frb]
+pub fn peek_channel_history(server_id: String, channel_id: String, request: u32, newer: bool, from_ts: Option<i64>, from_mid: Option<String>) -> Result<(), String> {
+    let node = get_node();
+    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    drop(guard);
+    let dir = if newer { node::history_peek::PeekDir::Newer } else { node::history_peek::PeekDir::Older };
+    let from = from_ts.map(|ts| (ts, from_mid.unwrap_or_default()));
+    get_runtime()
+        .block_on(cmd_tx.send(node::NodeCommand::PeekChannelHistory { server_id, channel_id, request, dir, from }))
+        .map_err(|e| format!("Failed to send command: {e}"))
+}
+
+/// The pane that showed peeked rows of a channel closed: the node forgets its peek.
+#[frb]
+pub fn peek_closed(server_id: String, channel_id: String) -> Result<(), String> {
+    let node = get_node();
+    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    drop(guard);
+    get_runtime()
+        .block_on(cmd_tx.send(node::NodeCommand::PeekClosed { server_id, channel_id }))
+        .map_err(|e| format!("Failed to send command: {e}"))
+}
+
 #[cfg(test)]
 mod link_preview_ffi_tests {
     use super::*;
@@ -4579,6 +4742,72 @@ mod link_preview_ffi_tests {
             thumb_h: Some(10),
             rich: None,
         }
+    }
+
+    fn peek_event(cards: Vec<node::LinkPreviewRef>) -> node::NetworkEvent {
+        use node::history_peek::{PeekDir, PeekEnd, PeekPage, PeekRow};
+        let rows = cards
+            .into_iter()
+            .enumerate()
+            .map(|(i, lp)| PeekRow {
+                sender_id: "s".into(),
+                text: "t".into(),
+                timestamp: i as i64,
+                message_id: format!("m{i}"),
+                order_us: None,
+                edited_at: None,
+                reply_to: None,
+                album_id: None,
+                reactions: Vec::new(),
+                file: None,
+                link_preview: Some(lp),
+            })
+            .collect();
+        node::NetworkEvent::ChannelOlderPage(Box::new(PeekPage { server_id: "s".into(), channel_id: "c".into(), request: 1, dir: PeekDir::Older, rows, next: None, end: PeekEnd::More }))
+    }
+
+    /// T5: a peeked card's thumb crosses to Dart through the same conversion.
+    #[test]
+    fn a_peeked_card_thumb_is_re_encoded_or_dropped() {
+        let junk = b64(b"RIFF\x10\x00\x00\x00WEBPjunkjunk");
+        let theirs = b64(&webp(120, 80));
+        let NetworkEvent::ChannelOlderPage { rows, .. } = to_ffi_event(peek_event(vec![card("https://a.example/", Some(junk)), card("https://a.example/", Some(theirs.clone()))])) else {
+            panic!("not a peek page")
+        };
+        assert!(rows[0].link_preview.as_ref().unwrap().thumb_webp_b64.is_none(), "a junk thumb reached Dart");
+        assert!(rows[1].link_preview.as_ref().unwrap().thumb_webp_b64.as_ref().is_some_and(|t| *t != theirs), "a peer's thumb reached Dart as sent");
+    }
+
+    #[derive(Clone, Default)]
+    struct OrderSink(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    impl EventSink for OrderSink {
+        fn push(&self, event: NetworkEvent) -> bool {
+            let kind = if matches!(event, NetworkEvent::ChannelOlderPage { .. }) { "page" } else { "other" };
+            self.0.lock().unwrap().push(kind);
+            true
+        }
+    }
+
+    /// (F2) A peek page of heavy thumbs converts off the forwarding loop: an event after
+    /// it reaches Dart first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peek_page_of_thumbs_does_not_hold_back_other_events() {
+        let sink = OrderSink::default();
+        let heavy = b64(&webp(1024, 1024));
+        let page = peek_event((0..node::history_peek::PEEK_THUMBS_PER_EVENT).map(|_| card("https://a.example/", Some(heavy.clone()))).collect());
+        for event in [page, node::NetworkEvent::ServerUpdated { server_id: "s".into() }] {
+            if let Some(event) = forward_off_loop(event, &sink) {
+                sink.push(to_ffi_event(event));
+            }
+        }
+        for _ in 0..600 {
+            if sink.0.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(*sink.0.lock().unwrap(), vec!["other", "page"], "a peek page held back the event after it");
     }
 
     /// C-FILES-04: a card's thumb reaches Dart re-encoded, or not at all.

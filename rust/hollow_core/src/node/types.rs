@@ -722,6 +722,10 @@ pub(crate) enum NetworkEvent {
     OverlayPortChanged { port: u16 },
     /// How many overlay pages hold an event stream open right now.
     OverlayStreamsChanged { open: u32 },
+    // -- History peek (e15-t5) --
+    /// The one answer to a `PeekChannelHistory` command: rows another member holds past
+    /// this device's history window, judged and kept in memory only (never stored).
+    ChannelOlderPage(Box<super::history_peek::PeekPage>),
 }
 
 /// Lightweight ShareEntry for streaming lists to Dart; the persisted row is
@@ -1635,6 +1639,11 @@ pub(crate) enum NodeCommand {
     /// This device's history window changed (T4): prune below a narrower one, fill what
     /// a wider one opened.
     HistoryWindowChanged,
+    /// Show rows of a channel past this device's history window (T5): `from` = the
+    /// oldest (Older) or newest (Newer) peeked row Dart holds; one event answers.
+    PeekChannelHistory { server_id: String, channel_id: String, request: u32, dir: super::history_peek::PeekDir, from: Option<(i64, String)> },
+    /// The pane showing peeked rows of a channel closed: forget its peek.
+    PeekClosed { server_id: String, channel_id: String },
 }
 
 impl NodeCommand {
@@ -1827,6 +1836,8 @@ impl NodeCommand {
             Self::AnswerRefold { .. } => "AnswerRefold",
             Self::RequestOlderChannelHistory { .. } => "RequestOlderChannelHistory",
             Self::HistoryWindowChanged => "HistoryWindowChanged",
+            Self::PeekChannelHistory { .. } => "PeekChannelHistory",
+            Self::PeekClosed { .. } => "PeekClosed",
         }
     }
 }

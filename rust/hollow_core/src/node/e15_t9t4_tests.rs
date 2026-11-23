@@ -866,7 +866,7 @@ fn check_ask() -> CheckAsk {
 }
 
 fn echo_page(gap: Option<GapEcho>, changes: Option<ChangeEcho>) -> IncomingPage {
-    IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(1), gap_seen: gap.map(Box::new), changes_seen: changes.map(Box::new) }
+    IncomingPage { newest_first: false, messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(1), gap_seen: gap.map(Box::new), changes_seen: changes.map(Box::new) }
 }
 
 fn quiet() -> Landing {
@@ -1218,6 +1218,7 @@ fn whole_page(messages: Vec<SyncMessageItem>, ask: u64) -> IncomingPage {
     IncomingPage {
         messages, total, has_more: None, held_from: None, ask: Some(ask),
         gap_seen: Some(Box::new(GapEcho { more: None })), changes_seen: Some(Box::new(ChangeEcho { days: vec![], more: None })),
+        newest_first: false,
     }
 }
 
