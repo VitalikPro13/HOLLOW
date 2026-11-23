@@ -56,7 +56,7 @@ Synchronous function (not a NodeCommand). Calls `vault::pipeline::evict_cache_if
 
 ### `share_keep_and_seed(root_hash: String) -> Result<String, String>`
 
-"Keep & Seed" action for share-backed video/file cards. Copies the completed file from `vault_cache` to `~/.hollow/files/{filename}`, deletes the cache copy, updates the share's `disk_path` in SQLCipher via `update_share_disk_path()`, sets seeding to true via `set_share_seeding()`, and sends `NodeCommand::ShareSetSeeding` to the swarm. Returns the new file path string. Operates in two phases: first acquires the message store lock for DB + filesystem operations, releases it, then acquires the node lock to dispatch the seeding command.
+"Keep & Seed" action for share-backed video/file cards. Moves the completed file (an `at_rest::rename`, one key row) from `vault_cache` into `files/` under `share_handler::unique_final_path(files/, name)`: the name is the sender's and a move replaces its target, so a taken name gets ` (n)` and one still taken is refused (HOL-SEC-256). Then it updates the share's `disk_path` in SQLCipher via `update_share_disk_path()`, sets seeding to true via `set_share_seeding()`, and sends `NodeCommand::ShareSetSeeding` to the swarm. Returns the new file path string. Operates in two phases: first acquires the message store lock for DB + filesystem operations, releases it, then acquires the node lock to dispatch the seeding command.
 
 ### Share link format (from `share_handler.rs`)
 

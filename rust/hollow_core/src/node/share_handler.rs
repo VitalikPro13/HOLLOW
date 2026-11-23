@@ -610,8 +610,9 @@ const SEND_COPY_PREFIX: &str = "send_";
 
 /// What a chat send too big to go directly is shared from: a photo or video
 /// is copied into `shares/` without its location and camera details
-/// (C-FILES-03), in a folder of its own so the copy keeps the name the
-/// receiver sees; any other file is shared from where it lies.
+/// (C-FILES-03), in a folder of its own so the copy keeps the picked name
+/// unchanged: the receiver sees it and Dart pairs the pending send with its
+/// share by it. Any other file is shared from where it lies.
 pub(crate) fn cleaned_send_source(source_path: &str) -> Result<String, String> {
     let path = Path::new(source_path);
     let ext = path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
@@ -1985,8 +1986,10 @@ async fn finalize_completed_download(
 /// ... before the extension to avoid collisions with existing files.
 ///
 /// SECURITY: `file_name` is sender-controlled, so it goes through
-/// `safe_file_name` before it ever touches the filesystem.
-fn unique_final_path(dir: &std::path::Path, file_name: &str) -> PathBuf {
+/// `safe_file_name` before it ever touches the filesystem. With every
+/// collision name taken it returns a taken one: a caller that must never
+/// replace a file checks.
+pub(crate) fn unique_final_path(dir: &std::path::Path, file_name: &str) -> PathBuf {
     let safe_name = safe_file_name(file_name);
     if safe_name != file_name {
         hollow_log!("[HOLLOW-SECURITY] Share file name sanitized ({} chars)", file_name.len());
@@ -2877,5 +2880,31 @@ mod tests {
 
         crate::node::at_rest::reset_for_test();
         unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
+    }
+
+    /// Dart pairs a large chat send with the share it made by
+    /// `pickedPath.endsWith(manifest.file_name)` (file_transfer_provider.dart), and
+    /// the manifest names the copy, so a dot-named pick must keep its name.
+    #[test]
+    fn rev254_a_large_dot_named_send_still_pairs_with_its_share() {
+        use crate::node::media_strip::fixtures::mp4_with_location;
+        let _g = crate::node::resolver::test_lock();
+        let root = crate::test_tmp::tempdir().expect("tempdir");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", root.path()) };
+        crate::node::at_rest::reset_for_test();
+        crate::node::at_rest::init(&root.path().join("messages.db").to_string_lossy(), &"6a".repeat(32))
+            .expect("init ring");
+        let picked = root.path().join(".holiday.mp4");
+        std::fs::write(&picked, mp4_with_location()).unwrap();
+        let shared = cleaned_send_source(picked.to_str().unwrap()).expect("a valid video is shared");
+        let manifest_name = Path::new(&shared).file_name().unwrap().to_string_lossy().to_string();
+        crate::node::at_rest::reset_for_test();
+        unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
+        assert_eq!(manifest_name, ".holiday.mp4", "the copy keeps the picked name");
+        assert!(
+            picked.to_string_lossy().ends_with(&manifest_name),
+            "Dart's endsWith match must find the pending send: picked {:?}, manifest name {manifest_name:?}",
+            picked.file_name()
+        );
     }
 }
