@@ -206,8 +206,9 @@ put a frame into a server room could write ops as the Owner. It is a claim that
 - `TwitchUsernameChanged { peer_id: String, twitch_username: String }` — stores Twitch username verified via OAuth. Same AdminLwwReg pattern.
 
 **Pin operations:**
-- `MessagePinned { channel_id: String, message_id: String }` — appends to the pin list for a channel if not already present.
-- `MessageUnpinned { channel_id: String, message_id: String }` — removes from the pin list. Cleans up the channel entry if the list becomes empty.
+- `MessagePinned { channel_id: String, message_id: String }` — pins in pin-clock order and records the op's author as the pinner (`pinned_by`; the newest pin op in HLC order names it, `pin_author`). `op_allowed`: MANAGE_CHANNELS, the channel exists at the op's point, an id of `is_signed_id_shape`, and a new pin needs room under `MAX_PINS_PER_CHANNEL` (50) there; a pin past the cap is refused, never evicting one (HOL-SEC-258).
+- `MessageUnpinned { channel_id: String, message_id: String }` — removes from the pin list and its pinner. Same channel and id rules; it is in `enables_others`, so a pin held at the cap is judged again. Cleans up the channel entry if the list becomes empty.
+- A pin is moot for a channel gone or made again after its clock; `ChannelRemoved` takes the channel's pins, stamps and pinners, so a re-made id starts empty. Whole states (checkpoint, legacy snapshot) are trimmed to what the fold keeps by `retain_well_formed_channels`; a member's snapshot names no pinner.
 
 **Storage (Phase 4 vault):**
 - `StoragePledgeChanged { peer_id: String, pledge_bytes: u64 }` — sets how much disk space a member pledges for vault shards. AdminLwwReg merge.
@@ -288,7 +289,8 @@ The complete replicated state of a Hollow server. Every field is either an add-w
 | `roles` | `HashMap<String, AdminLwwReg<MemberRole>>` | LWW per member | Required |
 | `nicknames` | `HashMap<String, AdminLwwReg<String>>` | LWW per member | `#[serde(default)]` |
 | `twitch_usernames` | `HashMap<String, AdminLwwReg<String>>` | LWW per member | `#[serde(default)]` |
-| `pinned_messages` | `HashMap<String, Vec<String>>` | Add/remove set per channel | `#[serde(default)]` |
+| `pinned_messages` | `HashMap<String, Vec<String>>` | Add/remove set per channel, at most 50 | `#[serde(default)]` |
+| `pinned_by` | `HashMap<String, HashMap<String, String>>` | channel -> message -> pinner master (newest pin op) | `#[serde(default)]` |
 | `channel_layout` | `Vec<ChannelLayoutItem>` | Last-write overwrite | `#[serde(default)]` |
 | `storage_pledges` | `HashMap<String, AdminLwwReg<u64>>` | LWW per member | `#[serde(default)]` |
 | `settings` | `HashMap<String, AdminLwwReg<String>>` | LWW per key | Required |
@@ -421,6 +423,7 @@ The core convergence function. Every mutation to ServerState goes through this s
 - `server_state.rs:ServerState::get_nickname(peer_id)` — returns String (empty if no nickname).
 - `server_state.rs:ServerState::get_twitch_username(peer_id)` — returns String (empty if not set).
 - `server_state.rs:ServerState::get_pinned_messages(channel_id)` — returns `Vec<String>` of message IDs.
+- `server_state.rs:ServerState::pin_author(channel_id, mid)` — the pinner master, None when not pinned or no pinner was recorded (pre-0.15 state, legacy snapshot).
 - `server_state.rs:ServerState::get_storage_pledge(peer_id)` — returns u64 bytes (0 if not set).
 - `server_state.rs:ServerState::total_pledged_bytes()` — sum of all storage pledges.
 - `server_state.rs:ServerState::min_pledge_mb()` — reads `settings["min_pledge_mb"]`, defaults to 512.

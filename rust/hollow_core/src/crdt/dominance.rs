@@ -242,7 +242,7 @@ impl Judge<'_> {
             }
             P::ChannelLayoutUpdated { .. } => covered(&s.stamps.layout, at),
             P::MessagePinned { channel_id, message_id } | P::MessageUnpinned { channel_id, message_id } => {
-                reg_at(s.stamps.pins.get(channel_id).and_then(|m| m.get(message_id)))
+                reg_at(s.stamps.pins.get(channel_id).and_then(|m| m.get(message_id))) || self.outside_channel(channel_id, at)
             }
             P::LabelCreated { label_id, .. } | P::LabelDeleted { label_id } => {
                 covered(&self.label(label_id, |l| &l.exist), at)
@@ -290,8 +290,13 @@ impl Judge<'_> {
 
     /// A channel field: its own stamp, or the channel was made again or removed after.
     fn channel_field(&self, id: &str, at: &HlcTimestamp, f: impl Fn(&ChannelStamps) -> &Stamp) -> bool {
+        self.state.stamps.channels.get(id).is_some_and(|c| covered(f(c), at)) || self.outside_channel(id, at)
+    }
+
+    /// The channel was made again or removed after `at`.
+    fn outside_channel(&self, id: &str, at: &HlcTimestamp) -> bool {
         let Some(c) = self.state.stamps.channels.get(id) else { return false };
-        covered(f(c), at) || c.created.as_ref().is_some_and(|m| m > at) || covered(&c.exist, at) && !self.state.channels.contains_key(id)
+        c.created.as_ref().is_some_and(|m| m > at) || covered(&c.exist, at) && !self.state.channels.contains_key(id)
     }
 
     fn label(&self, id: &str, f: impl Fn(&LabelStamps) -> &Stamp) -> Stamp {

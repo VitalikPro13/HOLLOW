@@ -986,6 +986,12 @@ pub fn get_channel_layout(server_id: String) -> Result<String, String> {
 /// Pin a message in a channel. Requires MANAGE_CHANNELS permission.
 #[frb]
 pub fn pin_message(server_id: String, channel_id: String, message_id: String) -> Result<(), String> {
+    use crate::crdt::server_state::MAX_PINS_PER_CHANNEL;
+    // Every replica refuses a pin past the cap without a word, so say why before sending.
+    let pins = get_pinned_messages(server_id.clone(), channel_id.clone()).unwrap_or_default();
+    if pins.len() >= MAX_PINS_PER_CHANNEL && !pins.contains(&message_id) {
+        return Err(format!("A channel holds up to {MAX_PINS_PER_CHANNEL} pinned messages. Unpin one to pin another."));
+    }
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();

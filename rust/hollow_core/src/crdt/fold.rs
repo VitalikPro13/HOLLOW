@@ -983,6 +983,8 @@ impl ServerState {
         snap.muted_members.clear();
         snap.label_assignments.clear();
         snap.channel_grants.clear();
+        // A member's snapshot names nobody's pin: pinners come from pin ops only.
+        snap.pinned_by.clear();
         snap.retain_well_formed_channels();
         for channel in snap.channels.values_mut() {
             channel.is_public = false;
@@ -2714,7 +2716,8 @@ fn print_of<'a>(hashes: impl Iterator<Item = &'a [u8; 32]>) -> String {
 }
 
 /// Ops that can make a held op valid: an admission, a grant, a lock link the next one
-/// extends, the join key an ask names, or the anchor itself.
+/// extends, the join key an ask names, an unpin that frees a capped channel, or the anchor
+/// itself.
 pub(super) fn enables_others(payload: &CrdtPayload) -> bool {
     matches!(
         payload,
@@ -2726,6 +2729,7 @@ pub(super) fn enables_others(payload: &CrdtPayload) -> bool {
             | CrdtPayload::LabelCreated { .. }
             | CrdtPayload::LabelUpdated { .. }
             | CrdtPayload::ChannelAdded { .. }
+            | CrdtPayload::MessageUnpinned { .. }
             | CrdtPayload::ServerSettingChanged { .. }
             | CrdtPayload::JoinKeySet { .. }
             | CrdtPayload::ServerCreated { .. }
