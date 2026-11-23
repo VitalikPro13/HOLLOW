@@ -18,7 +18,12 @@ String localHistoryText(HistoryStatement s) {
         'Older messages were cleared from this device, so some may be missing.',
       HistoryReason.joinedLater => "Older messages haven't all arrived on this "
           'device yet, so some may be missing.',
-      HistoryReason.window || HistoryReason.other => "This device doesn't hold "
+      HistoryReason.window =>
+        'This device keeps only recent messages here, so older ones may be '
+            'missing.',
+      HistoryReason.retention =>
+        'This server keeps only recent messages, so older ones may be missing.',
+      HistoryReason.other => "This device doesn't hold "
           'this channel from its start, so some older messages may be missing.',
     };
   }
@@ -29,9 +34,25 @@ String localHistoryText(HistoryStatement s) {
     HistoryReason.joinedLater =>
       "$held Older messages haven't all arrived yet, so some may be missing.",
     HistoryReason.window ||
+    HistoryReason.retention ||
     HistoryReason.other =>
       '$held Older messages may be missing.',
   };
+}
+
+/// The line a check adds: the date this device compared the channel with one
+/// other member's copy, and, when the comparison started after the oldest
+/// message shown ([oldestShown]), the date it started from.
+String checkLineText(HistoryCheck c, DateTime? oldestShown) {
+  final on = "Checked against one member's copy on ${dateWithYearLabel(c.at)}";
+  if (oldestShown == null || !c.from.isAfter(oldestShown)) return '$on.';
+  return '$on, for messages from ${dateWithYearLabel(c.from)} on.';
+}
+
+/// A viewer's notices as one line: where the history begins, then the check.
+String? historyNotices(String? history, String? check) {
+  final parts = [?history, ?check];
+  return parts.isEmpty ? null : parts.join(' ');
 }
 
 /// What an imported archive's viewer says about the history it states. It is
@@ -46,9 +67,11 @@ String importedHistoryText(HistoryStatement s) {
       HistoryReason.joinedLater => "This archive says older messages in this "
           "channel hadn't reached the device that made it, so they may be "
           'missing.',
-      HistoryReason.window || HistoryReason.other => "This archive says the "
-          "device that made it didn't hold this channel from its start, so "
-          'older messages may be missing.',
+      HistoryReason.window ||
+      HistoryReason.retention ||
+      HistoryReason.other =>
+        "This archive says the device that made it didn't hold this channel "
+            'from its start, so older messages may be missing.',
     };
   }
   final held = 'This archive says the device that made it held this channel '
@@ -61,6 +84,7 @@ String importedHistoryText(HistoryStatement s) {
       "$held, as older messages hadn't reached that device yet. Earlier "
           'messages may be missing.',
     HistoryReason.window ||
+    HistoryReason.retention ||
     HistoryReason.other =>
       '$held. Earlier messages may be missing.',
   };
@@ -75,9 +99,11 @@ String channelExportNoticeText(HistoryStatement s) {
           'from this device, so the archive may be missing some.',
       HistoryReason.joinedLater => "Older messages in this channel haven't all "
           'arrived on this device yet, so the archive may be missing some.',
-      HistoryReason.window || HistoryReason.other => "This device doesn't hold "
-          'this channel from its start, so the archive may be missing older '
-          'messages.',
+      HistoryReason.window ||
+      HistoryReason.retention ||
+      HistoryReason.other =>
+        "This device doesn't hold this channel from its start, so the archive "
+            'may be missing older messages.',
     };
   }
   final held = 'This device holds this channel from ${dateWithYearLabel(from)} on.';
@@ -89,6 +115,7 @@ String channelExportNoticeText(HistoryStatement s) {
       "$held Older messages haven't all arrived yet, so the archive may be "
           'missing some.',
     HistoryReason.window ||
+    HistoryReason.retention ||
     HistoryReason.other =>
       '$held The archive may be missing older messages.',
   };

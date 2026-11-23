@@ -703,11 +703,16 @@ fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
 /// An item of a sync page: the reactions are the one part that may be left behind.
 pub(crate) trait PageItem: serde::Serialize {
     fn reactions_mut(&mut self) -> &mut Vec<SyncReactionItem>;
+    /// Signature checks the receiver spends on it (HOL-SEC-255).
+    fn checks(&self) -> usize;
 }
 
 impl PageItem for SyncMessageItem {
     fn reactions_mut(&mut self) -> &mut Vec<SyncReactionItem> {
         &mut self.reactions
+    }
+    fn checks(&self) -> usize {
+        item_checks(self)
     }
 }
 
@@ -715,29 +720,39 @@ impl PageItem for DmSyncItem {
     fn reactions_mut(&mut self) -> &mut Vec<SyncReactionItem> {
         &mut self.reactions
     }
+    fn checks(&self) -> usize {
+        1 + self.reactions.len()
+    }
 }
 
-/// Cut a packed page (items in wire order) to `budget` bytes of JSON, keeping the end
-/// the page's next ask does not reach again: the oldest items, or the newest when
-/// `keep_newest`. The kept end's first item always rides, so every page moves its walk
-/// on; when that one item alone passes the budget its reactions are cut to fit (every
-/// row reached the store under the body and card caps, so only reactions grow a row
-/// that far). True when an item was left out.
+/// Cut a packed page (items in wire order) to `budget` bytes of JSON and to the
+/// receiver's [`PAGE_VERIFY_BUDGET`] checks, keeping the end the page's next ask does not
+/// reach again: the oldest items, or the newest when `keep_newest` (the receiver spends
+/// its budget in that same order, so an honest page is never cut there). The kept end's
+/// first item always rides, so every page moves its walk on; when that one item alone
+/// passes a budget its reactions are cut to fit (every row reached the store under the
+/// body and card caps, so only reactions grow a row that far). True when an item was
+/// left out.
 pub(crate) fn fit_page<T: PageItem>(items: &mut Vec<T>, budget: usize, keep_newest: bool) -> bool {
     let n = items.len();
     let mut used = PAGE_ENVELOPE_SLACK;
+    let mut checks = 0;
     let mut kept = 0;
     while kept < n {
         let i = if keep_newest { n - 1 - kept } else { kept };
         let len = json_len(&items[i]) + 1;
-        if used + len > budget {
+        let cost = items[i].checks();
+        if used + len > budget || checks + cost > PAGE_VERIFY_BUDGET {
             if kept == 0 {
                 trim_reactions(&mut items[i], budget.saturating_sub(used));
+                let room = PAGE_VERIFY_BUDGET.saturating_sub(items[i].checks() - items[i].reactions_mut().len());
+                items[i].reactions_mut().truncate(room);
                 kept = 1;
             }
             break;
         }
         used += len;
+        checks += cost;
         kept += 1;
     }
     if kept == n {
@@ -821,6 +836,7 @@ pub(crate) fn channel_items(
 ) -> Vec<SyncMessageItem> {
     let msg_ids: Vec<String> = messages.iter().filter_map(|m| m.message_id.clone()).collect();
     let reactions_map = store.load_reactions_for_sync(&msg_ids).unwrap_or_default();
+    let mut unreacts_map = store.load_unreacts_for_sync(&msg_ids).unwrap_or_default();
     let file_ids: Vec<&str> = messages.iter().filter_map(|m| m.file_id.as_deref()).collect();
     let file_meta_map = store.get_file_metadata_batch(&file_ids).unwrap_or_default();
     let mids: Vec<&str> = msg_ids.iter().map(String::as_str).collect();
@@ -866,6 +882,7 @@ pub(crate) fn channel_items(
             dev: m.message_id.as_ref().and_then(|mid| proofs.get(mid)).cloned().map(Box::new),
             hidden_dev: None,
             lp_dev: None, blob_pin: m.blob_pin.clone().map(Box::new), msg_ext: m.ext.clone().map(Box::new),
+            unreacts: m.message_id.as_ref().and_then(|mid| unreacts_map.remove(mid)).unwrap_or_default(),
         });
     }
     attach_change_proofs(store, &mut items);
@@ -996,7 +1013,7 @@ pub(crate) fn guest_page_items(
             reactions,
             dev: m.message_id.as_ref().and_then(|mid| proofs.get(mid)).cloned().map(Box::new),
             hidden_dev: None,
-            lp_dev: None, blob_pin: m.blob_pin.clone().map(Box::new), msg_ext: m.ext.clone().map(Box::new),
+            lp_dev: None, blob_pin: m.blob_pin.clone().map(Box::new), msg_ext: m.ext.clone().map(Box::new), unreacts: Vec::new(),
         });
     }
     attach_change_proofs(store, &mut items);
@@ -1057,10 +1074,18 @@ pub(crate) fn channel_sync_request(
         limit: None,
         // A cleared device asks as it would have without the clear: a first page never
         // names where the clear lies (AR-39); a device lacking older history names X.
-        from_row: if store.channel_floor(server_id, channel_id).is_some() { None } else { catch_up_from_row(store, server_id, channel_id) },
+        // A window binding above the clear names X like any device lacking older history.
+        from_row: if store.channel_floor(server_id, channel_id).is_some() && !store.window_binds(server_id, channel_id) {
+            None
+        } else {
+            catch_up_from_row(store, server_id, channel_id)
+        },
         until_mid: None,
         after_mid: None,
         ask: None,
+        gap_after: None,
+        changes: None,
+        changes_after: None,
     }
 }
 
@@ -1070,7 +1095,15 @@ pub(crate) fn channel_sync_request(
 /// walk from the channel's start.
 fn catch_up_from_row(store: &crate::storage::MessageStore, server_id: &str, channel_id: &str) -> Option<i64> {
     match store.channel_page_start(server_id, channel_id) {
-        Some(i64::MAX) => store.channel_hole(server_id, channel_id).filter(|h| h.eager()).and_then(|h| h.live_from),
+        Some(i64::MAX) => match store.window_mark(server_id, channel_id) {
+            // A window that dropped every row asks from its mark, never the channel's start.
+            Some(kept) => {
+                let now = super::types::now_ms();
+                let w = store.history_window_days().map(|d| crate::storage::messages::window_bound(now, d) - crate::storage::messages::KEEP_GRACE_MS);
+                Some(kept.max(w.unwrap_or(i64::MIN)))
+            }
+            None => store.channel_hole(server_id, channel_id).filter(|h| h.eager()).and_then(|h| h.live_from),
+        },
         held => held,
     }
 }
@@ -1093,7 +1126,11 @@ pub(crate) fn channel_desc_request(
     limit: u16,
     nonce: u64,
 ) -> HavenMessage {
-    let floor = store.channel_hole(server_id, channel_id).map_or(i64::MIN, |h| h.from);
+    // Never below what this device keeps: its window or the server's retention arm.
+    let floor = store
+        .channel_hole(server_id, channel_id)
+        .map_or(i64::MIN, |h| h.from)
+        .max(store.keep_floor(server_id, super::types::now_ms()).unwrap_or(i64::MIN));
     let (until, until_mid) = match below {
         Some((ts, mid)) => (Some(ts), mid),
         None => (None, None),
@@ -1112,6 +1149,9 @@ pub(crate) fn channel_desc_request(
         until_mid,
         after_mid: None,
         ask: Some(nonce),
+        gap_after: None,
+        changes: None,
+        changes_after: None,
     }
 }
 
@@ -1163,6 +1203,9 @@ pub(crate) fn channel_next_page_request(
         until_mid: None,
         after_mid: (!old_app).then_some(after.1),
         ask: Some(nonce),
+        gap_after: None,
+        changes: None,
+        changes_after: None,
     }
 }
 
@@ -1185,6 +1228,15 @@ pub(crate) struct PageShape {
     pub(crate) after_mid: Option<String>,
     /// The asker's nonce, echoed on the page; never part of what the page holds.
     pub(crate) ask: Option<u64>,
+    /// Continue the differing gap days strictly after this cursor.
+    pub(crate) gap_after: Option<RowCursor>,
+    /// The asker's change digest (HOL-SEC-245).
+    pub(crate) changes: Option<GapDigest>,
+    /// Continue the differing change days strictly after this cursor.
+    pub(crate) changes_after: Option<RowCursor>,
+    /// Not from the wire: the responder's compare budget refused this asker's change
+    /// digest, so the page carries no change compare.
+    pub(crate) changes_refused: bool,
 }
 
 impl PageShape {
@@ -1208,11 +1260,17 @@ impl PageShape {
         ok(self.until_mid.as_deref()) && ok(self.after_mid.as_deref())
     }
 
+    /// A continuation of a compare (a gap or change cursor): it serves no tail rows.
+    pub(crate) fn continuation(&self) -> bool {
+        self.gap_after.is_some() || self.changes_after.is_some()
+    }
+
     /// For the swarm's log line: the shape without the peer's cursor string.
     pub(crate) fn describe(&self) -> String {
         format!(
-            "newest_first={} limit={:?} from_row={:?} cursor_id={} keyset={}",
-            self.newest_first, self.limit, self.from_row, self.until_mid.is_some(), self.after_mid.is_some()
+            "newest_first={} limit={:?} from_row={:?} cursor_id={} keyset={} changes={} continuation={}",
+            self.newest_first, self.limit, self.from_row, self.until_mid.is_some(), self.after_mid.is_some(),
+            self.changes.is_some(), self.continuation()
         )
     }
 }
@@ -1245,6 +1303,9 @@ pub(crate) fn channel_sync_ask_key(
     until.hash(&mut hasher);
     shape.from_row.hash(&mut hasher);
     shape.after_mid.hash(&mut hasher);
+    shape.gap_after.hash(&mut hasher);
+    serde_json::to_string(&shape.changes).unwrap_or_default().hash(&mut hasher);
+    shape.changes_after.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1400,6 +1461,13 @@ pub(crate) fn build_channel_sync_batch(
     if shape.after_mid.is_some() && (shape.newest_first || until.is_some()) {
         return Err("a keyset cursor on a newest-first or bounded ask".to_string());
     }
+    if shape.continuation() && (shape.newest_first || until.is_some() || shape.after_mid.is_some()) {
+        return Err("a compare cursor on a newest-first, bounded or keyset ask".to_string());
+    }
+    let compare_cursor_ok = |c: Option<&RowCursor>| c.is_none_or(|c| c.mid.is_empty() || super::crypto_handler::is_signed_id_shape(&c.mid));
+    if !compare_cursor_ok(shape.gap_after.as_ref()) || !compare_cursor_ok(shape.changes_after.as_ref()) {
+        return Err("a compare cursor that names no message id".to_string());
+    }
     if shape.newest_first {
         return newest_first_page(store, sid, cid, since_timestamp, until, &shape);
     }
@@ -1417,7 +1485,8 @@ pub(crate) fn build_channel_sync_batch(
         }
     };
     let gap = gap.as_ref();
-    let served = match store.channel_held_from(sid, cid) {
+    let held_now = store.channel_held_from(sid, cid);
+    let served = match held_now {
         None => Served { since: since_timestamp, marks: std::borrow::Cow::Borrowed(sender_timestamps), gap: gap.cloned(), held_from: None, bounded: false },
         Some(held) => {
             let reaches = store.channel_ask_reaches_below(sid, cid, held, since_timestamp, sender_timestamps, gap.map(|g| g.from));
@@ -1434,6 +1503,8 @@ pub(crate) fn build_channel_sync_batch(
                     held_from: None,
                     newest_first: false,
                     ask: shape.ask,
+                    gap_seen: None,
+                    changes_seen: None,
                 };
                 return Ok((below, 0));
             }
@@ -1449,7 +1520,9 @@ pub(crate) fn build_channel_sync_batch(
         }
     };
     let (since_timestamp, sender_timestamps, gap) = (served.since, served.marks.as_ref(), served.gap.as_ref());
-    let empty_bound = served.bounded && sender_timestamps.is_empty();
+    // A continuation serves only the compares it continues.
+    let continuation = shape.continuation();
+    let empty_bound = continuation || (served.bounded && sender_timestamps.is_empty());
     // One row past the page says whether more follow, without counting what is left:
     // a count on every page made a long first sync quadratic.
     let (mut messages, per_sender_more) = if empty_bound {
@@ -1466,23 +1539,49 @@ pub(crate) fn build_channel_sync_batch(
     let past_until = until.is_some_and(|u| messages.iter().any(|m| m.timestamp >= u));
     messages.retain(|m| until.is_none_or(|u| m.timestamp < u));
     let tail_len = messages.len();
+    // A page cut by its limit takes no gap or change row past its end: the next pages
+    // serve every sender from that end, and a row past it would move the requester's
+    // next page over tail rows it has not had.
+    let tail_end = if tail_len >= 200 { messages.last().map(|m| m.timestamp) } else { None };
+    let fits_tail = |m: &crate::storage::messages::StoredChannelMessage| {
+        tail_end.is_none_or(|end| m.timestamp <= end) && until.is_none_or(|u| m.timestamp < u)
+    };
+    // Echoes only to an asker that names its ask: a 0.14 app reads none.
+    let echoes = shape.ask.is_some();
+    let mut gap_pick: Option<Compared> = None;
     if let Some(gap) = gap {
-        let paged: std::collections::HashSet<String> =
-            messages.iter().filter_map(|m| m.message_id.clone()).collect();
-        // A page cut by its limit takes no gap row past its end: the next pages serve
-        // every sender from that end, and a row past it would move the requester's
-        // next page over tail rows it has not had.
-        let tail_end = if tail_len >= 200 { messages.last().map(|m| m.timestamp) } else { None };
-        let missed = store.get_channel_gap_messages(sid, cid, gap, 200).unwrap_or_default();
-        messages.extend(missed.into_iter().filter(|m| {
-            m.message_id.as_ref().is_some_and(|id| !paged.contains(id))
-                && tail_end.is_none_or(|end| m.timestamp <= end)
-                && until.is_none_or(|u| m.timestamp < u)
-        }));
-        messages.sort_by_key(|m| m.timestamp);
+        // `None` = the span was refused: not compared, never "nothing differs". A failed
+        // read fails the page.
+        if let Some((rows, cut)) = store.get_channel_gap_rows(sid, cid, gap, shape.gap_after.as_ref(), CHANNEL_PAGE_ROWS)? {
+            let fallback = shape.gap_after.clone().unwrap_or(RowCursor { ts: gap.from, mid: String::new() });
+            gap_pick = Some(Compared::pick(&mut messages, rows, cut, &fits_tail, fallback));
+        }
+    }
+    let mut change_pick: Option<(Compared, Vec<GapDay>)> = None;
+    if let Some(theirs) = shape.changes.as_ref().filter(|_| echoes && !shape.changes_refused) {
+        // Only where we vouch for everything the asker digests, only from keys already
+        // computed (never here: S6), and never past twice the asker's scan cap.
+        let vouches = held_now.is_none_or(|h| shape.from_row.is_some_and(|r| h <= r));
+        if crate::storage::messages::gap_span_ok(theirs) && vouches && store.change_keys_ready(sid, cid) {
+            use crate::storage::messages::{differing_change_days, CHANGE_PAGE_ROWS, CHANGE_SCAN_MAX};
+            if let Some(ours) = store.channel_change_digest(sid, cid, shape.from_row, theirs.from, theirs.until, 2 * CHANGE_SCAN_MAX)? {
+                let days = differing_change_days(&ours, theirs);
+                let rows_from = shape.from_row.unwrap_or(i64::MIN).max(held_now.unwrap_or(i64::MIN));
+                let page = store.channel_change_rows(sid, cid, &days, (theirs.from, theirs.until), rows_from, shape.changes_after.as_ref(), CHANGE_PAGE_ROWS)?;
+                let fallback = shape.changes_after.clone().unwrap_or(RowCursor { ts: theirs.from, mid: String::new() });
+                let echo_days = ours.days.iter().filter(|d| days.contains(&d.d)).copied().collect();
+                change_pick = Some((Compared::pick(&mut messages, page.rows, page.cut, &fits_tail, fallback), echo_days));
+            }
+        }
+    }
+    if messages.len() > tail_len {
+        messages.sort_by(|a, b| (a.timestamp, a.message_id.as_deref()).cmp(&(b.timestamp, b.message_id.as_deref())));
     }
     let gap_len = (messages.len() - tail_len) as u32;
     let SyncPage { items, truncated } = channel_sync_items(store, &messages);
+    let rode: std::collections::HashSet<&str> = items.iter().filter_map(|i| i.mid.as_deref()).collect();
+    let gap_seen = gap_pick.filter(|_| echoes).map(|c| Box::new(GapEcho { more: c.more(&rode) }));
+    let changes_seen = change_pick.map(|(c, days)| Box::new(ChangeEcho { days, more: c.more(&rode) }));
     // `total` only drives the asker's progress line, so the ask for a next page (every
     // sender from where the last page ended) counts just this page.
     let next_page = gap.is_none() && sender_timestamps.values().all(|ts| *ts == since_timestamp);
@@ -1502,7 +1601,8 @@ pub(crate) fn build_channel_sync_batch(
     // there is definitely more to serve even though the page is short.
     let more_rows = !past_until
         && if sender_timestamps.is_empty() { tail_len >= 200 && tail_total > 200 } else { per_sender_more };
-    let has_more = if truncated || more_rows {
+    // A continuation's rest rides its echo cursors, never a next tail page.
+    let has_more = if !continuation && (truncated || more_rows) {
         Some(true)
     } else {
         None
@@ -1518,7 +1618,57 @@ pub(crate) fn build_channel_sync_batch(
         held_from: served.held_from,
         newest_first: false,
         ask: shape.ask,
+        gap_seen,
+        changes_seen,
     }, count))
+}
+
+/// The rows one compare (gap or change) selected for a page, in (timestamp, id) order,
+/// and whether any of them was left out before packing (its limit, the tail's end).
+pub(crate) struct Compared {
+    picked: Vec<(i64, String)>,
+    cut: bool,
+    fallback: RowCursor,
+}
+
+impl Compared {
+    /// Add `rows` the page does not carry yet to `messages`, keeping only those inside
+    /// the tail's end; a row left out cuts the compare.
+    pub(crate) fn pick(
+        messages: &mut Vec<crate::storage::messages::StoredChannelMessage>,
+        rows: Vec<crate::storage::messages::StoredChannelMessage>,
+        mut cut: bool,
+        fits_tail: &dyn Fn(&crate::storage::messages::StoredChannelMessage) -> bool,
+        fallback: RowCursor,
+    ) -> Self {
+        let mut picked = Vec::new();
+        for m in rows {
+            let Some(mid) = m.message_id.clone() else { continue };
+            if !fits_tail(&m) {
+                // Ordered, so everything after it is past the end too.
+                cut = true;
+                break;
+            }
+            picked.push((m.timestamp, mid.clone()));
+            if !messages.iter().any(|h| h.message_id.as_deref() == Some(mid.as_str())) {
+                messages.push(m);
+            }
+        }
+        Compared { picked, cut, fallback }
+    }
+
+    /// Where the compare continues: `None` when every selected row rode the packed
+    /// page, else strictly after the last one that rode (the packers cut a suffix).
+    pub(crate) fn more(&self, rode: &std::collections::HashSet<&str>) -> Option<RowCursor> {
+        let kept = self.picked.iter().take_while(|(_, mid)| rode.contains(mid.as_str())).count();
+        if !self.cut && kept == self.picked.len() {
+            return None;
+        }
+        Some(match kept.checked_sub(1).map(|i| &self.picked[i]) {
+            Some((ts, mid)) => RowCursor { ts: *ts, mid: mid.clone() },
+            None => self.fallback.clone(),
+        })
+    }
 }
 
 /// The newest rows of the stretch `[max(since + 1, from_row), until)` a newest-first ask
@@ -1560,6 +1710,8 @@ fn newest_first_page(
         held_from: held.filter(|x| !more && asked_from < *x),
         newest_first: true,
         ask: shape.ask,
+        gap_seen: None,
+        changes_seen: None,
     }, count))
 }
 
@@ -1595,6 +1747,8 @@ fn keyset_page(
         held_from: held.filter(|x| since < *x),
         newest_first: false,
         ask: shape.ask,
+        gap_seen: None,
+        changes_seen: None,
     }, count))
 }
 
@@ -4811,7 +4965,11 @@ pub(crate) fn send_via(ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_
 /// Whether this device must take a channel from the top (its newest page first): no
 /// floor, no confirmed start, and an eager hole nobody claimed, or nothing held at all.
 pub(crate) fn needs_tail(store: &crate::storage::MessageStore, server_id: &str, channel_id: &str) -> bool {
-    if store.channel_floor(server_id, channel_id).is_some() || store.channel_start_confirmed(server_id, channel_id) {
+    // A window mark: what it dropped is gone on purpose; the catch-up asks from the mark.
+    if store.channel_floor(server_id, channel_id).is_some()
+        || store.channel_start_confirmed(server_id, channel_id)
+        || store.window_mark(server_id, channel_id).is_some()
+    {
         return false;
     }
     match store.channel_hole(server_id, channel_id) {
@@ -4855,18 +5013,213 @@ pub(crate) fn send_catch_up(
         }
         return false;
     }
-    let request = channel_sync_request(store, server_id, channel_id, true);
-    let HavenMessage::ChannelSyncRequest { from_row, .. } = &request else { return false };
-    let shape = Shape::Asc { after: None, from_row: *from_row, walk: false };
-    let Some(nonce) = asks.record(server_id, channel_id, device, slot, shape, None, std::time::Instant::now()) else {
+    let now = std::time::Instant::now();
+    let mut request = channel_sync_request(store, server_id, channel_id, true);
+    let HavenMessage::ChannelSyncRequest { from_row, gap, changes, .. } = &mut request else { return false };
+    let from_row = *from_row;
+    let check = attach_changes(asks, store, server_id, channel_id, device, from_row, gap.as_ref(), changes, false, now);
+    let shape = Shape::Asc { after: None, from_row, walk: false };
+    let Some(nonce) = asks.record(server_id, channel_id, device, slot, shape, None, now) else {
         if slot == Slot::Catch {
             asks.drop_catch(server_id, channel_id);
         }
         return false;
     };
+    asks.compare.begin_chain(device, server_id, channel_id);
+    if let Some(check) = check {
+        asks.set_check(nonce, check);
+    }
     hollow_log!("[HOLLOW-SYNC] Asking {device} to catch up channel {channel_id} in {server_id}");
     send_via(ws_cmd_tx, via, device, &with_ask(request, nonce));
     true
+}
+
+/// One background batch of channel change keys (HOL-SEC-245): never on the event loop
+/// (it hashes), never two at once, the channel a catch-up wanted first. A wanted channel
+/// whose keys are ready leaves the list.
+pub(crate) fn refresh_change_keys_step(
+    asks: &mut super::channel_asks::ChannelAsks,
+    busy: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    use std::sync::atomic::Ordering;
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let wanted = asks.compare.first_wanted();
+    if let Some(key) = wanted.as_ref()
+        && crate::storage::MessageStore::lease(db_path, db_passphrase).is_ok_and(|s| s.change_keys_ready(&key.0, &key.1))
+    {
+        asks.compare.wanted_done(key);
+    }
+    let wanted = asks.compare.first_wanted();
+    let (path, pass, busy) = (db_path.to_string(), db_passphrase.to_string(), busy.clone());
+    tokio::task::spawn_blocking(move || {
+        if let Ok(store) = crate::storage::MessageStore::lease(&path, &pass) {
+            let first = wanted.as_ref().map(|(s, c)| (s.as_str(), c.as_str()));
+            if let Err(e) = store.refresh_change_keys(crate::storage::messages::REFRESH_BATCH, first) {
+                hollow_log!("[HOLLOW-SYNC] Change keys not refreshed: {e}");
+            }
+        }
+        busy.store(false, Ordering::Release);
+    });
+}
+
+/// N3 at start, once the resolver is warm, off the event loop: reactions an older build
+/// stored under a reactor's device id move to its master.
+pub(crate) fn rekey_reactors_step(db_path: &str, db_passphrase: &str) {
+    let (path, pass) = (db_path.to_string(), db_passphrase.to_string());
+    tokio::task::spawn_blocking(move || {
+        if let Ok(store) = crate::storage::MessageStore::lease(&path, &pass) {
+            match store.rekey_reactors(&super::resolver::resolve) {
+                Ok(0) => {}
+                Ok(n) => hollow_log!("[HOLLOW-SYNC] Moved the reactions of {n} device ids to their masters"),
+                Err(e) => hollow_log!("[HOLLOW-SYNC] {e}"),
+            }
+        }
+    });
+}
+
+/// A server's message retention as its CRDT settings state it: `Some((since_ms, days))`
+/// while it keeps less than everything, `None` for permanent or a value this build cannot
+/// read. `retention_messages_since` is in SECONDS.
+pub(crate) fn server_retention_policy(state: &crate::crdt::server_state::ServerState) -> Option<(i64, u32)> {
+    let policy = state.settings.get("retention_messages").map(|r| r.read().clone())?;
+    let days = crate::vault::adaptive::parse_retention_days(&policy)?;
+    let since_s = state.settings.get("retention_messages_since").and_then(|r| r.read().parse::<i64>().ok()).unwrap_or(0);
+    Some((since_s.saturating_mul(1000), days))
+}
+
+/// The maintenance tick's keep step (T4), off the event loop: note each server's first
+/// sight on 0.15, mirror its retention, prune what retention and this device's window no
+/// longer keep, and unlink the pruned rows' downloads. One step at a time (`busy`).
+pub(crate) fn keep_prune_step(
+    servers: Vec<(String, Option<(i64, u32)>)>,
+    busy: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    use std::sync::atomic::Ordering;
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (path, pass, busy) = (db_path.to_string(), db_passphrase.to_string(), busy.clone());
+    tokio::task::spawn_blocking(move || {
+        if let Ok(store) = crate::storage::MessageStore::lease(&path, &pass) {
+            let now = super::types::now_ms();
+            let mut pruned = Vec::new();
+            for (sid, policy) in &servers {
+                let _ = store.note_retention_seen(sid, now);
+                if let Err(e) = store.set_server_retention(sid, *policy) {
+                    hollow_log!("[HOLLOW-RETENTION] {e}");
+                    continue;
+                }
+                match store.prune_retention(sid, now) {
+                    Ok(done) => {
+                        if done.messages > 0 {
+                            hollow_log!("[HOLLOW-RETENTION] Pruned {} channel messages of {sid}", done.messages);
+                        }
+                        pruned.push(done);
+                    }
+                    Err(e) => hollow_log!("[HOLLOW-RETENTION] {e}"),
+                }
+            }
+            match store.prune_below_window(now) {
+                Ok(done) => {
+                    if done.messages > 0 {
+                        hollow_log!("[HOLLOW-STORAGE] Pruned {} channel messages below the history window", done.messages);
+                    }
+                    pruned.push(done);
+                }
+                Err(e) => hollow_log!("[HOLLOW-STORAGE] {e}"),
+            }
+            // Each result names every file still to unlink; the last one is the newest list.
+            if let Some(done) = pruned.into_iter().rev().find(|d| d.messages > 0) {
+                let (_, settled) = crate::api::storage::unlink_cleared_files(&done);
+                let _ = store.forget_cleared_files(&settled);
+            }
+        }
+        busy.store(false, Ordering::Release);
+    });
+}
+
+/// Put our change digest of `sid/cid` on an ask to `device` (HOL-SEC-245), with every
+/// day it settled with us sent as its own entry; what the ask compares, for its page.
+/// None while our keys are not ready (the refresher takes the channel first; never an
+/// inline refresh), and never from a cleared device (AR-39: a digest of what it holds
+/// would tell where the clear lies).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attach_changes(
+    asks: &mut super::channel_asks::ChannelAsks,
+    store: &crate::storage::MessageStore,
+    sid: &str,
+    cid: &str,
+    device: &str,
+    from_row: Option<i64>,
+    gap: Option<&GapDigest>,
+    changes: &mut Option<Box<GapDigest>>,
+    cont: bool,
+    now: std::time::Instant,
+) -> Option<super::channel_asks::CheckAsk> {
+    // A cleared device sends none (AR-39) unless its window binds above the clear.
+    if store.channel_floor(sid, cid).is_some() && !store.window_binds(sid, cid) {
+        return None;
+    }
+    if !store.change_keys_ready(sid, cid) {
+        asks.compare.want_keys(sid, cid);
+        return None;
+    }
+    let digest = store.channel_change_ask(sid, cid, from_row, super::types::now_ms()).ok().flatten()?;
+    let gap_ok = gap.is_some_and(crate::storage::messages::gap_span_ok);
+    let rows_from = gap.map_or(i64::MIN, |g| g.from).max(digest.from).max(from_row.unwrap_or(i64::MIN));
+    let mut sent = digest.clone();
+    asks.compare.apply_settled(device, sid, cid, &mut sent, now);
+    *changes = Some(Box::new(sent));
+    Some(super::channel_asks::CheckAsk { rows_from, gap_ok, changes: digest, cont })
+}
+
+/// The next continuation of `device`'s compares of `sid/cid`, when its pages said they
+/// continue: fresh digests from the parked cursors, no tail rows. Recorded in the
+/// asked-set like any ask; at most `CHAIN_MAX` per catch-up.
+fn continuation_ask(
+    asks: &mut super::channel_asks::ChannelAsks,
+    store: &crate::storage::MessageStore,
+    sid: &str,
+    cid: &str,
+    device: &str,
+    chain: &super::channel_asks::Asked,
+    now: std::time::Instant,
+) -> Option<HavenMessage> {
+    use super::channel_asks::{Shape, Slot};
+    let (gap_cursor, change_cursor) = asks.compare.take_parked(device, sid, cid)?;
+    let mut request = channel_sync_request(store, sid, cid, gap_cursor.is_some());
+    let HavenMessage::ChannelSyncRequest { from_row, gap, changes, gap_after, changes_after, .. } = &mut request else { return None };
+    let from_row = *from_row;
+    let check = if change_cursor.is_some() {
+        attach_changes(asks, store, sid, cid, device, from_row, gap.as_ref(), changes, true, now)
+    } else {
+        None
+    };
+    if gap.is_none() && changes.is_none() {
+        return None;
+    }
+    *gap_after = gap_cursor.filter(|_| gap.is_some()).map(Box::new);
+    *changes_after = change_cursor.filter(|_| changes.is_some()).map(Box::new);
+    if gap_after.is_none() && changes_after.is_none() {
+        return None;
+    }
+    let nonce = asks.record(sid, cid, device, Slot::Catch, Shape::Asc { after: None, from_row, walk: false }, Some(chain), now)?;
+    // Recorded with or without a change compare: its echoes still settle and park.
+    let check = check.unwrap_or(super::channel_asks::CheckAsk {
+        rows_from: i64::MAX,
+        gap_ok: false,
+        changes: GapDigest::default(),
+        cont: true,
+    });
+    asks.set_check(nonce, check);
+    hollow_log!("[HOLLOW-SYNC] Asking {device} to continue its compare of {cid} in {sid}");
+    Some(with_ask(request, nonce))
 }
 
 /// Ask `device` for a descending page of a channel below `below` (none = the newest).
@@ -5106,10 +5459,10 @@ pub(crate) fn channel_known(state: Option<&ServerState>, cid: &str) -> bool {
 /// A holder's answer to `request`, built exactly as the swarm's responder builds it.
 #[cfg(test)]
 pub(crate) fn answer_request(holder: &crate::storage::MessageStore, request: &HavenMessage) -> MessageEnvelope {
-    let HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask } = request.clone() else {
+    let HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask, gap_after, changes, changes_after } = request.clone() else {
         panic!("a channel sync request")
     };
-    let shape = PageShape { newest_first, limit, from_row, until_mid, after_mid, ask };
+    let shape = PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false };
     build_channel_sync_batch(holder, &server_id, &channel_id, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, shape).expect("a page").0
 }
 
@@ -5141,6 +5494,8 @@ pub(crate) struct IncomingPage {
     pub(crate) has_more: Option<bool>,
     pub(crate) held_from: Option<i64>,
     pub(crate) ask: Option<u64>,
+    pub(crate) gap_seen: Option<Box<GapEcho>>,
+    pub(crate) changes_seen: Option<Box<ChangeEcho>>,
 }
 
 /// What a landed page asks of the swarm: events to emit (after the commit), the next
@@ -5155,6 +5510,103 @@ pub(crate) struct PageLanded {
     /// An ascending chain ended: emit its completion now (descending pages complete in
     /// batches, `HistoryFill::flush`).
     pub(crate) completed: bool,
+}
+
+/// Reactions one synced item may carry into the verifier (HOL-SEC-255): the store keeps
+/// at most the three latest per reactor, and a server's MLS group holds at most 512
+/// members, so an honest item rarely nears it.
+pub(crate) const ITEM_REACTIONS_MAX: usize = 3 * 512;
+/// Signature checks one channel page may cost us (its items, reactions and removals),
+/// judged inline on the event loop. A responder packs its pages under it (`fit_page`);
+/// a page past it ends at the last item that fits and the rest is asked again.
+pub(crate) const PAGE_VERIFY_BUDGET: usize = 4_096;
+/// Items one channel page may carry: an honest page holds at most a tail, a gap and a
+/// change page; more is refused whole.
+pub(crate) const PAGE_ITEMS_MAX: usize = 2_048;
+
+/// What [`cap_page_changes`] did to a page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PageCap {
+    /// An item carried more reactions or removals than its own caps allow: the surplus
+    /// was dropped unjudged (no honest item carries that many).
+    pub(crate) trimmed: bool,
+    /// The page passed its verify budget: the items past it, in walk order, were dropped
+    /// whole (an honest responder packs under the budget, `fit_page`).
+    pub(crate) cut: bool,
+}
+
+impl PageCap {
+    pub(crate) fn any(&self) -> bool {
+        self.trimmed || self.cut
+    }
+}
+
+/// What one item costs the verifier: its own signature, each reaction and removal.
+pub(crate) fn item_checks(item: &SyncMessageItem) -> usize {
+    1 + item.reactions.len() + item.unreacts.len()
+}
+
+/// Bound what a page makes us verify BEFORE any check runs (HOL-SEC-255): per item, at
+/// most three reactions per reactor spelling and [`ITEM_REACTIONS_MAX`] in all (in the
+/// sender's order, as its byte trim keeps them), at most [`UNREACTS_MAX`] removals; per
+/// page, [`PAGE_VERIFY_BUDGET`] checks, spent in walk order (oldest first, newest first
+/// for a descending page). An item that does not fit ends the page there: it and every
+/// item past it are dropped whole, so nothing lands without all its changes and the walk
+/// goes on from the last item kept.
+///
+/// [`UNREACTS_MAX`]: crate::storage::messages::UNREACTS_MAX
+pub(crate) fn cap_page_changes(items: &mut Vec<SyncMessageItem>, newest_first: bool) -> PageCap {
+    let per = crate::storage::messages::REACTIONS_PER_REACTOR;
+    let mut cap = PageCap::default();
+    for item in items.iter_mut() {
+        let before = item.reactions.len() + item.unreacts.len();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        item.reactions.retain(|r| {
+            let n = seen.entry(r.p.clone()).or_default();
+            *n += 1;
+            *n <= per
+        });
+        item.reactions.truncate(ITEM_REACTIONS_MAX);
+        item.unreacts.truncate(crate::storage::messages::UNREACTS_MAX);
+        cap.trimmed |= item.reactions.len() + item.unreacts.len() < before;
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (a, b) = ((items[a].ts, items[a].mid.as_deref()), (items[b].ts, items[b].mid.as_deref()));
+        if newest_first { b.cmp(&a) } else { a.cmp(&b) }
+    });
+    let mut left = PAGE_VERIFY_BUDGET;
+    let mut keep = vec![false; items.len()];
+    for i in order {
+        let cost = item_checks(&items[i]);
+        if cost > left {
+            cap.cut = true;
+            break;
+        }
+        left -= cost;
+        keep[i] = true;
+    }
+    if cap.cut {
+        let mut keep = keep.into_iter();
+        items.retain(|_| keep.next().unwrap_or(false));
+    }
+    if cap.any() {
+        hollow_log!("[HOLLOW-SECURITY] A channel page carried more than we judge: the surplus was dropped unjudged ({cap:?})");
+    }
+    cap
+}
+
+/// Bound a guest's public page before any check runs (HOL-SEC-257): a stranger's answer
+/// to a guest has no asked-set, so its size is all that bounds the work. More than
+/// [`PAGE_ITEMS_MAX`] items = `None` (refused whole); else the page capped as a member's
+/// is ([`cap_page_changes`], spent from the newest, as a guest walks down), and whether
+/// it was cut short (more to ask).
+pub(crate) fn bound_guest_page(items: &mut Vec<SyncMessageItem>) -> Option<bool> {
+    if items.len() > PAGE_ITEMS_MAX {
+        hollow_log!("[HOLLOW-SECURITY] Dropped a public page of {} items: past what one page carries", items.len());
+        return None;
+    }
+    Some(cap_page_changes(items, true).cut)
 }
 
 /// Whether every served item lies where its ask asked: past an ascending keyset cursor
@@ -5284,12 +5736,19 @@ pub(crate) fn receive_channel_page(
     let fits = page_fits_ask(&taken.asked.shape, &page.messages)
         && !matches!(&taken.asked.shape, Shape::Desc { held_oldest: Some(o), kind: super::channel_asks::DescKind::Tail, .. }
             if page.messages.iter().map(|m| m.ts).max().is_some_and(|newest| newest < *o));
+    let fits = fits && page.messages.len() <= PAGE_ITEMS_MAX;
     if !fits {
         hollow_log!("[HOLLOW-SECURITY] Dropped a page of {cid} from {from}: it reaches outside what we asked");
         if matches!(taken.asked.shape, Shape::Desc { .. }) {
             asks.hear_desc(&taken, &DescPage::HandOn, now);
         }
         return None;
+    }
+    let cap = cap_page_changes(&mut page.messages, matches!(taken.asked.shape, Shape::Desc { .. }));
+    if cap.cut {
+        // Only a page no honest member sends: what it left out is asked again from the
+        // last item kept, by this holder (a full page) or the next.
+        page.has_more = Some(true);
     }
     match taken.asked.shape.clone() {
         Shape::Asc { after, from_row, walk } => {
@@ -5298,14 +5757,27 @@ pub(crate) fn receive_channel_page(
             // its order inside one is not ours; a page that moved no cursor is not followed.
             let old_app = asks.is_legacy(from);
             let next = asc_page_end(&page.messages, after.is_some() && !old_app).filter(|n| after.as_ref().is_none_or(|a| n > a));
-            let mut landed = land_rows(store, state, sid, cid, &mut page.messages, local_peer);
+            let judged = taken.asked.check.is_some();
+            let (mut landed, mut landing) = land_rows(store, state, sid, cid, &mut page.messages, local_peer, judged);
+            if cap.any() {
+                // What we dropped unjudged may differ: never a settle, never a check.
+                landing = Landing::default();
+            }
             let has_more = page.has_more == Some(true);
             let heard = asks.hear_asc(&taken, served, has_more, page.held_from, next, now);
+            if let Some(check) = taken.asked.check.as_ref() {
+                let our_device = state.and_then(|s| s.device_signer()).map(|k| k.peer_id());
+                hear_compares(store, asks, sid, cid, from, local_peer, our_device.as_deref(), &page, check, after.is_none() && !legacy, &landing, now);
+            }
             if let Some(after) = heard.follow {
                 let shape = Shape::Asc { after: Some(after.clone()), from_row, walk };
                 if let Some(nonce) = asks.record(sid, cid, from, taken.asked.slot, shape, Some(&taken.asked), now) {
                     landed.next = Some((from.to_string(), channel_next_page_request(store, sid, cid, after, nonce, old_app)));
                 }
+            } else if !old_app
+                && let Some(ask) = continuation_ask(asks, store, sid, cid, from, &taken.asked, now)
+            {
+                landed.next = Some((from.to_string(), ask));
             }
             if walk && !has_more && page.held_from.is_none() {
                 super::legacy_014::finish_walk(store, sid, cid, &super::resolver::resolve(from));
@@ -5323,7 +5795,8 @@ pub(crate) fn receive_channel_page(
             use super::channel_asks::DescKind;
             let served = page.messages.len();
             let first = desc_page_next(&page.messages);
-            let full = served >= usize::from(limit)
+            let full = cap.cut
+                || served >= usize::from(limit)
                 || page.messages.iter().map(|m| json_len(m) + 1).sum::<usize>() >= SYNC_PAGE_WIRE_BYTES / 2;
             super::crypto_handler::backfill_filter(state, cid, &mut page.messages);
             // A page with nothing more below says where its millisecond ends: the hole's top
@@ -5355,6 +5828,16 @@ pub(crate) fn receive_channel_page(
                 // Rows below the claimed top: the claim was wrong.
                 asks.end_claim(sid, cid);
                 let _ = store.unclaim_channel_hole(sid, cid);
+                asks.history.dirty(sid);
+            } else if outcome == DescPage::Start
+                && let Some(keep) = store.keep_floor(sid, super::types::now_ms())
+                && hole.as_ref().is_none_or(|h| keep >= h.from)
+            {
+                // The walk reached what this device keeps (its window or the server's
+                // retention), not the channel's start: the hole goes into the mark, never a
+                // claim.
+                let _ = store.absorb_at_keep_floor(sid, cid, keep);
+                asks.end_fill(sid, cid);
                 asks.history.dirty(sid);
             } else if outcome == DescPage::Start && hole.as_ref().is_some_and(|h| h.from > 0) {
                 // N1: an old hole's stretch reached its floor: below it the channel is held.
@@ -5419,7 +5902,19 @@ pub(crate) fn confirm_start(
     asks.history.settle(sid, cid, None);
 }
 
+/// How an ascending page landed, for the settle and the check (S4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Landing {
+    /// No row inserted, and no held row's change key or sender moved: our own gates'
+    /// refusals allowed (they would repeat).
+    pub(crate) applied_nothing: bool,
+    /// `applied_nothing`, nothing dropped or stripped by our gates, and committed.
+    pub(crate) quiet: bool,
+}
+
 /// Land an ascending page's rows in one transaction (one fsync, not one per row).
+/// `judged` = the ask compared, so the landing reports what it applied (each held
+/// row's change key is computed before and after: at most a page of rows).
 fn land_rows(
     store: &crate::storage::MessageStore,
     state: Option<&ServerState>,
@@ -5427,22 +5922,89 @@ fn land_rows(
     cid: &str,
     messages: &mut Vec<SyncMessageItem>,
     local_peer: &str,
-) -> PageLanded {
-    super::crypto_handler::backfill_filter(state, cid, messages);
+    judged: bool,
+) -> (PageLanded, Landing) {
+    let filtered = super::crypto_handler::backfill_filter(state, cid, messages);
+    let mids: Vec<&str> = if judged { messages.iter().filter_map(|m| m.mid.as_deref()).collect() } else { Vec::new() };
+    let limit = crate::node::frame_auth::stored_stamp_limit(super::types::now_ms());
+    let before = judged.then(|| store.change_snapshot(&mids, limit));
     let _ = store.begin_transaction();
     let mut pk_cache = PkCache::new();
-    let (mut new_count, mut events) = (0u32, Vec::new());
+    let (mut new_count, mut events, mut refused) = (0u32, Vec::new(), false);
     for msg in messages.iter() {
-        let (inserted, item_events, _) = ingest_synced_channel_item_judged(store, sid, cid, msg, local_peer, &mut pk_cache);
+        let (inserted, item_events, accepted) = ingest_synced_channel_item_judged(store, sid, cid, msg, local_peer, &mut pk_cache);
         new_count += inserted;
+        refused |= !accepted;
         events.extend(item_events);
     }
     if let Err(e) = store.commit_transaction() {
         hollow_log!("[HOLLOW-SYNC] Dropped a page of {cid}: {e}");
         let _ = store.rollback_transaction();
-        return PageLanded::default();
+        return (PageLanded::default(), Landing::default());
     }
-    PageLanded { new_count, events, ..PageLanded::default() }
+    let applied_nothing = new_count == 0 && before.is_some_and(|b| b.is_ok_and(|b| store.change_snapshot(&mids, limit).is_ok_and(|a| a == b)));
+    let landing = Landing { applied_nothing, quiet: applied_nothing && !filtered && !refused };
+    (PageLanded { new_count, events, ..PageLanded::default() }, landing)
+}
+
+/// What a catch-up page's echoes mean here (HOL-SEC-245): a whole change compare that
+/// applied nothing settles its days with that device; a cut one parks its cursors for
+/// one continuation; and a first page that compared rows AND changes whole and landed
+/// quiet stamps the channel's check record (the archive's line, nothing else).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hear_compares(
+    store: &crate::storage::MessageStore,
+    asks: &mut super::channel_asks::ChannelAsks,
+    sid: &str,
+    cid: &str,
+    from: &str,
+    local_peer: &str,
+    our_device: Option<&str>,
+    page: &IncomingPage,
+    check: &super::channel_asks::CheckAsk,
+    first_named: bool,
+    landing: &Landing,
+    now: std::time::Instant,
+) {
+    // An echo that does not answer what we sent is read as none: its days are never
+    // settled, its cursor never parked, and the page never stamps.
+    let cursor_ok = |c: &Option<RowCursor>| c.as_ref().is_none_or(|c| c.mid.is_empty() || super::crypto_handler::is_signed_id_shape(&c.mid));
+    let gap_seen = page.gap_seen.as_deref().filter(|g| cursor_ok(&g.more));
+    let changes_seen = page
+        .changes_seen
+        .as_deref()
+        .filter(|e| cursor_ok(&e.more) && super::channel_asks::echo_fits(&check.changes, &e.days));
+    if (page.gap_seen.is_some() && gap_seen.is_none()) || (page.changes_seen.is_some() && changes_seen.is_none()) {
+        hollow_log!("[HOLLOW-SECURITY] {from}'s compare echo of {cid} answers no digest we sent: read as none");
+    }
+    if let Some(echo) = changes_seen.filter(|e| e.more.is_none())
+        && landing.applied_nothing
+    {
+        asks.compare.settle(from, sid, cid, &check.changes, &echo.days, now);
+    }
+    let gap_more = gap_seen.and_then(|g| g.more.clone());
+    let change_more = changes_seen.and_then(|c| c.more.clone());
+    if gap_more.is_some() || change_more.is_some() {
+        asks.compare.park(from, sid, cid, gap_more, change_more);
+    }
+    let whole = first_named
+        && !check.cont
+        && check.gap_ok
+        && page.has_more.is_none()
+        && page.held_from.is_none()
+        && gap_seen == Some(&GapEcho { more: None })
+        && changes_seen.is_some_and(|c| c.more.is_none())
+        && landing.quiet
+        && !super::resolver::same_identity(from, local_peer);
+    if !whole {
+        return;
+    }
+    let Some(device) = our_device else { return };
+    let witness = super::resolver::resolve(from);
+    match store.note_channel_check(sid, cid, check.rows_from, check.changes.until, &witness, device) {
+        Ok(()) => hollow_log!("[HOLLOW-SYNC] {cid} in {sid} matched {witness}'s copy: check noted"),
+        Err(e) => hollow_log!("[HOLLOW-SYNC] Could not note the check of {cid}: {e}"),
+    }
 }
 
 /// Where a descending page with nothing more below is whole from: the holder's
@@ -5971,8 +6533,9 @@ pub(crate) fn ingest_synced_channel_item_judged(
     let sig_verified = sig_check == BackfillSig::Valid;
     // Multi-device: a message authored by ANY of our own devices is ours.
     let is_mine = super::resolver::same_identity(&msg.s, local_peer);
+    let held = msg.mid.as_deref().is_some_and(|mid| store.channel_message_exists(mid));
     let (inserted, mut events) = upsert_synced_channel_message(store, sid, cid, msg, is_mine, sig_verified);
-    events.extend(apply_sync_item_extras(store, sid, cid, msg, is_mine, pk_cache));
+    events.extend(apply_sync_item_extras(store, sid, cid, msg, is_mine, held, pk_cache));
     (inserted, events, true)
 }
 
@@ -6040,12 +6603,15 @@ fn upsert_synced_channel_message(
             }
             inserted = 1;
         }
-    } else if let (Some(edit_ts), Some(mid)) = (msg.edited_at, &msg.mid) {
+    } else if let (Some(edit_ts), Some(mid)) = (msg.edited_at, &msg.mid)
+        && same_words_same_card(store, mid, msg)
+    {
         if store.edit_channel_message(
             mid, &msg.t, edit_ts,
             msg.sig.as_deref(),
             msg.pk.as_deref(),
             super::post_proof::item_proof(sid, cid, msg),
+            crate::storage::messages::StampLimit::stored_now(),
         ).unwrap_or(false) {
             events.push(NetworkEvent::ChannelMessageEdited {
                 server_id: sid.to_string(),
@@ -6080,6 +6646,17 @@ fn upsert_synced_channel_message(
     }
 
     (inserted, events)
+}
+
+/// An edit that keeps the held words dates the row only when its signature covers the
+/// card the row holds: else the row would keep a signature over a card it lacks.
+fn same_words_same_card(store: &crate::storage::MessageStore, mid: &str, msg: &SyncMessageItem) -> bool {
+    let Some(row) = store.get_channel_message_sig_row(mid) else { return false };
+    if row.text != msg.t {
+        return true;
+    }
+    let held = row.link_preview.as_ref().map(super::crypto_handler::link_preview_digest);
+    held == super::crypto_handler::backfill_lp_digest(msg.lp.as_deref(), msg.lp_digest.as_deref())
 }
 
 /// A held row with no proof takes the item's when it proves the version the row holds
@@ -6124,7 +6701,7 @@ fn apply_synced_channel_card(store: &crate::storage::MessageStore, sid: &str, ci
         return false;
     }
     let Some(lp_json) = serde_json::to_string(lp).ok() else { return false };
-    let applied = store.update_channel_link_preview_and_sig(mid, Some(&lp_json), msg.sig.as_deref(), msg.pk.as_deref(), proof.map(|p| p.at));
+    let applied = store.update_channel_link_preview_and_sig(mid, Some(&lp_json), msg.sig.as_deref(), msg.pk.as_deref(), proof.map(|p| p.at), crate::storage::messages::StampLimit::stored_now());
     if !matches!(applied, Ok(true)) {
         return false;
     }
@@ -6175,6 +6752,7 @@ fn apply_sync_item_extras(
     cid: &str,
     msg: &SyncMessageItem,
     is_mine: bool,
+    held: bool,
     pk_cache: &mut PkCache,
 ) -> Vec<NetworkEvent> {
     let mut events = Vec::new();
@@ -6226,20 +6804,61 @@ fn apply_sync_item_extras(
         });
     }
     if let Some(mid) = &msg.mid {
-        for r in &msg.reactions {
-            // Each reaction names its own reactor, so it needs its own signature
-            // check: the item-level backfill verdict covers only the message.
-            if !super::message_ops::sync_reaction_accepted(mid, r) {
-                continue;
-            }
-            let _ = store.add_reaction(
-                mid, &r.e, &r.p, r.ts,
-                r.sig.as_deref(), r.pk.as_deref(),
-            );
-            if let Some(dev) = super::post_proof::item_reaction_proof(sid, cid, mid, r) {
-                let _ = store.set_reaction_dev(mid, &r.e, &r.p, r.ts, dev);
-            }
+        let landed = apply_synced_reactions(store, sid, cid, mid, msg);
+        // A row new here shows with its reactions when the page's completion reloads it.
+        if held {
+            events.extend(landed);
         }
+    }
+    events
+}
+
+/// The removals, then the adds, riding one synced channel item, each signed by its
+/// reactor's MASTER and stored under it (never the device spelling the item names),
+/// with the events the live arms emit for what landed (a displaced reaction included).
+/// Removals beyond `UNREACTS_MAX` are left unread, as no copy serves them.
+fn apply_synced_reactions(store: &crate::storage::MessageStore, sid: &str, cid: &str, mid: &str, msg: &SyncMessageItem) -> Vec<NetworkEvent> {
+    use crate::storage::messages::{AddOutcome, StampLimit};
+    let mut events = Vec::new();
+    let removed = |events: &mut Vec<NetworkEvent>, emoji: String, reactor: &str, at: i64| {
+        events.push(NetworkEvent::ChannelReactionRemoved {
+            server_id: sid.to_string(), channel_id: cid.to_string(), message_id: mid.to_string(),
+            emoji, reactor: reactor.to_string(), removed_at: at,
+        });
+    };
+    // Before the adds, so a re-add after a removal lands in order.
+    for r in msg.unreacts.iter().take(crate::storage::messages::UNREACTS_MAX) {
+        if !super::message_ops::sync_unreaction_accepted(mid, r) {
+            continue;
+        }
+        let reactor = super::resolver::resolve(&r.p);
+        let dev = super::post_proof::item_unreact_proof(sid, cid, mid, r);
+        if store.remove_reaction(mid, &r.e, &reactor, r.ts, r.sig.as_deref(), r.pk.as_deref(), dev, StampLimit::stored_now()) == Ok(true) {
+            removed(&mut events, r.e.clone(), &reactor, r.ts);
+        }
+    }
+    for r in &msg.reactions {
+        // Each reaction names its own reactor, so it needs its own signature
+        // check: the item-level backfill verdict covers only the message.
+        if !super::message_ops::sync_reaction_accepted(mid, r) {
+            continue;
+        }
+        let reactor = super::resolver::resolve(&r.p);
+        let outcome = store.add_reaction(mid, &r.e, &reactor, r.ts, r.sig.as_deref(), r.pk.as_deref(), StampLimit::stored_now());
+        let Ok(outcome) = outcome else { continue };
+        if !outcome.landed() {
+            continue;
+        }
+        if let Some(dev) = super::post_proof::item_reaction_proof(sid, cid, mid, r) {
+            let _ = store.set_reaction_dev(mid, &r.e, &reactor, r.ts, dev);
+        }
+        if let AddOutcome::Added { displaced: Some(gone) } = outcome {
+            removed(&mut events, gone, &reactor, r.ts);
+        }
+        events.push(NetworkEvent::ChannelReactionAdded {
+            server_id: sid.to_string(), channel_id: cid.to_string(), message_id: mid.to_string(),
+            emoji: r.e.clone(), reactor, added_at: r.ts,
+        });
     }
     events
 }
@@ -6659,7 +7278,7 @@ mod w3_ar39 {
     fn land_asc(asker: &MessageStore, holder: &MessageStore) -> (PageLanded, Option<i64>) {
         let state = ServerState::new("srv".into(), "srv".into(), "owner".into());
         let MessageEnvelope::ChannelSyncBatch { mut messages, held_from, .. } = answer_request(holder, &channel_sync_request(asker, "srv", "ch", true)) else { panic!() };
-        (land_rows(asker, Some(&state), "srv", "ch", &mut messages, "us"), held_from)
+        (land_rows(asker, Some(&state), "srv", "ch", &mut messages, "us", false).0, held_from)
     }
 
     /// Of a page we asked for, only a row ingest accepted says where our history starts:
@@ -7482,7 +8101,7 @@ mod t1 {
         let budget = lens[..3].iter().sum::<usize>() + 3 + 64;
         let mut cut = items.clone();
         assert!(fit_page(&mut cut, budget, false));
-        let env = MessageEnvelope::ChannelSyncBatch { sid: "srv".into(), cid: "ch".into(), messages: cut.clone(), total: 0, has_more: Some(true), target: None, held_from: None, newest_first: false, ask: None };
+        let env = MessageEnvelope::ChannelSyncBatch { sid: "srv".into(), cid: "ch".into(), messages: cut.clone(), total: 0, has_more: Some(true), target: None, held_from: None, newest_first: false, ask: None, gap_seen: None, changes_seen: None, };
         assert!(serde_json::to_string(&env).unwrap().len() <= budget, "{} items do not fit {budget} bytes once wrapped", cut.len());
         // With the envelope's room the commas still count: ten items need ten of them.
         let exact = PAGE_ENVELOPE_SLACK + lens.iter().sum::<usize>() + lens.len();
@@ -7511,7 +8130,7 @@ mod t1 {
         let dm = swarm.find("fn build_dm_sync_items(").expect("the DM packer");
         let dm_end = dm + swarm[dm..].find("\n}\n").expect("its end");
         assert!(swarm[dm..dm_end].contains("super::sync_handler::dm_sync_items(store, messages)"), "a DM page skips the wire cut");
-        assert!(swarm.contains("let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask };"), "the cursor id never reaches the responder");
+        assert!(swarm.contains("let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false };"), "the cursor id never reaches the responder");
     }
 }
 
@@ -7669,8 +8288,7 @@ mod w1_review_tests {
                 s: a.clone(), t: "edited".into(), ts, sig: esig, pk: epk, mid: Some(mid.into()), edited_at: Some(2_000),
                 reply_to: None, file_id: Some(fid.clone()), file_meta: None, hidden_at: None, hidden_sig: None, hidden_pk: None,
                 order_us: Some(ts * 1000), lp_digest: None, album: None, lp: None, dev: None, reactions: Vec::new(), hidden_dev: None,
-                lp_dev: None, blob_pin: item.0.map(|p| Box::new(p.to_owned())), msg_ext: item.1.map(|m| Box::new(m.clone())),
-            };
+                lp_dev: None, blob_pin: item.0.map(|p| Box::new(p.to_owned())), msg_ext: item.1.map(|m| Box::new(m.clone())), unreacts: Vec::new(), };
             let (_, _, accepted) = ingest_synced_channel_item_judged(&store, "srv", "ch", &synced, "someone-else", &mut PkCache::new());
             assert!(row_verifies(&store, &a, mid), "{mid}: the held row must still verify under its own fields");
             assert!(!accepted, "{mid}: an item binding other v4 fields is another version of the post");
@@ -7704,8 +8322,7 @@ mod w1_fix_tests {
             s: a.clone(), t: "hi".into(), ts: 1_000, sig, pk: spk, mid: Some("w1-empty".into()), edited_at: None,
             reply_to: None, file_id: None, file_meta: None, hidden_at: None, hidden_sig: None, hidden_pk: None,
             order_us: Some(1_000_000), lp_digest: None, album: None, lp: None, dev: None, reactions: Vec::new(), hidden_dev: None,
-            lp_dev: None, blob_pin: Some(Box::new(String::new())), msg_ext: None,
-        };
+            lp_dev: None, blob_pin: Some(Box::new(String::new())), msg_ext: None, unreacts: Vec::new(), };
         let (inserted, _, accepted) = ingest_synced_channel_item_judged(&store, "srv", "ch", &item, "someone-else", &mut PkCache::new());
         assert!(accepted && inserted == 1, "the v2 item lands");
         assert_eq!(store.get_channel_message_sig_row("w1-empty").unwrap().blob_pin, None, "no empty pin is stored");
@@ -7903,7 +8520,7 @@ mod sec242_tests {
         for m in [&post, &plain] {
             s.insert_channel_message("srv", "ch", "a-device", &m.t, false, m.ts, m.sig.as_deref(), m.pk.as_deref(), m.mid.as_deref(), None, None, m.order_us, None, crate::storage::messages::RowV4::NONE).unwrap();
         }
-        assert_eq!(s.edit_channel_message("wd-edited", "edited", T + 10, edit.sig.as_deref(), edit.pk.as_deref(), None), Ok(true));
+        assert_eq!(s.edit_channel_message("wd-edited", "edited", T + 10, edit.sig.as_deref(), edit.pk.as_deref(), None, crate::storage::messages::StampLimit::stored_now()), Ok(true));
 
         ingest_synced_channel_item(&s, "srv", "ch", &post, "us", &mut cache);
         let row = s.get_channel_message_sig_row("wd-edited").unwrap();
@@ -8393,7 +9010,7 @@ mod t2 {
         asks.start_catch_up(&sid, &general, std::slice::from_ref(&holder), now).expect("the member is asked");
         let shape = Shape::Asc { after: None, from_row: None, walk: false };
         let nonce = asks.record(&sid, &general, &member, crate::node::channel_asks::Slot::Catch, shape, None, now).expect("recorded");
-        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce) };
+        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
         receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false).expect("the member's answer");
         assert!(asks.catch_ups().is_empty(), "precondition: the member's catch-up ended");
         assert_eq!(send(&mut asks, &room, &sibling), vec![sibling.clone()], "the welcoming sibling owed no catch-up");
@@ -8415,7 +9032,7 @@ mod t2 {
         let mut asks = ChannelAsks::with_seed(12);
         let shape = Shape::Desc { below: None, kind: DescKind::Tail, contiguous: true, held_nothing: false, held_oldest: None, limit: 50 };
         let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, std::time::Instant::now()).expect("recorded");
-        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce) };
+        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
         let landed = receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false);
         assert!(landed.is_some(), "the answer to our own ask landed nowhere");
         assert!(asks.claim_of(&sid, &general).is_some_and(|c| c.by == member), "precondition: the empty start is the member's claim");
@@ -8458,7 +9075,7 @@ mod t2 {
             let shape = Shape::Desc { below: top.clone(), kind: DescKind::Fill, contiguous: true, held_nothing: false, held_oldest: None, limit: FILL_LIMIT };
             let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, now).expect("recorded");
             let messages = (0..rows).map(|i| item(8_000 - i64::try_from(i).unwrap(), &format!("r{i:04}"))).collect();
-            let page = IncomingPage { messages, total: 0, has_more: Some(true), held_from: None, ask: Some(nonce) };
+            let page = IncomingPage { messages, total: 0, has_more: Some(true), held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
             receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false);
             assert_eq!(asks.fill_next(&sid, &general).is_some(), followed, "{rows} rows with more below");
         }
@@ -8478,7 +9095,7 @@ mod t2 {
             let mut asks = ChannelAsks::with_seed(14);
             let shape = Shape::Desc { below: None, kind: DescKind::Tail, contiguous: true, held_nothing: false, held_oldest: Some(5_000), limit: 100 };
             let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, std::time::Instant::now()).expect("recorded");
-            let page = IncomingPage { messages: vec![item(newest, "n1"), item(newest - 10, "n0")], total: 0, has_more: None, held_from: None, ask: Some(nonce) };
+            let page = IncomingPage { messages: vec![item(newest, "n1"), item(newest - 10, "n0")], total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
             let landed = receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false);
             assert_eq!(landed.is_some(), lands, "a tail page whose newest row is at {newest}");
         }
@@ -8516,7 +9133,7 @@ mod t2 {
             asks.start_fill(&sid, &general, DescKind::Fill, top.clone(), std::slice::from_ref(&holder), Some(&holder), &[], now).expect("the member holds the fill");
             let shape = Shape::Desc { below: top, kind: DescKind::Fill, contiguous: true, held_nothing: false, held_oldest: None, limit: 50 };
             let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, now).expect("recorded");
-            let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce) };
+            let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
             receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false).expect("our fill's answer");
             assert!(s.channel_hole(&sid, &general).is_some(), "one non-creator member closed a {name} hole alone");
             assert!(asks.claim_of(&sid, &general).is_some_and(|c| c.by == member), "a {name} hole's empty start is no claim");
@@ -8540,7 +9157,7 @@ mod t2 {
         asks.start_catch_up(&sid, &general, std::slice::from_ref(&holder), now).expect("the member is asked");
         asks.record(&sid, &general, &member, Slot::Catch, Shape::Asc { after: None, from_row: None, walk: false }, None, now).expect("recorded");
         let mut serve = |items: Vec<SyncMessageItem>| {
-            let page = IncomingPage { messages: items, total: 0, has_more: Some(true), held_from: None, ask: None };
+            let page = IncomingPage { messages: items, total: 0, has_more: Some(true), held_from: None, ask: None, gap_seen: None, changes_seen: None };
             receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &owner, page, false).expect("an old app's page")
         };
         let base = i64::try_from(state.member_since(&member).expect("the member's span")).unwrap() + 1;
@@ -8587,7 +9204,7 @@ mod t2 {
         let land = |state: &ServerState, asks: &mut ChannelAsks| {
             let shape = Shape::Asc { after: None, from_row: None, walk: false };
             let nonce = asks.record(&sid, &general, &member, Slot::Aside, shape, None, std::time::Instant::now()).expect("recorded");
-            let page = IncomingPage { messages: vec![item(5_000, "p1")], total: 1, has_more: None, held_from: None, ask: Some(nonce) };
+            let page = IncomingPage { messages: vec![item(5_000, "p1")], total: 1, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
             receive_channel_page(&s, asks, Some(state), &sid, &general, &member, &us, page, false).is_some()
         };
         assert!(land(&state, &mut asks), "precondition: a member's page lands");
@@ -8624,7 +9241,7 @@ mod t2 {
         let mut asks = ChannelAsks::with_seed(seed);
         let shape = Shape::Desc { below: None, kind: DescKind::Tail, contiguous: true, held_nothing: true, held_oldest: None, limit: 50 };
         let nonce = asks.record(&sid, cid, from, Slot::Fill, shape, None, std::time::Instant::now()).expect("recorded");
-        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce) };
+        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
         receive_channel_page(&s, &mut asks, Some(state), &sid, cid, from, local, page, false).expect("our tail's answer");
         s
     }
@@ -8730,7 +9347,7 @@ mod t2 {
         let sent = crate::node::types::now_ms();
         let shape = Shape::Desc { below: None, kind: DescKind::Tail, contiguous: true, held_nothing: true, held_oldest: None, limit: 50 };
         let nonce = asks.record(&sid, &general, &member, Slot::Fill, shape, None, std::time::Instant::now()).expect("recorded");
-        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce) };
+        let page = IncomingPage { messages: Vec::new(), total: 0, has_more: None, held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
         receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &us, page, false).expect("our tail's answer");
         let live_from = s.channel_hole(&sid, &general).and_then(|h| h.live_from).expect("an eager hole with its mark");
         let drift = i64::try_from(crate::crdt::hlc::MAX_DRIFT_MS).unwrap();

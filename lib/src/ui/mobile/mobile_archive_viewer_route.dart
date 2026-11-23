@@ -11,7 +11,7 @@ import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart'
-    show channelHistoryCoverageProvider;
+    show channelHistoryCheckProvider, channelHistoryCoverageProvider;
 import 'package:hollow/src/core/reduce_motion.dart';
 import 'package:hollow/src/core/time_labels.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
@@ -197,6 +197,9 @@ class _MobileArchiveViewerRouteState
     final coverage = ref
         .watch(channelHistoryCoverageProvider((serverId, channelId)))
         .valueOrNull;
+    final check = ref
+        .watch(channelHistoryCheckProvider((serverId, channelId)))
+        .valueOrNull;
 
     var channelName = channelId;
     var serverName = serverId;
@@ -256,8 +259,10 @@ class _MobileArchiveViewerRouteState
             messageCount: allMessages.length,
           ),
         ),
-        if (coverage != null)
-          ArchiveHistoryBanner(text: localHistoryText(coverage)),
+        if (historyNotices(coverage == null ? null : localHistoryText(coverage),
+                check == null ? null : checkLineText(check, _oldestShown(allMessages)))
+            case final notices?)
+          ArchiveHistoryBanner(text: notices),
         if (searchOpen)
           ArchiveListSearchBar(
             texts: [for (final m in filtered) m.text],
@@ -365,4 +370,10 @@ class _MobileArchiveViewerRouteState
           : () => showMessageProofDialog(context, proof(profiles)),
     );
   }
+}
+
+/// The oldest message the viewer lists, for the check line's form.
+DateTime? _oldestShown(List<ChannelChatMessage> messages) {
+  if (messages.isEmpty) return null;
+  return messages.map((m) => m.timestamp).reduce((a, b) => a.isBefore(b) ? a : b);
 }

@@ -118,6 +118,12 @@ mod store_open_floor;
 mod test_harness;
 #[cfg(test)]
 mod rev_t2_tests;
+#[cfg(test)]
+mod e15_t9t4_tests;
+#[cfg(test)]
+mod e15_t4_tests;
+#[cfg(test)]
+mod rev_t9t4_tests;
 
 pub(crate) use crdt_store::CrdtStore;
 pub(crate) use types::{new_channel_id, CallPresence, DestroyDelegation, DestroyIdentity, LinkPreviewRef, NetworkEvent, NodeCommand, PersonalEmoteEntry, RichCard, SendFilePayload, ShareRef, SignedDeviceList, VaultUploadFilePayload, VideoThumbRef};

@@ -963,6 +963,7 @@ class EventStreamNotifier extends Notifier<bool> {
             serverId, ServerSyncStatus.synced);
         // A page may have started or filled what a late joiner lacks.
         ref.invalidate(channelHistoryCoverageProvider);
+        ref.invalidate(channelHistoryCheckProvider);
         final selectedServer = ref.read(selectedServerProvider);
         final selectedChannel = ref.read(selectedChannelProvider);
         if (newMessageCount > 0) {

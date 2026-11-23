@@ -9,7 +9,7 @@ import 'package:hollow/src/core/providers/archive_provider.dart'
         convertArchiveDmMessages;
 import 'package:hollow/src/rust/api/archive.dart' as archive_api;
 import 'package:hollow/src/ui/archive/shared/archive_history_banner.dart'
-    show importedHistoryText;
+    show checkLineText, historyNotices, importedHistoryText;
 
 /// All derived state for the imported-archive viewers, as pure data: both call
 /// [prepareImportedArchive] and only render the result.
@@ -139,8 +139,10 @@ ImportedArchivePrep prepareImportedArchive({
 
   // A channel archive states it in its manifest, a server archive per channel.
   final HistoryStatement? history;
+  final HistoryCheck? check;
   if (isDm) {
     history = null;
+    check = null;
   } else if (isServer) {
     final info =
         data.channels.where((c) => c.channelId == activeChannelId).firstOrNull;
@@ -148,10 +150,20 @@ ImportedArchivePrep prepareImportedArchive({
         ? null
         : HistoryStatement.fromWire(
             info.historyFrom?.toInt(), info.historyReason);
+    check = info == null
+        ? null
+        : HistoryCheck.fromWire(
+            info.historyCheckedFrom?.toInt(), info.historyCheckedAt?.toInt());
   } else {
     history =
         HistoryStatement.fromWire(v.historyFrom?.toInt(), v.historyReason);
+    check = HistoryCheck.fromWire(
+        v.historyCheckedFrom?.toInt(), v.historyCheckedAt?.toInt());
   }
+  final shownTimes = channelMessages?.map((m) => m.timestamp);
+  final oldestShown = shownTimes == null || shownTimes.isEmpty
+      ? null
+      : shownTimes.reduce((a, b) => a.isBefore(b) ? a : b);
 
   final unfilteredChannelMessages = channelMessages;
   if (filterSender != null && channelMessages != null) {
@@ -221,6 +233,9 @@ ImportedArchivePrep prepareImportedArchive({
     archiveSigText: archiveSigText,
     msgSigWarning: msgSigWarning,
     msgSigText: msgSigText,
-    historyText: history == null ? null : importedHistoryText(history),
+    historyText: historyNotices(
+      history == null ? null : importedHistoryText(history),
+      check == null ? null : checkLineText(check, oldestShown),
+    ),
   );
 }

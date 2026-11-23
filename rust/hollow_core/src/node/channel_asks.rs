@@ -122,6 +122,22 @@ pub(crate) struct Asked {
     began: Instant,
     /// Pages of the chain before this ask.
     pub(crate) pages: u32,
+    /// What a routine catch-up compared (HOL-SEC-245), for the settle and the check.
+    pub(crate) check: Option<CheckAsk>,
+}
+
+/// What a catch-up ask sent for its compares, as recorded when it went out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckAsk {
+    /// Where its comparison starts: the latest of the gap digest's and change digest's
+    /// `from` and the ask's `from_row`.
+    pub(crate) rows_from: i64,
+    /// The gap digest rode and passed our own span check.
+    pub(crate) gap_ok: bool,
+    /// The change digest as computed, before any settled day was substituted.
+    pub(crate) changes: crate::node::types::GapDigest,
+    /// A continuation of an earlier page's compare.
+    pub(crate) cont: bool,
 }
 
 impl Asked {
@@ -246,6 +262,9 @@ pub(crate) struct ChannelAsks {
     legacy: HashSet<String>,
     /// When each descending page goes out.
     pub(crate) history: super::history_fill::HistoryFill,
+    /// The change compares (HOL-SEC-245): settled days, parked cursors, channels whose
+    /// keys we want soon, and the responder's compare budget.
+    pub(crate) compare: Compares,
 }
 
 impl Default for ChannelAsks {
@@ -399,6 +418,14 @@ impl ChannelAsks {
             claims: HashMap::new(),
             legacy: HashSet::new(),
             history: super::history_fill::HistoryFill::default(),
+            compare: Compares::default(),
+        }
+    }
+
+    /// Record what the catch-up ask `nonce` compared.
+    pub(crate) fn set_check(&mut self, nonce: u64, check: CheckAsk) {
+        if let Some(a) = self.asked.get_mut(&nonce) {
+            a.check = Some(check);
         }
     }
 
@@ -550,7 +577,7 @@ impl ChannelAsks {
             }
         }
         self.recorded = self.recorded.wrapping_add(1);
-        let asked = Asked { sid: key.0, cid: key.1, device: device.to_string(), slot, shape, sent_at: now, seq: self.recorded, began, pages };
+        let asked = Asked { sid: key.0, cid: key.1, device: device.to_string(), slot, shape, sent_at: now, seq: self.recorded, began, pages, check: None };
         self.asked.insert(nonce, asked);
         Some(nonce)
     }
@@ -738,6 +765,7 @@ impl ChannelAsks {
             seq: 0,
             began: f.began,
             pages: f.pages,
+            check: None,
         })
     }
 
@@ -1056,6 +1084,222 @@ fn is_short(short: &HashMap<Key, (Option<Cursor>, HashMap<String, Instant>)>, ke
 
 fn silent(heard_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(heard_at) >= CHANNEL_ASK_SILENCE
+}
+
+/// Change compares a responder answers per (asker device, server, channel) a window.
+pub(crate) const COMPARES_PER_WINDOW: usize = 6;
+/// Change compares a responder answers per asker device a window, over every channel:
+/// a member of many channels never multiplies its per-channel budget.
+pub(crate) const COMPARES_PER_DEVICE_WINDOW: usize = 24;
+const COMPARE_WINDOW: Duration = Duration::from_secs(60);
+/// Asker keys the responder's budget remembers.
+pub(crate) const COMPARE_KEYS_MAX: usize = 4_096;
+/// Settled days remembered, and for how long.
+pub(crate) const SETTLED_MAX: usize = 4_096;
+const SETTLED_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Continuations one catch-up sends per (channel, holder).
+pub(crate) const CHAIN_MAX: u32 = 20;
+/// Channels the key refresher takes first.
+const WANTED_MAX: usize = 256;
+
+type DeviceKey = (String, String, String);
+
+/// A day a responder served that applied nothing here: its entry and ours as we sent it.
+#[derive(Clone, Debug)]
+struct Settled {
+    theirs: crate::node::types::GapDay,
+    ours: Option<(u32, u64)>,
+    at: Instant,
+}
+
+/// Where a responder's compares of one channel continue, and how many continuations
+/// this catch-up sent it.
+#[derive(Clone, Debug, Default)]
+struct Parked {
+    gap_after: Option<crate::node::types::RowCursor>,
+    changes_after: Option<crate::node::types::RowCursor>,
+    sent: u32,
+}
+
+type SettledKey = (String, String, String, i64);
+
+/// RAM state of the change compares (HOL-SEC-245); never persisted, every entry bounded.
+#[derive(Default)]
+pub(crate) struct Compares {
+    budget: HashMap<DeviceKey, Vec<Instant>>,
+    per_device: HashMap<String, Vec<Instant>>,
+    settled: HashMap<SettledKey, Settled>,
+    /// `settled` keys in the order they were written; a key written again stays behind
+    /// its older copy, which eviction skips (its stamp no longer matches).
+    settled_order: std::collections::VecDeque<(SettledKey, Instant)>,
+    parked: HashMap<DeviceKey, Parked>,
+    wanted: std::collections::VecDeque<Key>,
+}
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Days one change echo may name: a change digest spans at most a month.
+pub(crate) const ECHO_DAYS_MAX: usize = 32;
+
+/// Whether a responder's change echo answers the digest `sent`: at most
+/// [`ECHO_DAYS_MAX`] days, each once and in order, every one inside the span `sent`
+/// covered. A responder may echo a day we hold nothing of, so the echo can be longer
+/// than `sent.days`, never than its span. One that does not fit is read as no echo.
+pub(crate) fn echo_fits(sent: &crate::node::types::GapDigest, days: &[crate::node::types::GapDay]) -> bool {
+    let span = (sent.until.saturating_sub(1).div_euclid(DAY_MS) - sent.from.div_euclid(DAY_MS)).saturating_add(1);
+    days.len() <= ECHO_DAYS_MAX
+        && i64::try_from(days.len()).is_ok_and(|n| n <= span.max(0))
+        && days.windows(2).all(|w| w[0].d < w[1].d)
+        && days.iter().all(|d| d.d >= sent.from.div_euclid(DAY_MS) && d.d <= sent.until.saturating_sub(1).div_euclid(DAY_MS))
+}
+
+impl Compares {
+    /// Whether the responder compares `device`'s change digest of `sid/cid` now (and
+    /// counts it). A full map drops expired keys, then the oldest key of the asker
+    /// identity holding the most, so a newcomer is always served (N5).
+    pub(crate) fn allow(&mut self, device: &str, sid: &str, cid: &str, now: Instant) -> bool {
+        let key = (device.to_string(), sid.to_string(), cid.to_string());
+        if !self.budget.contains_key(&key) && self.budget.len() >= COMPARE_KEYS_MAX {
+            self.budget.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW));
+            if self.budget.len() >= COMPARE_KEYS_MAX {
+                let mut per: HashMap<String, usize> = HashMap::new();
+                for (d, _, _) in self.budget.keys() {
+                    *per.entry(super::resolver::resolve(d)).or_default() += 1;
+                }
+                let heaviest = per.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|(id, _)| id);
+                let oldest = self
+                    .budget
+                    .iter()
+                    .filter(|((d, _, _), _)| heaviest.as_deref() == Some(super::resolver::resolve(d).as_str()))
+                    .min_by_key(|(k, s)| (s.last().copied(), (*k).clone()))
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    self.budget.remove(&k);
+                }
+            }
+        }
+        if !self.per_device.contains_key(device) && self.per_device.len() >= COMPARE_KEYS_MAX {
+            self.per_device.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW));
+            if self.per_device.len() >= COMPARE_KEYS_MAX {
+                let oldest = self.per_device.iter().min_by_key(|(d, s)| (s.last().copied(), (*d).clone())).map(|(d, _)| d.clone());
+                if let Some(d) = oldest {
+                    self.per_device.remove(&d);
+                }
+            }
+        }
+        let across = self.per_device.entry(device.to_string()).or_default();
+        across.retain(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW);
+        let stamps = self.budget.entry(key).or_default();
+        stamps.retain(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW);
+        if stamps.len() >= COMPARES_PER_WINDOW || across.len() >= COMPARES_PER_DEVICE_WINDOW {
+            return false;
+        }
+        stamps.push(now);
+        across.push(now);
+        true
+    }
+
+    /// Days `device` served that applied nothing: in the digest sent to it, a day whose
+    /// entry still equals ours as we sent it then is sent as its own entry, so it sees no
+    /// difference; either side changing compares the day again.
+    pub(crate) fn apply_settled(&self, device: &str, sid: &str, cid: &str, digest: &mut crate::node::types::GapDigest, now: Instant) {
+        for ((d, s, c, day), st) in &self.settled {
+            if d != device || s != sid || c != cid || now.saturating_duration_since(st.at) >= SETTLED_TTL {
+                continue;
+            }
+            let pos = digest.days.iter().position(|e| e.d == *day);
+            let current = pos.map(|i| (digest.days[i].n, digest.days[i].h));
+            if current != st.ours {
+                continue;
+            }
+            match pos {
+                Some(i) => digest.days[i] = st.theirs,
+                None => digest.days.push(st.theirs),
+            }
+        }
+        digest.days.sort_by_key(|e| e.d);
+    }
+
+    /// `device` echoed `days` (its own entries) for the digest `sent`, and its page
+    /// applied nothing here: the days of `sent` among them are settled with it. The echo
+    /// was judged by [`echo_fits`] first; eviction pops the oldest writes, O(1) amortized.
+    pub(crate) fn settle(&mut self, device: &str, sid: &str, cid: &str, sent: &crate::node::types::GapDigest, days: &[crate::node::types::GapDay], now: Instant) {
+        for theirs in days {
+            let Some(ours) = sent.days.iter().find(|e| e.d == theirs.d).map(|e| (e.n, e.h)) else { continue };
+            while self.settled.len() >= SETTLED_MAX {
+                let Some((k, at)) = self.settled_order.pop_front() else { break };
+                if self.settled.get(&k).is_some_and(|st| st.at == at) {
+                    self.settled.remove(&k);
+                }
+            }
+            let key = (device.to_string(), sid.to_string(), cid.to_string(), theirs.d);
+            self.settled_order.push_back((key.clone(), now));
+            self.settled.insert(key, Settled { theirs: *theirs, ours: Some(ours), at: now });
+        }
+        if self.settled_order.len() > 2 * SETTLED_MAX {
+            let settled = &self.settled;
+            self.settled_order.retain(|(k, at)| settled.get(k).is_some_and(|st| st.at == *at));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settled_len_for_test(&self) -> usize {
+        self.settled.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parked_for_test(&self, device: &str, sid: &str, cid: &str) -> bool {
+        self.parked.contains_key(&(device.to_string(), sid.to_string(), cid.to_string()))
+    }
+
+    /// A new catch-up of `sid/cid` asks `device`: its continuation count starts over.
+    pub(crate) fn begin_chain(&mut self, device: &str, sid: &str, cid: &str) {
+        self.parked.remove(&(device.to_string(), sid.to_string(), cid.to_string()));
+    }
+
+    /// `device`'s page said its compares continue past these cursors (the newest wins).
+    pub(crate) fn park(&mut self, device: &str, sid: &str, cid: &str, gap_after: Option<crate::node::types::RowCursor>, changes_after: Option<crate::node::types::RowCursor>) {
+        if self.parked.len() >= COMPARE_KEYS_MAX && !self.parked.contains_key(&(device.to_string(), sid.to_string(), cid.to_string())) {
+            return;
+        }
+        let p = self.parked.entry((device.to_string(), sid.to_string(), cid.to_string())).or_default();
+        p.gap_after = gap_after;
+        p.changes_after = changes_after;
+    }
+
+    /// The cursors of the next continuation to `device`, counted, while this catch-up
+    /// has sent it fewer than [`CHAIN_MAX`].
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn take_parked(&mut self, device: &str, sid: &str, cid: &str) -> Option<(Option<crate::node::types::RowCursor>, Option<crate::node::types::RowCursor>)> {
+        let p = self.parked.get_mut(&(device.to_string(), sid.to_string(), cid.to_string()))?;
+        if (p.gap_after.is_none() && p.changes_after.is_none()) || p.sent >= CHAIN_MAX {
+            return None;
+        }
+        p.sent += 1;
+        Some((p.gap_after.take(), p.changes_after.take()))
+    }
+
+    /// A channel whose keys are not ready when we want to compare it: refreshed first.
+    pub(crate) fn want_keys(&mut self, sid: &str, cid: &str) {
+        let key = (sid.to_string(), cid.to_string());
+        if self.wanted.contains(&key) {
+            return;
+        }
+        if self.wanted.len() >= WANTED_MAX {
+            self.wanted.pop_front();
+        }
+        self.wanted.push_back(key);
+    }
+
+    /// The channel the refresher takes first, if any (it stays until its keys are ready).
+    pub(crate) fn first_wanted(&self) -> Option<Key> {
+        self.wanted.front().cloned()
+    }
+
+    /// The wanted channel is ready (or gone): the next one comes first.
+    pub(crate) fn wanted_done(&mut self, key: &Key) {
+        self.wanted.retain(|k| k != key);
+    }
 }
 
 #[cfg(test)]

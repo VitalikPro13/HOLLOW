@@ -234,23 +234,11 @@ class ChannelChatNotifier
     state = updated;
   }
 
-  /// Add an emoji reaction to a channel message.
-  /// Enforces 3 distinct emoji limit per user per message.
+  /// Add an emoji reaction to a channel message. A person keeps their three
+  /// latest reactions on a post: a fourth replaces their oldest, which the core
+  /// takes away and reports as removed.
   Future<void> addReaction(String serverId, String channelId,
       String messageId, String emoji) async {
-    final key = _key(serverId, channelId);
-    final current = state[key];
-    if (current != null) {
-      final localPeerId = ref.read(identityProvider).peerId ?? '';
-      final idx = current.indexWhere((m) => m.messageId == messageId);
-      if (idx != -1) {
-        final msg = current[idx];
-        final myDistinct = msg.reactions.entries
-            .where((e) => e.value.contains(localPeerId) && e.key != emoji)
-            .length;
-        if (myDistinct >= 3) return;
-      }
-    }
     await network_api.addChannelReaction(
       serverId: serverId,
       channelId: channelId,

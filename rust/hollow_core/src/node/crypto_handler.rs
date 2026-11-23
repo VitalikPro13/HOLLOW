@@ -1877,20 +1877,27 @@ pub(crate) fn backfill_author_allowed(
 }
 
 /// E4 over one backfilled page of channel `cid`: a post stays only if its author was a
-/// member when it was written and section 13's device gate takes it, and a reaction
-/// riding it only if its reactor was one at its own time.
+/// member when it was written and section 13's device gate takes it, and a reaction or
+/// a removal riding it only if its reactor was one at its own time. Returns whether it
+/// dropped or stripped anything (our verdict: the landing is not quiet).
 pub(crate) fn backfill_filter(
     state: Option<&crate::crdt::server_state::ServerState>,
     cid: &str,
     messages: &mut Vec<SyncMessageItem>,
-) {
+) -> bool {
+    let before = messages.len();
     messages.retain(|m| backfill_author_allowed(state, &m.s, m.ts));
+    let mut touched = messages.len() != before;
     if let Some(s) = state {
-        super::post_proof::filter_page(state, &s.server_id, cid, messages, "backfilled");
+        touched |= super::post_proof::filter_page(state, &s.server_id, cid, messages, "backfilled");
     }
     for m in messages.iter_mut() {
+        let held = (m.reactions.len(), m.unreacts.len());
         m.reactions.retain(|r| backfill_author_allowed(state, &r.p, r.ts));
+        m.unreacts.retain(|r| backfill_author_allowed(state, &r.p, r.ts));
+        touched |= held != (m.reactions.len(), m.unreacts.len());
     }
+    touched
 }
 
 /// Collapse online MLS leaf credential ids (device ids, or master ids for legacy

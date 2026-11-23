@@ -22,6 +22,8 @@ import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/dialogs/export_archive_dialog.dart';
 import 'package:hollow/src/ui/mobile/mobile_archive_viewer_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_imported_archive_viewer_route.dart';
+import 'package:hollow/src/ui/settings/settings_kit.dart';
+import 'package:hollow/src/ui/settings/storage_settings_cards.dart';
 
 import '../helpers/test_app.dart';
 
@@ -32,7 +34,25 @@ import '../helpers/test_app.dart';
 /// Output: HOLLOW_SHOT_DIR, else build/ui_screenshots/archive_history.
 class _Api implements RustLibApi {
   final coverage = <String, storage_api.ChannelHistoryCoverage>{};
+  final checks = <String, storage_api.HistoryCheck>{};
+  int? window;
   Duration? delay;
+
+  @override
+  Future<storage_api.HistoryCheck?> crateApiStorageChannelHistoryCheck({
+    required String serverId,
+    required String channelId,
+  }) async =>
+      checks['$serverId/$channelId'];
+
+  @override
+  Future<int?> crateApiStorageHistoryWindow() async => window;
+
+  @override
+  Future<storage_api.HistoryWindowChange> crateApiStorageSetHistoryWindow({int? days}) async {
+    window = days;
+    return const storage_api.HistoryWindowChange(narrowed: true, widened: false);
+  }
 
   @override
   Future<storage_api.ChannelHistoryCoverage?>
@@ -183,6 +203,12 @@ void main() {
   });
   setUp(() {
     _api.delay = null;
+    _api.window = null;
+    _api.checks
+      ..clear()
+      // From the oldest row's day, then from three days later.
+      ..['srv/whole'] = const storage_api.HistoryCheck(from: _fromMs, at: _fromMs + 30 * 86400000)
+      ..['srv/later'] = const storage_api.HistoryCheck(from: _fromMs + 3 * 86400000, at: _fromMs + 30 * 86400000);
     _api.coverage
       ..clear()
       ..['srv/general'] = const storage_api.ChannelHistoryCoverage(
@@ -484,6 +510,66 @@ void main() {
       await save(tester, 'export_reading_desktop_$theme', await grab(tester));
       await tester.pump(const Duration(seconds: 3));
       await settle(tester);
+    });
+  }
+
+  // T4 and the check line.
+  for (final light in [false, true]) {
+    final theme = light ? 'light' : 'dark';
+    Widget card() => const SingleChildScrollView(child: SettingsPage(title: 'Files & storage', children: [StorageHistorySection()]));
+
+    testWidgets('check line before|after desktop $theme', (tester) async {
+      _api.checks.remove('srv/general');
+      await mount(tester,
+          pane: const ArchiveMessageViewer(),
+          label: 'Before: a channel held whole, never checked',
+          size: desktop,
+          overrides: _inApp('whole2'),
+          light: light);
+      final before = await grab(tester);
+      await mount(tester,
+          pane: const ArchiveMessageViewer(),
+          label: 'After: checked against one member',
+          size: desktop,
+          overrides: _inApp('whole'),
+          light: light);
+      final after = await grab(tester);
+      await pair(tester, 'cmp_check_desktop_$theme', before, after);
+    });
+
+    testWidgets('check line with a later start phone $theme', (tester) async {
+      await mount(tester,
+          pane: const MobileArchiveViewerRoute(serverId: 'srv', channelId: 'later'),
+          label: 'After: joined later, checked from a later day',
+          size: phone,
+          overrides: _inApp('later'),
+          light: light);
+      await save(tester, 'check_later_phone_$theme', await grab(tester));
+    });
+
+    testWidgets('message history card desktop $theme', (tester) async {
+      await mount(tester, pane: card(), label: 'Before: keep everything', size: desktop, light: light);
+      final before = await grab(tester);
+      _api.window = 30;
+      await mount(tester, pane: card(), label: 'After: the last 30 days', size: desktop, light: light);
+      final after = await grab(tester);
+      await pair(tester, 'cmp_history_card_desktop_$theme', before, after);
+    });
+
+    testWidgets('message history card and confirm phone $theme', (tester) async {
+      _api.window = 90;
+      await mount(tester, pane: SettingsDensity(touch: true, child: card()), label: 'The last 90 days', size: phone, light: light);
+      await save(tester, 'history_card_phone_$theme', await grab(tester));
+      await tester.tap(find.text('1 week'));
+      await settle(tester);
+      await save(tester, 'history_confirm_phone_$theme', await grab(tester));
+    });
+
+    testWidgets('message history confirm desktop $theme', (tester) async {
+      await mount(tester, pane: card(), label: 'Narrowing asks first', size: desktop, light: light);
+      await tester.tap(find.text('30 days'));
+      await settle(tester);
+      await save(tester, 'history_confirm_desktop_$theme', await grab(tester));
     });
   }
 

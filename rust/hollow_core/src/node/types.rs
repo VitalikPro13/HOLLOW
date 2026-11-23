@@ -1623,6 +1623,9 @@ pub(crate) enum NodeCommand {
     /// The channel pane reached the top of what this device holds: ask the hole's next
     /// page now (HISTORY_SYNC_PLAN §3.3, priority 2).
     RequestOlderChannelHistory { server_id: String, channel_id: String },
+    /// This device's history window changed (T4): prune below a narrower one, fill what
+    /// a wider one opened.
+    HistoryWindowChanged,
 }
 
 impl NodeCommand {
@@ -1814,6 +1817,7 @@ impl NodeCommand {
             Self::RefoldReviews { .. } => "RefoldReviews",
             Self::AnswerRefold { .. } => "AnswerRefold",
             Self::RequestOlderChannelHistory { .. } => "RequestOlderChannelHistory",
+            Self::HistoryWindowChanged => "HistoryWindowChanged",
         }
     }
 }
@@ -2191,6 +2195,17 @@ pub(crate) enum HavenMessage {
         /// only against the ask it names (the asked-set), and only once.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask: Option<u64>,
+        /// Continue the differing GAP days past this cursor. Set (with or without
+        /// `changes_after`) = a continuation: the responder serves no tail rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_after: Option<Box<RowCursor>>,
+        /// The asker's change digest of held rows (HOL-SEC-245): per UTC day of each
+        /// row's latest change, count and XOR of its change key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes: Option<Box<GapDigest>>,
+        /// Continue the differing CHANGE days past this cursor (a continuation).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes_after: Option<Box<RowCursor>>,
     },
 
     #[serde(rename = "dm_sync_req")]
@@ -3900,6 +3915,12 @@ pub(crate) enum MessageEnvelope {
         /// an app older than 0.15 and answers at most an ascending catch-up (0.14 interop).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask: Option<u64>,
+        /// The ROW gap compare: `None` = not compared; see [`GapEcho`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_seen: Option<Box<GapEcho>>,
+        /// The CHANGE compare: `None` = not compared; see [`ChangeEcho`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes_seen: Option<Box<ChangeEcho>>,
     },
     /// DM sync batch — carries missed DMs from the sender.
     #[serde(rename = "dm_sync")]
@@ -5490,6 +5511,11 @@ pub(crate) struct SyncMessageItem {
     /// Signed extension map, bound by the v4 message signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msg_ext: Option<BoxedExt>,
+    /// Per (emoji, reactor) with no present add, its newest removal: at most
+    /// `UNREACTS_MAX`, reactors in turns, exactly what the change key hashes.
+    /// `ts` = removed_at, signed as `unreaction:{mid}:{e}:{ts}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreacts: Vec<SyncReactionItem>,
 }
 
 /// A device's proof of a link card on a channel post, with the date it signed: cards
@@ -5739,11 +5765,38 @@ impl RichCard {
 /// conversation or channel, one entry per UTC day. A high-water mark alone never
 /// asks again for a message missed while a newer one arrived (#90); the
 /// responder re-serves every day whose digest differs from its own.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct GapDigest {
     pub from: i64,
     pub until: i64,
     pub days: Vec<GapDay>,
+}
+
+/// A position in (timestamp, message id) order: "strictly after" it. `mid` "" sorts
+/// before every id, so `{ts, ""}` = every row at `ts` or later.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct RowCursor {
+    pub ts: i64,
+    #[serde(default)]
+    pub mid: String,
+}
+
+/// A responder compared the asker's ROW gap digest. `more` = rows of differing days
+/// remain after this cursor (the page was cut); `None` = every one rode.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GapEcho {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<RowCursor>,
+}
+
+/// A responder compared the asker's CHANGE digest: its own entries for every day that
+/// differed, and `more` = change rows remain after this cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ChangeEcho {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<GapDay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<RowCursor>,
 }
 
 /// One UTC day of a [`GapDigest`]: rows carrying a message_id, and the XOR of

@@ -335,7 +335,8 @@ pub struct ChannelHistoryCoverage {
     /// The oldest message this device holds the channel from (ms); `None` when it holds
     /// none past where it lacks history.
     pub history_from: Option<i64>,
-    /// "cleared" or "joined_later"; the archive's `history_reason` takes the same values.
+    /// "cleared", "joined_later" or "window"; the archive's `history_reason` takes the
+    /// same values.
     pub history_reason: String,
 }
 
@@ -351,6 +352,56 @@ pub fn channel_history_coverage(server_id: String, channel_id: String) -> Result
         history_from: c.from,
         history_reason: c.reason.as_str().to_string(),
     }))
+}
+
+/// A channel's check (the archive's line): on `at` (ms, our ask's send time) this device
+/// compared every row and change of the channel dated from `from` on with one other
+/// member's copy and nothing differed. One member's word, never proof it is whole.
+pub struct HistoryCheck {
+    pub from: i64,
+    pub at: i64,
+}
+
+/// This device's check of a channel, `None` when it holds none.
+#[frb]
+pub fn channel_history_check(server_id: String, channel_id: String) -> Result<Option<HistoryCheck>, String> {
+    let Some(id) = crate::identity::load_existing_identity()? else { return Ok(None) };
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    Ok(ms
+        .channel_history_check(&server_id, &channel_id, &id.device_peer_id, crate::node::frame_auth::now_ms())
+        .map(|(from, at)| HistoryCheck { from, at }))
+}
+
+/// What a window change did: a narrower window prunes, a wider one fills.
+pub struct HistoryWindowChange {
+    pub narrowed: bool,
+    pub widened: bool,
+}
+
+/// This device's history window in days (7, 30, 90 or 365), `None` = keep everything.
+#[frb]
+pub fn history_window() -> Result<Option<u32>, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    Ok(ms.history_window_days())
+}
+
+/// Set this device's history window (`None` = keep everything). Never synced: other
+/// members and this person's other devices keep their own. A narrower window prunes now
+/// (when our clock looks right) and on every maintenance tick; a wider one fills back.
+#[frb]
+pub fn set_history_window(days: Option<u32>) -> Result<HistoryWindowChange, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let change = ms.set_history_window(days, crate::node::frame_auth::now_ms())?;
+    drop(guard);
+    // The node prunes off its event loop and fills what a wider window opened.
+    let _ = crate::api::network::send_node_command(crate::node::NodeCommand::HistoryWindowChanged);
+    Ok(HistoryWindowChange { narrowed: change.narrowed, widened: change.widened })
 }
 
 /// A peer's still as Dart may paint it: through the image check, or nothing (AR-28).

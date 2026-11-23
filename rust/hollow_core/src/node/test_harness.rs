@@ -19579,7 +19579,7 @@ async fn synced_channel_deletion_rejects_unproven_hidden_flags() {
             &evil, &evil_pk, "ch-delete", &format!("{server_id}:{general}"),
             &a_master, now_ms + 100, &row.as_signed("forg-1"), &text,
         );
-        store.hide_channel_message("forg-1", now_ms + 100, esig.as_deref(), epk.as_deref()).unwrap();
+        store.hide_channel_message("forg-1", now_ms + 100, esig.as_deref(), epk.as_deref(), crate::storage::messages::StampLimit::stored_now()).unwrap();
     }
 
     // B joins fresh and syncs the channel — both hidden flags must be DROPPED
@@ -19668,7 +19668,7 @@ async fn synced_dm_deletion_requires_proof() {
             &a_kp, &a_pk, "dm-delete", &b_master, &a_master, del_ts,
             &row.as_signed("dmdel-1"), &text,
         );
-        store.hide_dm_message("dmdel-1", del_ts, sig.as_deref(), pk.as_deref()).unwrap();
+        store.hide_dm_message("dmdel-1", del_ts, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::stored_now()).unwrap();
         store.set_dm_message_hidden("dmabs-1", del_ts + 10).unwrap();
     }
 
@@ -27952,8 +27952,7 @@ async fn restricted_channel_history_and_files_never_reach_a_non_qualifier() {
         since_timestamp: 0,
         sender_timestamps: HashMap::new(),
         gap: None,
-        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None,
-    })
+        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, })
     .unwrap();
     for frame in [retired_probe_resp, req] {
         x.cmd_tx
@@ -28219,7 +28218,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // two absences that end a round of asks (4.2 s; scan 1286.6 s).
     // 2026-11-20 (main): i151 added two absence proofs, an owner's kick that never reaches
     // another relay and a home an owner's second start never names again (4.5 s; scan 1291.1 s).
-    const BUDGET_MS: u64 = 1_291_100;
+    // 2026-11-22: e15-t9t4 adds one absence, no check stamped after an old app's page
+    // landed (0.3 s; scan 1291.4 s).
+    const BUDGET_MS: u64 = 1_291_400;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -34056,7 +34057,7 @@ async fn authz_backfill_drops_a_reaction_by_a_never_member() {
         let pk = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
         let (sig, pk) = super::crypto_handler::sign_message(&kp, &pk, &format!("reaction:rx-post:{emoji}:{ts}"));
         node.store()
-            .add_reaction("rx-post", emoji, &kp.peer_id(), ts, sig.as_deref(), pk.as_deref())
+            .add_reaction("rx-post", emoji, &kp.peer_id(), ts, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::stored_now()).map(|o| o.landed())
             .expect("plant reaction");
     };
     // The reactions go in first, so any answer that carries the post carries them.
@@ -56359,7 +56360,7 @@ async fn g13w3_our_newest_card_lands_on_our_row_over_a_card_stamped_ahead() {
     let ahead_json = serde_json::to_string(&card("card-ahead")).unwrap();
     let ahead_at = Some(super::frame_auth::now_ms() + 60_000);
     let store = o.store();
-    assert_eq!(store.update_channel_link_preview_and_sig(CH_MID, Some(&ahead_json), None, None, ahead_at), Ok(true));
+    assert_eq!(store.update_channel_link_preview_and_sig(CH_MID, Some(&ahead_json), None, None, ahead_at, crate::storage::messages::StampLimit::stored_now()), Ok(true));
     assert_eq!(store.update_link_preview_and_sig(DM_MID, Some(&ahead_json), None, None, ahead_at), Ok(true));
     drop(store);
 
@@ -56971,8 +56972,7 @@ async fn g13w3_pages_nobody_asked_for_never_keep_a_channel_ask() {
         has_more: None,
         target: None,
         held_from: None,
-        newest_first: false, ask: None,
-    };
+        newest_first: false, ask: None, gap_seen: None, changes_seen: None, };
     let before = (g13w3_channel_asks_to(&l, &o.device_id).await, g13w3_channel_asks_to(&l, &k.device_id).await);
     let (mut asked_both, mut lost_first_ask, mut got) = (None, false, false);
     // A page from K every second, well inside the 3 s it may stay silent.
@@ -57050,8 +57050,7 @@ async fn g13w3_a_page_nobody_asked_for_is_never_followed() {
         has_more: Some(true),
         target: Some(l_device.clone()),
         held_from: None,
-        newest_first: false, ask: None,
-    };
+        newest_first: false, ask: None, gap_seen: None, changes_seen: None, };
     for (lane, end) in [("Olm", 7_000_002i64), ("MLS", 8_000_002)] {
         if lane == "Olm" {
             olm_envelope_as(&k, &l, more(end)).await;
@@ -60359,8 +60358,7 @@ async fn w2c_cleared_history_stays_cleared_and_stays_on_other_members() {
         since_timestamp: -1,
         sender_timestamps: HashMap::new(),
         gap: None,
-        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None,
-    };
+        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, };
     let open = || NodeCommand::RequestChannelSync { server_id: server_id.clone(), channel_id: general.clone() };
     assert!(
         wait_until(30, async || {
@@ -60407,7 +60405,7 @@ async fn w2c_cleared_history_stays_cleared_and_stays_on_other_members() {
         let page = match t2_history::with_page_ask(page, Some(n)) {
             super::types::MessageEnvelope::ChannelSyncBatch { sid, cid, messages, total, target, newest_first, ask, .. } => {
                 let held_from = (round == 0).then_some(super::types::now_ms());
-                super::types::MessageEnvelope::ChannelSyncBatch { sid, cid, messages, total, has_more: None, target, held_from, newest_first, ask }
+                super::types::MessageEnvelope::ChannelSyncBatch { sid, cid, messages, total, has_more: None, target, held_from, newest_first, ask, gap_seen: None, changes_seen: None, }
             }
             other => other,
         };
@@ -62434,8 +62432,7 @@ async fn a_non_member_channel_sync_ask_gets_no_deleted_text() {
             since_timestamp,
             sender_timestamps: HashMap::new(),
             gap: None,
-            partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None,
-        };
+            partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, };
         carry_as(&g, &o, ask).await;
     }
     expect_olm_confirmed(&o, &g, 30).await;
@@ -64546,7 +64543,7 @@ async fn w3c1_backfill(asker: &TestNode, holder: &TestNode, sid: &str, cid: &str
     super::legacy_014::keep_silent(&holder.device_id, false);
     assert!(asked, "{} never asked {} for {cid}", asker.device_id, holder.device_id);
     let total = messages.len() as u32;
-    let page = super::types::MessageEnvelope::ChannelSyncBatch { sid: sid.into(), cid: cid.into(), messages, total, has_more: None, target: None, held_from: None, newest_first: false, ask: nonce };
+    let page = super::types::MessageEnvelope::ChannelSyncBatch { sid: sid.into(), cid: cid.into(), messages, total, has_more: None, target: None, held_from: None, newest_first: false, ask: nonce, gap_seen: None, changes_seen: None, };
     olm_envelope_as(holder, asker, page).await;
 }
 
@@ -64814,7 +64811,7 @@ async fn w3c1h_a_public_answer_serves_only_what_a_counted_device_proves() {
     plant("w3c1h-bare", window + 1_000, None);
     plant("w3c1h-edited", window + 1_000, Some(d2_tag));
     let (sig, epk, dev, _) = w3c1h_edit(&j, &master, Some(d1_tag), &server_id, &general, "w3c1h-edited", window + 2_000, "the laptop's words");
-    assert!(j.store().edit_channel_message("w3c1h-edited", "the laptop's words", window + 2_000, sig.as_deref(), epk.as_deref(), dev.as_deref()).unwrap());
+    assert!(j.store().edit_channel_message("w3c1h-edited", "the laptop's words", window + 2_000, sig.as_deref(), epk.as_deref(), dev.as_deref(), crate::storage::messages::StampLimit::stored_now()).unwrap());
 
     // Only J answers the guest.
     let mut g = spawn_node_with_friends(&relay, g_tag, g_tag, &[]).await;
@@ -70934,7 +70931,7 @@ fn dmc_sign_dm_deletion(node: &TestNode, signer_tag: u8, peer_master: &str, mid:
     let (sig, pk) = super::crypto_handler::sign_message_versioned(
         &kp, &pk_b64, "dm-delete", peer_master, &kp.peer_id(), at, &row.as_signed(mid), &text,
     );
-    store.hide_dm_message(mid, at, sig.as_deref(), pk.as_deref()).expect("hide planted DM");
+    store.hide_dm_message(mid, at, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::stored_now()).expect("hide planted DM");
 }
 
 /// `holder` answers `asker`'s ask for `fid` with nothing: no byte stream and no
@@ -71527,14 +71524,14 @@ fn t0_plant(
                 .expect("plant row");
             if let Some(card) = &card {
                 let json = serde_json::to_string(card).unwrap();
-                store.update_channel_link_preview_and_sig(&mid, Some(&json), sig.as_deref(), pk.as_deref(), None).expect("plant card");
+                store.update_channel_link_preview_and_sig(&mid, Some(&json), sig.as_deref(), pk.as_deref(), None, crate::storage::messages::StampLimit::stored_now()).expect("plant card");
             }
             if i % 100 == 50 {
                 let row = super::message_ops::RowExtras::load_channel(store, &mid);
                 let at = ts + 1;
                 let (dsig, dpk) =
                     super::crypto_handler::sign_message_versioned(kp, pk_b64, "ch-delete", &ctx, &kp.peer_id(), at, &row.as_signed(&mid), &text);
-                store.hide_channel_message(&mid, at, dsig.as_deref(), dpk.as_deref()).expect("plant deletion");
+                store.hide_channel_message(&mid, at, dsig.as_deref(), dpk.as_deref(), crate::storage::messages::StampLimit::stored_now()).expect("plant deletion");
             }
             out.push(T0Row { cid: cid.clone(), ts, mid });
         }
@@ -71593,8 +71590,7 @@ fn t0_bottom_and_top_asks(sid: &str, cid: &str, rows: &[T0Row], authors: &[(Nati
         from_row: None,
         until_mid: None,
         after_mid: None,
-        ask: None,
-    };
+        ask: None, gap_after: None, changes: None, changes_after: None, };
     (bottom, top)
 }
 
@@ -71991,8 +71987,7 @@ mod t1_history {
             from_row: None,
             until_mid,
             after_mid: None,
-            ask: None,
-        }
+            ask: None, gap_after: None, changes: None, changes_after: None, }
     }
 
     /// `asker` asks `holder` once and waits for the newest-first page it answers with.
@@ -73008,8 +73003,7 @@ async fn sec241_an_id_less_post_served_twice_by_sync_never_grows_the_holder() {
                 has_more: None,
                 target: None,
                 held_from,
-                newest_first: false, ask: Some(n),
-            },
+                newest_first: false, ask: Some(n), gap_seen: None, changes_seen: None, },
         )
         .await;
         assert!(wait_until(15, async || o.store().channel_message_exists(&honest)).await, "round {round}: the honest post riding the page never landed");
@@ -74119,7 +74113,7 @@ mod t2_history {
         let forged_mid = messages[0].mid.clone().unwrap();
         messages[0].t = "not what was signed".into();
         let MessageEnvelope::ChannelSyncBatch { sid: s, cid, total, has_more, target, held_from, newest_first, ask, .. } = real.clone() else { panic!() };
-        let forged = MessageEnvelope::ChannelSyncBatch { sid: s, cid, messages: messages.clone(), total, has_more, target, held_from, newest_first, ask };
+        let forged = MessageEnvelope::ChannelSyncBatch { sid: s, cid, messages: messages.clone(), total, has_more, target, held_from, newest_first, ask, gap_seen: None, changes_seen: None, };
         send_envelope_as(&o, &j, &forged).await;
         assert!(wait_until(10, async || held(&j, &mids) > 0).await, "the asked page never landed");
         assert!(!j.store().channel_message_exists(&forged_mid), "the forged row landed");
@@ -75100,4 +75094,329 @@ async fn i151_the_owner_names_a_missing_home_once() {
     // ABSENCE: a second start names nothing again (one batch tick is 2 s).
     sleep_ms(2500).await;
     assert_eq!(stamps(&o), 1, "and never again");
+}
+
+// e15-t9t4: catch-up heals changes on held rows (HOL-SEC-245), the check record, A1.
+mod e15_t9t4 {
+    use super::*;
+
+    /// Plant on each node the author's post from just before the server began (inside the
+    /// member-span slack backfill allows), and on the asker alone a post of the same author
+    /// dated an hour ahead: the asker's mark for that author then lies past the post plus the
+    /// 30 minute lookback, so no tail re-serves it and only the change compare can heal it.
+    fn t9_plant(nodes: &[&TestNode], asker: &TestNode, author: u8, sid: &str, cid: &str, now: i64, old: &str) {
+        for n in nodes {
+            plant_signed_channel_row(&n.store(), author, sid, cid, false, now - 3 * 60_000, old, "posted a while ago");
+        }
+        plant_signed_channel_row(&asker.store(), author, sid, cid, false, now + 3_600_000, &format!("{old}-mark"), "a mark past the lookback");
+    }
+
+    /// The author's signed deletion of `mid` at `at`, applied to `store` as a live one is.
+    fn t9_delete(store: &crate::storage::MessageStore, author: u8, sid: &str, cid: &str, mid: &str, at: i64) {
+        use base64::Engine as _;
+        let kp = NativeKeypair::from_secret_bytes(&seed_bytes(author));
+        let pk = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
+        let row = super::super::message_ops::RowExtras::load_channel(store, mid);
+        let text = row.text.clone().unwrap_or_default();
+        let (sig, pk) = super::super::crypto_handler::sign_message_versioned(&kp, &pk, "ch-delete", &format!("{sid}:{cid}"), &kp.peer_id(), at, &row.as_signed(mid), &text);
+        assert!(store.hide_channel_message(mid, at, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::stored_now()).unwrap());
+    }
+
+    /// Every node holds the channel whole (a joiner's start confirmed): only then does a
+    /// member compare changes with it below its join.
+    async fn t9_whole(nodes: &[&TestNode], sid: &str, cid: &str) {
+        for n in nodes {
+            assert!(wait_until(30, async || n.store().channel_held_from(sid, cid).is_none()).await, "{} never held the channel whole", n.device_id);
+        }
+    }
+
+    async fn t9_ready(nodes: &[&TestNode], sid: &str, cid: &str) {
+        for n in nodes {
+            assert!(wait_until(15, async || n.store().change_keys_ready(sid, cid)).await, "{}'s change keys never got ready", n.device_id);
+        }
+    }
+
+    /// Ask M to catch the channel up until `done` holds.
+    async fn t9_catch_up(m: &TestNode, sid: &str, cid: &str, done: impl Fn() -> bool) -> bool {
+        wait_until(30, async || {
+            if done() {
+                return true;
+            }
+            let _ = m.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.to_string(), channel_id: cid.to_string() }).await;
+            done()
+        })
+        .await
+    }
+
+    /// HOL-SEC-245 end to end (RED before the fix: the old post is never served again):
+    /// M missed the author's deletion of a post older than its lookback; its next
+    /// catch-up heals it, and a further quiet one stamps the channel's check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t9_a_deletion_missed_live_heals_on_the_next_catch_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 151, 152, 153).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        t9_plant(&[&o, &m, &x], &m, 151, &sid, &cid, now, "t9-del");
+        for n in [&o, &x] {
+            t9_delete(&n.store(), 151, &sid, &cid, "t9-del", now - 2 * 60_000);
+        }
+        t9_ready(&[&o, &m, &x], &sid, &cid).await;
+        assert!(m.store().get_channel_message_hidden_at("t9-del").is_none(), "precondition: M missed the deletion");
+        let healed = t9_catch_up(&m, &sid, &cid, || m.store().get_channel_message_hidden_at("t9-del").is_some()).await;
+        assert!(healed, "M's catch-up never healed the deletion it missed live");
+        t9_ready(&[&m], &sid, &cid).await;
+        let checked = t9_catch_up(&m, &sid, &cid, || m.store().channel_history_check(&sid, &cid, &m.device_id, super::super::types::now_ms()).is_some()).await;
+        assert!(checked, "a quiet catch-up of equal copies never stamped the check");
+        let (from, at) = m.store().channel_history_check(&sid, &cid, &m.device_id, super::super::types::now_ms()).unwrap();
+        assert!(from <= now - 3 * 60_000 && at <= super::super::types::now_ms(), "the check dates oddly: from {from} at {at}");
+    }
+
+    /// A reaction removal missed live heals the same way, and so does an edit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t9_a_reaction_removal_and_an_edit_missed_live_heal() {
+        use base64::Engine as _;
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 154, 155, 156).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        t9_plant(&[&o, &m, &x], &m, 154, &sid, &cid, now, "t9-re");
+        let reactor = NativeKeypair::from_secret_bytes(&seed_bytes(156));
+        let rpk = base64::engine::general_purpose::STANDARD.encode(reactor.public_key_protobuf());
+        let (add_at, rm_at) = (now - 150_000, now - 100_000);
+        let (asig, apk) = super::super::crypto_handler::sign_message(&reactor, &rpk, &format!("reaction:t9-re:+1:{add_at}"));
+        let (rsig, rpk2) = super::super::crypto_handler::sign_message(&reactor, &rpk, &format!("unreaction:t9-re:+1:{rm_at}"));
+        let limit = crate::storage::messages::StampLimit::stored_now;
+        for n in [&o, &m, &x] {
+            n.store().add_reaction("t9-re", "+1", &reactor.peer_id(), add_at, asig.as_deref(), apk.as_deref(), limit()).unwrap();
+        }
+        for n in [&o, &x] {
+            n.store().remove_reaction("t9-re", "+1", &reactor.peer_id(), rm_at, rsig.as_deref(), rpk2.as_deref(), None, limit()).unwrap();
+        }
+        // The author's edit of the later post, missed by M.
+        let author = NativeKeypair::from_secret_bytes(&seed_bytes(154));
+        let apub = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
+        let later = "t9-re";
+        let row = o.store().get_channel_message_sig_row(later).unwrap();
+        let ex = super::super::crypto_handler::SignedExtras { mid: Some(later), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
+        let edit_at = now - 60_000;
+        let (esig, epk) = super::super::crypto_handler::sign_message_versioned(&author, &apub, "ch", &format!("{sid}:{cid}"), &author.peer_id(), edit_at, &ex, "edited words");
+        for n in [&o, &x] {
+            n.store().edit_channel_message(later, "edited words", edit_at, esig.as_deref(), epk.as_deref(), None, limit()).unwrap();
+        }
+        t9_ready(&[&o, &m, &x], &sid, &cid).await;
+        let reacted = |n: &TestNode| n.store().load_reactions_for_messages(&["t9-re".to_string()]).unwrap().get("t9-re").is_some_and(|r| !r.is_empty());
+        assert!(reacted(&m), "precondition: M holds the reaction");
+        let healed = t9_catch_up(&m, &sid, &cid, || {
+            !reacted(&m) && m.store().get_channel_message_sig_row(later).is_some_and(|r| r.text == "edited words")
+        })
+        .await;
+        assert!(healed, "M never took the removal and the edit it missed");
+    }
+
+    /// 0.14 interop: an old responder echoes nothing, so nothing is stamped, and the
+    /// catch-up still lands the rows it serves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t9_an_014_shaped_responder_never_stamps_and_still_catches_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 157, 158, 159).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        t9_plant(&[&o, &m, &x], &m, 157, &sid, &cid, now, "t9-old");
+        for n in [&o, &x] {
+            plant_signed_channel_row(&n.store(), 157, &sid, &cid, false, now - 60_000, "t9-old-new", "a post M lacks");
+        }
+        super::super::legacy_014::act_as_old_app(&o.device_id, true);
+        super::super::legacy_014::act_as_old_app(&x.device_id, true);
+        t9_ready(&[&o, &m, &x], &sid, &cid).await;
+        let landed = t9_catch_up(&m, &sid, &cid, || m.store().channel_message_exists("t9-old-new")).await;
+        // ABSENCE: the stamp would be written right after the page's commit (counted in BUDGET_MS).
+        sleep_ms(300).await;
+        super::super::legacy_014::act_as_old_app(&o.device_id, false);
+        super::super::legacy_014::act_as_old_app(&x.device_id, false);
+        assert!(landed, "an old responder's page did not land");
+        assert_eq!(m.store().channel_history_check(&sid, &cid, &m.device_id, super::super::types::now_ms()), None, "a page with no echo stamped the check");
+    }
+
+    /// A1: a sender whose clock runs minutes ahead (inside the #107 allowance) has its
+    /// live edit taken; one dated past the allowance is refused live.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a1_a_skewed_senders_live_edit_lands() {
+        use base64::Engine as _;
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, _x, sid) = three_member_server(&relay, 160, 161, 162).await;
+        let cid = general_channel_of(&sid);
+        let now = super::super::types::now_ms();
+        for n in [&o, &m] {
+            plant_signed_channel_row(&n.store(), 161, &sid, &cid, false, now - 60_000, "a1-post", "first words");
+        }
+        let author = NativeKeypair::from_secret_bytes(&seed_bytes(161));
+        let apub = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
+        let row = o.store().get_channel_message_sig_row("a1-post").unwrap();
+        let ex = super::super::crypto_handler::SignedExtras { mid: Some("a1-post"), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
+        let edit = |at: i64, words: &str| {
+            let (sig, pk) = super::super::crypto_handler::sign_message_versioned(&author, &apub, "ch", &format!("{sid}:{cid}"), &author.peer_id(), at, &ex, words);
+            super::super::types::MessageEnvelope::EditMessage { mid: "a1-post".into(), text: words.into(), ts: at, sig, pk, sid: Some(sid.clone()), cid: Some(cid.clone()), dev: None }
+        };
+        let text = || o.store().get_channel_message_sig_row("a1-post").map(|r| r.text);
+        olm_envelope_as(&m, &o, edit(super::super::types::now_ms() + 20 * 60_000, "from the far future")).await;
+        olm_envelope_as(&m, &o, edit(super::super::types::now_ms() + 5 * 60_000, "five minutes ahead")).await;
+        assert!(wait_until(15, async || text().as_deref() == Some("five minutes ahead")).await, "a skewed sender's live edit was refused: {:?}", text());
+    }
+
+    /// A1 + A2: a correctly signed edit dated past its frame's seal time plus the #107
+    /// allowance (a sender whose clock ran behind while it sealed) is refused LIVE; the
+    /// same edit lands by sync once our clock no longer finds it ahead; one dated in
+    /// 2100 is refused by sync too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a1_a_change_past_its_seals_ceiling_is_refused_live_and_lands_by_sync() {
+        use base64::Engine as _;
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 163, 164, 165).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        for n in [&o, &m] {
+            for mid in ["a2-late", "a2-far", "a2-after"] {
+                plant_signed_channel_row(&n.store(), 164, &sid, &cid, false, now - 60_000, mid, "first words");
+            }
+        }
+        let author = NativeKeypair::from_secret_bytes(&seed_bytes(164));
+        let apub = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
+        let signed = |mid: &str, at: i64, words: &str| {
+            let row = o.store().get_channel_message_sig_row(mid).unwrap();
+            let ex = super::super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
+            super::super::crypto_handler::sign_message_versioned(&author, &apub, "ch", &format!("{sid}:{cid}"), &author.peer_id(), at, &ex, words)
+        };
+        let envelope = |mid: &str, at: i64, words: &str| {
+            let (sig, pk) = signed(mid, at, words);
+            super::super::types::MessageEnvelope::EditMessage { mid: mid.into(), text: words.into(), ts: at, sig, pk, sid: Some(sid.clone()), cid: Some(cid.clone()), dev: None }
+        };
+        let text = |mid: &str| o.store().get_channel_message_sig_row(mid).map(|r| r.text);
+        let late_at = super::super::types::now_ms() - 4 * 60_000;
+        {
+            // Every seal of this runtime runs 15 minutes behind the wall clock, so the edit
+            // (4 minutes ago by the wall, inside message_ts_fits) is 11 minutes past its seal.
+            let _behind = super::super::frame_auth::clock_ahead_for_test(-15 * 60_000);
+            olm_envelope_as(&m, &o, envelope("a2-late", late_at, "late words")).await;
+            // The next frame of the same Olm stream lands after it: its landing ends the wait.
+            olm_envelope_as(&m, &o, envelope("a2-after", super::super::frame_auth::now_ms(), "after words")).await;
+            assert!(wait_until(15, async || text("a2-after").as_deref() == Some("after words")).await, "the control edit never landed");
+            assert_eq!(text("a2-late").as_deref(), Some("first words"), "an edit dated past its seal's ceiling landed live");
+        }
+        // M holds both edits as the author made them; O's catch-up compares changes with it.
+        let (sig, pk) = signed("a2-late", late_at, "late words");
+        assert!(m.store().edit_channel_message("a2-late", "late words", late_at, sig.as_deref(), pk.as_deref(), None, crate::storage::messages::StampLimit::stored_now()).unwrap());
+        let far = 4_102_444_800_000; // Jan 1, 2100
+        let (fsig, fpk) = signed("a2-far", far, "words from 2100");
+        m.store()
+            .conn_for_test()
+            .execute(
+                "UPDATE channel_messages SET text = 'words from 2100', edited_at = ?2, signature = ?3, public_key = ?4 WHERE message_id = ?1",
+                rusqlite::params!["a2-far", far, fsig, fpk],
+            )
+            .unwrap();
+        t9_ready(&[&o, &m], &sid, &cid).await;
+        let healed = t9_catch_up(&o, &sid, &cid, || text("a2-late").as_deref() == Some("late words")).await;
+        assert!(healed, "the edit refused live never landed by sync once its date had passed");
+        assert_eq!(text("a2-far").as_deref(), Some("first words"), "an edit dated 2100 landed by sync");
+        drop(x);
+    }
+
+    /// T4: a member keeping a 30-day window prunes what it held below it, vouches only from
+    /// the rows it keeps, and no catch-up brings the pruned row back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t4_a_windowed_member_never_stores_rows_below_its_window() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 166, 167, 168).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        let old_ts = now - 40 * 24 * 3_600_000;
+        for n in [&o, &m] {
+            plant_signed_channel_row(&n.store(), 166, &sid, &cid, false, old_ts, "t4-old", "from last season");
+        }
+        plant_signed_channel_row(&o.store(), 166, &sid, &cid, false, now - 60_000, "t4-new", "from today");
+        // A row from another identity reaches M by sync: its clock is then trusted to prune.
+        let held = t9_catch_up(&m, &sid, &cid, || m.store().get_channel_message_sig_row("t4-new").is_some()).await;
+        assert!(held, "the member never caught up");
+        m.store().set_history_window(Some(30), super::super::types::now_ms()).unwrap();
+        let pruned = wait_until(15, async || {
+            let _ = m.cmd_tx.send(NodeCommand::HistoryWindowChanged).await;
+            m.store().get_channel_message_sig_row("t4-old").is_none()
+        })
+        .await;
+        assert!(pruned, "the window never pruned the row below it");
+        assert!(m.store().channel_held_from(&sid, &cid).is_some_and(|x| x > old_ts), "the windowed member vouched for a row it pruned");
+        plant_signed_channel_row(&o.store(), 166, &sid, &cid, false, now - 30_000, "t4-newer", "from today, later");
+        let again = t9_catch_up(&m, &sid, &cid, || m.store().get_channel_message_sig_row("t4-newer").is_some()).await;
+        assert!(again, "the windowed member stopped catching up");
+        assert!(m.store().get_channel_message_sig_row("t4-old").is_none(), "a catch-up brought a pruned row back");
+        assert!(o.store().get_channel_message_sig_row("t4-old").is_some(), "the window reached another member");
+        drop(x);
+    }
+
+    /// T4: a server's message retention set by its Owner prunes what a member took after
+    /// it first saw the server, refuses band rows, and the member vouches from the arm.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t4_server_retention_prunes_and_vouches_from_the_arm() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 169, 170, 171).await;
+        let cid = general_channel_of(&sid);
+        let now = super::super::types::now_ms();
+        let day = 24 * 3_600_000;
+        plant_signed_channel_row(&m.store(), 169, &sid, &cid, false, now - 40 * day, "t4-band", "from last season");
+        plant_signed_channel_row(&m.store(), 169, &sid, &cid, false, now - 60_000, "t4-today", "from today");
+        for (key, value) in [("retention_messages", "30d".to_string()), ("retention_messages_since", "0".to_string())] {
+            o.cmd_tx.send(NodeCommand::UpdateServerSetting { server_id: sid.clone(), key: key.into(), value }).await.unwrap();
+        }
+        let known = wait_until(15, async || {
+            m.server_state(&sid).and_then(|s| s.settings.get("retention_messages").map(|r| r.read().clone())).as_deref() == Some("30d")
+        })
+        .await;
+        assert!(known, "the member never learned the retention");
+        let pruned = wait_until(15, async || {
+            let _ = m.cmd_tx.send(NodeCommand::HistoryWindowChanged).await;
+            m.store().get_channel_message_sig_row("t4-band").is_none()
+        })
+        .await;
+        assert!(pruned, "the retention never pruned a row the member took after first sight");
+        assert!(m.store().get_channel_message_sig_row("t4-today").is_some());
+        assert_eq!(m.store().channel_held_from(&sid, &cid), Some(now - 60_000), "the member vouched below the retention arm");
+        let again = crate::storage::messages::RowV4::NONE;
+        let refused = m.store().insert_channel_message_judged(&sid, &cid, "someone", "x", false, now - 35 * day, None, None, Some("0123456789abcdef0123456789abcdef"), None, None, None, None, again).unwrap();
+        assert_eq!(refused, crate::storage::messages::ChannelInsert::Cleared, "a band row arriving now was stored");
+        drop(x);
+    }
 }

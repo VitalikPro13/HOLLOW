@@ -15,13 +15,27 @@ type EditRows = HashMap<String, Vec<(String, String, i64, Option<String>, Option
 type DeletionRows = HashMap<String, Vec<(String, i64, Option<String>, Option<String>)>>;
 type RemovalRows = HashMap<String, Vec<(String, String, i64, Option<String>, Option<String>)>>;
 
-/// Export a conversation as a `.hollow-archive` zip (returned as in-memory bytes).
+/// Export a conversation as a `.hollow-archive` zip (returned as in-memory bytes), with
+/// no check line.
+#[cfg(test)]
 pub(crate) fn export_archive(
     store: &MessageStore,
     keypair: &NativeKeypair,
     target: ArchiveTarget,
     file_mode: FileMode,
     data_dir: &Path,
+) -> Result<Vec<u8>, String> {
+    export_archive_checked(store, keypair, target, file_mode, data_dir, None)
+}
+
+/// [`export_archive`], stating each channel's check stamped on `device` (this device).
+pub(crate) fn export_archive_checked(
+    store: &MessageStore,
+    keypair: &NativeKeypair,
+    target: ArchiveTarget,
+    file_mode: FileMode,
+    data_dir: &Path,
+    device: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let exporter_peer_id = keypair.peer_id();
     let export_timestamp = std::time::SystemTime::now()
@@ -36,12 +50,12 @@ pub(crate) fn export_archive(
                 server_id,
                 channel_id,
                 channel_name,
-            } => channel_target_data(store, server_id, channel_id, channel_name)?,
+            } => channel_target_data(store, server_id, channel_id, channel_name, device)?,
             ArchiveTarget::Server {
                 server_id,
                 server_name,
                 channels,
-            } => server_target_data(store, server_id, server_name, channels)?,
+            } => server_target_data(store, server_id, server_name, channels, device)?,
         };
         let message_ids: Vec<String> = data.messages.iter().map(|m| m.message_id.clone()).collect();
         Ok((
@@ -62,6 +76,7 @@ pub(crate) fn export_archive(
         channels: channel_infos,
         messages,
         history: (history_from, history_reason),
+        check,
     } = target_data;
 
     let mut messages = messages;
@@ -95,6 +110,8 @@ pub(crate) fn export_archive(
         participants,
         history_from,
         history_reason,
+        history_checked_from: check.map(|c| c.0),
+        history_checked_at: check.map(|c| c.1),
     };
 
     let manifest_json = serde_json::to_vec_pretty(&manifest)
@@ -202,10 +219,14 @@ struct TargetData {
     messages: Vec<ArchiveMessage>,
     /// Channel archives: where this device's history began (`rows_and_history`).
     history: History,
+    /// Channel archives: this device's check, (from, at).
+    check: Option<(i64, i64)>,
 }
 
 /// A manifest's history statement: `history_from`, `history_reason`.
 type History = (Option<i64>, Option<String>);
+/// A channel's rows, its history statement and its check.
+type ChannelRead = (Vec<crate::storage::messages::StoredChannelMessage>, History, Option<(i64, i64)>);
 
 /// Load all DM messages with a peer (including hidden/deleted).
 fn dm_target_data(
@@ -257,6 +278,7 @@ fn dm_target_data(
         channels: Vec::new(),
         messages: archive_msgs,
         history: (None, None),
+        check: None,
     })
 }
 
@@ -266,8 +288,9 @@ fn channel_target_data(
     server_id: &str,
     channel_id: &str,
     channel_name: &Option<String>,
+    device: Option<&str>,
 ) -> Result<TargetData, String> {
-    let (msgs, history) = rows_and_history(store, server_id, channel_id)?;
+    let (msgs, history, check) = rows_and_history(store, server_id, channel_id, device)?;
     let archive_msgs: Vec<ArchiveMessage> = msgs
         .into_iter()
         .map(|m| {
@@ -306,6 +329,7 @@ fn channel_target_data(
         channels: Vec::new(),
         messages: archive_msgs,
         history,
+        check,
     })
 }
 
@@ -315,11 +339,12 @@ fn server_target_data(
     server_id: &str,
     server_name: &str,
     channels: &[(String, String)],
+    device: Option<&str>,
 ) -> Result<TargetData, String> {
     let mut archive_msgs: Vec<ArchiveMessage> = Vec::new();
     let mut channel_infos: Vec<ArchiveChannelInfo> = Vec::new();
     for (ch_id, ch_name) in channels {
-        let (msgs, (history_from, history_reason)) = rows_and_history(store, server_id, ch_id)?;
+        let (msgs, (history_from, history_reason), check) = rows_and_history(store, server_id, ch_id, device)?;
         let count = msgs.len() as u32;
         for m in msgs {
             let mid = m.message_id.clone().unwrap_or_else(|| {
@@ -352,6 +377,8 @@ fn server_target_data(
             message_count: count,
             history_from,
             history_reason,
+            history_checked_from: check.map(|c| c.0),
+            history_checked_at: check.map(|c| c.1),
         });
     }
     Ok(TargetData {
@@ -364,6 +391,7 @@ fn server_target_data(
         channels: channel_infos,
         messages: archive_msgs,
         history: (None, None),
+        check: None,
     })
 }
 
@@ -386,23 +414,25 @@ fn read_consistently<T>(store: &MessageStore, snapshot: bool, f: impl FnOnce() -
 /// A channel's rows and where this device's history of it began, for the manifest; no
 /// statement when it knows of no gap at the start. The statement is read before and after
 /// the rows and the less whole one kept, so a page or a clear landing in between never
-/// makes it claim rows the archive does not carry. A read error fails the export.
-fn rows_and_history(
-    store: &MessageStore,
-    server_id: &str,
-    channel_id: &str,
-) -> Result<(Vec<crate::storage::messages::StoredChannelMessage>, History), String> {
+/// makes it claim rows the archive does not carry. A read error fails the export. The
+/// check (stamped on `device`) is read the same way and dropped when the reads differ.
+fn rows_and_history(store: &MessageStore, server_id: &str, channel_id: &str, device: Option<&str>) -> Result<ChannelRead, String> {
+    let check = |now: i64| device.and_then(|d| store.channel_history_check(server_id, channel_id, d, now));
+    let now = crate::node::frame_auth::now_ms();
     let before = store.channel_history_coverage(server_id, channel_id)?;
+    let check_before = check(now);
     between_reads("before");
     let rows = store.load_all_channel_messages(server_id, channel_id)?;
     between_reads("rows");
     let after = store.channel_history_coverage(server_id, channel_id)?;
+    let check_after = check(now);
+    let check = if check_before == check_after { check_after } else { None };
     let kept = if missing_at_start(&before) > missing_at_start(&after) { before } else { after };
     let history = match kept {
         Some(c) => (c.from, Some(c.reason.as_str().to_string())),
         None => (None, None),
     };
-    Ok((rows, history))
+    Ok((rows, history, check))
 }
 
 /// How much of a channel a statement says is missing at the start: none (no statement),
@@ -1186,7 +1216,7 @@ mod t6_archive_history {
         let s = late_joiner(&path);
         let other = store_at(&path);
         between_reads_run(move |stage| if stage == "rows" { fill_the_hole(&other) });
-        let (rows, history) = read_consistently(&s, false, || rows_and_history(&s, "srv", "ch")).unwrap();
+        let (rows, history, _) = read_consistently(&s, false, || rows_and_history(&s, "srv", "ch", None)).unwrap();
         no_between_reads();
         assert_eq!(rows.len(), 1);
         assert_eq!(history, statement(Some(T + 6_000), Some("joined_later")), "a hole closing after the rows read as whole");
@@ -1195,7 +1225,7 @@ mod t6_archive_history {
         let s = held_whole(&path);
         let other = store_at(&path);
         between_reads_run(move |stage| if stage == "before" { clear_ch(&other) });
-        let (rows, history) = read_consistently(&s, false, || rows_and_history(&s, "srv", "ch")).unwrap();
+        let (rows, history, _) = read_consistently(&s, false, || rows_and_history(&s, "srv", "ch", None)).unwrap();
         no_between_reads();
         assert!(rows.is_empty());
         assert_eq!(history, statement(None, Some("cleared")), "a clear before the rows went unstated");
@@ -1212,5 +1242,80 @@ mod t6_archive_history {
         assert!(export_archive(&s, &NativeKeypair::from_secret_bytes(&[7; 32]), target, FileMode::Placeholder, tmp.path()).is_err());
         let target = ArchiveTarget::Server { server_id: "srv".into(), server_name: "Srv".into(), channels: vec![("ch".into(), "ch".into())] };
         assert!(export_archive(&s, &NativeKeypair::from_secret_bytes(&[7; 32]), target, FileMode::Placeholder, tmp.path()).is_err());
+    }
+
+    fn export_on(s: &MessageStore, tmp: &Path, target: ArchiveTarget, device: &str) -> LoadedArchive {
+        let zip = export_archive_checked(s, &NativeKeypair::from_secret_bytes(&[7; 32]), target, FileMode::Placeholder, tmp, Some(device)).unwrap();
+        crate::archive::loader::load_archive(&zip).unwrap()
+    }
+
+    /// The check line rides the signed manifest only with a check stamped on THIS device;
+    /// a channel without one, or one stamped on another device, states none.
+    #[test]
+    fn manifest_carries_the_check_only_with_a_record() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let s = store(tmp.path());
+        let now = crate::node::frame_auth::now_ms();
+        post(&s, "ch", "m1", now - 60_000);
+        post(&s, "other", "m2", now - 60_000);
+        s.note_channel_check("srv", "ch", now - 120_000, now - 1_000, "w", "dev-a").unwrap();
+        let single = |ch: &str| ArchiveTarget::Channel { server_id: "srv".into(), channel_id: ch.into(), channel_name: None };
+        let a = export_on(&s, tmp.path(), single("ch"), "dev-a");
+        assert!(a.archive_signature_valid);
+        assert_eq!((a.manifest.history_checked_from, a.manifest.history_checked_at), (Some(now - 120_000), Some(now - 1_000)));
+        let b = export_on(&s, tmp.path(), single("ch"), "dev-b");
+        assert_eq!((b.manifest.history_checked_from, b.manifest.history_checked_at), (None, None), "another device's check was stated");
+        let c = export_on(&s, tmp.path(), single("other"), "dev-a");
+        assert_eq!(c.manifest.history_checked_at, None, "a channel without a check stated one");
+        let server = ArchiveTarget::Server { server_id: "srv".into(), server_name: "Srv".into(), channels: vec![("ch".into(), "ch".into()), ("other".into(), "other".into())] };
+        let d = export_on(&s, tmp.path(), server, "dev-a");
+        let per: Vec<_> = d.manifest.channels.iter().map(|c| (c.history_checked_from, c.history_checked_at)).collect();
+        assert_eq!(per, vec![(Some(now - 120_000), Some(now - 1_000)), (None, None)]);
+        assert_eq!(d.manifest.history_checked_at, None, "a server archive states it per channel");
+        let plain = crate::archive::loader::load_archive(&export_archive(&s, &NativeKeypair::from_secret_bytes(&[7; 32]), single("ch"), FileMode::Placeholder, tmp.path()).unwrap()).unwrap();
+        assert_eq!(plain.manifest.history_checked_at, None, "an export naming no device stated a check");
+    }
+
+    /// A check that changed between the reads before and after the rows is stated by
+    /// neither: the line never names a comparison the rows may not match.
+    #[test]
+    fn a_check_changed_between_the_two_reads_is_dropped() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("check.db");
+        let s = store_at(&path);
+        let now = crate::node::frame_auth::now_ms();
+        post(&s, "ch", "m1", now - 60_000);
+        let other = store_at(&path);
+        between_reads_run(move |stage| if stage == "before" { other.note_channel_check("srv", "ch", now - 120_000, now - 1_000, "w", "dev-a").unwrap() });
+        let (_, _, check) = read_consistently(&s, false, || rows_and_history(&s, "srv", "ch", Some("dev-a"))).unwrap();
+        no_between_reads();
+        assert_eq!(check, None, "a check landing between the reads was stated");
+        let (_, _, check) = read_consistently(&s, false, || rows_and_history(&s, "srv", "ch", Some("dev-a"))).unwrap();
+        assert_eq!(check, Some((now - 120_000, now - 1_000)), "control: a steady check is stated");
+    }
+
+    /// Loaders read a check leniently (an unreadable date states none), and the viewer
+    /// shows both dates or neither, never past a day after the export.
+    #[test]
+    fn old_loaders_ignore_the_check_fields() {
+        let manifest: ArchiveManifest = serde_json::from_value(serde_json::json!({
+            "format_version": 2, "archive_type": "channel", "exporter_peer_id": "x", "export_timestamp": T,
+            "message_count": 0, "file_mode": "placeholder", "participants": [],
+            "history_checked_from": 1.5, "history_checked_at": T,
+        }))
+        .unwrap();
+        assert_eq!((manifest.history_checked_from, manifest.history_checked_at), (None, Some(T)));
+        assert_eq!(shown_check(manifest.history_checked_from, manifest.history_checked_at, T), (None, None), "one date alone was shown");
+        assert_eq!(shown_check(Some(T - 1), Some(T), T), (Some(T - 1), Some(T)));
+        assert_eq!(shown_check(Some(T + 1), Some(T), T), (None, None), "a check from after its own date");
+        assert_eq!(shown_check(Some(T), Some(T + 2 * 24 * 60 * 60 * 1000), T), (None, None), "a check past the export");
+        // A pre-check manifest (no fields) loads as before.
+        let old: ArchiveManifest = serde_json::from_value(serde_json::json!({
+            "format_version": 2, "archive_type": "channel", "exporter_peer_id": "x", "export_timestamp": T,
+            "message_count": 0, "file_mode": "placeholder", "participants": [],
+        }))
+        .unwrap();
+        assert_eq!((old.history_checked_from, old.history_checked_at), (None, None));
+        assert!(!serde_json::to_string(&old).unwrap().contains("history_checked"), "an absent check is written");
     }
 }

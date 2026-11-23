@@ -46,7 +46,7 @@ Top-level metadata stored at the ZIP root.
 | `channels` | Vec\<ArchiveChannelInfo\> | Server archives: per-channel id/name/count |
 | `participants` | Vec\<String\> | All unique sender peer_ids, sorted |
 | `history_from` | Option\<i64\> | Channel archives (0.15, T6): the oldest row the exporting device vouches from (`channel_held_from`, X) when it knows it lacks the channel's start; absent = no known gap at the start (never proof of a whole channel: a 0.14 archive states nothing either) |
-| `history_reason` | Option\<String\> | `"cleared"` (a floor) / `"joined_later"` (a hole) / `"window"` (the history window, T4); absent = no known gap at the start |
+| `history_reason` | Option\<String\> | `"cleared"` (a floor) / `"joined_later"` (a hole) / `"window"` (the history window, T4) / `"retention"` (the server's message retention while it binds at least as tight as the window); absent = no known gap at the start |
 
 Optional fields use `#[serde(skip_serializing_if = "Option::is_none")]` / `#[serde(default)]`.
 

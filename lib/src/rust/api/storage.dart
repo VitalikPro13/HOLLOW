@@ -104,6 +104,25 @@ Future<ChannelHistoryCoverage?> channelHistoryCoverage({
   channelId: channelId,
 );
 
+/// This device's check of a channel, `None` when it holds none.
+Future<HistoryCheck?> channelHistoryCheck({
+  required String serverId,
+  required String channelId,
+}) => RustLib.instance.api.crateApiStorageChannelHistoryCheck(
+  serverId: serverId,
+  channelId: channelId,
+);
+
+/// This device's history window in days (7, 30, 90 or 365), `None` = keep everything.
+Future<int?> historyWindow() =>
+    RustLib.instance.api.crateApiStorageHistoryWindow();
+
+/// Set this device's history window (`None` = keep everything). Never synced: other
+/// members and this person's other devices keep their own. A narrower window prunes now
+/// (when our clock looks right) and on every maintenance tick; a wider one fills back.
+Future<HistoryWindowChange> setHistoryWindow({int? days}) =>
+    RustLib.instance.api.crateApiStorageSetHistoryWindow(days: days);
+
 /// Get a profile for a specific peer (or ourselves). Returns None if no profile stored.
 Future<UserProfile?> getProfile({required String peerId}) =>
     RustLib.instance.api.crateApiStorageGetProfile(peerId: peerId);
@@ -600,7 +619,8 @@ class ChannelHistoryCoverage {
   /// none past where it lacks history.
   final PlatformInt64? historyFrom;
 
-  /// "cleared" or "joined_later"; the archive's `history_reason` takes the same values.
+  /// "cleared", "joined_later" or "window"; the archive's `history_reason` takes the
+  /// same values.
   final String historyReason;
 
   const ChannelHistoryCoverage({this.historyFrom, required this.historyReason});
@@ -672,6 +692,46 @@ class FriendFfi {
           direction == other.direction &&
           requestedAt == other.requestedAt &&
           updatedAt == other.updatedAt;
+}
+
+/// A channel's check (the archive's line): on `at` (ms, our ask's send time) this device
+/// compared every row and change of the channel dated from `from` on with one other
+/// member's copy and nothing differed. One member's word, never proof it is whole.
+class HistoryCheck {
+  final PlatformInt64 from;
+  final PlatformInt64 at;
+
+  const HistoryCheck({required this.from, required this.at});
+
+  @override
+  int get hashCode => from.hashCode ^ at.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HistoryCheck &&
+          runtimeType == other.runtimeType &&
+          from == other.from &&
+          at == other.at;
+}
+
+/// What a window change did: a narrower window prunes, a wider one fills.
+class HistoryWindowChange {
+  final bool narrowed;
+  final bool widened;
+
+  const HistoryWindowChange({required this.narrowed, required this.widened});
+
+  @override
+  int get hashCode => narrowed.hashCode ^ widened.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HistoryWindowChange &&
+          runtimeType == other.runtimeType &&
+          narrowed == other.narrowed &&
+          widened == other.widened;
 }
 
 /// One image or video of a conversation, for the media viewer.

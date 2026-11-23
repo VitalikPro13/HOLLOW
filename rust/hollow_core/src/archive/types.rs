@@ -43,10 +43,33 @@ pub(crate) struct ArchiveChannelInfo {
     pub history_from: Option<i64>,
     #[serde(default, deserialize_with = "lenient_history_reason", skip_serializing_if = "Option::is_none")]
     pub history_reason: Option<String>,
+    /// The exporting device's last check of this channel (see
+    /// [`ArchiveManifest::history_checked_from`]).
+    #[serde(default, deserialize_with = "lenient_check", skip_serializing_if = "Option::is_none")]
+    pub history_checked_from: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_check", skip_serializing_if = "Option::is_none")]
+    pub history_checked_at: Option<i64>,
+}
+
+/// As [`lenient_history_from`] for a check date, except an unreadable one reads as none:
+/// a check is never stated on a field this build cannot read.
+fn lenient_check<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(|v| v.as_i64()))
+}
+
+/// A check line from an archive as Dart may show it: both dates or neither, `from` no
+/// later than `at`, both inside the range Dart can format and no later than a day past
+/// the archive's own export time.
+pub(crate) fn shown_check(from: Option<i64>, at: Option<i64>, export_timestamp: i64) -> (Option<i64>, Option<i64>) {
+    let latest = MAX_SHOWN_HISTORY_MS.min(export_timestamp.saturating_add(HISTORY_PAST_EXPORT_MS));
+    match (from, at) {
+        (Some(from), Some(at)) if from >= 1 && from <= at && at <= latest => (Some(from), Some(at)),
+        _ => (None, None),
+    }
 }
 
 /// The reasons a viewer names; any other a manifest carries shows as [`OTHER_HISTORY_REASON`].
-const SHOWN_HISTORY_REASONS: [&str; 3] = ["cleared", "joined_later", "window"];
+const SHOWN_HISTORY_REASONS: [&str; 4] = ["cleared", "joined_later", "window", "retention"];
 pub(crate) const OTHER_HISTORY_REASON: &str = "other";
 /// Dart's `DateTime` range in milliseconds: a date past it would throw in the viewer.
 const MAX_SHOWN_HISTORY_MS: i64 = 8_640_000_000_000_000;
@@ -153,9 +176,17 @@ pub(crate) struct ArchiveManifest {
     /// states nothing either).
     #[serde(default, deserialize_with = "lenient_history_from", skip_serializing_if = "Option::is_none")]
     pub history_from: Option<i64>,
-    /// Why it began later: "cleared", "joined_later" (and "window" from T4).
+    /// Why it began later: "cleared", "joined_later" (and "window" or "retention" from T4).
     #[serde(default, deserialize_with = "lenient_history_reason", skip_serializing_if = "Option::is_none")]
     pub history_reason: Option<String>,
+    /// Channel archives: on `history_checked_at` (its ask's send time) the exporting device
+    /// compared every row and change of the channel dated from `history_checked_from` on
+    /// with one other member's copy and nothing differed. One member's word, never proof
+    /// the channel is whole; signed with the manifest.
+    #[serde(default, deserialize_with = "lenient_check", skip_serializing_if = "Option::is_none")]
+    pub history_checked_from: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_check", skip_serializing_if = "Option::is_none")]
+    pub history_checked_at: Option<i64>,
 }
 
 /// A single message (`messages/{message_id}.json`).
@@ -340,4 +371,6 @@ pub(crate) struct VerifyResult {
     pub channels: Vec<ArchiveChannelInfo>,
     pub history_from: Option<i64>,
     pub history_reason: Option<String>,
+    pub history_checked_from: Option<i64>,
+    pub history_checked_at: Option<i64>,
 }

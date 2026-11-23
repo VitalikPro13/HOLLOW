@@ -134,6 +134,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GuestFileMetaFfi dco_decode_box_autoadd_guest_file_meta_ffi(dynamic raw);
 
   @protected
+  HistoryCheck dco_decode_box_autoadd_history_check(dynamic raw);
+
+  @protected
   HollowpackImport dco_decode_box_autoadd_hollowpack_import(dynamic raw);
 
   @protected
@@ -251,6 +254,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GuestSyncMessageFfi dco_decode_guest_sync_message_ffi(dynamic raw);
+
+  @protected
+  HistoryCheck dco_decode_history_check(dynamic raw);
+
+  @protected
+  HistoryWindowChange dco_decode_history_window_change(dynamic raw);
 
   @protected
   HollowpackFile dco_decode_hollowpack_file(dynamic raw);
@@ -539,6 +548,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GuestFileMetaFfi? dco_decode_opt_box_autoadd_guest_file_meta_ffi(dynamic raw);
+
+  @protected
+  HistoryCheck? dco_decode_opt_box_autoadd_history_check(dynamic raw);
 
   @protected
   HollowpackImport? dco_decode_opt_box_autoadd_hollowpack_import(dynamic raw);
@@ -954,6 +966,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  HistoryCheck sse_decode_box_autoadd_history_check(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   HollowpackImport sse_decode_box_autoadd_hollowpack_import(
     SseDeserializer deserializer,
   );
@@ -1095,6 +1112,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GuestSyncMessageFfi sse_decode_guest_sync_message_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  HistoryCheck sse_decode_history_check(SseDeserializer deserializer);
+
+  @protected
+  HistoryWindowChange sse_decode_history_window_change(
     SseDeserializer deserializer,
   );
 
@@ -1473,6 +1498,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GuestFileMetaFfi? sse_decode_opt_box_autoadd_guest_file_meta_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  HistoryCheck? sse_decode_opt_box_autoadd_history_check(
     SseDeserializer deserializer,
   );
 
@@ -1985,6 +2015,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_history_check(
+    HistoryCheck self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_hollowpack_import(
     HollowpackImport self,
     SseSerializer serializer,
@@ -2179,6 +2215,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_guest_sync_message_ffi(
     GuestSyncMessageFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_history_check(HistoryCheck self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_history_window_change(
+    HistoryWindowChange self,
     SseSerializer serializer,
   );
 
@@ -2674,6 +2719,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_guest_file_meta_ffi(
     GuestFileMetaFfi? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_history_check(
+    HistoryCheck? self,
     SseSerializer serializer,
   );
 

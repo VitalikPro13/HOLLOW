@@ -1297,8 +1297,11 @@ class _ChannelConversationStart extends ConsumerWidget {
                 'Older messages were cleared from this device.',
               HistoryReason.joinedLater =>
                 "Older messages aren't on this device yet.",
-              // No line yet: the window's copy ships with its setting.
-              HistoryReason.window || HistoryReason.other => null,
+              HistoryReason.window =>
+                "Older messages aren't kept on this device.",
+              HistoryReason.retention =>
+                "This server doesn't keep older messages.",
+              HistoryReason.other => null,
             },
     );
   }

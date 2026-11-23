@@ -19,6 +19,13 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   before `ZipArchive::new` (HOL-SEC-205). A shards bundle names no sender: manifests only
   fill where none is held, shards land only through the vault's shard-write checks
   (HOL-SEC-206). Wiki `security_write_gates` §73.
+- A history window or retention prune (T4, 0.15) takes a pruned channel row's files the way a
+  clear does and nothing else: `CLEAR_BATCH_DELETE` drops the `files`/`file_chunks` rows of
+  `context_type = 'channel'`, names them in `channel_cleared_files`, and
+  `api::storage::unlink_cleared_files` removes only our own download directly inside
+  `files/` (through `at_rest::remove`) before the names are forgotten. vault_cache/, shards
+  and anything held for other members are never touched; a DM sharing the id keeps its
+  evidence. Wiki `security_write_gates` §82.
 
 ## Packs, support credentials, shop codes (moved from CLAUDE.md, 0.14)
 

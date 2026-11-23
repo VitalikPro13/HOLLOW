@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/models/history_statement.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
+import 'package:hollow/src/ui/archive/shared/archive_history_banner.dart';
 import 'package:hollow/src/ui/chat/chat_pane_shared.dart';
 
 import '../helpers/test_app.dart';
@@ -56,6 +58,9 @@ class _Api implements RustLibApi {
 }
 
 final _api = _Api();
+
+HistoryStatement historyStatementOf(String reason) =>
+    HistoryStatement.fromWire(null, reason)!;
 
 const _beginning = 'This is the beginning of the channel.';
 const _clearedLine = 'Older messages were cleared from this device.';
@@ -124,14 +129,36 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('a history window claims nothing until its line ships',
+  testWidgets('a history window says older messages are not kept here',
       (tester) async {
     _api.reasons['srv/general'] = 'window';
     await _pump(tester);
     expect(find.text('Welcome to #general'), findsOneWidget);
+    expect(find.text("Older messages aren't kept on this device."), findsOneWidget);
     expect(find.text(_beginning), findsNothing);
     expect(find.text(_clearedLine), findsNothing);
     expect(find.text(_laterLine), findsNothing);
+  });
+
+  testWidgets('a server retention says the server keeps no older messages',
+      (tester) async {
+    _api.reasons['srv/general'] = 'retention';
+    await _pump(tester);
+    expect(find.text('Welcome to #general'), findsOneWidget);
+    expect(find.text("This server doesn't keep older messages."), findsOneWidget);
+    expect(find.text("Older messages aren't kept on this device."), findsNothing);
+    expect(find.text(_beginning), findsNothing);
+  });
+
+  testWidgets('the archive banner names the server for a retention, the device for a window',
+      (tester) async {
+    expect(
+        localHistoryText(historyStatementOf('retention')),
+        'This server keeps only recent messages, so older ones may be missing.');
+    expect(
+        localHistoryText(historyStatementOf('window')),
+        'This device keeps only recent messages here, so older ones may be '
+        'missing.');
   });
 
   testWidgets('a reason this build does not know claims nothing about the start',

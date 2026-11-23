@@ -169,8 +169,8 @@ Called from the `DmMessageDeleted` event handler.
 
 ### addReaction(peerId, messageId, emoji)
 
-1. **Client-side limit check:** Reads `identityProvider` to get local peer ID. Counts how many distinct emoji the local user has already reacted with on this message (excluding the requested emoji). If >= 3, returns immediately without sending.
-2. Calls `network_api.addDmReaction(peerId, messageId, emoji)` — direct FFI.
+1. (No client-side limit since 0.15: the three latest win in the core.)
+2. Calls `network_api.addDmReaction(peerId, messageId, emoji)`, direct FFI. No cap here: a person keeps their three LATEST reactions per message (the Rust store), so a fourth replaces their oldest and the core emits the removal (channels alike).
 3. In-memory state update happens via event handler calling `applyAddReaction()`.
 
 ### removeReaction(peerId, messageId, emoji)

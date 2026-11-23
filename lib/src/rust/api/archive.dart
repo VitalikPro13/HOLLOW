@@ -93,6 +93,8 @@ class ArchiveChannelInfoFfi {
   /// As [`ArchiveVerifyResult::history_from`], per channel.
   final PlatformInt64? historyFrom;
   final String? historyReason;
+  final PlatformInt64? historyCheckedFrom;
+  final PlatformInt64? historyCheckedAt;
 
   const ArchiveChannelInfoFfi({
     required this.channelId,
@@ -100,6 +102,8 @@ class ArchiveChannelInfoFfi {
     required this.messageCount,
     this.historyFrom,
     this.historyReason,
+    this.historyCheckedFrom,
+    this.historyCheckedAt,
   });
 
   @override
@@ -108,7 +112,9 @@ class ArchiveChannelInfoFfi {
       channelName.hashCode ^
       messageCount.hashCode ^
       historyFrom.hashCode ^
-      historyReason.hashCode;
+      historyReason.hashCode ^
+      historyCheckedFrom.hashCode ^
+      historyCheckedAt.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -119,7 +125,9 @@ class ArchiveChannelInfoFfi {
           channelName == other.channelName &&
           messageCount == other.messageCount &&
           historyFrom == other.historyFrom &&
-          historyReason == other.historyReason;
+          historyReason == other.historyReason &&
+          historyCheckedFrom == other.historyCheckedFrom &&
+          historyCheckedAt == other.historyCheckedAt;
 }
 
 /// Full loaded archive data for the POV viewer.
@@ -559,6 +567,11 @@ class ArchiveVerifyResult {
   /// "cleared", "joined_later", "window" or "other" (anything else the file names).
   final String? historyReason;
 
+  /// Channel archives: the exporting device's last check, both or neither (the
+  /// exporter's claim: one member's copy matched from this date on).
+  final PlatformInt64? historyCheckedFrom;
+  final PlatformInt64? historyCheckedAt;
+
   const ArchiveVerifyResult({
     required this.archiveType,
     required this.exporterPeerId,
@@ -577,6 +590,8 @@ class ArchiveVerifyResult {
     required this.channels,
     this.historyFrom,
     this.historyReason,
+    this.historyCheckedFrom,
+    this.historyCheckedAt,
   });
 
   @override
@@ -597,7 +612,9 @@ class ArchiveVerifyResult {
       serverName.hashCode ^
       channels.hashCode ^
       historyFrom.hashCode ^
-      historyReason.hashCode;
+      historyReason.hashCode ^
+      historyCheckedFrom.hashCode ^
+      historyCheckedAt.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -620,7 +637,9 @@ class ArchiveVerifyResult {
           serverName == other.serverName &&
           channels == other.channels &&
           historyFrom == other.historyFrom &&
-          historyReason == other.historyReason;
+          historyReason == other.historyReason &&
+          historyCheckedFrom == other.historyCheckedFrom &&
+          historyCheckedAt == other.historyCheckedAt;
 }
 
 /// Result of importing a `.hollow-shards` bundle.

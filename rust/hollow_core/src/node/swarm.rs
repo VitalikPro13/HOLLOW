@@ -993,6 +993,7 @@ async fn run_event_loop(
     {
         if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
             super::resolver::warm_from_store(&store);
+            super::sync_handler::rekey_reactors_step(&db_path, &db_passphrase);
             let own_master = master_keypair.peer_id();
             announce_first_roster = super::roster_book::load(&store, &own_master).is_none()
                 && store.load_device_list(&own_master).ok().flatten().is_some();
@@ -1478,6 +1479,13 @@ async fn run_event_loop(
     let mut mls_persist_timer = tokio::time::interval(Duration::from_secs(2));
     mls_persist_timer.tick().await; // consume immediate first tick
     let mut mls_dirty = false;
+
+    // HOL-SEC-245: channel change keys are computed off the event loop, one batch at a
+    // time, the channels a catch-up wants first.
+    let mut change_key_timer = tokio::time::interval(Duration::from_millis(if cfg!(test) { 300 } else { 2000 }));
+    change_key_timer.tick().await;
+    let change_key_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let keep_prune_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // cfg(test) shortens the period so the harness can watch a query.
     let liveness_secs: u64 = if cfg!(test) { 3 } else { 60 };
@@ -2689,6 +2697,15 @@ async fn run_event_loop(
 
                     NodeCommand::RequestOlderChannelHistory { server_id, channel_id } => {
                         channel_asks.history.want_older(&server_id, &channel_id, std::time::Instant::now());
+                    }
+                    NodeCommand::HistoryWindowChanged => {
+                        for sid in server_states.keys() {
+                            channel_asks.history.dirty(sid);
+                        }
+                        super::sync_handler::keep_prune_step(
+                            server_states.iter().map(|(sid, st)| (sid.clone(), super::sync_handler::server_retention_policy(st))).collect(),
+                            &keep_prune_busy, &db_path, &db_passphrase,
+                        );
                     }
                     NodeCommand::RequestChannelSync { server_id, channel_id } => {
                         if sync_handler::handle_request_channel_sync(
@@ -7293,32 +7310,12 @@ async fn run_event_loop(
                         }
                     }
 
-                    // 2c. Message retention: prune old messages per server setting.
-                    // Forward-only: only prune messages sent after the policy was set.
-                    if let Ok(msg_store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
-                        for (server_id, state) in &server_states {
-                            let msg_policy = state.settings
-                                .get("retention_messages")
-                                .map(|r| r.read().clone())
-                                // Absent = PERMANENT. A year of a busy server's text is a few
-                                // megabytes, and a community losing its first year one morning is
-                                // the "where did it go" feeling Hollow exists to remove.
-                                .unwrap_or_else(|| "permanent".to_string());
-                            if let Some(days) = crate::vault::adaptive::parse_retention_days(&msg_policy) {
-                                let since = state.settings
-                                    .get("retention_messages_since")
-                                    .and_then(|r| r.read().parse::<i64>().ok())
-                                    .unwrap_or(0);
-                                let cutoff = now_ts - (days as i64 * 86400);
-                                if cutoff > since {
-                                    match msg_store.prune_channel_messages_in_range(server_id, since, cutoff) {
-                                        Ok(n) if n > 0 => hollow_log!("[HOLLOW-RETENTION] Pruned {n} channel messages older than {days}d for {server_id}"),
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    // 2c. Message retention (absent = PERMANENT) and this device's history
+                    // window, off the event loop: never a row held at first sight on 0.15.
+                    super::sync_handler::keep_prune_step(
+                        server_states.iter().map(|(sid, st)| (sid.clone(), super::sync_handler::server_retention_policy(st))).collect(),
+                        &keep_prune_busy, &db_path, &db_passphrase,
+                    );
 
                     // 3. Shard health: detect under-replicated content and request repairs via MLS.
                     // Rooms hold DEVICE ids while placements and members are MASTER-keyed, so
@@ -7628,6 +7625,11 @@ async fn run_event_loop(
                     }
                     mls_dirty = false;
                 }
+            }
+
+            _ = change_key_timer.tick() => {
+                arm_started = Some(("timer", "change_keys", std::time::Instant::now()));
+                super::sync_handler::refresh_change_keys_step(&mut channel_asks, &change_key_busy, &db_path, &db_passphrase);
             }
 
             // Asset-rail retry sweep. Cheap by construction: an empty pending
@@ -10860,10 +10862,10 @@ async fn handle_incoming_request_inner(
                         db_path, db_passphrase,
                     ).await;
                 }
-                Ok(MessageEnvelope::ChannelSyncBatch { sid, cid, messages, total, has_more, held_from, ask, .. }) => {
+                Ok(MessageEnvelope::ChannelSyncBatch { sid, cid, messages, total, has_more, held_from, ask, gap_seen, changes_seen, .. }) => {
                     hollow_log!("[HOLLOW-SYNC] Received {} sync messages for {cid} in {sid} (total: {total}, has_more: {has_more:?}, held_from: {held_from:?})", messages.len());
                     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
-                    let page = super::sync_handler::IncomingPage { messages, total, has_more, held_from, ask };
+                    let page = super::sync_handler::IncomingPage { messages, total, has_more, held_from, ask, gap_seen, changes_seen };
                     let on_screen = super::on_screen::channel_on_screen(&sid, Some(&cid));
                     let Some(landed) = super::sync_handler::receive_channel_page(
                         &store, channel_asks, server_states.get(&sid), &sid, &cid, peer_str, local_peer_str, page, on_screen,
@@ -11178,6 +11180,7 @@ async fn handle_incoming_request_inner(
                                     mid, &msg.t, edit_ts,
                                     msg.sig.as_deref(),
                                     msg.pk.as_deref(),
+                                    crate::storage::messages::StampLimit::stored_now(),
                                 );
                                 if edit_result.unwrap_or(false) {
                                     events.push(NetworkEvent::DmMessageEdited {
@@ -11419,6 +11422,7 @@ async fn handle_incoming_request_inner(
                                     mid, &msg.t, edit_ts,
                                     msg.sig.as_deref(),
                                     msg.pk.as_deref(),
+                                    crate::storage::messages::StampLimit::stored_now(),
                                 );
                                 if edit_result.unwrap_or(false) {
                                     events.push(NetworkEvent::DmMessageEdited {
@@ -11543,12 +11547,14 @@ async fn handle_incoming_request_inner(
                             sid.as_deref().and_then(|s| server_states.get(s)),
                             &super::resolver::resolve(peer_str),
                             mid, new_text, ts, sig, pk, sid, cid, dev,
+                            crate::storage::messages::StampLimit::live(frame_ts_ms),
                             db_path, db_passphrase,
                         ).await;
                     } else {
                         message_ops::handle_envelope_dm_edit(
                             event_tx, peer_str, master_peer_str,
                             mid, new_text, ts, sig, pk,
+                            crate::storage::messages::StampLimit::live(frame_ts_ms),
                             db_path, db_passphrase,
                         ).await;
                     }
@@ -11576,12 +11582,14 @@ async fn handle_incoming_request_inner(
                         message_ops::handle_envelope_delete_message(
                             event_tx, bundle_keypair, state, &super::resolver::resolve(peer_str),
                             mid, ts, sig, pk, sid, cid, dev,
+                            crate::storage::messages::StampLimit::live(frame_ts_ms),
                             db_path, db_passphrase,
                         ).await;
                     } else {
                         message_ops::handle_envelope_dm_delete(
                             event_tx, peer_str, master_peer_str,
                             mid, ts, sig, pk,
+                            crate::storage::messages::StampLimit::live(frame_ts_ms),
                             db_path, db_passphrase,
                         ).await;
                     }
@@ -11599,6 +11607,7 @@ async fn handle_incoming_request_inner(
                             event_tx, bundle_keypair,
                             sid.as_deref().and_then(|s| server_states.get(s)),
                             &reactor, mid, emoji, ts, sig, pk, sid, cid, dev,
+                            crate::storage::messages::StampLimit::live(frame_ts_ms),
                             db_path, db_passphrase,
                         ).await;
                     } else if !emotes::valid_reaction_emoji(&emoji) {
@@ -11607,13 +11616,25 @@ async fn handle_incoming_request_inner(
                         &reactor, "reaction", &mid, &emoji, ts, sig.as_deref(), pk.as_deref(),
                     ) {
                         let stored = crate::storage::MessageStore::lease(db_path, db_passphrase)
-                            .is_ok_and(|store| {
-                                message_ops::dm_reaction_target_ok(&store, &mid, peer_str, master_peer_str)
-                                    && store.add_reaction(
-                                        &mid, &emoji, &reactor, ts, sig.as_deref(), pk.as_deref(),
-                                    ) == Ok(true)
+                            .ok()
+                            .filter(|store| message_ops::dm_reaction_target_ok(store, &mid, peer_str, master_peer_str))
+                            .and_then(|store| match store.add_reaction(
+                                &mid, &emoji, &reactor, ts, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::live(frame_ts_ms),
+                            ) {
+                                Ok(crate::storage::messages::AddOutcome::Added { displaced }) => Some(displaced),
+                                Ok(crate::storage::messages::AddOutcome::Replaced) => Some(None),
+                                _ => None,
                             });
-                        if stored {
+                        if let Some(displaced) = stored {
+                            if let Some(gone) = displaced {
+                                let _ = event_tx.send(NetworkEvent::DmReactionRemoved {
+                                    peer_id: dm_event_convo(peer_str, master_peer_str, &mid, db_path, db_passphrase),
+                                    message_id: mid.clone(),
+                                    emoji: gone,
+                                    reactor: reactor.clone(),
+                                    removed_at: ts,
+                                }).await;
+                            }
                             // The DM thread is the OTHER party: the reactor for a friend's
                             // reaction, the row's conversation for our own sibling's echo.
                             let _ = event_tx.send(NetworkEvent::DmReactionAdded {
@@ -11637,6 +11658,7 @@ async fn handle_incoming_request_inner(
                         message_ops::handle_envelope_remove_reaction(
                             event_tx, bundle_keypair, state, &reactor,
                             mid, emoji, ts, sig, pk, sid, cid, dev,
+                            crate::storage::messages::StampLimit::live(frame_ts_ms),
                             db_path, db_passphrase,
                         ).await;
                     } else if !message_ops::reaction_sig_rejected(
@@ -11644,7 +11666,7 @@ async fn handle_incoming_request_inner(
                     ) {
                         // Only the reactor's own reaction goes, so no row check is needed.
                         let removed = crate::storage::MessageStore::lease(db_path, db_passphrase)
-                            .is_ok_and(|store| store.remove_reaction(&mid, &emoji, &reactor, ts, sig.as_deref(), pk.as_deref()) == Ok(true));
+                            .is_ok_and(|store| store.remove_reaction(&mid, &emoji, &reactor, ts, sig.as_deref(), pk.as_deref(), None, crate::storage::messages::StampLimit::live(frame_ts_ms)) == Ok(true));
                         if removed {
                             let _ = event_tx.send(NetworkEvent::DmReactionRemoved {
                                 peer_id: dm_event_convo(peer_str, master_peer_str, &mid, db_path, db_passphrase),
@@ -13297,8 +13319,8 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask } => {
-            let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask };
+        HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask, gap_after, changes, changes_after } => {
+            let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false };
             #[cfg(test)] // 0.14-interop: a simulated old app reads only what 0.14 knew.
             let shape = super::legacy_014::as_old_app(device_peer_id, shape);
             #[cfg(test)]
@@ -13322,6 +13344,11 @@ async fn handle_incoming_request_inner(
                 return;
             }
             channel_sync_sent.insert(resp_dedup_key, std::time::Instant::now());
+            // HOL-SEC-245: change compares are budgeted per asker device and channel.
+            let mut shape = shape;
+            if shape.changes.is_some() {
+                shape.changes_refused = !channel_asks.compare.allow(peer_str, &server_id, &channel_id, std::time::Instant::now());
+            }
 
             hollow_log!("[HOLLOW-SYNC] ChannelSyncRequest from {peer_str} for {channel_id} in {server_id} since {since_timestamp} (per-sender: {} entries, gap={}, {})", sender_timestamps.len(), gap.is_some(), shape.describe());
 
@@ -13719,6 +13746,7 @@ async fn handle_incoming_request_inner(
                                 message_ops::handle_envelope_edit_message(
                                     event_tx, bundle_keypair, mod_state, &sender_master,
                                     mid, new_text, ts, sig, pk, sid, cid, dev,
+                                    crate::storage::messages::StampLimit::live(frame_ts_ms),
                                     db_path, db_passphrase,
                                 ).await;
                             }
@@ -13738,6 +13766,7 @@ async fn handle_incoming_request_inner(
                                 message_ops::handle_envelope_delete_message(
                                     event_tx, bundle_keypair, mod_state, &sender_master,
                                     mid, ts, sig, pk, sid, cid, dev,
+                                    crate::storage::messages::StampLimit::live(frame_ts_ms),
                                     db_path, db_passphrase,
                                 ).await;
                             }
@@ -13746,6 +13775,7 @@ async fn handle_incoming_request_inner(
                                 message_ops::handle_envelope_add_reaction(
                                     event_tx, bundle_keypair, mod_state, &sender_master,
                                     mid, emoji, ts, sig, pk, sid, cid, dev,
+                                    crate::storage::messages::StampLimit::live(frame_ts_ms),
                                     db_path, db_passphrase,
                                 ).await;
                             }
@@ -13754,6 +13784,7 @@ async fn handle_incoming_request_inner(
                                 message_ops::handle_envelope_remove_reaction(
                                     event_tx, bundle_keypair, mod_state, &sender_master,
                                     mid, emoji, ts, sig, pk, sid, cid, dev,
+                                    crate::storage::messages::StampLimit::live(frame_ts_ms),
                                     db_path, db_passphrase,
                                 ).await;
                             }
@@ -15688,6 +15719,7 @@ async fn handle_incoming_request_inner(
                 &event_tx, &bundle_keypair, server_states.get(&server_id), &sender_master,
                 mid, text, ts, sig, pk,
                 Some(server_id), Some(channel_id), dev,
+                crate::storage::messages::StampLimit::live(frame_ts_ms),
                 store, db_passphrase,
             ).await;
         }
@@ -15728,6 +15760,7 @@ async fn handle_incoming_request_inner(
                 &event_tx, &bundle_keypair, server_states.get(&server_id), &sender_master,
                 mid, ts, sig, pk,
                 Some(server_id), Some(channel_id), dev,
+                crate::storage::messages::StampLimit::live(frame_ts_ms),
                 store, db_passphrase,
             ).await;
         }
@@ -15748,6 +15781,7 @@ async fn handle_incoming_request_inner(
                 &event_tx, &bundle_keypair, server_states.get(&server_id), &sender_master,
                 mid, emoji, ts, sig, pk,
                 Some(server_id), Some(channel_id), dev,
+                crate::storage::messages::StampLimit::live(frame_ts_ms),
                 store, db_passphrase,
             ).await;
         }
@@ -15768,6 +15802,7 @@ async fn handle_incoming_request_inner(
                 &event_tx, &bundle_keypair, server_states.get(&server_id), &sender_master,
                 mid, emoji, ts, sig, pk,
                 Some(server_id), Some(channel_id), dev,
+                crate::storage::messages::StampLimit::live(frame_ts_ms),
                 store, db_passphrase,
             ).await;
         }
@@ -15891,9 +15926,12 @@ async fn handle_incoming_request_inner(
             });
         }
 
-        HavenMessage::PublicChannelSyncResponse { server_id, channel_id, messages, has_more, sender_cards } => {
+        HavenMessage::PublicChannelSyncResponse { server_id, channel_id, mut messages, has_more, sender_cards } => {
             if peer_str == local_peer_str { return; }
             if !guest_rooms.contains(&server_id) { return; }
+            // Bounded BEFORE any check (HOL-SEC-257): nothing else limits this page.
+            let Some(cut) = super::sync_handler::bound_guest_page(&mut messages) else { return };
+            let has_more = has_more || cut;
             // Guests hold no rows to check against, so EVERYTHING is verified from
             // the items' own fields: public-channel sync is plaintext, so the relay
             // or any responder can rewrite the whole batch.

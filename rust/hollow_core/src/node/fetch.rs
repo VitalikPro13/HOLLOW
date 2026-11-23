@@ -1571,7 +1571,7 @@ fn handle_edit_message(
         return None;
     }
     let applied = store
-        .edit_dm_message(&mid, &new_text, ts, sig.as_deref(), pk.as_deref())
+        .edit_dm_message(&mid, &new_text, ts, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::stored_now())
         .unwrap_or(false);
     hollow_log!(
         "[HOLLOW-FETCH] edit DM mid={mid} ts={ts} applied={applied} text_len={}",
