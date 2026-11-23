@@ -192,19 +192,19 @@ pub(super) fn upgrade_if_empty(conn: &Connection) -> Result<(), String> {
 }
 
 /// What a row holds that its change key covers.
-struct RowState {
-    mid: String,
-    ts: i64,
-    text: String,
-    edited_at: Option<i64>,
-    hidden_at: Option<i64>,
-    card: Option<String>,
-    lp_at: Option<i64>,
-    file: Option<String>,
+pub(super) struct RowState {
+    pub(super) mid: String,
+    pub(super) ts: i64,
+    pub(super) text: String,
+    pub(super) edited_at: Option<i64>,
+    pub(super) hidden_at: Option<i64>,
+    pub(super) card: Option<String>,
+    pub(super) lp_at: Option<i64>,
+    pub(super) file: Option<String>,
 }
 
 /// The key of one row: `None` = no change held (it is in no digest).
-fn row_key(state: &RowState, adds: &[(String, String, i64)], removals: &[(String, String, i64)], limit: i64) -> Option<(i64, i64)> {
+pub(super) fn row_key(state: &RowState, adds: &[(String, String, i64)], removals: &[(String, String, i64)], limit: i64) -> Option<(i64, i64)> {
     let under = |t: Option<i64>| t.filter(|t| *t <= limit);
     let mut events: Vec<(&str, &str, char, i64)> = adds
         .iter()
@@ -247,7 +247,7 @@ fn row_key(state: &RowState, adds: &[(String, String, i64)], removals: &[(String
 }
 
 /// A UTC day's digest of `(chg_at, chg_h)` pairs.
-fn fold(rows: impl Iterator<Item = (i64, i64)>, from: i64, until: i64) -> GapDigest {
+pub(super) fn fold(rows: impl Iterator<Item = (i64, i64)>, from: i64, until: i64) -> GapDigest {
     let mut days: BTreeMap<i64, (u32, u64)> = BTreeMap::new();
     for (at, h) in rows {
         let day = days.entry(at.div_euclid(DAY_MS)).or_default();

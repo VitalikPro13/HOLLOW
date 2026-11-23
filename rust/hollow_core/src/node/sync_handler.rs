@@ -721,7 +721,7 @@ impl PageItem for DmSyncItem {
         &mut self.reactions
     }
     fn checks(&self) -> usize {
-        1 + self.reactions.len()
+        1 + self.reactions.len() + self.unreacts.len()
     }
 }
 
@@ -890,15 +890,31 @@ pub(crate) fn channel_items(
 }
 
 /// Pack stored DM messages into wire `DmSyncItem`s, joining each message's
-/// reactions and file metadata in two batch queries, and cut the page to its preview
-/// and wire budgets (oldest kept: every DM page's next ask starts at its end). Shared by
-/// the friend `DmSyncRequest` responder, its gap re-serve and the sibling backfill.
+/// reactions, removals and file metadata in batch queries, and cut the page to its
+/// preview and wire budgets (oldest kept: every DM page's next ask starts at its end).
+/// Shared by every DM page: the friend responder's since, gap and change pages and the
+/// sibling backfill's.
+///
+/// Only what belongs to the row's conversation rides it: reactions and removals by its
+/// two parties (`local_master` and the row's conversation, review D-T2), the file card
+/// filed under that conversation and message (HOL-SEC-251), and no row whose id a
+/// channel post holds (HOL-SEC-252).
 pub(crate) fn dm_sync_items(
     store: &crate::storage::MessageStore,
     messages: &[crate::storage::messages::StoredMessage],
+    local_master: &str,
 ) -> SyncPage<DmSyncItem> {
+    let messages: Vec<&crate::storage::messages::StoredMessage> = messages
+        .iter()
+        .filter(|m| m.message_id.as_deref().is_none_or(|mid| !store.channel_message_exists(mid)))
+        .collect();
     let msg_ids: Vec<String> = messages.iter().filter_map(|m| m.message_id.clone()).collect();
     let reactions_map = store.load_reactions_for_sync(&msg_ids).unwrap_or_default();
+    let keyed: Vec<(&str, &str)> = messages
+        .iter()
+        .filter_map(|m| m.message_id.as_deref().map(|mid| (mid, m.peer_id.as_str())))
+        .collect();
+    let mut unreacts_map = store.load_dm_unreacts_for_sync(&keyed, local_master).unwrap_or_default();
     let file_ids: Vec<&str> = messages.iter().filter_map(|m| m.file_id.as_deref()).collect();
     let file_meta_map = store.get_file_metadata_batch(&file_ids).unwrap_or_default();
 
@@ -920,14 +936,18 @@ pub(crate) fn dm_sync_items(
             truncated = true;
             break;
         }
+        let party = |p: &str| p == m.peer_id || p == local_master;
         let reactions = m.message_id.as_ref()
             .and_then(|mid| reactions_map.get(mid))
-            .map(|rs| rs.iter().map(|(e, p, ts, sig, pk)| SyncReactionItem {
+            .map(|rs| rs.iter().filter(|(_, p, _, _, _)| party(p)).map(|(e, p, ts, sig, pk)| SyncReactionItem {
                 e: e.clone(), p: p.clone(), ts: *ts, sig: sig.clone(), pk: pk.clone(), dev: None,
             }).collect())
             .unwrap_or_default();
         let file_meta = m.file_id.as_ref().and_then(|fid| {
-            file_meta_map.get(fid.as_str()).map(|f| SyncFileMetaItem::from_stored(f, f.sender_id.clone()))
+            file_meta_map
+                .get(fid.as_str())
+                .filter(|f| f.context_type == "dm" && f.context_id == m.peer_id && f.message_id.is_some() && f.message_id == m.message_id)
+                .map(|f| SyncFileMetaItem::from_stored(f, f.sender_id.clone()))
         });
         // Deletion proof rides with the hidden flag (REJECT-ABSENT on apply).
         let (hidden_at, hidden_sig, hidden_pk) = super::message_ops::deletion_proof_fields(
@@ -952,6 +972,7 @@ pub(crate) fn dm_sync_items(
             album: m.album_id.clone(),
             lp: m.link_preview.clone().map(Box::new),
             reactions, blob_pin: m.blob_pin.clone().map(Box::new), msg_ext: m.ext.clone().map(Box::new),
+            unreacts: m.message_id.as_ref().and_then(|mid| unreacts_map.remove(mid)).unwrap_or_default(),
         });
     }
     let truncated = fit_page(&mut items, SYNC_PAGE_WIRE_BYTES, false) || truncated;
@@ -1397,7 +1418,7 @@ pub(crate) fn sibling_next_page_request(
         .map(|held| (held, NOTHING_NEWER))
         .collect();
     per_convo_since.push((convo.to_string(), since));
-    HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps: HashMap::new() }
+    HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None }
 }
 
 /// A guest page (the newest `limit` rows, oldest first) cut to where we vouch from, as a
@@ -2166,7 +2187,7 @@ async fn ask_peers_to_fill(
         .filter_map(|sid| server_states.get(&sid).map(|s| (sid, s.channels.keys().cloned().collect())))
         .collect();
     let multi_device = !super::resolver::devices_for(local_peer).is_empty();
-    let convos: Vec<String> = dm_peers.iter().map(|d| super::resolver::resolve(d)).collect();
+    let convos: Vec<(String, String)> = dm_peers.iter().map(|d| (d.clone(), super::resolver::resolve(d))).collect();
     let (path, pass) = (db_path.to_string(), db_passphrase.to_string());
     let (channel_ts, anchors) = tokio::task::spawn_blocking(move || {
         let Ok(store) = crate::storage::MessageStore::lease(&path, &pass) else {
@@ -2185,8 +2206,13 @@ async fn ask_peers_to_fill(
                 (sid, ts)
             })
             .collect();
-        let anchors: Vec<(i64, Option<GapDigest>)> =
-            convos.iter().map(|c| store.dm_sync_anchor(c, multi_device)).collect();
+        let now = std::time::Instant::now();
+        // The book is locked per step, never around a digest read (review F2).
+        let mut book = super::dm_change_asks::BookAt(&path);
+        let anchors: Vec<(String, HavenMessage)> = convos
+            .iter()
+            .map(|(device, convo)| (device.clone(), super::dm_sync::dm_sync_request(&store, &mut book, device, convo, multi_device, now)))
+            .collect();
         (channel_ts, anchors)
     })
     .await
@@ -2198,12 +2224,8 @@ async fn ask_peers_to_fill(
         super::frame_budget::pace_carried(budget, ws_cmd_tx, local_peer, device, &ask);
         sync_coordinator.register_peer(sid, device, channel_ts.get(sid).cloned().unwrap_or_default());
     }
-    for (device, (since_timestamp, gap)) in dm_peers.iter().zip(anchors) {
-        super::olm_lane::carry(
-            ws_cmd_tx, device, None,
-            &HavenMessage::DmSyncRequest { since_timestamp, both_directions: multi_device, gap },
-            super::olm_lane::NoSession::Drop,
-        );
+    for (device, ask) in anchors {
+        super::olm_lane::carry(ws_cmd_tx, &device, None, &ask, super::olm_lane::NoSession::Drop);
     }
 }
 
@@ -5042,6 +5064,7 @@ pub(crate) fn refresh_change_keys_step(
     busy: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     db_path: &str,
     db_passphrase: &str,
+    local_master: &str,
 ) {
     use std::sync::atomic::Ordering;
     if busy.swap(true, Ordering::AcqRel) {
@@ -5054,12 +5077,34 @@ pub(crate) fn refresh_change_keys_step(
         asks.compare.wanted_done(key);
     }
     let wanted = asks.compare.first_wanted();
-    let (path, pass, busy) = (db_path.to_string(), db_passphrase.to_string(), busy.clone());
+    // DM conversations with parked work come first on the DM side (HOL-SEC-247).
+    let dm_first = super::dm_change_asks::with(db_path, |dm| dm.first_wanted());
+    if let Some(c) = dm_first.as_ref()
+        && crate::storage::MessageStore::lease(db_path, db_passphrase).is_ok_and(|s| s.dm_change_keys_ready(c))
+    {
+        super::dm_change_asks::with(db_path, |dm| dm.wanted_done(c));
+    }
+    let dm_wanted = super::dm_change_asks::with(db_path, |dm| dm.first_wanted());
+    let (path, pass, busy, local) = (db_path.to_string(), db_passphrase.to_string(), busy.clone(), local_master.to_string());
     tokio::task::spawn_blocking(move || {
         if let Ok(store) = crate::storage::MessageStore::lease(&path, &pass) {
+            // One shared budget: the side with a wanted key goes first.
+            let batch = crate::storage::messages::REFRESH_BATCH;
             let first = wanted.as_ref().map(|(s, c)| (s.as_str(), c.as_str()));
-            if let Err(e) = store.refresh_change_keys(crate::storage::messages::REFRESH_BATCH, first) {
-                hollow_log!("[HOLLOW-SYNC] Change keys not refreshed: {e}");
+            let dm_first = dm_wanted.is_some() && wanted.is_none();
+            let dm_done = if dm_first { store.refresh_dm_change_keys(batch / 2, dm_wanted.as_deref(), &local).unwrap_or(0) } else { 0 };
+            let done = match store.refresh_change_keys(batch - dm_done, first) {
+                Ok(n) => n,
+                Err(e) => {
+                    hollow_log!("[HOLLOW-SYNC] Change keys not refreshed: {e}");
+                    0
+                }
+            };
+            let left = batch.saturating_sub(done + dm_done);
+            if left > 0
+                && let Err(e) = store.refresh_dm_change_keys(left, dm_wanted.as_deref(), &local)
+            {
+                hollow_log!("[HOLLOW-SYNC] DM change keys not refreshed: {e}");
             }
         }
         busy.store(false, Ordering::Release);
@@ -6933,7 +6978,7 @@ mod tests {
         for convo in ["a", "b", "c"] {
             store.insert(convo, "x", true, 1, None, None, Some(&format!("m-{convo}")), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         }
-        let HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps } = sibling_next_page_request(&store, "b", 5) else {
+        let HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, .. } = sibling_next_page_request(&store, "b", 5) else {
             panic!("a sibling ask");
         };
         let mut named = per_convo_since;
@@ -8043,8 +8088,8 @@ mod t1 {
         s.commit_transaction().unwrap();
         let rows = s.get_dm_messages_since("bob", 0, 200).unwrap();
         assert_eq!(rows.len(), 200);
-        let SyncPage { items, truncated } = dm_sync_items(&s, &rows);
-        let wire = serde_json::to_string(&MessageEnvelope::DmSyncBatch { messages: items.clone(), has_more: Some(true) }).unwrap().len();
+        let SyncPage { items, truncated } = dm_sync_items(&s, &rows, "");
+        let wire = serde_json::to_string(&MessageEnvelope::DmSyncBatch { messages: items.clone(), has_more: Some(true), changes_seen: None, gap_seen: None, ask: None }).unwrap().len();
         assert!(truncated, "a {wire}-byte page was not cut");
         assert!(wire <= SYNC_PAGE_WIRE_BYTES, "a DM page of {wire} JSON bytes");
         assert_eq!(items[0].ts, T, "the oldest rows are kept");
@@ -8127,9 +8172,11 @@ mod t1 {
         assert!(arm.contains("guest_page_items(&store, state, &server_id, &channel_id, &msgs)"), "the guest page is not packed by guest_page_items");
         assert!(arm.contains("let cut = super::sync_handler::fit_guest_page(&mut items, &sender_cards);"), "the guest page is not cut with its cards");
         assert!(arm.contains("let has_more = truncated || cut ||"), "a cut guest page does not say more follows");
-        let dm = swarm.find("fn build_dm_sync_items(").expect("the DM packer");
-        let dm_end = dm + swarm[dm..].find("\n}\n").expect("its end");
-        assert!(swarm[dm..dm_end].contains("super::sync_handler::dm_sync_items(store, messages)"), "a DM page skips the wire cut");
+        // Every DM page (since, gap, change; friend and sibling) is packed by `dm_sync_items`.
+        let dm = include_str!("dm_sync.rs");
+        assert_eq!(dm.matches("MessageEnvelope::DmSyncBatch {").count() + dm.matches("MessageEnvelope::DmSiblingSyncBatch {").count(), 4, "a DM page built outside the packers");
+        assert!(dm.matches("super::sync_handler::dm_sync_items(store, ").count() >= 3, "a DM page skips the wire cut");
+        assert!(!swarm.contains("MessageEnvelope::DmSyncBatch { messages:"), "swarm.rs builds a DM page itself");
         assert!(swarm.contains("let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false };"), "the cursor id never reaches the responder");
     }
 }

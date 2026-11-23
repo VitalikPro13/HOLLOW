@@ -6300,7 +6300,7 @@ async fn authz_olm_prekey_relay_cannot_open_a_session_as_another_device() {
     // the relay: a sync request carried in that device's name pulls the old history,
     // and a new DM rides the same session.
     let sync_request = MessageEnvelope::Carried {
-        msg: Box::new(HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None }),
+        msg: Box::new(HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None }),
         at_ms: super::frame_auth::now_ms(),
     };
     let (message_type, ciphertext) = relay_olm
@@ -28252,7 +28252,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // 2026-11-22: main 0.14.2 merged into epic/0.15: base 1_249_200 + epic 4_600 + main 9_000.
     // 2026-11-23: epic/0.15 (c121c1ab) merged into epic/0.15-history: base 1_258_200 + A's
     // epic 4_600 + B's 33_200 (e15 blocks 26.5 s, e15-sec242 2.2 s, int5 4.2 s, e15-t9t4 0.3 s).
-    const BUDGET_MS: u64 = 1_296_000;
+    // 2026-11-23: e15-sec247's quiet step: the start-up catch-up's answers back carry no
+    // signal of their own once both round trips settled (0.5 s): 1_296_000 + 500.
+    const BUDGET_MS: u64 = 1_296_500;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -42412,7 +42414,7 @@ async fn authz_a_dm_sync_item_cannot_move_text_into_another_slot() {
     };
 
     let batch = vec![item(tail, None, Some(":Do not click this")), control("control", ts, None)];
-    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None }).await;
+    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
     assert!(shows("control", CONTROL).await, "A takes the first batch");
     assert!(
         a.store().get_dm_message_sig_row(MID).is_none_or(|r| r.text == text),
@@ -42420,14 +42422,14 @@ async fn authz_a_dm_sync_item_cannot_move_text_into_another_slot() {
     );
 
     let batch = vec![item(text, None, None)];
-    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None }).await;
+    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
     assert!(shows(text, MID).await, "control: the genuine copy lands");
 
     let batch = vec![
         item(tail, Some(row.timestamp), Some(":Do not click this")),
         control("control, edited", ts + 5, Some(ts + 5)),
     ];
-    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None }).await;
+    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
     assert!(shows("control, edited", CONTROL).await, "control: a genuine edit in a synced batch applies");
     assert_eq!(a.store().get_dm_message_sig_row(MID).unwrap().text, text, "the held row keeps its text");
 }
@@ -43580,7 +43582,7 @@ async fn a_flood_past_the_bucket_costs_one_repair_after_it_stops() {
     let junk = serde_json::to_vec(&super::types::HavenMessage::DmSyncRequest {
         since_timestamp: 0,
         both_directions: false,
-        gap: None,
+        gap: None, changes: None, changes_after: None, gap_after: None, ask: None,
     })
     .unwrap();
     let flood = |n: usize| {
@@ -43708,7 +43710,7 @@ async fn a_dm_sync_page_continues_past_a_dm_that_arrived_while_paging() {
         .await
         .unwrap();
     expect_held(&relay, &a.device_id, &b.device_id, 1, "the live DM").await;
-    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None };
+    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None };
     send_envelope_as(&b, &a, &carried(ask)).await;
     expect_held(&relay, &a.device_id, &b.device_id, 2, "the first page").await;
     relay.release_held(&a.device_id, &b.device_id);
@@ -43836,7 +43838,7 @@ async fn a_sibling_backfill_pages_each_conversation_once_past_a_live_dm() {
     // D1's first pages wait at the relay while the friend's live DM, newer than every
     // planted row, reaches D2.
     relay.hold_direct(&n1.device_id, &n2.device_id);
-    let ask = super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new() };
+    let ask = super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None };
     send_envelope_as(&n2, &n1, &carried(ask)).await;
     expect_held(&relay, &n1.device_id, &n2.device_id, 2, "both first pages").await;
     f.cmd_tx
@@ -48328,7 +48330,7 @@ async fn authz_a_repaired_sibling_still_refuses_a_tampered_row_or_a_misnamed_ros
         item("0123456789abcdef0123456789abcd01", "pay me", "pay mallory", ts),
         item("0123456789abcdef0123456789abcd02", "genuine", "genuine", ts + 1),
     ];
-    olm_envelope_as(&x, &d2, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None }).await;
+    olm_envelope_as(&x, &d2, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
     assert!(
         wait_until(15, async || d2.dm_thread(&x_master).iter().any(|b| b.text == "genuine")).await,
         "control: the genuine row lands",
@@ -52181,7 +52183,7 @@ async fn d_small_sibling_asks(relay: &MockRelay, room: &str, c: &TestNode, b: &T
     let roster = super::roster_book::load(&c.store(), &c.master_id).expect("C holds our roster");
     let asks = [
         HavenMessage::RosterSync { roster, reply: false, waiting: false },
-        HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new() },
+        HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None },
         HavenMessage::SiblingServerAnnounce { server_id: sid.to_string(), owner: None, join_key: Some("ab".repeat(32)), fresh: false },
         HavenMessage::PersonalEmoteSync {
             emotes: vec![PersonalEmoteEntry { name: format!("ds_{tag}"), hash: String::new(), animated: false, source: String::new(), added_at: now }],
@@ -52193,7 +52195,7 @@ async fn d_small_sibling_asks(relay: &MockRelay, room: &str, c: &TestNode, b: &T
     for ask in asks {
         send_as(relay, room, c, b, ask).await;
     }
-    olm_envelope_as(c, b, MessageEnvelope::DmSiblingSyncBatch { convo: convo.to_string(), messages: Vec::new(), has_more: None }).await;
+    olm_envelope_as(c, b, MessageEnvelope::DmSiblingSyncBatch { convo: convo.to_string(), messages: Vec::new(), has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
 }
 
 /// Rows only our own devices file without a fresh signature, sent by `c` to `b`: a
@@ -52224,7 +52226,7 @@ async fn d_small_own_rows(c: &TestNode, b: &TestNode, master: &NativeKeypair, ta
         "t": "planted", "ts": ts, "mine": true, "sig": sig, "pk": pk, "mid": sync_mid, "order_us": ts * 1000,
     }))
     .expect("item");
-    olm_envelope_as(c, b, MessageEnvelope::DmSyncBatch { messages: vec![item], has_more: None }).await;
+    olm_envelope_as(c, b, MessageEnvelope::DmSyncBatch { messages: vec![item], has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
     (image_mid, sync_mid)
 }
 
@@ -52791,7 +52793,7 @@ async fn b3_a_removed_device_serves_no_dm_sync() {
     let (d1, s, mut f) = ar29_cast(&relay, [O, 246, 247, 248]).await;
     let o_master = d1.master_id.clone();
     let f_master = f.master_id.clone();
-    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None });
+    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None });
     let profiles = async |s: &TestNode, to: &str| {
         s.carried_to(to).await.iter().filter(|m| matches!(m, super::types::HavenMessage::ProfileUpdate { .. })).count()
     };
@@ -52853,7 +52855,7 @@ async fn b3_a_device_marked_removed_answers_no_sync_or_profile_ask() {
     let (d1, s, mut f) = ar29_cast(&relay, [O, 250, 251, 252]).await;
     let o_master = d1.master_id.clone();
     let f_master = f.master_id.clone();
-    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None });
+    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None });
     let profiles = async |s: &TestNode, to: &str| {
         s.carried_to(to).await.iter().filter(|m| matches!(m, super::types::HavenMessage::ProfileUpdate { .. })).count()
     };
@@ -56424,7 +56426,7 @@ async fn g13w3_our_newest_card_lands_on_our_row_over_a_card_stamped_ahead() {
     let ahead_at = Some(super::frame_auth::now_ms() + 60_000);
     let store = o.store();
     assert_eq!(store.update_channel_link_preview_and_sig(CH_MID, Some(&ahead_json), None, None, ahead_at, crate::storage::messages::StampLimit::stored_now()), Ok(true));
-    assert_eq!(store.update_link_preview_and_sig(DM_MID, Some(&ahead_json), None, None, ahead_at), Ok(true));
+    assert_eq!(store.update_link_preview_and_sig(DM_MID, Some(&ahead_json), None, None, ahead_at, crate::storage::messages::StampLimit::stored_now()), Ok(true));
     drop(store);
 
     drain_events(&mut o);
@@ -72410,7 +72412,7 @@ fn dmc_sibling_ask(node: &TestNode) -> super::types::HavenMessage {
         }
         per_convo_since.push((convo, since));
     }
-    super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps }
+    super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None }
 }
 
 /// Delete DM `mid` on `node` as the delete path signs it (`signer_tag`'s master, toward
@@ -72503,7 +72505,7 @@ async fn dmc_a_deleted_dm_stays_with_both_parties_and_reaches_the_other_partys_n
     let b2 = spawn_node_full(&relay, DMC_B, DMC_B2, &[&a_master], Some(&[DMC_B1, DMC_B2])).await;
     expect_dm_pair_ready(&relay, &a, &b2, 20).await;
     let (since, gap) = b2.store().dm_sync_anchor(&a_master, true);
-    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap };
+    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap, changes: None, changes_after: None, gap_after: None, ask: None };
     send_envelope_as(&b2, &a, &carried(ask)).await;
     assert!(
         wait_until(20, async || dmc_all_deleted(&b2, "messages", &mids)).await,
@@ -72543,7 +72545,7 @@ async fn dmc_a_dm_gap_digest_carries_a_deleted_dm_with_its_text() {
     let (since, gap) = b.store().dm_sync_anchor(&a.master_id, false);
     assert!(since > deleted_at, "precondition: only the gap digest reaches the deleted row (since {since}, deleted {deleted_at})");
     assert!(gap.is_some(), "precondition: the catch-up carries a gap digest");
-    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: false, gap };
+    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: false, gap, changes: None, changes_after: None, gap_after: None, ask: None };
     send_envelope_as(&b, &a, &carried(ask)).await;
     assert!(
         wait_until(20, async || dmc_all_deleted(&b, "messages", &["dmc-gap-old"])).await,
@@ -74234,7 +74236,7 @@ async fn w1_a_synced_dm_with_another_map_leaves_the_held_row() {
 
     // The friend's sync arm.
     let edit_at = now + 1;
-    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
     olm_envelope_as(&a, &b, batch(vec![
         w1_dm_item(&a_kp, &m_master, true, "w1-held", ts, order_us, Some(edit_at), "rewritten by sync", None, Some(&other)),
         w1_dm_item(&a_kp, &m_master, true, "w1-empty-sync", now, now * 1000, None, "sync, empty pin", Some(""), None),
@@ -74260,7 +74262,7 @@ async fn w1_a_synced_dm_with_another_map_leaves_the_held_row() {
             w1_dm_item(&a_kp, &m_master, false, "w1-held", ts, order_us, Some(edit_at), "rewritten by a sibling", None, Some(&other)),
             w1_dm_item(&a_kp, &m_master, false, "w1-empty-sib", now, now * 1000, None, "sibling, empty pin", Some(""), None),
         ],
-        has_more: None,
+        has_more: None, changes_seen: None, gap_seen: None, ask: None,
     })
     .await;
     assert!(wait_until(15, async || b.store().get_dm_message_sig_row("w1-empty-sib").is_some()).await, "the sibling's v2 DM lands");
@@ -74556,7 +74558,7 @@ async fn a_synced_dm_with_another_file_or_stamp_leaves_the_held_row() {
     let held_x = |mid: &'static str| super::crypto_handler::SignedExtras {
         mid: Some(mid), reply_to: Some("s242-parent"), file_id: Some(f.as_str()), order_us: Some(t0 * 1000), album: Some(album), ..Default::default()
     };
-    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
     let (held_f, held_s) = ("s242-held-f", "s242-held-s");
     olm_envelope_as(&a, &b, batch([held_f, held_s].map(|m| s242_dm_item(&a_kp, &m_master, true, t0, &held_x(m), None, "held words", None)).into())).await;
     assert!(
@@ -74615,7 +74617,7 @@ async fn a_synced_dm_with_another_file_or_stamp_leaves_the_held_row() {
     assert!(wait_until(15, async || b.store().get_dm_message_sig_row("s242-mark-f").is_some()).await, "the friend's batch is through");
 
     // A sibling's backfill arm.
-    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None };
+    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
     let mut items = copies(held_s, false);
     items.push(s242_dm_item(&a_kp, &m_master, false, t0 + 7, &mark_x("s242-mark-s"), None, "marker", None));
     olm_envelope_as(&c, &b, sibling(items)).await;
@@ -74680,8 +74682,8 @@ async fn sec242_a_synced_copy_with_another_edit_date_leaves_the_held_row_verifyi
 
     let t0 = super::types::now_ms() - 60_000;
     let x = |mid: &'static str| super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(t0 * 1000), ..Default::default() };
-    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None };
-    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
     // Per arm: an unedited row, and one edited once, honestly, to "edited words".
     let (stamps, cards) = (["rv-stamp-f", "rv-stamp-s"], ["rv-card-f", "rv-card-s"]);
     let mut held: Vec<_> = stamps.iter().chain(&cards).map(|m| s242_dm_item(&a_kp, &m_master, true, t0, &x(m), None, "held words", None)).collect();
@@ -74736,8 +74738,8 @@ async fn sec242_a_drained_dm_takes_later_synced_changes() {
     let t0 = super::types::now_ms() - 60_000;
     let (e1, e2) = (t0 + 5_000, t0 + 9_000);
     let x = |mid: &'static str| super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(t0 * 1000), ..Default::default() };
-    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None };
-    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
     let arms = [("friend", "dr-f", true), ("sibling", "dr-s", false)];
     let send = async |arm: &str, items: Vec<super::types::DmSyncItem>| {
         if arm == "friend" { olm_envelope_as(&a, &b, batch(items)).await } else { olm_envelope_as(&c, &b, sibling(items)).await }
@@ -74843,7 +74845,7 @@ async fn int5_a_paged_dm_catch_up_is_asked_back_once_per_ask_beside_a_channel_ca
     let base = (sync_asks_to(&o, &j_dev).await.0, sync_asks_to(&j, &o_dev).await.0);
     j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
     // A fresh install's DM ask, in the same window as its join-time channel catch-up.
-    carry_as(&j, &o, super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None }).await;
+    carry_as(&j, &o, super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None }).await;
     assert!(expect_joined(&mut j, &server_id, 20).await, "J joins");
 
     let dm_ids: Vec<String> = dms.iter().map(|(_, mid)| mid.clone()).collect();
@@ -75696,6 +75698,308 @@ mod e15_t9t4 {
     }
 }
 
+// e15-sec247: DM catch-up heals changes on held rows (HOL-SEC-247), HOL-SEC-250, 253.
+mod e15_sec247 {
+    use super::*;
+
+    const S247_HOUR: i64 = 60 * 60 * 1000;
+    const S247_MIN: i64 = 60 * 1000;
+
+    /// `payload` signed by `tag`'s master, as the reaction paths sign it.
+    fn s247_sign(tag: u8, payload: &str) -> (Option<String>, Option<String>) {
+        use base64::Engine as _;
+        let kp = tag_kp(tag);
+        let pk_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
+        super::super::crypto_handler::sign_message(&kp, &pk_b64, payload)
+    }
+
+    /// `reactor_tag`'s master-signed reaction on `mid`, put on `node` as a live add leaves it.
+    fn s247_plant_reaction(node: &TestNode, reactor_tag: u8, mid: &str, emoji: &str, at: i64) {
+        let (sig, pk) = s247_sign(reactor_tag, &format!("reaction:{mid}:{emoji}:{at}"));
+        node.store()
+            .conn_for_test()
+            .execute(
+                "INSERT INTO message_reactions (message_id, emoji, peer_id, added_at, signature, public_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![mid, emoji, tag_kp(reactor_tag).peer_id(), at, sig, pk],
+            )
+            .expect("plant reaction");
+    }
+
+    /// `reactor_tag`'s master-signed removal of its reaction on `mid`, as a live removal
+    /// leaves it: the add gone, the removal kept.
+    fn s247_plant_removal(node: &TestNode, reactor_tag: u8, mid: &str, emoji: &str, at: i64) {
+        let (sig, pk) = s247_sign(reactor_tag, &format!("unreaction:{mid}:{emoji}:{at}"));
+        let reactor = tag_kp(reactor_tag).peer_id();
+        let store = node.store();
+        let conn = store.conn_for_test();
+        conn.execute(
+            "DELETE FROM message_reactions WHERE message_id = ?1 AND emoji = ?2 AND peer_id = ?3 AND added_at <= ?4",
+            rusqlite::params![mid, emoji, reactor, at],
+        )
+        .expect("drop the add");
+        conn.execute(
+            "INSERT INTO reaction_removals (message_id, emoji, peer_id, removed_at, signature, public_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![mid, emoji, reactor, at, sig, pk],
+        )
+        .expect("plant removal");
+    }
+
+    fn s247_reacted(node: &TestNode, mid: &str, emoji: &str) -> bool {
+        node.store()
+            .load_reactions_for_messages(&[mid.to_string()])
+            .ok()
+            .and_then(|m| m.get(mid).cloned())
+            .is_some_and(|r| r.iter().any(|(e, _, _)| e == emoji))
+    }
+
+    /// Let both ends finish the catch-up their start sends, so only the planted state and
+    /// the test's own ask count.
+    async fn s247_quiet(relay: &MockRelay, x: &mut TestNode, y: &mut TestNode) {
+        for round in 0..2 {
+            settle_round_trip(relay, x, y, &format!("s247-q{round}x")).await;
+            settle_round_trip(relay, y, x, &format!("s247-q{round}y")).await;
+        }
+        // ABSENCE: the start-up asks' answers back carry no signal of their own (BUDGET_MS).
+        sleep_ms(500).await;
+    }
+
+    /// `node`'s change keys of `convo` are fresh (review B1: a parked answer never stands
+    /// in for a missing heal).
+    async fn s247_ready(node: &TestNode, convo: &str) {
+        assert!(
+            wait_until(15, async || node.store().dm_change_keys_ready(convo)).await,
+            "precondition: {}'s change keys of {convo} never got fresh",
+            node.device_id
+        );
+    }
+
+    /// `asker`'s own routine DM catch-up ask to `responder`, built as its node builds it
+    /// (one direction and both), once both ends are ready. The control row only
+    /// `responder` holds must land.
+    async fn s247_ask_friend(asker: &TestNode, responder: &TestNode, control: &str) {
+        s247_ready(asker, &responder.master_id).await;
+        s247_ready(responder, &asker.master_id).await;
+        for both in [false, true] {
+            let store = asker.store();
+            let mut book = super::super::dm_change_asks::BookAt(&asker.db_path);
+            let ask = super::super::dm_sync::dm_sync_request(&store, &mut book, &responder.device_id, &responder.master_id, both, std::time::Instant::now());
+            assert!(matches!(&ask, super::super::types::HavenMessage::DmSyncRequest { changes: Some(_), .. }), "precondition: the ask carries a change digest");
+            send_envelope_as(asker, responder, &carried(ask)).await;
+        }
+        assert!(
+            wait_until(20, async || asker.store().dm_message_exists(control)).await,
+            "precondition: the catch-up was never answered (the control row {control} did not land)",
+        );
+    }
+
+    /// Sub-case 1: B's phone missed A's reaction on B's OWN message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_a_friends_reaction_on_our_message_heals_by_catch_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a_tag, b_tag) = (241, 243);
+        let (mut a, mut b) = session_friend_pair(&relay, a_tag, b_tag).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        let now = super::super::types::now_ms();
+        let ours = [(now - 3 * S247_HOUR, "s247-ours".to_string())];
+        plant_signed_dm_rows(&b.store(), b_tag, &a.master_id, &a.master_id, true, &ours);
+        plant_signed_dm_rows(&a.store(), b_tag, &a.master_id, &b.master_id, false, &ours);
+        s247_plant_reaction(&a, a_tag, "s247-ours", "👍", now - 5 * S247_MIN);
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &[(now - 50 * S247_MIN, "s247-ctl".to_string())]);
+
+        s247_ask_friend(&b, &a, "s247-ctl").await;
+        assert!(
+            wait_until(10, async || s247_reacted(&b, "s247-ours", "👍")).await,
+            "HOL-SEC-247: catch-up answered, yet the friend's reaction on our own message never came back",
+        );
+    }
+
+    /// Sub-case 2: our sibling C missed B's (our own) reaction on A's message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_our_reaction_missed_by_our_sibling_heals_by_catch_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a_seed, m_seed) = (245, 246);
+        let (_a_kp, a_master, m_master, mut a, mut b, mut c) = s242_trio(&relay, a_seed, m_seed, 247, 248).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        s247_quiet(&relay, &mut c, &mut b).await;
+        let now = super::super::types::now_ms();
+        let rows = [(now - 3 * S247_HOUR, "s247-sib".to_string()), (now - S247_HOUR, "s247-sib-new".to_string())];
+        plant_signed_dm_rows(&a.store(), a_seed, &m_master, &m_master, true, &rows);
+        for node in [&b, &c] {
+            plant_signed_dm_rows(&node.store(), a_seed, &m_master, &a_master, false, &rows);
+        }
+        for node in [&a, &b] {
+            s247_plant_reaction(node, m_seed, "s247-sib", "👍", now - 10 * S247_MIN);
+        }
+        plant_signed_dm_rows(&b.store(), a_seed, &m_master, &a_master, false, &[(now - 50 * S247_MIN, "s247-sib-ctl".to_string())]);
+
+        s247_ready(&c, &a_master).await;
+        s247_ready(&b, &a_master).await;
+        let store = c.store();
+        let ask = super::super::dm_sync::dm_sibling_sync_request(&store, &mut super::super::dm_change_asks::BookAt(&c.db_path), &b.device_id, std::time::Instant::now());
+        send_envelope_as(&c, &b, &carried(ask)).await;
+        assert!(
+            wait_until(20, async || c.store().dm_message_exists("s247-sib-ctl")).await,
+            "precondition: the sibling backfill was never answered (the control row did not land)",
+        );
+        assert!(
+            wait_until(10, async || s247_reacted(&c, "s247-sib", "👍")).await,
+            "HOL-SEC-247: the sibling backfill answered, yet our own reaction our sibling missed never came back",
+        );
+    }
+
+    /// Sub-case 3: A deleted its message two hours ago while B was away; B's ask starts
+    /// past the deletion's date.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_an_old_deletion_missed_live_heals_by_catch_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a_tag, b_tag) = (241, 243);
+        let (mut a, mut b) = session_friend_pair(&relay, a_tag, b_tag).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        let now = super::super::types::now_ms();
+        let rows = [(now - 3 * S247_HOUR, "s247-old".to_string()), (now - S247_HOUR, "s247-new".to_string())];
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &rows);
+        plant_signed_dm_rows(&b.store(), a_tag, &b.master_id, &a.master_id, false, &rows);
+        dmc_sign_dm_deletion(&a, a_tag, &b.master_id, "s247-old", now - 2 * S247_HOUR);
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &[(now - 50 * S247_MIN, "s247-ctl".to_string())]);
+
+        s247_ask_friend(&b, &a, "s247-ctl").await;
+        assert!(
+            wait_until(10, async || dmc_all_deleted(&b, "messages", &["s247-old"])).await,
+            "HOL-SEC-247: catch-up answered, yet the author's deletion dated before our newest row minus the lookback never came back",
+        );
+    }
+
+    /// The removal twin of sub-case 1: A took back its reaction while B was away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_a_reaction_removal_missed_live_heals_by_catch_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a_tag, b_tag) = (241, 243);
+        let (mut a, mut b) = session_friend_pair(&relay, a_tag, b_tag).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        let now = super::super::types::now_ms();
+        let row = [(now - 10 * S247_MIN, "s247-rm".to_string())];
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &row);
+        plant_signed_dm_rows(&b.store(), a_tag, &b.master_id, &a.master_id, false, &row);
+        for node in [&a, &b] {
+            s247_plant_reaction(node, a_tag, "s247-rm", "👍", now - 9 * S247_MIN);
+        }
+        s247_plant_removal(&a, a_tag, "s247-rm", "👍", now - 5 * S247_MIN);
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &[(now - 8 * S247_MIN, "s247-ctl".to_string())]);
+
+        s247_ask_friend(&b, &a, "s247-ctl").await;
+        assert!(
+            wait_until(10, async || !s247_reacted(&b, "s247-rm", "👍")).await,
+            "HOL-SEC-247: catch-up re-served the row, yet the reaction its reactor took back is still on it",
+        );
+    }
+
+    /// B1: A missed B's reaction and B missed A's deletion; one routine ask from B heals
+    /// both (A's answer, then A's ask back).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_both_directions_heal_in_one_exchange() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a_tag, b_tag) = (241, 243);
+        let (mut a, mut b) = session_friend_pair(&relay, a_tag, b_tag).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        let now = super::super::types::now_ms();
+        let theirs = [(now - 4 * S247_HOUR, "s247-bx-b".to_string())];
+        plant_signed_dm_rows(&b.store(), b_tag, &a.master_id, &a.master_id, true, &theirs);
+        plant_signed_dm_rows(&a.store(), b_tag, &a.master_id, &b.master_id, false, &theirs);
+        s247_plant_reaction(&b, b_tag, "s247-bx-b", "👍", now - 20 * S247_MIN);
+        let ours = [(now - 3 * S247_HOUR, "s247-bx-a".to_string())];
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &ours);
+        plant_signed_dm_rows(&b.store(), a_tag, &b.master_id, &a.master_id, false, &ours);
+        dmc_sign_dm_deletion(&a, a_tag, &b.master_id, "s247-bx-a", now - 2 * S247_HOUR);
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &[(now - 50 * S247_MIN, "s247-bx-ctl".to_string())]);
+
+        s247_ask_friend(&b, &a, "s247-bx-ctl").await;
+        assert!(wait_until(10, async || dmc_all_deleted(&b, "messages", &["s247-bx-a"])).await, "B never got A's deletion");
+        assert!(wait_until(15, async || s247_reacted(&a, "s247-bx-b", "👍")).await, "A's ask back never healed B's reaction");
+    }
+
+    /// HOL-SEC-253: a live DM with an empty id is refused before any write; a later
+    /// honest DM still lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_an_empty_id_dm_is_refused_and_a_later_honest_dm_still_lands() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (mut a, mut b) = session_friend_pair(&relay, 241, 243).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        olm_envelope_as(&a, &b, ar29_signed_dm(&a, &b.master_id, "", "empty id", None)).await;
+        // No id at all: the store keeps such a row (local legacy rows), so only the arm refuses it.
+        let mut none = ar29_signed_dm(&a, &b.master_id, "x", "empty id", None);
+        if let super::super::types::MessageEnvelope::DirectMessage { inner } = &mut none {
+            use base64::Engine as _;
+            let pk_b64 = base64::engine::general_purpose::STANDARD.encode(a.master_kp.public_key_protobuf());
+            let extras = super::super::crypto_handler::SignedExtras { mid: None, order_us: inner.order_us, ..Default::default() };
+            let (sig, pk) = super::super::crypto_handler::sign_message_versioned(&a.master_kp, &pk_b64, "dm", &b.master_id, &a.master_id, inner.ts, &extras, &inner.text);
+            (inner.mid, inner.sig, inner.pk) = (None, sig, pk);
+        }
+        olm_envelope_as(&a, &b, none).await;
+        olm_envelope_as(&a, &b, ar29_signed_dm(&a, &b.master_id, "s247-honest", "honest", None)).await;
+        assert!(wait_until(15, async || b.store().dm_message_exists("s247-honest")).await, "the honest DM never landed");
+        let empty: i64 = b.store().conn_for_test().query_row("SELECT COUNT(*) FROM messages WHERE message_id = '' OR text = 'empty id'", [], |r| r.get(0)).unwrap();
+        assert_eq!(empty, 0, "HOL-SEC-253: a DM with an empty id was stored");
+    }
+
+    /// HOL-SEC-250: a live DM reaction removal naming a row outside the reactor's
+    /// conversation (here a channel post B reacted on) takes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_a_dm_reaction_removal_names_only_a_row_of_that_conversation() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a_tag, b_tag) = (241, 243);
+        let (mut a, mut b) = session_friend_pair(&relay, a_tag, b_tag).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        let now = super::super::types::now_ms();
+        a.store()
+            .insert_channel_message("s247srv", "s247ch", "carol", "post", false, now - S247_HOUR, None, None, Some("s247-post"), None, None, None, None, crate::storage::messages::RowV4::NONE)
+            .unwrap();
+        s247_plant_reaction(&a, b_tag, "s247-post", "👍", now - 30 * S247_MIN);
+        // A row of another conversation, with B's (stray) reaction on it.
+        plant_signed_dm_rows(&a.store(), a_tag, "someone-else", "someone-else", true, &[(now - S247_HOUR, "s247-other".to_string())]);
+        s247_plant_reaction(&a, b_tag, "s247-other", "👍", now - 30 * S247_MIN);
+        for mid in ["s247-post", "s247-other"] {
+            let ts = now - S247_MIN;
+            let (sig, pk) = s247_sign(b_tag, &format!("unreaction:{mid}:👍:{ts}"));
+            let env = super::super::types::MessageEnvelope::RemoveReaction { mid: mid.into(), emoji: "👍".into(), ts, sig, pk, sid: None, cid: None, dev: None };
+            olm_envelope_as(&b, &a, env).await;
+        }
+        dm_read(&b, &mut a, "s247-rr-after").await;
+        for mid in ["s247-post", "s247-other"] {
+            assert!(s247_reacted(&a, mid, "👍"), "HOL-SEC-250: a DM removal took a reaction off {mid}");
+        }
+        let removals: i64 = a.store().conn_for_test().query_row("SELECT COUNT(*) FROM reaction_removals", [], |r| r.get(0)).unwrap();
+        assert_eq!(removals, 0, "HOL-SEC-250: a DM removal left evidence on a row outside its conversation");
+    }
+}
+
 // fix152-dm-catchup-new-relay
 
 /// Move a node to another relay, as a relay switch does: the app restarts on the same
@@ -76109,7 +76413,7 @@ async fn fix152r_a_stranger_is_never_asked_back() {
     let before = sync_asks_to(&y, &x.device_id).await.0;
     let x_before = sync_asks_to(&x, &y.device_id).await.0;
     for since in [5, 6] {
-        carry_as(&x, &y, super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap: None }).await;
+        carry_as(&x, &y, super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None }).await;
     }
     assert!(
         wait_until(15, async || sync_asks_to(&x, &y.device_id).await.0 >= x_before + 2).await,
@@ -76136,7 +76440,7 @@ async fn fix152r_each_device_is_asked_back_for_the_same_ask() {
     expect_dm_pair_ready(&relay, &a, &b, 25).await;
     expect_dm_pair_ready(&relay, &c, &b, 25).await;
     let (to_a, to_c) = (sync_asks_to(&b, &a.device_id).await.0, sync_asks_to(&b, &c.device_id).await.0);
-    let same = super::types::HavenMessage::DmSyncRequest { since_timestamp: 9, both_directions: true, gap: None };
+    let same = super::types::HavenMessage::DmSyncRequest { since_timestamp: 9, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None };
     carry_as(&a, &b, same.clone()).await;
     carry_as(&c, &b, same).await;
     assert!(
@@ -76244,13 +76548,11 @@ async fn fetch_keeps_a_durable_carried_frame_for_the_app() {
 }
 
 // What DM catch-up brings back on its own when a deletion and a reaction never reach the
-// phone (before HOL-SEC-244, anything a push fetch took). A friend serves only rows it
-// sent, newer than our newest minus the lookback or changed since (`updated_at`): its
-// deletion of its own recent message comes back, its reaction on OUR message never does
-// (nor a reaction on an older message: a reaction does not touch the row's `updated_at`).
+// phone (before HOL-SEC-244, anything a push fetch took): the friend's deletion of its own
+// recent message, and (HOL-SEC-247's change compare) its reaction on OUR message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)]
-async fn sec244_dm_catch_up_alone_restores_a_lost_deletion_but_not_a_lost_reaction() {
+async fn sec244_dm_catch_up_alone_restores_a_lost_deletion_and_a_lost_reaction() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
@@ -76263,9 +76565,8 @@ async fn sec244_dm_catch_up_alone_restores_a_lost_deletion_but_not_a_lost_reacti
     dm_read(&a, &mut b, "s244-after").await;
     let deleted = wait_until(15, async || b.store().get_dm_message_hidden_at("s244-0").is_some()).await;
     assert!(deleted, "catch-up no longer brings back a deletion of the friend's own recent message");
-    // The page that brought the deletion is the whole answer; one more round trip settles it.
-    dm_read(&a, &mut b, "s244-after2").await;
-    assert!(!sec244_reacted(&b, "s244b-0"), "catch-up now brings back a reaction on our message");
+    // HOL-SEC-247: the change compare brings back the friend's reaction on OUR message.
+    assert!(wait_until(20, async || sec244_reacted(&b, "s244b-0")).await, "catch-up never brings back a reaction on our message");
 }
 
 // The iOS shape: the app sits suspended on a resumable session while its extension

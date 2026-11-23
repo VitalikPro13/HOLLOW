@@ -1367,6 +1367,11 @@ fn handle_direct_message(
         lp_digest: lp_digest.as_deref(),
         album: album.as_deref(), blob_pin: blob_pin.as_deref().map(String::as_str), ext: msg_ext.as_deref(),
     };
+    // HOL-SEC-253: a DM is kept only under a well-formed id, before any write.
+    if !crate::storage::messages::is_row_message_id(mid.as_deref()) {
+        hollow_log!("[HOLLOW-SECURITY] REJECTED a fetched DM from {convo}: no well-formed message id");
+        return None;
+    }
     if fetch_dm_sig_rejected(convo, local_master, ts, &msg_text, sig.as_deref(), pk.as_deref(), &extras) {
         return None;
     }
@@ -1524,7 +1529,7 @@ fn handle_link_preview_set(
 
     let lp_json = lp.as_deref().and_then(|c| serde_json::to_string(c).ok());
     let applied = store
-        .update_link_preview_and_sig(&mid, lp_json.as_deref(), sig.as_deref(), pk.as_deref(), Some(sealed_at))
+        .update_link_preview_and_sig(&mid, lp_json.as_deref(), sig.as_deref(), pk.as_deref(), Some(sealed_at), crate::storage::messages::StampLimit::stored_now())
         .unwrap_or(false);
     hollow_log!("[HOLLOW-FETCH] link preview mid={mid} applied={applied}");
     None
@@ -1578,7 +1583,7 @@ fn handle_edit_message(
     );
     if !applied {
         // Same text as the row (a drained edit): the badge shows, on that row only.
-        crate::node::message_ops::stamp_same_words_dm_edit(&store, &mid, ts, sig.as_deref());
+        crate::node::message_ops::stamp_same_words_dm_edit(&store, &mid, ts, sig.as_deref(), crate::storage::messages::StampLimit::stored_now());
     }
     Some(FetchedDm {
         from_peer: convo.to_string(),
@@ -1793,6 +1798,7 @@ fn persist_inline_image(
             p.sig.as_deref(), p.pk.as_deref(), &mut PkCache::new(),
         ).is_acceptable();
         if sentinel_sig_ok
+            && crate::storage::messages::is_row_message_id(p.mid.as_deref())
             && !p.mid.as_deref()
                 .map(|m| store.dm_message_exists(m))
                 .unwrap_or(false)

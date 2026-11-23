@@ -43,27 +43,23 @@ pub(crate) fn request_sibling_dm_backfill(
         guard.insert(sibling_peer_id.to_string(), Instant::now());
     }
 
-    let mut per_convo_since: Vec<(String, i64)> = Vec::new();
-    let mut gaps: HashMap<String, GapDigest> = HashMap::new();
-    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-        for convo in store.get_dm_peer_ids() {
-            let (since, gap) = store.dm_sync_anchor(&convo, true);
-            if let Some(gap) = gap {
-                gaps.insert(convo.clone(), gap);
-            }
-            per_convo_since.push((convo, since));
+    let (ws_cmd_tx, sibling, path, pass) = (ws_cmd_tx.clone(), sibling_peer_id.to_string(), db_path.to_string(), db_passphrase.to_string());
+    let build = move || {
+        let Ok(store) = crate::storage::MessageStore::lease(&path, &pass) else { return };
+        let ask = super::dm_sync::dm_sibling_sync_request(&store, &mut super::dm_change_asks::BookAt(&path), &sibling, Instant::now());
+        if let HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes, .. } = &ask {
+            hollow_log!(
+                "[HOLLOW-SYNC] Requesting sibling DM backfill from {sibling} ({} known convo(s), {} gap digest(s), {} change digest(s))",
+                per_convo_since.len(), gaps.len(), changes.len()
+            );
         }
+        super::olm_lane::carry(&ws_cmd_tx, &sibling, None, &ask, super::olm_lane::NoSession::Queue);
+    };
+    // Up to 128 change digests are store scans: never on the event loop (review F2).
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) => drop(rt.spawn_blocking(build)),
+        Err(_) => build(),
     }
-    hollow_log!(
-        "[HOLLOW-SYNC] Requesting sibling DM backfill from {sibling_peer_id} ({} known convo(s), {} gap digest(s))",
-        per_convo_since.len(),
-        gaps.len()
-    );
-    super::olm_lane::carry(
-        ws_cmd_tx, sibling_peer_id, None,
-        &HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps },
-        super::olm_lane::NoSession::Queue,
-    );
 }
 
 /// Send a sibling every read pointer we hold (#80). Sibling detection has TWO
@@ -6845,12 +6841,16 @@ mod tests {
         for arm in ["Ok(MessageEnvelope::EditMessage {", "MessageEnvelope::EditMessage { mid, text: new_text, ts, sig, pk, sid, cid, dev } => {", "HavenMessage::PublicChannelEdit {"] {
             assert!(between(&swarm, arm, ").await;").contains(" dev,"), "swarm.rs: {arm} drops the edit's proof");
         }
+        let dm_sync = include_str!("dm_sync.rs").replace("\r\n", "\n");
+        assert!(between(&dm_sync, "pub(crate) fn land_dm_items(", "\n}\n").contains("message_ops::land_synced_dm_reactions("), "dm_sync.rs: a DM page stores reactions unjudged");
         for (arm, until) in [
             ("Ok(MessageEnvelope::DmSyncBatch {", "Ok(MessageEnvelope::DmSiblingSyncBatch {"),
             ("Ok(MessageEnvelope::DmSiblingSyncBatch {", "Ok(MessageEnvelope::EditMessage {"),
         ] {
-            assert!(between(&swarm, arm, until).contains("store_synced_dm_reactions("), "swarm.rs: {arm} stores reactions unjudged");
+            assert!(between(&swarm, arm, until).contains("super::dm_sync::receive_"), "swarm.rs: {arm} skips the DM landing");
         }
+        assert!(between(&dm_sync, "pub(crate) async fn receive_friend_batch(", "\n}\n").contains("land_dm_items("));
+        assert!(between(&dm_sync, "pub(crate) async fn receive_sibling_batch(", "\n}\n").contains("land_dm_items("));
     }
 
     /// HOL-SEC-089: the channel sync requests a Welcome triggers name our marks for each

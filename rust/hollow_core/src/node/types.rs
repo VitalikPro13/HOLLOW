@@ -2235,6 +2235,20 @@ pub(crate) enum HavenMessage {
         /// Absent from older clients.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gap: Option<GapDigest>,
+        /// The asker's change digest of the conversation's held rows (HOL-SEC-247): per
+        /// UTC day of each row's latest change, count and XOR of its change key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes: Option<Box<GapDigest>>,
+        /// Continue the differing CHANGE days past this cursor. Any cursor set = a
+        /// continuation: no since rows, no ask back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes_after: Option<Box<RowCursor>>,
+        /// Continue the differing GAP days past this cursor (a continuation).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_after: Option<Box<RowCursor>>,
+        /// The asker's nonce, echoed on the gap and change pages answering it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<u64>,
     },
 
     /// Multi-device sibling DM backfill: a sibling device asks for the FULL DM
@@ -2251,6 +2265,19 @@ pub(crate) enum HavenMessage {
         /// [`GapDigest`]. Absent from older clients.
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         gaps: HashMap<String, GapDigest>,
+        /// Per conversation, the change digest (HOL-SEC-247); see `DmSyncRequest::changes`.
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        changes: HashMap<String, GapDigest>,
+        /// Per conversation, continue its differing change days past this cursor. Any
+        /// cursor in either map = a continuation: no since or gap rows for any other.
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        changes_after: HashMap<String, RowCursor>,
+        /// Per conversation, continue its differing gap days past this cursor.
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        gap_after: HashMap<String, RowCursor>,
+        /// The asker's nonce, echoed on every gap and change page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<u64>,
     },
 
     /// Multi-device: the creator of a NEW server tells its OWN siblings that the
@@ -3946,6 +3973,16 @@ pub(crate) enum MessageEnvelope {
         /// If true, more DMs are available — receiver should send a follow-up request.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         has_more: Option<bool>,
+        /// The CHANGE compare (HOL-SEC-247): the responder's entries for every differing
+        /// day, `more` = change rows remain past it. `None` = not compared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes_seen: Option<Box<ChangeEcho>>,
+        /// The GAP compare: entries for every differing gap day, `more` = gap rows remain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_seen: Option<Box<ChangeEcho>>,
+        /// Echo of the ask's nonce (`DmSyncRequest::ask`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<u64>,
     },
     /// Multi-device sibling DM backfill batch: one conversation's missed DMs, BOTH
     /// directions (each item carries `mine`). `convo` is the OTHER party's master
@@ -3958,6 +3995,15 @@ pub(crate) enum MessageEnvelope {
         /// If true, this convo has more messages — re-request it from `convo`'s high-water mark.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         has_more: Option<bool>,
+        /// See `DmSyncBatch::changes_seen`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes_seen: Option<Box<ChangeEcho>>,
+        /// See `DmSyncBatch::gap_seen`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_seen: Option<Box<ChangeEcho>>,
+        /// See `DmSyncBatch::ask`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<u64>,
     },
     /// Edit an existing message (channel or DM).
     #[serde(rename = "edit")]
@@ -5885,6 +5931,10 @@ pub(crate) struct DmSyncItem {
     /// Signed extension map, bound by the v4 message signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msg_ext: Option<BoxedExt>,
+    /// Reactions taken back on this message (HOL-SEC-247): per party, its newest removals
+    /// with no present add; `ts` = removed_at, signed `unreaction:{mid}:{e}:{ts}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreacts: Vec<SyncReactionItem>,
 }
 
 // ---------------------------------------------------------------------------

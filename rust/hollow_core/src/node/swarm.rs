@@ -279,7 +279,7 @@ async fn on_session_ready(
     if !had_session {
         request_dm_resync_after_rekey(
             peer_str, master_peer_str, ws_cmd_tx, ws_room_peers, db_path, db_passphrase,
-        );
+        ).await;
     }
 }
 
@@ -571,7 +571,7 @@ use super::crypto_handler::{
     key_bundle_signing_payload, key_request_signing_payload, signed_key_bundle, signed_key_request,
     verify_key_exchange, key_exchange_device_unauthorized,
     KeyExchangeAuth, REQUIRE_SIGNED_KEY_EXCHANGE,
-    check_backfill_signature, BackfillSig, PkCache,
+    check_backfill_signature, PkCache,
     persist_mls_state, persist_crypto_state, persist_olm_read,
     peer_is_reachable, is_mls_coordinator, is_vault_coordinator,
     send_mls_broadcast, send_encrypted_message,
@@ -4728,25 +4728,16 @@ async fn run_event_loop(
                                     // not the raw device id the relay reported, or a multi-device friend's
                                     // timestamp lookup misses and we mis-page the sync.
                                     {
-                                        if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
-                                            let convo = super::resolver::resolve(&peer_id);
-                                            // Multi-device peer-fallback: if WE have a sibling, ask for BOTH
-                                            // directions, so a friend re-serves the messages we sent from another,
-                                            // possibly offline, device.
-                                            let multi_device =
-                                                !super::resolver::devices_for(&master_peer_str).is_empty();
-                                            let (since, gap) = store.dm_sync_anchor(&convo, multi_device);
+                                        let convo = super::resolver::resolve(&peer_id);
+                                        // Multi-device peer-fallback: if WE have a sibling, ask for BOTH
+                                        // directions, so a friend re-serves the messages we sent from another,
+                                        // possibly offline, device.
+                                        let multi_device =
+                                            !super::resolver::devices_for(&master_peer_str).is_empty();
+                                        if let Some(ask) = Box::pin(super::dm_sync::dm_sync_request_off_loop(&db_path, &db_passphrase, &peer_id, &convo, multi_device)).await {
                                             // Without a session yet, the one it will form asks on its own
                                             // (`request_dm_resync_after_rekey`).
-                                            super::olm_lane::carry(
-                                                &ws_cmd_tx, &peer_id, None,
-                                                &HavenMessage::DmSyncRequest {
-                                                    since_timestamp: since,
-                                                    both_directions: multi_device,
-                                                    gap,
-                                                },
-                                                super::olm_lane::NoSession::Drop,
-                                            );
+                                            super::olm_lane::carry(&ws_cmd_tx, &peer_id, None, &ask, super::olm_lane::NoSession::Drop);
                                         }
                                     }
 
@@ -5335,25 +5326,16 @@ async fn run_event_loop(
                                     // High-water keyed by the peer's MASTER (conversation
                                     // key), not the raw device id (multi-device).
                                     {
-                                        if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
-                                            let convo = super::resolver::resolve(pid_str);
-                                            // Multi-device peer-fallback (see PeerJoined
-                                            // site): both directions from our both-way
-                                            // high-water iff we have a sibling.
-                                            let multi_device =
-                                                !super::resolver::devices_for(&master_peer_str).is_empty();
-                                            let (since, gap) = store.dm_sync_anchor(&convo, multi_device);
+                                        let convo = super::resolver::resolve(pid_str);
+                                        // Multi-device peer-fallback (see PeerJoined
+                                        // site): both directions from our both-way
+                                        // high-water iff we have a sibling.
+                                        let multi_device =
+                                            !super::resolver::devices_for(&master_peer_str).is_empty();
+                                        if let Some(ask) = Box::pin(super::dm_sync::dm_sync_request_off_loop(&db_path, &db_passphrase, pid_str, &convo, multi_device)).await {
                                             // Without a session yet, the one it will form asks on its own
                                             // (`request_dm_resync_after_rekey`).
-                                            super::olm_lane::carry(
-                                                &ws_cmd_tx, pid_str, None,
-                                                &HavenMessage::DmSyncRequest {
-                                                    since_timestamp: since,
-                                                    both_directions: multi_device,
-                                                    gap,
-                                                },
-                                                super::olm_lane::NoSession::Drop,
-                                            );
+                                            super::olm_lane::carry(&ws_cmd_tx, pid_str, None, &ask, super::olm_lane::NoSession::Drop);
                                         }
                                     }
 
@@ -7648,7 +7630,13 @@ async fn run_event_loop(
 
             _ = change_key_timer.tick() => {
                 arm_started = Some(("timer", "change_keys", std::time::Instant::now()));
-                super::sync_handler::refresh_change_keys_step(&mut channel_asks, &change_key_busy, &db_path, &db_passphrase);
+                super::sync_handler::refresh_change_keys_step(&mut channel_asks, &change_key_busy, &db_path, &db_passphrase, &local_peer_str);
+                Box::pin(super::dm_sync::run_parked(
+                    &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &ws_room_peers,
+                    &mut pending_messages, &mut key_request_in_flight,
+                    &device_keypair, &device_peer_id, &local_peer_str, &db_path, &db_passphrase,
+                ))
+                .await;
             }
 
             // Asset-rail retry sweep. Cheap by construction: an empty pending
@@ -7842,7 +7830,7 @@ fn dm_event_convo(
 /// encrypting on a ratchet we could not decrypt, so its messages never rendered;
 /// this recovers them without the restart that used to be the only cure. The
 /// receiver dedups by message_id, so a redundant re-serve is harmless.
-fn request_dm_resync_after_rekey(
+async fn request_dm_resync_after_rekey(
     peer_str: &str,
     master_peer_str: &str,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -7856,23 +7844,14 @@ fn request_dm_resync_after_rekey(
     if peer_is_forwarder_only(ws_room_peers, peer_str) {
         return;
     }
-    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-        let convo = super::resolver::resolve(peer_str);
-        // Multi-device: if WE have a sibling, request both directions from our
-        // cross-direction high-water mark (mirrors the PeerJoined DM-sync) so a
-        // friend also re-serves messages we sent from another device.
-        let multi_device = !super::resolver::devices_for(master_peer_str).is_empty();
-        let (since, gap) = store.dm_sync_anchor(&convo, multi_device);
-        hollow_log!("[HOLLOW-SYNC] Post-rekey DM resync from {peer_str} since {since} (both={multi_device})");
-        super::olm_lane::carry(
-            ws_cmd_tx, peer_str, None,
-            &HavenMessage::DmSyncRequest {
-                since_timestamp: since,
-                both_directions: multi_device,
-                gap,
-            },
-            super::olm_lane::NoSession::Queue,
-        );
+    let convo = super::resolver::resolve(peer_str);
+    // Multi-device: if WE have a sibling, request both directions from our
+    // cross-direction high-water mark (mirrors the PeerJoined DM-sync) so a
+    // friend also re-serves messages we sent from another device.
+    let multi_device = !super::resolver::devices_for(master_peer_str).is_empty();
+    if let Some(ask) = Box::pin(super::dm_sync::dm_sync_request_off_loop(db_path, db_passphrase, peer_str, &convo, multi_device)).await {
+        hollow_log!("[HOLLOW-SYNC] Post-rekey DM resync from {peer_str} (both={multi_device})");
+        super::olm_lane::carry(ws_cmd_tx, peer_str, None, &ask, super::olm_lane::NoSession::Queue);
     }
 }
 
@@ -7880,7 +7859,7 @@ fn request_dm_resync_after_rekey(
 /// the requester built its half before asking, ours may never have been built,
 /// and a user-visible MessageSendFailed for an internal reply would be wrong.
 #[allow(clippy::too_many_arguments)]
-async fn send_dm_sync_reply(
+pub(super) async fn send_dm_sync_reply(
     olm: &mut OlmManager,
     crypto_store: &CryptoStore,
     event_tx: &mpsc::Sender<NetworkEvent>,
@@ -7915,13 +7894,6 @@ async fn send_dm_sync_reply(
     }
 }
 
-/// Pack stored DM messages into one wire page: see `sync_handler::dm_sync_items`.
-fn build_dm_sync_items(
-    store: &crate::storage::MessageStore,
-    messages: &[crate::storage::messages::StoredMessage],
-) -> super::sync_handler::SyncPage<DmSyncItem> {
-    super::sync_handler::dm_sync_items(store, messages)
-}
 
 /// Act on rosters followed from the store (another process changed them): drop the
 /// removed devices' sessions and leaves, and tell the app each device list moved.
@@ -10782,10 +10754,10 @@ async fn handle_incoming_request_inner(
                             }).await;
                             // Re-pull anything missed while this session was unconfirmed
                             // / desynced (live equivalent of the restart re-sync).
-                            request_dm_resync_after_rekey(
+                            Box::pin(request_dm_resync_after_rekey(
                                 peer_str, master_peer_str,
                                 ws_cmd_tx, ws_room_peers, db_path, db_passphrase,
-                            );
+                            )).await;
                         }
                         opened.plaintext
                     }
@@ -11000,6 +10972,13 @@ async fn handle_incoming_request_inner(
                         }
                     }
 
+                    // HOL-SEC-253: a DM is kept only under a well-formed id: an empty one
+                    // made every later empty-id DM a duplicate. Before any write or event.
+                    if !crate::storage::messages::is_row_message_id(mid.as_deref()) {
+                        hollow_log!("[HOLLOW-SECURITY] REJECTED DM from {peer_str}: no well-formed message id");
+                        return;
+                    }
+
                     // Persist with the SENDER timestamp, never a local now(), so DM sync
                     // dedups consistently. `is_own` flags an echo from our OWN device.
                     let mut is_new = true;
@@ -11083,495 +11062,19 @@ async fn handle_incoming_request_inner(
                         })
                         .await;
                 }
-                Ok(MessageEnvelope::DmSyncBatch { messages, has_more }) => {
-                    hollow_log!("[HOLLOW-SYNC] Received {} DM sync messages from {peer_str} (has_more: {has_more:?})", messages.len());
-                    let local_peer = local_peer_str.to_string();
-                    // Multi-device: the DM conversation key is the sender's MASTER id
-                    // (transport target stays raw `peer_str`). No-op on single-device.
-                    let convo_peer = super::resolver::resolve(&peer_str);
-                    // BLOCK GUARD: a blocked friend must not backfill history
-                    // through the sync path either. Siblings are exempt.
-                    if !super::resolver::same_identity(&peer_str, local_peer_str)
-                        && super::blocklist::is_blocked(&peer_str)
-                    {
-                        return;
-                    }
-                    // CRITICAL: `DmSyncItem.mine` is RESPONDER-relative, `is_mine` as stored in
-                    // the SENDER's DB, and a FRIEND's perspective is the OPPOSITE of ours: what
-                    // the friend SENT we RECEIVED, and what they received from us we sent. So on
-                    // the friend path we INVERT. From our own SIBLING, `is_mine` already means
-                    // the same on both devices, so it is kept as-is.
-                    let from_sibling = super::resolver::same_identity(&peer_str, &local_peer);
-                    if super::resolver::is_disowned_own_id(peer_str, &local_peer) {
-                        hollow_log!("[HOLLOW-SECURITY] Dropped a DM sync batch from {peer_str}, an id of ours that is no device of ours");
-                        return;
-                    }
-                    let mut new_count = 0u32;
-
-                    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-                        let mut events: Vec<NetworkEvent> = Vec::new();
-                        let _ = store.begin_transaction();
-                        let mut pk_cache = PkCache::new();
-                        for msg in &messages {
-                            // Effective direction from OUR perspective (see the
-                            // responder-relative note above): invert on the friend
-                            // path, keep as-is from a sibling.
-                            let is_mine = if from_sibling { msg.mine } else { !msg.mine };
-
-                            // CRITICAL (multi-device): the signer is always a MASTER
-                            // id, never the raw device id the relay reported. The
-                            // signing context is the FRIEND conversation, direction-
-                            // dependent on OUR effective `is_mine`:
-                            //   is_mine=true  -> sender = our master, recipient = convo
-                            //   is_mine=false -> sender = convo,      recipient = our master
-                            let (sender_m, recipient_m): (&str, &str) = if is_mine {
-                                (&local_peer, &convo_peer)
-                            } else {
-                                (&convo_peer, &local_peer)
-                            };
-                            // Backfill signature rule (0.8.5): Valid or nothing.
-                            // The digest is recomputed from the shipped card
-                            // when there is one (`backfill_lp_digest`).
-                            let lp_digest = crypto_handler::backfill_lp_digest(
-                                msg.lp.as_deref(), msg.lp_digest.as_deref(),
-                            );
-                            let extras = crypto_handler::SignedExtras {
-                                mid: msg.mid.as_deref(),
-                                reply_to: msg.reply_to.as_deref(),
-                                file_id: msg.file_id.as_deref(),
-                                order_us: msg.order_us,
-                                lp_digest: lp_digest.as_deref(),
-                                album: msg.album.as_deref(), blob_pin: msg.blob_pin.as_deref().map(String::as_str), ext: msg.msg_ext.as_deref(),
-                            };
-                            let sig_check = check_backfill_signature(
-                                sender_m, "dm", recipient_m,
-                                msg.ts, msg.edited_at, &extras, &msg.t,
-                                msg.sig.as_deref(), msg.pk.as_deref(), &mut pk_cache,
-                            );
-                            // SECURITY: drop the whole item — the edit, file metadata,
-                            // reactions and hidden flag all ride it.
-                            if !sig_check.is_acceptable() {
-                                hollow_log!(
-                                    "[HOLLOW-SECURITY] REJECTED synced DM from {peer_str} (master {convo_peer}, is_mine={is_mine}) — {} (mid={:?}, ts={}, text_len={}, has_pk={})",
-                                    sig_check.reject_reason(), msg.mid, msg.ts, msg.t.len(), msg.pk.is_some()
-                                );
-                                continue;
-                            }
-                            let scope = message_ops::RowScope::Dm { convo: &convo_peer, is_mine };
-                            if !message_ops::change_may_touch_row(&store, &scope, msg.mid.as_deref()) {
-                                continue;
-                            }
-                            if !message_ops::copy_names_held_dm_row(&store, &extras) {
-                                hollow_log!("[HOLLOW-SECURITY] REJECTED synced DM {:?} from {peer_str}: its signed slots differ from the message we hold", msg.mid);
-                                continue;
-                            }
-
-                            let already_exists = msg.mid.as_ref()
-                                .map(|mid| store.dm_message_exists(mid))
-                                .unwrap_or(false);
-                            hollow_log!(
-                                "[HOLLOW-SYNC] dm item mid={:?} ts={} wire_mine={} is_mine={is_mine} edited_at={:?} exists={} text_len={}",
-                                msg.mid, msg.ts, msg.mine, msg.edited_at, already_exists, msg.t.len()
-                            );
-
-                            // The same message stored without a mid takes this copy
-                            // instead of a duplicate row; a row with a mid never does.
-                            let reconciled = !already_exists
-                                && store.reconcile_dm_by_timestamp(
-                                    &convo_peer, is_mine, &msg.t, msg.ts, msg.edited_at,
-                                    msg.sig.as_deref(), msg.pk.as_deref(), &extras,
-                                ).unwrap_or(false);
-                            if reconciled {
-                                hollow_log!("[HOLLOW-SYNC] reconciled dm mid={:?} into existing row", msg.mid);
-                                if let Some(mid) = &msg.mid {
-                                    events.push(NetworkEvent::DmMessageEdited {
-                                        peer_id: convo_peer.clone(),
-                                        message_id: mid.clone(),
-                                        new_text: msg.t.clone(),
-                                        edited_at: msg.edited_at.unwrap_or(msg.ts),
-                                        signature: msg.sig.clone(),
-                                        public_key: msg.pk.clone(),
-                                    });
-                                }
-                            }
-
-                            if !already_exists && !reconciled {
-                                match store.insert(
-                                    &convo_peer, &msg.t, is_mine, msg.ts,
-                                    msg.sig.as_deref(), msg.pk.as_deref(), msg.mid.as_deref(),
-                                    msg.reply_to.as_deref(), msg.file_id.as_deref(), msg.order_us,
-                                    msg.album.as_deref(), crate::storage::messages::RowV4::of(&extras),
-                                ) {
-                                    Ok(id) if id > 0 => {
-                                        new_count += 1;
-                                        // Stamp edited_at directly for freshly inserted edited messages.
-                                        // edit_dm_message would skip (old_text == new_text).
-                                        if let (Some(edit_ts), Some(mid)) = (msg.edited_at, &msg.mid) {
-                                            let _ = store.set_dm_message_edited_at(mid, edit_ts);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            } else if let (Some(edit_ts), Some(mid)) = (msg.edited_at, &msg.mid) {
-                                let edit_result = store.edit_dm_message(
-                                    mid, &msg.t, edit_ts,
-                                    msg.sig.as_deref(),
-                                    msg.pk.as_deref(),
-                                    crate::storage::messages::StampLimit::stored_now(),
-                                );
-                                if edit_result.unwrap_or(false) {
-                                    events.push(NetworkEvent::DmMessageEdited {
-                                        peer_id: convo_peer.clone(),
-                                        message_id: mid.clone(),
-                                        new_text: msg.t.clone(),
-                                        edited_at: edit_ts,
-                                        signature: msg.sig.clone(),
-                                        public_key: msg.pk.clone(),
-                                    });
-                                } else {
-                                    // Text already matches (pending drain delivered edited text)
-                                    // but edited_at may be missing: stamp it on that row only.
-                                    message_ops::stamp_same_words_dm_edit(&store, mid, edit_ts, msg.sig.as_deref());
-                                }
-                            }
-
-                            // The card the item's signature covers. Runs on every
-                            // branch above, so a friend catching up after being
-                            // offline gets the preview with the message.
-                            if sig_check == BackfillSig::Valid
-                                && let (Some(lp), Some(mid)) = (msg.lp.as_deref(), &msg.mid)
-                                && message_ops::apply_synced_link_preview(
-                                    &store, false, mid, &msg.t, msg.edited_at.unwrap_or(msg.ts),
-                                    lp, msg.sig.as_deref(), msg.pk.as_deref(),
-                                )
-                            {
-                                events.push(NetworkEvent::DmLinkPreviewUpdated {
-                                    peer_id: convo_peer.clone(),
-                                    message_id: mid.clone(),
-                                    preview: Some(lp.clone()),
-                                });
-                            }
-
-                            // Apply deletion if the message was hidden on the syncing peer —
-                            // ONLY with the author's own deletion proof (REJECT-ABSENT, 0.8.4).
-                            if let (Some(hidden_ts), Some(mid)) = (msg.hidden_at, &msg.mid) {
-                                if message_ops::apply_verified_dm_deletion(
-                                    &store, &local_peer, mid, hidden_ts,
-                                    msg.hidden_sig.as_deref(), msg.hidden_pk.as_deref(),
-                                    &mut pk_cache,
-                                ) {
-                                    events.push(NetworkEvent::DmMessageDeleted {
-                                        peer_id: convo_peer.clone(),
-                                        message_id: mid.clone(),
-                                        deleted_at: hidden_ts,
-                                    });
-                                }
-                            }
-
-                            // Insert file metadata and emit FileHeaderReceived for late joiners. A DM
-                            // file's context is the conversation MASTER (`convo_peer`), not the raw
-                            // device id, so it matches where the message row is stored and
-                            // `_reloadChatForFile` reloads the right thread.
-                            if let Some(fm) = file_handler::synced_file_meta(
-                                &store, msg.file_meta.as_ref(), msg.file_id.as_deref(), msg.mid.as_deref(), sender_m,
-                            ) {
-                                let _ = store.insert_file_metadata(
-                                    &fm.fid, &fm.name, &fm.ext, &fm.mime,
-                                    fm.size, 0, fm.img, fm.w, fm.h,
-                                    msg.mid.as_deref(), "dm", &convo_peer,
-                                    sender_m, false, fm.ts,
-                                    fm.vthumb.as_ref(),
-                                    file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime).as_deref(),
-                                    fm.sha256.as_deref(),
-                                );
-                                events.push(NetworkEvent::FileHeaderReceived {
-                                    file_id: fm.fid.clone(),
-                                    file_name: fm.name.clone(),
-                                    size_bytes: fm.size,
-                                    is_image: fm.img,
-                                    width: fm.w,
-                                    height: fm.h,
-                                    message_id: msg.mid.clone().unwrap_or_default(),
-                                    sender_id: sender_m.to_string(),
-                                    server_id: String::new(),
-                                    channel_id: convo_peer.clone(),
-                                    video_thumb: fm.vthumb.clone(),
-                                    share_ref: None,
-                                    thumb_b64: file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime),
-                                });
-                            }
-
-                            if let Some(mid) = &msg.mid {
-                                message_ops::store_synced_dm_reactions(&store, mid, &msg.reactions, &local_peer);
-                            }
-                        }
-                        let _ = store.commit_transaction();
-                        // After the commit: Dart re-reads the rows these name.
-                        for ev in events {
-                            let _ = event_tx.send(ev).await;
-                        }
-
-                        // Pagination. Carry the multi-device both-direction mode forward, or the
-                        // next page reverts to is_mine=0-only and re-strands our own sends.
-                        if has_more == Some(true) {
-                            let multi_device =
-                                !super::resolver::devices_for(master_peer_str).is_empty();
-                            match super::sync_handler::dm_next_page_since(&messages, multi_device) {
-                                Some(since) if !super::sync_handler::dm_page_asked(channel_sync_sent, peer_str, &convo_peer, since) => {
-                                    hollow_log!("[HOLLOW-SYNC] Requesting next DM page from {peer_str} since {since} (both_directions={multi_device})");
-                                    super::olm_lane::carry(
-                                        ws_cmd_tx, peer_str, None,
-                                        &HavenMessage::DmSyncRequest {
-                                            since_timestamp: since,
-                                            both_directions: multi_device,
-                                            gap: None,
-                                        },
-                                        super::olm_lane::NoSession::Queue,
-                                    );
-                                }
-                                Some(_) => {}
-                                None => hollow_log!("[HOLLOW-SYNC] DM page from {peer_str} cannot advance; the next catch-up takes the rest"),
-                            }
-                        }
-                    }
-
-                    hollow_log!("[HOLLOW-SYNC] DM sync: {new_count} new messages from {peer_str}");
-                    // Always emit DmSyncCompleted, even with 0 new messages: Dart may have
-                    // cleared its in-memory cache on disconnect and this tells it to reload
-                    // from the DB. Only on the last page.
-                    if has_more != Some(true) {
-                        let _ = event_tx.send(NetworkEvent::DmSyncCompleted {
-                            peer_id: convo_peer.clone(),
-                            new_message_count: new_count,
-                        }).await;
-                    }
+                Ok(MessageEnvelope::DmSyncBatch { messages, has_more, changes_seen, gap_seen, ask }) => {
+                    Box::pin(super::dm_sync::receive_friend_batch(
+                        event_tx, ws_cmd_tx, channel_sync_sent, db_path, db_passphrase, peer_str, local_peer_str,
+                        messages, has_more, (gap_seen, changes_seen), ask,
+                    ))
+                    .await;
                 }
-                Ok(MessageEnvelope::DmSiblingSyncBatch { convo, messages, has_more }) => {
-                    // Multi-device (Phase 6 / Step 5): a sibling backfilled one of our
-                    // conversations. Honor ONLY from our own other device.
-                    if !super::resolver::is_own_unrevoked_device(peer_str, local_peer_str) {
-                        hollow_log!("[HOLLOW-SYNC] Dropped DmSiblingSyncBatch from non-self peer {peer_str}");
-                        return;
-                    }
-                    hollow_log!("[HOLLOW-SYNC] Received {} sibling DM(s) for convo {convo} from {peer_str} (has_more: {has_more:?})", messages.len());
-                    let local_peer = local_peer_str.to_string();
-                    // File these under the REAL conversation (the friend's master), not
-                    // resolve(peer_str), which would be our own master since the sender is our
-                    // sibling. Each item carries its own `mine`, so both directions land right.
-                    let convo_peer = convo.clone();
-                    let mut new_count = 0u32;
-
-                    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-                        let mut events: Vec<NetworkEvent> = Vec::new();
-                        let _ = store.begin_transaction();
-                        let mut pk_cache = PkCache::new();
-                        for msg in &messages {
-                            // The original sig context is the FRIEND conversation, not us:
-                            //   mine=true  → sender = our master, recipient = convo
-                            //   mine=false → sender = convo,      recipient = our master
-                            // The claimed signer (whose pubkey is checked) is the SENDER master.
-                            let (sender_m, recipient_m): (&str, &str) = if msg.mine {
-                                (&local_peer, &convo_peer)
-                            } else {
-                                (&convo_peer, &local_peer)
-                            };
-                            // Backfill signature rule: Valid or nothing. A sibling is
-                            // still only as trustworthy as the batch it forwards,
-                            // including the cards in it, hence the shipped-preview digest.
-                            let lp_digest = crypto_handler::backfill_lp_digest(
-                                msg.lp.as_deref(), msg.lp_digest.as_deref(),
-                            );
-                            let extras = crypto_handler::SignedExtras {
-                                mid: msg.mid.as_deref(),
-                                reply_to: msg.reply_to.as_deref(),
-                                file_id: msg.file_id.as_deref(),
-                                order_us: msg.order_us,
-                                lp_digest: lp_digest.as_deref(),
-                                album: msg.album.as_deref(), blob_pin: msg.blob_pin.as_deref().map(String::as_str), ext: msg.msg_ext.as_deref(),
-                            };
-                            let sig_check = check_backfill_signature(
-                                sender_m, "dm", recipient_m,
-                                msg.ts, msg.edited_at, &extras, &msg.t,
-                                msg.sig.as_deref(), msg.pk.as_deref(), &mut pk_cache,
-                            );
-                            if !sig_check.is_acceptable() {
-                                hollow_log!(
-                                    "[HOLLOW-SECURITY] REJECTED sibling DM from {peer_str} (convo {convo_peer}, mine={}) — {} (mid={:?}, ts={})",
-                                    msg.mine, sig_check.reject_reason(), msg.mid, msg.ts
-                                );
-                                continue;
-                            }
-                            let scope = message_ops::RowScope::Dm { convo: &convo_peer, is_mine: msg.mine };
-                            if !message_ops::change_may_touch_row(&store, &scope, msg.mid.as_deref()) {
-                                continue;
-                            }
-                            if !message_ops::copy_names_held_dm_row(&store, &extras) {
-                                hollow_log!("[HOLLOW-SECURITY] REJECTED sibling DM {:?} from {peer_str}: its signed slots differ from the message we hold", msg.mid);
-                                continue;
-                            }
-
-                            let already_exists = msg.mid.as_ref()
-                                .map(|mid| store.dm_message_exists(mid))
-                                .unwrap_or(false);
-
-                            // Same rule as the friend batch: only a row without a mid.
-                            let reconciled = !already_exists
-                                && store.reconcile_dm_by_timestamp(
-                                    &convo_peer, msg.mine, &msg.t, msg.ts, msg.edited_at,
-                                    msg.sig.as_deref(), msg.pk.as_deref(), &extras,
-                                ).unwrap_or(false);
-                            if reconciled {
-                                if let Some(mid) = &msg.mid {
-                                    events.push(NetworkEvent::DmMessageEdited {
-                                        peer_id: convo_peer.clone(),
-                                        message_id: mid.clone(),
-                                        new_text: msg.t.clone(),
-                                        edited_at: msg.edited_at.unwrap_or(msg.ts),
-                                        signature: msg.sig.clone(),
-                                        public_key: msg.pk.clone(),
-                                    });
-                                }
-                            }
-
-                            if !already_exists && !reconciled {
-                                match store.insert(
-                                    &convo_peer, &msg.t, msg.mine, msg.ts,
-                                    msg.sig.as_deref(), msg.pk.as_deref(), msg.mid.as_deref(),
-                                    msg.reply_to.as_deref(), msg.file_id.as_deref(), msg.order_us,
-                                    msg.album.as_deref(), crate::storage::messages::RowV4::of(&extras),
-                                ) {
-                                    Ok(id) if id > 0 => {
-                                        new_count += 1;
-                                        if let (Some(edit_ts), Some(mid)) = (msg.edited_at, &msg.mid) {
-                                            let _ = store.set_dm_message_edited_at(mid, edit_ts);
-                                        }
-                                        // Deliberately NO per-message MessageReceived here:
-                                        // that event INCREMENTS the unread counter, so
-                                        // replaying a conversation as live events inflated
-                                        // the unread pill with already-seen messages. The
-                                        // terminal `DmSyncCompleted` drives `loadHistory` plus
-                                        // `recomputeDmUnread`, which counts from the DB.
-                                    }
-                                    _ => {}
-                                }
-                            } else if let (Some(edit_ts), Some(mid)) = (msg.edited_at, &msg.mid) {
-                                let edit_result = store.edit_dm_message(
-                                    mid, &msg.t, edit_ts,
-                                    msg.sig.as_deref(),
-                                    msg.pk.as_deref(),
-                                    crate::storage::messages::StampLimit::stored_now(),
-                                );
-                                if edit_result.unwrap_or(false) {
-                                    events.push(NetworkEvent::DmMessageEdited {
-                                        peer_id: convo_peer.clone(),
-                                        message_id: mid.clone(),
-                                        new_text: msg.t.clone(),
-                                        edited_at: edit_ts,
-                                        signature: msg.sig.clone(),
-                                        public_key: msg.pk.clone(),
-                                    });
-                                } else {
-                                    message_ops::stamp_same_words_dm_edit(&store, mid, edit_ts, msg.sig.as_deref());
-                                }
-                            }
-
-                            // The card the item's signature covers, so a sibling
-                            // that was offline gets the preview alongside the
-                            // message. See `apply_synced_link_preview`.
-                            if sig_check == BackfillSig::Valid
-                                && let (Some(lp), Some(mid)) = (msg.lp.as_deref(), &msg.mid)
-                                && message_ops::apply_synced_link_preview(
-                                    &store, false, mid, &msg.t, msg.edited_at.unwrap_or(msg.ts),
-                                    lp, msg.sig.as_deref(), msg.pk.as_deref(),
-                                )
-                            {
-                                events.push(NetworkEvent::DmLinkPreviewUpdated {
-                                    peer_id: convo_peer.clone(),
-                                    message_id: mid.clone(),
-                                    preview: Some(lp.clone()),
-                                });
-                            }
-
-                            // Apply deletion if hidden on the sibling — ONLY with the
-                            // author's own deletion proof (REJECT-ABSENT, 0.8.4).
-                            if let (Some(hidden_ts), Some(mid)) = (msg.hidden_at, &msg.mid) {
-                                if message_ops::apply_verified_dm_deletion(
-                                    &store, &local_peer, mid, hidden_ts,
-                                    msg.hidden_sig.as_deref(), msg.hidden_pk.as_deref(),
-                                    &mut pk_cache,
-                                ) {
-                                    events.push(NetworkEvent::DmMessageDeleted {
-                                        peer_id: convo_peer.clone(),
-                                        message_id: mid.clone(),
-                                        deleted_at: hidden_ts,
-                                    });
-                                }
-                            }
-
-                            // File metadata (so the card renders; bytes fetch on demand).
-                            if let Some(fm) = file_handler::synced_file_meta(
-                                &store, msg.file_meta.as_ref(), msg.file_id.as_deref(), msg.mid.as_deref(), sender_m,
-                            ) {
-                                let _ = store.insert_file_metadata(
-                                    &fm.fid, &fm.name, &fm.ext, &fm.mime,
-                                    fm.size, 0, fm.img, fm.w, fm.h,
-                                    msg.mid.as_deref(), "dm", &convo_peer,
-                                    sender_m, false, fm.ts,
-                                    fm.vthumb.as_ref(),
-                                    file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime).as_deref(),
-                                    fm.sha256.as_deref(),
-                                );
-                                events.push(NetworkEvent::FileHeaderReceived {
-                                    file_id: fm.fid.clone(),
-                                    file_name: fm.name.clone(),
-                                    size_bytes: fm.size,
-                                    is_image: fm.img,
-                                    width: fm.w,
-                                    height: fm.h,
-                                    message_id: msg.mid.clone().unwrap_or_default(),
-                                    sender_id: sender_m.to_string(),
-                                    server_id: String::new(),
-                                    channel_id: convo_peer.clone(),
-                                    video_thumb: fm.vthumb.clone(),
-                                    share_ref: None,
-                                    thumb_b64: file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime),
-                                });
-                            }
-
-                            if let Some(mid) = &msg.mid {
-                                message_ops::store_synced_dm_reactions(&store, mid, &msg.reactions, &local_peer);
-                            }
-                        }
-                        let _ = store.commit_transaction();
-                        // After the commit: Dart re-reads the rows these name.
-                        for ev in events {
-                            let _ = event_tx.send(ev).await;
-                        }
-
-                        // Pagination: this convo has more, from where the page ended.
-                        if has_more == Some(true) {
-                            match super::sync_handler::dm_next_page_since(&messages, true) {
-                                Some(since) if !super::sync_handler::dm_page_asked(channel_sync_sent, peer_str, &convo_peer, since) => {
-                                    hollow_log!("[HOLLOW-SYNC] Requesting next sibling DM page for {convo_peer} from {peer_str} since {since}");
-                                    super::olm_lane::carry(
-                                        ws_cmd_tx, peer_str, None,
-                                        &super::sync_handler::sibling_next_page_request(&store, &convo_peer, since),
-                                        super::olm_lane::NoSession::Queue,
-                                    );
-                                }
-                                Some(_) => {}
-                                None => hollow_log!("[HOLLOW-SYNC] Sibling DM page for {convo_peer} cannot advance; the next backfill takes the rest"),
-                            }
-                        }
-                    }
-
-                    hollow_log!("[HOLLOW-SYNC] Sibling DM sync: {new_count} new messages for convo {convo_peer}");
-                    if has_more != Some(true) {
-                        let _ = event_tx.send(NetworkEvent::DmSyncCompleted {
-                            peer_id: convo_peer.clone(),
-                            new_message_count: new_count,
-                        }).await;
-                    }
+                Ok(MessageEnvelope::DmSiblingSyncBatch { convo, messages, has_more, changes_seen, gap_seen, ask }) => {
+                    Box::pin(super::dm_sync::receive_sibling_batch(
+                        event_tx, ws_cmd_tx, channel_sync_sent, db_path, db_passphrase, peer_str, local_peer_str,
+                        convo, messages, has_more, (gap_seen, changes_seen), ask,
+                    ))
+                    .await;
                 }
                 Ok(MessageEnvelope::EditMessage { mid, text: new_text, ts, sig, pk, sid, cid, dev }) => {
                     hollow_log!("[HOLLOW-EDIT] Received edit for message {mid} from {peer_str}");
@@ -11701,9 +11204,10 @@ async fn handle_incoming_request_inner(
                     } else if !message_ops::reaction_sig_rejected(
                         &reactor, "unreaction", &mid, &emoji, ts, sig.as_deref(), pk.as_deref(),
                     ) {
-                        // Only the reactor's own reaction goes, so no row check is needed.
+                        // Only a row of the reactor's conversation (HOL-SEC-250): a removal
+                        // naming another conversation's row or a channel post takes nothing.
                         let removed = crate::storage::MessageStore::lease(db_path, db_passphrase)
-                            .is_ok_and(|store| store.remove_reaction(&mid, &emoji, &reactor, ts, sig.as_deref(), pk.as_deref(), None, crate::storage::messages::StampLimit::live(frame_ts_ms)) == Ok(true));
+                            .is_ok_and(|store| message_ops::dm_reaction_target_ok(&store, &mid, peer_str, master_peer_str) && store.remove_reaction(&mid, &emoji, &reactor, ts, sig.as_deref(), pk.as_deref(), None, crate::storage::messages::StampLimit::live(frame_ts_ms)) == Ok(true));
                         if removed {
                             let _ = event_tx.send(NetworkEvent::DmReactionRemoved {
                                 peer_id: dm_event_convo(peer_str, master_peer_str, &mid, db_path, db_passphrase),
@@ -11973,6 +11477,7 @@ async fn handle_incoming_request_inner(
                                     };
                                     if ctx_type == "dm"
                                         && sentinel_sig_ok
+                                        && crate::storage::messages::is_row_message_id(mid.as_deref())
                                         && !mid.as_deref()
                                             .map(|m| store.dm_message_exists(m))
                                             .unwrap_or(false)
@@ -13413,158 +12918,52 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::DmSyncRequest { since_timestamp, both_directions, gap } => {
-            hollow_log!("[HOLLOW-SYNC] DmSyncRequest from {peer_str} since {since_timestamp} (both_directions={both_directions}, gap={})", gap.is_some());
-            if super::blocklist::is_blocked(peer_str) {
-                hollow_log!("[HOLLOW-SECURITY] Dropped a DmSyncRequest from blocked {peer_str}");
-                return;
+        HavenMessage::DmSyncRequest { since_timestamp, both_directions, gap, changes, changes_after, gap_after, ask } => {
+            hollow_log!("[HOLLOW-SYNC] DmSyncRequest from {peer_str} since {since_timestamp} (both_directions={both_directions}, gap={}, changes={})", gap.is_some(), changes.is_some());
+            let ask_key = (since_timestamp, both_directions, gap.clone());
+            let req = super::dm_sync::FriendAsk {
+                since: since_timestamp, both: both_directions, gap,
+                changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), gap_after: gap_after.map(|c| *c), ask,
+            };
+            let answer = Box::pin(super::dm_sync::answer_friend_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
+            for page in &answer.pages {
+                send_dm_sync_reply(
+                    olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
+                    pending_messages, key_request_in_flight,
+                    device_keypair, device_peer_id, peer_str, page,
+                ).await;
             }
-
-            // Multi-device: the requester sends its DEVICE id, but our DM rows for
-            // that person are keyed by their MASTER id. A multi-device requester
-            // therefore matched ZERO rows under the raw device id and the catch-up
-            // sync silently delivered nothing. Resolve to the master for the
-            // lookup; the transport send still targets the raw device.
+            // Ask a friend back, once per ask of its (#152): it may hold rows we lack,
+            // written while we missed its leave and return, and a fresh session only asks.
+            // Never a continuation's.
             let convo_peer = super::resolver::resolve(peer_str);
-
-            if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-                // A device its own roster removed serves no history: what it holds is for
-                // its person until the wipe, and a contact that missed the removal asks it.
-                if super::roster_book::own_removal(&store).is_some() {
-                    hollow_log!("[HOLLOW-SECURITY] Left a DmSyncRequest from {peer_str} unanswered: this device was removed");
-                    return;
-                }
-                // Multi-device peer-fallback: a multi-device requester sets
-                // `both_directions` so we re-serve the requester's OWN messages
-                // (stored here as is_mine=0) alongside ours, which are otherwise
-                // stranded when that device is offline.
-                let gap_rows = gap
-                    .as_ref()
-                    .map(|g| {
-                        store
-                            .get_dm_gap_messages(&convo_peer, g, !both_directions, 200)
-                            .unwrap_or_default()
-                    })
-                    .unwrap_or_default();
-                if !gap_rows.is_empty() {
-                    let super::sync_handler::SyncPage { items, .. } =
-                        build_dm_sync_items(&store, &gap_rows);
-                    hollow_log!("[HOLLOW-SYNC] Re-serving {} DM(s) behind {since_timestamp} to {peer_str} (convo {convo_peer})", items.len());
-                    // Never paginated: whatever did not fit is still missing at the
-                    // next sync and is served then.
-                    send_dm_sync_reply(
-                        olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
-                        pending_messages, key_request_in_flight,
-                        device_keypair, device_peer_id, peer_str,
-                        &MessageEnvelope::DmSyncBatch { messages: items, has_more: None },
-                    ).await;
-                }
-
-                let messages_result = if both_directions {
-                    store.get_dm_messages_for_sibling(&convo_peer, since_timestamp, 200)
-                } else {
-                    store.get_dm_messages_since(&convo_peer, since_timestamp, 200)
-                };
-                if let Ok(messages) = messages_result {
-                    hollow_log!("[HOLLOW-SYNC] Sending {} DM sync messages to {peer_str} (convo {convo_peer}, both_directions={both_directions})", messages.len());
-                    let super::sync_handler::SyncPage { items, truncated } =
-                        build_dm_sync_items(&store, &messages);
-
-                    if !items.is_empty() {
-                        // `truncated` = the preview budget ended the page
-                        // early, so there is more to serve regardless of
-                        // how short it came out.
-                        let has_more = if truncated || items.len() >= 200 {
-                            Some(true)
-                        } else {
-                            None
-                        };
-                        send_dm_sync_reply(
-                            olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
-                            pending_messages, key_request_in_flight,
-                            device_keypair, device_peer_id, peer_str,
-                            &MessageEnvelope::DmSyncBatch { messages: items, has_more },
-                        ).await;
-                    }
-                }
-
-                // Ask a friend back, once per ask of its (#152): it may hold rows we lack,
-                // written while we missed its leave and return, and a fresh session only asks.
-                if store.get_friend_status(&convo_peer).ok().flatten().as_deref() == Some("accepted")
-                    && super::sync_handler::should_ask_dm_back(channel_sync_sent, peer_str, since_timestamp, both_directions, gap.as_ref())
-                {
-                    let multi_device = !super::resolver::devices_for(master_peer_str).is_empty();
-                    let (since, gap) = store.dm_sync_anchor(&convo_peer, multi_device);
-                    hollow_log!("[HOLLOW-SYNC] Asking {peer_str} back for DMs since {since} (both={multi_device})");
-                    super::olm_lane::carry(
-                        ws_cmd_tx, peer_str, None,
-                        &HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: multi_device, gap },
-                        super::olm_lane::NoSession::Drop,
-                    );
+            if answer.ask_back
+                && crate::storage::MessageStore::lease(db_path, db_passphrase)
+                    .ok()
+                    .and_then(|store| store.get_friend_status(&convo_peer).ok().flatten())
+                    .as_deref()
+                    == Some("accepted")
+                && super::sync_handler::should_ask_dm_back(channel_sync_sent, peer_str, ask_key.0, ask_key.1, ask_key.2.as_ref())
+            {
+                let multi_device = !super::resolver::devices_for(master_peer_str).is_empty();
+                if let Some(back) = Box::pin(super::dm_sync::dm_sync_request_off_loop(db_path, db_passphrase, peer_str, &convo_peer, multi_device)).await {
+                    hollow_log!("[HOLLOW-SYNC] Asking {peer_str} back for DMs (both={multi_device})");
+                    super::olm_lane::carry(ws_cmd_tx, peer_str, None, &back, super::olm_lane::NoSession::Drop);
                 }
             }
         }
 
-        HavenMessage::DmSiblingSyncRequest { per_convo_since, mut gaps } => {
-            // Multi-device (Phase 6 / Step 5): a sibling device asks for our FULL
-            // DM history across ALL conversations, both directions. Honor ONLY for
-            // our own other device — a friend must never pull our whole DB.
-            if !super::resolver::is_own_unrevoked_device(peer_str, local_peer_str) {
-                hollow_log!(
-                    "[HOLLOW-SYNC] Dropped DmSiblingSyncRequest from non-self peer {peer_str}"
-                );
-                return;
-            }
-            let since_map: std::collections::HashMap<String, i64> =
-                per_convo_since.into_iter().collect();
-
-            if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-                let convos = store.get_dm_peer_ids();
-                hollow_log!(
-                    "[HOLLOW-SYNC] DmSiblingSyncRequest from sibling {peer_str} — serving {} conversation(s)",
-                    convos.len()
-                );
-                for convo in convos {
-                    let since = since_map.get(&convo).copied().unwrap_or(0);
-                    // The gap batch goes first and is never paginated; see the
-                    // friend responder above.
-                    let gap_rows = gaps
-                        .remove(&convo)
-                        .map(|g| store.get_dm_gap_messages(&convo, &g, false, 200).unwrap_or_default())
-                        .unwrap_or_default();
-                    let mut batches: Vec<(Vec<crate::storage::messages::StoredMessage>, bool)> =
-                        Vec::with_capacity(2);
-                    if !gap_rows.is_empty() {
-                        batches.push((gap_rows, false));
-                    }
-                    match store.get_dm_messages_for_sibling(&convo, since, 200) {
-                        Ok(m) if !m.is_empty() => batches.push((m, true)),
-                        Ok(_) => {}
-                        Err(e) => hollow_log!("[HOLLOW-SYNC] sibling sync read failed for {convo}: {e}"),
-                    }
-                    for (messages, paged) in batches {
-                        let super::sync_handler::SyncPage { items, truncated } =
-                            build_dm_sync_items(&store, &messages);
-                        // `truncated` = the preview budget cut the page short, so
-                        // more remains even when the page is under the limit.
-                        let has_more = (paged && (truncated || messages.len() >= 200)).then_some(true);
-                        hollow_log!(
-                            "[HOLLOW-SYNC] Sending {} sibling DM(s) for convo {convo} to {peer_str} (gap={}, has_more={has_more:?})",
-                            items.len(),
-                            !paged
-                        );
-                        send_dm_sync_reply(
-                            olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
-                            pending_messages, key_request_in_flight,
-                            device_keypair, device_peer_id, peer_str,
-                            &MessageEnvelope::DmSiblingSyncBatch {
-                                convo: convo.clone(),
-                                messages: items,
-                                has_more,
-                            },
-                        ).await;
-                    }
-                }
+        HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes, changes_after, gap_after, ask } => {
+            // Multi-device: a sibling device asks for our FULL DM history across ALL
+            // conversations, both directions. Honoured ONLY for our own other device.
+            let req = super::dm_sync::SiblingAsk { per_convo_since, gaps, changes, changes_after, gap_after, ask };
+            let pages = Box::pin(super::dm_sync::answer_sibling_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
+            for page in &pages {
+                send_dm_sync_reply(
+                    olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
+                    pending_messages, key_request_in_flight,
+                    device_keypair, device_peer_id, peer_str, page,
+                ).await;
             }
         }
         HavenMessage::SiblingServerAnnounce { server_id, owner, join_key, fresh } => {

@@ -125,6 +125,10 @@ mod e15_t9t4_tests;
 mod e15_t4_tests;
 #[cfg(test)]
 mod rev_t9t4_tests;
+pub(crate) mod dm_change_asks;
+pub(crate) mod dm_sync;
+#[cfg(test)]
+mod e15_sec247_tests;
 
 pub(crate) use crdt_store::CrdtStore;
 pub(crate) use types::{new_channel_id, CallPresence, DestroyDelegation, DestroyIdentity, LinkPreviewRef, NetworkEvent, NodeCommand, PersonalEmoteEntry, RichCard, SendFilePayload, ShareRef, SignedDeviceList, VaultUploadFilePayload, VideoThumbRef};

@@ -1872,7 +1872,10 @@ pub(crate) fn dm_reaction_target_ok(
     reactor: &str,
     local_master: &str,
 ) -> bool {
+    // A channel post sharing the id is never a DM target (HOL-SEC-252): the reaction
+    // tables are keyed by id alone.
     let ok = !super::resolver::is_disowned_own_id(reactor, local_master)
+        && !store.channel_message_exists(mid)
         && store.get_dm_message_peer(mid).is_some_and(|peer| {
             super::resolver::same_identity(reactor, local_master)
                 || (super::resolver::same_identity(&peer, reactor) && !super::blocklist::is_blocked(reactor))
@@ -1923,10 +1926,11 @@ pub(crate) fn dm_copy_names_row(x: &SignedExtras<'_>, row: &crate::storage::mess
 /// Mark DM row `mid` edited at `edit_ts` for an edit that brought no new words. Only a
 /// row already holding that edit's signature takes it (a drained edit); on any other
 /// the mark would leave the row verifying under none of its fields.
-pub(crate) fn stamp_same_words_dm_edit(store: &crate::storage::MessageStore, mid: &str, edit_ts: i64, sig: Option<&str>) {
-    if sig.is_some() && store.get_dm_message_sig_row(mid).is_some_and(|row| row.signature.as_deref() == sig) {
-        let _ = store.set_dm_message_edited_at(mid, edit_ts);
-    }
+/// Returns whether the row took the mark; a stamp past `limit` is refused.
+pub(crate) fn stamp_same_words_dm_edit(store: &crate::storage::MessageStore, mid: &str, edit_ts: i64, sig: Option<&str>, limit: StampLimit) -> bool {
+    sig.is_some()
+        && store.get_dm_message_sig_row(mid).is_some_and(|row| row.signature.as_deref() == sig)
+        && store.set_dm_message_edited_at(mid, edit_ts, limit) == Ok(true)
 }
 
 /// Land the card riding a VERIFIED sync item on its row.
@@ -1970,7 +1974,7 @@ pub(crate) fn apply_synced_link_preview(
     let applied = if is_channel {
         store.update_channel_link_preview_and_sig(mid, Some(&lp_json), sig, pk, None, StampLimit::stored_now())
     } else {
-        store.update_link_preview_and_sig(mid, Some(&lp_json), sig, pk, None)
+        store.update_link_preview_and_sig(mid, Some(&lp_json), sig, pk, None, StampLimit::stored_now())
     };
     matches!(applied, Ok(true))
 }
@@ -2133,6 +2137,7 @@ pub(crate) async fn handle_attach_dm_link_preview(
         let _ = store.update_link_preview_and_sig(
             &message_id, lp_json.as_deref(), signed.sig.as_deref(), signed.pk.as_deref(),
             Some(local_card_stamp(store.dm_card_floor(&message_id))),
+            StampLimit::stored_now(),
         );
         attached = Some(signed);
     }
@@ -3339,7 +3344,7 @@ pub(crate) async fn handle_envelope_link_preview_set(
         )
     } else {
         store.update_link_preview_and_sig(
-            &mid, lp_json.as_deref(), sig.as_deref(), pk.as_deref(), Some(sealed_at),
+            &mid, lp_json.as_deref(), sig.as_deref(), pk.as_deref(), Some(sealed_at), StampLimit::live(sealed_at),
         )
     };
     if !matches!(applied, Ok(true)) {
@@ -3618,19 +3623,81 @@ fn sync_reaction_signed(mid: &str, r: &super::types::SyncReactionItem, kind: &st
     false
 }
 
-/// Store the reactions riding one backfilled DM row (INSERT OR IGNORE): each signed
-/// by its reactor, who must be one of the two parties of the row's conversation.
+/// Store the reactions riding one backfilled DM row: each signed by its reactor, who
+/// must be one of the two parties of the row's conversation.
+#[cfg(test)]
 pub(crate) fn store_synced_dm_reactions(
     store: &crate::storage::MessageStore,
     mid: &str,
     reactions: &[super::types::SyncReactionItem],
     local_master: &str,
 ) {
-    for r in reactions {
-        if sync_reaction_accepted(mid, r) && dm_reaction_target_ok(store, mid, &r.p, local_master) {
-            let _ = store.add_reaction(mid, &r.e, &super::resolver::resolve(&r.p), r.ts, r.sig.as_deref(), r.pk.as_deref(), StampLimit::stored_now());
+    let convo = store.get_dm_message_peer(mid).unwrap_or_default();
+    let _ = land_synced_dm_reactions(store, &convo, mid, reactions, &[], local_master, StampLimit::stored_now());
+}
+
+/// Whether a SYNCED DM reaction (or removal) by `reactor`, a master as every copy stores
+/// it, may land on `mid`: a DM row (never one whose id a channel post holds, HOL-SEC-252)
+/// whose conversation is the reactor, not blocked, or our own master. Unlike the live
+/// gate this never meets a transport id, so our own master is a party here, not a bare
+/// id (G1 is about frames).
+pub(crate) fn dm_synced_reactor_ok(store: &crate::storage::MessageStore, mid: &str, reactor: &str, local_master: &str) -> bool {
+    let ok = !store.channel_message_exists(mid)
+        && store.get_dm_message_peer(mid).is_some_and(|peer| {
+            reactor == local_master || (reactor == peer && !super::blocklist::is_blocked(reactor))
+        });
+    if !ok {
+        hollow_log!("[HOLLOW-SECURITY] REJECTED synced DM reaction on {mid} by {reactor}: not a party of that conversation");
+    }
+    ok
+}
+
+/// Land the removals, then the adds, riding one backfilled DM row of `convo`
+/// (HOL-SEC-247): each signed by its reactor's master, who must be one of the two
+/// parties (`dm_synced_reactor_ok`, which also refuses a channel post's id), dated
+/// within `limit`. Returns the events of what changed, a displaced reaction included.
+pub(crate) fn land_synced_dm_reactions(
+    store: &crate::storage::MessageStore,
+    convo: &str,
+    mid: &str,
+    reactions: &[super::types::SyncReactionItem],
+    unreacts: &[super::types::SyncReactionItem],
+    local_master: &str,
+    limit: StampLimit,
+) -> Vec<NetworkEvent> {
+    let mut events = Vec::new();
+    let removed = |events: &mut Vec<NetworkEvent>, emoji: String, reactor: &str, at: i64| {
+        events.push(NetworkEvent::DmReactionRemoved {
+            peer_id: convo.to_string(), message_id: mid.to_string(), emoji, reactor: reactor.to_string(), removed_at: at,
+        });
+    };
+    // Before the adds, so a re-add after a removal lands in order.
+    for r in unreacts {
+        let reactor = super::resolver::resolve(&r.p);
+        if !sync_unreaction_accepted(mid, r) || !dm_synced_reactor_ok(store, mid, &reactor, local_master) {
+            continue;
+        }
+        if store.remove_reaction(mid, &r.e, &reactor, r.ts, r.sig.as_deref(), r.pk.as_deref(), None, limit) == Ok(true) {
+            removed(&mut events, r.e.clone(), &reactor, r.ts);
         }
     }
+    for r in reactions {
+        let reactor = super::resolver::resolve(&r.p);
+        if !sync_reaction_accepted(mid, r) || !dm_synced_reactor_ok(store, mid, &reactor, local_master) {
+            continue;
+        }
+        let Ok(outcome) = store.add_reaction(mid, &r.e, &reactor, r.ts, r.sig.as_deref(), r.pk.as_deref(), limit) else { continue };
+        if !outcome.landed() {
+            continue;
+        }
+        if let AddOutcome::Added { displaced: Some(gone) } = outcome {
+            removed(&mut events, gone, &reactor, r.ts);
+        }
+        events.push(NetworkEvent::DmReactionAdded {
+            peer_id: convo.to_string(), message_id: mid.to_string(), emoji: r.e.clone(), reactor, added_at: r.ts,
+        });
+    }
+    events
 }
 
 /// SECURITY: true = drop this LIVE reaction add or remove, signature missing or
@@ -5339,7 +5406,7 @@ mod sec242_tests {
         assert_eq!(s.get_dm_message_sig_row("empty-slots").unwrap().reply_to_mid.as_deref(), Some(""));
 
         let rows = s.get_dm_messages_since("al", 0, 50).unwrap();
-        let page = crate::node::sync_handler::dm_sync_items(&s, &rows);
+        let page = crate::node::sync_handler::dm_sync_items(&s, &rows, "");
         assert_eq!(page.items.len(), 6);
         for item in &page.items {
             let x = SignedExtras {
@@ -5381,7 +5448,7 @@ mod sec242_tests {
         let (csig, cpk) = card_at(TS + 1);
         assert!(!apply_synced_link_preview(&s, false, "dt", "words", TS + 1, &lp, csig.as_deref(), cpk.as_deref()), "a card signed over another date");
         let (sig2, _) = sign_message_versioned(&k, &pk, "dm", "us", &a, TS + 5, &x, "words");
-        stamp_same_words_dm_edit(&s, "dt", TS + 5, sig2.as_deref());
+        stamp_same_words_dm_edit(&s, "dt", TS + 5, sig2.as_deref(), StampLimit::stored_now());
         let row = s.get_dm_message_sig_row("dt").unwrap();
         assert_eq!((row.edited_at, row.link_preview.as_ref()), (None, None), "neither a card nor an edit mark over another date lands");
         assert!(verifies(&row, "dt", "dm", "us", &a));
@@ -5391,7 +5458,7 @@ mod sec242_tests {
         assert!(verifies(&s.get_dm_message_sig_row("dt").unwrap(), "dt", "dm", "us", &a));
         // A drained edit: the row came as the edit itself, so its own signature marks it.
         let row = s.get_dm_message_sig_row("dt").unwrap();
-        stamp_same_words_dm_edit(&s, "dt", TS, row.signature.as_deref());
+        stamp_same_words_dm_edit(&s, "dt", TS, row.signature.as_deref(), StampLimit::stored_now());
         let row = s.get_dm_message_sig_row("dt").unwrap();
         assert_eq!(row.edited_at, Some(TS), "the row's own signature marks it edited");
         assert!(verifies(&row, "dt", "dm", "us", &a));

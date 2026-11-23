@@ -1,0 +1,631 @@
+//! RAM state of the DM change compares (HOL-SEC-247): the responder's compare budget and
+//! the answers it parks until a conversation is ready; the asker's records of what it
+//! sent, the days a responder settled with it, the change parts it parks, the cursors a
+//! page said to continue past and the continuations each chain may send. Never
+//! persisted; every table is bounded, and a full one evicts from the identity holding
+//! the most entries, so no friend fills it for another.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use super::types::{ChangeEcho, GapDay, GapDigest, RowCursor};
+
+/// Change compares a responder answers per (asker device, conversation) a window: a
+/// full continuation chain plus a few routine asks (review N1).
+pub(crate) const DM_COMPARE_BUDGET: usize = DM_CHAIN_MAX + 8;
+const COMPARE_WINDOW: Duration = Duration::from_secs(60);
+/// Keys of the budget map and of the sent records.
+pub(crate) const DM_KEYS_MAX: usize = 4_096;
+/// Parked answers (responder) and parked change parts (asker), each.
+pub(crate) const DM_PARKED_MAX: usize = 256;
+pub(crate) const DM_PARKED_TTL: Duration = Duration::from_secs(30);
+/// How long a sent record answers pages.
+pub(crate) const DM_SENT_TTL: Duration = Duration::from_secs(10 * 60);
+/// Settled days remembered, and for how long.
+pub(crate) const DM_SETTLED_MAX: usize = 4_096;
+const DM_SETTLED_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Days one echo may name: a digest spans at most 31 days, so 32 day indexes. A longer
+/// echo answers nothing (the channel side's `ECHO_DAYS_MAX`, HOL-SEC-245).
+pub(crate) const ECHO_DAYS_MAX: usize = 32;
+/// Settled days one (device, conversation) keeps: a full digest of each part.
+pub(crate) const DM_SETTLED_PER_CONVO: usize = 2 * ECHO_DAYS_MAX;
+/// Continuations per (device, conversation) in a rolling window (review N8).
+pub(crate) const DM_CHAIN_MAX: usize = 20;
+const DM_CHAIN_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Conversations one sibling ask compares (review S4a).
+pub(crate) const DM_SIBLING_COMPARE_MAX: usize = 128;
+/// A continuation waits this long for the rest of an ask's part pages.
+pub(crate) const DM_CONTINUE_AFTER: Duration = Duration::from_secs(2);
+const WANTED_MAX: usize = 256;
+
+type Key = (String, String);
+
+/// Which compare a page answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Part {
+    Gap,
+    Change,
+}
+
+/// What we sent `device` about one conversation, and where its pages said to continue.
+#[derive(Clone, Debug)]
+pub(crate) struct DmSent {
+    pub nonce: u64,
+    /// The routine ask's nonce a change-only ask took over: its pages still count.
+    pub prev_nonce: Option<u64>,
+    pub sibling: bool,
+    pub both: bool,
+    /// The digests as SENT (settled days substituted): continuations repeat them.
+    pub sent_changes: Option<GapDigest>,
+    pub sent_gap: Option<GapDigest>,
+    /// Our TRUE entries when sent: what a settle remembers as ours (review N6).
+    pub our_changes: Option<GapDigest>,
+    pub our_gap: Option<GapDigest>,
+    pub at: Instant,
+    pub gap_after: Option<RowCursor>,
+    pub changes_after: Option<RowCursor>,
+    pub echoed: (bool, bool),
+    pub parked_at: Option<Instant>,
+}
+
+impl DmSent {
+    pub(crate) fn new(nonce: u64, sibling: bool, both: bool, at: Instant) -> Self {
+        Self {
+            nonce, prev_nonce: None, sibling, both, sent_changes: None, sent_gap: None, our_changes: None, our_gap: None, at,
+            gap_after: None, changes_after: None, echoed: (false, false), parked_at: None,
+        }
+    }
+}
+
+/// A change part a not-ready responder answers once its keys are fresh (review B1).
+#[derive(Clone, Debug)]
+pub(crate) struct ParkedAnswer {
+    pub changes: GapDigest,
+    pub changes_after: Option<RowCursor>,
+    pub ask: Option<u64>,
+    pub sibling: bool,
+    pub at: Instant,
+}
+
+/// A change-only ask a not-ready asker sends once its keys are fresh (review B1).
+#[derive(Clone, Debug)]
+pub(crate) struct ParkedAsk {
+    pub both: bool,
+    pub sibling: bool,
+    pub at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct Settled {
+    theirs: GapDay,
+    ours: Option<(u32, u64)>,
+    at: Instant,
+}
+
+/// One conversation of a due continuation: the digest it repeats and the cursor.
+#[derive(Clone, Debug)]
+pub(crate) struct DueConvo {
+    pub convo: String,
+    pub gap: Option<(GapDigest, RowCursor)>,
+    pub changes: Option<(GapDigest, RowCursor)>,
+    pub our_gap: Option<GapDigest>,
+    pub our_changes: Option<GapDigest>,
+}
+
+/// A continuation to send `device`: one per friend conversation, one for all of a
+/// sibling's continued conversations.
+#[derive(Clone, Debug)]
+pub(crate) struct Due {
+    pub device: String,
+    pub sibling: bool,
+    pub both: bool,
+    pub convos: Vec<DueConvo>,
+}
+
+/// What a landed page did here, as its compares judge it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Heard {
+    /// No row inserted or reconciled and no held row's change key moved.
+    pub applied_nothing: bool,
+    /// A row was inserted or reconciled.
+    pub inserted: bool,
+}
+
+/// One book per store (one per node: harness nodes share a process). Held only for a
+/// step that touches no store and never awaits: every store read runs before or after it.
+static BOOKS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, DmChangeAsks>>> = std::sync::OnceLock::new();
+
+/// Run `f` on the book of the node whose store is `db_path`.
+pub(crate) fn with<T>(db_path: &str, f: impl FnOnce(&mut DmChangeAsks) -> T) -> T {
+    let books = BOOKS.get_or_init(Default::default);
+    let mut guard = books.lock().unwrap_or_else(|p| p.into_inner());
+    f(guard.entry(db_path.to_string()).or_default())
+}
+
+/// A book the compares read and write one short step at a time: the node's shared book
+/// ([`BookAt`], locked per step) or a test's own.
+pub(crate) trait Book {
+    fn with<T>(&mut self, f: impl FnOnce(&mut DmChangeAsks) -> T) -> T;
+}
+
+impl Book for DmChangeAsks {
+    fn with<T>(&mut self, f: impl FnOnce(&mut DmChangeAsks) -> T) -> T {
+        f(self)
+    }
+}
+
+/// The shared book of the node whose store is at this path.
+pub(crate) struct BookAt<'a>(pub &'a str);
+
+impl Book for BookAt<'_> {
+    fn with<T>(&mut self, f: impl FnOnce(&mut DmChangeAsks) -> T) -> T {
+        with(self.0, f)
+    }
+}
+
+/// The settled days (HOL-SEC-247 review F1): at most [`DM_SETTLED_PER_CONVO`] per
+/// (device, conversation) and [`DM_SETTLED_MAX`] in all; a full book drops the
+/// first-settled conversation of the identity holding the most days, O(log n).
+#[derive(Default)]
+struct SettledBook {
+    convos: HashMap<Key, SettledConvo>,
+    owners: HashMap<String, Owner>,
+    /// (days held, identity) of every identity holding one: the heaviest sorts last.
+    load: BTreeSet<(usize, String)>,
+    len: usize,
+}
+
+struct SettledConvo {
+    owner: String,
+    days: HashMap<(Part, i64), Settled>,
+}
+
+#[derive(Default)]
+struct Owner {
+    held: usize,
+    /// Its conversations in the order first settled; one dropped since stays until popped.
+    order: VecDeque<Key>,
+}
+
+impl SettledBook {
+    fn days_of<'a>(&'a self, k: &Key) -> impl Iterator<Item = (&'a (Part, i64), &'a Settled)> + 'a {
+        self.convos.get(k).into_iter().flat_map(|c| c.days.iter())
+    }
+
+    fn count(&mut self, owner: &str, held: usize) {
+        let o = self.owners.entry(owner.to_string()).or_default();
+        self.load.remove(&(o.held, owner.to_string()));
+        self.len = self.len + held - o.held;
+        o.held = held;
+        if held > 0 {
+            self.load.insert((held, owner.to_string()));
+        } else {
+            self.owners.remove(owner);
+        }
+    }
+
+    fn held_by(&self, owner: &str) -> usize {
+        self.owners.get(owner).map_or(0, |o| o.held)
+    }
+
+    /// Drop the first-settled conversation of the heaviest identity; false when empty.
+    fn evict_heaviest(&mut self) -> bool {
+        let Some((_, owner)) = self.load.iter().next_back().cloned() else { return false };
+        while let Some(k) = self.owners.get_mut(&owner).and_then(|o| o.order.pop_front()) {
+            if self.convos.get(&k).is_some_and(|c| c.owner == owner) {
+                let gone = self.convos.remove(&k).map_or(0, |c| c.days.len());
+                let held = self.held_by(&owner).saturating_sub(gone);
+                self.count(&owner, held);
+                return true;
+            }
+        }
+        // No conversation left to drop: the count was stale.
+        self.count(&owner, 0);
+        true
+    }
+
+    fn put(&mut self, k: &Key, part: Part, st: Settled) {
+        let day = st.theirs.d;
+        if let Some(c) = self.convos.get_mut(k) {
+            if let Some(held) = c.days.get_mut(&(part, day)) {
+                *held = st;
+                return;
+            }
+            if c.days.len() >= DM_SETTLED_PER_CONVO
+                && let Some(oldest) = c.days.iter().min_by_key(|(d, s)| (s.at, d.1)).map(|(d, _)| *d)
+            {
+                c.days.remove(&oldest);
+                let owner = c.owner.clone();
+                let held = self.held_by(&owner).saturating_sub(1);
+                self.count(&owner, held);
+            }
+        }
+        while self.len >= DM_SETTLED_MAX {
+            if !self.evict_heaviest() {
+                break;
+            }
+        }
+        let owner = match self.convos.get(k) {
+            Some(c) => c.owner.clone(),
+            None => {
+                let owner = super::resolver::resolve(&k.0);
+                self.convos.insert(k.clone(), SettledConvo { owner: owner.clone(), days: HashMap::new() });
+                let o = self.owners.entry(owner.clone()).or_default();
+                o.order.push_back(k.clone());
+                if o.order.len() > 2 * o.held + 64 {
+                    let convos = &self.convos;
+                    o.order.retain(|k| convos.get(k).is_some_and(|c| c.owner == owner));
+                }
+                owner
+            }
+        };
+        if let Some(c) = self.convos.get_mut(k) {
+            c.days.insert((part, day), st);
+        }
+        let held = self.held_by(&owner) + 1;
+        self.count(&owner, held);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        let mut dropped: HashMap<String, usize> = HashMap::new();
+        self.convos.retain(|_, c| {
+            let before = c.days.len();
+            c.days.retain(|_, st| now.saturating_duration_since(st.at) < DM_SETTLED_TTL);
+            if c.days.len() < before {
+                *dropped.entry(c.owner.clone()).or_default() += before - c.days.len();
+            }
+            !c.days.is_empty()
+        });
+        for (owner, n) in dropped {
+            let held = self.held_by(&owner).saturating_sub(n);
+            self.count(&owner, held);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DmChangeAsks {
+    nonce: u64,
+    budget: HashMap<Key, Vec<Instant>>,
+    answers: HashMap<Key, ParkedAnswer>,
+    asks: HashMap<Key, ParkedAsk>,
+    sent: HashMap<Key, DmSent>,
+    settled: SettledBook,
+    chains: HashMap<Key, Vec<Instant>>,
+    rotation: usize,
+    wanted: VecDeque<String>,
+}
+
+fn key(device: &str, convo: &str) -> Key {
+    (device.to_string(), convo.to_string())
+}
+
+/// The key of `map` to drop when full: the oldest of the identity holding the most.
+fn heaviest_oldest<V>(map: &HashMap<Key, V>, at: impl Fn(&V) -> Instant) -> Option<Key> {
+    let mut per: HashMap<String, usize> = HashMap::new();
+    for (d, _) in map.keys() {
+        *per.entry(super::resolver::resolve(d)).or_default() += 1;
+    }
+    let heaviest = per.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|(id, _)| id)?;
+    map.iter()
+        .filter(|((d, _), _)| super::resolver::resolve(d) == heaviest)
+        .min_by_key(|(k, v)| (at(v), (*k).clone()))
+        .map(|(k, _)| k.clone())
+}
+
+impl DmChangeAsks {
+    pub(crate) fn next_nonce(&mut self) -> u64 {
+        if self.nonce == 0 {
+            let mut seed = [0u8; 8];
+            let _ = getrandom::fill(&mut seed);
+            self.nonce = u64::from_le_bytes(seed) | 1;
+        }
+        self.nonce = self.nonce.wrapping_add(0x9e37_79b9_7f4a_7c15) | 1;
+        self.nonce
+    }
+
+    /// Whether the responder compares `device`'s change digest of `convo` now (and
+    /// counts it). A full map drops expired keys, then the oldest key of the asker
+    /// identity holding the most, so a newcomer is always served.
+    pub(crate) fn allow(&mut self, device: &str, convo: &str, now: Instant) -> bool {
+        let k = key(device, convo);
+        if !self.budget.contains_key(&k) && self.budget.len() >= DM_KEYS_MAX {
+            self.budget.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW));
+            if self.budget.len() >= DM_KEYS_MAX
+                && let Some(gone) = heaviest_oldest(&self.budget, |s| s.last().copied().unwrap_or(now))
+            {
+                self.budget.remove(&gone);
+            }
+        }
+        let stamps = self.budget.entry(k).or_default();
+        stamps.retain(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW);
+        if stamps.len() >= DM_COMPARE_BUDGET {
+            return false;
+        }
+        stamps.push(now);
+        true
+    }
+
+    /// Park `device`'s change part of `convo` until its keys are ready (newest wins).
+    pub(crate) fn park_answer(&mut self, device: &str, convo: &str, answer: ParkedAnswer) {
+        let k = key(device, convo);
+        let now = answer.at;
+        self.answers.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
+        if !self.answers.contains_key(&k)
+            && self.answers.len() >= DM_PARKED_MAX
+            && let Some(gone) = heaviest_oldest(&self.answers, |a| a.at)
+        {
+            self.answers.remove(&gone);
+        }
+        self.answers.insert(k, answer);
+        self.want(convo);
+    }
+
+    /// The parked answers whose conversation is now ready; expired ones are dropped
+    /// (the asker's next catch-up asks again).
+    pub(crate) fn take_ready_answers(&mut self, ready: &mut dyn FnMut(&str) -> bool, now: Instant) -> Vec<(String, String, ParkedAnswer)> {
+        self.answers.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
+        let due: Vec<Key> = self.answers.keys().filter(|(_, c)| ready(c)).cloned().collect();
+        due.into_iter().filter_map(|k| self.answers.remove(&k).map(|a| (k.0, k.1, a))).collect()
+    }
+
+    /// The conversations parked answers and parked asks wait on, expired ones dropped: the
+    /// caller reads which are ready from the store, outside the book.
+    pub(crate) fn parked_convos(&mut self, now: Instant) -> (Vec<String>, Vec<String>) {
+        self.answers.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
+        self.asks.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
+        let list = |keys: &mut dyn Iterator<Item = &Key>| {
+            let mut convos: Vec<String> = keys.map(|(_, c)| c.clone()).collect();
+            convos.sort();
+            convos.dedup();
+            convos
+        };
+        (list(&mut self.answers.keys()), list(&mut self.asks.keys()))
+    }
+
+    /// Park our change-only ask of `convo` to `device` until our keys are ready.
+    pub(crate) fn park_ask(&mut self, device: &str, convo: &str, ask: ParkedAsk) {
+        let k = key(device, convo);
+        let now = ask.at;
+        self.asks.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
+        if !self.asks.contains_key(&k)
+            && self.asks.len() >= DM_PARKED_MAX
+            && let Some(gone) = heaviest_oldest(&self.asks, |a| a.at)
+        {
+            self.asks.remove(&gone);
+        }
+        self.asks.insert(k, ask);
+        self.want(convo);
+    }
+
+    /// The parked change-only asks whose conversation is now ready.
+    pub(crate) fn take_ready_asks(&mut self, ready: &mut dyn FnMut(&str) -> bool, now: Instant) -> Vec<(String, String, ParkedAsk)> {
+        self.asks.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
+        let due: Vec<Key> = self.asks.keys().filter(|(_, c)| ready(c)).cloned().collect();
+        due.into_iter().filter_map(|k| self.asks.remove(&k).map(|a| (k.0, k.1, a))).collect()
+    }
+
+    /// Remember what we sent `device` about `convo`; the newest ask replaces the record.
+    pub(crate) fn record(&mut self, device: &str, convo: &str, sent: DmSent) {
+        let k = key(device, convo);
+        let now = sent.at;
+        if !self.sent.contains_key(&k) && self.sent.len() >= DM_KEYS_MAX {
+            self.sent.retain(|_, r| now.saturating_duration_since(r.at) < DM_SENT_TTL);
+            if self.sent.len() >= DM_KEYS_MAX
+                && let Some(gone) = heaviest_oldest(&self.sent, |r| r.at)
+            {
+                self.sent.remove(&gone);
+            }
+        }
+        self.sent.insert(k, sent);
+    }
+
+    pub(crate) fn record_of(&self, device: &str, convo: &str) -> Option<&DmSent> {
+        self.sent.get(&key(device, convo))
+    }
+
+    /// In a digest we send `device`: a day it settled with us whose TRUE entry (`ours`)
+    /// still equals the one we held then is sent as its own entry, so it sees no
+    /// difference; either copy changing compares the day again.
+    pub(crate) fn apply_settled(&self, device: &str, convo: &str, part: Part, sent: &mut GapDigest, ours: &GapDigest, now: Instant) {
+        for ((p, day), st) in self.settled.days_of(&key(device, convo)) {
+            if *p != part || now.saturating_duration_since(st.at) >= DM_SETTLED_TTL {
+                continue;
+            }
+            if ours.days.iter().find(|e| e.d == *day).map(|e| (e.n, e.h)) != st.ours {
+                continue;
+            }
+            match sent.days.iter().position(|e| e.d == *day) {
+                Some(i) => sent.days[i] = st.theirs,
+                None => sent.days.push(st.theirs),
+            }
+        }
+        sent.days.sort_by_key(|e| e.d);
+    }
+
+    /// `device`'s echo `days` of `part` settle with us: only a day of the digest we SENT
+    /// it for that part, each once (review F1); `ours` = our true entries then.
+    #[allow(clippy::too_many_arguments)]
+    fn settle(&mut self, device: &str, convo: &str, part: Part, days: &[GapDay], sent: Option<&GapDigest>, ours: Option<&GapDigest>, now: Instant) {
+        let Some(sent) = sent else { return };
+        let k = key(device, convo);
+        let mut seen: Vec<i64> = Vec::with_capacity(days.len().min(ECHO_DAYS_MAX));
+        for theirs in days.iter().take(ECHO_DAYS_MAX) {
+            if seen.contains(&theirs.d) || !sent.days.iter().any(|e| e.d == theirs.d) {
+                continue;
+            }
+            seen.push(theirs.d);
+            let mine = ours.and_then(|o| o.days.iter().find(|e| e.d == theirs.d)).map(|e| (e.n, e.h));
+            self.settled.put(&k, part, Settled { theirs: *theirs, ours: mine, at: now });
+        }
+    }
+
+    /// A page from `device` about `convo` landed. Only a page naming our last ask's
+    /// nonce settles or continues anything: a part's whole echo settles its days when the
+    /// page applied nothing here (a gap day also needs nothing inserted, review S2); a
+    /// cut echo parks its cursor. Returns whether a continuation is now pending.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hear(&mut self, device: &str, convo: &str, ask: Option<u64>, gap_seen: Option<&ChangeEcho>, changes_seen: Option<&ChangeEcho>, heard: Heard, now: Instant) -> bool {
+        let k = key(device, convo);
+        let Some(rec) = self.sent.get(&k) else { return false };
+        if ask.is_none() || (ask != Some(rec.nonce) && ask != rec.prev_nonce) || now.saturating_duration_since(rec.at) >= DM_SENT_TTL {
+            return false;
+        }
+        // (part, echoed days, the digest sent, our true entries)
+        #[allow(clippy::type_complexity)]
+        let mut settles: Vec<(Part, Vec<GapDay>, Option<GapDigest>, Option<GapDigest>)> = Vec::new();
+        let rec = self.sent.get_mut(&k).expect("held above");
+        for (part, echo) in [(Part::Gap, gap_seen), (Part::Change, changes_seen)] {
+            // An echo naming more days than any digest spans answers nothing (review F1).
+            let Some(echo) = echo.filter(|e| e.days.len() <= ECHO_DAYS_MAX) else { continue };
+            match part {
+                Part::Gap => rec.echoed.0 = true,
+                Part::Change => rec.echoed.1 = true,
+            }
+            match &echo.more {
+                Some(c) => {
+                    match part {
+                        Part::Gap => rec.gap_after = Some(c.clone()),
+                        Part::Change => rec.changes_after = Some(c.clone()),
+                    }
+                    rec.parked_at.get_or_insert(now);
+                }
+                None => {
+                    let settles_here = heard.applied_nothing && (part == Part::Change || !heard.inserted);
+                    if settles_here {
+                        let (sent, ours) = match part {
+                            Part::Gap => (rec.sent_gap.clone(), rec.our_gap.clone()),
+                            Part::Change => (rec.sent_changes.clone(), rec.our_changes.clone()),
+                        };
+                        settles.push((part, echo.days.clone(), sent, ours));
+                    }
+                }
+            }
+        }
+        let pending = rec.gap_after.is_some() || rec.changes_after.is_some();
+        for (part, days, sent, ours) in settles {
+            self.settle(device, convo, part, &days, sent.as_ref(), ours.as_ref(), now);
+        }
+        pending
+    }
+
+    /// Count one continuation of `device`'s compares of `convo` when its rolling window
+    /// has room (review N8).
+    fn chain_allows(&mut self, device: &str, convo: &str, now: Instant) -> bool {
+        let k = key(device, convo);
+        if !self.chains.contains_key(&k) && self.chains.len() >= DM_KEYS_MAX {
+            self.chains.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < DM_CHAIN_WINDOW));
+            if self.chains.len() >= DM_KEYS_MAX
+                && let Some(gone) = heaviest_oldest(&self.chains, |s| s.last().copied().unwrap_or(now))
+            {
+                self.chains.remove(&gone);
+            }
+        }
+        let stamps = self.chains.entry(k).or_default();
+        stamps.retain(|t| now.saturating_duration_since(*t) < DM_CHAIN_WINDOW);
+        if stamps.len() >= DM_CHAIN_MAX {
+            return false;
+        }
+        stamps.push(now);
+        true
+    }
+
+    /// Whether a change-only ask (a chain's start, review B1) may go now; counted.
+    pub(crate) fn change_only_allowed(&mut self, device: &str, convo: &str, now: Instant) -> bool {
+        self.chain_allows(device, convo, now)
+    }
+
+    /// The continuations due now: a friend conversation as soon as every part it asked
+    /// has echoed, else (and every sibling ask) once [`DM_CONTINUE_AFTER`] passed since
+    /// its first cut page. A chain past [`DM_CHAIN_MAX`] continues no further.
+    pub(crate) fn due_continuations(&mut self, now: Instant) -> Vec<Due> {
+        let mut keys: Vec<Key> = self
+            .sent
+            .iter()
+            .filter(|(_, r)| {
+                let Some(parked) = r.parked_at else { return false };
+                let whole = !r.sibling
+                    && (r.sent_gap.is_none() || r.echoed.0)
+                    && (r.sent_changes.is_none() || r.echoed.1);
+                whole || now.saturating_duration_since(parked) >= DM_CONTINUE_AFTER
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.sort();
+        let mut out: Vec<Due> = Vec::new();
+        for k in keys {
+            let Some(rec) = self.sent.get_mut(&k) else { continue };
+            let (gap_after, changes_after) = (rec.gap_after.take(), rec.changes_after.take());
+            rec.parked_at = None;
+            let (sibling, both) = (rec.sibling, rec.both);
+            let convo = DueConvo {
+                convo: k.1.clone(),
+                gap: gap_after.and_then(|c| rec.sent_gap.clone().map(|g| (g, c))),
+                changes: changes_after.and_then(|c| rec.sent_changes.clone().map(|g| (g, c))),
+                our_gap: rec.our_gap.clone(),
+                our_changes: rec.our_changes.clone(),
+            };
+            if convo.gap.is_none() && convo.changes.is_none() {
+                continue;
+            }
+            if !self.chain_allows(&k.0, &k.1, now) {
+                continue;
+            }
+            match out.iter_mut().find(|d| sibling && d.sibling && d.device == k.0) {
+                Some(d) => d.convos.push(convo),
+                None => out.push(Due { device: k.0.clone(), sibling, both, convos: vec![convo] }),
+            }
+        }
+        out
+    }
+
+    /// The next `n` of `convos` in a rotation that wraps (review S4a): a quiet
+    /// conversation is compared within `convos.len() / n` asks.
+    pub(crate) fn rotate(&mut self, convos: &[String], n: usize) -> Vec<String> {
+        if convos.len() <= n {
+            return convos.to_vec();
+        }
+        let start = self.rotation % convos.len();
+        self.rotation = (start + n) % convos.len();
+        (0..n).map(|i| convos[(start + i) % convos.len()].clone()).collect()
+    }
+
+    /// A conversation whose keys we want fresh soon (the refresher takes it first).
+    pub(crate) fn want(&mut self, convo: &str) {
+        if self.wanted.iter().any(|c| c == convo) {
+            return;
+        }
+        if self.wanted.len() >= WANTED_MAX {
+            self.wanted.pop_front();
+        }
+        self.wanted.push_back(convo.to_string());
+    }
+
+    pub(crate) fn first_wanted(&self) -> Option<String> {
+        self.wanted.front().cloned()
+    }
+
+    pub(crate) fn wanted_done(&mut self, convo: &str) {
+        self.wanted.retain(|c| c != convo);
+    }
+
+    /// Drop what expired (the swarm's periodic tick).
+    pub(crate) fn prune(&mut self, now: Instant) {
+        self.budget.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW));
+        self.answers.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
+        self.asks.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
+        self.sent.retain(|_, r| now.saturating_duration_since(r.at) < DM_SENT_TTL);
+        self.settled.prune(now);
+        self.chains.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < DM_CHAIN_WINDOW));
+    }
+
+    /// Nothing parked, recorded or continuing: the tick has no work.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.answers.is_empty() && self.asks.is_empty() && !self.sent.values().any(|r| r.parked_at.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sizes(&self) -> [usize; 6] {
+        [self.budget.len(), self.answers.len(), self.asks.len(), self.sent.len(), self.settled.len, self.chains.len()]
+    }
+}

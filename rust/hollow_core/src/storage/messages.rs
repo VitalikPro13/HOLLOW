@@ -301,6 +301,8 @@ pub(crate) struct PersonalStickerRow {
 mod fetch_kept;
 pub(crate) use fetch_kept::{KeptFrame, KeptPool};
 mod change_keys;
+mod dm_change_keys;
+pub(crate) use dm_change_keys::{DM_GAP_PAGE_ROWS, DM_UNREACTS_PER_PARTY};
 mod keep_window;
 pub(crate) use keep_window::{window_bound, KEEP_GRACE_MS};
 #[cfg(test)]
@@ -2532,6 +2534,10 @@ impl MessageStore {
         if let Err(e) = change_keys::upgrade_if_empty(conn) {
             crate::hollow_log!("[HOLLOW] channel change keys wait for the startup window: {e}");
         }
+        dm_change_keys::create(conn)?;
+        if let Err(e) = dm_change_keys::upgrade_if_empty(conn) {
+            crate::hollow_log!("[HOLLOW] DM change keys wait for the startup window: {e}");
+        }
 
         Ok(())
     }
@@ -2669,6 +2675,9 @@ impl MessageStore {
         }
         if let Err(e) = change_keys::upgrade(&conn, crate::node::frame_auth::now_ms()) {
             crate::hollow_log!("[HOLLOW] channel change keys wait for the next start: {e}");
+        }
+        if let Err(e) = dm_change_keys::upgrade(&conn) {
+            crate::hollow_log!("[HOLLOW] DM change keys wait for the next start: {e}");
         }
 
         let auto_vac: i32 = conn
@@ -2916,6 +2925,9 @@ impl MessageStore {
         extras: &crate::node::crypto_handler::SignedExtras<'_>,
     ) -> Result<bool, String> {
         let Some(message_id) = extras.mid else { return Ok(false) };
+        if !is_row_message_id(Some(message_id)) {
+            return Ok(false);
+        }
         // id, text, signature, public key
         type HeldRow = (i64, String, Option<String>, Option<String>);
         let existing: Option<HeldRow> = self
@@ -2950,23 +2962,32 @@ impl MessageStore {
             let _ = undo();
             return Err(format!("Failed to keep the reconciled DM's words: {e}"));
         }
-        if let Err(e) = self.conn.execute(
+        let updated = self.conn.execute(
             "UPDATE messages
              SET message_id = ?1, text = ?2, edited_at = ?3,
                  signature = COALESCE(?4, signature),
                  public_key = COALESCE(?5, public_key),
                  reply_to_mid = ?6, file_id = ?7, order_us = ?8, album_id = ?9,
                  updated_at = ?10, blob_pin = ?12, signed_ext = ?13
-             WHERE id = ?11",
+             WHERE id = ?11 AND NOT EXISTS (SELECT 1 FROM channel_messages WHERE message_id = ?1)",
             params![
                 message_id, new_text, edited_at, signature, public_key,
                 extras.reply_to, extras.file_id, order_us, extras.album,
                 signed_at, row_id,
                 RowV4::of(extras).blob_pin, signed_ext_json(RowV4::of(extras).ext),
             ],
-        ) {
-            let _ = undo();
-            return Err(format!("Failed to reconcile DM row: {e}"));
+        );
+        match updated {
+            Err(e) => {
+                let _ = undo();
+                return Err(format!("Failed to reconcile DM row: {e}"));
+            }
+            // A channel post holds the id (HOL-SEC-252): the row keeps no edit of it.
+            Ok(0) => {
+                let _ = undo();
+                return Ok(false);
+            }
+            Ok(_) => {}
         }
         let _ = self.conn.execute_batch("RELEASE reconcile_dm");
         Ok(true)
@@ -3039,6 +3060,12 @@ impl MessageStore {
         album_id: Option<&str>,
         v4: RowV4<'_>,
     ) -> Result<i64, String> {
+        // A present id must be shaped as a signed one (HOL-SEC-253: an empty id made every
+        // later empty-id DM a duplicate), and never one a channel post holds (HOL-SEC-252:
+        // the reaction tables are keyed by id alone). Refused = stored nothing, as a duplicate.
+        if message_id.is_some_and(|m| !crate::node::crypto_handler::is_signed_id_shape(m)) {
+            return Ok(0);
+        }
         let order_us = stored_stamp(order_us, timestamp, signature);
         // Every persisted stamp advances the Lamport send clock, so our NEXT send stamps
         // after everything we have seen and clock skew can no longer sort a reply above
@@ -3046,7 +3073,9 @@ impl MessageStore {
         crate::chat_clock::observe(order_us.unwrap_or(0).max(timestamp.saturating_mul(1000)));
         let rows = self.conn
             .execute(
-                "INSERT OR IGNORE INTO messages (peer_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, blob_pin, signed_ext) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                "INSERT OR IGNORE INTO messages (peer_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, blob_pin, signed_ext)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+                 WHERE NOT EXISTS (SELECT 1 FROM channel_messages WHERE message_id = ?7)",
                 params![peer_id, text, is_mine as i32, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, v4.blob_pin, signed_ext_json(v4.ext)],
             )
             .map_err(|e| format!("Failed to insert message: {e}"))?;
@@ -3110,7 +3139,11 @@ impl MessageStore {
         signature: Option<&str>,
         public_key: Option<&str>,
         sealed_at: Option<i64>,
+        limit: StampLimit,
     ) -> Result<bool, String> {
+        if sealed_at.is_some_and(|at| !limit.allows(at)) {
+            return Ok(false);
+        }
         self.update_link_preview_and_sig_in(
             "messages", message_id, link_preview_json, signature, public_key, sealed_at,
         )
@@ -3722,7 +3755,7 @@ impl MessageStore {
         self.gap_digest(
             "SELECT message_id, timestamp FROM messages
              WHERE peer_id = ?1 AND timestamp >= ?2 AND timestamp < ?3
-               AND message_id IS NOT NULL",
+               AND message_id IS NOT NULL AND message_id <> ''",
             &[&peer_id, &from, &until],
             from,
             until,
@@ -7625,12 +7658,14 @@ impl MessageStore {
 
     /// Edit a DM message by message_id. Preserves old text in message_edits table.
     /// Returns true if the message was found and updated.
-    pub fn set_dm_message_edited_at(&self, message_id: &str, edited_at: i64) -> Result<(), String> {
+    pub fn set_dm_message_edited_at(&self, message_id: &str, edited_at: i64, limit: StampLimit) -> Result<bool, String> {
+        if !limit.allows(edited_at) {
+            return Ok(false);
+        }
         self.conn.execute(
             "UPDATE messages SET edited_at = ?1 WHERE message_id = ?2 AND edited_at IS NULL",
             params![edited_at, message_id],
-        ).map_err(|e| format!("set_dm_message_edited_at: {e}"))?;
-        Ok(())
+        ).map(|n| n > 0).map_err(|e| format!("set_dm_message_edited_at: {e}"))
     }
 
     pub fn edit_dm_message(
@@ -11801,7 +11836,7 @@ mod tests {
         store.insert("peer", "see https://a", false, 1_000, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let card = |title: &str| format!(r#"{{"url":"https://a","title":"{title}"}}"#);
         let title = || store.get_dm_message_sig_row("m1").unwrap().link_preview.map(|c| c.title);
-        let set = |t: &str, at: Option<i64>| store.update_link_preview_and_sig("m1", Some(&card(t)), None, None, at).unwrap();
+        let set = |t: &str, at: Option<i64>| store.update_link_preview_and_sig("m1", Some(&card(t)), None, None, at, StampLimit::stored_now()).unwrap();
 
         assert!(set("A", Some(2_000)));
         assert!(set("B", Some(3_000)));
@@ -13892,7 +13927,8 @@ mod w2c_review_cases {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let store = file_store(tmp.path(), "messages.db");
         post(&store, "alice", 1_000, "channel post", "shared");
-        store.insert("friend", "a dm", false, 1_000, None, None, Some("shared"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        // A DM sharing the id from before 0.15: the insert refuses one now (HOL-SEC-252).
+        store.conn.execute("INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id) VALUES ('friend', 'a dm', 0, 1000, 'shared')", []).unwrap();
         store
             .conn
             .execute_batch(

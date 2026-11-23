@@ -999,7 +999,7 @@ fn the_refresher_runs_off_the_event_loop() {
         }
     }
     let swarm = &lib[1].1;
-    assert!(swarm.contains("super::sync_handler::refresh_change_keys_step(&mut channel_asks, &change_key_busy, &db_path, &db_passphrase);"), "the swarm never runs the background step");
+    assert!(swarm.contains("super::sync_handler::refresh_change_keys_step(&mut channel_asks, &change_key_busy, &db_path, &db_passphrase, &local_peer_str);"), "the swarm never runs the background step");
 }
 
 /// The check record is the archive's alone: no responder, ask or hole path reads it.
@@ -1030,8 +1030,10 @@ fn no_responder_path_reads_the_check() {
 fn every_change_intake_names_its_limit() {
     let swarm = source(include_str!("swarm.rs"));
     let body = swarm.split("#[cfg(test)]\nmod ").next().unwrap();
-    // Only the two DM sync batches (friend and sibling) judge by the stored limit.
-    assert_eq!(body.matches("StampLimit::stored").count(), 2, "a live swarm arm judges a change by the stored limit");
+    // No swarm arm judges by the stored limit: the two DM sync batches moved to
+    // `dm_sync.rs` (HOL-SEC-247), which judges every synced item by it.
+    assert_eq!(body.matches("StampLimit::stored").count(), 0, "a live swarm arm judges a change by the stored limit");
+    assert!(include_str!("dm_sync.rs").contains("let limit = StampLimit::stored_now();"), "the DM sync landing lost its stored limit");
     assert_eq!(body.matches("StampLimit::live(frame_ts_ms)").count(), 16, "a live change arm lost (or gained) its frame limit: update this count with the arm");
     let ops = source(include_str!("message_ops.rs"));
     assert!(ops.contains("Some(sealed_at), StampLimit::live(sealed_at),"), "the live card lost its frame limit");
