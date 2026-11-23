@@ -282,6 +282,15 @@ pub(crate) struct CallPresence {
     pub started_ms: i64,
 }
 
+/// A copy of an MLS group as its holder states it, the fields of an `MlsEpochProbe`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct EpochView {
+    pub epoch: u64,
+    pub epoch_auth: String,
+    #[serde(default)]
+    pub standing: bool,
+}
+
 /// One row of the personal emote set as shared between SIBLINGS. An empty
 /// `hash` is a tombstone: the name was removed at `added_at`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1838,6 +1847,8 @@ pub(crate) struct DebugSnapshotReply {
     pub mls_leaf_tallies: std::collections::HashMap<String, Vec<(String, bool, Vec<u64>)>>,
     /// group key -> the devices whose leaf does not declare the tally.
     pub mls_undeclared: std::collections::HashMap<String, Vec<String>>,
+    /// group key -> hex of the epoch's SFrame base key (`export_secret("sframe")`).
+    pub mls_sframe: std::collections::HashMap<String, String>,
     /// peer DEVICE id -> Olm session status: "none" | "unconfirmed" | "confirmed".
     pub olm_sessions: std::collections::HashMap<String, String>,
     /// peer DEVICE id -> the id of the Olm session we encrypt with; both sides of a
@@ -1847,6 +1858,8 @@ pub(crate) struct DebugSnapshotReply {
     /// own view leads this one, so "the node has noticed a peer leave" has a signal
     /// to poll instead of a sleep.
     pub room_peers: Vec<String>,
+    /// room -> the DEVICE ids the loop believes are in it.
+    pub rooms: std::collections::HashMap<String, Vec<String>>,
     /// Every envelope this node aimed at a device over the Olm lane, oldest first, as
     /// (device, envelope JSON), whether or not a session let it go out.
     pub carried: Vec<(String, String)>,
@@ -2332,6 +2345,10 @@ pub(crate) enum HavenMessage {
         server_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         channel_id: Option<String>,
+        /// The requester's own copy of the group, which a holder judges a repair of its
+        /// leaf against (HOL-SEC-209). Absent from 0.14 requesters, which 0.14 ignores.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<EpochView>,
     },
 
     /// Plaintext epoch probe: "my MLS group for this key sits at `epoch`, am I
@@ -6659,7 +6676,7 @@ mod standing_wire_tests {
             let carried = MessageEnvelope::Carried { msg: Box::new(msg.clone()), at_ms: 0 };
             assert!(carried.live_only(), "and so is its carried envelope");
         }
-        let request = HavenMessage::MlsKeyPackageRequest { server_id: "s".into(), channel_id: None };
+        let request = HavenMessage::MlsKeyPackageRequest { server_id: "s".into(), channel_id: None, view: None };
         assert_eq!(request.lane(), Lane::Relay, "a request carries no package");
     }
 }

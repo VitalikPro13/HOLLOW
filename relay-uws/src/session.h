@@ -466,6 +466,10 @@ struct Session {
     std::chrono::steady_clock::time_point grace_until{};
     // Back from a snapshot: door standing is gone, so its resume answers reprove:true.
     bool restored = false;
+    // The presence version the snapshot carried (its socket's before the restart, 0 from a
+    // relay before 0.15), read only to judge an old app's resume (old_clients.h) and
+    // written back while no join of this process fixed `presence_v`.
+    uint8_t restored_pv = 0;
     // Stream frames received since the relay last told the device its count, and when
     // that count is due at the latest. Live only, never snapshotted.
     uint32_t unacked_in = 0;

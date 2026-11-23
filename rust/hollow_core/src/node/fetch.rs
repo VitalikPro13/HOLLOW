@@ -128,9 +128,8 @@ pub(crate) async fn run_fetch(
 
     let (mut write, mut read) = ws_stream.split();
 
-    let join_msg = serde_json::json!({"type": "join", "room": room});
     write
-        .send(Message::Text(join_msg.to_string().into()))
+        .send(Message::Text(ws_client::plain_join_text(&room).into()))
         .await
         .map_err(|e| format!("Failed to join room: {e}"))?;
 

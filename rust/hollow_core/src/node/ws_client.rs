@@ -1604,7 +1604,7 @@ impl Client {
             .get(room)
             .and_then(|d| self.proof_door().and_then(|session| door_proof(session, room, &d.0)));
         let have = self.rooms.audit.asks_short(room).then_some(true);
-        let mut join = ClientMsg::Join { room: room.to_string(), inbox_roster, door_proof, pv: Some(2), have };
+        let mut join = ClientMsg::Join { room: room.to_string(), inbox_roster, door_proof, pv: Some(PRESENCE_V), have };
         let text = serde_json::to_string(&join).ok()?;
         // A replay's echo is the same join whether or not its answer arrived in between.
         if let ClientMsg::Join { have, .. } = &mut join {
@@ -3242,6 +3242,16 @@ async fn sign_in(
     }
 }
 
+/// What every join says of how presence reaches us: in batches. The relay also reads it as
+/// the mark of an app since 0.14 and refuses a join without it (relay `old_clients.h`).
+pub(crate) const PRESENCE_V: u8 = 2;
+
+/// The join the push fetch and the forwarder send, outside the node's own loop.
+pub(crate) fn plain_join_text(room: &str) -> String {
+    let join = ClientMsg::Join { room: room.to_string(), inbox_roster: None, door_proof: None, pv: Some(PRESENCE_V), have: None };
+    serde_json::to_string(&join).unwrap_or_default()
+}
+
 /// A signed-in socket for the push fetch and the forwarder: today's v2 frame, never a
 /// session, whatever the relay offers.
 pub(crate) async fn connect_and_auth(
@@ -3835,7 +3845,8 @@ mod tests {
         assert_eq!(LicenseRefusal::from_code("account_denied"), None, "a denial is no license refusal");
     }
 
-    /// g13: the audit asks for a digest, and old asks are gone from the wire.
+    /// g13: the audit asks for a digest, and old asks are gone from the wire. A 0.13.0
+    /// relay answers a digest only when asked, and self-hosted relays update late.
     #[test]
     fn an_audit_asks_for_the_digest() {
         let Frame::Text(t) = command_frame(&WsCommand::DiscoverPeers { room_code: "r".into() }).unwrap() else { panic!() };
@@ -4000,6 +4011,38 @@ mod tests {
         let (sum, count) = super::super::presence_audit::digest([x.clone()].iter());
         feed(&tx, &mut rooms, false, &format!(r#"{{"type":"members","room":"gone","digest":{sum},"count":{count}}}"#));
         assert!(rooms.rejoin_full.is_empty(), "a room we do not hold is never joined again");
+    }
+
+    /// a15-relay: a 0.15 relay refuses a join without `pv:2` as an app before 0.14, so every
+    /// join this crate sends outside `render_join` goes through `plain_join_text`.
+    #[test]
+    fn every_relay_join_says_pv2() {
+        let plain: serde_json::Value = serde_json::from_str(&plain_join_text("fwd:x")).unwrap();
+        assert_eq!(plain, serde_json::json!({ "type": "join", "room": "fwd:x", "pv": 2 }));
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src];
+        let mut found = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                if p.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
+                let live = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default();
+                let joins = ["\"type\": \"join\"", "\"type\":\"join\"", "ClientMsg::Join { room"];
+                let n: usize = joins.iter().map(|j| live.matches(j).count()).sum();
+                let allowed = if p.ends_with("node/ws_client.rs") { 2 } else { 0 };
+                if n != allowed {
+                    found.push(format!("{}: {n} join(s) built, {allowed} allowed", p.display()));
+                }
+            }
+        }
+        assert!(found.is_empty(), "a join built outside render_join/plain_join_text: {found:?}");
     }
 
     #[tokio::test]

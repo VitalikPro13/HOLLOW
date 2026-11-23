@@ -623,6 +623,16 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
         return false;
     }
 
+    // An app before 0.12.1 logs in full without a session (old_clients.h). It is told at
+    // the login, where its retries back off; past the login they would start over. Its
+    // device is marked, so the push fetch socket of a 0.12.0 phone is turned away too.
+    if (old_clients::login_is_old(state.limits.old_clients_admit, !guest && !fetch, frame->version == 3, peer_id,
+                                  config.forwarder_peer_id)) {
+        state.old_clients.mark(breaker_hash(state, 'o', peer_id), socket_share(state, data));
+        close_once(ws, 1008, "client_outdated", R"({"type":"auth_failed","error":"client_outdated"})");
+        return false;
+    }
+
     // The three license outcomes below are distinguishable to the caller, which
     // makes this a validity oracle for a license key. That is an ACCEPTED,
     // DOCUMENTED tradeoff, not an oversight: the client shows a different,
@@ -722,6 +732,10 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
             resume_failed = "unknown";
         } else if (!it->second.ring.can_resume_from(frame->in_h)) {
             resume_failed = "bad_h";
+        } else if (old_clients::resume_is_old(state.limits.old_clients_admit, it->second.restored,
+                                              it->second.restored_pv)) {
+            // Said as a lost session: the app logs in afresh and its joins are judged.
+            resume_failed = "unknown";
         } else {
             resume_session(state, ws, data, it->second, frame->in_h, challenge);
             return true;
@@ -3376,6 +3390,29 @@ static void handle_roster_check(SSLWebSocket* ws, PerSocketData* data, const jso
     send_stream(ws, std::string_view(text), false, Meta::answer());
 }
 
+// A join of an app before 0.14 (old_clients.h) closes its socket 1008, which ends a
+// session: a full socket's after a hint its app waits out, a fetch socket's at once. True
+// when the socket closed; past that its user data is gone.
+static bool refuses_old_client(SSLWebSocket* ws, PerSocketData* data, RelayState& state, const std::string& room,
+                               bool pv2) {
+    if (state.limits.old_clients_admit) return false;
+    const bool any_marked = state.old_clients.size() != 0;
+    if (pv2) {
+        if (any_marked && !data->is_guest) state.old_clients.clear(breaker_hash(state, 'o', data->peer_id));
+        return false;
+    }
+    const uint64_t device = breaker_hash(state, 'o', data->peer_id);
+    const old_clients::Join join{data->is_fetch, data->is_guest, pv2, room, data->peer_id};
+    if (!old_clients::join_is_old(false, join, any_marked && state.old_clients.marked(device))) return false;
+    if (data->is_fetch) {
+        close_once(ws, 1008, "client_outdated");
+        return true;
+    }
+    state.old_clients.mark(device, socket_share(state, data));
+    close_once(ws, 1008, "client_outdated", old_clients::HINT);
+    return true;
+}
+
 // Session control (section 9.4 to 9.7). Returns true when `type` was one; the socket
 // may be closed afterwards.
 static bool handle_session_control(SSLWebSocket* ws, PerSocketData* data, const json& j, const std::string& type,
@@ -3396,8 +3433,10 @@ static void handle_text_message(SSLWebSocket* ws, PerSocketData* data,
         // Wrong types read as absent: a full answer and per-change frames.
         auto pv = j.find("pv");
         auto have = j.find("have");
-        handle_join(ws, data, j.value("room", ""), state, inbox_roster, json_text(j, "door_proof"),
-                    pv != j.end() && pv->is_number_unsigned() && pv->get<uint64_t>() == 2 ? 2 : 0,
+        const bool pv2 = pv != j.end() && pv->is_number_unsigned() && pv->get<uint64_t>() == 2;
+        const std::string room = j.value("room", "");
+        if (refuses_old_client(ws, data, state, room, pv2)) return;
+        handle_join(ws, data, room, state, inbox_roster, json_text(j, "door_proof"), pv2 ? 2 : 0,
                     have != j.end() && have->is_boolean() && have->get<bool>());
     } else if (type == "leave") {
         // Only this socket's own slot: a fetch socket's leave must not unjoin the

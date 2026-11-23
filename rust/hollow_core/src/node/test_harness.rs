@@ -1535,7 +1535,7 @@ impl MockRelay {
                 .label() == kind
         });
         for m in go {
-            inner.deliver_direct(&m.room, &m.from, target, m.data, m.direct);
+            inner.deliver_admitted_direct(&m.room, &m.from, target, m.data, m.direct);
         }
         inner.held_directs.insert(key, stay);
     }
@@ -1556,7 +1556,7 @@ impl MockRelay {
         let mut inner = self.inner.lock().unwrap();
         let held = inner.held_directs.remove(&(from.to_string(), target.to_string())).unwrap_or_default();
         for m in held {
-            inner.deliver_direct(&m.room, &m.from, target, m.data, m.direct);
+            inner.deliver_admitted_direct(&m.room, &m.from, target, m.data, m.direct);
         }
     }
 
@@ -2633,6 +2633,22 @@ impl RelayInner {
                 return 0;
             }
         }
+        // As the relay (`handle_binary_direct_msg`), judged as the frame arrives: a room
+        // nobody holds keeps a direct only for a target with no socket at all, a held room
+        // only from a sender in it.
+        if self.room_slots(room).is_empty() {
+            if self.conns.get(target).is_some_and(|c| c.online) {
+                return 0;
+            }
+        } else if !self.peer_in_room(room, from) {
+            return 0;
+        }
+        self.deliver_admitted_direct(room, from, target, data, direct)
+    }
+
+    /// [`Self::deliver_direct`] for a frame the relay already took in: one a test held
+    /// at the relay is released past a sender that has left since.
+    fn deliver_admitted_direct(&mut self, room: &str, from: &str, target: &str, data: Vec<u8>, direct: bool) -> u64 {
         if let Some(held) = self.held_directs.get_mut(&(from.to_string(), target.to_string())) {
             held.push(BufferedMsg { room: room.to_string(), from: from.to_string(), data, direct });
             return 0;
@@ -3959,6 +3975,11 @@ impl TestNode {
             .unwrap_or(true)
     }
 
+    /// Whether the loop counts `device` in `room`; `false` when it did not answer.
+    pub(crate) async fn sees_in_room(&self, room: &str, device: &str) -> bool {
+        self.debug_snapshot().await.is_some_and(|s| s.rooms.get(room).is_some_and(|peers| peers.iter().any(|p| p == device)))
+    }
+
     /// The live pending join for `server_id` as (`opened_at`, parked); `None` when there
     /// is none or the loop did not reply, so it never reads as "not parked".
     pub(crate) async fn pending_ask(&self, server_id: &str) -> Option<(i64, bool)> {
@@ -4003,6 +4024,11 @@ impl TestNode {
     pub(crate) async fn mls_epoch_state(&self, group_key: &str) -> Option<(u64, String)> {
         let snap = self.debug_snapshot().await?;
         Some((*snap.mls_epoch.get(group_key)?, snap.mls_epoch_auth.get(group_key)?.clone()))
+    }
+
+    /// The epoch's SFrame base key for `group_key`, hex: what voice in its channels keys from.
+    pub(crate) async fn mls_sframe_key(&self, group_key: &str) -> Option<String> {
+        self.debug_snapshot().await?.mls_sframe.get(group_key).cloned()
     }
 
     /// Olm session status with a peer DEVICE id: "none" | "unconfirmed" |
@@ -25516,7 +25542,7 @@ async fn three_member_live_join_lands_at_minimal_epoch() {
     // same device, so both ride one commit. That commit can still reach J before the
     // Welcome, and asking for a leaf on seeing it is what turned one repair into a
     // treadmill, so J holds the eviction for a short grace instead.
-    let request = serde_json::to_vec(&super::types::HavenMessage::MlsKeyPackageRequest {
+    let request = serde_json::to_vec(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     })
@@ -28212,6 +28238,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // (six spawn staggers, three advert windows) (26.55 s; scan 1275.7 s).
     // 2026-11-20: e15-sec242's three harness tests share one trio helper: one spawn
     // stagger and one advert window (2.2 s); e15-sec241 adds none (scan 1277.9 s).
+    // 2026-11-20: a15-ar41's setup added two spawn staggers (3.0 s; scan 1252.2 s).
+    // 2026-11-20: a15-kick's sibling-announced join test added one spawn stagger (1.5 s;
+    // merged with a15-ar41, scan about 1253.7 s).
     // 2026-11-20: fix152's ask-back tests added three absences, the end of a round of
     // asks, no ask after it, and no ask back to a stranger (4.5 s; scan 1282.4 s).
     // 2026-11-21: int5's ask back beside a paged catch-up: one spawn stagger and the
@@ -28220,7 +28249,10 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // another relay and a home an owner's second start never names again (4.5 s; scan 1291.1 s).
     // 2026-11-22: e15-t9t4 adds one absence, no check stamped after an old app's page
     // landed (0.3 s; scan 1291.4 s).
-    const BUDGET_MS: u64 = 1_291_400;
+    // 2026-11-22: main 0.14.2 merged into epic/0.15: base 1_249_200 + epic 4_600 + main 9_000.
+    // 2026-11-23: epic/0.15 (c121c1ab) merged into epic/0.15-history: base 1_258_200 + A's
+    // epic 4_600 + B's 33_200 (e15 blocks 26.5 s, e15-sec242 2.2 s, int5 4.2 s, e15-t9t4 0.3 s).
+    const BUDGET_MS: u64 = 1_296_000;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -31474,7 +31506,7 @@ async fn authz_a_member_cannot_evict_a_member_with_its_old_key_package() {
 
     // An honest repair: the owner asks V for a KeyPackage and re-seats V with it.
     relay.set_recording(&v.device_id, true);
-    relay.inject_direct(&server_id, &o.device_id, &v.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&server_id, &o.device_id, &v.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     }));
@@ -31655,7 +31687,7 @@ async fn authz_a_welcome_never_replaces_a_group_unasked() {
     let epoch = v.mls_epoch(&server_id).await.unwrap();
     let members = v.mls_members_checked(&server_id).await.unwrap();
     relay.set_recording(&v.device_id, true);
-    let request = frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    let request = frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     });
@@ -31881,7 +31913,7 @@ async fn authz_key_package_requests_need_a_member_who_may_repair() {
     let (o, v, _c, server_id) = setup_epoch_race_trio(&relay, 159, 161, 162).await;
     let stranger = spawn_node_on(&relay, 163, 164).await;
     relay.set_recording(&v.device_id, true);
-    let request = frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    let request = frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     });
@@ -32069,7 +32101,7 @@ async fn authz_a_welcome_asks_only_a_member_to_sync() {
     // The owner repairs V's leaf; the relay keeps the owner's Welcome and re-seals it.
     relay.set_recording(&o.device_id, true);
     relay.hold_direct(&o.device_id, &v.device_id);
-    relay.inject_direct(&server_id, &o.device_id, &v.device_id, frame(&HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&server_id, &o.device_id, &v.device_id, frame(&HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     }));
@@ -34758,12 +34790,17 @@ async fn olm_a_sender_back_on_an_older_copy_of_its_session_is_re_keyed() {
     }
 
     let backup = backup.expect("backup");
+    // A writes before it reads anything of B's: a frame from B would ratchet the restored
+    // copy past the spent keys. The relay keeps them until B has judged A's write.
+    relay.hold_direct(&b_dev, &a_dev);
     let a = restart_node_with(&relay, a, a_tag, a_tag, |db_path, pass| {
         crate::storage::MessageStore::open(db_path, pass)
             .expect("open A's store")
             .restore_olm_session_for_test(&b_dev, &backup);
     })
     .await;
+    // The relay drops a direct from a sender not yet back in the DM room.
+    assert!(wait_until(10, async || a.sees_peer(&b_dev).await).await, "precondition: A is back in a room with B");
     send_dm_burst(&a, &b, "after-restore", 1).await;
 
     let mut events = Vec::new();
@@ -34772,6 +34809,7 @@ async fn olm_a_sender_back_on_an_older_copy_of_its_session_is_re_keyed() {
         !stale_session_errors(&events).is_empty()
     })
     .await;
+    relay.release_held(&b_dev, &a_dev);
     assert!(re_keyed, "a sender writing on spent keys under a new seal must be re-keyed");
     // Either session may win: past the keys it already spent, the copy reads again.
     let healed = wait_until(20, async || {
@@ -43500,6 +43538,29 @@ async fn a_resumed_ring_past_the_bucket_is_asked_for_again() {
     assert!(left == 0, "{left} of {POSTS} posts never reached J ({dropped} frames of O's dropped by J's rate limit)");
 }
 
+/// DM catch-up asks `a` and `b` carried to each other so far: (a to b, b to a).
+async fn dm_asks_between(a: &TestNode, b: &TestNode) -> (usize, usize) {
+    (sync_asks_to(a, &b.device_id).await.0, sync_asks_to(b, &a.device_id).await.0)
+}
+
+/// Wait until no DM catch-up ask between a friend pair is on its way: neither asked
+/// anything new over a round in which both handed the relay all they sent and handled
+/// all it delivered. A fresh pair is still trading asks and #152's ask-backs when
+/// `session_friend_pair` returns.
+async fn settle_dm_asks(relay: &MockRelay, a: &mut TestNode, b: &mut TestNode) {
+    for round in 0..10 {
+        let before = dm_asks_between(a, b).await;
+        drain_and_settle(relay, a, &format!("dm-asks-{round}")).await;
+        drain_and_settle(relay, b, &format!("dm-asks-{round}")).await;
+        flush_frames(relay, b).await;
+        flush_frames(relay, a).await;
+        if dm_asks_between(a, b).await == before {
+            return;
+        }
+    }
+    panic!("the pair kept asking each other for DMs: {:?}", dm_asks_between(a, b).await);
+}
+
 /// A peer that floods past the bucket keeps being limited, and costs one repair, asked
 /// only once its bucket is full again: never one per dropped frame, never mid-flood.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -43509,7 +43570,9 @@ async fn a_flood_past_the_bucket_costs_one_repair_after_it_stops() {
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
-    let (a, mut b) = session_friend_pair(&relay, 234, 236).await;
+    let (mut a, mut b) = session_friend_pair(&relay, 234, 236).await;
+    // Every ask B sends A from here on is a repair, not an answer to A's setup asks.
+    settle_dm_asks(&relay, &mut a, &mut b).await;
     let (a_dev, a_master, b_dev) = (a.device_id.clone(), a.master_id.clone(), b.device_id.clone());
     let room = super::types::dm_room_code(&a_master, &b.master_id);
     // A frame that costs a token and then dies at the lane rule: a plaintext copy of
@@ -45091,7 +45154,7 @@ async fn an_owner_device_evicted_by_a_repair_asks_its_sibling_again() {
     // The owner's lower device asks the other for a KeyPackage and repairs its leaf; the
     // Welcome half of the repair never arrives.
     let pump = HeldKindPump::start(&relay, &low_dev, &high_dev, "mls_welcome");
-    relay.inject_direct(&server_id, &low_dev, &high_dev, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&server_id, &low_dev, &high_dev, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     }));
@@ -57542,7 +57605,7 @@ async fn g13w2f_a_ground_id_is_neither_catch_up_responder_nor_repairer() {
     assert_eq!(g13w3_sent(&relay, &m.device_id, &xn.device_id, "mls_epoch_probe"), 0, "the member probed the ground id");
     assert_eq!(g13w3_sent(&relay, &xn.device_id, &m.device_id, "mls_commit_catchup"), 0, "the ground id served the catch-up");
 
-    relay.inject_direct(&sid, &xn.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&sid, &xn.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: sid.clone(),
         channel_id: None,
     }));
@@ -57868,7 +57931,7 @@ async fn g13w2f_review_a_ground_id_that_welcomes_on_receipt_never_seats_a_joiner
     relay.hold_direct(&ids[3], &ids[1]);
     relay.start_wiretap();
     join_and_wait(&mut nodes[3], &sid).await;
-    relay.inject_direct(&sid, &ids[2], &ids[3], frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&sid, &ids[2], &ids[3], frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: sid.clone(),
         channel_id: None,
     }));
@@ -58076,7 +58139,7 @@ async fn g13w2f_review_fake_epoch_hints_never_move_our_responder() {
     }
     assert!(g13w3_required_probes(&relay, &m.device_id, &a.device_id) >= 3, "the member kept probing the admin");
     assert_eq!(g13w3_required_probes(&relay, &m.device_id, &xn.device_id), 0, "the member's responder moved to the ground id");
-    relay.inject_direct(&sid, &xn.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&sid, &xn.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: sid.clone(),
         channel_id: None,
     }));
@@ -58126,40 +58189,43 @@ async fn g13w2f_review_a_parked_joiners_key_package_reaches_only_its_walk() {
     drop(nodes);
 }
 
-/// Mixed server, owner away: two 0.12.2 admins neither ack nor commit a joiner's
-/// KeyPackage, and the walk still seats it within two walk steps (plus the batch ticks
-/// that judge them) through the old rule's committer, never after a bootstrap re-ask.
+/// Mixed server, owner away: two admins whose leaves predate the tally rank first by
+/// standing beside a member whose leaf declares the tally. Every online bound leaf stands, so
+/// the first admin the walk asks seats the joiner itself, and the walk never reaches the
+/// member that seated it in 0.14. A harness node with an old leaf hears a carried
+/// KeyPackage; a real 0.12.2 client hears none, and the 0.15 relay refuses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn g13w2f_review_a_mixed_server_seats_a_joiner_past_two_old_admins_within_two_walk_steps() {
+async fn g13w2f_review_a_mixed_server_seats_a_joiner_at_the_first_admin_whose_leaf_predates_the_tally() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
     let mut knobs = G13w3Knobs::default();
-    // The 0.13 member holds the lowest id: the old rule's committer, last in the walk.
+    // The declaring member holds the lowest id: the old rule's committer, last in the walk.
     let b = g13w3_ground(110..=170, &[179, 180, 181, 182]);
     let (mut nodes, sid) =
         g13w3_server(&relay, &mut knobs, &[179, 180, 181, b, 182], "Mixed Walk", 4, &[1, 2], &[(1, "admin"), (2, "admin")]).await;
     let ids: Vec<String> = nodes.iter().map(|n| n.device_id.clone()).collect();
     g13w3_owner_away(&relay, &nodes[0], &[&nodes[1], &nodes[2], &nodes[3]]).await;
+    let mut old = vec![ids[1].clone(), ids[2].clone()];
+    old.sort();
+    assert_eq!(t16_sorted_undeclared(&nodes[3], &sid).await, old, "precondition: only the admins' leaves predate the tally");
     relay.start_wiretap();
     nodes[4].cmd_tx.send(join_cmd(&sid)).await.unwrap();
     assert!(expect_joined(&mut nodes[4], &sid, 20).await, "the joiner joins");
-    // Two silent targets cost a WALK_STEP each, judged on 2 s batch ticks, then one
-    // commit tick: about 18 s at worst, which a fixed 20 s missed by 46 ms under a full
-    // suite. Any bound below MLS_BOOTSTRAP_TIMEOUT (60 s) still catches a walk that waits
-    // out a re-ask.
-    let bound = super::standing::WALK_STEP * 2 + std::time::Duration::from_secs(13);
     let start = std::time::Instant::now();
     let seated = wait_until(30, async || nodes[3].mls_members(&sid).await.contains(&ids[4])).await;
     let took = start.elapsed();
+    let bound = super::standing::WALK_STEP * 2;
     assert!(seated && took < bound, "seated in {took:?}, bound {bound:?}");
-    // The bound alone cannot tell two steps from three under load: one KeyPackage per
-    // target is what proves the walk took two silent steps and no retry.
-    for target in [&ids[1], &ids[2], &ids[3]] {
-        assert_eq!(g13w3_sent(&relay, &ids[4], target, "mls_kp"), 1, "one KeyPackage to {target}");
-    }
+    let welcomed_by = |from: &str| {
+        relay.wiretap().frames.iter().filter(|f| f.kind() == "mls_welcome" && f.to.as_deref() == Some(ids[4].as_str()) && f.from == from).count()
+    };
+    assert!(welcomed_by(&ids[1]) >= 1, "the first admin seated the joiner");
+    assert_eq!(welcomed_by(&ids[3]), 0, "the member Welcomed the joiner past the admins");
+    assert_eq!(g13w3_sent(&relay, &ids[4], &ids[1], "mls_kp"), 1, "one KeyPackage to the first admin");
+    assert_eq!(g13w3_sent(&relay, &ids[4], &ids[3], "mls_kp"), 0, "the walk went on past the admin that seats it");
     drop(nodes);
 }
 
@@ -58322,7 +58388,7 @@ async fn g13w3m_a_forwarded_repair_seats_the_prober_through_the_named_committer(
     let kps = g13w3_sent(&relay, &m.device_id, &b.device_id, "mls_kp");
     let acks = g13w3_sent(&relay, &a.device_id, &m.device_id, "mls_kp_ack");
     let commits = (mls_commits_from(&relay, &a.device_id), mls_commits_from(&relay, &b.device_id));
-    relay.inject_direct(&sid, &b.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&sid, &b.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: sid.clone(),
         channel_id: None,
     }));
@@ -63298,13 +63364,29 @@ async fn w3c1_a_retire_held_when_the_app_quits_finishes_after_the_restart() {
     let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } = w3c1_cut_server([m_tag, d1_tag, d2_tag, r_tag, j_tag]).await;
     let (m_id, d1_id) = (master.peer_id(), tag_kp(d1_tag).peer_id());
     let verdict_at_j = async |j: &TestNode| j.live_server_state(&server_id).await.map(|s| s.authority.device_verdict(&m_id, &d1_id));
+    // The round asks only members d2 holds and sees in the server's room: with nobody
+    // to ask, the removal runs at once and nothing is held.
+    let d2_master = d2.master_id.clone();
+    assert!(
+        wait_until(30, async || {
+            d2.live_server_state(&server_id).await.is_some_and(|s| s.cut && s.is_member(&d2_master) && s.is_member(&j.device_id))
+                && d2.sees_in_room(&server_id, &j.device_id).await
+        })
+        .await,
+        "precondition: d2 holds the server past the cut and sees member J in its room",
+    );
     relay.swallow_direct(&d2.device_id, &j.device_id);
     d2.cmd_tx
         .send(NodeCommand::RevokeDevice { device_peer_id: d1_id.clone(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false })
         .await
         .unwrap();
-    sleep_ms(1500).await;
+    assert!(
+        wait_until(10, async || super::retire_round::held_removed_ms(&d2.store(), &d1_id).is_some()).await,
+        "the held retire keeps its removal time",
+    );
+    sleep_ms(1500).await; // absence: the removal J never hears while the round holds it
     assert_eq!(verdict_at_j(&j).await, Some(crate::crdt::authority::DeviceVerdict::Counted), "precondition: the round holds the removal");
+    let stamped = super::retire_round::held_removed_ms(&d2.store(), &d1_id).expect("the held retire keeps its removal time");
 
     let d2 = restart_node(&relay, d2, m_tag, d2_tag).await;
     relay.release_direct(&d2.device_id, &j.device_id);
@@ -63318,6 +63400,10 @@ async fn w3c1_a_retire_held_when_the_app_quits_finishes_after_the_restart() {
         }))
         .await,
         "as a retire, after its round",
+    );
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_some_and(|s| ar41_window(&s, &m_id, &d1_id) == Some(stamped))).await,
+        "AR-41: with the removal time stamped before the restart",
     );
     assert!(
         wait_until(10, async || d2.store().load_settings_with_prefix(super::retire_round::HELD_PREFIX).is_ok_and(|v| v.is_empty())).await,
@@ -64577,20 +64663,7 @@ async fn w3c1g_a_retired_devices_later_posts_stay_out_of_backfill() {
         wait_until(15, async || proof_at(&j) == Some(d1_id.clone()) && proof_at(&d2) == Some(d1_id.clone())).await,
         "the post reaches the member and the sibling with the laptop's proof",
     );
-    let window = d2.store().newest_post_of_device(&server_id, &m_id, &d1_id).expect("the sibling holds the laptop's post");
-
-    d2.cmd_tx
-        .send(NodeCommand::RevokeDevice { device_peer_id: d1_id.clone(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false })
-        .await
-        .unwrap();
-    let retired = |s: &ServerState| {
-        s.op_log.iter().any(|o| o.author == m_id && matches!(&o.payload, crate::crdt::operations::CrdtPayload::DeviceRetired { device, posts_until_ms, .. } if *device == d1_id && *posts_until_ms == Some(window)))
-            && !s.authority.counts(&m_id, &d1_id)
-    };
-    assert!(
-        wait_until(30, async || j.live_server_state(&server_id).await.is_some_and(|s| retired(&s))).await,
-        "the member holds the removal and the retire carrying the laptop's newest post",
-    );
+    let window = w3c1h_retire(&d2, &j, &server_id, &m_id, &d1_id).await;
 
     let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
     let item = |mid: &str, ts: i64, by: Option<u8>| {
@@ -64641,18 +64714,19 @@ async fn w3c1h_post(node: &TestNode, at: &[&TestNode], sid: &str, cid: &str, mid
     }
 }
 
-/// Retire `d1` from `d2` and wait until `j` folds it with the window of d1's newest post.
+/// Retire `d1` from `d2` and wait until `j` folds it; the window it returns is the later
+/// of d1's newest post and the removal time (AR-41).
 async fn w3c1h_retire(d2: &TestNode, j: &TestNode, sid: &str, m_id: &str, d1_id: &str) -> i64 {
-    let window = d2.store().newest_post_of_device(sid, m_id, d1_id).expect("the sibling holds the laptop's post");
+    let newest = d2.store().newest_post_of_device(sid, m_id, d1_id).expect("the sibling holds the laptop's post");
+    let before = super::types::now_ms();
     d2.cmd_tx
         .send(NodeCommand::RevokeDevice { device_peer_id: d1_id.into(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false })
         .await
         .unwrap();
-    let retired = |s: &ServerState| {
-        s.op_log.iter().any(|o| o.author == m_id && matches!(&o.payload, crate::crdt::operations::CrdtPayload::DeviceRetired { device, posts_until_ms, .. } if device == d1_id && *posts_until_ms == Some(window)))
-            && !s.authority.counts(m_id, d1_id)
-    };
-    assert!(wait_until(30, async || j.live_server_state(sid).await.is_some_and(|s| retired(&s))).await, "the member folds the retire with the laptop's window");
+    let retired = |s: &ServerState| ar41_window(s, m_id, d1_id).is_some_and(|w| w >= newest.max(before)) && !s.authority.counts(m_id, d1_id);
+    assert!(wait_until(30, async || j.live_server_state(sid).await.is_some_and(|s| retired(&s))).await, "the member folds the retire with the removal time");
+    let window = j.live_server_state(sid).await.and_then(|s| ar41_window(&s, m_id, d1_id)).expect("the retire's window");
+    assert!(window <= super::types::now_ms(), "the window is never dated after the removal");
     window
 }
 
@@ -69605,10 +69679,10 @@ async fn t16_member_upgrade_fork(
 
 /// #135 with the owner gone: owner O and member X go offline for good, then members A
 /// and B, on 0.12.2 leaves, each upgrade while the other is away, so each tree shows only
-/// its own leaf declaring and each election admits only itself. Both name A, first by
-/// fold position (B's id sorts lower), as the heal leader: B probes A and is repaired
-/// onto A's fork, and nobody repairs A. Then the owner comes back upgraded, and all three
-/// settle on one group that stays put.
+/// its own leaf declaring. Both elect A, first by fold position (B's id sorts lower),
+/// whatever their trees declare: B probes A and is repaired onto A's fork, and nobody
+/// repairs A. Then the owner comes back upgraded, and all three settle on one group that
+/// stays put.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
 async fn t16_a_silent_fork_between_members_heals_without_the_owner_and_holds_when_it_returns() {
@@ -69648,7 +69722,7 @@ async fn t16_a_silent_fork_between_members_heals_without_the_owner_and_holds_whe
         g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_kp_req"),
     );
     assert!(g13w3_required_probes(&relay, &b.device_id, &a.device_id) >= 1, "B probed A");
-    assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's fork stays: nobody repairs the heal leader");
+    assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's fork stays: nobody repairs the leader");
     assert!(t16_welcomes_to(&relay, &b.device_id) >= 1, "B was repaired onto A's fork");
     t16_stays_put(&relay, &[a, b], &sid, healed.as_ref().unwrap()).await;
 
@@ -69869,13 +69943,15 @@ async fn t16_a_staggered_split_with_the_owner_away_settles_when_everyone_returns
     drop(nodes);
 }
 
-/// The half of #135's member fork that only the heal leader notices: A, first by fold
+/// The half of #135's member fork that only the leader notices: A, first by fold
 /// position, alone joins the voice channel and fails to read B's posts, so only A
 /// probes, and it probes B. B, seeing A is the leader, asks A to repair it instead of
-/// asking for A's KeyPackage, and the group heals onto A's fork.
+/// asking for A's KeyPackage, and the group heals onto A's fork. B is A's catch-up
+/// responder in both trees (every online bound leaf stands), so B may repair A, as in
+/// any group; an honest B defers instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_side() {
+async fn t16_a_member_fork_only_the_leader_notices_still_heals_onto_its_side() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
@@ -69888,9 +69964,7 @@ async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_sid
     relay.set_online(&a.device_id, true);
     assert!(wait_until(30, async || a.sees_peer(&b.device_id).await && b.sees_peer(&a.device_id).await).await, "A and B together");
     a.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() }).await.unwrap();
-    // The leader's probe went to B, yet B's own KeyPackage request never moves the leader.
     assert!(wait_until(15, async || g13w3_required_probes(&relay, &a.device_id, &b.device_id) >= 1).await, "the leader probed");
-    send_as(&relay, &sid, b, a, super::types::HavenMessage::MlsKeyPackageRequest { server_id: sid.clone(), channel_id: None }).await;
     let mut healed = None;
     for k in 0..8 {
         g13s3_post(b, &sid, &format!("t16b2-b-{k}")).await;
@@ -69913,8 +69987,8 @@ async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_sid
     assert_eq!(g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_kp_req"), 0, "B never asked the leader for its KeyPackage");
     assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's fork stays");
 
-    // Once healed, B is A's elected responder and may repair it as before, so only a
-    // package A handed B before its Welcome to B would be the leader taking B's repair.
+    // B may repair A, so only a package A handed B before its Welcome to B would be the
+    // leader taking B's repair.
     let tap = relay.wiretap();
     let welcomed = tap.frames.iter().position(|f| f.kind() == "mls_welcome" && f.to.as_deref() == Some(b.device_id.as_str()));
     assert!(welcomed.is_some(), "A repaired B");
@@ -69922,7 +69996,7 @@ async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_sid
         !tap.frames[..welcomed.unwrap()]
             .iter()
             .any(|f| f.from == a.device_id && f.to.as_deref() == Some(b.device_id.as_str()) && f.label() == "mls_kp"),
-        "the heal leader took the repair of the member it leads",
+        "the leader took the repair of the member it leads",
     );
     drop(nodes);
 }
@@ -69930,15 +70004,15 @@ async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_sid
 /// Vitalik's staggered case on 0.12.2 leaves, so the two sides' trees disagree about who
 /// declares the tally: with the owner, C and D away, A and B upgrade (A refreshes its
 /// leaf, B is repaired), A posts and they leave; C and D come back and do the same. Each
-/// side's tree shows only its own two leaves declaring, so each election names its own
-/// side. A and B come back and the four settle on A's side, then the owner, upgraded, and
-/// all five do, every post of the split on every node.
+/// side's tree shows only its own two leaves declaring. A and B come back and the four
+/// settle on A's side, then the owner, upgraded, and all five do, every post of the split
+/// on every node.
 ///
-/// A DEAD END today: each side's election names the other member of its own side (its leaf
-/// declares there, the far side's leaves do not), so every probe stays on its own side and
-/// the heal order, which stands in only for an empty election, is never read.
+/// A dead end in 0.14 (accepted Nov 18): each side's election admitted only the leaves its
+/// own tree shows declaring, and counted the far side unfit to answer, so every probe
+/// stayed on its own side. Since 0.15 neither reads which leaves declare under standing,
+/// so both sides name A and probe across.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "dead end: each side's election names its own side, no probe crosses (t16 review round)"]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
 async fn t16_a_staggered_split_of_upgrades_with_the_owner_away_settles_when_everyone_returns() {
     let _g = test_guard();
@@ -70760,6 +70834,1426 @@ async fn t15_a_rejoin_without_a_clock_lead_signs_the_0140_ask() {
     assert!(wait_until(15, async || m.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await, "M counts J again");
     assert!(wait_until(20, async || o.mls_members(&server_id).await.contains(&jd)).await, "J's leaf is committed again");
     assert!(wait_until(15, async || m.mls_members(&server_id).await.contains(&jd)).await, "M holds J's leaf");
+}
+
+// a15-ar41
+/// `w3c1_cut_server_by` with J as the owner, also seeded as a friend of `k_tag`, so a
+/// third identity can join later.
+async fn ar41_server(tags: [u8; 7], k_tag: u8) -> W3c1Cut {
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag] = tags;
+    let master = tag_kp(m_tag);
+    let m_id = master.peer_id();
+    let (d1_id, d2_id) = (tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
+    let (j_master, k_master) = (tag_kp(j_tag).peer_id(), tag_kp(k_tag).peer_id());
+    super::resolver::seed_self(&m_id, &[d1_id.clone(), d2_id.clone()]);
+    let mut roster = crate::identity::roster::Roster::genesis(&master, &tag_kp(r_tag), &tag_kp(d1_tag), super::roster_book::now_ms());
+    roster.add_vouch(crate::identity::roster::sign_vouch(&tag_kp(d1_tag), &m_id, &roster.base(), &d2_id));
+    roster.add_consent(crate::identity::roster::sign_consent(&tag_kp(d2_tag), &m_id));
+    let d1 = spawn_node_seeded(&relay, m_tag, d1_tag, &[&j_master], Some(roster.clone())).await;
+    sleep_ms(1500).await;
+    let d2 = spawn_node_seeded(&relay, m_tag, d2_tag, &[&j_master], Some(roster)).await;
+    sleep_ms(1500).await;
+    super::resolver::seed_self(&j_master, &[tag_kp(jd_tag).peer_id()]);
+    let j_roster = crate::identity::roster::Roster::genesis(&tag_kp(j_tag), &tag_kp(jr_tag), &tag_kp(jd_tag), super::roster_book::now_ms());
+    let mut j = spawn_node_seeded(&relay, j_tag, jd_tag, &[&m_id, &k_master], Some(j_roster)).await;
+    expect_siblings_ready(&relay, &d1, &d2, 15).await;
+    expect_dm_pair_ready(&relay, &d1, &j, 15).await;
+    expect_dm_pair_ready(&relay, &d2, &j, 15).await;
+    let server_id = ar41_new_server(&mut j, &[&d1, &d2], "Cut").await;
+    W3c1Cut { relay, master, d1, d2, j, server_id, _tmp: global_tmp }
+}
+
+/// A server `owner` founds with the cut in force, `members` joined.
+async fn ar41_new_server(owner: &mut TestNode, members: &[&TestNode], name: &str) -> String {
+    let server_id = create_server_and_wait(owner, name).await;
+    assert!(owner.live_server_state(&server_id).await.is_some_and(|s| s.cut), "the cut is in force");
+    for n in members {
+        n.cmd_tx
+            .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+            .await
+            .unwrap();
+        let joiner = n.master_id.clone();
+        assert!(
+            wait_until(30, async || n.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&joiner) && s.cut)).await,
+            "{} holds {name}, cut in force",
+            n.device_id,
+        );
+    }
+    server_id
+}
+
+/// A post of `master` in `cid` dated `ts`, proven by device `dev_tag`, as a sync item.
+fn ar41_item(master: &NativeKeypair, sid: &str, cid: &str, mid: &str, ts: i64, dev_tag: u8) -> super::types::SyncMessageItem {
+    use base64::Engine as _;
+    let m_id = master.peer_id();
+    let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
+    let (sig, pk) = super::crypto_handler::sign_message_versioned(master, &pk, "ch", &format!("{sid}:{cid}"), &m_id, ts, &x, mid);
+    let mut it: super::types::SyncMessageItem =
+        serde_json::from_value(serde_json::json!({ "s": m_id, "t": mid, "ts": ts, "mid": mid, "order_us": ts * 1000, "sig": sig, "pk": pk })).unwrap();
+    it.dev = super::post_proof::sign(&tag_kp(dev_tag), &super::post_proof::Version { sid, cid, sender: &m_id, ts, edited_at: None, text: mid, x: &x });
+    it
+}
+
+/// The retired laptop's post `mid`, made while it counted, held by the owner `j` alone
+/// (signed and proven as it would arrive), so the remover never holds it. Planted: an
+/// unasked sync page is dropped by the asked set.
+fn ar41_post_only_to(j: &TestNode, master: &NativeKeypair, sid: &str, cid: &str, mid: &str, dev_tag: u8) -> i64 {
+    let ts = super::types::now_ms();
+    let it = ar41_item(master, sid, cid, mid, ts, dev_tag);
+    let store = j.store();
+    let n = store
+        .insert_channel_message(sid, cid, &it.s, &it.t, false, ts, it.sig.as_deref(), it.pk.as_deref(), Some(mid), None, None, it.order_us, None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    assert_eq!(n, 1, "the owner holds {mid}");
+    store.set_channel_post_proof(mid, it.dev.as_deref().expect("proof")).unwrap();
+    ts
+}
+
+/// Retire `d1` from `d2` and wait until `j` holds the removal in each of `sids`.
+async fn ar41_retire(d2: &TestNode, j: &TestNode, sids: &[&str], m_id: &str, d1_id: &str) {
+    d2.cmd_tx
+        .send(NodeCommand::RevokeDevice { device_peer_id: d1_id.into(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false })
+        .await
+        .unwrap();
+    for sid in sids {
+        assert!(
+            wait_until(30, async || j.live_server_state(sid).await.is_some_and(|s| !s.authority.counts(m_id, d1_id))).await,
+            "the owner holds the removal in {sid}",
+        );
+    }
+}
+
+/// The newest post window `m_id`'s retires of `d1_id` carry in `s`.
+fn ar41_window(s: &ServerState, m_id: &str, d1_id: &str) -> Option<i64> {
+    s.op_log
+        .iter()
+        .filter_map(|o| match &o.payload {
+            crate::crdt::operations::CrdtPayload::DeviceRetired { device, posts_until_ms, .. } if o.author == m_id && device == d1_id => *posts_until_ms,
+            _ => None,
+        })
+        .max()
+}
+
+/// AR-41 (0.15): a retire's post window is the later of the newest post the remover holds
+/// and the removal time. A sibling holding rows and no history mark, yet missing a post of
+/// the retired laptop (back from away, a catch-up not finished), keeps that post counting,
+/// so a member joining afterwards still backfills it; nothing dated after the removal counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn ar41_a_returning_sibling_missing_rows_retires_with_the_removal_time() {
+    let _g = test_guard();
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag, k_tag] = [52u8, 53, 54, 55, 56, 57, 58, 59];
+    let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } = ar41_server([m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag], k_tag).await;
+    let (m_id, d1_id, d2_id) = (master.peer_id(), tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
+    let general = general_channel_of(&server_id);
+    w3c1h_post(&d2, &[&j], &server_id, &general, "ar41a-own", &d2_id).await;
+    let early = ar41_post_only_to(&j, &master, &server_id, &general, "ar41a-early", d1_tag);
+    // The 0.15 join leaves d2 a hole until a second identity confirms its start; a sibling
+    // back from away whose hole has closed holds rows and no mark, the case modelled here.
+    d2.store().close_channel_hole(&server_id, &general).unwrap();
+    assert!(!d2.store().channel_message_exists("ar41a-early"), "precondition: the remover lacks the laptop's post");
+    assert_eq!(
+        d2.store().channel_held_from(&server_id, &general),
+        None,
+        "precondition: no mark says it lacks a row (arm {:?})",
+        d2.store().held_arm(&server_id, &general).ok().flatten().map(|(at, _)| at),
+    );
+
+    let before = super::types::now_ms();
+    ar41_retire(&d2, &j, &[&server_id], &m_id, &d1_id).await;
+    let after = super::types::now_ms();
+    let allowed = async |ts: i64| j.live_server_state(&server_id).await.is_some_and(|s| s.post_allowed(&m_id, Some(&d1_id), ts));
+    assert!(wait_until(15, async || allowed(early).await).await, "the retire's window reaches the laptop's post the remover lacks");
+    let window = j.live_server_state(&server_id).await.and_then(|s| ar41_window(&s, &m_id, &d1_id)).expect("the retire's window");
+    assert!((before..=after).contains(&window), "the window is the removal time: {before} <= {window} <= {after}");
+    assert!(!allowed(after + 1).await, "nothing the laptop dates after the removal counts");
+    drop(d1);
+
+    let k_master = tag_kp(k_tag).peer_id();
+    let k = spawn_node_with_friends(&relay, k_tag, k_tag, &[&j.master_id]).await;
+    expect_dm_pair_ready(&relay, &k, &j, 15).await;
+    k.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(wait_until(30, async || k.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&k_master))).await, "K joins");
+    assert!(wait_until(60, async || k.store().channel_message_exists("ar41a-own")).await, "K backfills the channel");
+    assert!(
+        wait_until(60, async || k.store().channel_message_exists("ar41a-early")).await,
+        "K backfills the retired laptop's earlier post the remover never held",
+    );
+    drop(d2);
+}
+
+/// AR-41: a sibling holding the laptop's post still writes the removal time (the later
+/// date), and nothing dated after it counts. A round that heard one identity mints again
+/// when a second identity's round ends, with the same removal time: it writes a window only
+/// past what the first mint wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn ar41_a_retire_and_its_late_mint_write_the_removal_time() {
+    let _g = test_guard();
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag, k_tag] = [108u8, 116, 119, 98, 115, 117, 118, 99];
+    let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } = ar41_server([m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag], k_tag).await;
+    let (m_id, d1_id) = (master.peer_id(), tag_kp(d1_tag).peer_id());
+    let general = general_channel_of(&server_id);
+    let k_master = tag_kp(k_tag).peer_id();
+    let k = spawn_node_with_friends(&relay, k_tag, k_tag, &[&j.master_id]).await;
+    expect_dm_pair_ready(&relay, &k, &j, 15).await;
+    k.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(wait_until(30, async || k.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&k_master))).await, "K joins");
+    w3c1h_post(&d1, &[&j, &d2], &server_id, &general, "ar41b-post", &d1_id).await;
+    let newest = d2.store().newest_post_of_device(&server_id, &m_id, &d1_id).expect("the remover holds the laptop's post");
+
+    // K is away for the retire, so its round hears J alone.
+    k.crdt_committed().await;
+    relay.set_online(&k.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&k.device_id)).await, "K is away");
+    let before = super::types::now_ms();
+    ar41_retire(&d2, &j, &[&server_id], &m_id, &d1_id).await;
+    let after = super::types::now_ms();
+    let allowed = async |ts: i64| j.live_server_state(&server_id).await.is_some_and(|s| s.post_allowed(&m_id, Some(&d1_id), ts));
+    assert!(wait_until(15, async || j.live_server_state(&server_id).await.and_then(|s| ar41_window(&s, &m_id, &d1_id)).is_some_and(|w| w >= before)).await, "the removal time");
+    let window = j.live_server_state(&server_id).await.and_then(|s| ar41_window(&s, &m_id, &d1_id)).expect("the retire's window");
+    assert!(newest < before && (before..=after).contains(&window), "the later of the post {newest} and the removal: {before} <= {window} <= {after}");
+    assert!(allowed(newest).await && allowed(window).await, "the laptop's posts until the removal count");
+    assert!(!allowed(after + 1).await, "nothing it dates after the removal counts");
+
+    // A later date the remover now holds for the laptop (planted: the gate would refuse
+    // such a post live), so the late mint has a window to write past the first one.
+    let later = after + 1;
+    let x = super::crypto_handler::SignedExtras { mid: Some("ar41b-later"), reply_to: None, file_id: None, order_us: Some(later * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
+    let dev = super::post_proof::sign(&tag_kp(d1_tag), &super::post_proof::Version { sid: &server_id, cid: &general, sender: &m_id, ts: later, edited_at: None, text: "ar41b-later", x: &x }).expect("proof");
+    d2.store()
+        .insert_channel_message(&server_id, &general, &m_id, "ar41b-later", false, later, None, None, Some("ar41b-later"), None, None, Some(later * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    d2.store().set_channel_post_proof("ar41b-later", &dev).unwrap();
+
+    // K comes back: the remover's round with it is a second identity's, so it mints again.
+    let k = restart_node(&relay, k, k_tag, k_tag).await;
+    assert!(
+        wait_until(40, async || d2.live_server_state(&server_id).await.and_then(|s| ar41_window(&s, &m_id, &d1_id)) == Some(later)).await,
+        "the late mint writes the later date",
+    );
+    let state = d2.live_server_state(&server_id).await.expect("the remover holds the server");
+    let mut windows: Vec<i64> = state
+        .op_log
+        .iter()
+        .filter_map(|o| match &o.payload {
+            crate::crdt::operations::CrdtPayload::DeviceRetired { device, posts_until_ms, .. } if o.author == m_id && *device == d1_id => *posts_until_ms,
+            _ => None,
+        })
+        .collect();
+    windows.sort_unstable();
+    windows.dedup();
+    assert_eq!(windows, vec![window, later], "the first mint at the removal time, the late one at the later date");
+    drop((d1, k));
+}
+
+// a15-kick
+
+/// The kicked member's last closer, as the owner's fold holds it.
+async fn a15_kick_closer(o: &TestNode, server_id: &str, master: &str) -> Option<crate::crdt::hlc::HlcTimestamp> {
+    o.live_server_state(server_id).await.and_then(|s| s.left_by(master).cloned())
+}
+
+/// The ask of the newest admission of `master` in `node`'s log.
+async fn a15_kick_admitting_ask(node: &TestNode, server_id: &str, master: &str) -> Option<crate::crdt::operations::JoinAsk> {
+    node.live_server_state(server_id).await.and_then(|s| {
+        s.op_log.iter().rev().find_map(|op| match &op.payload {
+            crate::crdt::operations::CrdtPayload::MemberAdded { peer_id, ask: Some(ask), .. } if peer_id == master => Some(ask.clone()),
+            _ => None,
+        })
+    })
+}
+
+/// a15-kick (the HOL-SEC-207 residual): members fold a kick like a leave, so a kicked
+/// member's rejoin must be newer than the kick. Here the kicker's clock runs 120 s ahead
+/// of J's: J's device notes the removal as it tears the server down, stamps its ask past
+/// it and names it, and the owner admits it at once (live gate and fold). Before, J asked
+/// at its own wall clock, behind the kick, and was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_kicked_member_rejoins_behind_the_kickers_clock() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 142, 143, 144).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let ahead = 120_000u64;
+    let renamed = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::ServerRenamed { new_name: "From ahead".into() },
+        ahead, Some(&o.master_kp),
+    );
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[renamed])).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.name() == "From ahead")).await,
+        "precondition: the owner's clock witnessed the op from ahead",
+    );
+    let jm = j.master_id.clone();
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: server_id.clone(), peer_id: jm.clone() }).await.unwrap();
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J hears the kick and drops the server",
+    );
+    let kick = a15_kick_closer(&o, &server_id, &jm).await.expect("the owner holds J's removal");
+    assert!(kick.physical_ms > crate::crdt::hlc::wall_clock_ms() + ahead / 2, "precondition: the kick is stamped ahead of J's wall clock");
+
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_until(20, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await,
+        "a kicked member's honest rejoin was refused because the kicker's clock ran ahead",
+    );
+    let ask = a15_kick_admitting_ask(&o, &server_id, &jm).await.expect("the rejoin's admission carries J's ask");
+    // Interop: a kick is not named in the signed ask (0.14.0 reads only ask2/ask1); it comes
+    // back with the first release that drops 0.14.x interop (a15-kick option A).
+    assert!(ask.follows.is_none() && ask.reads_as_0140(&server_id, &jm), "the rejoin after a kick is no 0.14.0 ask");
+    assert!(ask.at > kick.physical_ms as i64, "the rejoin is stamped past the kick");
+    assert!(expect_joined(&mut j, &server_id, 20).await, "J completes its rejoin");
+}
+
+/// a15-kick (reviewer test `review207_a_first_join_spare_after_a_kick`): a member holding
+/// a spare of J's FIRST join's ask (a re-ask made before the kick, naming no leave) authors
+/// J's admission on it after the owner kicked J. The owner's fold refuses it; the same
+/// member's admission on an ask J made after the kick, naming it, lands on the same path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "fold floor on a removal ships with the first release that drops 0.14.x interop (a15-kick option A)"]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_member_readmits_no_kicked_member_on_a_spare_ask() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 145, 146, 150).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let jm = j.master_id.clone();
+    let key = invite_key(&server_id);
+    let spare_at = super::types::now_ms();
+    let spare = crate::crdt::operations::JoinAsk::sign_rejoin(&server_id, spare_at, key.as_deref(), None, spare_at, &j.master_kp).unwrap();
+    assert!(spare.follows.is_none(), "precondition: a first join's ask names nothing");
+
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: server_id.clone(), peer_id: jm.clone() }).await.unwrap();
+    assert!(
+        wait_until(15, async || a15_kick_closer(&o, &server_id, &jm).await.is_some()).await,
+        "precondition: the owner kicked J",
+    );
+    let kick = a15_kick_closer(&o, &server_id, &jm).await.unwrap();
+    assert!(spare_at <= kick.physical_ms as i64, "precondition: the spare was made before the kick");
+
+    let admit = |ask| crate::crdt::operations::CrdtPayload::MemberAdded {
+        peer_id: jm.clone(), display_name: "j".into(), follow: None, ask: Some(ask),
+    };
+    let past = (kick.physical_ms + 1_000).saturating_sub(crate::crdt::hlc::wall_clock_ms());
+    let readmit = forge_crdt_op(&server_id, &m.master_id, admit(spare), past, Some(&m.master_kp));
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[readmit])).await;
+    // The control follows on the same path, so once it lands the spare was judged first:
+    // had the spare re-admitted J, the control would only repeat that span.
+    let after_at = (kick.physical_ms as i64 + 1).max(super::types::now_ms());
+    let after = crate::crdt::operations::JoinAsk::sign_rejoin(&server_id, after_at, key.as_deref(), Some(&kick), after_at, &j.master_kp).unwrap();
+    let control = forge_crdt_op(&server_id, &m.master_id, admit(after), past + 1_000, Some(&m.master_kp));
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[control])).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await,
+        "control: an ask made after the kick is admitted on the same path",
+    );
+    let opened_by = o.live_server_state(&server_id).await
+        .and_then(|s| s.member_record.get(&jm).and_then(|spans| spans.last()).map(|span| span.asked_at));
+    assert_eq!(opened_by, Some(after_at), "a member re-admitted a kicked member on a spare ask made before the kick");
+}
+
+/// a15-kick (the HOL-SEC-207 restart residual): a rejoin after a kick from a clock 120 s
+/// ahead, cut short by a restart, is restored with a copy that names the kick for the live
+/// gate and an ask still stamped past it (a 0.14.0 ask while 0.14.x interop lasts).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_rejoin_restored_after_a_restart_names_its_kick() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const J: u8 = 151;
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 147, 148, J).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let ahead = 120_000u64;
+    let renamed = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::ServerRenamed { new_name: "From ahead".into() },
+        ahead, Some(&o.master_kp),
+    );
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[renamed])).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.name() == "From ahead")).await,
+        "precondition: the owner's clock witnessed the op from ahead",
+    );
+    let jm = j.master_id.clone();
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: server_id.clone(), peer_id: jm.clone() }).await.unwrap();
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J hears the kick and drops the server",
+    );
+    let kick = a15_kick_closer(&o, &server_id, &jm).await.expect("the owner holds J's removal");
+    assert!(kick.physical_ms > crate::crdt::hlc::wall_clock_ms() + ahead / 2, "precondition: the kick is stamped ahead of J's wall clock");
+    assert!(
+        wait_until(15, async || relay.topic_registered(&server_id, super::types::JOIN_TOPIC)).await,
+        "the owner registers the join ring before it goes dark",
+    );
+    go_offline(&relay, &o, &server_id).await;
+    go_offline(&relay, &m, &server_id).await;
+
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(wait_until(10, async || !j.pending_joins().is_empty()).await, "the rejoin is persisted at once");
+    assert_eq!(ring_requests_from(&relay, &server_id, &j.device_id), 0, "it parks only once its live window ends");
+    let j = restart_node(&relay, j, J, J).await;
+    expect_ring_request(&relay, &server_id, &j.device_id, 1).await;
+    let copy = join_ring(&relay, &server_id).into_iter().find_map(|(from, msg)| match msg {
+        super::types::HavenMessage::ServerJoinRequest { ask, follows_leave, .. } if from == j.device_id => Some((ask, follows_leave)),
+        _ => None,
+    });
+    let (ask, follows_leave) = copy.expect("J's parked copy");
+    assert_eq!(follows_leave, Some(kick.clone()), "the restored copy names the kick for the live gate");
+    let ask = ask.expect("the restored copy carries J's ask");
+    assert!(ask.verifies(&server_id, &jm));
+    assert!(ask.at > kick.physical_ms as i64, "the ask restored after a restart is not stamped past the kick");
+    // Interop: a kick is not named in the signed ask (0.14.0 reads only ask2/ask1); it comes
+    // back with the first release that drops 0.14.x interop (a15-kick option A).
+    assert!(ask.follows.is_none() && ask.reads_as_0140(&server_id, &jm), "the restored ask after a kick is no 0.14.0 ask");
+}
+
+/// a15-kick: a member kicked while away learns the kick from catch-up sync on its return
+/// (HOL-SEC-114), notes it as it drops the server, and its rejoin names the kick and is
+/// stamped past it though the kicker's clock ran 120 s ahead of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_member_kicked_while_away_rejoins_behind_the_kickers_clock() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 152, 153, 154).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let ahead = 120_000u64;
+    let renamed = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::ServerRenamed { new_name: "From ahead".into() },
+        ahead, Some(&o.master_kp),
+    );
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[renamed])).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.name() == "From ahead")).await,
+        "precondition: the owner's clock witnessed the op from ahead",
+    );
+    let jm = j.master_id.clone();
+    go_offline(&relay, &j, &server_id).await;
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: server_id.clone(), peer_id: jm.clone() }).await.unwrap();
+    assert!(
+        wait_until(15, async || a15_kick_closer(&o, &server_id, &jm).await.is_some()).await,
+        "precondition: the owner kicked J",
+    );
+    let kick = a15_kick_closer(&o, &server_id, &jm).await.unwrap();
+    // Only catch-up sync may deliver: nothing the relay kept for the absent device.
+    relay.expire_mailbox(&j.device_id);
+    relay.set_online(&j.device_id, true);
+    assert!(
+        wait_until(30, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J learns the kick on its return and drops the server",
+    );
+
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_until(20, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await,
+        "a member kicked while away was refused its rejoin behind the kicker's clock",
+    );
+    let ask = a15_kick_admitting_ask(&o, &server_id, &jm).await.expect("the rejoin's admission carries J's ask");
+    // Interop: a kick is not named in the signed ask (0.14.0 reads only ask2/ask1); it comes
+    // back with the first release that drops 0.14.x interop (a15-kick option A).
+    assert!(ask.follows.is_none() && ask.reads_as_0140(&server_id, &jm), "the rejoin after a kick is no 0.14.0 ask");
+    assert!(ask.at > kick.physical_ms as i64, "the rejoin is stamped past the kick");
+}
+
+/// a15-kick: a removal that reaches the kicked device only inside the server's MLS group
+/// (a member relaying the kicker's signed op) takes the MLS teardown, which notes the kick
+/// too, so the rejoin names it and is stamped past it though the kick ran 120 s ahead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_kick_heard_over_mls_is_noted_for_the_rejoin() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 155, 156, 157).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    assert!(
+        wait_until(30, async || {
+            let (me, je) = (m.mls_epoch(&server_id).await, j.mls_epoch(&server_id).await);
+            me.is_some() && me == je && m.mls_members(&server_id).await.contains(&j.device_id)
+        })
+        .await,
+        "precondition: M and J share the server group",
+    );
+    let jm = j.master_id.clone();
+    let removal = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id: jm.clone(), seen: None },
+        120_000, Some(&o.master_kp),
+    );
+    mls_envelope_as(&m, &server_id, super::types::MessageEnvelope::CrdtOp {
+        sid: server_id.clone(), op_json: serde_json::to_string(&removal).unwrap(),
+    })
+    .await;
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J hears the kick over MLS and drops the server",
+    );
+    assert!(
+        wait_until(15, async || a15_kick_closer(&o, &server_id, &jm).await == Some(removal.hlc.clone())).await,
+        "precondition: the owner folds the same removal",
+    );
+
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_until(20, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await,
+        "a member kicked over MLS was refused its rejoin behind the kicker's clock",
+    );
+    let ask = a15_kick_admitting_ask(&o, &server_id, &jm).await.expect("the rejoin's admission carries J's ask");
+    // Interop: a kick is not named in the signed ask (0.14.0 reads only ask2/ask1); it comes
+    // back with the first release that drops 0.14.x interop (a15-kick option A).
+    assert!(ask.follows.is_none() && ask.reads_as_0140(&server_id, &jm), "the rejoin after a kick is no 0.14.0 ask");
+    assert!(ask.at > removal.hlc.physical_ms as i64, "the rejoin is stamped past the kick");
+}
+
+/// a15-kick fix round: a kick only J heard (the owner and M never did) leaves J's leave
+/// book holding the kick op. J's rejoin is answered by the owner's stale membership; the
+/// join folds the kick in, so it does not complete on the membership the kick ended and
+/// the book keeps the kick. Once the owner holds the kick, J's next ask is admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_membership_from_before_the_kick_answers_no_rejoin() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 158, 159, 160).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let jm = j.master_id.clone();
+    let kick = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id: jm.clone(), seen: None },
+        0, Some(&o.master_kp),
+    );
+    send_as(&relay, &server_id, &o, &j, sync_response(&server_id, std::slice::from_ref(&kick))).await;
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J hears the kick and drops the server",
+    );
+    assert!(wait_until(10, async || t14_book_holds(&j, "left", &server_id)).await, "precondition: J notes the kick");
+    assert!(
+        o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm)),
+        "precondition: the owner never heard the kick",
+    );
+
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    let joined = wait_event(&mut j, std::time::Duration::from_secs(12), |ev| {
+        matches!(ev, NetworkEvent::ServerJoined { server_id: s, .. } if *s == server_id)
+    })
+    .await;
+    assert!(!joined, "J's rejoin completed on a membership from before its kick");
+    assert!(t14_book_holds(&j, "left", &server_id), "a membership from before the kick dropped J's note of it");
+
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, std::slice::from_ref(&kick))).await;
+    assert!(
+        wait_until(10, async || {
+            o.live_server_state(&server_id).await
+                .is_some_and(|s| s.member_record.get(&jm).and_then(|r| r.first()).is_some_and(|span| span.until_ms != u64::MAX))
+        })
+        .await,
+        "precondition: the owner folds the kick",
+    );
+    // The person asks again ("Request again" on the pending tile).
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_until(40, async || {
+            o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm) && s.member_record.get(&jm).is_some_and(|r| r.len() >= 2))
+        })
+        .await,
+        "control: once the owner holds the kick, J's next ask is admitted",
+    );
+    assert!(expect_joined(&mut j, &server_id, 20).await, "control: J completes its rejoin");
+}
+
+/// a15-kick re-review: a kick only sibling C heard (the owner and sibling B never did)
+/// leaves C's book holding it. B announces the server to C; the owner's stale membership
+/// answers C's sibling join, and folding the kick shows us out. A removal says nothing of a
+/// rejoin B may have made after it, so C's join waits on instead of ending as for a leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_kick_ends_no_join_a_sibling_announced() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O: u8 = 161;
+    const M: u8 = 162;
+    const B: u8 = 163;
+    const C: u8 = 164;
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(M)).peer_id();
+    let b_dev = NativeKeypair::from_secret_bytes(&seed_bytes(B)).peer_id();
+    let c_dev = NativeKeypair::from_secret_bytes(&seed_bytes(C)).peer_id();
+    super::resolver::seed_self(&m_master, &[b_dev.clone(), c_dev.clone()]);
+    let mut o = spawn_node_with_friends(&relay, O, O, &[]).await;
+    let mut b = spawn_node_with_friends(&relay, M, B, &[]).await;
+    // Spawn stagger (see `session_server_pair`; counted in BUDGET_MS).
+    sleep_ms(1500).await;
+    let mut c = spawn_node_with_friends(&relay, M, C, &[]).await;
+    expect_siblings_counted(&[&b, &c], &m_master, &[&b_dev, &c_dev], 20).await;
+    expect_olm_confirmed(&b, &c, 20).await;
+    let sid = create_server_and_wait(&mut o, "Kicked sibling").await;
+    b.cmd_tx.send(g1_join_cmd(&sid)).await.unwrap();
+    assert!(
+        wait_event(&mut b, std::time::Duration::from_secs(10), |ev| {
+            matches!(ev, NetworkEvent::ServerJoined { server_id: s, .. } if *s == sid)
+        })
+        .await,
+        "B never joined",
+    );
+    assert!(
+        wait_until(10, async || c.live_server_state(&sid).await.is_some_and(|s| s.is_member(&m_master))).await,
+        "precondition: C holds the server",
+    );
+
+    let kick = forge_crdt_op(
+        &sid, &o.master_id, crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id: m_master.clone(), seen: None },
+        0, Some(&o.master_kp),
+    );
+    send_as(&relay, &sid, &o, &c, sync_response(&sid, std::slice::from_ref(&kick))).await;
+    assert!(wait_until(15, async || g13_dropped(&c, &sid).await).await, "precondition: C hears the kick and drops the server");
+    assert!(wait_until(10, async || t14_book_holds(&c, "left", &sid)).await, "precondition: C notes the kick");
+    assert!(
+        o.live_server_state(&sid).await.is_some_and(|s| s.is_member(&m_master)),
+        "precondition: the owner never heard the kick",
+    );
+
+    drain_events(&mut c);
+    let announce = super::types::HavenMessage::SiblingServerAnnounce {
+        server_id: sid.clone(),
+        owner: Some(o.master_id.clone()),
+        join_key: invite_key(&sid),
+        fresh: true,
+    };
+    carry_as(&b, &c, announce).await;
+    let joined = wait_event(&mut c, std::time::Duration::from_secs(12), |ev| {
+        matches!(ev, NetworkEvent::ServerJoined { server_id: s, .. } if *s == sid)
+    })
+    .await;
+    assert!(!joined, "C joined on a membership from before its kick");
+    assert!(relay.room_devices(&sid).contains(&c.device_id), "a kick ended the join a sibling announced");
+    assert!(t14_book_holds(&c, "left", &sid), "C dropped its note of the kick");
+}
+
+
+// a15-leader
+
+/// The admin of a server, first by standing with the owner away, comes back updated
+/// with its leaf still from before the tally beside a member whose leaf declares it.
+/// Every online bound leaf stands whatever it declares, so the admin leads: it
+/// refreshes its own leaf as committer (nobody repairs it) and seats the next joiner
+/// itself. Under 0.14 the declaring member kept it out and repaired it instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_an_admin_back_with_a_leaf_from_before_the_tally_leads() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (mut nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243, 244], "Stale admin", 3, &[1], &[(1, "admin")]).await;
+    let ids: Vec<String> = nodes.iter().map(|n| n.device_id.clone()).collect();
+    let (t, x) = (&ids[1], &ids[2]);
+    relay.set_online(t, false);
+    assert!(wait_until(15, async || !nodes[2].sees_peer(t).await).await, "the admin away");
+    g13w3_owner_away(&relay, &nodes[0], &[&nodes[2]]).await;
+    assert_eq!(nodes[2].mls_undeclared(&sid).await, Some(vec![t.clone()]), "precondition: only the admin's leaf is old");
+
+    knobs.clear(G13w3Knob::OldLeaf, t);
+    relay.start_wiretap();
+    relay.set_online(t, true);
+    assert!(wait_until(30, async || nodes[1].sees_peer(x).await && nodes[2].sees_peer(t).await).await, "the admin back");
+    assert!(
+        wait_until(40, async || nodes[2].mls_undeclared(&sid).await.is_some_and(|v| v.is_empty())).await,
+        "the admin's leaf never declared: {:?}",
+        nodes[2].mls_undeclared(&sid).await,
+    );
+    assert_eq!(t16_welcomes_to(&relay, t), 0, "the admin was repaired instead of leading");
+    assert!(mls_commits_from(&relay, t) >= 1, "the admin refreshed its own leaf");
+
+    join_and_wait(&mut nodes[3], &sid).await;
+    let j = ids[3].clone();
+    expect_mls_leaf(&nodes[2], &sid, &j, 60).await;
+    assert!(quiet_agreed_group(&[&nodes[1], &nodes[2], &nodes[3]], &sid, 30).await.is_some(), "one group");
+    let welcomed_by = |from: &str| relay.wiretap().frames.iter().filter(|f| f.kind() == "mls_welcome" && f.to.as_deref() == Some(j.as_str()) && f.from == from).count();
+    assert!(welcomed_by(t) >= 1 && welcomed_by(x) == 0, "the joiner's Welcome: admin {} member {}", welcomed_by(t), welcomed_by(x));
+    drop(nodes);
+}
+/// The heal of a same-epoch fork after it: one group again, its SFrame key the same on
+/// every node, and a fresh post from each node read by every other one.
+async fn a15_after_the_heal(nodes: &[&TestNode], sid: &str, tag: &str) {
+    let general = general_channel_of(sid);
+    let keys = {
+        let mut v = Vec::new();
+        for n in nodes {
+            v.push(n.mls_sframe_key(sid).await);
+        }
+        v
+    };
+    assert!(keys[0].is_some() && keys.iter().all(|k| *k == keys[0]), "one voice key on every node: {keys:?}");
+    for (i, n) in nodes.iter().enumerate() {
+        g13s3_post(n, sid, &format!("{tag}-after-{i}")).await;
+    }
+    for (i, _) in nodes.iter().enumerate() {
+        let text = format!("{tag}-after-{i}");
+        for (j, reader) in nodes.iter().enumerate().filter(|(j, _)| *j != i) {
+            assert!(
+                wait_until(20, async || reader.channel_messages(sid, &general).iter().any(|m| m.text == text)).await,
+                "node {j} never read node {i}'s post after the heal",
+            );
+        }
+    }
+}
+
+/// Vitalik's field case (server 6ae8032a, Nov 18): the owner's desktop and one member's
+/// phone online, two members gone for good, every leaf from 0.12.2. Each of the two
+/// upgraded and refreshed its own leaf while the other was away, so they sat on two
+/// copies of one epoch, each tree showing only its own leaf declaring the tally: posts
+/// failed to decrypt both ways and voice was dead. The member's election names the owner
+/// (every online bound leaf stands), the owner's copy stays and the member is repaired
+/// onto a later epoch that carries posts and the voice key both ways. A harness node has
+/// no device kind: a phone in the foreground commits and answers like a desktop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_the_6ae8032a_fork_heals() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[245, 246, 247, 248], "6ae8032a", 4, &[0, 1, 2, 3], &[]).await;
+    let (o, p, x, y) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3]);
+    let voice = new_voice_channel(o, &[p, x, y], &sid).await;
+    let (start, _) = quiet_agreed_group(&[o, p, x, y], &sid, 30).await.expect("one group of 0.12.2 leaves");
+
+    // Two members leave for good.
+    for n in [x, y] {
+        relay.set_online(&n.device_id, false);
+    }
+    // The owner upgrades with the phone away and refreshes its own leaf.
+    relay.set_online(&p.device_id, false);
+    for gone in [x, y, p] {
+        assert!(wait_until(15, async || !o.sees_peer(&gone.device_id).await).await, "the owner alone");
+    }
+    knobs.clear(G13w3Knob::OldLeaf, &o.device_id);
+    assert!(wait_until(30, async || o.mls_epoch(&sid).await == Some(start + 1)).await, "the owner refreshed its leaf alone");
+    // The phone upgrades with the owner away and refreshes its own.
+    relay.set_online(&o.device_id, false);
+    relay.set_online(&p.device_id, true);
+    assert!(wait_until(15, async || !p.sees_peer(&o.device_id).await).await, "the phone alone");
+    knobs.clear(G13w3Knob::OldLeaf, &p.device_id);
+    assert!(wait_until(30, async || p.mls_epoch(&sid).await == Some(start + 1)).await, "the phone refreshed its leaf alone");
+
+    // Read while the owner is still away: back together they may find the fork at once.
+    let owners_copy = o.mls_epoch_state(&sid).await;
+    assert!(owners_copy.as_ref().is_some_and(|(e, _)| *e == start + 1), "precondition: the owner at {start}+1");
+    assert_ne!(owners_copy, p.mls_epoch_state(&sid).await, "precondition: two copies of one epoch");
+    assert_ne!(o.mls_sframe_key(&sid).await, p.mls_sframe_key(&sid).await, "precondition: voice keys differ");
+    let old = |us: &TestNode| {
+        let mut v: Vec<String> = [o, p, x, y].iter().filter(|n| n.device_id != us.device_id).map(|n| n.device_id.clone()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(t16_sorted_undeclared(o, &sid).await, old(o), "precondition: the owner's tree shows only its own leaf declaring");
+    assert_eq!(t16_sorted_undeclared(p, &sid).await, old(p), "precondition: the phone's tree shows only its own leaf declaring");
+
+    relay.start_wiretap();
+    relay.set_online(&o.device_id, true);
+    assert!(wait_until(30, async || o.sees_peer(&p.device_id).await && p.sees_peer(&o.device_id).await).await, "both online");
+    for n in [o, p] {
+        n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() }).await.unwrap();
+    }
+    let mut healed = None;
+    for k in 0..10 {
+        g13s3_post(o, &sid, &format!("a15f-o-{k}")).await;
+        g13s3_post(p, &sid, &format!("a15f-p-{k}")).await;
+        healed = quiet_agreed_group(&[o, p], &sid, 6).await;
+        if healed.is_some() {
+            break;
+        }
+    }
+    assert!(
+        healed.is_some(),
+        "one group again: o={:?} p={:?}, probes p->o {} o->p {}, kp_req o->p {} p->o {}",
+        o.mls_epoch_state(&sid).await,
+        p.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &p.device_id, &o.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &p.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &p.device_id, "mls_kp_req"),
+        g13w3_sent(&relay, &p.device_id, &o.device_id, "mls_kp_req"),
+    );
+    let healed = healed.unwrap();
+    assert!(healed.0 > start + 1, "a later epoch than the fork: {healed:?}");
+    assert_eq!(t16_welcomes_to(&relay, &o.device_id), 0, "the owner's copy stays: nobody repairs the owner");
+    assert!(t16_welcomes_to(&relay, &p.device_id) >= 1, "the phone was repaired onto the owner's copy");
+    t16_stays_put(&relay, &[o, p], &sid, &healed).await;
+    a15_after_the_heal(&[o, p], &sid, "a15f").await;
+    drop(nodes);
+}
+
+/// A three-way fork with the owner away for good: owner O and member X leave, then
+/// members A, B and C, all on 0.12.2 leaves, each upgrade alone and refresh their own leaf
+/// at one epoch, so three copies sit at one epoch, each tree showing only its own leaf
+/// declaring. Back together, every copy names A (first by fold position) as authority and
+/// responder: B and C are repaired onto A's copy, nobody repairs A, and the three read
+/// each other's posts and share the voice key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_fork_heals_with_the_owner_away_for_good() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) =
+        g13w3_server(&relay, &mut knobs, &[249, 250, 251, 252, 253], "Owner away for good", 5, &[0, 1, 2, 3, 4], &[]).await;
+    let (o, a, b, c, x) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3], &nodes[4]);
+    let voice = new_voice_channel(o, &[a, b, c, x], &sid).await;
+    let (start, _) = quiet_agreed_group(&[o, a, b, c, x], &sid, 30).await.expect("one group of 0.12.2 leaves");
+
+    for n in [o, x, b, c] {
+        relay.set_online(&n.device_id, false);
+    }
+    // Each member alone, in turn, upgrades and refreshes its own leaf.
+    let mut copies = Vec::new();
+    for (i, (n, others)) in [(a, [b, c]), (b, [a, c]), (c, [a, b])].into_iter().enumerate() {
+        if i > 0 {
+            relay.set_online(&n.device_id, true);
+        }
+        for gone in [o, x].into_iter().chain(others) {
+            assert!(wait_until(15, async || !n.sees_peer(&gone.device_id).await).await, "{} alone", n.device_id);
+        }
+        knobs.clear(G13w3Knob::OldLeaf, &n.device_id);
+        assert!(wait_until(30, async || n.mls_epoch(&sid).await == Some(start + 1)).await, "{} refreshed its leaf alone", n.device_id);
+        copies.push(n.mls_epoch_state(&sid).await);
+        relay.set_online(&n.device_id, false);
+    }
+    assert!(copies[0] != copies[1] && copies[1] != copies[2] && copies[0] != copies[2], "precondition: three copies of one epoch");
+
+    relay.start_wiretap();
+    for n in [a, b, c] {
+        relay.set_online(&n.device_id, true);
+    }
+    assert!(
+        wait_until(30, async || a.sees_peer(&b.device_id).await && a.sees_peer(&c.device_id).await && b.sees_peer(&c.device_id).await).await,
+        "A, B and C together",
+    );
+    for n in [a, b, c] {
+        n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() }).await.unwrap();
+    }
+    let mut healed = None;
+    for k in 0..12 {
+        for n in [a, b, c] {
+            g13s3_post(n, &sid, &format!("a15g-{}-{k}", &n.device_id[n.device_id.len() - 4..])).await;
+        }
+        healed = quiet_agreed_group(&[a, b, c], &sid, 8).await;
+        if healed.is_some() {
+            break;
+        }
+    }
+    assert!(
+        healed.is_some(),
+        "one group without the owner: a={:?} b={:?} c={:?}, probes b->a {} c->a {} a->b {} a->c {}, (welcomes, commits) {:?}",
+        a.mls_epoch_state(&sid).await,
+        b.mls_epoch_state(&sid).await,
+        c.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &c.device_id, &a.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &a.device_id, &b.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &a.device_id, &c.device_id, "mls_epoch_probe"),
+        t16_mls_traffic(&relay),
+    );
+    let healed = healed.unwrap();
+    assert!(healed.0 > start + 1, "a later epoch than the fork: {healed:?}");
+    assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's copy stays: nobody repairs the leader");
+    assert!(
+        t16_welcomes_to(&relay, &b.device_id) >= 1 && t16_welcomes_to(&relay, &c.device_id) >= 1,
+        "B and C were repaired onto A's copy",
+    );
+    t16_stays_put(&relay, &[a, b, c], &sid, &healed).await;
+    a15_after_the_heal(&[a, b, c], &sid, "a15g").await;
+    drop(nodes);
+}
+
+/// HOL-SEC-209: in a healthy group the owner leads and its catch-up responder is the
+/// next member by standing. That responder asking for the owner's KeyPackage with no
+/// probe or hint of the owner's before it is no repair the owner asked for: the owner
+/// hands it nothing, so no member can Welcome the leader into a copy of its own making.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_the_responder_never_repairs_the_leader_unasked() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243], "Unasked repair", 3, &[], &[]).await;
+    let (o, r, m) = (&nodes[0], &nodes[1], &nodes[2]);
+    let group = quiet_agreed_group(&[o, r, m], &sid, 30).await.expect("one group");
+    relay.start_wiretap();
+    send_as(&relay, &sid, r, o, super::types::HavenMessage::MlsKeyPackageRequest { view: None, server_id: sid.clone(), channel_id: None }).await;
+    let answered = wait_until(10, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await;
+    assert!(!answered, "the owner handed its responder a KeyPackage it never asked to be repaired with");
+    assert_eq!(o.mls_epoch_state(&sid).await, Some(group), "the owner's group never moved");
+    assert_eq!(t16_welcomes_to(&relay, &o.device_id), 0, "nobody Welcomed the owner");
+    drop(nodes);
+}
+
+/// HOL-SEC-209, the other side, for a 0.14 responder (its request states no copy of the
+/// group): the owner probes its catch-up responder (here at a voice join), and within the
+/// window that responder's request for the owner's KeyPackage is answered, so a leader
+/// that is behind is still repaired by a 0.14 member it asked. The window is all a 0.14
+/// request is judged by (the residual of HOL-SEC-209).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_0_14_responder_repairs_the_leader_right_after_its_probe() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243], "Asked repair", 3, &[], &[]).await;
+    let (o, r, m) = (&nodes[0], &nodes[1], &nodes[2]);
+    let voice = new_voice_channel(o, &[r, m], &sid).await;
+    quiet_agreed_group(&[o, r, m], &sid, 30).await.expect("one group");
+    relay.start_wiretap();
+    o.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice }).await.unwrap();
+    assert!(
+        wait_until(15, async || g13w3_required_probes(&relay, &o.device_id, &r.device_id) >= 1).await,
+        "the owner probed its responder",
+    );
+    send_as(&relay, &sid, r, o, super::types::HavenMessage::MlsKeyPackageRequest { view: None, server_id: sid.clone(), channel_id: None }).await;
+    assert!(
+        wait_until(15, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await,
+        "the owner refused the responder it had just probed",
+    );
+    drop(nodes);
+}
+
+// a15-leader fix round (HOL-SEC-209 stated copy, mixed 0.14/0.15 groups)
+
+/// The request a member sends for `to`'s KeyPackage, stating `from`'s copy of the group.
+async fn a15_stated_request(from: &TestNode, sid: &str, epoch_bump: u64) -> super::types::HavenMessage {
+    let (epoch, epoch_auth) = from.mls_epoch_state(sid).await.expect("the requester holds the group");
+    super::types::HavenMessage::MlsKeyPackageRequest {
+        server_id: sid.to_string(),
+        channel_id: None,
+        view: Some(super::types::EpochView { epoch: epoch + epoch_bump, epoch_auth, standing: true }),
+    }
+}
+
+/// HOL-SEC-209: the owner probes its catch-up responder at a routine voice join, which
+/// opens the responder's window, yet the responder's request stating the very copy the
+/// owner holds gets no KeyPackage: nothing in it says the owner needs a repair. A request
+/// claiming a later epoch is still answered inside the window (the claim cannot be checked;
+/// a leader that really is behind must be repaired).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_routine_probe_lets_no_responder_take_the_leaders_key_package() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243], "Routine probe", 3, &[], &[]).await;
+    let (o, r, m) = (&nodes[0], &nodes[1], &nodes[2]);
+    let voice = new_voice_channel(o, &[r, m], &sid).await;
+    let group = quiet_agreed_group(&[o, r, m], &sid, 30).await.expect("one group");
+    relay.start_wiretap();
+    o.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice }).await.unwrap();
+    assert!(
+        wait_until(15, async || g13w3_required_probes(&relay, &o.device_id, &r.device_id) >= 1).await,
+        "the owner probed its responder",
+    );
+    send_as(&relay, &sid, r, o, a15_stated_request(r, &sid, 0).await).await;
+    let answered = wait_until(10, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await;
+    assert!(!answered, "the owner handed its responder a KeyPackage on a request stating the owner's own copy");
+    assert_eq!(o.mls_epoch_state(&sid).await, Some(group), "the owner's group never moved");
+    send_as(&relay, &sid, r, o, a15_stated_request(r, &sid, 1).await).await;
+    assert!(
+        wait_until(15, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await,
+        "a request stating a later epoch inside the window went unanswered",
+    );
+    drop(nodes);
+}
+
+/// HOL-SEC-209 (review): the responder reconnects, and the owner's paced sync ask to it
+/// carries an epoch hint, which opens the responder's window; its request stating the
+/// owner's own copy still gets no KeyPackage, while a 0.14 request stating nothing is
+/// answered (the window, the residual).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_reconnect_lets_no_responder_take_the_leaders_key_package() {
+    a15_reconnect_then_request(true).await;
+}
+
+/// The same with a 0.14 responder, whose request states no copy: the owner's connect-time
+/// sync hint invited it, so it is answered within the window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_0_14_responder_repairs_the_leader_after_its_connect_hint() {
+    a15_reconnect_then_request(false).await;
+}
+
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_reconnect_then_request(stated: bool) {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243], "Reconnect", 3, &[], &[]).await;
+    let (o, r, m) = (&nodes[0], &nodes[1], &nodes[2]);
+    let group = quiet_agreed_group(&[o, r, m], &sid, 30).await.expect("one group");
+    let hints = |carried: Vec<super::types::HavenMessage>| {
+        carried
+            .iter()
+            .filter(|msg| matches!(msg, super::types::HavenMessage::SyncRequest { server_id, mls_epoch: Some(_), .. } if *server_id == sid))
+            .count()
+    };
+    let before = hints(o.carried_to(&r.device_id).await);
+    relay.set_online(&r.device_id, false);
+    assert!(wait_until(15, async || !o.sees_peer(&r.device_id).await).await, "R away");
+    relay.start_wiretap();
+    relay.set_online(&r.device_id, true);
+    assert!(wait_until(30, async || o.sees_peer(&r.device_id).await).await, "R back");
+    assert!(
+        wait_until(15, async || hints(o.carried_to(&r.device_id).await) > before).await,
+        "the owner's sync ask to R carried its epoch hint",
+    );
+    assert_eq!(g13w3_required_probes(&relay, &o.device_id, &r.device_id), 0, "precondition: the owner never probed R");
+    if !stated {
+        send_as(&relay, &sid, r, o, super::types::HavenMessage::MlsKeyPackageRequest { view: None, server_id: sid.clone(), channel_id: None }).await;
+        assert!(
+            wait_until(15, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await,
+            "the owner's connect-time sync hint opened no window for its responder",
+        );
+        drop(nodes);
+        return;
+    }
+    send_as(&relay, &sid, r, o, a15_stated_request(r, &sid, 0).await).await;
+    let answered = wait_until(10, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await;
+    assert!(!answered, "the owner handed its responder a KeyPackage after a mere reconnect");
+    assert_eq!(o.mls_epoch_state(&sid).await, Some(group), "the owner's group never moved");
+    drop(nodes);
+}
+
+/// Vitalik's 6ae8032a fork with the phone still on 0.14 (the declares guard, no stated
+/// copy) and the owner's desktop on 0.15: the two copies still become one group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_the_6ae8032a_fork_heals_with_the_phone_on_0_14() {
+    a15_mixed_6ae8032a(false).await;
+}
+
+/// The same with the owner's desktop on 0.14 and the phone on 0.15.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_the_6ae8032a_fork_heals_with_the_owner_on_0_14() {
+    a15_mixed_6ae8032a(true).await;
+}
+
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_mixed_6ae8032a(owner_old: bool) {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[245, 246, 247, 248], "6ae8032a mixed", 4, &[0, 1, 2, 3], &[]).await;
+    let (o, p, x, y) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3]);
+    let old = if owner_old { o.device_id.clone() } else { p.device_id.clone() };
+    knobs.set(G13w3Knob::Rule014, &old);
+    let voice = new_voice_channel(o, &[p, x, y], &sid).await;
+    let (start, _) = quiet_agreed_group(&[o, p, x, y], &sid, 30).await.expect("one group of 0.12.2 leaves");
+    for n in [x, y, p] {
+        relay.set_online(&n.device_id, false);
+    }
+    for gone in [x, y, p] {
+        assert!(wait_until(15, async || !o.sees_peer(&gone.device_id).await).await, "the owner alone");
+    }
+    knobs.clear(G13w3Knob::OldLeaf, &o.device_id);
+    assert!(wait_until(30, async || o.mls_epoch(&sid).await == Some(start + 1)).await, "the owner refreshed its leaf alone");
+    relay.set_online(&o.device_id, false);
+    relay.set_online(&p.device_id, true);
+    assert!(wait_until(15, async || !p.sees_peer(&o.device_id).await).await, "the phone alone");
+    knobs.clear(G13w3Knob::OldLeaf, &p.device_id);
+    assert!(wait_until(30, async || p.mls_epoch(&sid).await == Some(start + 1)).await, "the phone refreshed its leaf alone");
+    assert_ne!(o.mls_epoch_state(&sid).await, p.mls_epoch_state(&sid).await, "precondition: two copies of one epoch");
+
+    relay.start_wiretap();
+    relay.set_online(&o.device_id, true);
+    assert!(wait_until(30, async || o.sees_peer(&p.device_id).await && p.sees_peer(&o.device_id).await).await, "both online");
+    for n in [o, p] {
+        n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() }).await.unwrap();
+    }
+    let healed = a15_heal_rounds(&[o, p], &sid, 10, 6, "a15m6").await;
+    assert!(
+        healed.is_some(),
+        "mixed (owner on 0.14: {owner_old}): one group again: o={:?} p={:?}, probes p->o {} o->p {}, kp_req o->p {} p->o {}, mls {:?}",
+        o.mls_epoch_state(&sid).await,
+        p.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &p.device_id, &o.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &p.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &p.device_id, "mls_kp_req"),
+        g13w3_sent(&relay, &p.device_id, &o.device_id, "mls_kp_req"),
+        t16_mls_traffic(&relay),
+    );
+    a15_after_the_heal(&[o, p], &sid, "a15m6").await;
+    drop(nodes);
+}
+
+/// Up to `rounds` rounds of a post from every node, each followed by up to `quiet` seconds
+/// for the nodes to agree on one group; the group they agree on.
+async fn a15_heal_rounds(nodes: &[&TestNode], sid: &str, rounds: usize, quiet: u64, tag: &str) -> Option<(u64, String)> {
+    for k in 0..rounds {
+        for n in nodes {
+            g13s3_post(n, sid, &format!("{tag}-{}-{k}", &n.device_id[n.device_id.len() - 4..])).await;
+        }
+        if let Some(group) = quiet_agreed_group(nodes, sid, quiet).await {
+            return Some(group);
+        }
+    }
+    None
+}
+
+/// An admin on 0.14, first by standing with the owner away, comes back with its leaf
+/// still from before the tally beside a 0.15 member whose leaf declares it. The 0.15
+/// member elects the admin, the 0.14 admin elects the member. The admin's leaf still comes
+/// to declare and a joiner is still seated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_a_0_14_admin_back_with_an_old_leaf_beside_a_0_15_member() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (mut nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243, 244], "Stale 0.14 admin", 3, &[1], &[(1, "admin")]).await;
+    let ids: Vec<String> = nodes.iter().map(|n| n.device_id.clone()).collect();
+    let (t, x) = (&ids[1], &ids[2]);
+    knobs.set(G13w3Knob::Rule014, t);
+    relay.set_online(t, false);
+    assert!(wait_until(15, async || !nodes[2].sees_peer(t).await).await, "the admin away");
+    g13w3_owner_away(&relay, &nodes[0], &[&nodes[2]]).await;
+    assert_eq!(nodes[2].mls_undeclared(&sid).await, Some(vec![t.clone()]), "precondition: only the admin's leaf is old");
+    knobs.clear(G13w3Knob::OldLeaf, t);
+    relay.start_wiretap();
+    relay.set_online(t, true);
+    assert!(wait_until(30, async || nodes[1].sees_peer(x).await && nodes[2].sees_peer(t).await).await, "the admin back");
+    let refreshed = wait_until(60, async || nodes[2].mls_undeclared(&sid).await.is_some_and(|v| v.is_empty())).await;
+    assert!(refreshed, "the 0.14 admin's leaf never declared: {:?}, mls {:?}", nodes[2].mls_undeclared(&sid).await, t16_mls_traffic(&relay));
+    join_and_wait(&mut nodes[3], &sid).await;
+    let j = ids[3].clone();
+    expect_mls_leaf(&nodes[2], &sid, &j, 60).await;
+    assert!(quiet_agreed_group(&[&nodes[1], &nodes[2], &nodes[3]], &sid, 30).await.is_some(), "one group");
+    drop(nodes);
+}
+
+/// The staggered split of `t16_a_staggered_split_*` with one side on 0.14: A and B (the
+/// side whose copy stays) upgrade first, then C and D while A and B are away, then A and
+/// B come back. Ends with the four online on two copies of one epoch.
+async fn a15_mixed_staggered_split(relay: &MockRelay, knobs: &mut G13w3Knobs, leaders_old: bool) -> (Vec<TestNode>, String) {
+    let (nodes, sid) = g13w3_server(relay, knobs, &[219, 220, 221, 222, 223], "Staggered upgrades", 5, &[0, 1, 2, 3, 4], &[]).await;
+    {
+        let (o, a, b, c, d) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3], &nodes[4]);
+        for n in if leaders_old { [a, b] } else { [c, d] } {
+            knobs.set(G13w3Knob::Rule014, &n.device_id);
+        }
+        let general = general_channel_of(&sid);
+        quiet_agreed_group(&[o, a, b, c, d], &sid, 30).await.expect("one group of 0.12.2 leaves");
+        let sorted = |ns: &[&TestNode]| {
+            let mut v: Vec<String> = ns.iter().map(|n| n.device_id.clone()).collect();
+            v.sort();
+            v
+        };
+
+        // A and B alone upgrade: A refreshes its own leaf, B's is repaired.
+        for n in [o, c, d] {
+            relay.set_online(&n.device_id, false);
+        }
+        assert!(
+            wait_until(15, async || !a.sees_peer(&o.device_id).await && !a.sees_peer(&c.device_id).await && !a.sees_peer(&d.device_id).await).await,
+            "A and B alone",
+        );
+        knobs.clear(G13w3Knob::OldLeaf, &a.device_id);
+        knobs.clear(G13w3Knob::OldLeaf, &b.device_id);
+        let ab_old = sorted(&[o, c, d]);
+        assert!(
+            wait_until(60, async || t16_sorted_undeclared(a, &sid).await == ab_old && t16_sorted_undeclared(b, &sid).await == ab_old).await,
+            "A and B declare: a={:?} b={:?}",
+            t16_sorted_undeclared(a, &sid).await,
+            t16_sorted_undeclared(b, &sid).await,
+        );
+        assert!(quiet_agreed_group(&[a, b], &sid, 20).await.is_some(), "A and B agree");
+        g13s3_post(a, &sid, "a15s-a").await;
+        assert!(wait_until(15, async || b.channel_messages(&sid, &general).iter().any(|m| m.text == "a15s-a")).await, "B read A's post");
+
+        // C and D come back as A and B leave, and upgrade the same way.
+        for n in [a, b] {
+            relay.set_online(&n.device_id, false);
+        }
+        for n in [c, d] {
+            relay.set_online(&n.device_id, true);
+        }
+        assert!(
+            wait_until(30, async || c.sees_peer(&d.device_id).await && !c.sees_peer(&a.device_id).await && !c.sees_peer(&b.device_id).await).await,
+            "C and D alone",
+        );
+        g13s3_post(c, &sid, "a15s-c").await;
+        knobs.clear(G13w3Knob::OldLeaf, &c.device_id);
+        knobs.clear(G13w3Knob::OldLeaf, &d.device_id);
+        let cd_old = sorted(&[o, a, b]);
+        assert!(
+            wait_until(60, async || t16_sorted_undeclared(c, &sid).await == cd_old && t16_sorted_undeclared(d, &sid).await == cd_old).await,
+            "C and D declare: c={:?} d={:?}",
+            t16_sorted_undeclared(c, &sid).await,
+            t16_sorted_undeclared(d, &sid).await,
+        );
+        let cd_side = quiet_agreed_group(&[c, d], &sid, 20).await.expect("C and D agree");
+        g13s3_post(d, &sid, "a15s-d").await;
+        assert_ne!(Some(cd_side), a.mls_epoch_state(&sid).await, "precondition: two forks");
+
+        relay.start_wiretap();
+        for n in [a, b] {
+            relay.set_online(&n.device_id, true);
+        }
+        assert!(
+            wait_until(30, async || a.sees_peer(&c.device_id).await && c.sees_peer(&a.device_id).await && b.sees_peer(&d.device_id).await).await,
+            "A and B back",
+        );
+    }
+    (nodes, sid)
+}
+
+/// Where the staggered split stands: each node's copy and the probes and requests across.
+async fn a15_staggered_state(relay: &MockRelay, nodes: &[&TestNode], sid: &str) -> String {
+    let mut out = Vec::new();
+    for n in nodes {
+        out.push(format!("{}={:?}", &n.device_id[n.device_id.len() - 4..], n.mls_epoch_state(sid).await));
+    }
+    for x in nodes {
+        for y in nodes.iter().filter(|y| y.device_id != x.device_id) {
+            out.push(format!(
+                "{}->{}: probes {} kp_req {}",
+                &x.device_id[x.device_id.len() - 4..],
+                &y.device_id[y.device_id.len() - 4..],
+                g13w3_sent(relay, &x.device_id, &y.device_id, "mls_epoch_probe"),
+                g13w3_sent(relay, &x.device_id, &y.device_id, "mls_kp_req"),
+            ));
+        }
+    }
+    format!("{}; (welcomes, commits) {:?}", out.join("; "), t16_mls_traffic(relay))
+}
+
+/// The staggered split with the side whose copy stays (A, B) on 0.14: the far side on
+/// 0.15 names A, probes across and is repaired onto A's copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_staggered_split_heals_with_the_leaders_side_on_0_14() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = a15_mixed_staggered_split(&relay, &mut knobs, true).await;
+    let four = [&nodes[1], &nodes[2], &nodes[3], &nodes[4]];
+    let healed = a15_heal_rounds(&four, &sid, 15, 8, "a15sl").await;
+    assert!(healed.is_some(), "one group of four: {}", a15_staggered_state(&relay, &four, &sid).await);
+    drop(nodes);
+}
+
+/// The staggered split with the far side (C, D) on 0.14 is the 0.14 dead end: each 0.14
+/// node keeps the other side's leaves out of its election, so C and D name only each other
+/// and no probe crosses. It stays split while they run 0.14 and heals once they update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_staggered_split_waits_for_the_far_side_to_update() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = a15_mixed_staggered_split(&relay, &mut knobs, false).await;
+    let (a, b, c, d) = (&nodes[1], &nodes[2], &nodes[3], &nodes[4]);
+    let four = [a, b, c, d];
+    let split = a15_heal_rounds(&four, &sid, 5, 6, "a15sf0").await;
+    assert!(split.is_none(), "healed while the far side ran 0.14: {}", a15_staggered_state(&relay, &four, &sid).await);
+    assert!(
+        quiet_agreed_group(&[a, b], &sid, 5).await.is_some() && quiet_agreed_group(&[c, d], &sid, 5).await.is_some(),
+        "two copies, one per side: {}",
+        a15_staggered_state(&relay, &four, &sid).await,
+    );
+    for n in [c, d] {
+        knobs.clear(G13w3Knob::Rule014, &n.device_id);
+    }
+    let healed = a15_heal_rounds(&four, &sid, 15, 8, "a15sf1").await;
+    assert!(healed.is_some(), "one group of four once C and D run 0.15: {}", a15_staggered_state(&relay, &four, &sid).await);
+    drop(nodes);
+}
+
+// a15-leader final round (HOL-SEC-209: the copy that stays is behind)
+
+/// The silent fork between members (`t16_member_upgrade_fork`) with B two self-updates
+/// further on its own copy while A is away, so the copy that stays (A's, by fold position)
+/// sits at an earlier epoch than the one that yields. B must still answer A's KeyPackage
+/// request: A's stated epoch is behind B's, but B's copy differed there. One group again,
+/// a Welcome to B, none to A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_fork_whose_copy_that_stays_is_behind_still_heals() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let [low, high] = g13w3_by_id([205, 206]);
+    let (nodes, sid, _voice) =
+        t16_member_upgrade_fork(&relay, &mut knobs, &[203, 204, high, low], "Fork that stays behind").await;
+    let (a, b) = (&nodes[2], &nodes[3]);
+    g13s3_force_self_update(b, &sid).await;
+    g13s3_force_self_update(b, &sid).await;
+    let (a_epoch, b_epoch) = (a.mls_epoch(&sid).await.unwrap_or(0), b.mls_epoch(&sid).await.unwrap_or(0));
+    assert_eq!(b_epoch, a_epoch + 2, "precondition: the copy that yields is two epochs ahead");
+
+    relay.start_wiretap();
+    relay.set_online(&a.device_id, true);
+    assert!(wait_until(30, async || a.sees_peer(&b.device_id).await && b.sees_peer(&a.device_id).await).await, "A and B together");
+    let mut healed = None;
+    for k in 0..10 {
+        g13s3_post(a, &sid, &format!("a15b-a-{k}")).await;
+        g13s3_post(b, &sid, &format!("a15b-b-{k}")).await;
+        healed = quiet_agreed_group(&[a, b], &sid, 6).await;
+        if healed.is_some() {
+            break;
+        }
+    }
+    assert!(
+        healed.is_some(),
+        "one group: a={:?} b={:?}, probes b->a {} a->b {}, kp_req a->b {} b->a {}, kp b->a {}",
+        a.mls_epoch_state(&sid).await,
+        b.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &a.device_id, &b.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &a.device_id, &b.device_id, "mls_kp_req"),
+        g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_kp_req"),
+        g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_kp"),
+    );
+    assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's copy stays: nobody repairs the leader");
+    assert!(t16_welcomes_to(&relay, &b.device_id) >= 1, "B was repaired onto A's copy");
+    t16_stays_put(&relay, &[a, b], &sid, healed.as_ref().unwrap()).await;
+    drop(nodes);
+}
+
+// fix-flakes-own-carry
+
+/// The computer fans the OFF out while the phone is seen, but delivers it only after
+/// the phone went away (a busy loop), then quits: the route fixed at the fan-out has
+/// the relay hold it, so the phone learns the OFF on return with no computer online.
+/// Delivered by a route picked at delivery, it waited in the computer's memory and
+/// went nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn agegate_an_off_delivered_after_the_phone_left_still_reaches_it() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (b, c) = sibling_pair(&relay, 222, 223, 224).await;
+    ag_author(&b, true).await;
+    assert!(wait_until(15, async || ag_held(&c).is_some_and(|e| e.allow)).await, "precondition: the online phone hears ON");
+
+    super::olm_lane::hold_carry_lane(&b.device_id, true);
+    ag_author(&b, false).await;
+    // Commands run in order: once this answers, the OFF's fan-out has been made.
+    assert!(b.sees_peer(&c.device_id).await, "precondition: the fan-out saw the phone present");
+    relay.set_online(&c.device_id, false);
+    let gone = wait_until(10, async || !b.sees_peer(&c.device_id).await).await;
+    super::olm_lane::hold_carry_lane(&b.device_id, false);
+    assert!(gone, "precondition: the computer saw the phone leave before it delivered");
+    let off_carried = async || b.carried_to(&c.device_id).await.iter().any(|m| {
+        matches!(m, super::types::HavenMessage::AgeGateSync { entry } if !entry.allow)
+    });
+    assert!(wait_until(10, off_carried).await, "the computer never delivered the OFF");
+    expect_relay_drained(&relay, &b, "agegate-late-off").await;
+    relay.set_online(&b.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&b.device_id)).await);
+
+    relay.set_online(&c.device_id, true);
+    assert!(
+        wait_until(20, async || ag_held(&c).is_some_and(|e| !e.allow)).await,
+        "a phone gone before the computer delivered its OFF must learn it on return, held {:?}",
+        ag_held(&c),
+    );
+}
+
+/// The mock relay drops the directs the relay drops (`handle_binary_direct_msg`): one
+/// into a held room from a sender not in it, and one into a room nobody holds for a
+/// target that is connected. A product path sending either loses its frame for real.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn mock_relay_drops_the_directs_the_relay_drops() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a = spawn_node_with_friends(&relay, 225, 225, &[]).await;
+    let b = spawn_node_with_friends(&relay, 249, 249, &[]).await;
+    expect_relay_drained(&relay, &b, "mock-direct").await;
+    let room = format!("barrier:{}:mock-direct", b.device_id);
+    let away = tag_kp(192).peer_id();
+    let send = |room: &str, target: &str| relay.inner.lock().unwrap().deliver_direct(room, &a.device_id, target, b"x".to_vec(), true);
+    let held = |peer: &str| relay.buffered_count(peer);
+
+    let before = held(&b.device_id);
+    assert_eq!(send(&room, &b.device_id), 0, "a sender outside the room reached its member");
+    assert_eq!(held(&b.device_id), before, "a sender outside the room had a frame kept for its member");
+    assert_eq!(send("nobody-holds-this", &b.device_id), 0, "a room nobody holds delivered");
+    assert_eq!(held(&b.device_id), before, "a room nobody holds kept a frame for a connected target");
+
+    assert_eq!(send("nobody-holds-this", &away), 0);
+    assert_eq!(held(&away), 1, "control: a room nobody holds keeps a frame for a target with no socket");
+    expect_relay_drained(&relay, &a, "mock-direct-a").await;
+    let shared = format!("barrier:{}:mock-direct-a", a.device_id);
+    b.cmd_tx.send(NodeCommand::JoinRoom { room_code: shared.clone() }).await.unwrap();
+    assert!(wait_until(10, async || relay.room_devices(&shared).contains(&b.device_id)).await, "precondition: b joins a's room");
+    assert_eq!(send(&shared, &b.device_id), 1, "control: a sender in the room reaches its member");
+    assert_eq!(send(&shared, &away), 0);
+    assert_eq!(held(&away), 2, "control: a sender in the room has a frame kept for a target not in it");
 }
 
 // e15-dmcheck
@@ -73303,470 +74797,6 @@ async fn sec242_a_drained_dm_takes_later_synced_changes() {
     drop((a, b, c));
 }
 
-// fix152-dm-catchup-new-relay
-
-/// Move a node to another relay, as a relay switch does: the app restarts on the same
-/// data root and identity and connects to `to` alone; `from` sees its socket go.
-/// `before_boot` runs between the old process's end and the new one's start.
-async fn move_node_to_relay(
-    from: &MockRelay,
-    to: &MockRelay,
-    node: TestNode,
-    master_tag: u8,
-    device_tag: u8,
-    before_boot: impl FnOnce(),
-) -> TestNode {
-    let device_id = node.device_id.clone();
-    node.crdt_committed().await;
-    from.set_online(&device_id, false);
-    assert!(
-        wait_until(10, async || !from.online_devices().contains(&device_id)).await,
-        "{device_id} must be off its old relay before it moves",
-    );
-    finish_move(to, node, master_tag, device_tag, before_boot).await
-}
-
-/// [`move_node_to_relay`] for a node whose socket on the old relay is already gone.
-async fn finish_move(
-    to: &MockRelay,
-    node: TestNode,
-    master_tag: u8,
-    device_tag: u8,
-    before_boot: impl FnOnce(),
-) -> TestNode {
-    let device_id = node.device_id.clone();
-    let (db_path, tmp) = node.into_storage();
-    assert!(
-        wait_until(30, async || crate::storage::messages::open_connections::count(&db_path) == 0).await,
-        "{device_id}'s stopped node still holds its database",
-    );
-    before_boot();
-    spawn_node_on_db(to, master_tag, device_tag, &db_path, tmp).await
-}
-
-async fn send_dm(from: &TestNode, to_master: &str, text: &str, mid: &str) {
-    from.cmd_tx
-        .send(NodeCommand::SendMessage {
-            peer_id: to_master.to_string(),
-            text: text.to_string(),
-            message_id: mid.to_string(),
-            reply_to_mid: None,
-            link_preview: None,
-        })
-        .await
-        .unwrap();
-}
-
-fn dm_texts(node: &TestNode, friend_master: &str) -> Vec<String> {
-    node.dm_thread(friend_master).iter().map(|m| m.text.clone()).collect()
-}
-
-/// Two friends' (master, device) tags. Equal tags = a pre-multi-device install;
-/// distinct ones = a fresh install, whose roster each side holds.
-#[derive(Clone, Copy)]
-struct Fix152Cast {
-    a: (u8, u8),
-    b: (u8, u8),
-    /// Relay 2 keeps nothing for an absent device, as once its buffer expired (24 h)
-    /// or overflowed: only a catch-up sync can deliver.
-    no_buffer: bool,
-}
-
-const FIX152_LEGACY: Fix152Cast = Fix152Cast { a: (152, 152), b: (153, 153), no_buffer: false };
-const FIX152_FRESH: Fix152Cast = Fix152Cast { a: (160, 161), b: (162, 163), no_buffer: false };
-const FIX152_SYNC_ONLY: Fix152Cast = Fix152Cast { no_buffer: true, ..FIX152_FRESH };
-
-async fn fix152_spawn(relay: &MockRelay, me: (u8, u8), friend: (u8, u8)) -> TestNode {
-    let friend_master = tag_kp(friend.0).peer_id();
-    if me.0 == me.1 {
-        return spawn_node_with_friends(relay, me.0, me.1, &[&friend_master]).await;
-    }
-    let at = super::roster_book::now_ms() - 60_000;
-    let mine = protected_roster(me.0, &[me.1], at);
-    let theirs = protected_roster(friend.0, &[friend.1], at);
-    let (m, d) = (tag_kp(me.0).peer_id(), tag_kp(me.1).peer_id());
-    spawn_node_staged(relay, tag_kp(me.0), me.1, &[&friend_master], |st| {
-        super::roster_book::merge_for_test(st, &mine, &m, &d);
-        super::roster_book::merge_for_test(st, &theirs, &m, &d);
-    })
-    .await
-}
-
-/// A relay switch restarts the PROCESS: its resolver starts over from the database,
-/// while the friend's process keeps its own (re-read here from the friend's store).
-fn fix152_fresh_process(other: &TestNode) {
-    super::resolver::clear_for_test();
-    super::resolver::warm_from_store(&other.store());
-}
-
-/// Friends A and B on relay 1 with one DM delivered, then A moved to relay 2 and two
-/// DMs sent there while B is still on relay 1. Returns (relay1, relay2, a, b).
-async fn fix152_friends_split_across_relays(cast: Fix152Cast) -> (MockRelay, MockRelay, TestNode, TestNode) {
-    let relay1 = MockRelay::new();
-    let relay2 = MockRelay::new();
-    if cast.no_buffer {
-        relay2.set_offline_cap(0);
-    }
-    let b_master = tag_kp(cast.b.0).peer_id();
-
-    let a = fix152_spawn(&relay1, cast.a, cast.b).await;
-    let mut b = fix152_spawn(&relay1, cast.b, cast.a).await;
-    expect_dm_pair_ready(&relay1, &a, &b, 25).await;
-    send_dm(&a, &b_master, "on-relay-1", "fix152-r1").await;
-    assert!(
-        wait_event(&mut b, std::time::Duration::from_secs(8), |ev| {
-            matches!(ev, NetworkEvent::MessageReceived { text, .. } if text == "on-relay-1")
-        })
-        .await,
-        "precondition: a DM on the shared relay arrives",
-    );
-
-    let a = move_node_to_relay(&relay1, &relay2, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await;
-    let a_dev = a.device_id.clone();
-    let dm_room = super::types::dm_room_code(&a.master_id, &b_master);
-    assert!(wait_until(10, async || relay2.room_devices(&dm_room).contains(&a_dev)).await, "A sits in the DM room on relay 2");
-    send_dm(&a, &b_master, "while-apart-1", "fix152-apart-1").await;
-    send_dm(&a, &b_master, "while-apart-2", "fix152-apart-2").await;
-    assert!(
-        wait_until(10, async || dm_texts(&a, &b_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2).await,
-        "precondition: A stored both sends",
-    );
-    (relay1, relay2, a, b)
-}
-
-/// (a) A stays online on relay 2; B joins it later and must catch up on A's sends.
-async fn fix152_case_sender_online(cast: Fix152Cast) {
-    let (relay1, relay2, a, b) = fix152_friends_split_across_relays(cast).await;
-    let a_master = a.master_id.clone();
-
-    let b = move_node_to_relay(&relay1, &relay2, b, cast.b.0, cast.b.1, || fix152_fresh_process(&a)).await;
-    let got = wait_until(30, async || {
-        dm_texts(&b, &a_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2
-    })
-    .await;
-    assert!(got, "B must catch up on A's DMs once both sit on relay 2, got {:?}", dm_texts(&b, &a_master));
-}
-
-/// (b) A goes offline before B arrives on relay 2 and returns later.
-async fn fix152_case_sender_returns(cast: Fix152Cast) {
-    let (relay1, relay2, a, b) = fix152_friends_split_across_relays(cast).await;
-    let a_master = a.master_id.clone();
-    let a_dev = a.device_id.clone();
-
-    relay2.set_online(&a_dev, false);
-    assert!(wait_until(10, async || !relay2.online_devices().contains(&a_dev)).await, "A is off relay 2");
-    let b = move_node_to_relay(&relay1, &relay2, b, cast.b.0, cast.b.1, || fix152_fresh_process(&a)).await;
-    let b_dev = b.device_id.clone();
-    let dm_room = super::types::dm_room_code(&a_master, &b.master_id);
-    assert!(wait_until(10, async || relay2.room_devices(&dm_room).contains(&b_dev)).await, "B sits in the DM room on relay 2");
-    relay2.set_online(&a_dev, true);
-    let got = wait_until(30, async || {
-        dm_texts(&b, &a_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2
-    })
-    .await;
-    assert!(got, "B must catch up on A's DMs once A returns to relay 2, got {:?}", dm_texts(&b, &a_master));
-}
-
-/// (d) A leaves relay 2 for good before B arrives: only relay 2's offline buffer holds
-/// A's sends for B's device, and it hands them over on B's DM-room join.
-async fn fix152_case_buffer_only(cast: Fix152Cast) {
-    let (relay1, relay2, a, b) = fix152_friends_split_across_relays(cast).await;
-    let a_master = a.master_id.clone();
-    let a_dev = a.device_id.clone();
-    let b_dev = b.device_id.clone();
-    assert!(
-        wait_until(10, async || relay2.buffered_count(&b_dev) >= 2).await,
-        "relay 2 must hold A's sends for B's device, holds {}",
-        relay2.buffered_count(&b_dev),
-    );
-    relay2.set_online(&a_dev, false);
-    assert!(wait_until(10, async || !relay2.online_devices().contains(&a_dev)).await, "A is off relay 2");
-    let b = move_node_to_relay(&relay1, &relay2, b, cast.b.0, cast.b.1, || fix152_fresh_process(&a)).await;
-    let got = wait_until(30, async || {
-        dm_texts(&b, &a_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2
-    })
-    .await;
-    assert!(got, "B must get A's DMs from relay 2's buffer, got {:?}", dm_texts(&b, &a_master));
-}
-
-/// (e) A goes back to relay 1, where B stayed the whole time. `silent`: A's socket there
-/// died with no `peer_left`, so B still lists A when A returns.
-async fn fix152_case_sender_comes_back(cast: Fix152Cast, silent: bool) {
-    let relay1 = MockRelay::new();
-    let a_master = tag_kp(cast.a.0).peer_id();
-    let b_master = tag_kp(cast.b.0).peer_id();
-    let a = fix152_spawn(&relay1, cast.a, cast.b).await;
-    let mut b = fix152_spawn(&relay1, cast.b, cast.a).await;
-    expect_dm_pair_ready(&relay1, &a, &b, 25).await;
-    send_dm(&a, &b_master, "on-relay-1", "fix152-r1").await;
-    assert!(
-        wait_event(&mut b, std::time::Duration::from_secs(8), |ev| {
-            matches!(ev, NetworkEvent::MessageReceived { text, .. } if text == "on-relay-1")
-        })
-        .await,
-        "precondition: a DM on the shared relay arrives",
-    );
-    let relay2 = MockRelay::new();
-    if cast.no_buffer {
-        relay2.set_offline_cap(0);
-    }
-    let a_dev = a.device_id.clone();
-    let a = if silent {
-        a.crdt_committed().await;
-        relay1.drop_socket_silently(&a_dev);
-        finish_move(&relay2, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await
-    } else {
-        move_node_to_relay(&relay1, &relay2, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await
-    };
-    let dm_room = super::types::dm_room_code(&a.master_id, &b_master);
-    assert!(wait_until(10, async || relay2.room_devices(&dm_room).contains(&a_dev)).await, "A sits in the DM room on relay 2");
-    send_dm(&a, &b_master, "while-apart-1", "fix152-apart-1").await;
-    send_dm(&a, &b_master, "while-apart-2", "fix152-apart-2").await;
-    assert!(
-        wait_until(10, async || dm_texts(&a, &b_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2).await,
-        "precondition: A stored both sends",
-    );
-    let a = move_node_to_relay(&relay2, &relay1, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await;
-    let got = wait_until(15, async || {
-        dm_texts(&b, &a_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2
-    })
-    .await;
-    assert!(got, "B must catch up on what A sent from relay 2 once A is back, got {:?}", dm_texts(&b, &a_master));
-    drop(a);
-}
-
-async fn fix152_case_sender_comes_back_politely(cast: Fix152Cast) {
-    fix152_case_sender_comes_back(cast, false).await
-}
-
-async fn fix152_case_sender_comes_back_after_a_silent_drop(cast: Fix152Cast) {
-    fix152_case_sender_comes_back(cast, true).await
-}
-
-/// (c) Both directions while apart, both stay online on relay 2: each side's sends
-/// arrive within the normal sync time, and live DMs flow afterwards.
-async fn fix152_case_both_ways(cast: Fix152Cast) {
-    let (relay1, relay2, a, b) = fix152_friends_split_across_relays(cast).await;
-    let a_master = a.master_id.clone();
-    let b_master = b.master_id.clone();
-
-    // B writes too while it is still on relay 1, where A no longer is.
-    send_dm(&b, &a_master, "from-b-apart", "fix152-b-apart").await;
-    assert!(
-        wait_until(10, async || dm_texts(&b, &a_master).iter().any(|t| t == "from-b-apart")).await,
-        "precondition: B stored its send",
-    );
-
-    let b = move_node_to_relay(&relay1, &relay2, b, cast.b.0, cast.b.1, || fix152_fresh_process(&a)).await;
-    let got_b = wait_until(12, async || {
-        dm_texts(&b, &a_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2
-    })
-    .await;
-    let got_a = wait_until(12, async || dm_texts(&a, &b_master).iter().any(|t| t == "from-b-apart")).await;
-    assert!(got_b, "B must hold A's DMs within the sync time, got {:?}", dm_texts(&b, &a_master));
-    assert!(got_a, "A must hold B's DM within the sync time, got {:?}", dm_texts(&a, &b_master));
-
-    send_dm(&a, &b_master, "live-after", "fix152-live").await;
-    assert!(
-        wait_until(10, async || dm_texts(&b, &a_master).iter().any(|t| t == "live-after")).await,
-        "a live DM on the shared relay arrives",
-    );
-    send_dm(&b, &a_master, "live-back", "fix152-live-back").await;
-    assert!(
-        wait_until(10, async || dm_texts(&a, &b_master).iter().any(|t| t == "live-back")).await,
-        "a live DM back on the shared relay arrives",
-    );
-}
-
-macro_rules! fix152_test {
-    ($name:ident, $case:ident, $cast:expr) => {
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        #[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
-        async fn $name() {
-            let _g = test_guard();
-            let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-            unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-            $case($cast).await;
-        }
-    };
-}
-
-fix152_test!(fix152_dm_sent_on_a_new_relay_reaches_a_friend_who_joins_it_later, fix152_case_sender_online, FIX152_FRESH);
-fix152_test!(fix152_dm_sent_on_a_new_relay_reaches_a_friend_when_the_sender_returns, fix152_case_sender_returns, FIX152_FRESH);
-fix152_test!(fix152_dms_sent_apart_on_two_relays_meet_within_sync_time, fix152_case_both_ways, FIX152_FRESH);
-fix152_test!(fix152_legacy_dm_sent_on_a_new_relay_reaches_a_friend_who_joins_it_later, fix152_case_sender_online, FIX152_LEGACY);
-fix152_test!(fix152_legacy_dm_sent_on_a_new_relay_reaches_a_friend_when_the_sender_returns, fix152_case_sender_returns, FIX152_LEGACY);
-fix152_test!(fix152_legacy_dms_sent_apart_on_two_relays_meet_within_sync_time, fix152_case_both_ways, FIX152_LEGACY);
-fix152_test!(fix152_sync_only_dm_sent_on_a_new_relay_reaches_a_friend_who_joins_it_later, fix152_case_sender_online, FIX152_SYNC_ONLY);
-fix152_test!(fix152_sync_only_dm_sent_on_a_new_relay_reaches_a_friend_when_the_sender_returns, fix152_case_sender_returns, FIX152_SYNC_ONLY);
-fix152_test!(fix152_sync_only_dms_sent_apart_on_two_relays_meet_within_sync_time, fix152_case_both_ways, FIX152_SYNC_ONLY);
-fix152_test!(fix152_dm_sent_on_a_new_relay_waits_in_its_buffer_for_a_friend_who_joins_later, fix152_case_buffer_only, FIX152_FRESH);
-fix152_test!(fix152_dm_sent_from_another_relay_reaches_a_friend_when_the_sender_comes_back, fix152_case_sender_comes_back_politely, FIX152_SYNC_ONLY);
-fix152_test!(fix152_dm_sent_from_another_relay_reaches_a_friend_after_the_senders_silent_drop, fix152_case_sender_comes_back_after_a_silent_drop, FIX152_SYNC_ONLY);
-
-/// A leaves relay 1 for relay 2, writes there, and comes back to relay 1 while B's app sat
-/// in the background (`inactive`, presence withheld) or with its socket suspended (grace,
-/// presence not ringed). B hears neither A's leave nor A's return: on B's return its one
-/// `members` per room still lists A, so `is_new` is false and no PeerJoined fires for A.
-async fn fix152r_case_viewer_away(cast: Fix152Cast, suspended: bool) {
-    let relay1 = MockRelay::new();
-    let a_master = tag_kp(cast.a.0).peer_id();
-    let b_master = tag_kp(cast.b.0).peer_id();
-    let a = fix152_spawn(&relay1, cast.a, cast.b).await;
-    let mut b = fix152_spawn(&relay1, cast.b, cast.a).await;
-    expect_dm_pair_ready(&relay1, &a, &b, 25).await;
-    send_dm(&a, &b_master, "on-relay-1", "fix152-r1").await;
-    assert!(
-        wait_event(&mut b, std::time::Duration::from_secs(8), |ev| {
-            matches!(ev, NetworkEvent::MessageReceived { text, .. } if text == "on-relay-1")
-        })
-        .await,
-        "precondition: a DM on the shared relay arrives",
-    );
-    let b_dev = b.device_id.clone();
-    if suspended {
-        relay1.suspend(&b_dev);
-    } else {
-        relay1.set_background(&b, true);
-    }
-
-    let relay2 = MockRelay::new();
-    if cast.no_buffer {
-        relay2.set_offline_cap(0);
-    }
-    let a_dev = a.device_id.clone();
-    let a = move_node_to_relay(&relay1, &relay2, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await;
-    let dm_room = super::types::dm_room_code(&a.master_id, &b_master);
-    assert!(wait_until(10, async || relay2.room_devices(&dm_room).contains(&a_dev)).await, "A sits in the DM room on relay 2");
-    send_dm(&a, &b_master, "while-apart-1", "fix152-apart-1").await;
-    send_dm(&a, &b_master, "while-apart-2", "fix152-apart-2").await;
-    assert!(
-        wait_until(10, async || dm_texts(&a, &b_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2).await,
-        "precondition: A stored both sends",
-    );
-    let a = move_node_to_relay(&relay2, &relay1, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await;
-    assert!(wait_until(10, async || relay1.room_devices(&dm_room).contains(&a_dev)).await, "A sits in the DM room on relay 1 again");
-
-    if suspended {
-        relay1.resume(&b_dev);
-    } else {
-        relay1.set_background(&b, false);
-    }
-    let got = wait_until(30, async || {
-        dm_texts(&b, &a_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2
-    })
-    .await;
-    assert!(got, "B must catch up on what A sent from relay 2 once B is back on screen, got {:?}", dm_texts(&b, &a_master));
-    drop(a);
-}
-
-/// The ask back stops. A, back in a fresh session, and B, back from a suspend, ask
-/// each other and ask back; once their rows (so their asks) stop changing, the throttle
-/// stops them: no ask flows while nothing changes. A's fresh ask repeats its old
-/// anchor here (it wrote nothing away), so B need not ask it back at all.
-async fn fix152r_case_ask_back_stops(cast: Fix152Cast) {
-    let relay = MockRelay::new();
-    let b_master = tag_kp(cast.b.0).peer_id();
-    let a = fix152_spawn(&relay, cast.a, cast.b).await;
-    let mut b = fix152_spawn(&relay, cast.b, cast.a).await;
-    expect_dm_pair_ready(&relay, &a, &b, 25).await;
-    send_dm(&a, &b_master, "on-relay-1", "fix152-r1").await;
-    assert!(
-        wait_event(&mut b, std::time::Duration::from_secs(8), |ev| {
-            matches!(ev, NetworkEvent::MessageReceived { text, .. } if text == "on-relay-1")
-        })
-        .await,
-        "precondition: a DM arrives",
-    );
-    let (a_dev, b_dev) = (a.device_id.clone(), b.device_id.clone());
-    relay.suspend(&b_dev);
-    let a = move_node_to_relay(&relay, &relay, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await;
-    let dm_room = super::types::dm_room_code(&a.master_id, &b_master);
-    assert!(wait_until(10, async || relay.room_devices(&dm_room).contains(&a_dev)).await, "A is back in the DM room");
-    let b_before = sync_asks_to(&b, &a_dev).await.0;
-    relay.resume(&b_dev);
-    assert!(
-        wait_until(15, async || sync_asks_to(&a, &b_dev).await.0 > 0).await,
-        "precondition: A, back, asked B",
-    );
-    let asks = async || (sync_asks_to(&a, &b_dev).await.0, sync_asks_to(&b, &a_dev).await.0 - b_before);
-    // ABSENCE (twice): the round has no end event, and asks that keep flowing have none.
-    sleep_ms(1_500).await;
-    let settled = asks().await;
-    sleep_ms(1_500).await;
-    assert_eq!(asks().await, settled, "A and B kept asking each other");
-    assert!(settled.0 <= 3 && settled.1 <= 3, "the round took too many asks: A {}, B {}", settled.0, settled.1);
-}
-
-/// Only a friend is asked back: a stranger sharing a room with us, holding an Olm
-/// session, gets its (empty) answer and no ask of ours.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn fix152r_a_stranger_is_never_asked_back() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    let x = spawn_node_with_friends(&relay, 164, 165, &[]).await;
-    let y = spawn_node_with_friends(&relay, 166, 167, &[]).await;
-    for node in [&x, &y] {
-        node.cmd_tx.send(NodeCommand::JoinRoom { room_code: "fix152-lobby".into() }).await.unwrap();
-    }
-    expect_olm_confirmed(&x, &y, 20).await;
-    let before = sync_asks_to(&y, &x.device_id).await.0;
-    let x_before = sync_asks_to(&x, &y.device_id).await.0;
-    for since in [5, 6] {
-        carry_as(&x, &y, super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap: None }).await;
-    }
-    assert!(
-        wait_until(15, async || sync_asks_to(&x, &y.device_id).await.0 >= x_before + 2).await,
-        "precondition: X carried its asks",
-    );
-    // ABSENCE: an ask back that must never be sent.
-    sleep_ms(1_500).await;
-    assert_eq!(sync_asks_to(&y, &x.device_id).await.0, before, "Y asked a stranger back");
-}
-
-/// The throttle is per device: two friends asking with the same anchor are each asked
-/// back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn fix152r_each_device_is_asked_back_for_the_same_ask() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    let (a_m, b_m, c_m) = (tag_kp(168).peer_id(), tag_kp(169).peer_id(), tag_kp(170).peer_id());
-    let a = spawn_node_with_friends(&relay, 168, 168, &[&b_m]).await;
-    let b = spawn_node_with_friends(&relay, 169, 169, &[&a_m, &c_m]).await;
-    let c = spawn_node_with_friends(&relay, 170, 170, &[&b_m]).await;
-    expect_dm_pair_ready(&relay, &a, &b, 25).await;
-    expect_dm_pair_ready(&relay, &c, &b, 25).await;
-    let (to_a, to_c) = (sync_asks_to(&b, &a.device_id).await.0, sync_asks_to(&b, &c.device_id).await.0);
-    let same = super::types::HavenMessage::DmSyncRequest { since_timestamp: 9, both_directions: true, gap: None };
-    carry_as(&a, &b, same.clone()).await;
-    carry_as(&c, &b, same).await;
-    assert!(
-        wait_until(15, async || {
-            sync_asks_to(&b, &a.device_id).await.0 > to_a && sync_asks_to(&b, &c.device_id).await.0 > to_c
-        })
-        .await,
-        "one friend's ask throttled another friend's ask back",
-    );
-}
-
-async fn fix152r_case_viewer_hidden(cast: Fix152Cast) {
-    fix152r_case_viewer_away(cast, false).await
-}
-
-async fn fix152r_case_viewer_suspended(cast: Fix152Cast) {
-    fix152r_case_viewer_away(cast, true).await
-}
-
-fix152_test!(fix152r_dm_sent_from_another_relay_reaches_a_friend_whose_app_was_in_the_background, fix152r_case_viewer_hidden, FIX152_SYNC_ONLY);
-fix152_test!(fix152r_dm_sent_from_another_relay_reaches_a_friend_whose_socket_was_suspended, fix152r_case_viewer_suspended, FIX152_SYNC_ONLY);
-fix152_test!(fix152r_the_dm_ask_back_stops_after_one_round, fix152r_case_ask_back_stops, FIX152_FRESH);
-
 // int5-dm-ask-back-beside-paging: main's #152 ask back meets the epic's size-cut DM
 // pages and a channel catch-up answered from the same `channel_sync_sent` map.
 
@@ -74340,6 +75370,795 @@ mod t2_history {
         drop(j);
     }
 }
+
+// e15-t9t4: catch-up heals changes on held rows (HOL-SEC-245), the check record, A1.
+mod e15_t9t4 {
+    use super::*;
+
+    /// Plant on each node the author's post from just before the server began (inside the
+    /// member-span slack backfill allows), and on the asker alone a post of the same author
+    /// dated an hour ahead: the asker's mark for that author then lies past the post plus the
+    /// 30 minute lookback, so no tail re-serves it and only the change compare can heal it.
+    fn t9_plant(nodes: &[&TestNode], asker: &TestNode, author: u8, sid: &str, cid: &str, now: i64, old: &str) {
+        for n in nodes {
+            plant_signed_channel_row(&n.store(), author, sid, cid, false, now - 3 * 60_000, old, "posted a while ago");
+        }
+        plant_signed_channel_row(&asker.store(), author, sid, cid, false, now + 3_600_000, &format!("{old}-mark"), "a mark past the lookback");
+    }
+
+    /// The author's signed deletion of `mid` at `at`, applied to `store` as a live one is.
+    fn t9_delete(store: &crate::storage::MessageStore, author: u8, sid: &str, cid: &str, mid: &str, at: i64) {
+        use base64::Engine as _;
+        let kp = NativeKeypair::from_secret_bytes(&seed_bytes(author));
+        let pk = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
+        let row = super::super::message_ops::RowExtras::load_channel(store, mid);
+        let text = row.text.clone().unwrap_or_default();
+        let (sig, pk) = super::super::crypto_handler::sign_message_versioned(&kp, &pk, "ch-delete", &format!("{sid}:{cid}"), &kp.peer_id(), at, &row.as_signed(mid), &text);
+        assert!(store.hide_channel_message(mid, at, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::stored_now()).unwrap());
+    }
+
+    /// Every node holds the channel whole (a joiner's start confirmed): only then does a
+    /// member compare changes with it below its join.
+    async fn t9_whole(nodes: &[&TestNode], sid: &str, cid: &str) {
+        for n in nodes {
+            assert!(wait_until(30, async || n.store().channel_held_from(sid, cid).is_none()).await, "{} never held the channel whole", n.device_id);
+        }
+    }
+
+    async fn t9_ready(nodes: &[&TestNode], sid: &str, cid: &str) {
+        for n in nodes {
+            assert!(wait_until(15, async || n.store().change_keys_ready(sid, cid)).await, "{}'s change keys never got ready", n.device_id);
+        }
+    }
+
+    /// Ask M to catch the channel up until `done` holds.
+    async fn t9_catch_up(m: &TestNode, sid: &str, cid: &str, done: impl Fn() -> bool) -> bool {
+        wait_until(30, async || {
+            if done() {
+                return true;
+            }
+            let _ = m.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.to_string(), channel_id: cid.to_string() }).await;
+            done()
+        })
+        .await
+    }
+
+    /// HOL-SEC-245 end to end (RED before the fix: the old post is never served again):
+    /// M missed the author's deletion of a post older than its lookback; its next
+    /// catch-up heals it, and a further quiet one stamps the channel's check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t9_a_deletion_missed_live_heals_on_the_next_catch_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 151, 152, 153).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        t9_plant(&[&o, &m, &x], &m, 151, &sid, &cid, now, "t9-del");
+        for n in [&o, &x] {
+            t9_delete(&n.store(), 151, &sid, &cid, "t9-del", now - 2 * 60_000);
+        }
+        t9_ready(&[&o, &m, &x], &sid, &cid).await;
+        assert!(m.store().get_channel_message_hidden_at("t9-del").is_none(), "precondition: M missed the deletion");
+        let healed = t9_catch_up(&m, &sid, &cid, || m.store().get_channel_message_hidden_at("t9-del").is_some()).await;
+        assert!(healed, "M's catch-up never healed the deletion it missed live");
+        t9_ready(&[&m], &sid, &cid).await;
+        let checked = t9_catch_up(&m, &sid, &cid, || m.store().channel_history_check(&sid, &cid, &m.device_id, super::super::types::now_ms()).is_some()).await;
+        assert!(checked, "a quiet catch-up of equal copies never stamped the check");
+        let (from, at) = m.store().channel_history_check(&sid, &cid, &m.device_id, super::super::types::now_ms()).unwrap();
+        assert!(from <= now - 3 * 60_000 && at <= super::super::types::now_ms(), "the check dates oddly: from {from} at {at}");
+    }
+
+    /// A reaction removal missed live heals the same way, and so does an edit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t9_a_reaction_removal_and_an_edit_missed_live_heal() {
+        use base64::Engine as _;
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 154, 155, 156).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        t9_plant(&[&o, &m, &x], &m, 154, &sid, &cid, now, "t9-re");
+        let reactor = NativeKeypair::from_secret_bytes(&seed_bytes(156));
+        let rpk = base64::engine::general_purpose::STANDARD.encode(reactor.public_key_protobuf());
+        let (add_at, rm_at) = (now - 150_000, now - 100_000);
+        let (asig, apk) = super::super::crypto_handler::sign_message(&reactor, &rpk, &format!("reaction:t9-re:+1:{add_at}"));
+        let (rsig, rpk2) = super::super::crypto_handler::sign_message(&reactor, &rpk, &format!("unreaction:t9-re:+1:{rm_at}"));
+        let limit = crate::storage::messages::StampLimit::stored_now;
+        for n in [&o, &m, &x] {
+            n.store().add_reaction("t9-re", "+1", &reactor.peer_id(), add_at, asig.as_deref(), apk.as_deref(), limit()).unwrap();
+        }
+        for n in [&o, &x] {
+            n.store().remove_reaction("t9-re", "+1", &reactor.peer_id(), rm_at, rsig.as_deref(), rpk2.as_deref(), None, limit()).unwrap();
+        }
+        // The author's edit of the later post, missed by M.
+        let author = NativeKeypair::from_secret_bytes(&seed_bytes(154));
+        let apub = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
+        let later = "t9-re";
+        let row = o.store().get_channel_message_sig_row(later).unwrap();
+        let ex = super::super::crypto_handler::SignedExtras { mid: Some(later), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
+        let edit_at = now - 60_000;
+        let (esig, epk) = super::super::crypto_handler::sign_message_versioned(&author, &apub, "ch", &format!("{sid}:{cid}"), &author.peer_id(), edit_at, &ex, "edited words");
+        for n in [&o, &x] {
+            n.store().edit_channel_message(later, "edited words", edit_at, esig.as_deref(), epk.as_deref(), None, limit()).unwrap();
+        }
+        t9_ready(&[&o, &m, &x], &sid, &cid).await;
+        let reacted = |n: &TestNode| n.store().load_reactions_for_messages(&["t9-re".to_string()]).unwrap().get("t9-re").is_some_and(|r| !r.is_empty());
+        assert!(reacted(&m), "precondition: M holds the reaction");
+        let healed = t9_catch_up(&m, &sid, &cid, || {
+            !reacted(&m) && m.store().get_channel_message_sig_row(later).is_some_and(|r| r.text == "edited words")
+        })
+        .await;
+        assert!(healed, "M never took the removal and the edit it missed");
+    }
+
+    /// 0.14 interop: an old responder echoes nothing, so nothing is stamped, and the
+    /// catch-up still lands the rows it serves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t9_an_014_shaped_responder_never_stamps_and_still_catches_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 157, 158, 159).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        t9_plant(&[&o, &m, &x], &m, 157, &sid, &cid, now, "t9-old");
+        for n in [&o, &x] {
+            plant_signed_channel_row(&n.store(), 157, &sid, &cid, false, now - 60_000, "t9-old-new", "a post M lacks");
+        }
+        super::super::legacy_014::act_as_old_app(&o.device_id, true);
+        super::super::legacy_014::act_as_old_app(&x.device_id, true);
+        t9_ready(&[&o, &m, &x], &sid, &cid).await;
+        let landed = t9_catch_up(&m, &sid, &cid, || m.store().channel_message_exists("t9-old-new")).await;
+        // ABSENCE: the stamp would be written right after the page's commit (counted in BUDGET_MS).
+        sleep_ms(300).await;
+        super::super::legacy_014::act_as_old_app(&o.device_id, false);
+        super::super::legacy_014::act_as_old_app(&x.device_id, false);
+        assert!(landed, "an old responder's page did not land");
+        assert_eq!(m.store().channel_history_check(&sid, &cid, &m.device_id, super::super::types::now_ms()), None, "a page with no echo stamped the check");
+    }
+
+    /// A1: a sender whose clock runs minutes ahead (inside the #107 allowance) has its
+    /// live edit taken; one dated past the allowance is refused live.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a1_a_skewed_senders_live_edit_lands() {
+        use base64::Engine as _;
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, _x, sid) = three_member_server(&relay, 160, 161, 162).await;
+        let cid = general_channel_of(&sid);
+        let now = super::super::types::now_ms();
+        for n in [&o, &m] {
+            plant_signed_channel_row(&n.store(), 161, &sid, &cid, false, now - 60_000, "a1-post", "first words");
+        }
+        let author = NativeKeypair::from_secret_bytes(&seed_bytes(161));
+        let apub = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
+        let row = o.store().get_channel_message_sig_row("a1-post").unwrap();
+        let ex = super::super::crypto_handler::SignedExtras { mid: Some("a1-post"), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
+        let edit = |at: i64, words: &str| {
+            let (sig, pk) = super::super::crypto_handler::sign_message_versioned(&author, &apub, "ch", &format!("{sid}:{cid}"), &author.peer_id(), at, &ex, words);
+            super::super::types::MessageEnvelope::EditMessage { mid: "a1-post".into(), text: words.into(), ts: at, sig, pk, sid: Some(sid.clone()), cid: Some(cid.clone()), dev: None }
+        };
+        let text = || o.store().get_channel_message_sig_row("a1-post").map(|r| r.text);
+        olm_envelope_as(&m, &o, edit(super::super::types::now_ms() + 20 * 60_000, "from the far future")).await;
+        olm_envelope_as(&m, &o, edit(super::super::types::now_ms() + 5 * 60_000, "five minutes ahead")).await;
+        assert!(wait_until(15, async || text().as_deref() == Some("five minutes ahead")).await, "a skewed sender's live edit was refused: {:?}", text());
+    }
+
+    /// A1 + A2: a correctly signed edit dated past its frame's seal time plus the #107
+    /// allowance (a sender whose clock ran behind while it sealed) is refused LIVE; the
+    /// same edit lands by sync once our clock no longer finds it ahead; one dated in
+    /// 2100 is refused by sync too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a1_a_change_past_its_seals_ceiling_is_refused_live_and_lands_by_sync() {
+        use base64::Engine as _;
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 163, 164, 165).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        for n in [&o, &m] {
+            for mid in ["a2-late", "a2-far", "a2-after"] {
+                plant_signed_channel_row(&n.store(), 164, &sid, &cid, false, now - 60_000, mid, "first words");
+            }
+        }
+        let author = NativeKeypair::from_secret_bytes(&seed_bytes(164));
+        let apub = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
+        let signed = |mid: &str, at: i64, words: &str| {
+            let row = o.store().get_channel_message_sig_row(mid).unwrap();
+            let ex = super::super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
+            super::super::crypto_handler::sign_message_versioned(&author, &apub, "ch", &format!("{sid}:{cid}"), &author.peer_id(), at, &ex, words)
+        };
+        let envelope = |mid: &str, at: i64, words: &str| {
+            let (sig, pk) = signed(mid, at, words);
+            super::super::types::MessageEnvelope::EditMessage { mid: mid.into(), text: words.into(), ts: at, sig, pk, sid: Some(sid.clone()), cid: Some(cid.clone()), dev: None }
+        };
+        let text = |mid: &str| o.store().get_channel_message_sig_row(mid).map(|r| r.text);
+        let late_at = super::super::types::now_ms() - 4 * 60_000;
+        {
+            // Every seal of this runtime runs 15 minutes behind the wall clock, so the edit
+            // (4 minutes ago by the wall, inside message_ts_fits) is 11 minutes past its seal.
+            let _behind = super::super::frame_auth::clock_ahead_for_test(-15 * 60_000);
+            olm_envelope_as(&m, &o, envelope("a2-late", late_at, "late words")).await;
+            // The next frame of the same Olm stream lands after it: its landing ends the wait.
+            olm_envelope_as(&m, &o, envelope("a2-after", super::super::frame_auth::now_ms(), "after words")).await;
+            assert!(wait_until(15, async || text("a2-after").as_deref() == Some("after words")).await, "the control edit never landed");
+            assert_eq!(text("a2-late").as_deref(), Some("first words"), "an edit dated past its seal's ceiling landed live");
+        }
+        // M holds both edits as the author made them; O's catch-up compares changes with it.
+        let (sig, pk) = signed("a2-late", late_at, "late words");
+        assert!(m.store().edit_channel_message("a2-late", "late words", late_at, sig.as_deref(), pk.as_deref(), None, crate::storage::messages::StampLimit::stored_now()).unwrap());
+        let far = 4_102_444_800_000; // Jan 1, 2100
+        let (fsig, fpk) = signed("a2-far", far, "words from 2100");
+        m.store()
+            .conn_for_test()
+            .execute(
+                "UPDATE channel_messages SET text = 'words from 2100', edited_at = ?2, signature = ?3, public_key = ?4 WHERE message_id = ?1",
+                rusqlite::params!["a2-far", far, fsig, fpk],
+            )
+            .unwrap();
+        t9_ready(&[&o, &m], &sid, &cid).await;
+        let healed = t9_catch_up(&o, &sid, &cid, || text("a2-late").as_deref() == Some("late words")).await;
+        assert!(healed, "the edit refused live never landed by sync once its date had passed");
+        assert_eq!(text("a2-far").as_deref(), Some("first words"), "an edit dated 2100 landed by sync");
+        drop(x);
+    }
+
+    /// T4: a member keeping a 30-day window prunes what it held below it, vouches only from
+    /// the rows it keeps, and no catch-up brings the pruned row back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t4_a_windowed_member_never_stores_rows_below_its_window() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 166, 167, 168).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        let old_ts = now - 40 * 24 * 3_600_000;
+        for n in [&o, &m] {
+            plant_signed_channel_row(&n.store(), 166, &sid, &cid, false, old_ts, "t4-old", "from last season");
+        }
+        plant_signed_channel_row(&o.store(), 166, &sid, &cid, false, now - 60_000, "t4-new", "from today");
+        // A row from another identity reaches M by sync: its clock is then trusted to prune.
+        let held = t9_catch_up(&m, &sid, &cid, || m.store().get_channel_message_sig_row("t4-new").is_some()).await;
+        assert!(held, "the member never caught up");
+        m.store().set_history_window(Some(30), super::super::types::now_ms()).unwrap();
+        let pruned = wait_until(15, async || {
+            let _ = m.cmd_tx.send(NodeCommand::HistoryWindowChanged).await;
+            m.store().get_channel_message_sig_row("t4-old").is_none()
+        })
+        .await;
+        assert!(pruned, "the window never pruned the row below it");
+        assert!(m.store().channel_held_from(&sid, &cid).is_some_and(|x| x > old_ts), "the windowed member vouched for a row it pruned");
+        plant_signed_channel_row(&o.store(), 166, &sid, &cid, false, now - 30_000, "t4-newer", "from today, later");
+        let again = t9_catch_up(&m, &sid, &cid, || m.store().get_channel_message_sig_row("t4-newer").is_some()).await;
+        assert!(again, "the windowed member stopped catching up");
+        assert!(m.store().get_channel_message_sig_row("t4-old").is_none(), "a catch-up brought a pruned row back");
+        assert!(o.store().get_channel_message_sig_row("t4-old").is_some(), "the window reached another member");
+        drop(x);
+    }
+
+    /// T4: a server's message retention set by its Owner prunes what a member took after
+    /// it first saw the server, refuses band rows, and the member vouches from the arm.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t4_server_retention_prunes_and_vouches_from_the_arm() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 169, 170, 171).await;
+        let cid = general_channel_of(&sid);
+        let now = super::super::types::now_ms();
+        let day = 24 * 3_600_000;
+        plant_signed_channel_row(&m.store(), 169, &sid, &cid, false, now - 40 * day, "t4-band", "from last season");
+        plant_signed_channel_row(&m.store(), 169, &sid, &cid, false, now - 60_000, "t4-today", "from today");
+        for (key, value) in [("retention_messages", "30d".to_string()), ("retention_messages_since", "0".to_string())] {
+            o.cmd_tx.send(NodeCommand::UpdateServerSetting { server_id: sid.clone(), key: key.into(), value }).await.unwrap();
+        }
+        let known = wait_until(15, async || {
+            m.server_state(&sid).and_then(|s| s.settings.get("retention_messages").map(|r| r.read().clone())).as_deref() == Some("30d")
+        })
+        .await;
+        assert!(known, "the member never learned the retention");
+        let pruned = wait_until(15, async || {
+            let _ = m.cmd_tx.send(NodeCommand::HistoryWindowChanged).await;
+            m.store().get_channel_message_sig_row("t4-band").is_none()
+        })
+        .await;
+        assert!(pruned, "the retention never pruned a row the member took after first sight");
+        assert!(m.store().get_channel_message_sig_row("t4-today").is_some());
+        assert_eq!(m.store().channel_held_from(&sid, &cid), Some(now - 60_000), "the member vouched below the retention arm");
+        let again = crate::storage::messages::RowV4::NONE;
+        let refused = m.store().insert_channel_message_judged(&sid, &cid, "someone", "x", false, now - 35 * day, None, None, Some("0123456789abcdef0123456789abcdef"), None, None, None, None, again).unwrap();
+        assert_eq!(refused, crate::storage::messages::ChannelInsert::Cleared, "a band row arriving now was stored");
+        drop(x);
+    }
+}
+
+// fix152-dm-catchup-new-relay
+
+/// Move a node to another relay, as a relay switch does: the app restarts on the same
+/// data root and identity and connects to `to` alone; `from` sees its socket go.
+/// `before_boot` runs between the old process's end and the new one's start.
+async fn move_node_to_relay(
+    from: &MockRelay,
+    to: &MockRelay,
+    node: TestNode,
+    master_tag: u8,
+    device_tag: u8,
+    before_boot: impl FnOnce(),
+) -> TestNode {
+    let device_id = node.device_id.clone();
+    node.crdt_committed().await;
+    from.set_online(&device_id, false);
+    assert!(
+        wait_until(10, async || !from.online_devices().contains(&device_id)).await,
+        "{device_id} must be off its old relay before it moves",
+    );
+    finish_move(to, node, master_tag, device_tag, before_boot).await
+}
+
+/// [`move_node_to_relay`] for a node whose socket on the old relay is already gone.
+async fn finish_move(
+    to: &MockRelay,
+    node: TestNode,
+    master_tag: u8,
+    device_tag: u8,
+    before_boot: impl FnOnce(),
+) -> TestNode {
+    let device_id = node.device_id.clone();
+    let (db_path, tmp) = node.into_storage();
+    assert!(
+        wait_until(30, async || crate::storage::messages::open_connections::count(&db_path) == 0).await,
+        "{device_id}'s stopped node still holds its database",
+    );
+    before_boot();
+    spawn_node_on_db(to, master_tag, device_tag, &db_path, tmp).await
+}
+
+async fn send_dm(from: &TestNode, to_master: &str, text: &str, mid: &str) {
+    from.cmd_tx
+        .send(NodeCommand::SendMessage {
+            peer_id: to_master.to_string(),
+            text: text.to_string(),
+            message_id: mid.to_string(),
+            reply_to_mid: None,
+            link_preview: None,
+        })
+        .await
+        .unwrap();
+}
+
+fn dm_texts(node: &TestNode, friend_master: &str) -> Vec<String> {
+    node.dm_thread(friend_master).iter().map(|m| m.text.clone()).collect()
+}
+
+/// Two friends' (master, device) tags. Equal tags = a pre-multi-device install;
+/// distinct ones = a fresh install, whose roster each side holds.
+#[derive(Clone, Copy)]
+struct Fix152Cast {
+    a: (u8, u8),
+    b: (u8, u8),
+    /// Relay 2 keeps nothing for an absent device, as once its buffer expired (24 h)
+    /// or overflowed: only a catch-up sync can deliver.
+    no_buffer: bool,
+}
+
+const FIX152_LEGACY: Fix152Cast = Fix152Cast { a: (152, 152), b: (153, 153), no_buffer: false };
+const FIX152_FRESH: Fix152Cast = Fix152Cast { a: (160, 161), b: (162, 163), no_buffer: false };
+const FIX152_SYNC_ONLY: Fix152Cast = Fix152Cast { no_buffer: true, ..FIX152_FRESH };
+
+async fn fix152_spawn(relay: &MockRelay, me: (u8, u8), friend: (u8, u8)) -> TestNode {
+    let friend_master = tag_kp(friend.0).peer_id();
+    if me.0 == me.1 {
+        return spawn_node_with_friends(relay, me.0, me.1, &[&friend_master]).await;
+    }
+    let at = super::roster_book::now_ms() - 60_000;
+    let mine = protected_roster(me.0, &[me.1], at);
+    let theirs = protected_roster(friend.0, &[friend.1], at);
+    let (m, d) = (tag_kp(me.0).peer_id(), tag_kp(me.1).peer_id());
+    spawn_node_staged(relay, tag_kp(me.0), me.1, &[&friend_master], |st| {
+        super::roster_book::merge_for_test(st, &mine, &m, &d);
+        super::roster_book::merge_for_test(st, &theirs, &m, &d);
+    })
+    .await
+}
+
+/// A relay switch restarts the PROCESS: its resolver starts over from the database,
+/// while the friend's process keeps its own (re-read here from the friend's store).
+fn fix152_fresh_process(other: &TestNode) {
+    super::resolver::clear_for_test();
+    super::resolver::warm_from_store(&other.store());
+}
+
+/// Friends A and B on relay 1 with one DM delivered, then A moved to relay 2 and two
+/// DMs sent there while B is still on relay 1. Returns (relay1, relay2, a, b).
+async fn fix152_friends_split_across_relays(cast: Fix152Cast) -> (MockRelay, MockRelay, TestNode, TestNode) {
+    let relay1 = MockRelay::new();
+    let relay2 = MockRelay::new();
+    if cast.no_buffer {
+        relay2.set_offline_cap(0);
+    }
+    let b_master = tag_kp(cast.b.0).peer_id();
+
+    let a = fix152_spawn(&relay1, cast.a, cast.b).await;
+    let mut b = fix152_spawn(&relay1, cast.b, cast.a).await;
+    expect_dm_pair_ready(&relay1, &a, &b, 25).await;
+    send_dm(&a, &b_master, "on-relay-1", "fix152-r1").await;
+    assert!(
+        wait_event(&mut b, std::time::Duration::from_secs(8), |ev| {
+            matches!(ev, NetworkEvent::MessageReceived { text, .. } if text == "on-relay-1")
+        })
+        .await,
+        "precondition: a DM on the shared relay arrives",
+    );
+
+    let a = move_node_to_relay(&relay1, &relay2, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await;
+    let a_dev = a.device_id.clone();
+    let dm_room = super::types::dm_room_code(&a.master_id, &b_master);
+    assert!(wait_until(10, async || relay2.room_devices(&dm_room).contains(&a_dev)).await, "A sits in the DM room on relay 2");
+    send_dm(&a, &b_master, "while-apart-1", "fix152-apart-1").await;
+    send_dm(&a, &b_master, "while-apart-2", "fix152-apart-2").await;
+    assert!(
+        wait_until(10, async || dm_texts(&a, &b_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2).await,
+        "precondition: A stored both sends",
+    );
+    (relay1, relay2, a, b)
+}
+
+/// (a) A stays online on relay 2; B joins it later and must catch up on A's sends.
+async fn fix152_case_sender_online(cast: Fix152Cast) {
+    let (relay1, relay2, a, b) = fix152_friends_split_across_relays(cast).await;
+    let a_master = a.master_id.clone();
+
+    let b = move_node_to_relay(&relay1, &relay2, b, cast.b.0, cast.b.1, || fix152_fresh_process(&a)).await;
+    let got = wait_until(30, async || {
+        dm_texts(&b, &a_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2
+    })
+    .await;
+    assert!(got, "B must catch up on A's DMs once both sit on relay 2, got {:?}", dm_texts(&b, &a_master));
+}
+
+/// (b) A goes offline before B arrives on relay 2 and returns later.
+async fn fix152_case_sender_returns(cast: Fix152Cast) {
+    let (relay1, relay2, a, b) = fix152_friends_split_across_relays(cast).await;
+    let a_master = a.master_id.clone();
+    let a_dev = a.device_id.clone();
+
+    relay2.set_online(&a_dev, false);
+    assert!(wait_until(10, async || !relay2.online_devices().contains(&a_dev)).await, "A is off relay 2");
+    let b = move_node_to_relay(&relay1, &relay2, b, cast.b.0, cast.b.1, || fix152_fresh_process(&a)).await;
+    let b_dev = b.device_id.clone();
+    let dm_room = super::types::dm_room_code(&a_master, &b.master_id);
+    assert!(wait_until(10, async || relay2.room_devices(&dm_room).contains(&b_dev)).await, "B sits in the DM room on relay 2");
+    relay2.set_online(&a_dev, true);
+    let got = wait_until(30, async || {
+        dm_texts(&b, &a_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2
+    })
+    .await;
+    assert!(got, "B must catch up on A's DMs once A returns to relay 2, got {:?}", dm_texts(&b, &a_master));
+}
+
+/// (d) A leaves relay 2 for good before B arrives: only relay 2's offline buffer holds
+/// A's sends for B's device, and it hands them over on B's DM-room join.
+async fn fix152_case_buffer_only(cast: Fix152Cast) {
+    let (relay1, relay2, a, b) = fix152_friends_split_across_relays(cast).await;
+    let a_master = a.master_id.clone();
+    let a_dev = a.device_id.clone();
+    let b_dev = b.device_id.clone();
+    assert!(
+        wait_until(10, async || relay2.buffered_count(&b_dev) >= 2).await,
+        "relay 2 must hold A's sends for B's device, holds {}",
+        relay2.buffered_count(&b_dev),
+    );
+    relay2.set_online(&a_dev, false);
+    assert!(wait_until(10, async || !relay2.online_devices().contains(&a_dev)).await, "A is off relay 2");
+    let b = move_node_to_relay(&relay1, &relay2, b, cast.b.0, cast.b.1, || fix152_fresh_process(&a)).await;
+    let got = wait_until(30, async || {
+        dm_texts(&b, &a_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2
+    })
+    .await;
+    assert!(got, "B must get A's DMs from relay 2's buffer, got {:?}", dm_texts(&b, &a_master));
+}
+
+/// (e) A goes back to relay 1, where B stayed the whole time. `silent`: A's socket there
+/// died with no `peer_left`, so B still lists A when A returns.
+async fn fix152_case_sender_comes_back(cast: Fix152Cast, silent: bool) {
+    let relay1 = MockRelay::new();
+    let a_master = tag_kp(cast.a.0).peer_id();
+    let b_master = tag_kp(cast.b.0).peer_id();
+    let a = fix152_spawn(&relay1, cast.a, cast.b).await;
+    let mut b = fix152_spawn(&relay1, cast.b, cast.a).await;
+    expect_dm_pair_ready(&relay1, &a, &b, 25).await;
+    send_dm(&a, &b_master, "on-relay-1", "fix152-r1").await;
+    assert!(
+        wait_event(&mut b, std::time::Duration::from_secs(8), |ev| {
+            matches!(ev, NetworkEvent::MessageReceived { text, .. } if text == "on-relay-1")
+        })
+        .await,
+        "precondition: a DM on the shared relay arrives",
+    );
+    let relay2 = MockRelay::new();
+    if cast.no_buffer {
+        relay2.set_offline_cap(0);
+    }
+    let a_dev = a.device_id.clone();
+    let a = if silent {
+        a.crdt_committed().await;
+        relay1.drop_socket_silently(&a_dev);
+        finish_move(&relay2, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await
+    } else {
+        move_node_to_relay(&relay1, &relay2, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await
+    };
+    let dm_room = super::types::dm_room_code(&a.master_id, &b_master);
+    assert!(wait_until(10, async || relay2.room_devices(&dm_room).contains(&a_dev)).await, "A sits in the DM room on relay 2");
+    send_dm(&a, &b_master, "while-apart-1", "fix152-apart-1").await;
+    send_dm(&a, &b_master, "while-apart-2", "fix152-apart-2").await;
+    assert!(
+        wait_until(10, async || dm_texts(&a, &b_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2).await,
+        "precondition: A stored both sends",
+    );
+    let a = move_node_to_relay(&relay2, &relay1, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await;
+    let got = wait_until(15, async || {
+        dm_texts(&b, &a_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2
+    })
+    .await;
+    assert!(got, "B must catch up on what A sent from relay 2 once A is back, got {:?}", dm_texts(&b, &a_master));
+    drop(a);
+}
+
+async fn fix152_case_sender_comes_back_politely(cast: Fix152Cast) {
+    fix152_case_sender_comes_back(cast, false).await
+}
+
+async fn fix152_case_sender_comes_back_after_a_silent_drop(cast: Fix152Cast) {
+    fix152_case_sender_comes_back(cast, true).await
+}
+
+/// (c) Both directions while apart, both stay online on relay 2: each side's sends
+/// arrive within the normal sync time, and live DMs flow afterwards.
+async fn fix152_case_both_ways(cast: Fix152Cast) {
+    let (relay1, relay2, a, b) = fix152_friends_split_across_relays(cast).await;
+    let a_master = a.master_id.clone();
+    let b_master = b.master_id.clone();
+
+    // B writes too while it is still on relay 1, where A no longer is.
+    send_dm(&b, &a_master, "from-b-apart", "fix152-b-apart").await;
+    assert!(
+        wait_until(10, async || dm_texts(&b, &a_master).iter().any(|t| t == "from-b-apart")).await,
+        "precondition: B stored its send",
+    );
+
+    let b = move_node_to_relay(&relay1, &relay2, b, cast.b.0, cast.b.1, || fix152_fresh_process(&a)).await;
+    let got_b = wait_until(12, async || {
+        dm_texts(&b, &a_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2
+    })
+    .await;
+    let got_a = wait_until(12, async || dm_texts(&a, &b_master).iter().any(|t| t == "from-b-apart")).await;
+    assert!(got_b, "B must hold A's DMs within the sync time, got {:?}", dm_texts(&b, &a_master));
+    assert!(got_a, "A must hold B's DM within the sync time, got {:?}", dm_texts(&a, &b_master));
+
+    send_dm(&a, &b_master, "live-after", "fix152-live").await;
+    assert!(
+        wait_until(10, async || dm_texts(&b, &a_master).iter().any(|t| t == "live-after")).await,
+        "a live DM on the shared relay arrives",
+    );
+    send_dm(&b, &a_master, "live-back", "fix152-live-back").await;
+    assert!(
+        wait_until(10, async || dm_texts(&a, &b_master).iter().any(|t| t == "live-back")).await,
+        "a live DM back on the shared relay arrives",
+    );
+}
+
+macro_rules! fix152_test {
+    ($name:ident, $case:ident, $cast:expr) => {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+        async fn $name() {
+            let _g = test_guard();
+            let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+            unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+            $case($cast).await;
+        }
+    };
+}
+
+fix152_test!(fix152_dm_sent_on_a_new_relay_reaches_a_friend_who_joins_it_later, fix152_case_sender_online, FIX152_FRESH);
+fix152_test!(fix152_dm_sent_on_a_new_relay_reaches_a_friend_when_the_sender_returns, fix152_case_sender_returns, FIX152_FRESH);
+fix152_test!(fix152_dms_sent_apart_on_two_relays_meet_within_sync_time, fix152_case_both_ways, FIX152_FRESH);
+fix152_test!(fix152_legacy_dm_sent_on_a_new_relay_reaches_a_friend_who_joins_it_later, fix152_case_sender_online, FIX152_LEGACY);
+fix152_test!(fix152_legacy_dm_sent_on_a_new_relay_reaches_a_friend_when_the_sender_returns, fix152_case_sender_returns, FIX152_LEGACY);
+fix152_test!(fix152_legacy_dms_sent_apart_on_two_relays_meet_within_sync_time, fix152_case_both_ways, FIX152_LEGACY);
+fix152_test!(fix152_sync_only_dm_sent_on_a_new_relay_reaches_a_friend_who_joins_it_later, fix152_case_sender_online, FIX152_SYNC_ONLY);
+fix152_test!(fix152_sync_only_dm_sent_on_a_new_relay_reaches_a_friend_when_the_sender_returns, fix152_case_sender_returns, FIX152_SYNC_ONLY);
+fix152_test!(fix152_sync_only_dms_sent_apart_on_two_relays_meet_within_sync_time, fix152_case_both_ways, FIX152_SYNC_ONLY);
+fix152_test!(fix152_dm_sent_on_a_new_relay_waits_in_its_buffer_for_a_friend_who_joins_later, fix152_case_buffer_only, FIX152_FRESH);
+fix152_test!(fix152_dm_sent_from_another_relay_reaches_a_friend_when_the_sender_comes_back, fix152_case_sender_comes_back_politely, FIX152_SYNC_ONLY);
+fix152_test!(fix152_dm_sent_from_another_relay_reaches_a_friend_after_the_senders_silent_drop, fix152_case_sender_comes_back_after_a_silent_drop, FIX152_SYNC_ONLY);
+
+/// A leaves relay 1 for relay 2, writes there, and comes back to relay 1 while B's app sat
+/// in the background (`inactive`, presence withheld) or with its socket suspended (grace,
+/// presence not ringed). B hears neither A's leave nor A's return: on B's return its one
+/// `members` per room still lists A, so `is_new` is false and no PeerJoined fires for A.
+async fn fix152r_case_viewer_away(cast: Fix152Cast, suspended: bool) {
+    let relay1 = MockRelay::new();
+    let a_master = tag_kp(cast.a.0).peer_id();
+    let b_master = tag_kp(cast.b.0).peer_id();
+    let a = fix152_spawn(&relay1, cast.a, cast.b).await;
+    let mut b = fix152_spawn(&relay1, cast.b, cast.a).await;
+    expect_dm_pair_ready(&relay1, &a, &b, 25).await;
+    send_dm(&a, &b_master, "on-relay-1", "fix152-r1").await;
+    assert!(
+        wait_event(&mut b, std::time::Duration::from_secs(8), |ev| {
+            matches!(ev, NetworkEvent::MessageReceived { text, .. } if text == "on-relay-1")
+        })
+        .await,
+        "precondition: a DM on the shared relay arrives",
+    );
+    let b_dev = b.device_id.clone();
+    if suspended {
+        relay1.suspend(&b_dev);
+    } else {
+        relay1.set_background(&b, true);
+    }
+
+    let relay2 = MockRelay::new();
+    if cast.no_buffer {
+        relay2.set_offline_cap(0);
+    }
+    let a_dev = a.device_id.clone();
+    let a = move_node_to_relay(&relay1, &relay2, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await;
+    let dm_room = super::types::dm_room_code(&a.master_id, &b_master);
+    assert!(wait_until(10, async || relay2.room_devices(&dm_room).contains(&a_dev)).await, "A sits in the DM room on relay 2");
+    send_dm(&a, &b_master, "while-apart-1", "fix152-apart-1").await;
+    send_dm(&a, &b_master, "while-apart-2", "fix152-apart-2").await;
+    assert!(
+        wait_until(10, async || dm_texts(&a, &b_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2).await,
+        "precondition: A stored both sends",
+    );
+    let a = move_node_to_relay(&relay2, &relay1, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await;
+    assert!(wait_until(10, async || relay1.room_devices(&dm_room).contains(&a_dev)).await, "A sits in the DM room on relay 1 again");
+
+    if suspended {
+        relay1.resume(&b_dev);
+    } else {
+        relay1.set_background(&b, false);
+    }
+    let got = wait_until(30, async || {
+        dm_texts(&b, &a_master).iter().filter(|t| t.starts_with("while-apart")).count() == 2
+    })
+    .await;
+    assert!(got, "B must catch up on what A sent from relay 2 once B is back on screen, got {:?}", dm_texts(&b, &a_master));
+    drop(a);
+}
+
+/// The ask back stops. A, back in a fresh session, and B, back from a suspend, ask
+/// each other and ask back; once their rows (so their asks) stop changing, the throttle
+/// stops them: no ask flows while nothing changes. A's fresh ask repeats its old
+/// anchor here (it wrote nothing away), so B need not ask it back at all.
+async fn fix152r_case_ask_back_stops(cast: Fix152Cast) {
+    let relay = MockRelay::new();
+    let b_master = tag_kp(cast.b.0).peer_id();
+    let a = fix152_spawn(&relay, cast.a, cast.b).await;
+    let mut b = fix152_spawn(&relay, cast.b, cast.a).await;
+    expect_dm_pair_ready(&relay, &a, &b, 25).await;
+    send_dm(&a, &b_master, "on-relay-1", "fix152-r1").await;
+    assert!(
+        wait_event(&mut b, std::time::Duration::from_secs(8), |ev| {
+            matches!(ev, NetworkEvent::MessageReceived { text, .. } if text == "on-relay-1")
+        })
+        .await,
+        "precondition: a DM arrives",
+    );
+    let (a_dev, b_dev) = (a.device_id.clone(), b.device_id.clone());
+    relay.suspend(&b_dev);
+    let a = move_node_to_relay(&relay, &relay, a, cast.a.0, cast.a.1, || fix152_fresh_process(&b)).await;
+    let dm_room = super::types::dm_room_code(&a.master_id, &b_master);
+    assert!(wait_until(10, async || relay.room_devices(&dm_room).contains(&a_dev)).await, "A is back in the DM room");
+    let b_before = sync_asks_to(&b, &a_dev).await.0;
+    relay.resume(&b_dev);
+    assert!(
+        wait_until(15, async || sync_asks_to(&a, &b_dev).await.0 > 0).await,
+        "precondition: A, back, asked B",
+    );
+    let asks = async || (sync_asks_to(&a, &b_dev).await.0, sync_asks_to(&b, &a_dev).await.0 - b_before);
+    // ABSENCE (twice): the round has no end event, and asks that keep flowing have none.
+    sleep_ms(1_500).await;
+    let settled = asks().await;
+    sleep_ms(1_500).await;
+    assert_eq!(asks().await, settled, "A and B kept asking each other");
+    assert!(settled.0 <= 3 && settled.1 <= 3, "the round took too many asks: A {}, B {}", settled.0, settled.1);
+}
+
+/// Only a friend is asked back: a stranger sharing a room with us, holding an Olm
+/// session, gets its (empty) answer and no ask of ours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn fix152r_a_stranger_is_never_asked_back() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let x = spawn_node_with_friends(&relay, 164, 165, &[]).await;
+    let y = spawn_node_with_friends(&relay, 166, 167, &[]).await;
+    for node in [&x, &y] {
+        node.cmd_tx.send(NodeCommand::JoinRoom { room_code: "fix152-lobby".into() }).await.unwrap();
+    }
+    expect_olm_confirmed(&x, &y, 20).await;
+    let before = sync_asks_to(&y, &x.device_id).await.0;
+    let x_before = sync_asks_to(&x, &y.device_id).await.0;
+    for since in [5, 6] {
+        carry_as(&x, &y, super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap: None }).await;
+    }
+    assert!(
+        wait_until(15, async || sync_asks_to(&x, &y.device_id).await.0 >= x_before + 2).await,
+        "precondition: X carried its asks",
+    );
+    // ABSENCE: an ask back that must never be sent.
+    sleep_ms(1_500).await;
+    assert_eq!(sync_asks_to(&y, &x.device_id).await.0, before, "Y asked a stranger back");
+}
+
+/// The throttle is per device: two friends asking with the same anchor are each asked
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn fix152r_each_device_is_asked_back_for_the_same_ask() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_m, b_m, c_m) = (tag_kp(168).peer_id(), tag_kp(169).peer_id(), tag_kp(170).peer_id());
+    let a = spawn_node_with_friends(&relay, 168, 168, &[&b_m]).await;
+    let b = spawn_node_with_friends(&relay, 169, 169, &[&a_m, &c_m]).await;
+    let c = spawn_node_with_friends(&relay, 170, 170, &[&b_m]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 25).await;
+    expect_dm_pair_ready(&relay, &c, &b, 25).await;
+    let (to_a, to_c) = (sync_asks_to(&b, &a.device_id).await.0, sync_asks_to(&b, &c.device_id).await.0);
+    let same = super::types::HavenMessage::DmSyncRequest { since_timestamp: 9, both_directions: true, gap: None };
+    carry_as(&a, &b, same.clone()).await;
+    carry_as(&c, &b, same).await;
+    assert!(
+        wait_until(15, async || {
+            sync_asks_to(&b, &a.device_id).await.0 > to_a && sync_asks_to(&b, &c.device_id).await.0 > to_c
+        })
+        .await,
+        "one friend's ask throttled another friend's ask back",
+    );
+}
+
+async fn fix152r_case_viewer_hidden(cast: Fix152Cast) {
+    fix152r_case_viewer_away(cast, false).await
+}
+
+async fn fix152r_case_viewer_suspended(cast: Fix152Cast) {
+    fix152r_case_viewer_away(cast, true).await
+}
+
+fix152_test!(fix152r_dm_sent_from_another_relay_reaches_a_friend_whose_app_was_in_the_background, fix152r_case_viewer_hidden, FIX152_SYNC_ONLY);
+fix152_test!(fix152r_dm_sent_from_another_relay_reaches_a_friend_whose_socket_was_suspended, fix152r_case_viewer_suspended, FIX152_SYNC_ONLY);
+fix152_test!(fix152r_the_dm_ask_back_stops_after_one_round, fix152r_case_ask_back_stops, FIX152_FRESH);
 
 // sec244-fetch-keep
 // HOL-SEC-244: the relay deletes a DM room's buffer as it hands the frames to a push
@@ -75094,329 +76913,4 @@ async fn i151_the_owner_names_a_missing_home_once() {
     // ABSENCE: a second start names nothing again (one batch tick is 2 s).
     sleep_ms(2500).await;
     assert_eq!(stamps(&o), 1, "and never again");
-}
-
-// e15-t9t4: catch-up heals changes on held rows (HOL-SEC-245), the check record, A1.
-mod e15_t9t4 {
-    use super::*;
-
-    /// Plant on each node the author's post from just before the server began (inside the
-    /// member-span slack backfill allows), and on the asker alone a post of the same author
-    /// dated an hour ahead: the asker's mark for that author then lies past the post plus the
-    /// 30 minute lookback, so no tail re-serves it and only the change compare can heal it.
-    fn t9_plant(nodes: &[&TestNode], asker: &TestNode, author: u8, sid: &str, cid: &str, now: i64, old: &str) {
-        for n in nodes {
-            plant_signed_channel_row(&n.store(), author, sid, cid, false, now - 3 * 60_000, old, "posted a while ago");
-        }
-        plant_signed_channel_row(&asker.store(), author, sid, cid, false, now + 3_600_000, &format!("{old}-mark"), "a mark past the lookback");
-    }
-
-    /// The author's signed deletion of `mid` at `at`, applied to `store` as a live one is.
-    fn t9_delete(store: &crate::storage::MessageStore, author: u8, sid: &str, cid: &str, mid: &str, at: i64) {
-        use base64::Engine as _;
-        let kp = NativeKeypair::from_secret_bytes(&seed_bytes(author));
-        let pk = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
-        let row = super::super::message_ops::RowExtras::load_channel(store, mid);
-        let text = row.text.clone().unwrap_or_default();
-        let (sig, pk) = super::super::crypto_handler::sign_message_versioned(&kp, &pk, "ch-delete", &format!("{sid}:{cid}"), &kp.peer_id(), at, &row.as_signed(mid), &text);
-        assert!(store.hide_channel_message(mid, at, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::stored_now()).unwrap());
-    }
-
-    /// Every node holds the channel whole (a joiner's start confirmed): only then does a
-    /// member compare changes with it below its join.
-    async fn t9_whole(nodes: &[&TestNode], sid: &str, cid: &str) {
-        for n in nodes {
-            assert!(wait_until(30, async || n.store().channel_held_from(sid, cid).is_none()).await, "{} never held the channel whole", n.device_id);
-        }
-    }
-
-    async fn t9_ready(nodes: &[&TestNode], sid: &str, cid: &str) {
-        for n in nodes {
-            assert!(wait_until(15, async || n.store().change_keys_ready(sid, cid)).await, "{}'s change keys never got ready", n.device_id);
-        }
-    }
-
-    /// Ask M to catch the channel up until `done` holds.
-    async fn t9_catch_up(m: &TestNode, sid: &str, cid: &str, done: impl Fn() -> bool) -> bool {
-        wait_until(30, async || {
-            if done() {
-                return true;
-            }
-            let _ = m.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.to_string(), channel_id: cid.to_string() }).await;
-            done()
-        })
-        .await
-    }
-
-    /// HOL-SEC-245 end to end (RED before the fix: the old post is never served again):
-    /// M missed the author's deletion of a post older than its lookback; its next
-    /// catch-up heals it, and a further quiet one stamps the channel's check.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[allow(clippy::await_holding_lock)]
-    async fn t9_a_deletion_missed_live_heals_on_the_next_catch_up() {
-        let _g = test_guard();
-        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-        let relay = MockRelay::new();
-        let (o, m, x, sid) = three_member_server(&relay, 151, 152, 153).await;
-        let cid = general_channel_of(&sid);
-        t9_whole(&[&o, &m, &x], &sid, &cid).await;
-        let now = super::super::types::now_ms();
-        t9_plant(&[&o, &m, &x], &m, 151, &sid, &cid, now, "t9-del");
-        for n in [&o, &x] {
-            t9_delete(&n.store(), 151, &sid, &cid, "t9-del", now - 2 * 60_000);
-        }
-        t9_ready(&[&o, &m, &x], &sid, &cid).await;
-        assert!(m.store().get_channel_message_hidden_at("t9-del").is_none(), "precondition: M missed the deletion");
-        let healed = t9_catch_up(&m, &sid, &cid, || m.store().get_channel_message_hidden_at("t9-del").is_some()).await;
-        assert!(healed, "M's catch-up never healed the deletion it missed live");
-        t9_ready(&[&m], &sid, &cid).await;
-        let checked = t9_catch_up(&m, &sid, &cid, || m.store().channel_history_check(&sid, &cid, &m.device_id, super::super::types::now_ms()).is_some()).await;
-        assert!(checked, "a quiet catch-up of equal copies never stamped the check");
-        let (from, at) = m.store().channel_history_check(&sid, &cid, &m.device_id, super::super::types::now_ms()).unwrap();
-        assert!(from <= now - 3 * 60_000 && at <= super::super::types::now_ms(), "the check dates oddly: from {from} at {at}");
-    }
-
-    /// A reaction removal missed live heals the same way, and so does an edit.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[allow(clippy::await_holding_lock)]
-    async fn t9_a_reaction_removal_and_an_edit_missed_live_heal() {
-        use base64::Engine as _;
-        let _g = test_guard();
-        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-        let relay = MockRelay::new();
-        let (o, m, x, sid) = three_member_server(&relay, 154, 155, 156).await;
-        let cid = general_channel_of(&sid);
-        t9_whole(&[&o, &m, &x], &sid, &cid).await;
-        let now = super::super::types::now_ms();
-        t9_plant(&[&o, &m, &x], &m, 154, &sid, &cid, now, "t9-re");
-        let reactor = NativeKeypair::from_secret_bytes(&seed_bytes(156));
-        let rpk = base64::engine::general_purpose::STANDARD.encode(reactor.public_key_protobuf());
-        let (add_at, rm_at) = (now - 150_000, now - 100_000);
-        let (asig, apk) = super::super::crypto_handler::sign_message(&reactor, &rpk, &format!("reaction:t9-re:+1:{add_at}"));
-        let (rsig, rpk2) = super::super::crypto_handler::sign_message(&reactor, &rpk, &format!("unreaction:t9-re:+1:{rm_at}"));
-        let limit = crate::storage::messages::StampLimit::stored_now;
-        for n in [&o, &m, &x] {
-            n.store().add_reaction("t9-re", "+1", &reactor.peer_id(), add_at, asig.as_deref(), apk.as_deref(), limit()).unwrap();
-        }
-        for n in [&o, &x] {
-            n.store().remove_reaction("t9-re", "+1", &reactor.peer_id(), rm_at, rsig.as_deref(), rpk2.as_deref(), None, limit()).unwrap();
-        }
-        // The author's edit of the later post, missed by M.
-        let author = NativeKeypair::from_secret_bytes(&seed_bytes(154));
-        let apub = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
-        let later = "t9-re";
-        let row = o.store().get_channel_message_sig_row(later).unwrap();
-        let ex = super::super::crypto_handler::SignedExtras { mid: Some(later), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
-        let edit_at = now - 60_000;
-        let (esig, epk) = super::super::crypto_handler::sign_message_versioned(&author, &apub, "ch", &format!("{sid}:{cid}"), &author.peer_id(), edit_at, &ex, "edited words");
-        for n in [&o, &x] {
-            n.store().edit_channel_message(later, "edited words", edit_at, esig.as_deref(), epk.as_deref(), None, limit()).unwrap();
-        }
-        t9_ready(&[&o, &m, &x], &sid, &cid).await;
-        let reacted = |n: &TestNode| n.store().load_reactions_for_messages(&["t9-re".to_string()]).unwrap().get("t9-re").is_some_and(|r| !r.is_empty());
-        assert!(reacted(&m), "precondition: M holds the reaction");
-        let healed = t9_catch_up(&m, &sid, &cid, || {
-            !reacted(&m) && m.store().get_channel_message_sig_row(later).is_some_and(|r| r.text == "edited words")
-        })
-        .await;
-        assert!(healed, "M never took the removal and the edit it missed");
-    }
-
-    /// 0.14 interop: an old responder echoes nothing, so nothing is stamped, and the
-    /// catch-up still lands the rows it serves.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[allow(clippy::await_holding_lock)]
-    async fn t9_an_014_shaped_responder_never_stamps_and_still_catches_up() {
-        let _g = test_guard();
-        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-        let relay = MockRelay::new();
-        let (o, m, x, sid) = three_member_server(&relay, 157, 158, 159).await;
-        let cid = general_channel_of(&sid);
-        t9_whole(&[&o, &m, &x], &sid, &cid).await;
-        let now = super::super::types::now_ms();
-        t9_plant(&[&o, &m, &x], &m, 157, &sid, &cid, now, "t9-old");
-        for n in [&o, &x] {
-            plant_signed_channel_row(&n.store(), 157, &sid, &cid, false, now - 60_000, "t9-old-new", "a post M lacks");
-        }
-        super::super::legacy_014::act_as_old_app(&o.device_id, true);
-        super::super::legacy_014::act_as_old_app(&x.device_id, true);
-        t9_ready(&[&o, &m, &x], &sid, &cid).await;
-        let landed = t9_catch_up(&m, &sid, &cid, || m.store().channel_message_exists("t9-old-new")).await;
-        // ABSENCE: the stamp would be written right after the page's commit (counted in BUDGET_MS).
-        sleep_ms(300).await;
-        super::super::legacy_014::act_as_old_app(&o.device_id, false);
-        super::super::legacy_014::act_as_old_app(&x.device_id, false);
-        assert!(landed, "an old responder's page did not land");
-        assert_eq!(m.store().channel_history_check(&sid, &cid, &m.device_id, super::super::types::now_ms()), None, "a page with no echo stamped the check");
-    }
-
-    /// A1: a sender whose clock runs minutes ahead (inside the #107 allowance) has its
-    /// live edit taken; one dated past the allowance is refused live.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[allow(clippy::await_holding_lock)]
-    async fn a1_a_skewed_senders_live_edit_lands() {
-        use base64::Engine as _;
-        let _g = test_guard();
-        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-        let relay = MockRelay::new();
-        let (o, m, _x, sid) = three_member_server(&relay, 160, 161, 162).await;
-        let cid = general_channel_of(&sid);
-        let now = super::super::types::now_ms();
-        for n in [&o, &m] {
-            plant_signed_channel_row(&n.store(), 161, &sid, &cid, false, now - 60_000, "a1-post", "first words");
-        }
-        let author = NativeKeypair::from_secret_bytes(&seed_bytes(161));
-        let apub = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
-        let row = o.store().get_channel_message_sig_row("a1-post").unwrap();
-        let ex = super::super::crypto_handler::SignedExtras { mid: Some("a1-post"), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
-        let edit = |at: i64, words: &str| {
-            let (sig, pk) = super::super::crypto_handler::sign_message_versioned(&author, &apub, "ch", &format!("{sid}:{cid}"), &author.peer_id(), at, &ex, words);
-            super::super::types::MessageEnvelope::EditMessage { mid: "a1-post".into(), text: words.into(), ts: at, sig, pk, sid: Some(sid.clone()), cid: Some(cid.clone()), dev: None }
-        };
-        let text = || o.store().get_channel_message_sig_row("a1-post").map(|r| r.text);
-        olm_envelope_as(&m, &o, edit(super::super::types::now_ms() + 20 * 60_000, "from the far future")).await;
-        olm_envelope_as(&m, &o, edit(super::super::types::now_ms() + 5 * 60_000, "five minutes ahead")).await;
-        assert!(wait_until(15, async || text().as_deref() == Some("five minutes ahead")).await, "a skewed sender's live edit was refused: {:?}", text());
-    }
-
-    /// A1 + A2: a correctly signed edit dated past its frame's seal time plus the #107
-    /// allowance (a sender whose clock ran behind while it sealed) is refused LIVE; the
-    /// same edit lands by sync once our clock no longer finds it ahead; one dated in
-    /// 2100 is refused by sync too.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[allow(clippy::await_holding_lock)]
-    async fn a1_a_change_past_its_seals_ceiling_is_refused_live_and_lands_by_sync() {
-        use base64::Engine as _;
-        let _g = test_guard();
-        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-        let relay = MockRelay::new();
-        let (o, m, x, sid) = three_member_server(&relay, 163, 164, 165).await;
-        let cid = general_channel_of(&sid);
-        t9_whole(&[&o, &m, &x], &sid, &cid).await;
-        let now = super::super::types::now_ms();
-        for n in [&o, &m] {
-            for mid in ["a2-late", "a2-far", "a2-after"] {
-                plant_signed_channel_row(&n.store(), 164, &sid, &cid, false, now - 60_000, mid, "first words");
-            }
-        }
-        let author = NativeKeypair::from_secret_bytes(&seed_bytes(164));
-        let apub = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
-        let signed = |mid: &str, at: i64, words: &str| {
-            let row = o.store().get_channel_message_sig_row(mid).unwrap();
-            let ex = super::super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
-            super::super::crypto_handler::sign_message_versioned(&author, &apub, "ch", &format!("{sid}:{cid}"), &author.peer_id(), at, &ex, words)
-        };
-        let envelope = |mid: &str, at: i64, words: &str| {
-            let (sig, pk) = signed(mid, at, words);
-            super::super::types::MessageEnvelope::EditMessage { mid: mid.into(), text: words.into(), ts: at, sig, pk, sid: Some(sid.clone()), cid: Some(cid.clone()), dev: None }
-        };
-        let text = |mid: &str| o.store().get_channel_message_sig_row(mid).map(|r| r.text);
-        let late_at = super::super::types::now_ms() - 4 * 60_000;
-        {
-            // Every seal of this runtime runs 15 minutes behind the wall clock, so the edit
-            // (4 minutes ago by the wall, inside message_ts_fits) is 11 minutes past its seal.
-            let _behind = super::super::frame_auth::clock_ahead_for_test(-15 * 60_000);
-            olm_envelope_as(&m, &o, envelope("a2-late", late_at, "late words")).await;
-            // The next frame of the same Olm stream lands after it: its landing ends the wait.
-            olm_envelope_as(&m, &o, envelope("a2-after", super::super::frame_auth::now_ms(), "after words")).await;
-            assert!(wait_until(15, async || text("a2-after").as_deref() == Some("after words")).await, "the control edit never landed");
-            assert_eq!(text("a2-late").as_deref(), Some("first words"), "an edit dated past its seal's ceiling landed live");
-        }
-        // M holds both edits as the author made them; O's catch-up compares changes with it.
-        let (sig, pk) = signed("a2-late", late_at, "late words");
-        assert!(m.store().edit_channel_message("a2-late", "late words", late_at, sig.as_deref(), pk.as_deref(), None, crate::storage::messages::StampLimit::stored_now()).unwrap());
-        let far = 4_102_444_800_000; // Jan 1, 2100
-        let (fsig, fpk) = signed("a2-far", far, "words from 2100");
-        m.store()
-            .conn_for_test()
-            .execute(
-                "UPDATE channel_messages SET text = 'words from 2100', edited_at = ?2, signature = ?3, public_key = ?4 WHERE message_id = ?1",
-                rusqlite::params!["a2-far", far, fsig, fpk],
-            )
-            .unwrap();
-        t9_ready(&[&o, &m], &sid, &cid).await;
-        let healed = t9_catch_up(&o, &sid, &cid, || text("a2-late").as_deref() == Some("late words")).await;
-        assert!(healed, "the edit refused live never landed by sync once its date had passed");
-        assert_eq!(text("a2-far").as_deref(), Some("first words"), "an edit dated 2100 landed by sync");
-        drop(x);
-    }
-
-    /// T4: a member keeping a 30-day window prunes what it held below it, vouches only from
-    /// the rows it keeps, and no catch-up brings the pruned row back.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[allow(clippy::await_holding_lock)]
-    async fn t4_a_windowed_member_never_stores_rows_below_its_window() {
-        let _g = test_guard();
-        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-        let relay = MockRelay::new();
-        let (o, m, x, sid) = three_member_server(&relay, 166, 167, 168).await;
-        let cid = general_channel_of(&sid);
-        t9_whole(&[&o, &m, &x], &sid, &cid).await;
-        let now = super::super::types::now_ms();
-        let old_ts = now - 40 * 24 * 3_600_000;
-        for n in [&o, &m] {
-            plant_signed_channel_row(&n.store(), 166, &sid, &cid, false, old_ts, "t4-old", "from last season");
-        }
-        plant_signed_channel_row(&o.store(), 166, &sid, &cid, false, now - 60_000, "t4-new", "from today");
-        // A row from another identity reaches M by sync: its clock is then trusted to prune.
-        let held = t9_catch_up(&m, &sid, &cid, || m.store().get_channel_message_sig_row("t4-new").is_some()).await;
-        assert!(held, "the member never caught up");
-        m.store().set_history_window(Some(30), super::super::types::now_ms()).unwrap();
-        let pruned = wait_until(15, async || {
-            let _ = m.cmd_tx.send(NodeCommand::HistoryWindowChanged).await;
-            m.store().get_channel_message_sig_row("t4-old").is_none()
-        })
-        .await;
-        assert!(pruned, "the window never pruned the row below it");
-        assert!(m.store().channel_held_from(&sid, &cid).is_some_and(|x| x > old_ts), "the windowed member vouched for a row it pruned");
-        plant_signed_channel_row(&o.store(), 166, &sid, &cid, false, now - 30_000, "t4-newer", "from today, later");
-        let again = t9_catch_up(&m, &sid, &cid, || m.store().get_channel_message_sig_row("t4-newer").is_some()).await;
-        assert!(again, "the windowed member stopped catching up");
-        assert!(m.store().get_channel_message_sig_row("t4-old").is_none(), "a catch-up brought a pruned row back");
-        assert!(o.store().get_channel_message_sig_row("t4-old").is_some(), "the window reached another member");
-        drop(x);
-    }
-
-    /// T4: a server's message retention set by its Owner prunes what a member took after
-    /// it first saw the server, refuses band rows, and the member vouches from the arm.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[allow(clippy::await_holding_lock)]
-    async fn t4_server_retention_prunes_and_vouches_from_the_arm() {
-        let _g = test_guard();
-        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-        let relay = MockRelay::new();
-        let (o, m, x, sid) = three_member_server(&relay, 169, 170, 171).await;
-        let cid = general_channel_of(&sid);
-        let now = super::super::types::now_ms();
-        let day = 24 * 3_600_000;
-        plant_signed_channel_row(&m.store(), 169, &sid, &cid, false, now - 40 * day, "t4-band", "from last season");
-        plant_signed_channel_row(&m.store(), 169, &sid, &cid, false, now - 60_000, "t4-today", "from today");
-        for (key, value) in [("retention_messages", "30d".to_string()), ("retention_messages_since", "0".to_string())] {
-            o.cmd_tx.send(NodeCommand::UpdateServerSetting { server_id: sid.clone(), key: key.into(), value }).await.unwrap();
-        }
-        let known = wait_until(15, async || {
-            m.server_state(&sid).and_then(|s| s.settings.get("retention_messages").map(|r| r.read().clone())).as_deref() == Some("30d")
-        })
-        .await;
-        assert!(known, "the member never learned the retention");
-        let pruned = wait_until(15, async || {
-            let _ = m.cmd_tx.send(NodeCommand::HistoryWindowChanged).await;
-            m.store().get_channel_message_sig_row("t4-band").is_none()
-        })
-        .await;
-        assert!(pruned, "the retention never pruned a row the member took after first sight");
-        assert!(m.store().get_channel_message_sig_row("t4-today").is_some());
-        assert_eq!(m.store().channel_held_from(&sid, &cid), Some(now - 60_000), "the member vouched below the retention arm");
-        let again = crate::storage::messages::RowV4::NONE;
-        let refused = m.store().insert_channel_message_judged(&sid, &cid, "someone", "x", false, now - 35 * day, None, None, Some("0123456789abcdef0123456789abcdef"), None, None, None, None, again).unwrap();
-        assert_eq!(refused, crate::storage::messages::ChannelInsert::Cleared, "a band row arriving now was stored");
-        drop(x);
-    }
 }

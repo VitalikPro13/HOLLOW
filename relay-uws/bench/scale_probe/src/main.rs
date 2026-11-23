@@ -389,7 +389,8 @@ const UNCOUNTED: [&str; 12] = [
     "peer_left", "presence", "kill_signal",
 ];
 
-/// `--presence v2`: joins as a 0.14 client does (`pv:2`, `have` on a re-join); v1 as 0.13.
+/// Joins as a 0.14 client does (`pv:2`, `have` on a re-join); `--presence v1` as 0.13, which
+/// a relay refuses unless it runs with OLD_CLIENTS=admit (run_scale_probe.sh sets it then).
 static PRESENCE_V2: AtomicBool = AtomicBool::new(false);
 /// Short `members` answers (a digest instead of the roster).
 static SHORT_MEMBERS: AtomicU64 = AtomicU64::new(0);
@@ -697,7 +698,7 @@ async fn main() {
     let conc: usize = a.get("conc", 128);
     let out = a.0.get("out").cloned();
     let domain = a.s("domain", "relay.bench.test");
-    PRESENCE_V2.store(a.s("presence", "v1") == "v2", Relaxed);
+    PRESENCE_V2.store(a.s("presence", "v2") == "v2", Relaxed);
     if scenario == "reconnect" {
         let host: std::net::IpAddr = a.s("host", "127.0.0.1").parse().unwrap_or(std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         if port == 0 || !reconnect::allowed_host(host) {
@@ -735,7 +736,7 @@ async fn main() {
     let _ = *EPOCH;
     let fill = a.s("fill", "visible");
     let hidden_fill = fill == "hidden";
-    let tag = json!({"scenario": scenario, "fill": fill, "presence": a.s("presence", "v1")});
+    let tag = json!({"scenario": scenario, "fill": fill, "presence": a.s("presence", "v2")});
 
     // Everyone connects first (not the subject of any phase but its own).
     let total = n + a.get::<usize>("extra", 0) + 1;
@@ -782,7 +783,11 @@ async fn main() {
             let ph = phase(&probe, "rejoin_all");
             let before = STATS.members.frames.load(Relaxed);
             for c in &room {
-                c.send_text(json!({"type": "join", "room": ROOM}));
+                if PRESENCE_V2.load(Relaxed) {
+                    c.send_text(json!({"type": "join", "room": ROOM, "pv": 2}));
+                } else {
+                    c.send_text(json!({"type": "join", "room": ROOM}));
+                }
             }
             let start = Instant::now();
             while STATS.members.frames.load(Relaxed) - before < n as u64 && start.elapsed() < Duration::from_secs(600) {

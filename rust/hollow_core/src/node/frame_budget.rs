@@ -307,6 +307,10 @@ pub(crate) struct FrameBudget {
     /// Every Olm-lane message aimed at a device, carried or paced, in order.
     #[cfg(test)]
     carried: Vec<(String, String)>,
+    /// (device, server) of each epoch-hint ask paced or released from a queue since the
+    /// event loop last noted the repair invitations they make (HOL-SEC-209): paced frames
+    /// skip the carry stage. One per pair, drained every turn.
+    epoch_hints: std::collections::HashSet<(String, String)>,
 }
 
 impl FrameBudget {
@@ -314,6 +318,7 @@ impl FrameBudget {
     /// while the relay replays them, everything else goes paced from now.
     pub(crate) fn welcome_back(&mut self, device: &str, queued: Vec<String>, now: Instant) {
         let (copies, rest): (Vec<String>, Vec<String>) = queued.into_iter().partition(|json| is_dm_copy(json));
+        self.note_released_hints(device, &rest);
         if !copies.is_empty() {
             // Every return is a fresh replay: the hold starts again.
             let slot = self.held.entry(device.to_string()).or_insert_with(|| (now, Vec::new()));
@@ -326,6 +331,7 @@ impl FrameBudget {
     /// Everything waiting for `device`, paced from now, held copies first.
     pub(crate) fn send_now(&mut self, device: &str, queued: Vec<String>, now: Instant) {
         let mut items = self.held.remove(device).map(|(_, copies)| copies).unwrap_or_default();
+        self.note_released_hints(device, &queued);
         items.extend(queued);
         self.outbox.push(device, items.into_iter().map(Paced::Kept), now);
     }
@@ -338,6 +344,26 @@ impl FrameBudget {
             self.note_carried(device, json);
         }
         self.outbox.push(device, [item], now);
+    }
+
+    /// An ask to `device` carrying an epoch hint for `server_id` is on its way.
+    pub(crate) fn note_epoch_hint(&mut self, device: &str, server_id: &str) {
+        self.epoch_hints.insert((device.to_string(), server_id.to_string()));
+    }
+
+    /// Queued asks leaving a pending queue invite again: one held past the invitation's
+    /// window would otherwise land after it.
+    fn note_released_hints(&mut self, device: &str, queued: &[String]) {
+        for json in queued {
+            if let Some(server_id) = super::crypto_handler::carried_epoch_hint(json) {
+                self.note_epoch_hint(device, &server_id);
+            }
+        }
+    }
+
+    /// The (device, server) pairs of epoch-hint asks noted since the last call.
+    pub(crate) fn take_epoch_hints(&mut self) -> Vec<(String, String)> {
+        self.epoch_hints.drain().collect()
     }
 
     /// Whether our paced bulk to `device` still holds anything.
@@ -403,6 +429,9 @@ pub(crate) fn pace_carried(
     if super::resolver::same_identity(device, us) {
         super::olm_lane::carry(ws_cmd_tx, device, None, msg, super::olm_lane::NoSession::Queue);
     } else if let Some(item) = Paced::carried(msg) {
+        if let HavenMessage::SyncRequest { server_id, mls_epoch: Some(_), .. } = msg {
+            budget.note_epoch_hint(device, server_id);
+        }
         budget.pace(device, item, Instant::now());
     }
 }
@@ -877,6 +906,69 @@ mod tests {
         assert_eq!(rest, (18..40).map(|n| Paced::Plain(vec![n])).collect::<Vec<_>>(), "the rest keep their place");
     }
 
+    /// HOL-SEC-209: a paced ask carrying an epoch hint is kept, as its (device, server)
+    /// pair, for the event loop to note the repair invitation it makes, once per pair; an
+    /// ask without one, a plain frame and an answer are not.
+    #[test]
+    fn a_paced_epoch_hint_is_kept_for_its_repair_invitation() {
+        let (ws_cmd_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut b = FrameBudget::default();
+        let ask = |server: &str, mls_epoch| HavenMessage::SyncRequest {
+            server_id: server.into(),
+            state_vector_json: "{}".into(),
+            mls_epoch,
+            nonce: None,
+            full: None,
+            digest: None,
+            x: None,
+        };
+        let rooms = HashMap::new();
+        pace_carried(&mut b, &ws_cmd_tx, "hint-me", "hint-friend", &ask("s", None));
+        pace_plain(&mut b, &ws_cmd_tx, &rooms, "hint-me", "hint-friend", &ask("s", Some(3)));
+        pace_answer(&mut b, &ws_cmd_tx, "hint-me", "hint-friend", &ask("s", Some(3)));
+        assert!(b.take_epoch_hints().is_empty(), "no hint asked of the friend's copy");
+        pace_carried(&mut b, &ws_cmd_tx, "hint-me", "hint-friend", &ask("s", Some(3)));
+        pace_carried(&mut b, &ws_cmd_tx, "hint-me", "hint-friend", &ask("s", Some(4)));
+        pace_carried(&mut b, &ws_cmd_tx, "hint-me", "hint-friend", &ask("t", Some(3)));
+        pace_carried(&mut b, &ws_cmd_tx, "hint-me", "hint-other", &ask("s", Some(3)));
+        let mut hints = b.take_epoch_hints();
+        hints.sort();
+        let pair = |d: &str, s: &str| (d.to_string(), s.to_string());
+        assert_eq!(hints, vec![pair("hint-friend", "s"), pair("hint-friend", "t"), pair("hint-other", "s")], "one per pair");
+        assert!(b.take_epoch_hints().is_empty(), "noted once");
+        // Many pairs between two turns are all kept.
+        for n in 0..2000 {
+            pace_carried(&mut b, &ws_cmd_tx, "hint-me", &format!("hint-d{n}"), &ask("s", Some(1)));
+        }
+        assert_eq!(b.take_epoch_hints().len(), 2000, "no pair dropped");
+    }
+
+    /// HOL-SEC-209: an epoch-hint ask that waited in a pending queue invites again when a
+    /// device's return or a new session releases it, since it may have waited past the
+    /// invitation's window; the rest of the queue invites nobody.
+    #[test]
+    fn a_queued_epoch_hint_invites_again_when_released() {
+        let mut b = FrameBudget::default();
+        let carried = |msg: HavenMessage| super::super::olm_lane::carried_json(&msg).unwrap();
+        let ask = |server: &str, mls_epoch| HavenMessage::SyncRequest {
+            server_id: server.into(),
+            state_vector_json: "{}".into(),
+            mls_epoch,
+            nonce: None,
+            full: None,
+            digest: None,
+            x: None,
+        };
+        let queued = vec![dm("m1"), carried(ask("s", None)), carried(ask("s", Some(2))), carried(HavenMessage::ProfileRequest)];
+        let t0 = Instant::now();
+        b.welcome_back("d", queued.clone(), t0);
+        assert_eq!(b.take_epoch_hints(), vec![("d".to_string(), "s".to_string())], "welcome_back");
+        b.send_now("e", queued, t0);
+        assert_eq!(b.take_epoch_hints(), vec![("e".to_string(), "s".to_string())], "send_now");
+        b.send_now("f", vec![carried(ask("s", None)), dm("m2")], t0);
+        assert!(b.take_epoch_hints().is_empty(), "nothing hinted, nothing invited");
+    }
+
     #[test]
     fn our_own_devices_skip_the_pace_and_a_friends_devices_wait_in_their_lanes() {
         use super::super::ws_client::WsCommand;
@@ -889,7 +981,7 @@ mod tests {
         let (ws_cmd_tx, mut ws_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut b = FrameBudget::default();
         let ask = HavenMessage::SyncRequest { server_id: "s".into(), state_vector_json: "{}".into(), mls_epoch: None, nonce: None, full: None, digest: None, x: None };
-        let key_ask = HavenMessage::MlsKeyPackageRequest { server_id: "s".into(), channel_id: None };
+        let key_ask = HavenMessage::MlsKeyPackageRequest { server_id: "s".into(), channel_id: None, view: None };
         let key_package = HavenMessage::MlsKeyPackage { server_id: "s".into(), key_package: "AAAA".into(), channel_id: None };
         pace_carried(&mut b, &ws_cmd_tx, "pace-me", "pace-friend-a", &ask);
         pace_carried(&mut b, &ws_cmd_tx, "pace-me", "pace-sibling", &ask);

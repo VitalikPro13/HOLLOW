@@ -462,7 +462,7 @@ pub(crate) fn frame_names_a_group(msg: &super::types::HavenMessage, from: &str) 
         | H::MlsKeyPackage { server_id, channel_id, .. }
         | H::MlsWelcome { server_id, channel_id, .. }
         | H::MlsCommit { server_id, channel_id, .. }
-        | H::MlsKeyPackageRequest { server_id, channel_id }
+        | H::MlsKeyPackageRequest { server_id, channel_id, .. }
         | H::MlsEpochProbe { server_id, channel_id, .. }
         | H::MlsKeyPackageForward { server_id, channel_id, .. }
         | H::MlsKeyPackageAck { server_id, channel_id, .. }
@@ -1179,7 +1179,7 @@ mod tests {
                 H::MlsKeyPackage { server_id: server_id.clone(), key_package: s.clone(), channel_id: channel_id.clone() },
                 H::MlsWelcome { server_id: server_id.clone(), welcome: s.clone(), channel_id: channel_id.clone(), conf_host: None },
                 H::MlsCommit { server_id: server_id.clone(), commit: s, channel_id: channel_id.clone(), epoch: None },
-                H::MlsKeyPackageRequest { server_id: server_id.clone(), channel_id: channel_id.clone() },
+                H::MlsKeyPackageRequest { server_id: server_id.clone(), channel_id: channel_id.clone(), view: None },
                 H::MlsEpochProbe { server_id: server_id.clone(), channel_id: channel_id.clone(), epoch: 1, epoch_auth: None, answer: false, standing: false },
                 H::MlsCommitCatchup { server_id, channel_id, commits: Vec::new() },
             ]
