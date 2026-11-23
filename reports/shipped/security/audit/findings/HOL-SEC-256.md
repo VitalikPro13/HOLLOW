@@ -10,7 +10,8 @@ Severity:    Low                         (Impact M: one attachment's bytes on di
                                           named like another attachment's file and a person
                                           who picks Keep & Seed on it)
 Category:    Unchecked file replacement
-Component:   rust/hollow_core/src/api/share.rs (share_keep_and_seed)
+Component:   rust/hollow_core/src/api/share.rs (share_keep_and_seed),
+             rust/hollow_core/src/node/share_handler.rs (finalize_completed_download)
 Boundary:    TB-2 (other members of a server)
 Traces to:   R-E2-07 ("nobody can answer for a file with other bytes")
 Attacker:    a member of a server the person shares
@@ -26,20 +27,19 @@ Keep & Seed moves a finished channel share from the vault cache into `files/`, u
 name the share landed with. That name comes from the sender's manifest. `files/` also holds
 other attachments under their own names, and the at-rest move replaces whatever file the
 target already names and retires its key. A share named like another attachment's file
-therefore took that file's place.
+therefore took that file's place. A finished Share download had a narrower form of the same
+edge: with every ` (n)` form of its name already taken in its folder, it landed on the last
+one.
 
 ## Fix
 
-The move lands through `share_handler::unique_final_path(files/, name)`, which adds ` (n)`
-before the extension while a name is taken, as a Share download already does. A name that
-is still taken after that (every ` (n)` in use) is refused, and the share stays in the vault
-cache. Tests: `keep_and_seed_never_replaces_an_existing_file`,
-`keep_and_seed_refuses_when_no_free_name_is_left`.
+Both at-rest moves of a share's file land through `share_handler::unique_final_path`,
+which adds ` (n)` before the extension while a name is taken, and both refuse a name that
+is still taken after that (every ` (n)` in use):
 
-## Residual
+- Keep & Seed (`share_keep_and_seed`): the share stays in the vault cache.
+- A finished Share download (`finalize_completed_download`, via `land_partial`): the
+  download stays a `.partial`.
 
-The other at-rest move, a finished Share download (`finalize_completed_download`), lands its
-own `.partial` through the same `unique_final_path`. With all 999 ` (n)` names of one name
-taken in that folder, it would land on the last one. That folder holds only shares and the
-person's chosen files, and the name that would be replaced is itself an earlier landing of
-the same name. Reported to the lead as a follow-up (fix: refuse a taken name there too).
+Tests: `keep_and_seed_never_replaces_an_existing_file`,
+`keep_and_seed_refuses_when_no_free_name_is_left`, `a_finished_share_never_lands_on_a_taken_name`.

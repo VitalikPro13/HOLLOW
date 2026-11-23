@@ -1953,13 +1953,14 @@ async fn finalize_completed_download(
         Some(d) => d.clone(),
         None => match shares_dir() { Ok(d) => d, Err(_) => return },
     };
-    let partial = partial_path_in(&dir, root_hash);
-    let final_p = unique_final_path(&dir, file_name);
     if let Some(s) = registry.get_mut(root_hash) { s.writer = None; }
-    if let Err(e) = crate::node::at_rest::rename(&partial, &final_p) {
-        hollow_log!("[SHARE] rename .partial -> final failed: {e}");
-        return;
-    }
+    let final_p = match land_partial(&dir, root_hash, file_name) {
+        Ok(p) => p,
+        Err(e) => {
+            hollow_log!("[SHARE] rename .partial -> final failed: {e}");
+            return;
+        }
+    };
     let is_hidden = match registry.get(root_hash) {
         Some(s) => s.hidden,
         // Registry entry gone mid-finalize: fall back to the persisted share row,
@@ -1980,6 +1981,18 @@ async fn finalize_completed_download(
         root_hash: root_hash.to_string(),
         disk_path: final_p.to_string_lossy().to_string(),
     }).await;
+}
+
+/// Moves a finished download's `.partial` in `dir` to its final name. The name is
+/// the sender's and a move replaces its target, so a taken one is refused and the
+/// download stays a `.partial` (HOL-SEC-256).
+fn land_partial(dir: &std::path::Path, root_hash: &str, file_name: &str) -> Result<PathBuf, String> {
+    let final_p = unique_final_path(dir, file_name);
+    if final_p.exists() {
+        return Err("no free file name".to_string());
+    }
+    crate::node::at_rest::rename(&partial_path_in(dir, root_hash), &final_p)?;
+    Ok(final_p)
 }
 
 /// Final download path for `file_name` inside `dir`, appending " (1)", " (2)",
@@ -2906,5 +2919,38 @@ mod tests {
             "Dart's endsWith match must find the pending send: picked {:?}, manifest name {manifest_name:?}",
             picked.file_name()
         );
+    }
+
+    /// A share's name is the sender's and a move replaces its target, so with
+    /// every collision name taken the download stays a `.partial` (HOL-SEC-256).
+    #[test]
+    fn a_finished_share_never_lands_on_a_taken_name() {
+        let _g = crate::node::resolver::test_lock();
+        let root = crate::test_tmp::tempdir().expect("tempdir");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", root.path()) };
+        crate::node::at_rest::reset_for_test();
+        crate::node::at_rest::init(&root.path().join("messages.db").to_string_lossy(), &"7c".repeat(32))
+            .expect("init ring");
+        let dir = root.path().join("shares");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hash = "ef".repeat(32);
+
+        std::fs::write(partial_path_in(&dir, &hash), b"first").unwrap();
+        let free = land_partial(&dir, &hash, "x.mp4");
+        std::fs::write(dir.join("x.mp4"), b"taken").unwrap();
+        for i in 1..1000 {
+            std::fs::write(dir.join(format!("x ({i}).mp4")), b"taken").unwrap();
+        }
+        std::fs::write(partial_path_in(&dir, &hash), b"second").unwrap();
+        let full = land_partial(&dir, &hash, "x.mp4");
+        let last = std::fs::read(dir.join("x (999).mp4"));
+        let partial_kept = partial_path_in(&dir, &hash).exists();
+        crate::node::at_rest::reset_for_test();
+        unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
+
+        assert_eq!(free.ok().and_then(|p| p.file_name().map(|n| n.to_owned())), Some("x.mp4".into()), "a free name lands");
+        assert!(full.is_err(), "no free name: nothing lands, got {full:?}");
+        assert_eq!(last.as_deref().ok(), Some(&b"taken"[..]), "no taken name is replaced");
+        assert!(partial_kept, "the download stays a .partial");
     }
 }
