@@ -348,7 +348,7 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
               shareRootHash: info.shareRootHash,
               shareKeyHex: info.shareKeyHex,
               thumbB64: info.thumbB64,
-              nodeOnly: info.nodeOnly,
+              nodePinned: info.nodePinned,
             );
           }
         } catch (_) {}

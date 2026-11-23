@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -23,7 +25,7 @@ void main() {
   const fileId = 'file-1';
   const holder = 'a1b2c3d4e5f6a7b8c9d0';
 
-  FileAttachment attachment({int? expiredAt, bool nodeOnly = false}) =>
+  FileAttachment attachment({int? expiredAt, bool nodePinned = false}) =>
       FileAttachment(
         fileId: fileId,
         fileName: 'report.pdf',
@@ -33,7 +35,7 @@ void main() {
         isImage: false,
         totalChunks: 0,
         expiredAt: expiredAt,
-        nodeOnly: nodeOnly,
+        nodePinned: nodePinned,
       );
 
   FileTransferState transfer({
@@ -179,36 +181,81 @@ void main() {
   });
 
   group('fileCardStatus: precedence', () {
-    test('a node-only file asks for an update, whatever the ask walk says', () {
-      for (final t in [
-        null,
-        transfer(shareRootHash: 'deadbeef', seeders: 0),
-        transfer(
-          availability: const FileAvailabilityState(
-              state: FileAvailabilityState.waiting, peerId: holder),
-        ),
-      ]) {
-        final s = fileCardStatus(
-          attachment: attachment(nodeOnly: true),
+    // A node-pinned file (a newer Hollow also put it on a storage node) is an
+    // ordinary pullable card: only once a pull found no holder does it ask for
+    // an update, with the control and bar action that state always has.
+    FileCardStatus pinned(FileTransferState? t, {int? expiredAt}) =>
+        fileCardStatus(
+          attachment: attachment(expiredAt: expiredAt, nodePinned: true),
           transfer: t,
           nameOf: _namedHolder,
         );
-        expect(s.control, FileCardControl.none);
-        expect(s.caption, 'Update Hollow to get this file');
-        expect(
-          fileBarAction(attachment: attachment(nodeOnly: true), transfer: t),
-          FileBarAction.none,
-        );
-      }
+    FileBarAction pinnedBar(FileTransferState? t) => fileBarAction(
+        attachment: attachment(nodePinned: true), transfer: t);
+    FileTransferState walk(String state) => transfer(
+        availability: FileAvailabilityState(state: state, peerId: holder));
+
+    test('a node-pinned file with nothing known is the Download button', () {
+      expect(pinned(null), const FileCardStatus(control: FileCardControl.download));
+      expect(pinnedBar(null), FileBarAction.download);
     });
 
-    test('expired beats node-only', () {
-      final s = fileCardStatus(
-        attachment: attachment(expiredAt: 1757000000, nodeOnly: true),
-        transfer: null,
-        nameOf: _namedHolder,
-      );
-      expect(s.caption, "Removed by this server's retention policy");
+    test('a node-pinned file being asked for is busy', () {
+      expect(pinned(walk(FileAvailabilityState.requesting)).control,
+          FileCardControl.busy);
+      expect(pinned(walk(FileAvailabilityState.requesting)).caption,
+          'Requesting...');
+    });
+
+    test('a node-pinned file whose author is offline asks for an update', () {
+      final s = pinned(walk(FileAvailabilityState.waiting));
+      expect(s.control, FileCardControl.none);
+      expect(s.caption, 'Update Hollow to download this file');
+      expect(pinnedBar(walk(FileAvailabilityState.waiting)),
+          FileBarAction.stopWaiting,
+          reason: 'the queued ask still fetches it when the author returns');
+    });
+
+    test('a node-pinned file its author no longer has asks for an update', () {
+      final s = pinned(walk(FileAvailabilityState.gone));
+      expect(s.control, FileCardControl.none);
+      expect(s.caption, 'Update Hollow to download this file');
+      expect(pinnedBar(walk(FileAvailabilityState.gone)), FileBarAction.tryAgain);
+    });
+
+    test('expired beats node-pinned', () {
+      expect(pinned(null, expiredAt: 1757000000).caption,
+          "Removed by this server's retention policy");
+      expect(pinned(walk(FileAvailabilityState.expired)).caption,
+          "Removed by this server's retention policy");
+    });
+
+    test('a file that is not node-pinned never asks for an update', () {
+      expect(statusFor(walk(FileAvailabilityState.waiting)).caption,
+          isNot('Update Hollow to download this file'));
+    });
+
+    test('a message menu offers Download for any file but an expired one', () {
+      expect(attachmentDownloadable(attachment()), isTrue);
+      expect(attachmentDownloadable(attachment(nodePinned: true)), isTrue);
+      expect(attachmentDownloadable(attachment(expiredAt: 1757000000)), isFalse);
+    });
+
+    test('every message menu asks attachmentDownloadable before offering Download',
+        () {
+      for (final (path, fn) in [
+        ('lib/src/ui/chat/chat_pane.dart', 'VoidCallback? _downloadFor('),
+        ('lib/src/ui/chat/channel_chat_pane.dart', 'VoidCallback? _downloadFor('),
+        ('lib/src/ui/mobile/mobile_chat_route.dart',
+            'VoidCallback? _downloadActionFor('),
+      ]) {
+        final src = File(path).readAsStringSync().replaceAll('\r\n', '\n');
+        final start = src.indexOf(fn);
+        expect(start, isNonNegative, reason: '$path lost $fn');
+        final body = src.substring(start, src.indexOf('return () {', start));
+        expect(body, contains('!attachmentDownloadable(attachment)'),
+            reason: '$path offers Download for an expired file');
+      }
     });
 
     test('expired beats a share with no seeders', () {
@@ -393,7 +440,7 @@ void main() {
       WidgetTester tester, {
       FileTransferState? row,
       int? expiredAt,
-      bool nodeOnly = false,
+      bool nodePinned = false,
     }) async {
       await tester.pumpWidget(
         ProviderScope(
@@ -413,7 +460,7 @@ void main() {
                   currentText: 'here is the file',
                   onDownload: () {},
                   fileAttachment:
-                      attachment(expiredAt: expiredAt, nodeOnly: nodeOnly),
+                      attachment(expiredAt: expiredAt, nodePinned: nodePinned),
                   child: const Text('here is the file'),
                 ),
               ),
@@ -477,13 +524,11 @@ void main() {
       handle.dispose();
     });
 
-    testWidgets('node-only: no file action at all', (tester) async {
+    testWidgets('node-pinned: Download, like any file', (tester) async {
       final handle = tester.ensureSemantics();
-      await hoverMessage(tester, nodeOnly: true);
+      await hoverMessage(tester, nodePinned: true);
 
-      expect(find.bySemanticsLabel('Download'), findsNothing);
-      expect(find.bySemanticsLabel('Try again'), findsNothing);
-      expect(find.bySemanticsLabel('Stop waiting for this file'), findsNothing);
+      expect(find.bySemanticsLabel('Download'), findsWidgets);
       handle.dispose();
     });
 
@@ -503,7 +548,7 @@ void main() {
       WidgetTester tester, {
       FileTransferState? row,
       int? expiredAt,
-      bool nodeOnly = false,
+      bool nodePinned = false,
     }) async {
       await tester.pumpWidget(
         ProviderScope(
@@ -519,7 +564,7 @@ void main() {
               body: Center(
                 child: FileAttachmentWidget(
                     attachment:
-                        attachment(expiredAt: expiredAt, nodeOnly: nodeOnly)),
+                        attachment(expiredAt: expiredAt, nodePinned: nodePinned)),
               ),
             ),
           ),
@@ -620,12 +665,27 @@ void main() {
       handle.dispose();
     });
 
-    testWidgets('node-only: the update wording, and nothing to tap',
+    testWidgets('node-pinned: the Download button before any pull',
         (tester) async {
       final handle = tester.ensureSemantics();
-      await pumpCard(tester, nodeOnly: true);
+      await pumpCard(tester, nodePinned: true);
+      expect(find.bySemanticsLabel('Download report.pdf'), findsOneWidget);
+      expect(find.text('Update Hollow to download this file'), findsNothing);
+      handle.dispose();
+    });
 
-      expect(find.text('Update Hollow to get this file'), findsOneWidget);
+    testWidgets('node-pinned: the update wording once its author is offline',
+        (tester) async {
+      final handle = tester.ensureSemantics();
+      await pumpCard(
+        tester,
+        nodePinned: true,
+        row: transfer(
+          availability: const FileAvailabilityState(
+              state: FileAvailabilityState.waiting, peerId: holder),
+        ),
+      );
+      expect(find.text('Update Hollow to download this file'), findsOneWidget);
       expect(find.bySemanticsLabel('Download report.pdf'), findsNothing);
       handle.dispose();
     });

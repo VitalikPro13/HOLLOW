@@ -279,9 +279,29 @@ pub(crate) struct StoredFile {
     /// Plaintext SHA-256 a committed file id hashes from (`node::file_commit`), kept
     /// so a card can be re-served with its commitment.
     pub sha256: Option<String>,
-    /// A node-only DM card (`node_placeholder`): its bytes come only from a storage node,
-    /// so this build takes none.
-    pub node_only: bool,
+    /// A DM file over the send limit its author's verified post pins to a storage node
+    /// (`node_placeholder`): an ordinary pullable card, captioned for an update when no
+    /// peer holds it.
+    pub node_pinned: bool,
+}
+
+/// One [`MessageStore::pin_node_card`] write.
+pub(crate) struct NodeCardWrite<'a> {
+    pub fid: &'a str,
+    pub mid: &'a str,
+    pub author: &'a str,
+    pub local_master: &'a str,
+    pub pin: &'a str,
+    pub limit: u64,
+    pub held: Option<HeldRefWrite<'a>>,
+}
+
+/// A blob ref to hold: `json` from device `from`, landing only in an empty slot or over the
+/// ref `over` supplied (a supplier judged replaceable by the caller, re-checked in the write).
+pub(crate) struct HeldRefWrite<'a> {
+    pub json: &'a str,
+    pub from: &'a str,
+    pub over: Option<&'a str>,
 }
 
 /// One sticker of the user's personal vault. `pack` is a free-form group name (`""`
@@ -1244,7 +1264,7 @@ fn dm_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessag
 }
 
 /// Column list every files query selects, in [`stored_file_from_row`] order.
-const FILE_COLS: &str = "file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, chunks_received, is_image, width, height, message_id, context_type, context_id, sender_id, is_mine, created_at, completed_at, disk_path, hidden_at, video_thumb_json, expired_at, share_ref_json, thumb_b64, sha256, node_only";
+const FILE_COLS: &str = "file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, chunks_received, is_image, width, height, message_id, context_type, context_id, sender_id, is_mine, created_at, completed_at, disk_path, hidden_at, video_thumb_json, expired_at, share_ref_json, thumb_b64, sha256, node_pinned";
 
 /// Map one row selected via [`FILE_COLS`] to a StoredFile.
 fn stored_file_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFile> {
@@ -1275,7 +1295,7 @@ fn stored_file_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFile>
             .and_then(|s| serde_json::from_str(&s).ok()),
         thumb_b64: row.get(22)?,
         sha256: row.get(23)?,
-        node_only: row.get::<_, Option<i64>>(24)? == Some(1),
+        node_pinned: row.get::<_, Option<i64>>(24)? == Some(1),
     })
 }
 
@@ -1934,10 +1954,10 @@ impl MessageStore {
         // The device proof of a removal, served back with it (e15-t9t4).
         migrate(conn, "ALTER TABLE reaction_removals ADD COLUMN dev TEXT;");
         migrate(conn, "ALTER TABLE files ADD COLUMN meta_dev TEXT;");
-        // 1 = an over-limit DM card that landed only as a storage node's (`node_only`, the
-        // column 0.16 reads); NULL on every older row, which keeps its peer pulls.
-        migrate(conn, "ALTER TABLE files ADD COLUMN node_only INTEGER;");
-        // A node-only card's blob ref as it arrived, for a later build to judge; never read
+        // 1 = an over-limit DM card its author's verified post pins to a storage node (W2's
+        // own column: 0.16's `node_only` refuses peer bytes, and this build never sets it).
+        migrate(conn, "ALTER TABLE files ADD COLUMN node_pinned INTEGER;");
+        // A node-pinned card's blob ref as it arrived, for a later build to judge; never read
         // here (`node_placeholder`), and it dies with its post.
         migrate(conn, "ALTER TABLE files ADD COLUMN held_blob_ref TEXT;");
         migrate(conn, "ALTER TABLE files ADD COLUMN held_blob_from TEXT;");
@@ -10339,25 +10359,6 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Record that `fid`'s card is node-only: a DM card over `limit` with no Share.
-    pub(crate) fn mark_file_node_only(&self, fid: &str, limit: u64) -> Result<bool, String> {
-        self.conn.execute(
-            "UPDATE files SET node_only = 1 WHERE file_id = ?1 AND context_type = 'dm'
-               AND share_ref_json IS NULL AND size_bytes > ?2",
-            params![fid, limit as i64],
-        ).map(|n| n > 0).map_err(|e| format!("Failed to mark a node-only card: {e}"))
-    }
-
-    /// Whether `fid`'s card was marked node-only and still is one (a DM card over `limit`, no Share).
-    pub(crate) fn file_node_only(&self, fid: &str, limit: u64) -> bool {
-        self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM files WHERE file_id = ?1 AND node_only = 1 AND context_type = 'dm'
-                AND share_ref_json IS NULL AND size_bytes > ?2)",
-            params![fid, limit as i64],
-            |r| r.get::<_, bool>(0),
-        ).unwrap_or(false)
-    }
-
     /// Whether `author`'s own DM row `mid` (not hidden) names file `fid` under the v4 pin `pin`.
     pub(crate) fn dm_row_pins_file(&self, mid: &str, fid: &str, author: &str, local_master: &str, pin: &str) -> bool {
         self.conn.query_row(
@@ -10369,22 +10370,41 @@ impl MessageStore {
         ).unwrap_or(false)
     }
 
-    /// Keep a node-only card's blob ref, as it arrived, for a later build: the first one
-    /// only, never on an expired file.
-    pub(crate) fn hold_blob_ref(&self, fid: &str, json: &str, from_device: &str) -> Result<bool, String> {
+    /// Mark `c.fid`'s card node-pinned and keep the ref it carried, in ONE statement (the app
+    /// and the push fetch share the DB): only while `c.author`'s own DM row `c.mid` (not hidden)
+    /// names the file under `c.pin`, the card is that DM file over `c.limit` with no Share, and,
+    /// for the ref, the file has not expired and the slot holds what `c.held` says it may replace.
+    /// False when no card was marked (no ref is held then either).
+    pub(crate) fn pin_node_card(&self, c: &NodeCardWrite<'_>) -> Result<bool, String> {
+        let (json, from, over) = c.held.as_ref().map_or((None, None, None), |h| (Some(h.json), Some(h.from), h.over));
         self.conn.execute(
-            "UPDATE files SET held_blob_ref = ?2, held_blob_from = ?3
-              WHERE file_id = ?1 AND context_type = 'dm' AND node_only = 1
-                AND held_blob_ref IS NULL AND expired_at IS NULL",
-            params![fid, json, from_device],
-        ).map(|n| n > 0).map_err(|e| format!("Failed to hold a blob ref: {e}"))
+            "UPDATE files SET node_pinned = 1,
+                held_blob_ref = CASE WHEN ?7 IS NOT NULL AND expired_at IS NULL AND held_blob_from IS ?9
+                                     THEN ?7 ELSE held_blob_ref END,
+                held_blob_from = CASE WHEN ?7 IS NOT NULL AND expired_at IS NULL AND held_blob_from IS ?9
+                                      THEN ?8 ELSE held_blob_from END
+              WHERE file_id = ?1 AND context_type = 'dm' AND message_id = ?2
+                AND share_ref_json IS NULL AND size_bytes > ?6
+                AND EXISTS (SELECT 1 FROM messages m
+                             WHERE m.message_id = ?2 AND m.file_id = ?1 AND m.blob_pin = ?5 AND m.hidden_at IS NULL
+                               AND ((m.is_mine = 1 AND ?3 = ?4) OR (m.is_mine = 0 AND m.peer_id = ?3)))",
+            params![c.fid, c.mid, c.author, c.local_master, c.pin, c.limit as i64, json, from, over],
+        ).map(|n| n > 0).map_err(|e| format!("Failed to pin a node card: {e}"))
+    }
+
+    /// The device that supplied `fid`'s held blob ref, if one is held.
+    pub(crate) fn held_blob_supplier(&self, fid: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT held_blob_from FROM files WHERE file_id = ?1 AND held_blob_ref IS NOT NULL", params![fid], |r| r.get(0))
+            .ok()
     }
 
     /// The held blob ref of `fid` and the device that supplied it.
     #[cfg(test)]
     pub(crate) fn held_blob_ref(&self, fid: &str) -> Option<(String, String)> {
         self.conn.query_row(
-            "SELECT held_blob_ref, held_blob_from FROM files WHERE file_id = ?1 AND held_blob_ref IS NOT NULL",
+            "SELECT COALESCE(held_blob_ref, ''), COALESCE(held_blob_from, '') FROM files
+              WHERE file_id = ?1 AND (held_blob_ref IS NOT NULL OR held_blob_from IS NOT NULL)",
             params![fid],
             |r| Ok((r.get(0)?, r.get(1)?)),
         ).ok()
@@ -15742,7 +15762,7 @@ mod t2_storage {
 
 
 #[cfg(test)]
-mod tests_w2_node_only {
+mod tests_w2_node_card {
     use super::*;
 
     const LIMIT: u64 = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE;
@@ -15759,60 +15779,91 @@ mod tests_w2_node_only {
         s.insert("friend", "the film", false, 1_000, Some("sig"), Some("pk"), Some(mid), None, Some(fid), Some(1_000_000), None, RowV4::new(Some(PIN), None)).unwrap();
     }
 
-    fn node_only(s: &MessageStore, fid: &str) -> bool {
-        s.get_file_metadata(fid).unwrap().unwrap().node_only
+    fn write<'a>(fid: &'a str, mid: &'a str, held: Option<HeldRefWrite<'a>>) -> NodeCardWrite<'a> {
+        NodeCardWrite { fid, mid, author: "friend", local_master: "me", pin: PIN, limit: LIMIT, held }
+    }
+
+    fn held<'a>(json: &'a str, from: &'a str, over: Option<&'a str>) -> Option<HeldRefWrite<'a>> {
+        Some(HeldRefWrite { json, from, over })
+    }
+
+    fn pinned(s: &MessageStore, fid: &str) -> bool {
+        s.get_file_metadata(fid).unwrap().unwrap().node_pinned
     }
 
     #[test]
-    fn w2_only_an_over_limit_dm_card_with_no_share_is_marked_node_only() {
+    fn w2_only_an_over_limit_dm_card_its_post_pins_is_marked() {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let s = open(&tmp, "w2.db");
         card(&s, "big", "m-big", LIMIT + 1);
         card(&s, "small", "m-small", LIMIT);
-        s.insert_file_metadata("chan", "a", "mkv", "v", LIMIT + 1, 0, false, None, None, Some("m-ch"), "channel", "srv:gen", "friend", false, 1, None, None, None).unwrap();
+        s.insert_file_metadata("chan", "a", "mkv", "v", LIMIT + 1, 0, false, None, None, Some("m-chan"), "channel", "srv:gen", "friend", false, 1, None, None, None).unwrap();
+        s.insert("friend", "the film", false, 1_000, Some("sig"), Some("pk"), Some("m-chan"), None, Some("chan"), Some(1_000_000), None, RowV4::new(Some(PIN), None)).unwrap();
         card(&s, "shared", "m-shared", LIMIT + 1);
         s.set_file_share_ref("shared", &crate::node::ShareRef { root_hash: "r".into(), key: "k".into() }).unwrap();
-        assert_eq!(s.mark_file_node_only("big", LIMIT), Ok(true));
-        for fid in ["small", "chan", "shared"] {
-            assert_eq!(s.mark_file_node_only(fid, LIMIT), Ok(false), "{fid} is not a node-only card");
-            assert!(!node_only(&s, fid) && !s.file_node_only(fid, LIMIT));
+        card(&s, "other", "m-other", LIMIT + 1);
+        assert_eq!(s.pin_node_card(&write("big", "m-big", None)), Ok(true));
+        for (fid, mid, why) in [("small", "m-small", "within the limit"), ("chan", "m-chan", "a channel card"), ("shared", "m-shared", "a Share"), ("other", "m-big", "another post")] {
+            assert_eq!(s.pin_node_card(&write(fid, mid, held(REF, "friend", None))), Ok(false), "{why}");
+            assert!(!pinned(&s, fid) && s.held_blob_ref(fid).is_none(), "{why}");
         }
-        assert!(node_only(&s, "big") && s.file_node_only("big", LIMIT));
+        assert_eq!(s.pin_node_card(&NodeCardWrite { pin: &"bb".repeat(32), ..write("other", "m-other", None) }), Ok(false), "another pin");
+        assert_eq!(s.pin_node_card(&NodeCardWrite { author: "mallory", ..write("other", "m-other", None) }), Ok(false), "another author");
+        assert!(pinned(&s, "big") && !pinned(&s, "other"));
+    }
+
+    /// 0.15 never creates or sets 0.16's `node_only` mark: a pinned card, ref or not, stays
+    /// pullable here and reaches 0.16 unmarked.
+    #[test]
+    fn w2_a_pinned_card_never_carries_the_016_node_only_mark() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let s = open(&tmp, "w2.db");
+        card(&s, "bare", "m-bare", LIMIT + 1);
+        card(&s, "reffed", "m-reffed", LIMIT + 1);
+        s.pin_node_card(&write("bare", "m-bare", None)).unwrap();
+        s.pin_node_card(&write("reffed", "m-reffed", held(REF, "friend", None))).unwrap();
+        let has_column = |name: &str| {
+            s.conn.query_row("SELECT COUNT(*) FROM pragma_table_info('files') WHERE name = ?1", params![name], |r| r.get::<_, i64>(0)).unwrap() > 0
+        };
+        assert!(!has_column("node_only") && !has_column("blob_json"), "0.15 writes none of 0.16's columns");
+        // 0.16's own migration and read: nothing here is marked.
+        s.conn.execute_batch("ALTER TABLE files ADD COLUMN node_only INTEGER;").unwrap();
+        let marked: i64 = s.conn.query_row("SELECT COUNT(*) FROM files WHERE node_only = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(marked, 0);
+        assert!(pinned(&s, "bare") && pinned(&s, "reffed"));
     }
 
     #[test]
-    fn w2_the_pinned_row_names_its_author_file_and_pin() {
+    fn w2_a_held_ref_lands_only_on_a_live_pinned_card() {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let s = open(&tmp, "w2.db");
         card(&s, "f1", "m1", LIMIT + 1);
-        assert!(s.dm_row_pins_file("m1", "f1", "friend", "me", PIN));
-        assert!(!s.dm_row_pins_file("m1", "f2", "friend", "me", PIN), "another file");
-        assert!(!s.dm_row_pins_file("m1", "f1", "friend", "me", &"bb".repeat(32)), "another pin");
-        assert!(!s.dm_row_pins_file("m1", "f1", "mallory", "me", PIN), "another author");
-        assert!(!s.dm_row_pins_file("m1", "f1", "me", "me", PIN), "the friend's row is not ours");
-        assert!(!s.dm_row_pins_file("m2", "f1", "friend", "me", PIN), "another post");
-        // Our own post (a sibling's send, or Saved messages) is ours whatever the conversation.
-        s.insert("friend", "mine", true, 2_000, Some("sig"), Some("pk"), Some("m3"), None, Some("f3"), Some(2_000_000), None, RowV4::new(Some(PIN), None)).unwrap();
-        assert!(s.dm_row_pins_file("m3", "f3", "me", "me", PIN));
-        assert!(!s.dm_row_pins_file("m3", "f3", "friend", "me", PIN), "our row is not the friend's");
-        s.set_dm_message_hidden("m1", 5_000).unwrap();
-        assert!(!s.dm_row_pins_file("m1", "f1", "friend", "me", PIN), "a deleted post pins nothing");
-    }
-
-    #[test]
-    fn w2_a_held_ref_lands_once_and_only_on_a_live_node_only_card() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let s = open(&tmp, "w2.db");
-        card(&s, "f1", "m1", LIMIT + 1);
-        assert_eq!(s.hold_blob_ref("f1", REF, "dev-a"), Ok(false), "not node-only yet");
-        s.mark_file_node_only("f1", LIMIT).unwrap();
-        assert_eq!(s.hold_blob_ref("f1", REF, "dev-a"), Ok(true));
-        assert_eq!(s.hold_blob_ref("f1", "{}", "dev-b"), Ok(false), "the first ref stays");
+        assert_eq!(s.pin_node_card(&write("f1", "m1", held(REF, "dev-a", None))), Ok(true));
         assert_eq!(s.held_blob_ref("f1"), Some((REF.to_string(), "dev-a".to_string())));
+        assert_eq!(s.held_blob_supplier("f1").as_deref(), Some("dev-a"));
+        s.pin_node_card(&write("f1", "m1", held("{}", "dev-b", None))).unwrap();
+        assert_eq!(s.held_blob_supplier("f1").as_deref(), Some("dev-a"), "a full slot takes nothing unless the caller may replace its supplier");
+        s.pin_node_card(&write("f1", "m1", held("{}", "dev-b", Some("dev-x")))).unwrap();
+        assert_eq!(s.held_blob_supplier("f1").as_deref(), Some("dev-a"), "a replacement names the supplier it replaces");
+        s.pin_node_card(&write("f1", "m1", held("{}", "dev-b", Some("dev-a")))).unwrap();
+        assert_eq!(s.held_blob_ref("f1"), Some(("{}".to_string(), "dev-b".to_string())), "and then replaces it");
         card(&s, "f2", "m2", LIMIT + 1);
-        s.mark_file_node_only("f2", LIMIT).unwrap();
         s.conn.execute("UPDATE files SET expired_at = 9 WHERE file_id = 'f2'", []).unwrap();
-        assert_eq!(s.hold_blob_ref("f2", REF, "dev-a"), Ok(false), "an expired file holds no key");
+        s.pin_node_card(&write("f2", "m2", held(REF, "dev-a", None))).unwrap();
+        assert_eq!(s.held_blob_ref("f2"), None, "an expired file holds no key");
+    }
+
+    /// Review F2: a deletion that lands between `lands` and the write (another process, or
+    /// the sync landing) holds nothing: the write re-checks the post itself.
+    #[test]
+    fn w2_review_a_ref_is_never_held_for_a_post_hidden_after_the_check() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let s = open(&tmp, "w2.db");
+        card(&s, "f1", "m1", LIMIT + 1);
+        assert!(s.dm_row_pins_file("m1", "f1", "friend", "me", PIN), "lands said yes");
+        s.set_dm_message_hidden("m1", 5_000).unwrap();
+        assert_eq!(s.pin_node_card(&write("f1", "m1", held(REF, "dev-a", None))), Ok(false));
+        assert_eq!(s.held_blob_ref("f1"), None, "a key was held for a deleted post");
     }
 
     /// The key a held ref carries goes with its post, on every path that ends it.
@@ -15822,15 +15873,13 @@ mod tests_w2_node_only {
         let s = open(&tmp, "w2.db");
         for (fid, mid) in [("hid", "m-hid"), ("del", "m-del"), ("exp", "m-exp"), ("keep", "m-keep")] {
             card(&s, fid, mid, LIMIT + 1);
-            s.mark_file_node_only(fid, LIMIT).unwrap();
-            s.hold_blob_ref(fid, REF, "dev-a").unwrap();
+            s.pin_node_card(&write(fid, mid, held(REF, "dev-a", None))).unwrap();
         }
         s.set_dm_message_hidden("m-hid", 5_000).unwrap();
         s.conn.execute("DELETE FROM messages WHERE message_id = 'm-del'", []).unwrap();
         s.conn.execute("UPDATE files SET expired_at = 9 WHERE file_id = 'exp'", []).unwrap();
         for fid in ["hid", "del", "exp"] {
             assert_eq!(s.held_blob_ref(fid), None, "{fid}: the key outlived its post");
-            assert!(node_only(&s, fid), "{fid}: the card stays node-only");
         }
         assert!(s.held_blob_ref("keep").is_some());
         // A history prune deletes the row too.
@@ -15838,9 +15887,9 @@ mod tests_w2_node_only {
         assert_eq!(s.held_blob_ref("keep"), None, "a pruned post keeps no key");
     }
 
-    /// An older database gains the columns and triggers; its cards stay pullable.
+    /// An older database gains the columns and triggers; its cards are not pinned.
     #[test]
-    fn w2_an_older_database_takes_the_node_only_columns() {
+    fn w2_an_older_database_takes_the_node_card_columns() {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let path = tmp.path().join("old.db");
         let key = "ab".repeat(32);
@@ -15850,15 +15899,15 @@ mod tests_w2_node_only {
             s.conn
                 .execute_batch(
                     "DROP TRIGGER held_ref_dies_on_hide; DROP TRIGGER held_ref_dies_with_row; DROP TRIGGER held_ref_dies_on_expiry;
-                     ALTER TABLE files DROP COLUMN node_only; ALTER TABLE files DROP COLUMN held_blob_ref; ALTER TABLE files DROP COLUMN held_blob_from;",
+                     ALTER TABLE files DROP COLUMN node_pinned; ALTER TABLE files DROP COLUMN held_blob_ref; ALTER TABLE files DROP COLUMN held_blob_from;",
                 )
                 .unwrap();
             MessageStore::init_schema(&s.conn).expect("the schema over a pre-W2 database");
         }
         let s = MessageStore::open(path.to_str().unwrap(), &key).unwrap();
-        assert!(!node_only(&s, "f1"), "an old card keeps its peer pulls");
-        s.mark_file_node_only("f1", LIMIT).unwrap();
-        s.hold_blob_ref("f1", REF, "dev-a").unwrap();
+        assert!(!pinned(&s, "f1"), "an old card is not pinned");
+        s.pin_node_card(&write("f1", "m1", held(REF, "dev-a", None))).unwrap();
+        assert!(pinned(&s, "f1"));
         s.set_dm_message_hidden("m1", 5_000).unwrap();
         assert_eq!(s.held_blob_ref("f1"), None, "the triggers came back");
     }

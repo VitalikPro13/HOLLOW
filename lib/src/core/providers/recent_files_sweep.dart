@@ -46,8 +46,6 @@ List<RecentFileAsk> selectRecentFilesToFetch(
   final picked = <(int, RecentFileAsk)>[];
   for (final f in missing) {
     if (f.completedAt != null || f.expiredAt != null) continue;
-    // Only a storage node holds it, and this build cannot fetch from one.
-    if (f.nodeOnly) continue;
     // A share-backed file is pulled through its swarm, never a FileRequest.
     if (f.shareRootHash != null) continue;
     if (busy(f.fileId)) continue;

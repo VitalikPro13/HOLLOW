@@ -67,7 +67,7 @@ StoredFileInfo _file(
   int? completedAt,
   int? expiredAt,
   String? share,
-  bool nodeOnly = false,
+  bool nodePinned = false,
 }) {
   final created = _now.subtract(age).millisecondsSinceEpoch;
   return StoredFileInfo(
@@ -87,7 +87,7 @@ StoredFileInfo _file(
     completedAt: completedAt,
     expiredAt: expiredAt,
     shareRootHash: share,
-    nodeOnly: nodeOnly,
+    nodePinned: nodePinned,
   );
 }
 
@@ -163,10 +163,9 @@ void main() {
     expect(asks.single.peerId, 'friend-master');
   });
 
-  test('nothing held, expired, in flight, share-backed, node-only or of an unknown kind is asked', () {
+  test('nothing held, expired, in flight, share-backed or of an unknown kind is asked', () {
     final picked = _select([
       _file('held', completedAt: 1),
-      _file('node-only', nodeOnly: true),
       _file('expired', expiredAt: 1),
       _file('in-flight'),
       _file('shared', share: 'ab' * 32),
@@ -174,6 +173,15 @@ void main() {
       _file('wanted'),
     ], busy: {'in-flight'});
     expect(picked, ['wanted']);
+  });
+
+  test('a node-pinned file is asked for like any other, under the same threshold', () {
+    final mb = 169;
+    final picked = _select([
+      _file('pinned', nodePinned: true),
+      _file('pinned-big', nodePinned: true, size: (mb + 1) * 1024 * 1024, age: const Duration(minutes: 2)),
+    ], mb: {'dm:friend-master': mb});
+    expect(picked, ['pinned']);
   });
 
   test('a long history asks for no more than the limit', () {
@@ -221,7 +229,7 @@ void main() {
         senderId: f.senderId,
         isMine: f.isMine,
         createdAt: DateTime.now().subtract(age).millisecondsSinceEpoch,
-        nodeOnly: false,
+        nodePinned: false,
       );
     }
 

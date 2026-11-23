@@ -10,6 +10,7 @@ import 'package:hollow/src/ui/components/overlay_anchor.dart';
 import 'package:flutter/services.dart';
 import 'package:hollow/src/core/album_grouping.dart';
 import 'package:hollow/src/ui/chat/album_bubble.dart';
+import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:hollow/src/ui/chat/chat_drop_zone.dart';
 import 'package:hollow/src/ui/chat/staged_attachments.dart';
 import 'package:hollow/src/ui/chat/chat_input_shortcuts.dart';
@@ -1720,7 +1721,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
 
   VoidCallback? _downloadFor(BuildContext context, ChatMessage msg) {
     final attachment = msg.fileAttachment;
-    if (attachment == null) return null;
+    if (attachment == null || !attachmentDownloadable(attachment)) {
+      return null;
+    }
     return () {
       final transfer = ref.read(fileTransferProvider)[attachment.fileId];
       if (transfer != null && transfer.isDownloading) {

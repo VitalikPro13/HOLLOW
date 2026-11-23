@@ -1105,9 +1105,10 @@ pub struct StoredFileInfo {
     /// Tiny base64 WebP placeholder, rendered blurred under the Download button while
     /// the real bytes are gated or undownloaded.
     pub thumb_b64: Option<String>,
-    /// A DM file a newer Hollow put on a storage node: this build shows its card and
-    /// fetches nothing for it.
-    pub node_only: bool,
+    /// A DM file a newer Hollow also put on a storage node (its author's verified post
+    /// says so): pulled from its author like any file, and when no peer holds it the card
+    /// asks for an update.
+    pub node_pinned: bool,
 }
 
 fn stored_file_to_ffi(f: crate::storage::messages::StoredFile) -> StoredFileInfo {
@@ -1138,7 +1139,7 @@ fn stored_file_to_ffi(f: crate::storage::messages::StoredFile) -> StoredFileInfo
             .thumb_b64
             .and_then(|t| crate::node::image_convert::peer_thumb_for_display(&t))
             .map(|(b64, _, _)| b64),
-        node_only: f.node_only,
+        node_pinned: f.node_pinned,
     }
 }
 
@@ -3163,7 +3164,7 @@ mod tests {
             share_ref: None,
             thumb_b64: Some(thumb),
             sha256: None,
-            node_only: false,
+            node_pinned: false,
         };
         let img = image::RgbaImage::from_fn(96, 54, |x, y| image::Rgba([x as u8, y as u8, 9, 255]));
         let mut png = Vec::new();

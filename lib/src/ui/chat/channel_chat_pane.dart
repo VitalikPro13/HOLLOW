@@ -5,6 +5,7 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/providers/relay_denial_provider.dart';
 import 'package:hollow/src/ui/chat/relay_denied_notice.dart';
+import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
@@ -2412,7 +2413,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
 
   VoidCallback? _downloadFor(BuildContext context, ChannelChatMessage msg) {
     final attachment = msg.fileAttachment;
-    if (attachment == null) return null;
+    if (attachment == null || !attachmentDownloadable(attachment)) {
+      return null;
+    }
     return () {
       final transfer = ref.read(fileTransferProvider)[attachment.fileId];
       if (transfer != null && transfer.isDownloading) {

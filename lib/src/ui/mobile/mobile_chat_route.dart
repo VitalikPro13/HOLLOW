@@ -2903,7 +2903,9 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   VoidCallback? _downloadActionFor(FileAttachment? attachment,
       String senderId) {
-    if (attachment == null) return null;
+    if (attachment == null || !attachmentDownloadable(attachment)) {
+      return null;
+    }
     return () {
       final transfer = ref.read(fileTransferProvider)[attachment.fileId];
       if (transfer != null && transfer.isDownloading) {

@@ -46,8 +46,9 @@ class FileCardStatus {
   String toString() => 'FileCardStatus($control, $caption)';
 }
 
-/// A newer Hollow put the file on a storage node, which this build cannot read.
-const String kFileCardNeedsUpdateCaption = 'Update Hollow to get this file';
+/// No peer holds the file, but a newer Hollow also put it on a storage node,
+/// which this build cannot read.
+const String kFileCardNeedsUpdateCaption = 'Update Hollow to download this file';
 
 /// The retention policy removed the file, so nobody can serve it again.
 const String kFileCardExpiredCaption =
@@ -72,9 +73,10 @@ String fileCardGoneCaption(String name) => '$name no longer has this file';
 ///
 /// [nameOf] maps a MASTER identity to a display name and is only ever called
 /// with the availability peer, so a caller may resolve that one profile alone.
-/// Precedence runs most certain first: expired row, then a node-only file this
-/// build cannot fetch, then a share-backed file
-/// with no seeders, then Rust's ask walk, then the plain Download button.
+/// Precedence runs most certain first: expired row, then a share-backed file
+/// with no seeders, then Rust's ask walk, then the plain Download button. A
+/// node-pinned file is pulled like any other; only where the walk found no
+/// holder does its caption ask for an update, its control unchanged.
 /// Idle path only: a transfer in flight draws progress, a complete one content.
 FileCardStatus fileCardStatus({
   required FileAttachment attachment,
@@ -89,12 +91,6 @@ FileCardStatus fileCardStatus({
   }
 
   final isComplete = attachment.isComplete || (transfer?.isComplete ?? false);
-  if (attachment.nodeOnly && !isComplete) {
-    return const FileCardStatus(
-      control: FileCardControl.none,
-      caption: kFileCardNeedsUpdateCaption,
-    );
-  }
   // Share-backed (>34 MB) with an empty swarm.
   if (transfer?.shareRootHash != null &&
       !isComplete &&
@@ -120,18 +116,22 @@ FileCardStatus fileCardStatus({
         // means a channel, where any member might have it.
         return FileCardStatus(
           control: FileCardControl.none,
-          caption: peer.isEmpty
-              ? kFileCardWaitingCaption
-              : fileCardOfflineCaption(nameOf(peer)),
+          caption: attachment.nodePinned
+              ? kFileCardNeedsUpdateCaption
+              : peer.isEmpty
+                  ? kFileCardWaitingCaption
+                  : fileCardOfflineCaption(nameOf(peer)),
         );
       case FileAvailabilityState.gone:
         // Without a named peer there is nobody to blame, and "waiting" is the
         // honest half of what we know.
         return FileCardStatus(
           control: FileCardControl.none,
-          caption: peer.isEmpty
-              ? kFileCardWaitingCaption
-              : fileCardGoneCaption(nameOf(peer)),
+          caption: attachment.nodePinned
+              ? kFileCardNeedsUpdateCaption
+              : peer.isEmpty
+                  ? kFileCardWaitingCaption
+                  : fileCardGoneCaption(nameOf(peer)),
         );
       case FileAvailabilityState.expired:
         // The row's own flag is authoritative and lands a beat later; this
@@ -185,7 +185,7 @@ FileBarAction fileBarAction({
     case FileCardControl.busy:
       return FileBarAction.stopWaiting;
     case FileCardControl.none:
-      if (attachment.isExpired || attachment.nodeOnly) return FileBarAction.none;
+      if (attachment.isExpired) return FileBarAction.none;
       switch (transfer?.availability?.state) {
         case FileAvailabilityState.waiting:
           return FileBarAction.stopWaiting;
@@ -198,6 +198,11 @@ FileBarAction fileBarAction({
 }
 
 String _asIs(String master) => master;
+
+/// Whether a message menu offers Download for [attachment] at all: never for a
+/// file retention removed, which no request can bring back.
+bool attachmentDownloadable(FileAttachment attachment) =>
+    !attachment.isExpired;
 
 /// The wording for [action], shared by the hover bar, the message menu and the
 /// mobile action sheet so the three can never drift.

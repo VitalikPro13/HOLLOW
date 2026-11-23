@@ -127,9 +127,6 @@ pub(crate) fn content_refused(
     len: u64,
     sha256: &str,
 ) -> Option<&'static str> {
-    if row.node_only {
-        return Some("a node-only card takes its bytes only from a storage node");
-    }
     if !is_committed_id(&row.file_id) {
         return None;
     }

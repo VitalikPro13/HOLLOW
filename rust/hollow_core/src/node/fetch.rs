@@ -1210,7 +1210,7 @@ fn try_decrypt_dm(
                     )
                 }
                 // A DM header a storage node backs goes to the app, whose live arm lands its
-                // node-only card once it judged the post that names it.
+                // node-pinned card once it judged the post that names it.
                 Ok(MessageEnvelope::FileHeader { inner }) if crate::node::node_placeholder::for_the_app(&inner) => {
                     return (None, Keep::Opened { body, plaintext }, new_session);
                 }

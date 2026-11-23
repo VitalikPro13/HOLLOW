@@ -21979,7 +21979,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       shareRootHash: dco_decode_opt_String(arr[20]),
       shareKeyHex: dco_decode_opt_String(arr[21]),
       thumbB64: dco_decode_opt_String(arr[22]),
-      nodeOnly: dco_decode_bool(arr[23]),
+      nodePinned: dco_decode_bool(arr[23]),
     );
   }
 
@@ -27109,7 +27109,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_shareRootHash = sse_decode_opt_String(deserializer);
     var var_shareKeyHex = sse_decode_opt_String(deserializer);
     var var_thumbB64 = sse_decode_opt_String(deserializer);
-    var var_nodeOnly = sse_decode_bool(deserializer);
+    var var_nodePinned = sse_decode_bool(deserializer);
     return StoredFileInfo(
       fileId: var_fileId,
       fileName: var_fileName,
@@ -27134,7 +27134,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       shareRootHash: var_shareRootHash,
       shareKeyHex: var_shareKeyHex,
       thumbB64: var_thumbB64,
-      nodeOnly: var_nodeOnly,
+      nodePinned: var_nodePinned,
     );
   }
 
@@ -31632,7 +31632,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_String(self.shareRootHash, serializer);
     sse_encode_opt_String(self.shareKeyHex, serializer);
     sse_encode_opt_String(self.thumbB64, serializer);
-    sse_encode_bool(self.nodeOnly, serializer);
+    sse_encode_bool(self.nodePinned, serializer);
   }
 
   @protected

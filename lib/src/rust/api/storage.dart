@@ -1021,9 +1021,10 @@ class StoredFileInfo {
   /// the real bytes are gated or undownloaded.
   final String? thumbB64;
 
-  /// A DM file a newer Hollow put on a storage node: this build shows its card and
-  /// fetches nothing for it.
-  final bool nodeOnly;
+  /// A DM file a newer Hollow also put on a storage node (its author's verified post
+  /// says so): pulled from its author like any file, and when no peer holds it the card
+  /// asks for an update.
+  final bool nodePinned;
 
   const StoredFileInfo({
     required this.fileId,
@@ -1049,7 +1050,7 @@ class StoredFileInfo {
     this.shareRootHash,
     this.shareKeyHex,
     this.thumbB64,
-    required this.nodeOnly,
+    required this.nodePinned,
   });
 
   @override
@@ -1077,7 +1078,7 @@ class StoredFileInfo {
       shareRootHash.hashCode ^
       shareKeyHex.hashCode ^
       thumbB64.hashCode ^
-      nodeOnly.hashCode;
+      nodePinned.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1107,7 +1108,7 @@ class StoredFileInfo {
           shareRootHash == other.shareRootHash &&
           shareKeyHex == other.shareKeyHex &&
           thumbB64 == other.thumbB64 &&
-          nodeOnly == other.nodeOnly;
+          nodePinned == other.nodePinned;
 }
 
 /// A message returned to Dart from the local database.
