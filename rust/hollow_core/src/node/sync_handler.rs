@@ -1203,7 +1203,7 @@ pub(crate) fn channel_sync_request(
         ask: None,
         gap_after: None,
         changes: None,
-        changes_after: None,
+        changes_after: None, mids: None,
     }
 }
 
@@ -1281,7 +1281,7 @@ pub(crate) fn channel_desc_request(
         ask: Some(nonce),
         gap_after: None,
         changes: None,
-        changes_after: None,
+        changes_after: None, mids: None,
     }
 }
 
@@ -1335,7 +1335,7 @@ pub(crate) fn channel_next_page_request(
         ask: Some(nonce),
         gap_after: None,
         changes: None,
-        changes_after: None,
+        changes_after: None, mids: None,
     }
 }
 
@@ -1367,6 +1367,8 @@ pub(crate) struct PageShape {
     /// Not from the wire: the responder's compare budget refused this asker's change
     /// digest, so the page carries no change compare.
     pub(crate) changes_refused: bool,
+    /// Pinned posts asked by id (T5b).
+    pub(crate) mids: Option<Vec<String>>,
 }
 
 impl PageShape {
@@ -1398,9 +1400,9 @@ impl PageShape {
     /// For the swarm's log line: the shape without the peer's cursor string.
     pub(crate) fn describe(&self) -> String {
         format!(
-            "newest_first={} limit={:?} from_row={:?} cursor_id={} keyset={} changes={} continuation={}",
+            "newest_first={} limit={:?} from_row={:?} cursor_id={} keyset={} changes={} continuation={} mids={}",
             self.newest_first, self.limit, self.from_row, self.until_mid.is_some(), self.after_mid.is_some(),
-            self.changes.is_some(), self.continuation()
+            self.changes.is_some(), self.continuation(), self.mids.as_ref().map_or(0, Vec::len)
         )
     }
 }
@@ -1417,6 +1419,13 @@ pub(crate) fn channel_sync_ask_key(
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(mids) = &shape.mids {
+        // Two by-id asks for different posts are two asks.
+        let mut sorted: Vec<&String> = mids.iter().collect();
+        sorted.sort();
+        "by_id".hash(&mut hasher);
+        sorted.hash(&mut hasher);
+    }
     if shape.newest_first {
         "newest_first".hash(&mut hasher);
         shape.asked_from(since_timestamp).hash(&mut hasher);
@@ -1578,6 +1587,18 @@ pub(crate) fn build_channel_sync_batch(
     let compare_cursor_ok = |c: Option<&RowCursor>| c.is_none_or(|c| c.mid.is_empty() || super::crypto_handler::is_signed_id_shape(&c.mid));
     if !compare_cursor_ok(shape.gap_after.as_ref()) || !compare_cursor_ok(shape.changes_after.as_ref()) {
         return Err("a compare cursor that names no message id".to_string());
+    }
+    if let Some(mids) = shape.mids.as_deref() {
+        let only_ids = since_timestamp == i64::MAX
+            && sender_timestamps.is_empty()
+            && gap.is_none()
+            && partial_ok
+            && until.is_none()
+            && shape == PageShape { ask: shape.ask, mids: shape.mids.clone(), ..PageShape::default() };
+        if !only_ids {
+            return Err("a by-id ask that asks something else too".to_string());
+        }
+        return pinned_page(store, sid, cid, mids, shape.ask);
     }
     if shape.newest_first {
         return newest_first_page(store, sid, cid, since_timestamp, until, &shape);
@@ -1869,6 +1890,50 @@ fn newest_first_page(
 /// after_mid) in (timestamp, message id) order, from where this holder vouches and
 /// from the asker's `from_row`, so any millisecond, however crowded, pages through.
 /// `held_from` = the ask reached below where we vouch.
+/// Ids a by-id ask names at most.
+pub(crate) const PINNED_ASK_MAX: usize = 32;
+
+/// Whether every id of a by-id ask is a row id, none repeats and there are at most
+/// [`PINNED_ASK_MAX`]: checked before any lookup, the whole ask refused otherwise.
+pub(crate) fn pinned_ids_well_formed(mids: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    !mids.is_empty()
+        && mids.len() <= PINNED_ASK_MAX
+        && mids.iter().all(|m| crate::storage::messages::is_row_message_id(Some(m.as_str())) && seen.insert(m.as_str()))
+}
+
+/// The by-id page (T5b): the named rows of THIS channel this holder serves (from where it
+/// vouches, as every page), through the one item builder. A page its budgets cut says
+/// more, so the asker asks the same holder for the rest.
+fn pinned_page(
+    store: &crate::storage::MessageStore,
+    sid: &str,
+    cid: &str,
+    mids: &[String],
+    ask: Option<u64>,
+) -> Result<(MessageEnvelope, usize), String> {
+    if !pinned_ids_well_formed(mids) {
+        return Err("a by-id ask naming a malformed, repeated or extra id".to_string());
+    }
+    let from = store.channel_held_from(sid, cid).unwrap_or(i64::MIN);
+    let rows = store.channel_rows_by_ids(sid, cid, mids, from)?;
+    let SyncPage { items, truncated } = channel_page_items(store, &rows, false);
+    let count = items.len();
+    Ok((MessageEnvelope::ChannelSyncBatch {
+        sid: sid.to_string(),
+        cid: cid.to_string(),
+        messages: items,
+        total: count as u32,
+        has_more: Some(truncated),
+        target: None,
+        held_from: None,
+        newest_first: false,
+        ask,
+        gap_seen: None,
+        changes_seen: None,
+    }, count))
+}
+
 fn keyset_page(
     store: &crate::storage::MessageStore,
     sid: &str,
@@ -6182,10 +6247,10 @@ pub(crate) fn channel_known(state: Option<&ServerState>, cid: &str) -> bool {
 /// A holder's answer to `request`, built exactly as the swarm's responder builds it.
 #[cfg(test)]
 pub(crate) fn answer_request(holder: &crate::storage::MessageStore, request: &HavenMessage) -> MessageEnvelope {
-    let HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask, gap_after, changes, changes_after } = request.clone() else {
+    let HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask, gap_after, changes, changes_after, mids } = request.clone() else {
         panic!("a channel sync request")
     };
-    let shape = PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false };
+    let shape = PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false, mids };
     build_channel_sync_batch(holder, &server_id, &channel_id, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, shape).expect("a page").0
 }
 
@@ -9238,7 +9303,7 @@ mod t1 {
         assert_eq!(dm.matches("MessageEnvelope::DmSyncBatch {").count() + dm.matches("MessageEnvelope::DmSiblingSyncBatch {").count(), 4, "a DM page built outside the packers");
         assert!(dm.matches("super::sync_handler::dm_sync_items(store, ").count() >= 3, "a DM page skips the wire cut");
         assert!(!swarm.contains("MessageEnvelope::DmSyncBatch { messages:"), "swarm.rs builds a DM page itself");
-        assert!(swarm.contains("let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false };"), "the cursor id never reaches the responder");
+        assert!(swarm.contains("let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false, mids };"), "the cursor id never reaches the responder");
     }
 }
 

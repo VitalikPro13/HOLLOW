@@ -824,6 +824,105 @@ class ChannelChatNotifier
     return loadHistory(serverId, channelId, reopen: true, sync: false);
   }
 
+  /// Moves the window to the rows around [messageId] when this device keeps it but the
+  /// pane does not hold it in memory (a pin, a search hit, a reply's target): the row
+  /// and a page each side, detached from the live end unless the page after reaches it.
+  /// False when this device does not keep that row. Reads this device only.
+  Future<bool> jumpTo(String serverId, String channelId, String messageId) async {
+    if (serverId.startsWith('conf:')) return false;
+    final key = _key(serverId, channelId);
+    if ((state[key] ?? const <ChannelChatMessage>[]).any((m) => m.messageId == messageId)) return true;
+    final window = _ensureWindow(key);
+    final storage = ref.read(storageServiceProvider);
+    try {
+      final found = await storage.loadChannelMessagesByIds(
+          serverId: serverId, channelId: channelId, messageIds: [messageId]);
+      if (found.isEmpty) return false;
+      final ts = found.first.timestamp;
+      final before = await storage.loadChannelMessagesBefore(
+          serverId: serverId, channelId: channelId, beforeTs: ts, beforeMid: messageId, limit: pageSize);
+      final after = await storage.loadChannelMessagesAfter(
+          serverId: serverId, channelId: channelId, afterTs: ts, afterMid: messageId, limit: pageSize);
+      final rows = await _hydrate([...before, ...found, ...after]);
+      final now = _window(key);
+      // A reset or another jump meanwhile wins.
+      if (now.resetSeq != window.resetSeq || now.loadingOlder || now.loadingNewer) return false;
+      final list = state[key] ?? const <ChannelChatMessage>[];
+      final live = after.length < pageSize;
+      _setWindow(
+          key,
+          live
+              ? now.copyWith(olderDone: false, detached: false, clearPastEnd: true)
+              : _pastEnd(now, list, list).copyWith(olderDone: false, detached: true));
+      // At the live end, an own post the node has not stored yet is carried over.
+      final held = live
+          ? _fresh([
+              for (final h in _held[key] ?? const <_Held>[])
+                if (!h.persisted) h.message,
+            ], rows)
+          : const <ChannelChatMessage>[];
+      if (live) _held.remove(key);
+      final updated = Map.of(state);
+      updated[key] = [...rows, ...held];
+      state = updated;
+      if (live) mergeFromDb(serverId, channelId).catchError((_) {});
+      return true;
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to jump to a channel message: $e');
+      return false;
+    }
+  }
+
+  /// The pinned posts of a channel this device keeps, as their pinner vouches for them
+  /// (Rust judges), ready to show; null when the read fails.
+  Future<List<ChannelChatMessage>?> pinnedRows(String serverId, String channelId) async {
+    if (serverId.startsWith('conf:')) return null;
+    try {
+      final stored = await ref.read(storageServiceProvider).loadPinnedMessages(serverId: serverId, channelId: channelId);
+      return await _hydrate(stored);
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to read pinned messages: $e');
+      return null;
+    }
+  }
+
+  /// Moves the window to the oldest rows this device keeps of a channel (a jump to a
+  /// pinned post past the window starts its island above them): scrolling down from
+  /// the island then meets the saved rows with no gap.
+  Future<bool> jumpToOldest(String serverId, String channelId) async {
+    if (serverId.startsWith('conf:')) return false;
+    final key = _key(serverId, channelId);
+    final window = _ensureWindow(key);
+    if (window.olderDone) return true;
+    try {
+      final stored = await ref.read(storageServiceProvider).loadChannelMessagesAfter(
+          serverId: serverId, channelId: channelId, afterTs: -(1 << 53), afterMid: null, limit: pageSize);
+      final rows = await _hydrate(stored);
+      final now = _window(key);
+      if (now.resetSeq != window.resetSeq || now.loadingOlder || now.loadingNewer) return false;
+      final list = state[key] ?? const <ChannelChatMessage>[];
+      final live = stored.length < pageSize;
+      _setWindow(
+          key,
+          (live ? now.copyWith(detached: false, clearPastEnd: true) : _pastEnd(now, list, list).copyWith(detached: true))
+              .copyWith(olderDone: true));
+      final held = live
+          ? _fresh([
+              for (final h in _held[key] ?? const <_Held>[])
+                if (!h.persisted) h.message,
+            ], rows)
+          : const <ChannelChatMessage>[];
+      if (live) _held.remove(key);
+      final updated = Map.of(state);
+      updated[key] = [...rows, ...held];
+      state = updated;
+      return true;
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to jump to the oldest channel messages: $e');
+      return false;
+    }
+  }
+
   /// Reload reactions from DB for the current in-memory messages.
   /// Does NOT trigger a sync request — safe to call from sync completion.
   Future<void> reloadReactions(String serverId, String channelId) async {

@@ -1204,6 +1204,21 @@ Future<void> peekChannelHistory({
   fromMid: fromMid,
 );
 
+/// Show a channel's pinned posts this device lacks past its history window (T5b): page
+/// `page` (0 = the newest) of its unheld pins, 32 a page, chosen by the node from the pin
+/// set alone. `ChannelPinnedPage` events answer, naming `request`.
+Future<void> peekPinnedMessages({
+  required String serverId,
+  required String channelId,
+  required int request,
+  required int page,
+}) => RustLib.instance.api.crateApiNetworkPeekPinnedMessages(
+  serverId: serverId,
+  channelId: channelId,
+  request: request,
+  page: page,
+);
+
 /// The pane that showed peeked rows of a channel closed: the node forgets its peek.
 Future<void> peekClosed({
   required String serverId,
@@ -2435,6 +2450,31 @@ sealed class NetworkEvent with _$NetworkEvent {
     /// For `Busy`: when to ask again.
     required int retryMs,
   }) = NetworkEvent_ChannelOlderPage;
+
+  /// The author deleted (`deleted_at` set) or edited (`new_text` and `edited_at` set) a
+  /// row shown from a peek, verified as a change to a kept row would be. For the peek
+  /// caches only, never the saved list.
+  const factory NetworkEvent.channelPeekedChanged({
+    required String serverId,
+    required String channelId,
+    required String messageId,
+    PlatformInt64? deletedAt,
+    String? newText,
+    PlatformInt64? editedAt,
+  }) = NetworkEvent_ChannelPeekedChanged;
+
+  /// An answer to `peek_pinned_messages`: pinned posts past this device's history
+  /// window, read-only and in memory only, each as its pinner vouches. Events of one
+  /// `request` end `More` but the last, whose `missing` names the ids not found.
+  const factory NetworkEvent.channelPinnedPage({
+    required String serverId,
+    required String channelId,
+    required int request,
+    required List<PeekRowFfi> rows,
+    required List<String> missing,
+    required PeekEndFfi end,
+    required int retryMs,
+  }) = NetworkEvent_ChannelPinnedPage;
 }
 
 /// A piece of imported shop art and who made it.
@@ -2502,6 +2542,9 @@ enum PeekEndFfi {
   notKept,
   unavailable,
   busy,
+
+  /// Pins: every id asked was answered (`missing` names the rest).
+  done,
 }
 
 /// A peeked row's file card: never its id, content hash or a path, so nothing in the

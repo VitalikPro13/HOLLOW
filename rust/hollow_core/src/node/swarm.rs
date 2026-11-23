@@ -2564,7 +2564,7 @@ async fn run_event_loop(
                         );
                     }
                     NodeCommand::PeekChannelHistory { server_id, channel_id, request, dir, from } => {
-                        let cmd = super::history_peek::Command { sid: server_id, cid: channel_id, request, dir, from };
+                        let cmd = super::history_peek::Command { sid: server_id, cid: channel_id, request, dir, from, page: 0 };
                         let told = peek_start(
                             &mut channel_asks, &server_states, &ws_room_peers, &local_peer_str, &device_peer_id,
                             &ws_cmd_tx, &mut frame_budget, &db_path, &db_passphrase, cmd,
@@ -2575,6 +2575,19 @@ async fn run_event_loop(
                     }
                     NodeCommand::PeekClosed { server_id, channel_id } => {
                         channel_asks.peeks.close(&server_id, &channel_id);
+                    }
+                    NodeCommand::PeekPinned { server_id, channel_id, request, page } => {
+                        let cmd = super::history_peek::Command { sid: server_id, cid: channel_id, request, dir: super::history_peek::PeekDir::Pinned, from: None, page };
+                        let told = Box::pin(async {
+                            peek_start(
+                                &mut channel_asks, &server_states, &ws_room_peers, &local_peer_str, &device_peer_id,
+                                &ws_cmd_tx, &mut frame_budget, &db_path, &db_passphrase, cmd,
+                            )
+                        })
+                        .await;
+                        if let Some(event) = told {
+                            emit_boxed(&event_tx, event).await;
+                        }
                     }
                     NodeCommand::RequestChannelSync { server_id, channel_id } => {
                         if sync_handler::handle_request_channel_sync(
@@ -9221,10 +9234,9 @@ fn peek_start(
     db_passphrase: &str,
     cmd: super::history_peek::Command,
 ) -> Option<NetworkEvent> {
-    use super::history_peek::{PeekEnd, PeekPage};
+    use super::history_peek::PeekEnd;
     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else {
-        let page = PeekPage { server_id: cmd.sid, channel_id: cmd.cid, request: cmd.request, dir: cmd.dir, rows: Vec::new(), next: None, end: PeekEnd::Unavailable };
-        return Some(NetworkEvent::ChannelOlderPage(Box::new(page)));
+        return Some(super::history_peek::told(&cmd, PeekEnd::Unavailable));
     };
     let hidden = super::age_gate::server_hidden_in(&store, super::age_gate::Platform::current(), &cmd.sid);
     let room = super::history_peek::Room { ws_room_peers, local_master: local_peer_str, own_device: device_peer_id };
@@ -11299,6 +11311,7 @@ async fn handle_incoming_request_inner(
                             &super::resolver::resolve(peer_str),
                             mid, new_text, ts, sig, pk, sid, cid, dev,
                             crate::storage::messages::StampLimit::live(frame_ts_ms),
+                            Some(super::history_peek::Peeked { shown: &mut channel_asks.peeks.shown, local_master: master_peer_str }),
                             db_path, db_passphrase,
                         ).await;
                     } else {
@@ -11334,6 +11347,7 @@ async fn handle_incoming_request_inner(
                             event_tx, bundle_keypair, state, &super::resolver::resolve(peer_str),
                             mid, ts, sig, pk, sid, cid, dev,
                             crate::storage::messages::StampLimit::live(frame_ts_ms),
+                            Some(super::history_peek::Peeked { shown: &mut channel_asks.peeks.shown, local_master: master_peer_str }),
                             db_path, db_passphrase,
                         ).await;
                     } else {
@@ -13096,8 +13110,8 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask, gap_after, changes, changes_after } => {
-            let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false };
+        HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask, gap_after, changes, changes_after, mids } => {
+            let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false, mids };
             #[cfg(test)] // 0.14-interop: a simulated old app reads only what 0.14 knew.
             let shape = super::legacy_014::as_old_app(device_peer_id, shape);
             #[cfg(test)]
@@ -13422,6 +13436,7 @@ async fn handle_incoming_request_inner(
                                     event_tx, bundle_keypair, Some(state), &sender_master,
                                     mid, new_text, ts, sig, pk, sid, cid, dev,
                                     crate::storage::messages::StampLimit::live(frame_ts_ms),
+                                    Some(super::history_peek::Peeked { shown: &mut channel_asks.peeks.shown, local_master: master_peer_str }),
                                     db_path, db_passphrase,
                                 ).await;
                             }
@@ -13442,6 +13457,7 @@ async fn handle_incoming_request_inner(
                                     event_tx, bundle_keypair, Some(state), &sender_master,
                                     mid, ts, sig, pk, sid, cid, dev,
                                     crate::storage::messages::StampLimit::live(frame_ts_ms),
+                                    Some(super::history_peek::Peeked { shown: &mut channel_asks.peeks.shown, local_master: master_peer_str }),
                                     db_path, db_passphrase,
                                 ).await;
                             }

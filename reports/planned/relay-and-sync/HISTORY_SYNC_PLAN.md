@@ -153,7 +153,7 @@ DMs are 1:1 and usually small; a linked device gets the database whole at link t
 All decided by Vitalik, Nov 19-20 2026:
 
 1. **One window per device**, chosen by the user on each device (a week on desktop, a day on the phone); default **All** on every device. The window is what a device KEEPS, never what it pulls first: pulling is always newest-first, and an All device fills the rest in the background.
-2. **Pinned posts below the window: on demand.** Pins are CRDT state, so the pins panel knows the ids; opening it peeks a small descending page at each pinned post's timestamp from any member holding it (same ask, gates and RAM cache as scroll-up, §4). No exempt rows, no new wire.
+2. **Pinned posts below the window: on demand.** Pins are CRDT state, so the pins panel knows the ids; opening it peeks a small descending page at each pinned post's timestamp from any member holding it (same ask, gates and RAM cache as scroll-up, §4). No exempt rows, no new wire. Amended Nov 23 (T5b): a pin carries no timestamp, so the ask names the pinned ids instead (one optional `mids` field on the channel sync ask, Vitalik's choice); a pinned post shows only as its pinner vouches for it.
 3. **Peeked rows: shown from RAM, no file downloads in v1.**
 4. **A2 tail-first for returning members: yes**, threshold set from the T0 data.
 5. **Fix server `retention_messages` through window marks** (T4), never delete the arm.

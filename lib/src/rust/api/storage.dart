@@ -354,6 +354,30 @@ Future<List<StoredChannelMessage>> loadChannelMessagesAfter({
   limit: limit,
 );
 
+/// This device's visible rows of a channel among `message_ids` (at most 64), oldest
+/// first: a jump to a row the pane does not hold in memory (a pin, a search hit, a reply's
+/// target). Nothing leaves the device.
+Future<List<StoredChannelMessage>> loadChannelMessagesByIds({
+  required String serverId,
+  required String channelId,
+  required List<String> messageIds,
+}) => RustLib.instance.api.crateApiStorageLoadChannelMessagesByIds(
+  serverId: serverId,
+  channelId: channelId,
+  messageIds: messageIds,
+);
+
+/// The pinned posts of a channel this device keeps, newest pin first (at most 64): each
+/// only as its pinner vouches for it (`history_peek::stored_pin_vouched`), so another
+/// member's row under a pinned id is never shown as the pin.
+Future<List<StoredChannelMessage>> loadPinnedMessages({
+  required String serverId,
+  required String channelId,
+}) => RustLib.instance.api.crateApiStorageLoadPinnedMessages(
+  serverId: serverId,
+  channelId: channelId,
+);
+
 /// Get file metadata by file ID.
 Future<StoredFileInfo?> getFileMetadata({required String fileId}) =>
     RustLib.instance.api.crateApiStorageGetFileMetadata(fileId: fileId);

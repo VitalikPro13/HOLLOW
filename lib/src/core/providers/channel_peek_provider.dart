@@ -20,6 +20,9 @@ enum PeekStatus {
   nobody,
   notKept,
   unavailable,
+
+  /// Pins: every pinned post asked was answered.
+  done,
 }
 
 /// A peeked row's file, as far as Dart may know it: never its id or content hash,
@@ -52,6 +55,14 @@ class ChannelPeek {
   /// Moves when a Busy wait ends: the pager looks again.
   final int nudge;
 
+  /// Pinned posts past the window (T5b), by id, each as its pinner vouches; read-only.
+  final Map<String, ChannelChatMessage> pinned;
+  final int pinnedBytes;
+  final PeekStatus pinsStatus;
+
+  /// Pinned posts asked that no member online answered.
+  final Set<String> pinsMissing;
+
   const ChannelPeek({
     this.rows = const [],
     this.files = const {},
@@ -60,6 +71,10 @@ class ChannelPeek {
     this.newer = PeekStatus.idle,
     this.detached = false,
     this.nudge = 0,
+    this.pinned = const {},
+    this.pinnedBytes = 0,
+    this.pinsStatus = PeekStatus.idle,
+    this.pinsMissing = const {},
   });
 
   ChannelPeek copyWith({
@@ -70,6 +85,10 @@ class ChannelPeek {
     PeekStatus? newer,
     bool? detached,
     int? nudge,
+    Map<String, ChannelChatMessage>? pinned,
+    int? pinnedBytes,
+    PeekStatus? pinsStatus,
+    Set<String>? pinsMissing,
   }) =>
       ChannelPeek(
         rows: rows ?? this.rows,
@@ -79,6 +98,10 @@ class ChannelPeek {
         newer: newer ?? this.newer,
         detached: detached ?? this.detached,
         nudge: nudge ?? this.nudge,
+        pinned: pinned ?? this.pinned,
+        pinnedBytes: pinnedBytes ?? this.pinnedBytes,
+        pinsStatus: pinsStatus ?? this.pinsStatus,
+        pinsMissing: pinsMissing ?? this.pinsMissing,
       );
 
   Set<String> get ids => {for (final r in rows) if (r.messageId != null) r.messageId!};
@@ -98,6 +121,12 @@ final peekSendProvider = Provider<PeekSend>((ref) => (sid, cid, request, newer, 
         fromTs: from?.$1,
         fromMid: from?.$2));
 
+/// How a pins command reaches the node; tests replace it.
+typedef PinsSend = Future<void> Function(String serverId, String channelId, int request, int page);
+
+final pinsSendProvider = Provider<PinsSend>((ref) => (sid, cid, request, page) =>
+    network_api.peekPinnedMessages(serverId: sid, channelId: cid, request: request, page: page));
+
 final peekCloseProvider = Provider<PeekClose>(
     (ref) => (sid, cid) => network_api.peekClosed(serverId: sid, channelId: cid));
 
@@ -109,6 +138,14 @@ final peekChannelsProvider =
 /// tests replace it.
 final peekWindowedProvider = Provider<bool Function()>(
     (ref) => () => ref.read(historyWindowProvider).valueOrNull != null);
+
+class _PeekedChange {
+  final String messageId;
+  final int? deletedAt;
+  final String? newText;
+  final int? editedAt;
+  const _PeekedChange(this.messageId, this.deletedAt, this.newText, this.editedAt);
+}
 
 class _Open {
   final int request;
@@ -128,6 +165,13 @@ class ChannelPeekNotifier extends Notifier<Map<String, ChannelPeek>> {
   /// In all channels; past it the least recently used OTHER cache goes.
   static const allRows = 5000;
   static const allBytes = 40 * 1024 * 1024;
+
+  /// Pinned posts a channel's cache holds (two pins asks of 32), and in all channels
+  /// (the node's `history_peek::PINS_*` mirror these).
+  static const pinsRows = 64;
+  static const pinsBytes = 4 * 1024 * 1024;
+  static const allPinsRows = 256;
+  static const pinsPage = 32;
 
   /// The most one page can bring (a Newer page's rows, the node's event budget).
   static const pageRows = 200;
@@ -271,8 +315,21 @@ class ChannelPeekNotifier extends Notifier<Map<String, ChannelPeek>> {
     final files = Map.of(peek.files);
     var bytes = peek.bytes;
     final fresh = <ChannelChatMessage>[];
+    // A row we show that comes back with a later verified edit takes it (the node keeps
+    // the newest copy it verified, so both sides show one version).
+    final newer = <String, ChannelChatMessage>{};
     for (final r in page.rows) {
-      if (savedIds.contains(r.messageId) || !held.add(r.messageId)) continue;
+      if (savedIds.contains(r.messageId)) continue;
+      if (!held.add(r.messageId)) {
+        final old = peek.rows.where((m) => m.messageId == r.messageId).firstOrNull;
+        final edited = r.editedAt?.toInt();
+        if (old != null && edited != null && edited > (old.editedAt?.millisecondsSinceEpoch ?? -1)) {
+          final m = _hydrate(r);
+          newer[r.messageId] = m;
+          bytes += bytesOf(m) - bytesOf(old);
+        }
+        continue;
+      }
       final m = _hydrate(r);
       fresh.add(m);
       bytes += bytesOf(m);
@@ -283,9 +340,10 @@ class ChannelPeekNotifier extends Notifier<Map<String, ChannelPeek>> {
       }
     }
     final next = page.nextTs == null ? null : (page.nextTs!.toInt(), page.nextMid ?? '');
-    var updated = peek.copyWith(files: files, bytes: bytes);
+    final kept = newer.isEmpty ? peek.rows : [for (final m in peek.rows) newer[m.messageId] ?? m];
+    var updated = peek.copyWith(rows: kept, files: files, bytes: bytes);
     if (page.newer) {
-      updated = updated.copyWith(rows: [...peek.rows, ...fresh]);
+      updated = updated.copyWith(rows: [...updated.rows, ...fresh]);
       if (next != null) _newerNext[key] = next;
       if (page.end == network_api.PeekEndFfi.joined) {
         _newerNext.remove(key);
@@ -294,7 +352,7 @@ class ChannelPeekNotifier extends Notifier<Map<String, ChannelPeek>> {
         updated = updated.copyWith(newer: _statusOf(page.end));
       }
     } else {
-      updated = updated.copyWith(rows: [...fresh, ...peek.rows], older: _statusOf(page.end));
+      updated = updated.copyWith(rows: [...fresh, ...updated.rows], older: _statusOf(page.end));
       if (next != null) _olderNext[key] = next;
     }
     if (page.end == network_api.PeekEndFfi.busy) {
@@ -307,6 +365,178 @@ class ChannelPeekNotifier extends Notifier<Map<String, ChannelPeek>> {
     }
     _put(key, updated);
     _keepTotal(key);
+    _replayPending(key);
+  }
+
+  /// Live changes heard while an ask of the channel was open: its page, judged before
+  /// them and handed over after, takes them too.
+  final Map<String, List<_PeekedChange>> _pending = {};
+  static const pendingMax = 64;
+
+  /// A live deletion or edit of a row shown from a peek, verified by the node as one of
+  /// a kept row would be. Never reaches the saved list.
+  void applyChange(String serverId, String channelId, String messageId,
+      {int? deletedAt, String? newText, int? editedAt}) {
+    final key = keyOf(serverId, channelId);
+    final change = _PeekedChange(messageId, deletedAt, newText, editedAt);
+    if (_open.containsKey(key) || _openPins.containsKey(key)) {
+      final list = _pending.putIfAbsent(key, () => []);
+      list.add(change);
+      if (list.length > pendingMax) list.removeAt(0);
+    }
+    _apply(key, change);
+  }
+
+  void _replayPending(String key) {
+    final list = _pending.remove(key);
+    if (list == null) return;
+    for (final c in list) {
+      _apply(key, c);
+    }
+  }
+
+  void _apply(String key, _PeekedChange c) {
+    final peek = state[key];
+    if (peek == null) return;
+    final pin = peek.pinned[c.messageId];
+    if (pin != null) {
+      final pinned = Map.of(peek.pinned);
+      var pinnedBytes = peek.pinnedBytes - bytesOf(pin);
+      if (c.deletedAt != null) {
+        pinned.remove(c.messageId);
+      } else if (c.newText != null && c.editedAt != null) {
+        final m = pin.copyWith(text: c.newText, editedAt: DateTime.fromMillisecondsSinceEpoch(c.editedAt!));
+        pinned[c.messageId] = m;
+        pinnedBytes += bytesOf(m);
+      }
+      _put(key, peek.copyWith(pinned: pinned, pinnedBytes: pinnedBytes));
+    }
+    _applyToRows(key, c);
+  }
+
+  void _applyToRows(String key, _PeekedChange c) {
+    final peek = state[key];
+    if (peek == null) return;
+    final at = peek.rows.indexWhere((m) => m.messageId == c.messageId);
+    if (at < 0) return;
+    final old = peek.rows[at];
+    final rows = [...peek.rows];
+    final files = Map.of(peek.files);
+    var bytes = peek.bytes - bytesOf(old);
+    if (c.deletedAt != null) {
+      rows.removeAt(at);
+      final f = files.remove(c.messageId);
+      if (f != null) bytes -= f.name.length * 2;
+    } else if (c.newText != null && c.editedAt != null) {
+      final m = old.copyWith(text: c.newText, editedAt: DateTime.fromMillisecondsSinceEpoch(c.editedAt!));
+      rows[at] = m;
+      bytes += bytesOf(m);
+    } else {
+      return;
+    }
+    _put(key, peek.copyWith(rows: rows, files: files, bytes: bytes));
+  }
+
+  final Map<String, _Open> _openPins = {};
+
+  /// Asks the pinned posts of a channel this device lacks past its window (T5b), page
+  /// [page] of them (32 a page, the newest pins first). The node picks them from the
+  /// pin set alone, never from what this cache or the pane shows. One ask a channel.
+  bool loadPinned(String serverId, String channelId, {int page = 0}) {
+    final key = keyOf(serverId, channelId);
+    if (!_panes.containsKey(key) || _openPins.containsKey(key) || !ref.read(peekWindowedProvider)()) return false;
+    final peek = state[key] ?? const ChannelPeek();
+    // Every open of the pins asks again (pins change); the node's buckets bound it.
+    if (peek.pinsStatus == PeekStatus.loading) return false;
+    final request = ++_seq;
+    _openPins[key] = _Open(request, false, (page, ''), Timer(safety, () => _expirePins(key, request)));
+    ref.read(pinsSendProvider)(serverId, channelId, request, page).catchError((_) {});
+    _put(key, peek.copyWith(pinsStatus: PeekStatus.loading, pinsMissing: page == 0 ? const {} : null));
+    return true;
+  }
+
+  void _expirePins(String key, int request) {
+    final open = _openPins[key];
+    if (open == null || open.request != request) return;
+    _openPins.remove(key);
+    final peek = state[key];
+    if (peek != null) _put(key, peek.copyWith(pinsStatus: PeekStatus.idle));
+  }
+
+  /// One answer of the node to a pins command: the rows found (more may follow while
+  /// the end is More), and on the last, the ids nobody answered.
+  void onPinnedPage(network_api.NetworkEvent_ChannelPinnedPage page) {
+    final key = keyOf(page.serverId, page.channelId);
+    final open = _openPins[key];
+    if (open == null || open.request != page.request || !_panes.containsKey(key)) return;
+    final peek = state[key] ?? const ChannelPeek();
+    final saved = ref.read(channelChatProvider)[key] ?? const <ChannelChatMessage>[];
+    final savedIds = {for (final m in saved) if (m.messageId != null) m.messageId!};
+    final pinned = Map.of(peek.pinned);
+    var bytes = peek.pinnedBytes;
+    for (final r in page.rows) {
+      if (savedIds.contains(r.messageId)) continue;
+      final old = pinned[r.messageId];
+      final edited = r.editedAt?.toInt();
+      if (old != null && !(edited != null && edited > (old.editedAt?.millisecondsSinceEpoch ?? -1))) continue;
+      final m = _hydrate(r);
+      if (old == null && (pinned.length >= pinsRows || bytes + bytesOf(m) > pinsBytes)) continue;
+      if (old != null) bytes -= bytesOf(old);
+      pinned[r.messageId] = m;
+      bytes += bytesOf(m);
+    }
+    var updated = peek.copyWith(pinned: pinned, pinnedBytes: bytes);
+    if (page.end != network_api.PeekEndFfi.more) {
+      open.safety.cancel();
+      _openPins.remove(key);
+      final missing = {...peek.pinsMissing, ...page.missing}..removeAll(pinned.keys);
+      updated = updated.copyWith(pinsStatus: _pinsStatusOf(page.end), pinsMissing: missing);
+    }
+    _put(key, updated);
+    _keepPinsTotal(key);
+    if (!_openPins.containsKey(key)) _replayPending(key);
+    // A full first page of asks: the next 32 pins.
+    final firstPage = open.cursor?.$1 == 0;
+    if (page.end == network_api.PeekEndFfi.done && firstPage && page.rows.length + page.missing.length >= pinsPage) {
+      loadPinned(page.serverId, page.channelId, page: 1);
+    }
+  }
+
+  static PeekStatus _pinsStatusOf(network_api.PeekEndFfi end) => switch (end) {
+        network_api.PeekEndFfi.done => PeekStatus.done,
+        network_api.PeekEndFfi.nobody => PeekStatus.nobody,
+        network_api.PeekEndFfi.notKept => PeekStatus.notKept,
+        network_api.PeekEndFfi.unavailable => PeekStatus.unavailable,
+        network_api.PeekEndFfi.busy => PeekStatus.idle,
+        _ => PeekStatus.done,
+      };
+
+  void _keepPinsTotal(String keep) {
+    while (state.values.fold<int>(0, (s, p) => s + p.pinned.length) > allPinsRows) {
+      final others = state.keys.where((k) => k != keep && (state[k]?.pinned.isNotEmpty ?? false)).toList()
+        ..sort((a, b) => (_used[a] ?? 0).compareTo(_used[b] ?? 0));
+      if (others.isEmpty) return;
+      final k = others.first;
+      _put(k, state[k]!.copyWith(pinned: const {}, pinnedBytes: 0, pinsStatus: PeekStatus.idle, pinsMissing: const {}));
+    }
+  }
+
+  /// Jump to a peeked pinned post (T5b): the channel's scroll cache restarts as an island
+  /// holding only that row, detached; scrolling up or down peeks around it. Any scroll
+  /// ask in flight is forgotten so its page never lands in the island. False when the
+  /// cache holds no such pin.
+  bool jumpToPeeked(String serverId, String channelId, String messageId) {
+    final key = keyOf(serverId, channelId);
+    final peek = state[key];
+    final pin = peek?.pinned[messageId];
+    if (peek == null || pin == null) return false;
+    _open.remove(key)?.safety.cancel();
+    _retry.remove(key)?.cancel();
+    final at = _keyOfRow(pin)!;
+    _olderNext[key] = at;
+    _newerNext[key] = at;
+    _put(key, peek.copyWith(rows: [pin], files: const {}, bytes: bytesOf(pin), older: PeekStatus.idle, newer: PeekStatus.idle, detached: true));
+    return true;
   }
 
   static int _cmp((int, String) a, (int, String) b) {
@@ -317,7 +547,8 @@ class ChannelPeekNotifier extends Notifier<Map<String, ChannelPeek>> {
   static PeekStatus _statusOf(network_api.PeekEndFfi end) => switch (end) {
         network_api.PeekEndFfi.more ||
         network_api.PeekEndFfi.busy ||
-        network_api.PeekEndFfi.joined =>
+        network_api.PeekEndFfi.joined ||
+        network_api.PeekEndFfi.done =>
           PeekStatus.idle,
         network_api.PeekEndFfi.start => PeekStatus.start,
         network_api.PeekEndFfi.boundCleared => PeekStatus.boundCleared,
@@ -398,12 +629,14 @@ class ChannelPeekNotifier extends Notifier<Map<String, ChannelPeek>> {
   /// delivered after lands nowhere.
   void drop(String serverId, String channelId) {
     final key = keyOf(serverId, channelId);
-    final had = state.containsKey(key) || _open.containsKey(key);
+    final had = state.containsKey(key) || _open.containsKey(key) || _openPins.containsKey(key);
     _open.remove(key)?.safety.cancel();
     _retry.remove(key)?.cancel();
     _olderNext.remove(key);
     _newerNext.remove(key);
     _used.remove(key);
+    _pending.remove(key);
+    _openPins.remove(key)?.safety.cancel();
     if (state.containsKey(key)) {
       state = {...state}..remove(key);
     }

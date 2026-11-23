@@ -27368,7 +27368,7 @@ async fn restricted_channel_history_and_files_never_reach_a_non_qualifier() {
         since_timestamp: 0,
         sender_timestamps: HashMap::new(),
         gap: None,
-        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, })
+        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, mids: None, })
     .unwrap();
     for frame in [retired_probe_resp, req] {
         x.cmd_tx
@@ -58894,7 +58894,7 @@ async fn w2c_cleared_history_stays_cleared_and_stays_on_other_members() {
         since_timestamp: -1,
         sender_timestamps: HashMap::new(),
         gap: None,
-        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, };
+        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, mids: None, };
     let open = || NodeCommand::RequestChannelSync { server_id: server_id.clone(), channel_id: general.clone() };
     assert!(
         wait_until(30, async || {
@@ -60877,7 +60877,7 @@ async fn a_non_member_channel_sync_ask_gets_no_deleted_text() {
             since_timestamp,
             sender_timestamps: HashMap::new(),
             gap: None,
-            partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, };
+            partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, mids: None, };
         carry_as(&g, &o, ask).await;
     }
     expect_olm_confirmed(&o, &g, 30).await;
@@ -71185,7 +71185,7 @@ fn t0_bottom_and_top_asks(sid: &str, cid: &str, rows: &[T0Row], authors: &[(Nati
         from_row: None,
         until_mid: None,
         after_mid: None,
-        ask: None, gap_after: None, changes: None, changes_after: None, };
+        ask: None, gap_after: None, changes: None, changes_after: None, mids: None, };
     (bottom, top)
 }
 
@@ -71582,7 +71582,7 @@ mod t1_history {
             from_row: None,
             until_mid,
             after_mid: None,
-            ask: None, gap_after: None, changes: None, changes_after: None, }
+            ask: None, gap_after: None, changes: None, changes_after: None, mids: None, }
     }
 
     /// `asker` asks `holder` once and waits for the newest-first page it answers with.
@@ -73958,7 +73958,7 @@ mod e15_t5 {
 
     /// The message tables a peek must never touch, row by row (a running node's other
     /// tables move on their own).
-    fn t5_fingerprint(node: &TestNode) -> Vec<(String, Vec<String>)> {
+    pub(super) fn t5_fingerprint(node: &TestNode) -> Vec<(String, Vec<String>)> {
         let store = node.store();
         let conn = store.conn_for_test();
         let tables: Vec<String> = conn
@@ -73989,22 +73989,22 @@ mod e15_t5 {
             .collect()
     }
 
-    struct T5 {
-        o: TestNode,
-        m: TestNode,
-        x: TestNode,
-        sid: String,
-        cid: String,
+    pub(super) struct T5 {
+        pub(super) o: TestNode,
+        pub(super) m: TestNode,
+        pub(super) x: TestNode,
+        pub(super) sid: String,
+        pub(super) cid: String,
         /// Rows below M's window, oldest first: (ts, mid).
-        old: Vec<(i64, String)>,
+        pub(super) old: Vec<(i64, String)>,
         /// The oldest row M keeps.
-        kept: (i64, String),
+        pub(super) kept: (i64, String),
     }
 
     /// O, M and X share a server; O and X hold `n_old` older rows and 20 newer ones, M
     /// keeps a 30-day window whose mark sits at the first newer row, so it holds only
     /// those. Rows stay inside their author's member span.
-    async fn t5_setup(relay: &MockRelay, tags: (u8, u8, u8), n_old: usize) -> T5 {
+    pub(super) async fn t5_setup(relay: &MockRelay, tags: (u8, u8, u8), n_old: usize) -> T5 {
         let (o, m, x, sid) = three_member_server(relay, tags.0, tags.1, tags.2).await;
         let cid = general_channel_of(&sid);
         for n in [&o, &m, &x] {
@@ -74030,7 +74030,7 @@ mod e15_t5 {
     }
 
     /// Send one peek command and take its one event (waiting out a Busy the node names).
-    async fn t5_peek(t: &mut T5, request: u32, dir: PeekDir, from: Option<(i64, String)>) -> PeekPage {
+    pub(super) async fn t5_peek(t: &mut T5, request: u32, dir: PeekDir, from: Option<(i64, String)>) -> PeekPage {
         for _ in 0..10 {
             t.m.cmd_tx
                 .send(NodeCommand::PeekChannelHistory { server_id: t.sid.clone(), channel_id: t.cid.clone(), request, dir, from: from.clone() })
@@ -74056,7 +74056,7 @@ mod e15_t5 {
         panic!("peek {request} stayed Busy");
     }
 
-    fn ids(p: &PeekPage) -> Vec<String> {
+    pub(super) fn ids(p: &PeekPage) -> Vec<String> {
         p.rows.iter().map(|r| r.message_id.clone()).collect()
     }
 
@@ -84703,4 +84703,101 @@ async fn m044_a_lost_owner_echo_forks_the_server_group_until_the_owner_repairs_i
     expect_no_mls_leaf(x, &sid, &v.device_id, 5).await;
     assert!(wait_until(20, async || !m044_passes_over(x, &sid, &o.master_id).await).await, "X still passes over the owner");
     drop(nodes);
+}
+
+// e15-t5b: live changes to peeked rows and pinned posts past the window.
+mod e15_t5b {
+    use super::*;
+    use super::e15_t5::{t5_fingerprint, t5_peek, t5_setup, T5};
+    use super::super::history_peek::{PeekDir, PeekEnd, PeekedChangeKind};
+
+    async fn peeked_change(t: &mut T5, mid: &str) -> Option<PeekedChangeKind> {
+        let mut got = None;
+        wait_event(&mut t.m, std::time::Duration::from_secs(15), |ev| match ev {
+            NetworkEvent::ChannelPeekedChanged(c) if c.message_id == mid => {
+                got = Some(c.change.clone());
+                true
+            }
+            _ => false,
+        })
+        .await;
+        got
+    }
+
+    /// RED before T5b: the author deletes, then edits, posts a windowed member shows from
+    /// a peek; both reach M's peeked rows through the live lanes, verified as kept rows'
+    /// changes are, and M's store is untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t5b_the_authors_live_changes_reach_a_peeked_row() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (186, 187, 188), 40).await;
+        drain_events(&mut t.m);
+        let page = t5_peek(&mut t, 1, PeekDir::Older, None).await;
+        let (gone, edited) = (page.rows[10].message_id.clone(), page.rows[11].message_id.clone());
+        let before = t5_fingerprint(&t.m);
+        drain_events(&mut t.m);
+        t.o.cmd_tx.send(NodeCommand::DeleteChannelMessage { server_id: t.sid.clone(), channel_id: t.cid.clone(), message_id: gone.clone() }).await.unwrap();
+        assert!(matches!(peeked_change(&mut t, &gone).await, Some(PeekedChangeKind::Deleted { .. })), "the author's delete never reached the peeked row");
+        t.o.cmd_tx
+            .send(NodeCommand::EditChannelMessage { server_id: t.sid.clone(), channel_id: t.cid.clone(), message_id: edited.clone(), new_text: "fixed words".into() })
+            .await
+            .unwrap();
+        match peeked_change(&mut t, &edited).await {
+            Some(PeekedChangeKind::Edited { text, .. }) => assert_eq!(text, "fixed words"),
+            other => panic!("the author's edit never reached the peeked row: {other:?}"),
+        }
+        assert_eq!(t5_fingerprint(&t.m), before, "a live change of a peeked row wrote to M's store");
+        assert!(!t.m.store().channel_message_exists(&gone) && !t.m.store().channel_message_exists(&edited));
+        // The pane closes and opens again: the deleted row never comes back from a copy.
+        t.m.cmd_tx.send(NodeCommand::PeekClosed { server_id: t.sid.clone(), channel_id: t.cid.clone() }).await.unwrap();
+        let again = t5_peek(&mut t, 2, PeekDir::Older, None).await;
+        assert!(again.rows.iter().all(|r| r.message_id != gone), "a deleted peeked row came back after the pane reopened");
+        let fixed = again.rows.iter().find(|r| r.message_id == edited).expect("the edited row");
+        assert_eq!(fixed.text, "fixed words");
+        assert_ne!(again.end, PeekEnd::Unavailable);
+        drop((t.o, t.x));
+    }
+
+    /// RED before T5b: a windowed member opens the pins of a channel whose pinned post
+    /// lies past its window; the post comes by id from a member who holds it, as its
+    /// pinner wrote it, and nothing is stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t5b_a_windowed_device_shows_a_pin_older_than_its_window() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (189, 190, 191), 30).await;
+        let pinned = t.old[4].1.clone();
+        t.o.cmd_tx.send(NodeCommand::PinMessage { server_id: t.sid.clone(), channel_id: t.cid.clone(), message_id: pinned.clone() }).await.unwrap();
+        let (sid, cid) = (t.sid.clone(), t.cid.clone());
+        assert!(
+            wait_until(30, async || t.m.server_state(&sid).is_some_and(|s| s.get_pinned_messages(&cid).contains(&pinned))).await,
+            "the pin never reached the windowed member"
+        );
+        drain_events(&mut t.m);
+        let before = t5_fingerprint(&t.m);
+        t.m.cmd_tx.send(NodeCommand::PeekPinned { server_id: t.sid.clone(), channel_id: t.cid.clone(), request: 31, page: 0 }).await.unwrap();
+        let mut got = None;
+        let heard = wait_event(&mut t.m, std::time::Duration::from_secs(30), |ev| match ev {
+            NetworkEvent::ChannelPinnedPage(p) if p.request == 31 && p.end != PeekEnd::More => {
+                got = Some((**p).clone());
+                true
+            }
+            _ => false,
+        })
+        .await;
+        assert!(heard, "the pins ask ended with no event");
+        let page = got.unwrap();
+        assert_eq!(page.end, PeekEnd::Done);
+        assert_eq!(page.rows.iter().map(|r| r.message_id.clone()).collect::<Vec<_>>(), vec![pinned.clone()], "the pinned post past the window was not shown");
+        assert_eq!(t5_fingerprint(&t.m), before, "a pins answer wrote to the windowed member's store");
+        assert!(!t.m.store().channel_message_exists(&pinned));
+        drop((t.o, t.x));
+    }
 }

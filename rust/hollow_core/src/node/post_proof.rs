@@ -640,7 +640,7 @@ mod tests {
             let (sig, spk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, at, &x, words);
             let v = Version { sid: "srv", cid: "ch", sender: &master, ts: 1_000, edited_at: Some(at), text: words, x: &x };
             let dev = by.and_then(|t| sign(&keys(t).0, &v)).map(|d| Box::new(DevProof { device: claim.map_or(d.device.clone(), |c| keys(c).1), sig: d.sig }));
-            handle_envelope_edit_message(&tx, &master_kp, Some(state), &master, "p".into(), words.into(), at, sig, spk, Some("srv".into()), Some("ch".into()), dev, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
+            handle_envelope_edit_message(&tx, &master_kp, Some(state), &master, "p".into(), words.into(), at, sig, spk, Some("srv".into()), Some("ch".into()), dev, crate::storage::messages::StampLimit::stored_now(), None, &path, &pass).await;
         };
         edit(&cut_state(false), 2_000, "forged", Some(22), Some(21)).await;
         assert_eq!(text().as_deref(), Some("forged"), "before the cut nothing is judged");
@@ -697,7 +697,7 @@ mod tests {
 
         // Live: an edit with no device proof dated before the cut is judged at the post's date.
         let (esig, epk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 6_000, &x, "live words");
-        super::super::message_ops::handle_envelope_edit_message(&tx, &master_kp, Some(&state), &master, "p".into(), "live words".into(), 6_000, esig, epk, Some("srv".into()), Some("ch".into()), None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
+        super::super::message_ops::handle_envelope_edit_message(&tx, &master_kp, Some(&state), &master, "p".into(), "live words".into(), 6_000, esig, epk, Some("srv".into()), Some("ch".into()), None, crate::storage::messages::StampLimit::stored_now(), None, &path, &pass).await;
         assert_eq!(text().as_deref(), Some("hello"), "precondition: the live arm refuses it");
 
         // Backfill: the same kind of edit, its item claiming a post date before the cut.

@@ -19,6 +19,7 @@ use super::types::*;
 /// SIGN sites load them from the signer's row and live VERIFY sites reconstruct
 /// them from the receiver's row: both ends agree by construction. A missing row
 /// degrades to mid-only extras, which fails unless the signer saw no row either.
+#[derive(Clone)]
 pub(crate) struct RowExtras {
     pub text: Option<String>,
     /// The row's own date (never its edit's).
@@ -1654,11 +1655,7 @@ pub(crate) fn change_may_touch_row(
     let allowed = match *scope {
         RowScope::Channel { sid, cid, signer } => {
             let Some(row) = store.get_channel_message_owner(mid) else { return true };
-            row.server_id == sid
-                && row.channel_id == cid
-                && (super::resolver::same_identity(&row.sender_id, signer)
-                    || row.public_key.as_deref().and_then(peer_id_of_public_key).as_deref()
-                        == Some(super::resolver::resolve(signer).as_str()))
+            channel_owner_allows(&row, sid, cid, signer)
         }
         RowScope::Dm { convo, is_mine } => {
             let Some(row_is_mine) = store.get_dm_message_is_mine(mid) else { return true };
@@ -1670,6 +1667,95 @@ pub(crate) fn change_may_touch_row(
         hollow_log!("[HOLLOW-SECURITY] REJECTED change to {mid}: the row belongs to another author or conversation");
     }
     allowed
+}
+
+/// The channel arm of [`change_may_touch_row`] over a row's owner, wherever the row
+/// lives: the store, or the node's copy of a row shown from another member's page.
+pub(crate) fn channel_owner_allows(owner: &crate::storage::messages::ChannelRowOwner, sid: &str, cid: &str, signer: &str) -> bool {
+    owner.server_id == sid
+        && owner.channel_id == cid
+        && (super::resolver::same_identity(&owner.sender_id, signer)
+            || owner.public_key.as_deref().and_then(peer_id_of_public_key).as_deref()
+                == Some(super::resolver::resolve(signer).as_str()))
+}
+
+/// A live channel change, as its envelope names it.
+pub(crate) struct LiveChange<'a> {
+    pub sid: &'a str,
+    pub cid: &'a str,
+    /// The change's author (a master).
+    pub signer: &'a str,
+    pub mid: &'a str,
+    pub ts: i64,
+    pub sig: Option<&'a str>,
+    pub pk: Option<&'a str>,
+    pub dev: Option<&'a crate::crdt::operations::DevProof>,
+    pub limit: StampLimit,
+}
+
+/// Every gate a LIVE channel delete passes against the row it names, for a row this
+/// device keeps and for one it only shows (T5b): the row is the signer's in that
+/// channel, `ch-delete` verifies over the row's current text and signed fields, the
+/// device gate takes it and its date is inside the limit.
+pub(crate) fn judge_live_delete(state: &ServerState, owner: &crate::storage::messages::ChannelRowOwner, row: &RowExtras, c: &LiveChange<'_>) -> bool {
+    if !channel_owner_allows(owner, c.sid, c.cid, c.signer) {
+        hollow_log!("[HOLLOW-SECURITY] REJECTED change to {}: the row belongs to another author or conversation", c.mid);
+        return false;
+    }
+    // SECURITY: a LIVE delete must carry a signature that verifies: an unauthenticated
+    // delete is a censorship primitive. A receiver whose text lags rejects and converges
+    // via sync.
+    let ctx = format!("{}:{}", c.sid, c.cid);
+    let current_text = row.text.clone().unwrap_or_default();
+    if !verify_message_signature_v2(c.signer, c.sig, c.pk, "ch-delete", &ctx, c.ts, &row.as_signed(c.mid), &current_text, &mut PkCache::new()) {
+        hollow_log!("[HOLLOW-SECURITY] REJECTED channel delete of {} from {} — signature verification FAILED", c.mid, c.signer);
+        return false;
+    }
+    let change = super::post_proof::Change { sid: c.sid, cid: c.cid, signer: c.signer, mid: c.mid, at: c.ts, kind: super::post_proof::ChangeKind::Delete };
+    if super::post_proof::change_refused(state, &change, row.timestamp.unwrap_or(c.ts), c.dev, "live") {
+        return false;
+    }
+    c.limit.allows(c.ts)
+}
+
+/// Every gate a LIVE channel edit passes against the row it names, after
+/// `live_change_dropped` (which the caller runs before any lookup): the row is the
+/// signer's in that channel, `ch` verifies over the new text and the row's signed
+/// fields, the device gate takes it, its date is inside the limit and newer than the
+/// row's last edit. `Some` = applies, with the device proof it proved (if any).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn judge_live_edit(
+    state: &ServerState,
+    owner: &crate::storage::messages::ChannelRowOwner,
+    row: &RowExtras,
+    last_edit: Option<i64>,
+    c: &LiveChange<'_>,
+    new_text: &str,
+    dev: Option<Box<crate::crdt::operations::DevProof>>,
+) -> Option<Option<Box<crate::crdt::operations::DevProof>>> {
+    if !channel_owner_allows(owner, c.sid, c.cid, c.signer) {
+        hollow_log!("[HOLLOW-SECURITY] REJECTED change to {}: the row belongs to another author or conversation", c.mid);
+        return None;
+    }
+    // SECURITY: a LIVE edit must carry a signature that verifies. The row-ownership check
+    // above trusts the transport-reported sender. The extras come from OUR row, matching
+    // what the editor's signature bound.
+    let ctx = format!("{}:{}", c.sid, c.cid);
+    let extras = row.as_signed(c.mid);
+    if !verify_message_signature_v2(c.signer, c.sig, c.pk, "ch", &ctx, c.ts, &extras, new_text, &mut PkCache::new()) {
+        hollow_log!("[HOLLOW-SECURITY] REJECTED channel edit of {} from {} — signature verification FAILED", c.mid, c.signer);
+        return None;
+    }
+    let version = super::post_proof::Version {
+        sid: c.sid, cid: c.cid, sender: c.signer, ts: row.timestamp.unwrap_or(c.ts), edited_at: Some(c.ts), text: new_text, x: &extras,
+    };
+    if super::post_proof::refused(state, &version, dev.as_deref(), "live") {
+        return None;
+    }
+    if !c.limit.allows(c.ts) || !crate::storage::messages::edit_supersedes(last_edit, c.ts) {
+        return None;
+    }
+    Some(super::post_proof::verified(dev, &version))
 }
 
 /// Who must have signed a LIVE change to an existing DM row, under which context,
@@ -3000,6 +3086,7 @@ pub(crate) async fn handle_envelope_edit_message(
     cid: Option<String>,
     dev: Option<Box<crate::crdt::operations::DevProof>>,
     limit: StampLimit,
+    peeked: super::history_peek::PeekedRows<'_>,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -3012,50 +3099,37 @@ pub(crate) async fn handle_envelope_edit_message(
     if live_change_dropped(state, peer_str, c, "edit") {
         return;
     }
-    let mut edit_applied = false;
-    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-        let sender = store.get_channel_message_sender(&mid);
-        let scope = RowScope::Channel { sid: s, cid: c, signer: peer_str };
-        if sender.is_some() && change_may_touch_row(&store, &scope, Some(&mid)) {
-            // SECURITY: a LIVE edit must carry a signature that verifies. The
-            // row-ownership check above trusts the transport-reported sender. The extras
-            // come from OUR row, matching what the editor's signature bound.
-            let ctx = format!("{s}:{c}");
-            let row = RowExtras::load_channel(&store, &mid);
-            let extras = row.as_signed(&mid);
-            if !verify_message_signature_v2(
-                peer_str, sig.as_deref(), pk.as_deref(), "ch", &ctx,
-                ts, &extras, &new_text, &mut PkCache::new(),
-            ) {
-                hollow_log!("[HOLLOW-SECURITY] REJECTED channel edit of {mid} from {peer_str} — signature verification FAILED");
-                return;
-            }
-            let version = super::post_proof::Version {
-                sid: s, cid: c, sender: peer_str, ts: row.timestamp.unwrap_or(ts), edited_at: Some(ts), text: &new_text, x: &extras,
-            };
-            if super::post_proof::refused(state, &version, dev.as_deref(), "live") {
-                return;
-            }
-            let dev = super::post_proof::verified(dev, &version);
-            edit_applied = store.edit_channel_message(
-                &mid, &new_text, ts,
-                sig.as_deref(), pk.as_deref(), dev.as_deref(), limit,
-            ) == Ok(true);
+    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
+    let change = LiveChange { sid: s, cid: c, signer: peer_str, mid: &mid, ts, sig: sig.as_deref(), pk: pk.as_deref(), dev: None, limit };
+    if store.get_channel_message_sender(&mid).is_none() {
+        // No row here: perhaps one shown from another member's page (T5b), never stored.
+        let event = super::history_peek::live_edit(peeked, &store, state, &change, &new_text, dev);
+        drop(store);
+        if let Some(event) = event {
+            let _ = event_tx.send(event).await;
         }
-        // sender == None → message not synced yet; sync batch will bring the edited version.
+        return;
     }
-    if edit_applied {
-        if let (Some(s_id), Some(c_id)) = (sid, cid) {
-            let _ = event_tx.send(NetworkEvent::ChannelMessageEdited {
-                server_id: s_id,
-                channel_id: c_id,
-                message_id: mid,
-                new_text,
-                edited_at: ts,
-                signature: sig,
-                public_key: pk,
-            }).await;
-        }
+    let Some(owner) = store.get_channel_message_owner(&mid) else { return };
+    let row = RowExtras::load_channel(&store, &mid);
+    let Some(dev) = judge_live_edit(state, &owner, &row, store.get_channel_message_edited_at(&mid), &change, &new_text, dev) else {
+        return;
+    };
+    let edit_applied = store.edit_channel_message(
+        &mid, &new_text, ts,
+        sig.as_deref(), pk.as_deref(), dev.as_deref(), limit,
+    ) == Ok(true);
+    drop(store);
+    if edit_applied && let (Some(s_id), Some(c_id)) = (sid, cid) {
+        let _ = event_tx.send(NetworkEvent::ChannelMessageEdited {
+            server_id: s_id,
+            channel_id: c_id,
+            message_id: mid,
+            new_text,
+            edited_at: ts,
+            signature: sig,
+            public_key: pk,
+        }).await;
     }
 }
 
@@ -3216,6 +3290,7 @@ pub(crate) async fn handle_envelope_delete_message(
     cid: Option<String>,
     dev: Option<Box<crate::crdt::operations::DevProof>>,
     limit: StampLimit,
+    peeked: super::history_peek::PeekedRows<'_>,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -3223,30 +3298,28 @@ pub(crate) async fn handle_envelope_delete_message(
     let Some(state) = live_change_state(server_state, s, "delete") else { return };
     // Dart hears of a delete only once every check below passed: no store, no event.
     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
-    let scope = RowScope::Channel { sid: s, cid: c, signer: sender_peer_id };
-    if !store.channel_message_exists(&mid) || !change_may_touch_row(&store, &scope, Some(&mid)) {
+    let change = LiveChange { sid: s, cid: c, signer: sender_peer_id, mid: &mid, ts, sig: sig.as_deref(), pk: pk.as_deref(), dev: dev.as_deref(), limit };
+    if !store.channel_message_exists(&mid) {
+        // No row here: perhaps one shown from another member's page (T5b), never stored.
+        let event = super::history_peek::live_delete(peeked, &store, state, &change);
+        drop(store);
+        if let Some(event) = event {
+            let _ = event_tx.send(event).await;
+        }
         return;
     }
-    // SECURITY: a LIVE delete must carry a signature that verifies: an
-    // unauthenticated delete is a censorship primitive. A receiver whose text lags rejects and converges via sync.
-    let ctx = format!("{s}:{c}");
+    let Some(owner) = store.get_channel_message_owner(&mid) else { return };
     let row = RowExtras::load_channel(&store, &mid);
-    let current_text = row.text.clone().unwrap_or_default();
-    if !verify_message_signature_v2(
-        sender_peer_id, sig.as_deref(), pk.as_deref(), "ch-delete", &ctx,
-        ts, &row.as_signed(&mid), &current_text, &mut PkCache::new(),
-    ) {
-        hollow_log!("[HOLLOW-SECURITY] REJECTED channel delete of {mid} from {sender_peer_id} — signature verification FAILED");
-        return;
-    }
-    let change = super::post_proof::Change { sid: s, cid: c, signer: sender_peer_id, mid: &mid, at: ts, kind: super::post_proof::ChangeKind::Delete };
-    if super::post_proof::change_refused(state, &change, row.timestamp.unwrap_or(ts), dev.as_deref(), "live") {
+    if !judge_live_delete(state, &owner, &row, &change) {
         return;
     }
     if store.hide_channel_message(&mid, ts, sig.as_deref(), pk.as_deref(), limit) != Ok(true) {
         return;
     }
-    if let Some(dev) = dev.as_deref().filter(|d| super::post_proof::change_proven(Some(d), &change).is_some()) {
+    if let Some(dev) = dev.as_deref().filter(|d| {
+        let proved = super::post_proof::Change { sid: s, cid: c, signer: sender_peer_id, mid: &mid, at: ts, kind: super::post_proof::ChangeKind::Delete };
+        super::post_proof::change_proven(Some(d), &proved).is_some()
+    }) {
         let _ = store.set_deletion_dev(&mid, dev);
     }
     drop(store);
@@ -4359,13 +4432,13 @@ mod tests {
             let ctx = place.map(|(s, c)| format!("{s}:{c}")).unwrap_or_else(|| ":".to_string());
             let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", &ctx, "c1", 5_000, "moved");
             let (s, c) = named(place);
-            handle_envelope_edit_message(&tx, &bob, judged(place), &b, "c1".into(), "moved".into(), 5_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
+            handle_envelope_edit_message(&tx, &bob, judged(place), &b, "c1".into(), "moved".into(), 5_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), None, &path, &pass).await;
         }
         assert_eq!(text(), "hello");
 
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch-delete", "srv-b:chan-b", "c1", 6_000, "hello");
         let (s, c) = named(Some(("srv-b", "chan-b")));
-        handle_envelope_delete_message(&tx, &bob, judged(Some(("srv-b", "chan-b"))), &b, "c1".into(), 6_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
+        handle_envelope_delete_message(&tx, &bob, judged(Some(("srv-b", "chan-b"))), &b, "c1".into(), 6_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), None, &path, &pass).await;
         assert_eq!(open(&path, &pass).get_channel_message_hidden_at("c1"), None);
 
         live_card(&path, &pass, &bob, &a, "srv-b:chan-b", "c1", Some(("srv-b", "chan-b")), judged(Some(("srv-b", "chan-b")))).await;
@@ -4381,7 +4454,7 @@ mod tests {
 
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", &format!("{sid}:{cid}"), "c1", 5_000, "hello again");
         let (s, c) = named(Some((sid, cid)));
-        handle_envelope_edit_message(&tx, &bob, judged(Some((sid, cid))), &b, "c1".into(), "hello again".into(), 5_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
+        handle_envelope_edit_message(&tx, &bob, judged(Some((sid, cid))), &b, "c1".into(), "hello again".into(), 5_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), None, &path, &pass).await;
         assert_eq!(text(), "hello again");
     }
 
@@ -4407,7 +4480,7 @@ mod tests {
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch-delete", &format!("{sid}:{cid}"), "c1", 6_000, "hello");
         let (s, c) = place();
         let unopenable = format!("{path}-gone/no/such.db");
-        handle_envelope_delete_message(&tx, &bob, held, &b, "c1".into(), 6_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &unopenable, &pass).await;
+        handle_envelope_delete_message(&tx, &bob, held, &b, "c1".into(), 6_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), None, &unopenable, &pass).await;
         assert!(rx.try_recv().is_err(), "a delete nobody could check reached Dart");
 
         let react = |kind: &str, ts: i64| sign_message(&mallory, &pk_b64(&mallory), &format!("{kind}:c1:here:{ts}"));
@@ -4604,14 +4677,14 @@ mod tests {
 
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", "srv-r:general", "r1", 5_000, "edited as a member");
         let (s, c) = place();
-        handle_envelope_edit_message(&tx, &us, Some(&state), &b, "r1".into(), "edited as a member".into(), 5_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
+        handle_envelope_edit_message(&tx, &us, Some(&state), &b, "r1".into(), "edited as a member".into(), 5_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), None, &path, &pass).await;
         assert_eq!(row().text, "edited as a member");
 
         let op = state.create_op(crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id: b.clone(), seen: None });
         state.apply_op(&op).unwrap();
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", "srv-r:general", "r1", 6_000, "edited once removed");
         let (s, c) = place();
-        handle_envelope_edit_message(&tx, &us, Some(&state), &b, "r1".into(), "edited once removed".into(), 6_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
+        handle_envelope_edit_message(&tx, &us, Some(&state), &b, "r1".into(), "edited once removed".into(), 6_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), None, &path, &pass).await;
         assert_eq!(row().text, "edited as a member", "a removed author rewrote its post live");
 
         let att = card_sig(&path, &pass, true, &bob, "srv-r:general", "r1");
@@ -4678,7 +4751,7 @@ mod tests {
         for held in [None, Some(&state)] {
             let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", &ctx, "n1", 5_000, "edited");
             let (s, c) = place();
-            handle_envelope_edit_message(&tx, &us, held, &b, "n1".into(), "edited".into(), 5_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
+            handle_envelope_edit_message(&tx, &us, held, &b, "n1".into(), "edited".into(), 5_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), None, &path, &pass).await;
 
             let att = card_sig(&path, &pass, true, &bob, &ctx, "n1");
             let (s, c) = place();
@@ -4698,7 +4771,7 @@ mod tests {
             let current = row().text;
             let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch-delete", &ctx, "n1", 9_000, &current);
             let (s, c) = place();
-            handle_envelope_delete_message(&tx, &us, held, &b, "n1".into(), 9_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), &path, &pass).await;
+            handle_envelope_delete_message(&tx, &us, held, &b, "n1".into(), 9_000, sig, pk, s, c, None, crate::storage::messages::StampLimit::stored_now(), None, &path, &pass).await;
 
             let mut shown = Vec::new();
             while let Ok(ev) = rx.try_recv() {
@@ -4839,7 +4912,7 @@ mod tests {
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", "srv-d:general", "fits", 5_000, &over);
         handle_envelope_edit_message(
             &tx, &us, Some(&state), &b, "fits".into(), over.clone(), 5_000, sig, pk,
-            Some("srv-d".into()), Some("general".into()), None, crate::storage::messages::StampLimit::stored_now(), &path, &pass,
+            Some("srv-d".into()), Some("general".into()), None, crate::storage::messages::StampLimit::stored_now(), None, &path, &pass,
         ).await;
         assert_eq!(channel_text("fits").as_ref(), Some(&long), "an oversized edit leaves the row alone");
 
@@ -5399,5 +5472,195 @@ mod sec242_tests {
 
     fn author_peer(seed: u8) -> String {
         author(seed).0.peer_id()
+    }
+}
+
+// e15-t5b
+#[cfg(test)]
+mod t5b_live_changes {
+    use super::*;
+    use crate::identity::native_identity::NativeKeypair;
+
+    fn kp(seed: u8) -> NativeKeypair {
+        NativeKeypair::from_secret_bytes(&[seed; 32])
+    }
+
+    fn pk_b64(k: &NativeKeypair) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf())
+    }
+
+    const SID: &str = "srv-t5b";
+    const CID: &str = "chan-t5b";
+
+    fn extras(mid: &str) -> SignedExtras<'_> {
+        SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(1_000_000), lp_digest: None, album: None, blob_pin: None, ext: None }
+    }
+
+    fn sig(k: &NativeKeypair, kind: &str, mid: &str, at: i64, text: &str) -> (Option<String>, Option<String>) {
+        sign_message_versioned(k, &pk_b64(k), kind, &format!("{SID}:{CID}"), &k.peer_id(), at, &extras(mid), text)
+    }
+
+    /// A store holding `mid` by `k`, as the one insert keeps it.
+    fn with_row(k: &NativeKeypair, mid: &str) -> (crate::test_tmp::TestDir, String, String) {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("t5b.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        let (s, p) = sig(k, "ch", mid, 1_000, "hello");
+        crate::storage::MessageStore::open(&path, &pass)
+            .unwrap()
+            .insert_channel_message(SID, CID, &k.peer_id(), "hello", false, 1_000, s.as_deref(), p.as_deref(), Some(mid), None, None, Some(1_000_000), None, crate::storage::messages::RowV4::NONE)
+            .unwrap();
+        (tmp, path, pass)
+    }
+
+    fn empty_db() -> (crate::test_tmp::TestDir, String, String) {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("t5b-empty.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        crate::storage::MessageStore::open(&path, &pass).unwrap();
+        (tmp, path, pass)
+    }
+
+    /// A peeked copy of `mid` by `k` (what `land` keeps).
+    fn shown(k: &NativeKeypair, mid: &str, text: &str) -> crate::node::history_peek::ShownCache {
+        let item: SyncMessageItem = serde_json::from_value(serde_json::json!({
+            "s": k.peer_id(), "t": text, "ts": 1_000, "mid": mid, "order_us": 1_000_000, "pk": pk_b64(k),
+        }))
+        .unwrap();
+        let mut cache = crate::node::history_peek::ShownCache::default();
+        cache.land(mid, crate::node::history_peek::Shown::of_item(SID, CID, &item));
+        cache
+    }
+
+    /// A server we own, holding the channel, with `member` in it.
+    fn state(us: u8, member: &NativeKeypair) -> (ServerState, String) {
+        let (mut state, owner) = crate::crdt::testkeys::owned_state(SID, "T", us);
+        let op = state.create_op(crate::crdt::operations::CrdtPayload::MemberAdded {
+            peer_id: member.peer_id(), display_name: "m".into(), follow: None, ask: None,
+        });
+        state.apply_op(&op).unwrap();
+        let op = state.create_op(crate::crdt::operations::CrdtPayload::ChannelAdded {
+            channel_id: CID.into(), name: "t".into(), category: None, channel_type: "text".into(),
+        });
+        state.apply_op(&op).unwrap();
+        (state, owner)
+    }
+
+    fn place() -> (Option<String>, Option<String>) {
+        (Some(SID.to_string()), Some(CID.to_string()))
+    }
+
+    fn hidden(path: &str, pass: &str, mid: &str) -> bool {
+        crate::storage::MessageStore::open(path, pass).unwrap().get_channel_message_hidden_at(mid).is_some()
+    }
+
+    /// A kept row's live delete runs `judge_live_delete`: another author, a signature over
+    /// other text and a date past the frame's limit are refused; the author's lands.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn t5b_a_kept_rows_live_delete_runs_the_shared_judge() {
+        let _g = crate::node::resolver::test_lock();
+        let (bob, mallory) = (kp(171), kp(172));
+        let (_tmp, path, pass) = with_row(&bob, "k1");
+        let (tx, mut rx) = mpsc::channel(16);
+        let at = crate::node::types::now_ms();
+        let live = StampLimit::live(at);
+        let (s, p) = sig(&mallory, "ch-delete", "k1", at, "hello");
+        let (sid, cid) = place();
+        handle_envelope_delete_message(&tx, &mallory, None, &mallory.peer_id(), "k1".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
+        let (s, p) = sig(&bob, "ch-delete", "k1", at, "other words");
+        let (sid, cid) = place();
+        handle_envelope_delete_message(&tx, &bob, None, &bob.peer_id(), "k1".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
+        let (s, p) = sig(&bob, "ch-delete", "k1", at, "hello");
+        let (sid, cid) = place();
+        handle_envelope_delete_message(&tx, &bob, None, &bob.peer_id(), "k1".into(), at, s, p, sid, cid, None, StampLimit::live(at - 3_600_000), None, &path, &pass).await;
+        assert!(!hidden(&path, &pass, "k1") && rx.try_recv().is_err(), "a refused delete hid a kept row");
+        let (s, p) = sig(&bob, "ch-delete", "k1", at, "hello");
+        let (sid, cid) = place();
+        handle_envelope_delete_message(&tx, &bob, None, &bob.peer_id(), "k1".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
+        assert!(hidden(&path, &pass, "k1"), "the author's delete of a kept row was refused");
+        assert!(matches!(rx.try_recv(), Ok(NetworkEvent::ChannelMessageDeleted { .. })));
+    }
+
+    /// A kept row's live edit runs `judge_live_edit`: another author and a signature over
+    /// other text are refused, the author's lands, an older one after it does not.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn t5b_a_kept_rows_live_edit_runs_the_shared_judge() {
+        let _g = crate::node::resolver::test_lock();
+        let (bob, mallory) = (kp(173), kp(174));
+        let (_tmp, path, pass) = with_row(&bob, "k2");
+        let (tx, _rx) = mpsc::channel(16);
+        let text = || crate::storage::MessageStore::open(&path, &pass).unwrap().get_channel_message_sig_row("k2").unwrap().text;
+        let at = crate::node::types::now_ms();
+        let live = StampLimit::live(at);
+        let (s, p) = sig(&mallory, "ch", "k2", at, "mine now");
+        let (sid, cid) = place();
+        handle_envelope_edit_message(&tx, &mallory, None, &mallory.peer_id(), "k2".into(), "mine now".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
+        let (s, p) = sig(&bob, "ch", "k2", at, "signed words");
+        let (sid, cid) = place();
+        handle_envelope_edit_message(&tx, &bob, None, &bob.peer_id(), "k2".into(), "shown words".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
+        assert_eq!(text(), "hello", "a refused edit changed a kept row");
+        let (s, p) = sig(&bob, "ch", "k2", at, "fixed");
+        let (sid, cid) = place();
+        handle_envelope_edit_message(&tx, &bob, None, &bob.peer_id(), "k2".into(), "fixed".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
+        assert_eq!(text(), "fixed");
+        let (s, p) = sig(&bob, "ch", "k2", at - 10, "older");
+        let (sid, cid) = place();
+        handle_envelope_edit_message(&tx, &bob, None, &bob.peer_id(), "k2".into(), "older".into(), at - 10, s, p, sid, cid, None, live, None, &path, &pass).await;
+        assert_eq!(text(), "fixed", "an older edit replaced a newer one");
+    }
+
+    /// A row the store holds always takes the store path: a change refused there never
+    /// falls through to a peeked copy sharing its id (one another member squats).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn t5b_a_row_in_the_store_never_takes_the_peek_path() {
+        let _g = crate::node::resolver::test_lock();
+        let (bob, mallory) = (kp(175), kp(176));
+        let (_tmp, path, pass) = with_row(&bob, "k3");
+        let (state, owner) = state(177, &mallory);
+        let mut cache = shown(&mallory, "k3", "squatted");
+        let (tx, mut rx) = mpsc::channel(16);
+        let at = crate::node::types::now_ms();
+        let (s, p) = sig(&mallory, "ch-delete", "k3", at, "squatted");
+        let (sid, cid) = place();
+        let peeked = Some(crate::node::history_peek::Peeked { shown: &mut cache, local_master: &owner });
+        handle_envelope_delete_message(&tx, &mallory, Some(&state), &mallory.peer_id(), "k3".into(), at, s, p, sid, cid, None, StampLimit::live(at), peeked, &path, &pass).await;
+        let (s, p) = sig(&mallory, "ch", "k3", at, "edited");
+        let (sid, cid) = place();
+        let peeked = Some(crate::node::history_peek::Peeked { shown: &mut cache, local_master: &owner });
+        handle_envelope_edit_message(&tx, &mallory, Some(&state), &mallory.peer_id(), "k3".into(), "edited".into(), at, s, p, sid, cid, None, StampLimit::live(at), peeked, &path, &pass).await;
+        assert!(rx.try_recv().is_err(), "a change refused on the kept row reached Dart through the peeked copy");
+        assert!(cache.get(SID, CID, "k3").is_some_and(|r| r.extras.text.as_deref() == Some("squatted")));
+        assert!(!hidden(&path, &pass, "k3"));
+    }
+
+    /// With no row in the store, the handlers judge a peeked copy and tell Dart through
+    /// the peek event only, writing nothing.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn t5b_handlers_judge_a_peeked_copy_when_the_store_has_no_row() {
+        let _g = crate::node::resolver::test_lock();
+        let bob = kp(178);
+        let (_tmp, path, pass) = empty_db();
+        let (state, owner) = state(179, &bob);
+        let mut cache = shown(&bob, "k4", "hello");
+        let (tx, mut rx) = mpsc::channel(16);
+        let at = crate::node::types::now_ms();
+        let (s, p) = sig(&bob, "ch", "k4", at, "edited");
+        let (sid, cid) = place();
+        let peeked = Some(crate::node::history_peek::Peeked { shown: &mut cache, local_master: &owner });
+        handle_envelope_edit_message(&tx, &bob, Some(&state), &bob.peer_id(), "k4".into(), "edited".into(), at, s, p, sid, cid, None, StampLimit::live(at), peeked, &path, &pass).await;
+        assert!(matches!(rx.try_recv(), Ok(NetworkEvent::ChannelPeekedChanged(_))), "a verified edit of a peeked row was not told");
+        let (s, p) = sig(&bob, "ch-delete", "k4", at + 1, "edited");
+        let (sid, cid) = place();
+        let peeked = Some(crate::node::history_peek::Peeked { shown: &mut cache, local_master: &owner });
+        handle_envelope_delete_message(&tx, &bob, Some(&state), &bob.peer_id(), "k4".into(), at + 1, s, p, sid, cid, None, StampLimit::live(at + 1), peeked, &path, &pass).await;
+        assert!(matches!(rx.try_recv(), Ok(NetworkEvent::ChannelPeekedChanged(_))), "a verified delete of a peeked row was not told");
+        assert!(cache.get(SID, CID, "k4").is_none());
+        let s = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        assert!(!s.channel_message_exists("k4"), "a peeked row reached the store");
     }
 }

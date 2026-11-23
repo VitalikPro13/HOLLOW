@@ -26,6 +26,9 @@ pub const WINDOW_CHOICES: [u32; 4] = [7, 30, 90, 365];
 /// A row this much older than the window still lands (a late copy); the next prune takes it.
 pub(crate) const KEEP_GRACE_MS: i64 = DAY_MS;
 
+/// How far under a window mark a clear's floor keeps a channel from being peeked.
+pub(crate) const CLEAR_NEAR_MARK_MS: i64 =
+    crate::node::crypto_handler::MAX_FUTURE_SKEW_MS + crate::crdt::hlc::MAX_DRIFT_MS as i64 + KEEP_GRACE_MS;
 /// The newest timestamp of a row from another identity the one insert stored in this
 /// process run: a clock near real time even when ours jumped ahead.
 static PEER_NOW: AtomicI64 = AtomicI64::new(i64::MIN);
@@ -272,7 +275,11 @@ impl MessageStore {
         // Unreadable: no peek, never a bound read as absent.
         let floor = self.try_channel_floor(server_id, channel_id).ok()?;
         let arm = self.retention_band(server_id, now).map(|(_, arm)| arm);
-        if floor.is_some_and(|f| f >= mark) || arm.is_some_and(|a| a >= mark) {
+        // A floor this close under the mark may have taken rows dated past it (the clear
+        // takes ids stamped up to the skew past its floor) that a device without the clear
+        // still holds above the mark in its grace: a peek there would ask what the other
+        // never asks, and so show the clear (§65).
+        if floor.is_some_and(|f| f >= mark.saturating_sub(CLEAR_NEAR_MARK_MS)) || arm.is_some_and(|a| a >= mark) {
             return None;
         }
         let cleared = floor.map(|f| f.saturating_add(1));

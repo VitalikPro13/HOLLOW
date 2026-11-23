@@ -7293,9 +7293,18 @@ mod tests {
         }
         assert!(between(&read("sync_handler.rs"), "pub(crate) fn page_sender_allowed(", "\n}").contains("sync_partner("), "sync_handler.rs: pages land from a revoked key");
         // Section 13: every live arm hands the proof to the ingest.
-        for handler in ["handle_envelope_delete_message(", "handle_envelope_add_reaction(", "handle_envelope_remove_reaction(", "handle_envelope_link_preview_set("] {
+        for handler in ["handle_envelope_add_reaction(", "handle_envelope_remove_reaction(", "handle_envelope_link_preview_set("] {
             assert!(between(&ops, &format!("pub(crate) async fn {handler}"), "\n}\n").contains("post_proof::change_refused("), "message_ops.rs: {handler} is not judged by its device");
         }
+        // A live delete is judged in ONE place for a kept row and a peeked one (T5b): both
+        // callers ask it before they act, and it holds every gate.
+        let judge_delete = between(&ops, "pub(crate) fn judge_live_delete(", "\n}\n");
+        for gate in ["channel_owner_allows(", "\"ch-delete\"", "verify_message_signature_v2(", "post_proof::change_refused(", "limit.allows("] {
+            assert!(judge_delete.contains(gate), "message_ops.rs: judge_live_delete lost {gate}");
+        }
+        assert!(between(&ops, "pub(crate) async fn handle_envelope_delete_message(", "hide_channel_message(").contains("judge_live_delete("), "message_ops.rs: a kept row's live delete skips its judge");
+        let peek = read("history_peek.rs");
+        assert!(between(&peek, "pub(crate) fn live_delete(", "gone.add(").contains("judge_live_delete("), "history_peek.rs: a peeked row's live delete skips its judge");
         for arm in [
             "Ok(MessageEnvelope::DeleteMessage {", "Ok(MessageEnvelope::AddReaction {", "Ok(MessageEnvelope::RemoveReaction {", "Ok(MessageEnvelope::LinkPreviewSet {",
             "MessageEnvelope::DeleteMessage { mid, ts, sig, pk, sid, cid, dev } => {", "MessageEnvelope::AddReaction { mid, emoji, ts, sig, pk, sid, cid, dev } => {",
@@ -7307,7 +7316,12 @@ mod tests {
         for arm in ["Ok(MessageEnvelope::ChannelMessage { inner }) => {", "MessageEnvelope::ChannelMessage { inner } => {"] {
             assert!(between(&swarm, arm, ").await;").contains(", dev,"), "swarm.rs: {arm} drops the post's proof");
         }
-        assert!(between(&ops, "pub(crate) async fn handle_envelope_edit_message(", "edit_channel_message(").contains("post_proof::refused("), "message_ops.rs: a live edit is not judged by its device");
+        let judge_edit = between(&ops, "pub(crate) fn judge_live_edit(", "\n}\n");
+        for gate in ["channel_owner_allows(", "\"ch\"", "verify_message_signature_v2(", "post_proof::refused(", "limit.allows(", "edit_supersedes("] {
+            assert!(judge_edit.contains(gate), "message_ops.rs: judge_live_edit lost {gate}");
+        }
+        assert!(between(&ops, "pub(crate) async fn handle_envelope_edit_message(", "edit_channel_message(").contains("judge_live_edit("), "message_ops.rs: a live edit is not judged by its device");
+        assert!(between(&peek, "pub(crate) fn live_edit(", "shown.patch(").contains("judge_live_edit("), "history_peek.rs: a peeked row's live edit skips its judge");
         for arm in ["Ok(MessageEnvelope::EditMessage {", "MessageEnvelope::EditMessage { mid, text: new_text, ts, sig, pk, sid, cid, dev } => {"] {
             assert!(between(&swarm, arm, ").await;").contains(" dev,"), "swarm.rs: {arm} drops the edit's proof");
         }

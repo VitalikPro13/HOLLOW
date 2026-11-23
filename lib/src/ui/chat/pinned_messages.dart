@@ -4,6 +4,7 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
+import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/pinned_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
@@ -14,7 +15,10 @@ import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
+import 'package:hollow/src/ui/chat/channel_peek_section.dart' show PeekCopy;
 import 'package:hollow/src/ui/chat/chat_pane_shared.dart' show gifAwareImage;
+import 'package:hollow/src/ui/components/hollow_button.dart';
+import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
@@ -93,12 +97,22 @@ void showPinnedMessages(
   Widget list(BuildContext listContext) => _PinnedList(
         serverId: serverId,
         channelId: channelId,
+        pinnedIds: pinnedIds,
+        inMemory: {for (final m in messages) if (m.messageId != null && pinnedIds.contains(m.messageId)) m.messageId!},
         loaded: resolved.loaded,
         missing: resolved.missing,
         preview: preview,
         touch: touch,
         onTap: (id) {
           Navigator.of(listContext).pop();
+          // A pinned post past the window: its island first, above the oldest saved
+          // rows, so scrolling down meets them with no gap.
+          if (container.read(channelPeekProvider.notifier).jumpToPeeked(serverId, channelId, id)) {
+            container.read(channelChatProvider.notifier).jumpToOldest(serverId, channelId).then((_) {
+              WidgetsBinding.instance.addPostFrameCallback((_) => onJump(id));
+            });
+            return;
+          }
           onJump(id);
         },
       );
@@ -146,6 +160,10 @@ bool canPinIn(WidgetRef ref, String serverId) =>
 class _PinnedList extends ConsumerStatefulWidget {
   final String serverId;
   final String channelId;
+  final List<String> pinnedIds;
+
+  /// Pinned ids found in memory, blocked authors' too (they are not missing).
+  final Set<String> inMemory;
   final List<ChannelChatMessage> loaded;
   final int missing;
   final String Function(ChannelChatMessage msg) preview;
@@ -155,6 +173,8 @@ class _PinnedList extends ConsumerStatefulWidget {
   const _PinnedList({
     required this.serverId,
     required this.channelId,
+    required this.pinnedIds,
+    required this.inMemory,
     required this.loaded,
     required this.missing,
     required this.preview,
@@ -170,6 +190,22 @@ class _PinnedListState extends ConsumerState<_PinnedList> {
   /// Unpinned from here: gone from the list at once, back if the unpin fails.
   final _unpinned = <String>{};
 
+  /// The pinned posts this device keeps, as their pinner vouches (Rust judges); null
+  /// until read, and if the read fails (then the rows in memory stand).
+  List<ChannelChatMessage>? _held;
+
+  @override
+  void initState() {
+    super.initState();
+    ref.read(channelChatProvider.notifier).pinnedRows(widget.serverId, widget.channelId).then((rows) {
+      if (mounted && rows != null) setState(() => _held = rows);
+    });
+    // Past this device's window: the node asks members for the pins it lacks.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) ref.read(channelPeekProvider.notifier).loadPinned(widget.serverId, widget.channelId);
+    });
+  }
+
   Future<void> _unpin(String messageId) async {
     final pins = ref.read(pinnedProvider.notifier);
     setState(() => _unpinned.add(messageId));
@@ -182,8 +218,8 @@ class _PinnedListState extends ConsumerState<_PinnedList> {
       );
       // The last pin gone: an empty list with its header button already
       // vanished is a dead end, so the list closes.
-      final left = widget.loaded.where((m) => !_unpinned.contains(m.messageId));
-      if (mounted && left.isEmpty && widget.missing == 0) {
+      final left = widget.pinnedIds.where((id) => !_unpinned.contains(id));
+      if (mounted && left.isEmpty) {
         Navigator.of(context).maybePop();
       }
     } catch (e) {
@@ -202,10 +238,36 @@ class _PinnedListState extends ConsumerState<_PinnedList> {
     final hollow = HollowTheme.of(context);
     final touch = widget.touch;
     final canUnpin = canPinIn(ref, widget.serverId);
-    final loaded = [
-      for (final m in widget.loaded)
-        if (!_unpinned.contains(m.messageId)) m,
+    final peek = ref.watch(channelPeekProvider.select((m) => m[ChannelPeekNotifier.keyOf(widget.serverId, widget.channelId)]));
+    final blocked = ref.watch(blockedUsersProvider);
+    final links = ref.watch(deviceLinkProvider);
+    final held = _held ?? widget.loaded;
+    final heldIds = {for (final m in held) m.messageId};
+    final peeked = [
+      for (final m in peek?.pinned.values ?? const <ChannelChatMessage>[])
+        if (!heldIds.contains(m.messageId) && widget.pinnedIds.contains(m.messageId) && !blocked.contains(links.identityOf(m.senderId))) m,
     ];
+    final loaded = [
+      for (final m in [...held.where((m) => !blocked.contains(links.identityOf(m.senderId))), ...peeked])
+        if (!_unpinned.contains(m.messageId)) m,
+    ]..sort((a, b) => b.timestamp.compareTo(a.timestamp));
+    final shownIds = {
+      ...?(_held == null ? widget.inMemory : null),
+      for (final m in [...held, ...peeked]) m.messageId,
+    };
+    final notShown = widget.pinnedIds.where((id) => !shownIds.contains(id) && !_unpinned.contains(id)).toSet();
+    final status = peek?.pinsStatus ?? PeekStatus.idle;
+    final asked = peek?.pinsMissing.intersection(notShown) ?? const <String>{};
+    final unavailable = status == PeekStatus.done || status == PeekStatus.notKept ? asked.length : 0;
+    final nobody = status == PeekStatus.nobody && asked.isNotEmpty;
+    final missing = notShown.length - unavailable - (nobody ? asked.length : 0);
+    final caption = HollowTypography.bodySmall.copyWith(color: hollow.textSecondary);
+    final inset = EdgeInsets.fromLTRB(
+      touch ? HollowSpacing.lg : 0,
+      loaded.isEmpty ? 0 : HollowSpacing.md,
+      touch ? HollowSpacing.lg : 0,
+      0,
+    );
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -223,22 +285,35 @@ class _PinnedListState extends ConsumerState<_PinnedList> {
                 canUnpin ? () => _unpin(loaded[i].messageId!) : null,
           ),
         ],
-        if (loaded.isEmpty && widget.missing == 0)
+        if (loaded.isEmpty && notShown.isEmpty && status != PeekStatus.loading)
           const HollowEmptyState(dense: true, title: 'Nothing is pinned here'),
-        if (widget.missing > 0)
+        if (status == PeekStatus.loading)
+          const Padding(
+            padding: EdgeInsets.all(HollowSpacing.md),
+            child: Center(child: HollowSpinner(delayed: true)),
+          ),
+        if (nobody)
           Padding(
-            padding: EdgeInsets.fromLTRB(
-              touch ? HollowSpacing.lg : 0,
-              loaded.isEmpty ? 0 : HollowSpacing.md,
-              touch ? HollowSpacing.lg : 0,
-              0,
-            ),
-            child: Text(
-              pinnedMissingLine(widget.missing),
-              style: HollowTypography.bodySmall
-                  .copyWith(color: hollow.textSecondary),
+            padding: inset,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(PeekCopy.pinsNobody, style: caption),
+                const SizedBox(height: HollowSpacing.sm),
+                HollowButton(
+                  variant: HollowButtonVariant.ghost,
+                  compact: true,
+                  onPressed: () => ref.read(channelPeekProvider.notifier).loadPinned(widget.serverId, widget.channelId),
+                  child: const Text(PeekCopy.tryAgain),
+                ),
+              ],
             ),
           ),
+        if (unavailable > 0)
+          Padding(padding: inset, child: Text(PeekCopy.pinsNotAvailable(unavailable), style: caption)),
+        if (missing > 0 && status != PeekStatus.loading)
+          Padding(padding: inset, child: Text(pinnedMissingLine(missing), style: caption)),
       ],
     );
   }

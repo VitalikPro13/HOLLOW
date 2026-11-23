@@ -237,6 +237,7 @@ pub(crate) struct MessageSigRow {
 }
 
 /// A channel message's place and claimed author, for the sync row-mutation guard.
+#[derive(Clone)]
 pub(crate) struct ChannelRowOwner {
     pub server_id: String,
     pub channel_id: String,
@@ -656,6 +657,14 @@ impl ChannelHole {
     }
 }
 
+/// Whether an edit dated `edited_at` may replace a row last edited at `last_edit`: every
+/// edit is signed with its own time, so an older one replayed (the relay holds every
+/// plaintext copy, sync serves stale ones) would put back text its author already
+/// replaced (B10). Compared with the last edit only, never the row's own date.
+pub(crate) fn edit_supersedes(last_edit: Option<i64>, edited_at: i64) -> bool {
+    !last_edit.is_some_and(|prev| edited_at <= prev)
+}
+
 /// Why this device's history of a channel begins later than the channel's. A new reason
 /// (the history window) is a new value here and in the archive's `history_reason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -691,6 +700,9 @@ pub struct HistoryCoverage {
     pub from: Option<i64>,
     pub reason: HistoryReason,
 }
+
+/// Ids one by-id read names at most.
+pub const BY_ID_MAX: usize = 64;
 
 /// Rows one history-clear transaction deletes, so the node's writers never wait on
 /// the whole clear.
@@ -4991,6 +5003,50 @@ impl MessageStore {
         Ok(messages)
     }
 
+    /// The visible rows of a channel among `mids` (at most [`BY_ID_MAX`], others ignored),
+    /// in the pane's order: what a jump to a row not in memory reads first.
+    pub fn load_channel_messages_by_ids(&self, server_id: &str, channel_id: &str, mids: &[String]) -> Result<Vec<StoredChannelMessage>, String> {
+        let mids: Vec<&String> = mids.iter().take(BY_ID_MAX).collect();
+        if mids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = (0..mids.len()).map(|i| format!("?{}", i + 3)).collect::<Vec<_>>().join(", ");
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND hidden_at IS NULL AND message_id IN ({marks})
+                 ORDER BY {CHANNEL_LOAD_ORDER_ASC}"
+            ))
+            .map_err(|e| format!("Failed to prepare the by-id read: {e}"))?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&server_id, &channel_id];
+        args.extend(mids.iter().map(|m| *m as &dyn rusqlite::ToSql));
+        let rows = stmt.query_map(args.as_slice(), channel_message_from_row).map_err(|e| format!("Failed to read rows by id: {e}"))?;
+        collect_rows(rows, "row by id")
+    }
+
+    /// The rows of a channel among `mids` that a by-id page serves (T5b pins): deleted
+    /// ones too (with their proofs, as every member page), only at or after `from` (where
+    /// the holder vouches, so every holder answers alike), oldest first.
+    pub fn channel_rows_by_ids(&self, server_id: &str, channel_id: &str, mids: &[String], from: i64) -> Result<Vec<StoredChannelMessage>, String> {
+        if mids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = (0..mids.len()).map(|i| format!("?{}", i + 4)).collect::<Vec<_>>().join(", ");
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND {SERVED_CHANNEL_ROW} AND timestamp >= ?3 AND message_id IN ({marks})
+                 ORDER BY {CHANNEL_LOAD_ORDER_ASC}"
+            ))
+            .map_err(|e| format!("Failed to prepare the by-id page: {e}"))?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&server_id, &channel_id, &from];
+        args.extend(mids.iter().map(|m| m as &dyn rusqlite::ToSql));
+        let rows = stmt.query_map(args.as_slice(), channel_message_from_row).map_err(|e| format!("Failed to read the by-id page: {e}"))?;
+        collect_rows(rows, "by-id page row")
+    }
+
     /// How far this device's history of a channel reaches, for sync asks and catch-up:
     /// its newest row, or the floor it cleared the channel up to when that is newer.
     pub fn get_latest_channel_timestamp(
@@ -7746,10 +7802,7 @@ impl MessageStore {
             return Ok(false); // Message not found.
         };
 
-        // Every edit is signed with its own time, so an older one replayed (the
-        // relay holds every plaintext copy, sync serves stale ones) would put back
-        // text its author already replaced (B10).
-        if prev_edit.is_some_and(|prev| edited_at <= prev) {
+        if !edit_supersedes(prev_edit, edited_at) {
             return Ok(false);
         }
         if old_text == new_text {
@@ -7968,6 +8021,14 @@ impl MessageStore {
     }
 
     /// `hidden_at` of a channel message row (`None` = visible or no such row).
+    /// When a channel row was last edited (`None`: never, or no such row).
+    pub fn get_channel_message_edited_at(&self, message_id: &str) -> Option<i64> {
+        self.conn
+            .query_row("SELECT edited_at FROM channel_messages WHERE message_id = ?1", params![message_id], |row| row.get(0))
+            .ok()
+            .flatten()
+    }
+
     pub fn get_channel_message_hidden_at(&self, message_id: &str) -> Option<i64> {
         self.conn
             .query_row(

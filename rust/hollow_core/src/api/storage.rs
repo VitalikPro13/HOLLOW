@@ -1103,6 +1103,43 @@ pub fn load_channel_messages_after(
     channel_page(&server_id, &channel_id, after_ts, after_mid.as_deref(), false, limit)
 }
 
+/// This device's visible rows of a channel among `message_ids` (at most 64), oldest
+/// first: a jump to a row the pane does not hold in memory (a pin, a search hit, a reply's
+/// target). Nothing leaves the device.
+#[frb]
+pub fn load_channel_messages_by_ids(server_id: String, channel_id: String, message_ids: Vec<String>) -> Result<Vec<StoredChannelMessage>, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let rows = ms.load_channel_messages_by_ids(&server_id, &channel_id, &message_ids)?;
+    drop(guard);
+    Ok(rows.into_iter().map(channel_row_to_ffi).collect())
+}
+
+/// The pinned posts of a channel this device keeps, newest pin first (at most 64): each
+/// only as its pinner vouches for it (`history_peek::stored_pin_vouched`), so another
+/// member's row under a pinned id is never shown as the pin.
+#[frb]
+pub fn load_pinned_messages(server_id: String, channel_id: String) -> Result<Vec<StoredChannelMessage>, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let Some(state_json) = ms.load_server_state(&server_id)? else { return Ok(Vec::new()) };
+    let state = serde_json::from_str::<crate::crdt::server_state::ServerState>(&state_json)
+        .map_err(|e| format!("Failed to parse server state: {e}"))?;
+    let pins: Vec<String> = state.get_pinned_messages(&channel_id).into_iter().rev().take(crate::storage::messages::BY_ID_MAX).collect();
+    let rows = ms.load_channel_messages_by_ids(&server_id, &channel_id, &pins)?;
+    drop(guard);
+    let mut kept: Vec<crate::storage::messages::StoredChannelMessage> = rows
+        .into_iter()
+        .filter(|r| {
+            r.message_id.as_deref().is_some_and(|mid| crate::node::history_peek::stored_pin_vouched(&state, &channel_id, mid, &r.sender_id, r.timestamp))
+        })
+        .collect();
+    kept.sort_by_key(|r| pins.iter().position(|p| r.message_id.as_deref() == Some(p.as_str())).unwrap_or(usize::MAX));
+    Ok(kept.into_iter().map(channel_row_to_ffi).collect())
+}
+
 fn channel_page(
     server_id: &str,
     channel_id: &str,

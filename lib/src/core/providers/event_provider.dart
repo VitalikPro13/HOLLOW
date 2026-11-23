@@ -810,6 +810,17 @@ class EventStreamNotifier extends Notifier<bool> {
         // notifications, previews, search, read marks or typing.
         ref.read(channelPeekProvider.notifier).onPage(event);
 
+      case NetworkEvent_ChannelPinnedPage():
+        // Pinned posts past the window: the peek cache only, like every peeked row.
+        ref.read(channelPeekProvider.notifier).onPinnedPage(event);
+
+      case NetworkEvent_ChannelPeekedChanged(
+            :final serverId, :final channelId, :final messageId, :final deletedAt, :final newText, :final editedAt):
+        // A peek-verified change reaches the peek caches only, never a saved row that
+        // shares the id.
+        ref.read(channelPeekProvider.notifier).applyChange(serverId, channelId, messageId,
+            deletedAt: deletedAt?.toInt(), newText: newText, editedAt: editedAt?.toInt());
+
       case NetworkEvent_ChannelRemoved(:final serverId, :final channelId):
         debugPrint('[HOLLOW] Channel removed: $channelId in $serverId');
         ref.read(channelPeekProvider.notifier).drop(serverId, channelId);

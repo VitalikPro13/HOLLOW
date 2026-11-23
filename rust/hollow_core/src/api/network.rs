@@ -544,6 +544,30 @@ pub enum NetworkEvent {
         /// For `Busy`: when to ask again.
         retry_ms: u32,
     },
+    // -- Live changes to peeked rows (e15-t5b) --
+    /// The author deleted (`deleted_at` set) or edited (`new_text` and `edited_at` set) a
+    /// row shown from a peek, verified as a change to a kept row would be. For the peek
+    /// caches only, never the saved list.
+    ChannelPeekedChanged {
+        server_id: String,
+        channel_id: String,
+        message_id: String,
+        deleted_at: Option<i64>,
+        new_text: Option<String>,
+        edited_at: Option<i64>,
+    },
+    /// An answer to `peek_pinned_messages`: pinned posts past this device's history
+    /// window, read-only and in memory only, each as its pinner vouches. Events of one
+    /// `request` end `More` but the last, whose `missing` names the ids not found.
+    ChannelPinnedPage {
+        server_id: String,
+        channel_id: String,
+        request: u32,
+        rows: Vec<PeekRowFfi>,
+        missing: Vec<String>,
+        end: PeekEndFfi,
+        retry_ms: u32,
+    },
 }
 
 /// FFI mirror of `node::types::ReadMarker`: one conversation's read pointer.
@@ -1328,7 +1352,15 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::OverlayFieldChanged { master } => NetworkEvent::OverlayFieldChanged { master },
         node::NetworkEvent::OverlayPortChanged { port } => NetworkEvent::OverlayPortChanged { port },
         node::NetworkEvent::OverlayStreamsChanged { open } => NetworkEvent::OverlayStreamsChanged { open },
-        node::NetworkEvent::ChannelOlderPage(page) => peek_page_ffi(*page),
+        node::NetworkEvent::ChannelOlderPage(page) | node::NetworkEvent::ChannelPinnedPage(page) => peek_page_ffi(*page),
+        node::NetworkEvent::ChannelPeekedChanged(c) => {
+            let node::history_peek::PeekedChange { server_id, channel_id, message_id, change } = *c;
+            let (deleted_at, new_text, edited_at) = match change {
+                node::history_peek::PeekedChangeKind::Deleted { at } => (Some(at), None, None),
+                node::history_peek::PeekedChangeKind::Edited { text, edited_at } => (None, Some(text), Some(edited_at)),
+            };
+            NetworkEvent::ChannelPeekedChanged { server_id, channel_id, message_id, deleted_at, new_text, edited_at }
+        }
     }
 }
 
@@ -1644,7 +1676,7 @@ impl EventSink for std::sync::Arc<StreamSink<NetworkEvent>> {
 /// A peek page converts in a task of its own: its card thumbs are decoded and
 /// re-encoded, and no other event waits behind them. `None` = handed off.
 fn forward_off_loop<S: EventSink>(event: node::NetworkEvent, sink: &S) -> Option<node::NetworkEvent> {
-    if !matches!(event, node::NetworkEvent::ChannelOlderPage(_)) {
+    if !matches!(event, node::NetworkEvent::ChannelOlderPage(_) | node::NetworkEvent::ChannelPinnedPage(_)) {
         return Some(event);
     }
     let sink = sink.clone();
@@ -4436,6 +4468,8 @@ pub enum PeekEndFfi {
     NotKept,
     Unavailable,
     Busy,
+    /// Pins: every id asked was answered (`missing` names the rest).
+    Done,
 }
 
 /// A peeked row's file card: never its id, content hash or a path, so nothing in the
@@ -4485,6 +4519,7 @@ fn peek_page_ffi(page: node::history_peek::PeekPage) -> NetworkEvent {
         PeekEnd::NotKept => (PeekEndFfi::NotKept, 0),
         PeekEnd::Unavailable => (PeekEndFfi::Unavailable, 0),
         PeekEnd::Busy { retry_ms } => (PeekEndFfi::Busy, retry_ms),
+        PeekEnd::Done => (PeekEndFfi::Done, 0),
     };
     let rows = page
         .rows
@@ -4506,6 +4541,17 @@ fn peek_page_ffi(page: node::history_peek::PeekPage) -> NetworkEvent {
             link_preview: r.link_preview.map(LinkPreviewRef::from),
         })
         .collect();
+    if page.dir == PeekDir::Pinned {
+        return NetworkEvent::ChannelPinnedPage {
+            server_id: page.server_id,
+            channel_id: page.channel_id,
+            request: page.request,
+            rows,
+            missing: page.missing,
+            end,
+            retry_ms,
+        };
+    }
     let (next_ts, next_mid) = page.next.map_or((None, None), |(ts, mid)| (Some(ts), Some(mid)));
     NetworkEvent::ChannelOlderPage {
         server_id: page.server_id,
@@ -4533,6 +4579,20 @@ pub fn peek_channel_history(server_id: String, channel_id: String, request: u32,
     let from = from_ts.map(|ts| (ts, from_mid.unwrap_or_default()));
     get_runtime()
         .block_on(cmd_tx.send(node::NodeCommand::PeekChannelHistory { server_id, channel_id, request, dir, from }))
+        .map_err(|e| format!("Failed to send command: {e}"))
+}
+
+/// Show a channel's pinned posts this device lacks past its history window (T5b): page
+/// `page` (0 = the newest) of its unheld pins, 32 a page, chosen by the node from the pin
+/// set alone. `ChannelPinnedPage` events answer, naming `request`.
+#[frb]
+pub fn peek_pinned_messages(server_id: String, channel_id: String, request: u32, page: u8) -> Result<(), String> {
+    let node = get_node();
+    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    drop(guard);
+    get_runtime()
+        .block_on(cmd_tx.send(node::NodeCommand::PeekPinned { server_id, channel_id, request, page }))
         .map_err(|e| format!("Failed to send command: {e}"))
 }
 
@@ -4599,7 +4659,7 @@ mod link_preview_ffi_tests {
                 link_preview: Some(lp),
             })
             .collect();
-        node::NetworkEvent::ChannelOlderPage(Box::new(PeekPage { server_id: "s".into(), channel_id: "c".into(), request: 1, dir: PeekDir::Older, rows, next: None, end: PeekEnd::More }))
+        node::NetworkEvent::ChannelOlderPage(Box::new(PeekPage { server_id: "s".into(), channel_id: "c".into(), request: 1, dir: PeekDir::Older, rows, next: None, end: PeekEnd::More, missing: Vec::new() }))
     }
 
     /// T5: a peeked card's thumb crosses to Dart through the same conversion.

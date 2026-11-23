@@ -14,26 +14,26 @@ use crate::node::sync_handler::{self, IncomingPage, PageLanded};
 use crate::node::types::{HavenMessage, LinkPreviewRef, NetworkEvent, SyncMessageItem, SyncReactionItem};
 use crate::storage::MessageStore;
 
-fn open() -> MessageStore {
+pub(super) fn open() -> MessageStore {
     MessageStore::open(":memory:", &"ab".repeat(32)).expect("open in-memory store")
 }
 
-fn keys(n: u8) -> (NativeKeypair, String) {
+pub(super) fn keys(n: u8) -> (NativeKeypair, String) {
     let (kp, id, _) = crate::crdt::testkeys::keys(n);
     (kp, id)
 }
 
 /// The peeking device's identity.
-fn us() -> String {
+pub(super) fn us() -> String {
     keys(3).1
 }
 
-fn pk_of(k: &NativeKeypair) -> String {
+pub(super) fn pk_of(k: &NativeKeypair) -> String {
     base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf())
 }
 
 /// A server founded by keys(1) with members keys(2), keys(4), keys(5), keys(6) and us.
-fn server() -> ServerState {
+pub(super) fn server() -> ServerState {
     use crate::crdt::operations::{CrdtPayload, JoinAsk};
     let (kp, owner, pk) = crate::crdt::testkeys::keys(1);
     let (mut state, _) = ServerState::found("S".into(), owner, kp, pk);
@@ -47,32 +47,34 @@ fn server() -> ServerState {
     state
 }
 
-struct Fx {
-    state: ServerState,
-    sid: String,
-    cid: String,
-    s: MessageStore,
-    asks: ChannelAsks,
-    peers: HashMap<String, HashSet<String>>,
+pub(super) struct Fx {
+    pub(super) state: ServerState,
+    pub(super) sid: String,
+    pub(super) cid: String,
+    pub(super) s: MessageStore,
+    pub(super) asks: ChannelAsks,
+    pub(super) peers: HashMap<String, HashSet<String>>,
     /// Rows below the window start here (inside every member's span).
-    base: i64,
+    pub(super) base: i64,
     /// The window's mark; the one row we hold sits just above it.
-    mark: i64,
+    pub(super) mark: i64,
 }
 
-fn mark_channel(s: &MessageStore, sid: &str, cid: &str, mark: i64) {
+pub(super) fn mark_channel(s: &MessageStore, sid: &str, cid: &str, mark: i64) {
     s.conn_for_test()
         .execute("INSERT OR REPLACE INTO channel_window_marks (server_id, channel_id, kept_from) VALUES (?1, ?2, ?3)", rusqlite::params![sid, cid, mark])
         .unwrap();
 }
 
-fn fx() -> Fx {
+pub(super) fn fx() -> Fx {
     let state = server();
     let sid = state.server_id.clone();
     let cid = format!("{}-general", &sid[..8]);
     let s = open();
+    // Rows after every member's join; the mark far enough above them that a clear
+    // among them still lets the channel be peeked (`keep_window::CLEAR_NEAR_MARK_MS`).
     let base = crate::node::types::now_ms() + 60_000;
-    let mark = base + 200_000;
+    let mark = base + 2 * 86_400_000;
     s.set_history_window(Some(30), crate::node::types::now_ms()).unwrap();
     mark_channel(&s, &sid, &cid, mark);
     plant(&s, &sid, &cid, mark + 1, &held_mid(0));
@@ -80,7 +82,7 @@ fn fx() -> Fx {
     Fx { state, sid, cid, s, asks: ChannelAsks::with_seed(7), peers, base, mark }
 }
 
-fn add_channel(f: &mut Fx, name: &str) -> String {
+pub(super) fn add_channel(f: &mut Fx, name: &str) -> String {
     let cid = format!("{}-{name}", &f.sid[..8]);
     f.state
         .author_checked(crate::crdt::operations::CrdtPayload::ChannelAdded { channel_id: cid.clone(), name: name.into(), category: None, channel_type: "text".into() })
@@ -89,23 +91,23 @@ fn add_channel(f: &mut Fx, name: &str) -> String {
     cid
 }
 
-fn held_mid(i: usize) -> String {
+pub(super) fn held_mid(i: usize) -> String {
     format!("held{i:028x}")
 }
 
-fn mid(i: usize) -> String {
+pub(super) fn mid(i: usize) -> String {
     format!("{:032x}", 0x7500_0000_u64 + i as u64)
 }
 
 /// A row we hold, as the one insert stores it.
-fn plant(s: &MessageStore, sid: &str, cid: &str, ts: i64, mid: &str) {
+pub(super) fn plant(s: &MessageStore, sid: &str, cid: &str, ts: i64, mid: &str) {
     let item = signed(&keys(1).0, sid, cid, mid, ts, "held");
     s.insert_channel_message(sid, cid, &item.s, &item.t, false, ts, item.sig.as_deref(), item.pk.as_deref(), Some(mid), None, None, item.order_us, None, crate::storage::messages::RowV4::NONE)
         .unwrap();
 }
 
 #[allow(clippy::too_many_arguments)]
-fn signed_with(k: &NativeKeypair, sid: &str, cid: &str, mid: &str, ts: i64, text: &str, lp: Option<&LinkPreviewRef>, file_id: Option<&str>) -> SyncMessageItem {
+pub(super) fn signed_with(k: &NativeKeypair, sid: &str, cid: &str, mid: &str, ts: i64, text: &str, lp: Option<&LinkPreviewRef>, file_id: Option<&str>) -> SyncMessageItem {
     let digest = lp.map(crate::node::crypto_handler::link_preview_digest);
     let extras = crate::node::crypto_handler::SignedExtras {
         mid: Some(mid), reply_to: None, file_id, order_us: Some(ts * 1000), lp_digest: digest.as_deref(), album: None, blob_pin: None, ext: None,
@@ -121,28 +123,28 @@ fn signed_with(k: &NativeKeypair, sid: &str, cid: &str, mid: &str, ts: i64, text
     item
 }
 
-fn signed(k: &NativeKeypair, sid: &str, cid: &str, mid: &str, ts: i64, text: &str) -> SyncMessageItem {
+pub(super) fn signed(k: &NativeKeypair, sid: &str, cid: &str, mid: &str, ts: i64, text: &str) -> SyncMessageItem {
     signed_with(k, sid, cid, mid, ts, text, None, None)
 }
 
 /// Rows `from..from + n` by keys(2), below the mark, newest first (a descending page).
-fn desc_rows(f: &Fx, from: usize, n: usize) -> Vec<SyncMessageItem> {
+pub(super) fn desc_rows(f: &Fx, from: usize, n: usize) -> Vec<SyncMessageItem> {
     (from..from + n).rev().map(|i| signed(&keys(2).0, &f.sid, &f.cid, &mid(i), f.base + i as i64 * 10, "old words")).collect()
 }
 
-fn asc_rows(f: &Fx, from: usize, n: usize) -> Vec<SyncMessageItem> {
+pub(super) fn asc_rows(f: &Fx, from: usize, n: usize) -> Vec<SyncMessageItem> {
     (from..from + n).map(|i| signed(&keys(2).0, &f.sid, &f.cid, &mid(i), f.base + i as i64 * 10, "old words")).collect()
 }
 
-fn cursor_of(f: &Fx, i: usize) -> (i64, String) {
+pub(super) fn cursor_of(f: &Fx, i: usize) -> (i64, String) {
     (f.base + i as i64 * 10, mid(i))
 }
 
-fn cmd(f: &Fx, request: u32, dir: PeekDir, from: Option<(i64, String)>) -> Command {
-    Command { sid: f.sid.clone(), cid: f.cid.clone(), request, dir, from }
+pub(super) fn cmd(f: &Fx, request: u32, dir: PeekDir, from: Option<(i64, String)>) -> Command {
+    Command { sid: f.sid.clone(), cid: f.cid.clone(), request, dir, from, page: 0 }
 }
 
-fn start_fn(f: &mut Fx, request: u32, dir: PeekDir, from: Option<(i64, String)>, now: Instant) -> Out {
+pub(super) fn start_fn(f: &mut Fx, request: u32, dir: PeekDir, from: Option<(i64, String)>, now: Instant) -> Out {
     let c = cmd(f, request, dir, from);
     let state = f.state.clone();
     let peers = f.peers.clone();
@@ -151,7 +153,7 @@ fn start_fn(f: &mut Fx, request: u32, dir: PeekDir, from: Option<(i64, String)>,
     history_peek::start(&mut f.asks, &f.s, Some(&state), &room, false, c, now)
 }
 
-fn asked(out: &Out) -> (String, u64, HavenMessage) {
+pub(super) fn asked(out: &Out) -> (String, u64, HavenMessage) {
     match out {
         Out::Ask { device, msg } => {
             let HavenMessage::ChannelSyncRequest { ask, .. } = &**msg else { panic!("a channel sync ask") };
@@ -161,36 +163,36 @@ fn asked(out: &Out) -> (String, u64, HavenMessage) {
     }
 }
 
-fn peek_of(e: &NetworkEvent) -> &PeekPage {
+pub(super) fn peek_of(e: &NetworkEvent) -> &PeekPage {
     match e {
-        NetworkEvent::ChannelOlderPage(p) => p,
+        NetworkEvent::ChannelOlderPage(p) | NetworkEvent::ChannelPinnedPage(p) => p,
         _ => panic!("not a peek page"),
     }
 }
 
-fn told(out: &Out) -> PeekEnd {
+pub(super) fn told(out: &Out) -> PeekEnd {
     match out {
         Out::Emit(e) => peek_of(e).end,
         Out::Ask { device, .. } => panic!("an ask went to {device}"),
     }
 }
 
-fn page(messages: Vec<SyncMessageItem>, newest_first: bool, has_more: Option<bool>, held_from: Option<i64>, ask: u64) -> IncomingPage {
+pub(super) fn page(messages: Vec<SyncMessageItem>, newest_first: bool, has_more: Option<bool>, held_from: Option<i64>, ask: u64) -> IncomingPage {
     IncomingPage { messages, total: 0, has_more, held_from, ask: Some(ask), gap_seen: None, changes_seen: None, newest_first }
 }
 
-fn land_fn(f: &mut Fx, from: &str, p: IncomingPage) -> Option<PageLanded> {
+pub(super) fn land_fn(f: &mut Fx, from: &str, p: IncomingPage) -> Option<PageLanded> {
     let (sid, cid) = (f.sid.clone(), f.cid.clone());
     sync_handler::receive_channel_page(&f.s, &mut f.asks, Some(&f.state), &sid, &cid, from, &us(), p, false)
 }
 
-fn the_page(landed: &Option<PageLanded>) -> Option<PeekPage> {
+pub(super) fn the_page(landed: &Option<PageLanded>) -> Option<PeekPage> {
     let landed = landed.as_ref()?;
     assert!(landed.events.len() <= 1, "a peek page emitted {} events", landed.events.len());
     landed.events.first().map(|e| peek_of(e).clone())
 }
 
-fn sweep(f: &mut Fx, now: Instant) -> Vec<Out> {
+pub(super) fn sweep(f: &mut Fx, now: Instant) -> Vec<Out> {
     let state = f.state.clone();
     let peers = f.peers.clone();
     let master = us();
@@ -199,7 +201,7 @@ fn sweep(f: &mut Fx, now: Instant) -> Vec<Out> {
 }
 
 /// Every table's row count and a hash of its rows, sqlite_sequence included.
-fn db_fingerprint(s: &MessageStore) -> Vec<(String, usize, String)> {
+pub(super) fn db_fingerprint(s: &MessageStore) -> Vec<(String, usize, String)> {
     use sha2::{Digest, Sha256};
     let conn = s.conn_for_test();
     let tables: Vec<String> = conn

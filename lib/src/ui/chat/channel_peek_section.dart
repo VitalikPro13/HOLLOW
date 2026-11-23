@@ -24,6 +24,10 @@ abstract final class PeekCopy {
   static const file = 'File';
   static const tryAgain = 'Try again';
   static const showOlder = 'Show older messages';
+  static const pinsNobody =
+      'Older pinned messages are on other devices, and none of them is online right now.';
+  static String pinsNotAvailable(int n) =>
+      n == 1 ? "1 pinned message isn't available on this device." : "$n pinned messages aren't available on this device.";
   static String retention(String? span) =>
       span == null ? "This server doesn't keep older messages." : 'This server keeps messages for $span.';
 }
@@ -125,7 +129,7 @@ class PeekStatusLine extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final hollow = HollowTheme.of(context);
     final String? line = switch (status) {
-      PeekStatus.idle || PeekStatus.unavailable || PeekStatus.loading => null,
+      PeekStatus.idle || PeekStatus.unavailable || PeekStatus.loading || PeekStatus.done => null,
       PeekStatus.start => PeekCopy.start,
       PeekStatus.boundCleared => PeekCopy.cleared,
       PeekStatus.boundRetention => PeekCopy.retention(_span(ref

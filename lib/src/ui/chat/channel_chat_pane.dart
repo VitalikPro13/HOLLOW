@@ -1821,7 +1821,11 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     ref.read(chatSearchOpenProvider.notifier).state = false;
     _searchController.clear();
     setState(_search.clear);
-    if (idx != -1) _scrollToMessage(idx);
+    if (idx != -1) {
+      _scrollToMessage(idx);
+    } else if (msg.messageId != null) {
+      _jumpFar(msg.messageId!);
+    }
   }
 
   /// The message list area: permission gate, empty state, list and unread pill.
@@ -1975,12 +1979,28 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     return null;
   }
 
-  void _jumpToMessageId(String messageId) {
+  void _jumpToMessageId(String messageId, {bool far = true}) {
     final messages =
         _displayMessages(ref.read(channelChatProvider)[_stateKey] ?? []);
     final rowId = _albums.anchorIdByItemId[messageId] ?? messageId;
     final index = messages.indexWhere((m) => m.messageId == rowId);
-    if (index != -1) _scrollToMessage(index);
+    if (index != -1) {
+      _scrollToMessage(index);
+    } else if (far) {
+      _jumpFar(messageId);
+    }
+  }
+
+  /// A row this device keeps but the pane does not hold: move the window to it, then
+  /// scroll there once it is drawn.
+  Future<void> _jumpFar(String messageId) async {
+    final moved = await ref
+        .read(channelChatProvider.notifier)
+        .jumpTo(widget.serverId, widget.channelId, messageId);
+    if (!moved || !mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _jumpToMessageId(messageId, far: false);
+    });
   }
 
   /// One chat row. [revIndex] is the reversed builder index.

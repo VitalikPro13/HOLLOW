@@ -53,4 +53,21 @@ class StorageService {
     afterMid: afterMid,
     limit: limit,
   );
+
+  /// This device's visible rows of a channel among [messageIds], oldest-first.
+  Future<List<ffi.StoredChannelMessage>> loadChannelMessagesByIds({
+    required String serverId,
+    required String channelId,
+    required List<String> messageIds,
+  }) => ffi.loadChannelMessagesByIds(
+    serverId: serverId,
+    channelId: channelId,
+    messageIds: messageIds,
+  );
+
+  /// The pinned posts of a channel this device keeps, each as its pinner vouches.
+  Future<List<ffi.StoredChannelMessage>> loadPinnedMessages({
+    required String serverId,
+    required String channelId,
+  }) => ffi.loadPinnedMessages(serverId: serverId, channelId: channelId);
 }

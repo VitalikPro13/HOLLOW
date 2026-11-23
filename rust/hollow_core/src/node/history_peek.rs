@@ -51,6 +51,15 @@ const LIMITED_MAX: usize = 1_024;
 const RETRY_MAX_MS: u32 = 60_000;
 
 type Key = (String, String);
+/// One open peek: a channel's scroll peek and its pins ask are separate lanes.
+type Slot = (String, String, Lane);
+
+/// Which of a channel's two peeks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Lane {
+    Scroll,
+    Pins,
+}
 
 /// Which way a peek reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +68,8 @@ pub(crate) enum PeekDir {
     Older,
     /// After the cursor (scrolling back down into a stretch let go of).
     Newer,
+    /// The channel's pinned posts this device lacks, asked by id (T5b).
+    Pinned,
 }
 
 /// What bounds a peek from below.
@@ -90,6 +101,8 @@ pub(crate) enum PeekEnd {
     Unavailable,
     /// Too many peeks: ask again after `retry_ms`.
     Busy { retry_ms: u32 },
+    /// Pins: every id asked was answered (`missing` names those that were not).
+    Done,
 }
 
 /// One reaction a peeked row shows, under its reactor's master.
@@ -139,6 +152,8 @@ pub(crate) struct PeekPage {
     /// Where the next peek of this direction continues from.
     pub(crate) next: Option<Cursor>,
     pub(crate) end: PeekEnd,
+    /// Pins: the ids asked that no holder answered as its pinner vouches.
+    pub(crate) missing: Vec<String>,
 }
 
 /// A peek command from Dart.
@@ -148,6 +163,8 @@ pub(crate) struct Command {
     pub(crate) request: u32,
     pub(crate) dir: PeekDir,
     pub(crate) from: Option<Cursor>,
+    /// Pins: which 32 of the channel's newest unheld pins (0 = the newest).
+    pub(crate) page: u8,
 }
 
 /// What the swarm needs to pick whom to ask.
@@ -189,12 +206,30 @@ pub(crate) struct Peek {
     short_seen: bool,
     /// Hand on at the next sweep.
     due: bool,
+    /// Pins: the ids still wanted, this ask's ids, the rows found so far, and our master.
+    want: Vec<String>,
+    asked: Vec<String>,
+    found: Vec<(PeekRow, usize)>,
+    found_shown: HashMap<String, Shown>,
+    /// Pins answered as their pinner vouches but not shown (deleted, cleared, retention).
+    unshown: Vec<String>,
+    local_master: String,
+    /// Pins: the device asked may be asked again for the rest without spending a try.
+    again: bool,
 }
 
 impl Peek {
     fn key(&self) -> Key {
         (self.sid.clone(), self.cid.clone())
     }
+
+    fn slot(&self) -> Slot {
+        (self.sid.clone(), self.cid.clone(), lane_of(self.dir))
+    }
+}
+
+fn lane_of(dir: PeekDir) -> Lane {
+    if dir == PeekDir::Pinned { Lane::Pins } else { Lane::Scroll }
 }
 
 /// A token bucket: `per_min` a minute, at most `burst` saved up.
@@ -228,7 +263,7 @@ impl Bucket {
 /// Every peek's state, in RAM only.
 #[derive(Default)]
 pub(crate) struct Peeks {
-    by_key: HashMap<Key, Peek>,
+    by_key: HashMap<Slot, Peek>,
     /// Per channel, devices that vouch only from a point (their held_from).
     short: HashMap<Key, HashMap<String, i64>>,
     /// Per channel, devices that served a short page saying more: asked last.
@@ -239,26 +274,33 @@ pub(crate) struct Peeks {
     recent: HashMap<(String, String, String), (PeekDir, Cursor, Instant)>,
     last_cmd: HashMap<Key, (Instant, Bucket)>,
     all: Option<Bucket>,
+    /// What the live change gates read of the rows Dart shows (T5b).
+    pub(crate) shown: ShownCache,
 }
 
 impl Peeks {
     /// The peek a page from `from` answers: its nonce, server, channel and device, within
     /// [`PEEK_TTL`]. One page per ask: the nonce is spent.
     pub(crate) fn take(&mut self, sid: &str, cid: &str, from: &str, nonce: u64, now: Instant) -> Option<Peek> {
-        let peek = self.by_key.get_mut(&(sid.to_string(), cid.to_string()))?;
-        if peek.nonce != Some(nonce) || peek.device.as_deref() != Some(from) || now.saturating_duration_since(peek.sent_at) >= PEEK_TTL {
-            return None;
+        for lane in [Lane::Scroll, Lane::Pins] {
+            let Some(peek) = self.by_key.get_mut(&(sid.to_string(), cid.to_string(), lane)) else { continue };
+            if peek.nonce != Some(nonce) || peek.device.as_deref() != Some(from) || now.saturating_duration_since(peek.sent_at) >= PEEK_TTL {
+                continue;
+            }
+            peek.nonce = None;
+            return Some(peek.clone());
         }
-        peek.nonce = None;
-        Some(peek.clone())
+        None
     }
 
     /// Whether a peek of this channel waits on `device`, which never echoed a nonce: a
     /// 0.14 app's nonce-less answer to it could pass for a fill's or catch-up's page.
     pub(crate) fn open_unnamed_to(&self, sid: &str, cid: &str, device: &str, now: Instant) -> bool {
         !self.named.contains(device)
-            && self.by_key.get(&(sid.to_string(), cid.to_string())).is_some_and(|p| {
-                p.nonce.is_some() && p.device.as_deref() == Some(device) && now.saturating_duration_since(p.sent_at) < PEEK_TTL
+            && [Lane::Scroll, Lane::Pins].iter().any(|lane| {
+                self.by_key.get(&(sid.to_string(), cid.to_string(), *lane)).is_some_and(|p| {
+                    p.nonce.is_some() && p.device.as_deref() == Some(device) && now.saturating_duration_since(p.sent_at) < PEEK_TTL
+                })
             })
     }
 
@@ -273,9 +315,11 @@ impl Peeks {
     /// The pane closed: forget the channel's peek and what it learned.
     pub(crate) fn close(&mut self, sid: &str, cid: &str) {
         let key = (sid.to_string(), cid.to_string());
-        self.by_key.remove(&key);
+        self.by_key.remove(&(sid.to_string(), cid.to_string(), Lane::Scroll));
+        self.by_key.remove(&(sid.to_string(), cid.to_string(), Lane::Pins));
         self.short.remove(&key);
         self.demoted.remove(&key);
+        self.shown.close(sid, cid);
     }
 
     /// The history window changed: every peek and what it learned goes.
@@ -283,11 +327,17 @@ impl Peeks {
         self.by_key.clear();
         self.short.clear();
         self.demoted.clear();
+        self.shown.clear_rows();
     }
 
     #[cfg(test)]
     pub(crate) fn is_open(&self, sid: &str, cid: &str) -> bool {
-        self.by_key.contains_key(&(sid.to_string(), cid.to_string()))
+        self.by_key.contains_key(&(sid.to_string(), cid.to_string(), Lane::Scroll))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pins_open(&self, sid: &str, cid: &str) -> bool {
+        self.by_key.contains_key(&(sid.to_string(), cid.to_string(), Lane::Pins))
     }
 
     #[cfg(test)]
@@ -354,8 +404,22 @@ impl Peeks {
     }
 }
 
+/// A scroll peek's page rides `ChannelOlderPage`, a pins ask's `ChannelPinnedPage`.
+fn event_of(p: PeekPage) -> NetworkEvent {
+    if p.dir == PeekDir::Pinned {
+        NetworkEvent::ChannelPinnedPage(Box::new(p))
+    } else {
+        NetworkEvent::ChannelOlderPage(Box::new(p))
+    }
+}
+
 fn page(peek: &Peek, rows: Vec<PeekRow>, next: Option<Cursor>, end: PeekEnd) -> NetworkEvent {
-    NetworkEvent::ChannelOlderPage(Box::new(PeekPage {
+    let missing = if peek.dir == PeekDir::Pinned && end != PeekEnd::More {
+        peek.want.iter().chain(&peek.unshown).cloned().collect()
+    } else {
+        Vec::new()
+    };
+    event_of(PeekPage {
         server_id: peek.sid.clone(),
         channel_id: peek.cid.clone(),
         request: peek.request,
@@ -363,11 +427,17 @@ fn page(peek: &Peek, rows: Vec<PeekRow>, next: Option<Cursor>, end: PeekEnd) -> 
         rows,
         next,
         end,
-    }))
+        missing,
+    })
 }
 
 fn verdict(cmd: &Command, end: PeekEnd) -> Out {
-    Out::Emit(Box::new(NetworkEvent::ChannelOlderPage(Box::new(PeekPage {
+    Out::Emit(Box::new(told(cmd, end)))
+}
+
+/// A command's one verdict, nothing asked.
+pub(crate) fn told(cmd: &Command, end: PeekEnd) -> NetworkEvent {
+    event_of(PeekPage {
         server_id: cmd.sid.clone(),
         channel_id: cmd.cid.clone(),
         request: cmd.request,
@@ -375,7 +445,8 @@ fn verdict(cmd: &Command, end: PeekEnd) -> Out {
         rows: Vec::new(),
         next: None,
         end,
-    }))))
+        missing: Vec::new(),
+    })
 }
 
 /// The Older ask: newest first, strictly below `below`, down to `since` (the retention
@@ -397,7 +468,7 @@ pub(crate) fn older_request(sid: &str, cid: &str, below: &Cursor, since: i64, no
         ask: Some(nonce),
         gap_after: None,
         changes: None,
-        changes_after: None,
+        changes_after: None, mids: None,
     }
 }
 
@@ -421,7 +492,31 @@ pub(crate) fn newer_request(sid: &str, cid: &str, after: &Cursor, nonce: u64) ->
         ask: Some(nonce),
         gap_after: None,
         changes: None,
+        changes_after: None, mids: None,
+    }
+}
+
+/// The pins ask: these ids of the channel and nothing else; `since` = i64::MAX so an
+/// older responder, which reads no `mids`, serves nothing.
+pub(crate) fn pinned_request(sid: &str, cid: &str, mids: &[String], nonce: u64) -> HavenMessage {
+    HavenMessage::ChannelSyncRequest {
+        server_id: sid.to_string(),
+        channel_id: cid.to_string(),
+        since_timestamp: i64::MAX,
+        sender_timestamps: HashMap::new(),
+        gap: None,
+        partial_ok: true,
+        until: None,
+        newest_first: false,
+        limit: None,
+        from_row: None,
+        until_mid: None,
+        after_mid: None,
+        ask: Some(nonce),
+        gap_after: None,
+        changes: None,
         changes_after: None,
+        mids: Some(mids.to_vec()),
     }
 }
 
@@ -429,7 +524,18 @@ fn request_for(peek: &Peek, nonce: u64) -> HavenMessage {
     match peek.dir {
         PeekDir::Older => older_request(&peek.sid, &peek.cid, &peek.cursor, peek.since, nonce),
         PeekDir::Newer => newer_request(&peek.sid, &peek.cid, &peek.cursor, nonce),
+        PeekDir::Pinned => pinned_request(&peek.sid, &peek.cid, &peek.asked, nonce),
     }
+}
+
+/// A pins ask's "cursor": its asked set, so the same-device gap tells two asks apart.
+fn asked_cursor(ids: &[String]) -> Cursor {
+    use std::hash::{Hash, Hasher};
+    let mut sorted: Vec<&String> = ids.iter().collect();
+    sorted.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sorted.hash(&mut h);
+    (i64::MIN, format!("{:016x}", h.finish()))
 }
 
 /// Devices that may be asked for `peek`, in order: our own siblings first (another
@@ -454,13 +560,15 @@ fn candidates(asks: &ChannelAsks, state: &ServerState, room: &Room, peek: &Peek,
     let holders = super::channel_asks::holders(room.ws_room_peers, state, room.local_master, &peek.cid);
     let mut order = siblings;
     order.extend(asks.holder_order(&peek.sid, &peek.cid, &holders));
-    let demoted = asks.peeks.demoted.get(&key);
+    let pins = peek.dir == PeekDir::Pinned;
+    // A holder's held-from or a short scroll page says nothing of the posts a pins ask names.
+    let demoted = asks.peeks.demoted.get(&key).filter(|_| !pins);
     if let Some(demoted) = demoted {
         let (last, first): (Vec<String>, Vec<String>) = order.into_iter().partition(|d| demoted.contains(d));
         order = first;
         order.extend(last);
     }
-    let short = asks.peeks.short.get(&key);
+    let short = asks.peeks.short.get(&key).filter(|_| !pins);
     let mut skipped_short = false;
     let picked = order
         .into_iter()
@@ -475,7 +583,7 @@ fn candidates(asks: &ChannelAsks, state: &ServerState, room: &Room, peek: &Peek,
                 .get(&(peek.sid.clone(), peek.cid.clone(), d.clone()))
                 .is_some_and(|(dir, cursor, at)| *dir == peek.dir && *cursor == peek.cursor && now.saturating_duration_since(*at) < PEEK_SAME_DEVICE_GAP);
             !asks.is_legacy(d)
-                && !peek.tried.contains(d)
+                && (!peek.tried.contains(d) || (peek.again && peek.device.as_deref() == Some(d.as_str())))
                 && !recent
                 && (asks.peeks.named.contains(d) || !asks.has_open_ask(&peek.sid, &peek.cid, d, now))
         })
@@ -484,29 +592,115 @@ fn candidates(asks: &ChannelAsks, state: &ServerState, room: &Room, peek: &Peek,
 }
 
 /// Ask the next device for the peek of `key`, or end it with its one verdict.
-fn ask_next(asks: &mut ChannelAsks, state: &ServerState, room: &Room, key: &Key, now: Instant) -> Option<Out> {
-    let peek = asks.peeks.by_key.get(key)?.clone();
+fn ask_next(asks: &mut ChannelAsks, state: &ServerState, room: &Room, key: &Slot, now: Instant) -> Vec<Out> {
+    if let Some(p) = asks.peeks.by_key.get_mut(key).filter(|p| p.dir == PeekDir::Pinned) {
+        p.asked = p.want.iter().take(super::sync_handler::PINNED_ASK_MAX).cloned().collect();
+        p.cursor = asked_cursor(&p.asked);
+    }
+    let Some(peek) = asks.peeks.by_key.get(key).cloned() else { return Vec::new() };
     let deadline = peek.started_at + PEEK_SILENCE * PEEK_TRIES as u32;
     let (picked, skipped_short) = candidates(asks, state, room, &peek, now);
-    let next = picked.into_iter().next().filter(|_| peek.tried.len() < PEEK_TRIES && now < deadline);
+    // The device a cut by-id page said more of goes first, without spending a try.
+    let again = peek.again.then(|| peek.device.clone()).flatten().filter(|d| picked.contains(d));
+    let next = again.or_else(|| picked.into_iter().find(|d| !peek.tried.contains(d)).filter(|_| peek.tried.len() < PEEK_TRIES && now < deadline));
     let Some(device) = next else {
-        let peek = asks.peeks.by_key.remove(key)?;
+        let Some(peek) = asks.peeks.by_key.remove(key) else { return Vec::new() };
+        if peek.dir == PeekDir::Pinned {
+            // Someone answered without the rest: not kept by those online; else nobody.
+            let end = if peek.short_seen { PeekEnd::NotKept } else { PeekEnd::Nobody };
+            return pins_events(asks, peek, end).into_iter().map(|e| Out::Emit(Box::new(e))).collect();
+        }
         let end = if peek.short_seen || skipped_short { PeekEnd::NotKept } else { PeekEnd::Nobody };
-        return Some(Out::Emit(Box::new(page(&peek, Vec::new(), None, end))));
+        return vec![Out::Emit(Box::new(page(&peek, Vec::new(), None, end)))];
     };
     let nonce = asks.next_nonce();
     if asks.peeks.recent.len() >= 256 {
         asks.peeks.recent.retain(|_, (_, _, at)| now.saturating_duration_since(*at) < PEEK_SAME_DEVICE_GAP);
     }
     asks.peeks.recent.insert((peek.sid.clone(), peek.cid.clone(), device.clone()), (peek.dir, peek.cursor.clone(), now));
-    let peek = asks.peeks.by_key.get_mut(key)?;
+    let Some(peek) = asks.peeks.by_key.get_mut(key) else { return Vec::new() };
+    let spent = !(peek.again && peek.device.as_deref() == Some(device.as_str()));
+    peek.again = false;
     peek.device = Some(device.clone());
     peek.nonce = Some(nonce);
     peek.sent_at = now;
-    peek.tried.push(device.clone());
+    if spent {
+        peek.tried.push(device.clone());
+    }
     peek.short_seen |= skipped_short;
     peek.due = false;
-    Some(Out::Ask { device, msg: Box::new(request_for(peek, nonce)) })
+    vec![Out::Ask { device, msg: Box::new(request_for(peek, nonce)) }]
+}
+
+/// Whether a served row answers the pin of `mid`: its author pinned it, or it came from
+/// a device of the pinner or of our own (the pinner vouches for what it pinned, F1).
+/// Any other member's row under a pinned id is not the pinned post. A pin whose pinner
+/// the fold no longer knows (its ops pruned before HOL-SEC-258) takes a row only from
+/// our own devices.
+pub(crate) fn pin_vouched(state: Option<&ServerState>, cid: &str, mid: &str, author: &str, served_by: &str, local_master: &str) -> bool {
+    let Some(state) = state.filter(|s| s.get_pinned_messages(cid).iter().any(|m| m == mid)) else { return false };
+    let ours = super::resolver::same_identity(served_by, local_master);
+    match state.pin_author(cid, mid) {
+        Some(pinner) => ours || super::resolver::same_identity(author, &pinner) || super::resolver::same_identity(served_by, &pinner),
+        None => ours,
+    }
+}
+
+/// Whether a row this device KEEPS under a pinned id is the pinned post: its author
+/// pinned it, or it is dated no later than the pin (a post exists before it is pinned;
+/// another member's row squatting the id once the pin was seen is dated after it), or
+/// the fold no longer knows the pinner.
+pub(crate) fn stored_pin_vouched(state: &ServerState, cid: &str, mid: &str, author: &str, row_ts: i64) -> bool {
+    if !state.get_pinned_messages(cid).iter().any(|m| m == mid) {
+        return false;
+    }
+    // A pin whose pinner the fold no longer knows: the row this device keeps stands.
+    let Some(pinner) = state.pin_author(cid, mid) else { return true };
+    if super::resolver::same_identity(author, &pinner) {
+        return true;
+    }
+    let pinned_at = state.stamps.pins.get(cid).and_then(|m| m.get(mid)).map(|h| i64::try_from(h.physical_ms).unwrap_or(i64::MAX));
+    pinned_at.is_some_and(|at| row_ts <= at.saturating_add(super::crypto_handler::MAX_FUTURE_SKEW_MS))
+}
+
+/// The pins ask's events: the rows found, cut to the event budget and sent in as many
+/// events as they need (all but the last `More`), the last naming what is missing.
+fn pins_events(asks: &mut ChannelAsks, mut peek: Peek, end: PeekEnd) -> Vec<NetworkEvent> {
+    let mut rows = std::mem::take(&mut peek.found);
+    rows.sort_by(|a, b| (a.0.timestamp, &a.0.message_id).cmp(&(b.0.timestamp, &b.0.message_id)));
+    rows.retain(|(_, size)| *size <= PEEK_EVENT_BYTES);
+    let mut events = Vec::new();
+    let mut chunk: Vec<(PeekRow, usize)> = Vec::new();
+    let mut used = 0usize;
+    let mut chunks = Vec::new();
+    for (row, size) in rows {
+        if used + size > PEEK_EVENT_BYTES && !chunk.is_empty() {
+            chunks.push(std::mem::take(&mut chunk));
+            used = 0;
+        }
+        used += size;
+        chunk.push((row, size));
+    }
+    chunks.push(chunk);
+    let n = chunks.len();
+    for (i, mut chunk) in chunks.into_iter().enumerate() {
+        keep_thumbs(PeekDir::Newer, &mut chunk);
+        let rows: Vec<PeekRow> = chunk.into_iter().map(|(row, _)| shown_in_event(asks, &mut peek.found_shown, row)).collect();
+        events.push(page(&peek, rows, None, if i + 1 == n { end } else { PeekEnd::More }));
+    }
+    events
+}
+
+/// Keep the gates' copy of a row Dart is handed; a copy already held with a later
+/// verified edit is the version both show (F10).
+fn shown_in_event(asks: &mut ChannelAsks, shown: &mut HashMap<String, Shown>, mut row: PeekRow) -> PeekRow {
+    if let Some(copy) = shown.remove(&row.message_id)
+        && let Some(newer) = asks.peeks.shown.land(&row.message_id, copy)
+    {
+        row.text = newer.extras.text.clone().unwrap_or_default();
+        row.edited_at = newer.edited_at;
+    }
+    row
 }
 
 /// Start a peek command: one ask out, or its one verdict (nothing sent).
@@ -553,9 +747,22 @@ pub(crate) fn start(
             }
             (n, u16::try_from(super::sync_handler::CHANNEL_PAGE_ROWS).unwrap_or(u16::MAX))
         }
+        PeekDir::Pinned => ((i64::MIN, String::new()), u16::try_from(super::sync_handler::PINNED_ASK_MAX).unwrap_or(u16::MAX)),
     };
     let key = (cmd.sid.clone(), cmd.cid.clone());
-    let others = asks.peeks.by_key.keys().filter(|k| **k != key).count();
+    let slot = (cmd.sid.clone(), cmd.cid.clone(), lane_of(cmd.dir));
+    let mut want = Vec::new();
+    if cmd.dir == PeekDir::Pinned {
+        // A second pins command waits for the first (never replaces its ask).
+        if asks.peeks.by_key.contains_key(&slot) {
+            return verdict(&cmd, PeekEnd::Busy { retry_ms: 1_000 });
+        }
+        want = pins_wanted(store, state, &asks.peeks.shown.gone, &cmd.sid, &cmd.cid, cmd.page);
+        if want.is_empty() {
+            return verdict(&cmd, PeekEnd::Done);
+        }
+    }
+    let others = asks.peeks.by_key.keys().filter(|k| **k != slot).count();
     if others >= PEEKS_IN_ALL {
         return verdict(&cmd, PeekEnd::Busy { retry_ms: 1_000 });
     }
@@ -563,12 +770,12 @@ pub(crate) fn start(
         return verdict(&cmd, PeekEnd::Busy { retry_ms });
     }
     // A re-send of the same ask keeps its hand-on chain, so it never restarts the clock.
-    let (tried, started_at, short_seen) = match asks.peeks.by_key.remove(&key) {
+    let (tried, started_at, short_seen) = match asks.peeks.by_key.remove(&slot) {
         Some(old) if old.dir == cmd.dir && old.cursor == cursor => (old.tried, old.started_at, old.short_seen),
         _ => (Vec::new(), now, false),
     };
     asks.peeks.by_key.insert(
-        key.clone(),
+        slot.clone(),
         Peek {
             sid: cmd.sid.clone(),
             cid: cmd.cid.clone(),
@@ -587,15 +794,42 @@ pub(crate) fn start(
             limit,
             short_seen,
             due: false,
+            want,
+            asked: Vec::new(),
+            found: Vec::new(),
+            found_shown: HashMap::new(),
+            unshown: Vec::new(),
+            local_master: room.local_master.to_string(),
+            again: false,
         },
     );
-    ask_next(asks, state, room, &key, now).unwrap_or_else(|| verdict(&cmd, PeekEnd::Nobody))
+    ask_next(asks, state, room, &slot, now).into_iter().next().unwrap_or_else(|| verdict(&cmd, PeekEnd::Nobody))
+}
+
+/// The pinned ids a pins command asks: page `page` of the channel's pins, newest pin
+/// first, that this device holds no row of and saw no live delete of, 32 a page. From
+/// the pin set and the store alone: never what Dart shows (which would say how far its
+/// user read), never the clear (§65).
+pub(crate) fn pins_wanted(store: &crate::storage::MessageStore, state: &ServerState, gone: &Gone, sid: &str, cid: &str, page: u8) -> Vec<String> {
+    state
+        .get_pinned_messages(cid)
+        .into_iter()
+        .rev()
+        .filter(|m| crate::storage::messages::is_row_message_id(Some(m.as_str())) && !store.channel_message_exists(m) && !gone.has(sid, cid, m))
+        .skip(usize::from(page) * super::sync_handler::PINNED_ASK_MAX)
+        .take(super::sync_handler::PINNED_ASK_MAX)
+        .collect()
 }
 
 /// Move silent, gone or old-app peeks on and end those past their deadline, each with
 /// exactly one event.
 pub(crate) fn sweep<'s>(asks: &mut ChannelAsks, state_of: &dyn Fn(&str) -> Option<&'s ServerState>, room: &Room, now: Instant) -> Vec<Out> {
-    let keys: Vec<Key> = asks.peeks.by_key.keys().cloned().collect();
+    for sid in asks.peeks.shown.gone.servers() {
+        if !state_of(&sid).is_some_and(|s| s.is_member(room.local_master)) {
+            asks.peeks.shown.gone.forget_server(&sid);
+        }
+    }
+    let keys: Vec<Slot> = asks.peeks.by_key.keys().cloned().collect();
     let mut out = Vec::new();
     for key in keys {
         let Some(peek) = asks.peeks.by_key.get(&key).cloned() else { continue };
@@ -622,6 +856,7 @@ fn served_end(dir: PeekDir, items: &[SyncMessageItem], limit: u16) -> (Option<Cu
     let next = match dir {
         PeekDir::Older => super::sync_handler::desc_page_next(items),
         PeekDir::Newer => super::sync_handler::asc_page_end(items, true),
+        PeekDir::Pinned => None,
     };
     let bytes: usize = items.iter().map(|m| super::sync_handler::json_len(m) + 1).sum();
     (next, items.len() >= usize::from(limit) || bytes >= super::sync_handler::SYNC_PAGE_WIRE_BYTES / 2)
@@ -642,6 +877,11 @@ fn fits(peek: &Peek, page: &IncomingPage) -> bool {
                 && n <= super::sync_handler::CHANNEL_PAGE_ROWS
                 && page.messages.iter().all(|m| keyed(m).is_some_and(|k| k > peek.cursor))
         }
+        PeekDir::Pinned => {
+            !page.newest_first
+                && n <= peek.asked.len()
+                && page.messages.iter().all(|m| m.mid.as_ref().is_some_and(|mid| peek.asked.contains(mid)))
+        }
     }
 }
 
@@ -655,9 +895,10 @@ pub(crate) fn land(
     mut page: IncomingPage,
 ) -> PageLanded {
     let key = peek.key();
+    let slot = peek.slot();
     let device = peek.device.clone().unwrap_or_default();
     let hand_on = |asks: &mut ChannelAsks| {
-        if let Some(p) = asks.peeks.by_key.get_mut(&key) {
+        if let Some(p) = asks.peeks.by_key.get_mut(&slot) {
             p.due = true;
         }
         PageLanded::default()
@@ -666,13 +907,16 @@ pub(crate) fn land(
         hollow_log!("[HOLLOW-SECURITY] Dropped a peek page of {} from {device}: it reaches outside what we asked", peek.cid);
         return hand_on(asks);
     }
+    if peek.dir == PeekDir::Pinned {
+        return land_pins(store, state, asks, peek, page);
+    }
     let held_from = page.held_from;
     if peek.dir == PeekDir::Newer
         && let Some(h) = held_from.filter(|h| *h > peek.cursor.0)
     {
         // It vouches only from above the cursor: its rows are not contiguous with ours.
         asks.peeks.note_short(&key, &device, h);
-        if let Some(p) = asks.peeks.by_key.get_mut(&key) {
+        if let Some(p) = asks.peeks.by_key.get_mut(&slot) {
             p.short_seen = true;
         }
         return hand_on(asks);
@@ -687,7 +931,7 @@ pub(crate) fn land(
     if served == 0 && (has_more || (peek.dir == PeekDir::Older && held_from.is_some())) {
         if let Some(h) = held_from {
             asks.peeks.note_short(&key, &device, h);
-            if let Some(p) = asks.peeks.by_key.get_mut(&key) {
+            if let Some(p) = asks.peeks.by_key.get_mut(&slot) {
                 p.short_seen = true;
             }
         }
@@ -703,10 +947,13 @@ pub(crate) fn land(
         && (page.messages.iter().any(|m| m.ts < peek.lower) || next.as_ref().is_some_and(|n| n.0 < peek.lower));
     let reached_x = peek.dir == PeekDir::Newer
         && page.messages.iter().any(|m| m.mid.as_ref().is_some_and(|mid| (m.ts, mid.clone()) >= x));
-    let mut rows = judge(store, state, &peek, &mut page.messages, &x, now_ms);
+    let (mut rows, mut shown, _) = judge(store, state, &peek, &mut page.messages, &x, &asks.peeks.shown.gone, now_ms);
     let (cut, kept_end) = cut_to_budget(peek.dir, &mut rows);
     keep_thumbs(peek.dir, &mut rows);
-    let rows: Vec<PeekRow> = rows.into_iter().map(|(row, _)| row).collect();
+    let rows: Vec<PeekRow> = rows
+        .into_iter()
+        .map(|(row, _)| shown_in_event(asks, &mut shown, row))
+        .collect();
     let (next, end) = if cut {
         (kept_end, PeekEnd::More)
     } else {
@@ -728,6 +975,8 @@ pub(crate) fn land(
                     (None, PeekEnd::Bound(peek.bound))
                 }
             }
+            // Pins land in `land_pins`, never here.
+            PeekDir::Pinned => (None, PeekEnd::Done),
             PeekDir::Newer => {
                 if reached_x || !has_more {
                     (None, PeekEnd::Joined)
@@ -740,32 +989,89 @@ pub(crate) fn land(
             }
         }
     };
-    asks.peeks.by_key.remove(&key);
+    asks.peeks.by_key.remove(&slot);
     PageLanded { events: vec![page_event(&peek, rows, next, end)], ..PageLanded::default() }
+}
+
+/// Land a page answering a pins ask: judged as every peek page; a row counts only as its
+/// pinner vouches (F1). An id leaves `want` once a vouched row with a valid signature
+/// came (shown, or judged out after it: deleted, cleared, outside retention), whatever
+/// this device cleared, so who is asked next never shows the clear. A page its holder
+/// cut asks that holder again for the rest, without spending a try.
+fn land_pins(
+    store: &crate::storage::MessageStore,
+    state: Option<&ServerState>,
+    asks: &mut ChannelAsks,
+    peek: Peek,
+    mut page: IncomingPage,
+) -> PageLanded {
+    let slot = peek.slot();
+    let device = peek.device.clone().unwrap_or_default();
+    let cap = super::sync_handler::cap_page_changes(&mut page.messages, false);
+    let authors: HashMap<String, String> = page.messages.iter().filter_map(|m| Some((m.mid.clone()?, m.s.clone()))).collect();
+    let now_ms = super::types::now_ms();
+    let mark = store.window_mark(&peek.sid, &peek.cid).unwrap_or(i64::MAX);
+    let x = store.channel_oldest_row(&peek.sid, &peek.cid, mark).unwrap_or_else(|| peek.x.clone());
+    let (rows, mut shown, valid) = judge(store, state, &peek, &mut page.messages, &x, &asks.peeks.shown.gone, now_ms);
+    let vouched = |mid: &str| authors.get(mid).is_some_and(|a| pin_vouched(state, &peek.cid, mid, a, &device, &peek.local_master));
+    let answered: HashSet<String> = valid.into_iter().filter(|m| vouched(m)).collect();
+    let Some(p) = asks.peeks.by_key.get_mut(&slot) else { return PageLanded::default() };
+    p.short_seen = true;
+    for (row, size) in rows {
+        if answered.contains(&row.message_id) && !p.found.iter().any(|(r, _)| r.message_id == row.message_id) {
+            if let Some(copy) = shown.remove(&row.message_id) {
+                p.found_shown.insert(row.message_id.clone(), copy);
+            }
+            p.found.push((row, size));
+        }
+    }
+    for m in &answered {
+        if !p.found.iter().any(|(r, _)| &r.message_id == m) && !p.unshown.contains(m) {
+            p.unshown.push(m.clone());
+        }
+    }
+    let before = p.want.len();
+    p.want.retain(|m| !answered.contains(m));
+    if p.want.is_empty() {
+        let Some(peek) = asks.peeks.by_key.remove(&slot) else { return PageLanded::default() };
+        return PageLanded { events: pins_events(asks, peek, PeekEnd::Done), ..PageLanded::default() };
+    }
+    // Cut by its budgets and still serving: the same holder has the rest.
+    p.again = (page.has_more == Some(true) || cap.cut) && p.want.len() < before;
+    p.due = true;
+    PageLanded::default()
 }
 
 fn page_event(peek: &Peek, rows: Vec<PeekRow>, next: Option<Cursor>, end: PeekEnd) -> NetworkEvent {
     page(peek, rows, next, end)
 }
 
+/// What `judge` keeps: rows oldest first with their sizes, the gates' copy of each, and
+/// the ids served with a valid signature.
+type Judged = (Vec<(PeekRow, usize)>, HashMap<String, Shown>, HashSet<String>);
+
 /// Every gate a synced item passes, read only, in order (`land` has already capped the
 /// page's changes, HOL-SEC-255): the author, device and post gates, then per item its id, its
-/// signature, deletion, what this device cleared or its server no longer keeps, rows we
+/// signature, deletion (or a live delete seen this session), what this device cleared or
+/// its server no longer keeps, rows we
 /// hold, change stamps, the card's bounds, the file's own id and each reaction.
-/// Returns rows oldest first with their sizes.
+/// Returns rows oldest first with their sizes, and what the live change gates read of each.
 fn judge(
     store: &crate::storage::MessageStore,
     state: Option<&ServerState>,
     peek: &Peek,
     items: &mut Vec<SyncMessageItem>,
     x: &Cursor,
+    gone: &Gone,
     now_ms: i64,
-) -> Vec<(PeekRow, usize)> {
+) -> Judged {
     use crate::storage::messages::StampLimit;
     super::crypto_handler::backfill_filter(state, &peek.cid, items);
     let limit = StampLimit::stored(now_ms);
     let mut pk_cache = super::crypto_handler::PkCache::new();
     let mut rows = Vec::new();
+    let mut shown = HashMap::new();
+    let mut valid = HashSet::new();
     let mut seen = HashSet::new();
     for item in items.iter() {
         if !crate::storage::messages::is_row_message_id(item.mid.as_deref()) {
@@ -780,7 +1086,8 @@ fn judge(
             hollow_log!("[HOLLOW-SECURITY] Dropped a peeked row {mid} in {}: its signature does not verify", peek.cid);
             continue;
         }
-        if item.hidden_at.is_some() {
+        valid.insert(mid.clone());
+        if item.hidden_at.is_some() || gone.has(&peek.sid, &peek.cid, &mid) {
             continue;
         }
         if store.peek_refuses(&peek.sid, &peek.cid, item.ts, &mid, now_ms) {
@@ -812,6 +1119,7 @@ fn judge(
         });
         let reactions = fold_reactions(&mid, item, limit);
         let size = super::sync_handler::json_len(item);
+        shown.insert(mid.clone(), Shown::of_item(&peek.sid, &peek.cid, item));
         rows.push((
             PeekRow {
                 sender_id: super::resolver::resolve(&item.s),
@@ -830,7 +1138,7 @@ fn judge(
         ));
     }
     rows.sort_by(|a, b| (a.0.timestamp, &a.0.message_id).cmp(&(b.0.timestamp, &b.0.message_id)));
-    rows
+    (rows, shown, valid)
 }
 
 /// What `add_reaction` / `remove_reaction` would keep for this item on a fresh row:
@@ -917,8 +1225,401 @@ fn keep_thumbs(dir: PeekDir, rows: &mut [(PeekRow, usize)]) {
     };
     match dir {
         PeekDir::Older => rows.iter_mut().rev().for_each(|(r, _)| strip(r)),
-        PeekDir::Newer => rows.iter_mut().for_each(|(r, _)| strip(r)),
+        PeekDir::Newer | PeekDir::Pinned => rows.iter_mut().for_each(|(r, _)| strip(r)),
     }
+}
+
+// ── T5b: what the deletion and edit gates read of the rows Dart shows ──────────
+
+/// Rows a channel's copy keeps: Dart's scroll cache and its pins.
+pub(crate) const SHOWN_ROWS_PER_CHANNEL: usize = 2_000 + PINS_PER_CHANNEL;
+pub(crate) const SHOWN_ROWS_IN_ALL: usize = 5_000 + PINS_IN_ALL;
+/// The text's cost in Dart's unit (`ChannelPeekNotifier.bytesOf`: UTF-16 units x 2 + 64),
+/// under Dart's caps plus its pins' (a copy never evicts before Dart does on text).
+pub(crate) const SHOWN_BYTES_PER_CHANNEL: usize = 16 * 1024 * 1024 + PIN_BYTES_PER_CHANNEL;
+pub(crate) const SHOWN_BYTES_IN_ALL: usize = 40 * 1024 * 1024 + PIN_BYTES_IN_ALL;
+/// What Dart does not count (the signed fields besides the text), bounded on its own.
+pub(crate) const SHOWN_FIELDS_PER_CHANNEL: usize = 8 * 1024 * 1024;
+pub(crate) const SHOWN_FIELDS_IN_ALL: usize = 16 * 1024 * 1024;
+/// Dart's pins cache.
+pub(crate) const PINS_PER_CHANNEL: usize = 64;
+pub(crate) const PINS_IN_ALL: usize = 256;
+pub(crate) const PIN_BYTES_PER_CHANNEL: usize = 4 * 1024 * 1024;
+pub(crate) const PIN_BYTES_IN_ALL: usize = 16 * 1024 * 1024;
+/// Rows a verified live delete removed, remembered for the session.
+pub(crate) const GONE_IN_ALL: usize = 1_024;
+
+/// What the live deletion and edit gates read of one row shown from a peek: its owner and
+/// the fields its signatures bind, the current text included. Never stored.
+#[derive(Clone)]
+pub(crate) struct Shown {
+    pub(crate) owner: crate::storage::messages::ChannelRowOwner,
+    pub(crate) extras: super::message_ops::RowExtras,
+    pub(crate) edited_at: Option<i64>,
+}
+
+impl std::fmt::Debug for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shown").field("channel", &self.owner.channel_id).field("edited_at", &self.edited_at).finish_non_exhaustive()
+    }
+}
+
+impl Shown {
+    pub(crate) fn of_item(sid: &str, cid: &str, item: &SyncMessageItem) -> Self {
+        Self {
+            owner: crate::storage::messages::ChannelRowOwner {
+                server_id: sid.to_string(),
+                channel_id: cid.to_string(),
+                sender_id: item.s.clone(),
+                public_key: item.pk.clone(),
+            },
+            extras: super::message_ops::RowExtras {
+                text: Some(item.t.clone()),
+                timestamp: Some(item.ts),
+                reply_to: item.reply_to.clone(),
+                file_id: item.file_id.clone(),
+                order_us: item.order_us,
+                lp_digest: super::crypto_handler::backfill_lp_digest(item.lp.as_deref(), item.lp_digest.as_deref()),
+                album: item.album.clone(),
+                blob_pin: item.blob_pin.as_deref().cloned(),
+                ext: item.msg_ext.as_deref().cloned(),
+            },
+            edited_at: item.edited_at,
+        }
+    }
+
+    fn text(&self) -> &str {
+        self.extras.text.as_deref().unwrap_or_default()
+    }
+
+    /// The text in Dart's unit.
+    fn cost(&self) -> usize {
+        self.text().encode_utf16().count() * 2 + 64
+    }
+
+    /// Everything else it holds.
+    fn fields(&self) -> usize {
+        let o = &self.owner;
+        let x = &self.extras;
+        let opt = |v: &Option<String>| v.as_ref().map_or(0, String::len);
+        o.server_id.len() + o.channel_id.len() + o.sender_id.len() + opt(&o.public_key)
+            + opt(&x.reply_to) + opt(&x.file_id) + opt(&x.lp_digest) + opt(&x.album) + opt(&x.blob_pin)
+            + x.ext.as_ref().map_or(0, |e| e.byte_len())
+            + 128
+    }
+
+    /// Of two copies of one row, the one carrying the later edit (a stale holder never
+    /// rolls back a verified edit).
+    fn newer_than(&self, other: &Shown) -> bool {
+        self.edited_at.unwrap_or(i64::MIN) > other.edited_at.unwrap_or(i64::MIN)
+    }
+}
+
+#[derive(Default)]
+struct ShownChannel {
+    rows: HashMap<String, (Shown, u64)>,
+    /// Landing sequence -> id, oldest first.
+    order: std::collections::BTreeMap<u64, String>,
+    cost: usize,
+    fields: usize,
+    last: u64,
+}
+
+/// The rows Dart shows from peeks, as the gates read them (T5b). Filled only by pages
+/// answering our own asks; bounded like Dart's caches; dropped with them.
+#[derive(Default)]
+pub(crate) struct ShownCache {
+    chans: HashMap<Key, ShownChannel>,
+    /// Each channel's latest landing -> the channel, oldest first.
+    by_landing: std::collections::BTreeMap<u64, Key>,
+    rows: usize,
+    cost: usize,
+    fields: usize,
+    seq: u64,
+    pub(crate) gone: Gone,
+}
+
+impl ShownCache {
+    pub(crate) fn get(&self, sid: &str, cid: &str, mid: &str) -> Option<&Shown> {
+        self.chans.get(&(sid.to_string(), cid.to_string()))?.rows.get(mid).map(|(s, _)| s)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn channel_len(&self, sid: &str, cid: &str) -> usize {
+        self.chans.get(&(sid.to_string(), cid.to_string())).map_or(0, |c| c.rows.len())
+    }
+
+    /// Keep `row` (landed now). A copy already held with a later edit stays; returns the
+    /// copy kept when it is not `row`, so the event shows the same version.
+    pub(crate) fn land(&mut self, mid: &str, row: Shown) -> Option<Shown> {
+        let key = (row.owner.server_id.clone(), row.owner.channel_id.clone());
+        self.seq += 1;
+        let seq = self.seq;
+        let old = self.take(&key, mid);
+        let (kept, older_copy) = match old {
+            Some(old) if old.newer_than(&row) => (old.clone(), Some(old)),
+            _ => (row, None),
+        };
+        let chan = self.chans.entry(key.clone()).or_default();
+        self.by_landing.remove(&chan.last);
+        chan.last = seq;
+        self.by_landing.insert(seq, key.clone());
+        let (cost, fields) = (kept.cost(), kept.fields());
+        chan.cost += cost;
+        chan.fields += fields;
+        chan.order.insert(seq, mid.to_string());
+        chan.rows.insert(mid.to_string(), (kept, seq));
+        self.rows += 1;
+        self.cost += cost;
+        self.fields += fields;
+        self.keep_within(&key);
+        older_copy
+    }
+
+    /// Replace a held row's text and edit date (a verified live edit).
+    fn patch(&mut self, sid: &str, cid: &str, mid: &str, text: &str, edited_at: i64) {
+        let key = (sid.to_string(), cid.to_string());
+        let Some(mut row) = self.take(&key, mid) else { return };
+        row.extras.text = Some(text.to_string());
+        row.edited_at = Some(edited_at);
+        self.land(mid, row);
+    }
+
+    /// Forget one row.
+    pub(crate) fn remove(&mut self, sid: &str, cid: &str, mid: &str) {
+        let key = (sid.to_string(), cid.to_string());
+        let _ = self.take(&key, mid);
+    }
+
+    fn take(&mut self, key: &Key, mid: &str) -> Option<Shown> {
+        let chan = self.chans.get_mut(key)?;
+        let (row, seq) = chan.rows.remove(mid)?;
+        chan.order.remove(&seq);
+        let (cost, fields) = (row.cost(), row.fields());
+        chan.cost -= cost;
+        chan.fields -= fields;
+        self.rows -= 1;
+        self.cost -= cost;
+        self.fields -= fields;
+        if chan.rows.is_empty() {
+            let last = chan.last;
+            self.chans.remove(key);
+            self.by_landing.remove(&last);
+        }
+        Some(row)
+    }
+
+    /// Forget a channel's rows (its tombstones stay for the session).
+    pub(crate) fn close(&mut self, sid: &str, cid: &str) {
+        let key = (sid.to_string(), cid.to_string());
+        if let Some(chan) = self.chans.remove(&key) {
+            self.by_landing.remove(&chan.last);
+            self.rows -= chan.rows.len();
+            self.cost -= chan.cost;
+            self.fields -= chan.fields;
+        }
+    }
+
+    /// Forget every row (a history window change); tombstones stay.
+    pub(crate) fn clear_rows(&mut self) {
+        self.chans.clear();
+        self.by_landing.clear();
+        self.rows = 0;
+        self.cost = 0;
+        self.fields = 0;
+    }
+
+    /// Over a cap: the channel's oldest landings go first; over a total, the channel
+    /// landed least recently goes whole (as Dart's `_keepTotal`), else `key`'s oldest.
+    fn keep_within(&mut self, key: &Key) {
+        while let Some(chan) = self.chans.get(key) {
+            if chan.rows.len() <= SHOWN_ROWS_PER_CHANNEL && chan.cost <= SHOWN_BYTES_PER_CHANNEL && chan.fields <= SHOWN_FIELDS_PER_CHANNEL {
+                break;
+            }
+            let Some(mid) = chan.order.values().next().cloned() else { break };
+            let _ = self.take(key, &mid);
+        }
+        while self.rows > SHOWN_ROWS_IN_ALL || self.cost > SHOWN_BYTES_IN_ALL || self.fields > SHOWN_FIELDS_IN_ALL {
+            let other = self.by_landing.values().find(|k| *k != key).cloned();
+            match other {
+                Some(k) => {
+                    let (sid, cid) = k;
+                    self.close(&sid, &cid);
+                }
+                None => {
+                    let Some(mid) = self.chans.get(key).and_then(|c| c.order.values().next().cloned()) else { break };
+                    let _ = self.take(key, &mid);
+                }
+            }
+        }
+    }
+}
+
+type GoneKey = (String, String, String);
+
+/// Rows a verified live delete removed, for the session: a holder that missed the
+/// delete never shows them again. Bounded; the author holding the most goes first,
+/// its oldest, one at a time (one author's run of deletes never wipes another's).
+#[derive(Default)]
+pub(crate) struct Gone {
+    by_id: HashMap<GoneKey, (String, u64)>,
+    by_author: HashMap<String, std::collections::BTreeMap<u64, GoneKey>>,
+    /// (count, author), heaviest last.
+    weight: std::collections::BTreeSet<(usize, String)>,
+    seq: u64,
+}
+
+impl Gone {
+    pub(crate) fn has(&self, sid: &str, cid: &str, mid: &str) -> bool {
+        self.by_id.contains_key(&(sid.to_string(), cid.to_string(), mid.to_string()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    fn reweigh(&mut self, author: &str, before: usize) {
+        self.weight.remove(&(before, author.to_string()));
+        let now = self.by_author.get(author).map_or(0, std::collections::BTreeMap::len);
+        if now == 0 {
+            self.by_author.remove(author);
+        } else {
+            self.weight.insert((now, author.to_string()));
+        }
+    }
+
+    pub(crate) fn add(&mut self, sid: &str, cid: &str, mid: &str, author: &str) {
+        let key = (sid.to_string(), cid.to_string(), mid.to_string());
+        if self.by_id.contains_key(&key) {
+            return;
+        }
+        while self.by_id.len() >= GONE_IN_ALL {
+            let Some((_, heavy)) = self.weight.iter().next_back().cloned() else { break };
+            self.evict_oldest_of(&heavy);
+        }
+        self.seq += 1;
+        let before = self.by_author.get(author).map_or(0, std::collections::BTreeMap::len);
+        self.by_author.entry(author.to_string()).or_default().insert(self.seq, key.clone());
+        self.by_id.insert(key, (author.to_string(), self.seq));
+        self.reweigh(author, before);
+    }
+
+    fn evict_oldest_of(&mut self, author: &str) {
+        let Some(list) = self.by_author.get_mut(author) else { return };
+        let before = list.len();
+        let Some((_, key)) = list.pop_first() else { return };
+        self.by_id.remove(&key);
+        self.reweigh(author, before);
+    }
+
+    /// A server we left or lost: its tombstones go.
+    pub(crate) fn forget_server(&mut self, sid: &str) {
+        let keys: Vec<GoneKey> = self.by_id.keys().filter(|k| k.0 == sid).cloned().collect();
+        for key in keys {
+            if let Some((author, seq)) = self.by_id.remove(&key) {
+                let before = self.by_author.get(&author).map_or(0, std::collections::BTreeMap::len);
+                if let Some(list) = self.by_author.get_mut(&author) {
+                    list.remove(&seq);
+                }
+                self.reweigh(&author, before);
+            }
+        }
+    }
+
+    fn servers(&self) -> HashSet<String> {
+        self.by_id.keys().map(|k| k.0.clone()).collect()
+    }
+}
+
+/// The swarm's view of the shown rows for one live change.
+pub(crate) struct Peeked<'a> {
+    pub(crate) shown: &'a mut ShownCache,
+    pub(crate) local_master: &'a str,
+}
+
+/// `None` where no peek can exist (tests).
+pub(crate) type PeekedRows<'a> = Option<Peeked<'a>>;
+
+/// The row a live change names, if Dart shows it and may still show it: the channel is
+/// still ours to read and nothing since (a clear, a retention) refuses the row.
+fn shown_for(p: &mut Peeked<'_>, store: &crate::storage::MessageStore, state: &ServerState, c: &super::message_ops::LiveChange<'_>) -> Option<Shown> {
+    let row = p.shown.get(c.sid, c.cid, c.mid)?.clone();
+    if !super::sync_handler::fill_visible(state, c.sid, p.local_master, c.cid) {
+        p.shown.close(c.sid, c.cid);
+        return None;
+    }
+    if store.peek_refuses(c.sid, c.cid, row.extras.timestamp.unwrap_or(i64::MIN), c.mid, super::types::now_ms()) {
+        p.shown.remove(c.sid, c.cid, c.mid);
+        return None;
+    }
+    Some(row)
+}
+
+/// A live delete of a row this device does not keep: if Dart shows it from a peek and
+/// the delete passes every gate a kept row's would, the row goes (and stays gone this
+/// session). Writes nothing to the store.
+pub(crate) fn live_delete(
+    peeked: PeekedRows<'_>,
+    store: &crate::storage::MessageStore,
+    state: &ServerState,
+    c: &super::message_ops::LiveChange<'_>,
+) -> Option<NetworkEvent> {
+    let mut p = peeked?;
+    let row = shown_for(&mut p, store, state, c)?;
+    if !super::message_ops::judge_live_delete(state, &row.owner, &row.extras, c) {
+        return None;
+    }
+    p.shown.remove(c.sid, c.cid, c.mid);
+    p.shown.gone.add(c.sid, c.cid, c.mid, &super::resolver::resolve(&row.owner.sender_id));
+    Some(NetworkEvent::ChannelPeekedChanged(Box::new(PeekedChange {
+        server_id: c.sid.to_string(),
+        channel_id: c.cid.to_string(),
+        message_id: c.mid.to_string(),
+        change: PeekedChangeKind::Deleted { at: c.ts },
+    })))
+}
+
+/// A live edit of a row this device does not keep (`live_change_dropped` already ran):
+/// as [`live_delete`], the row's text and edit date change in place.
+pub(crate) fn live_edit(
+    peeked: PeekedRows<'_>,
+    store: &crate::storage::MessageStore,
+    state: &ServerState,
+    c: &super::message_ops::LiveChange<'_>,
+    new_text: &str,
+    dev: Option<Box<crate::crdt::operations::DevProof>>,
+) -> Option<NetworkEvent> {
+    let mut p = peeked?;
+    let row = shown_for(&mut p, store, state, c)?;
+    super::message_ops::judge_live_edit(state, &row.owner, &row.extras, row.edited_at, c, new_text, dev)?;
+    p.shown.patch(c.sid, c.cid, c.mid, new_text, c.ts);
+    Some(NetworkEvent::ChannelPeekedChanged(Box::new(PeekedChange {
+        server_id: c.sid.to_string(),
+        channel_id: c.cid.to_string(),
+        message_id: c.mid.to_string(),
+        change: PeekedChangeKind::Edited { text: new_text.to_string(), edited_at: c.ts },
+    })))
+}
+
+/// A live change to a row Dart shows from a peek, verified as a kept row's would be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeekedChange {
+    pub(crate) server_id: String,
+    pub(crate) channel_id: String,
+    pub(crate) message_id: String,
+    pub(crate) change: PeekedChangeKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PeekedChangeKind {
+    Deleted { at: i64 },
+    Edited { text: String, edited_at: i64 },
 }
 
 #[cfg(test)]

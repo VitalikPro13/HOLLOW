@@ -705,6 +705,13 @@ pub(crate) enum NetworkEvent {
     /// The one answer to a `PeekChannelHistory` command: rows another member holds past
     /// this device's history window, judged and kept in memory only (never stored).
     ChannelOlderPage(Box<super::history_peek::PeekPage>),
+    // -- Live changes to peeked rows (e15-t5b) --
+    /// The author deleted or edited a row Dart shows from a peek, verified as a kept
+    /// row's change would be. Only the peek caches hear it.
+    ChannelPeekedChanged(Box<super::history_peek::PeekedChange>),
+    /// The answer to a `PeekPinned` command: the pinned posts found (all events but the
+    /// last end `More`), read-only and in memory only.
+    ChannelPinnedPage(Box<super::history_peek::PeekPage>),
 }
 
 pub(crate) struct SendFilePayload {
@@ -1577,6 +1584,9 @@ pub(crate) enum NodeCommand {
     PeekChannelHistory { server_id: String, channel_id: String, request: u32, dir: super::history_peek::PeekDir, from: Option<(i64, String)> },
     /// The pane showing peeked rows of a channel closed: forget its peek.
     PeekClosed { server_id: String, channel_id: String },
+    /// Show a channel's pinned posts this device lacks past its window (T5b): page
+    /// `page` of its newest unheld pins, 32 a page; one or more events answer.
+    PeekPinned { server_id: String, channel_id: String, request: u32, page: u8 },
 }
 
 impl NodeCommand {
@@ -1761,6 +1771,7 @@ impl NodeCommand {
             Self::HistoryWindowChanged => "HistoryWindowChanged",
             Self::PeekChannelHistory { .. } => "PeekChannelHistory",
             Self::PeekClosed { .. } => "PeekClosed",
+            Self::PeekPinned { .. } => "PeekPinned",
         }
     }
 }
@@ -2174,6 +2185,12 @@ pub(crate) enum HavenMessage {
         /// Continue the differing CHANGE days past this cursor (a continuation).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         changes_after: Option<Box<RowCursor>>,
+        /// Pinned posts asked by id (T5b): the page carries only those rows of the
+        /// channel, at most 32, and only from a shape asking nothing else. An older
+        /// responder ignores it and serves the rows after `since_timestamp` (i64::MAX:
+        /// none).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mids: Option<Vec<String>>,
     },
 
     #[serde(rename = "dm_sync_req")]

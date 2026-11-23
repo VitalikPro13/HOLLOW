@@ -76,7 +76,7 @@ pub(crate) fn start_walk(
         ask: Some(nonce),
         gap_after: None,
         changes: None,
-        changes_after: None,
+        changes_after: None, mids: None,
     };
     super::sync_handler::send_via(ws_cmd_tx, via, &device, &ask);
     true

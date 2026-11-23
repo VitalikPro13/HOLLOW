@@ -1907,7 +1907,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
         _attachmentPreviewText(msg.fileAttachment, msg.text));
   }
 
-  void _jumpToMessageId(String messageId) {
+  void _jumpToMessageId(String messageId, {bool far = true}) {
     final ids = widget.isDm
         ? [
             for (final m in _displayMessages(
@@ -1922,7 +1922,23 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
               m.messageId,
           ];
     final index = ids.indexOf(_albumAnchors[messageId] ?? messageId);
-    if (index != -1) _scrollToMessage(index);
+    if (index != -1) {
+      _scrollToMessage(index);
+    } else if (far && !widget.isDm) {
+      _jumpFar(messageId);
+    }
+  }
+
+  /// A channel row this device keeps but the route does not hold: move the window to
+  /// it, then scroll there once it is drawn.
+  Future<void> _jumpFar(String messageId) async {
+    final moved = await ref
+        .read(channelChatProvider.notifier)
+        .jumpTo(widget.serverId!, widget.channelId!, messageId);
+    if (!moved || !mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _jumpToMessageId(messageId, far: false);
+    });
   }
 
   Widget _buildUnreadPillOverlay() { // design-ignore: places the unread jump pill, not a label
@@ -3068,7 +3084,11 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       _searchOpen = false;
       _clearSearch();
     });
-    if (idx != -1) _scrollToMessage(idx);
+    if (idx != -1) {
+      _scrollToMessage(idx);
+    } else if (messageId != null && !widget.isDm) {
+      _jumpFar(messageId);
+    }
   }
 
   /// The search field and its hits, the desktop panes' bar at touch size.
