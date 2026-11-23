@@ -56,6 +56,7 @@ pub(crate) mod media_strip;
 pub(crate) mod member_cap;
 pub(crate) mod message_ops;
 pub(crate) mod nick_claim;
+pub(crate) mod node_placeholder;
 pub(crate) mod olm_lane;
 pub(crate) mod overlay_server;
 pub(crate) mod mls_authority;

@@ -66,6 +66,12 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   and a metadata-only header, never bytes): until 2026-10-01 `build_dm_file_header` dropped it,
   so a DM file over 34 MB was refused for its size. Harness
   `a_share_backed_dm_file_reaches_the_friend_as_a_share`; fleet `regress_media`.
+- Node-only DM files (0.16 sends them over 34 MB with a v4 `blob_pin` and a `blob` ref, no
+  Share): 0.15 lands the card only for the author's own stored pinned post naming the file
+  (`node_placeholder::lands`), marks it `files.node_only` and gives it no bytes on any path
+  (Olm arm skips, `content_refused`, `handle_request_file`); the ref is kept unread in
+  `files.held_blob_ref` for 0.16 and dies with its post. Dart shows "Update Hollow to get this
+  file" with no control (`FileAttachment.nodeOnly`). Wiki `security_write_gates` §86.
 - Sender stream temps (`.stream_send_*.tmp`) are deleted after WS-relay sends unless
   `pending_webrtc_sends` owns them; a boot-time sweep mops orphans.
   `feedback_stream_send_temp_cleanup`.

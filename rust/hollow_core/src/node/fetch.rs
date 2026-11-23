@@ -1209,6 +1209,11 @@ fn try_decrypt_dm(
                         &convo, local_master, mid, lp, ts, sig, pk, sealed_at, db_path, db_passphrase,
                     )
                 }
+                // A DM header a storage node backs goes to the app, whose live arm lands its
+                // node-only card once it judged the post that names it.
+                Ok(MessageEnvelope::FileHeader { inner }) if crate::node::node_placeholder::for_the_app(&inner) => {
+                    return (None, Keep::Opened { body, plaintext }, new_session);
+                }
                 Ok(MessageEnvelope::FileHeader { inner }) => {
                     handle_file_header(&convo, local_master, *inner, db_path, db_passphrase)
                 }
@@ -1615,7 +1620,7 @@ fn handle_file_header(
         return None;
     }
     if let Some(reason) = crate::node::file_handler::header_size_refused(
-        &std::collections::HashMap::new(), None, p.size, p.share_ref.is_some(),
+        &std::collections::HashMap::new(), None, p.size, p.share_ref.is_some(), false,
         p.inline_bytes.as_ref().map_or(0, String::len),
     ) {
         hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {} from {convo} in fetch (size {}): {reason}", p.fid, p.size);
@@ -2274,6 +2279,40 @@ mod tests {
         assert!(matches!(push.read(&typing), (None, Keep::No)), "a live-only envelope is never kept");
         let dm = push.dm("s244-dm", None);
         assert!(matches!(push.read(&dm), (Some(_), Keep::No)), "a DM the fetch shows is not kept again");
+    }
+
+    /// W2: a DM header a storage node may back is left to the app's live arm with its
+    /// plaintext; any other over-limit header is refused here as before.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn w2_a_node_only_header_in_the_push_fetch_goes_to_the_app() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = b3_push();
+        let (big, bob) = (crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE + 1, push.bm.peer_id());
+        let header = |extra: serde_json::Value| {
+            let mut h = serde_json::json!({
+                "fid": "w2f", "name": "film.mkv", "ext": "mkv", "mime": "video/x-matroska", "size": big, "chunks": 0,
+                "ts": 1_000, "mid": "w2m", "blob_pin": "aa".repeat(32), "author": bob,
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                h[k] = v.clone();
+            }
+            MessageEnvelope::FileHeader { inner: Box::new(serde_json::from_value(h).unwrap()) }
+        };
+        match push.read(&header(serde_json::json!({}))) {
+            (None, Keep::Opened { plaintext, .. }) => {
+                assert!(matches!(serde_json::from_slice(&plaintext), Ok(MessageEnvelope::FileHeader { .. })));
+            }
+            _ => panic!("a possible node-only header is left to the app with its plaintext"),
+        }
+        for (why, extra) in [
+            ("no pin", serde_json::json!({ "blob_pin": null })),
+            ("a channel header", serde_json::json!({ "sid": "srv", "cid": "gen" })),
+        ] {
+            assert!(matches!(push.read(&header(extra)), (None, Keep::No)), "{why}: kept for the app");
+        }
     }
 
     /// `msg` sealed by `b1` for Alice's device in `room`, handed to the push fetch as the
@@ -3333,7 +3372,7 @@ mod w1_fetch_tests {
         let text = format!("[file:{f}]");
         let x = SignedExtras { mid: Some("w1-img"), file_id: Some(&f), order_us: Some(2_000_000), blob_pin: Some(&pin), ..SignedExtras::default() };
         let (sig, pk) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, 2_000, &x, &text);
-        let header = |blob_pin: Option<String>| FileHeaderPayload {
+        let header = |blob_pin: Option<String>| FileHeaderPayload { held_ref: None,
             fid: f.clone(), name: "p.webp".into(), ext: "webp".into(), mime: "image/webp".into(), size: 10, chunks: 0,
             img: true, w: None, h: None, mid: Some("w1-img".into()), sid: None, cid: None, ts: 2_000, sig: sig.clone(),
             pk: pk.clone(), aes_key: None, aes_nonce: None, target: None, vthumb: None, share_ref: None,
@@ -3456,7 +3495,7 @@ mod w1_fetch_tests {
         let sentinel = format!("[file:{f}]");
         let x = SignedExtras { mid: Some("w1-cap"), file_id: Some(&f), order_us: Some(2_000_000), blob_pin: Some(&held_pin), ..SignedExtras::default() };
         let (sig, pk) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, 2_000, &x, &sentinel);
-        let header = FileHeaderPayload {
+        let header = FileHeaderPayload { held_ref: None,
             fid: f.clone(), name: "p.webp".into(), ext: "webp".into(), mime: "image/webp".into(), size: 10, chunks: 0,
             img: true, w: None, h: None, mid: Some("w1-cap".into()), sid: None, cid: None, ts: 2_000, sig, pk,
             aes_key: None, aes_nonce: None, target: None, vthumb: None, share_ref: None,
@@ -3535,7 +3574,7 @@ mod sec242_fetch_tests {
         let sentinel = format!("[file:{f}]");
         let x = SignedExtras { mid: Some("s242-cap"), file_id: Some(&f), order_us: Some(2_000_000), album: Some(album), ..SignedExtras::default() };
         let (sig, pk) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, 2_000, &x, &sentinel);
-        let header = FileHeaderPayload {
+        let header = FileHeaderPayload { held_ref: None,
             fid: f.clone(), name: "p.webp".into(), ext: "webp".into(), mime: "image/webp".into(), size: 10, chunks: 0,
             img: true, w: None, h: None, mid: Some("s242-cap".into()), sid: None, cid: None, ts: 2_000, sig, pk,
             aes_key: None, aes_nonce: None, target: None, vthumb: None, share_ref: None,

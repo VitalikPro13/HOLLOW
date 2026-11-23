@@ -46,6 +46,9 @@ class FileCardStatus {
   String toString() => 'FileCardStatus($control, $caption)';
 }
 
+/// A newer Hollow put the file on a storage node, which this build cannot read.
+const String kFileCardNeedsUpdateCaption = 'Update Hollow to get this file';
+
 /// The retention policy removed the file, so nobody can serve it again.
 const String kFileCardExpiredCaption =
     "Removed by this server's retention policy";
@@ -69,7 +72,8 @@ String fileCardGoneCaption(String name) => '$name no longer has this file';
 ///
 /// [nameOf] maps a MASTER identity to a display name and is only ever called
 /// with the availability peer, so a caller may resolve that one profile alone.
-/// Precedence runs most certain first: expired row, then a share-backed file
+/// Precedence runs most certain first: expired row, then a node-only file this
+/// build cannot fetch, then a share-backed file
 /// with no seeders, then Rust's ask walk, then the plain Download button.
 /// Idle path only: a transfer in flight draws progress, a complete one content.
 FileCardStatus fileCardStatus({
@@ -85,6 +89,12 @@ FileCardStatus fileCardStatus({
   }
 
   final isComplete = attachment.isComplete || (transfer?.isComplete ?? false);
+  if (attachment.nodeOnly && !isComplete) {
+    return const FileCardStatus(
+      control: FileCardControl.none,
+      caption: kFileCardNeedsUpdateCaption,
+    );
+  }
   // Share-backed (>34 MB) with an empty swarm.
   if (transfer?.shareRootHash != null &&
       !isComplete &&
@@ -175,7 +185,7 @@ FileBarAction fileBarAction({
     case FileCardControl.busy:
       return FileBarAction.stopWaiting;
     case FileCardControl.none:
-      if (attachment.isExpired) return FileBarAction.none;
+      if (attachment.isExpired || attachment.nodeOnly) return FileBarAction.none;
       switch (transfer?.availability?.state) {
         case FileAvailabilityState.waiting:
           return FileBarAction.stopWaiting;

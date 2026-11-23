@@ -28256,7 +28256,8 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // signal of their own once both round trips settled (0.5 s): 1_296_000 + 500.
     // 2026-11-23: e15-t5 waits out the node's own peek limiter when it answers Busy
     // (one call site, its 1 s gap): 1_296_500 + 1_000.
-    const BUDGET_MS: u64 = 1_297_500;
+    // 2026-11-23: e15-w2's friend pair helper has one spawn stagger: 1_297_500 + 1_200.
+    const BUDGET_MS: u64 = 1_298_700;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -77482,4 +77483,234 @@ async fn i151_the_owner_names_a_missing_home_once() {
     // ABSENCE: a second start names nothing again (one batch tick is 2 s).
     sleep_ms(2500).await;
     assert_eq!(stamps(&o), 1, "and never again");
+}
+
+// e15-w2 node-only placeholders
+
+/// A DM file over the send limit (a newer build sends it node-only).
+const W2_BIG: u64 = super::file_transfer::DEFAULT_MAX_FILE_SIZE + 6 * 1024 * 1024;
+
+/// The key-carrying ref a 0.16 header names (its shape only; this build never reads it).
+fn w2_ref(tag: u8) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("{tag:02x}").repeat(32), "key": "cd".repeat(32), "nonce": "ef".repeat(8), "salt": "01".repeat(16),
+        "size": W2_BIG, "scope": "personal", "nodes": [],
+    })
+}
+
+/// A node-only post by `kp` to `to` as a 0.16 sender builds it: the companion DM (`caption`
+/// signed v4 over `signed_pin`, carrying `wire_pin`) and the metadata-only header naming
+/// `header_pin` and `blob`. Returns (fid, DM JSON, header JSON).
+#[allow(clippy::too_many_arguments)]
+fn w2_post(
+    kp: &NativeKeypair,
+    to: &str,
+    mid: &str,
+    caption: &str,
+    signed_pin: Option<&str>,
+    wire_pin: Option<&str>,
+    header_pin: Option<&str>,
+    blob: Option<serde_json::Value>,
+) -> (String, String, serde_json::Value) {
+    let (author, sha) = (kp.peer_id(), "5a".repeat(32));
+    let fid = w2_fid(&author, mid);
+    let ts = super::types::now_ms();
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), file_id: Some(&fid), order_us: Some(ts * 1000), blob_pin: signed_pin, ..Default::default() };
+    let (sig, pk) = w1_dm_sig(kp, to, ts, &x, caption);
+    let dm: super::types::DirectMessagePayload = serde_json::from_value(serde_json::json!({
+        "text": caption, "ts": ts, "sig": sig, "pk": pk, "mid": mid, "file_id": fid, "order_us": ts * 1000, "blob_pin": wire_pin,
+    }))
+    .expect("payload");
+    let dm = serde_json::to_string(&super::types::MessageEnvelope::DirectMessage { inner: Box::new(dm) }).unwrap();
+    let mut header = serde_json::json!({
+        "t": "file_hdr", "fid": fid, "name": "film.mkv", "ext": "mkv", "mime": "video/x-matroska", "size": W2_BIG,
+        "chunks": 0, "mid": mid, "ts": ts, "sig": sig, "pk": pk, "order_us": ts * 1000, "author": author, "sha256": sha,
+        "blob_pin": header_pin,
+    });
+    if let Some(b) = blob {
+        header["blob"] = b;
+    }
+    (fid, dm, header)
+}
+
+/// The committed id of `author`'s node-only film posted as `mid`.
+fn w2_fid(author: &str, mid: &str) -> String {
+    super::file_commit::file_id_for(&super::file_commit::FileCommit {
+        author, mid, size: W2_BIG, sha256: &"5a".repeat(32), name: "film.mkv", ext: "mkv", vthumb: None,
+    })
+}
+
+/// `json`, an envelope built by hand, from `from` to `to` through `from`'s own Olm lane.
+async fn w2_send_json(from: &TestNode, to: &TestNode, json: String) {
+    from.cmd_tx.send(NodeCommand::TestEnvelopeJson { device: to.device_id.clone(), json }).await.unwrap();
+}
+
+/// Two friends, `a` the newer sender and `b` this build.
+async fn w2_pair(relay: &MockRelay, a_tag: u8, b_tag: u8) -> (TestNode, TestNode, NativeKeypair, String) {
+    let a_kp = NativeKeypair::from_secret_bytes(&seed_bytes(a_tag));
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(b_tag)).peer_id();
+    let a = spawn_node_with_friends(relay, a_tag, a_tag, &[&b_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let mut b = spawn_node_with_friends(relay, b_tag, b_tag, &[&a_kp.peer_id()]).await;
+    expect_dm_pair_ready(relay, &a, &b, 15).await;
+    drain_events(&mut b);
+    (a, b, a_kp, b_master)
+}
+
+async fn w2_header_seen(b: &mut TestNode, fid: &str) -> bool {
+    wait_event(b, std::time::Duration::from_secs(15), |ev| matches!(ev, NetworkEvent::FileHeaderReceived { file_id, .. } if file_id == fid)).await
+}
+
+/// A friend on a newer build sends a DM file only a storage node holds: the card lands
+/// with no bytes, keeps the ref as it came for a later build, captioned or not, ref or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w2_a_node_only_header_from_a_newer_app_lands_as_a_placeholder() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b, a_kp, b_master) = w2_pair(&relay, 201, 202).await;
+    let pin = w1_pin(21);
+    let (fid, dm, header) = w2_post(&a_kp, &b_master, "w2-film", "the film", Some(&pin), Some(&pin), Some(&pin), Some(w2_ref(1)));
+    w2_send_json(&a, &b, dm).await;
+    w2_send_json(&a, &b, header.to_string()).await;
+    assert!(w2_header_seen(&mut b, &fid).await, "the node-only card lands");
+    let card = b.store().get_file_metadata(&fid).unwrap().expect("a card");
+    assert!(card.node_only && card.completed_at.is_none() && card.disk_path.is_none(), "a placeholder, never downloaded");
+    assert_eq!((card.size_bytes, card.context_type.as_str()), (W2_BIG, "dm"));
+    let (held, from) = b.store().held_blob_ref(&fid).expect("the ref is kept for a later build");
+    assert_eq!((serde_json::from_str::<serde_json::Value>(&held).unwrap(), from), (w2_ref(1), a.device_id.clone()));
+    assert!(b.store().get_dm_message_sig_row("w2-film").is_some_and(|r| r.blob_pin.as_deref() == Some(pin.as_str())), "the caption row");
+
+    // Captionless (the post signs its sentinel), and to a device the sender handed no ref.
+    let pin2 = w1_pin(22);
+    let sentinel = format!("[file:{}]", w2_fid(&a_kp.peer_id(), "w2-bare"));
+    let (fid2b, dm2b, header2b) = w2_post(&a_kp, &b_master, "w2-bare", &sentinel, Some(&pin2), Some(&pin2), Some(&pin2), None);
+    w2_send_json(&a, &b, dm2b).await;
+    w2_send_json(&a, &b, header2b.to_string()).await;
+    assert!(w2_header_seen(&mut b, &fid2b).await, "the captionless node-only card lands");
+    assert!(b.store().get_file_metadata(&fid2b).unwrap().is_some_and(|c| c.node_only), "a placeholder without a ref");
+    assert!(b.store().held_blob_ref(&fid2b).is_none(), "and holds nothing");
+    drop((a, b));
+}
+
+/// A placeholder takes no Share, no key and no pull, whoever offers them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w2_a_placeholder_never_takes_bytes() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b, a_kp, b_master) = w2_pair(&relay, 203, 204).await;
+    let pin = w1_pin(23);
+    let (fid, dm, header) = w2_post(&a_kp, &b_master, "w2-keep", "kept", Some(&pin), Some(&pin), Some(&pin), Some(w2_ref(3)));
+    w2_send_json(&a, &b, dm).await;
+    w2_send_json(&a, &b, header.to_string()).await;
+    assert!(w2_header_seen(&mut b, &fid).await, "the placeholder lands");
+
+    // The author offers it again as a Share, then as a pushed stream.
+    let mut shared = header.clone();
+    shared["share_ref"] = serde_json::json!({ "root_hash": "ab".repeat(32), "key": "cd".repeat(32) });
+    w2_send_json(&a, &b, shared.to_string()).await;
+    assert!(w2_header_seen(&mut b, &fid).await, "the Share header is heard");
+    let mut keyed = header.clone();
+    keyed["aes_key"] = serde_json::json!("11".repeat(32));
+    keyed["aes_nonce"] = serde_json::json!("22".repeat(12));
+    w2_send_json(&a, &b, keyed.to_string()).await;
+    assert!(w2_header_seen(&mut b, &fid).await, "the keyed header is heard");
+    let card = b.store().get_file_metadata(&fid).unwrap().expect("the card");
+    assert!(card.share_ref.is_none(), "a placeholder keeps no Share");
+    assert!(card.node_only && card.completed_at.is_none(), "it stays a placeholder");
+
+    // A Download tap asks nobody.
+    drain_events(&mut b);
+    b.cmd_tx.send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: a_kp.peer_id(), chunks: Vec::new() }).await.unwrap();
+    let asked = wait_event(&mut b, std::time::Duration::from_secs(3), |ev| matches!(ev, NetworkEvent::FileAvailability { file_id, .. } if *file_id == fid)).await;
+    assert!(!asked, "a placeholder's pull went out");
+    drop((a, b));
+}
+
+/// The card lands only for the author's own verified v4 post naming it under that pin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w2_a_placeholder_without_a_verified_pin_is_refused() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b, a_kp, b_master) = w2_pair(&relay, 205, 206).await;
+    let (p1, p2) = (w1_pin(24), w1_pin(25));
+    let cases = [
+        ("w2-no-post", None::<(Option<&str>, Option<&str>)>, Some(p1.as_str())),
+        ("w2-v2-post", Some((None, None)), Some(p1.as_str())),
+        ("w2-other-pin", Some((Some(p1.as_str()), Some(p1.as_str()))), Some(p2.as_str())),
+        ("w2-forged", Some((None, Some(p1.as_str()))), Some(p1.as_str())),
+        ("w2-pinless-header", Some((Some(p1.as_str()), Some(p1.as_str()))), None),
+    ];
+    let mut refused = Vec::new();
+    for (mid, post, header_pin) in cases {
+        let (signed, wire) = post.unwrap_or((None, None));
+        let (fid, dm, header) = w2_post(&a_kp, &b_master, mid, "words", signed, wire, header_pin, Some(w2_ref(4)));
+        if post.is_some() {
+            w2_send_json(&a, &b, dm).await;
+        }
+        w2_send_json(&a, &b, header.to_string()).await;
+        refused.push((mid, fid));
+    }
+    let (fid, dm, header) = w2_post(&a_kp, &b_master, "w2-control", "words", Some(&p1), Some(&p1), Some(&p1), Some(w2_ref(4)));
+    w2_send_json(&a, &b, dm).await;
+    w2_send_json(&a, &b, header.to_string()).await;
+    assert!(w2_header_seen(&mut b, &fid).await, "the control lands, after every refused one was handled");
+    for (mid, fid) in refused {
+        assert!(b.store().get_file_metadata(&fid).unwrap().is_none(), "{mid}: a card landed without a verified pin");
+    }
+    assert!(b.store().get_dm_message_sig_row("w2-forged").is_none(), "the forged post itself is refused (W1)");
+    drop((a, b));
+}
+
+/// DM catch-up lands a node-only card the same way, with the ref it carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w2_a_synced_node_only_card_lands_as_a_placeholder() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b, a_kp, b_master) = w2_pair(&relay, 207, 208).await;
+    let a_master = a_kp.peer_id();
+    let item = |mid: &str, pin: Option<&str>, blob: Option<serde_json::Value>| {
+        let (sha, fid) = ("5a".repeat(32), w2_fid(&a_master, mid));
+        let ts = super::types::now_ms();
+        let x = super::crypto_handler::SignedExtras { mid: Some(mid), file_id: Some(&fid), order_us: Some(ts * 1000), blob_pin: pin, ..Default::default() };
+        let (sig, pk) = w1_dm_sig(&a_kp, &b_master, ts, &x, "synced film");
+        let mut card = serde_json::json!({
+            "fid": fid, "name": "film.mkv", "ext": "mkv", "mime": "video/x-matroska", "size": W2_BIG, "img": false,
+            "mid": mid, "ts": ts, "sender": a_master, "sha256": sha,
+        });
+        if let Some(b) = blob {
+            card["blob"] = b;
+        }
+        let item = serde_json::json!({
+            "t": "synced film", "ts": ts, "mine": true, "sig": sig, "pk": pk, "mid": mid, "file_id": fid,
+            "file_meta": card, "order_us": ts * 1000, "blob_pin": pin,
+        });
+        (fid, item)
+    };
+    let pin = w1_pin(26);
+    let (node_fid, node_item) = item("w2-synced", Some(&pin), Some(w2_ref(6)));
+    let (plain_fid, plain_item) = item("w2-synced-v2", None, Some(w2_ref(7)));
+    let batch = super::types::MessageEnvelope::DmSyncBatch { messages: Vec::new(), has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let mut json = serde_json::to_value(&batch).unwrap();
+    json["messages"] = serde_json::json!([node_item, plain_item]);
+    w2_send_json(&a, &b, json.to_string()).await;
+    assert!(w2_header_seen(&mut b, &node_fid).await, "the synced card lands");
+    let card = b.store().get_file_metadata(&node_fid).unwrap().expect("a card");
+    assert!(card.node_only && card.completed_at.is_none(), "a synced node-only card is a placeholder");
+    let (held, from) = b.store().held_blob_ref(&node_fid).expect("its ref is kept");
+    assert_eq!((serde_json::from_str::<serde_json::Value>(&held).unwrap(), from), (w2_ref(6), a.device_id.clone()));
+    let plain = b.store().get_file_metadata(&plain_fid).unwrap().expect("the unpinned card lands as before");
+    assert!(!plain.node_only && b.store().held_blob_ref(&plain_fid).is_none(), "an unpinned post is no node-only card");
+    drop((a, b));
 }

@@ -1495,7 +1495,7 @@ fn build_dm_file_header(
     inline_bytes: Option<String>,
 ) -> MessageEnvelope {
     MessageEnvelope::FileHeader {
-        inner: Box::new(FileHeaderPayload { meta_dev: None,
+        inner: Box::new(FileHeaderPayload { meta_dev: None, held_ref: None,
             fid: msg.file_id.to_string(),
             name: msg.original_name.to_string(),
             ext: msg.final_ext.to_string(),
@@ -2083,7 +2083,7 @@ async fn send_channel_file(
             link_preview: None,
             order_us: Some(order_us),
             album: album.map(|a| Box::new(a.to_owned())),
-            file_meta: Some(Box::new(super::types::SyncFileMetaItem {
+            file_meta: Some(Box::new(super::types::SyncFileMetaItem { held_ref: None,
                 fid: file_id.to_string(),
                 name: original_name.to_string(),
                 ext: final_ext.to_string(),
@@ -2131,7 +2131,7 @@ async fn send_channel_file(
     };
 
     let header = MessageEnvelope::FileHeader {
-        inner: Box::new(FileHeaderPayload {
+        inner: Box::new(FileHeaderPayload { held_ref: None,
             fid: file_id.to_string(),
             name: original_name.to_string(),
             ext: final_ext.to_string(),
@@ -2517,9 +2517,17 @@ pub(crate) async fn handle_request_file(
     // Where may this file be pulled from? Read off OUR row, ONE store open on
     // this path (the same inline-open pattern the FileRequest responder uses),
     // and cached in the ask entry from here on.
-    let row = crate::storage::MessageStore::lease(db_path, db_passphrase)
+    let meta = crate::storage::MessageStore::lease(db_path, db_passphrase)
         .ok()
-        .and_then(|store| store.get_file_metadata(&file_id).ok().flatten())
+        .and_then(|store| store.get_file_metadata(&file_id).ok().flatten());
+    // A node-only card takes no peer bytes: nothing is asked, and no receipt is left to
+    // waive the size gate for an answer.
+    if meta.as_ref().is_some_and(|m| m.node_only) {
+        requested_file_receipts.remove(&file_id);
+        hollow_log!("[HOLLOW-FILE] {file_id} is node-only: not asked of any peer");
+        return;
+    }
+    let row = meta
         .and_then(|meta| {
             let sender = super::resolver::resolve(&meta.sender_id);
             match meta.context_type.as_str() {
@@ -2914,12 +2922,15 @@ pub(crate) fn park_early_stream(
 
 /// Why a FileHeader's size may not land, `None` when it may: a declared size over
 /// the server's file limit (the send limit outside a server) unless Share delivers
-/// the file, or inline bytes too long to be such a file, judged before decoding.
+/// the file or a storage node does (`node_backed`, DMs only: the CARD lands and takes no
+/// bytes, `node_placeholder`), or inline bytes too long to be such a file, judged before
+/// decoding.
 pub(crate) fn header_size_refused(
     server_states: &HashMap<String, ServerState>,
     sid: Option<&str>,
     size: u64,
     share_backed: bool,
+    node_backed: bool,
     inline_b64_len: usize,
 ) -> Option<&'static str> {
     let max_bytes = sid
@@ -2927,7 +2938,7 @@ pub(crate) fn header_size_refused(
         .and_then(|state| state.settings.get("max_file_size_mb"))
         .and_then(|mb| mb.read().parse::<u64>().ok())
         .map_or(file_transfer::DEFAULT_MAX_FILE_SIZE, |mb| mb.saturating_mul(1024 * 1024));
-    if !share_backed && size > max_bytes {
+    if !share_backed && !(node_backed && sid.is_none()) && size > max_bytes {
         return Some("the file is over the size limit");
     }
     let max_inline_b64 = max_bytes.saturating_add(AES_GCM_TAG).div_ceil(3).saturating_mul(4);
@@ -3863,7 +3874,8 @@ fn mls_file_header_exceeds_cap(
     size: u64,
     sender_peer_id: &str,
 ) -> bool {
-    match header_size_refused(server_states, Some(server_id), size, false, 0) {
+    // Never node-backed: phase 1 keeps storage-node blobs for DMs only.
+    match header_size_refused(server_states, Some(server_id), size, false, false, 0) {
         Some(reason) => {
             hollow_log!("[HOLLOW-SECURITY] REJECTED MLS FileHeader from {sender_peer_id} (size {size}): {reason}");
             true
@@ -4181,16 +4193,39 @@ mod tests {
         let none = HashMap::new();
         let limit = file_transfer::DEFAULT_MAX_FILE_SIZE;
         let b64_len = |ciphertext: u64| (ciphertext.div_ceil(3) * 4) as usize;
-        assert_eq!(header_size_refused(&none, None, limit, false, b64_len(limit + 16)), None);
-        assert_eq!(header_size_refused(&none, None, limit + 1, false, 0), Some("the file is over the size limit"));
-        assert_eq!(header_size_refused(&none, None, limit + 1, true, 0), None, "Share delivers any size");
+        assert_eq!(header_size_refused(&none, None, limit, false, false, b64_len(limit + 16)), None);
+        assert_eq!(header_size_refused(&none, None, limit + 1, false, false, 0), Some("the file is over the size limit"));
+        assert_eq!(header_size_refused(&none, None, limit + 1, true, false, 0), None, "Share delivers any size");
         let one_group_over = b64_len(limit + 16) + 4;
         assert_eq!(
-            header_size_refused(&none, None, 1, false, one_group_over),
+            header_size_refused(&none, None, 1, false, false, one_group_over),
             Some("the inline bytes are over the size limit"),
             "A-T06: inline bytes past the limit under a claimed size of 1",
         );
-        assert_eq!(header_size_refused(&none, None, 1, true, one_group_over), Some("the inline bytes are over the size limit"));
+        assert_eq!(header_size_refused(&none, None, 1, true, false, one_group_over), Some("the inline bytes are over the size limit"));
+    }
+
+    /// W2: a storage node delivers a DM card of any size (its bytes never ride a header),
+    /// never a channel's, and its inline bytes face the limit like any header's.
+    #[test]
+    fn a_channel_node_only_header_stays_refused() {
+        let none = HashMap::new();
+        let limit = file_transfer::DEFAULT_MAX_FILE_SIZE;
+        assert_eq!(header_size_refused(&none, None, limit + 1, false, true, 0), None, "a node-only DM card lands");
+        assert_eq!(
+            header_size_refused(&none, Some("srv"), limit + 1, false, true, 0),
+            Some("the file is over the size limit"),
+            "phase 1 keeps no channel file on a storage node",
+        );
+        let over = ((limit + 16).div_ceil(3) * 4) as usize + 4;
+        assert_eq!(header_size_refused(&none, None, limit + 1, false, true, over), Some("the inline bytes are over the size limit"));
+        // The MLS arm, channels only, never asks for the exemption.
+        let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/file_handler.rs"))
+            .expect("read source")
+            .replace("\r\n", "\n");
+        let start = src.find("fn mls_file_header_exceeds_cap(").expect("the MLS size gate");
+        let mls = &src[start..start + src[start..].find("\n}").expect("its end")];
+        assert!(mls.contains("header_size_refused(server_states, Some(server_id), size, false, false, 0)"), "the MLS header arm asks for no node exemption");
     }
 
     fn pending_header(sender: &str, size: u64) -> PendingFileStream {
@@ -4608,7 +4643,7 @@ mod tests {
         let fid = super::super::file_commit::file_id_for(&super::super::file_commit::FileCommit {
             author: "bob", mid: "m1", size: 7, sha256: &sha, name: "invoice.pdf", ext: "pdf", vthumb: None,
         });
-        let card = super::super::types::SyncFileMetaItem { dev: None,
+        let card = super::super::types::SyncFileMetaItem { dev: None, held_ref: None,
             fid: fid.clone(), name: "invoice.pdf".into(), ext: "pdf".into(), mime: "application/pdf".into(),
             size: 7, img: false, w: None, h: None, mid: Some("m1".into()), ts: 1, sender: "bob".into(),
             vthumb: None, thumb: None, sha256: Some(sha.clone()),

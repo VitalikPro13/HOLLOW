@@ -807,6 +807,7 @@ pub(crate) fn land_dm_items(store: &MessageStore, items: &[DmSyncItem], convo: &
                 &fm.fid, &fm.name, &fm.ext, &fm.mime, fm.size, 0, fm.img, fm.w, fm.h,
                 Some(mid), "dm", convo, sender_m, false, fm.ts, fm.vthumb.as_ref(), thumb.as_deref(), fm.sha256.as_deref(),
             );
+            super::node_placeholder::land_synced(store, local_peer, peer_str, fm, mid, sender_m, msg.blob_pin.as_deref().map(String::as_str));
             landed.events.push(NetworkEvent::FileHeaderReceived {
                 file_id: fm.fid.clone(), file_name: fm.name.clone(), size_bytes: fm.size, is_image: fm.img,
                 width: fm.w, height: fm.h, message_id: mid.to_string(), sender_id: sender_m.to_string(),

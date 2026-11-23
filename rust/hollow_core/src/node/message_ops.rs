@@ -4339,7 +4339,7 @@ mod tests {
     }
 
     fn file_meta_for(fid: &str, sender: &str, name: &str) -> crate::node::types::SyncFileMetaItem {
-        crate::node::types::SyncFileMetaItem { dev: None,
+        crate::node::types::SyncFileMetaItem { dev: None, held_ref: None,
             fid: fid.to_string(), name: name.to_string(), ext: "pdf".to_string(),
             mime: "application/pdf".to_string(), size: 10, img: false, w: None, h: None,
             mid: None, ts: 1_000, sender: sender.to_string(), vthumb: None, thumb: None, sha256: None,

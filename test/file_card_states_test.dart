@@ -23,7 +23,8 @@ void main() {
   const fileId = 'file-1';
   const holder = 'a1b2c3d4e5f6a7b8c9d0';
 
-  FileAttachment attachment({int? expiredAt}) => FileAttachment(
+  FileAttachment attachment({int? expiredAt, bool nodeOnly = false}) =>
+      FileAttachment(
         fileId: fileId,
         fileName: 'report.pdf',
         fileExt: 'pdf',
@@ -32,6 +33,7 @@ void main() {
         isImage: false,
         totalChunks: 0,
         expiredAt: expiredAt,
+        nodeOnly: nodeOnly,
       );
 
   FileTransferState transfer({
@@ -177,6 +179,38 @@ void main() {
   });
 
   group('fileCardStatus: precedence', () {
+    test('a node-only file asks for an update, whatever the ask walk says', () {
+      for (final t in [
+        null,
+        transfer(shareRootHash: 'deadbeef', seeders: 0),
+        transfer(
+          availability: const FileAvailabilityState(
+              state: FileAvailabilityState.waiting, peerId: holder),
+        ),
+      ]) {
+        final s = fileCardStatus(
+          attachment: attachment(nodeOnly: true),
+          transfer: t,
+          nameOf: _namedHolder,
+        );
+        expect(s.control, FileCardControl.none);
+        expect(s.caption, 'Update Hollow to get this file');
+        expect(
+          fileBarAction(attachment: attachment(nodeOnly: true), transfer: t),
+          FileBarAction.none,
+        );
+      }
+    });
+
+    test('expired beats node-only', () {
+      final s = fileCardStatus(
+        attachment: attachment(expiredAt: 1757000000, nodeOnly: true),
+        transfer: null,
+        nameOf: _namedHolder,
+      );
+      expect(s.caption, "Removed by this server's retention policy");
+    });
+
     test('expired beats a share with no seeders', () {
       final s = statusFor(
         transfer(shareRootHash: 'deadbeef', seeders: 0),
@@ -359,6 +393,7 @@ void main() {
       WidgetTester tester, {
       FileTransferState? row,
       int? expiredAt,
+      bool nodeOnly = false,
     }) async {
       await tester.pumpWidget(
         ProviderScope(
@@ -377,7 +412,8 @@ void main() {
                   messageId: 'm-1',
                   currentText: 'here is the file',
                   onDownload: () {},
-                  fileAttachment: attachment(expiredAt: expiredAt),
+                  fileAttachment:
+                      attachment(expiredAt: expiredAt, nodeOnly: nodeOnly),
                   child: const Text('here is the file'),
                 ),
               ),
@@ -441,6 +477,16 @@ void main() {
       handle.dispose();
     });
 
+    testWidgets('node-only: no file action at all', (tester) async {
+      final handle = tester.ensureSemantics();
+      await hoverMessage(tester, nodeOnly: true);
+
+      expect(find.bySemanticsLabel('Download'), findsNothing);
+      expect(find.bySemanticsLabel('Try again'), findsNothing);
+      expect(find.bySemanticsLabel('Stop waiting for this file'), findsNothing);
+      handle.dispose();
+    });
+
     testWidgets('expired: no file action at all', (tester) async {
       final handle = tester.ensureSemantics();
       await hoverMessage(tester, expiredAt: 1757000000);
@@ -457,6 +503,7 @@ void main() {
       WidgetTester tester, {
       FileTransferState? row,
       int? expiredAt,
+      bool nodeOnly = false,
     }) async {
       await tester.pumpWidget(
         ProviderScope(
@@ -471,7 +518,8 @@ void main() {
             home: Scaffold(
               body: Center(
                 child: FileAttachmentWidget(
-                    attachment: attachment(expiredAt: expiredAt)),
+                    attachment:
+                        attachment(expiredAt: expiredAt, nodeOnly: nodeOnly)),
               ),
             ),
           ),
@@ -568,6 +616,16 @@ void main() {
 
       expect(find.text("Removed by this server's retention policy"),
           findsOneWidget);
+      expect(find.bySemanticsLabel('Download report.pdf'), findsNothing);
+      handle.dispose();
+    });
+
+    testWidgets('node-only: the update wording, and nothing to tap',
+        (tester) async {
+      final handle = tester.ensureSemantics();
+      await pumpCard(tester, nodeOnly: true);
+
+      expect(find.text('Update Hollow to get this file'), findsOneWidget);
       expect(find.bySemanticsLabel('Download report.pdf'), findsNothing);
       handle.dispose();
     });

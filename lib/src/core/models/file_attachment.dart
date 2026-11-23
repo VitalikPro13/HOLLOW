@@ -28,6 +28,10 @@ class FileAttachment {
   /// image bytes are gated/undownloaded.
   final String? thumbB64;
 
+  /// A DM file a newer Hollow put on a storage node: this build shows the card
+  /// and never fetches its bytes.
+  final bool nodeOnly;
+
   const FileAttachment({
     required this.fileId,
     required this.fileName,
@@ -46,6 +50,7 @@ class FileAttachment {
     this.shareRootHash,
     this.shareKeyHex,
     this.thumbB64,
+    this.nodeOnly = false,
   });
 
   bool get isExpired => expiredAt != null;
@@ -89,6 +94,7 @@ class FileAttachment {
       shareRootHash: shareRootHash ?? this.shareRootHash,
       shareKeyHex: shareKeyHex ?? this.shareKeyHex,
       thumbB64: thumbB64 ?? this.thumbB64,
+      nodeOnly: nodeOnly,
     );
   }
 }

@@ -21953,8 +21953,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   StoredFileInfo dco_decode_stored_file_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 23)
-      throw Exception('unexpected arr length: expect 23 but see ${arr.length}');
+    if (arr.length != 24)
+      throw Exception('unexpected arr length: expect 24 but see ${arr.length}');
     return StoredFileInfo(
       fileId: dco_decode_String(arr[0]),
       fileName: dco_decode_String(arr[1]),
@@ -21979,6 +21979,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       shareRootHash: dco_decode_opt_String(arr[20]),
       shareKeyHex: dco_decode_opt_String(arr[21]),
       thumbB64: dco_decode_opt_String(arr[22]),
+      nodeOnly: dco_decode_bool(arr[23]),
     );
   }
 
@@ -27108,6 +27109,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_shareRootHash = sse_decode_opt_String(deserializer);
     var var_shareKeyHex = sse_decode_opt_String(deserializer);
     var var_thumbB64 = sse_decode_opt_String(deserializer);
+    var var_nodeOnly = sse_decode_bool(deserializer);
     return StoredFileInfo(
       fileId: var_fileId,
       fileName: var_fileName,
@@ -27132,6 +27134,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       shareRootHash: var_shareRootHash,
       shareKeyHex: var_shareKeyHex,
       thumbB64: var_thumbB64,
+      nodeOnly: var_nodeOnly,
     );
   }
 
@@ -31629,6 +31632,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_String(self.shareRootHash, serializer);
     sse_encode_opt_String(self.shareKeyHex, serializer);
     sse_encode_opt_String(self.thumbB64, serializer);
+    sse_encode_bool(self.nodeOnly, serializer);
   }
 
   @protected

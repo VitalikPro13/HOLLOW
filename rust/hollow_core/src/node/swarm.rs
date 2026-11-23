@@ -11293,7 +11293,7 @@ async fn handle_incoming_request_inner(
                 }
                 // -- File transfer receive handlers --
                 Ok(MessageEnvelope::FileHeader { inner }) => {
-                    let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, sig, pk, aes_key, aes_nonce, vthumb, share_ref, order_us, album, inline_bytes, thumb, voice, author, sha256, meta_dev, blob_pin, msg_ext, .. } = *inner;
+                    let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, sig, pk, aes_key, aes_nonce, vthumb, share_ref, order_us, album, inline_bytes, thumb, voice, author, sha256, meta_dev, blob_pin, msg_ext, held_ref, .. } = *inner;
                     // Envelope-borne thumb: image blur placeholder or video
                     // poster, size-capped — see accept_header_thumb.
                     let thumb = file_handler::accept_header_thumb(thumb, img, &mime);
@@ -11332,6 +11332,15 @@ async fn handle_incoming_request_inner(
                     let Ok(meta_proof) = file_handler::header_meta_judged(
                         &store, server_states, place, &card_owner, ts, &digest, meta_dev, asked.then_some(fid.as_str()),
                     ) else { return };
+                    // A node-only card (a DM file over the send limit a newer build put on a
+                    // storage node) lands for its author's verified v4 post and takes no bytes:
+                    // no pulled header skips the size gate, no stream, no inline write, no Share.
+                    let node_claim = super::node_placeholder::Claim {
+                        fid: &fid, mid: mid.as_deref(), sid: sid.as_deref(), size, share_backed: share_ref.is_some(),
+                        pin: blob_pin.as_deref().map(String::as_str), author: author.as_deref(), sender: peer_str,
+                    };
+                    let node_backed = super::node_placeholder::lands(&store, master_peer_str, &node_claim);
+                    let node_only_card = node_backed || store.file_node_only(&fid, file_transfer::DEFAULT_MAX_FILE_SIZE);
                     drop(store);
                     // The stream this header's bytes ride from its sender to us.
                     let stream_id = file_handler::file_stream_id(&fid, peer_str, device_peer_id);
@@ -11346,9 +11355,9 @@ async fn handle_incoming_request_inner(
 
                     // SECURITY: validate file size against the server limit (the send limit for
                     // DMs). Explicit pulls skip it: their fallback re-serve carries no share_ref.
-                    if !explicitly_requested
+                    if (!explicitly_requested || node_only_card)
                         && let Some(reason) = file_handler::header_size_refused(
-                            server_states, sid.as_deref(), size, share_ref.is_some(),
+                            server_states, sid.as_deref(), size, share_ref.is_some(), node_backed,
                             inline_bytes.as_ref().map_or(0, String::len),
                         )
                     {
@@ -11440,8 +11449,11 @@ async fn handle_incoming_request_inner(
                             // Persist the share back-reference (issue #41) so a
                             // manual download can rejoin the share swarm after a
                             // restart — the key otherwise lives only in Dart RAM.
-                            if let Some(sr) = share_ref.as_ref() {
+                            if let Some(sr) = share_ref.as_ref().filter(|_| !node_only_card) {
                                 let _ = store.set_file_share_ref(&fid, sr);
+                            }
+                            if node_backed {
+                                super::node_placeholder::land(&store, master_peer_str, &node_claim, held_ref.as_deref());
                             }
                         }
                     }
@@ -11495,7 +11507,13 @@ async fn handle_incoming_request_inner(
 
                     // Only a DM header inlines bytes (an offline image).
                     let mut inline_done = false;
-                    if !already_complete && share_ref.is_none() && ctx_type == "dm" {
+                    if node_only_card {
+                        pending_file_streams.remove(&fid);
+                        if let Some(early) = early_file_streams.remove(&stream_id) {
+                            let _ = tokio::fs::remove_file(&early.temp_path).await;
+                        }
+                    }
+                    if !already_complete && !node_only_card && share_ref.is_none() && ctx_type == "dm" {
                         if let (Some(b64), Some(ak), Some(an)) =
                             (inline_bytes.as_ref(), aes_key.as_ref(), aes_nonce.as_ref())
                         {
@@ -11607,7 +11625,7 @@ async fn handle_incoming_request_inner(
                     // conversation with auto-download off, or over the threshold, is
                     // declined. The metadata row still renders the card with a manual
                     // Download button, and queued bytes are deleted on arrival.
-                    if !already_complete && !inline_done && !auto_ok
+                    if !already_complete && !inline_done && !auto_ok && !node_only_card
                         && share_ref.is_none() && aes_key.is_some()
                     {
                         declined_file_ids.insert(&fid, peer_str);
@@ -11626,7 +11644,7 @@ async fn handle_incoming_request_inner(
 
                     // If aes_key is present and no share_ref, this is a streamed transfer — register for stream receive.
                     // Share-backed files skip this — Share handles delivery, no P2P binary data.
-                    if !already_complete && !inline_done && auto_ok && share_ref.is_none() && let (Some(ak), Some(an)) = (aes_key, aes_nonce) {
+                    if !already_complete && !inline_done && auto_ok && !node_only_card && share_ref.is_none() && let (Some(ak), Some(an)) = (aes_key, aes_nonce) {
                         // Preserve the retry counter across a re-registration. A DM file fans out
                         // to several of the recipient's devices, and the decrypt-fail auto-retry
                         // also re-sends a FileHeader. Resetting retry_count on every header made
@@ -11691,7 +11709,7 @@ async fn handle_incoming_request_inner(
                         channel_id: cid_str,
                         video_thumb: vthumb,
                         // Dart starts a share download from this, so only the card's owner names one.
-                        share_ref: share_ref.filter(|_| meta_written),
+                        share_ref: share_ref.filter(|_| meta_written && !node_only_card),
                         thumb_b64: thumb,
                     }).await;
                 }
@@ -16011,7 +16029,7 @@ async fn handle_incoming_request_inner(
                                         .flatten();
                                     // Members / DM parties: Olm-wrapped header (existing path).
                                     let header = MessageEnvelope::FileHeader {
-                                        inner: Box::new(FileHeaderPayload { meta_dev,
+                                        inner: Box::new(FileHeaderPayload { meta_dev, held_ref: None,
                                             fid: file_id.clone(),
                                             name: file_meta.file_name.clone(),
                                             ext: file_meta.file_ext.clone(),

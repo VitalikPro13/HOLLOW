@@ -3909,6 +3909,10 @@ pub(crate) struct FileHeaderPayload {
     /// Signed extension map, bound by the v4 message signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msg_ext: Option<BoxedExt>,
+    /// A newer build's storage-node blob ref, kept opaque for a node-only card
+    /// (`node_placeholder`); never sent by this build.
+    #[serde(rename = "blob", default, skip_serializing, deserialize_with = "super::node_placeholder::capture")]
+    pub held_ref: Option<Box<super::node_placeholder::HeldBlobRef>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5653,6 +5657,10 @@ pub(crate) struct SyncFileMetaItem {
     /// The author device's proof of what the file id does not commit to (`post_proof`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev: Option<Box<crate::crdt::operations::DevProof>>,
+    /// A newer build's storage-node blob ref (DM sync), kept opaque for a node-only
+    /// card (`node_placeholder`); never sent by this build.
+    #[serde(rename = "blob", default, skip_serializing, deserialize_with = "super::node_placeholder::capture")]
+    pub held_ref: Option<Box<super::node_placeholder::HeldBlobRef>>,
 }
 
 impl SyncFileMetaItem {
@@ -5674,6 +5682,7 @@ impl SyncFileMetaItem {
             thumb: f.thumb_b64.clone(),
             sha256: f.sha256.clone(),
             dev: None,
+            held_ref: None,
         }
     }
 }

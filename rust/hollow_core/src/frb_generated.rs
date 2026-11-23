@@ -22713,6 +22713,7 @@ impl SseDecode for crate::api::storage::StoredFileInfo {
         let mut var_shareRootHash = <Option<String>>::sse_decode(deserializer);
         let mut var_shareKeyHex = <Option<String>>::sse_decode(deserializer);
         let mut var_thumbB64 = <Option<String>>::sse_decode(deserializer);
+        let mut var_nodeOnly = <bool>::sse_decode(deserializer);
         return crate::api::storage::StoredFileInfo {
             file_id: var_fileId,
             file_name: var_fileName,
@@ -22737,6 +22738,7 @@ impl SseDecode for crate::api::storage::StoredFileInfo {
             share_root_hash: var_shareRootHash,
             share_key_hex: var_shareKeyHex,
             thumb_b64: var_thumbB64,
+            node_only: var_nodeOnly,
         };
     }
 }
@@ -28706,6 +28708,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::storage::StoredFileInfo {
             self.share_root_hash.into_into_dart().into_dart(),
             self.share_key_hex.into_into_dart().into_dart(),
             self.thumb_b64.into_into_dart().into_dart(),
+            self.node_only.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -32911,6 +32914,7 @@ impl SseEncode for crate::api::storage::StoredFileInfo {
         <Option<String>>::sse_encode(self.share_root_hash, serializer);
         <Option<String>>::sse_encode(self.share_key_hex, serializer);
         <Option<String>>::sse_encode(self.thumb_b64, serializer);
+        <bool>::sse_encode(self.node_only, serializer);
     }
 }
 

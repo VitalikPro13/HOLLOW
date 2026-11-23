@@ -67,6 +67,7 @@ StoredFileInfo _file(
   int? completedAt,
   int? expiredAt,
   String? share,
+  bool nodeOnly = false,
 }) {
   final created = _now.subtract(age).millisecondsSinceEpoch;
   return StoredFileInfo(
@@ -86,6 +87,7 @@ StoredFileInfo _file(
     completedAt: completedAt,
     expiredAt: expiredAt,
     shareRootHash: share,
+    nodeOnly: nodeOnly,
   );
 }
 
@@ -161,9 +163,10 @@ void main() {
     expect(asks.single.peerId, 'friend-master');
   });
 
-  test('nothing held, expired, in flight, share-backed or of an unknown kind is asked', () {
+  test('nothing held, expired, in flight, share-backed, node-only or of an unknown kind is asked', () {
     final picked = _select([
       _file('held', completedAt: 1),
+      _file('node-only', nodeOnly: true),
       _file('expired', expiredAt: 1),
       _file('in-flight'),
       _file('shared', share: 'ab' * 32),
@@ -218,6 +221,7 @@ void main() {
         senderId: f.senderId,
         isMine: f.isMine,
         createdAt: DateTime.now().subtract(age).millisecondsSinceEpoch,
+        nodeOnly: false,
       );
     }
 
