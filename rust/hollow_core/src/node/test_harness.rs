@@ -84960,3 +84960,131 @@ mod e15_t5b_fix {
         drop((o, x));
     }
 }
+
+// e15-t5b-review: a refused companion op is kept as a served row (companion review 2).
+mod e15_t5b_review {
+    use super::*;
+    use crate::crdt::operations::CrdtPayload;
+
+    /// How many times `from` handed `to` the op at `hlc` in a sync answer for `sid`.
+    async fn handed(from: &TestNode, to: &TestNode, sid: &str, hlc: &crate::crdt::hlc::HlcTimestamp) -> usize {
+        from.carried_to(&to.device_id)
+            .await
+            .into_iter()
+            .map(|msg| match msg {
+                super::super::types::HavenMessage::SyncResponse { server_id, ops_json, .. } if server_id == sid => {
+                    crate::crdt::operations::parse_ops_tolerant(&ops_json).ops.iter().filter(|o| o.hlc == *hlc).count()
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Whether `a` and `b` (with `kept`, unread) agree by digest both ways: neither
+    /// answer hands anything over or splits a range.
+    fn agree(a: &ServerState, b: &ServerState, kept: &[super::super::crdt_resync::Kept]) -> bool {
+        use crate::crdt::digest::{self, KeptRef};
+        let refs: Vec<KeptRef> = kept.iter().map(|k| KeptRef { author: &k.author, hlc: &k.hlc, raw: &k.raw }).collect();
+        let (ea, eb) = (digest::entries(a, &[], None), digest::entries(b, &refs, None));
+        [(&ea, &eb), (&eb, &ea)].into_iter().all(|(asker, answerer)| {
+            let ask = digest::first_ask(asker, 1, digest::new_salt(), None, None);
+            digest::answer(answerer, &ask).is_some_and(|(send, reply)| send.is_empty() && reply.groups.is_empty())
+        })
+    }
+
+    /// Review 2 (condition 4(a) for a refused companion): X keeps two companions as a 0.14
+    /// replica does (`read_op` cannot read them, so `note_skipped` stores them unread under
+    /// this build's mark); M and O (0.15) fold the pinner's and refuse the second. Their
+    /// sync rounds, a restart of M included, hand neither over and fetch no whole log.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_a_refused_companion_kept_unread_digests_like_one_refused() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        const O: u8 = 201;
+        const M: u8 = 202;
+        const X: u8 = 203;
+        let (o, m, x, sid) = three_member_server(&relay, O, M, X).await;
+        let cid = general_channel_of(&sid);
+        let mid = "a300kept000000000000000000000000".to_string();
+        let p = forge_crdt_op(&sid, &o.master_id, CrdtPayload::MessagePinned { channel_id: cid.clone(), message_id: mid.clone() }, 0, Some(&o.master_kp));
+        let companion = |author: &str, ahead: u64| {
+            let payload = CrdtPayload::PinnedPostAuthor { channel_id: cid.clone(), message_id: mid.clone(), pin: p.hlc.clone(), author: author.into() };
+            forge_crdt_op(&sid, &o.master_id, payload, ahead, Some(&o.master_kp))
+        };
+        let (c, b) = (companion(&o.master_id, 1), companion(&m.master_id, 2));
+        carry_as(&o, &m, crdt_broadcast(&sid, &p)).await;
+        carry_as(&o, &x, crdt_broadcast(&sid, &p)).await;
+        carry_as(&m, &o, crdt_broadcast(&sid, &p)).await;
+        let pinned = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.get_pinned_messages(&cid).contains(&mid));
+        assert!(wait_until(15, async || pinned(&o).await && pinned(&m).await && pinned(&x).await).await, "the pin never reached everyone");
+
+        // X is away while the companions go round; it comes back keeping both unread.
+        go_offline(&relay, &x, &sid).await;
+        for (from, to) in [(&o, &m), (&m, &o)] {
+            carry_as(from, to, crdt_broadcast(&sid, &c)).await;
+            carry_as(from, to, crdt_broadcast(&sid, &b)).await;
+        }
+        let bound = async |n: &TestNode| {
+            n.live_server_state(&sid).await.is_some_and(|s| s.pin_post_author(&cid, &mid) == Some(o.master_id.as_str()))
+        };
+        assert!(wait_until(15, async || bound(&o).await && bound(&m).await).await, "the pinner's companion never bound");
+        let s = m.live_server_state(&sid).await.unwrap();
+        assert!(!s.op_log.iter().any(|op| op.hlc == b.hlc), "precondition: the second companion is refused");
+        let build = crate::api::updater::APP_VERSION.to_string();
+        let kept: Vec<super::super::crdt_resync::Kept> = [&c, &b]
+            .iter()
+            .map(|op| super::super::crdt_resync::Kept {
+                author: op.author.clone(), hlc: op.hlc.clone(), build: build.clone(), raw: serde_json::to_string(op).unwrap(),
+            })
+            .collect();
+        let mark = super::super::crdt_resync::Mark { lacks: Some(build.clone()), ..Default::default() };
+        let (kept_json, mark_json) = (serde_json::to_string(&kept).unwrap(), serde_json::to_string(&mark).unwrap());
+        let x = restart_node_with(&relay, x, X, X, |db, pass| {
+            let store = crate::storage::MessageStore::open(db, pass).unwrap();
+            store.save_server_blob(&sid, super::super::crdt_resync::KEPT_KEY, &kept_json).unwrap();
+            store.save_server_blob(&sid, super::super::crdt_resync::MARK_KEY, &mark_json).unwrap();
+        })
+        .await;
+        // M restarts too: its refused companion comes back from its own rows.
+        let m = restart_node_with(&relay, m, M, M, |_, _| {}).await;
+        expect_olm_confirmed(&x, &m, 20).await;
+        expect_olm_confirmed(&x, &o, 20).await;
+        assert_eq!(b1_kept(&x, &sid).len(), 2, "precondition: X keeps both companions unread");
+
+        // Both 0.15 replicas come to agree with X's view, and stay there.
+        let agreed = async || {
+            let (xs, ms, os) = (x.live_server_state(&sid).await, m.live_server_state(&sid).await, o.live_server_state(&sid).await);
+            let (Some(xs), Some(ms), Some(os)) = (xs, ms, os) else { return false };
+            agree(&ms, &xs, &kept) && agree(&os, &xs, &kept)
+        };
+        assert!(wait_until(30, agreed).await, "a 0.15 replica and a 0.14 one never agree on a refused companion");
+        assert!(
+            m.live_server_state(&sid).await.is_some_and(|s| !s.op_log.iter().any(|op| op.hlc == b.hlc) && s.pin_post_author(&cid, &mid) == Some(o.master_id.as_str())),
+            "the restart folded the refused companion",
+        );
+        let before: usize = handed(&x, &m, &sid, &b.hlc).await + handed(&x, &o, &sid, &b.hlc).await + handed(&m, &x, &sid, &b.hlc).await + handed(&o, &x, &sid, &b.hlc).await;
+        // Two more rounds each way, asked by hand: nothing is handed over.
+        for round in 0..2u64 {
+            let (xs, ms) = (x.live_server_state(&sid).await.unwrap(), m.live_server_state(&sid).await.unwrap());
+            let refs: Vec<crate::crdt::digest::KeptRef> =
+                kept.iter().map(|k| crate::crdt::digest::KeptRef { author: &k.author, hlc: &k.hlc, raw: &k.raw }).collect();
+            let (nx, nm) = (7100 + round * 2, 7101 + round * 2);
+            carry_as(&x, &m, t14a_digest_ask(&sid, Some(nx), &crate::crdt::digest::entries(&xs, &refs, None), Some(&xs))).await;
+            carry_as(&m, &x, t14a_digest_ask(&sid, Some(nm), &crate::crdt::digest::entries(&ms, &[], None), Some(&ms))).await;
+            assert!(
+                wait_until(15, async || t14a_answered(&m, &x, &sid).await.contains(&Some(nx)) && t14a_answered(&x, &m, &sid).await.contains(&Some(nm))).await,
+                "round {round}: an ask went unanswered",
+            );
+        }
+        let after: usize = handed(&x, &m, &sid, &b.hlc).await + handed(&x, &o, &sid, &b.hlc).await + handed(&m, &x, &sid, &b.hlc).await + handed(&o, &x, &sid, &b.hlc).await;
+        assert_eq!(after, before, "the refused companion was handed over again on a later round");
+        for (n, other) in [(&x, &m), (&m, &x), (&x, &o)] {
+            assert!(b1_full_asks(n, &other.device_id, &sid).await.is_empty(), "{} fetched the whole log", n.device_id);
+            assert!(!b1_resync(n).await.0.get(&sid).is_some_and(|mark| mark.due), "{} marked the server for a whole-log fetch", n.device_id);
+        }
+        drop(o);
+    }
+}

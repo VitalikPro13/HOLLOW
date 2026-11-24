@@ -76,6 +76,19 @@ fn folded(s: &ServerState, op: &CrdtOp) -> bool {
     s.op_log.iter().any(|o| o.author == op.author && o.hlc == op.hlc)
 }
 
+fn unfit_row(s: &ServerState, op: &CrdtOp) -> bool {
+    s.stored.iter().any(|(o, k)| o.author == op.author && o.hlc == op.hlc && *k == crate::crdt::fold::RowKind::Unfit)
+}
+
+/// A second replica of `like`'s server holding only its first ops (founding, the admin's
+/// admission and role): a device that hears the rest in another order.
+fn staffed_as(like: &ServerState) -> (ServerState, (), ()) {
+    let mut s = joiner(&like.server_id, 9);
+    let first: Vec<CrdtOp> = like.op_log.iter().take(3).cloned().collect();
+    s.ingest_remote(&first);
+    (s, (), ())
+}
+
 /// The admin's pin of MID and its companion naming POSTER, with the server so far.
 fn pinned() -> (ServerState, Vec<CrdtOp>, u64, CrdtOp, CrdtOp) {
     let (mut owner, history, t) = staffed();
@@ -350,4 +363,193 @@ fn the_apply_layer_binds_only_the_pinners_companion_of_the_standing_pin() {
     assert_eq!(raw.pin_post_author(&ch, MID), Some(id(POSTER).as_str()));
     raw.apply_op(&op_at(ADMIN, &sid, t + 13, companion(&ch, &p, &id(OTHER)))).unwrap();
     assert_eq!(raw.pin_post_author(&ch, MID), Some(id(POSTER).as_str()), "the apply layer swapped a bound author");
+}
+
+// ---- companion review (Nov 24) ----
+
+/// Review 3: a legacy server applies ops in arrival order, so a companion there binds
+/// nothing: two companions of one pin cannot leave replicas on different authors.
+#[test]
+fn review_two_companions_of_one_pin_converge_on_a_legacy_server() {
+    let (mut legacy, _) = crate::crdt::testkeys::owned_state("s-legacy", "Old", OWNER);
+    let sid = legacy.server_id.clone();
+    let ch = legacy.channels.keys().next().unwrap().clone();
+    let p = legacy.create_op(pin(&ch));
+    legacy.apply_op(&p).unwrap();
+    assert_eq!(legacy.pin_author(&ch, MID), Some(id(OWNER)), "precondition: pinned");
+    let ms = p.hlc.physical_ms;
+    let a = op_at(OWNER, &sid, ms + 1, companion(&ch, &p, &id(POSTER)));
+    let b = op_at(OWNER, &sid, ms + 2, companion(&ch, &p, &id(OTHER)));
+    let (mut r1, mut r2) = (legacy.clone(), legacy.clone());
+    r1.ingest_remote(std::slice::from_ref(&a));
+    r1.ingest_remote(std::slice::from_ref(&b));
+    r2.ingest_remote(std::slice::from_ref(&b));
+    r2.ingest_remote(std::slice::from_ref(&a));
+    assert_eq!(r1.pin_post_author(&ch, MID), r2.pin_post_author(&ch, MID), "two legacy replicas bound different authors to one pin");
+    assert_eq!(r1.pin_post_author(&ch, MID), None, "a legacy server bound a post author");
+    // Our own replica mints none there either.
+    assert!(legacy.author_checked(companion(&ch, &p, &id(POSTER))).is_none(), "a companion was authored on a legacy server");
+}
+
+/// Review 2, unit layer (the harness test of the same name runs the node paths): a
+/// companion 0.15 refuses (not the pinner's) is kept as a served row, so a 0.14 replica
+/// keeping it unread digests the same.
+#[test]
+fn review_a_refused_companion_kept_unread_digests_like_one_refused() {
+    use crate::crdt::digest::{self, KeptRef};
+    let (owner, history, t, p, c) = pinned();
+    let sid = owner.server_id.clone();
+    let ch = general(&owner);
+    let bogus = op_at(OWNER, &sid, t + 12, companion(&ch, &p, &id(OTHER)));
+    let mut new = joiner(&sid, 7);
+    new.ingest_remote(&history);
+    new.ingest_remote(&[p.clone(), c.clone()]);
+    new.ingest_remote(std::slice::from_ref(&bogus));
+    assert!(!folded(&new, &bogus), "precondition: 0.15 refuses it");
+    let mut old = joiner(&sid, 8);
+    old.ingest_remote(&history);
+    old.ingest_remote(std::slice::from_ref(&p));
+    let (rc, rb) = (serde_json::to_string(&c).unwrap(), serde_json::to_string(&bogus).unwrap());
+    let kept = [KeptRef { author: &c.author, hlc: &c.hlc, raw: &rc }, KeptRef { author: &bogus.author, hlc: &bogus.hlc, raw: &rb }];
+    let (ours, theirs) = (digest::entries(&new, &[], None), digest::entries(&old, &kept, None));
+    for (asker, answerer) in [(&ours, &theirs), (&theirs, &ours)] {
+        let ask = digest::first_ask(asker, 1, digest::new_salt(), None, None);
+        let (send, reply) = digest::answer(answerer, &ask).expect("an honest ask");
+        assert!(send.is_empty() && reply.groups.is_empty(), "a refused companion kept unread differs on every round: {} sent, {} groups", send.len(), reply.groups.len());
+    }
+    // A restart from the stored rows keeps it the same way, without folding again.
+    let rows: Vec<(CrdtOp, Option<u64>)> =
+        new.op_log.iter().map(|o| (o.clone(), None)).chain(new.stored.iter().map(|(o, k)| (o.clone(), k.parked_until()))).collect();
+    let mut back: ServerState = serde_json::from_str(&serde_json::to_string(&new.lean_snapshot()).unwrap()).unwrap();
+    back.set_hlc(Hlc::new(id(7)));
+    assert!(!back.restore_op_log(rows).refolded, "a kept refused companion folds the state again at every start");
+    assert!(unfit_row(&back, &bogus), "the restart lost the refused companion's row");
+    let _ = back.rebuild_now();
+    assert!(!folded(&back, &bogus), "the refused companion folded after a rebuild");
+    assert_eq!(back.pin_post_author(&ch, MID), Some(id(POSTER).as_str()));
+    let again = digest::entries(&back, &[], None);
+    let ask = digest::first_ask(&theirs, 1, digest::new_salt(), None, None);
+    assert!(digest::answer(&again, &ask).unwrap().0.is_empty(), "a restart lost the refused companion's row");
+}
+
+/// Review 1: the companion's authority is judged at its own fold point, as the pin's is.
+#[test]
+fn review_a_demoted_pinners_companion_binds_nothing() {
+    let (mut owner, _, t) = staffed();
+    let (sid, ch) = (owner.server_id.clone(), general(&owner));
+    let p = op_at(ADMIN, &sid, t + 10, pin(&ch));
+    let demote = op_at(OWNER, &sid, t + 11, P::RoleChanged { peer_id: id(ADMIN), role: MemberRole::Member, priority: 3 });
+    let c = op_at(ADMIN, &sid, t + 12, companion(&ch, &p, &id(POSTER)));
+    owner.ingest_remote(&[p.clone(), demote.clone(), c.clone()]);
+    assert_eq!(owner.pin_post_author(&ch, MID), None, "a demoted pinner bound the author");
+    assert!(unfit_row(&owner, &c), "a still-member's refused companion was not kept as a row");
+    // The demotion arriving after the companion folded: the rebuild refuses it at its point.
+    let (mut late, _, _) = staffed_as(&owner);
+    late.ingest_remote(&[p, c.clone()]);
+    assert_eq!(late.pin_post_author(&ch, MID), Some(id(POSTER).as_str()), "precondition: bound before the demotion is heard");
+    late.ingest_remote(std::slice::from_ref(&demote));
+    assert_eq!(late.pin_post_author(&ch, MID), None, "a late demotion left the pinner's author bound");
+    assert!(unfit_row(&late, &c), "the rebuild dropped the refused companion instead of keeping it as a row");
+    // Control: the same companion before the demotion binds.
+    let (mut control, _, t) = staffed();
+    let (sid, ch) = (control.server_id.clone(), general(&control));
+    let p = op_at(ADMIN, &sid, t + 10, pin(&ch));
+    let c = op_at(ADMIN, &sid, t + 11, companion(&ch, &p, &id(POSTER)));
+    let demote = op_at(OWNER, &sid, t + 12, P::RoleChanged { peer_id: id(ADMIN), role: MemberRole::Member, priority: 3 });
+    control.ingest_remote(&[p, c, demote]);
+    assert_eq!(control.pin_post_author(&ch, MID), Some(id(POSTER).as_str()), "control: a companion before the demotion");
+}
+
+/// A companion is kept as a row only from a member at its point: a 0.14 replica keeps
+/// nothing from anyone else, so neither does this one.
+#[test]
+fn a_companion_from_a_member_removed_before_it_is_not_kept() {
+    let (mut owner, _, t, p, _) = pinned();
+    let (sid, ch) = (owner.server_id.clone(), general(&owner));
+    let kick = op_at(OWNER, &sid, t + 12, P::MemberRemoved { peer_id: id(ADMIN), seen: None });
+    owner.ingest_remote(std::slice::from_ref(&kick));
+    assert!(!owner.is_member(&id(ADMIN)), "precondition: removed");
+    let after = op_at(ADMIN, &sid, t + 13, companion(&ch, &p, &id(OTHER)));
+    owner.ingest_remote(std::slice::from_ref(&after));
+    assert!(!unfit_row(&owner, &after), "a former member's companion was kept as a row");
+    // Control: a member's refused companion is.
+    let other = op_at(OWNER, &sid, t + 14, companion(&ch, &p, &id(OTHER)));
+    owner.ingest_remote(std::slice::from_ref(&other));
+    assert!(unfit_row(&owner, &other));
+}
+
+/// Review 2's bound: refused companions kept as served rows stay within what a 0.14
+/// replica keeps unread, the author holding the most giving up its oldest first.
+#[test]
+fn refused_companions_kept_as_rows_are_bounded_and_fair_per_author() {
+    let (mut owner, _, t, p, _) = pinned();
+    let (sid, ch) = (owner.server_id.clone(), general(&owner));
+    let unfit = |s: &ServerState, tag: u8| s.stored.iter().filter(|(o, k)| *k == crate::crdt::fold::RowKind::Unfit && o.author == id(tag)).count();
+    // The owner's single refused companion, then a flood from the admin.
+    let lone = op_at(OWNER, &sid, t + 12, companion(&ch, &p, &id(OTHER)));
+    owner.ingest_remote(std::slice::from_ref(&lone));
+    let flood: Vec<CrdtOp> = (0..40u64).map(|i| op_at(ADMIN, &sid, t + 20 + i, companion(&ch, &p, &id(OTHER)))).collect();
+    // What the store holds, from each ingest's delta.
+    let mut db: HashMap<(String, HlcTimestamp), Option<u64>> = HashMap::new();
+    for op in &flood {
+        let out = owner.ingest_remote(std::slice::from_ref(op));
+        for (o, mark) in out.rows {
+            db.insert((o.author, o.hlc), mark);
+        }
+        for key in out.dropped {
+            db.remove(&key);
+        }
+    }
+    let marked = db.values().filter(|m| **m == Some(crate::crdt::fold::UNFIT_MARK)).count();
+    assert_eq!(marked, unfit(&owner, ADMIN), "the store keeps refused companions the bound gave up");
+    let cap = crate::crdt::fold::UNFIT_OPS;
+    assert!(cap < 40, "precondition: the flood is over the bound");
+    assert_eq!(unfit(&owner, OWNER), 1, "a flood by one author evicted another's kept companion");
+    assert_eq!(unfit(&owner, ADMIN) + 1, cap, "the kept companions are not held at the bound");
+    assert!(
+        !owner.stored.iter().any(|(o, _)| o.hlc == flood[0].hlc) && owner.stored.iter().any(|(o, _)| o.hlc == flood[39].hlc),
+        "the flooder did not give up its oldest first",
+    );
+    // A rebuild keeps the same set.
+    let before: Vec<HlcTimestamp> = owner.stored.iter().filter(|(_, k)| *k == crate::crdt::fold::RowKind::Unfit).map(|(o, _)| o.hlc.clone()).collect();
+    let _ = owner.rebuild_now();
+    let after: Vec<HlcTimestamp> = owner.stored.iter().filter(|(_, k)| *k == crate::crdt::fold::RowKind::Unfit).map(|(o, _)| o.hlc.clone()).collect();
+    assert_eq!(before.len(), after.len());
+    assert!(before.iter().all(|h| after.contains(h)), "a rebuild kept another set of refused companions");
+    // A replica hearing it all in one batch behind a later op (so it rebuilds) keeps the same set.
+    let (mut other, _, _) = staffed_as(&owner);
+    other.ingest_remote(&[op_at(OWNER, &sid, t + 200, P::ChannelRenamed { channel_id: ch.clone(), new_name: "later".into() })]);
+    let mut batch = flood.clone();
+    batch.reverse();
+    batch.extend([p.clone(), c_of(&owner), lone]);
+    assert!(other.ingest_remote(&batch).rebuilt, "precondition: the batch is folded by a rebuild");
+    let theirs: Vec<HlcTimestamp> = other.stored.iter().filter(|(o, k)| *k == crate::crdt::fold::RowKind::Unfit && o.author == id(ADMIN)).map(|(o, _)| o.hlc.clone()).collect();
+    assert_eq!(theirs.len(), unfit(&owner, ADMIN), "a batch kept more refused companions than the bound");
+    assert!(theirs.iter().all(|h| after.contains(h)), "two replicas kept different refused companions");
+    // A companion larger than a 0.14 replica keeps is not kept either.
+    let big = op_at(OWNER, &sid, t + 90, companion(&ch, &p, &"a".repeat(crate::node::crdt_resync::KEPT_OP_BYTES)));
+    owner.ingest_remote(std::slice::from_ref(&big));
+    assert!(!unfit_row(&owner, &big), "an op past 0.14's size bound was kept");
+}
+
+/// The pinner's companion `pinned` folded into `s`.
+fn c_of(s: &ServerState) -> CrdtOp {
+    s.op_log.iter().find(|o| matches!(o.payload, P::PinnedPostAuthor { .. })).cloned().expect("a folded companion")
+}
+
+/// The byte bound of refused companions kept as rows: past it the heaviest author gives up
+/// its oldest first.
+#[test]
+fn refused_companions_kept_as_rows_stay_within_their_byte_bound() {
+    let (mut owner, _, t, p, _) = pinned();
+    let (sid, ch) = (owner.server_id.clone(), general(&owner));
+    let big: Vec<CrdtOp> = (0..10u64).map(|i| op_at(OWNER, &sid, t + 20 + i, companion(&ch, &p, &"a".repeat(60_000)))).collect();
+    for op in &big {
+        owner.ingest_remote(std::slice::from_ref(op));
+    }
+    let kept: Vec<&CrdtOp> = owner.stored.iter().filter(|(_, k)| *k == crate::crdt::fold::RowKind::Unfit).map(|(o, _)| o).collect();
+    let bytes: usize = kept.iter().map(|o| serde_json::to_string(o).unwrap().len()).sum();
+    assert!(bytes <= crate::crdt::fold::UNFIT_BYTES, "{bytes} bytes of refused companions kept");
+    assert!(!kept.is_empty() && kept.len() < big.len());
+    assert!(kept.iter().any(|o| o.hlc == big[9].hlc) && !kept.iter().any(|o| o.hlc == big[0].hlc), "the oldest did not go first");
 }

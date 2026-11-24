@@ -121,7 +121,11 @@ decision reads pins.
   skip_serializing_if)]`, and the checkpoint format is unchanged. The pin's companion op
   (`PinnedPostAuthor`, T5b) is unread to 0.14 and kept by `crdt_resync`; unit
   `a_companion_kept_unread_digests_like_one_folded` shows the two replicas compare equal on
-  the digest. No test covers the over-cap mixed case.
+  the digest. A companion 0.15 refuses from a member is kept as a served, never-applied
+  row (`RowKind::Unfit`, bounded as `crdt_resync` bounds its kept ops), so it compares equal
+  too: unit and harness `review_a_refused_companion_kept_unread_digests_like_one_refused`
+  (no repeated hand-over, no whole-log fetch, a restart included). No test covers the
+  over-cap mixed case.
 
 ## Tests
 

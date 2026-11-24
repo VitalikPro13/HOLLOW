@@ -2881,8 +2881,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
           senderMaster: ref.read(deviceLinkProvider).identityOf(msg.senderId),
           displayName: senderName),
       isPinned: msg.messageId != null &&
-          (ref.read(pinnedProvider)[_channelKey] ?? [])
-              .contains(msg.messageId),
+          ref.read(pinRowActionProvider((_channelKey, msg.messageId!))) ==
+              PinAction.unpin,
     );
   }
 
@@ -2981,12 +2981,19 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
             data: (perms) => (perms & Permission.manageChannels) != 0) ??
         false;
     if (!canPin) return null;
+    // A row kept under a pinned id that is not the pin offers no pin action.
+    if (ref.read(pinRowActionProvider((_channelKey, messageId))) == PinAction.none) {
+      return null;
+    }
     return () => _togglePin(messageId);
   }
 
   Future<void> _togglePin(String messageId) async {
-    final pins = ref.read(pinnedProvider)[_channelKey] ?? [];
-    final isPinned = pins.contains(messageId);
+    final action = await ref
+        .read(pinNotShownProvider.notifier)
+        .actionNow(widget.serverId!, widget.channelId!, messageId);
+    if (!mounted || _routeDeactivated || action == PinAction.none) return;
+    final isPinned = action == PinAction.unpin;
     try {
       if (isPinned) {
         await crdt_api.unpinMessage(

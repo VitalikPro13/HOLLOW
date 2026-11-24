@@ -2256,6 +2256,12 @@ impl ServerState {
             && self.pinned_post_author.get(channel_id).is_none_or(|x| !x.contains_key(mid))
     }
 
+    /// Whether `op` is refused for what it says rather than who signed it: its author is a
+    /// member at its point and nothing there voids it.
+    pub(super) fn refused_for_its_payload(&self, op: &CrdtOp) -> bool {
+        self.author_role(&op.author).is_some() && self.member_at_its_clock(op) && !self.void_at_its_point(op)
+    }
+
     /// Get pinned message IDs for a channel.
     pub fn get_pinned_messages(&self, channel_id: &str) -> Vec<String> {
         self.pinned_messages
@@ -2650,10 +2656,13 @@ impl ServerState {
                     && self.pin_target_ok(channel_id, message_id)
                     && self.pin_fits(channel_id, message_id)
             }
-            // The pinner alone, beside the one pin it names (T5b F1). No permission of its
-            // own: it says only what the pin it accompanies already endorses.
+            // The pinner alone, beside the one pin it names, while it may still pin there
+            // (T5b F1). Never on a legacy server: its arrival-order apply could leave two
+            // replicas on two authors of one pin.
             CrdtPayload::PinnedPostAuthor { channel_id, message_id, pin, author } => {
-                self.post_author_fits(&op.author, channel_id, message_id, pin, author)
+                has(Permission::MANAGE_CHANNELS)
+                    && self.anchor() != Anchor::Legacy
+                    && self.post_author_fits(&op.author, channel_id, message_id, pin, author)
             }
             // Only a pin there to take: an unpin of anything else would only leave a stamp.
             CrdtPayload::MessageUnpinned { channel_id, message_id } => {

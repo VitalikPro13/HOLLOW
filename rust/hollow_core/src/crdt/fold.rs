@@ -251,6 +251,10 @@ pub enum RowKind {
     /// devices for 30 days from its first domination (section 7, N6): what folds again
     /// after a step back. Never folded or served.
     Own,
+    /// A member's companion (T5b F1) its point refuses for what it names: compared and
+    /// served as a 0.14 replica's unread copy is, so the two digests agree; judged again
+    /// at every rebuild, within `UNFIT_OPS`.
+    Unfit,
 }
 
 impl RowKind {
@@ -258,6 +262,7 @@ impl RowKind {
     pub fn parked_until(&self) -> Option<u64> {
         match self {
             Self::Parked(until) => Some(*until),
+            Self::Unfit => Some(UNFIT_MARK),
             _ => None,
         }
     }
@@ -269,6 +274,13 @@ impl RowKind {
 }
 
 const DAY_MS: u64 = 86_400_000;
+
+/// The stored mark of a `RowKind::Unfit` row: no parked row is ever marked at epoch 0.
+pub(crate) const UNFIT_MARK: u64 = 0;
+/// Refused companions kept as rows, per server: the bound a 0.14 replica keeps its unread
+/// ops within (`node::crdt_resync`).
+pub(crate) const UNFIT_OPS: usize = if cfg!(test) { 16 } else { crate::node::crdt_resync::KEPT_OPS };
+pub(crate) const UNFIT_BYTES: usize = crate::node::crdt_resync::KEPT_BYTES;
 
 /// Section 7: of the checkpoints a replica folded as its base, `(index, first_fold_ms)`,
 /// the newest and the oldest first folded in each window of age: the last day, 1 to 7
@@ -1232,11 +1244,12 @@ impl ServerState {
                 }
                 Tail::Within => match self.device_refusal(op) {
                     Some(parkable) => self.park_refused(op, parkable, &mut out),
+                    None if self.keeps_unfit(op) => self.keep_unfit(op, &mut out),
                     None => self.hold(op.clone(), &mut out),
                 },
             }
         }
-        if enabling && !self.held.is_empty() {
+        if enabling && (!self.held.is_empty() || self.stored.iter().any(|(_, k)| *k == RowKind::Unfit)) {
             return self.fold_all(Vec::new(), out);
         }
         out
@@ -2018,7 +2031,7 @@ impl ServerState {
         let base_at = base.as_ref().map(|(i, _)| *i);
         let parent_at = parent.as_ref().map(|(i, _)| *i);
         for (i, entry) in all.iter_mut().enumerate() {
-            let parked = matches!(entry.2, Class::Row(RowKind::Parked(_)));
+            let parked = matches!(entry.2, Class::Row(RowKind::Parked(_) | RowKind::Unfit));
             let op = &entry.0;
             let class = if Some(i) == base_at {
                 Class::Base
@@ -2165,7 +2178,7 @@ impl ServerState {
             .ops
             .iter()
             .enumerate()
-            .filter(|(_, e)| matches!(e.2, Class::Fold | Class::Row(RowKind::Parked(_))))
+            .filter(|(_, e)| matches!(e.2, Class::Fold | Class::Row(RowKind::Parked(_) | RowKind::Unfit)))
             .map(|(i, _)| i)
             .collect();
         undecided.sort_by(|&a, &b| fold_order(&plan.ops[a].0, &plan.ops[b].0).then(plan.ops[a].1.cmp(&plan.ops[b].1)));
@@ -2445,6 +2458,7 @@ impl ServerState {
             refused.extend(unfolded);
         }
         self.cap_parked();
+        let _ = self.cap_unfit();
         self.trim_held();
         own_changes
     }
@@ -2497,12 +2511,26 @@ impl ServerState {
                             let at = held_since.get(&key).copied().unwrap_or(now);
                             self.held.push((op, at));
                         }
+                    } else if self.keeps_unfit(&op) {
+                        self.op_log_dedup.insert(key, hash);
+                        self.stored.push((op, RowKind::Unfit));
                     } else if *was_row {
                         self.op_log_dedup.insert(key, hash);
                         self.stored.push((op, RowKind::Parked(now_ms.saturating_add(PARK_MS))));
                     } else {
                         let at = held_since.get(&key).copied().unwrap_or(now);
                         self.held.push((op, at));
+                    }
+                }
+                Class::Row(RowKind::Unfit) => {
+                    self.op_log_dedup.insert(key, hash);
+                    if self.op_allowed(&op) {
+                        self.apply_payload(&op);
+                        self.op_log.push(op);
+                    } else if self.device_refusal(&op).is_none() && self.keeps_unfit(&op) {
+                        self.stored.push((op, RowKind::Unfit));
+                    } else {
+                        self.stored.push((op, RowKind::Parked(now_ms.saturating_add(PARK_MS))));
                     }
                 }
                 Class::Row(RowKind::Parked(until)) => {
@@ -2623,6 +2651,7 @@ impl ServerState {
         for (op, parked) in rows {
             self.op_log_dedup.insert((op.author.clone(), op.hlc.clone()), op.content_hash());
             match parked {
+                Some(UNFIT_MARK) => self.stored.push((op, RowKind::Unfit)),
                 Some(until) => self.stored.push((op, RowKind::Parked(until))),
                 None => self.op_log.push(op),
             }
@@ -2883,11 +2912,84 @@ impl ServerState {
             CrdtPayload::MessageUnpinned { channel_id, .. } => (channel_id, true),
             _ => return false,
         };
-        self.held.iter().any(|(h, _)| match &h.payload {
+        let unfit = self.stored.iter().filter(|(_, k)| *k == RowKind::Unfit).map(|(o, _)| o);
+        self.held.iter().map(|(h, _)| h).chain(unfit).any(|h| match &h.payload {
             CrdtPayload::MessagePinned { channel_id, .. } => unpin && channel_id == channel,
             CrdtPayload::MessageUnpinned { channel_id, .. } | CrdtPayload::PinnedPostAuthor { channel_id, .. } => !unpin && channel_id == channel,
             _ => false,
         })
+    }
+
+    /// Whether a refused op is a member's companion kept as a `RowKind::Unfit` row: one
+    /// refused for what it names, not for who signed it, as a 0.14 replica would keep it.
+    fn keeps_unfit(&self, op: &CrdtOp) -> bool {
+        matches!(op.payload, CrdtPayload::PinnedPostAuthor { .. })
+            && self.refused_for_its_payload(op)
+            && op_size(op) <= crate::node::crdt_resync::KEPT_OP_BYTES
+    }
+
+    /// A refused companion `keeps_unfit` takes at the tail: a served row, within the bound.
+    fn keep_unfit(&mut self, op: &CrdtOp, out: &mut Ingested) {
+        out.rejected += 1;
+        log_refusal(op, &OpReject::NotAllowed);
+        self.op_log_dedup.insert((op.author.clone(), op.hlc.clone()), op.content_hash());
+        self.stored.push((op.clone(), RowKind::Unfit));
+        out.rows.push((op.clone(), Some(UNFIT_MARK)));
+        for gone in self.cap_unfit() {
+            self.quota.forget(&gone);
+            let key = (gone.author, gone.hlc);
+            out.rows.retain(|(o, _)| !(o.author == key.0 && o.hlc == key.1));
+            out.dropped.push(key);
+        }
+    }
+
+    /// Keep the `RowKind::Unfit` rows within `UNFIT_OPS` and `UNFIT_BYTES` as a 0.14 replica
+    /// keeps its unread ops: the author holding the most of what is over (ops or bytes)
+    /// gives up its oldest first. The rows given up.
+    fn cap_unfit(&mut self) -> Vec<CrdtOp> {
+        let mut rows: Vec<(usize, usize)> =
+            self.stored.iter().enumerate().filter(|(_, (_, k))| *k == RowKind::Unfit).map(|(i, (o, _))| (i, op_size(o))).collect();
+        let mut gone: HashSet<usize> = HashSet::new();
+        loop {
+            let by_count = rows.len() > UNFIT_OPS;
+            if !by_count && rows.iter().map(|r| r.1).sum::<usize>() <= UNFIT_BYTES {
+                break;
+            }
+            let mut shares: HashMap<&str, (usize, usize)> = HashMap::new();
+            for &(i, size) in &rows {
+                let share = shares.entry(self.stored[i].0.author.as_str()).or_default();
+                share.0 += 1;
+                share.1 += size;
+            }
+            let weight = |&(n, bytes): &(usize, usize)| if by_count { (n, bytes) } else { (bytes, n) };
+            let Some(heaviest) = shares.into_iter().max_by(|a, b| weight(&a.1).cmp(&weight(&b.1)).then(a.0.cmp(b.0))).map(|(a, _)| a.to_string())
+            else {
+                break;
+            };
+            let Some(at) = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| self.stored[r.0].0.author == heaviest)
+                .min_by(|a, b| self.stored[a.1 .0].0.hlc.cmp(&self.stored[b.1 .0].0.hlc))
+                .map(|(j, _)| j)
+            else {
+                break;
+            };
+            gone.insert(rows.remove(at).0);
+        }
+        if gone.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (i, (op, kind)) in std::mem::take(&mut self.stored).into_iter().enumerate() {
+            if gone.contains(&i) {
+                self.op_log_dedup.remove(&(op.author.clone(), op.hlc.clone()));
+                out.push(op);
+            } else {
+                self.stored.push((op, kind));
+            }
+        }
+        out
     }
 
     /// Drop held ops past their time.

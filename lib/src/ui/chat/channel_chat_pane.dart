@@ -2063,7 +2063,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
           ? (emoji) => _toggleReaction(msg, emoji)
           : null,
       onPin: _pinFor(msg),
-      isPinned: _isPinned(msg),
+      isPinned: _pinAction(msg) == PinAction.unpin,
       // An album row's file actions would act on its first item only; the
       // viewer offers them per item instead.
       onDownload: isAlbum ? null : _downloadFor(context, msg),
@@ -2377,13 +2377,12 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     }
   }
 
-  /// Whether [msg] is pinned. Reads the same `pinnedProvider` entry the
-  /// pin-count button watches, so the row is already rebuilding when one flips.
-  bool _isPinned(ChannelChatMessage msg) {
+  /// [msg]'s pin action, from the node's verdict on this row: a row kept under a
+  /// pinned id that is not the pin offers none.
+  PinAction _pinAction(ChannelChatMessage msg) {
     final mid = msg.messageId;
-    if (mid == null) return false;
-    final pinKey = '${widget.serverId}:${widget.channelId}';
-    return (ref.watch(pinnedProvider)[pinKey] ?? const <String>[]).contains(mid);
+    if (mid == null) return PinAction.none;
+    return ref.watch(pinRowActionProvider(('${widget.serverId}:${widget.channelId}', mid)));
   }
 
   VoidCallback? _pinFor(ChannelChatMessage msg) {
@@ -2391,15 +2390,16 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     final canPin = ref.watch(myPermissionsProvider(widget.serverId)).whenOrNull(
             data: (perms) => (perms & Permission.manageChannels) != 0) ??
         false;
-    if (!canPin) return null;
+    if (!canPin || _pinAction(msg) == PinAction.none) return null;
     return () => _togglePin(msg.messageId!);
   }
 
   Future<void> _togglePin(String messageId) async {
-    final pins = ref.read(
-            pinnedProvider)['${widget.serverId}:${widget.channelId}'] ??
-        [];
-    final isPinned = pins.contains(messageId);
+    final action = await ref
+        .read(pinNotShownProvider.notifier)
+        .actionNow(widget.serverId, widget.channelId, messageId);
+    if (!mounted || action == PinAction.none) return;
+    final isPinned = action == PinAction.unpin;
     try {
       if (isPinned) {
         await crdt_api.unpinMessage(
