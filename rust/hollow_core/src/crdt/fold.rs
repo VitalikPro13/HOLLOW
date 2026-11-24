@@ -1207,7 +1207,8 @@ impl ServerState {
         }
         // The tail: each op newer than everything folded, judged exactly as a rebuild of
         // the same set would judge it, or the rest of the batch rebuilds.
-        let mut enabling = false;
+        // The first op admitted here that can let others in.
+        let mut enabling: Option<usize> = None;
         for (i, op) in keep.iter().enumerate() {
             if !self.known_author(op) {
                 out.rejected += 1;
@@ -1232,10 +1233,13 @@ impl ServerState {
                     if self.voids_folded(op) {
                         return self.fold_all(keep[i..].to_vec(), out);
                     }
-                    enabling |= match &op.payload {
+                    let enables = match &op.payload {
                         CrdtPayload::MessagePinned { .. } | CrdtPayload::MessageUnpinned { .. } => self.frees_a_held_pin(op),
                         p => enables_others(p),
                     };
+                    if enables {
+                        enabling.get_or_insert(i);
+                    }
                     self.cut |= genesis && commits_to_a_key(op, &self.server_id);
                     self.apply_payload(op);
                     self.log_admitted(op.clone());
@@ -1249,7 +1253,7 @@ impl ServerState {
                 },
             }
         }
-        if enabling && (!self.held.is_empty() || self.stored.iter().any(|(_, k)| *k == RowKind::Unfit)) {
+        if enabling.is_some_and(|i| !self.held.is_empty() || self.unfit_after(&keep[i])) {
             return self.fold_all(Vec::new(), out);
         }
         out
@@ -2928,6 +2932,13 @@ impl ServerState {
             && op_size(op) <= crate::node::crdt_resync::KEPT_OP_BYTES
     }
 
+    /// Whether a `RowKind::Unfit` row folds after `op`. Its verdict reads only the state
+    /// at its own point, so an op folding after every such row cannot change one and
+    /// needs no rebuild to judge them again.
+    fn unfit_after(&self, op: &CrdtOp) -> bool {
+        self.stored.iter().any(|(o, k)| *k == RowKind::Unfit && fold_order(op, o) == std::cmp::Ordering::Less)
+    }
+
     /// A refused companion `keeps_unfit` takes at the tail: a served row, within the bound.
     fn keep_unfit(&mut self, op: &CrdtOp, out: &mut Ingested) {
         out.rejected += 1;
@@ -2946,36 +2957,43 @@ impl ServerState {
     /// Keep the `RowKind::Unfit` rows within `UNFIT_OPS` and `UNFIT_BYTES` as a 0.14 replica
     /// keeps its unread ops: the author holding the most of what is over (ops or bytes)
     /// gives up its oldest first. The rows given up.
-    fn cap_unfit(&mut self) -> Vec<CrdtOp> {
+    pub(super) fn cap_unfit(&mut self) -> Vec<CrdtOp> {
         let mut rows: Vec<(usize, usize)> =
             self.stored.iter().enumerate().filter(|(_, (_, k))| *k == RowKind::Unfit).map(|(i, (o, _))| (i, op_size(o))).collect();
+        let (mut count, mut bytes) = (rows.len(), rows.iter().map(|r| r.1).sum::<usize>());
+        if count <= UNFIT_OPS && bytes <= UNFIT_BYTES {
+            return Vec::new();
+        }
+        // One sort and a heap of shares: a rebuild can find many more rows than the bound
+        // keeps, and one pass over every row per row given up would be quadratic.
+        rows.sort_by(|a, b| self.stored[a.0].0.hlc.cmp(&self.stored[b.0].0.hlc));
+        // An author's rows oldest first, its row count and its bytes.
+        type Share = (std::collections::VecDeque<(usize, usize)>, usize, usize);
+        let mut shares: HashMap<&str, Share> = HashMap::new();
+        for (i, size) in rows {
+            let share = shares.entry(self.stored[i].0.author.as_str()).or_default();
+            share.0.push_back((i, size));
+            share.1 += 1;
+            share.2 += size;
+        }
         let mut gone: HashSet<usize> = HashSet::new();
-        loop {
-            let by_count = rows.len() > UNFIT_OPS;
-            if !by_count && rows.iter().map(|r| r.1).sum::<usize>() <= UNFIT_BYTES {
-                break;
+        for by_count in [true, false] {
+            let weight = |&(_, n, b): &Share| if by_count { (n, b) } else { (b, n) };
+            let mut heaviest: std::collections::BTreeSet<((usize, usize), &str)> =
+                shares.iter().filter(|(_, s)| s.1 > 0).map(|(a, s)| (weight(s), *a)).collect();
+            while if by_count { count > UNFIT_OPS } else { bytes > UNFIT_BYTES } {
+                let Some((_, author)) = heaviest.pop_last() else { break };
+                let Some(share) = shares.get_mut(author) else { break };
+                let Some((i, size)) = share.0.pop_front() else { break };
+                share.1 -= 1;
+                share.2 -= size;
+                count -= 1;
+                bytes -= size;
+                gone.insert(i);
+                if share.1 > 0 {
+                    heaviest.insert((weight(share), author));
+                }
             }
-            let mut shares: HashMap<&str, (usize, usize)> = HashMap::new();
-            for &(i, size) in &rows {
-                let share = shares.entry(self.stored[i].0.author.as_str()).or_default();
-                share.0 += 1;
-                share.1 += size;
-            }
-            let weight = |&(n, bytes): &(usize, usize)| if by_count { (n, bytes) } else { (bytes, n) };
-            let Some(heaviest) = shares.into_iter().max_by(|a, b| weight(&a.1).cmp(&weight(&b.1)).then(a.0.cmp(b.0))).map(|(a, _)| a.to_string())
-            else {
-                break;
-            };
-            let Some(at) = rows
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| self.stored[r.0].0.author == heaviest)
-                .min_by(|a, b| self.stored[a.1 .0].0.hlc.cmp(&self.stored[b.1 .0].0.hlc))
-                .map(|(j, _)| j)
-            else {
-                break;
-            };
-            gone.insert(rows.remove(at).0);
         }
         if gone.is_empty() {
             return Vec::new();

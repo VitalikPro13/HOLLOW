@@ -5,6 +5,7 @@ use super::*;
 use crate::crdt::hlc::Hlc;
 use crate::crdt::operations::{CrdtPayload as P, JoinAsk};
 use crate::crdt::testkeys::keys;
+use std::collections::HashSet;
 
 const OWNER: u8 = 1;
 const ADMIN: u8 = 2;
@@ -552,4 +553,172 @@ fn refused_companions_kept_as_rows_stay_within_their_byte_bound() {
     assert!(bytes <= crate::crdt::fold::UNFIT_BYTES, "{bytes} bytes of refused companions kept");
     assert!(!kept.is_empty() && kept.len() < big.len());
     assert!(kept.iter().any(|o| o.hlc == big[9].hlc) && !kept.iter().any(|o| o.hlc == big[0].hlc), "the oldest did not go first");
+}
+
+/// Session A's fair-eviction condition: at a full bound the flooding author gives up its
+/// own oldest row, never an honest author's, even one that arrives last and is oldest.
+#[test]
+fn a_flood_at_the_unfit_bound_never_evicts_an_honest_authors_row() {
+    let (mut owner, _, t, p, _) = pinned();
+    let (sid, ch) = (owner.server_id.clone(), general(&owner));
+    let unfit = |s: &ServerState, tag: u8| s.stored.iter().filter(|(o, k)| *k == crate::crdt::fold::RowKind::Unfit && o.author == id(tag)).count();
+    let cap = crate::crdt::fold::UNFIT_OPS;
+    let flood: Vec<CrdtOp> = (0..cap as u64).map(|i| op_at(ADMIN, &sid, t + 40 + i, companion(&ch, &p, &id(OTHER)))).collect();
+    for op in &flood {
+        owner.ingest_remote(std::slice::from_ref(op));
+    }
+    assert_eq!(unfit(&owner, ADMIN), cap, "precondition: the flood fills the bound");
+    // Dated before every flooded row, so the oldest row of all is the honest one.
+    let honest = op_at(OWNER, &sid, t + 12, companion(&ch, &p, &id(OTHER)));
+    let out = owner.ingest_remote(std::slice::from_ref(&honest));
+    assert!(unfit_row(&owner, &honest), "the honest author's row was evicted at a full bound");
+    assert!(out.rows.iter().any(|(o, _)| o.hlc == honest.hlc), "the honest row never reached the store");
+    assert_eq!(unfit(&owner, ADMIN), cap - 1);
+    assert!(!owner.stored.iter().any(|(o, _)| o.hlc == flood[0].hlc), "the flooder did not give up its oldest");
+    // The flood goes on: still only the flooder pays.
+    let more = op_at(ADMIN, &sid, t + 40 + cap as u64, companion(&ch, &p, &id(OTHER)));
+    owner.ingest_remote(std::slice::from_ref(&more));
+    assert!(unfit_row(&owner, &honest) && unfit_row(&owner, &more));
+    assert!(!owner.stored.iter().any(|(o, _)| o.hlc == flood[1].hlc));
+    let _ = owner.rebuild_now();
+    assert!(unfit_row(&owner, &honest), "a rebuild evicted the honest row");
+    // A replica folding everything in one rebuild keeps it too.
+    let (mut other, _, _) = staffed_as(&owner);
+    other.ingest_remote(&[op_at(OWNER, &sid, t + 300, P::ChannelRenamed { channel_id: ch.clone(), new_name: "later".into() })]);
+    let mut batch = flood.clone();
+    batch.extend([more, honest.clone(), p.clone(), c_of(&owner)]);
+    assert!(other.ingest_remote(&batch).rebuilt, "precondition: the batch is folded by a rebuild");
+    assert!(unfit_row(&other, &honest), "a batch fold evicted the honest row");
+    assert_eq!(unfit(&other, ADMIN), cap - 1);
+
+    // By bytes (the owner floods here: the admin's op share holds few rows this big):
+    // the flooder's big rows go, the other author's small, older one stays.
+    let (mut owner, _, t, p, _) = pinned();
+    let (sid, ch) = (owner.server_id.clone(), general(&owner));
+    let small = op_at(ADMIN, &sid, t + 12, companion(&ch, &p, &id(OTHER)));
+    owner.ingest_remote(std::slice::from_ref(&small));
+    let big: Vec<CrdtOp> = (0..10u64).map(|i| op_at(OWNER, &sid, t + 40 + i, companion(&ch, &p, &"a".repeat(60_000)))).collect();
+    for op in &big {
+        owner.ingest_remote(std::slice::from_ref(op));
+    }
+    assert!(unfit_row(&owner, &big[9]) && big.len() < cap && unfit(&owner, OWNER) < big.len(), "precondition: the byte bound gave rows up");
+    assert!(unfit_row(&owner, &small), "a byte flood evicted another author's row");
+    assert!(!owner.stored.iter().any(|(o, _)| o.hlc == big[0].hlc));
+}
+
+/// A kept refused companion is judged at its own point, which nothing after it changes:
+/// an op folding after every such row rebuilds nothing, so a member's refused companions
+/// cannot turn each later admission or pin into a refold of the whole log.
+#[test]
+fn a_kept_refused_companion_rebuilds_nothing_for_a_later_op() {
+    let (mut owner, _, t, p, _) = pinned();
+    let (sid, ch) = (owner.server_id.clone(), general(&owner));
+    let junk = op_at(ADMIN, &sid, t + 12, companion(&ch, &p, &id(OTHER)));
+    owner.ingest_remote(std::slice::from_ref(&junk));
+    assert!(unfit_row(&owner, &junk), "precondition: a kept refused companion");
+    let ask = JoinAsk::sign(&sid, 1, &keys(OTHER).0);
+    let add = op_at(OWNER, &sid, t + 20, P::MemberAdded { peer_id: id(OTHER), display_name: "o".into(), follow: None, ask: Some(ask) });
+    let out = owner.ingest_remote(std::slice::from_ref(&add));
+    assert!(folded(&owner, &add));
+    assert!(!out.rebuilt, "a kept refused companion made a later admission refold the log");
+    let unpinned = op_at(ADMIN, &sid, t + 21, unpin(&ch));
+    let repin = op_at(ADMIN, &sid, t + 22, pin(&ch));
+    for op in [unpinned, repin] {
+        let out = owner.ingest_remote(std::slice::from_ref(&op));
+        assert!(folded(&owner, &op));
+        assert!(!out.rebuilt, "a kept refused companion made a later pin refold the log");
+    }
+    assert!(unfit_row(&owner, &junk));
+}
+
+/// `cap_unfit` as the review round wrote it (one author's oldest per pass over every row):
+/// the rows it keeps, by (author, clock).
+fn capped_by_reference(rows: &[(String, HlcTimestamp, usize)]) -> HashSet<(String, HlcTimestamp)> {
+    let mut rows: Vec<&(String, HlcTimestamp, usize)> = rows.iter().collect();
+    loop {
+        let by_count = rows.len() > crate::crdt::fold::UNFIT_OPS;
+        if !by_count && rows.iter().map(|r| r.2).sum::<usize>() <= crate::crdt::fold::UNFIT_BYTES {
+            break;
+        }
+        let mut shares: HashMap<&str, (usize, usize)> = HashMap::new();
+        for r in &rows {
+            let share = shares.entry(r.0.as_str()).or_default();
+            share.0 += 1;
+            share.1 += r.2;
+        }
+        let weight = |&(n, bytes): &(usize, usize)| if by_count { (n, bytes) } else { (bytes, n) };
+        let heaviest = shares.into_iter().max_by(|a, b| weight(&a.1).cmp(&weight(&b.1)).then(a.0.cmp(b.0))).map(|(a, _)| a.to_string()).unwrap();
+        let at = rows.iter().enumerate().filter(|(_, r)| r.0 == heaviest).min_by(|a, b| a.1 .1.cmp(&b.1 .1)).map(|(j, _)| j).unwrap();
+        rows.remove(at);
+    }
+    rows.into_iter().map(|r| (r.0.clone(), r.1.clone())).collect()
+}
+
+/// The bound on kept refused companions gives up exactly what the fair rule says, in
+/// time that grows with the rows a rebuild finds, never with their square.
+#[test]
+fn capping_kept_companions_is_the_fair_rule_and_scales() {
+    let (mut owner, _, _, p, _) = pinned();
+    let (sid, ch) = (owner.server_id.clone(), general(&owner));
+    let unfit_kind = crate::crdt::fold::RowKind::Unfit;
+    let row = |author: &str, ms: u64, pad: usize| CrdtOp {
+        server_id: sid.clone(),
+        hlc: HlcTimestamp { physical_ms: ms, counter: 0, actor: author.into() },
+        author: author.into(),
+        payload: companion(&ch, &p, &"a".repeat(pad)),
+        auth: None,
+        dev: None,
+    };
+    let authors = ["a1", "a2", "a3", "a4"];
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = |m: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % m
+    };
+    let others: Vec<_> = owner.stored.iter().filter(|(_, k)| *k != unfit_kind).cloned().collect();
+    for round in 0..60 {
+        let n = next(48) as usize;
+        let mut ops = Vec::new();
+        for j in 0..n {
+            let author = authors[next(if round % 3 == 0 { 2 } else { 4 }) as usize];
+            let pad = if next(4) == 0 { 20_000 + next(40_000) as usize } else { next(200) as usize };
+            ops.push(row(author, 1_000 + next(10_000) * 64 + j as u64, pad));
+        }
+        let want = capped_by_reference(&ops.iter().map(|o| (o.author.clone(), o.hlc.clone(), serde_json::to_string(o).unwrap().len())).collect::<Vec<_>>());
+        owner.stored = others.clone();
+        owner.stored.extend(ops.into_iter().map(|o| (o, unfit_kind)));
+        let gone = owner.cap_unfit();
+        let kept: HashSet<(String, HlcTimestamp)> = owner.stored.iter().filter(|(_, k)| *k == unfit_kind).map(|(o, _)| (o.author.clone(), o.hlc.clone())).collect();
+        assert_eq!(kept, want, "round {round}: the bound kept another set than the fair rule");
+        assert_eq!(gone.len() + kept.len(), n);
+        assert_eq!(owner.stored.len(), others.len() + kept.len(), "round {round}: a row of another kind was touched");
+    }
+    // A rebuild can find far more refused companions than the bound keeps (a batch).
+    let many = 30_000u64;
+    owner.stored = others.clone();
+    owner.stored.extend((0..many).map(|i| (row(authors[(i % 3) as usize], 1_000 + i, 8), unfit_kind)));
+    let started = std::time::Instant::now();
+    let gone = owner.cap_unfit();
+    let took = started.elapsed();
+    assert_eq!(gone.len() as u64 + crate::crdt::fold::UNFIT_OPS as u64, many);
+    assert!(took < std::time::Duration::from_secs(10), "capping {many} rows took {took:?}");
+}
+
+/// The first op of a tail batch that can let others in decides whether kept rows are
+/// judged again: a companion that came before its pin is applied even when a later op
+/// rides the same batch as the pin.
+#[test]
+fn a_companion_before_its_pin_is_applied_when_a_batch_brings_the_pin_and_more() {
+    let (mut owner, _, t) = staffed();
+    let (sid, ch) = (owner.server_id.clone(), general(&owner));
+    let p = op_at(ADMIN, &sid, t + 10, pin(&ch));
+    let c = op_at(ADMIN, &sid, t + 11, companion(&ch, &p, &id(POSTER)));
+    owner.ingest_remote(std::slice::from_ref(&c));
+    assert!(unfit_row(&owner, &c), "precondition: the companion waits as a kept row");
+    let ask = JoinAsk::sign(&sid, 1, &keys(OTHER).0);
+    let add = op_at(OWNER, &sid, t + 50, P::MemberAdded { peer_id: id(OTHER), display_name: "o".into(), follow: None, ask: Some(ask) });
+    owner.ingest_remote(&[p.clone(), add.clone()]);
+    assert!(folded(&owner, &p) && folded(&owner, &add));
+    assert!(folded(&owner, &c), "a companion before its pin stayed unapplied behind a later op of the batch");
+    assert_eq!(owner.pin_post_author(&ch, MID), Some(id(POSTER).as_str()));
 }
