@@ -11488,7 +11488,7 @@ async fn handle_incoming_request_inner(
                     let receipt = file_asks::fresh_receipt(requested_file_receipts, &fid);
                     let explicitly_requested = receipt.is_some();
                     let refill_refused = file_handler::evicted_refill_refused(
-                        &store, &fid, receipt, file_handler::tap_admitted(&pending_file_streams, &fid),
+                        &store, &fid, receipt, file_handler::tap_admitted(pending_file_streams, &fid),
                     );
                     drop(store);
                     // The stream this header's bytes ride from its sender to us.
@@ -11791,6 +11791,7 @@ async fn handle_incoming_request_inner(
                             .map(|p| p.retry_count)
                             .unwrap_or(0);
                         let pushed = file_handler::header_is_push(explicitly_requested, pending_file_streams.get(&fid));
+                        let tapped = file_handler::header_is_tap(receipt, pending_file_streams.get(&fid));
                         pending_file_streams.insert(fid.clone(), PendingFileStream {
                             aes_key: ak,
                             aes_nonce: an,
@@ -11806,6 +11807,7 @@ async fn handle_incoming_request_inner(
                             retry_count: carried_retry,
                             size,
                             pushed,
+                            tapped,
                         });
                         hollow_log!("[HOLLOW-FILE] Registered pending stream for {fid} (streamed transfer)");
 

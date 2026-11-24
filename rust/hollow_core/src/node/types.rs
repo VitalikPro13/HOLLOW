@@ -5561,6 +5561,9 @@ pub(crate) struct PendingFileStream {
     /// The header came as a push the auto-download gate let in, not as the answer to an
     /// ask of ours: a cut stream of it is asked for again even with no ask left.
     pub pushed: bool,
+    /// A TAP's ask let this stream in (its header carried a tapped receipt, or re-sent the
+    /// header of a stream that did): only such a stream may refill bytes the media budget took.
+    pub tapped: bool,
 }
 
 /// A completed file stream whose FileHeader has not landed yet, held under its stream id.

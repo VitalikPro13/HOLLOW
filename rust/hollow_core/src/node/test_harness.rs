@@ -78175,7 +78175,7 @@ async fn s10_an_evicted_channel_file_comes_back_only_on_a_tap() {
     })
     .await;
     assert!(answered, "the tap's answer reached B");
-    for (arm, olm) in [("Olm", true), ("MLS", false)] {
+    for (arm, olm) in [("Olm", true), ("MLS", false), ("Olm after MLS", true)] {
         if olm {
             olm_envelope_as(&o, &b, s10_header_of(&o, &x, &server_id)).await;
         } else {

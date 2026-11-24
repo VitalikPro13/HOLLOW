@@ -226,11 +226,13 @@ pub fn share_keep_and_seed(root_hash: String) -> Result<String, String> {
         crate::node::at_rest::rename(&old, &new_path)?;
 
         let result = new_path.to_string_lossy().to_string();
-        store.update_share_disk_path(&root_hash, &result)?;
-        for (fid, from) in &cards {
-            store.move_file_disk_path(fid, from, &result)?;
+        if let Err(e) = store.keep_share_rows(&root_hash, &result, &cards) {
+            // No row moved: the bytes go back where every row still points. A crash
+            // between the rename and the commit is not reconciled: the rows keep the
+            // old path (the card offers Download again) and the copy in files/ is orphaned.
+            let _ = crate::node::at_rest::rename(&new_path, &old);
+            return Err(e);
         }
-        store.set_share_seeding(&root_hash, true)?;
         result
     };
 
@@ -357,6 +359,72 @@ mod tests {
         assert!(rows.0.completed_at.is_some());
         assert_eq!(rows.1.disk_path.as_deref(), Some(&*other.to_string_lossy()), "another share's card is untouched");
         assert_eq!(rows.2.disk_path.as_deref(), Some(&*other.to_string_lossy()), "a card of the share naming other bytes is untouched");
+    }
+
+    /// A row change that fails part way moves nothing: the share and every card keep
+    /// the old path, and the bytes are back there.
+    #[test]
+    fn keep_and_seed_that_fails_part_way_moves_nothing() {
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        let _s = crate::api::storage::store_test_lock();
+        crate::api::storage::set_test_store(
+            crate::storage::MessageStore::open(":memory:", &"ab".repeat(32)).expect("store"),
+        );
+        at_rest::reset_for_test();
+        at_rest::init(&dir.path().join("messages.db").to_string_lossy(), &"7d".repeat(32)).expect("ring");
+
+        let cached = dir.path().join("vault_cache").join("Clip.mp4");
+        at_rest::write_all(&cached, b"the share's bytes").expect("share file");
+        let root_hash = "e0".repeat(32);
+        let old = cached.to_string_lossy().to_string();
+        {
+            let store = crate::api::storage::get_store();
+            let guard = store.lock().unwrap();
+            let s = guard.as_ref().unwrap();
+            s.upsert_share(
+                &root_hash, "Clip.mp4", "mp4", "video/mp4", 17, 1024, 1, "{}", &[7u8; 32],
+                "hollow://share/x", "complete", false, Some(&old), None, 0,
+                Some("server"), Some("channel"),
+            ).expect("share row");
+            for fid in ["card-a", "card-b"] {
+                s.insert_file_metadata(fid, "Clip.mp4", "mp4", "video/mp4", 17, 1, false, None, None, Some(fid),
+                    "channel", "srv:ch", "them", false, 1, None, None, None).expect("row");
+                s.set_file_share_ref(fid, &crate::node::ShareRef { root_hash: root_hash.clone(), key: "cd".repeat(32) }).expect("ref");
+                s.mark_file_complete(fid, &old).expect("complete");
+            }
+            s.conn_for_test().execute_batch(
+                "CREATE TRIGGER stuck BEFORE UPDATE OF disk_path ON files WHEN OLD.file_id = 'card-b'
+                 BEGIN SELECT RAISE(ABORT, 'database is busy'); END;",
+            ).expect("trigger");
+        }
+
+        let kept = share_keep_and_seed(root_hash.clone());
+        let after = {
+            let store = crate::api::storage::get_store();
+            let guard = store.lock().unwrap();
+            let s = guard.as_ref().unwrap();
+            let share = s.load_share(&root_hash).unwrap().unwrap();
+            (
+                share.disk_path,
+                share.seeding,
+                s.get_file_metadata("card-a").unwrap().unwrap().disk_path,
+                s.get_file_metadata("card-b").unwrap().unwrap().disk_path,
+            )
+        };
+        let bytes = at_rest::read_all(&cached);
+        let files_left = std::fs::read_dir(dir.path().join("files")).map(|d| d.count()).unwrap_or(0);
+        at_rest::reset_for_test();
+        unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
+
+        assert!(kept.is_err(), "the keep reports the failure");
+        assert_eq!(after.0.as_deref(), Some(old.as_str()), "the share moved while a card did not");
+        assert!(!after.1, "the share seeds from a keep that failed");
+        assert_eq!(after.2.as_deref(), Some(old.as_str()), "a card moved while another did not");
+        assert_eq!(after.3.as_deref(), Some(old.as_str()));
+        assert_eq!(bytes.as_deref(), Ok(&b"the share's bytes"[..]), "the bytes are back where the rows point");
+        assert_eq!(files_left, 0, "no copy is left in files/");
     }
 
     /// With every collision name taken the keep is refused, never landed on one.

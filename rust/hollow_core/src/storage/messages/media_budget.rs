@@ -172,12 +172,17 @@ impl MessageStore {
             .collect())
     }
 
-    /// Point `file_id` at `to` while it still names `from` (Keep & Seed moved the bytes).
-    pub(crate) fn move_file_disk_path(&self, file_id: &str, from: &str, to: &str) -> Result<bool, String> {
-        self.conn.execute(
-            "UPDATE files SET disk_path = ?3 WHERE file_id = ?1 AND disk_path = ?2",
-            params![file_id, from, to],
-        ).map(|n| n == 1).map_err(|e| format!("Failed to move a file's path: {e}"))
+    /// Keep & Seed's rows as one change: the share names `to` and seeds, and each card
+    /// row in `cards` (`file_id`, the path it named) follows while it still names that path.
+    pub(crate) fn keep_share_rows(&self, root_hash: &str, to: &str, cards: &[(String, String)]) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(|e| format!("Failed to begin keeping a share: {e}"))?;
+        tx.execute("UPDATE shares SET disk_path = ?2, seeding = 1 WHERE root_hash = ?1", params![root_hash, to])
+            .map_err(|e| format!("Failed to keep a share: {e}"))?;
+        for (fid, from) in cards {
+            tx.execute("UPDATE files SET disk_path = ?3 WHERE file_id = ?1 AND disk_path = ?2", params![fid, from, to])
+                .map_err(|e| format!("Failed to move a file's path: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("Failed to keep a share: {e}"))
     }
 
     /// Whether the budget took this file's bytes and they are not back.
