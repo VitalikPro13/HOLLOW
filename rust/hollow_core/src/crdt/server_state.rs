@@ -394,6 +394,14 @@ impl FromIterator<((String, HlcTimestamp), [u8; 32])> for OpKeys {
     }
 }
 
+/// The author a pin's companion bound, with the companion's own clock (the re-fold reads
+/// it as a write of that pin).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostAuthor {
+    pub author: String,
+    pub at: HlcTimestamp,
+}
+
 /// The full CRDT state of a Hollow server: operation-based, so every mutation goes
 /// through `apply_op()`, which is commutative and idempotent.
 /// Its large fields are boxed: a swarm future keeps several in one frame, close to the
@@ -415,6 +423,11 @@ pub struct ServerState {
     /// bind no author, so this is what says whose pin a post is (HOL-SEC-258).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pinned_by: HashMap<String, HashMap<String, String>>,
+    /// channel -> message -> the master whose signature the pinned post carries, as the
+    /// pinner's `PinnedPostAuthor` bound it to that one pin (T5b F1). Only beside the pin
+    /// it named: any later write of that pin drops it.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pinned_post_author: HashMap<String, HashMap<String, PostAuthor>>,
     #[serde(default)]
     pub channel_layout: Vec<ChannelLayoutItem>,
     #[serde(default)]
@@ -637,7 +650,7 @@ impl ServerState {
     pub fn lean_snapshot(&self) -> ServerState {
         let ServerState {
             server_id, name, channels, members, roles, nicknames,
-            twitch_usernames, pinned_messages, pinned_by, channel_layout, storage_pledges,
+            twitch_usernames, pinned_messages, pinned_by, pinned_post_author, channel_layout, storage_pledges,
             settings, role_permissions, banned_members, muted_members,
             channel_grants, labels, label_assignments, emotes, stickers, deleted,
             member_record, join_secret, join_secrets_retired, join_lock, owner_pin, checkpoint_hlc, member_events, stamps,
@@ -657,6 +670,7 @@ impl ServerState {
             twitch_usernames: twitch_usernames.clone(),
             pinned_messages: pinned_messages.clone(),
             pinned_by: pinned_by.clone(),
+            pinned_post_author: pinned_post_author.clone(),
             channel_layout: channel_layout.clone(),
             storage_pledges: storage_pledges.clone(),
             settings: settings.clone(),
@@ -733,6 +747,7 @@ impl ServerState {
             twitch_usernames: HashMap::new(),
             pinned_messages: HashMap::new(),
             pinned_by: HashMap::new(),
+            pinned_post_author: HashMap::new(),
             channel_layout: Vec::new(),
             storage_pledges: HashMap::new(),
             settings: HashMap::new(),
@@ -1274,7 +1289,7 @@ impl ServerState {
             role_permissions, banned_members, muted_members, channel_grants, join_secret, join_lock, stamps,
             // No timestamp of their own — these converge through the ops that
             // write them, never through an LWW register.
-            server_id: _, channels: _, members: _, pinned_messages: _, pinned_by: _,
+            server_id: _, channels: _, members: _, pinned_messages: _, pinned_by: _, pinned_post_author: _,
             channel_layout: _, labels: _, label_assignments: _, emotes: _,
             stickers: _, deleted: _, member_record: _, owner_pin: _, join_secrets_retired: _,
             checkpoint_hlc: _, op_log: _, hlc: _, op_log_dedup: _, held: _,
@@ -1451,6 +1466,7 @@ impl ServerState {
                 self.label_assignments.clear();
                 self.pinned_messages.clear();
                 self.pinned_by.clear();
+                self.pinned_post_author.clear();
             }
 
             CrdtPayload::ChannelAdded { channel_id, name, category, channel_type } => {
@@ -1490,6 +1506,7 @@ impl ServerState {
                     // The existence stamp decides every older pin from here (HOL-SEC-258).
                     self.pinned_messages.remove(channel_id);
                     self.pinned_by.remove(channel_id);
+                    self.pinned_post_author.remove(channel_id);
                     self.stamps.pins.remove(channel_id);
                 }
             }
@@ -1648,6 +1665,13 @@ impl ServerState {
 
             CrdtPayload::MessageUnpinned { channel_id, message_id } => {
                 self.write_pin(channel_id, message_id, at, None);
+            }
+
+            CrdtPayload::PinnedPostAuthor { channel_id, message_id, pin, author } => {
+                if self.post_author_fits(&op.author, channel_id, message_id, pin, author) {
+                    let entry = PostAuthor { author: author.clone(), at: at.clone() };
+                    self.pinned_post_author.entry(channel_id.clone()).or_default().insert(message_id.clone(), entry);
+                }
             }
 
             CrdtPayload::StoragePledgeChanged { peer_id, pledge_bytes } => {
@@ -1922,6 +1946,13 @@ impl ServerState {
             return;
         }
         stamps.insert(message_id.to_string(), at.clone());
+        // The author was bound to the pin this write replaces (T5b F1).
+        if let Some(authors) = self.pinned_post_author.get_mut(channel_id) {
+            authors.remove(message_id);
+            if authors.is_empty() {
+                self.pinned_post_author.remove(channel_id);
+            }
+        }
         let pins = self.pinned_messages.entry(channel_id.to_string()).or_default();
         pins.retain(|id| id != message_id);
         let by = self.pinned_by.entry(channel_id.to_string()).or_default();
@@ -1961,12 +1992,20 @@ impl ServerState {
         pins.retain(|m| m != message_id);
         let by = self.pinned_by.entry(channel_id.to_string()).or_default();
         by.remove(message_id);
+        let authors = self.pinned_post_author.entry(channel_id.to_string()).or_default();
+        authors.remove(message_id);
         if pinned {
             let pos = back.as_ref().map_or(pins.len(), |at| pins.partition_point(|id| stamps.get(id).is_none_or(|s| s < at)));
             pins.insert(pos, message_id.to_string());
             if let Some(p) = r.pinned_by.get(channel_id).and_then(|x| x.get(message_id)) {
                 by.insert(message_id.to_string(), p.clone());
             }
+            if let Some(a) = r.pinned_post_author.get(channel_id).and_then(|x| x.get(message_id)) {
+                authors.insert(message_id.to_string(), a.clone());
+            }
+        }
+        if authors.is_empty() {
+            self.pinned_post_author.remove(channel_id);
         }
         if pins.is_empty() {
             self.pinned_messages.remove(channel_id);
@@ -2010,7 +2049,7 @@ impl ServerState {
     pub(super) fn rebase_on(&mut self, base: ServerState, owner: &str, covers: &HlcTimestamp) {
         let ServerState {
             server_id: _, name, channels, members, roles, nicknames,
-            twitch_usernames, pinned_messages, pinned_by, channel_layout, storage_pledges,
+            twitch_usernames, pinned_messages, pinned_by, pinned_post_author, channel_layout, storage_pledges,
             settings, role_permissions, banned_members, muted_members,
             channel_grants, labels, label_assignments, emotes, stickers, deleted,
             member_record, join_secret, join_secrets_retired, join_lock, member_events, stamps,
@@ -2026,6 +2065,7 @@ impl ServerState {
         self.twitch_usernames = twitch_usernames;
         self.pinned_messages = pinned_messages;
         self.pinned_by = pinned_by;
+        self.pinned_post_author = pinned_post_author;
         self.channel_layout = channel_layout;
         self.storage_pledges = storage_pledges;
         self.settings = settings;
@@ -2080,6 +2120,10 @@ impl ServerState {
             by.retain(|m, _| pinned.get(c).is_some_and(|p| p.contains(m)));
             !by.is_empty()
         });
+        self.pinned_post_author.retain(|c, authors| {
+            authors.retain(|m, a| pinned.get(c).is_some_and(|p| p.contains(m)) && crate::node::witness::peer_id_shape(&a.author));
+            !authors.is_empty()
+        });
     }
 
     /// Everything materialized back to the ownerless skeleton, keeping the anchor
@@ -2088,7 +2132,7 @@ impl ServerState {
         let fresh = Self::skeleton(self.server_id.clone());
         let ServerState {
             server_id: _, name, channels, members, roles, nicknames,
-            twitch_usernames, pinned_messages, pinned_by, channel_layout, storage_pledges,
+            twitch_usernames, pinned_messages, pinned_by, pinned_post_author, channel_layout, storage_pledges,
             settings, role_permissions, banned_members, muted_members,
             channel_grants, labels, label_assignments, emotes, stickers, deleted,
             member_record, join_secret, join_secrets_retired, join_lock, checkpoint_hlc, member_events, stamps,
@@ -2104,6 +2148,7 @@ impl ServerState {
         self.twitch_usernames = twitch_usernames;
         self.pinned_messages = pinned_messages;
         self.pinned_by = pinned_by;
+        self.pinned_post_author = pinned_post_author;
         self.channel_layout = channel_layout;
         self.storage_pledges = storage_pledges;
         self.settings = settings;
@@ -2175,12 +2220,40 @@ impl ServerState {
     /// op in HLC order. None when it is not pinned, or the pin came from a state that
     /// recorded no pinner (a pin whose op a checkpoint pruned before 0.15, or a legacy
     /// join snapshot). A pinner counts only beside a pin the list holds.
-    #[allow(dead_code)] // The pin-request answer (track T5b) reads it.
     pub fn pin_author(&self, channel_id: &str, mid: &str) -> Option<String> {
         if !self.pinned_messages.get(channel_id).is_some_and(|p| p.iter().any(|m| m == mid)) {
             return None;
         }
         self.pinned_by.get(channel_id)?.get(mid).cloned()
+    }
+
+    /// The master the pinned post `mid` is signed by, as its pinner bound it to the pin
+    /// that stands (T5b F1). None for a pin with no companion (a 0.14 pinner's, or one
+    /// whose companion has not arrived), and for anything not pinned.
+    pub fn pin_post_author(&self, channel_id: &str, mid: &str) -> Option<&str> {
+        if !self.pinned_messages.get(channel_id).is_some_and(|p| p.iter().any(|m| m == mid)) {
+            return None;
+        }
+        self.pinned_post_author.get(channel_id)?.get(mid).map(|a| a.author.as_str())
+    }
+
+    /// The newest write of a pin's element: its pin or unpin, or the companion bound to it.
+    pub(super) fn pin_element_stamp(&self, channel_id: &str, mid: &str) -> Option<HlcTimestamp> {
+        let pin = self.stamps.pins.get(channel_id).and_then(|x| x.get(mid));
+        let author = self.pinned_post_author.get(channel_id).and_then(|x| x.get(mid)).map(|a| &a.at);
+        pin.into_iter().chain(author).max().cloned()
+    }
+
+    /// Whether `pinner`'s companion naming `pin` may bind `author` to the pin of `mid`:
+    /// that exact pin stands and is `pinner`'s, nothing is bound to it yet (one companion
+    /// per pin, never replaced), and every field has the shape its signer checks.
+    fn post_author_fits(&self, pinner: &str, channel_id: &str, mid: &str, pin: &HlcTimestamp, author: &str) -> bool {
+        self.pin_target_ok(channel_id, mid)
+            && crate::node::witness::peer_id_shape(author)
+            && self.pinned_messages.get(channel_id).is_some_and(|p| p.iter().any(|m| m == mid))
+            && self.stamps.pins.get(channel_id).and_then(|x| x.get(mid)) == Some(pin)
+            && self.pinned_by.get(channel_id).and_then(|x| x.get(mid)).is_some_and(|p| p == pinner)
+            && self.pinned_post_author.get(channel_id).is_none_or(|x| !x.contains_key(mid))
     }
 
     /// Get pinned message IDs for a channel.
@@ -2576,6 +2649,11 @@ impl ServerState {
                 has(Permission::MANAGE_CHANNELS)
                     && self.pin_target_ok(channel_id, message_id)
                     && self.pin_fits(channel_id, message_id)
+            }
+            // The pinner alone, beside the one pin it names (T5b F1). No permission of its
+            // own: it says only what the pin it accompanies already endorses.
+            CrdtPayload::PinnedPostAuthor { channel_id, message_id, pin, author } => {
+                self.post_author_fits(&op.author, channel_id, message_id, pin, author)
             }
             // Only a pin there to take: an unpin of anything else would only leave a stamp.
             CrdtPayload::MessageUnpinned { channel_id, message_id } => {
@@ -6273,3 +6351,6 @@ mod tests {
 #[cfg(test)]
 #[path = "pin_tests.rs"]
 mod pin_tests;
+#[cfg(test)]
+#[path = "pin_author_tests.rs"]
+mod pin_author_tests;

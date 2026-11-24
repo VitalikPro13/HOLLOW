@@ -66,7 +66,7 @@ class StorageService {
   );
 
   /// The pinned posts of a channel this device keeps, each as its pinner vouches.
-  Future<List<ffi.StoredChannelMessage>> loadPinnedMessages({
+  Future<ffi.PinnedHeld> loadPinnedMessages({
     required String serverId,
     required String channelId,
   }) => ffi.loadPinnedMessages(serverId: serverId, channelId: channelId);

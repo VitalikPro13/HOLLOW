@@ -84801,3 +84801,162 @@ mod e15_t5b {
         drop((t.o, t.x));
     }
 }
+
+// e15-t5b-fix: pins bound to their post's author (review F1, HOL-SEC-300's pin path).
+mod e15_t5b_fix {
+    use super::*;
+    use super::e15_t5::{t5_setup, T5};
+    use super::super::history_peek::PeekEnd;
+    use crate::crdt::operations::CrdtPayload;
+
+    fn master_of(tag: u8) -> String {
+        NativeKeypair::from_secret_bytes(&seed_bytes(tag)).peer_id()
+    }
+
+    /// What M's pins panel is handed from its own store: the rows shown, the held ids not.
+    fn held_pins(t: &T5) -> (Vec<String>, Vec<String>) {
+        let state = t.m.server_state(&t.sid).expect("M holds the server");
+        let held = super::super::history_peek::pinned_held(&t.m.store(), &state, &t.sid, &t.cid);
+        (held.rows.iter().filter_map(|r| r.message_id.clone()).collect(), held.not_shown)
+    }
+
+    /// The one answer to M's first pins command (nothing before it to make it Busy).
+    async fn pins_page(t: &mut T5, request: u32) -> super::super::history_peek::PeekPage {
+        t.m.cmd_tx.send(NodeCommand::PeekPinned { server_id: t.sid.clone(), channel_id: t.cid.clone(), request, page: 0 }).await.unwrap();
+        let mut got = None;
+        let heard = wait_event(&mut t.m, std::time::Duration::from_secs(30), |ev| match ev {
+            NetworkEvent::ChannelPinnedPage(p) if p.request == request && p.end != PeekEnd::More => {
+                got = Some((**p).clone());
+                true
+            }
+            _ => false,
+        })
+        .await;
+        assert!(heard, "the pins ask ended with no event");
+        got.unwrap()
+    }
+
+    async fn bound(t: &T5, mid: &str) -> Option<String> {
+        t.m.server_state(&t.sid).and_then(|s| s.pin_post_author(&t.cid, mid).map(str::to_string))
+    }
+
+    /// RED before the fix: a member's row kept under a pinned id, dated before the pin,
+    /// stood in for the pinned post on a windowed device and kept the real one from being
+    /// asked. With the pinner's companion op it is not the pin: the real post comes by id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t5b_a_squatted_pin_on_a_windowed_device_is_not_shown() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (192, 193, 194), 30).await;
+        let (ts, pinned) = t.old[4].clone();
+        // X squats the id on M, dated as the real post (before any pin).
+        plant_signed_channel_row(&t.m.store(), 194, &t.sid, &t.cid, false, ts, &pinned, "a squatter's words");
+        t.o.cmd_tx.send(NodeCommand::PinMessage { server_id: t.sid.clone(), channel_id: t.cid.clone(), message_id: pinned.clone() }).await.unwrap();
+        let o_master = master_of(192);
+        assert!(wait_until(30, async || bound(&t, &pinned).await.as_deref() == Some(o_master.as_str())).await, "the pinner's companion never bound O as the author");
+        let (shown, not_shown) = held_pins(&t);
+        assert!(shown.is_empty(), "the squatter's kept row was shown as the pin");
+        assert_eq!(not_shown, vec![pinned.clone()]);
+        drain_events(&mut t.m);
+        let page = pins_page(&mut t, 41).await;
+        assert_eq!(page.end, PeekEnd::Done);
+        assert_eq!(page.rows.len(), 1, "the real pinned post was not fetched past the squatter");
+        assert_eq!(page.rows[0].message_id, pinned);
+        assert_eq!(page.rows[0].text, format!("paged {pinned}"), "the squatter's words were shown as the pin");
+        drop((t.o, t.x));
+    }
+
+    /// HOL-SEC-300, pin path: a device with no window kept a squatter's row before the real
+    /// post reached it (the real one is then a duplicate it drops). The pin is not shown
+    /// from that row; the panel is told the id is held but not the pin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_squat_under_a_pinned_id_before_backfill_is_not_the_pin() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 195, 196, 197).await;
+        let cid = general_channel_of(&sid);
+        let ts = super::super::types::now_ms() - 120_000;
+        let id = "a300squat0000000000000000000000a".to_string();
+        plant_signed_channel_row(&o.store(), 195, &sid, &cid, true, ts, &id, "the rules");
+        plant_signed_channel_row(&x.store(), 195, &sid, &cid, false, ts, &id, "the rules");
+        // The squat, backdated, as M kept it first; the real post then dedups away.
+        plant_signed_channel_row(&m.store(), 197, &sid, &cid, false, ts - 1, &id, "a squatter's words");
+        assert!(m.store().channel_message_exists(&id));
+        o.cmd_tx.send(NodeCommand::PinMessage { server_id: sid.clone(), channel_id: cid.clone(), message_id: id.clone() }).await.unwrap();
+        let o_master = master_of(195);
+        assert!(
+            wait_until(30, async || m.server_state(&sid).is_some_and(|s| s.pin_post_author(&cid, &id) == Some(o_master.as_str()))).await,
+            "the companion never reached M",
+        );
+        let state = m.server_state(&sid).unwrap();
+        let held = super::super::history_peek::pinned_held(&m.store(), &state, &sid, &cid);
+        assert!(held.rows.is_empty(), "the squatter's row was shown as the moderators' pin");
+        assert_eq!(held.not_shown, vec![id.clone()], "the held squat was not reported as held but not the pin");
+        // Control: O's own copy is the pin there.
+        let o_state = o.server_state(&sid).unwrap();
+        assert_eq!(super::super::history_peek::pinned_held(&o.store(), &o_state, &sid, &cid).rows.len(), 1);
+        drop((o, x));
+    }
+
+    /// Conditions 4(c) and 4(e): a pin with no companion (a 0.14 pinner) keeps the old rule:
+    /// a kept row dated at or before the pin stands, one dated after does not. A companion,
+    /// even one that arrives before its pin, binds the author and the old rule is gone; an
+    /// unpin and re-pin end it again (4(d)).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t5b_mixed_a_companion_less_pin_keeps_the_old_rule_until_its_companion() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 198, 199, 200).await;
+        let cid = general_channel_of(&sid);
+        let now = super::super::types::now_ms();
+        let (early, late) = ("a300early000000000000000000000000".to_string(), "a300late0000000000000000000000000".to_string());
+        // X's rows under two ids M keeps: one dated before the pins, one after.
+        plant_signed_channel_row(&m.store(), 200, &sid, &cid, false, now - 120_000, &early, "x early");
+        plant_signed_channel_row(&m.store(), 200, &sid, &cid, false, now + 300_000, &late, "x late");
+        let pin_of = |mid: &str, ahead: u64| forge_crdt_op(&sid, &o.master_id, CrdtPayload::MessagePinned { channel_id: cid.clone(), message_id: mid.into() }, ahead, Some(&o.master_kp));
+        let (p_early, p_late) = (pin_of(&early, 0), pin_of(&late, 1));
+        let companion = forge_crdt_op(
+            &sid, &o.master_id,
+            CrdtPayload::PinnedPostAuthor { channel_id: cid.clone(), message_id: early.clone(), pin: p_early.hlc.clone(), author: o.master_id.clone() },
+            2, Some(&o.master_kp),
+        );
+        // 4(c): the companion first on the wire, its pin after.
+        carry_as(&x, &m, crdt_broadcast(&sid, &companion)).await;
+        carry_as(&x, &m, crdt_broadcast(&sid, &p_late)).await;
+        assert!(
+            wait_until(15, async || m.server_state(&sid).is_some_and(|s| s.get_pinned_messages(&cid).contains(&late))).await,
+            "the bare pin never reached M",
+        );
+        let shown = |m: &TestNode| {
+            let s = m.server_state(&sid).unwrap();
+            super::super::history_peek::pinned_held(&m.store(), &s, &sid, &cid).rows.iter().filter_map(|r| r.message_id.clone()).collect::<Vec<_>>()
+        };
+        assert!(shown(&m).is_empty(), "4(e): a kept row dated after a companion-less pin was shown");
+        carry_as(&x, &m, crdt_broadcast(&sid, &p_early)).await;
+        assert!(
+            wait_until(15, async || m.server_state(&sid).is_some_and(|s| s.pin_post_author(&cid, &early) == Some(o.master_id.as_str()))).await,
+            "4(c): the companion that came before its pin was lost",
+        );
+        assert!(shown(&m).is_empty(), "a row by another author was shown once the pin named its author");
+        // The residual, stated: a companion-less pin's kept row dated before it stands.
+        let bare = forge_crdt_op(&sid, &o.master_id, CrdtPayload::MessageUnpinned { channel_id: cid.clone(), message_id: early.clone() }, 3, Some(&o.master_kp));
+        let again = forge_crdt_op(&sid, &o.master_id, CrdtPayload::MessagePinned { channel_id: cid.clone(), message_id: early.clone() }, 4, Some(&o.master_kp));
+        carry_as(&x, &m, crdt_broadcast(&sid, &bare)).await;
+        carry_as(&x, &m, crdt_broadcast(&sid, &again)).await;
+        assert!(
+            wait_until(15, async || m.server_state(&sid).is_some_and(|s| s.pin_post_author(&cid, &early).is_none() && s.get_pinned_messages(&cid).contains(&early))).await,
+            "4(d): the re-pin kept the old companion's author",
+        );
+        assert_eq!(shown(&m), vec![early.clone()], "residual: a companion-less pin's kept row dated before it");
+        drop((o, x));
+    }
+}

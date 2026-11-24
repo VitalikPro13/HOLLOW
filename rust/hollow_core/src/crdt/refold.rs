@@ -140,6 +140,7 @@ pub fn payload_kind(p: &CrdtPayload) -> PayloadKind {
         | P::ChannelLayoutUpdated { .. }
         | P::MessagePinned { .. }
         | P::MessageUnpinned { .. }
+        | P::PinnedPostAuthor { .. }
         | P::StoragePledgeChanged { .. }
         | P::RolePermissionsChanged { .. }
         | P::LabelCreated { .. }
@@ -258,9 +259,11 @@ pub fn lane_writes(base: &ServerState, r: &ServerState, r_covers: &HlcTimestamp,
         }
     }
     for (c, msgs) in &bs.pins {
-        for (msg, s) in msgs {
+        for msg in msgs.keys() {
             let held = r.pinned_messages.get(c).is_some_and(|v| v.contains(msg));
-            take(ElementKey::Pin(c.clone(), msg.clone()), Some(s), r_stamp(r, r_covers, rs.pins.get(c).and_then(|x| x.get(msg)), held));
+            // The element's newest write: a companion bound to the pin is one too.
+            let s = base.pin_element_stamp(c, msg);
+            take(ElementKey::Pin(c.clone(), msg.clone()), s.as_ref(), r_stamp(r, r_covers, r.pin_element_stamp(c, msg).as_ref(), held));
         }
     }
     for (l, st) in &bs.labels {
@@ -562,7 +565,7 @@ pub fn winning_stamp(state: &ServerState, key: &ElementKey) -> Option<HlcTimesta
             }
             .clone()
         }),
-        K::Pin(c, msg) => st.pins.get(c).and_then(|x| x.get(msg)).cloned(),
+        K::Pin(c, msg) => state.pin_element_stamp(c, msg),
         K::LabelExist(l) => st.labels.get(l).and_then(|x| x.exist.clone()),
         K::LabelFields(l) => st.labels.get(l).and_then(|x| x.fields.clone()),
         K::Assigned(m, l) => st.assigned.get(m).and_then(|x| x.get(l)).cloned(),

@@ -3620,8 +3620,6 @@ class _MobileChatHeader extends ConsumerWidget {
       serverId: serverId,
       channelId: channelId,
       pinnedIds: pinnedIds,
-      messages: ref.read(channelChatProvider)['$serverId:$channelId'] ??
-          const [],
       preview: (msg) => messagePreviewText(msg.text,
           attachment: msg.fileAttachment, singleLine: false),
       onJump: (id) => onJumpToMessage?.call(id),

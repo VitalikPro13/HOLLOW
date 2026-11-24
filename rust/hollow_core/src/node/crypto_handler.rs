@@ -1382,7 +1382,7 @@ pub(crate) fn message_body_fits(text: &str) -> bool {
 }
 
 /// [`message_body_fits`] counting a v4 extension map's names and values with the text.
-fn message_body_fits_with(text: &str, extras: &SignedExtras) -> bool {
+pub(crate) fn message_body_fits_with(text: &str, extras: &SignedExtras) -> bool {
     text.len().saturating_add(extras.ext_bytes()) <= MAX_MESSAGE_BYTES
 }
 

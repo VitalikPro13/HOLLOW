@@ -16,6 +16,10 @@ import 'package:hollow/src/rust/api/conference.dart' as conference_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 
+/// The pins a channel's own rows answer, as the node judges them: the rows shown, and
+/// the pinned ids kept here that are not the pin.
+typedef PinnedRead = ({List<ChannelChatMessage> rows, Set<String> notShown});
+
 /// Manages channel message state, keyed by "serverId:channelId".
 class ChannelChatNotifier
     extends Notifier<Map<String, List<ChannelChatMessage>>> {
@@ -873,13 +877,14 @@ class ChannelChatNotifier
     }
   }
 
-  /// The pinned posts of a channel this device keeps, as their pinner vouches for them
-  /// (Rust judges), ready to show; null when the read fails.
-  Future<List<ChannelChatMessage>?> pinnedRows(String serverId, String channelId) async {
+  /// The pinned posts of a channel this device keeps, as the pin vouches for them (Rust
+  /// judges), ready to show, and the pinned ids it keeps that are not the pin; null when
+  /// the read fails.
+  Future<PinnedRead?> pinnedRows(String serverId, String channelId) async {
     if (serverId.startsWith('conf:')) return null;
     try {
-      final stored = await ref.read(storageServiceProvider).loadPinnedMessages(serverId: serverId, channelId: channelId);
-      return await _hydrate(stored);
+      final held = await ref.read(storageServiceProvider).loadPinnedMessages(serverId: serverId, channelId: channelId);
+      return (rows: await _hydrate(held.rows), notShown: held.notShown.toSet());
     } catch (e) {
       debugPrint('[HOLLOW] Failed to read pinned messages: $e');
       return null;

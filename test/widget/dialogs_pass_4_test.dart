@@ -316,19 +316,20 @@ void main() {
 
     testWidgets('the list owns up to missing pins and a row jumps',
         (tester) async {
-      await pump(tester);
+      await pump(tester, overrides: [
+        pinnedReadProvider.overrideWithValue((sid, cid) async => (rows: [loaded], notShown: <String>{})),
+      ]);
       String? jumped;
       showPinnedMessages(
         host,
         serverId: 's1',
         channelId: 'c1',
         pinnedIds: const ['m1', 'm-old'],
-        messages: [loaded],
         preview: (m) => m.text,
         onJump: (id) => jumped = id,
       );
       await tester.pumpAndSettle();
-      expect(find.text(pinnedMissingLine(1)), findsOneWidget);
+      expect(find.textContaining(pinnedMissingLine(1)), findsOneWidget);
       await tester.tap(find.text('the plan'));
       await tester.pumpAndSettle();
       expect(jumped, 'm1');

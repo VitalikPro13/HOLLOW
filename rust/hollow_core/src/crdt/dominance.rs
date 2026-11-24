@@ -325,6 +325,12 @@ impl Judge<'_> {
             P::MessagePinned { channel_id, message_id } | P::MessageUnpinned { channel_id, message_id } => {
                 reg_at(s.stamps.pins.get(channel_id).and_then(|m| m.get(message_id))) || self.outside_channel(channel_id, at)
             }
+            // Decided once the base holds a later write of that pin, or an author bound to it.
+            P::PinnedPostAuthor { channel_id, message_id, pin, .. } => {
+                s.stamps.pins.get(channel_id).and_then(|m| m.get(message_id)).is_some_and(|h| h > pin)
+                    || s.pinned_post_author.get(channel_id).and_then(|m| m.get(message_id)).is_some_and(|a| a.at >= *at)
+                    || self.outside_channel(channel_id, at)
+            }
             P::LabelCreated { label_id, .. } | P::LabelDeleted { label_id } => {
                 covered(&self.label(label_id, |l| &l.exist), at)
             }

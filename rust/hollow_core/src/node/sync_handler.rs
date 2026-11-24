@@ -6907,19 +6907,33 @@ pub(crate) async fn handle_pin_message(
     server_id: String,
     channel_id: String,
     message_id: String,
+    post_author: Option<String>,
     crdt_store: &CrdtStore,
 ) -> bool {
-    author_broadcast_op(
+    let stop = author_broadcast_op(
         server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
         &server_id,
         OpGate::Perm(Permission::MANAGE_CHANNELS),
         None,
         CrdtPayload::MessagePinned { channel_id: channel_id.clone(), message_id: message_id.clone() },
         &format!("Pinning message {message_id} in channel {channel_id}"),
-        NetworkEvent::MessagePinned { server_id: server_id.clone(), channel_id, message_id },
+        NetworkEvent::MessagePinned { server_id: server_id.clone(), channel_id: channel_id.clone(), message_id: message_id.clone() },
         OpBroadcast::WithFan { local_device_id },
         crdt_store,
-    ).await
+    ).await;
+    // The companion binds the post's author to the pin just made, by its clock (T5b F1):
+    // only for our own pin that stands, never when the pin was refused.
+    let Some(author) = post_author else { return stop };
+    let Some(state) = server_states.get_mut(&server_id) else { return stop };
+    let pin = state.stamps.pins.get(&channel_id).and_then(|x| x.get(&message_id)).cloned();
+    let ours = state.pin_author(&channel_id, &message_id).is_some_and(|p| p == local_peer_str);
+    let (Some(pin), true) = (pin, ours && state.pin_post_author(&channel_id, &message_id).is_none()) else { return stop };
+    let payload = CrdtPayload::PinnedPostAuthor { channel_id, message_id, pin, author };
+    if let Some(op) = author_op(state, crdt_store, &server_id, payload) {
+        let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
+        broadcast_op_with_fan(ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, &op);
+    }
+    stop
 }
 
 // ── 15. UnpinMessage ──────────────────────────────────────────────────
@@ -7268,7 +7282,8 @@ async fn emit_crdt_apply_event(
             | CrdtPayload::DeviceRetired { .. }
             | CrdtPayload::SettleSign { .. }
             | CrdtPayload::FloorMark { .. }
-            | CrdtPayload::JoinWithdrawn { .. } => {
+            | CrdtPayload::JoinWithdrawn { .. }
+            | CrdtPayload::PinnedPostAuthor { .. } => {
                 let _ = event_tx.send(NetworkEvent::ServerUpdated {
                     server_id: sid.clone(),
                 }).await;

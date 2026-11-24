@@ -521,7 +521,6 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       serverId: widget.serverId,
       channelId: widget.channelId,
       pinnedIds: pinnedIds,
-      messages: ref.read(channelChatProvider)[_stateKey] ?? const [],
       preview: (msg) => _messagePreviewText(msg, singleLine: false),
       onJump: _jumpToMessageId,
     );

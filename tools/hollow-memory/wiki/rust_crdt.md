@@ -209,6 +209,7 @@ put a frame into a server room could write ops as the Owner. It is a claim that
 **Pin operations:**
 - `MessagePinned { channel_id: String, message_id: String }` — pins in pin-clock order and records the op's author as the pinner (`pinned_by`; the newest pin op in HLC order names it, `pin_author`). `op_allowed`: MANAGE_CHANNELS, the channel exists at the op's point, an id of `is_signed_id_shape`, and a new pin needs room under `MAX_PINS_PER_CHANNEL` (50) there; a pin past the cap is refused, never evicting one (HOL-SEC-258).
 - `MessageUnpinned { channel_id: String, message_id: String }` — removes from the pin list and its pinner. Same channel and id rules, and the message must be pinned there at its point (no stamp without a pin). A tail unpin rebuilds only when `held` has a pin of its channel (`frees_a_held_pin`), so a pin held at the cap is judged again. Cleans up the channel entry if the list becomes empty.
+- `PinnedPostAuthor { channel_id, message_id, pin: HlcTimestamp, author }` (T5b F1) — the pinner's companion of ONE pin: binds the pinned post's author (the master its signature verifies against in the pinner's own copy) beside that pin (`pinned_post_author`, read via `pin_post_author`). `op_allowed` (`post_author_fits`): the pin stands at the op's point with exactly that stamp, its pinner is the op's author, nothing is bound yet, `author` has peer-id shape; no permission of its own. Any later pin or unpin of the message clears it; removal, deletion and whole-state trims drop it; a pin at the tail frees a held companion of its channel. 0.14 keeps it unread (`crdt_resync`). Readers: `history_peek::{pin_vouched, stored_pin_vouched}` (a bound pin shows only that author's row). `FOLD_RULES` = 2.
 - A pin is moot for a channel gone or made again after its clock; `ChannelRemoved` takes the channel's pins, stamps and pinners, so a re-made id starts empty. Whole states (checkpoint, legacy snapshot) are trimmed to what the fold keeps by `retain_well_formed_channels`; a member's snapshot names no pinner.
 
 **Storage (Phase 4 vault):**
@@ -292,6 +293,7 @@ The complete replicated state of a Hollow server. Every field is either an add-w
 | `twitch_usernames` | `HashMap<String, AdminLwwReg<String>>` | LWW per member | `#[serde(default)]` |
 | `pinned_messages` | `HashMap<String, Vec<String>>` | Add/remove set per channel, at most 50 | `#[serde(default)]` |
 | `pinned_by` | `HashMap<String, HashMap<String, String>>` | channel -> message -> pinner master (newest pin op) | `#[serde(default)]` |
+| `pinned_post_author` | `HashMap<String, HashMap<String, PostAuthor>>` | channel -> message -> the pinned post's author bound by the pinner's companion, with the companion's clock (T5b F1) | `#[serde(default)]` |
 | `channel_layout` | `Vec<ChannelLayoutItem>` | Last-write overwrite | `#[serde(default)]` |
 | `storage_pledges` | `HashMap<String, AdminLwwReg<u64>>` | LWW per member | `#[serde(default)]` |
 | `settings` | `HashMap<String, AdminLwwReg<String>>` | LWW per key | Required |

@@ -2959,10 +2959,14 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::PinMessage { server_id, channel_id, message_id } => {
+                        // The post's author as our own copy's signature names it (T5b F1).
+                        let post_author = crate::storage::MessageStore::lease(&db_path, &db_passphrase)
+                            .ok()
+                            .and_then(|store| super::history_peek::held_post_author(&store, &server_id, &channel_id, &message_id));
                         if sync_handler::handle_pin_message(
                             &mut server_states, &event_tx, &ws_cmd_tx,
                             &ws_room_peers, &mut gossip_overlays, &bundle_keypair, &local_peer_str, &device_peer_id,
-                            server_id, channel_id, message_id,
+                            server_id, channel_id, message_id, post_author,
                             &crdt_store,
                         ).await { continue; }
                     }
@@ -8790,6 +8794,9 @@ async fn apply_remote_crdt_op_inner(
                         channel_id: channel_id.clone(),
                         message_id: message_id.clone(),
                     }).await;
+                }
+                CrdtPayload::PinnedPostAuthor { .. } => {
+                    let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
                 }
                 // Refused by `op_allowed` since public channels went; never applied.
                 CrdtPayload::ChannelPublicChanged { .. } => {

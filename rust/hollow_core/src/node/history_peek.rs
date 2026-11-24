@@ -273,6 +273,9 @@ pub(crate) struct Peeks {
     /// When each device was last asked for a channel, and which cursor.
     recent: HashMap<(String, String, String), (PeekDir, Cursor, Instant)>,
     last_cmd: HashMap<Key, (Instant, Bucket)>,
+    /// The last admitted command of each lane: the gap is per lane, so the pins panel's
+    /// second page or a pins open during a scroll is not refused as busy (F5).
+    lane_at: HashMap<Slot, Instant>,
     all: Option<Bucket>,
     /// What the live change gates read of the rows Dart shows (T5b).
     pub(crate) shown: ShownCache,
@@ -375,19 +378,20 @@ impl Peeks {
         list.push(device.to_string());
     }
 
-    /// `Err(retry_ms)` when a command of `key` must wait: the channel's gap and bucket,
-    /// then all channels' bucket. A command allowed spends from both.
-    fn admit(&mut self, key: &Key, now: Instant) -> Result<(), u32> {
+    /// `Err(retry_ms)` when a command of `key` must wait: its lane's gap (unless `gap` is
+    /// false), the channel's bucket, then all channels' bucket. A command allowed spends
+    /// from both buckets.
+    fn admit(&mut self, key: &Key, lane: Lane, gap: bool, now: Instant) -> Result<(), u32> {
         if self.last_cmd.len() >= LIMITED_MAX && !self.last_cmd.contains_key(key) {
             self.last_cmd.retain(|_, (at, _)| now.saturating_duration_since(*at) < Duration::from_secs(60));
+            self.lane_at.retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(60));
             if self.last_cmd.len() >= LIMITED_MAX {
                 return Err(RETRY_MAX_MS);
             }
         }
-        let (gap_wait, mut bucket) = match self.last_cmd.get(key) {
-            Some((at, bucket)) => (PEEK_MIN_GAP.saturating_sub(now.saturating_duration_since(*at)), *bucket),
-            None => (Duration::ZERO, Bucket::full(PEEK_PER_CHANNEL.1, now)),
-        };
+        let slot = (key.0.clone(), key.1.clone(), lane);
+        let gap_wait = self.lane_at.get(&slot).filter(|_| gap).map_or(Duration::ZERO, |at| PEEK_MIN_GAP.saturating_sub(now.saturating_duration_since(*at)));
+        let mut bucket = self.last_cmd.get(key).map_or_else(|| Bucket::full(PEEK_PER_CHANNEL.1, now), |(_, b)| *b);
         bucket.refill(PEEK_PER_CHANNEL, now);
         let mut all = self.all.unwrap_or_else(|| Bucket::full(PEEK_IN_ALL.1, now));
         all.refill(PEEK_IN_ALL, now);
@@ -399,6 +403,7 @@ impl Peeks {
         bucket.tokens -= 1.0;
         all.tokens -= 1.0;
         self.last_cmd.insert(key.clone(), (now, bucket));
+        self.lane_at.insert(slot, now);
         self.all = Some(all);
         Ok(())
     }
@@ -558,9 +563,24 @@ fn candidates(asks: &ChannelAsks, state: &ServerState, room: &Room, peek: &Peek,
     siblings.sort();
     siblings.dedup();
     let holders = super::channel_asks::holders(room.ws_room_peers, state, room.local_master, &peek.cid);
-    let mut order = siblings;
-    order.extend(asks.holder_order(&peek.sid, &peek.cid, &holders));
     let pins = peek.dir == PeekDir::Pinned;
+    let mut rest = asks.holder_order(&peek.sid, &peek.cid, &holders);
+    if pins {
+        // The devices whose answer can vouch go first: the wanted pins' pinners and their
+        // posts' bound authors (F4); any other member's copy answers only a self-pin.
+        let vouchers: Vec<String> = peek
+            .want
+            .iter()
+            .flat_map(|m| [state.pin_author(&peek.cid, m), state.pin_post_author(&peek.cid, m).map(str::to_string)])
+            .flatten()
+            .collect();
+        let (first, last): (Vec<String>, Vec<String>) =
+            rest.into_iter().partition(|d| vouchers.iter().any(|v| super::resolver::same_identity(d, v)));
+        rest = first;
+        rest.extend(last);
+    }
+    let mut order = siblings;
+    order.extend(rest);
     // A holder's held-from or a short scroll page says nothing of the posts a pins ask names.
     let demoted = asks.peeks.demoted.get(&key).filter(|_| !pins);
     if let Some(demoted) = demoted {
@@ -632,35 +652,113 @@ fn ask_next(asks: &mut ChannelAsks, state: &ServerState, room: &Room, key: &Slot
     vec![Out::Ask { device, msg: Box::new(request_for(peek, nonce)) }]
 }
 
-/// Whether a served row answers the pin of `mid`: its author pinned it, or it came from
-/// a device of the pinner or of our own (the pinner vouches for what it pinned, F1).
-/// Any other member's row under a pinned id is not the pinned post. A pin whose pinner
-/// the fold no longer knows (its ops pruned before HOL-SEC-258) takes a row only from
-/// our own devices.
+/// The pinned post's author as the pin binds it (its companion, T5b F1), when it does:
+/// `Some(true)` when `signed_author` (the master the row's signature verifies against,
+/// "" for none) is that author, `Some(false)` when not. `None` for a pin with no bound
+/// author, and false for anything not pinned.
+fn bound_author_is(state: &ServerState, cid: &str, mid: &str, signed_author: &str) -> Option<bool> {
+    let bound = state.pin_post_author(cid, mid)?;
+    Some(!signed_author.is_empty() && super::resolver::same_identity(signed_author, bound))
+}
+
+/// Whether a served row whose signature names `author` answers the pin of `mid`. A pin
+/// whose pinner bound the post's author takes only that author's row, from anyone, our
+/// own devices included. Without one (a 0.14 pinner, or its companion not here yet): its
+/// author pinned it, or a device of the pinner or of our own served it; a pin whose
+/// pinner the fold no longer knows takes a row only from our own devices.
 pub(crate) fn pin_vouched(state: Option<&ServerState>, cid: &str, mid: &str, author: &str, served_by: &str, local_master: &str) -> bool {
     let Some(state) = state.filter(|s| s.get_pinned_messages(cid).iter().any(|m| m == mid)) else { return false };
+    if let Some(is) = bound_author_is(state, cid, mid, author) {
+        return is;
+    }
     let ours = super::resolver::same_identity(served_by, local_master);
     match state.pin_author(cid, mid) {
-        Some(pinner) => ours || super::resolver::same_identity(author, &pinner) || super::resolver::same_identity(served_by, &pinner),
+        Some(pinner) => ours || (!author.is_empty() && super::resolver::same_identity(author, &pinner)) || super::resolver::same_identity(served_by, &pinner),
         None => ours,
     }
 }
 
-/// Whether a row this device KEEPS under a pinned id is the pinned post: its author
-/// pinned it, or it is dated no later than the pin (a post exists before it is pinned;
-/// another member's row squatting the id once the pin was seen is dated after it), or
-/// the fold no longer knows the pinner.
+/// Whether a row this device KEEPS under a pinned id, signed by `author` ("" for none),
+/// is the pinned post. With a bound author, only that author's row. Without one: its
+/// author pinned it, or it is dated no later than the pin (a post exists before it is
+/// pinned), or the fold no longer knows the pinner.
 pub(crate) fn stored_pin_vouched(state: &ServerState, cid: &str, mid: &str, author: &str, row_ts: i64) -> bool {
     if !state.get_pinned_messages(cid).iter().any(|m| m == mid) {
         return false;
     }
+    if let Some(is) = bound_author_is(state, cid, mid, author) {
+        return is;
+    }
     // A pin whose pinner the fold no longer knows: the row this device keeps stands.
     let Some(pinner) = state.pin_author(cid, mid) else { return true };
-    if super::resolver::same_identity(author, &pinner) {
+    if !author.is_empty() && super::resolver::same_identity(author, &pinner) {
         return true;
     }
     let pinned_at = state.stamps.pins.get(cid).and_then(|m| m.get(mid)).map(|h| i64::try_from(h.physical_ms).unwrap_or(i64::MAX));
-    pinned_at.is_some_and(|at| row_ts <= at.saturating_add(super::crypto_handler::MAX_FUTURE_SKEW_MS))
+    pinned_at.is_some_and(|at| row_ts <= at)
+}
+
+/// The master a kept channel row's signature verifies against, over the fields a served
+/// copy of it is verified over (`verify_sync_item_sig`); None when it does not verify.
+pub(crate) fn held_row_signer(sid: &str, cid: &str, row: &crate::storage::messages::StoredChannelMessage) -> Option<String> {
+    let lp = row.link_preview.as_ref().map(super::crypto_handler::link_preview_digest);
+    let extras = super::crypto_handler::SignedExtras {
+        mid: row.message_id.as_deref(),
+        reply_to: row.reply_to_mid.as_deref(),
+        file_id: row.file_id.as_deref(),
+        order_us: row.order_us,
+        lp_digest: lp.as_deref(),
+        album: row.album_id.as_deref(),
+        blob_pin: row.blob_pin.as_deref(),
+        ext: row.ext.as_ref(),
+    };
+    // No date gate: the row's date was judged when it was kept, and only who signed it
+    // is asked here (a row dated ahead when kept stays attributable).
+    let payload = super::crypto_handler::message_signing_payload_v2(
+        "ch", &format!("{sid}:{cid}"), &row.sender_id, row.edited_at.unwrap_or(row.timestamp), &extras, &row.text,
+    );
+    let signed = extras.well_formed()
+        && super::crypto_handler::message_body_fits_with(&row.text, &extras)
+        && super::crypto_handler::verify_message_signature_cached(
+            &row.sender_id, row.signature.as_deref(), row.public_key.as_deref(), &payload, &mut super::crypto_handler::PkCache::new(),
+        );
+    signed.then(|| row.sender_id.clone())
+}
+
+/// The master who signed the post `mid` this device keeps in that channel: what a pin's
+/// companion binds (T5b F1). None when it is not kept there or does not verify.
+pub(crate) fn held_post_author(store: &crate::storage::MessageStore, sid: &str, cid: &str, mid: &str) -> Option<String> {
+    let rows = store.load_channel_messages_by_ids(sid, cid, &[mid.to_string()]).ok()?;
+    let row = rows.into_iter().find(|r| r.message_id.as_deref() == Some(mid))?;
+    let signer = super::resolver::resolve(&held_row_signer(sid, cid, &row)?);
+    super::witness::peer_id_shape(&signer).then_some(signer)
+}
+
+/// The pinned posts of a channel this device keeps, as the pins panel is handed them.
+pub(crate) struct HeldPins {
+    /// Kept rows the pin vouches for, newest pin first.
+    pub(crate) rows: Vec<crate::storage::messages::StoredChannelMessage>,
+    /// Pinned ids kept here (in this channel or under another) that are not the pin.
+    pub(crate) not_shown: Vec<String>,
+}
+
+/// The newest 64 pins of a channel as this device's own rows answer them: each row only
+/// as [`stored_pin_vouched`] judges it under its verified signer. The one verdict the
+/// panel reads (Dart never judges a pin itself).
+pub(crate) fn pinned_held(store: &crate::storage::MessageStore, state: &ServerState, sid: &str, cid: &str) -> HeldPins {
+    let pins: Vec<String> = state.get_pinned_messages(cid).into_iter().rev().take(crate::storage::messages::BY_ID_MAX).collect();
+    let rows = store.load_channel_messages_by_ids(sid, cid, &pins).unwrap_or_default();
+    let (mut shown, mut refused): (Vec<_>, Vec<_>) = rows.into_iter().filter(|r| r.message_id.is_some()).partition(|r| {
+        let mid = r.message_id.as_deref().unwrap_or_default();
+        stored_pin_vouched(state, cid, mid, &held_row_signer(sid, cid, r).unwrap_or_default(), r.timestamp)
+    });
+    let at = |m: Option<&str>| pins.iter().position(|p| Some(p.as_str()) == m).unwrap_or(usize::MAX);
+    shown.sort_by_key(|r| at(r.message_id.as_deref()));
+    refused.sort_by_key(|r| at(r.message_id.as_deref()));
+    let in_channel: HashSet<&str> = shown.iter().chain(&refused).filter_map(|r| r.message_id.as_deref()).collect();
+    let mut not_shown: Vec<String> = refused.iter().filter_map(|r| r.message_id.clone()).collect();
+    not_shown.extend(pins.iter().filter(|m| !in_channel.contains(m.as_str()) && store.channel_message_exists(m)).cloned());
+    HeldPins { rows: shown, not_shown }
 }
 
 /// The pins ask's events: the rows found, cut to the event budget and sent in as many
@@ -766,7 +864,10 @@ pub(crate) fn start(
     if others >= PEEKS_IN_ALL {
         return verdict(&cmd, PeekEnd::Busy { retry_ms: 1_000 });
     }
-    if let Err(retry_ms) = asks.peeks.admit(&key, now) {
+    // A later page of the pins the panel just opened is that open's continuation (F5):
+    // it skips the gap, never the buckets.
+    let gap = !(cmd.dir == PeekDir::Pinned && cmd.page > 0);
+    if let Err(retry_ms) = asks.peeks.admit(&key, lane_of(cmd.dir), gap, now) {
         return verdict(&cmd, PeekEnd::Busy { retry_ms });
     }
     // A re-send of the same ask keeps its hand-on chain, so it never restarts the clock.
@@ -807,15 +908,17 @@ pub(crate) fn start(
 }
 
 /// The pinned ids a pins command asks: page `page` of the channel's pins, newest pin
-/// first, that this device holds no row of and saw no live delete of, 32 a page. From
-/// the pin set and the store alone: never what Dart shows (which would say how far its
-/// user read), never the clear (§65).
+/// first, that this device keeps no row of the pin vouches for (a squatter's row kept
+/// under the id never hides the pin, F2) and saw no live delete of, 32 a page. From the
+/// pin set and the store alone: never what Dart shows (which would say how far its user
+/// read), never the clear (§65).
 pub(crate) fn pins_wanted(store: &crate::storage::MessageStore, state: &ServerState, gone: &Gone, sid: &str, cid: &str, page: u8) -> Vec<String> {
+    let held: HashSet<String> = pinned_held(store, state, sid, cid).rows.into_iter().filter_map(|r| r.message_id).collect();
     state
         .get_pinned_messages(cid)
         .into_iter()
         .rev()
-        .filter(|m| crate::storage::messages::is_row_message_id(Some(m.as_str())) && !store.channel_message_exists(m) && !gone.has(sid, cid, m))
+        .filter(|m| crate::storage::messages::is_row_message_id(Some(m.as_str())) && !held.contains(m) && !gone.has(sid, cid, m))
         .skip(usize::from(page) * super::sync_handler::PINNED_ASK_MAX)
         .take(super::sync_handler::PINNED_ASK_MAX)
         .collect()
@@ -947,7 +1050,7 @@ pub(crate) fn land(
         && (page.messages.iter().any(|m| m.ts < peek.lower) || next.as_ref().is_some_and(|n| n.0 < peek.lower));
     let reached_x = peek.dir == PeekDir::Newer
         && page.messages.iter().any(|m| m.mid.as_ref().is_some_and(|mid| (m.ts, mid.clone()) >= x));
-    let (mut rows, mut shown, _) = judge(store, state, &peek, &mut page.messages, &x, &asks.peeks.shown.gone, now_ms);
+    let (mut rows, mut shown, _) = judge(store, state, &peek, &mut page.messages, &x, &asks.peeks.shown.gone, None, now_ms);
     let (cut, kept_end) = cut_to_budget(peek.dir, &mut rows);
     keep_thumbs(peek.dir, &mut rows);
     let rows: Vec<PeekRow> = rows
@@ -1008,13 +1111,15 @@ fn land_pins(
     let slot = peek.slot();
     let device = peek.device.clone().unwrap_or_default();
     let cap = super::sync_handler::cap_page_changes(&mut page.messages, false);
-    let authors: HashMap<String, String> = page.messages.iter().filter_map(|m| Some((m.mid.clone()?, m.s.clone()))).collect();
     let now_ms = super::types::now_ms();
     let mark = store.window_mark(&peek.sid, &peek.cid).unwrap_or(i64::MAX);
     let x = store.channel_oldest_row(&peek.sid, &peek.cid, mark).unwrap_or_else(|| peek.x.clone());
-    let (rows, mut shown, valid) = judge(store, state, &peek, &mut page.messages, &x, &asks.peeks.shown.gone, now_ms);
-    let vouched = |mid: &str| authors.get(mid).is_some_and(|a| pin_vouched(state, &peek.cid, mid, a, &device, &peek.local_master));
-    let answered: HashSet<String> = valid.into_iter().filter(|m| vouched(m)).collect();
+    let held: HashSet<String> =
+        state.map(|s| pinned_held(store, s, &peek.sid, &peek.cid).rows.into_iter().filter_map(|r| r.message_id).collect()).unwrap_or_default();
+    let (rows, mut shown, valid) = judge(store, state, &peek, &mut page.messages, &x, &asks.peeks.shown.gone, Some(&held), now_ms);
+    // Each id under the signer of the copy `judge` verified, never a later copy's claim.
+    let answered: HashSet<String> =
+        valid.into_iter().filter(|(m, signer)| pin_vouched(state, &peek.cid, m, signer, &device, &peek.local_master)).map(|(m, _)| m).collect();
     let Some(p) = asks.peeks.by_key.get_mut(&slot) else { return PageLanded::default() };
     p.short_seen = true;
     for (row, size) in rows {
@@ -1047,8 +1152,8 @@ fn page_event(peek: &Peek, rows: Vec<PeekRow>, next: Option<Cursor>, end: PeekEn
 }
 
 /// What `judge` keeps: rows oldest first with their sizes, the gates' copy of each, and
-/// the ids served with a valid signature.
-type Judged = (Vec<(PeekRow, usize)>, HashMap<String, Shown>, HashSet<String>);
+/// the ids served with a valid signature, each with the master it verified against.
+type Judged = (Vec<(PeekRow, usize)>, HashMap<String, Shown>, HashMap<String, String>);
 
 /// Every gate a synced item passes, read only, in order (`land` has already capped the
 /// page's changes, HOL-SEC-255): the author, device and post gates, then per item its id, its
@@ -1056,6 +1161,7 @@ type Judged = (Vec<(PeekRow, usize)>, HashMap<String, Shown>, HashSet<String>);
 /// its server no longer keeps, rows we
 /// hold, change stamps, the card's bounds, the file's own id and each reaction.
 /// Returns rows oldest first with their sizes, and what the live change gates read of each.
+#[allow(clippy::too_many_arguments)]
 fn judge(
     store: &crate::storage::MessageStore,
     state: Option<&ServerState>,
@@ -1063,6 +1169,7 @@ fn judge(
     items: &mut Vec<SyncMessageItem>,
     x: &Cursor,
     gone: &Gone,
+    pins_held: Option<&HashSet<String>>,
     now_ms: i64,
 ) -> Judged {
     use crate::storage::messages::StampLimit;
@@ -1071,7 +1178,7 @@ fn judge(
     let mut pk_cache = super::crypto_handler::PkCache::new();
     let mut rows = Vec::new();
     let mut shown = HashMap::new();
-    let mut valid = HashSet::new();
+    let mut valid = HashMap::new();
     let mut seen = HashSet::new();
     for item in items.iter() {
         if !crate::storage::messages::is_row_message_id(item.mid.as_deref()) {
@@ -1086,14 +1193,21 @@ fn judge(
             hollow_log!("[HOLLOW-SECURITY] Dropped a peeked row {mid} in {}: its signature does not verify", peek.cid);
             continue;
         }
-        valid.insert(mid.clone());
+        valid.insert(mid.clone(), item.s.clone());
         if item.hidden_at.is_some() || gone.has(&peek.sid, &peek.cid, &mid) {
             continue;
         }
         if store.peek_refuses(&peek.sid, &peek.cid, item.ts, &mid, now_ms) {
             continue;
         }
-        if (item.ts, mid.clone()) >= *x || store.channel_message_exists(&mid) {
+        // A pinned post stands aside only for a kept row the pin vouches for: a squatter
+        // kept under the id never hides it (F2). The kept row still owns the id's live
+        // changes, so this peeked copy takes none (fail closed).
+        let held = match pins_held {
+            Some(vouched) => vouched.contains(&mid) || (!store.channel_message_exists(&mid) && (item.ts, mid.clone()) >= *x),
+            None => (item.ts, mid.clone()) >= *x || store.channel_message_exists(&mid),
+        };
+        if held {
             continue;
         }
         if item.edited_at.is_some_and(|at| !limit.allows(at)) || item.lp_dev.as_ref().is_some_and(|p| !limit.allows(p.at)) {

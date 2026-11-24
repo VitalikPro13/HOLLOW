@@ -21446,6 +21446,19 @@ impl SseDecode for crate::api::stickers::PersonalSticker {
     }
 }
 
+impl SseDecode for crate::api::storage::PinnedHeld {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_rows =
+            <Vec<crate::api::storage::StoredChannelMessage>>::sse_decode(deserializer);
+        let mut var_notShown = <Vec<String>>::sse_decode(deserializer);
+        return crate::api::storage::PinnedHeld {
+            rows: var_rows,
+            not_shown: var_notShown,
+        };
+    }
+}
+
 impl SseDecode for crate::api::emotes::ProcessedEmote {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -27066,6 +27079,27 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::stickers::PersonalSticker>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::storage::PinnedHeld {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.rows.into_into_dart().into_dart(),
+            self.not_shown.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::storage::PinnedHeld
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::storage::PinnedHeld>
+    for crate::api::storage::PinnedHeld
+{
+    fn into_into_dart(self) -> crate::api::storage::PinnedHeld {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::emotes::ProcessedEmote {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -31751,6 +31785,14 @@ impl SseEncode for crate::api::stickers::PersonalSticker {
         <u32>::sse_encode(self.w, serializer);
         <u32>::sse_encode(self.h, serializer);
         <String>::sse_encode(self.source, serializer);
+    }
+}
+
+impl SseEncode for crate::api::storage::PinnedHeld {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Vec<crate::api::storage::StoredChannelMessage>>::sse_encode(self.rows, serializer);
+        <Vec<String>>::sse_encode(self.not_shown, serializer);
     }
 }
 

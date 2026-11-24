@@ -1116,28 +1116,28 @@ pub fn load_channel_messages_by_ids(server_id: String, channel_id: String, messa
     Ok(rows.into_iter().map(channel_row_to_ffi).collect())
 }
 
-/// The pinned posts of a channel this device keeps, newest pin first (at most 64): each
-/// only as its pinner vouches for it (`history_peek::stored_pin_vouched`), so another
-/// member's row under a pinned id is never shown as the pin.
+/// The pinned posts of a channel this device keeps, newest pin first (at most 64), and
+/// the pinned ids it keeps that are not the pin. The node judges each row
+/// (`history_peek::pinned_held`): a row under a pinned id is shown only as the pin
+/// vouches for its signed author, so another member's row is never shown as the pin.
+pub struct PinnedHeld {
+    pub rows: Vec<StoredChannelMessage>,
+    /// Kept under a pinned id but not the pinned post: the panel says these are not
+    /// available here, never that they are further back.
+    pub not_shown: Vec<String>,
+}
+
 #[frb]
-pub fn load_pinned_messages(server_id: String, channel_id: String) -> Result<Vec<StoredChannelMessage>, String> {
+pub fn load_pinned_messages(server_id: String, channel_id: String) -> Result<PinnedHeld, String> {
     let store = get_store();
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
-    let Some(state_json) = ms.load_server_state(&server_id)? else { return Ok(Vec::new()) };
+    let Some(state_json) = ms.load_server_state(&server_id)? else { return Ok(PinnedHeld { rows: Vec::new(), not_shown: Vec::new() }) };
     let state = serde_json::from_str::<crate::crdt::server_state::ServerState>(&state_json)
         .map_err(|e| format!("Failed to parse server state: {e}"))?;
-    let pins: Vec<String> = state.get_pinned_messages(&channel_id).into_iter().rev().take(crate::storage::messages::BY_ID_MAX).collect();
-    let rows = ms.load_channel_messages_by_ids(&server_id, &channel_id, &pins)?;
+    let held = crate::node::history_peek::pinned_held(ms, &state, &server_id, &channel_id);
     drop(guard);
-    let mut kept: Vec<crate::storage::messages::StoredChannelMessage> = rows
-        .into_iter()
-        .filter(|r| {
-            r.message_id.as_deref().is_some_and(|mid| crate::node::history_peek::stored_pin_vouched(&state, &channel_id, mid, &r.sender_id, r.timestamp))
-        })
-        .collect();
-    kept.sort_by_key(|r| pins.iter().position(|p| r.message_id.as_deref() == Some(p.as_str())).unwrap_or(usize::MAX));
-    Ok(kept.into_iter().map(channel_row_to_ffi).collect())
+    Ok(PinnedHeld { rows: held.rows.into_iter().map(channel_row_to_ffi).collect(), not_shown: held.not_shown })
 }
 
 fn channel_page(

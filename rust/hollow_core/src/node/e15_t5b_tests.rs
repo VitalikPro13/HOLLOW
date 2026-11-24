@@ -684,7 +684,7 @@ fn a_by_id_ask_of_a_restricted_channel_serves_nobody_who_cannot_see_it() {
     assert!(crate::node::crypto_handler::sync_partner(Some(&f.state), &keys(1).1, Some(&f.cid)));
     let swarm = include_str!("swarm.rs").replace("\r\n", "\n");
     let start = swarm.find("HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp,").expect("the responder arm");
-    let arm = &swarm[start..start + swarm[start..].find("build_channel_sync_batch(").expect("its page")];
+    let arm = &swarm[start..start + swarm[start..].find("build_channel_sync_batch").expect("its page")];
     assert!(arm.contains("sync_partner(server_states.get(&server_id), peer_str, Some(&channel_id))"), "the responder builds a page before its member gate");
     let handler = include_str!("sync_handler.rs").replace("\r\n", "\n");
     assert_eq!(handler.matches("pinned_page(store,").count(), 1, "a by-id page is built outside build_channel_sync_batch");
@@ -727,4 +727,224 @@ fn a_pin_with_no_known_pinner_takes_rows_only_from_our_own_devices() {
     let p = by_id_page(&f, 1, &[1], nonce, false);
     let landed = land_fn(&mut f, &device, p).expect("taken");
     assert!(landed.events.is_empty(), "a member's copy of an unvouched pin ended the ask");
+}
+// ---- review fix round (CODE_REVIEW F1-F5) ----
+
+/// A row keys(`n`) signed under `id`, kept by this device.
+fn plant_by(f: &Fx, n: u8, ts: i64, id: &str) {
+    let item = signed(&keys(n).0, &f.sid, &f.cid, id, ts, "kept words");
+    f.s.insert_channel_message(&f.sid, &f.cid, &item.s, &item.t, false, ts, item.sig.as_deref(), item.pk.as_deref(), Some(id), None, None, item.order_us, None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+}
+
+fn pinned_at(f: &Fx, i: usize) -> i64 {
+    i64::try_from(f.state.stamps.pins[&f.cid][&mid(i)].physical_ms).unwrap()
+}
+
+/// F1: another member's row kept under a pinned id, dated a minute after the pin, is not
+/// the pin: no skew band lets a post made once the pin was seen stand in for it.
+#[test]
+fn a_member_row_posted_under_a_pinned_id_after_the_pin_is_not_the_pin() {
+    let _g = resolver::test_lock();
+    let mut f = fx();
+    pin(&mut f, &[1]);
+    let at = pinned_at(&f, 1);
+    assert!(!history_peek::stored_pin_vouched(&f.state, &f.cid, &mid(1), &keys(2).1, at + 60_000), "a row a minute after the pin stood in for it");
+    assert!(!history_peek::stored_pin_vouched(&f.state, &f.cid, &mid(1), &keys(2).1, at + 1), "a row just after the pin stood in for it");
+    assert!(history_peek::stored_pin_vouched(&f.state, &f.cid, &mid(1), &keys(2).1, at), "control: a row dated at the pin");
+}
+
+/// F2: a kept row the pin does not vouch for never counts as holding the pin, so the
+/// pinned post is still asked for.
+#[test]
+fn a_held_squatter_under_a_pinned_id_keeps_the_pin_wanted() {
+    let _g = resolver::test_lock();
+    let mut f = fx();
+    pin(&mut f, &[1, 2]);
+    plant_by(&f, 4, f.base + 10, &mid(1));
+    plant_by(&f, 1, f.base + 20, &mid(2));
+    let want = history_peek::pins_wanted(&f.s, &f.state, &f.asks.peeks.shown.gone, &f.sid, &f.cid, 0);
+    assert_eq!(want, vec![mid(1)], "a squatter kept under a pinned id hid the pin from the ask, or the pinner's own kept post was asked");
+}
+
+/// F2: the pinned post a holder serves is shown over a squatter this device keeps under
+/// the same id.
+#[test]
+fn a_vouched_pin_is_shown_over_a_held_squatter() {
+    let _g = resolver::test_lock();
+    let mut f = fx();
+    pin(&mut f, &[1]);
+    plant_by(&f, 4, f.base + 10, &mid(1));
+    let before = db_fingerprint(&f.s);
+    let (device, nonce, ids) = asked_ids(&start_pins(&mut f, 0, Instant::now()));
+    assert_eq!(ids, vec![mid(1)]);
+    let p = page(vec![signed(&keys(1).0, &f.sid, &f.cid, &mid(1), f.base + 5, "the pinned post")], false, Some(false), None, nonce);
+    let landed = land_fn(&mut f, &device, p).expect("taken");
+    let last = pins_page_of(landed.events.last().expect("one answer"));
+    assert_eq!(last.end, PeekEnd::Done);
+    let rows: Vec<&str> = landed.events.iter().flat_map(|e| pins_page_of(e).rows.iter().map(|r| r.text.as_str())).collect();
+    assert_eq!(rows, vec!["the pinned post"], "the squatter kept here suppressed the served pin");
+    assert_eq!(db_fingerprint(&f.s), before, "the served pin was written over the kept row");
+}
+
+/// F4: the pins ask goes to the pinner's device before other members (only the pinner,
+/// or the post's own author, can vouch for a post), whatever the fill order says.
+#[test]
+fn a_pins_ask_reaches_the_pinners_device_past_four_other_members() {
+    let _g = resolver::test_lock();
+    for seed in 0..12u64 {
+        let mut f = fx();
+        f.asks = crate::node::channel_asks::ChannelAsks::with_seed(seed);
+        pin(&mut f, &[1]);
+        f.peers.get_mut(&f.sid).unwrap().insert(keys(1).1);
+        let (device, _, _) = asked_ids(&start_pins(&mut f, 0, Instant::now()));
+        assert_eq!(device, keys(1).1, "seed {seed}: the pins ask went to another member before the pinner");
+    }
+}
+
+/// F5: page 1 of the pins, asked right after page 0 ended, is asked, not refused as busy.
+#[test]
+fn a_second_pins_page_right_after_the_first_is_answered() {
+    let _g = resolver::test_lock();
+    let mut f = fx();
+    let ids: Vec<usize> = (0..40).collect();
+    pin(&mut f, &ids);
+    let t0 = Instant::now();
+    let (device, nonce, asked) = asked_ids(&start_pins(&mut f, 0, t0));
+    let items = asked.iter().map(|m| signed(&keys(1).0, &f.sid, &f.cid, m, f.base + 1, "pinned")).collect();
+    let landed = land_fn(&mut f, &device, page(items, false, Some(false), None, nonce)).expect("taken");
+    assert_eq!(pins_page_of(landed.events.last().unwrap()).end, PeekEnd::Done);
+    let out = start_pins(&mut f, 1, t0 + std::time::Duration::from_millis(200));
+    if let Out::Emit(e) = &out {
+        panic!("page 1 right after page 0 was not asked: {:?}", pins_page_of(e).end);
+    }
+}
+
+/// The owner's companion binding keys(`n`) as the author of pinned fixture row `i`.
+fn bind(f: &mut Fx, i: usize, n: u8) {
+    let pin = f.state.stamps.pins[&f.cid][&mid(i)].clone();
+    f.state
+        .author_checked(crate::crdt::operations::CrdtPayload::PinnedPostAuthor { channel_id: f.cid.clone(), message_id: mid(i), pin, author: keys(n).1 })
+        .expect("the pinner binds its post's author");
+}
+
+/// F1: with the author bound, a kept row by anyone else is not the pin, however it is
+/// dated (a backdated squat inside the old date band included).
+#[test]
+fn a_backdated_squatter_inside_the_window_is_not_the_pin() {
+    let _g = resolver::test_lock();
+    let mut f = fx();
+    pin(&mut f, &[1]);
+    bind(&mut f, 1, 4);
+    let at = pinned_at(&f, 1);
+    assert!(!history_peek::stored_pin_vouched(&f.state, &f.cid, &mid(1), &keys(2).1, at - 60_000), "a backdated squatter stood in for a bound pin");
+    assert!(!history_peek::stored_pin_vouched(&f.state, &f.cid, &mid(1), &keys(1).1, at - 60_000), "the pinner's own row stood in for another author's post");
+    assert!(!history_peek::stored_pin_vouched(&f.state, &f.cid, &mid(1), "", at - 60_000), "an unsigned row stood in for a bound pin");
+    assert!(history_peek::stored_pin_vouched(&f.state, &f.cid, &mid(1), &keys(4).1, at + 3_600_000), "the bound author's post was refused");
+}
+
+/// F1: a bound pin takes only its author's row from any holder, our own siblings too.
+#[test]
+fn a_sibling_served_squatter_is_not_the_pin() {
+    let _g = resolver::test_lock();
+    let mut f = fx();
+    pin(&mut f, &[1]);
+    let ours = us();
+    assert!(history_peek::pin_vouched(Some(&f.state), &f.cid, &mid(1), &keys(2).1, &ours, &ours), "control: unbound, our sibling vouches");
+    bind(&mut f, 1, 4);
+    assert!(!history_peek::pin_vouched(Some(&f.state), &f.cid, &mid(1), &keys(2).1, &ours, &ours), "our sibling's squatted copy answered a bound pin");
+    assert!(!history_peek::pin_vouched(Some(&f.state), &f.cid, &mid(1), &keys(2).1, &keys(1).1, &ours), "the pinner's device vouched another author's row");
+    assert!(history_peek::pin_vouched(Some(&f.state), &f.cid, &mid(1), &keys(4).1, &keys(5).1, &ours), "the bound author's row from any holder was refused");
+}
+
+/// F3: a pinner whose clock ran behind the post still has its pin shown where the post
+/// is kept: the bound author decides, never the dates.
+#[test]
+fn a_pin_by_a_lagging_pinner_of_a_held_post_still_shows() {
+    let _g = resolver::test_lock();
+    let mut f = fx();
+    pin(&mut f, &[1, 2]);
+    bind(&mut f, 1, 2);
+    // Past the old ten-minute band would need a row dated ahead of now; nine minutes after
+    // the pin is already past what an unbound pin of another author takes.
+    let late = pinned_at(&f, 1) + 9 * 60_000;
+    plant_by(&f, 2, late, &mid(1));
+    plant_by(&f, 4, late, &mid(2));
+    let held = history_peek::pinned_held(&f.s, &f.state, &f.sid, &f.cid);
+    let shown: Vec<String> = held.rows.iter().filter_map(|r| r.message_id.clone()).collect();
+    assert_eq!(shown, vec![mid(1)], "a lagging pinner's honest pin was hidden");
+    assert_eq!(held.not_shown, vec![mid(2)], "a kept row that is not the pin was not reported as held");
+}
+
+/// A page naming one id twice vouches by the copy `judge` verified and shows, never by a
+/// second copy's claimed sender.
+#[test]
+fn a_pins_page_naming_an_id_twice_vouches_by_the_copy_it_shows() {
+    let _g = resolver::test_lock();
+    let mut f = fx();
+    pin(&mut f, &[1, 2]);
+    let (device, nonce, _) = asked_ids(&start_pins(&mut f, 0, Instant::now()));
+    assert_ne!(device, keys(1).1);
+    let squat = signed(&keys(4).0, &f.sid, &f.cid, &mid(1), f.base + 5, "a squatter's words");
+    let mut claim = signed(&keys(4).0, &f.sid, &f.cid, &mid(1), f.base + 5, "a squatter's words");
+    claim.s = keys(1).1;
+    let landed = land_fn(&mut f, &device, page(vec![squat, claim], false, Some(false), None, nonce)).expect("taken");
+    assert!(landed.events.is_empty(), "the ask ended though no pin was answered");
+    // The squat answered nothing: the next holder is still asked for both pins.
+    let next = sweep(&mut f, Instant::now());
+    let (_, _, ids) = asked_ids(next.first().expect("the next holder is asked"));
+    assert!(ids.contains(&mid(1)), "a second copy's claimed sender vouched the first copy: {ids:?}");
+}
+
+/// A kept row counts for a bound pin by the master its signature verifies against, never
+/// by the sender it was stored under: a row naming the bound author with no valid
+/// signature is not the pin.
+#[test]
+fn a_kept_row_whose_signature_does_not_verify_is_not_a_bound_pin() {
+    let _g = resolver::test_lock();
+    let mut f = fx();
+    pin(&mut f, &[1, 2]);
+    bind(&mut f, 1, 4);
+    bind(&mut f, 2, 4);
+    let ts = f.base + 10;
+    let forged = signed(&keys(2).0, &f.sid, &f.cid, &mid(1), ts, "kept words");
+    f.s.insert_channel_message(&f.sid, &f.cid, &keys(4).1, &forged.t, false, ts, forged.sig.as_deref(), forged.pk.as_deref(), Some(&mid(1)), None, None, forged.order_us, None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    f.s.insert_channel_message(&f.sid, &f.cid, &keys(4).1, "unsigned words", false, ts, None, None, Some(&mid(2)), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    let held = history_peek::pinned_held(&f.s, &f.state, &f.sid, &f.cid);
+    assert!(held.rows.is_empty(), "a row stored under the bound author's name was shown without its signature");
+    plant_by(&f, 4, ts, &mid(3));
+    assert!(history_peek::held_post_author(&f.s, &f.sid, &f.cid, &mid(3)).as_deref() == Some(keys(4).1.as_str()), "the bound author's own kept post");
+    assert!(history_peek::held_post_author(&f.s, &f.sid, &f.cid, &mid(1)).is_none(), "a companion would bind a sender its signature does not name");
+}
+
+/// A pin's companion refreshes the server in both CRDT event blocks, never falling into
+/// the catch-all that says only "synced" (CLAUDE.md, new CrdtPayload variants).
+#[test]
+fn the_companion_emits_server_updated_in_both_match_blocks() {
+    for (file, src, arm, close) in [
+        ("sync_handler.rs", include_str!("sync_handler.rs"), "| CrdtPayload::PinnedPostAuthor { .. } => {", "\n            }\n"),
+        ("swarm.rs", include_str!("swarm.rs"), "CrdtPayload::PinnedPostAuthor { .. } => {", "\n                }\n"),
+    ] {
+        let src = src.replace("\r\n", "\n");
+        let at = src.find(arm).unwrap_or_else(|| panic!("{file} has no companion arm"));
+        let body = &src[at..at + src[at..].find(close).expect("the arm ends")];
+        assert!(body.contains("NetworkEvent::ServerUpdated"), "{file}'s companion arm emits no ServerUpdated");
+    }
+}
+
+/// F5: each lane keeps its own gap: a scroll peek right after the pins panel asked is
+/// asked too (the channel's buckets still bound both).
+#[test]
+fn a_scroll_peek_right_after_a_pins_open_is_asked() {
+    let _g = resolver::test_lock();
+    let mut f = fx();
+    pin(&mut f, &[1]);
+    let t0 = Instant::now();
+    asked_ids(&start_pins(&mut f, 0, t0));
+    let out = start_fn(&mut f, 1, PeekDir::Older, None, t0 + std::time::Duration::from_millis(200));
+    if let Out::Emit(e) = &out {
+        panic!("a scroll peek right after a pins open was not asked: {:?}", crate::node::e15_t5_tests::peek_of(e).end);
+    }
 }

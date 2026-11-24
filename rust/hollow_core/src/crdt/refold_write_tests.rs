@@ -864,3 +864,27 @@ fn t7_b_our_checkpoint_never_carries_a_flag_a_refold_put_back() {
     assert!(written.channels.contains_key(&general), "precondition: the channel is put back from R");
     assert!(!written.channels[&general].is_public, "the checkpoint carries R's public flag on");
 }
+
+/// T5b F1: a companion the lost lane wrote for its identity's pin made on a kept device is
+/// one of the lane's writes: the revert undoes it, and the kept device's re-pin stands.
+#[test]
+fn t5b_a_lost_lanes_companion_is_reverted_with_its_pin() {
+    let mut w = World::new();
+    let general = w.general.clone();
+    w.owner.author_checked(P::MessagePinned { channel_id: general.clone(), message_id: "m-r".into() }).expect("the owner pins");
+    w.cp_r = checkpoint(&mut w.owner);
+    let log = log_of(&w.owner);
+    w.phone.ingest_remote(&log);
+    w.laptop.ingest_remote(&log);
+    w.t_ms = i64::try_from(super::super::hlc::wall_clock_ms()).unwrap() - 1;
+    let repin = w.write(true, P::MessagePinned { channel_id: general.clone(), message_id: "m-r".into() });
+    w.phone.ingest_remote(std::slice::from_ref(&repin));
+    w.write(false, P::PinnedPostAuthor { channel_id: general.clone(), message_id: "m-r".into(), pin: repin.hlc.clone(), author: keys(MEMBER).1 });
+    assert_eq!(w.owner.pin_post_author(&general, "m-r"), Some(keys(MEMBER).1.as_str()), "precondition: the lane bound an author");
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    w.refold();
+    assert_eq!(w.owner.get_pinned_messages(&general), vec!["m-r".to_string()]);
+    assert_eq!(w.owner.pin_post_author(&general, "m-r"), None, "the lost lane's companion outlived the revert");
+    assert_eq!(w.owner.pin_author(&general, "m-r"), Some(keys(MOD).1), "the kept device's re-pin was undone with the lane's companion");
+}

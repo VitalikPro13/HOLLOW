@@ -29,8 +29,8 @@ pub(super) const CHECKPOINT_MIN_GAP_MS: u64 = 3600 * 1000;
 /// The generation of the rules a fold judges by (`op_allowed`, the apply rules, the
 /// whole-state trims). Bump it with every such change: it rides the saved print, so the
 /// first start of a build with new rules refolds every anchored server from its log once.
-/// 1 = HOL-SEC-258 (pins).
-pub(crate) const FOLD_RULES: u32 = 1;
+/// 1 = HOL-SEC-258 (pins). 2 = a pin's post author (T5b F1).
+pub(crate) const FOLD_RULES: u32 = 2;
 
 fn rules_print(print: String) -> String {
     format!("r{FOLD_RULES}/{print}")
@@ -1059,8 +1059,9 @@ impl ServerState {
         snap.muted_members.clear();
         snap.label_assignments.clear();
         snap.channel_grants.clear();
-        // A member's snapshot names nobody's pin: pinners come from pin ops only.
+        // A member's snapshot names nobody's pin: pinners and post authors come from ops only.
         snap.pinned_by.clear();
+        snap.pinned_post_author.clear();
         snap.retain_well_formed_channels();
         for channel in snap.channels.values_mut() {
             channel.is_public = false;
@@ -2875,7 +2876,7 @@ impl ServerState {
     }
 
     /// Whether this pin op can let in a held one of its channel: an unpin frees room for a
-    /// pin, a pin gives an unpin its target (HOL-SEC-258).
+    /// pin, a pin gives an unpin its target (HOL-SEC-258) and a companion its pin (T5b F1).
     fn frees_a_held_pin(&self, op: &CrdtOp) -> bool {
         let (channel, unpin) = match &op.payload {
             CrdtPayload::MessagePinned { channel_id, .. } => (channel_id, false),
@@ -2884,7 +2885,7 @@ impl ServerState {
         };
         self.held.iter().any(|(h, _)| match &h.payload {
             CrdtPayload::MessagePinned { channel_id, .. } => unpin && channel_id == channel,
-            CrdtPayload::MessageUnpinned { channel_id, .. } => !unpin && channel_id == channel,
+            CrdtPayload::MessageUnpinned { channel_id, .. } | CrdtPayload::PinnedPostAuthor { channel_id, .. } => !unpin && channel_id == channel,
             _ => false,
         })
     }
@@ -5048,7 +5049,13 @@ mod tests {
             32 => P::LabelUnassigned { label_id: label, peer_id: id(target) },
             33 => P::EmojiAdded { name: format!("e{}", next(3)), hash: format!("{:064x}", next(3)), animated: false },
             34 => P::EmojiRemoved { name: format!("e{}", next(3)) },
-            _ => match next(8) {
+            _ => match next(9) {
+                8 => P::PinnedPostAuthor {
+                    channel_id: c,
+                    message_id: format!("m{}", next(3)),
+                    pin: crate::crdt::hlc::HlcTimestamp { physical_ms: at.saturating_sub(next(3)), counter: 0, actor: id(target) },
+                    author: id(target),
+                },
                 7 => P::JoinWithdrawn {
                     joiner: id(target),
                     withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign(

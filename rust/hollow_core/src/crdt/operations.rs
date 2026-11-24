@@ -745,6 +745,15 @@ pub enum CrdtPayload {
         joiner: String,
         withdrawal: Box<JoinWithdrawal>,
     },
+    /// The author of the post a pin names (T5b F1): minted by the pinner beside its pin,
+    /// naming that pin by its clock, `author` the master the post's signature verifies
+    /// against in the pinner's own copy. A 0.14 build keeps it unread.
+    PinnedPostAuthor {
+        channel_id: String,
+        message_id: String,
+        pin: HlcTimestamp,
+        author: String,
+    },
 }
 
 /// A joiner's own signed word that it gave up its ask to join one server, made at `at`

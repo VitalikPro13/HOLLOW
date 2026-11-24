@@ -865,7 +865,7 @@ Every operation carries an Ed25519 signature over its canonical form (`server_id
 | Roles | RoleChanged (owner/admin/moderator/member), RolePermissionsChanged |
 | Labels | LabelCreated, LabelDeleted, LabelUpdated, LabelAssigned, LabelUnassigned (cosmetic vs access labels, §11.1) |
 | Emotes and stickers | EmojiAdded, EmojiRemoved, StickerAdded, StickerRemoved (metadata only; see Custom Emotes below) |
-| Messages | MessagePinned, MessageUnpinned |
+| Messages | MessagePinned, MessageUnpinned, PinnedPostAuthor (sent with a pin, it names who wrote the pinned post, so another member's message under the same id is not shown as the pin) |
 | Storage | StoragePledgeChanged |
 
 ### 10.4 Conflict Resolution

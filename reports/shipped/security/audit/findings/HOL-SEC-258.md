@@ -110,6 +110,19 @@ decision reads pins.
   That growth belongs to HOL-SEC-260 (tombstone churn across checkpoints), whose scope
   names pins.
 
+- Mixed 0.14/0.15: a 0.14 replica still folds over-cap pins and unpins of unpinned ids
+  that 0.15 refuses. Ops are unchanged on the wire and the catch-up digest hashes op ids
+  plus signed content (`crdt/digest.rs` `id_hash`, the kept raw content hash), so the
+  difference is only which pins a device shows: no digest mismatch and no re-fetch loop.
+  A 0.15 checkpoint carries `pinned_by`, and since T5b `pinned_post_author`, inside its
+  signed state string (`ServerCheckpoint.state`, an opaque string in `operations.rs`), which
+  0.14 parses with serde defaults (no `deny_unknown_fields`) and never re-serializes, so
+  0.14 still accepts it; the new field lives only in `ServerState`, `#[serde(default,
+  skip_serializing_if)]`, and the checkpoint format is unchanged. The pin's companion op
+  (`PinnedPostAuthor`, T5b) is unread to 0.14 and kept by `crdt_resync`; unit
+  `a_companion_kept_unread_digests_like_one_folded` shows the two replicas compare equal on
+  the digest. No test covers the over-cap mixed case.
+
 ## Tests
 
 `crdt::server_state::pin_tests`: `pins_per_channel_are_capped_in_the_fold`,

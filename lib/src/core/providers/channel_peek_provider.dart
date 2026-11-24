@@ -184,6 +184,9 @@ class ChannelPeekNotifier extends Notifier<Map<String, ChannelPeek>> {
   final Map<String, int> _panes = {};
   final Map<String, int> _used = {};
   final Map<String, Timer> _retry = {};
+
+  /// A pins command the node answered Busy, asked again after its wait (F5).
+  final Map<String, Timer> _pinsRetry = {};
   int _seq = 0;
   int _clock = 0;
 
@@ -202,7 +205,7 @@ class ChannelPeekNotifier extends Notifier<Map<String, ChannelPeek>> {
       for (final o in _open.values) {
         o.safety.cancel();
       }
-      for (final t in _retry.values) {
+      for (final t in [..._retry.values, ..._pinsRetry.values]) {
         t.cancel();
       }
     });
@@ -486,11 +489,24 @@ class ChannelPeekNotifier extends Notifier<Map<String, ChannelPeek>> {
       bytes += bytesOf(m);
     }
     var updated = peek.copyWith(pinned: pinned, pinnedBytes: bytes);
+    final busy = page.end == network_api.PeekEndFfi.busy;
     if (page.end != network_api.PeekEndFfi.more) {
       open.safety.cancel();
       _openPins.remove(key);
       final missing = {...peek.pinsMissing, ...page.missing}..removeAll(pinned.keys);
-      updated = updated.copyWith(pinsStatus: _pinsStatusOf(page.end), pinsMissing: missing);
+      // Busy: the same page is asked again once the node's wait is over, still loading.
+      updated = updated.copyWith(pinsStatus: busy ? PeekStatus.loading : _pinsStatusOf(page.end), pinsMissing: missing);
+    }
+    if (busy) {
+      final sid = page.serverId, cid = page.channelId, again = open.cursor?.$1 ?? 0;
+      _pinsRetry.remove(key)?.cancel();
+      _pinsRetry[key] = Timer(Duration(milliseconds: page.retryMs), () {
+        _pinsRetry.remove(key);
+        final now = state[key];
+        if (now == null || !_panes.containsKey(key)) return;
+        _put(key, now.copyWith(pinsStatus: PeekStatus.idle));
+        loadPinned(sid, cid, page: again);
+      });
     }
     _put(key, updated);
     _keepPinsTotal(key);
@@ -637,6 +653,7 @@ class ChannelPeekNotifier extends Notifier<Map<String, ChannelPeek>> {
     _used.remove(key);
     _pending.remove(key);
     _openPins.remove(key)?.safety.cancel();
+    _pinsRetry.remove(key)?.cancel();
     if (state.containsKey(key)) {
       state = {...state}..remove(key);
     }

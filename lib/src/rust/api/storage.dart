@@ -367,10 +367,7 @@ Future<List<StoredChannelMessage>> loadChannelMessagesByIds({
   messageIds: messageIds,
 );
 
-/// The pinned posts of a channel this device keeps, newest pin first (at most 64): each
-/// only as its pinner vouches for it (`history_peek::stored_pin_vouched`), so another
-/// member's row under a pinned id is never shown as the pin.
-Future<List<StoredChannelMessage>> loadPinnedMessages({
+Future<PinnedHeld> loadPinnedMessages({
   required String serverId,
   required String channelId,
 }) => RustLib.instance.api.crateApiStorageLoadPinnedMessages(
@@ -863,6 +860,31 @@ class NotificationAvatar {
           pending == other.pending &&
           digest == other.digest &&
           unchanged == other.unchanged;
+}
+
+/// The pinned posts of a channel this device keeps, newest pin first (at most 64), and
+/// the pinned ids it keeps that are not the pin. The node judges each row
+/// (`history_peek::pinned_held`): a row under a pinned id is shown only as the pin
+/// vouches for its signed author, so another member's row is never shown as the pin.
+class PinnedHeld {
+  final List<StoredChannelMessage> rows;
+
+  /// Kept under a pinned id but not the pinned post: the panel says these are not
+  /// available here, never that they are further back.
+  final List<String> notShown;
+
+  const PinnedHeld({required this.rows, required this.notShown});
+
+  @override
+  int get hashCode => rows.hashCode ^ notShown.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PinnedHeld &&
+          runtimeType == other.runtimeType &&
+          rows == other.rows &&
+          notShown == other.notShown;
 }
 
 /// One read pointer a sibling reported, as Dart hands it back to the store.

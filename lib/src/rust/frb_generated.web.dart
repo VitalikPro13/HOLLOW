@@ -662,6 +662,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PersonalSticker dco_decode_personal_sticker(dynamic raw);
 
   @protected
+  PinnedHeld dco_decode_pinned_held(dynamic raw);
+
+  @protected
   ProcessedEmote dco_decode_processed_emote(dynamic raw);
 
   @protected
@@ -1674,6 +1677,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PersonalSticker sse_decode_personal_sticker(SseDeserializer deserializer);
+
+  @protected
+  PinnedHeld sse_decode_pinned_held(SseDeserializer deserializer);
 
   @protected
   ProcessedEmote sse_decode_processed_emote(SseDeserializer deserializer);
@@ -2972,6 +2978,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     PersonalSticker self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_pinned_held(PinnedHeld self, SseSerializer serializer);
 
   @protected
   void sse_encode_processed_emote(

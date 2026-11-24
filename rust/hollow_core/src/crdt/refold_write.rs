@@ -73,9 +73,9 @@ fn op_keys(p: &CrdtPayload) -> Vec<ElementKey> {
         P::ChannelPostingLabelsChanged { channel_id, .. } => vec![field(channel_id, ChannelField::PostLabels)],
         P::ChannelVisibilityChanged { channel_id, .. } => vec![field(channel_id, ChannelField::Visibility)],
         P::ChannelVisibilityLabelsChanged { channel_id, .. } => vec![field(channel_id, ChannelField::VisLabels)],
-        P::MessagePinned { channel_id, message_id } | P::MessageUnpinned { channel_id, message_id } => {
-            vec![K::Pin(channel_id.clone(), message_id.clone())]
-        }
+        P::MessagePinned { channel_id, message_id }
+        | P::MessageUnpinned { channel_id, message_id }
+        | P::PinnedPostAuthor { channel_id, message_id, .. } => vec![K::Pin(channel_id.clone(), message_id.clone())],
         P::ChannelLayoutUpdated { .. } => vec![K::Layout],
         P::LabelAssigned { label_id, peer_id } | P::LabelUnassigned { label_id, peer_id } => vec![K::Assigned(m(peer_id), label_id.clone())],
         P::LabelUpdated { label_id, .. } => vec![K::LabelFields(label_id.clone())],
@@ -671,6 +671,7 @@ fn revert_channel_existence(snap: &mut ServerState, r: &ServerState, c: &str, la
         snap.stamps.channels.remove(c);
         snap.pinned_messages.remove(c);
         snap.pinned_by.remove(c);
+        snap.pinned_post_author.remove(c);
         snap.stamps.pins.remove(c);
         return true;
     };

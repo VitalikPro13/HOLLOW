@@ -1004,7 +1004,7 @@ abstract class RustLibApi extends BaseApi {
 
   Future<IdentityInfo> crateApiIdentityLoadOrCreateIdentity();
 
-  Future<List<StoredChannelMessage>> crateApiStorageLoadPinnedMessages({
+  Future<PinnedHeld> crateApiStorageLoadPinnedMessages({
     required String serverId,
     required String channelId,
   });
@@ -9881,7 +9881,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "load_or_create_identity", argNames: []);
 
   @override
-  Future<List<StoredChannelMessage>> crateApiStorageLoadPinnedMessages({
+  Future<PinnedHeld> crateApiStorageLoadPinnedMessages({
     required String serverId,
     required String channelId,
   }) {
@@ -9899,7 +9899,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_list_stored_channel_message,
+          decodeSuccessData: sse_decode_pinned_held,
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiStorageLoadPinnedMessagesConstMeta,
@@ -20977,6 +20977,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  PinnedHeld dco_decode_pinned_held(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return PinnedHeld(
+      rows: dco_decode_list_stored_channel_message(arr[0]),
+      notShown: dco_decode_list_String(arr[1]),
+    );
+  }
+
+  @protected
   ProcessedEmote dco_decode_processed_emote(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -25884,6 +25896,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  PinnedHeld sse_decode_pinned_held(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_rows = sse_decode_list_stored_channel_message(deserializer);
+    var var_notShown = sse_decode_list_String(deserializer);
+    return PinnedHeld(rows: var_rows, notShown: var_notShown);
+  }
+
+  @protected
   ProcessedEmote sse_decode_processed_emote(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_hash = sse_decode_String(deserializer);
@@ -30551,6 +30571,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_32(self.w, serializer);
     sse_encode_u_32(self.h, serializer);
     sse_encode_String(self.source, serializer);
+  }
+
+  @protected
+  void sse_encode_pinned_held(PinnedHeld self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_list_stored_channel_message(self.rows, serializer);
+    sse_encode_list_String(self.notShown, serializer);
   }
 
   @protected
