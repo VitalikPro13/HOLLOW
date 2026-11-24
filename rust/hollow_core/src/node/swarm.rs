@@ -11487,7 +11487,9 @@ async fn handle_incoming_request_inner(
                     // refused answer leaves the ask in flight for the sweep to move on.
                     let receipt = file_asks::fresh_receipt(requested_file_receipts, &fid);
                     let explicitly_requested = receipt.is_some();
-                    let refill_refused = file_handler::evicted_refill_refused(&store, &fid, receipt);
+                    let refill_refused = file_handler::evicted_refill_refused(
+                        &store, &fid, receipt, file_handler::tap_admitted(&pending_file_streams, &fid),
+                    );
                     drop(store);
                     // The stream this header's bytes ride from its sender to us.
                     let stream_id = file_handler::file_stream_id(&fid, peer_str, device_peer_id);

@@ -214,12 +214,22 @@ pub fn share_keep_and_seed(root_hash: String) -> Result<String, String> {
             return Err("No free file name to keep the share under".to_string());
         }
 
+        // The card rows naming these bytes follow them, else they keep the old path.
+        let same = |p: &str| std::fs::canonicalize(p).ok() == std::fs::canonicalize(&old).ok();
+        let cards: Vec<(String, String)> = store.share_file_rows(&root_hash)?
+            .into_iter()
+            .filter(|(_, p)| same(p))
+            .collect();
+
         // A move, not a copy: the at-rest uid lives in the header, so two copies
         // would share one key row and deleting either would orphan the other.
         crate::node::at_rest::rename(&old, &new_path)?;
 
         let result = new_path.to_string_lossy().to_string();
         store.update_share_disk_path(&root_hash, &result)?;
+        for (fid, from) in &cards {
+            store.move_file_disk_path(fid, from, &result)?;
+        }
         store.set_share_seeding(&root_hash, true)?;
         result
     };
@@ -287,6 +297,66 @@ mod tests {
         assert_eq!(outcome.0.as_deref(), Ok(&b"someone else's attachment"[..]), "the attachment's bytes never change");
         assert_eq!(outcome.1.as_deref(), Ok(&b"the share's bytes"[..]), "the kept file holds the share");
         assert_eq!(outcome.2.as_deref(), Some(root.join("files").as_path()), "kept in files/");
+    }
+
+    /// The card's own row follows the kept file: it never keeps naming the old cache
+    /// path, which would lose its bytes and leave the moved copy to no row.
+    #[test]
+    fn keep_and_seed_moves_the_files_row_with_the_share() {
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        let _s = crate::api::storage::store_test_lock();
+        crate::api::storage::set_test_store(
+            crate::storage::MessageStore::open(":memory:", &"ab".repeat(32)).expect("store"),
+        );
+        at_rest::reset_for_test();
+        at_rest::init(&dir.path().join("messages.db").to_string_lossy(), &"7c".repeat(32)).expect("ring");
+
+        let cached = dir.path().join("vault_cache").join("Clip.mp4");
+        at_rest::write_all(&cached, b"the share's bytes").expect("share file");
+        let root_hash = "ef".repeat(32);
+        let other = dir.path().join("vault_cache").join("Other.mp4");
+        at_rest::write_all(&other, b"another share").expect("other file");
+        {
+            let store = crate::api::storage::get_store();
+            let guard = store.lock().unwrap();
+            let s = guard.as_ref().unwrap();
+            s.upsert_share(
+                &root_hash, "Clip.mp4", "mp4", "video/mp4", 17, 1024, 1, "{}", &[7u8; 32],
+                "hollow://share/x", "complete", false, Some(&cached.to_string_lossy()), None, 0,
+                Some("server"), Some("channel"),
+            ).expect("share row");
+            for (fid, root, path) in [
+                ("card", root_hash.clone(), &cached),
+                ("other", "12".repeat(32), &other),
+                ("elsewhere", root_hash.clone(), &other),
+            ] {
+                s.insert_file_metadata(fid, "Clip.mp4", "mp4", "video/mp4", 17, 1, false, None, None, Some(fid),
+                    "channel", "srv:ch", "them", false, 1, None, None, None).expect("row");
+                s.set_file_share_ref(fid, &crate::node::ShareRef { root_hash: root, key: "cd".repeat(32) }).expect("ref");
+                s.mark_file_complete(fid, &path.to_string_lossy()).expect("complete");
+            }
+        }
+
+        let kept = share_keep_and_seed(root_hash).expect("the share is kept");
+        let rows = {
+            let store = crate::api::storage::get_store();
+            let guard = store.lock().unwrap();
+            let s = guard.as_ref().unwrap();
+            (
+                s.get_file_metadata("card").unwrap().unwrap(),
+                s.get_file_metadata("other").unwrap().unwrap(),
+                s.get_file_metadata("elsewhere").unwrap().unwrap(),
+            )
+        };
+        at_rest::reset_for_test();
+        unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
+
+        assert_eq!(rows.0.disk_path.as_deref(), Some(kept.as_str()), "the card names the kept file");
+        assert!(rows.0.completed_at.is_some());
+        assert_eq!(rows.1.disk_path.as_deref(), Some(&*other.to_string_lossy()), "another share's card is untouched");
+        assert_eq!(rows.2.disk_path.as_deref(), Some(&*other.to_string_lossy()), "a card of the share naming other bytes is untouched");
     }
 
     /// With every collision name taken the keep is refused, never landed on one.

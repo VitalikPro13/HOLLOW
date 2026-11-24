@@ -1396,7 +1396,7 @@ pub fn get_storage_breakdown() -> Result<StorageBreakdown, String> {
     let (asset_blob_bytes, asset_blob_count) = ms.asset_blob_usage()?;
     let server_message_count = ms.count_all_channel_messages()?;
     let (server_media_bytes, kept_media_bytes) = match super::network::get_local_peer_id() {
-        Some(master) => crate::node::media_budget::usage(ms, &master)?,
+        Some(master) => crate::node::media_budget::usage(ms, &crate::identity::data_dir()?, &master)?,
         None => (0, 0),
     };
     let media_limit_mb = crate::node::media_budget::limit_mb(
@@ -1720,22 +1720,16 @@ pub fn clear_all_file_bytes() -> Result<u64, String> {
     Ok(freed)
 }
 
-/// Clear the entire vault cache (`vault_cache/`) — pure cache, no signed headers
-/// live there. Returns bytes freed.
+/// Clear the vault cache's spare reconstructions. Hidden share downloads (rows name
+/// them, DMs included), downloads in flight and temps stay: Clear downloads owns those.
+/// Returns bytes freed.
 #[frb]
 pub fn clear_vault_cache() -> Result<u64, String> {
-    let dir = crate::vault::pipeline::vault_cache_dir();
-    let mut freed = 0u64;
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() && crate::node::at_rest::remove(&entry.path()).is_ok() {
-                    freed += meta.len();
-                }
-            }
-        }
-    }
-    Ok(freed)
+    let root = crate::identity::data_dir()?;
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    crate::node::media_budget::clear_reconstructions(ms, &root)
 }
 
 /// Enforce the emotes and GIFs cap after a download completes. Server media has its

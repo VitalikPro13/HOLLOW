@@ -78161,11 +78161,33 @@ async fn s10_an_evicted_channel_file_comes_back_only_on_a_tap() {
     assert_eq!(seq.first().map(|(s, p)| (s.as_str(), p.as_str())), Some(("requesting", b.master_id.as_str())), "A asked B first: {seq:?}");
     assert!(seq.iter().any(|(s, p)| s == "requesting" && *p == o.master_id), "B's answer must move the ask on: {seq:?}");
 
-    // A tap brings B's bytes back and clears the mark.
+    // A tap brings B's bytes back and clears the mark. Its bytes are slow, and the header
+    // comes again without a receipt (as the decrypt-fail re-ask's answer does): both arms
+    // keep the stream the tap let in.
+    relay.hold_streams(&o.device_id, &b.device_id);
+    drain_events(&mut b);
     b.cmd_tx
         .send(NodeCommand::RequestFileTapped { file_id: x.clone(), peer_id: o.master_id.clone(), chunks: Vec::new() })
         .await
         .unwrap();
+    let answered = wait_event(&mut b, std::time::Duration::from_secs(15), |ev| {
+        matches!(ev, NetworkEvent::FileHeaderReceived { file_id, .. } if *file_id == x)
+    })
+    .await;
+    assert!(answered, "the tap's answer reached B");
+    for (arm, olm) in [("Olm", true), ("MLS", false)] {
+        if olm {
+            olm_envelope_as(&o, &b, s10_header_of(&o, &x, &server_id)).await;
+        } else {
+            mls_envelope_as(&o, &server_id, s10_header_of(&o, &x, &server_id)).await;
+        }
+        let declined = wait_event(&mut b, std::time::Duration::from_secs(5), |ev| {
+            matches!(ev, NetworkEvent::FileFailed { file_id, error } if *file_id == x && error == "auto_download_off")
+        })
+        .await;
+        assert!(!declined, "the {arm} header arm declined the stream a tap let in");
+    }
+    relay.release_streams(&o.device_id, &b.device_id, true);
     expect_file_lands(&mut b, &x, &big).await;
     assert!(b.file_meta(&x).is_some_and(|m| m.evicted_at.is_none()), "bytes that came back are plain again");
     super::file_handler::set_auto_download_conf(169, std::collections::HashMap::new());

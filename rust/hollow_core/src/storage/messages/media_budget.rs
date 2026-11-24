@@ -39,19 +39,22 @@ pub(crate) struct BudgetRow {
     pub disk_path: String,
     pub sender_id: String,
     pub disk_bytes: Option<u64>,
+    /// When it landed (ms), for putting the row back.
+    pub completed_at: i64,
     /// Last view, else when it landed, else when the row was made (ms).
     pub lru_ms: i64,
     /// The share a hidden share download came from.
     pub share_root: Option<String>,
 }
 
-/// One completed file with bytes on disk, for the usage lines.
+/// One completed file, for the usage lines.
 #[derive(Debug, Clone)]
 pub(crate) struct UsageRow {
     pub channel: bool,
     pub is_mine: bool,
     pub sender_id: String,
-    pub bytes: u64,
+    pub disk_path: String,
+    pub disk_bytes: Option<u64>,
 }
 
 impl MessageStore {
@@ -59,7 +62,7 @@ impl MessageStore {
     pub(crate) fn media_budget_rows(&self) -> Result<Vec<BudgetRow>, String> {
         let mut stmt = self.conn.prepare(
             "SELECT file_id, file_ext, disk_path, sender_id, disk_bytes,
-                    COALESCE(viewed_at, completed_at, created_at), share_ref_json
+                    COALESCE(viewed_at, completed_at, created_at), share_ref_json, completed_at
              FROM files
              WHERE context_type = 'channel' AND completed_at IS NOT NULL AND disk_path IS NOT NULL
                AND evicted_at IS NULL AND expired_at IS NULL AND is_mine = 0",
@@ -72,6 +75,7 @@ impl MessageStore {
                 disk_path: r.get(2)?,
                 sender_id: r.get(3)?,
                 disk_bytes: r.get::<_, Option<i64>>(4)?.map(|n| n.max(0) as u64),
+                completed_at: r.get(7)?,
                 lru_ms: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 share_root: share
                     .and_then(|s| serde_json::from_str::<crate::node::ShareRef>(&s).ok())
@@ -82,10 +86,10 @@ impl MessageStore {
         Ok(rows.flatten().collect())
     }
 
-    /// Every completed file with bytes on disk, for the Storage Manager's lines.
+    /// Every completed file that names a path, for the Storage Manager's lines.
     pub(crate) fn media_usage_rows(&self) -> Result<Vec<UsageRow>, String> {
         let mut stmt = self.conn.prepare(
-            "SELECT context_type, is_mine, sender_id, COALESCE(disk_bytes, size_bytes)
+            "SELECT context_type, is_mine, sender_id, disk_path, disk_bytes
              FROM files WHERE completed_at IS NOT NULL AND disk_path IS NOT NULL",
         ).map_err(|e| format!("Failed to prepare usage rows: {e}"))?;
         let rows = stmt.query_map([], |r| {
@@ -93,7 +97,8 @@ impl MessageStore {
                 channel: r.get::<_, String>(0)? == "channel",
                 is_mine: r.get::<_, i32>(1)? != 0,
                 sender_id: r.get(2)?,
-                bytes: r.get::<_, Option<i64>>(3)?.unwrap_or(0).max(0) as u64,
+                disk_path: r.get(3)?,
+                disk_bytes: r.get::<_, Option<i64>>(4)?.map(|n| n.max(0) as u64),
             })
         }).map_err(|e| format!("Failed to query usage rows: {e}"))?;
         Ok(rows.flatten().collect())
@@ -127,6 +132,52 @@ impl MessageStore {
                AND evicted_at IS NULL AND expired_at IS NULL",
             params![file_id, disk_path, now_ms],
         ).map(|n| n == 1).map_err(|e| format!("Failed to mark file evicted: {e}"))
+    }
+
+    /// Undo [`Self::mark_file_evicted`] when the bytes stayed (the unlink failed, or a
+    /// re-download replaced them): only the mark this pass wrote, untouched since.
+    pub(crate) fn unmark_file_evicted(
+        &self, file_id: &str, disk_path: &str, completed_at: i64, evicted_at: i64,
+    ) -> Result<bool, String> {
+        self.conn.execute(
+            "UPDATE files SET evicted_at = NULL, disk_path = ?2, completed_at = ?3
+             WHERE file_id = ?1 AND evicted_at = ?4 AND disk_path IS NULL AND completed_at IS NULL",
+            params![file_id, disk_path, completed_at, evicted_at],
+        ).map(|n| n == 1).map_err(|e| format!("Failed to put back an evicted file: {e}"))
+    }
+
+    /// Every path a files row (complete or not) or a stored share names: never a spare
+    /// reconstruction, whatever its name.
+    pub(crate) fn budget_referenced_paths(&self) -> Result<Vec<String>, String> {
+        let mut stmt = self.conn.prepare(
+            "SELECT disk_path FROM files WHERE disk_path IS NOT NULL
+             UNION SELECT disk_path FROM shares WHERE disk_path IS NOT NULL",
+        ).map_err(|e| format!("Failed to prepare referenced paths: {e}"))?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed to query referenced paths: {e}"))?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// `(file_id, disk_path)` of every row whose bytes came from the share `root_hash`.
+    pub(crate) fn share_file_rows(&self, root_hash: &str) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self.conn.prepare(
+            "SELECT file_id, disk_path, share_ref_json FROM files
+             WHERE disk_path IS NOT NULL AND share_ref_json IS NOT NULL",
+        ).map_err(|e| format!("Failed to prepare share rows: {e}"))?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .map_err(|e| format!("Failed to query share rows: {e}"))?;
+        Ok(rows.flatten()
+            .filter(|(_, _, j)| serde_json::from_str::<crate::node::ShareRef>(j).is_ok_and(|s| s.root_hash == root_hash))
+            .map(|(f, p, _)| (f, p))
+            .collect())
+    }
+
+    /// Point `file_id` at `to` while it still names `from` (Keep & Seed moved the bytes).
+    pub(crate) fn move_file_disk_path(&self, file_id: &str, from: &str, to: &str) -> Result<bool, String> {
+        self.conn.execute(
+            "UPDATE files SET disk_path = ?3 WHERE file_id = ?1 AND disk_path = ?2",
+            params![file_id, from, to],
+        ).map(|n| n == 1).map_err(|e| format!("Failed to move a file's path: {e}"))
     }
 
     /// Whether the budget took this file's bytes and they are not back.

@@ -125,8 +125,14 @@ Gates and tests: `security_write_gates.md` section 90. Traps:
   event loop, the pass runs in `spawn_blocking`. Own posts are judged by identity (`own_ids`: the
   stored roster's devices, removed ones too), never `is_mine` alone (sibling posts land with
   `is_mine = 0`). Count `disk_bytes`, never `size_bytes`. An evicted row refills only through a
-  TAP (`FileReceipt.tapped`); a new pull path that is not a tap must stay non-tapped, and a new
-  header arm must call `evicted_refill_refused`. A harness test shares one files folder across
+  TAP (`FileReceipt.tapped`) or a stream that tap let in (`tap_admitted`); a new pull path that
+  is not a tap must stay non-tapped, and a new header arm must call `evicted_refill_refused`. Only
+  bytes that are there count (`candidates`, shared with the usage line: never a second count). A
+  `vault_cache/` name is a content key only when `is_content_id` (sender-named share downloads
+  are paths). A pass step that fails skips its file and still reports the rest; bytes that stay
+  put the row back. Never flush the view book on a display call's or the at-rest server's thread.
+  Clear vault cache takes only spare reconstructions (no row or share names them, not in use);
+  Keep & Seed moves the card rows with the bytes. A harness test shares one files folder across
   nodes: write a holder's copy back by hand after a pass.
 - `get_missing_file_ids()` checks DISK, not just the DB: files can exist without
   `completed_at`.

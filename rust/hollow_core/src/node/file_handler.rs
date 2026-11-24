@@ -3873,7 +3873,7 @@ pub(crate) async fn handle_envelope_file_header(
     // passed, so a refused push leaves the pull's answer its receipt.
     let receipt = super::file_asks::fresh_receipt(requested_file_receipts, &fid);
     let explicitly_requested = receipt.is_some();
-    let refill_refused = evicted_refill_refused(&store, &fid, receipt);
+    let refill_refused = evicted_refill_refused(&store, &fid, receipt, tap_admitted(pending_file_streams, &fid));
 
     if share_ref.is_none()
         && !explicitly_requested
@@ -3994,13 +3994,21 @@ pub(crate) async fn handle_envelope_file_header(
 
 /// Whether a header may NOT refill `fid`: the media budget took its bytes, and only a tap
 /// brings them back (S10). A push, a sweep's pull or a holder re-sending the header leaves
-/// the card as the budget left it: no stream, and no share for Dart to start.
+/// the card as the budget left it: no stream, and no share for Dart to start. `admitted` =
+/// a stream an ask of ours already let in, which for an evicted row only a tap can have
+/// opened: its decrypt-fail re-request asks again without a receipt.
 pub(crate) fn evicted_refill_refused(
     store: &crate::storage::MessageStore,
     fid: &str,
     receipt: Option<super::file_asks::FileReceipt>,
+    admitted: bool,
 ) -> bool {
-    !receipt.is_some_and(|r| r.tapped) && super::media_budget::refill_needs_tap(store, fid)
+    !admitted && !receipt.is_some_and(|r| r.tapped) && super::media_budget::refill_needs_tap(store, fid)
+}
+
+/// A stream for `fid` that answered an ask of ours (not a push the gate let in).
+pub(crate) fn tap_admitted(pending_file_streams: &HashMap<String, PendingFileStream>, fid: &str) -> bool {
+    pending_file_streams.get(fid).is_some_and(|p| !p.pushed)
 }
 
 /// Size-cap gate for a non-share-backed MLS FileHeader (server-configurable
@@ -4353,6 +4361,63 @@ mod tests {
         assert!(stream, "a tap must bring the bytes back");
         let (_, events) = header(Some(true), Some(share)).await;
         assert!(share_named(&events), "a tapped share header names its share");
+    }
+
+    /// Whether a receipt-less header for an evicted file is declined while a stream for
+    /// it is pending, `pushed` or answering an ask.
+    async fn s10_receiptless_header_declined(pushed: bool) -> bool {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("evicted.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        let (mut state, _owner) = crate::crdt::testkeys::owned_state("srv", "S", 1);
+        let bob = crate::crdt::testkeys::keys(2).1;
+        let op = state.create_op(crate::crdt::operations::CrdtPayload::MemberAdded {
+            peer_id: bob.clone(), display_name: "b".into(), follow: None, ask: None,
+        });
+        state.apply_op(&op).unwrap();
+        let states = HashMap::from([("srv".to_string(), state)]);
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        store.insert_file_metadata(
+            "f1", "a.png", "png", "image/png", 10, 0, true, None, None, Some("m1"),
+            "channel", "srv:srv-general", &bob, false, 1, None, None, None,
+        ).unwrap();
+        let bytes = tmp.path().join("f1.png");
+        std::fs::write(&bytes, b"done").unwrap();
+        store.mark_file_complete("f1", &bytes.to_string_lossy()).unwrap();
+        assert!(store.mark_file_evicted("f1", &bytes.to_string_lossy(), 5).unwrap());
+        drop(store);
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut receipts = super::super::file_asks::FileReceipts::new();
+        let mut pending = HashMap::from([("f1".to_string(), PendingFileStream { pushed, ..pending_header(&bob, 10) })]);
+        handle_envelope_file_header(
+            &states, &mut pending, &mut HashMap::new(), &mut HashMap::new(),
+            &crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[9; 32]), &tx,
+            "srv", bob.clone(),
+            "f1".into(), "a.png".into(), "png".into(), "image/png".into(), 10, 0, true, None, None,
+            Some("m1".into()), Some("srv".into()), Some("srv-general".into()), 1,
+            Some("11".repeat(32)), Some("22".repeat(12)), None, None, None, false, None, None, None, false,
+            &mut receipts, &mut DeclinedFiles::default(), &ws_tx, &HashMap::new(),
+            "us", &path, &pass,
+        ).await;
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        events.iter().any(|e| matches!(e, NetworkEvent::FileFailed { error, .. } if error == "auto_download_off"))
+    }
+
+    /// A tap admitted the stream (its receipt was spent by the first header);
+    /// the decrypt-fail safety re-request asks again WITHOUT a receipt, and its answer
+    /// must still land, as it does for any file. A pushed stream proves no tap.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn s10_a_tapped_refill_keeps_its_admitted_stream() {
+        let _g = super::super::resolver::test_lock();
+        assert!(!s10_receiptless_header_declined(false).await, "the re-request a tapped refill's own stream sent was declined as a push");
+        assert!(s10_receiptless_header_declined(true).await, "a pushed stream refilled an evicted file without a tap");
     }
 
     /// The Olm and push header arms run the same gate before anything else: the

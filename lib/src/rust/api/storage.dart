@@ -432,8 +432,9 @@ Future<BigInt> clearFileBytesForContext({
 Future<BigInt> clearAllFileBytes() =>
     RustLib.instance.api.crateApiStorageClearAllFileBytes();
 
-/// Clear the entire vault cache (`vault_cache/`) — pure cache, no signed headers
-/// live there. Returns bytes freed.
+/// Clear the vault cache's spare reconstructions. Hidden share downloads (rows name
+/// them, DMs included), downloads in flight and temps stay: Clear downloads owns those.
+/// Returns bytes freed.
 Future<BigInt> clearVaultCache() =>
     RustLib.instance.api.crateApiStorageClearVaultCache();
 

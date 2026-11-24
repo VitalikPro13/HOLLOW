@@ -197,7 +197,9 @@ fn s10_key_for_matches_canonical_and_stored() {
     std::fs::write(&p, b"x").unwrap();
     assert_eq!(key_for(&raw, &p), MediaKey::File("abc-123".into()));
     assert_eq!(key_for(&canon(&raw), &canon(&p)), MediaKey::File("abc-123".into()));
-    assert_eq!(key_for(&raw, &raw.join("vault_cache").join("c0ffee.mp4")), MediaKey::Content("c0ffee".into()));
+    let cid = "c0ffee11".repeat(8);
+    assert_eq!(key_for(&raw, &raw.join("vault_cache").join(format!("{cid}.mp4"))), MediaKey::Content(cid));
+    assert!(matches!(key_for(&raw, &raw.join("vault_cache").join("Movie.mp4")), MediaKey::Path(_)), "a sender's name is not a content id");
     assert!(matches!(key_for(&raw, &raw.join("files").join("abc-123.jpg.0011223344556677.hfe.tmp")), MediaKey::Path(_)));
     assert!(matches!(key_for(&raw, &raw.join("files").join("x.thumb.webp")), MediaKey::Path(_)));
 }
@@ -256,7 +258,7 @@ fn s10_budget_counts_only_server_media_on_disk() {
     }
     let on_disk: u64 = kept.iter().map(|p| std::fs::metadata(p).unwrap().len()).sum();
     assert!(on_disk > 4 * 2048 * KB, "counted as stored, at-rest framing included");
-    assert_eq!(usage(&s, ME).unwrap(), (700 * KB, on_disk));
+    assert_eq!(usage(&s, &f.root, ME).unwrap(), (700 * KB, on_disk));
 }
 
 #[test]
@@ -443,21 +445,6 @@ fn s10_view_flush_one_transaction_never_backwards() {
 }
 
 #[test]
-fn s10_a_full_stamp_book_flushes_instead_of_dropping() {
-    let _g = guard();
-    let f = fx();
-    let s = f.store();
-    let p = f.file(&s, "first", CHAN, "them", false, KB);
-    attach(&f.root, &f.db, PASS);
-    note_view_in(&f.root, &p, 777);
-    for i in 0..STAMP_CAP {
-        note_view_in(&f.root, &f.root.join("files").join(format!("fake{i}.jpg")), 1);
-    }
-    assert_eq!(marks(&s, "first").0, Some(777), "the cap wrote the book, it did not drop it");
-    forget_all();
-}
-
-#[test]
 fn s10_in_use_matches_a_row_path_in_either_form() {
     let _g = guard();
     let f = fx();
@@ -523,10 +510,14 @@ fn s10_trims_spare_temps_and_drop_key_rows() {
     let s = f.store();
     s.save_setting(SETTING, "1").unwrap();
     let vc = f.root.join("vault_cache");
-    let cache = vc.join("c0ffee11.mp4");
+    let cid = "c0ffee11".repeat(8);
+    let cache = vc.join(format!("{cid}.mp4"));
     at_rest::write_all(&cache, &vec![1u8; (2048 * KB) as usize]).unwrap();
     let cache_uid = at_rest::uid_of(&cache).unwrap();
-    let temp = vc.join("c0ffee11.mp4.0011223344556677.hfe.tmp");
+    // Named by a sender, not by content: never a reconstruction's to trim.
+    let named = vc.join("c0ffee11.mp4");
+    at_rest::write_all(&named, &vec![1u8; (2048 * KB) as usize]).unwrap();
+    let temp = vc.join(format!("{cid}.mp4.0011223344556677.hfe.tmp"));
     std::fs::write(&temp, vec![0u8; 4096]).unwrap();
     let partial = vc.join("Movie.mp4.partial");
     std::fs::write(&partial, vec![0u8; 4096]).unwrap();
@@ -539,7 +530,9 @@ fn s10_trims_spare_temps_and_drop_key_rows() {
     std::fs::write(&note, b"x").unwrap();
     std::fs::File::options().write(true).open(&note).unwrap().set_modified(old).unwrap();
     std::fs::File::options().write(true).open(&cache).unwrap().set_modified(old).unwrap();
+    std::fs::File::options().write(true).open(&named).unwrap().set_modified(old).unwrap();
     run_pass(&f.ctx(later())).unwrap();
+    assert!(named.exists(), "a name that is not a content id is not a reconstruction");
     assert!(!cache.exists() && !at_rest::key_row_exists_for_test(&cache_uid), "an unreferenced reconstruction goes with its key");
     assert!(temp.exists() && partial.exists(), "temps and partials are never touched");
     assert!(!wav.exists() && !at_rest::key_row_exists_for_test(&wav_uid));
@@ -683,4 +676,308 @@ fn s10_the_budget_is_the_only_media_evictor() {
         }
     }
     assert!(hits.is_empty(), "something besides the media budget evicts or reads the old caps: {hits:?}");
+}
+
+// ── review fixes ──────────────────────────────────────────────────────────────
+
+#[test]
+fn s10_a_file_gone_from_disk_is_not_counted() {
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    s.save_setting(SETTING, "3").unwrap();
+    let kept = f.file(&s, "kept", CHAN, "them", false, 2048 * KB);
+    let gone = f.file(&s, "gone", CHAN, "them", false, 2048 * KB);
+    at_rest::remove(&gone).unwrap();
+    s.set_file_budget_marks_for_test("kept", Some(1_000), None, Some((2048 * KB) as i64));
+    s.set_file_budget_marks_for_test("gone", Some(2_000), None, Some((2048 * KB) as i64));
+    let out = run_pass(&f.ctx(later())).unwrap();
+    assert!(out.evicted.is_empty(), "2 MB on disk under a 3 MB limit, yet the pass took {:?}", out.evicted);
+    assert!(kept.exists());
+}
+
+#[test]
+fn s10_a_failed_step_still_reports_what_the_pass_evicted() {
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    s.save_setting(SETTING, "1").unwrap();
+    let a = f.file(&s, "first", CHAN, "them", false, 2048 * KB);
+    let _b = f.file(&s, "second", CHAN, "them", false, 2048 * KB);
+    s.set_file_budget_marks_for_test("first", Some(1_000), None, Some((2048 * KB) as i64));
+    s.set_file_budget_marks_for_test("second", Some(2_000), None, Some((2048 * KB) as i64));
+    {
+        let conn = rusqlite::Connection::open(&f.db).unwrap();
+        conn.execute_batch(&format!("PRAGMA key = \"x'{PASS}'\";")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER busy BEFORE UPDATE OF evicted_at ON files WHEN NEW.file_id = 'second'
+             BEGIN SELECT RAISE(ABORT, 'database is busy'); END;",
+        ).unwrap();
+    }
+    let out = run_pass(&f.ctx(later()));
+    assert!(!a.exists(), "the first file's bytes went");
+    assert!(s.file_evicted("first"));
+    let out = out.expect("a pass that already removed files must still report them (MediaEvicted, share roots)");
+    assert_eq!(out.evicted, vec!["first".to_string()]);
+}
+
+#[test]
+fn s10_a_view_of_a_hidden_share_download_reaches_its_row() {
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    s.insert_file_metadata("shared", "Movie.mp4", "mp4", "video/mp4", KB, 1, false, None, None,
+        Some("m-shared"), CHAN.0, CHAN.1, "them", false, 1_000, None, None, None).unwrap();
+    s.set_file_share_ref("shared", &crate::node::ShareRef { root_hash: "ab".repeat(32), key: "cd".repeat(32) }).unwrap();
+    let p = f.root.join("vault_cache").join("Movie.mp4");
+    at_rest::write_all(&p, &vec![1u8; KB as usize]).unwrap();
+    s.mark_file_complete("shared", &p.to_string_lossy()).unwrap();
+    attach(&f.root, &f.db, PASS);
+    note_view_in(&f.root, &p, 5_000);
+    flush_views(&f.root).unwrap();
+    let seen = marks(&s, "shared").0;
+    forget_all();
+    assert_eq!(seen, Some(5_000), "playing a hidden share download never stamped its row");
+}
+
+#[test]
+fn s10_the_usage_line_counts_only_what_the_budget_counts() {
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    let elsewhere = crate::test_tmp::tempdir().unwrap();
+    s.insert_file_metadata("saved", "Doc.pdf", "pdf", "application/pdf", 4096, 1, false, None, None,
+        Some("m-saved"), CHAN.0, CHAN.1, "them", false, 1_000, None, None, None).unwrap();
+    let out_path = elsewhere.path().join("Doc.pdf");
+    std::fs::write(&out_path, vec![0u8; 4096]).unwrap();
+    s.mark_file_complete("saved", &out_path.to_string_lossy()).unwrap();
+    let (server, _) = usage(&s, &f.root, ME).unwrap();
+    assert_eq!(server, 0, "a file kept outside the data root is never the budget's, yet the usage line counts it");
+    // A spare reconstruction counts as the pass counts it; a DM file gone from disk does not.
+    let spare = f.root.join("vault_cache").join(format!("{}.mp4", "e1".repeat(32)));
+    at_rest::write_all(&spare, &[1u8; 1000]).unwrap();
+    let spare_len = std::fs::metadata(&spare).unwrap().len();
+    let here = f.file(&s, "dm-here", ("dm", "them"), "them", false, KB);
+    let gone = f.file(&s, "dm-gone", ("dm", "them"), "them", false, KB);
+    at_rest::remove(&gone).unwrap();
+    assert_eq!(usage(&s, &f.root, ME).unwrap(), (spare_len, std::fs::metadata(&here).unwrap().len()));
+}
+
+#[test]
+fn s10_bytes_replaced_since_judged_keep_their_row() {
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    let p = f.file(&s, "again", CHAN, "them", false, KB);
+    let judged = at_rest::uid_of(&p).unwrap();
+    // A re-download landed between the judging and the removal.
+    at_rest::write_all(&p, &[9u8; 2000]).unwrap();
+    let t = Taken {
+        file_id: "again".into(), path: p.clone(), stored: p.to_string_lossy().to_string(),
+        share_root: None, uid: judged, completed_at: 1_000, bytes: KB,
+    };
+    let mut out = PassOutcome::default();
+    assert!(evict_row(&s, t, later(), &mut out).is_err());
+    assert!(out.evicted.is_empty() && p.exists());
+    assert!(!s.file_evicted("again"), "a row whose bytes stay is never marked evicted");
+    assert_eq!(s.get_file_metadata("again").unwrap().unwrap().disk_path.as_deref(), Some(&*p.to_string_lossy()));
+}
+
+#[test]
+fn s10_a_flush_waits_for_the_one_in_flight() {
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    let a = f.file(&s, "a", CHAN, "them", false, KB);
+    let b = f.file(&s, "b", CHAN, "them", false, KB);
+    forget_all();
+    attach(&f.root, &f.db, PASS);
+    note_view_in(&f.root, &a, 100);
+    let job = take_for_flush(&mut book(), &f.root).expect("a flush to take");
+    note_view_in(&f.root, &b, 200);
+    let first = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        job.run()
+    });
+    flush_views(&f.root).unwrap();
+    let second = marks(&s, "b").0;
+    first.join().unwrap().unwrap();
+    let first_seen = marks(&s, "a").0;
+    forget_all();
+    assert_eq!(second, Some(200), "a flush behind one in flight wrote nothing");
+    assert_eq!(first_seen, Some(100));
+}
+
+/// The same root spelled another way: a symlink, or on Windows the form without `\\?\`.
+fn other_spelling(root: &Path) -> (PathBuf, Option<crate::test_tmp::TestDir>) {
+    #[cfg(unix)]
+    {
+        let d = crate::test_tmp::tempdir().unwrap();
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(root, &link).unwrap();
+        (link, Some(d))
+    }
+    #[cfg(not(unix))]
+    {
+        (PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\").to_string()), None)
+    }
+}
+
+#[test]
+fn s10_a_wipe_named_another_way_still_stops_the_book() {
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    s.save_setting(SETTING, "1").unwrap();
+    let p = f.file(&s, "w", CHAN, "them", false, 2048 * KB);
+    let (other, _keep) = other_spelling(&f.root);
+    assert_ne!(other, f.root);
+    attach(&f.root, &f.db, PASS);
+    note_view_in(&f.root, &p, 5);
+    crate::api::wipe::mark_destroyed_for_test(&other);
+    flush_views(&f.root).unwrap();
+    let seen = marks(&s, "w").0;
+    let out = run_pass(&f.ctx(later())).unwrap();
+    forget_all();
+    assert_eq!(seen, None, "a view was written into a root the wipe destroyed");
+    assert!(out.evicted.is_empty() && p.exists(), "a pass ran in a root the wipe destroyed");
+}
+
+#[test]
+fn s10_a_full_stamp_book_flushes_off_the_caller() {
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    let p = f.file(&s, "first", CHAN, "them", false, KB);
+    forget_all();
+    attach(&f.root, &f.db, PASS);
+    note_view_in(&f.root, &p, 777);
+    for i in 0..STAMP_CAP - 2 {
+        note_view_in(&f.root, &f.root.join("files").join(format!("fake{i}.jpg")), 1);
+    }
+    // A writer holds the database: a flush on the caller would wait out the busy timeout.
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    conn.execute_batch(&format!("PRAGMA key = \"x'{PASS}'\"; BEGIN EXCLUSIVE;")).unwrap();
+    let t = Instant::now();
+    note_view_in(&f.root, &f.root.join("files").join("last.jpg"), 1);
+    let took = t.elapsed();
+    conn.execute_batch("COMMIT;").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while marks(&s, "first").0.is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let seen = marks(&s, "first").0;
+    forget_all();
+    assert!(took < Duration::from_secs(1), "the view that filled the book waited {took:?} for its flush");
+    assert_eq!(seen, Some(777), "the cap wrote the book, it did not drop it");
+}
+
+#[test]
+fn s10_a_stamp_book_with_no_store_stays_bounded() {
+    let _g = guard();
+    let f = fx();
+    forget_all();
+    for i in 0..2 * STAMP_CAP {
+        note_view_in(&f.root, &f.root.join("files").join(format!("v{i}.jpg")), i as i64);
+    }
+    let views = pending_views(&f.root);
+    forget_all();
+    assert!(views.len() <= STAMP_CAP, "{} views held with no store to write them", views.len());
+    let oldest_kept = views.values().copied().min().unwrap_or(0);
+    assert_eq!(oldest_kept, (2 * STAMP_CAP - views.len()) as i64, "only the newest views stay");
+}
+
+#[test]
+fn s10_a_share_that_cannot_go_keeps_its_file() {
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    s.save_setting(SETTING, "1").unwrap();
+    let root_hash = "ab".repeat(32);
+    s.insert_file_metadata("shared", "Big Movie.mp4", "mp4", "video/mp4", 2048 * KB, 1, false, None, None,
+        Some("m-shared"), CHAN.0, CHAN.1, "them", false, 1_000, None, None, None).unwrap();
+    s.set_file_share_ref("shared", &crate::node::ShareRef { root_hash: root_hash.clone(), key: "cd".repeat(32) }).unwrap();
+    s.upsert_share(&root_hash, "Big Movie", "mp4", "video/mp4", 2048 * KB, 1024, 2, "{}", &[0u8; 32], "", "complete", false, None, None, 1_000, None, None)
+        .expect("share row");
+    let p = f.root.join("vault_cache").join("Big Movie.mp4");
+    at_rest::write_all(&p, &vec![1u8; (2048 * KB) as usize]).unwrap();
+    s.mark_file_complete("shared", &p.to_string_lossy()).unwrap();
+    s.conn_for_test().execute_batch(
+        "CREATE TRIGGER stuck BEFORE DELETE ON shares BEGIN SELECT RAISE(ABORT, 'database is busy'); END;",
+    ).unwrap();
+    let out = run_pass(&f.ctx(later())).expect("one stuck step never fails the pass");
+    assert!(out.evicted.is_empty() && out.share_roots.is_empty(), "{out:?}");
+    assert!(p.exists(), "the bytes stay");
+    assert!(!s.file_evicted("shared"), "a row whose bytes stay is never marked evicted");
+    let row = s.get_file_metadata("shared").unwrap().unwrap();
+    assert_eq!(row.disk_path.as_deref(), Some(&*p.to_string_lossy()));
+    assert!(row.completed_at.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn s10_bytes_that_cannot_go_put_their_row_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    s.save_setting(SETTING, "1").unwrap();
+    let p = f.file(&s, "stuck", CHAN, "them", false, 2048 * KB);
+    let files = f.root.join("files");
+    std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = run_pass(&f.ctx(later()));
+    std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = out.expect("an unlink that fails never fails the pass");
+    assert!(out.evicted.is_empty(), "{out:?}");
+    assert!(p.exists());
+    assert!(!s.file_evicted("stuck"), "a row whose bytes stay is never marked evicted");
+    let row = s.get_file_metadata("stuck").unwrap().unwrap();
+    assert_eq!(row.disk_path.as_deref(), Some(&*p.to_string_lossy()));
+    assert!(row.completed_at.is_some());
+}
+
+#[test]
+fn s10_clearing_the_vault_cache_takes_only_reconstructions() {
+    let _g = guard();
+    let f = fx();
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", &f.root) };
+    let _s = crate::api::storage::store_test_lock();
+    crate::api::storage::set_test_store(f.store());
+    let s = f.store();
+    let vc = f.root.join("vault_cache");
+    let cid = "c0".repeat(32);
+    let recon = vc.join(format!("{cid}.mp4"));
+    at_rest::write_all(&recon, &[1u8; 4096]).unwrap();
+    let partial = vc.join("Movie.mp4.partial");
+    std::fs::write(&partial, [0u8; 64]).unwrap();
+    let temp = vc.join(format!("{cid}.mp4.0011223344556677.hfe.tmp"));
+    std::fs::write(&temp, [0u8; 64]).unwrap();
+    let mut dm = Vec::new();
+    for (fid, name) in [("dm-share", "Holiday.mp4".to_string()), ("dm-id", format!("{}.mp4", "d0".repeat(32)))] {
+        s.insert_file_metadata(fid, &name, "mp4", "video/mp4", 4096, 1, false, None, None, Some(fid),
+            "dm", "them", "them", false, 1_000, None, None, None).unwrap();
+        let p = vc.join(&name);
+        at_rest::write_all(&p, &[2u8; 4096]).unwrap();
+        s.mark_file_complete(fid, &p.to_string_lossy()).unwrap();
+        dm.push(p);
+    }
+    // A reconstruction a player holds, and a share download named like one.
+    let held = vc.join(format!("{}.mp4", "a1".repeat(32)));
+    at_rest::write_all(&held, &[3u8; 4096]).unwrap();
+    hold_in(&f.root, &held, true, now_ms());
+    let shared = vc.join(format!("{}.mp4", "b1".repeat(32)));
+    at_rest::write_all(&shared, &[4u8; 4096]).unwrap();
+    s.upsert_share(&"cc".repeat(32), "x", "mp4", "video/mp4", 4096, 1024, 4, "{}", &[0u8; 32], "", "complete", false,
+        Some(&shared.to_string_lossy()), None, 1_000, None, None).unwrap();
+    let freed = crate::api::storage::clear_vault_cache();
+    forget_all();
+    unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
+    assert!(freed.unwrap() >= 4096);
+    assert!(!recon.exists(), "a reconstruction no row names goes");
+    assert!(partial.exists() && temp.exists(), "a download in flight and a temp stay");
+    assert!(held.exists(), "a file in use stays");
+    assert!(shared.exists(), "a file a stored share names stays");
+    for p in &dm {
+        assert!(p.exists(), "{p:?}: a file a DM row names stays");
+    }
 }

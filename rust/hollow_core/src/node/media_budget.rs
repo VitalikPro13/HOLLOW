@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::storage::{BudgetRow, MessageStore};
+use crate::vault::content_store::is_content_id;
 
 /// `app_settings` key: a positive MB count, or "none" for no limit. Absent = the default.
 pub(crate) const SETTING: &str = "media_budget_mb";
@@ -91,7 +92,8 @@ fn migrate_old_caps(store: &MessageStore) -> Result<(), String> {
 pub(crate) enum MediaKey {
     /// `files/{file_id}.{ext}`
     File(String),
-    /// `vault_cache/{content_id}.{ext}`
+    /// `vault_cache/{content_id}.{ext}`, a real content id (a sender names a hidden share
+    /// download, which is a `Path`)
     Content(String),
     /// Anything else, canonical.
     Path(PathBuf),
@@ -129,7 +131,7 @@ pub(crate) fn key_for(root: &Path, path: &Path) -> MediaKey {
         if parent == root.join("files") {
             return MediaKey::File(stem.to_string());
         }
-        if parent == root.join("vault_cache") {
+        if parent == root.join("vault_cache") && is_content_id(stem) {
             return MediaKey::Content(stem.to_string());
         }
     }
@@ -180,16 +182,60 @@ pub(crate) fn note_view(path: &Path) {
 pub(crate) fn note_view_in(root: &Path, path: &Path, at_ms: i64) {
     let root = canon(root);
     let key = key_for(&root, path);
-    let full = {
+    let job = {
         let mut b = book();
         let views = b.views.entry(root.clone()).or_default();
         let e = views.entry(key).or_insert(at_ms);
         *e = (*e).max(at_ms);
-        views.len() >= STAMP_CAP
+        if views.len() < STAMP_CAP {
+            return;
+        }
+        // A gallery scroll past the cap must not age what it just showed: write the book
+        // out. With no store to write to (or a flush already writing), keep the newest.
+        match take_for_flush(&mut b, &root) {
+            Some(job) => job,
+            None => {
+                if let Some(views) = b.views.get_mut(&root) {
+                    keep_newest(views, STAMP_CAP * 3 / 4);
+                }
+                return;
+            }
+        }
     };
-    if full {
-        // A gallery scroll past the cap must not age what it just showed.
-        let _ = flush_views(&root);
+    // Display calls and the at-rest server's responses run here: never on their thread.
+    off_thread(move || {
+        let _ = job.run();
+    });
+}
+
+fn keep_newest(views: &mut HashMap<MediaKey, i64>, keep: usize) {
+    if views.len() <= keep {
+        return;
+    }
+    let mut ats: Vec<i64> = views.values().copied().collect();
+    ats.sort_unstable_by(|a, b| b.cmp(a));
+    let floor = ats[keep - 1];
+    let mut room = ats[..keep].iter().filter(|a| **a == floor).count();
+    views.retain(|_, at| {
+        if *at > floor {
+            return true;
+        }
+        if *at == floor && room > 0 {
+            room -= 1;
+            return true;
+        }
+        false
+    });
+}
+
+fn off_thread(job: impl FnOnce() + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) => {
+            h.spawn_blocking(job);
+        }
+        Err(_) => {
+            let _ = std::thread::Builder::new().name("media-views".into()).spawn(job);
+        }
     }
 }
 
@@ -274,30 +320,67 @@ pub(crate) fn forget_all() {
 /// Whether `root` may still be read or written: not destroyed by this process, and its
 /// database exists (a lease on a missing one would create it).
 fn alive(root: &Path, db_path: &str) -> bool {
-    !crate::api::wipe::destroyed_in_this_process(root) && Path::new(db_path).exists()
+    // The wipe records the root as it was spelled; ours is canonical (`\\?\`, /private).
+    let root = canon(root);
+    !crate::api::wipe::destroyed_roots().iter().any(|r| canon(r) == root) && Path::new(db_path).exists()
 }
 
-/// Write `root`'s pending views to its database. Single flight per root.
+/// One root's views on their way to its database. Dropping it ends the flight, so a
+/// job that never ran still frees the root for the next flush.
+struct FlushJob {
+    root: PathBuf,
+    db: String,
+    pass: String,
+    views: HashMap<MediaKey, i64>,
+}
+
+impl FlushJob {
+    fn run(mut self) -> Result<(), String> {
+        let views = std::mem::take(&mut self.views);
+        if views.is_empty() || !alive(&self.root, &self.db) {
+            return Ok(());
+        }
+        let store = MessageStore::lease(&self.db, &self.pass)?;
+        write_views(&store, &self.root, views)
+    }
+}
+
+impl Drop for FlushJob {
+    fn drop(&mut self) {
+        book().flushing.remove(&self.root);
+    }
+}
+
+/// Take `root`'s views for one flush. `None` = no store attached, or one is in flight.
+fn take_for_flush(b: &mut Book, root: &Path) -> Option<FlushJob> {
+    let (db, pass) = b.stores.get(root).cloned()?;
+    if !b.flushing.insert(root.to_path_buf()) {
+        return None;
+    }
+    let views = b.views.remove(root).unwrap_or_default();
+    Some(FlushJob { root: root.to_path_buf(), db, pass, views })
+}
+
+/// Write `root`'s pending views to its database, after any flush already writing (a
+/// pass must judge with every view written). Blocking: never on the event loop.
 pub(crate) fn flush_views(root: &Path) -> Result<(), String> {
     let root = canon(root);
-    let (db, pass, views) = {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let job = loop {
         let mut b = book();
-        let Some((db, pass)) = b.stores.get(&root).cloned() else { return Ok(()) };
-        if !b.flushing.insert(root.clone()) {
+        if !b.stores.contains_key(&root) {
             return Ok(());
         }
-        let views = b.views.remove(&root).unwrap_or_default();
-        (db, pass, views)
+        if let Some(job) = take_for_flush(&mut b, &root) {
+            break job;
+        }
+        drop(b);
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
-    let result = (|| {
-        if views.is_empty() || !alive(&root, &db) {
-            return Ok(());
-        }
-        let store = MessageStore::lease(&db, &pass)?;
-        write_views(&store, &root, views)
-    })();
-    book().flushing.remove(&root);
-    result
+    job.run()
 }
 
 fn write_views(store: &MessageStore, root: &Path, views: HashMap<MediaKey, i64>) -> Result<(), String> {
@@ -356,7 +439,7 @@ fn counted(row: &BudgetRow, own: &HashSet<String>) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Item {
     /// A counted files row; `share_root` = a hidden share download's share.
-    Row { file_id: String, path: PathBuf, stored: String, share_root: Option<String> },
+    Row { file_id: String, path: PathBuf, stored: String, share_root: Option<String>, uid: [u8; 16], completed_at: i64 },
     /// A vault reconstruction no row points at.
     Cache { path: PathBuf },
 }
@@ -530,7 +613,69 @@ fn remove_judged(p: &Path) -> Result<bool, String> {
     }
 }
 
-/// One pass: flush views, then remove what the plan takes. Runs off the event loop.
+/// Everything the budget counts under `root` (canonical): counted rows whose sealed bytes
+/// are there, and vault reconstructions no row or share names. The pass and the usage
+/// line both count exactly this.
+fn candidates(store: &MessageStore, root: &Path, own: &HashSet<String>) -> Result<Vec<Candidate>, String> {
+    let mut cands = Vec::new();
+    for row in store.media_budget_rows()? {
+        if !counted(&row, own) {
+            continue;
+        }
+        let Some(path) = removable_path(root, &row) else { continue };
+        // Bytes not there free nothing (moved, or gone outside the app); a file with no
+        // at-rest key is one the pass could not remove by key either.
+        let Some(uid) = super::at_rest::uid_of(&path) else { continue };
+        let bytes = match row.disk_bytes {
+            Some(n) => n,
+            None => {
+                let Ok(m) = std::fs::metadata(&path) else { continue };
+                let _ = store.set_file_disk_bytes(&row.file_id, m.len());
+                m.len()
+            }
+        };
+        cands.push(Candidate {
+            key: key_for(root, &path),
+            lru_ms: row.lru_ms,
+            bytes,
+            item: Item::Row {
+                file_id: row.file_id,
+                path,
+                stored: row.disk_path,
+                share_root: row.share_root,
+                uid,
+                completed_at: row.completed_at,
+            },
+        });
+    }
+    cands.extend(spare_reconstructions(store, root)?);
+    Ok(cands)
+}
+
+/// `vault_cache/{content_id}.{ext}` files no row or share names: never a temp, a partial
+/// or a name a sender chose.
+fn spare_reconstructions(store: &MessageStore, root: &Path) -> Result<Vec<Candidate>, String> {
+    let referenced: HashSet<PathBuf> = store.budget_referenced_paths()?.iter().map(|p| canon(Path::new(p))).collect();
+    let views = store.content_views()?;
+    let mut out = Vec::new();
+    let Ok(dir) = std::fs::read_dir(root.join("vault_cache")) else { return Ok(out) };
+    for e in dir.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some((cid, _)) = plain_name(&name).filter(|(cid, _)| is_content_id(cid)) else { continue };
+        let p = canon(&e.path());
+        let Ok(meta) = e.metadata() else { continue };
+        if !meta.is_file() || referenced.contains(&p) {
+            continue;
+        }
+        let lru = mtime_ms(&p).unwrap_or(0).max(views.get(cid).copied().unwrap_or(0));
+        out.push(Candidate { key: MediaKey::Content(cid.to_string()), lru_ms: lru, bytes: meta.len(), item: Item::Cache { path: p } });
+    }
+    Ok(out)
+}
+
+/// One pass: flush views, then remove what the plan takes. Runs off the event loop. A
+/// step that fails skips its file and the pass goes on: what it already removed is always
+/// reported.
 pub(crate) fn run_pass(ctx: &PassCtx) -> Result<PassOutcome, String> {
     let mut out = PassOutcome::default();
     if !alive(&ctx.root, &ctx.db_path) {
@@ -547,88 +692,96 @@ pub(crate) fn run_pass(ctx: &PassCtx) -> Result<PassOutcome, String> {
         heal(&store, &root)?;
     }
     let limit = limit_mb(store.load_setting(SETTING)?.as_deref());
-
-    let own = own_ids(&store, &ctx.master);
-    let mut cands = Vec::new();
-    for row in store.media_budget_rows()? {
-        if !counted(&row, &own) {
-            continue;
-        }
-        let Some(path) = removable_path(&root, &row) else { continue };
-        let bytes = match row.disk_bytes {
-            Some(n) => n,
-            None => match std::fs::metadata(&path) {
-                Ok(m) => {
-                    let _ = store.set_file_disk_bytes(&row.file_id, m.len());
-                    m.len()
-                }
-                // Gone already: `reset_stale_file_paths` heals the row, without our caption.
-                Err(_) => continue,
-            },
-        };
-        cands.push(Candidate {
-            key: key_for(&root, &path),
-            lru_ms: row.lru_ms,
-            bytes,
-            item: Item::Row { file_id: row.file_id, path, stored: row.disk_path, share_root: row.share_root },
-        });
-    }
-    // Vault reconstructions no row points at.
-    let referenced: HashSet<PathBuf> = store.all_on_disk_paths()?.iter().map(|p| canon(Path::new(p))).collect();
-    let views = store.content_views()?;
-    if let Ok(dir) = std::fs::read_dir(root.join("vault_cache")) {
-        for e in dir.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            let Some((cid, _)) = plain_name(&name) else { continue };
-            let p = canon(&e.path());
-            let Ok(meta) = e.metadata() else { continue };
-            if !meta.is_file() || referenced.contains(&p) {
-                continue;
-            }
-            let lru = mtime_ms(&p).unwrap_or(0).max(views.get(cid).copied().unwrap_or(0));
-            cands.push(Candidate { key: MediaKey::Content(cid.to_string()), lru_ms: lru, bytes: meta.len(), item: Item::Cache { path: p } });
-        }
-    }
+    let cands = candidates(&store, &root, &own_ids(&store, &ctx.master))?;
 
     let mut busy = ctx.busy.clone();
     busy.extend(in_use(&root, ctx.now_ms));
     let plan = plan(limit.map(|mb| mb.saturating_mul(MB)), cands, &busy, ctx.now_ms, ctx.draining);
     out.more = plan.more;
     let counted = plan.used;
+    let mut failed = 0usize;
     for c in plan.take {
         if !alive(&ctx.root, &ctx.db_path) {
             out.more = false;
             return Ok(out);
         }
-        match c.item {
-            Item::Row { file_id, path, stored, share_root } => {
-                // Judge the bytes first: a re-download landing later carries another key.
-                let Some(uid) = super::at_rest::uid_of(&path) else { continue };
-                if !store.mark_file_evicted(&file_id, &stored, ctx.now_ms)? {
-                    continue;
-                }
-                if let Some(share) = &share_root {
-                    store.delete_share(share)?;
-                    out.share_roots.push(share.clone());
-                }
-                if super::at_rest::remove_if_uid(&path, &uid)? {
+        let done = match c.item {
+            Item::Row { file_id, path, stored, share_root, uid, completed_at } => {
+                let row = Taken { file_id, path, stored, share_root, uid, completed_at, bytes: c.bytes };
+                evict_row(&store, row, ctx.now_ms, &mut out)
+            }
+            Item::Cache { path } => remove_judged(&path).map(|gone| {
+                if gone {
                     out.freed += c.bytes;
                 }
-                out.evicted.push(file_id);
-            }
-            Item::Cache { path } => {
-                if remove_judged(&path)? {
-                    out.freed += c.bytes;
-                }
-            }
+            }),
+        };
+        if done.is_err() {
+            failed += 1;
         }
     }
     drop(store);
     trim_audio(&root, ctx.now_ms, &busy);
-    if out.freed > 0 || !out.evicted.is_empty() {
-        hollow_log!("[HOLLOW-STORAGE] media budget: {} files, {} of {counted} bytes freed", out.evicted.len(), out.freed);
+    if out.freed > 0 || !out.evicted.is_empty() || failed > 0 {
+        hollow_log!("[HOLLOW-STORAGE] media budget: {} files, {} of {counted} bytes freed, {failed} skipped", out.evicted.len(), out.freed);
     }
     Ok(out)
+}
+
+/// A counted row the plan took.
+struct Taken {
+    file_id: String,
+    path: PathBuf,
+    stored: String,
+    share_root: Option<String>,
+    uid: [u8; 16],
+    completed_at: i64,
+    bytes: u64,
+}
+
+/// Mark the row, drop its share, remove its bytes. A row is reported evicted only once
+/// its bytes are gone; bytes that stayed put the row back.
+fn evict_row(store: &MessageStore, t: Taken, now: i64, out: &mut PassOutcome) -> Result<(), String> {
+    if !store.mark_file_evicted(&t.file_id, &t.stored, now)? {
+        return Ok(());
+    }
+    let put_back = |e: String| {
+        let _ = store.unmark_file_evicted(&t.file_id, &t.stored, t.completed_at, now);
+        Err(e)
+    };
+    if let Some(share) = &t.share_root {
+        if let Err(e) = store.delete_share(share) {
+            return put_back(e);
+        }
+        out.share_roots.push(share.clone());
+    }
+    match super::at_rest::remove_if_uid(&t.path, &t.uid) {
+        Ok(true) => out.freed += t.bytes,
+        // A re-download replaced the bytes since they were judged (or they went by
+        // other means: then the row heals as stale, never as the budget's).
+        Ok(false) => return put_back("replaced".into()),
+        // Still there (on Windows a file open elsewhere cannot be deleted).
+        Err(e) => return put_back(e),
+    }
+    out.evicted.push(t.file_id);
+    Ok(())
+}
+
+/// Storage Manager's "Clear vault cache": the spare reconstructions the pass may take,
+/// whatever their age, never a file in use. Row-backed files are Clear downloads' to clear.
+pub(crate) fn clear_reconstructions(store: &MessageStore, root: &Path) -> Result<u64, String> {
+    let root = canon(root);
+    let busy = in_use(&root, now_ms());
+    let mut freed = 0;
+    for c in spare_reconstructions(store, &root)? {
+        if let Item::Cache { path } = &c.item
+            && !busy.contains(&c.key)
+            && matches!(remove_judged(path), Ok(true))
+        {
+            freed += c.bytes;
+        }
+    }
+    Ok(freed)
 }
 
 fn trim_audio(root: &Path, now: i64, busy: &HashSet<MediaKey>) {
@@ -646,15 +799,18 @@ fn trim_audio(root: &Path, now: i64, busy: &HashSet<MediaKey>) {
     }
 }
 
-/// Bytes on this device: (counted server media, DMs + Saved messages + our own posts).
-pub(crate) fn usage(store: &MessageStore, master: &str) -> Result<(u64, u64), String> {
+/// Bytes on this device under `root`: (what the budget counts, the bytes of DMs, Saved
+/// messages and our own posts that are on disk).
+pub(crate) fn usage(store: &MessageStore, root: &Path, master: &str) -> Result<(u64, u64), String> {
     let own = own_ids(store, master);
-    let (mut server, mut kept) = (0u64, 0u64);
+    let server = candidates(store, &canon(root), &own)?.iter().map(|c| c.bytes).sum();
+    let mut kept = 0u64;
     for r in store.media_usage_rows()? {
         if r.channel && !r.is_mine && !own.contains(&r.sender_id) {
-            server += r.bytes;
-        } else {
-            kept += r.bytes;
+            continue;
+        }
+        if let Ok(m) = std::fs::metadata(&r.disk_path) {
+            kept += r.disk_bytes.unwrap_or(m.len());
         }
     }
     Ok((server, kept))

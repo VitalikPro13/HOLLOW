@@ -451,6 +451,11 @@ pub(crate) fn destroyed_in_this_process(root: &Path) -> bool {
     DESTROYED_HERE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == root)
 }
 
+/// Every root destroyed in this process, as the wipe spelled it.
+pub(crate) fn destroyed_roots() -> Vec<std::path::PathBuf> {
+    DESTROYED_HERE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 #[cfg(test)]
 pub(crate) fn mark_destroyed_for_test(root: &Path) {
     DESTROYED_HERE.lock().unwrap_or_else(|e| e.into_inner()).push(root.to_path_buf());
