@@ -187,8 +187,49 @@ release pipeline is the `release` skill.
   video of a person starting a call). `OsCallBridge` registers ONLY from
   `MainActivity.configureFlutterEngine` (a background engine never gets the channel) and ends
   every OS call on the activity's `onDestroy` and on `onTaskRemoved` (no ghost call).
+- One Flutter engine per process faces the Rust node (`EngineExit.kt`, Nov 25). Flutter destroys
+  MainActivity's engine with the activity (a recreation too), but the node lives in Rust statics
+  and a new engine meeting it was refused with "Node is already running" (the Pixel kept a swiped
+  task's process because the call's foreground services were still up when Android judged the
+  kill; the API 37 emulator lost that race and killed it). So:
+  - the last activity destroyed for good (not a configuration change) ends the process 300 ms
+    later, 1 s when a hang-up was queued (below); a launch inside the delay keeps it;
+  - an engine that comes after an earlier one in the same process (that launch, a recreation)
+    settles it FIRST in `_bootstrap`, before every boot gate (`settleEarlierEngine` on
+    `engineRole` "replaces",
+    `earlier_engine.dart`, once per engine): the gates (the wipe, a link's throwaway, a link
+    landing, a relink, a set-aside) spare an identity the process holds open, so with gate work
+    pending (`boot_gates_pending`, unknown counts as work) the process ends and the next launch
+    runs them; otherwise the earlier node stops there (`stop_node` returns only once its loop is
+    gone, and logs a timeout distinctly);
+  - never two engines at once: a second MainActivity while the owner lives (a `hollow://` link
+    opened from another app's task) hands its intent to it (`onNewIntent`, its task moved to
+    front) and finishes from onCreate (no plugins; Flutter may still run its Dart, seen on API 37
+    with a cleared task, so its one channel answers `engineRole` "forwarded" and `_bootstrap`
+    stops before any gate or node start); while the owner
+    is finishing the intent waits and is started from the owner's onDestroy, which then keeps the
+    process; only the owner's end hangs up and detaches `OsCallBridge` (one per process);
+  - Back at the task root moves the task back (`rootBack`, added before FlutterFragment's own
+    callback, so it runs only once Flutter passes Back on): Android 11 and older finished the
+    activity there, ending a call in the background;
+  - `configChanges` lists every change an app may handle itself except `fontWeightAdjustment`
+    (Flutter takes Bold text only when it rebuilds its accessibility bridge; that recreation is
+    taken over like any other);
+  - `flutter_deeplinking_enabled` is false: links reach Dart only through app_links. Flutter's own
+    handling pushed a link with an empty path (`hollow://open`) as route "/", a second home whose
+    shell started the node again and showed No connection while the node ran (iOS still has
+    Flutter's default, `FlutterDeepLinkingEnabled` unset: unchecked there);
+  - an engine dying with a DM call up hangs it up from Rust: Dart mirrors the live call
+    (`mirrorHangUpTarget`, ids in memory only; never a call ringing IN, which rings on our other
+    devices too), `onDestroy` passes it to `EngineGone.kt`, whose JNI `nativeHangUp`
+    (`engine_gone.rs`) queues the same `CallSendSignal` "end" Dart's hang-up sends, never waiting
+    (`try_lock`, `try_send`: the main thread).
+  iOS has none of this: the app switcher ends the process, call or not, and one engine runs per
+  process. Guards: `EngineExitTest`, `test/android_engine_exit_guard_test.dart`,
+  `test/earlier_engine_test.dart`, `test/engine_gone_hang_up_test.dart`, Rust `boot_gate_tests`,
+  `node_stop_tests`, `engine_gone::tests`.
 - Pure Kotlin rules live in plain files with no Android imports (`AudioEndpointMapping.kt`,
-  `OsCallRules.kt`) and are pinned by JVM tests in `android/app/src/test/kotlin/`:
+  `OsCallRules.kt`, `EngineExit.kt`) and are pinned by JVM tests in `android/app/src/test/kotlin/`:
   `cd android && ./gradlew :app:testDebugUnitTest --tests 'com.anonlisten.hollow.*'` (needs a
   JDK 17+ as `JAVA_HOME`, e.g. Homebrew openjdk@21 on the mini; results under
   `build/app/test-results/`; the fork's own: `:flutter_webrtc:testDebugUnitTest`). A fresh

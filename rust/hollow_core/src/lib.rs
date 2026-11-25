@@ -461,6 +461,7 @@ pub mod push_enrich;
 /// same reason as `push_enrich`.
 pub mod dfn_ffi;
 mod crdt;
+mod engine_gone;
 mod crypto;
 mod frb_generated;
 /// Entry points for the cargo-fuzz targets (`fuzz/`) and the tests that replay them.

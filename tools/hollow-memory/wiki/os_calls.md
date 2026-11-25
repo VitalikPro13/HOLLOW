@@ -271,7 +271,11 @@ decisions in its section 11. Android: `OsCallBridge.kt`, `HollowCallService.kt` 
 - The fork's `CallForegroundService` stands down once the bridge hears `available`
   (`appOwnsCallService`, cleared on detach), so a build without the Dart service keeps it.
 - Engine detach (`MainActivity.onDestroy`) and `onTaskRemoved` (swipe-away) end every call and
-  ring-out, Telecom included: no ghost call on the status bar, a headset or a car.
+  ring-out, Telecom included: no ghost call on the status bar, a headset or a car. Before that,
+  `onDestroy` hangs up the DM call Dart last named from Rust (`EngineGone.kt`, `engine_gone.rs`:
+  the same "end" signal Dart sends), so the peer hears a hang-up; then the process ends
+  (`EngineExit`, `rules_platforms`). A call ringing in is never ended there (it keeps ringing on
+  our other devices); a room or meeting has no such hang-up: its members see the device leave.
 - Forced fallback in debug builds: Dart's `available {forceFallback: true}` (the
   `HOLLOW_OS_CALL_FALLBACK` define), or `adb shell setprop debug.hollow.os_call_fallback 1` (read
   at each `begin`, no rebuild; `0` to undo). Release builds ignore both. Debug builds log one
