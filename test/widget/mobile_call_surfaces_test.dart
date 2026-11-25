@@ -211,22 +211,20 @@ void main() {
         .renderObject<RenderDropWhenTight>(inBar(find.byType(DropWhenTight)))
         .showsExtra;
 
-    testWidgets('a live DM call names its route beside the timer',
+    testWidgets('a healthy DM call shows the timer, never its route',
         (tester) async {
       final c = await _pump(
         tester,
         const Stack(children: [MobileMinimisedCall()]),
         extra: [callProvider.overrideWith(() => _InCall(_live()))],
       );
-      expect(inBar(find.byType(HollowBadge)), findsNothing,
-          reason: 'no route reported yet');
-      c.read(callMediaRouteProvider.notifier).set(MediaRoute.relayed);
-      await tester.pump();
-      expect(said('Relayed'), findsOneWidget);
-      expect(wordShows(tester), isTrue);
-      expect(inBar(find.byType(CallDurationText)), findsOneWidget);
-      expect(find.bySemanticsLabel(RegExp('through the relay server')),
-          findsOneWidget);
+      for (final route in MediaRoute.values) {
+        c.read(callMediaRouteProvider.notifier).set(route);
+        await tester.pump();
+        expect(inBar(find.byType(CallDurationText)), findsOneWidget);
+        expect(inBar(find.byType(HollowBadge)), findsNothing,
+            reason: 'no Direct or Relayed on the bar (Vitalik, Nov 25)');
+      }
     });
 
     testWidgets('a link in trouble shows its state, and the route goes',
@@ -247,7 +245,8 @@ void main() {
       c.read(callLinkHealthProvider.notifier).clear();
       await tester.pump();
       expect(said('Reconnecting'), findsNothing);
-      expect(said('Direct'), findsOneWidget);
+      expect(inBar(find.byType(HollowBadge)), findsNothing);
+      expect(inBar(find.byType(CallDurationText)), findsOneWidget);
     });
 
     for (final (status, word) in [
@@ -276,22 +275,20 @@ void main() {
       });
     }
 
-    testWidgets('a room says its route words', (tester) async {
+    testWidgets('a room never says its route', (tester) async {
       final c = await _pump(
         tester,
         const Stack(children: [MobileMinimisedCall()]),
         extra: [voiceChannelProvider.overrideWith(() => _Room(_inRoom()))],
       );
-      expect(inBar(find.byType(HollowBadge)), findsNothing,
-          reason: 'no leg reported yet');
-      c.read(vcMediaRouteProvider.notifier).setFor('dev-a', MediaRoute.direct);
-      await tester.pump();
-      expect(said('Direct'), findsOneWidget);
-      expect(wordShows(tester), isTrue);
       c.read(vcMediaRouteProvider.notifier)
-          .setFor('dev-b', MediaRoute.relayed);
+        ..setFor('dev-a', MediaRoute.direct)
+        ..setFor('dev-b', MediaRoute.relayed);
       await tester.pump();
-      expect(said('Partly relayed'), findsOneWidget);
+      expect(said('Partly relayed'), findsNothing);
+      expect(said('Direct'), findsNothing);
+      expect(inBar(find.byType(HollowBadge)), findsNothing);
+      expect(inBar(find.byType(CallDurationText)), findsOneWidget);
     });
 
     testWidgets('a room shows trouble only when every leg is in it',
@@ -308,14 +305,13 @@ void main() {
       await tester.pump();
       expect(said('Reconnecting'), findsNothing,
           reason: "one member's bad leg is that member's, not the room's");
-      expect(said('Direct'), findsOneWidget);
+      expect(inBar(find.byType(HollowBadge)), findsNothing);
 
       health.setFor(
           'dev-b', const LinkHealthSnapshot(health: LinkHealth.unstable));
       await tester.pump();
       expect(said('Unstable connection'), findsOneWidget,
           reason: 'the mildest state every leg shares');
-      expect(said('Direct'), findsNothing);
 
       health.setFor(
           'dev-b', const LinkHealthSnapshot(health: LinkHealth.reconnecting));

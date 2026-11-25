@@ -5,10 +5,8 @@ import 'package:hollow/src/core/providers/sibling_call_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
-import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/providers/lost_call_provider.dart';
-import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/speaking_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
@@ -18,7 +16,6 @@ import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/call/call_actions.dart';
 import 'package:hollow/src/ui/call/call_link_marks.dart';
-import 'package:hollow/src/ui/call/call_route.dart';
 import 'package:hollow/src/ui/call/call_stage_bar.dart';
 import 'package:hollow/src/ui/call/call_stage_sources.dart';
 import 'package:hollow/src/ui/call/call_theme.dart';
@@ -211,30 +208,21 @@ class _CallBarRow extends StatelessWidget {
   }
 }
 
-/// A live call's second line: the timer, then what the link is doing (its
-/// trouble, else its route). Short of room the trouble sheds its icon first,
-/// then the timer, then ends in an ellipsis; it is never scaled. The route
-/// goes whole before the timer does (the one place to drop it from the bar).
+/// A live call's second line: the timer, then the link's trouble while there
+/// is any. Never the route (Vitalik, Nov 25: no Direct or Relayed on the bar,
+/// as on the desktop dock). Short of room the trouble sheds its icon first,
+/// then the timer, then ends in an ellipsis; it is never scaled.
 class _LiveLine extends StatelessWidget {
   final DateTime startedAt;
   final LinkHealth? trouble;
-  final CallRouteSubject route;
 
-  const _LiveLine({
-    required this.startedAt,
-    required this.trouble,
-    required this.route,
-  });
+  const _LiveLine({required this.startedAt, required this.trouble});
 
   @override
   Widget build(BuildContext context) {
     final timer = CallDurationText(startedAt: startedAt);
     return switch (trouble) {
-      null => DropWhenTight(
-          gap: HollowSpacing.sm,
-          lead: timer,
-          extra: CallRouteIndicator(route),
-        ),
+      null => timer,
       final health => DropWhenTight(
           gap: HollowSpacing.sm,
           dropLead: true,
@@ -309,7 +297,6 @@ class _DmCallBar extends ConsumerWidget {
         ? _LiveLine(
             startedAt: startedAt,
             trouble: health == LinkHealth.healthy ? null : health,
-            route: DmCallRoute(name),
           )
         : Text(ringingOut ? 'Calling' : 'Connecting',
             style: TextStyle(color: hollow.textTertiary));
@@ -402,17 +389,6 @@ class _RoomCallBar extends ConsumerWidget {
     final remote = vcRemoteParticipants(ref, vc, serverId, channelId);
     final trouble = ref.watch(
         vcLinkHealthProvider.select((legs) => roomLinkTrouble(remote, legs)));
-    final links = ref.watch(deviceLinkProvider);
-    final profiles = ref.watch(profileProvider);
-    final me = ref.watch(identityProvider).peerId;
-    final route = RoomCallRoute([
-      for (final device in remote)
-        (
-          id: device,
-          master: links.identityOf(device),
-          name: displayNameFor(profiles, links.identityOf(device)),
-        ),
-    ], selfMaster: me);
     return _CallBarRow(
       leading: server == null
           ? const SizedBox.shrink()
@@ -424,7 +400,7 @@ class _RoomCallBar extends ConsumerWidget {
       title: name,
       subtitle: joinedAt == null
           ? const SizedBox.shrink()
-          : _LiveLine(startedAt: joinedAt, trouble: trouble, route: route),
+          : _LiveLine(startedAt: joinedAt, trouble: trouble),
       openLabel: conference ? 'Open the meeting' : 'Open the room $name',
       onOpen: () => openMobileVoiceRoom(
         Navigator.of(context, rootNavigator: true),

@@ -1,8 +1,8 @@
 /// The phone call bar's second line at real phone widths, with the app's own
 /// fonts (the test font's square glyphs are twice as wide): the name
 /// ellipsizes first, a link in trouble always shows and is never scaled (it
-/// sheds its icon, then the timer, then ends in an ellipsis), the route shows
-/// where it fits and goes whole where it does not, nothing overflows at any
+/// sheds its icon, then the timer, then ends in an ellipsis), the route never
+/// shows (Vitalik, Nov 25), nothing overflows at any
 /// text scale the app allows, the bar keeps its height and the title never
 /// moves when the second line changes.
 library;
@@ -29,6 +29,7 @@ import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/call/call_stage_bar.dart';
 import 'package:hollow/src/ui/components/drop_when_tight.dart';
 import 'package:hollow/src/ui/components/first_that_fits.dart';
+import 'package:hollow/src/ui/components/call_duration_text.dart';
 import 'package:hollow/src/ui/components/hollow_badge.dart';
 import 'package:hollow/src/ui/components/peer_id_text.dart';
 import 'package:hollow/src/ui/components/server_avatar.dart';
@@ -165,7 +166,7 @@ void main() {
       final at = '${width.toInt()} px, text scale $scale';
       final roomy = width == 375 && scale == 1.0;
 
-      testWidgets('a DM route at $at', (tester) async {
+      testWidgets('a healthy DM call at $at', (tester) async {
         final c = await pump(tester,
             width: width,
             scale: scale,
@@ -173,10 +174,10 @@ void main() {
         c.read(callMediaRouteProvider.notifier)
             .set(MediaRoute.memberForwarder);
         await tester.pump();
-        final badge =
-            checkFit(tester, inBar(find.byType(PeerNameText)), scale);
-        if (roomy) expect(badge, isNotNull, reason: 'Forwarded fits beside');
-        expect(timerShows(tester), isTrue, reason: 'the route never wins');
+        expect(checkFit(tester, inBar(find.byType(PeerNameText)), scale),
+            isNull,
+            reason: 'never the route');
+        expect(inBar(find.byType(CallDurationText)), findsOneWidget);
       });
 
       for (final health in LinkHealth.values.skip(1)) {
@@ -224,7 +225,7 @@ void main() {
         expect(seen.values.toSet(), hasLength(1), reason: '$seen');
       });
 
-      testWidgets('a room, partly relayed, at $at', (tester) async {
+      testWidgets('a healthy room at $at', (tester) async {
         final c = await pump(tester, width: width, scale: scale, extra: [
           voiceChannelProvider.overrideWith(() => _Room(_room)),
         ]);
@@ -233,8 +234,8 @@ void main() {
           ..setFor('dev-a', MediaRoute.direct)
           ..setFor('dev-b', MediaRoute.relayed);
         await tester.pump();
-        final badge = checkFit(tester, inBar(find.text(_roomName)), scale);
-        if (roomy) expect(badge, isNotNull);
+        expect(checkFit(tester, inBar(find.text(_roomName)), scale), isNull,
+            reason: 'never the route');
       });
 
       testWidgets('a room, every leg reconnecting, at $at', (tester) async {

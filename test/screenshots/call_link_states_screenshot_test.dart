@@ -211,12 +211,6 @@ void main() {
       );
       for (final scale in [1.0, 1.3]) {
         final s = scale == 1.0 ? '' : '_x13';
-        await shoot(tester, 'bar_dm_relayed$s$tag', bar,
-            call: active,
-            route: MediaRoute.relayed,
-            light: light,
-            textScale: scale,
-            size: const Size(375, 160));
         for (final h in [LinkHealth.unstable, LinkHealth.reconnecting]) {
           await shoot(tester, 'bar_dm_${h.name}$s$tag', bar,
               call: active,
@@ -226,16 +220,6 @@ void main() {
               textScale: scale,
               size: const Size(375, 160));
         }
-        await shoot(tester, 'bar_room_partly$s$tag', bar,
-            call: const CallState(),
-            room: room,
-            roomRoutes: const {
-              kFriendPeerId1: MediaRoute.direct,
-              kFriendPeerId2: MediaRoute.relayed,
-            },
-            light: light,
-            textScale: scale,
-            size: const Size(375, 160));
         await shoot(tester, 'bar_room_reconnecting$s$tag', bar,
             call: const CallState(),
             room: room,

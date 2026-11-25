@@ -231,13 +231,13 @@
   {
    "peer": "all",
    "op": "log",
-   "message": "A-CALLBAR: both minimise the live call; the bar names the route beside the timer"
+   "message": "A-CALLBAR: both minimise the live call; the bar shows the timer and nothing else while the link is healthy"
   },
   {
    "peer": "all",
    "op": "wait",
    "ms": 6000,
-   "why": "The route settles from the link watchdog's stats sample."
+   "why": "Let the link settle before the shot."
   },
   {
    "peer": "all",
@@ -254,7 +254,7 @@
   {
    "peer": "all",
    "op": "wait_for",
-   "target": "type:MobileMinimisedCall > type:HollowBadge",
+   "target": "type:MobileMinimisedCall > type:CallDurationText",
    "timeout_ms": 30000
   },
   {
@@ -265,12 +265,12 @@
   {
    "peer": "all",
    "op": "dump",
-   "name": "cb-01-bar-route"
+   "name": "cb-01-bar-healthy"
   },
   {
    "peer": "all",
    "op": "shot",
-   "name": "cb-01-bar-route"
+   "name": "cb-01-bar-healthy"
   },
   {
    "peer": "all",
@@ -287,13 +287,13 @@
   {
    "peer": "all",
    "op": "wait_for",
-   "target": "type:MobileMinimisedCall > type:HollowBadge",
+   "target": "type:MobileMinimisedCall > type:CallDurationText",
    "timeout_ms": 15000
   },
   {
    "peer": "all",
    "op": "shot",
-   "name": "cb-02-bar-route-chats"
+   "name": "cb-02-bar-healthy-chats"
   },
   {
    "peer": "all",
