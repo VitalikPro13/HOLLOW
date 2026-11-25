@@ -372,6 +372,8 @@ The `_service` getter lazily creates `VoiceService` with `localPeerId` and `iceC
 2. Closes both screen share services.
 3. Calls `_service.endCall()` and `_cleanup()`.
 
+**One teardown per call (`_endOnce(cause, teardown)`).** Every end path (our hang-up and decline, both ring timeouts, the peer's end, reject, busy, answered elsewhere, a sibling's call, link loss, the peer leaving before connect, a lost call being replaced) runs inside it. The first sets `_endCause` and `_ending`; one arriving while `_ending` is set (both sides hanging up at once) only awaits it, so `endCall`/`_cleanup` run once and the first cause stays (our hang-up keeps `localHangup`: the call line says cancelled, no lost-call linger, no busy toast). `_ending` clears in a `finally` once the state is idle. An `end` naming `_pendingLostInvite` is checked BEFORE the guard, so it still cancels the waiting invite. `test/call_end_cause_test.dart` group "an end crossing a teardown already under way".
+
 **`toggleMute()`** -- calls `_service.toggleMute()`, syncs `isMuted` from service.
 
 **`toggleVideo()`**

@@ -144,7 +144,9 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   hints: `getNotificationAvatar`): a PNG Rust drew from the checked still. A name-only read
   or a hidden banner passes `withAvatar: false` (no decode). Never hand `getAvatar` or any peer bytes to
   `ByteArrayAndroidBitmap`/a Person icon/BigPicture (BitmapFactory would parse them);
-  guard `test/image_file_decode_guard_test.dart`, wiki `push_notifications`.
+  guard `test/image_file_decode_guard_test.dart`, wiki `push_notifications`. The live app caches
+  that PNG per person (`SystemNotificationNotifier._avatarFor`) until `ProfileUpdated`
+  (`forgetAvatar`); a miss is asked again after 30 s (`notification_avatar_cache_test`).
 - A wipe deletes the push token LOCALLY (FCM `deleteToken`, APNs unregister, UnifiedPush
   unregister) and at the relay, fire-and-forget; with no identity the wake handlers and the
   NSE show and write nothing. HOL-SEC-156.
