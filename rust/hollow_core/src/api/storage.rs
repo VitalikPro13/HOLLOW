@@ -2738,6 +2738,25 @@ pub fn settle_link_throwaway() -> Result<bool, String> {
     Ok(false)
 }
 
+/// True when a launch's boot gates have work in this data root: a wipe, a link's
+/// throwaway, a stashed or half-landed link, a relink or a set-aside. Each gate spares an
+/// identity this process holds open, so an Android engine that comes after an earlier one
+/// in the same process (whose node and store are still open) ends the process instead and
+/// the next launch runs them (`EngineExit.kt`).
+#[frb]
+pub fn boot_gates_pending() -> Result<bool, String> {
+    let root = crate::identity::data_dir()?;
+    Ok(boot_gates_pending_at(&root))
+}
+
+fn boot_gates_pending_at(root: &std::path::Path) -> bool {
+    [PENDING_WIPE_MARKER, LINK_THROWAWAY_MARKER, LANDED, LANDING_STAGE, LANDING_ASIDE]
+        .into_iter()
+        .chain(["pending_link.hollow", "pending_link.code"])
+        .any(|name| present(&root.join(name)))
+        || crate::api::recovery::relink_or_set_aside_pending(root)
+}
+
 // ── Pending data-dir wipe: next-boot clean slate ─────────────────────────────
 //
 // Used by the "Link a device" cancel flow, which created a THROWAWAY identity to
@@ -6080,5 +6099,40 @@ mod w2c_clear_files {
         assert_eq!(after_clear, kept, "the clear forgot a name it could not unlink, or kept one it did");
         assert_eq!(after_failed_start, kept, "a start forgot a name it could not unlink");
         assert!(unlinked && after_start.is_empty(), "the start did not unlink and forget the kept name ({after_start:?})");
+    }
+}
+
+#[cfg(test)]
+mod boot_gate_tests {
+    use super::*;
+
+    // An Android engine replacing an earlier one in the same process may not skip these: each
+    // gate spares the identity still open here, so the process ends and the next launch runs it.
+    #[test]
+    fn every_boot_gate_with_work_is_seen() {
+        for name in [
+            PENDING_WIPE_MARKER,
+            LINK_THROWAWAY_MARKER,
+            LANDED,
+            LANDING_STAGE,
+            LANDING_ASIDE,
+            "pending_link.hollow",
+            "pending_link.code",
+            "relink.json",
+            "set_aside.pending",
+        ] {
+            let dir = crate::test_tmp::tempdir().unwrap();
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+            assert!(boot_gates_pending_at(dir.path()), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_root_with_no_gate_work_has_none() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        for name in ["identity.key", "messages.db", "hollow_debug.log"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        assert!(!boot_gates_pending_at(dir.path()));
     }
 }

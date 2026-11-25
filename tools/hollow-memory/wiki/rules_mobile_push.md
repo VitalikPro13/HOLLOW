@@ -47,8 +47,9 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   the app is not on. Saving the running relay takes a switch back and drops the invite it
   parked; the access-key prompt takes back only a switch it made itself. Any new relay-change surface goes through
   `switchRelay` and handles its `false`. Android ENDS the process (`relaunchApp`), never only
-  `SystemNavigator.pop()`: a finished activity keeps the process and a node bound to the old
-  relay, and the reopened app fails with "Node is already running". Guard:
+  `SystemNavigator.pop()`: a finished activity kept the process and a node bound to the old
+  relay, and the reopened app failed with "Node is already running" (since Nov 25 the last
+  activity's destroy ends the process anyway, `EngineExit`; the explicit exit stays). Guard:
   `test/widget/relay_switch_close_test.dart`.
 - A push wake on Android with the node alive goes through `rejoinThroughLiveNode`: a `push`
   nudge brings the suspended session back BEFORE the live node rejoins, or the rejoin waits in

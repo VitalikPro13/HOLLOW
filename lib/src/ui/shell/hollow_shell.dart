@@ -5,13 +5,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' show Helper;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/services/engine_gone_hang_up.dart';
 import 'package:hollow/src/core/services/android_version.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/services/destroy_flow.dart';
 import 'package:hollow/src/core/services/overlay_publisher.dart';
 import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
-import 'package:hollow/src/core/app_relaunch.dart' show beforeAppExit;
+import 'package:hollow/src/core/app_relaunch.dart'
+    show beforeAppExit, relaunchApp;
+import 'package:hollow/src/core/earlier_engine.dart';
 import 'package:hollow/src/core/providers/call_provider.dart'
     show hangUpBeforeExit;
 import 'package:hollow/src/ui/dialogs/relay_denied_dialog.dart';
@@ -1161,10 +1164,18 @@ class _HollowShellState extends ConsumerState<HollowShell>
     if (_initialized) return;
     _initialized = true;
 
+    // Before every boot gate: an earlier Android engine's node and store are
+    // still open in this process, and the gates spare an open identity.
+    final earlier = await settleEarlierEngine();
+    if (earlier == EarlierEngine.endProcess) await relaunchApp();
+    if (earlier == EarlierEngine.forwarded || !mounted) return;
+
     // Every way the app ends itself hangs up first (#146). Here rather than in
     // main(), so the fleet probe, which never runs main(), does it too.
     final container = ProviderScope.containerOf(context, listen: false);
     beforeAppExit = () => hangUpBeforeExit(container.read);
+    // The exit no Dart runs: Android's activity destroyed with a call up.
+    if (Platform.isAndroid) mirrorHangUpTarget(container);
 
     // Backing out of "Link a device" leaves a throwaway identity, and a wipe the
     // last session could not finish leaves its marker. Wipe the data dir HERE,

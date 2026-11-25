@@ -3897,6 +3897,17 @@ pub fn join_room(room_code: String) -> Result<(), String> {
     Ok(())
 }
 
+/// How long a stop waits for the aborted event loop to be dropped.
+const NODE_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Waits, bounded, for an aborted task to be gone. Called off the runtime (FRB's worker), with
+/// the node lock held: a panic here poisons that lock for the rest of the process, so the timer
+/// is built inside the runtime, never before `block_on` enters it.
+/// True when the task was gone within `limit`.
+fn wait_until_stopped(handle: tokio::task::JoinHandle<()>, limit: std::time::Duration) -> bool {
+    get_runtime().block_on(async move { tokio::time::timeout(limit, handle).await.is_ok() })
+}
+
 /// Stop the running node.
 #[frb]
 pub fn stop_node() -> Result<(), String> {
@@ -3910,6 +3921,13 @@ pub fn stop_node() -> Result<(), String> {
     match guard.take() {
         Some(state) => {
             state.handle.abort();
+            // Gone before this returns, so a start right after (a new engine taking over the node
+            // an earlier one left) never runs beside it on the relay or the stores.
+            if wait_until_stopped(state.handle, NODE_STOP_WAIT) {
+                hollow_log!("[HOLLOW] === Node stopped ===");
+            } else {
+                hollow_log!("[HOLLOW] === Node stop timed out: its event loop was still going ===");
+            }
             Ok(())
         }
         None => Err("Node is not running".to_string()),
@@ -4724,4 +4742,85 @@ mod http_runtime_tests {
         assert_eq!(built_once(&CELL, &START, || Ok(8)).ok(), Some(&7), "built once");
         assert!(get_http_runtime().is_ok());
     }
+}
+
+#[cfg(test)]
+mod node_stop_tests {
+    use super::*;
+
+    // Nov 25: the wait built its timer before `block_on` entered the runtime, panicked with the
+    // node lock held, and every later node call failed "Lock poisoned" (an Android engine taking
+    // over the node an earlier one left).
+    #[test]
+    fn the_stop_wait_runs_off_the_runtime_and_outlasts_the_aborted_task() {
+        let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct MarkOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for MarkOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let mark = MarkOnDrop(gone.clone());
+        let handle = get_runtime().spawn(async move {
+            let _mark = mark;
+            std::future::pending::<()>().await;
+        });
+        handle.abort();
+        assert!(wait_until_stopped(handle, std::time::Duration::from_secs(2)));
+        assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_stop_wait_gives_up_at_its_limit() {
+        let handle = get_runtime().spawn(std::future::pending::<()>());
+        let started = std::time::Instant::now();
+        assert!(!wait_until_stopped(handle, std::time::Duration::from_millis(50)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    // stop_node returns only once the old loop is gone: a start right after (an Android engine
+    // taking over the node an earlier one left) never runs beside it.
+    #[test]
+    fn stop_node_returns_with_the_old_loop_already_dropped() {
+        let _serial = test_node_lock();
+        let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct MarkOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for MarkOnDrop {
+            fn drop(&mut self) {
+                // Slow enough that an abort nobody waits for is still dropping at return.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let mark = MarkOnDrop(gone.clone());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        install_test_node(cmd_tx, get_runtime().spawn(async move {
+            let _mark = mark;
+            std::future::pending::<()>().await;
+        }));
+        stop_node().expect("a node was running");
+        assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(get_node().lock().unwrap().is_none());
+    }
+}
+
+/// Serializes the tests that put a stand-in node into the process-global slot.
+#[cfg(test)]
+pub(crate) fn test_node_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Puts a stand-in node (its command channel, its loop task) into the global slot.
+#[cfg(test)]
+pub(crate) fn install_test_node(
+    cmd_tx: mpsc::Sender<node::NodeCommand>,
+    handle: tokio::task::JoinHandle<()>,
+) {
+    *get_node().lock().unwrap_or_else(|e| e.into_inner()) = Some(NodeState {
+        local_peer_id: "test".to_string(),
+        cmd_tx,
+        handle,
+        olm_fingerprint: String::new(),
+    });
 }

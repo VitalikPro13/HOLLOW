@@ -77,3 +77,26 @@ Future<({String? network, String? sim})?> androidTelephonyCountries() async {
     return null;
   }
 }
+
+/// This engine's place in its Android process (`EngineExit.role`):
+/// "forwarded" (an activity that handed its intent on and is finishing),
+/// "replaces" (an earlier engine came before it: the node it may have started
+/// belongs to no live screen) or "first". Null elsewhere or on failure.
+Future<String?> androidEngineRole() async {
+  if (!_isAndroid) return null;
+  try {
+    return await _channel.invokeMethod<String>('engineRole');
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Names the live DM call for MainActivity, which hangs it up from Rust if
+/// this engine dies with it; nulls clear it. Never throws.
+Future<void> setAndroidHangUpTarget(String? peer, String? callId) async {
+  if (!_isAndroid) return;
+  try {
+    await _channel.invokeMethod<void>(
+        'setHangUpTarget', {'peer': peer, 'callId': callId});
+  } catch (_) {}
+}
