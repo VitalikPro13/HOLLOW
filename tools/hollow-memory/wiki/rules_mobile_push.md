@@ -142,7 +142,9 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
 - A `hollow://` link arriving while locked is buffered and replayed after unlock.
 - A banner's avatar (large icon, push or live) is ONLY `getPushProfile`'s (the iOS push
   hints: `getNotificationAvatar`): a PNG Rust drew from the checked still. A name-only read
-  or a hidden banner passes `withAvatar: false` (no decode). Never hand `getAvatar` or any peer bytes to
+  or a hidden banner passes `withAvatar: false` (no decode). "Not drawn yet"
+  (`avatarPending`/`pending`) is never kept as "no picture": the live cache skips it, the
+  iOS hints keep their last `<master>.png` and rewrite on a backoff; only None removes it. Never hand `getAvatar` or any peer bytes to
   `ByteArrayAndroidBitmap`/a Person icon/BigPicture (BitmapFactory would parse them);
   guard `test/image_file_decode_guard_test.dart`, wiki `push_notifications`.
 - A wipe deletes the push token LOCALLY (FCM `deleteToken`, APNs unregister, UnifiedPush

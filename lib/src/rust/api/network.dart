@@ -2774,10 +2774,19 @@ class PushProfile {
   /// the only avatar bytes an OS notification may carry.
   final Uint8List? avatarBytes;
 
-  const PushProfile({required this.displayName, this.avatarBytes});
+  /// No icon yet, but one may come (the check or the render did not run now): a
+  /// caller keeping avatars keeps none of this answer.
+  final bool avatarPending;
+
+  const PushProfile({
+    required this.displayName,
+    this.avatarBytes,
+    required this.avatarPending,
+  });
 
   @override
-  int get hashCode => displayName.hashCode ^ avatarBytes.hashCode;
+  int get hashCode =>
+      displayName.hashCode ^ avatarBytes.hashCode ^ avatarPending.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -2785,7 +2794,8 @@ class PushProfile {
       other is PushProfile &&
           runtimeType == other.runtimeType &&
           displayName == other.displayName &&
-          avatarBytes == other.avatarBytes;
+          avatarBytes == other.avatarBytes &&
+          avatarPending == other.avatarPending;
 }
 
 /// FFI mirror of `node::types::ReadMarker`: one conversation's read pointer.

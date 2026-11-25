@@ -495,17 +495,42 @@ pub fn get_avatar(peer_id: String) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// A peer's avatar as an OS notification may carry it (the iOS push hints the
-/// Notification Service Extension attaches): our PNG of the checked still, never the
-/// stored bytes. `None` when there is none, it is refused, or not judged yet.
+/// Notification Service Extension attaches).
+pub struct NotificationAvatar {
+    /// Our PNG of the checked still, never the stored bytes. `None` when there is none,
+    /// it is refused, not drawn yet, or unchanged.
+    pub icon: Option<Vec<u8>>,
+    /// Not drawn yet (busy, or being checked or drawn): keep the last icon and ask again
+    /// in a few seconds, a draw is under way.
+    pub pending: bool,
+    /// The stored avatar's digest, kept with the icon file and handed back as
+    /// `drawn_from`. `None` when there is no avatar.
+    pub digest: Option<String>,
+    /// The avatar still hashes to `drawn_from` and passes: the caller's icon stands.
+    pub unchanged: bool,
+}
+
+/// The iOS push hints' picture of `peer_id`: our icon, or why there is none now.
+/// `drawn_from` = the digest the caller's own icon file was drawn from, if it has one.
 #[frb]
-pub fn get_notification_avatar(peer_id: String) -> Result<Option<Vec<u8>>, String> {
+pub fn get_notification_avatar(peer_id: String, drawn_from: Option<String>) -> Result<NotificationAvatar, String> {
+    use crate::node::image_gate::{digest, notification_icon_shared, Icon};
     let bytes = {
         let store = get_store();
         let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
         let ms = guard.as_ref().ok_or("Message store is not open")?;
         ms.load_avatar_for_display(&peer_id)?
     };
-    Ok(bytes.and_then(|b| crate::node::image_gate::notification_icon_shared(&b)))
+    let Some(bytes) = bytes else {
+        return Ok(NotificationAvatar { icon: None, pending: false, digest: None, unchanged: false });
+    };
+    let icon = notification_icon_shared(&bytes, drawn_from.as_deref());
+    Ok(NotificationAvatar {
+        pending: icon == Icon::Pending,
+        unchanged: icon == Icon::Unchanged,
+        digest: Some(digest(&bytes)),
+        icon: icon.drawn(),
+    })
 }
 
 /// Get only the banner bytes for a peer (lazy load for profile card/DM header).

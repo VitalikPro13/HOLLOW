@@ -15,7 +15,7 @@ import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 /// the app's private encrypted DB.
 ///
 /// `{ peerId: {name, avatar} }` in `push_hints/hints.json`, plus one
-/// `push_hints/<peerId>.img` per friend with an avatar (our PNG of it, from
+/// `push_hints/<peerId>.png` per friend with an avatar (our PNG of it, from
 /// `getNotificationAvatar`). Plaintext the user
 /// already displays, contained to the app-private group container and kept out
 /// of device backups (AppDelegate.swift). With App Lock on it holds only the
@@ -36,6 +36,7 @@ class PushHintsCache {
   /// Resolves the iOS App Group container path via the native MethodChannel.
   /// Null on non-iOS or when the App Group is not configured.
   static Future<String?> _appGroupDir() async {
+    if (_dirForTest != null) return _dirForTest;
     if (!Platform.isIOS) return null;
     try {
       return await _channel.invokeMethod<String>('containerPath');
@@ -51,6 +52,7 @@ class PushHintsCache {
   static void scheduleWrite(Iterable<String> friendPeerIds) {
     if (!Platform.isIOS) return;
     final ids = friendPeerIds.toList(growable: false);
+    _retries = 0;
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 1500), () {
       writeNow(ids).catchError((e) {
@@ -65,26 +67,99 @@ class PushHintsCache {
   /// Set by [forget]: a pending debounced write must not bring the names back.
   static bool _forgotten = false;
 
+  /// [forget]s under way: no pass writes while one deletes.
+  static int _clearing = 0;
+  static bool get _stopped => _forgotten || _clearing > 0;
+
   /// The wipe's step: the hints and the extension's own log go, and with
   /// [stopWriting] nothing is written again this launch. Both sit in the App
   /// Group container, outside the data root, so the extension can read them.
+  /// The pass under way ends (writing nothing more) before anything is deleted.
   static Future<void> forget({bool stopWriting = true}) async {
     if (stopWriting) _forgotten = true;
-    _debounce?.cancel();
-    _lastIds = const [];
-    final dir = await _appGroupDir();
-    if (dir == null) return;
-    for (final name in ['push_hints', 'push_diag']) {
-      try {
-        final d = Directory('$dir/$name');
-        if (d.existsSync()) d.deleteSync(recursive: true);
-      } catch (_) {}
+    _clearing++;
+    try {
+      _queued = null;
+      _debounce?.cancel();
+      _retry?.cancel();
+      _retries = 0;
+      _lastIds = const [];
+      final running = _writing;
+      if (running != null) {
+        try {
+          await running;
+        } catch (_) {}
+      }
+      final dir = await _appGroupDir();
+      if (dir == null) return;
+      for (final name in ['push_hints', 'push_diag']) {
+        try {
+          final d = Directory('$dir/$name');
+          if (d.existsSync()) d.deleteSync(recursive: true);
+        } catch (_) {}
+      }
+    } finally {
+      _clearing--;
     }
   }
 
-  /// Rewrite the shared push-hints cache immediately. iOS-only.
-  static Future<void> writeNow(List<String> friendPeerIds) async {
-    if (_forgotten) return;
+  /// The App Group directory a test writes into, on any platform.
+  static String? _dirForTest;
+
+  @visibleForTesting
+  static void useDirForTest(String? dir) {
+    _dirForTest = dir;
+    _forgotten = false;
+    _clearing = 0;
+    _queued = null;
+    _retry?.cancel();
+    _retries = 0;
+  }
+
+  /// The write under way and the friend list the next one takes: writes never
+  /// overlap, so one never prunes a picture another has just written.
+  static Future<void>? _writing;
+  static List<String>? _queued;
+
+  /// The rewrite for pictures not drawn yet, and how many came before it. Rust
+  /// draws them meanwhile; past the last delay the next friend or profile event
+  /// writes again.
+  static Timer? _retry;
+  static int _retries = 0;
+  static const _retryDelays = [
+    Duration(seconds: 3),
+    Duration(seconds: 10),
+    Duration(seconds: 30),
+    Duration(minutes: 1),
+    Duration(minutes: 3),
+  ];
+
+  @visibleForTesting
+  static Duration? get retryDelay =>
+      (_retry?.isActive ?? false) ? _retryDelays[_retries - 1] : null;
+
+  /// Rewrite the shared push-hints cache now, after any write under way.
+  /// iOS-only.
+  static Future<void> writeNow(List<String> friendPeerIds) {
+    _queued = friendPeerIds;
+    return _writing ??= _drain();
+  }
+
+  static Future<void> _drain() async {
+    try {
+      while (true) {
+        final ids = _queued;
+        if (ids == null) break;
+        _queued = null;
+        await _write(ids);
+      }
+    } finally {
+      _writing = null;
+    }
+  }
+
+  static Future<void> _write(List<String> friendPeerIds) async {
+    if (_stopped) return;
     _lastIds = friendPeerIds;
     final dir = await _appGroupDir();
     if (dir == null) return;
@@ -99,7 +174,7 @@ class PushHintsCache {
     }
 
     final base = Directory('$dir/push_hints');
-    if (_forgotten) return;
+    if (_stopped) return;
     if (!base.existsSync()) base.createSync(recursive: true);
 
     // App Lock on: no name or avatar waits in the clear for the extension, and
@@ -107,6 +182,7 @@ class PushHintsCache {
     if (await _appLockOn()) {
       await _swapIn(base, {lockedMarkerKey: true});
       _prune(base, const {});
+      _retryIfPending(0);
       return;
     }
 
@@ -125,32 +201,35 @@ class PushHintsCache {
       debugPrint('[HOLLOW-PUSHHINTS] getDeviceLinks failed (master-only): $e');
     }
 
+    final drawn = _drawnFrom(base);
     final map = <String, dynamic>{};
     final keep = <String>{}; // avatar files to retain this pass
+    var pictures = 0;
+    var pending = 0;
 
     for (final peerId in friendPeerIds) {
-      if (_forgotten) return;
+      if (_stopped) return;
       if (blocked.contains(peerId)) continue;
       try {
         final profile = await storage_api.getProfileLight(peerId: peerId);
-
-        String? avatarPath;
-        // The NSE hands this file to ImageIO: our PNG, never the peer's bytes.
-        final bytes =
-            await storage_api.getNotificationAvatar(peerId: peerId);
-        if (bytes != null && bytes.isNotEmpty) {
-          // The avatar file is keyed by the MASTER id, one per person, and
-          // every alias entry below points at this same file.
-          final f = File('${base.path}/$peerId.img');
-          await f.writeAsBytes(bytes, flush: true);
-          avatarPath = f.path;
-          keep.add('$peerId.img');
+        final (avatarPath, waiting, avatarOf) = await _picture(
+          base,
+          peerId,
+          drawn[peerId],
+        );
+        if (_stopped) return;
+        if (waiting) pending++;
+        if (avatarPath != null) {
+          pictures++;
+          keep.add(avatarPath.split('/').last);
         }
 
         final entry = hintEntry(
-            master: peerId,
-            name: profile?.displayName,
-            avatarPath: avatarPath);
+          master: peerId,
+          name: profile?.displayName,
+          avatarPath: avatarPath,
+          avatarOf: avatarOf,
+        );
         // Keyed under the master AND every known device id of this friend,
         // so `map[sender]` in the NSE hits whichever device sent it.
         map[peerId] = entry;
@@ -164,7 +243,94 @@ class PushHintsCache {
 
     await _swapIn(base, map);
     _prune(base, keep);
-    debugPrint('[HOLLOW-PUSHHINTS] wrote ${map.length} hint(s)');
+    _retryIfPending(pending);
+    try {
+      network_api
+          .logFromDart(
+            message:
+                '[HOLLOW-PUSHHINTS] wrote ${map.length} hint(s), '
+                '$pictures picture(s), $pending not drawn yet',
+          )
+          .catchError((_) {});
+    } catch (_) {}
+  }
+
+  /// The picture of [master]'s hint, keyed by the MASTER id (one per person,
+  /// every alias entry points at it), whether a newer one is not drawn yet, and
+  /// the digest of the avatar the file was drawn from. Only our PNG is ever
+  /// there: the NSE hands it to ImageIO. Unchanged since [drawnFrom] keeps the
+  /// file without a draw; not drawn yet (or unknown) keeps the last one; none,
+  /// refused or undecodable removes it.
+  static Future<(String?, bool, String?)> _picture(
+    Directory base,
+    String master,
+    String? drawnFrom,
+  ) async {
+    final file = File('${base.path}/$master$_pictureExt');
+    final had = file.existsSync() ? drawnFrom : null;
+    storage_api.NotificationAvatar? answer;
+    try {
+      answer = await storage_api.getNotificationAvatar(
+        peerId: master,
+        drawnFrom: had,
+      );
+      if (_stopped) return (null, false, null);
+      if (answer.unchanged && file.existsSync()) return (file.path, false, had);
+      final icon = answer.icon;
+      if (icon != null && icon.isNotEmpty) {
+        // Renamed into place: the extension never reads a half-written file.
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsBytes(icon, flush: true);
+        if (_stopped) {
+          tmp.deleteSync();
+          return (null, false, null);
+        }
+        await tmp.rename(file.path);
+        return (file.path, false, answer.digest);
+      }
+    } catch (e) {
+      debugPrint('[HOLLOW-PUSHHINTS] picture of $master: $e');
+    }
+    final waiting = answer == null || answer.pending || answer.unchanged;
+    final kept = waiting && file.existsSync();
+    return (kept ? file.path : null, waiting, kept ? had : null);
+  }
+
+  /// The digest each master's picture was drawn from, as the last pass wrote it.
+  static Map<String, String> _drawnFrom(Directory base) {
+    try {
+      final old = jsonDecode(
+        File('${base.path}/hints.json').readAsStringSync(),
+      );
+      if (old is! Map) return const {};
+      return {
+        for (final e in old.entries)
+          if (e.value is Map &&
+              e.value['master'] == e.key &&
+              e.value['avatar_of'] is String)
+            e.key as String: e.value['avatar_of'] as String,
+      };
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  /// Every hint picture is our PNG under this name. `.img` files are older
+  /// builds', which could hold the peer's own bytes, and are always removed.
+  static const _pictureExt = '.png';
+
+  static void _retryIfPending(int pending) {
+    _retry?.cancel();
+    if (pending == 0 || _stopped) {
+      _retries = 0;
+      return;
+    }
+    if (_retries >= _retryDelays.length) return;
+    _retry = Timer(_retryDelays[_retries++], () {
+      writeNow(_lastIds).catchError((e) {
+        debugPrint('[HOLLOW-PUSHHINTS] retry failed: $e');
+      });
+    });
   }
 
   /// One friend's hint. Every friend gets one, named or not: without an entry
@@ -175,12 +341,13 @@ class PushHintsCache {
     required String master,
     String? name,
     String? avatarPath,
-  }) =>
-      {
-        'name': (name == null || name.isEmpty) ? shortPeerLabel(master) : name,
-        'avatar': ?avatarPath,
-        'master': master,
-      };
+    String? avatarOf,
+  }) => {
+    'name': (name == null || name.isEmpty) ? shortPeerLabel(master) : name,
+    'avatar': ?avatarPath,
+    'avatar_of': ?avatarOf,
+    'master': master,
+  };
 
   /// The key `NotificationService.swift` reads: present, it shows only the
   /// generic banner and fetches nothing.
@@ -196,7 +363,7 @@ class PushHintsCache {
 
   /// Atomic swap so the extension never reads a half-written file.
   static Future<void> _swapIn(Directory base, Map<String, dynamic> map) async {
-    if (_forgotten) return;
+    if (_stopped) return;
     try {
       final tmp = File('${base.path}/hints.json.tmp');
       await tmp.writeAsString(jsonEncode(map), flush: true);
@@ -206,16 +373,18 @@ class PushHintsCache {
     }
   }
 
-  /// Drops avatar files for peers no longer in the list.
+  /// Drops the pictures this pass does not keep, every older build's `.img`, and
+  /// any write a kill cut short.
   static void _prune(Directory base, Set<String> keep) {
     try {
       for (final entity in base.listSync()) {
-        if (entity is File && entity.path.endsWith('.img')) {
-          final name = entity.uri.pathSegments.last;
-          if (!keep.contains(name)) {
-            entity.deleteSync();
-          }
-        }
+        if (entity is! File) continue;
+        final name = entity.uri.pathSegments.last;
+        final stale =
+            name.endsWith('.img') ||
+            name.endsWith('$_pictureExt.tmp') ||
+            (name.endsWith(_pictureExt) && !keep.contains(name));
+        if (stale) entity.deleteSync();
       }
     } catch (_) {}
   }

@@ -1063,6 +1063,7 @@ class EventStreamNotifier extends Notifier<bool> {
         debugPrint('[HOLLOW] Profile updated: $peerId');
         ref.read(profileProvider.notifier).reloadProfile(peerId);
         ref.read(avatarProvider.notifier).invalidate(peerId);
+        ref.read(systemNotificationProvider.notifier).forgetAvatar(peerId);
         ref.invalidate(bannerProvider(peerId));
         ref.invalidate(showcaseAssetsProvider(peerId));
         // A re-announce is our one signal that this peer is reachable again, which

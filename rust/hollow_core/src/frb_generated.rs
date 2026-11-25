@@ -5605,10 +5605,12 @@ fn wire__crate__api__storage__get_notification_avatar_impl(
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_peer_id = <String>::sse_decode(&mut deserializer);
+            let api_drawn_from = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
                 transform_result_sse::<_, String>((move || {
-                    let output_ok = crate::api::storage::get_notification_avatar(api_peer_id)?;
+                    let output_ok =
+                        crate::api::storage::get_notification_avatar(api_peer_id, api_drawn_from)?;
                     Ok(output_ok)
                 })())
             }
@@ -20972,6 +20974,22 @@ impl SseDecode for crate::api::network::NetworkEvent {
     }
 }
 
+impl SseDecode for crate::api::storage::NotificationAvatar {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_icon = <Option<Vec<u8>>>::sse_decode(deserializer);
+        let mut var_pending = <bool>::sse_decode(deserializer);
+        let mut var_digest = <Option<String>>::sse_decode(deserializer);
+        let mut var_unchanged = <bool>::sse_decode(deserializer);
+        return crate::api::storage::NotificationAvatar {
+            icon: var_icon,
+            pending: var_pending,
+            digest: var_digest,
+            unchanged: var_unchanged,
+        };
+    }
+}
+
 impl SseDecode for Option<std::collections::HashMap<String, String>> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -21563,9 +21581,11 @@ impl SseDecode for crate::api::network::PushProfile {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_displayName = <String>::sse_decode(deserializer);
         let mut var_avatarBytes = <Option<Vec<u8>>>::sse_decode(deserializer);
+        let mut var_avatarPending = <bool>::sse_decode(deserializer);
         return crate::api::network::PushProfile {
             display_name: var_displayName,
             avatar_bytes: var_avatarBytes,
+            avatar_pending: var_avatarPending,
         };
     }
 }
@@ -26830,6 +26850,29 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::network::NetworkEvent>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::storage::NotificationAvatar {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.icon.into_into_dart().into_dart(),
+            self.pending.into_into_dart().into_dart(),
+            self.digest.into_into_dart().into_dart(),
+            self.unchanged.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::storage::NotificationAvatar
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::storage::NotificationAvatar>
+    for crate::api::storage::NotificationAvatar
+{
+    fn into_into_dart(self) -> crate::api::storage::NotificationAvatar {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::overlay::OverlayImageFfi {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -27231,6 +27274,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::PushProfile {
         [
             self.display_name.into_into_dart().into_dart(),
             self.avatar_bytes.into_into_dart().into_dart(),
+            self.avatar_pending.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -31505,6 +31549,16 @@ impl SseEncode for crate::api::network::NetworkEvent {
     }
 }
 
+impl SseEncode for crate::api::storage::NotificationAvatar {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<Vec<u8>>>::sse_encode(self.icon, serializer);
+        <bool>::sse_encode(self.pending, serializer);
+        <Option<String>>::sse_encode(self.digest, serializer);
+        <bool>::sse_encode(self.unchanged, serializer);
+    }
+}
+
 impl SseEncode for Option<std::collections::HashMap<String, String>> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -31928,6 +31982,7 @@ impl SseEncode for crate::api::network::PushProfile {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.display_name, serializer);
         <Option<Vec<u8>>>::sse_encode(self.avatar_bytes, serializer);
+        <bool>::sse_encode(self.avatar_pending, serializer);
     }
 }
 
