@@ -8,12 +8,16 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/avatar_provider.dart';
+import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/providers/lost_call_provider.dart';
+import 'package:hollow/src/core/providers/media_route_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/status_provider.dart';
+import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/services/link_resilience.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/theme/hollow_theme_data.dart';
@@ -65,6 +69,11 @@ void main() {
     Size size = const Size(390, 844),
     bool light = false,
     bool phone = true,
+    MediaRoute? route,
+    VoiceChannelState? room,
+    Map<String, MediaRoute> roomRoutes = const {},
+    Map<String, LinkHealth> roomHealth = const {},
+    double textScale = 1.0,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
@@ -77,6 +86,15 @@ void main() {
     final container = ProviderContainer(overrides: [
       ...hollowTestOverrides(extra: [
         callProvider.overrideWith(() => _InCall(call)),
+        if (room != null) voiceChannelProvider.overrideWith(() => _Room(room)),
+        if (room != null)
+          keptServersProvider.overrideWith((_) => const {
+                's1': ServerInfo(
+                    serverId: 's1',
+                    name: 'Night owls',
+                    memberCount: 3,
+                    channelCount: 2),
+              }),
       ]),
       profileProvider.overrideWith(_Profiles.new),
       avatarProvider.overrideWith(_NoAvatars.new),
@@ -88,6 +106,17 @@ void main() {
       container
           .read(callLinkHealthProvider.notifier)
           .set(LinkHealthSnapshot(health: health));
+    }
+    if (route != null) {
+      container.read(callMediaRouteProvider.notifier).set(route);
+    }
+    for (final e in roomRoutes.entries) {
+      container.read(vcMediaRouteProvider.notifier).setFor(e.key, e.value);
+    }
+    for (final e in roomHealth.entries) {
+      container
+          .read(vcLinkHealthProvider.notifier)
+          .setFor(e.key, LinkHealthSnapshot(health: e.value));
     }
     if (lost) {
       container
@@ -101,6 +130,11 @@ void main() {
         child: MaterialApp(
           debugShowCheckedModeBanner: false,
           theme: light ? HollowThemeData.light() : HollowThemeData.dark(),
+          builder: (context, app) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(textScale)),
+            child: app!,
+          ),
           home: Scaffold(body: child),
         ),
       ),
@@ -161,6 +195,61 @@ void main() {
           size: const Size(320, 640));
     });
 
+    testWidgets('phone call bar, route and link states$tag', (tester) async {
+      const bar = Align(
+          alignment: Alignment.bottomCenter, child: MobileMinimisedCall());
+      final room = VoiceChannelState(
+        currentServerId: 's1',
+        currentChannelId: 'v1',
+        currentChannelName: 'Late night jam session room',
+        joinedAt: DateTime.now().subtract(const Duration(minutes: 41)),
+        participants: const {
+          's1': {
+            'v1': {kLocalPeerId, kFriendPeerId1, kFriendPeerId2},
+          },
+        },
+      );
+      for (final scale in [1.0, 1.3]) {
+        final s = scale == 1.0 ? '' : '_x13';
+        for (final h in [LinkHealth.unstable, LinkHealth.reconnecting]) {
+          await shoot(tester, 'bar_dm_${h.name}$s$tag', bar,
+              call: active,
+              route: MediaRoute.relayed,
+              health: h,
+              light: light,
+              textScale: scale,
+              size: const Size(375, 160));
+        }
+        await shoot(tester, 'bar_room_reconnecting$s$tag', bar,
+            call: const CallState(),
+            room: room,
+            roomRoutes: const {
+              kFriendPeerId1: MediaRoute.direct,
+              kFriendPeerId2: MediaRoute.relayed,
+            },
+            roomHealth: const {
+              kFriendPeerId1: LinkHealth.reconnecting,
+              kFriendPeerId2: LinkHealth.reconnecting,
+            },
+            light: light,
+            textScale: scale,
+            size: const Size(375, 160));
+      }
+      await shoot(tester, 'bar_dm_unstable_300$tag', bar,
+          call: active,
+          route: MediaRoute.relayed,
+          health: LinkHealth.unstable,
+          light: light,
+          size: const Size(300, 160));
+      await shoot(tester, 'bar_dm_unstable_320_x13$tag', bar,
+          call: active,
+          route: MediaRoute.relayed,
+          health: LinkHealth.unstable,
+          light: light,
+          textScale: 1.3,
+          size: const Size(320, 160));
+    });
+
     testWidgets('desktop DM call row, each link state$tag', (tester) async {
       for (final h in [LinkHealth.unstable, LinkHealth.reconnecting]) {
         await shoot(
@@ -197,6 +286,13 @@ class _InCall extends CallNotifier {
   CallState build() => initial;
 }
 
+class _Room extends VoiceChannelNotifier {
+  final VoiceChannelState initial;
+  _Room(this.initial);
+  @override
+  VoiceChannelState build() => initial;
+}
+
 class _NoAvatars extends AvatarNotifier {
   @override
   Map<String, Uint8List> build() => const {};
@@ -209,7 +305,8 @@ class _Profiles extends ProfileNotifier {
   @override
   Map<String, storage_api.UserProfile> build() => {
         kLocalPeerId: _profile(kLocalPeerId, 'Vitalik'),
-        kFriendPeerId1: _profile(kFriendPeerId1, 'Mira'),
+        kFriendPeerId1: _profile(kFriendPeerId1, 'Mira Konstantinopoulou-Wetherby'),
+        kFriendPeerId2: _profile(kFriendPeerId2, 'Sam'),
       };
 }
 

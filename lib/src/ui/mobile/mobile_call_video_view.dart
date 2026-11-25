@@ -22,7 +22,6 @@ import 'package:hollow/src/ui/call/call_theme.dart';
 import 'package:hollow/src/ui/components/call_duration_text.dart';
 import 'package:hollow/src/ui/components/drop_when_tight.dart';
 import 'package:hollow/src/ui/components/hollow_avatar.dart';
-import 'package:hollow/src/ui/components/hollow_badge.dart';
 import 'package:hollow/src/ui/components/peer_id_text.dart';
 import 'package:hollow/src/ui/mobile/mobile_call_chrome.dart';
 import 'package:hollow/src/ui/mobile/mobile_connection_indicator.dart';
@@ -442,9 +441,7 @@ class _WeakLinkLine extends ConsumerWidget {
     }
     return Padding(
       padding: const EdgeInsets.only(top: HollowSpacing.sm),
-      child: HollowBadge(link.label!,
-          kind: linkTroubleBadgeKind(link.health),
-          icon: linkTroubleIcon(link.health)),
+      child: linkTroubleMark(link.health),
     );
   }
 }

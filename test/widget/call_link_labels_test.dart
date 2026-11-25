@@ -140,7 +140,37 @@ void main() {
         expect(find.text(label), findsOneWidget);
         await tester.pumpWidget(const SizedBox());
       });
+
+      testWidgets('the minimised call bar says "$label"', (tester) async {
+        final c = await _pump(
+          tester,
+          const Stack(children: [MobileMinimisedCall()]),
+          size: const Size(390, 844),
+          extra: [callProvider.overrideWith(() => _InCall(_active()))],
+        );
+        expect(find.bySemanticsLabel(RegExp(label)), findsNothing);
+        c.read(callLinkHealthProvider.notifier)
+            .set(LinkHealthSnapshot(health: health));
+        await tester.pump();
+        expect(find.bySemanticsLabel(RegExp(label)), findsOneWidget);
+      });
     }
+
+    test('a room is in trouble only when every other leg is', () {
+      const r = LinkHealthSnapshot(health: LinkHealth.reconnecting);
+      const u = LinkHealthSnapshot(health: LinkHealth.unstable);
+      const l = LinkHealthSnapshot(health: LinkHealth.lost);
+      expect(roomLinkTrouble(const [], const {}), isNull,
+          reason: 'alone in the room');
+      expect(roomLinkTrouble(['a', 'b'], const {'a': r}), isNull,
+          reason: 'an unreported leg counts as fine');
+      expect(roomLinkTrouble(['a'], const {'a': LinkHealthSnapshot()}), isNull);
+      expect(roomLinkTrouble(['a'], const {'a': l}), LinkHealth.lost);
+      expect(roomLinkTrouble(['a', 'b'], const {'a': l, 'b': r}),
+          LinkHealth.reconnecting);
+      expect(roomLinkTrouble(['a', 'b'], const {'a': u, 'b': l}),
+          LinkHealth.unstable);
+    });
 
     test('no "Weak connection" is left in the app', () {
       final hits = [
