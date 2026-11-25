@@ -703,8 +703,9 @@ abstract class RustLibApi extends BaseApi {
 
   Future<String> crateApiCrdtGetMyRole({required String serverId});
 
-  Future<Uint8List?> crateApiStorageGetNotificationAvatar({
+  Future<NotificationAvatar> crateApiStorageGetNotificationAvatar({
     required String peerId,
+    String? drawnFrom,
   });
 
   Future<String?> crateApiNetworkGetOlmFingerprint();
@@ -7139,14 +7140,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "get_my_role", argNames: ["serverId"]);
 
   @override
-  Future<Uint8List?> crateApiStorageGetNotificationAvatar({
+  Future<NotificationAvatar> crateApiStorageGetNotificationAvatar({
     required String peerId,
+    String? drawnFrom,
   }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(peerId, serializer);
+          sse_encode_opt_String(drawnFrom, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -7155,11 +7158,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_opt_list_prim_u_8_strict,
+          decodeSuccessData: sse_decode_notification_avatar,
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiStorageGetNotificationAvatarConstMeta,
-        argValues: [peerId],
+        argValues: [peerId, drawnFrom],
         apiImpl: this,
       ),
     );
@@ -7168,7 +7171,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiStorageGetNotificationAvatarConstMeta =>
       const TaskConstMeta(
         debugName: "get_notification_avatar",
-        argNames: ["peerId"],
+        argNames: ["peerId", "drawnFrom"],
       );
 
   @override
@@ -20635,6 +20638,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  NotificationAvatar dco_decode_notification_avatar(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return NotificationAvatar(
+      icon: dco_decode_opt_list_prim_u_8_strict(arr[0]),
+      pending: dco_decode_bool(arr[1]),
+      digest: dco_decode_opt_String(arr[2]),
+      unchanged: dco_decode_bool(arr[3]),
+    );
+  }
+
+  @protected
   Map<String, String>? dco_decode_opt_Map_String_String_None(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_Map_String_String_None(raw);
@@ -21042,11 +21059,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PushProfile dco_decode_push_profile(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
     return PushProfile(
       displayName: dco_decode_String(arr[0]),
       avatarBytes: dco_decode_opt_list_prim_u_8_strict(arr[1]),
+      avatarPending: dco_decode_bool(arr[2]),
     );
   }
 
@@ -25416,6 +25434,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  NotificationAvatar sse_decode_notification_avatar(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_icon = sse_decode_opt_list_prim_u_8_strict(deserializer);
+    var var_pending = sse_decode_bool(deserializer);
+    var var_digest = sse_decode_opt_String(deserializer);
+    var var_unchanged = sse_decode_bool(deserializer);
+    return NotificationAvatar(
+      icon: var_icon,
+      pending: var_pending,
+      digest: var_digest,
+      unchanged: var_unchanged,
+    );
+  }
+
+  @protected
   Map<String, String>? sse_decode_opt_Map_String_String_None(
     SseDeserializer deserializer,
   ) {
@@ -25998,9 +26033,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_displayName = sse_decode_String(deserializer);
     var var_avatarBytes = sse_decode_opt_list_prim_u_8_strict(deserializer);
+    var var_avatarPending = sse_decode_bool(deserializer);
     return PushProfile(
       displayName: var_displayName,
       avatarBytes: var_avatarBytes,
+      avatarPending: var_avatarPending,
     );
   }
 
@@ -30187,6 +30224,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_notification_avatar(
+    NotificationAvatar self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_opt_list_prim_u_8_strict(self.icon, serializer);
+    sse_encode_bool(self.pending, serializer);
+    sse_encode_opt_String(self.digest, serializer);
+    sse_encode_bool(self.unchanged, serializer);
+  }
+
+  @protected
   void sse_encode_opt_Map_String_String_None(
     Map<String, String>? self,
     SseSerializer serializer,
@@ -30700,6 +30749,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.displayName, serializer);
     sse_encode_opt_list_prim_u_8_strict(self.avatarBytes, serializer);
+    sse_encode_bool(self.avatarPending, serializer);
   }
 
   @protected

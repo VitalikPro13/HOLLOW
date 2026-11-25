@@ -59,8 +59,8 @@ class NotificationCard {
     this.peerId,
     List<NotificationMessage>? messages,
     DateTime? createdAt,
-  })  : messages = messages ?? [],
-        createdAt = createdAt ?? DateTime.now();
+  }) : messages = messages ?? [],
+       createdAt = createdAt ?? DateTime.now();
 
   NotificationCard withMessages(List<NotificationMessage> kept) =>
       NotificationCard(
@@ -107,14 +107,13 @@ class OsNotificationSink {
     required String messageId,
     required String text,
     Uint8List? avatarBytes,
-  }) =>
-      push.showLocalDmNotification(
-        personKey: personKey,
-        displayName: displayName,
-        messageId: messageId,
-        text: text,
-        avatarBytes: avatarBytes,
-      );
+  }) => push.showLocalDmNotification(
+    personKey: personKey,
+    displayName: displayName,
+    messageId: messageId,
+    text: text,
+    avatarBytes: avatarBytes,
+  );
 
   Future<void> mobileChannel({
     required String serverId,
@@ -124,29 +123,27 @@ class OsNotificationSink {
     required String senderName,
     required String messageId,
     required String text,
-  }) =>
-      push.showLocalChannelNotification(
-        serverId: serverId,
-        channelId: channelId,
-        serverName: serverName,
-        channelName: channelName,
-        senderName: senderName,
-        messageId: messageId,
-        text: text,
-      );
+  }) => push.showLocalChannelNotification(
+    serverId: serverId,
+    channelId: channelId,
+    serverName: serverName,
+    channelName: channelName,
+    senderName: senderName,
+    messageId: messageId,
+    text: text,
+  );
 
   Future<void> desktopDm({
     required String sourceKey,
     required String title,
     required String body,
     Uint8List? avatarBytes,
-  }) =>
-      DesktopNotificationService.instance.showDm(
-        sourceKey: sourceKey,
-        title: title,
-        body: body,
-        avatarBytes: avatarBytes,
-      );
+  }) => DesktopNotificationService.instance.showDm(
+    sourceKey: sourceKey,
+    title: title,
+    body: body,
+    avatarBytes: avatarBytes,
+  );
 
   Future<void> desktopChannel({
     required String serverId,
@@ -154,14 +151,13 @@ class OsNotificationSink {
     required String title,
     required String body,
     Uint8List? avatarBytes,
-  }) =>
-      DesktopNotificationService.instance.showChannel(
-        serverId: serverId,
-        channelId: channelId,
-        title: title,
-        body: body,
-        avatarBytes: avatarBytes,
-      );
+  }) => DesktopNotificationService.instance.showChannel(
+    serverId: serverId,
+    channelId: channelId,
+    title: title,
+    body: body,
+    avatarBytes: avatarBytes,
+  );
 
   /// Takes back the DM notifications keyed by any of [ids].
   Future<void> withdrawPerson(Set<String> ids) => isMobile
@@ -174,13 +170,13 @@ class OsNotificationSink {
       : DesktopNotificationService.instance.showHidden();
 }
 
-final osNotificationSinkProvider =
-    Provider<OsNotificationSink>((_) => const OsNotificationSink());
+final osNotificationSinkProvider = Provider<OsNotificationSink>(
+  (_) => const OsNotificationSink(),
+);
 
 /// Manages notifications — in-app overlay cards when window is visible,
 /// native OS notifications when window is hidden (tray mode).
-class SystemNotificationNotifier
-    extends Notifier<List<NotificationCard>> {
+class SystemNotificationNotifier extends Notifier<List<NotificationCard>> {
   bool _nativeInitialized = false;
 
   /// The OS notification picture per peer id, kept until that person's
@@ -190,9 +186,8 @@ class SystemNotificationNotifier
   /// Bumped by [forgetAvatar]: a read that started before it keeps nothing.
   int _avatarEpoch = 0;
 
-  /// How long a miss (no picture yet, Rust still drawing it, a failed read)
-  /// stands before the next notification asks again: no event follows a
-  /// picture that was only late.
+  /// How long a miss (no picture, a failed read) stands before the next
+  /// notification asks again: no event follows a picture that was only late.
   static const avatarMissRetry = Duration(seconds: 30);
   static const _avatarCacheCap = 256;
 
@@ -220,18 +215,17 @@ class SystemNotificationNotifier
   Future<Uint8List?> _avatarFor(String id) async {
     final hit = _avatarCache[id];
     if (hit != null &&
-        (hit.bytes != null ||
-            clock().difference(hit.at) < avatarMissRetry)) {
+        (hit.bytes != null || clock().difference(hit.at) < avatarMissRetry)) {
       return hit.bytes;
     }
     final epoch = _avatarEpoch;
-    Uint8List? bytes;
+    network_api.PushProfile? profile;
     try {
-      final profile =
-          await network_api.getPushProfile(peerId: id, withAvatar: true);
-      bytes = profile?.avatarBytes;
+      profile = await network_api.getPushProfile(peerId: id, withAvatar: true);
     } catch (_) {}
-    if (epoch == _avatarEpoch) {
+    final bytes = profile?.avatarBytes;
+    // A picture Rust has not drawn yet is no answer: the next banner asks.
+    if (epoch == _avatarEpoch && profile?.avatarPending != true) {
       _avatarCache.remove(id);
       // A busy server's senders come and go; a dropped picture is asked again.
       if (_avatarCache.length >= _avatarCacheCap) {
@@ -248,8 +242,9 @@ class SystemNotificationNotifier
     _avatarEpoch++;
     final links = ref.read(deviceLinkProvider);
     final who = links.identityOf(peerId);
-    _avatarCache
-        .removeWhere((id, _) => id == peerId || links.identityOf(id) == who);
+    _avatarCache.removeWhere(
+      (id, _) => id == peerId || links.identityOf(id) == who,
+    );
   }
 
   /// Show a notification for a new DM message.
@@ -353,16 +348,18 @@ class SystemNotificationNotifier
     // server it does not list yet.
     final gate = ref.read(ageGateProvider);
     if (gate.hidden.contains(serverId) ||
-        (!gate.allowedHere && !ref.read(serverListProvider).containsKey(serverId))) {
+        (!gate.allowedHere &&
+            !ref.read(serverListProvider).containsKey(serverId))) {
       notifLog('channel suppressed: $serverId is hidden on this device');
       return;
     }
     final notifSettings = ref.read(notificationSettingsProvider.notifier);
-    final level =
-        notifSettings.effectiveChannelLevel(serverId, channelId);
+    final level = notifSettings.effectiveChannelLevel(serverId, channelId);
 
     if (level == NotificationLevel.nothing) {
-      notifLog('channel suppressed — notifications off for $serverId/$channelId');
+      notifLog(
+        'channel suppressed — notifications off for $serverId/$channelId',
+      );
       return;
     }
     if (level == NotificationLevel.mentions && !isMention) return;
@@ -462,8 +459,9 @@ class SystemNotificationNotifier
     final cards = <NotificationCard>[];
     for (final c in state) {
       if (ids.contains(c.sourceKey)) continue;
-      final kept =
-          c.messages.where((m) => !ids.contains(m.senderPeerId)).toList();
+      final kept = c.messages
+          .where((m) => !ids.contains(m.senderPeerId))
+          .toList();
       if (kept.isEmpty && c.messages.isNotEmpty) continue;
       cards.add(kept.length == c.messages.length ? c : c.withMessages(kept));
     }
@@ -495,8 +493,7 @@ class SystemNotificationNotifier
   }) {
     SoundService.instance.play(HollowSound.notification);
     final cards = List<NotificationCard>.from(state);
-    final existingIndex =
-        cards.indexWhere((c) => c.sourceKey == sourceKey);
+    final existingIndex = cards.indexWhere((c) => c.sourceKey == sourceKey);
 
     if (existingIndex >= 0) {
       cards[existingIndex] = cards[existingIndex].withMessage(message);
@@ -504,16 +501,18 @@ class SystemNotificationNotifier
       // At capacity: evict the OLDEST card, never silently drop the newest —
       // stale cards must not starve fresh notifications.
       if (cards.length >= 3) cards.removeAt(0);
-      cards.add(NotificationCard(
-        sourceKey: sourceKey,
-        title: title,
-        avatarId: avatarId,
-        isDm: isDm,
-        serverId: serverId,
-        channelId: channelId,
-        peerId: peerId,
-        messages: [message],
-      ));
+      cards.add(
+        NotificationCard(
+          sourceKey: sourceKey,
+          title: title,
+          avatarId: avatarId,
+          isDm: isDm,
+          serverId: serverId,
+          channelId: channelId,
+          peerId: peerId,
+          messages: [message],
+        ),
+      );
     }
     state = cards;
   }
@@ -589,7 +588,8 @@ class SystemNotificationNotifier
     if (nativeFocused != eventFocused) {
       // Whichever source is wrong, the next field report names it.
       notifLog(
-          'focus sources disagree: native=$nativeFocused event=$eventFocused');
+        'focus sources disagree: native=$nativeFocused event=$eventFocused',
+      );
       // One-way repair. A missed `onWindowBlur` leaves the provider stuck on `true`,
       // and the gate in event_provider then drops the message silently; writing the
       // live native `false` back un-sticks it. Never the other direction: a wrong
@@ -609,9 +609,10 @@ class SystemNotificationNotifier
   }
 }
 
-final systemNotificationProvider = NotifierProvider<
-    SystemNotificationNotifier,
-    List<NotificationCard>>(SystemNotificationNotifier.new);
+final systemNotificationProvider =
+    NotifierProvider<SystemNotificationNotifier, List<NotificationCard>>(
+      SystemNotificationNotifier.new,
+    );
 
 /// Whether an OS surface (a notification, the OS call UI) may name a person or
 /// a room or quote a message (C-35, HOL-SEC-155). Never while the lock cover is

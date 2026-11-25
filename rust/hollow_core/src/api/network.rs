@@ -2708,6 +2708,9 @@ pub struct PushProfile {
     /// A PNG we encoded from the checked avatar's first frame, at most 192 px square:
     /// the only avatar bytes an OS notification may carry.
     pub avatar_bytes: Option<Vec<u8>>,
+    /// No icon yet, but one may come (the check or the render did not run now): a
+    /// caller keeping avatars keeps none of this answer.
+    pub avatar_pending: bool,
 }
 
 /// Load a peer's cached profile straight from SQLCipher for push display. Works
@@ -2763,6 +2766,11 @@ pub(crate) fn push_profile_in_for_test(store: &MessageStore, peer_id: &str) -> O
 }
 
 #[cfg(test)]
+pub(crate) fn push_profile_full_for_test(store: &MessageStore, peer_id: &str) -> Option<PushProfile> {
+    push_profile_in(store, peer_id, true).ok().flatten()
+}
+
+#[cfg(test)]
 pub(crate) fn push_name_in_for_test(store: &MessageStore, peer_id: &str) -> Option<PushProfile> {
     push_profile_in(store, peer_id, false).ok().flatten()
 }
@@ -2776,19 +2784,23 @@ fn push_profile_in(store: &MessageStore, peer_id: &str, with_avatar: bool) -> Re
         Some(p) => {
             // The OS's own native codec draws the icon with no tap: it gets only our
             // re-encode of a checked avatar, never the peer's bytes.
-            let avatar = if with_avatar {
-                store
-                    .load_avatar(&master)
-                    .unwrap_or(None)
-                    .and_then(|b| node::image_gate::notification_icon_in(store, &b, node::image_gate::FFI_SLOT_WAIT))
-            } else {
-                None
+            use node::image_gate::Icon;
+            let stored = if with_avatar { store.load_avatar(&master).unwrap_or(None) } else { None };
+            let icon = match stored {
+                Some(b) => node::image_gate::notification_icon_in(store, &b, node::image_gate::FFI_SLOT_WAIT),
+                None => Icon::None,
             };
+            let avatar_pending = icon == Icon::Pending;
+            let avatar = icon.drawn();
             let named = !p.display_name.is_empty();
-            hollow_log!("[HOLLOW-PUSH] get_push_profile: loaded (name={named}, avatar={})", avatar.is_some());
+            hollow_log!(
+                "[HOLLOW-PUSH] get_push_profile: loaded (name={named}, avatar={}, pending={avatar_pending})",
+                avatar.is_some()
+            );
             Ok(Some(PushProfile {
                 display_name: p.display_name,
                 avatar_bytes: avatar,
+                avatar_pending,
             }))
         }
         None => {

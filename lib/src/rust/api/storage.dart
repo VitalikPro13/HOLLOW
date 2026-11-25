@@ -113,11 +113,15 @@ Future<UserProfile?> getProfileLight({required String peerId}) =>
 Future<Uint8List?> getAvatar({required String peerId}) =>
     RustLib.instance.api.crateApiStorageGetAvatar(peerId: peerId);
 
-/// A peer's avatar as an OS notification may carry it (the iOS push hints the
-/// Notification Service Extension attaches): our PNG of the checked still, never the
-/// stored bytes. `None` when there is none, it is refused, or not judged yet.
-Future<Uint8List?> getNotificationAvatar({required String peerId}) =>
-    RustLib.instance.api.crateApiStorageGetNotificationAvatar(peerId: peerId);
+/// The iOS push hints' picture of `peer_id`: our icon, or why there is none now.
+/// `drawn_from` = the digest the caller's own icon file was drawn from, if it has one.
+Future<NotificationAvatar> getNotificationAvatar({
+  required String peerId,
+  String? drawnFrom,
+}) => RustLib.instance.api.crateApiStorageGetNotificationAvatar(
+  peerId: peerId,
+  drawnFrom: drawnFrom,
+);
 
 /// Get only the banner bytes for a peer (lazy load for profile card/DM header).
 Future<Uint8List?> getBanner({required String peerId}) =>
@@ -642,6 +646,46 @@ class MediaListItem {
           ts == other.ts &&
           contentId == other.contentId &&
           albumId == other.albumId;
+}
+
+/// A peer's avatar as an OS notification may carry it (the iOS push hints the
+/// Notification Service Extension attaches).
+class NotificationAvatar {
+  /// Our PNG of the checked still, never the stored bytes. `None` when there is none,
+  /// it is refused, not drawn yet, or unchanged.
+  final Uint8List? icon;
+
+  /// Not drawn yet (busy, or being checked or drawn): keep the last icon and ask again
+  /// in a few seconds, a draw is under way.
+  final bool pending;
+
+  /// The stored avatar's digest, kept with the icon file and handed back as
+  /// `drawn_from`. `None` when there is no avatar.
+  final String? digest;
+
+  /// The avatar still hashes to `drawn_from` and passes: the caller's icon stands.
+  final bool unchanged;
+
+  const NotificationAvatar({
+    this.icon,
+    required this.pending,
+    this.digest,
+    required this.unchanged,
+  });
+
+  @override
+  int get hashCode =>
+      icon.hashCode ^ pending.hashCode ^ digest.hashCode ^ unchanged.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NotificationAvatar &&
+          runtimeType == other.runtimeType &&
+          icon == other.icon &&
+          pending == other.pending &&
+          digest == other.digest &&
+          unchanged == other.unchanged;
 }
 
 /// One read pointer a sibling reported, as Dart hands it back to the store.

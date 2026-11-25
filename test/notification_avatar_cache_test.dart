@@ -1,6 +1,7 @@
 // An OS notification's picture is the PNG Rust drew for the sender
 // (`getPushProfile`), cached per person. A new picture shows on the next
-// notification once their profile changes, and a missing one is asked again.
+// notification once their profile changes, a missing one is asked again, and
+// one Rust has not drawn yet is never kept.
 import 'dart:async';
 import 'dart:typed_data';
 
@@ -31,6 +32,9 @@ class _Api implements RustLibApi {
   /// Holds a read after it took the picture, as a slow Rust draw would.
   static Completer<void>? hold;
 
+  /// People whose picture Rust has not drawn yet (no slot, check under way).
+  static final pending = <String>{};
+
   @override
   Future<PushProfile?> crateApiNetworkGetPushProfile({
     required String peerId,
@@ -40,9 +44,11 @@ class _Api implements RustLibApi {
     if (fail) throw StateError('store busy');
     final p = pictures[peerId];
     await hold?.future;
+    final waiting = pending.contains(peerId);
     return PushProfile(
       displayName: peerId,
-      avatarBytes: p == null ? null : Uint8List.fromList([p]),
+      avatarBytes: p == null || waiting ? null : Uint8List.fromList([p]),
+      avatarPending: waiting,
     );
   }
 
@@ -81,6 +87,7 @@ void main() {
     _Api.asked.clear();
     _Api.fail = false;
     _Api.hold = null;
+    _Api.pending.clear();
   });
 
   late _Sink sink;
@@ -174,6 +181,36 @@ void main() {
     now = now.add(const Duration(hours: 1));
     await dm(c, _x);
     expect(_Api.asked, [_x, _x], reason: 'a picture we have is kept');
+  });
+
+  testWidgets('a picture not drawn yet is asked for on the very next banner', (
+    tester,
+  ) async {
+    final c = await pump(tester);
+    final notes = c.read(systemNotificationProvider.notifier);
+    final now = DateTime(2026, 11, 25, 12);
+    notes.clock = () => now;
+    _Api.pending.add(_x);
+    await dm(c, _x);
+    _Api.pending.clear();
+    await dm(c, _x);
+    await dm(c, _x);
+    expect(sink.shown, [null, 1, 1]);
+    expect(_Api.asked, [
+      _x,
+      _x,
+    ], reason: 'pending is never kept, a drawn one is');
+  });
+
+  testWidgets('a person with no picture is kept as a miss', (tester) async {
+    final c = await pump(tester);
+    final notes = c.read(systemNotificationProvider.notifier);
+    final now = DateTime(2026, 11, 25, 12);
+    notes.clock = () => now;
+    _Api.pictures.remove(_x);
+    await dm(c, _x);
+    await dm(c, _x);
+    expect(_Api.asked, [_x], reason: 'a final none opens no store again');
   });
 
   testWidgets('a failed read is asked again', (tester) async {
