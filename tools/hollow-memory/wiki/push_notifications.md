@@ -302,7 +302,26 @@ db_passphrase) -> Vec<FetchedDm>`.
   "no picture": `systemNotificationProvider._avatarFor` caches only a final answer.
   Every OS notification avatar is ours: Android `ByteArrayAndroidBitmap` (push AND
   the live node's banner via `systemNotificationProvider._avatarFor`), macOS and
-  Windows toasts, and the iOS NSE attachment (`PushHintsCache`, below). The
+  Windows toasts, the iOS NSE attachment (`PushHintsCache`, below), and the
+  iOS DM banners Dart posts itself (the live node's while backgrounded, and the
+  push isolate's content banner that replaces the NSE one): `_showNotification`
+  writes the same `getPushProfile` PNG to a FRESH file per banner
+  (`<caches>/hollow_banner_pictures/<micros>_<rand>.png`, exclusive create, PNG
+  signature checked first) and attaches it as `DarwinNotificationAttachment`.
+  iOS MOVES an attached file into its own store, so a copy is never shared; an
+  attachment iOS refuses fails the plugin's whole post, so the banner is posted
+  again without it (same flags) and the copy deleted. The push isolate writes
+  the copy BEFORE it cancels the NSE banner (`_prepareBannerPicture`, passed in
+  as `prepared`), so the gap with no banner stays short. The identity is checked
+  again after the write (gone = copy deleted, nothing posts) and after the post
+  (gone = `cancel(id)`), since a wipe in the main isolate can land in between. A
+  copy gone before the post means no picture (the plugin replies twice to an
+  attachment it cannot create). Each write, and every iOS launch
+  (`sweepBannerPicturesAtLaunch`), sweeps copies older than 5 min (younger ones
+  may be another isolate's in flight). `forgetPushRegistration` deletes copies
+  still waiting in the folder; one iOS took lives with its notification and
+  goes with the wipe's `cancelAll`. Channel banners carry no picture on either
+  platform; App Lock's neutral banner never one. The
   Android call face is raw RGBA Dart drew (`renderOsCallAvatar`, wiki
   `rules_media_calls`). Done in Rust, not Flutter, so it works in the push isolate
   and the UnifiedPush background engine without asking them to rasterize. A new OS

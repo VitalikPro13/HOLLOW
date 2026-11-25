@@ -151,6 +151,15 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   guard `test/image_file_decode_guard_test.dart`, wiki `push_notifications`. The live app caches
   that PNG per person (`SystemNotificationNotifier._avatarFor`) until `ProfileUpdated`
   (`forgetAvatar`); a miss is asked again after 30 s (`notification_avatar_cache_test`).
+  iOS DM banners Dart posts carry it as an attachment: a fresh PNG copy per banner
+  (iOS moves the file), only bytes with the PNG signature, a refused attachment
+  re-posts the banner without it, the identity re-checked after the write and
+  after the post, leftovers past 5 min swept at each write and each launch, the
+  wipe deletes copies still waiting (`ios_banner_picture_test`). Plugin quirk
+  (flutter_local_notifications 19.5.0, `FlutterLocalNotificationsPlugin.m`
+  `buildStandardNotificationContent` + `show`): an attachment it cannot create
+  answers the error AND then still posts nil content, a second reply; so check
+  the file exists right before `show` and never hand it a path that may be gone.
 - A wipe deletes the push token LOCALLY (FCM `deleteToken`, APNs unregister, UnifiedPush
   unregister) and at the relay, fire-and-forget; with no identity the wake handlers and the
   NSE show and write nothing. HOL-SEC-156.

@@ -180,7 +180,7 @@ final _osNotificationImage = RegExp(
 /// frame (`notification_icon`), never the bytes the peer sent.
 const _osNotificationImageSites = <String, (int, String)>{
   'lib/src/core/services/push_notification_service.dart':
-      (1, 'ours: the large icon is get_push_profile\'s PNG'),
+      (2, 'ours: the large icon and the iOS attachment are get_push_profile\'s PNG'),
   'lib/src/core/services/desktop_notification_service.dart':
       (2, 'ours: the macOS attachment and Windows logo are get_push_profile\'s PNG'),
 };
