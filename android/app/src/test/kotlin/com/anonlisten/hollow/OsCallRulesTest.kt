@@ -393,12 +393,38 @@ class OsCallRulesTest {
     }
 
     @Test
-    fun aRoomNeverCarriesAFace() {
+    fun aMeetingNeverCarriesAPicture() {
         assertNotNull(OsCallRules.avatarFor(OsCallRules.DM, "Ada", 2, pixels(2)))
-        assertNull(OsCallRules.avatarFor("room", "Lounge · Den", 2, pixels(2)))
         assertNull(OsCallRules.avatarFor("meeting", "Meeting with Ada", 2, pixels(2)))
         assertNull(OsCallRules.avatarFor(null, "Ada", 2, pixels(2)))
         assertNull(OsCallRules.avatarFor("DM", "Ada", 2, pixels(2)))
+        assertNull(OsCallRules.avatarFor("Room", "Lounge · Den", 2, pixels(2)))
+    }
+
+    // A voice room's notification shows its server's picture, by the DM face's rules.
+    @Test
+    fun aRoomCarriesItsServerPictureOnlyBesideItsName() {
+        assertNotNull(OsCallRules.avatarFor("room", "Lounge · Den", 2, pixels(2)))
+        assertNull(OsCallRules.avatarFor("room", OsCallRules.HIDDEN_TITLE, 2, pixels(2)))
+        assertNull(OsCallRules.avatarFor("room", "", 2, pixels(2)))
+        assertNull(OsCallRules.avatarFor("room", "  ", 2, pixels(2)))
+        val t = TitleLatch()
+        t.take(OsCallRules.HIDDEN_TITLE)
+        assertNull(OsCallRules.avatarFor("room", t.take("Lounge · Den"), 2, pixels(2)))
+    }
+
+    @Test
+    fun aRoomPictureIsExactlyTheSquareOfPixelsItClaims() {
+        assertNull(OsCallRules.avatarFor("room", "Lounge", null, pixels(2)))
+        assertNull(OsCallRules.avatarFor("room", "Lounge", 2, null))
+        assertNull(OsCallRules.avatarFor("room", "Lounge", 2, ByteArray(15)))
+        assertNull(OsCallRules.avatarFor("room", "Lounge", 2, ByteArray(17)))
+        assertNull(OsCallRules.avatarFor("room", "Lounge", 0, ByteArray(0)))
+        assertNull(OsCallRules.avatarFor("room", "Lounge", -2, pixels(2)))
+        val over = OsCallRules.AVATAR_MAX_SIDE + 1
+        assertNull(OsCallRules.avatarFor("room", "Lounge", over, pixels(over)))
+        assertNull(OsCallRules.avatarFor("room", "Lounge", 46_341, ByteArray(4)))
+        assertNotNull(OsCallRules.avatarFor("room", "Lounge", OsCallRules.AVATAR_MAX_SIDE, pixels(OsCallRules.AVATAR_MAX_SIDE)))
     }
 
     // R-AR-04 on the native side: once a call's or ring's title reads "Hollow", a later named

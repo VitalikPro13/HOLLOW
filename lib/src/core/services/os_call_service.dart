@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../age_gate.dart';
 import '../hidden_notification.dart';
 import '../models/call_record.dart';
 import '../providers/app_lock_provider.dart';
@@ -16,6 +17,7 @@ import '../providers/os_call_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/shell_tab.dart' show ProviderRead;
 import '../providers/voice_channel_provider.dart';
+import '../../rust/api/crdt.dart' as crdt_api;
 import '../../rust/api/network.dart' as network_api;
 import '../../rust/api/storage.dart' as storage_api;
 import 'audio_route.dart';
@@ -66,6 +68,29 @@ final osCallAvatarSourceProvider = Provider<OsCallAvatarSource>((_) {
   };
 });
 
+/// A server's picture for the room notification, or null; same contract as
+/// [OsCallAvatarSource] with a server id.
+final osCallServerPictureSourceProvider = Provider<OsCallAvatarSource>(
+    (_) => (serverId) => loadOsCallServerPicture(serverId));
+
+/// The still server icon as `image_gate` passed it (`getServerAvatar` =
+/// `shown`), redrawn as pixels of our own. Never for a meeting's virtual
+/// server, nor one the Rust age gate hides or cannot judge.
+@visibleForTesting
+Future<OsCallAvatar?> loadOsCallServerPicture(String serverId,
+    {Future<Uint8List?> Function(String serverId)? bytes}) async {
+  if (serverId.startsWith('conf:')) return null;
+  try {
+    if (await serverAgeHiddenNow(serverId)) return null;
+  } catch (_) {
+    return null;
+  }
+  final shown = await (bytes ??
+      (sid) => crdt_api.getServerAvatar(serverId: sid))(serverId);
+  if (shown == null || shown.isEmpty) return null;
+  return renderOsCallAvatar(shown);
+}
+
 /// The OS call mirror, or null where nothing is mirrored (desktops).
 final osCallServiceProvider = Provider<OsCallService?>((ref) {
   if (!osCallPlatform) return null;
@@ -82,6 +107,8 @@ final osCallServiceProvider = Provider<OsCallService?>((ref) {
   if (osCallSpeakerAction) ref.listen(audioRouteProvider, poke);
   ref.listen(appLockedProvider, poke);
   ref.listen(identityProtectionProvider, poke);
+  // A room's server the phone starts hiding blanks its name and picture.
+  ref.listen(ageGateProvider, poke);
   ref.onDispose(service.dispose);
   service.start();
   return service;
@@ -109,10 +136,14 @@ VoidCallback? unlessOsHeld(ProviderRead read, VoidCallback? act) =>
 class _Mirror {
   final String key;
   final OsCallKind kind;
+
+  /// A room's server, whose picture it shows; null for a DM call or meeting.
+  final String? serverId;
   String uuid;
   String title;
 
-  /// Shown beside [title] only, and dropped with it for good (HOL-SEC-155).
+  /// The friend's face or the server's picture, shown beside [title] only and
+  /// dropped with it for good (HOL-SEC-155).
   OsCallAvatar? avatar;
   bool connected = false;
   bool sentMuted = false;
@@ -127,7 +158,8 @@ class _Mirror {
   bool held = false;
   ({bool muted, bool deafened})? beforeHold;
 
-  _Mirror(this.key, this.kind, this.uuid, this.title, this.sentVideo);
+  _Mirror(this.key, this.kind, this.serverId, this.uuid, this.title,
+      this.sentVideo);
 }
 
 /// Mirrors the one live call, voice room or meeting to the OS (#154,
@@ -294,7 +326,7 @@ class OsCallService {
     });
     final callId = call.callId;
     if (master == null || !osCallShowsAvatar(title)) return;
-    _faceThen(master, (face) async {
+    _faceThen(() => _read(osCallAvatarSourceProvider)(master), (face) async {
       // Only the ring it was loaded for (a new ring has a new id), still
       // ringing and still named. The content check covers a lock whose
       // reconcile is queued behind this step.
@@ -310,27 +342,56 @@ class OsCallService {
     });
   }
 
-  /// Loads [master]'s face OFF the queue (a begin or ring-out never waits for
-  /// it), then queues [apply], which must re-check that the call, the peer
-  /// and the name are still the ones it was loaded for.
-  void _faceThen(
-      String master, Future<void> Function(OsCallAvatar face) apply) {
+  /// Loads a picture from [source] OFF the queue (a begin or ring-out never
+  /// waits for it), then queues [apply], which must re-check that the call,
+  /// the peer or server and the name are still the ones it was loaded for.
+  void _faceThen(Future<OsCallAvatar?> Function() source,
+      Future<void> Function(OsCallAvatar face) apply) {
     if (!osCallAvatars) return;
-    unawaited(_face(master).then((face) {
+    unawaited(_face(source).then((face) {
       if (face != null && !_disposed) _enqueue(() => apply(face));
     }));
   }
 
-  /// [master]'s face, or null: not while a name may not show, and never
+  /// [source]'s picture, or null: not while a name may not show, and never
   /// longer than [avatarTimeout].
-  Future<OsCallAvatar?> _face(String master) async {
+  Future<OsCallAvatar?> _face(Future<OsCallAvatar?> Function() source) async {
     try {
       if (!_read(osContentAllowedProvider)) return null;
-      return await _read(osCallAvatarSourceProvider)(master)
-          .timeout(avatarTimeout);
+      return await source().timeout(avatarTimeout);
     } catch (e) {
-      log('[HOLLOW-OSCALL] no face for the call notification: $e');
+      log('[HOLLOW-OSCALL] no picture for the call notification: $e');
       return null;
+    }
+  }
+
+  /// Whether [mirror] is a room whose server this phone hides (18+): it is
+  /// never named or pictured, whatever began.
+  bool _serverHidden(_Mirror mirror) {
+    final sid = mirror.serverId;
+    if (sid == null) return false;
+    try {
+      return _read(serverAgeHiddenProvider(sid));
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// Where [mirror]'s picture comes from, or null: the DM friend's face, a
+  /// room's server picture, nothing for a meeting (a virtual server). An 18+
+  /// server this phone hides already began as "Hollow", which loads nothing.
+  Future<OsCallAvatar?> Function()? _pictureOf(_Mirror mirror) {
+    switch (mirror.kind) {
+      case OsCallKind.dm:
+        final master = osCallPeerMaster(_read);
+        if (master == null) return null;
+        return () => _read(osCallAvatarSourceProvider)(master);
+      case OsCallKind.room:
+        final sid = mirror.serverId;
+        if (sid == null) return null;
+        return () => _read(osCallServerPictureSourceProvider)(sid);
+      case OsCallKind.meeting:
+        return null;
     }
   }
 
@@ -364,7 +425,7 @@ class OsCallService {
     // never named again in this session (1.6).
     var retitle = false;
     if (mirror.title != kHiddenNotificationTitle &&
-        !_read(osContentAllowedProvider)) {
+        (!_read(osContentAllowedProvider) || _serverHidden(mirror))) {
       mirror.title = kHiddenNotificationTitle;
       mirror.avatar = null;
       retitle = true;
@@ -382,21 +443,26 @@ class OsCallService {
   }
 
   Future<_Mirror> _begin(OsSession want) async {
-    final mirror = _Mirror(want.key, want.kind, _mintUuid(),
-        osCallTitle(_read, want), want.video)
+    final mirror = _Mirror(
+        want.key,
+        want.kind,
+        want.kind == OsCallKind.room ? want.serverId : null,
+        _mintUuid(),
+        osCallTitle(_read, want),
+        want.video)
       ..sentSpeaker = want.speaker;
     _live = mirror;
     await _sendBegin(mirror, outgoing: want.outgoing);
-    final master = osCallPeerMaster(_read);
-    if (want.kind == OsCallKind.dm &&
-        master != null &&
-        osCallShowsAvatar(mirror.title)) {
-      _faceThen(master, (face) async {
-        // Only the call it was loaded for, still named. The content check
-        // covers a lock whose reconcile is queued behind this step.
+    final source = osCallShowsAvatar(mirror.title) ? _pictureOf(mirror) : null;
+    if (source != null) {
+      _faceThen(source, (face) async {
+        // Only the call or room it was loaded for, still named. The content
+        // and age checks cover a lock or a hide whose reconcile is queued
+        // behind this step.
         if (!identical(_live, mirror) ||
             !osCallShowsAvatar(mirror.title) ||
-            !_read(osContentAllowedProvider)) {
+            !_read(osContentAllowedProvider) ||
+            _serverHidden(mirror)) {
           return;
         }
         mirror.avatar = face;

@@ -95,7 +95,8 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
 - An 18+ server a phone hides (age gate, Apple 1.2) is hidden on EVERY surface: every
   widget that opens, names, counts or notifies for a server outside the server list reads
   `serverAgeHiddenProvider`; a push isolate uses `server_age_hidden` (fails closed on a
-  phone); banners name no hidden server. Wiki `security_write_gates` §68, §71.
+  phone); banners name no hidden server, nor does the Android voice room notification (title
+  and server picture, blanked for good if the server is hidden mid-room). Wiki `security_write_gates` §68, §71.
 
 ## Notifications
 

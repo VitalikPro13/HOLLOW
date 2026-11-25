@@ -89,7 +89,11 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   unmute while held asks the OS to resume, like the app's Unmute (`test/mute_deafen_test.dart`,
   `os_call_service_test` hold group).
 - The OS title follows the phone notification rule (HOL-SEC-155) and is fixed at begin;
-  the OS call uuid is random, never an id.
+  the OS call uuid is random, never an id. Android's notification picture (the DM friend's face,
+  a voice room's server icon; never a meeting) rides only beside that name, as raw RGBA Dart drew
+  from an `image_gate` getter (`getAvatar`, `getServerAvatar`), only to the mirror it was loaded
+  for, and goes for good with the name; a room's server the phone hides (18+) is never named or
+  pictured, at begin or mid-room. Wiki `os_calls`.
 - Android audio belongs to Telecom while a core-telecom call lives (it is the mode owner): the
   fork's `AudioSwitchManager` does not activate and its route calls go to `OsCallBridge`
   (`requestEndpointChange`, headset-wins `AudioEndpointMapping`; held = parked, `RouteGate`);
