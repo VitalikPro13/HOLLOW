@@ -15,7 +15,7 @@ import java.nio.ByteBuffer
 /**
  * What the call notification shows; [title] is already the privacy-ruled name Dart sent (1.6).
  * [ringing] = a call we placed, not answered yet: hang-up only, nothing to mute. [avatar] = the DM
- * friend's face, already ruled by [OsCallRules.avatarFor]. [speaker] = the app's Speaker button.
+ * friend's face or a room's server picture, already ruled by [OsCallRules.avatarFor]. [speaker] = the app's Speaker button.
  */
 data class CallLook(
     val title: String,

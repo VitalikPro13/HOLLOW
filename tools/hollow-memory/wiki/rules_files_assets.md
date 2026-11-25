@@ -151,8 +151,10 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 - No OS decoder parses a peer's image (#154): an OS notification gets only bytes or pixels we
   made. Message banners and desktop toasts take `get_push_profile`'s avatar, the iOS
   push hints `get_notification_avatar` (Rust `notification_icon`: our PNG of the checked
-  still, rendered in the check's slots, cached by digest), the Android call face raw
-  RGBA (`renderOsCallAvatar`). A new site is listed in `image_file_decode_guard_test.dart`.
+  still, rendered in the check's slots, cached by digest), the Android call face and a voice
+  room's server picture raw RGBA (`renderOsCallAvatar` from `get_avatar` / `get_server_avatar`,
+  the only reads `os_call_service.dart` may make, pinned by the guard; a still over 4x the side
+  decodes scaled, aspect kept, `osCallDecodeSize`). A new site is listed in `image_file_decode_guard_test.dart`.
 - Sender-side link-preview fetches go through the `PublicResolver` client: no loopback,
   private, link-local or metadata address on any hop, no proxy. HOL-SEC-148.
 - Vault shard streams ride `vault_ops::shard_stream_id(cid, si, from, to)`, never the
