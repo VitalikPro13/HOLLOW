@@ -1,0 +1,304 @@
+{
+ "peers": [
+  "j",
+  "k"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "j",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_A"
+  },
+  {
+   "peer": "k",
+   "op": "tap",
+   "target": "semantics:Friends",
+   "index": 0
+  },
+  {
+   "peer": "k",
+   "op": "tap",
+   "target": "text:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "k",
+   "op": "enter_text",
+   "target": "hint:Paste an ID, or type a nickname",
+   "value": "${PEER_A}"
+  },
+  {
+   "peer": "k",
+   "op": "wait_for",
+   "target": "text:${PEER_A}",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "k",
+   "op": "tap",
+   "target": "text:Send request",
+   "index": 0
+  },
+  {
+   "peer": "j",
+   "op": "wait_for",
+   "target": "semantics:Friends, 1 friend request",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "j",
+   "op": "tap",
+   "target": "semantics:Friends",
+   "index": 0
+  },
+  {
+   "peer": "j",
+   "op": "wait_for",
+   "target": "semantics:Accept friend request",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "j",
+   "op": "tap",
+   "target": "semantics:Accept friend request",
+   "index": 0
+  },
+  {
+   "peer": "j",
+   "op": "log",
+   "message": "the accepted friend must reach the UI on BOTH sides, not just the friends table"
+  },
+  {
+   "peer": "j",
+   "op": "wait_for",
+   "target": "text:probe-k",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "k",
+   "op": "wait_for",
+   "target": "text:probe-j",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "k",
+   "op": "tap",
+   "target": "text:probe-j"
+  },
+  {
+   "peer": "k",
+   "op": "wait_for",
+   "target": "field",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "k",
+   "op": "tap",
+   "target": "field",
+   "index": 0
+  },
+  {
+   "peer": "k",
+   "op": "enter_text",
+   "target": "field",
+   "value": "dm from b ${RUN}"
+  },
+  {
+   "peer": "k",
+   "op": "tap",
+   "target": "semantics:Send message",
+   "index": 0
+  },
+  {
+   "peer": "k",
+   "op": "wait_for",
+   "target": "text:dm from b ${RUN}",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "j",
+   "op": "tap",
+   "target": "semantics:Chats",
+   "index": 0
+  },
+  {
+   "peer": "j",
+   "op": "wait_for",
+   "target": "text:dm from b ${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "j",
+   "op": "tap",
+   "target": "text:probe-k"
+  },
+  {
+   "peer": "j",
+   "op": "wait_for",
+   "target": "field",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "j",
+   "op": "tap",
+   "target": "field",
+   "index": 0
+  },
+  {
+   "peer": "j",
+   "op": "enter_text",
+   "target": "field",
+   "value": "dm from a ${RUN}"
+  },
+  {
+   "peer": "j",
+   "op": "tap",
+   "target": "semantics:Send message",
+   "index": 0
+  },
+  {
+   "peer": "j",
+   "op": "wait_for",
+   "target": "text:dm from a ${RUN}",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "k",
+   "op": "wait_for",
+   "target": "text:dm from a ${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "all",
+   "op": "log",
+   "message": "j (the iPhone) places the call: a throwaway sim sits behind the unanswerable notification alert (inactive), and an inactive sim that ANSWERS ends the call about 1 s later (Nov 25), so the Android peer answers"
+  },
+  {
+   "peer": "j",
+   "op": "tap",
+   "target": "semantics:Voice call",
+   "index": 0
+  },
+  {
+   "peer": "j",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "ringing",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "k",
+   "op": "wait_for",
+   "target": "semantics:Accept",
+   "timeout_ms": 45000
+  },
+  {
+   "peer": "j",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "ringing",
+   "timeout_ms": 2000
+  },
+  {
+   "peer": "k",
+   "op": "tap",
+   "target": "semantics:Accept",
+   "index": 0
+  },
+  {
+   "peer": "k",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "active",
+   "timeout_ms": 45000
+  },
+  {
+   "peer": "j",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "active",
+   "timeout_ms": 45000
+  },
+  {
+   "peer": "all",
+   "op": "log",
+   "message": "A-CALLBAR: both minimise the live call; the bar names the route beside the timer"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 6000,
+   "why": "The route settles from the link watchdog's stats sample."
+  },
+  {
+   "peer": "all",
+   "op": "tap",
+   "target": "semantics:Minimise the call",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "target": "type:MobileMinimisedCall",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "target": "type:MobileMinimisedCall > type:HollowBadge",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "all",
+   "op": "dump",
+   "name": "cb-01-bar-route"
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "cb-01-bar-route"
+  },
+  {
+   "peer": "all",
+   "op": "tap",
+   "target": "semantics:Back",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "target": "type:MobileMinimisedCall > type:HollowBadge",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "cb-02-bar-route-chats"
+  },
+  {
+   "peer": "all",
+   "op": "log",
+   "message": "A-CALLBAR: setup done; the runner now cuts the Android emulator's network (never the host's)"
+  }
+ ]
+}

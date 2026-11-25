@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
+import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/providers/lost_call_provider.dart';
 import 'package:hollow/src/core/services/link_resilience.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -28,10 +29,19 @@ LostCall? lostDmCallWith(WidgetRef ref, String peerMaster) {
   return idle ? lost : null;
 }
 
+/// What a link in trouble is doing ("Unstable connection", "Reconnecting",
+/// "Connection lost"), as every call surface says it. A narrow row may take
+/// it plain: no icon, the word ending in an ellipsis when it must.
+HollowBadge linkTroubleMark(LinkHealth health, {bool plain = false}) {
+  assert(health != LinkHealth.healthy, 'a healthy link says nothing');
+  return HollowBadge(LinkHealthSnapshot(health: health).label!,
+      kind: linkTroubleBadgeKind(health),
+      icon: plain ? null : linkTroubleIcon(health),
+      ellipsize: plain);
+}
+
 /// "Connection lost", for the surfaces a lost call lingers on.
-HollowBadge lostCallMark() => HollowBadge('Connection lost',
-    kind: linkTroubleBadgeKind(LinkHealth.lost),
-    icon: linkTroubleIcon(LinkHealth.lost));
+HollowBadge lostCallMark() => linkTroubleMark(LinkHealth.lost);
 
 /// The seconds left before a lost call's surface goes. Visual only: the
 /// surface already says what happened.
