@@ -1,5 +1,5 @@
 diff --git a/include/rtc_desktop_device.h b/include/rtc_desktop_device.h
-index 7d69aae..a1b4881 100644
+index 7d69aae..36af2df 100644
 --- a/include/rtc_desktop_device.h
 +++ b/include/rtc_desktop_device.h
 @@ -18,6 +18,21 @@ class RTCDesktopDevice : public RefCountInterface {
@@ -25,7 +25,7 @@ index 7d69aae..a1b4881 100644
    virtual ~RTCDesktopDevice() {}
  };
 diff --git a/include/rtc_types.h b/include/rtc_types.h
-index d3123a2..e1873e2 100644
+index d3123a2..14ab164 100644
 --- a/include/rtc_types.h
 +++ b/include/rtc_types.h
 @@ -11,6 +11,8 @@
@@ -51,7 +51,7 @@ index d3123a2..e1873e2 100644
  struct RTCAudioOptions {
    RTCAudioOptions() {}
 diff --git a/include/rtc_video_track.h b/include/rtc_video_track.h
-index 46850c5..b77ba9e 100644
+index 46850c5..88b7eb5 100644
 --- a/include/rtc_video_track.h
 +++ b/include/rtc_video_track.h
 @@ -10,12 +10,22 @@ namespace libwebrtc {
@@ -78,7 +78,7 @@ index 46850c5..b77ba9e 100644
    ~RTCVideoTrack() {}
  };
 diff --git a/src/internal/desktop_capturer.h b/src/internal/desktop_capturer.h
-index be024c8..843e98d 100644
+index be024c8..0f232c5 100644
 --- a/src/internal/desktop_capturer.h
 +++ b/src/internal/desktop_capturer.h
 @@ -43,6 +43,14 @@ class ScreenCapturerTrackSource : public webrtc::VideoTrackSource {
@@ -97,18 +97,121 @@ index be024c8..843e98d 100644
    webrtc::VideoSourceInterface<webrtc::VideoFrame>* source() override {
      return static_cast<RTCDesktopCapturerImpl*>(capturer_.get());
 diff --git a/src/rtc_desktop_capturer_impl.cc b/src/rtc_desktop_capturer_impl.cc
-index 9ebf17e..db50375 100644
+index 9ebf17e..2dc607c 100644
 --- a/src/rtc_desktop_capturer_impl.cc
 +++ b/src/rtc_desktop_capturer_impl.cc
-@@ -18,6 +18,7 @@
+@@ -18,12 +18,108 @@
  
  #include "api/sequence_checker.h"
  #include "rtc_base/checks.h"
 +#include "rtc_base/logging.h"
  #include "third_party/libyuv/include/libyuv.h"
++
++#include <algorithm>
++#include <cstdint>
++
++namespace libwebrtc {
++
++namespace {
++
++// HOLLOW: frames kept for reuse; past this, frames still held by encoders or
++// renderers get one-off buffers (never dropped, never drawn over).
++constexpr size_t kMaxCanvasBuffers = 8;
++constexpr int64_t kPoolExhaustedLogIntervalMs = 10000;
++// A smaller source (the 1x1 frame a minimized or hidden window gives) shows
++// as black and never decides the share's size.
++constexpr int kMinSourceSide = 2;
++// Black as libyuv's ARGBToI420 writes it (BT.601 studio range).
++constexpr int kBlackY = 16;
++constexpr int kBlackUV = 128;
++
++struct Placement {
++  int x;
++  int y;
++  int w;
++  int h;
++};
++
++// The largest rect with the source's aspect ratio inside the canvas, centered
++// on even offsets (I420 chroma covers 2x2 pixels).
++Placement FitInside(int src_w, int src_h, int canvas_w, int canvas_h) {
++  int64_t w = canvas_w;
++  int64_t h = canvas_h;
++  if (int64_t{src_w} * canvas_h > int64_t{src_h} * canvas_w) {
++    h = (int64_t{src_h} * canvas_w + src_w / 2) / src_w;
++  } else {
++    w = (int64_t{src_w} * canvas_h + src_h / 2) / src_h;
++  }
++  w = std::clamp<int64_t>(w, 1, canvas_w);
++  h = std::clamp<int64_t>(h, 1, canvas_h);
++  return {static_cast<int>((canvas_w - w) / 2) & ~1,
++          static_cast<int>((canvas_h - h) / 2) & ~1, static_cast<int>(w),
++          static_cast<int>(h)};
++}
++
++// Plain pointers only, so the Windows build can guard the draw with SEH.
++struct DrawJob {
++  const uint8_t* src;  // first pixel of the captured area
++  int src_stride;      // the frame's own stride, never width * 4
++  int src_w;
++  int src_h;
++  bool black_only;
++  Placement at;
++  uint8_t* scaled;  // at.w * at.h ARGB scratch, used only when sizes differ
++  uint8_t* y;
++  int stride_y;
++  uint8_t* u;
++  int stride_u;
++  uint8_t* v;
++  int stride_v;
++  int canvas_w;
++  int canvas_h;
++};
++
++void Draw(const DrawJob& j) {
++  if (j.black_only || j.at.w != j.canvas_w || j.at.h != j.canvas_h) {
++    libyuv::I420Rect(j.y, j.stride_y, j.u, j.stride_u, j.v, j.stride_v, 0, 0,
++                     j.canvas_w, j.canvas_h, kBlackY, kBlackUV, kBlackUV);
++  }
++  if (j.black_only) {
++    return;
++  }
++  const uint8_t* argb = j.src;
++  int argb_stride = j.src_stride;
++  if (j.at.w != j.src_w || j.at.h != j.src_h) {
++    libyuv::ARGBScale(j.src, j.src_stride, j.src_w, j.src_h, j.scaled,
++                      j.at.w * 4, j.at.w, j.at.h, libyuv::kFilterBox);
++    argb = j.scaled;
++    argb_stride = j.at.w * 4;
++  }
++  libyuv::ARGBToI420(argb, argb_stride,
++                     j.y + j.at.y * j.stride_y + j.at.x, j.stride_y,
++                     j.u + (j.at.y / 2) * j.stride_u + j.at.x / 2, j.stride_u,
++                     j.v + (j.at.y / 2) * j.stride_v + j.at.x / 2, j.stride_v,
++                     j.at.w, j.at.h);
++}
++
++bool DrawGuarded(const DrawJob& job) {
  #ifdef WEBRTC_WIN
- #include "modules/desktop_capture/win/window_capture_utils.h"
-@@ -44,22 +45,49 @@ RTCDesktopCapturerImpl::RTCDesktopCapturerImpl(
+-#include "modules/desktop_capture/win/window_capture_utils.h"
++  __try {
++    Draw(job);
++  } __except (EXCEPTION_EXECUTE_HANDLER) {
++    return false;
++  }
++  return true;
++#else
++  Draw(job);
++  return true;
+ #endif
++}
+ 
+-namespace libwebrtc {
++}  // namespace
+ 
+ enum { kCaptureDelay = 33, kCaptureMessageId = 1000 };
+ 
+@@ -44,22 +140,49 @@ RTCDesktopCapturerImpl::RTCDesktopCapturerImpl(
    options_.set_allow_directx_capturer(true);
  #endif
  #ifdef WEBRTC_LINUX
@@ -168,7 +271,7 @@ index 9ebf17e..db50375 100644
      }
    });
  }
-@@ -99,6 +127,13 @@ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
+@@ -99,6 +222,13 @@ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
      capture_delay_ = uint32_t(1000.0 / fps);
    }
  
@@ -182,8 +285,196 @@ index 9ebf17e..db50375 100644
    if (source_id_ != -1) {
      if (!capturer_->SelectSource(source_id_)) {
        capture_state_ = CS_FAILED;
+@@ -137,6 +267,7 @@ bool RTCDesktopCapturerImpl::IsRunning() {
+ }
+ 
+ #ifdef WEBRTC_WIN
++// rtc_desktop_media_list_impl.cc guards its thumbnail capture with this.
+ int filterException(int code, PEXCEPTION_POINTERS ex) {
+   return EXCEPTION_EXECUTE_HANDLER;
+ }
+@@ -173,47 +304,105 @@ void RTCDesktopCapturerImpl::OnCaptureResult(
+     }
+   }
+ 
+-  if (result == webrtc::DesktopCapturer::Result::ERROR_TEMPORARY) {
++  if (result == webrtc::DesktopCapturer::Result::ERROR_TEMPORARY || !frame ||
++      !frame->data()) {
+     return;
+   }
+ 
+-  int width = frame->size().width();
+-  int height = frame->size().height();
+-#ifdef WEBRTC_WIN
+-  webrtc::DesktopRect rect_ = webrtc::DesktopRect::MakeWH(width, height);
++  // HOLLOW: the frame's OWN size and stride describe its pixels. The old
++  // code read them from the window's current rect, which no longer matches
++  // the frame once the window is resized (the diagonal skew of #165), and
++  // from the frame width rounded up elsewhere.
++  const int frame_w = frame->size().width();
++  const int frame_h = frame->size().height();
++  const int stride = frame->stride();
++  if (frame_w <= 0 || frame_h <= 0 ||
++      stride < frame_w * webrtc::DesktopFrame::kBytesPerPixel) {
++    return;
++  }
++  int src_x = 0;
++  int src_y = 0;
++  int src_w = frame_w;
++  int src_h = frame_h;
++  const bool region = w_ > 0 && h_ > 0;
++  if (region) {
++    src_x = std::min<int>(x_, frame_w);
++    src_y = std::min<int>(y_, frame_h);
++    src_w = std::min<int>(w_, frame_w - src_x);
++    src_h = std::min<int>(h_, frame_h - src_y);
++  }
++  const bool real = src_w >= kMinSourceSide && src_h >= kMinSourceSide;
+ 
+-  if (type_ != kScreen) {
+-    webrtc::GetWindowRect(reinterpret_cast<HWND>(source_id_), &rect_);
++  if (canvas_w_ == 0) {
++    if (region) {
++      canvas_w_ = w_;
++      canvas_h_ = h_;
++    } else if (real) {
++      canvas_w_ = src_w;
++      canvas_h_ = src_h;
++    } else {
++      return;  // nothing to size the share by yet (it started minimized)
++    }
+   }
+ 
+-  __try
+-#endif
+-  {
+-    width = w_ > 0 ? w_ : width;
+-    height = h_ > 0 ? h_ : height;
+-    if (!i420_buffer_ || !i420_buffer_.get() ||
+-        i420_buffer_->width() * i420_buffer_->height() != width * height) {
+-      i420_buffer_ = webrtc::I420Buffer::Create(width, height);
++  webrtc::scoped_refptr<CanvasBuffer> canvas = FreeCanvas();
++
++  DrawJob job = {};
++  job.src = frame->data() + src_y * stride +
++            src_x * webrtc::DesktopFrame::kBytesPerPixel;
++  job.src_stride = stride;
++  job.src_w = src_w;
++  job.src_h = src_h;
++  job.black_only = !real;
++  job.canvas_w = canvas_w_;
++  job.canvas_h = canvas_h_;
++  if (real) {
++    job.at = FitInside(src_w, src_h, canvas_w_, canvas_h_);
++    if (job.at.w != src_w || job.at.h != src_h) {
++      const size_t need = static_cast<size_t>(job.at.w) * job.at.h * 4;
++      if (scaled_argb_.size() < need) {
++        scaled_argb_.resize(need);
++      }
++      job.scaled = scaled_argb_.data();
+     }
++  }
++  job.y = canvas->MutableDataY();
++  job.stride_y = canvas->StrideY();
++  job.u = canvas->MutableDataU();
++  job.stride_u = canvas->StrideU();
++  job.v = canvas->MutableDataV();
++  job.stride_v = canvas->StrideV();
++  if (!DrawGuarded(job)) {
++    return;
++  }
+ 
+-    libyuv::ConvertToI420(frame->data(), 0, i420_buffer_->MutableDataY(),
+-                          i420_buffer_->StrideY(), i420_buffer_->MutableDataU(),
+-                          i420_buffer_->StrideU(), i420_buffer_->MutableDataV(),
+-                          i420_buffer_->StrideV(), x_, y_,
+-#ifdef WEBRTC_WIN
+-                          rect_.width(), rect_.height(),
+-#else
+-                          width, height,
+-#endif
+-                          width, height, libyuv::kRotate0, libyuv::FOURCC_ARGB);
++  OnFrame(webrtc::VideoFrame(canvas, 0, webrtc::TimeMillis(),
++                             webrtc::kVideoRotation_0));
++}
+ 
+-    OnFrame(webrtc::VideoFrame(i420_buffer_, 0, webrtc::TimeMillis(),
+-                               webrtc::kVideoRotation_0));
++webrtc::scoped_refptr<RTCDesktopCapturerImpl::CanvasBuffer>
++RTCDesktopCapturerImpl::FreeCanvas() {
++  for (const auto& buffer : canvas_pool_) {
++    if (buffer->HasOneRef()) {
++      return buffer;
++    }
+   }
+-#ifdef WEBRTC_WIN
+-  __except (filterException(GetExceptionCode(), GetExceptionInformation())) {
++  webrtc::scoped_refptr<CanvasBuffer> buffer(
++      new CanvasBuffer(canvas_w_, canvas_h_));
++  if (canvas_pool_.size() < kMaxCanvasBuffers) {
++    canvas_pool_.push_back(buffer);
++    return buffer;
+   }
+-#endif
++  // Each watcher's encoder queue holds frames of its own; dropping here would
++  // freeze the preview and every other watcher behind the slowest one.
++  const int64_t now_ms = webrtc::TimeMillis();
++  if (now_ms - pool_exhausted_logged_ms_ >= kPoolExhaustedLogIntervalMs) {
++    pool_exhausted_logged_ms_ = now_ms;
++    RTC_LOG(LS_WARNING) << "RTCDesktopCapturerImpl: all " << kMaxCanvasBuffers
++                        << " pooled frames still held, sending a one-off "
++                        << canvas_w_ << "x" << canvas_h_ << " buffer";
++  }
++  return buffer;
+ }
+ 
+ void RTCDesktopCapturerImpl::CaptureFrame() {
+diff --git a/src/rtc_desktop_capturer_impl.h b/src/rtc_desktop_capturer_impl.h
+index 4343754..91f8fcc 100644
+--- a/src/rtc_desktop_capturer_impl.h
++++ b/src/rtc_desktop_capturer_impl.h
+@@ -25,10 +25,13 @@
+ #include "modules/desktop_capture/desktop_capture_options.h"
+ #include "modules/desktop_capture/desktop_capturer.h"
+ #include "modules/desktop_capture/desktop_frame.h"
++#include "rtc_base/ref_counted_object.h"
+ #include "rtc_base/thread.h"
+ #include "src/internal/vcm_capturer.h"
+ #include "src/internal/video_capturer.h"
+ 
++#include <vector>
++
+ namespace libwebrtc {
+ 
+ class RTCDesktopCapturerImpl : public RTCDesktopCapturer,
+@@ -64,11 +67,24 @@ class RTCDesktopCapturerImpl : public RTCDesktopCapturer,
+       std::unique_ptr<webrtc::DesktopFrame> frame) override;
+ 
+  private:
++  using CanvasBuffer = webrtc::RefCountedObject<webrtc::I420Buffer>;
++
+   void CaptureFrame();
++  // HOLLOW: a canvas no queued frame still holds; a one-off buffer when every
++  // pooled one is held, so one stalled encoder never stops the share.
++  webrtc::scoped_refptr<CanvasBuffer> FreeCanvas();
+   webrtc::DesktopCaptureOptions options_;
+   std::unique_ptr<webrtc::DesktopCapturer> capturer_;
+   std::unique_ptr<webrtc::Thread> thread_;
+-  webrtc::scoped_refptr<webrtc::I420Buffer> i420_buffer_;
++  // HOLLOW: every frame leaves at ONE size, fixed by the first real frame; a
++  // source that later changes size (a resized or minimized window) is fitted
++  // inside it with black bars, so the encoder never reconfigures mid-share.
++  // Pooled: a buffer the encoder or a renderer still reads is never rewritten.
++  int canvas_w_ = 0;
++  int canvas_h_ = 0;
++  std::vector<webrtc::scoped_refptr<CanvasBuffer>> canvas_pool_;
++  std::vector<uint8_t> scaled_argb_;
++  int64_t pool_exhausted_logged_ms_ = 0;
+   CaptureState capture_state_ = CS_STOPPED;
+   DesktopType type_;
+   webrtc::DesktopCapturer::SourceId source_id_;
 diff --git a/src/rtc_desktop_device_impl.cc b/src/rtc_desktop_device_impl.cc
-index 2c512dc..1c021ea 100644
+index 2c512dc..2c38594 100644
 --- a/src/rtc_desktop_device_impl.cc
 +++ b/src/rtc_desktop_device_impl.cc
 @@ -29,4 +29,19 @@ scoped_refptr<RTCDesktopMediaList> RTCDesktopDeviceImpl::GetDesktopMediaList(
@@ -207,7 +498,7 @@ index 2c512dc..1c021ea 100644
 +
  }  // namespace libwebrtc
 diff --git a/src/rtc_desktop_device_impl.h b/src/rtc_desktop_device_impl.h
-index f37a84a..732c39b 100644
+index f37a84a..64158dc 100644
 --- a/src/rtc_desktop_device_impl.h
 +++ b/src/rtc_desktop_device_impl.h
 @@ -25,6 +25,9 @@ class RTCDesktopDeviceImpl : public RTCDesktopDevice {
@@ -221,7 +512,7 @@ index f37a84a..732c39b 100644
    webrtc::Thread* signaling_thread_ = nullptr;
    std::map<DesktopType, scoped_refptr<RTCDesktopMediaListImpl>>
 diff --git a/src/rtc_desktop_media_list_impl.cc b/src/rtc_desktop_media_list_impl.cc
-index a777bcb..9cbec5c 100644
+index a777bcb..4f2eb5f 100644
 --- a/src/rtc_desktop_media_list_impl.cc
 +++ b/src/rtc_desktop_media_list_impl.cc
 @@ -18,6 +18,7 @@
@@ -286,7 +577,7 @@ index a777bcb..9cbec5c 100644
  
  #ifdef WEBRTC_WIN
 diff --git a/src/rtc_video_track_impl.cc b/src/rtc_video_track_impl.cc
-index 0c3d78b..2cb3f78 100644
+index 0c3d78b..94c418a 100644
 --- a/src/rtc_video_track_impl.cc
 +++ b/src/rtc_video_track_impl.cc
 @@ -28,4 +28,24 @@ void VideoTrackImpl::RemoveRenderer(
@@ -315,7 +606,7 @@ index 0c3d78b..2cb3f78 100644
 +
  }  // namespace libwebrtc
 diff --git a/src/rtc_video_track_impl.h b/src/rtc_video_track_impl.h
-index 4b083e7..f34457d 100644
+index 4b083e7..0325a7e 100644
 --- a/src/rtc_video_track_impl.h
 +++ b/src/rtc_video_track_impl.h
 @@ -42,6 +42,8 @@ class VideoTrackImpl : public RTCVideoTrack {

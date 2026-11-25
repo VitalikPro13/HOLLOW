@@ -295,8 +295,24 @@ void FlutterScreenCapture::OnStop(scoped_refptr<RTCDesktopCapturer> capturer) {
 }
 
 void FlutterScreenCapture::OnError(scoped_refptr<RTCDesktopCapturer> capturer) {
-  // std::cout << " OnError: " << capturer->source()->id().std_string()
-  //          << std::endl;
+  // HOLLOW (#165): the wrapper reports a capture that can never resume (the
+  // shared window closed) here and stops capturing, which left the track live
+  // on its last frame. Dart reads the event as the track's source ending and
+  // stops the share as if the user had.
+  std::string track_id;
+  {
+    std::lock_guard<std::mutex> lock(capture_tracks_mutex_);
+    auto it = capture_tracks_.find(capturer.get());
+    if (it == capture_tracks_.end()) {
+      return;
+    }
+    track_id = it->second;
+    capture_tracks_.erase(it);
+  }
+  EncodableMap info;
+  info[EncodableValue("event")] = "desktopCaptureEnded";
+  info[EncodableValue("trackId")] = EncodableValue(track_id);
+  base_->event_channel()->Success(EncodableValue(info));
 }
 
 void FlutterScreenCapture::GetDesktopSourceThumbnail(
@@ -609,11 +625,18 @@ void FlutterScreenCapture::GetDisplayMedia(
         desktop_capturer, video_source_label,
         base_->ParseMediaConstraints(video_constraints));
 
+    {
+      std::lock_guard<std::mutex> lock(capture_tracks_mutex_);
+      capture_tracks_[desktop_capturer.get()] = uuid;
+    }
+
     // HOLLOW: with the null-safe wrapper a session without a usable backend
     // reports CS_FAILED here instead of crashing — surface it instead of
     // handing Dart a dead track.
     if (desktop_capturer->Start(uint32_t(fps)) ==
         RTCDesktopCapturer::CaptureState::CS_FAILED) {
+      std::lock_guard<std::mutex> lock(capture_tracks_mutex_);
+      capture_tracks_.erase(desktop_capturer.get());
       result->Error("Bad Arguments", "desktop capture failed to start!");
       return;
     }
@@ -644,9 +667,18 @@ void FlutterScreenCapture::GetDisplayMedia(
 // Native capturer cleanup
 // ---------------------------------------------------------------------------
 
+void FlutterScreenCapture::ForgetDesktopCaptureTrack(
+    const std::string& track_id) {
+  std::lock_guard<std::mutex> lock(capture_tracks_mutex_);
+  for (auto it = capture_tracks_.begin(); it != capture_tracks_.end();) {
+    it = it->second == track_id ? capture_tracks_.erase(it) : std::next(it);
+  }
+}
+
 void FlutterScreenCapture::CleanupNativeCapturersForStream(
     const std::string& stream_id) {
-  (void)stream_id;
+  // A share's stream and its video track carry the same uuid.
+  ForgetDesktopCaptureTrack(stream_id);
 #if defined(_WIN32) && defined(HOLLOW_USE_NATIVE_SCREEN_CAPTURER)
   // Native Graphics-Capture video is gated off on stock libwebrtc (see the
   // include block + GetDisplayMedia). Map stays empty unless re-enabled.

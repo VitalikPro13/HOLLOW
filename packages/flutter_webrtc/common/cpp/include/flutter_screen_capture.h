@@ -10,7 +10,11 @@
 #include "rtc_desktop_capturer.h"
 #include "rtc_desktop_media_list.h"
 
+#include <iterator>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <string>
 
 #if defined(_WIN32)
 namespace flutter_webrtc_plugin {
@@ -35,6 +39,9 @@ class FlutterScreenCapture : public MediaListObserver,
                        std::unique_ptr<MethodResultProxy> result);
 
   void CleanupNativeCapturersForStream(const std::string& stream_id);
+
+  // HOLLOW (#165): a stopped track's capturer reports no ended event.
+  void ForgetDesktopCaptureTrack(const std::string& track_id);
 
   void GetDesktopSources(const EncodableList& types,
                          std::unique_ptr<MethodResultProxy> result);
@@ -81,6 +88,12 @@ class FlutterScreenCapture : public MediaListObserver,
   FlutterWebRTCBase* base_;
   std::map<DesktopType, scoped_refptr<RTCDesktopMediaList>> medialist_;
   std::vector<scoped_refptr<MediaSource>> sources_;
+
+  // HOLLOW (#165): the video track each running desktop capturer feeds, so a
+  // capturer that fails for good (its window closed) can end that track in
+  // Dart. OnError arrives on the signaling thread, hence the lock.
+  std::mutex capture_tracks_mutex_;
+  std::map<RTCDesktopCapturer*, std::string> capture_tracks_;
 
   // Loopback (system/app) audio session for screen share — adopted from
   // upstream 1.5.2 (#2060). Single session (Hollow shares one screen at a

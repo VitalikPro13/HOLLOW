@@ -293,6 +293,14 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 - Screen capture: native (WGC/SCK); desktop share audio = the out-of-process
   `screen_audio_capturer` over `0x03`; SCK audio-only needs an ignored `.screen` output.
   `project_screen_capture`.
+- Windows/Linux share VIDEO = the wrapper's `RTCDesktopCapturerImpl` (the plugin's WGC
+  `NativeScreenCapturer` is gated off, not even compiled): a frame is read ONLY by its own
+  size and `stride()`, never a window rect, and leaves at the share's ONE output size (first
+  real frame), letterboxed (#165, `BUILDING.md` item 5). A change there means a DLL rebuild on
+  the PC's warm tree and a `.so` rebuild on the VM; the patch file moves with both.
+- A capture that fails for good (shared window closed) ends the share through the ONE existing
+  path: wrapper `OnError` -> plugin `desktopCaptureEnded` -> track `muted` -> the 2 s share
+  pollers -> `stopScreenShare()`. Never a second stop path. Wiki `services_voice_webrtc`.
 - A voice channel share runs ONE audio capture (`_shareAudioCapture`), every platform; each
   packet goes from the SHARER over its own data channel to `shareAudioTargets` (current watchers
   it serves, direct or forwarder-routed), read per packet; a forwarder carries video only and is

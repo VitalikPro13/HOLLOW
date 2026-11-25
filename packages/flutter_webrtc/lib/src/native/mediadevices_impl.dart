@@ -6,6 +6,7 @@ import 'package:webrtc_interface/webrtc_interface.dart';
 
 import 'event_channel.dart';
 import 'media_stream_impl.dart';
+import 'media_stream_track_impl.dart';
 import 'utils.dart';
 
 class MediaDeviceNative extends MediaDevices {
@@ -23,6 +24,10 @@ class MediaDeviceNative extends MediaDevices {
     switch (map['event']) {
       case 'onDeviceChange':
         ondevicechange?.call(null);
+        break;
+      case 'desktopCaptureEnded':
+        final trackId = map['trackId'];
+        if (trackId is String) markCaptureTrackEnded(trackId);
         break;
     }
   }

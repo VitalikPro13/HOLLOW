@@ -11,6 +11,9 @@ Both binaries were built 2026-07-19 from the same pinned sources: Windows on
 the maintainer machine (`D:\libwebrtc-build`), Linux on the build VM
 (`~/libwebrtc-build`) — both trees remain warm for incremental rebuilds. The
 Linux binary was relinked 2026-09-10 with `hollow-pulse-reinit.patch` (below).
+The Windows binary was rebuilt 2026-11-25 with item 5 of
+`hollow-screencast.patch` (issue #165). The Linux `.so` predates item 5 and
+still runs the old frame conversion until it is rebuilt from this patch.
 
 ## What the custom build changes
 
@@ -74,6 +77,23 @@ braces. Upstream WebRTC main still carries the bug as of 2026-09-10.
    the same id skips the portal prompt for the rest of the process lifetime,
    and a fresh id forces a fresh prompt. Reached from the plugin's
    `GetDisplayMedia` via the `wayland-portal:<generation>` deviceId sentinel.
+5. **Desktop frames drawn from the frame itself, at one size** (issue #165,
+   `src/rtc_desktop_capturer_impl.{h,cc}`). Upstream converted each frame
+   with the SOURCE WINDOW'S CURRENT RECT as its width and stride
+   (`GetWindowRect` on Windows), which stops matching the captured frame the
+   moment a shared window is resized: the picture skews diagonally and libyuv
+   can read past the frame. Frames are now read with their own size and
+   `stride()`. The first real frame fixes the share's output size; a later
+   frame of another size (resized, maximized, minimized to the GDI capturer's
+   1x1) is scaled to fit inside it, aspect kept, with black bars, so the
+   encoder never reconfigures mid-share. Output buffers come from a pool
+   (8) and are never rewritten while an encoder or a renderer still holds
+   them; when all are held (one stalled watcher's encoder queue can pin
+   them) the frame gets a one-off buffer and a warning is logged at most
+   every 10 s, so one slow watcher never freezes the preview or the other
+   watchers. A capturer that fails for good (the
+   window closed) still reports `OnError`; the plugin turns that into the
+   `desktopCaptureEnded` event (not part of the binary).
 
 Related but *not* in the binary: the flutter_webrtc plugin's
 `updateRtpParameters` (`common/cpp/src/flutter_peerconnection.cc`) must call
