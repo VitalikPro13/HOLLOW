@@ -56,6 +56,12 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   and a block (here or from a sibling) ends a ringing or live call with them. A new call entry
   point hides itself for a blocked person (`peerBlockedProvider`). Harness
   `a_blocked_friends_call_never_rings`, `test/widget/block_reach_test.dart`.
+- A DM call ends through ONE teardown (`CallNotifier._endOnce`): the first end path sets the
+  cause and `_ending`; any end arriving meanwhile (the peer's `end` crossing our hang-up, busy,
+  reject, link loss, ring timeout, answered elsewhere) awaits it and changes nothing. A new end
+  path goes through `_endOnce`, never a bare `_endCause =` + `_cleanup()`, or media closes twice
+  and the call line, `lastEndCause` and the lost-call linger read the second cause.
+  `test/call_end_cause_test.dart`.
 - VAD/speaking state lives in `speaking_provider.dart`, NEVER in CallState/
   VoiceChannelState. REMOTE peers membership-select; OURSELVES = a bool
   (`vcLocalSpeakingProvider`, the set is DEVICE-keyed). LOCAL mic level =

@@ -94,7 +94,8 @@ decisions in its section 11. Android: `OsCallBridge.kt`, `HollowCallService.kt` 
   a resume during a carrier call may hold the carrier call). A CallKit reset while held gives
   the audio back first.
 - `CallNotifier.lastEndCause` (the `end` reason): set once per call by its FIRST `_cleanup`,
-  no cause = `linkLost` (as the call record reads it), cleared when a new call starts.
+  no cause = `linkLost` (as the call record reads it), cleared when a new call starts. Only one
+  teardown runs per call (`_endOnce`): an end crossing ours waits and keeps our cause.
 - `osFailed` or `begin` answering `ok: false` = unmirrored: never begun again on `osReset`, still
   ended, still sent `connected`/`setMuted`/`update` (Android's fallback CallStyle uses them).
 - Probe keys: `osCall` (`none`, `dm placing` = answered, media coming up, `room live`...),

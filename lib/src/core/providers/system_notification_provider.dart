@@ -7,6 +7,7 @@ import 'package:hollow/src/core/message_preview.dart';
 import 'package:hollow/src/core/providers/app_lock_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart';
+import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/duress_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
 import 'package:hollow/src/core/providers/app_lifecycle_provider.dart';
@@ -182,9 +183,21 @@ class SystemNotificationNotifier
     extends Notifier<List<NotificationCard>> {
   bool _nativeInitialized = false;
 
-  /// Cached avatar bytes per peer/server id for the native toast image. Avoids
-  /// re-fetching on every message in the same burst.
-  final Map<String, Uint8List?> _avatarCache = {};
+  /// The OS notification picture per peer id, kept until that person's
+  /// profile changes ([forgetAvatar]), so a burst of messages asks once.
+  final Map<String, ({Uint8List? bytes, DateTime at})> _avatarCache = {};
+
+  /// Bumped by [forgetAvatar]: a read that started before it keeps nothing.
+  int _avatarEpoch = 0;
+
+  /// How long a miss (no picture yet, Rust still drawing it, a failed read)
+  /// stands before the next notification asks again: no event follows a
+  /// picture that was only late.
+  static const avatarMissRetry = Duration(seconds: 30);
+  static const _avatarCacheCap = 256;
+
+  @visibleForTesting
+  DateTime Function() clock = DateTime.now;
 
   @override
   List<NotificationCard> build() => [];
@@ -201,19 +214,42 @@ class SystemNotificationNotifier
     }
   }
 
-  /// The avatar an OS notification may carry for a peer/server id, cached: the
+  /// The avatar an OS notification may carry for a peer id, cached: the
   /// push profile's PNG that Rust drew, the same source as the push banner. An
   /// OS decoder never sees a peer's own bytes, so no raw image getter here.
   Future<Uint8List?> _avatarFor(String id) async {
-    if (_avatarCache.containsKey(id)) return _avatarCache[id];
+    final hit = _avatarCache[id];
+    if (hit != null &&
+        (hit.bytes != null ||
+            clock().difference(hit.at) < avatarMissRetry)) {
+      return hit.bytes;
+    }
+    final epoch = _avatarEpoch;
     Uint8List? bytes;
     try {
       final profile =
           await network_api.getPushProfile(peerId: id, withAvatar: true);
       bytes = profile?.avatarBytes;
     } catch (_) {}
-    _avatarCache[id] = bytes;
+    if (epoch == _avatarEpoch) {
+      _avatarCache.remove(id);
+      // A busy server's senders come and go; a dropped picture is asked again.
+      if (_avatarCache.length >= _avatarCacheCap) {
+        _avatarCache.remove(_avatarCache.keys.first);
+      }
+      _avatarCache[id] = (bytes: bytes, at: clock());
+    }
     return bytes;
+  }
+
+  /// Drops the cached picture of [peerId]'s person, under any of their ids, so
+  /// the next notification shows the one they have now.
+  void forgetAvatar(String peerId) {
+    _avatarEpoch++;
+    final links = ref.read(deviceLinkProvider);
+    final who = links.identityOf(peerId);
+    _avatarCache
+        .removeWhere((id, _) => id == peerId || links.identityOf(id) == who);
   }
 
   /// Show a notification for a new DM message.
