@@ -272,7 +272,7 @@ pub(crate) fn tick(
             if heard >= super::retire_round::IDENTITIES || now_ms.saturating_sub(started) >= ROUND_WAIT_MS {
                 settle(
                     crdt_resync, server_states, mls, gossip_overlays, ws_cmd_tx, ws_room_peers, event_tx, &store, local_master, device,
-                    crypto_store, crdt_store, &sid, choice,
+                    crypto_store, crdt_store, db_path, db_passphrase, &sid, choice,
                 );
             }
             continue;
@@ -389,6 +389,8 @@ fn settle(
     device: &crate::identity::native_identity::NativeKeypair,
     crypto_store: &crate::crypto::CryptoStore,
     crdt_store: &super::crdt_store::CrdtStore,
+    db_path: &str,
+    db_passphrase: &str,
     server_id: &str,
     choice: Option<String>,
 ) {
@@ -438,6 +440,11 @@ fn settle(
     let _ = store.delete_setting(&format!("{LOST_RESTORE}{server_id}"));
     let _ = event_tx.try_send(super::types::NetworkEvent::ServerUpdated { server_id: server_id.to_string() });
     hollow_log!("[HOLLOW-CRDT] Restored {server_id} from members' witnesses ({})", if choice.is_some() { "a named point" } else { "rolled back" });
+    // Until now our fold seated no member, so their profiles were dropped on arrival and
+    // nothing announces again to a device already met.
+    let room: Vec<String> = ws_room_peers.get(server_id).map(|p| p.iter().cloned().collect()).unwrap_or_default();
+    let among = super::name_asks::Among::Server { id: server_id.to_string(), members: state.members.keys().cloned().collect() };
+    super::name_asks::ask_in_background(ws_cmd_tx, db_path, db_passphrase, room, among, local_master, &device.peer_id());
 }
 
 /// The chooser's view of every restore (appendix A), for `api::device_proof`.
