@@ -764,6 +764,13 @@ notification, banner or on-screen check on an iOS sim is therefore blind: prove 
 emulator (`fleet.ps1` installs with `adb install -g`, which pre-grants POST_NOTIFICATIONS) or by
 hand. Answering it would need a tap on the Simulator window (input injection on the host, not
 allowed) or a third-party tool writing the sim's private permission store.
+It bit again on Nov 21: `archive_unopened_mobile` Phase 3 ("a mention in #second shows the
+banner over #general") failed on an iPhone peer and read like a product bug. A-MENTION (Nov 26)
+logged the gate on both platforms: the iPhone took the mention (`mention=true`, not muted, not
+viewing) and routed it to the OS because `bg=true`, and `xcrun simctl io <udid> screenshot`
+showed the alert over the app; the Android emulator showed the banner over #general.
+`mention_banner_mobile.json` is that proof on its own (plain post: no banner, mention: banner,
+muted channel: silent), receiver `a` on Android (`FLEET_ANDROID_PEERS`).
 
 **File fixtures are read where the PEER runs (t18-archive, 2026-11-19).** `attach_file` and
 `arm_file_pick` open the path inside the app's process: an Android emulator cannot see a Mac

@@ -8,11 +8,14 @@
     "A throwaway server, deleted at the end.",
     "Phase 3 (notification default): a sits in #general; b posts a plain line in #second (a",
     "server a never set notifies mentions only: no in-chat banner), then a mention of a (banner).",
+    "Phase 3 needs a on an ANDROID emulator: an iOS Simulator never answers the notification",
+    "prompt, the app stays inactive and every in-app banner goes to the OS path instead (wiki",
+    "fleet_probe, iOS trap; A-MENTION Nov 26). mention_banner_mobile proves the banner alone.",
     "",
     "#154: servers live on the Servers tab and open as a page (channel list, Back to it from a",
     "channel); Archive opens from the Chats header as a page of its own.",
     "",
-    "run (Mac mini): pwsh scripts/fleet.ps1 -Scenario archive_unopened_mobile -Peers a,b"
+    "run (Mac mini): FLEET_ANDROID_PEERS=<a's letter> pwsh scripts/fleet.ps1 -Scenario archive_unopened_mobile -Peers a,b"
   ],
   "peers": ["a", "b"],
   "steps": [
