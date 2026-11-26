@@ -245,6 +245,8 @@ Optional slots, the same on every chip: `icon` (an `IconData` at 14) or `leading
 
 A chip's label is always `Flexible` and ellipsizes. A row of equal-width sub-tabs (`expand: true` inside `Expanded`) divides the width between them, and at a large text scale the longest label has to give somewhere; without this it overflows its own chip.
 
+**The one larger glyph is a reaction under a message** (`ReactionBar`, #82, Nov 26): the emote or emoji IS what the chip says, so it draws in a 22 px box (scaled with the text) and the chip stands 32 px tall; the count keeps `label`. It is not a second chip size: every other `leading` stays 14. On a phone a reaction chip passes `touchTarget: true`, which grows its tap area to 44 px around the unchanged painting; the bar takes that margin back from its spacing, so painted gaps stay, and the gap between wrapped rows is never smaller than the margin, so no target covers the chip painted above it.
+
 ### 4.2 Buttons
 
 `HollowButton` is healthy: four variants, one raw constructor in the tree. What was missing is which variant goes where: 158 `.filled` uses against a rule of roughly one per screen. Sweep 9 (2026-09-19) brought it to 115, each the one commit of its screen, pane, dialog or sheet.
