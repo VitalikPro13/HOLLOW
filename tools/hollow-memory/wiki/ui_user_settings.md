@@ -52,7 +52,8 @@ One row for every page, desktop and phone:
   clutter). Top-level sections drop their own top gap (`_SettingsTopLevel` marker); nested
   ones keep xl.
 - `SettingsSection(title, subtitle, action, children)`, `SettingsRow(title, subtitle |
-  subtitleWidget, leading, trailing, wideTrailing, enabled, titleTrailing, monoTitle)`,
+  subtitleWidget, leading, trailing, wideTrailing, stackWhenNarrow, stackLeadShare,
+  trailingTop, enabled, titleTrailing, titleWidget, monoTitle)`,
   `SettingsSwitchRow`, `SettingsChoiceRow<T>` (chips; its subtitle describes the SELECTED
   option), `SettingsSliderRow` (slider 200 + mono readout), `SettingsExpandRow` (reveals a
   list), `SettingsAdvanced` (the one fold per page, open when something inside is
@@ -80,6 +81,15 @@ One row for every page, desktop and phone:
 - **Devices**: device rows (`titleTrailing` "This device" badge; others in a More menu),
   Remove asks retired or lost or stolen first (0.14, wiki `ui_dialogs` "Removing a device"),
   Link another device (the page's filled), Advanced (sync check, reset the device list).
+  A device WAITING for approval (restored backup, or cut off by a recovery): its title is
+  one line beside the "Waiting" badge (a name ellipsizes, an id fallback is the whole id in
+  a mono `PeerIdText`, shortened once to the width and keeping its ending; a `titleTrailing`
+  Wrap wrapped "12D3..." over its ending on a phone); Refuse and Approve are a `HollowDialogActionRow` under the explanation once the
+  text would keep less than three fifths of the row (`stackWhenNarrow`, `stackLeadShare:
+  0.6`: every phone, a narrow desktop window), touch-sized on a phone, `trailingTop` so the
+  tile and buttons sit on the title's line. "Link another device" below it stacks the
+  same way with a touch-sized button. `devices_waiting_row_layout_test` (320 x 1.0/1.3/2.0,
+  375 and 430 x 1.0/1.3, desktop 900).
 - **Appearance** (desktop): Theme, Layout, then **Places** (#141, 0.14.1,
   `SidebarItemsSection`): the subtitle says Home always shows (no switch), then one `SettingsSwitchRow` per available
   place (no Shop row on store builds) writing `hiddenSidebarItemsProvider` (setting key

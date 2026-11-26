@@ -85,11 +85,21 @@ class _DevicesCategoryViewState extends ConsumerState<DevicesCategoryView> {
               title: 'Link another device',
               subtitle: "Show a code here, type it on the new device. Keep both "
                   "online until it's done.",
-              trailing: HollowButton.filled(
-                compact: true,
-                onPressed: () =>
-                    showDeviceLinkDialog(context, mode: DeviceLinkMode.showCode),
-                child: const Text('Link a device'),
+              // As the waiting row above it: under the text once beside it the
+              // text would break inside words.
+              stackWhenNarrow: true,
+              stackLeadShare: 0.6,
+              trailing: HollowDialogActionRow(
+                leadingCount: 0,
+                children: [
+                  HollowButton.filled(
+                    compact: !SettingsDensity.touchOf(context),
+                    touch: SettingsDensity.touchOf(context),
+                    onPressed: () =>
+                        showDeviceLinkDialog(context, mode: DeviceLinkMode.showCode),
+                    child: const Text('Link a device'),
+                  ),
+                ],
               ),
             ),
           ],
@@ -303,23 +313,46 @@ class _WaitingDeviceRowState extends ConsumerState<_WaitingDeviceRow> {
           : 'Restored from a backup. It joins on ${rosterDateLabel(context, joins)} '
               'unless you refuse it.';
     }
+    final id = widget.device.devicePeerId;
+    final title = _rosterDeviceTitle(ref, id);
+    final touch = SettingsDensity.touchOf(context);
     return SettingsRow(
-      title: _rosterDeviceTitle(ref, widget.device.devicePeerId),
-      titleTrailing: const HollowBadge('Waiting'),
-      leading: const _KindTile(LucideIcons.monitorSmartphone),
-      subtitle: subtitle,
-      trailing: Row(
+      title: title,
+      // One line beside its badge: a name ellipsizes, an id keeps its ending.
+      titleWidget: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          Flexible(
+            child: title == shortPeerLabel(id)
+                ? PeerIdText(id,
+                    style: HollowTypography.mono.copyWith(color: HollowTheme.of(context).textPrimary))
+                : Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+          ),
+          const SizedBox(width: HollowSpacing.sm),
+          const HollowBadge('Waiting'),
+        ],
+      ),
+      leading: const _KindTile(LucideIcons.monitorSmartphone),
+      subtitle: subtitle,
+      // Beside a three-line explanation the buttons leave it a word a line on a
+      // phone; short of three fifths of the row they go below it.
+      stackWhenNarrow: true,
+      stackLeadShare: 0.6,
+      trailingTop: true,
+      // One line when both fit, else full width, as a dialog's actions do.
+      trailing: HollowDialogActionRow(
+        leadingCount: 0,
+        children: [
           HollowButton.ghost(
-            compact: true,
+            compact: !touch,
+            touch: touch,
             onPressed: _approving != null ? null : () => _answer(false),
             loading: _approving == false,
             child: const Text('Refuse'),
           ),
-          const SizedBox(width: HollowSpacing.sm),
           HollowButton.outline(
-            compact: true,
+            compact: !touch,
+            touch: touch,
             onPressed: _approving != null ? null : _approve,
             loading: _approving == true,
             child: const Text('Approve'),
