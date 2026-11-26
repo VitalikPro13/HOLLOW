@@ -215,7 +215,7 @@ async fn dispatch_one(
     // that does not re-stamp it has its own answer refused by the auto-download
     // gate. Same for the decline pin: a declined push is what a manual pull is for.
     requested_file_receipts.insert(file_id.to_string(), Instant::now());
-    declined_file_ids.remove(file_id);
+    declined_file_ids.lift(file_id);
 
     super::olm_lane::carry(
         ws_cmd_tx,
@@ -729,4 +729,25 @@ pub(crate) fn cancel(
 ) {
     pending.remove(file_id);
     requested_file_receipts.remove(file_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A retry asks again for a file whose push was declined anew while the ask waited
+    /// (the receipt went with a lost session): it un-declines through `lift`, so the
+    /// push's bytes still on their way are known as the push's when the answer comes.
+    #[tokio::test]
+    async fn a_retry_lifts_a_push_declined_again_while_its_ask_waited() {
+        let (ws_cmd_tx, _ws_cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut pending = HashMap::new();
+        let mut receipts = HashMap::new();
+        let mut declined = super::super::file_handler::DeclinedFiles::default();
+        declined.insert("fid", "alice-dev");
+        dispatch_one(&ws_cmd_tx, &event_tx, &mut pending, &mut receipts, &mut declined, "fid", "alice-dev", "room").await;
+        assert!(!declined.contains("fid") && receipts.contains_key("fid"), "the retry left the push declined");
+        assert!(declined.take_lifted("fid", "alice-dev"), "the retry forgot that the declined push's bytes were still owed");
+    }
 }

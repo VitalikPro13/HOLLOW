@@ -1623,7 +1623,7 @@ async fn run_event_loop(
                     &mut mls_welcome_grace,
                     &mut relay_catchup_done,
                     &mut pending_file_streams,
-                    &mut pending_shard_streams, &mut early_file_streams,
+                    &mut pending_shard_streams, &mut early_file_streams, &pending_ws_transfers,
                     &mut pending_link_snapshots,
                     &mut vault_shard_asks,
                     &mut link,
@@ -3226,7 +3226,7 @@ async fn run_event_loop(
                         // auto-download gate (issue #41). The ask table re-stamps both on every retry,
                         // but the rowless path below never reaches the table, so stamp here.
                         requested_file_receipts.insert(file_id.clone(), std::time::Instant::now());
-                        declined_file_ids.remove(&file_id);
+                        declined_file_ids.lift(&file_id);
                         file_handler::handle_request_file(
                             file_id, peer_id_str, chunks,
                             &ws_cmd_tx, &ws_room_peers,
@@ -3343,6 +3343,7 @@ async fn run_event_loop(
                             // Auto-download gate (issue #41): discard pushed bytes
                             // for a declined file (see the BinaryDirect twin).
                             hollow_log!("[HOLLOW-FILE] Discarding declined pushed WebRTC transfer of {file_id}");
+                            declined_file_ids.note_discarded(&file_id);
                             let _ = tokio::fs::remove_file(&temp_path).await;
                             let _ = event_tx.send(NetworkEvent::FileFailed {
                                 file_id,
@@ -3744,7 +3745,7 @@ async fn run_event_loop(
                                 &mut mls_welcome_grace,
                                 &mut relay_catchup_done,
                                 &mut pending_file_streams,
-                                &mut pending_shard_streams, &mut early_file_streams,
+                                &mut pending_shard_streams, &mut early_file_streams, &pending_ws_transfers,
                                 &mut pending_link_snapshots,
                                 &mut vault_shard_asks,
                                 &mut link,
@@ -5473,6 +5474,7 @@ async fn run_event_loop(
                                 .flatten();
                             if let Some(file_id) = declined {
                                 hollow_log!("[HOLLOW-FILE] Discarding declined pushed stream of {file_id} ({} bytes)", completed.size);
+                                declined_file_ids.note_discarded(&file_id);
                                 let _ = tokio::fs::remove_file(&completed.temp_path).await;
                                 // Clear any transfer state the UI picked up from a
                                 // progress tick that raced the decline — without
@@ -5689,7 +5691,7 @@ async fn run_event_loop(
                                 &mut mls_welcome_grace,
                                 &mut relay_catchup_done,
                                 &mut pending_file_streams,
-                                &mut pending_shard_streams, &mut early_file_streams,
+                                &mut pending_shard_streams, &mut early_file_streams, &pending_ws_transfers,
                                 &mut pending_link_snapshots,
                                 &mut vault_shard_asks,
                                 &mut link,
@@ -6252,7 +6254,7 @@ async fn run_event_loop(
                                             &mut mls_welcome_grace,
                                             &mut relay_catchup_done,
                                             &mut pending_file_streams,
-                                            &mut pending_shard_streams, &mut early_file_streams,
+                                            &mut pending_shard_streams, &mut early_file_streams, &pending_ws_transfers,
                                             &mut pending_link_snapshots,
                                             &mut vault_shard_asks,
                                             &mut link,
@@ -9276,6 +9278,7 @@ fn handle_incoming_request(
     pending_file_streams: &mut HashMap<String, PendingFileStream>,
     pending_shard_streams: &mut HashMap<String, PendingShardStream>,
     early_file_streams: &mut HashMap<String, EarlyStream>,
+    pending_ws_transfers: &HashMap<String, super::ws_stream_transfer::WsTransferState>,
     pending_link_snapshots: &mut HashMap<String, file_handler::LinkSnapshotState>,
     vault_shard_asks: &mut vault_ops::ShardAsks,
     link: &mut link_handler::LinkState,
@@ -9328,7 +9331,7 @@ fn handle_incoming_request(
         server_states, bundle_keypair, master_keypair, device_keypair, master_peer_str, device_peer_id,
         pending_server_joins, leave_book, join_request_seen, join_resolutions, awaiting_mls_after_parked_join,
         crdt_store_actor, mls, mls_bootstrap_requested, mls_welcome_grace,
-        relay_catchup_done, pending_file_streams, pending_shard_streams, early_file_streams,
+        relay_catchup_done, pending_file_streams, pending_shard_streams, early_file_streams, pending_ws_transfers,
         pending_link_snapshots, vault_shard_asks, link, decrypt_fail_cooldown, pending_mls_key_packages,
         pending_mls_removals, mls_epoch_hint_cooldown, ws_cmd_tx, ws_room_peers, webrtc_peers, share_registry,
         pending_webrtc_sends, channel_sync_sent, channel_asks, slow_mode_clock, gossip_overlays, voice_channel_participants,
@@ -10420,6 +10423,7 @@ async fn handle_incoming_request_inner(
     pending_file_streams: &mut HashMap<String, PendingFileStream>,
     pending_shard_streams: &mut HashMap<String, PendingShardStream>,
     early_file_streams: &mut HashMap<String, EarlyStream>,
+    pending_ws_transfers: &HashMap<String, super::ws_stream_transfer::WsTransferState>,
     pending_link_snapshots: &mut HashMap<String, file_handler::LinkSnapshotState>,
     vault_shard_asks: &mut vault_ops::ShardAsks,
     link: &mut link_handler::LinkState,
@@ -11819,7 +11823,7 @@ async fn handle_incoming_request_inner(
                     }
                     requested_file_receipts.remove(&fid);
                     if explicitly_requested {
-                        declined_file_ids.remove(&fid);
+                        declined_file_ids.lift(&fid);
                     }
                     file_asks::retire(pending_file_asks, &fid);
                     // Multi-device: a DM file's conversation key MUST be the sender's MASTER id,
@@ -12026,6 +12030,7 @@ async fn handle_incoming_request_inner(
                         declined_file_ids.insert(&fid, peer_str);
                         if let Some(early) = early_file_streams.remove(&stream_id) {
                             let _ = tokio::fs::remove_file(&early.temp_path).await;
+                            declined_file_ids.note_discarded(&fid);
                         }
                         hollow_log!("[HOLLOW-FILE] Auto-download gate declined pushed file {fid} ({size} bytes, {auto_dl_key}) — metadata kept, manual download available");
                         // Tell Dart NOW, at header time: the transfer provider flags
@@ -12049,6 +12054,12 @@ async fn handle_incoming_request_inner(
                             .map(|p| p.retry_count)
                             .unwrap_or(0);
                         let pushed = file_handler::header_is_push(explicitly_requested, pending_file_streams.get(&fid));
+                        // Only this header's own lift marks; a later header starts clean,
+                        // which costs at most one re-request.
+                        let stale_push = declined_file_ids
+                            .take_lifted(&fid, peer_str)
+                            .then(|| file_handler::declined_push_bytes(&stream_id, peer_str, pending_ws_transfers, early_file_streams))
+                            .flatten();
                         pending_file_streams.insert(fid.clone(), PendingFileStream {
                             aes_key: ak,
                             aes_nonce: an,
@@ -12064,6 +12075,7 @@ async fn handle_incoming_request_inner(
                             retry_count: carried_retry,
                             size,
                             pushed,
+                            stale_push,
                         });
                         hollow_log!("[HOLLOW-FILE] Registered pending stream for {fid} (streamed transfer)");
 
