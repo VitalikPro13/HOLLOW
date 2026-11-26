@@ -181,9 +181,14 @@ pub(crate) fn send_request_to_room(ws_cmd_tx: &WsCmdTx, server_id: &str, our_dev
     went_out(pending)
 }
 
-/// A copy of the ask went out: the first one starts its coordinator window.
+/// A copy of the ask went out: the first one starts its coordinator window, and spends
+/// the one ask a leaving join may owe.
 fn went_out(pending: &mut PendingJoin) -> bool {
     pending.first_sent_at.get_or_insert_with(std::time::Instant::now);
+    if let Some(wait) = pending.leaving.as_mut().filter(|w| w.ask_on_lock) {
+        wait.ask_on_lock = false;
+        wait.reasked = true;
+    }
     true
 }
 
@@ -559,5 +564,17 @@ mod tests {
         assert_eq!(back.public_text(), reply.public_text());
         assert!(!format!("{reply:?}").contains(&stored));
         assert!(ReplySecret::from_stored("abcd").is_none());
+    }
+
+    /// R-CR-19: the one ask a restarted leaving join owes goes out in one round; after
+    /// it the join asks nothing more.
+    #[test]
+    fn a_leaving_joins_owed_ask_goes_out_once() {
+        let mut wait = super::super::types::LeaveWait::new(1);
+        wait.ask_on_lock = true;
+        let mut pending = PendingJoin { leaving: Some(wait), ..Default::default() };
+        assert!(!pending.stops_asking(), "precondition: the owed ask may go");
+        assert!(went_out(&mut pending));
+        assert!(pending.stops_asking(), "a leaving join kept asking after its one owed ask went out");
     }
 }

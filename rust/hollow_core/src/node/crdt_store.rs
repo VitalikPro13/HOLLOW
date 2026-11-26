@@ -564,6 +564,7 @@ mod tests {
             owner_pin: None,
             join_key: Some("k".into()),
             reply_secret: None,
+            left_at: 0,
         });
         let row = actor.load_pending_join("srv".into()).await;
         let _ = read.await;

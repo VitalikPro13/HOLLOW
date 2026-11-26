@@ -954,12 +954,50 @@ pub(crate) struct PendingJoin {
     pub(crate) sync_asked_at: Option<std::time::Instant>,
     /// No state of the server was held when it started: an end drops the one it built.
     pub(crate) sync_fresh: bool,
+    /// Our own leave met this join while it could still land (`sync_handler::handle_leave_server`):
+    /// the leave runs once it lands. Kept in the row as `leaving`, which no tile shows.
+    pub(crate) leaving: Option<LeaveWait>,
+}
+
+/// A leave of ours waiting on the join it met ([`PendingJoin::leaving`]).
+#[derive(Debug, Clone)]
+pub(crate) struct LeaveWait {
+    /// When the wait began on this run: `sync_handler::LEAVE_WAITS_FOR_JOIN` counts from it.
+    pub(crate) since: Instant,
+    /// Unix ms of the leave, kept in the row: `sync_handler::LEAVING_JOIN_KEEPS` counts
+    /// from it across restarts.
+    pub(crate) at_ms: i64,
+    /// The wait ran out with nothing landed: the join stays, holding no state or group,
+    /// only for an answer still on its way.
+    pub(crate) outwaited: bool,
+    /// The one ask this leave allows on this run went out (`sync_handler::reask_join`).
+    pub(crate) reasked: bool,
+    /// An answer to this join came in, so a member may count us: a restart that lost
+    /// it asks once more (kept as the row's state).
+    pub(crate) answered: bool,
+    /// Restored with `answered`: one round of the ask goes out, as for a new join, so a
+    /// member that counts us answers again (`join_lane::went_out` ends it).
+    pub(crate) ask_on_lock: bool,
+}
+
+impl LeaveWait {
+    pub(crate) fn new(at_ms: i64) -> Self {
+        Self { since: Instant::now(), at_ms, outwaited: false, reasked: false, answered: false, ask_on_lock: false }
+    }
 }
 
 impl PendingJoin {
-    /// Nobody asked on this device: the join signs no ask, keeps no row, shows no refusal.
+    /// Nobody asked on this device, or the user left since: the join shows no tile or
+    /// refusal, and only a leaving join keeps a row (`leaving`).
     pub(crate) fn unasked(&self) -> bool {
-        self.from_sibling || self.reentry
+        self.from_sibling || self.reentry || self.leaving.is_some()
+    }
+
+    /// No copy of the ask goes out again: a member asked the user something, or the
+    /// user left (but for the one ask a restart that lost an answer owes,
+    /// `LeaveWait::ask_on_lock`). Answers to copies already out still land.
+    pub(crate) fn stops_asking(&self) -> bool {
+        self.asked || self.leaving.as_ref().is_some_and(|w| !w.ask_on_lock)
     }
 
     /// A keyless re-entry, completed only by a sync from `sync_from` (F5).
@@ -972,7 +1010,7 @@ impl PendingJoin {
     /// A new nonce for this join, and our master's ask signed over it; a join another
     /// device of ours announced keeps neither.
     pub(crate) fn ask_again(&mut self, server_id: &str, at: i64, master: &crate::identity::native_identity::NativeKeypair) {
-        if self.unasked() {
+        if self.from_sibling || self.reentry {
             return;
         }
         // Never back past the first ask: it may sit past our own last leave.
@@ -997,7 +1035,8 @@ pub(crate) struct HeldAnswer {
     pub(crate) frame_nonce: [u8; super::frame_auth::NONCE_LEN],
 }
 
-/// Answers held per join at most: more waiting than this is a flood, not members.
+/// Answers held per join at most: more waiting than this is a flood, not members, and
+/// a full hold gives up the heaviest sender's oldest (`sync_handler::hold_join_answer`).
 pub(crate) const MAX_HELD_ANSWERS: usize = 16;
 
 /// A join that just completed. A sync answer sealed to its reply key from the door
@@ -1602,6 +1641,9 @@ pub(crate) enum NodeCommand {
     /// Absent in release builds.
     #[cfg(test)]
     TestAgeHeldCommits { by: std::time::Duration },
+    /// TEST-ONLY: whether the MLS store still holds the private half of a KeyPackage.
+    #[cfg(test)]
+    TestHoldsKeyPackage { kp_b64: String, reply: tokio::sync::oneshot::Sender<bool> },
     // -- Stream overlay (#97) --
     /// Re-sign our `stream_overlay` field for the two toggles and announce it.
     OverlaySetFlags { allow: bool, share: bool, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
@@ -1810,6 +1852,8 @@ impl NodeCommand {
             Self::TestEnvelope { .. } => "TestEnvelope",
             #[cfg(test)]
             Self::TestAgeHeldCommits { .. } => "TestAgeHeldCommits",
+            #[cfg(test)]
+            Self::TestHoldsKeyPackage { .. } => "TestHoldsKeyPackage",
             Self::OverlaySetFlags { .. } => "OverlaySetFlags",
             Self::OverlaySetOwnLook { .. } => "OverlaySetOwnLook",
             Self::OverlayRefresh => "OverlayRefresh",
@@ -1852,6 +1896,10 @@ pub(crate) struct DebugSnapshotReply {
     pub olm_one_time_keys: usize,
     /// server_id -> the pending join's (`opened_at`, parked).
     pub pending_asks: std::collections::HashMap<String, (i64, bool)>,
+    /// Groups we minted a KeyPackage for that no Welcome or sweep has taken yet.
+    pub mls_minted: Vec<String>,
+    /// server_id -> whether the join our leave waits on is past its wait (quiet).
+    pub leaving: std::collections::HashMap<String, bool>,
     /// Peers this session already synced with (`synced_peers`).
     pub synced_peers: Vec<String>,
     /// Stream ids of the WS transfers we are receiving.

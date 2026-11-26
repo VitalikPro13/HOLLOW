@@ -250,6 +250,7 @@ pub fn list_pending_joins() -> Result<Vec<PendingJoinFfi>, String> {
     Ok(store
         .load_pending_joins()?
         .into_iter()
+        .filter(|r| r.shows_tile())
         .map(|r| PendingJoinFfi {
             server_id: r.server_id,
             requested_at: r.requested_at,

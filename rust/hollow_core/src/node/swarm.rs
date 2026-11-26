@@ -1281,6 +1281,13 @@ async fn run_event_loop(
                 let card = super::profile_card::own_card(&master_keypair, &db_path, &db_passphrase);
                 let mut restored = 0usize;
                 for row in rows {
+                    if row.is_leaving() {
+                        restore_leaving_join(
+                            &store, &mut pending_server_joins, &server_states, &mut leave_book, &master_keypair, row,
+                            device_list.clone(), card.clone(),
+                        );
+                        continue;
+                    }
                     // A row from before the join lane names no key to seal it to: it can
                     // never be answered, so it turns into a tile that says so.
                     if row.join_key.is_none() {
@@ -1531,6 +1538,15 @@ async fn run_event_loop(
     loop {
         if let Some((arm, name, t0)) = arm_started.take() {
             loop_stall.check(arm, name, t0);
+        }
+        // A join that landed only for our leave leaves before the next event is read:
+        // nothing in between may treat it as a server we hold (a leaf ask, a KeyPackage).
+        for server_id in leave_book.take_landed(|sid| server_states.contains_key(sid) && !pending_server_joins.contains_key(sid)) {
+            leave_server_now(
+                &mut server_states, &mut mls, &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair,
+                &local_peer_str, &device_peer_id, server_id, &crypto_store, &crdt_store, &mut leave_book,
+                &mut door_rooms, &mut pending_server_joins, &mut crdt_resync, &olm,
+            ).await;
         }
         if bare_presence.stale() {
             let audited = audited_rooms(&server_states, active_room.as_deref());
@@ -2191,25 +2207,11 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::LeaveServer { server_id } => {
-                        let door = door_rooms.door_to_keep(&server_id, &server_states);
-                        let kept = door.clone();
-                        if sync_handler::handle_leave_server(
-                            &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
-                            &ws_room_peers, &bundle_keypair, &local_peer_str, &device_peer_id,
-                            server_id.clone(),
-                            &crypto_store, &crdt_store, &mut leave_book, door,
-                            pending_server_joins.contains_key(&server_id),
-                        ).await { continue; }
-                        if let Some((n, secret)) = kept.filter(|_| leave_book.holds_room(&server_id)) {
-                            door_rooms.keep_for_leave(&server_id, n, secret);
-                        }
-                        // A leave still to hand on keeps the room, and with it any refusal.
-                        if !leave_book.holds_room(&server_id) {
-                            super::relay_denial::forget(&server_id);
-                        }
-                        crdt_resync.unsent.forget(&server_id);
-                        let landed = leave_book.drive(&olm, &ws_room_peers, &ws_cmd_tx);
-                        release_leave_rooms(landed, leave_book.rooms(), &mut door_rooms, &server_states, &pending_server_joins, &ws_cmd_tx);
+                        leave_server_now(
+                            &mut server_states, &mut mls, &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair,
+                            &local_peer_str, &device_peer_id, server_id, &crypto_store, &crdt_store, &mut leave_book,
+                            &mut door_rooms, &mut pending_server_joins, &mut crdt_resync, &olm,
+                        ).await;
                     }
 
                     NodeCommand::ChangeRolePermissions { server_id, role, permissions } => {
@@ -3652,6 +3654,9 @@ async fn run_event_loop(
                     // row is read on the CrdtStore actor rather than opened here.
                     NodeCommand::RequestPendingJoinAgain { server_id } => {
                         match crdt_store.load_pending_join(server_id.clone()).await {
+                            Some(row) if row.is_leaving() => {
+                                hollow_log!("[HOLLOW-CRDT] Request again for {server_id}: the user left that join");
+                            }
                             Some(row) if row.join_key.is_none() => {
                                 hollow_log!("[HOLLOW-CRDT] Request again for {server_id}: the row names no join key");
                                 let _ = event_tx.send(NetworkEvent::PendingJoinUpdated {
@@ -3907,6 +3912,13 @@ async fn run_event_loop(
                     }
 
                     #[cfg(test)]
+                    NodeCommand::TestHoldsKeyPackage { kp_b64, reply } => {
+                        let held = base64::engine::general_purpose::STANDARD.decode(&kp_b64).ok()
+                            .is_some_and(|kp| mls.as_ref().is_some_and(|m| m.holds_key_package(&kp)));
+                        let _ = reply.send(held);
+                    }
+
+                    #[cfg(test)]
                     NodeCommand::TestAgeHeldCommits { by } => {
                         if let Some(mls_mgr) = mls.as_mut() {
                             mls_mgr.age_held_commits(by);
@@ -3961,6 +3973,11 @@ async fn run_event_loop(
                         snap.room_peers = peers.into_iter().collect();
                         snap.carried = frame_budget.carried();
                         snap.olm_one_time_keys = olm.stored_one_time_key_count();
+                        snap.mls_minted = mls.as_ref().map(|m| m.minted_groups()).unwrap_or_default();
+                        snap.leaving = pending_server_joins
+                            .iter()
+                            .filter_map(|(sid, p)| Some((sid.clone(), p.leaving.as_ref()?.outwaited)))
+                            .collect();
                         snap.pending_asks = pending_server_joins
                             .iter()
                             .map(|(sid, p)| (sid.clone(), (p.opened_at, p.parked)))
@@ -4776,7 +4793,7 @@ async fn run_event_loop(
                         }
                         // A joiner sees nobody in a locked room: its request goes to the room.
                         if !proved
-                            && let Some(pending) = pending_server_joins.get_mut(&room).filter(|p| !p.asked)
+                            && let Some(pending) = pending_server_joins.get_mut(&room).filter(|p| !p.stops_asking())
                             && super::join_lane::send_request_to_room(&ws_cmd_tx, &room, &device_peer_id, pending)
                         {
                             hollow_log!("[HOLLOW-CRDT] Sent our join request for {room} to the whole room");
@@ -5646,10 +5663,10 @@ async fn run_event_loop(
                             let joining = sync_handler::recent_join_of(pending);
                             let msg = match sync_handler::judge_join_answer(pending, &server, &device_peer_id, &answer) {
                                 sync_handler::JoinAnswer::Open(msg) => msg,
-                                sync_handler::JoinAnswer::Stale => {
+                                sync_handler::JoinAnswer::Stale { admits } => {
                                     sync_handler::reask_join(
                                         &ws_cmd_tx, &ws_room_peers, &crdt_store, &server, &device_peer_id, &master_keypair,
-                                        pending, door_rooms.is_hidden(&server),
+                                        pending, door_rooms.is_hidden(&server), admits,
                                     );
                                     continue;
                                 }
@@ -6162,6 +6179,7 @@ async fn run_event_loop(
                                             }
                                             (None, Some(pending)) => {
                                                 if sync_handler::hold_join_answer(&ws_cmd_tx, &room, pending, held) {
+                                                    sync_handler::note_answer_while_leaving(&crdt_store, &room, pending);
                                                     hollow_log!("[HOLLOW-CRDT] Holding an answer to our join of {room} from {from} until the relay shows its lock");
                                                     continue;
                                                 }
@@ -6446,6 +6464,10 @@ async fn run_event_loop(
                     );
                 }
                 sync_handler::reask_join_locks(&mut pending_server_joins, &ws_cmd_tx);
+                outwaited_joins_step(
+                    &mut pending_server_joins, &mut server_states, &mut crdt_resync.shared_joins, &mut mls,
+                    &event_tx, &ws_cmd_tx, &crypto_store, &crdt_store, &mut leave_book, &local_peer_str,
+                ).await;
                 // Before phase 3 below re-judges the commits held on a device we could not place.
                 Box::pin(land_admitted_join_asks(
                     &event_tx, &ws_cmd_tx, &mut olm, &crypto_store, mls.as_ref(), &server_states, &ws_room_peers,
@@ -9616,6 +9638,15 @@ async fn handle_sync_response(
                         }
                         // A member again: a leave of ours from before must never land.
                         leave_book.drop_pending(&server_id);
+                        if completed.leaving.is_some() {
+                            // It landed only for our leave: the state stays for it (stored, with
+                            // the `leaving` row, for a restart before it runs) and the room for
+                            // its book; nothing a joiner sends after a join goes out.
+                            hollow_log!("[HOLLOW-CRDT] The join our leave of {server_id} waited on landed: leaving it now");
+                            leave_book.leave_on_landing(&server_id);
+                            let _ = ws_cmd_tx.send(super::ws_client::WsCommand::JoinRoom { room_code: server_id.clone() });
+                            return;
+                        }
                         let server_name = state.name().to_string();
                         hollow_log!("[HOLLOW-CRDT] Server join completed: {server_id}");
                         // An op a member authored while our admission was in flight
@@ -9938,6 +9969,148 @@ pub(super) fn settle_age_gate<'a>(
     } else {
         Box::pin(std::future::ready(()))
     }
+}
+
+/// Boot: a join our leave waited on when the app last ran. Its leave runs once the loop
+/// does when the held state counts us (it landed) or its wait is over with a state
+/// held (a drop with no op); otherwise it waits again, quietly, for its answer, and
+/// one that had an answer (lost with the run that held it) asks once more.
+#[allow(clippy::too_many_arguments)]
+fn restore_leaving_join(
+    store: &crate::storage::MessageStore,
+    pending_server_joins: &mut HashMap<String, PendingJoin>,
+    server_states: &HashMap<String, ServerState>,
+    leave_book: &mut super::leave_book::LeaveBook,
+    master_keypair: &crate::identity::native_identity::NativeKeypair,
+    row: crate::storage::messages::PendingJoinRow,
+    device_list: Option<crate::identity::roster::Roster>,
+    card: Option<super::types::SignedCard>,
+) {
+    let sid = row.server_id.clone();
+    let now_ms = super::types::now_ms();
+    let expired = sync_handler::leaving_join_expired(row.left_at, now_ms);
+    let held = server_states.get(&sid);
+    if held.is_some_and(|s| s.is_member(&master_keypair.peer_id())) || (expired && held.is_some()) {
+        hollow_log!("[HOLLOW-CRDT] Leaving {sid}, whose join our leave waited on");
+        leave_book.leave_on_landing(&sid);
+        return;
+    }
+    if expired || row.join_key.is_none() {
+        let _ = store.delete_pending_join(&sid);
+        return;
+    }
+    let waited = Duration::from_millis(now_ms.saturating_sub(row.left_at).max(0) as u64);
+    let mut wait = super::types::LeaveWait::new(row.left_at);
+    wait.outwaited = waited >= sync_handler::LEAVE_WAITS_FOR_JOIN;
+    wait.answered = row.state == sync_handler::LEAVING_ANSWERED_ROW;
+    wait.ask_on_lock = wait.answered;
+    let mut pending = PendingJoin {
+        twitch_proof_json: row.twitch_proof_json,
+        nsfw_confirmed: row.nsfw_confirmed,
+        requested_at: row.requested_at,
+        opened_at: row.requested_at,
+        device_list,
+        owner_pin: row.owner_pin,
+        join_key: row.join_key,
+        reply_secret: row.reply_secret.as_deref().and_then(super::join_lane::ReplySecret::from_stored),
+        card,
+        leaving: Some(wait),
+        ..Default::default()
+    };
+    // Its one ask goes under a new nonce, which the row keeps for the next start.
+    if pending.leaving.as_ref().is_some_and(|w| w.ask_on_lock) {
+        pending.ask_again(&sid, now_ms, master_keypair);
+        let _ = store.upsert_pending_join(&sync_handler::pending_join_row(&sid, &pending, sync_handler::LEAVING_ANSWERED_ROW, ""));
+    }
+    pending_server_joins.insert(sid, pending);
+}
+
+/// Our own leave of `server_id`, as `NodeCommand::LeaveServer` runs it: the leave, then
+/// the door and room its book keeps.
+#[allow(clippy::too_many_arguments)]
+fn leave_server_now<'a>(
+    server_states: &'a mut HashMap<String, ServerState>,
+    mls: &'a mut Option<MlsManager>,
+    event_tx: &'a mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &'a tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &'a HashMap<String, std::collections::HashSet<String>>,
+    bundle_keypair: &'a crate::identity::native_identity::NativeKeypair,
+    local_peer_str: &'a str,
+    device_peer_id: &'a str,
+    server_id: String,
+    crypto_store: &'a CryptoStore,
+    crdt_store: &'a super::crdt_store::CrdtStore,
+    leave_book: &'a mut super::leave_book::LeaveBook,
+    door_rooms: &'a mut super::door_room::DoorRooms,
+    pending_server_joins: &'a mut HashMap<String, PendingJoin>,
+    crdt_resync: &'a mut super::crdt_resync::CrdtResync,
+    olm: &'a OlmManager,
+) -> BoxedStep<'a> {
+    Box::pin(async move {
+        let door = door_rooms.door_to_keep(&server_id, server_states);
+        let kept = door.clone();
+        if leave_server_step(
+            server_states, mls, event_tx, ws_cmd_tx, ws_room_peers, bundle_keypair, local_peer_str, device_peer_id,
+            server_id.clone(), crypto_store, crdt_store, leave_book, door, pending_server_joins, &mut crdt_resync.shared_joins,
+        ).await {
+            return;
+        }
+        if let Some((n, secret)) = kept.filter(|_| leave_book.holds_room(&server_id)) {
+            door_rooms.keep_for_leave(&server_id, n, secret);
+        }
+        // A leave still to hand on keeps the room, and with it any refusal.
+        if !leave_book.holds_room(&server_id) {
+            super::relay_denial::forget(&server_id);
+        }
+        crdt_resync.unsent.forget(&server_id);
+        let landed = leave_book.drive(olm, ws_room_peers, ws_cmd_tx);
+        release_leave_rooms(landed, leave_book.rooms(), door_rooms, server_states, pending_server_joins, ws_cmd_tx);
+    })
+}
+
+/// [`sync_handler::handle_leave_server`] built in a [`BoxedStep`]-style frame of its own.
+#[allow(clippy::too_many_arguments)]
+fn leave_server_step<'a>(
+    server_states: &'a mut HashMap<String, ServerState>,
+    mls: &'a mut Option<MlsManager>,
+    event_tx: &'a mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &'a tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &'a HashMap<String, std::collections::HashSet<String>>,
+    bundle_keypair: &'a crate::identity::native_identity::NativeKeypair,
+    local_peer_str: &'a str,
+    device_peer_id: &'a str,
+    server_id: String,
+    crypto_store: &'a CryptoStore,
+    crdt_store: &'a super::crdt_store::CrdtStore,
+    leave_book: &'a mut super::leave_book::LeaveBook,
+    door: Option<(u64, zeroize::Zeroizing<[u8; 32]>)>,
+    pending_server_joins: &'a mut HashMap<String, PendingJoin>,
+    shared_joins: &'a mut super::shared_servers::Joins,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    Box::pin(sync_handler::handle_leave_server(
+        server_states, mls, event_tx, ws_cmd_tx, ws_room_peers, bundle_keypair, local_peer_str, device_peer_id,
+        server_id, crypto_store, crdt_store, leave_book, door, pending_server_joins, shared_joins,
+    ))
+}
+
+/// [`sync_handler::end_joins_our_leave_outwaited`] built in a [`BoxedStep`] frame.
+#[allow(clippy::too_many_arguments)]
+fn outwaited_joins_step<'a>(
+    pending_server_joins: &'a mut HashMap<String, PendingJoin>,
+    server_states: &'a mut HashMap<String, ServerState>,
+    shared_joins: &'a mut super::shared_servers::Joins,
+    mls: &'a mut Option<MlsManager>,
+    event_tx: &'a mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &'a tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    crypto_store: &'a CryptoStore,
+    crdt_store: &'a super::crdt_store::CrdtStore,
+    leave_book: &'a mut super::leave_book::LeaveBook,
+    local_master: &'a str,
+) -> BoxedStep<'a> {
+    Box::pin(sync_handler::end_joins_our_leave_outwaited(
+        pending_server_joins, server_states, shared_joins, mls, event_tx, ws_cmd_tx, crypto_store, crdt_store, leave_book,
+        local_master,
+    ))
 }
 
 /// A future boxed in a short non-async frame: the event loop and the request handler

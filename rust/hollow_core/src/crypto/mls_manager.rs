@@ -982,6 +982,20 @@ impl MlsManager {
             .collect()
     }
 
+    /// TEST-ONLY: whether the MLS store still holds the private half of a KeyPackage.
+    #[cfg(test)]
+    pub fn holds_key_package(&self, kp_bytes: &[u8]) -> bool {
+        let Ok(kp_in) = <KeyPackageIn as TlsDeserialize>::tls_deserialize_exact(kp_bytes) else { return false };
+        let Ok(kp) = kp_in.validate(self.provider.crypto(), ProtocolVersion::Mls10) else { return false };
+        kp.hash_ref(self.provider.crypto()).is_ok_and(|r| key_package_held(&self.provider, &r))
+    }
+
+    /// TEST-ONLY: the groups we minted an unparked KeyPackage for that is still listed.
+    #[cfg(test)]
+    pub fn minted_groups(&self) -> Vec<String> {
+        self.minted.lock().map(|m| m.iter().filter(|(_, v)| !v.is_empty()).map(|(g, _)| g.clone()).collect()).unwrap_or_default()
+    }
+
     /// Drop a KeyPackage we minted but will never be Welcomed for.
     ///
     /// `KeyPackage::builder().build()` writes the whole bundle, public package plus both
