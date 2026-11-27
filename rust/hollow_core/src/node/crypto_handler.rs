@@ -2171,6 +2171,43 @@ pub(crate) fn request_subgroup_bootstrap(
     sent > 0
 }
 
+/// [`request_subgroup_bootstrap`] for a send into a restricted channel we hold no copy
+/// of, at most once per `MLS_BOOTSTRAP_TIMEOUT` with every other ask for that subgroup:
+/// a second package to the coordinator would swap the leaf the first one just seated.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_subgroup_bootstrap_once(
+    mls: &mut MlsManager,
+    crypto_store: &CryptoStore,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    server: &crate::crdt::server_state::ServerState,
+    server_id: &str,
+    channel_id: &str,
+    local_peer: &str,
+    bootstrap_requested: &mut HashMap<String, std::time::Instant>,
+) -> bool {
+    let group_key = crate::crypto::subgroup_id(server_id, channel_id);
+    if bootstrap_requested.get(&group_key).is_some_and(|t| t.elapsed() < super::swarm::MLS_BOOTSTRAP_TIMEOUT) {
+        return false;
+    }
+    let asked = request_subgroup_bootstrap(mls, crypto_store, ws_cmd_tx, ws_room_peers, server, server_id, channel_id, local_peer);
+    if asked {
+        bootstrap_requested.insert(group_key, std::time::Instant::now());
+    }
+    asked
+}
+
+/// A coordinator's pull for a subgroup while our own ask for it is under
+/// `MLS_BOOTSTRAP_TIMEOUT` old gets nothing new: the package we sent seats us, and a
+/// second would cost the coordinator an eviction and a re-add.
+pub(crate) fn own_subgroup_ask_in_flight(
+    bootstrap_requested: &HashMap<String, std::time::Instant>,
+    group_key: &str,
+    channel_id: Option<&str>,
+) -> bool {
+    channel_id.is_some() && bootstrap_requested.get(group_key).is_some_and(|t| t.elapsed() < super::swarm::MLS_BOOTSTRAP_TIMEOUT)
+}
+
 /// The batch tick's subgroup chores. A subgroup founded on a KeyPackage pulls in
 /// everyone else who qualifies, as [`reconcile_subgroups_for_server`] does when it
 /// founds one, and every subgroup we commit for keeps pulling in qualifiers it does not
@@ -2238,6 +2275,74 @@ pub(crate) fn tend_own_subgroups(
                 mls, ws_cmd_tx, ws_room_peers, pending_mls_key_packages, pending_mls_removals,
                 state, server_id, local_peer, Some(&cid),
             );
+        }
+    }
+}
+
+/// A member holding its server group but no copy of a restricted channel's subgroup it
+/// may read asks that subgroup's coordinator for a leaf itself, once the copy has been
+/// missing for [`super::standing::LOST_COPY_GRACE`] and then once per
+/// `MLS_BOOTSTRAP_TIMEOUT`. A device that lost its MLS state but kept its id still has a
+/// leaf there, so the committer counts it seated and never pulls it, and in a quiet
+/// channel no post would prompt the ask. Not off our MLS turn (`live`), nor for a device
+/// our roster refuses. A subgroup our identity coordinates is [`tend_own_subgroups`]';
+/// an owner device founds a copy on our package only once its settling is done (F5 3.3).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ask_for_lost_subgroups(
+    mls: &mut MlsManager,
+    crypto_store: &CryptoStore,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    server_states: &HashMap<String, crate::crdt::server_state::ServerState>,
+    welcome_grace: &HashMap<String, std::time::Instant>,
+    bootstrap_requested: &mut HashMap<String, std::time::Instant>,
+    local_master: &str,
+    local_device: &str,
+    live: bool,
+) {
+    let ourselves = crate::crypto::LeafIdentity { device: local_device.to_string(), master: local_master.to_string() };
+    let mut lost: Vec<(String, String)> = Vec::new();
+    if live && !super::mls_authority::refused(&ourselves) {
+        for (server_id, state) in server_states {
+            if state.is_deleted()
+                || super::conference::is_conference_sid(server_id)
+                || state.is_banned(local_master)
+                || !mls.is_active(server_id)
+            {
+                continue;
+            }
+            for cid in state.subgroup_channel_ids() {
+                let group_key = crate::crypto::subgroup_id(server_id, &cid);
+                if mls.seat(&group_key) == crate::crypto::Seat::Missing
+                    && !welcome_grace.contains_key(&group_key)
+                    && channel_readable_by(state, local_master, &cid)
+                {
+                    lost.push((server_id.clone(), cid));
+                }
+            }
+        }
+    }
+    let groups: Vec<String> = lost.iter().map(|(sid, cid)| crate::crypto::subgroup_id(sid, cid)).collect();
+    let due = mls.lead.lost_copies_at(&groups, std::time::Instant::now());
+    for (server_id, cid) in lost {
+        let group_key = crate::crypto::subgroup_id(&server_id, &cid);
+        let recent = |t: &std::time::Instant| t.elapsed() < super::swarm::MLS_BOOTSTRAP_TIMEOUT;
+        // A package we handed out for it lately (a committer's pull) is a seat under way.
+        if !due.contains(&group_key)
+            || bootstrap_requested.get(&group_key).is_some_and(recent)
+            || mls.key_request_answered(&group_key).is_some_and(|(_, t)| recent(&t))
+        {
+            continue;
+        }
+        let Some(state) = server_states.get(&server_id) else { continue };
+        let rule = super::standing::rule(mls, state, &group_key);
+        let Some(coordinator) = elect_subgroup_coordinator(state, &cid, local_master, ws_room_peers, &rule) else { continue };
+        if super::resolver::same_identity(&coordinator, local_master) {
+            continue;
+        }
+        if request_subgroup_bootstrap(mls, crypto_store, ws_cmd_tx, ws_room_peers, state, &server_id, &cid, local_master) {
+            hollow_log!("[HOLLOW-MLS] No copy of {group_key}, which we may read: asked its coordinator {coordinator} for a leaf");
+            bootstrap_requested.insert(group_key, std::time::Instant::now());
         }
     }
 }
@@ -8562,5 +8667,326 @@ mod a16_owner_seat_tests {
         assert!(mls.has_group(&sid), "the members seat nobody, yet the held KeyPackage founded nothing");
         assert_eq!(queued, vec![nd], "the founding seats the held asker, and no member banned or device revoked since");
         assert!(mls.lead.held_packages(&sid).is_empty(), "the founding left its packages held");
+    }
+}
+
+#[cfg(test)]
+mod t7_subleaf_tests {
+    use super::*;
+    use crate::crdt::admin_lww::AdminLwwReg;
+    use crate::crdt::hlc::HlcTimestamp;
+    use crate::crdt::operations::MemberRole;
+    use crate::crdt::server_state::{ChannelVisibility, MemberInfo, ServerState};
+    use crate::identity::native_identity::NativeKeypair;
+    use super::super::standing::LOST_COPY_GRACE;
+    use super::super::ws_client::WsCommand;
+    use std::collections::{HashMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    type Peers = HashMap<String, HashSet<String>>;
+    type Rx = tokio::sync::mpsc::UnboundedReceiver<WsCommand>;
+
+    fn kp(b: u8) -> NativeKeypair {
+        NativeKeypair::from_secret_bytes(&[b; 32])
+    }
+
+    fn member(state: &mut ServerState, m: &str, role: Option<MemberRole>) {
+        state.members.insert(m.to_string(), MemberInfo { peer_id: m.to_string(), display_name: m.to_string() });
+        if let Some(role) = role {
+            state.roles.insert(m.to_string(), AdminLwwReg::new(role, HlcTimestamp::zero("a"), 3));
+        }
+    }
+
+    /// The devices a subgroup KeyPackage was carried to.
+    fn packages_to(rx: &mut Rx) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let WsCommand::Carry { device, json, .. } = cmd
+                && json.contains("\"mls_kp\"")
+            {
+                out.push(device);
+            }
+        }
+        out
+    }
+
+    /// The copy has been missing past the grace already.
+    fn missing_long(mls: &MlsManager, group: &str) {
+        mls.lead.lost_copies_at(&[], Instant::now());
+        mls.lead.lost_copies_at(&[group.to_string()], Instant::now() - LOST_COPY_GRACE - Duration::from_secs(1));
+    }
+
+    struct World {
+        sid: String,
+        cid: String,
+        group: String,
+        state: ServerState,
+        om: String,
+        od: String,
+        jm: String,
+        jd: String,
+        mls: MlsManager,
+        store: crate::crypto::CryptoStore,
+        _tmp: crate::test_tmp::TestDir,
+    }
+
+    /// Owner O and admin J, each one device online; an admins-only channel; J holds the
+    /// server group and no copy of the channel's subgroup.
+    fn world(tag: &str, seed: u8) -> World {
+        world_in(format!("{tag:0>40}"), seed)
+    }
+
+    fn world_in(sid: String, seed: u8) -> World {
+        let (o_dev, o_master, j_dev, j_master) = (kp(seed), kp(seed + 1), kp(seed + 2), kp(seed + 3));
+        let (od, om, jd, jm) = (o_dev.peer_id(), o_master.peer_id(), j_dev.peer_id(), j_master.peer_id());
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        super::super::resolver::update_many(&jm, [jd.as_str()]);
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &om, None);
+        member(&mut state, &jm, Some(MemberRole::Admin));
+        for channel in state.channels.values_mut() {
+            channel.visibility = ChannelVisibility::AdminPlus;
+        }
+        let cid = state.subgroup_channel_ids()[0].clone();
+        let group = crate::crypto::subgroup_id(&sid, &cid);
+        let mut mls = MlsManager::new(&j_dev, &j_master).unwrap();
+        mls.create_group(&sid).unwrap();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("t7sl.db").to_str().unwrap().to_string();
+        let pass = "cd".repeat(32);
+        crate::storage::MessageStore::open(&db, &pass).unwrap();
+        let store = crate::crypto::CryptoStore::open(db, pass).unwrap();
+        World { sid, cid, group, state, om, od, jm, jd, mls, store, _tmp: tmp }
+    }
+
+    impl World {
+        fn ask(&mut self, state: &ServerState, online: &Peers, asked: &mut HashMap<String, Instant>, live: bool) -> Vec<String> {
+            self.ask_in_grace(state, online, asked, live, &HashMap::new())
+        }
+
+        fn ask_in_grace(
+            &mut self,
+            state: &ServerState,
+            online: &Peers,
+            asked: &mut HashMap<String, Instant>,
+            live: bool,
+            welcome_grace: &HashMap<String, Instant>,
+        ) -> Vec<String> {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let states = HashMap::from([(self.sid.clone(), state.clone())]);
+            ask_for_lost_subgroups(&mut self.mls, &self.store, &tx, online, &states, welcome_grace, asked, &self.jm, &self.jd, live);
+            packages_to(&mut rx)
+        }
+    }
+
+    fn rooms(room: &str, peers: &[&str]) -> Peers {
+        [(room.to_string(), peers.iter().map(|p| p.to_string()).collect())].into()
+    }
+
+    /// A member holding its server group and no copy of a subgroup it may read asks that
+    /// subgroup's coordinator only once the copy stayed missing past the grace, then at
+    /// most once per pass.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_member_missing_a_subgroup_it_reads_asks_its_coordinator_once_a_pass() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let mut w = world("t7sl1", 201);
+        let (state, online) = (w.state.clone(), rooms(&w.sid, &[&w.od, &w.jd]));
+        let mut asked = HashMap::new();
+        assert!(w.ask(&state, &online, &mut asked, true).is_empty(), "asked the moment the copy went missing");
+        assert!(asked.is_empty());
+        missing_long(&w.mls, &w.group);
+        assert_eq!(w.ask(&state, &online, &mut asked, true), vec![w.od.clone()], "never asked the coordinator's device");
+        assert!(asked.contains_key(&w.group), "the ask is not stamped, so its Welcome counts as unasked");
+        assert!(w.ask(&state, &online, &mut asked, true).is_empty(), "asked again within a pass");
+        asked.insert(w.group.clone(), Instant::now() - super::super::swarm::MLS_BOOTSTRAP_TIMEOUT - Duration::from_secs(1));
+        assert_eq!(w.ask(&state, &online, &mut asked, true), vec![w.od.clone()], "no new ask once the pass lapsed");
+        // A group off the last pass starts its grace over, so the table keeps only that pass.
+        let t0 = Instant::now();
+        w.mls.lead.lost_copies_at(&[], t0);
+        assert!(w.mls.lead.lost_copies_at(&[w.group.clone()], t0 - LOST_COPY_GRACE).is_empty(), "a fresh entry is due at once");
+        assert_eq!(w.mls.lead.lost_copies_at(&[w.group.clone()], t0), vec![w.group.clone()]);
+        w.mls.lead.lost_copies_at(&[], t0);
+        assert!(w.mls.lead.lost_copies_at(&[w.group.clone()], t0).is_empty(), "a group gone from a pass kept its old grace");
+        super::super::resolver::clear_all();
+    }
+
+    /// Each gate alone keeps a member from asking: off our turn, a channel it may not
+    /// read, no restriction, no server group, a ban, a device our roster refuses, a
+    /// package handed out lately, a subgroup our own identity coordinates.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn nothing_asks_for_a_subgroup_without_a_member_that_qualifies() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let mut w = world("t7sl2", 211);
+        let (state, online) = (w.state.clone(), rooms(&w.sid, &[&w.od, &w.jd]));
+        let probe = |w: &mut World, state: &ServerState, online: &Peers, live: bool| {
+            missing_long(&w.mls, &w.group);
+            w.ask(state, online, &mut HashMap::new(), live)
+        };
+        assert_eq!(probe(&mut w, &state, &online, true), vec![w.od.clone()], "precondition: the member asks");
+        assert!(probe(&mut w, &state, &online, false).is_empty(), "asked off its MLS turn");
+        let mut blind = state.clone();
+        member(&mut blind, &w.jm, Some(MemberRole::Member));
+        assert!(probe(&mut w, &blind, &online, true).is_empty(), "asked for a channel it may not read");
+        let mut open = state.clone();
+        for channel in open.channels.values_mut() {
+            channel.visibility = ChannelVisibility::Everyone;
+        }
+        assert!(probe(&mut w, &open, &online, true).is_empty(), "asked for a channel with no subgroup");
+        let mut banned = state.clone();
+        banned.banned_members.insert(w.jm.clone(), AdminLwwReg::new(true, HlcTimestamp::zero("a"), 3));
+        assert!(probe(&mut w, &banned, &online, true).is_empty(), "a banned member asked");
+        let mut deleted = state.clone();
+        deleted.deleted = true;
+        assert!(probe(&mut w, &deleted, &online, true).is_empty(), "asked for a deleted server");
+        let grace = HashMap::from([(w.group.clone(), Instant::now())]);
+        missing_long(&w.mls, &w.group);
+        assert!(w.ask_in_grace(&state, &online, &mut HashMap::new(), true, &grace).is_empty(), "asked while a Welcome is due");
+        let mut gone = state.clone();
+        gone.members.remove(&w.jm);
+        assert!(probe(&mut w, &gone, &online, true).is_empty(), "a former member asked (channel_readable_by's first rung)");
+        // Our own identity coordinates with the owner away: the sibling path, not this one.
+        let sibling = kp(219).peer_id();
+        super::super::resolver::update_many(&w.jm, [w.jd.as_str(), sibling.as_str()]);
+        let ours_only = rooms(&w.sid, &[&w.jd, &sibling]);
+        assert!(probe(&mut w, &state, &ours_only, true).is_empty(), "asked our own identity's devices");
+        w.mls.note_key_request_answered(&w.group, &w.om);
+        assert!(probe(&mut w, &state, &online, true).is_empty(), "asked while the package it handed out may seat it");
+        let mut no_server = world("t7sl2b", 211);
+        no_server.mls = MlsManager::new(&kp(213), &kp(214)).unwrap();
+        assert!(probe(&mut no_server, &state, &online, true).is_empty(), "asked without holding its server group");
+        let mut holder = world("t7sl2d", 211);
+        holder.mls.create_group(&holder.group).unwrap();
+        assert!(probe(&mut holder, &state, &online, true).is_empty(), "asked for a subgroup it holds");
+        let mut meeting = world_in(super::super::conference::conf_server_id("t7sl"), 211);
+        let mut conf_state = state.clone();
+        conf_state.server_id = meeting.sid.clone();
+        let conf_cid = conf_state.subgroup_channel_ids()[0].clone();
+        meeting.group = crate::crypto::subgroup_id(&meeting.sid, &conf_cid);
+        let conf_online = rooms(&meeting.sid, &[&meeting.od, &meeting.jd]);
+        assert!(probe(&mut meeting, &conf_state, &conf_online, true).is_empty(), "asked in a meeting");
+        let mut revoked = world("t7sl2c", 211);
+        super::super::resolver::mark_revoked(std::slice::from_ref(&revoked.jd));
+        assert!(probe(&mut revoked, &state, &online, true).is_empty(), "a device our roster removed asked");
+        super::super::resolver::clear_all();
+    }
+
+    /// The coordinator's half: a KeyPackage from a device that still has a stale leaf
+    /// swaps that one leaf for a fresh one in one commit, and never a sibling's.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_coordinator_swaps_only_the_asking_devices_stale_leaf() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let w = world("t7sl3", 221);
+        let (o_dev, o_master, j_dev, j_master, j2_dev) = (kp(221), kp(222), kp(223), kp(224), kp(229));
+        let j2d = j2_dev.peer_id();
+        super::super::resolver::update_many(&w.jm, [w.jd.as_str(), j2d.as_str()]);
+        let mut owner = MlsManager::new(&o_dev, &o_master).unwrap();
+        owner.create_group(&w.group).unwrap();
+        let stale = MlsManager::new(&j_dev, &j_master).unwrap();
+        let sibling = MlsManager::new(&j2_dev, &j_master).unwrap();
+        for m in [&stale, &sibling] {
+            owner.add_member(&w.group, &crate::crypto::throwaway_key_package_for_test(m, &w.group)).unwrap();
+            owner.merge_pending_commit(&w.group).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        // The device came back with no MLS state: a new leaf key under the same device id.
+        let lost = MlsManager::new(&j_dev, &j_master).unwrap();
+        let fresh = crate::crypto::throwaway_key_package_for_test(&lost, &w.group);
+        let rules = super::super::mls_authority::GroupRules::Server { state: &w.state, channel: Some(&w.cid) };
+        let ourselves = crate::crypto::LeafIdentity { device: w.od.clone(), master: w.om.clone() };
+        let (removals, adds) = super::super::mls_authority::plan_membership(
+            &owner.group_leaves(&w.group),
+            &owner.leaf_minted(&w.group),
+            &[w.jd.clone()],
+            vec![(w.jd.clone(), fresh.clone())],
+            |kp| owner.key_package_minted_for(kp, &w.group),
+            &ourselves,
+            &rules,
+            None,
+        );
+        assert_eq!(removals, vec![w.jd.clone()], "the stale leaf leaves alongside its re-add, and only it");
+        assert_eq!(adds.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>(), vec![w.jd.clone()]);
+        owner.commit_membership_as(&w.group, &removals, &adds, false).unwrap();
+        owner.merge_pending_commit(&w.group).unwrap();
+        let mut seated = owner.group_members(&w.group);
+        seated.sort();
+        let mut want = vec![w.od.clone(), w.jd.clone(), j2d.clone()];
+        want.sort();
+        assert_eq!(seated, want, "one leaf per device, the sibling's kept");
+        assert!(owner.key_package_seated(&w.group, &fresh), "the device's seat is not its fresh leaf");
+        super::super::resolver::clear_all();
+    }
+
+    /// A post into a channel we hold no copy of asks the coordinator at most once a pass,
+    /// sharing the pass with every other ask for that subgroup, and stamps the ask.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_post_asks_for_a_missing_subgroup_once_a_pass() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let mut w = world("t7sl4", 231);
+        let (state, online) = (w.state.clone(), rooms(&w.sid, &[&w.od, &w.jd]));
+        let (sid, cid, jm) = (w.sid.clone(), w.cid.clone(), w.jm.clone());
+        let post = |w: &mut World, asked: &mut HashMap<String, Instant>| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            request_subgroup_bootstrap_once(&mut w.mls, &w.store, &tx, &online, &state, &sid, &cid, &jm, asked);
+            packages_to(&mut rx)
+        };
+        let mut asked = HashMap::new();
+        assert_eq!(post(&mut w, &mut asked), vec![w.od.clone()], "precondition: the post asks the coordinator");
+        assert!(asked.contains_key(&w.group), "the post's ask is not stamped");
+        assert!(post(&mut w, &mut asked).is_empty(), "a second post within the pass sent a second KeyPackage");
+        let mut lost_ask = HashMap::from([(w.group.clone(), Instant::now())]);
+        assert!(post(&mut w, &mut lost_ask).is_empty(), "a post right after the lost-copy ask sent a second KeyPackage");
+        asked.insert(w.group.clone(), Instant::now() - super::super::swarm::MLS_BOOTSTRAP_TIMEOUT - Duration::from_secs(1));
+        assert_eq!(post(&mut w, &mut asked), vec![w.od.clone()], "no ask once the pass lapsed");
+        super::super::resolver::clear_all();
+    }
+
+    /// Every channel send driver asks through the once-a-pass gate.
+    #[test]
+    fn channel_sends_ask_for_a_missing_subgroup_through_the_pass_gate() {
+        let src = include_str!("message_ops.rs").replace("\r\n", "\n");
+        let prod = &src[..src.find("\n#[cfg(test)]").unwrap_or(src.len())];
+        assert!(!prod.contains("request_subgroup_bootstrap("), "a channel send asks for a subgroup past the once-a-pass gate");
+        assert_eq!(prod.matches("request_subgroup_bootstrap_once(").count(), 1, "the send driver lost its subgroup ask");
+    }
+
+    /// A coordinator's pull for a subgroup gets nothing new while our own ask for it is
+    /// under a pass old; the server group's pulls and a lapsed ask are answered.
+    #[test]
+    fn a_pull_for_a_subgroup_we_asked_for_lately_gets_nothing_new() {
+        let group = "s#c";
+        let fresh = HashMap::from([(group.to_string(), Instant::now())]);
+        let lapsed = HashMap::from([(group.to_string(), Instant::now() - super::super::swarm::MLS_BOOTSTRAP_TIMEOUT - Duration::from_secs(1))]);
+        assert!(own_subgroup_ask_in_flight(&fresh, group, Some("c")), "a pull answered while our ask is in flight");
+        assert!(!own_subgroup_ask_in_flight(&fresh, group, None), "a server-group pull waited on a subgroup rule");
+        assert!(!own_subgroup_ask_in_flight(&lapsed, group, Some("c")), "a pull refused after our ask lapsed");
+        assert!(!own_subgroup_ask_in_flight(&HashMap::new(), group, Some("c")), "a pull refused with no ask of ours");
+        let other = HashMap::from([("s#d".to_string(), Instant::now())]);
+        assert!(!own_subgroup_ask_in_flight(&other, group, Some("c")), "another subgroup's ask held this pull");
+        // The KeyPackageRequest arm asks before it mints an answer.
+        let src = include_str!("swarm.rs").replace("\r\n", "\n");
+        let arm = &src[src.find("HavenMessage::MlsKeyPackageRequest { server_id, channel_id: kpr_channel_id } =>").expect("the arm")..];
+        let gate = arm.find("own_subgroup_ask_in_flight(mls_bootstrap_requested, &group_key, kpr_channel_id.as_deref())").expect("the arm answers a pull past our own ask");
+        let mint = arm.find("mint_group_key_package(").expect("the arm mints");
+        assert!(gate < mint, "the arm mints before it checks our own ask");
+        let block = &arm[gate..gate + arm[gate..].find("\n            }\n").expect("the gate's block ends")];
+        assert!(block.contains("return;"), "the arm logs our own ask and answers anyway");
+    }
+
+    /// The batch tick takes the ask only on our MLS turn: a backgrounded or socket-down
+    /// device takes none.
+    #[test]
+    fn the_batch_tick_asks_for_lost_subgroups_only_on_our_turn() {
+        let src = include_str!("swarm.rs").replace("\r\n", "\n");
+        let at = src.find("crypto_handler::ask_for_lost_subgroups(").expect("the batch tick asks for lost subgroups");
+        let call = &src[at..at + src[at..].find(");").expect("the call ends")];
+        assert!(call.trim_end().ends_with("mls_turn.live(),") || call.trim_end().ends_with("mls_turn.live()"), "the ask ignores the MLS turn: {call}");
     }
 }

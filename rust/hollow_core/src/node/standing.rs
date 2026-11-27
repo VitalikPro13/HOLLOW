@@ -252,6 +252,10 @@ pub(crate) fn pass_gap(passes: u32) -> Duration {
 pub(crate) const SILENCE_AFTER: Duration = Duration::from_secs(15);
 /// How long our own fresh restriction lets us found its subgroup without asking first.
 pub(crate) const FRESH_FOR: Duration = Duration::from_secs(60);
+/// How long a subgroup we may read goes without our copy before we ask its coordinator
+/// ourselves: a seat already under way (the committer's pull, a reconcile's ask, a
+/// Welcome on its way) lands well within it, and a second package would cost an epoch.
+pub(crate) const LOST_COPY_GRACE: Duration = Duration::from_secs(10);
 /// How long a silent responder is skipped, and the window holding at most one skip.
 pub(crate) const SKIP_FOR: Duration = Duration::from_secs(600);
 /// A silence clock starts only on a probe at least this long after the previous one
@@ -497,6 +501,9 @@ struct Inner {
     /// (group, device) -> (its master, when that device asked US, holding no copy, for
     /// a leaf there).
     seatless: HashMap<(String, String), (String, Instant)>,
+    /// subgroup -> since when we may read it, hold its server group and no copy of it
+    /// ([`LeadBook::lost_copies_at`]); only groups judged so on the last pass.
+    missing: HashMap<String, Instant>,
     /// Server rooms this relay session listed us the members of ([`LeadBook::list_room`]).
     listed: HashSet<String>,
     /// group -> KeyPackages that reached us, holding no copy, while we asked first.
@@ -876,6 +883,20 @@ impl LeadBook {
             }
             i.pulls.insert(key, now);
             true
+        })
+    }
+
+    /// Of `groups` (the subgroups we now may read and hold no copy of), those missing for
+    /// [`LOST_COPY_GRACE`] or longer. Every group not in `groups` is forgotten, so the
+    /// table holds at most the last pass's groups.
+    pub(crate) fn lost_copies_at(&self, groups: &[String], now: Instant) -> Vec<String> {
+        self.with(|i| {
+            i.missing.retain(|g, _| groups.contains(g));
+            groups
+                .iter()
+                .filter(|g| now.saturating_duration_since(*i.missing.entry((*g).clone()).or_insert(now)) >= LOST_COPY_GRACE)
+                .cloned()
+                .collect()
         })
     }
 

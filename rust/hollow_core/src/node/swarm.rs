@@ -1613,7 +1613,7 @@ async fn run_event_loop(
                     NodeCommand::SendChannelMessage { server_id, channel_id, text, message_id, reply_to_mid, link_preview } => {
                         last_message_traffic = super::types::Since::now();
                         message_ops::handle_send_channel_message(
-                            &mut olm, &crypto_store, &mut mls, &server_states,
+                            &mut olm, &crypto_store, &mut mls, &mut mls_bootstrap_requested, &server_states,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
                             &bundle_keypair, &device_keypair, &pub_key_b64, &local_peer_str,
                             server_id, channel_id, text, message_id, reply_to_mid, link_preview,
@@ -2635,7 +2635,7 @@ async fn run_event_loop(
 
                     NodeCommand::EditChannelMessage { server_id, channel_id, message_id, new_text } => {
                         message_ops::handle_edit_channel_message(
-                            &mut olm, &crypto_store, &mut mls, &server_states,
+                            &mut olm, &crypto_store, &mut mls, &mut mls_bootstrap_requested, &server_states,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
                             &bundle_keypair, &pub_key_b64, &local_peer_str, &device_keypair,
                             server_id, channel_id, message_id, new_text,
@@ -2654,7 +2654,7 @@ async fn run_event_loop(
                     }
                     NodeCommand::AttachChannelLinkPreview { server_id, channel_id, message_id, preview } => {
                         message_ops::handle_attach_channel_link_preview(
-                            &mut olm, &crypto_store, &mut mls, &server_states, &event_tx,
+                            &mut olm, &crypto_store, &mut mls, &mut mls_bootstrap_requested, &server_states, &event_tx,
                             &ws_cmd_tx, &ws_room_peers,
                             &bundle_keypair, &pub_key_b64, &local_peer_str, &device_keypair,
                             server_id, channel_id, message_id, preview,
@@ -2673,7 +2673,7 @@ async fn run_event_loop(
 
                     NodeCommand::DeleteChannelMessage { server_id, channel_id, message_id } => {
                         message_ops::handle_delete_channel_message(
-                            &mut olm, &crypto_store, &mut mls, &server_states,
+                            &mut olm, &crypto_store, &mut mls, &mut mls_bootstrap_requested, &server_states,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
                             &bundle_keypair, &pub_key_b64, &local_peer_str, &device_keypair,
                             server_id, channel_id, message_id,
@@ -2693,7 +2693,7 @@ async fn run_event_loop(
 
                     NodeCommand::AddChannelReaction { server_id, channel_id, message_id, emoji } => {
                         message_ops::handle_add_channel_reaction(
-                            &mut olm, &crypto_store, &mut mls, &server_states,
+                            &mut olm, &crypto_store, &mut mls, &mut mls_bootstrap_requested, &server_states,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
                             &bundle_keypair, &pub_key_b64, &local_peer_str, &device_keypair,
                             server_id, channel_id, message_id, emoji,
@@ -2713,7 +2713,7 @@ async fn run_event_loop(
 
                     NodeCommand::RemoveChannelReaction { server_id, channel_id, message_id, emoji } => {
                         message_ops::handle_remove_channel_reaction(
-                            &mut olm, &crypto_store, &mut mls, &server_states,
+                            &mut olm, &crypto_store, &mut mls, &mut mls_bootstrap_requested, &server_states,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
                             &bundle_keypair, &pub_key_b64, &local_peer_str, &device_keypair,
                             server_id, channel_id, message_id, emoji,
@@ -6449,6 +6449,11 @@ async fn run_event_loop(
                         mls_mgr, &crypto_store, &ws_cmd_tx, &ws_room_peers, &server_states,
                         &mut pending_mls_key_packages, &mut pending_mls_removals,
                         &mls_welcome_grace, &mut mls_bootstrap_requested, &local_peer_str,
+                    );
+                    crate::node::crypto_handler::ask_for_lost_subgroups(
+                        mls_mgr, &crypto_store, &ws_cmd_tx, &ws_room_peers, &server_states,
+                        &mls_welcome_grace, &mut mls_bootstrap_requested, &local_peer_str, &device_peer_id,
+                        mls_turn.live(),
                     );
                     super::mls_authority::found_on_held_packages(
                         mls_mgr, &server_states, &local_peer_str, &ws_room_peers, &mut pending_mls_key_packages,
@@ -14807,6 +14812,10 @@ async fn handle_incoming_request_inner(
                 )
             {
                 hollow_log!("[HOLLOW-SECURITY] REJECTED MlsKeyPackageRequest from {peer_str} for {group_key}: {requester_master} is not who we seek a leaf from");
+                return;
+            }
+            if crate::node::crypto_handler::own_subgroup_ask_in_flight(mls_bootstrap_requested, &group_key, kpr_channel_id.as_deref()) {
+                hollow_log!("[HOLLOW-MLS] Our own ask for {group_key} is under way, not minting another KeyPackage for {peer_str}");
                 return;
             }
             if let Some(mls_mgr) = mls {

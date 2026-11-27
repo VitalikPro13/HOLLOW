@@ -76174,3 +76174,45 @@ async fn review2_a16_a_member_with_no_presence_founds_no_subgroup_copy() {
     assert!(!founded, "J founded its own copy of {sub} while it could see nobody, seating {members:?}: a fork of the owner's copy");
     drop((o, j, global_tmp));
 }
+
+// t7-subleaf
+/// A member device loses its MLS state but keeps its device id, so its old leaf stays in a
+/// restricted channel's subgroup and the committer counts it seated. Once the server group
+/// seats it again it asks the subgroup's coordinator itself, with no post in the channel to
+/// prompt it, and the coordinator swaps that one stale leaf for a fresh one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16_a_member_that_lost_its_subgroup_copy_is_seated_again_without_a_post() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (j_m, j_d) = (226u8, 227u8);
+    let (o, j, sid) = session_server_pair(&relay, 216, j_m).await;
+    o.cmd_tx.send(NodeCommand::ChangeRole { server_id: sid.clone(), peer_id: j.master_id.clone(), new_role: "moderator".into() }).await.unwrap();
+    assert!(wait_until(20, async || j.live_role(&sid, &j.master_id).await == crate::crdt::operations::MemberRole::Moderator).await, "precondition: J is a moderator");
+    let cid = crate::node::new_channel_id(&sid);
+    o.cmd_tx
+        .send(NodeCommand::CreateChannel { server_id: sid.clone(), channel_id: cid.clone(), name: "secret".into(), category: None, channel_type: "text".into() })
+        .await
+        .unwrap();
+    assert!(wait_until(20, async || j.live_server_state(&sid).await.is_some_and(|s| s.channels.contains_key(&cid))).await, "precondition: J holds the channel");
+    o.cmd_tx.send(NodeCommand::SetChannelVisibility { server_id: sid.clone(), channel_id: cid.clone(), visibility: "moderator".into() }).await.unwrap();
+    let sub = crate::crypto::subgroup_id(&sid, &cid);
+    expect_mls_leaf(&j, &sub, &o.device_id, 30).await;
+    assert!(md_mls2_level(&o, &j, &sub, 20).await, "precondition: the owner and J hold one copy of the subgroup");
+    let j = restart_node_with(&relay, j, j_m, j_d, forget_mls_groups).await;
+    assert!(j.mls_epoch_state(&sub).await.is_none(), "precondition: J came back with no copy of the subgroup");
+    assert!(o.mls_members(&sub).await.contains(&j.device_id), "precondition: the owner still seats J's old leaf");
+    expect_mls_leaf(&j, &sid, &o.device_id, 60).await;
+    expect_mls_leaf(&j, &sub, &o.device_id, 60).await;
+    assert!(md_mls2_level(&o, &j, &sub, 20).await, "the owner and J hold different copies of the subgroup");
+    let mut seated = o.mls_members(&sub).await;
+    seated.sort();
+    let mut want = vec![o.device_id.clone(), j.device_id.clone()];
+    want.sort();
+    assert_eq!(seated, want, "the owner's copy seats J's device once, its stale leaf gone");
+    w3c1h_post(&o, &[&j], &sid, &cid, "t7-subleaf-from-o", &o.device_id).await;
+    w3c1h_post(&j, &[&o], &sid, &cid, "t7-subleaf-from-j", &j.device_id).await;
+    drop((o, j, global_tmp));
+}

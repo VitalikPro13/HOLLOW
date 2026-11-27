@@ -660,6 +660,11 @@ fn judge_founding(
                 crate::hollow_log!("[HOLLOW-MLS] Not subgroup coordinator for {group_key}, skipping KeyPackage");
                 return FoundOn::NotHere;
             }
+            // F5 3.3: no restricted-subgroup leaf of the owner's before its settling either.
+            if super::crypto_handler::leaf_ask_waits_for_settling(state, local_master) {
+                crate::hollow_log!("[HOLLOW-MLS] No copy of {group_key} here and our settling is owed, not founding one");
+                return FoundOn::NotHere;
+            }
             if asks_members_first(mls, state, group_key, local_master, ws_room_peers) {
                 return FoundOn::AsksFirst;
             }
@@ -1537,6 +1542,62 @@ mod tests {
         assert!(matches!(v(Some(Placed::Ask), Some(Placed::Removed)), Some(Verdict::Refuse(_))), "any removed leaf is refused");
         assert!(matches!(v(None, Some(Placed::Removed)), Some(Verdict::Refuse(_))), "a removal outranks a wait");
         assert!(matches!(v(Some(Placed::Ask), Some(Placed::Conflict)), Some(Verdict::Hold(_))), "a key conflict waits, never refuses");
+    }
+
+    /// F5 3.3: the settling gate holds the founding of a restricted channel's
+    /// subgroup too. A member that lost its copy now asks the owner every minute, and an
+    /// owner device holding no copy while its settling is owed must not found one on it.
+    #[test]
+    fn a_leafless_owner_device_founds_no_subgroup_until_its_recovery_settles() {
+        use crate::crdt::hold::tests::{baseless_replica, baseless_world, view_after, LAPTOP, MOD, MOD_PHONE, OWNER};
+        use crate::crdt::server_state::ChannelVisibility;
+        use crate::crdt::testkeys::keys;
+        use crate::identity::native_identity::NativeKeypair;
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        let (_, log) = baseless_world();
+        let mut settled = baseless_replica(&log, OWNER, LAPTOP, true);
+        let mut owed = settled.clone();
+        owed.authority = view_after(false);
+        let _ = owed.rebuild_now();
+        let (master, me, _) = keys(OWNER);
+        assert!(owed.settle_owed(&me) && !settled.settle_owed(&me), "precondition: only one fold owes its settling");
+        let sid = settled.server_id.clone();
+        for s in [&mut settled, &mut owed] {
+            for ch in s.channels.values_mut() {
+                ch.visibility = ChannelVisibility::ModeratorPlus;
+            }
+        }
+        let cid = settled.subgroup_channel_ids()[0].clone();
+        let sub = crate::crypto::subgroup_id(&sid, &cid);
+        let laptop = NativeKeypair::from_secret_bytes(&[61; 32]);
+        let (moder, mod_dev) = (keys(MOD).1, keys(MOD_PHONE).1);
+        crate::node::resolver::update_many(&me, [laptop.peer_id().as_str()]);
+        crate::node::resolver::update_many(&moder, [mod_dev.as_str()]);
+        // The keyed (floor) re-entry: the owed fold still lists the members (F5 3.1, test 6).
+        if !owed.is_member(&moder) {
+            owed.members.insert(moder.clone(), settled.members.get(&moder).cloned().expect("the moderator"));
+            owed.roles.insert(moder.clone(), settled.roles.get(&moder).cloned().expect("the moderator's role"));
+        }
+        assert!(owed.settle_owed(&me), "precondition: still owed after listing the member");
+        assert_eq!(GroupRules::Server { state: &owed, channel: Some(&cid) }.membership(&moder, "sender"), Verdict::Accept, "precondition: the KeyPackage arm's gate passes");
+        assert!(owed.can_see_channel(&moder, &cid) && owed.is_member(&moder), "precondition: the moderator reads the channel");
+        let mut rooms = std::collections::HashMap::new();
+        rooms.insert(sid.clone(), std::collections::HashSet::from([laptop.peer_id(), mod_dev.clone()]));
+        let mls = MlsManager::new(&laptop, &master).unwrap();
+        mls.lead.list_room(&sid, true);
+        let asker = LeafIdentity { device: mod_dev.clone(), master: moder.clone() };
+        // The asker's own view: the owner, online, is the subgroup's coordinator.
+        let rule = crate::node::standing::rule(&mls, &owed, &sub);
+        assert_eq!(
+            crate::node::crypto_handler::elect_subgroup_coordinator(&owed, &cid, &moder, &rooms, &rule).as_deref(),
+            Some(me.as_str()),
+            "precondition: a member that lost its copy asks the owner"
+        );
+        let founds = |s: &ServerState| founds_on_key_package(&mls, s, &sub, Some(&cid), &asker, false, &me, &rooms);
+        assert!(founds(&settled), "precondition: a settled owner device founds the subgroup on the member's package");
+        assert!(!founds(&owed), "an owner device founds a restricted channel's subgroup on a member's KeyPackage before its settling");
+        crate::node::resolver::clear_all();
     }
 
     /// F5 3.3 (review of the settled-leaf gate): while our own recovery owes an owned
