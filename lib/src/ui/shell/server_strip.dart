@@ -16,6 +16,7 @@ import 'package:hollow/src/core/providers/sidebar_items_provider.dart';
 import 'package:hollow/src/core/shop_availability.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/selected_peer_provider.dart';
+import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/models/strip_item.dart';
 import 'package:hollow/src/ui/components/server_icon_image.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
@@ -369,6 +370,10 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
         awaitingSetupProvider.select((s) => s.contains(serverId)));
     final name = server?.name ?? '';
 
+    // A layout entry for a server no longer listed (left, removed, or a join
+    // of ours asking again) is no server to open.
+    if (server == null) return const SizedBox.shrink();
+
     Widget serverIconChild = ServerIconImage(
       serverId: serverId,
       size: 44,
@@ -441,7 +446,7 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
                 child: _ServerIcon(
                   isSelected: isSelected,
                   backgroundColor: colorFromId(serverId),
-                  tooltip: name,
+                  tooltip: serverNameShown(name),
                   onTap: () => _selectServer(serverId),
                   child: serverIconChild,
                 ),

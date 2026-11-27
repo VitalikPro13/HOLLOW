@@ -22082,12 +22082,14 @@ impl SseDecode for crate::api::crdt::ServerFfi {
         let mut var_memberCount = <u32>::sse_decode(deserializer);
         let mut var_channelCount = <u32>::sse_decode(deserializer);
         let mut var_isNsfw = <bool>::sse_decode(deserializer);
+        let mut var_heldOut = <bool>::sse_decode(deserializer);
         return crate::api::crdt::ServerFfi {
             server_id: var_serverId,
             name: var_name,
             member_count: var_memberCount,
             channel_count: var_channelCount,
             is_nsfw: var_isNsfw,
+            held_out: var_heldOut,
         };
     }
 }
@@ -27902,6 +27904,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::crdt::ServerFfi {
             self.member_count.into_into_dart().into_dart(),
             self.channel_count.into_into_dart().into_dart(),
             self.is_nsfw.into_into_dart().into_dart(),
+            self.held_out.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -32299,6 +32302,7 @@ impl SseEncode for crate::api::crdt::ServerFfi {
         <u32>::sse_encode(self.member_count, serializer);
         <u32>::sse_encode(self.channel_count, serializer);
         <bool>::sse_encode(self.is_nsfw, serializer);
+        <bool>::sse_encode(self.held_out, serializer);
     }
 }
 

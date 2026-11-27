@@ -263,6 +263,27 @@ String shellBanner(String remover, String server) =>
 const kRemovedComposer =
     "You can't chat here while the owner restores this server";
 
+// Held out: our own fold no longer counts us and nobody is told (R-CR-19). The
+// app cannot know why, so the copy names no cause.
+
+String heldOutTitle(String server) =>
+    'You may no longer be a member of $server';
+
+const kHeldOutDescription = "Its channels and members aren't shown here. "
+    'Leaving removes it from this device only.';
+
+String heldOutBanner(String server) =>
+    'You may no longer be a member of $server.';
+
+/// The leave confirm's body for a held-out server: nothing is sent.
+const kHeldOutLeaveMessage =
+    'This removes it from this device only. No one in the server is told.';
+
+String heldOutLeftToast(String server) => '$server removed from this device';
+
+const kHeldOutComposer =
+    "You can't chat here because you may no longer be a member";
+
 // The restore chooser (section 8.4).
 
 const kRestoreTitle = 'Restore your servers';

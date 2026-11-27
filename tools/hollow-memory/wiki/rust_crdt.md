@@ -429,6 +429,7 @@ The core convergence function. Every mutation to ServerState goes through this s
 - `server_state.rs:ServerState::get_member_labels(peer_id)` — resolves label_ids to LabelInfo references (raw lookup, NO device→master collapse).
 - `server_state.rs:ServerState::channel_grants_list(channel_id, now_ms)` — active (unexpired) grants as `(master, expires_at)`; expired rows linger until revoke, mirroring `muted_list`.
 - `server_state.rs:ServerState::can_self_toggle_label(actor, target, label_id)` — the shared self-assign rule (see Labels above).
+- Our OWN membership as the app shows it is `node/sync_handler.rs:own_listing` (Member / HeldOut / Hidden), never `is_member` alone: a member a recovery's settling dropped keeps a state its fold does not count it in, and its own 8.8 hold may stay open forever (the settling reaches only the settled state's members), so `held_as_member`/`keeps_peer` must NOT hide the held-out state. HeldOut needs a membership we HELD (`held_membership`); a state that never admitted us (a declined join's batch) is Hidden, and the given-up join drops it (`discard_drops_state`). Nothing is sent for it (R-CR-19 residual); wiki `rust_ffi_crdt_storage` get_joined_servers.
 
 ### Utility
 

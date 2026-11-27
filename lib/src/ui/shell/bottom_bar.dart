@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:hollow/src/core/color_utils.dart';
+import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/models/strip_item.dart';
 import 'package:hollow/src/core/providers/archive_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
@@ -809,8 +810,12 @@ class _ServerListState extends ConsumerState<_ServerList> {
   }
 
   Widget _buildServer({required int index, required String serverId}) {
-    final name = ref.watch(serverListProvider.select((m) => m[serverId]?.name)) ??
-        '';
+    final listed =
+        ref.watch(serverListProvider.select((m) => m[serverId]?.name));
+    // A layout entry for a server no longer listed (left, removed, or a join
+    // of ours asking again) is no server to open.
+    if (listed == null) return const SizedBox.shrink();
+    final name = serverNameShown(listed);
     final active = serverId == _activeServerId;
     final muted = ref.watch(notificationSettingsProvider
         .select((n) => n.isServerMuted(serverId)));
@@ -847,7 +852,7 @@ class _ServerListState extends ConsumerState<_ServerList> {
                     onOpenSettings: () => _openServerSettings(ref, serverId),
                   ),
           child: ServerAvatar(
-              serverId: serverId, name: name, size: _kTile, animate: active),
+              serverId: serverId, name: listed, size: _kTile, animate: active),
         );
 
     Widget tile = DragTarget<_StripDragData>(

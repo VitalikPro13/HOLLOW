@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/device_proof_copy.dart';
+import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/server_settings_provider.dart';
@@ -146,7 +148,8 @@ Future<void> confirmDeleteServer(
   // The container, not [ref]: a menu or sheet that opened this may be gone
   // by the time the dialog answers.
   final read = _appContainer(context).read;
-  final name = read(serverListProvider)[serverId]?.name ?? 'this server';
+  final listed = read(serverListProvider)[serverId]?.name;
+  final name = serverNameShown(listed, inSentence: true);
   final phoneNavigator =
       SettingsDensity.touchOf(context) ? Navigator.of(context) : null;
   final ok = await showHollowConfirm(
@@ -160,7 +163,8 @@ Future<void> confirmDeleteServer(
   );
   if (!ok) return;
   if (context.mounted) {
-    HollowToast.show(context, '$name deleted', type: HollowToastType.info);
+    HollowToast.show(context, '${serverNameShown(listed)} deleted',
+        type: HollowToastType.info);
   }
   _afterServerGone(read, serverId, phoneNavigator);
 }
@@ -172,20 +176,30 @@ Future<void> confirmLeaveServer(
   // The container, not [ref]: a menu or sheet that opened this may be gone
   // by the time the dialog answers.
   final read = _appContainer(context).read;
-  final name = read(serverListProvider)[serverId]?.name ?? 'this server';
+  final listed = read(serverListProvider)[serverId]?.name;
+  final name = serverNameShown(listed, inSentence: true);
+  // A server that no longer counts us leaves with no op (R-CR-19): only this
+  // device forgets it.
+  final heldOut = read(serverHeldOutProvider(serverId));
   final phoneNavigator =
       SettingsDensity.touchOf(context) ? Navigator.of(context) : null;
   final ok = await showHollowConfirm(
     context: context,
     title: 'Leave $name?',
-    message: "You'll need a new invite to come back.",
+    message: heldOut
+        ? kHeldOutLeaveMessage
+        : "You'll need a new invite to come back.",
     confirmLabel: 'Leave server',
     destructive: true,
     onConfirm: () => crdt_api.leaveServer(serverId: serverId),
   );
   if (!ok) return;
   if (context.mounted) {
-    HollowToast.show(context, 'You left $name', type: HollowToastType.info);
+    HollowToast.show(
+        context, heldOut
+            ? heldOutLeftToast(serverNameShown(listed))
+            : 'You left $name',
+        type: HollowToastType.info);
   }
   _afterServerGone(read, serverId, phoneNavigator);
 }

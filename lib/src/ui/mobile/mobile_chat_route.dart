@@ -1630,7 +1630,11 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   final _memberPanel = GlobalKey<MobileMemberSidePanelState>();
 
-  bool get _hasMemberPanel => !widget.isDm && widget.serverId != null;
+  /// A server that no longer counts us shows no members.
+  bool get _hasMemberPanel =>
+      !widget.isDm &&
+      widget.serverId != null &&
+      !ref.watch(serverHeldOutProvider(widget.serverId!));
 
   HollowSwipeDrive? _dragMembersIn() {
     _dismissKeyboard();

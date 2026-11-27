@@ -62,7 +62,7 @@ class _Listed extends ServerListNotifier {
 }
 
 ServerFfi _server(String id, {bool nsfw = false}) => ServerFfi(
-    serverId: id, name: id, memberCount: 2, channelCount: 1, isNsfw: nsfw);
+    serverId: id, name: id, memberCount: 2, channelCount: 1, isNsfw: nsfw, heldOut: false);
 
 ProviderContainer _container(AgeGateState gate) {
   final c = ProviderContainer(overrides: [

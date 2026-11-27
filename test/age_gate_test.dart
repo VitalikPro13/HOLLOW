@@ -81,7 +81,7 @@ const _closed = AgeGateState(allowedHere: false, hidden: {'hidden'});
 const _open = AgeGateState(allowedHere: true);
 
 ServerFfi _server(String id, {bool nsfw = false}) => ServerFfi(
-    serverId: id, name: id, memberCount: 2, channelCount: 1, isNsfw: nsfw);
+    serverId: id, name: id, memberCount: 2, channelCount: 1, isNsfw: nsfw, heldOut: false);
 
 ProviderContainer _container(AgeGateState gate,
     {AgeGateMode mode = AgeGateMode.phoneRemote, List<Override> extra = const []}) {

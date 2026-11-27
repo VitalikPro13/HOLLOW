@@ -9,6 +9,7 @@ import 'package:hollow/src/core/providers/server_settings_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
+import 'package:hollow/src/ui/chat/held_out_server.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/mobile/mobile_server_settings_route.dart';
 import 'package:hollow/src/ui/server_settings/server_settings_catalog.dart';
@@ -30,16 +31,20 @@ String? serverMemberKnownName(WidgetRef ref, String serverId, String master) {
 
 /// Why [serverId]'s composer is closed while its owner restores it, or null:
 /// a member removed meanwhile can't post (DEVICE_PROOF_DESIGN 8.8).
-String? recoveryComposerBlock(WidgetRef ref, String serverId) =>
-    ref.watch(serverRecoveryProvider(serverId)
-            .select((r) => r.valueOrNull?.removedBy != null))
-        ? kRemovedComposer
-        : null;
+/// Our own app no longer counting us closes it too (R-CR-19).
+String? recoveryComposerBlock(WidgetRef ref, String serverId) {
+  if (ref.watch(serverHeldOutProvider(serverId))) return kHeldOutComposer;
+  return ref.watch(serverRecoveryProvider(serverId)
+          .select((r) => r.valueOrNull?.removedBy != null))
+      ? kRemovedComposer
+      : null;
+}
 
 /// The strips a server's chat shows while a device-proof recovery touches it
 /// (DEVICE_PROOF_DESIGN 8.3 and 8.8): a member removed meanwhile, a server its
-/// owner is restoring, and the owner's lost-device reviews. Nothing when none
-/// applies, so it sits in the chat column unconditionally.
+/// owner is restoring, the owner's lost-device reviews, and a server our own
+/// app no longer counts us in. Nothing when none applies, so it sits in the
+/// chat column unconditionally.
 class ServerRecoveryNotices extends ConsumerWidget {
   final String serverId;
 
@@ -74,7 +79,24 @@ class ServerRecoveryNotices extends ConsumerWidget {
 
     final strips = <Widget>[];
     final remover = recovery?.removedBy;
-    if (remover != null) {
+    if (ref.watch(serverHeldOutProvider(serverId))) {
+      final name = heldOutServerName(ref, serverId);
+      strips.add(_NoticeStrip(
+        key: const ValueKey('held-out-banner'),
+        icon: LucideIcons.userX,
+        color: hollow.warning,
+        text: heldOutBanner(name),
+        touch: touch,
+        action: ({required expand}) => HollowButton.outline(
+          danger: true,
+          compact: true,
+          expand: expand,
+          touch: touch,
+          onPressed: () => confirmLeaveServer(context, ref, serverId),
+          child: const Text('Leave server'),
+        ),
+      ));
+    } else if (remover != null) {
       strips.add(_NoticeStrip(
         key: const ValueKey('shell-banner'),
         icon: LucideIcons.userX,

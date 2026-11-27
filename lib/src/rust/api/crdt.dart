@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `channels_from_state`, `joined_servers_in`, `live_server_state`
+// These functions are ignored because they are not marked as `pub`: `channels_from_state`, `joined_servers_in`, `live_own_listings`, `live_server_state`, `stored_own_listing`
 
 /// Create a new server. Returns the server_id.
 Future<String> createServer({required String name}) =>
@@ -1023,12 +1023,17 @@ class ServerFfi {
   /// Flagged for adults by its owner (the 18+ consent server).
   final bool isNsfw;
 
+  /// Our own fold no longer counts us here and nothing still holds us (a recovery's
+  /// settling dropped us): the app says we may no longer be a member and offers Leave.
+  final bool heldOut;
+
   const ServerFfi({
     required this.serverId,
     required this.name,
     required this.memberCount,
     required this.channelCount,
     required this.isNsfw,
+    required this.heldOut,
   });
 
   @override
@@ -1037,7 +1042,8 @@ class ServerFfi {
       name.hashCode ^
       memberCount.hashCode ^
       channelCount.hashCode ^
-      isNsfw.hashCode;
+      isNsfw.hashCode ^
+      heldOut.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1048,7 +1054,8 @@ class ServerFfi {
           name == other.name &&
           memberCount == other.memberCount &&
           channelCount == other.channelCount &&
-          isNsfw == other.isNsfw;
+          isNsfw == other.isNsfw &&
+          heldOut == other.heldOut;
 }
 
 /// Storage stats for a server, returned to Dart via FFI.

@@ -28253,7 +28253,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // F5 settled leaf: two absence proofs, a dropped member reading nothing posted after
     // the settling (1.0 s; scan 1311.6 s).
     // F5 leaf round 2: the gap of F's reconnect before the settling (0.5 s; scan 1312.1 s).
-    const BUDGET_MS: u64 = 1_314_100;
+    // a16-ghostui: two held-out tests' T margins, 1.2 s before and 0.3 s after T, which no
+    // event marks (3.0 s; scan 1315.1 s, past the old slack by 1.0 s).
+    const BUDGET_MS: u64 = 1_315_200;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -75842,4 +75844,275 @@ async fn fms309_a_samsung_video_sent_on_leaves_without_its_sef_box() {
         assert!(!got.windows(gone.len()).any(|w| w == gone), "the receiver holds {}", String::from_utf8_lossy(gone));
     }
     assert_eq!(got, super::media_strip::strip_for_send("mp4", original).unwrap(), "the cleaned copy");
+}
+
+// a16-ghostui
+/// How `n`'s app lists `sid` (`GetOwnServerListings`, the event loop's live verdict).
+async fn a16g_listing(n: &TestNode, sid: &str) -> Option<super::sync_handler::OwnListing> {
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    n.cmd_tx.send(NodeCommand::GetOwnServerListings { reply }).await.ok()?;
+    rx.await.ok()?.into_iter().find(|(s, _)| s == sid).map(|(_, l)| l)
+}
+
+/// Wait until a freshly spawned `n` sits in its own room and its DM room with `friend`,
+/// the rooms its start joins, so a join it starts next meets a connected node.
+async fn a16g_expect_started(relay: &MockRelay, n: &TestNode, friend: &str) {
+    let rooms = [super::roster_book::own_room(&n.master_id), super::types::dm_room_code(&n.master_id, friend)];
+    assert!(
+        wait_until(20, async || rooms.iter().all(|r| relay.room_devices(r).contains(&n.device_id))).await,
+        "{} never joined its start rooms: {:?}",
+        n.device_id,
+        rooms.iter().map(|r| relay.room_devices(r)).collect::<Vec<_>>(),
+    );
+}
+
+/// R-CR-19 residual (the fleet's ghost server): the member a recovery drops, K, lists the
+/// server as held out from its own fold alone, during its hold and after the owner's
+/// settling, so its app names the server and offers Leave; J, a member, never does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16g_a_member_a_settling_dropped_lists_its_server_held_out() {
+    use super::sync_handler::OwnListing::{HeldOut, Member};
+    let _g = test_guard();
+    let w = f5sl_world([181, 182, 183, 184, 185, 186], false).await;
+    let f = f5sl_offered(&w, (184, 187)).await;
+    let (j, k, sid) = (&w.j, &w.k, w.sid.clone());
+    let k_master = k.master_id.clone();
+    assert!(
+        wait_until(30, async || k.live_server_state(&sid).await.is_some_and(|s| !s.is_member(&k_master) && s.keeps_peer(&k_master))).await,
+        "precondition: K's fold drops K and the recovery hold keeps it: {:?}",
+        f5lr_view(k, &sid).await,
+    );
+    assert_eq!(a16g_listing(k, &sid).await, Some(HeldOut), "K, during its hold");
+    assert_eq!(a16g_listing(j, &sid).await, Some(Member), "J, a member, during the hold");
+    f5sl_choose(&w, &f).await;
+    assert!(
+        wait_until(30, async || a16g_listing(&f, &sid).await == Some(Member)).await,
+        "the owner lists its own server",
+    );
+    assert_eq!(a16g_listing(j, &sid).await, Some(Member), "J, after the settling");
+    assert_eq!(a16g_listing(k, &sid).await, Some(HeldOut), "K, after the settling");
+    drop((f, w));
+}
+/// R-CR-19 (review of a-ghostui, finding 1): on a server with no checkpoint, an owner's in-app
+/// recovery steps J and K back while the kept device is away (part A's hold keeps their
+/// seats, server and leaves) and the kept device's settling brings both back. A member
+/// the settling keeps is never told it "may no longer be a member" and offered a Leave
+/// that drops the server with no op: K leaving there is stranded as a member forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16g_a_member_the_settling_keeps_is_never_listed_held_out_during_the_hold() {
+    use crate::crdt::operations::CrdtPayload as P;
+    use super::sync_handler::OwnListing;
+    let _g = test_guard();
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, k_tag] = [221u8, 222, 223, 224, 225, 226];
+    let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } = w3c1_cut_server([m_tag, d1_tag, d2_tag, r_tag, j_tag]).await;
+    let m_id = master.peer_id();
+    let (j_master, k_master) = (j.master_id.clone(), tag_kp(k_tag).peer_id());
+    let admitted_by = |s: &ServerState, who: &str| {
+        s.op_log.iter().find(|o| matches!(&o.payload, P::MemberAdded { peer_id, .. } if peer_id == who)).and_then(|o| o.proven_device().map(str::to_string))
+    };
+    let j_by = j.live_server_state(&server_id).await.and_then(|s| admitted_by(&s, &j_master)).expect("J's admission is proven");
+    let (lost, kept, kept_tag) = if j_by == d1.device_id { (d1, d2, d2_tag) } else { (d2, d1, d1_tag) };
+    let kept_id = tag_kp(kept_tag).peer_id();
+    relay.set_online(&j.device_id, false);
+    relay.set_online(&kept.device_id, false);
+    let k = spawn_node_with_friends(&relay, k_tag, k_tag, &[&m_id]).await;
+    a16g_expect_started(&relay, &k, &m_id).await;
+    k.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(wait_until(30, async || k.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&k_master))).await, "precondition: K joined");
+    relay.set_online(&j.device_id, true);
+    relay.set_online(&kept.device_id, true);
+    let holds_both = async |n: &TestNode| n.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&j_master) && s.is_member(&k_master));
+    assert!(wait_until(30, async || holds_both(&j).await && holds_both(&k).await && holds_both(&kept).await).await, "precondition: all hold both members");
+    for n in [&j, &k, &kept] {
+        assert!(n.live_server_state(&server_id).await.is_some_and(|s| s.base.is_none()), "precondition: no checkpoint");
+    }
+    // T must fall after every op stored so far and before the next; nothing marks either
+    // gap, so margins on both sides (counted in BUDGET_MS).
+    sleep_ms(1200).await; // BUDGET: 1_200
+    let t_ms = crate::crdt::hlc::wall_clock_ms() as i64;
+    sleep_ms(300).await; // BUDGET: 300
+    relay.set_online(&kept.device_id, false);
+    let roster = kept.store().load_roster(&m_id).ok().flatten().expect("the identity's roster");
+    relay.set_online(&lost.device_id, false);
+    drop(lost);
+    let recovered = {
+        let mut r = roster.clone();
+        r.add_phrase_statement(
+            &crate::identity::roster::r_pub_of(&tag_kp(r_tag)),
+            Some(crate::identity::roster::sign_recovery(&master, &tag_kp(r_tag), super::roster_book::now_ms(), std::slice::from_ref(&kept_id), false)),
+            None,
+        )
+        .expect("the phrase signs the recovery");
+        r
+    };
+    for n in [&j, &k] {
+        super::roster_book::merge_for_test(&n.store(), &recovered, &n.master_id, &n.device_id);
+    }
+    super::server_rosters::touched();
+    let held = async |n: &TestNode, m: &str| n.live_server_state(&server_id).await.is_some_and(|s| s.in_recovery() && !s.is_member(m) && s.held_as_member(m));
+    let stepped = wait_until(30, async || held(&j, &j_master).await || held(&k, &k_master).await).await;
+    let fact = async |n: &TestNode, m: &str| n.live_server_state(&server_id).await.map(|s| format!("member={} in_recovery={} held_as_member={} keeps={} members={} base={}", s.is_member(m), s.in_recovery(), s.held_as_member(m), s.keeps_peer(m), s.members.len(), s.base.is_some()));
+    let facts = (fact(&j, &j_master).await, fact(&k, &k_master).await, stepped);
+    let (jl, kl) = (a16g_listing(&j, &server_id).await, a16g_listing(&k, &server_id).await);
+
+    // K takes the offered Leave; then the kept device settles, keeping J and K.
+    k.cmd_tx.send(NodeCommand::LeaveServer { server_id: server_id.clone() }).await.unwrap();
+    let k_gone = wait_until(20, async || k.live_server_state(&server_id).await.is_none()).await;
+    relay.set_online(&kept.device_id, true);
+    super::roster_book::merge_for_test(&kept.store(), &recovered, &m_id, &kept_id);
+    super::roster_book::note_recovery_lost_since(&kept.store(), &recovered.base(), t_ms).unwrap();
+    kept.cmd_tx.send(NodeCommand::RosterChanged { newly_revoked: vec![j_by.clone()] }).await.unwrap();
+    let settled = async |n: &TestNode| n.live_server_state(&server_id).await.is_some_and(|s| !s.in_recovery() && s.is_member(&j_master));
+    assert!(wait_until(45, async || settled(&j).await && settled(&kept).await).await, "the settling never reached J and the kept device");
+    let k_seat_at_j = j.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&k_master));
+    let k_back = k.live_server_state(&server_id).await.is_some();
+    assert_eq!(
+        (jl, kl),
+        (Some(OwnListing::Member), Some(OwnListing::Member)),
+        "a member the settling keeps was told it may no longer be a member (J, K); facts in the hold {facts:?}; K left={k_gone}; after the settling J seats K={k_seat_at_j}, K holds the server={k_back}",
+    );
+}
+
+/// R-CR-19 (review of a-ghostui, finding 1, floor variant): D1 checkpoints the server listing J, then
+/// admits K. The owner's in-app recovery drops D1 (D2 kept, away): K's fold falls back to
+/// D1's checkpoint, which lacks K, while the hold keeps K. D2's settling keeps everything
+/// D2 stored before T, K's admission included, so K is a member throughout: it must never
+/// be listed held out, and a Leave taken there must not strand K's seat at the members.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16g_a_member_past_the_floor_the_in_app_settling_keeps_is_never_listed_held_out() {
+    use crate::crdt::operations::CrdtPayload as P;
+    use super::sync_handler::OwnListing;
+    let _g = test_guard();
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, k_tag] = [231u8, 232, 233, 234, 235, 236];
+    let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } = w3c1_cut_server_with([m_tag, d1_tag, d2_tag, r_tag, j_tag], None, false).await;
+    let m_id = master.peer_id();
+    let (j_master, k_master) = (j.master_id.clone(), tag_kp(k_tag).peer_id());
+    let (d1_id, d2_id) = (tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
+    assert!(
+        wait_until(60, async || j.live_server_state(&server_id).await.is_some_and(|s| s.base.as_ref().is_some_and(|b| b.state.is_member(&j_master)))).await,
+        "precondition: D1's first checkpoint lists J",
+    );
+    // K joins with only D1 there to answer.
+    relay.set_online(&j.device_id, false);
+    relay.set_online(&d2.device_id, false);
+    let k = spawn_node_with_friends(&relay, k_tag, k_tag, &[&m_id]).await;
+    a16g_expect_started(&relay, &k, &m_id).await;
+    k.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(wait_until(30, async || k.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&k_master))).await, "precondition: K joined");
+    relay.set_online(&j.device_id, true);
+    relay.set_online(&d2.device_id, true);
+    let holds_both = async |n: &TestNode| n.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&j_master) && s.is_member(&k_master));
+    assert!(wait_until(40, async || holds_both(&j).await && holds_both(&k).await && holds_both(&d2).await).await, "precondition: J, K and D2 hold both members");
+    let admitted_by = |s: &ServerState, who: &str| {
+        s.op_log.iter().find(|o| matches!(&o.payload, P::MemberAdded { peer_id, .. } if peer_id == who)).and_then(|o| o.proven_device().map(str::to_string))
+    };
+    let k_by = j.live_server_state(&server_id).await.and_then(|s| admitted_by(&s, &k_master));
+    assert_eq!(k_by.as_deref(), Some(d1.device_id.as_str()), "precondition: D1 admitted K");
+    let k_past_base = j.live_server_state(&server_id).await.and_then(|s| s.base.as_ref().map(|b| !b.state.is_member(&k_master)));
+    // T must fall after every op stored so far and before the next; nothing marks either
+    // gap, so margins on both sides (counted in BUDGET_MS).
+    sleep_ms(1200).await; // BUDGET: 1_200
+    let t_ms = crate::crdt::hlc::wall_clock_ms() as i64;
+    sleep_ms(300).await; // BUDGET: 300
+
+    relay.set_online(&d2.device_id, false);
+    let roster = d2.store().load_roster(&m_id).ok().flatten().expect("the identity's roster");
+    relay.set_online(&d1.device_id, false);
+    drop(d1);
+    let recovered = {
+        let mut r = roster.clone();
+        r.add_phrase_statement(
+            &crate::identity::roster::r_pub_of(&tag_kp(r_tag)),
+            Some(crate::identity::roster::sign_recovery(&master, &tag_kp(r_tag), super::roster_book::now_ms(), std::slice::from_ref(&d2_id), false)),
+            None,
+        )
+        .expect("the phrase signs the recovery");
+        r
+    };
+    for n in [&j, &k] {
+        super::roster_book::merge_for_test(&n.store(), &recovered, &n.master_id, &n.device_id);
+    }
+    super::server_rosters::touched();
+    let stepped = wait_until(30, async || k.live_server_state(&server_id).await.is_some_and(|s| !s.is_member(&k_master))).await;
+    let fact = async |n: &TestNode, m: &str| n.live_server_state(&server_id).await.map(|s| format!("member={} in_recovery={} held_as_member={} keeps={} members={} base_lists={:?}", s.is_member(m), s.in_recovery(), s.held_as_member(m), s.keeps_peer(m), s.members.len(), s.base.as_ref().map(|b| b.state.is_member(m))));
+    let facts = (fact(&j, &j_master).await, fact(&k, &k_master).await, stepped, k_past_base);
+    let (jl, kl) = (a16g_listing(&j, &server_id).await, a16g_listing(&k, &server_id).await);
+
+    k.cmd_tx.send(NodeCommand::LeaveServer { server_id: server_id.clone() }).await.unwrap();
+    let k_gone = wait_until(20, async || k.live_server_state(&server_id).await.is_none()).await;
+    relay.set_online(&d2.device_id, true);
+    super::roster_book::merge_for_test(&d2.store(), &recovered, &m_id, &d2_id);
+    super::roster_book::note_recovery_lost_since(&d2.store(), &recovered.base(), t_ms).unwrap();
+    d2.cmd_tx.send(NodeCommand::RosterChanged { newly_revoked: vec![d1_id.clone()] }).await.unwrap();
+    let settled = async |n: &TestNode| n.live_server_state(&server_id).await.is_some_and(|s| !s.in_recovery() && s.is_member(&j_master));
+    let settled_ok = wait_until(60, async || settled(&j).await && settled(&d2).await).await;
+    let k_seat = async |n: &TestNode| n.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&k_master));
+    let k_seated = wait_until(20, async || k_seat(&j).await && k_seat(&d2).await).await;
+    let k_back = k.live_server_state(&server_id).await.is_some();
+    assert_eq!(
+        (jl, kl),
+        (Some(OwnListing::Member), Some(OwnListing::Member)),
+        "a member the settling keeps was told it may no longer be a member (J, K); facts in the hold {facts:?}; K left={k_gone}; settled={settled_ok}; after the settling J and D2 seat K={k_seated}, K holds the server={k_back}",
+    );
+}
+
+/// R-CR-19 and 17b: a join given up after a batch of the server folded without admitting
+/// us leaves nothing behind: no state, no op rows, nothing listed, and nothing after a
+/// restart. Before, the declined server came back as one we "may no longer" be in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16g_a_given_up_join_whose_batch_folded_leaves_no_server() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_tag, j_tag) = (243u8, 244u8);
+    let mut o = spawn_node_with_friends(&relay, o_tag, o_tag, &[&tag_kp(j_tag).peer_id()]).await;
+    let j = spawn_node_with_friends(&relay, j_tag, j_tag, &[&tag_kp(o_tag).peer_id()]).await;
+    expect_dm_pair_ready(&relay, &o, &j, 20).await;
+    let sid = create_server_and_wait(&mut o, "Declined").await;
+    let (o_master, j_master) = (o.master_id.clone(), j.master_id.clone());
+    // An invite key no member holds: the ask is never answered, the join stays pending.
+    let stray = super::sealed_box::new_secret().expect("a secret");
+    let stray_key = super::sealed_box::key_to_text(&super::sealed_box::public_of(&stray));
+    j.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: Some(stray_key) })
+        .await
+        .unwrap();
+    assert!(wait_until(10, async || j.pending_joins().iter().any(|(s, _, _)| *s == sid)).await, "precondition: J's join is pending");
+    let log = o.live_server_state(&sid).await.expect("the owner's state").op_log;
+    // Sealed to J's reply key, as a member that opened the ask would answer it.
+    let sealed = sealed_to_joiner(&relay, &j, &sid, &o.device_id, &sync_response(&sid, &log)).await;
+    relay.inject(&sid, &o.device_id, &j.device_id, sealed);
+    assert!(
+        wait_until(15, async || j.live_server_state(&sid).await.is_some_and(|s| s.is_member(&o_master) && !s.is_member(&j_master))).await,
+        "precondition: the batch folded on J without admitting it",
+    );
+    j.crdt_committed().await;
+    assert!(j.store().load_op_rows(&sid).is_ok_and(|rows| !rows.is_empty()), "precondition: the batch's rows were kept");
+    assert_eq!(a16g_listing(&j, &sid).await, Some(super::sync_handler::OwnListing::Hidden), "a pending join lists no server");
+
+    j.cmd_tx.send(NodeCommand::DiscardPendingJoin { server_id: sid.clone() }).await.unwrap();
+    assert!(wait_until(10, async || j.pending_joins().is_empty()).await, "the discard took the row");
+    assert!(wait_until(10, async || j.live_server_state(&sid).await.is_none()).await, "the given-up join left its state behind");
+    assert_eq!(a16g_listing(&j, &sid).await, None, "nothing of the server is listed");
+    j.crdt_committed().await;
+    assert!(j.store().load_op_rows(&sid).is_ok_and(|rows| rows.is_empty()), "the batch's op rows outlived the discard");
+    assert!(j.store().load_server_state(&sid).ok().flatten().is_none(), "the server row outlived the discard");
+
+    let j = restart_node(&relay, j, j_tag, j_tag).await;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    j.cmd_tx.send(NodeCommand::GetServerStateSnapshot { server_id: sid.clone(), reply: tx }).await.unwrap();
+    let live = tokio::time::timeout(std::time::Duration::from_secs(15), rx).await.expect("the restarted loop answers").unwrap();
+    assert!(live.is_none(), "the declined server came back after a restart");
+    assert_eq!(a16g_listing(&j, &sid).await, None, "nor is it listed after a restart");
 }

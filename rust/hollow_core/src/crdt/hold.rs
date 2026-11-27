@@ -720,7 +720,7 @@ pub(crate) mod tests {
 
     pub(crate) struct World {
         owner: ServerState,
-        log: Vec<CrdtOp>,
+        pub(crate) log: Vec<CrdtOp>,
         cp0: CrdtOp,
         cp1: CrdtOp,
         /// A sibling of cp1 on cp0, by the same phone: off cp1's line.

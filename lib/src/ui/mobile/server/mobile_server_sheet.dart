@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/providers/relay_domain_provider.dart';
+import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -33,7 +34,10 @@ void showMobileServerInvite(
 /// An owner deletes and everyone else leaves: an owner cannot leave.
 void showMobileServerActions(
     BuildContext context, WidgetRef ref, String serverId) {
-  final serverName = ref.read(serverListProvider)[serverId]?.name ?? '';
+  final serverName = serverNameShown(ref.read(serverListProvider)[serverId]?.name);
+  // An invite from a server that no longer counts us hands out a key it may
+  // have retired.
+  final heldOut = ref.read(serverHeldOutProvider(serverId));
   final muted = ref.read(notificationSettingsProvider).isServerMuted(serverId);
   // The sheet's opener can be gone when an action ends (a leave closes the
   // server page), so its toasts go to the app's own overlay.
@@ -101,8 +105,9 @@ void showMobileServerActions(
                   done: muted
                       ? 'Notifications unmuted'
                       : 'Notifications muted')),
-          row(sheetContext, LucideIcons.userPlus, 'Invite people',
-              () => showMobileServerInvite(context, ref, serverId)),
+          if (!heldOut)
+            row(sheetContext, LucideIcons.userPlus, 'Invite people',
+                () => showMobileServerInvite(context, ref, serverId)),
           if (canManageChannels)
             row(sheetContext, LucideIcons.plusCircle, 'Create channel',
                 () => showCreateChannelDialog(context, serverId)),

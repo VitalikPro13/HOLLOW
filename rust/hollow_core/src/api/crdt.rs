@@ -1,7 +1,10 @@
 use flutter_rust_bridge::frb;
 
 use super::network::{get_node, get_runtime};
+use std::collections::HashMap;
+
 use crate::node;
+use crate::node::sync_handler::OwnListing;
 
 /// Server info for FFI (Dart-visible).
 pub struct ServerFfi {
@@ -11,6 +14,9 @@ pub struct ServerFfi {
     pub channel_count: u32,
     /// Flagged for adults by its owner (the 18+ consent server).
     pub is_nsfw: bool,
+    /// Our own fold no longer counts us here and nothing still holds us (a recovery's
+    /// settling dropped us): the app says we may no longer be a member and offers Leave.
+    pub held_out: bool,
 }
 
 /// A join that has not completed yet, for the pending tile.
@@ -193,26 +199,71 @@ pub fn remove_channel(server_id: String, channel_id: String) -> Result<(), Strin
 /// Get all servers the user has joined. Reads from the local DB.
 #[frb]
 pub fn get_joined_servers() -> Result<Vec<ServerFfi>, String> {
-    let store_guard = super::storage::get_store().lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let store = store_guard.as_ref().ok_or("Message store is not open")?;
     // Our MASTER id, since memberships are master-keyed. If the identity cannot load
     // (locked), skip the membership filter rather than hiding everything.
     let local_master = crate::identity::load_existing_identity()
         .ok()
         .flatten()
         .map(|id| id.keypair.peer_id());
-    joined_servers_in(store, local_master)
+    // Asked before the store lock is taken, so the event loop never waits on it.
+    let live = local_master.as_ref().and_then(|_| live_own_listings());
+    let store_guard = super::storage::get_store().lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let store = store_guard.as_ref().ok_or("Message store is not open")?;
+    joined_servers_in(store, local_master, live)
+}
+
+/// The event loop's [`OwnListing`] of every server it holds, or `None` when the node is
+/// down or does not take and answer the ask within 3 s (the stored rows then decide).
+fn live_own_listings() -> Option<HashMap<String, OwnListing>> {
+    let node = get_node();
+    let cmd_tx = {
+        let guard = node.lock().ok()?;
+        guard.as_ref()?.cmd_tx.clone()
+    };
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    get_runtime().block_on(async {
+        // A full command queue counts against the same bound as a slow answer.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            cmd_tx.send(node::NodeCommand::GetOwnServerListings { reply: reply_tx }).await.ok()?;
+            reply_rx.await.ok()
+        })
+        .await
+        .ok()
+        .flatten()
+        .map(|listings| listings.into_iter().collect())
+    })
+}
+
+/// [`OwnListing`] from the stored rows alone: the recovery (its shell) comes from its
+/// `floor_pending` row and a join of ours from its pending row.
+fn stored_own_listing(
+    store: &crate::storage::MessageStore,
+    server_id: &str,
+    state: &mut crate::crdt::server_state::ServerState,
+    local_master: &str,
+    pending: &std::collections::HashSet<String>,
+) -> OwnListing {
+    state.recovery = store
+        .floor_pending(server_id)
+        .and_then(|j| crate::crdt::hold::Recovery::from_json(&j))
+        .map(std::sync::Arc::new);
+    crate::node::sync_handler::own_listing(server_id, state, local_master, pending.contains(server_id))
 }
 
 fn joined_servers_in(
     store: &crate::storage::MessageStore,
     local_master: Option<String>,
+    live: Option<HashMap<String, OwnListing>>,
 ) -> Result<Vec<ServerFfi>, String> {
     let servers = store.load_all_servers()?;
+    let pending: std::collections::HashSet<String> = match &local_master {
+        Some(_) => store.load_pending_joins()?.into_iter().map(|r| r.server_id).collect(),
+        None => Default::default(),
+    };
     let gate_open = crate::node::age_gate::allowed_here(store, crate::node::age_gate::Platform::current());
     let mut result = Vec::new();
     for (server_id, state_json) in servers {
-        if let Ok(state) =
+        if let Ok(mut state) =
             serde_json::from_str::<crate::crdt::server_state::ServerState>(&state_json)
         {
             // A phone keeps an age-restricted server (or one not caught up yet) off
@@ -221,17 +272,22 @@ fn joined_servers_in(
             // Hide tombstoned servers — the node retains the shell to serve the
             // deletion op to reconnecting peers, but the UI must not list it.
             if state.is_deleted() { continue; }
-            // Hide servers we LEFT or were kicked from whose shell survived. Never hide a
-            // server with no members at all: that is a fresh state mid-bootstrap.
-            if let Some(ref me) = local_master {
-                if !state.members.is_empty() && !state.is_member(me) { continue; }
-            }
+            // Without our identity (locked) nothing is judged rather than everything hidden.
+            // A row the running loop no longer holds is a leave, kick or delete whose
+            // row deletion has not committed yet.
+            let listing = match (&local_master, &live) {
+                (Some(_), Some(live)) => live.get(&server_id).copied().unwrap_or(OwnListing::Hidden),
+                (Some(me), None) => stored_own_listing(store, &server_id, &mut state, me, &pending),
+                (None, _) => OwnListing::Member,
+            };
+            if listing == OwnListing::Hidden { continue; }
             result.push(ServerFfi {
                 server_id,
                 name: state.name().to_string(),
                 member_count: state.members.len() as u32,
                 channel_count: state.channels.len() as u32,
                 is_nsfw: state.is_nsfw(),
+                held_out: listing == OwnListing::HeldOut,
             });
         }
     }
@@ -2005,7 +2061,7 @@ mod tests {
         let ids = |p: Platform| {
             set_test_platform(Some(p));
             let mut v: Vec<(String, bool)> =
-                joined_servers_in(&store, None).unwrap().into_iter().map(|s| (s.server_id, s.is_nsfw)).collect();
+                joined_servers_in(&store, None, None).unwrap().into_iter().map(|s| (s.server_id, s.is_nsfw)).collect();
             set_test_platform(None);
             v.sort();
             v
@@ -2014,6 +2070,53 @@ mod tests {
         assert_eq!(ids(Platform::Android), vec![("clean".to_string(), false)]);
         assert_eq!(ids(Platform::Desktop).len(), 3);
         assert!(ids(Platform::Desktop).contains(&("adult".to_string(), true)));
+    }
+
+    /// R-CR-19 residual, the stored read (startup, node down): a member the settling
+    /// dropped is listed held out while its stored hold shows it held a seat; a pending join of ours hides it as before, a removal
+    /// the recovery may undo keeps it an ordinary member, and the node's live verdict wins.
+    #[test]
+    fn the_stored_list_marks_only_a_settled_drop_held_out() {
+        use crate::crdt::hold::tests::{hears_of_recovery, member_of, world, MEMBER, MEMBER_PHONE};
+        use crate::crdt::testkeys::keys;
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("held.db").to_string_lossy().into_owned();
+        let store = crate::storage::MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        let mut holding = member_of(&world(), MEMBER, MEMBER_PHONE, false);
+        hears_of_recovery(&mut holding);
+        let mut shell = (**holding.recovery.as_ref().expect("the hold")).clone();
+        shell.shell = Some(keys(crate::crdt::hold::tests::OWNER).1);
+        let row = shell.to_json().expect("the floor_pending row");
+        let hold_row = holding.recovery.as_ref().and_then(|r| r.to_json()).expect("the open hold's row");
+        let sid = holding.server_id.clone();
+        store.save_server_state(&sid, &serde_json::to_string(&holding).unwrap()).unwrap();
+        let me = Some(keys(MEMBER).1);
+        let listed = |live: Option<HashMap<String, OwnListing>>| -> Vec<(String, bool)> {
+            joined_servers_in(&store, me.clone(), live).unwrap().into_iter().map(|s| (s.server_id, s.held_out)).collect()
+        };
+        assert_eq!(listed(None), Vec::new(), "no stored row says we held a seat here");
+        let delta = |recovery| crate::crdt::fold::OpDelta {
+            server_id: sid.clone(), rows: Vec::new(), dropped: Vec::new(), base: None,
+            seen_keep: None, own_since: Vec::new(), recovery,
+        };
+        store.persist_op_delta(&delta(Some(Some(hold_row.clone())))).unwrap();
+        assert_eq!(listed(None), vec![(sid.clone(), true)], "the settled drop, its hold open: named, held out");
+        store.persist_op_delta(&delta(Some(Some(row)))).unwrap();
+        assert_eq!(listed(None), vec![(sid.clone(), false)], "a removal the recovery may undo keeps its own banner");
+        store.persist_op_delta(&delta(Some(None))).unwrap();
+        let live = |l| Some([(sid.clone(), l)].into_iter().collect());
+        assert_eq!(listed(live(OwnListing::Member)), vec![(sid.clone(), false)], "the live fold decides");
+        assert_eq!(listed(live(OwnListing::Hidden)), Vec::new());
+        assert_eq!(listed(live(OwnListing::HeldOut)), vec![(sid.clone(), true)]);
+        assert_eq!(listed(Some(HashMap::new())), Vec::new(), "a row the running loop dropped (its delete not committed yet)");
+        store.persist_op_delta(&delta(Some(Some(hold_row)))).unwrap();
+        store.upsert_pending_join(&crate::storage::messages::PendingJoinRow {
+            server_id: sid.clone(), requested_at: 1, nsfw_confirmed: false, twitch_proof_json: None,
+            state: "pending".into(), reason: String::new(), last_deposited_at: 0, created_at: 1,
+            key_package: None, owner_pin: None, join_key: None, reply_secret: None,
+        }).unwrap();
+        assert_eq!(listed(None), Vec::new(), "a join of ours pending: its tile stands in");
+        assert_eq!(joined_servers_in(&store, None, None).unwrap().len(), 1, "a locked identity judges nothing");
     }
 
     /// A join or a guest browse refuses an id no server has before it reaches the node.

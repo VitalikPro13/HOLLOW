@@ -10,6 +10,7 @@ import 'package:hollow/src/core/reduce_motion.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
+import 'package:hollow/src/ui/chat/held_out_server.dart';
 import 'package:hollow/src/ui/components/animated_gif_image.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
@@ -69,6 +70,7 @@ class _MobileServerRouteState extends ConsumerState<MobileServerRoute> {
     final serverId = widget.serverId;
     final hasBanner = ref.watch(
         serverBannerProvider.select((m) => m[serverId] != null));
+    final heldOut = ref.watch(serverHeldOutProvider(serverId));
     final lastChannel =
         ref.watch(mobileLastChannelProvider.select((m) => m[serverId]));
     final swipeIn = lastMobileChannelSwipeIn(
@@ -86,7 +88,8 @@ class _MobileServerRouteState extends ConsumerState<MobileServerRoute> {
     return LeaveWithServer(
       serverId: serverId,
       child: HollowPageSwipe(
-        swipeIn: swipeIn,
+        // No channel to swipe into while the server no longer counts us.
+        swipeIn: heldOut ? null : swipeIn,
         child: Scaffold(
           backgroundColor: hollow.opaqueBackground,
           body: Column(
@@ -103,7 +106,14 @@ class _MobileServerRouteState extends ConsumerState<MobileServerRoute> {
                         grow: grow,
                       ),
                     ),
-                    MobileServerChannelList(serverId: serverId),
+                    if (heldOut)
+                      // The pane scrolls itself on a short screen.
+                      SliverFillRemaining(
+                        child: HeldOutServerPane(
+                            serverId: serverId, touch: true),
+                      )
+                    else
+                      MobileServerChannelList(serverId: serverId),
                   ],
                 ),
               ),
@@ -397,14 +407,18 @@ class _BarRow extends ConsumerWidget {
                     child: title,
                   ),
           ),
-          HollowIconButton(
-            icon: LucideIcons.userPlus,
-            label: 'Invite people',
-            size: 44,
-            onMedia: overArt,
-            onPressed: () => showMobileServerInvite(context, ref, serverId),
-          ),
-          SizedBox(width: overArt ? HollowSpacing.sm : HollowSpacing.xs),
+          // A server that no longer counts us invites nobody: its key may be
+          // retired.
+          if (!ref.watch(serverHeldOutProvider(serverId))) ...[
+            HollowIconButton(
+              icon: LucideIcons.userPlus,
+              label: 'Invite people',
+              size: 44,
+              onMedia: overArt,
+              onPressed: () => showMobileServerInvite(context, ref, serverId),
+            ),
+            SizedBox(width: overArt ? HollowSpacing.sm : HollowSpacing.xs),
+          ],
           HollowIconButton(
             icon: LucideIcons.ellipsis,
             label: 'Server options',
