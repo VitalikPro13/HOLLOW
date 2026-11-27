@@ -1070,114 +1070,15 @@ async fn run_event_loop(
     }
 
     // -- MLS state --
-    let mut mls: Option<MlsManager> = {
-        if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
-            match store.load_mls_identity() {
-                Ok(Some(_)) => {
-                    // Every MLS group key to reload: each server's bare id (the server-wide group)
-                    // plus each restricted channel's subgroup id.
-                    let mut server_ids: Vec<String> = Vec::new();
-                    for (sid, state) in server_states.iter() {
-                        server_ids.push(sid.clone());
-                        for cid in state.subgroup_channel_ids() {
-                            server_ids.push(crate::crypto::subgroup_id(sid, &cid));
-                        }
-                    }
-                    let restored = MlsManager::load_from(&store, &server_ids)
-                        .and_then(|mgr| mgr.ok_or_else(|| "the MLS identity vanished".to_string()));
-                    match restored {
-                        Ok(mgr) => {
-                            // Detect an MLS credential that does not belong to THIS device and must be
-                            // regenerated: a linked sibling imported the SOURCE device's whole DB including
-                            // its MLS signer, and two devices sharing one signature key cannot both be
-                            // leaves (`DuplicateSignatureKey` on add, `CannotDecryptOwnMessage` on receive).
-                            // Two cases: the credential is some OTHER device's id, or it is our MASTER while
-                            // we know sibling devices, which is the inherited keystone leaf. A legacy SOLE
-                            // single-device install keeps its master-credentialed leaf, because re-keying it
-                            // would orphan the servers it owns: no peer can re-add it.
-                            let cred_id = mgr.credential_identity();
-                            let siblings = super::resolver::devices_for(&master_peer_str);
-                            let has_sibling = siblings.iter().any(|d| d != &device_peer_id);
-                            // The KEYSTONE device (device_peer_id == master) kept its old
-                            // MASTER-credentialed leaf, but the rest of the multi-device
-                            // system assumes DEVICE-credentialed leaves — so once a sibling
-                            // is linked + groups re-key, a friend's group view advances past
-                            // the keystone's stale leaf and can no longer decrypt its channel
-                            // messages/typing. Regenerate to a device-credentialed leaf ONLY
-                            // when we have a sibling (a legacy SOLE single-device install keeps
-                            // its master leaf untouched — re-keying it would orphan servers it
-                            // owns with no peer to re-add it). After regenerate, the
-                            // sibling-re-adds-sibling path + reactive bootstrap re-join groups.
-                            let stale_keystone = cred_id == master_peer_str
-                                && device_peer_id == master_peer_str
-                                && has_sibling;
-                            let foreign = (cred_id != device_peer_id
-                                && (cred_id != master_peer_str || has_sibling))
-                                || stale_keystone;
-                            if foreign {
-                                hollow_log!("[HOLLOW-MLS] MLS credential {cred_id} not ours / stale keystone (device={device_peer_id}, has_sibling={has_sibling}, stale_keystone={stale_keystone}); discarding inherited identity + groups, will mint fresh");
-                                if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
-                                    let _ = store.clear_mls_identity();
-                                }
-                                None
-                            } else {
-                                // A leaf from before bound leaves waits for a bound member's
-                                // repair, which the batch tick asks for.
-                                let mut mgr = mgr;
-                                mgr.adopt_device_identity(&device_keypair, &master_keypair);
-                                // Meetings never outlive the process: what nothing loaded
-                                // holds secrets of groups we are out of (C-MLS-06).
-                                if server_rows_read {
-                                    let forgotten = mgr.forget_unloaded_groups(&unreadable_servers);
-                                    if !forgotten.is_empty() {
-                                        hollow_log!("[HOLLOW-MLS] Forgot {} stored group(s) nothing loads: {forgotten:?}", forgotten.len());
-                                        persist_mls_state(&mgr, &crypto_store);
-                                    }
-                                }
-                                hollow_log!("[HOLLOW-MLS] Restored MLS identity from DB (credential {cred_id}), {} own leaf/leaves still to repair", mgr.unbound_own_groups().len());
-                                Some(mgr)
-                            }
-                        }
-                        Err(e) => {
-                            hollow_log!("[HOLLOW-MLS] Failed to restore MLS identity: {e}");
-                            None
-                        }
-                    }
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    hollow_log!("[HOLLOW-MLS] Failed to load MLS identity: {e}");
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    };
+    let mut mls = restore_mls_manager(
+        &db_path, &db_passphrase, &server_states, &master_peer_str, &device_peer_id,
+        &device_keypair, &master_keypair, server_rows_read, &unreadable_servers, &crypto_store,
+    );
     if let Some(m) = mls.as_mut() {
         m.set_frozen(denials.rooms());
     }
-    // Create MLS identity if none exists: this device's key signs, and the leaf
-    // credential carries the master's certificate for the device.
     if mls.is_none() {
-        match MlsManager::new(&device_keypair, &master_keypair) {
-            Ok(mgr) => {
-                hollow_log!("[HOLLOW-MLS] Created new MLS identity");
-                if let (Ok(save), Ok(store)) =
-                    (mgr.take_whole_save(), crate::storage::MessageStore::lease(&db_path, &db_passphrase))
-                    && store.begin_transaction().is_ok()
-                {
-                    if store.save_mls_state(&save).and_then(|()| store.commit_transaction()).is_err() {
-                        let _ = store.rollback_transaction();
-                        crypto_store.want_mls_resync();
-                    }
-                }
-                mls = Some(mgr);
-            }
-            Err(e) => {
-                hollow_log!("[HOLLOW-MLS] Failed to create MLS identity: {e}");
-            }
-        }
+        mls = new_mls_manager(&device_keypair, &master_keypair, &db_path, &db_passphrase, &crypto_store);
     }
 
     // Track server_ids we're trying to join (waiting for SyncResponse from existing members).
@@ -8347,6 +8248,136 @@ fn readmission_ask(server_id: &str, state: &ServerState) -> NodeCommand {
         nsfw_confirmed: false,
         owner_pin: state.anchor_owner(),
         join_key: None,
+    }
+}
+
+/// The stored MLS manager, or None when there is none or it belongs to another device.
+/// Out of `run_event_loop`: every by-value manager in that debug poll frame costs the
+/// Windows worker stack its whole size (0xc00000fd).
+#[allow(clippy::too_many_arguments)]
+fn restore_mls_manager(
+    db_path: &str,
+    db_passphrase: &str,
+    server_states: &HashMap<String, ServerState>,
+    master_peer_str: &str,
+    device_peer_id: &str,
+    device_keypair: &crate::identity::native_identity::NativeKeypair,
+    master_keypair: &crate::identity::native_identity::NativeKeypair,
+    server_rows_read: bool,
+    unreadable_servers: &[String],
+    crypto_store: &CryptoStore,
+) -> Option<MlsManager> {
+    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
+        match store.load_mls_identity() {
+            Ok(Some(_)) => {
+                // Every MLS group key to reload: each server's bare id (the server-wide group)
+                // plus each restricted channel's subgroup id.
+                let mut server_ids: Vec<String> = Vec::new();
+                for (sid, state) in server_states.iter() {
+                    server_ids.push(sid.clone());
+                    for cid in state.subgroup_channel_ids() {
+                        server_ids.push(crate::crypto::subgroup_id(sid, &cid));
+                    }
+                }
+                let restored = MlsManager::load_from(&store, &server_ids)
+                    .and_then(|mgr| mgr.ok_or_else(|| "the MLS identity vanished".to_string()));
+                match restored {
+                    Ok(mgr) => {
+                        // Detect an MLS credential that does not belong to THIS device and must be
+                        // regenerated: a linked sibling imported the SOURCE device's whole DB including
+                        // its MLS signer, and two devices sharing one signature key cannot both be
+                        // leaves (`DuplicateSignatureKey` on add, `CannotDecryptOwnMessage` on receive).
+                        // Two cases: the credential is some OTHER device's id, or it is our MASTER while
+                        // we know sibling devices, which is the inherited keystone leaf. A legacy SOLE
+                        // single-device install keeps its master-credentialed leaf, because re-keying it
+                        // would orphan the servers it owns: no peer can re-add it.
+                        let cred_id = mgr.credential_identity();
+                        let siblings = super::resolver::devices_for(master_peer_str);
+                        let has_sibling = siblings.iter().any(|d| d != device_peer_id);
+                        // The KEYSTONE device (device_peer_id == master) kept its old
+                        // MASTER-credentialed leaf, but the rest of the multi-device
+                        // system assumes DEVICE-credentialed leaves — so once a sibling
+                        // is linked + groups re-key, a friend's group view advances past
+                        // the keystone's stale leaf and can no longer decrypt its channel
+                        // messages/typing. Regenerate to a device-credentialed leaf ONLY
+                        // when we have a sibling (a legacy SOLE single-device install keeps
+                        // its master leaf untouched — re-keying it would orphan servers it
+                        // owns with no peer to re-add it). After regenerate, the
+                        // sibling-re-adds-sibling path + reactive bootstrap re-join groups.
+                        let stale_keystone = cred_id == master_peer_str
+                            && device_peer_id == master_peer_str
+                            && has_sibling;
+                        let foreign = (cred_id != device_peer_id
+                            && (cred_id != master_peer_str || has_sibling))
+                            || stale_keystone;
+                        if foreign {
+                            hollow_log!("[HOLLOW-MLS] MLS credential {cred_id} not ours / stale keystone (device={device_peer_id}, has_sibling={has_sibling}, stale_keystone={stale_keystone}); discarding inherited identity + groups, will mint fresh");
+                            if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
+                                let _ = store.clear_mls_identity();
+                            }
+                            None
+                        } else {
+                            // A leaf from before bound leaves waits for a bound member's
+                            // repair, which the batch tick asks for.
+                            let mut mgr = mgr;
+                            mgr.adopt_device_identity(device_keypair, master_keypair);
+                            // Meetings never outlive the process: what nothing loaded
+                            // holds secrets of groups we are out of (C-MLS-06).
+                            if server_rows_read {
+                                let forgotten = mgr.forget_unloaded_groups(unreadable_servers);
+                                if !forgotten.is_empty() {
+                                    hollow_log!("[HOLLOW-MLS] Forgot {} stored group(s) nothing loads: {forgotten:?}", forgotten.len());
+                                    persist_mls_state(&mgr, crypto_store);
+                                }
+                            }
+                            hollow_log!("[HOLLOW-MLS] Restored MLS identity from DB (credential {cred_id}), {} own leaf/leaves still to repair", mgr.unbound_own_groups().len());
+                            Some(mgr)
+                        }
+                    }
+                    Err(e) => {
+                        hollow_log!("[HOLLOW-MLS] Failed to restore MLS identity: {e}");
+                        None
+                    }
+                }
+            }
+            Ok(None) => None,
+            Err(e) => {
+                hollow_log!("[HOLLOW-MLS] Failed to load MLS identity: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// A fresh MLS identity for this device, saved whole: this device's key signs, and the
+/// leaf credential carries the master's certificate for the device.
+fn new_mls_manager(
+    device_keypair: &crate::identity::native_identity::NativeKeypair,
+    master_keypair: &crate::identity::native_identity::NativeKeypair,
+    db_path: &str,
+    db_passphrase: &str,
+    crypto_store: &CryptoStore,
+) -> Option<MlsManager> {
+    match MlsManager::new(device_keypair, master_keypair) {
+        Ok(mgr) => {
+            hollow_log!("[HOLLOW-MLS] Created new MLS identity");
+            if let (Ok(save), Ok(store)) =
+                (mgr.take_whole_save(), crate::storage::MessageStore::lease(db_path, db_passphrase))
+                && store.begin_transaction().is_ok()
+            {
+                if store.save_mls_state(&save).and_then(|()| store.commit_transaction()).is_err() {
+                    let _ = store.rollback_transaction();
+                    crypto_store.want_mls_resync();
+                }
+            }
+            Some(mgr)
+        }
+        Err(e) => {
+            hollow_log!("[HOLLOW-MLS] Failed to create MLS identity: {e}");
+            None
+        }
     }
 }
 

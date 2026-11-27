@@ -523,7 +523,10 @@ pub(crate) const HELD_TOTAL: usize = 128;
 /// catch-up responders. Never persisted; a restart starts both afresh.
 #[derive(Default)]
 pub(crate) struct LeadBook {
-    inner: std::sync::Mutex<Inner>,
+    /// Boxed: `MlsManager` holds this inline and debug frames (the event loop,
+    /// the fetch node) keep several copies of the manager, so every table here would
+    /// cost the 2 MiB Windows worker stack that many times over (0xc00000fd).
+    inner: std::sync::Mutex<Box<Inner>>,
 }
 
 impl LeadBook {
@@ -1278,6 +1281,17 @@ mod tests {
     use super::*;
     use crate::crdt::admin_lww::AdminLwwReg;
     use crate::crdt::server_state::{MemberInfo, MemberSpan};
+
+    /// A table added to the book must not widen `MlsManager`, which debug frames
+    /// copy several times over on a 2 MiB Windows worker stack.
+    #[test]
+    fn the_lead_book_stays_one_box_wide() {
+        assert!(
+            std::mem::size_of::<LeadBook>() <= 2 * std::mem::size_of::<usize>(),
+            "LeadBook is {} bytes",
+            std::mem::size_of::<LeadBook>()
+        );
+    }
 
     fn hlc(ms: u64) -> HlcTimestamp {
         HlcTimestamp { physical_ms: ms, counter: 0, actor: "a".into() }
