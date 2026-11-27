@@ -152,10 +152,15 @@ impl ServerState {
             }
             None => Default::default(),
         };
+        let after_cut = s.keys_after_ms.map(|after| (after, self.keys_set_after(after)));
         let now_view = std::mem::replace(&mut self.authority, s.before.clone());
         let before_t = |o: &CrdtOp| s.seen.get(&(o.author.clone(), o.hlc.physical_ms, o.hlc.counter)).is_some_and(|ms| *ms < s.t_ms);
         let dropped = |o: &CrdtOp| o.dev.as_deref().is_some_and(|d| s.dropped.contains(&d.device));
         let kept = |o: &CrdtOp| [stand, home].contains(&Some(o.content_hash()));
+        // HOL-SEC-235: a newcomer let in after the cut-off on a key from before it (by an
+        // older client or a member that had not heard of the cut) came by a key a dropped
+        // device knew: kept only when its ask names a key set since.
+        let stale_admission = |o: &CrdtOp| after_cut.as_ref().is_some_and(|(after, fresh)| super::hold::stale_admission(o, *after, fresh));
         let mut ops: Vec<CrdtOp> = self
             .op_log
             .iter()
@@ -164,6 +169,7 @@ impl ServerState {
             .filter(|o| !is_checkpoint(o) && !matches!(o.payload, CrdtPayload::SettleSign { .. }))
             .filter(|o| !matches!(o.payload, CrdtPayload::ServerCreated { .. }) || stand == Some(o.content_hash()))
             .filter(|o| (self.device_counts_here(o) && (!dropped(o) || before_t(o) || kept(o))) || in_record.contains(&o.content_hash()))
+            .filter(|o| !stale_admission(o))
             .cloned()
             .collect();
         self.authority = now_view;

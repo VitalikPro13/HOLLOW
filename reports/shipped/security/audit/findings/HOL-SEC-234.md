@@ -67,7 +67,9 @@ floor's carry to KEEP; a checkpoint the member held before its recovery began (t
 recorded at the trigger, that base's lineage, or one it first folded earlier) is exempt,
 since every member of that day held it. Every other op still reaches the members the hold
 keeps. The server stays joinable: members the view admitted get the key set for the hold
-and can hand out links, and so do the newcomers they admit.
+and can hand out links, and so do the newcomers they admit with a key set since the owner's
+cut; one let in after the cut on a key from before it gets none, since the settling drops it
+(HOL-SEC-235).
 
 Such an op never floods the WebRTC gossip mesh, at its author or at any member that
 ingests it (a receiver re-flooded every new op), and a member prunes from its overlay every
@@ -109,7 +111,7 @@ which dropped the member), `a_sync_answer_during_a_hold_hands_the_key_only_to_a_
 - A member seated by a checkpoint the owner's still-counted device wrote after the loss
   (a compaction after the lost device admitted it) passes the rule during the hold; the
   settling still rotates the key it may have seen.
-- A key in force from before the loss that a still-counted owner device set keeps admitting
-  during the hold (only one the lost device set is refused); the settling rotates it.
+- A key in force from before the loss that a still-counted owner device set kept admitting
+  during the hold (only one the lost device set was refused): fixed as HOL-SEC-235.
 - A server settled by 0.14.3 keeps the key that settling left in force until its next
   settling or an invite reset.

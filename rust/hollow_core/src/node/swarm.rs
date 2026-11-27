@@ -12984,6 +12984,12 @@ async fn handle_incoming_request_inner(
                     super::join_verdict::Verdict::Admit => {}
                     // Only the owner admits here; it is online and answers itself.
                     super::join_verdict::Verdict::OwnersCall => return,
+                    // No answer and no resolution: a refusal in the ring would close the
+                    // parked ask for every member, and a new key may admit it.
+                    super::join_verdict::Verdict::Later => {
+                        hollow_log!("[HOLLOW-SECURITY] Left {peer_str}'s join ask for {server_id} unanswered: its key predates the owner's newest cut");
+                        return;
+                    }
                     super::join_verdict::Verdict::Refuse { reason, settles } => {
                         hollow_log!("[HOLLOW-CRDT] Rejecting join from {peer_str} (master {member_master}) for server {server_id}: {reason}");
                         if settles && requested_at != 0 {

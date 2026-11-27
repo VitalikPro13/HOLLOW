@@ -789,6 +789,20 @@ pub(crate) fn keys_after_ms(store: &MessageStore, roster: &Roster, devices: &[St
     ats.into_iter().max().and_then(|at| u64::try_from(at).ok())
 }
 
+/// HOL-SEC-235: the newest cut `base`'s record holds (a recovery's, the "maybe" mark, a
+/// lost removal's); `None` when it holds none or cannot be read, where the view's own
+/// recovery time stands.
+pub(crate) fn cut_record_ms(store: &MessageStore, base: &str) -> Option<i64> {
+    let cut = read_cut_off(store, base).ok()?;
+    cut.devices.values().copied().chain(cut.unknown_at).max()
+}
+
+/// Test hook: `base`'s record cuts `device` at `at`.
+#[cfg(test)]
+pub(crate) fn note_cut_for_test(store: &MessageStore, base: &str, device: &str, at: i64) {
+    note_cut_off(store, base, CutOff { devices: [(device.to_string(), at)].into_iter().collect(), unknown_at: None }).expect("the record");
+}
+
 /// `device`, waiting in our own `state`, as a recovery cut it off: when, and whether this
 /// device knows it was one of ours (else it may be). An unreadable record reads as maybe.
 pub(crate) fn cut_off_by_recovery(store: &MessageStore, roster: &Roster, state: &RosterState, device: &str) -> Option<(i64, bool)> {
@@ -955,6 +969,12 @@ pub(crate) fn remove(
                 roster::sign_removal(device, &r.master, &s.base, d, &keep)
             })
             .collect();
+        // A lost device knew every join key set until now, and a removal carries no time:
+        // the settlings and our join gate read its cut from the record (HOL-SEC-235).
+        if matches!(mode, RemoveMode::Lost { .. }) {
+            let at = now_ms();
+            note_cut_off(&store, &s.base, CutOff { devices: gone.iter().map(|d| (d.clone(), at)).collect(), unknown_at: None })?;
+        }
         let master_id = r.master.clone();
         let lapses = |x: &Removal| match mode {
             RemoveMode::Retire => false,
@@ -3835,6 +3855,34 @@ mod tests {
         roster.removals.iter().any(|r| r.by == by.peer_id() && r.device == target.peer_id())
     }
 
+    /// HOL-SEC-235 (review, finding 2): a lost-or-stolen removal cuts a device off as much
+    /// as a phrase recovery, yet carries no time. The record keeps the moment, so the
+    /// settling's key rule and stale-admission drop (`keys_after_ms`) and our join gate
+    /// (`cut_record_ms`) read it; a retire records nothing.
+    #[test]
+    fn a_lost_removal_records_its_cut_for_the_settling_and_the_join_gate() {
+        let _g = guard();
+        let t = theft();
+        let before = now_ms();
+        let mode = RemoveMode::Lost { t_ms: t.t_ms };
+        let (roster, _, gone) = remove(&t.me.master, &t.me.device, &t.laptop.peer_id(), mode, false, &t.me.db, &t.me.pass).unwrap();
+        assert!(gone.contains(&t.laptop.peer_id()) && !roster.authority().counts(&t.laptop.peer_id()), "precondition: the laptop is cut off as lost");
+        let store = t.me.store();
+        let at = keys_after_ms(&store, &roster, &gone).expect("the settling reads no cut after a lost removal");
+        assert!(at as i64 >= before && at as i64 <= now_ms(), "the cut is the removal's own moment, not T: {at}");
+        assert!(cut_record_ms(&store, &roster.base()).is_some_and(|c| c >= before), "the owner's join gate reads no cut after a lost removal");
+    }
+
+    /// HOL-SEC-235: retiring a device the person still has records no cut.
+    #[test]
+    fn a_retire_records_no_cut() {
+        let _g = guard();
+        let t = theft();
+        let (roster, _, gone) = remove(&t.me.master, &t.me.device, &t.laptop.peer_id(), RemoveMode::Retire, false, &t.me.db, &t.me.pass).unwrap();
+        assert!(gone.contains(&t.laptop.peer_id()), "precondition: the laptop is removed");
+        assert_eq!(cut_record_ms(&t.me.store(), &roster.base()), None, "a retire records a cut");
+    }
+
     /// I10 (N3): lost or stolen re-signs the laptop's removals seen before T only.
     #[test]
     fn lost_or_stolen_re_signs_only_removals_first_seen_before_t() {
@@ -5063,6 +5111,25 @@ mod tests {
         assert_eq!(keys_after_ms(&store, &roster, &[named.clone(), unnamed.clone()]), None, "a device the record does not name");
         note_cut_off(&store, &base, CutOff { devices: Default::default(), unknown_at: Some(4_000) }).unwrap();
         assert_eq!(keys_after_ms(&store, &roster, &[named, unnamed]), Some(4_000), "the maybe mark names every other device");
+    }
+
+    /// HOL-SEC-235: the view reads the newest cut a base's record holds, the "maybe" mark
+    /// included, and nothing where the record holds none or cannot be read (the view's
+    /// own recovery time stands there).
+    #[test]
+    fn cut_record_ms_is_the_latest_cut_or_mark() {
+        let me = Observer::new(0xd8, 0xd9);
+        let store = me.store();
+        let roster = Roster::genesis(&me.master, &kp(0xda), &me.device, 1_000);
+        let base = roster.base();
+        assert_eq!(cut_record_ms(&store, &base), None, "a base that cut nothing");
+        note_cut_off(&store, &base, CutOff { devices: [("a".to_string(), 2_000), ("b".to_string(), 3_000)].into_iter().collect(), unknown_at: None }).unwrap();
+        assert_eq!(cut_record_ms(&store, &base), Some(3_000), "the latest cut");
+        note_cut_off(&store, &base, CutOff { devices: Default::default(), unknown_at: Some(4_000) }).unwrap();
+        assert_eq!(cut_record_ms(&store, &base), Some(4_000), "the maybe mark");
+        assert_eq!(cut_record_ms(&store, "another"), None, "another base's record");
+        store.save_setting(&recovery_cut_off_key(&base), "not json").unwrap();
+        assert_eq!(cut_record_ms(&store, &base), None, "a record that does not read");
     }
 
     /// HOL-SEC-229 review, item 6: past the cap the record keeps the newest cuts, and a

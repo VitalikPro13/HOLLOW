@@ -76172,3 +76172,97 @@ async fn rev234_a_join_key_taken_over_olm_never_floods_the_mesh() {
     assert!(sec234b_flood_targets(&mut m, "rev234-control").await.is_some_and(|t| !t.is_empty()), "control: M floods an ordinary op");
     drop((o, m, members, relay, global_tmp));
 }
+
+// a16-sec235
+/// HOL-SEC-235: the owner's phone D1 is lost, the laptop D2 (still counted) set the key in
+/// force before the loss, and a fresh install F restores the server from members'
+/// witnesses while D2 is away. Until the person picks the point, J, held in the recovery,
+/// and F (whose own cut-off is newer than that key) admit nobody by it: the newcomer's
+/// ask stays open, never refused or resolved. Once the settling replaces the key, the
+/// same ask is answered as a reset link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a_key_in_force_at_the_trigger_admits_nobody_during_the_hold() {
+    let _g = test_guard();
+    let (r_tag, f_tag, n_tag) = (254u8, 255u8, 253u8);
+    let w = f5sl_world([247, 248, 249, r_tag, 251, 252], false).await;
+    let (j, sid, master) = (&w.j, &w.sid, &w.master);
+    w.d2.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: sid.clone() }).await.unwrap();
+    let d2_key = async || {
+        let s = w.d2.live_server_state(sid).await?;
+        let reg = s.join_secret.as_ref()?;
+        s.op_log
+            .iter()
+            .any(|o| o.hlc == *reg.hlc() && o.proven_device() == Some(w.d2.device_id.as_str()))
+            .then(|| s.join_public_text())
+            .flatten()
+    };
+    assert!(wait_until(20, async || d2_key().await.is_some()).await, "precondition: D2's reset is the key in force");
+    let key = d2_key().await.unwrap();
+    assert!(wait_until(20, async || live_join_key(j, sid).await.as_deref() == Some(key.as_str())).await, "precondition: J holds D2's key");
+    let stored = [j, &w.k].iter().filter_map(|n| n.store().op_seen_ms(sid).ok()).flat_map(|m| m.into_values()).max().unwrap_or(0);
+    assert!(wait_until(5, async || crate::crdt::hlc::wall_clock_ms() > stored).await);
+    let t_ms = crate::crdt::hlc::wall_clock_ms() as i64;
+    for n in [&w.d1, &w.d2] {
+        w.relay.set_online(&n.device_id, false);
+    }
+    // The phrase keeps D2: the key it set is no cut-off device's own, so only this rule
+    // stops it (`join_key_dropped` does not).
+    let d2_id = w.d2.device_id.clone();
+    let f = spawn_node_staged_at(&w.relay, master.clone(), f_tag, &[], |st, db, pass| {
+        super::roster_book::recover(master, &tag_kp(r_tag), &tag_kp(f_tag), std::slice::from_ref(&d2_id), true, Some(t_ms), db, pass).expect("the restore signs");
+        let mark = super::phrase_restore::Mark { at_ms: super::roster_book::now_ms(), branch: super::phrase_restore::Branch::Recover, empty: true, device: tag_kp(f_tag).peer_id() };
+        super::phrase_restore::write(st, &mark).expect("the mark");
+    })
+    .await;
+    pr_f5_readd(&f, &[&j.master_id, &w.k.master_id]).await;
+    assert!(pr_f5_back(&f, sid, 60).await, "precondition: F holds the server again and restores it");
+    let held = async || j.live_server_state(sid).await.is_some_and(|s| s.in_recovery() && s.join_key_waits() && !s.join_key_dropped(&s.authority));
+    assert!(wait_until(60, held).await, "precondition: J holds the server in the owner's recovery under D2's key");
+    assert!(f.live_server_state(sid).await.is_some_and(|s| s.join_public_text().as_deref() == Some(key.as_str())), "precondition: F holds D2's key");
+    let n = spawn_node_with_friends(&w.relay, n_tag, n_tag, &[&j.master_id]).await;
+    n.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: Some(key.clone()) })
+        .await
+        .unwrap();
+    let n_master = n.master_id.clone();
+    let admitted = async |node: &TestNode| {
+        node.live_server_state(sid).await.is_some_and(|s| {
+            s.is_member(&n_master)
+                || s.op_log.iter().chain(s.stored.iter().map(|(o, _)| o)).any(|o| matches!(&o.payload, crate::crdt::operations::CrdtPayload::MemberAdded { peer_id, .. } if *peer_id == n_master))
+        })
+    };
+    // ABSENCE, past the live window into the parked one: nobody admits by the old key.
+    let leaked = wait_until(25, async || admitted(j).await || admitted(&f).await || admitted(&n).await).await;
+    assert!(!leaked, "a newcomer joined by the key in force at the trigger during the hold");
+    let refused = || n.pending_joins().into_iter().find(|(s, _, _)| s == sid).map(|(_, _, r)| r).unwrap_or_default();
+    assert!(refused().is_empty(), "the ask was answered during the hold: {:?}", refused());
+    // The person picks the point: the settling replaces the key, and the ask that waited
+    // is answered as a reset link, never admitted.
+    let point = hex::encode(w.cp);
+    assert!(
+        wait_until(180, async || {
+            pr_f5_restore(&f, sid).is_some_and(|r| {
+                matches!(r.stage, super::witness::Stage::Pick | super::witness::Stage::Points | super::witness::Stage::OnlyOne) && r.points.iter().any(|p| p.cp == point)
+            })
+        })
+        .await,
+        "F is never offered the checkpoint",
+    );
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    f.cmd_tx.send(NodeCommand::ChooseRestore { server_id: sid.clone(), cp: Some(point), reply }).await.unwrap();
+    rx.await.expect("an answer").expect("the choice is taken");
+    let rekeyed = async |node: &TestNode| {
+        node.live_server_state(sid).await.is_some_and(|s| !s.in_recovery() && s.join_public_text().is_some_and(|k| k != key))
+    };
+    assert!(wait_until(60, async || rekeyed(j).await && rekeyed(&f).await).await, "the settling never replaced the key at J and F");
+    w.relay.set_online(&j.device_id, false);
+    w.relay.set_online(&j.device_id, true);
+    assert!(
+        wait_until(60, async || refused() == super::join_verdict::INVITE_RESET).await,
+        "the ask that waited was never answered after the settling: {:?}",
+        refused(),
+    );
+    assert!(!admitted(j).await && !admitted(&f).await, "the old key admitted the newcomer after the settling");
+    drop((w, f, n));
+}

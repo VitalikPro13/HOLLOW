@@ -17,6 +17,10 @@ pub(crate) enum Verdict {
     Refuse { reason: String, settles: bool },
     /// Only the owner admits on this server, and it is online to.
     OwnersCall,
+    /// HOL-SEC-235: the ask names a key set no later than the owner's newest cut, which a
+    /// device cut off then may hold (`ServerState::join_key_waits`). Nothing is answered
+    /// and nothing records it as answered: the ask is judged again once a new key is set.
+    Later,
 }
 
 /// The refusal an ask made with a link the owner reset gets.
@@ -71,6 +75,10 @@ pub(crate) fn verdict(
     // First, so an old link learns nothing else of the server (its name, its gates).
     if !already_member && let Some(reason) = link_refusal(state, ask, old_link) {
         return refuse(reason.into(), true);
+    }
+    // Read only once the link is the current one (HOL-SEC-235).
+    if !already_member && state.join_key_waits() {
+        return Verdict::Later;
     }
     if state.is_banned(member_master) {
         return refuse("banned".into(), true);
@@ -128,7 +136,7 @@ pub(crate) fn may_keep(
     ask: Option<&JoinAsk>,
 ) -> bool {
     let signed = ask.is_some_and(|a| a.verifies(server_id, member_master));
-    (!matches!(verdict, Verdict::Refuse { .. }) && (already_member || signed)) || (banned && signed)
+    (matches!(verdict, Verdict::Admit | Verdict::OwnersCall) && (already_member || signed)) || (banned && signed)
 }
 
 #[cfg(test)]
@@ -196,6 +204,43 @@ mod tests {
         assert!(m.join_key_dropped(&m.authority));
         assert_eq!(judge(&m, false), Verdict::Refuse { reason: INVITE_RESET.into(), settles: true }, "the cut-off device's key admitted a newcomer");
         assert_eq!(judge(&m, true), Verdict::Admit, "a returning member was refused");
+    }
+
+    /// HOL-SEC-235: a newcomer naming a key set no later than the owner's newest cut is
+    /// left unanswered, with nothing recorded and nothing of the ask kept; an old link is
+    /// still refused as reset first, a returning member is no newcomer, and a key set
+    /// after the cut admits.
+    #[test]
+    fn a_key_from_before_the_owners_cut_leaves_a_newcomer_unanswered() {
+        let (mut s, owner) = crate::crdt::testkeys::owned_state("s1", "Open", 1);
+        let set = |s: &mut ServerState, b: u8| {
+            let op = s.create_op(crate::crdt::operations::CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([b; 32])) });
+            let _ = s.apply_op(&op);
+            op.hlc.physical_ms
+        };
+        set(&mut s, 1);
+        let cut = set(&mut s, 2);
+        s.cut = true;
+        let mut view = crate::crdt::authority::AuthorityView::judging();
+        let auth = crate::identity::roster::Authority { cut_ms: Some(cut as i64), ..Default::default() };
+        view.insert(owner, crate::crdt::authority::ViewEntry { key: Some("k".into()), auth: Some(auth) });
+        s.authority = std::sync::Arc::new(view);
+        let joiner = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[53; 32]);
+        let key = |b: u8| super::super::sealed_box::key_to_text(&super::super::sealed_box::public_of(&[b; 32]));
+        let current = JoinAsk::sign_for_invite("s1", 1, &key(2), &joiner).unwrap();
+        let old = JoinAsk::sign_for_invite("s1", 1, &key(1), &joiner).unwrap();
+        let judge = |s: &ServerState, ask: &JoinAsk, member: bool| verdict(s, &joiner.peer_id(), false, member, Some(ask), false, None, false, "owner", |_| false);
+        assert_eq!(judge(&s, &current, false), Verdict::Later, "a key set at the owner's cut admitted a newcomer");
+        assert_eq!(judge(&s, &old, false), Verdict::Refuse { reason: INVITE_RESET.into(), settles: true }, "an old link is refused first");
+        assert_eq!(judge(&s, &current, true), Verdict::Admit, "a returning member is no newcomer");
+        let keeps = |v: &Verdict| may_keep(v, "s1", &joiner.peer_id(), false, false, Some(&current));
+        assert!(keeps(&Verdict::Admit) && !keeps(&Verdict::Later), "an ask left unanswered keeps nothing");
+        while crate::crdt::hlc::wall_clock_ms() <= cut {
+            std::thread::yield_now();
+        }
+        set(&mut s, 3);
+        let fresh = JoinAsk::sign_for_invite("s1", 1, &key(3), &joiner).unwrap();
+        assert_eq!(judge(&s, &fresh, false), Verdict::Admit, "a key set after the cut admits");
     }
 
     /// A member whose device lost the server (a reset, a fresh install) is asked the

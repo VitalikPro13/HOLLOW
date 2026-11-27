@@ -426,6 +426,48 @@ pub(crate) mod tests {
         assert!(unknown.iter().any(|o| matches!(o.payload, P::JoinKeySet { .. })), "an unknown cut-off never lets a key stand");
     }
 
+    /// HOL-SEC-235: the settling keeps no newcomer let in after the cut-off on a key from
+    /// before it (an older client or an owner device answered during the hold): a dropped
+    /// device knew that key. One admitted on it before the cut-off stays, as does one asked
+    /// with a key our counted laptop set since; with no cut-off known nothing is dropped.
+    #[test]
+    fn a_settling_keeps_no_newcomer_let_in_after_the_cut_off_on_an_older_key() {
+        let (_, log) = baseless_world();
+        let mut f = baseless_replica(&log, OWNER, LAPTOP, true);
+        let text = |b: u8| crate::node::sealed_box::key_to_text(&crate::node::sealed_box::public_of(&[b; 32]));
+        let admit = |f: &mut ServerState, tag: u8, key: u8| {
+            let ask = crate::crdt::operations::JoinAsk::sign_for_invite(&f.server_id, 1, &text(key), &keys(tag).0).unwrap();
+            f.author_checked(P::MemberAdded { peer_id: keys(tag).1, display_name: "n".into(), follow: None, ask: Some(ask) }).expect("admitted on the key in force")
+        };
+        let pass = |ms: u64| while crate::crdt::hlc::wall_clock_ms() <= ms {
+            std::thread::yield_now();
+        };
+        f.author_checked(P::JoinKeySet { secret: JoinSecret(hex::encode([5u8; 32])) }).unwrap();
+        let (early, newcomer, later) = (40u8, 41u8, 42u8);
+        let cut = admit(&mut f, early, 5).hlc.physical_ms;
+        pass(cut);
+        admit(&mut f, newcomer, 5);
+        f.author_checked(P::JoinKeySet { secret: JoinSecret(hex::encode([6u8; 32])) }).unwrap();
+        admit(&mut f, later, 6);
+        f.authority = view_after(false);
+        let _ = f.rebuild_now();
+        let (_, after) = crate::crdt::hold::tests::owner_rosters();
+        let seen = SeenAt::new();
+        let dropped = [keys(PHONE).1];
+        let settled = |f: &mut ServerState, keys_after_ms: Option<u64>| {
+            let s = super::super::settle::Settling { before: f.authority.clone(), dropped: &dropped, t_ms: T, seen: &seen, roster: after.clone(), home: None, keys_after_ms };
+            let (ops, _) = f.author_settling_on(&keys(OWNER).1, &s, &keys(LAPTOP).0, &super::super::settle::SettleOn::Record(BTreeSet::new())).expect("the settling is written");
+            let P::ServerCheckpoint { state, .. } = &ops.iter().rev().find(|o| matches!(o.payload, P::ServerCheckpoint { .. })).unwrap().payload else { panic!("a checkpoint") };
+            crate::crdt::server_state::parse_state(state).expect("a state")
+        };
+        let st = settled(&mut f.clone(), None);
+        assert!([early, newcomer, later].iter().all(|t| st.members.contains_key(&keys(*t).1)), "control: no cut-off known, nobody dropped");
+        let st = settled(&mut f, Some(cut));
+        assert!(st.members.contains_key(&keys(early).1), "a newcomer admitted before the cut-off");
+        assert!(!st.members.contains_key(&keys(newcomer).1), "a newcomer let in after the cut-off on the key from before it");
+        assert!(st.members.contains_key(&keys(later).1), "a newcomer asked with the key set since");
+    }
+
     /// HOL-SEC-234: a key our counted device set after the cut-off OUTSIDE a settling (an
     /// invite reset, or the missing-key tick, during the recovery hold) reached every
     /// member of its day, the ones a settling drops among them: the next settling replaces
