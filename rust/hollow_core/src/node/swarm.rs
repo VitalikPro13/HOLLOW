@@ -116,6 +116,9 @@ fn peer_is_forwarder_only(
 /// sync requests there; the fwd lane must not). Load-bearing for that lane:
 /// `send_fwd_envelope_via_room` QUEUES into `pending_messages`, so this drain is
 /// what delivers a share's first `fwd_stream_register`.
+///
+/// `may_ask` false sends no KeyRequest: room presence alone is no reason to start one
+/// (HOL-SEC-236, `keyx_reach`).
 #[allow(clippy::too_many_arguments)]
 async fn ensure_olm_session_and_drain(
     olm: &mut OlmManager,
@@ -131,6 +134,7 @@ async fn ensure_olm_session_and_drain(
     context: &str,
     // `None` drains at once: the forwarder lane, a few control frames that must go now.
     budget: Option<&mut super::frame_budget::FrameBudget>,
+    may_ask: bool,
 ) -> bool {
     // An outbound-only session is NOT proof the peer can decrypt us. Reporting
     // SessionEstablished for an unconfirmed session is the "A writes and B does not
@@ -172,7 +176,7 @@ async fn ensure_olm_session_and_drain(
             }
         }
         true
-    } else if !key_request_is_fresh(key_request_in_flight, peer_id) {
+    } else if may_ask && !key_request_is_fresh(key_request_in_flight, peer_id) {
         // No session, or only an unconfirmed outbound session — send (or
         // resend, if the prior request went stale) a KeyRequest. The
         // reconciliation sweep retries if this frame is dropped.
@@ -188,6 +192,55 @@ async fn ensure_olm_session_and_drain(
     } else {
         false
     }
+}
+
+/// Send a KeyRequest to every online device we hold no confirmed session with, have
+/// asked nothing of lately, and either queued a send for or have a relationship with
+/// (`keyx_reach`): sharing a room is none (HOL-SEC-236). A half-built session earns no
+/// ask on its own, as an unasked bundle builds one. Returns how many were asked.
+#[allow(clippy::too_many_arguments)]
+fn ask_related_online(
+    olm: &OlmManager,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    pending_messages: &HashMap<String, Vec<String>>,
+    key_request_in_flight: &mut HashMap<String, std::time::Instant>,
+    server_states: &HashMap<String, ServerState>,
+    mls: Option<&MlsManager>,
+    device_keypair: &crate::identity::native_identity::NativeKeypair,
+    local_peer_str: &str,
+    device_peer_id: &str,
+    is_friend: impl Fn(&str) -> bool,
+    context: &str,
+) -> usize {
+    let online: std::collections::HashSet<&String> = ws_room_peers
+        .values()
+        .flatten()
+        .filter(|p| p.as_str() != local_peer_str && p.as_str() != device_peer_id)
+        .collect();
+    let mut seated: Option<std::collections::HashSet<String>> = None;
+    let mut asked = 0;
+    for peer in online {
+        if olm.has_confirmed_session(peer) || key_request_is_fresh(key_request_in_flight, peer) {
+            continue;
+        }
+        // KEEP counts during a recovery (`keeps_peer`): the Olm twin needs sessions with
+        // held members.
+        let related = pending_messages.contains_key(peer.as_str()) || {
+            let seated = seated.get_or_insert_with(|| {
+                mls.map(|m| super::keyx_reach::seated(m, server_states)).unwrap_or_default()
+            });
+            super::keyx_reach::may_start_seated(peer, local_peer_str, server_states, seated, &is_friend)
+        };
+        if !related {
+            continue;
+        }
+        hollow_log!("[HOLLOW-CRYPTO] {context}: re-keying online peer {peer} (no confirmed session)");
+        send_message_to_peer(ws_cmd_tx, ws_room_peers, peer, signed_key_request(device_keypair, device_peer_id, peer));
+        key_request_in_flight.insert(peer.clone(), std::time::Instant::now());
+        asked += 1;
+    }
+    asked
 }
 
 /// Everything that waited for `peer`, re-encrypted on the session just built with it:
@@ -955,6 +1008,7 @@ async fn run_event_loop(
     // -- Conference host state (active meetings we host; node/conference.rs) --
     let mut conference_host: HashMap<String, super::conference::ConferenceHostState> = HashMap::new();
     let mut seat_watch = super::conference::SeatWatch::default();
+    let mut relation_watch = super::keyx_reach::Watch::default();
     let mut voice_seat_sweep = voice_handler::SeatSweep::default();
 
     // -- WS stream transfer reassembly state --
@@ -1570,6 +1624,15 @@ async fn run_event_loop(
                 &conference_host, mls_mgr, &crypto_store, &ws_cmd_tx, &event_tx,
                 &mut voice_channel_participants, &mut voice_channel_gossip_mode, &device_peer_id,
             ).await;
+        }
+        // A relationship begun since the last look (a seat, an admission, a placement)
+        // keys its online devices now: their arrival in the room asked nothing.
+        if relation_watch.due(mls.as_ref(), server_states.len()) {
+            ask_related_online(
+                &olm, &ws_cmd_tx, &ws_room_peers, &pending_messages, &mut key_request_in_flight,
+                &server_states, mls.as_ref(), &device_keypair, &local_peer_str, &device_peer_id,
+                |_| false, "Relationship begun",
+            );
         }
         // A seat in a server's voice call ends with whatever granted it.
         if !voice_channel_participants.is_empty() && voice_seat_sweep.due() {
@@ -4365,7 +4428,7 @@ async fn run_event_loop(
                                 &mut olm, &crypto_store, &event_tx, &ws_cmd_tx,
                                 &ws_room_peers, &mut pending_messages,
                                 &mut key_request_in_flight, &device_keypair,
-                                &device_peer_id, &peer_id, "PeerJoined(fwd)", None,
+                                &device_peer_id, &peer_id, "PeerJoined(fwd)", None, true,
                             ).await;
                         }
 
@@ -4612,11 +4675,16 @@ async fn run_event_loop(
                                     // Olm session + queued-message drain. Shared verbatim with
                                     // the forwarder-room minimal path so the two can never
                                     // diverge on the signed-key-exchange rules.
+                                    let may_ask = pending_messages.contains_key(&peer_id)
+                                        || super::keyx_reach::may_start(
+                                            &peer_id, &local_peer_str, &server_states, mls.as_ref(),
+                                            |m| super::keyx_reach::friend_on_disk(&db_path, &db_passphrase, m),
+                                        );
                                     ensure_olm_session_and_drain(
                                         &mut olm, &crypto_store, &event_tx, &ws_cmd_tx,
                                         &ws_room_peers, &mut pending_messages,
                                         &mut key_request_in_flight, &device_keypair,
-                                        &device_peer_id, &peer_id, "PeerJoined", Some(&mut frame_budget),
+                                        &device_peer_id, &peer_id, "PeerJoined", Some(&mut frame_budget), may_ask,
                                     ).await;
 
                                     // CRDT sync and message sync for shared servers. Members are master-keyed and
@@ -5109,7 +5177,7 @@ async fn run_event_loop(
                                         &mut olm, &crypto_store, &event_tx, &ws_cmd_tx,
                                         &ws_room_peers, &mut pending_messages,
                                         &mut key_request_in_flight, &device_keypair,
-                                        &device_peer_id, pid_str, "RoomMembers(fwd)", None,
+                                        &device_peer_id, pid_str, "RoomMembers(fwd)", None, true,
                                     ).await;
                                 }
                             }
@@ -5302,11 +5370,16 @@ async fn run_event_loop(
                                     // Olm key exchange, pending_messages drain and DM sync. RoomMembers fires
                                     // on the JOINING peer (us) while PeerJoined fires on the EXISTING peer
                                     // (them); without this, DM sync is one-directional.
+                                    let may_ask = pending_messages.contains_key(pid_str)
+                                        || super::keyx_reach::may_start(
+                                            pid_str, &local_peer_str, &server_states, mls.as_ref(),
+                                            |m| super::keyx_reach::friend_on_disk(&db_path, &db_passphrase, m),
+                                        );
                                     ensure_olm_session_and_drain(
                                         &mut olm, &crypto_store, &event_tx, &ws_cmd_tx,
                                         &ws_room_peers, &mut pending_messages,
                                         &mut key_request_in_flight, &device_keypair,
-                                        &device_peer_id, pid_str, "RoomMembers", Some(&mut frame_budget),
+                                        &device_peer_id, pid_str, "RoomMembers", Some(&mut frame_budget), may_ask,
                                     ).await;
 
                                     // DM sync: ask this peer for messages we missed.
@@ -6937,15 +7010,6 @@ async fn run_event_loop(
                 // For every online peer we have a relationship with but NO confirmed Olm
                 // session, resend a KeyRequest once the prior request goes stale.
                 {
-                    // Online peers across all rooms (deduped), excluding ourselves.
-                    let mut online: std::collections::HashSet<String> = std::collections::HashSet::new();
-                    for peers in ws_room_peers.values() {
-                        for p in peers {
-                            if p.as_str() != local_peer_str && p.as_str() != device_peer_id {
-                                online.insert(p.clone());
-                            }
-                        }
-                    }
                     // Accepted-friend masters, built once per sweep. BACKSTOP for the
                     // friend-handshake Olm wedge: a side whose bundle was lost holds NO
                     // session object at all, and a freshly-friended peer is not a server member,
@@ -6958,37 +7022,19 @@ async fn run_event_loop(
                             .map(|v| v.into_iter().map(|(pid, ..)| pid).collect())
                             .unwrap_or_default();
                     frame_replays.know_friends(accepted_friends.clone());
-                    // Co-present devices of the audited rooms (a server room of ours or the
-                    // active room), placed or not: the peers the 30 s full-list ask used to re-key.
-                    let co_present_peers: std::collections::HashSet<&String> = audited_rooms(&server_states, active_room.as_deref())
-                        .iter()
-                        .filter_map(|r| ws_room_peers.get(r))
-                        .flatten()
-                        .collect();
-                    for peer in &online {
-                        // Only reconcile peers we actually have a relationship with: a shared-server
-                        // member, an accepted friend, a peer with queued DMs, or one with a
-                        // half-built session. Avoids spamming co-room strangers such as guests.
-                        // KEEP counts during a recovery: the Olm twin needs sessions with held members.
-                        let is_member = server_states.values()
-                            .any(|s| s.keeps_peer(peer));
-                        let is_friend = accepted_friends.contains(&super::resolver::resolve(peer));
-                        let has_pending = pending_messages.contains_key(peer);
-                        let half_session = olm.has_unconfirmed_session(peer);
-                        let co_present = co_present_peers.contains(peer);
-                        if !(is_member || is_friend || has_pending || half_session || co_present) {
-                            continue;
-                        }
-                        if olm.has_confirmed_session(peer) {
-                            continue;
-                        }
-                        if key_request_is_fresh(&key_request_in_flight, peer) {
-                            continue;
-                        }
-                        hollow_log!("[HOLLOW-CRYPTO] Reconciliation sweep: re-keying online peer {peer} (no confirmed session)");
-                        send_message_to_peer(&ws_cmd_tx, &ws_room_peers, peer, signed_key_request(&device_keypair, &device_peer_id, peer));
-                        key_request_in_flight.insert(peer.clone(), std::time::Instant::now());
-                    }
+                    // Our own pending requests count too (`keyx_reach::friend_on_disk`).
+                    let asked_friends: std::collections::HashSet<String> =
+                        crate::storage::MessageStore::lease(&db_path, &db_passphrase)
+                            .ok()
+                            .and_then(|s| s.load_friends(Some("pending")).ok())
+                            .map(|v| v.into_iter().filter(|(_, st, dir, ..)| super::keyx_reach::counts_as_friend(st, dir)).map(|(pid, ..)| pid).collect())
+                            .unwrap_or_default();
+                    ask_related_online(
+                        &olm, &ws_cmd_tx, &ws_room_peers, &pending_messages, &mut key_request_in_flight,
+                        &server_states, mls.as_ref(), &device_keypair, &local_peer_str, &device_peer_id,
+                        |m| accepted_friends.contains(m) || asked_friends.contains(m),
+                        "Reconciliation sweep",
+                    );
                 }
 
                 // Every 10th tick (~5 min): evict stale entries from in-memory HashMaps.
@@ -9137,19 +9183,32 @@ async fn after_welcome_joined(
 
     // Co-members met as strangers while this join was pending, so each side's
     // first-contact profile exchange carried no roster. Everyone online has admitted
-    // us by the time a Welcome lands: ask each device we cannot place for its profile.
-    if channel_id.is_none() && !super::conference::is_conference_sid(server_id) {
+    // us by the time a Welcome lands: ask each device we cannot place for its profile,
+    // when it is a co-member's: a leaf the group seats under a member, or a device the
+    // rosters we hold place under one. A legacy room has no door, and a stranger in it
+    // is asked nothing (HOL-SEC-236).
+    if channel_id.is_none() && !super::conference::is_conference_sid(server_id)
+        && let Some(state) = server_states.get(server_id).filter(|s| !s.is_deleted())
+    {
+        let seated: std::collections::HashSet<String> =
+            super::keyx_reach::seated_in(mls_mgr, server_states, group_key).into_iter().collect();
         let devices: Vec<String> = ws_room_peers.get(server_id)
-            .map(|p| p.iter().cloned().collect())
+            .map(|p| {
+                p.iter()
+                    .filter(|d| !super::resolver::same_identity(d, local_peer_str))
+                    .filter(|d| seated.contains(*d) || state.keeps_peer(d))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
-        let (tx, me) = (ws_cmd_tx.clone(), local_peer_str.to_string());
+        let tx = ws_cmd_tx.clone();
         let (path, pass) = (db_path.to_string(), db_passphrase.to_string());
         tokio::task::spawn_blocking(move || {
             let placed: std::collections::HashSet<String> = crate::storage::MessageStore::lease(&path, &pass)
                 .and_then(|s| s.get_all_device_links())
                 .map(|links| links.into_iter().map(|(device, _)| device).collect())
                 .unwrap_or_default();
-            for device in devices.iter().filter(|d| !placed.contains(*d) && !super::resolver::same_identity(d, &me)) {
+            for device in devices.iter().filter(|d| !placed.contains(*d)) {
                 super::olm_lane::carry(&tx, device, None, &HavenMessage::ProfileRequest, super::olm_lane::NoSession::Queue);
             }
         });

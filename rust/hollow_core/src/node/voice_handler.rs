@@ -1479,11 +1479,17 @@ pub(crate) async fn handle_voice_channel_send_signal(
             &server_id, &channel_id, local_peer_str,
         );
     } else {
-        // Targeted SDP/ICE: Olm encrypted + SendDirect.
+        // Targeted SDP/ICE: Olm encrypted + SendDirect. A seat met moments ago may not
+        // be keyed yet: its signals wait for the session in order and start the exchange,
+        // so a call's first offer is not lost.
         let env_json = serde_json::to_string(&envelope).unwrap_or_default();
-        super::crypto_handler::send_encrypted_message_in_room(
-            olm, crypto_store, &peer_id, &server_id, &env_json, event_tx, ws_cmd_tx,
-        ).await;
+        if olm.has_session(&peer_id) {
+            super::crypto_handler::send_encrypted_message_in_room(
+                olm, crypto_store, &peer_id, &server_id, &env_json, event_tx, ws_cmd_tx,
+            ).await;
+        } else {
+            super::olm_lane::carry_json(ws_cmd_tx, &peer_id, Some(&server_id), env_json, super::olm_lane::NoSession::Queue);
+        }
     }
 }
 

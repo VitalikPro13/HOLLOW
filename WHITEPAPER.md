@@ -337,12 +337,14 @@ Olm session state is serialized ("pickled") to JSON and stored in SQLCipher. Ses
 
 Key bundles travel as signed JSON messages through the relay. The relay sees base64-encoded key material but cannot derive session keys without the private Curve25519 keys, which never leave the device.
 
+A device starts a key exchange on its own only with someone it has a reason to talk to: another device of the same person, a friend or someone it asked to be one, or a member of a server or meeting it belongs to. Sharing a relay room with a device is not by itself a reason, so a stranger who enters a room does not get a signed key request from every device in it. When such a reason begins while the other device is already online, as when a meeting host admits someone or a server admits a new member, the exchange starts at once rather than at the next periodic sweep. A call signal to a device with no session yet is held until the session exists.
+
 ### 4.5 Self-Healing over an Unreliable Relay
 
 The relay is a dumb pipe and **never acknowledges a direct message**: a successful TCP write is the only feedback the sender gets. A single dropped handshake frame (key request, key bundle, session acknowledgement, or pre-key message) must therefore not strand session establishment. Hollow makes Olm setup eventually self-healing:
 
 - **Timestamped in-flight tracking:** outstanding key requests carry a timestamp and expire after a short timeout, so a lost request is retried rather than blocking forever.
-- **Periodic reconciliation sweep:** a background sweep (every 30 seconds) re-initiates key exchange with online peers that lack a *confirmed* session and whose prior request has gone stale.
+- **Periodic reconciliation sweep:** a background sweep (every 30 seconds) re-initiates key exchange with online peers of that kind that lack a *confirmed* session and whose prior request has gone stale.
 - **Confirmation is event-driven, never optimistic.** A session is reported "established" only on confirmation (a received session acknowledgement, or a successfully decrypted reply), never merely because an outbound session was created. This eliminates the class of failure where one side believes a session exists while the other never received it.
 
 ### 4.6 Glare Resolution (Multi-Device Aware)

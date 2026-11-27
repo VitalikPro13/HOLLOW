@@ -559,6 +559,8 @@ pub(crate) struct MlsManager {
     pub(crate) lead: crate::node::standing::LeadBook,
     /// Servers whose groups take no change while the relay refuses them ([`Self::set_frozen`]).
     frozen: HashSet<String>,
+    /// Moves with every epoch a group of ours takes and every group it drops (RAM-only).
+    seat_moves: u64,
 }
 
 /// Commits kept per group for catch-up replay. A desktop, the device that answers
@@ -640,6 +642,7 @@ impl MlsManager {
             leaf_cache: Mutex::new(HashMap::new()),
             lead: Default::default(),
             frozen: HashSet::new(),
+            seat_moves: 0,
         }
     }
 
@@ -2169,6 +2172,7 @@ impl MlsManager {
     }
 
     fn note_epoch(&mut self, group_key: &str) {
+        self.seat_moves = self.seat_moves.wrapping_add(1);
         let (Ok(epoch), Some(digest)) = (self.epoch(group_key), self.epoch_auth_digest(group_key)) else { return };
         if self.own_staged.get(group_key).is_some_and(|(e, _)| *e < epoch) {
             self.own_staged.remove(group_key);
@@ -2183,6 +2187,7 @@ impl MlsManager {
 
     /// Remove MLS group for a server (on server delete/leave).
     pub fn remove_group(&mut self, server_id: &str) {
+        self.seat_moves = self.seat_moves.wrapping_add(1);
         if let Some(mut group) = self.groups.remove(server_id) {
             // Delete from OpenMLS provider storage so join_from_welcome doesn't hit GroupAlreadyExists.
             let _ = group.delete(self.provider.storage());
@@ -2354,6 +2359,11 @@ impl MlsManager {
             .unwrap_or_default()
     }
 
+    /// Moves whenever a group of ours may seat someone new, so a caller knows to look again.
+    pub(crate) fn seat_moves(&self) -> u64 {
+        self.seat_moves
+    }
+
     /// The other members' bound leaves: what a send under the group reaches. Cached
     /// per epoch, since every send asks.
     pub fn other_bound_leaves(&self, group_key: &str) -> std::sync::Arc<Vec<LeafIdentity>> {
@@ -2479,6 +2489,14 @@ pub(crate) mod test_keys {
         let device = keypair(device_tag);
         let master = keypair(master_tag);
         (MlsManager::new(&device, &master).unwrap(), device.peer_id())
+    }
+
+    /// `owner` founds `group` and seats `member`'s device in it (node tests may not mint).
+    pub(crate) fn found_with(owner: &mut MlsManager, group: &str, member: &MlsManager, member_dev: &str) {
+        owner.create_group(group).unwrap();
+        let kp = member.generate_key_package().unwrap();
+        owner.add_members_batch(group, &[(member_dev.to_string(), kp)]).unwrap();
+        owner.merge_pending_commit(group).unwrap();
     }
 }
 

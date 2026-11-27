@@ -1816,14 +1816,15 @@ pub(crate) async fn handle_update_profile(
             continue;
         }
         let out = match profile_audience(server_states, local_peer_str, peer, db_path, db_passphrase) {
-            Audience::Full => Some(msg.clone()),
-            Audience::Card => card.clone().map(|card| HavenMessage::ProfileCard {
-                card, avatar_b64: String::new(), device_list: card_list.clone(),
+            Audience::Full => Some((msg.clone(), super::olm_lane::NoSession::Queue)),
+            Audience::Card => card.clone().and_then(|card| {
+                let lane = crate::storage::MessageStore::lease(db_path, db_passphrase).ok().map(|st| card_lane_for(&st, peer))?;
+                Some((HavenMessage::ProfileCard { card, avatar_b64: String::new(), device_list: card_list.clone() }, lane))
             }),
             Audience::None => None,
         };
-        if let Some(out) = out {
-            super::olm_lane::carry(ws_cmd_tx, peer, None, &out, super::olm_lane::NoSession::Queue);
+        if let Some((out, lane)) = out {
+            super::olm_lane::carry(ws_cmd_tx, peer, None, &out, lane);
             carried += 1;
         }
     }
@@ -2203,6 +2204,19 @@ pub(crate) enum Audience {
     None,
 }
 
+/// How our card reaches a pending friend's device: a request of ours may start the key
+/// exchange; a stranger's request to us never does (HOL-SEC-236), so the card rides only
+/// a session the requester built. Its mailbox copy (`deposit_own_card`) needs none.
+pub(crate) fn card_lane(ours: bool) -> super::olm_lane::NoSession {
+    if ours { super::olm_lane::NoSession::Queue } else { super::olm_lane::NoSession::Drop }
+}
+
+/// [`card_lane`] for `peer` by its friend row.
+fn card_lane_for(store: &crate::storage::MessageStore, peer: &str) -> super::olm_lane::NoSession {
+    let row = store.get_friend_status_direction(&super::resolver::resolve(peer)).ok().flatten();
+    card_lane(row.is_some_and(|(status, direction)| status == "pending" && direction == "outgoing"))
+}
+
 /// What the device `peer` may see of our profile.
 pub(crate) fn profile_audience(
     server_states: &HashMap<String, ServerState>,
@@ -2405,10 +2419,11 @@ pub(crate) fn send_own_card(
         .map(|b| base64::engine::general_purpose::STANDARD.encode(b))
         .unwrap_or_default();
     let device_list = super::roster_book::own_roster(&master_keypair.peer_id(), db_path, db_passphrase);
+    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
     super::olm_lane::carry(
         ws_cmd_tx, target_peer, room_code,
         &HavenMessage::ProfileCard { card, avatar_b64, device_list },
-        super::olm_lane::NoSession::Queue,
+        card_lane_for(&store, target_peer),
     );
 }
 
