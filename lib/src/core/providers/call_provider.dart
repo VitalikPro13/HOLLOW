@@ -359,7 +359,9 @@ class CallNotifier extends Notifier<CallState> {
       final iceConfig = ref.read(iceConfigProvider);
       final relayDomain = ref.read(relayDomainProvider);
       _voiceService = VoiceService(
-          localPeerId: localPeerId, iceServers: iceConfig, relayDomain: relayDomain);
+          localPeerId: localPeerId, iceServers: iceConfig, relayDomain: relayDomain)
+        ..iceConfigFor =
+            (peerId) => ref.read(iceConfigProvider.notifier).forPeer(peerId);
       _wireCallbacks();
     } else {
       // Keep ICE config up to date (TURN credentials refresh).
@@ -986,7 +988,7 @@ class CallNotifier extends Notifier<CallState> {
   /// a QUIESCENT window; only the polite side initiates.
   void _scheduleIceRepair(String peerId, {int attempt = 0}) {
     if (_iceRepairDone) return;
-    if (ref.read(alwaysRelayCallsProvider)) return;
+    if (ref.read(iceConfigProvider.notifier).relayOnlyWith(peerId)) return;
     if (!shouldInitiateIceRepair(localPeerId, peerId)) {
       // The other side owns the attempt; we just answer its offer.
       _iceRepairDone = true;
@@ -1613,7 +1615,7 @@ class CallNotifier extends Notifier<CallState> {
     if (_dmScreenStream == null) return;
     final peerId = state.peerId!;
     final callId = state.callId!;
-    final iceConfig = ref.read(iceConfigProvider);
+    final iceConfig = ref.read(iceConfigProvider.notifier).forPeer(peerId);
 
     // Close any prior outgoing share first, or its PC + thread-set is orphaned.
     await _outgoingScreenShare?.close();
@@ -2594,7 +2596,7 @@ class CallNotifier extends Notifier<CallState> {
 
     debugPrint('[HOLLOW-CALL] Screen offer from $peerId');
 
-    final iceConfig = ref.read(iceConfigProvider);
+    final iceConfig = ref.read(iceConfigProvider.notifier).forPeer(peerId);
 
     if (_incomingScreenShare != null) {
       await _incomingScreenShare!.close();

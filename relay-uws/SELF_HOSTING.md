@@ -829,12 +829,19 @@ networks. The call's audio and video then flow through your server, so those
 calls cost its bandwidth. It opens TCP and UDP ports 3478 and 5349, and UDP ports
 49152 to 65535.
 
-Without TURN, calls need a direct route between the two people, which works
-most of the time. When a call fails for that reason, the app says so, and
-Settings > Network marks the relay with **No TURN server**. Someone who turned
-on **Always relay calls** (Settings > Security) can't call at all on a relay
-without TURN, and the app tells them before the call starts. Hollow Share never
-used TURN, so it is unaffected.
+The apps relay every call, voice channel, meeting and file transfer between
+people who aren't friends, so on a relay without TURN those fail unless both
+people turn on **Direct connections with non-friends** (Settings > Security).
+Friends need a direct route between them, which works most of the time. When a
+call fails for that reason, the app says so, and Settings > Network marks the
+relay with **No TURN server**. Someone who turned on **Always relay calls**
+can't call at all on a relay without TURN, and the app tells them before the
+call starts. Hollow Share never used TURN, so it is unaffected.
+
+The apps find a direct route with STUN on the same coturn, port 3478, and use
+no other STUN server. A relay without TURN runs no coturn, so there the apps
+find a direct route only when no NAT sits between the two people, for example
+on the same network or with IPv6 at both ends.
 
 TURN may relay only to this machine's own address, but coturn has no setting
 for which ports on it a call may reach. So whenever TURN is on, the setup adds
@@ -933,8 +940,14 @@ the screen.
 It costs your server upload for every viewer, roughly 1 to 3 Mbit/s each, and
 opens UDP ports 40000 to 40199. We recommend it if the server has a fast
 connection and your group shares screens. Without it, screen shares still work:
-a viewer's own app can pass the stream on, or the person sharing sends a copy to
-each viewer.
+a viewer's app can pass the stream on to its friends, and everyone else gets a
+copy of their own from the person sharing, through TURN for people who aren't
+friends. That costs the person sharing one upload per such viewer, and your
+server carries each copy through TURN anyway.
+
+The forwarder sees the address each app connects from, as the relay does, and
+any public IPv6 address of that device. The apps never send it their private
+home or office addresses.
 
 The forwarder has an identity of its own, kept in `forwarder.key` and
 `forwarder.db`. Viewers' apps learn it, so keep it across reinstalls (see

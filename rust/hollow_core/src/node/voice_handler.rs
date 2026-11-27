@@ -122,6 +122,16 @@ pub(crate) async fn handle_webrtc_send_signal(
         hollow_log!("[HOLLOW-WEBRTC] Not dialling {peer_id}: no friendship or shared server");
         return;
     }
+    // HOL-SEC-237: the general lane to a non-friend is relay-only (Share keeps its
+    // own STUN-only rules).
+    let payload = if matches!(signal_type.as_str(), "offer" | "answer" | "ice") {
+        let Some(p) = super::ice_privacy::outgoing(payload, &peer_id, local_master, db_path, db_passphrase).await else {
+            return;
+        };
+        p
+    } else {
+        payload
+    };
     let msg = match signal_type.as_str() {
         "offer" => HavenMessage::RtcOffer { sdp: payload, conn_id },
         "answer" => HavenMessage::RtcAnswer { sdp: payload, conn_id },
@@ -223,7 +233,14 @@ pub(crate) async fn handle_call_send_signal(
     device_peer_id: &str,
     // OUR master id — one half of the deterministic DM room code.
     local_master: &str,
+    db_path: &str,
+    db_passphrase: &str,
 ) {
+    // HOL-SEC-237: under "Always relay calls" no SDP or candidate of ours names a
+    // direct address (a call is between friends, so only that toggle applies).
+    let Some(payload) = super::ice_privacy::outgoing(payload, &peer_id, local_master, db_path, db_passphrase).await else {
+        return;
+    };
     let Some(msg) = build_call_signal(&signal_type, payload) else { return; };
     let targets = call_targets(call_book, ws_room_peers, &peer_id, &msg);
     if targets.is_empty() {
@@ -1438,6 +1455,7 @@ pub(crate) async fn unseat_unqualified(
 
 // ── VoiceChannelSendSignal ───────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_voice_channel_send_signal(
     server_id: String,
     channel_id: String,
@@ -1454,6 +1472,8 @@ pub(crate) async fn handle_voice_channel_send_signal(
     local_peer_str: &str,
     device_peer_id: &str,
     event_tx: &mpsc::Sender<NetworkEvent>,
+    db_path: &str,
+    db_passphrase: &str,
 ) {
     // BELT: a targeted VC signal aimed at OURSELVES, in either id form, is always
     // an upstream bug, so drop it loudly instead of flooding MessageSendFailed per
@@ -1463,6 +1483,16 @@ pub(crate) async fn handle_voice_channel_send_signal(
         return;
     }
     hollow_log!("[HOLLOW-VC] Send signal {signal_type} to {peer_id} in vc {channel_id}");
+    // HOL-SEC-237: each leg in the room picks its own policy, a non-friend's is
+    // relay-only. Broadcast state signals name no peer and carry no address.
+    let payload = if peer_id.is_empty() {
+        payload
+    } else {
+        let Some(p) = super::ice_privacy::outgoing(payload, &peer_id, local_peer_str, db_path, db_passphrase).await else {
+            return;
+        };
+        p
+    };
     let Some(envelope) = build_vc_signal_envelope(&signal_type, &server_id, &channel_id, &payload) else {
         return;
     };

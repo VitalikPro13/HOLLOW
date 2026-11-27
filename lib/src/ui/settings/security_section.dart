@@ -402,7 +402,7 @@ Future<String?> setPhoneLockFlow(BuildContext context) async {
 typedef SecurityTab = SecuritySettingsPage;
 
 /// "Always relay calls": forces every real-time connection through the relay,
-/// so co-participants never see this device's IP address.
+/// friends' too, so co-participants never see this device's IP address.
 class AlwaysRelayCallsToggle extends ConsumerWidget {
   const AlwaysRelayCallsToggle({super.key});
 
@@ -410,11 +410,7 @@ class AlwaysRelayCallsToggle extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     return SettingsSwitchRow(
       title: 'Always relay calls',
-      subtitle: 'Calls, video, screen shares and files up to 34 MB go through '
-          "the relay, so the people you talk to don't see your IP address. "
-          'Bigger files go straight to the person you send them to, who can '
-          'see your IP address. Quality may drop a little. Applies after a '
-          'restart.',
+      subtitle: kAlwaysRelaySubtitle,
       value: ref.watch(alwaysRelayCallsProvider),
       onChanged: (val) async {
         final notifier = ref.read(alwaysRelayCallsProvider.notifier);
@@ -428,31 +424,91 @@ class AlwaysRelayCallsToggle extends ConsumerWidget {
           return;
         }
         if (notifier.needsRestart && context.mounted) {
-          await _offerRestart(context, ref);
+          await _offerRestart(context, ref, 'Always relay calls');
         }
       },
     );
   }
+}
 
-  /// The policy is read when the node starts, so the change waits for a
-  /// restart. A phone cannot relaunch itself: it closes and is reopened.
-  static Future<void> _offerRestart(BuildContext context, WidgetRef ref) {
-    final phone = Platform.isAndroid || Platform.isIOS;
-    final inCall = ref.read(callProvider).status != CallStatus.idle ||
-        ref.read(voiceChannelProvider).currentChannelId != null;
-    return showHollowConfirm(
-      context: context,
-      title: phone ? 'Close Hollow now?' : 'Restart Hollow now?',
-      message: [
-        phone
-            ? 'Always relay calls starts working the next time you open '
-                'Hollow.'
-            : 'Always relay calls starts working after Hollow restarts.',
-        if (inCall) 'Your call ends when Hollow closes.',
-      ].join(' '),
-      confirmLabel: phone ? 'Close Hollow' : 'Restart now',
-      cancelLabel: 'Later',
-      onConfirm: () => relaunchApp(),
+/// New legs read the setting at once; a call already open keeps its route
+/// until a restart, so a change during one offers it. A phone cannot relaunch
+/// itself: it closes and is reopened.
+Future<void> _offerRestart(
+    BuildContext context, WidgetRef ref, String setting) async {
+  final phone = Platform.isAndroid || Platform.isIOS;
+  final inCall = ref.read(callProvider).status != CallStatus.idle ||
+      ref.read(voiceChannelProvider).currentChannelId != null;
+  if (!inCall) return;
+  await showHollowConfirm(
+    context: context,
+    title: phone ? 'Close Hollow now?' : 'Restart Hollow now?',
+    message: "$setting applies to new calls now. The call you're in keeps its "
+        'route until Hollow restarts, and restarting ends it.',
+    confirmLabel: phone ? 'Close Hollow' : 'Restart now',
+    cancelLabel: 'Later',
+    onConfirm: () => relaunchApp(),
+  );
+}
+
+@visibleForTesting
+const kAlwaysRelaySubtitle =
+    "Calls, video, screen shares and files up to 34 MB go through the relay, "
+    "your friends' too, so no one you talk to sees your IP address. Bigger "
+    'files go straight to the person you send them to, who can see your IP '
+    'address. Quality may drop a little. Calls already open keep their route '
+    'until a restart.';
+
+@visibleForTesting
+const kPeerForwardingSubtitle =
+    "Pass a share you watch on to viewers who can't connect directly. Uses "
+    'some upload. You carry shares for your friends, and for everyone else '
+    'only while direct connections with non-friends are on.';
+
+@visibleForTesting
+const kPeerForwardingOffUnderRelay =
+    "Always relay calls is on, so you don't carry shares for anyone.";
+
+@visibleForTesting
+const kDirectWithNonFriendsTitle = 'Direct connections with non-friends';
+
+@visibleForTesting
+const kDirectWithNonFriendsSubtitle =
+    "When this is off, people who aren't your friends, such as server members "
+    "and people in a meeting, reach you through the relay and don't see your "
+    'IP address in calls, video, screen shares or files up to 34 MB. Bigger '
+    'files and Hollow Share links still connect you straight to whoever '
+    'downloads them. Turn this on to connect to non-friends directly when you '
+    'can. They can then see your IP address, and if Help carry screen shares '
+    'is on, you carry shares for them too. Calls already open keep their '
+    'route until a restart.';
+
+/// "Direct connections with non-friends" (HOL-SEC-237): off by default, so a
+/// call or data channel with anyone who is not a friend is relay-only.
+class DirectWithNonFriendsToggle extends ConsumerWidget {
+  const DirectWithNonFriendsToggle({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return SettingsSwitchRow(
+      title: kDirectWithNonFriendsTitle,
+      subtitle: kDirectWithNonFriendsSubtitle,
+      value: ref.watch(directWithNonFriendsProvider),
+      onChanged: (val) async {
+        final notifier = ref.read(directWithNonFriendsProvider.notifier);
+        try {
+          await notifier.setEnabled(val);
+        } catch (e) {
+          if (context.mounted) {
+            HollowToast.show(context, friendlyError(e),
+                type: HollowToastType.error);
+          }
+          return;
+        }
+        if (notifier.needsRestart && context.mounted) {
+          await _offerRestart(context, ref, kDirectWithNonFriendsTitle);
+        }
+      },
     );
   }
 }
@@ -460,18 +516,20 @@ class AlwaysRelayCallsToggle extends ConsumerWidget {
 /// "Help carry screen shares" (peer media forwarding): while watching a screen
 /// share, this desktop may serve as a blind packet forwarder carrying the still
 /// end-to-end encrypted stream to viewers who cannot connect directly. On by
-/// default, desktop only.
+/// default, desktop only. Carrying a share connects viewers to us directly, so
+/// it serves friends, everyone only with "Direct connections with
+/// non-friends", and nobody under "Always relay calls" (HOL-SEC-237).
 class PeerForwardingToggle extends ConsumerWidget {
   const PeerForwardingToggle({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final relayed = ref.watch(alwaysRelayCallsProvider);
     return SettingsSwitchRow(
       title: 'Help carry screen shares',
-      subtitle: "Pass a share you watch on to viewers who can't connect "
-          'directly. Uses some upload.',
-      value: ref.watch(peerForwardingProvider),
-      onChanged: (val) async {
+      subtitle: relayed ? kPeerForwardingOffUnderRelay : kPeerForwardingSubtitle,
+      value: !relayed && ref.watch(peerForwardingProvider),
+      onChanged: relayed ? null : (val) async {
         try {
           await ref.read(peerForwardingProvider.notifier).setEnabled(val);
         } catch (e) {

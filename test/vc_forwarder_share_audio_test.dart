@@ -33,6 +33,11 @@ void main() {
   setUp(() {
     api.assigns.clear();
     api.offers.clear();
+    api.watchRoutes.clear();
+    api.attaches.clear();
+    api.registers.clear();
+    api.watches.clear();
+    api.direct.clear();
   });
 
   Future<_Rig> sharing({
@@ -41,13 +46,16 @@ void main() {
     Set<String> audioConnected = const {},
     bool shareAudio = true,
     bool startAudio = true,
+    bool vps = true,
+    Set<String> friends = const {},
   }) async {
     final dc = _Dc();
+    api.direct.addAll(friends);
     final c = ProviderContainer(
       overrides: [
         voiceChannelProvider.overrideWith(_SharingRoom.new),
         webRtcProvider.overrideWith(() => dc),
-        forwarderInfoProvider.overrideWith(_Vps.new),
+        forwarderInfoProvider.overrideWith(vps ? _Vps.new : _NoVps.new),
       ],
     );
     addTearDown(c.dispose);
@@ -79,13 +87,137 @@ void main() {
     bool want = true,
     String route = '',
     bool fwdCapable = false,
+    List<String>? relayWith,
   }) => vc.handleSignal(
     viewer,
     'screen_watch',
-    jsonEncode({'want': want, 'route': route, 'fwd_capable': fwdCapable}),
+    jsonEncode({
+      'want': want,
+      'route': route,
+      'fwd_capable': fwdCapable,
+      'relay_with': ?relayWith,
+    }),
     'srv',
     'vc',
   );
+
+  // HOL-SEC-237 fan-out: the sharer uploads once wherever a leg allows it.
+  group('fan-out under the per-peer policy', () {
+    test('strangers on a relayed path all ride the ONE infra branch', () async {
+      final r = await sharing();
+      for (final v in ['s1', 's2', 's3', 's4']) {
+        await watch(r.vc, v, route: 'relay', relayWith: const []);
+      }
+      expect(api.assigns, {
+        's1': 'fwd-vps',
+        's2': 'fwd-vps',
+        's3': 'fwd-vps',
+        's4': 'fwd-vps',
+      });
+      expect(api.offers, isEmpty, reason: 'no per-viewer copy from us');
+      expect(api.registers.toSet(), {'fwd-vps'});
+    });
+
+    test(
+      'friends forward for each other without the opt-in: two copies at most',
+      () async {
+        final r = await sharing(
+          friends: {'f1', 'f2', 'f3', 'f4', 'f5'},
+          audioConnected: {'f1', 'f2', 'f3', 'f4', 'f5'},
+        );
+        for (final v in ['f1', 'f2', 'f3', 'f4', 'f5']) {
+          await watch(
+            r.vc,
+            v,
+            route: 'direct',
+            fwdCapable: true,
+            relayWith: const [],
+          );
+        }
+        // One direct copy and one branch ingest, whatever the room's size.
+        expect(api.offers, ['f1', 'f3']);
+        expect(api.assigns['f2'], 'f1', reason: 'f1 is promoted');
+        expect(api.assigns['f4'], 'f1');
+        expect(api.assigns['f5'], 'f1');
+        expect(api.registers.toSet(), {'f1'});
+      },
+    );
+
+    test(
+      "a friend's machine carries a viewer that is its friend too",
+      () async {
+        final r = await sharing(friends: {'f1'}, audioConnected: {'f1'});
+        await watch(
+          r.vc,
+          'f1',
+          route: 'direct',
+          fwdCapable: true,
+          relayWith: const [],
+        );
+        await watch(r.vc, 's1', route: 'relay', relayWith: const []);
+        expect(api.assigns['s1'], 'f1');
+      },
+    );
+
+    test(
+      'a viewer that keeps the forwarder relayed rides the infra branch',
+      () async {
+        final r = await sharing(friends: {'f1'}, audioConnected: {'f1'});
+        await watch(
+          r.vc,
+          'f1',
+          route: 'direct',
+          fwdCapable: true,
+          relayWith: const [],
+        );
+        await watch(r.vc, 's1', route: 'relay', relayWith: const ['f1']);
+        expect(api.assigns['s1'], 'fwd-vps');
+      },
+    );
+
+    test(
+      'a forwarder that keeps the viewer relayed never carries it',
+      () async {
+        final r = await sharing(friends: {'f1'}, audioConnected: {'f1'});
+        await watch(
+          r.vc,
+          'f1',
+          route: 'direct',
+          fwdCapable: true,
+          relayWith: const ['s1'],
+        );
+        await watch(r.vc, 's1', route: 'relay', relayWith: const []);
+        expect(api.assigns['s1'], 'fwd-vps');
+      },
+    );
+
+    test(
+      'past the direct copy a viewer goes to the infra branch, started now',
+      () async {
+        final r = await sharing(audioConnected: {'v1', 'v2', 'v3'});
+        for (final v in ['v1', 'v2', 'v3']) {
+          await watch(r.vc, v, route: 'direct', relayWith: const []);
+        }
+        expect(api.offers, ['v1']);
+        expect(api.assigns['v2'], 'fwd-vps');
+        expect(api.assigns['v3'], 'fwd-vps');
+      },
+    );
+
+    // Known cost: with no forwarder on the relay, each relayed viewer needs its
+    // own copy over TURN, since no member may carry it for a stranger.
+    test(
+      'no infra forwarder: each relayed stranger gets its own TURN copy',
+      () async {
+        final r = await sharing(vps: false, audioConnected: {'s1', 's2', 's3'});
+        for (final v in ['s1', 's2', 's3']) {
+          await watch(r.vc, v, route: 'relay', relayWith: const []);
+        }
+        expect(api.offers, ['s1', 's2', 's3']);
+        expect(api.assigns, isEmpty);
+      },
+    );
+  });
 
   test('a viewer routed through the infra forwarder hears the share', () async {
     final r = await sharing();
@@ -192,7 +324,7 @@ void main() {
     'a promoted peer forwarder keeps hearing the share it now relays',
     () async {
       final head = _Leg();
-      final r = await sharing(direct: {'h': head});
+      final r = await sharing(direct: {'h': head}, friends: {'h'});
       await watch(r.vc, 'h', route: 'direct', fwdCapable: true);
 
       await watch(r.vc, 'v3', route: 'relay');
@@ -201,6 +333,26 @@ void main() {
       expect(head.closes, 1, reason: 'promotion closes the head\'s direct leg');
       r.audio.current.emit();
       expect(r.dc.sent, unorderedEquals(['h', 'v3']));
+    },
+  );
+
+  test(
+    // HOL-SEC-237: feeding a peer forwarder hands it our address (its legs
+    // carry no ICE servers), so a stranger is never promoted by default.
+    'a stranger is never promoted to carry our share',
+    () async {
+      final head = _Leg();
+      final r = await sharing(direct: {'h': head});
+      await watch(r.vc, 'h', route: 'direct', fwdCapable: true);
+
+      await watch(r.vc, 'v3', route: 'relay');
+
+      expect(
+        api.assigns['v3'],
+        'fwd-vps',
+        reason: 'the stranger h would have learned our address',
+      );
+      expect(head.closes, 0, reason: "h keeps its direct watch");
     },
   );
 
@@ -399,6 +551,94 @@ void main() {
       return vc;
     }
 
+    // HOL-SEC-237: the watch tells the sharer which members our legs keep
+    // relayed, so it neither routes us through them nor them through us.
+    Future<Map<String, dynamic>> watchFrom({
+      required Set<String> friends,
+    }) async {
+      api.direct.addAll(friends);
+      final c = ProviderContainer(
+        overrides: [
+          voiceChannelProvider.overrideWith(_ViewingRoom.new),
+          webRtcProvider.overrideWith(_Dc.new),
+          forwarderInfoProvider.overrideWith(_Vps.new),
+        ],
+      );
+      addTearDown(c.dispose);
+      final vc = c.read(voiceChannelProvider.notifier);
+      vc.debugAdoptCall(await _keyedMesh());
+      await vc.watchScreenShare('bob');
+      await pumpEventQueue();
+      addTearDown(() => vc.stopWatchingScreenShare('bob'));
+      return api.watches.last;
+    }
+
+    test('names the members it keeps relayed, never the sharer', () async {
+      // bob, the sharer, is a stranger too: our own leg to him is judged by
+      // us alone and never named.
+      final w = await watchFrom(friends: {'dave'});
+      expect(w['relay_with'], ['carol']);
+      expect(
+        w['relay_private'],
+        isFalse,
+        reason: 'only Always relay keeps every peer forwarder away',
+      );
+    });
+
+    test('offers to carry only for a sharer it may connect directly', () async {
+      final friend = await watchFrom(friends: {'bob'});
+      expect(friend['fwd_capable'], isTrue);
+      api.direct.clear();
+      final stranger = await watchFrom(friends: const {});
+      expect(
+        stranger['fwd_capable'],
+        isFalse,
+        reason: "serving bob's ingest would hand a stranger our address",
+      );
+    });
+
+    // HOL-SEC-237: a peer forwarder's legs carry no ICE servers, so taking
+    // one from a stranger would hand them our address.
+    test("refuses a stranger's machine as its forwarder", () async {
+      final vc = await watching();
+      await vc.handleSignal(
+        'bob',
+        'screen_assign',
+        jsonEncode({
+          'origin': {'peer': 'bob', 'kind': 'screen', 'stream': 's'},
+          'forwarder': 'carol',
+        }),
+        'srv',
+        'vc',
+      );
+      await pumpEventQueue();
+
+      expect(api.attaches, isEmpty, reason: 'we attached to a stranger');
+      expect(
+        api.watchRoutes,
+        contains('direct_failed'),
+        reason: 'the ladder walks on instead',
+      );
+    });
+
+    test("takes the relay's own forwarder", () async {
+      final vc = await watching();
+      await vc.handleSignal(
+        'bob',
+        'screen_assign',
+        jsonEncode({
+          'origin': {'peer': 'bob', 'kind': 'screen', 'stream': 's'},
+          'forwarder': 'fwd-vps',
+        }),
+        'srv',
+        'vc',
+      );
+      await pumpEventQueue();
+
+      expect(api.attaches, ['fwd-vps']);
+      expect(api.watchRoutes, isNot(contains('direct_failed')));
+    });
+
     test('plays a forwarded share\'s audio only from its sharer', () async {
       final vc = await watching();
       await vc.handleSignal(
@@ -496,6 +736,31 @@ class _Capt implements ShareAudioCapture {
 class _Api implements RustLibApi {
   final assigns = <String, String>{};
   final offers = <String>[];
+  final watchRoutes = <String>[];
+  final attaches = <String>[];
+  final registers = <String>[];
+  final watches = <Map<String, dynamic>>[];
+
+  /// Peers Rust's verdict lets connect directly (friends); everyone else is
+  /// relayed, as by default.
+  final direct = <String>{};
+
+  @override
+  bool crateApiNetworkPeerLegRelayOnly({
+    required String localMaster,
+    required String peerId,
+  }) => !direct.contains(peerId);
+
+  @override
+  Future<void> crateApiNetworkForwarderSendSignal({
+    required String forwarderPeerId,
+    required String signalType,
+    required String payload,
+  }) async {
+    if (signalType == 'fwd_attach') attaches.add(forwarderPeerId);
+    if (signalType == 'fwd_stream_register') registers.add(forwarderPeerId);
+  }
+
   Completer<void>? leaveGate;
 
   @override
@@ -518,6 +783,11 @@ class _Api implements RustLibApi {
     required String payload,
   }) async {
     if (signalType == 'screen_offer') offers.add(peerId);
+    if (signalType == 'screen_watch') {
+      final v = (jsonDecode(payload) as Map).cast<String, dynamic>();
+      watchRoutes.add(v['route'] as String? ?? '');
+      watches.add(v);
+    }
     if (signalType == 'screen_assign') {
       assigns[peerId] = (jsonDecode(payload) as Map)['forwarder'] as String;
     }
@@ -557,6 +827,21 @@ class _WatchingRoom extends VoiceChannelNotifier {
     currentChannelName: 'room',
     peerScreenSharing: {'bob': true},
     watchingScreenShares: {'bob'},
+  );
+}
+
+class _ViewingRoom extends VoiceChannelNotifier {
+  @override
+  VoiceChannelState build() => const VoiceChannelState(
+    currentServerId: 'srv',
+    currentChannelId: 'vc',
+    currentChannelName: 'room',
+    peerScreenSharing: {'bob': true},
+    participants: {
+      'srv': {
+        'vc': {'bob', 'carol', 'dave'},
+      },
+    },
   );
 }
 
@@ -651,4 +936,9 @@ class _Capture extends MediaStream {
   @override
   // ignore: deprecated_member_use
   Future<void> getMediaTracks() => throw UnimplementedError();
+}
+
+class _NoVps extends ForwarderInfoNotifier {
+  @override
+  ForwarderInfo build() => const ForwarderInfo(peerId: '', online: false);
 }

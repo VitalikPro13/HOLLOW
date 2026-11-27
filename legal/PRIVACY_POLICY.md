@@ -52,7 +52,22 @@ Hollow uses a WebSocket relay server for signaling and message routing. The rela
 
 ## TURN relay server
 
-For voice and video calls where a direct peer-to-peer connection cannot be established (e.g., due to restrictive network configurations), encrypted media may be relayed through a TURN server. The TURN server handles only encrypted data and cannot decrypt call content. It runs with logging disabled, so no session metadata, IP addresses, or bandwidth data is recorded.
+Calls and transfers with people who aren't your friends, and calls where a direct connection cannot be set up (for example behind a strict network), are relayed through a TURN server. The TURN server handles only encrypted data and cannot decrypt call content. It runs with logging disabled, so no session metadata, IP addresses, or bandwidth data is recorded.
+
+## Who can see your IP address
+
+The relay you use sees your IP address, as any server you connect to does. It keeps it in memory only and never writes it to a log.
+
+If your relay runs a media forwarder for screen shares, the forwarder sees the same address, and it may also see a public IPv6 address of your device, which can differ from the one your relay connection uses. It never learns the private addresses of your home or office network.
+
+Calls, voice channels, meetings, screen shares and file transfers can also connect two people's devices directly, and a direct connection shows each side the other's IP address. Who that can be depends on two settings in Settings > Security:
+
+- With the default settings, only your friends and your own devices connect to you directly. Everyone else, such as other members of your servers and people in a meeting, connects through the relay and sees only the relay's address.
+- With **Always relay calls** on, your friends connect through the relay too, so no one you talk to sees your IP address.
+- With **Direct connections with non-friends** on, people you meet in servers and meetings may connect to you directly and see your IP address.
+- Whatever these settings say, files over 34 MB and Hollow Shares go straight to the people who download them, and they can see your IP address.
+
+To find a direct route, the app asks a STUN server how your address looks from the internet. The only STUN server Hollow uses is your relay's own, so no outside company is asked.
 
 ## Push notifications (mobile)
 

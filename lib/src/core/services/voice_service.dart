@@ -9,6 +9,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../../rust/api/network.dart' as network_api;
 import '../call_setup_trace.dart';
 import 'frame_cryptor_service.dart';
+import 'ice_privacy.dart';
 import 'ice_repair.dart';
 import 'ice_route_probe.dart';
 import '../providers/voice_level_provider.dart';
@@ -35,6 +36,17 @@ class VoiceService {
 
   /// ICE configuration (STUN + TURN). Updated by CallNotifier.
   Map<String, dynamic> iceServers;
+
+  /// The call leg's config for its peer (`IceConfigNotifier.forPeer`), read
+  /// when the leg is built; [iceServers] only when unset.
+  Map<String, dynamic> Function(String peerId)? iceConfigFor;
+
+  /// The current leg was built relay-only (HOL-SEC-237): only relay
+  /// candidates may leave, in SDP or trickled.
+  bool _relayOnly = false;
+
+  String _outgoingSdp(String sdp) =>
+      _relayOnly ? scrubSdpForRelayOnly(sdp) : sdp;
 
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
@@ -220,7 +232,7 @@ class VoiceService {
 
       _log('[HOLLOW-VOICE] Offer created, SDP length=${mungedOffer.length}');
       _dumpSdp('OFFER-OUT', mungedOffer);
-      return mungedOffer;
+      return _outgoingSdp(mungedOffer);
     } catch (e) {
       // A throw mid-setup leaves a partially-built PC and capturers
       // stranded. Tear them down before propagating, or their thread-sets
@@ -293,7 +305,7 @@ class VoiceService {
 
       _log('[HOLLOW-VOICE] Answer created, SDP length=${mungedAnswer.length}');
       _dumpSdp('ANSWER-OUT', mungedAnswer);
-      return mungedAnswer;
+      return _outgoingSdp(mungedAnswer);
     } catch (e) {
       // setRemoteDescription on an unsupported-codec SDP is a classic throw
       // point; dispose the partial PC and capturers before propagating.
@@ -335,7 +347,7 @@ class VoiceService {
 
     _log('[HOLLOW-VOICE] Renegotiation offer created, SDP length=${offer.sdp?.length}');
     _dumpSdp('RENEG-OFFER-OUT', offer.sdp!);
-    return offer.sdp!;
+    return _outgoingSdp(offer.sdp!);
   }
 
   /// Handles a renegotiation offer on an existing voice PC; null with no PC.
@@ -366,7 +378,7 @@ class VoiceService {
       // build the renderer; it does nothing once a renderer exists.
       Future.delayed(const Duration(milliseconds: 150), _checkRemoteVideoTrack);
 
-      return answer.sdp!;
+      return _outgoingSdp(answer.sdp!);
     } catch (e) {
       // A failed renegotiation must NOT leave the PC stuck in
       // have-remote-offer: createOffer then errors out forever and this call
@@ -1654,9 +1666,11 @@ class VoiceService {
     _discardPendingCandidates('initPeerConnection', keepCallId: callId);
     _remoteDescriptionSet = false;
 
-    _logIceServerConfig();
+    final config = iceConfigFor?.call(peerId) ?? iceServers;
+    _relayOnly = isRelayOnlyConfig(config);
+    _logIceServerConfig(config);
 
-    final pc = await createPeerConnection(iceServers);
+    final pc = await createPeerConnection(config);
     _pc = pc;
 
     pc.onIceCandidate =
@@ -1684,15 +1698,16 @@ class VoiceService {
         (state) => _onConnectionStateChanged(pc, peerId, state);
   }
 
-  void _logIceServerConfig() {
-    final servers = (iceServers['iceServers'] as List?) ?? [];
+  void _logIceServerConfig(Map<String, dynamic> config) {
+    final servers = (config['iceServers'] as List?) ?? [];
     final hasTurn = servers.any((s) {
       final urls = s['urls'];
       if (urls is String) return urls.startsWith('turn');
       if (urls is List) return urls.any((u) => u.toString().startsWith('turn'));
       return false;
     });
-    _log('[HOLLOW-VOICE] Creating PC with ${servers.length} ICE server groups, TURN=$hasTurn');
+    _log('[HOLLOW-VOICE] Creating PC with ${servers.length} ICE server groups, '
+        'TURN=$hasTurn relayOnly=$_relayOnly');
   }
 
   /// Forwards a freshly gathered local candidate to the peer via call
@@ -1700,7 +1715,8 @@ class VoiceService {
   void _sendLocalIceCandidate(
       String peerId, String callId, RTCIceCandidate candidate) {
     if (candidate.candidate == null || candidate.candidate!.isEmpty) return;
-    final c = candidate.candidate!;
+    final c = candidateForLeg(candidate.candidate!, relayOnly: _relayOnly);
+    if (c == null) return;
     final type = c.contains('typ host')
         ? 'host'
         : c.contains('typ srflx')
@@ -1714,7 +1730,7 @@ class VoiceService {
     if (type != 'unknown') CallSetupTrace.markCurrent('cand-$type');
     final payload = jsonEncode({
       'call_id': callId,
-      'candidate': candidate.candidate,
+      'candidate': c,
       'sdpMid': candidate.sdpMid,
       'sdpMLineIndex': candidate.sdpMLineIndex,
     });
@@ -2483,7 +2499,5 @@ String? iceUfragOf(String sdp) =>
 Map<String, dynamic> _defaultIceServers({String domain = 'relay.anonlisten.com'}) => {
   'iceServers': [
     {'urls': 'stun:$domain:3478'},
-    {'urls': 'stun:stun.cloudflare.com:3478'},
-    {'urls': 'stun:stun.l.google.com:19302'},
   ],
 };

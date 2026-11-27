@@ -1316,7 +1316,7 @@ C and D live on `security/0.8.2-continuation`. Both: `project_contact_verificati
 - [X] **ICE/STUN infrastructure** (TURN deferred to Phase 5B)
   - [X] Add `flutter_webrtc` package — upgraded to v1.4.1 (libwebrtc m144, `getBufferedAmount()` works on Windows)
   - [ ] Deploy coturn (TURN server) on VPS — deferred to Phase 5B (voice/video)
-  - [X] STUN: use public Google STUN servers (`stun:stun.l.google.com:19302` + `stun1`)
+  - [X] STUN: the relay's own coturn only (`stun:<relay>:3478`); the public Google and Cloudflare STUN servers were dropped in HOL-SEC-237 (Nov 2026)
   - [ ] TURN: own coturn server with time-limited credentials — deferred to Phase 5B
   - [X] ICE configuration in Dart `WebRtcService` (STUN URLs hardcoded)
 

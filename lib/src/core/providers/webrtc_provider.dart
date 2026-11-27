@@ -37,7 +37,10 @@ class WebRtcNotifier extends Notifier<WebRtcState> {
         // Live device→master resolver for the glare tiebreaker (multi-device).
         // Read on each call so it reflects the latest device-link mirror.
         resolveIdentity: (id) => ref.read(deviceLinkProvider).identityOf(id),
-      );
+      )
+        // Per peer, offer and answer side: relay-only for non-friends.
+        ..iceConfigFor =
+            (peerId) => ref.read(iceConfigProvider.notifier).forPeer(peerId);
       _wireCallbacks();
     } else {
       // Keep ICE config up to date (TURN credentials refresh).

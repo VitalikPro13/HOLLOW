@@ -1804,3 +1804,16 @@ Traps:
   void.
 - **Production cleanup** after a leak (a server or identity left there) is the lead's call; never
   run `fleet_relay_restart -AllowProduction` against it as a fix.
+
+## Strangers are relayed by default (HOL-SEC-237, t7-ip, 2026-11-27)
+
+Since HOL-SEC-237 a leg between two people who are not friends is relay-only on both ends
+unless each turned on Settings > Security > "Direct connections with non-friends". Fresh
+fleet peers are strangers, so a room or meeting of fresh peers says **Relayed**, never
+Direct, and no stranger serves as a forwarder for another (friends do, with no toggle). A
+scenario that needs direct legs between strangers turns the toggle on for every peer first,
+outside a call, so no restart dialog appears (`t14_route_badge_vc`, `t14_route_badge_mobile` do);
+friends (`t14_route_badge_dm`) need nothing. `t7_nonfriend_relay_vc` is the proof: three
+strangers in a room all say Relayed, then a and b befriend, rejoin and say Partly relayed
+while c still says Relayed. It needs the test relay's TURN (`hollowtest.duckdns.org`); a
+relay without TURN leaves strangers with no leg at all.

@@ -11,6 +11,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../../rust/api/network.dart' as network_api;
+import 'ice_privacy.dart';
 import 'ice_route_probe.dart';
 import 'rtc_signal_pairing.dart';
 import 'rtc_stream_intake.dart';
@@ -68,8 +69,6 @@ const _kKeepaliveInterval = Duration(seconds: 30);
 Map<String, dynamic> _defaultIceServers({String domain = 'relay.anonlisten.com'}) => {
   'iceServers': [
     {'urls': 'stun:$domain:3478'},
-    {'urls': 'stun:stun.cloudflare.com:3478'},
-    {'urls': 'stun:stun.l.google.com:19302'},
   ],
 };
 
@@ -93,8 +92,17 @@ class WebRtcService {
   final String Function(String peerId) resolveIdentity;
 
   /// ICE configuration (STUN + TURN). Updated by IceConfigProvider.
-  /// GENERAL lane only — the Share lane never reads this.
+  /// GENERAL lane only — the Share lane never reads this. Used only when
+  /// [iceConfigFor] is unset.
   Map<String, dynamic> iceServers;
+
+  /// The general lane's config for one peer, offer and answer side
+  /// (`IceConfigNotifier.forPeer`): relay-only for anyone who is not a friend
+  /// or one of our devices (HOL-SEC-237).
+  Map<String, dynamic> Function(String peerId)? iceConfigFor;
+
+  Map<String, dynamic> _generalConfigFor(String peerId) =>
+      iceConfigFor?.call(peerId) ?? iceServers;
 
   /// Relay domain, for the STUN-only fallback config used when a Share offer
   /// arrives before we've been told this peer's Share config.
@@ -385,7 +393,7 @@ class WebRtcService {
           'dialing master');
       return;
     }
-    await _dial(peerId, _Lane.general, iceServers);
+    await _dial(peerId, _Lane.general, _generalConfigFor(peerId));
   }
 
   /// Initiates the dedicated STUN-only SHARE connection (offerer side).
@@ -439,6 +447,7 @@ class WebRtcService {
         peerId: peerId,
         isOfferer: true,
         lane: lane,
+        relayOnly: isRelayOnlyConfig(config),
       );
       conns[peerId] = conn;
       _connectingFor(lane).remove(peerId);
@@ -459,8 +468,11 @@ class WebRtcService {
               'for $peerId (should be unreachable — STUN-only config)');
           return;
         }
+        final leaving =
+            candidateForLeg(candidate.candidate!, relayOnly: conn.relayOnly);
+        if (leaving == null) return;
         final payload = jsonEncode({
-          'candidate': candidate.candidate,
+          'candidate': leaving,
           'sdpMid': candidate.sdpMid,
           'sdpMLineIndex': candidate.sdpMLineIndex,
         });
@@ -486,7 +498,7 @@ class WebRtcService {
       await network_api.webrtcSendSignal(
         peerId: peerId,
         signalType: _sigOffer(lane),
-        payload: _stripRelayCandidates(offer.sdp!, lane),
+        payload: _outgoingSdp(offer.sdp!, conn),
         connId: connId,
       );
 
@@ -519,6 +531,13 @@ class WebRtcService {
   /// True for an ICE candidate line that routes through a TURN server.
   static bool _isRelayCandidate(String candidate) =>
       candidate.contains(' typ relay');
+
+  /// Our SDP as it may leave on [conn]: Share drops relay lines, a relay-only
+  /// leg drops everything else.
+  static String _outgoingSdp(String sdp, _PeerConn conn) {
+    final shareSafe = _stripRelayCandidates(sdp, conn.lane);
+    return conn.relayOnly ? scrubSdpForRelayOnly(shareSafe) : shareSafe;
+  }
 
   /// Strips any `typ relay` candidate line from an SDP on the Share lane.
   ///
@@ -886,7 +905,7 @@ class WebRtcService {
         await network_api.webrtcSendSignal(
           peerId: peerId,
           signalType: _sigAnswer(lane),
-          payload: _stripRelayCandidates(answer.sdp!, lane),
+          payload: _outgoingSdp(answer.sdp!, existing),
           connId: connId,
         );
         _log('[HOLLOW-WEBRTC-DART] Sent renegotiation answer to $peerId');
@@ -948,7 +967,7 @@ class WebRtcService {
     // Share SEEDER mostly answers rather than dials, and the general config
     // would gather TURN and push every uploaded byte through the relay.
     final answerConfig =
-        lane == _Lane.share ? _shareConfigFor(peerId) : iceServers;
+        lane == _Lane.share ? _shareConfigFor(peerId) : _generalConfigFor(peerId);
 
     final pc = await _newPeerConnection(answerConfig);
     final conn = _PeerConn(
@@ -957,6 +976,7 @@ class WebRtcService {
       peerId: peerId,
       isOfferer: false,
       lane: lane,
+      relayOnly: isRelayOnlyConfig(answerConfig),
     );
     conns[peerId] = conn;
 
@@ -977,8 +997,11 @@ class WebRtcService {
             'for $peerId (should be unreachable — STUN-only config)');
         return;
       }
+      final leaving =
+          candidateForLeg(candidate.candidate!, relayOnly: conn.relayOnly);
+      if (leaving == null) return;
       final icePayload = jsonEncode({
-        'candidate': candidate.candidate,
+        'candidate': leaving,
         'sdpMid': candidate.sdpMid,
         'sdpMLineIndex': candidate.sdpMLineIndex,
       });
@@ -1002,7 +1025,7 @@ class WebRtcService {
     await network_api.webrtcSendSignal(
       peerId: peerId,
       signalType: _sigAnswer(lane),
-      payload: _stripRelayCandidates(answer.sdp!, lane),
+      payload: _outgoingSdp(answer.sdp!, conn),
       connId: connId,
     );
     _log('[HOLLOW-WEBRTC-DART] Sent answer to $peerId '
@@ -1639,12 +1662,16 @@ class _PeerConn implements RtcSignalEndpoint {
   bool everConnected = false;
   SetupFailureGrace? setupFailure;
 
+  /// Built relay-only (HOL-SEC-237): nothing but relay candidates may leave.
+  final bool relayOnly;
+
   _PeerConn({
     required this.pc,
     required this.connId,
     required this.peerId,
     required this.isOfferer,
     this.lane = _Lane.general,
+    this.relayOnly = false,
   });
 }
 

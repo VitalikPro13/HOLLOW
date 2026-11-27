@@ -444,20 +444,34 @@ A `Timer`-based cleanup mechanism runs every 5 seconds (scheduled by `_scheduleC
 
 ### Initial State (STUN-only fallback)
 
-On `build()`, state is composed from the (empty) credential cache and the privacy toggle, which with the toggle off yields a STUN-only config (covers ~85-90% of peers):
+On `build()`, state is composed from the (empty) credential cache and the privacy toggle, which with the toggle off yields a STUN-only config. The ONLY STUN server is the relay's own coturn (HOL-SEC-237 dropped Google and Cloudflare: a third-party STUN server learns the address of every device that opens a direct leg); a relay without TURN runs no coturn, so its clients have no STUN at all:
 ```
 {
   'iceServers': [
     {'urls': 'stun:relay.anonlisten.com:3478'},
-    {'urls': 'stun:stun.cloudflare.com:3478'},
-    {'urls': 'stun:stun.l.google.com:19302'},
   ]
 }
 ```
 
+`state` is the config for a TRUSTED peer (a friend or one of our devices). No lane builds a connection from it: every lane builds from `forPeer(peerId)` (next section), and `state` only feeds the service fallbacks and the VC listener that notices a credential refresh.
+
+### Per-peer policy: relay-only for non-friends (HOL-SEC-237, Nov 2026, embargoed)
+
+`IceConfigNotifier.forPeer(peerId)` composes the config for ONE leg from `relayOnlyWith(peerId)` = Dart's Always relay OR Rust's verdict (`peerLegRelayOnlyProvider` -> sync FFI `peer_leg_relay_only` -> `node/ice_privacy.rs::relay_only_in`; an FFI error = relay-only). Dart NEVER decides on its own (the reviewer's MEDIUM: a blocked friend at boot, a sibling's fresh block or a bare master id made Dart and Rust disagree, and a PC built `all` leaks through its checks whatever the Rust signal scrub drops). Rust: relay-only when Always relay is on, or the peer is blocked, or the peer is neither a friend nor one of our devices (a bare master id and a revoked device never are) and "Direct connections with non-friends" (key `direct_with_non_friends`, default OFF) is off. Trust is judged on the MASTER (`resolver::resolve`), so a friend's other device is a friend, and a device nobody places yet is a stranger (fails toward the relay).
+
+- **Every lane, offer AND answer side:** `WebRtcService.iceConfigFor` (data channels: `_dial` and `_answerOffer`), `VoiceService.iceConfigFor` (DM call, read in `_initPeerConnection`), `VoiceChannelService.iceConfigFor` (each VC/meeting leg in `_createPeerConnection`, so a mixed room picks per leg), and the DM/VC screen-share legs pass `forPeer(peer)` to `ScreenShareService`. A stranger's offer is answered relay-only, so it cannot pull our candidates.
+- **What leaves a relay-only leg:** `ice_privacy.candidateForLeg` drops every non-relay trickled candidate and zeroes a relay candidate's `raddr`/`rport`; `scrubSdpForRelayOnly` drops non-relay `a=candidate` lines and zeroes `c=`/`a=rtcp:` addresses in every SDP we send (offer, answer, renegotiation). The leg remembers it was built relay-only (`_PeerConn.relayOnly`, `_relayOnlyLegs`, `VoiceService._relayOnly`, `isRelayOnlyConfig(iceServers)`), and ICE repair never runs on such a leg.
+- **Incoming candidates are NOT filtered:** using a remote host candidate from our TURN allocation never reveals our address, and coturn's peer lock refuses it anyway (`rules_media_calls`, SetupFailureGrace).
+- **Rust signal scrub (a belt, not the gate):** `node/ice_privacy.rs::outgoing` strips the same lines from every outgoing general data-channel, DM call and VC signal (`handle_webrtc_send_signal`, `handle_call_send_signal`, `handle_voice_channel_send_signal`) with the same `relay_only_in`, reading the node's own store per signal (fails closed). Share (`share_*`) is not covered.
+- **Peer forwarders, each leg judged by both ends** (`voice_channel_provider.dart`): friends forward for each other with NO toggle. The watch carries `relay_with` (room members our verdict relays, capped 64; a hint: stale = permissive) and `fwd_capable` only toward a sharer we may connect directly; `relay_private` = Always relay only. The sharer's `_peerForwarderAllowed(f, viewer:)` = its own verdict on f AND neither `relay_with` names the other (both picks, the spread, the rebalance and its migration, `_assignViewerToForwarder`). The viewer refuses a `screen_assign` naming a peer forwarder it relays (the relay's own forwarder is always fine); the forwarder's NODE refuses a `FwdStreamRegister`/`FwdAttach` from a peer it relays (`fwd_serve_refusal`, `FwdError{not_authorized, relay_only}` -> the sharer reverts that branch / the viewer walks the ladder).
+- **Fan-out:** past `maxDirectShareCopies` a direct viewer goes to a promotable friend's branch, else the relay's forwarder, whose branch is STARTED if none serves yet (so the sharer uploads at most 2 copies). No relay forwarder + strangers = one TURN copy per relayed viewer (unavoidable, documented).
+- **Legs to the relay's forwarder** strip non-public candidates (`ice_privacy.sdpForForwarder`; Rust `fwd_envelope_for` for any forwarder that names no person, `strip_fwd_envelope` on a feed): str0m learns the client as peer-reflexive, proven by `forwarder::leg::tests::a_forwarder_leg_forms_without_any_lan_candidate_of_the_client`. Peer-forwarder legs keep LAN hosts (friends on one LAN).
+- **A toggle reaches the next leg at once** (read when the leg is built); open legs keep theirs, so a toggle flipped DURING a call offers a restart (no dialog otherwise). A block or an unfriend likewise reaches the next leg (Rust's blocklist is updated before Dart hears of a sibling's block).
+- Tests: `test/nonfriend_relay_only_test.dart`, `test/vc_forwarder_share_audio_test.dart` ("fan-out under the per-peer policy", stranger never promoted, stranger refused as forwarder, the watch's `relay_with`/`fwd_capable`), Rust `node::ice_privacy::tests`, harness `t7ip_*`.
+
 ### "Always relay calls" — the force-TURN chokepoint (2026-07-27)
 
-`IceConfigNotifier` is the single place the `alwaysRelayCallsProvider` privacy setting is applied, so no consumer can forget it. With the toggle ON, `_compose()` returns TURN entries only plus `'iceTransportPolicy': 'relay'`; the STUN entries are dropped because under that policy they cannot produce a usable candidate. The result: only relay candidates are gathered, so a co-participant never sees this device's address.
+`IceConfigNotifier` is the single place the `alwaysRelayCallsProvider` privacy setting is applied, so no consumer can forget it (since HOL-SEC-237 through `forPeer`, which treats Always relay as "every leg relay-only"). For a relay-only leg, `_compose(relayOnly: true)` returns TURN entries only plus `'iceTransportPolicy': 'relay'`; the STUN entries are dropped because under that policy they cannot produce a usable candidate. The result: only relay candidates are gathered, so a co-participant never sees this device's address.
 
 - **The credentials are cached in private fields** (`_turnUsername`, `_turnPassword`, `_turnUris`) so a toggle flip can recompose the map without waiting for the next 50-minute refresh.
 - **`build()` uses `ref.listen(alwaysRelayCallsProvider)`, never `ref.watch`.** Watching re-runs `build()`, which resets those fields and silently drops every later connection to STUN-only. This is the non-obvious trap in the file.
@@ -478,13 +492,7 @@ The provider no longer fetches anything itself. TURN credentials arrive over the
 
 ### Consumption by WebRTC Services
 
-The `iceConfigProvider` state is `ref.watch()`ed or `ref.read()` by WebRTC services when creating `RTCPeerConnection` instances for:
-- Voice calls (1:1 DM calls)
-- Voice channels (multi-peer)
-- File transfer data channels
-- Screen share connections
-
-These services pass the map directly as the RTCConfiguration to `createPeerConnection()`.
+Every `RTCPeerConnection` outside Share and the forwarder legs is built from `ref.read(iceConfigProvider.notifier).forPeer(peerId)`, handed to the services as their `iceConfigFor` callback (DM calls, voice channels and meetings, data channels) or passed per leg (screen shares). Never build a leg from the global `state`: it is the trusted-peer config, and `test/nonfriend_relay_only_test.dart` (wiring group) counts the global reads.
 
 ### Share-Specific ICE Configs
 

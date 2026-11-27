@@ -1605,6 +1605,18 @@ pub fn set_channels_on_screen(
     Ok(())
 }
 
+/// Whether a WebRTC leg with `peer_id` (a device or a master) must be relay-only on
+/// our side (HOL-SEC-237): the ONE verdict, the same the node scrubs our signals by.
+/// Dart reads it whenever it builds a peer connection, so a block, an unfriend or a
+/// toggle reaches the next leg. `local_master` = our own identity. Fails closed: no
+/// open store means relay-only.
+#[frb(sync)]
+pub fn peer_leg_relay_only(local_master: String, peer_id: String) -> bool {
+    let Ok(guard) = super::storage::get_store().lock() else { return true };
+    let Some(store) = guard.as_ref() else { return true };
+    crate::node::ice_privacy::relay_only_in(store, &local_master, &peer_id)
+}
+
 /// Start the node with the persistent identity from disk. Returns the local peer ID.
 #[frb]
 pub fn start_node() -> Result<String, String> {
@@ -4711,5 +4723,25 @@ mod http_runtime_tests {
         assert_eq!(built_once(&CELL, &START, || Ok(7)).ok(), Some(&7));
         assert_eq!(built_once(&CELL, &START, || Ok(8)).ok(), Some(&7), "built once");
         assert!(get_http_runtime().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests_t7ip_leg_verdict {
+    // HOL-SEC-237: the FFI Dart builds every peer connection from.
+    #[test]
+    fn the_leg_verdict_fails_closed_and_reads_the_open_store() {
+        let _lock = super::super::storage::store_test_lock();
+        let friend = "12D3KooWFfiFriendAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let me = "12D3KooWFfiMeAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(super::peer_leg_relay_only(me.into(), friend.into()), "no open store means relay-only");
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("ffi.db").to_string_lossy().to_string();
+        let store = crate::storage::MessageStore::open(&db, "pw").unwrap();
+        store.save_friend(friend, "accepted", "", 0).unwrap();
+        super::super::storage::set_test_store(store);
+        assert!(!super::peer_leg_relay_only(me.into(), friend.into()), "a friend is direct");
+        assert!(super::peer_leg_relay_only(me.into(), "12D3KooWFfiStrangerAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()));
+        super::super::storage::get_store().lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }

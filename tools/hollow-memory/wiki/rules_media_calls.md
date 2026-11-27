@@ -33,6 +33,19 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   track races the capture thread and aborts libwebrtc on Windows); a voice channel stays a
   full mesh to 16 (`VOICE_GOSSIP_THRESHOLD_UP/DOWN` = 17, `maxVoicePcs` 15). Never lower the
   threshold while forwarding is off: members above it hear only their neighbours.
+- Who may get a direct leg is decided PER PEER (HOL-SEC-237) by ONE Rust function
+  (`ice_privacy::relay_only_in`, FFI `peer_leg_relay_only`): a new lane, or a new
+  `createPeerConnection` in an old one, builds from `IceConfigNotifier.forPeer(peer)`
+  (offer AND answer side); that transport policy IS the gate (a PC built `all` leaks
+  through its checks), never re-decide in Dart. SDPs go through `sdpForLeg` and
+  candidates through `candidateForLeg`; never build from `ref.read(iceConfigProvider)`
+  (the trusted-peer config). A peer forwarder leg hands its far end our address (no ICE
+  servers): both ends judge it (`relay_with` hint, `_peerForwarderAllowed(f, viewer:)`,
+  the `screen_assign` gate, the node's `fwd_serve_refusal`); friends forward without the
+  toggle. Legs to the RELAY's forwarder strip non-public candidates (`sdpForForwarder`,
+  Rust `fwd_envelope_for`); peer-forwarder legs keep LAN hosts (friends on one LAN).
+  Rust scrubs our signals again (`node/ice_privacy.rs::outgoing`). The ONLY STUN server
+  is the relay's own. `test/nonfriend_relay_only_test.dart`, wiki `providers_social_identity`.
 - The call route badge (Direct, Relayed, Forwarded, Partly relayed) reads the transport's
   SELECTED pair (`ice_route_probe`) from the link watchdog's existing stats sample; never add
   a separate getStats poll for it, and never show it in the desktop VC dock (4099fdd4).

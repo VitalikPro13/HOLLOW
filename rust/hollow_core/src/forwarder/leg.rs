@@ -708,4 +708,61 @@ mod tests {
         let egress = vec![(Pt::from(120), vp9(2))];
         assert_eq!(map_pt(&ingest, &egress, Pt::from(98)), Some(Pt::from(120)));
     }
+    /// HOL-SEC-237: a client strips every non-public candidate from the SDP it sends
+    /// the relay's forwarder. The leg must still form: the forwarder learns the
+    /// client's NAT address from the client's own checks (peer reflexive), as it does
+    /// for every client behind a NAT.
+    #[test]
+    fn a_forwarder_leg_forms_without_any_lan_candidate_of_the_client() {
+        use str0m::net::{Protocol, Receive};
+        let lan: SocketAddr = "192.168.1.20:50000".parse().unwrap();
+        let nat: SocketAddr = "203.0.113.7:61000".parse().unwrap();
+        let fwd: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+        let t0 = Instant::now();
+        let mut client = Rtc::builder().build(t0);
+        client.add_local_candidate(Candidate::host(lan, "udp").unwrap());
+        let mut box_rtc = Rtc::builder().set_rtp_mode(true).build(t0);
+        box_rtc.add_local_candidate(Candidate::host(fwd, "udp").unwrap());
+
+        let mut api = client.sdp_api();
+        api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let (offer, pending) = api.apply().unwrap();
+        let sent = crate::node::ice_privacy::strip_private_hosts(&offer.to_sdp_string());
+        assert!(!sent.contains("192.168.1.20"), "{sent}");
+        let answer = box_rtc.sdp_api().accept_offer(SdpOffer::from_sdp_string(&sent).unwrap()).unwrap();
+        client.sdp_api().accept_answer(pending, answer).unwrap();
+
+        // Only the NAT's address reaches the box; it answers there and the NAT maps back.
+        let mut now = t0;
+        let mut connected = (false, false);
+        for _ in 0..4000 {
+            let mut wire: Vec<(bool, Vec<u8>)> = Vec::new();
+            for (is_client, rtc) in [(true, &mut client), (false, &mut box_rtc)] {
+                loop {
+                    match rtc.poll_output().unwrap() {
+                        Output::Timeout(_) => break,
+                        Output::Transmit(t) => wire.push((is_client, t.contents.to_vec())),
+                        Output::Event(Event::Connected) => {
+                            if is_client { connected.0 = true } else { connected.1 = true }
+                        }
+                        Output::Event(_) => {}
+                    }
+                }
+            }
+            if connected == (true, true) {
+                return;
+            }
+            for (from_client, bytes) in wire {
+                let (rtc, source, destination) =
+                    if from_client { (&mut box_rtc, nat, fwd) } else { (&mut client, fwd, lan) };
+                let input = Receive::new(Protocol::Udp, source, destination, &bytes).unwrap();
+                rtc.handle_input(Input::Receive(now, input)).unwrap();
+            }
+            now += Duration::from_millis(5);
+            client.handle_input(Input::Timeout(now)).unwrap();
+            box_rtc.handle_input(Input::Timeout(now)).unwrap();
+        }
+        panic!("the leg never formed: client {}, forwarder {}", connected.0, connected.1);
+    }
+
 }
