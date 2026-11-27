@@ -65953,7 +65953,7 @@ async fn t14_reset_a_parked_old_link_ask_is_refused_and_the_new_link_joins() {
     let old = invite_key(&server_id).expect("the harness made an invite");
     let first = relay_tip(&relay, &server_id);
 
-    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: server_id.clone() }).await.unwrap();
+    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: server_id.clone(), reply: None }).await.unwrap();
     assert!(
         wait_until(15, async || live_join_key(&o, &server_id).await.is_some_and(|k| k != old)).await,
         "the owner holds a new key",
@@ -66012,7 +66012,7 @@ async fn t14_reset_a_member_back_from_away_refuses_an_old_link_ask() {
     let old = invite_key(&server_id).expect("the harness made an invite");
 
     go_offline(&relay, &m, &server_id).await;
-    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: server_id.clone() }).await.unwrap();
+    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: server_id.clone(), reply: None }).await.unwrap();
     assert!(
         wait_until(15, async || live_join_key(&o, &server_id).await.is_some_and(|k| k != old)).await,
         "the owner holds a new key",
@@ -66087,7 +66087,7 @@ async fn t14_reset_only_the_owner_resets_and_an_old_link_admission_counts_for_no
     barrier(&mut o).await;
     assert_eq!(live_join_key(&o, &server_id).await.as_deref(), Some(old.as_str()), "an admin's reset counts for nothing");
 
-    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: server_id.clone() }).await.unwrap();
+    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: server_id.clone(), reply: None }).await.unwrap();
     assert!(
         wait_until(15, async || live_join_key(&m, &server_id).await.is_some_and(|k| k != old)).await,
         "the owner's reset reaches M",
@@ -66151,7 +66151,7 @@ async fn t14_reset_a_member_back_alone_admits_no_old_link_ask() {
     );
     let first = relay_tip(&relay, &server_id);
     go_offline(&relay, &m, &server_id).await;
-    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: server_id.clone() }).await.unwrap();
+    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: server_id.clone(), reply: None }).await.unwrap();
     assert!(
         wait_until(20, async || {
             let tip = relay_tip(&relay, &server_id).n;
@@ -66203,7 +66203,7 @@ async fn t14_reset_a_member_resumed_in_the_doors_grace_judges_no_ask() {
     relay.set_ring_cap(&m.device_id, 1);
     relay.suspend(&m.device_id);
     assert!(wait_until(10, async || !o.sees_peer(&m.device_id).await).await, "O sees M leave");
-    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: server_id.clone() }).await.unwrap();
+    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: server_id.clone(), reply: None }).await.unwrap();
     assert!(
         wait_until(20, async || {
             let tip = relay_tip(&relay, &server_id).n;
@@ -66278,7 +66278,7 @@ async fn t14_reset_a_box_a_retired_key_opens_is_refused_as_reset_whatever_it_ask
     );
     go_offline(&relay, &m, &server_id).await;
     let first = relay_tip(&relay, &server_id);
-    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: server_id.clone() }).await.unwrap();
+    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: server_id.clone(), reply: None }).await.unwrap();
     assert!(
         wait_until(20, async || {
             let tip = relay_tip(&relay, &server_id).n;
@@ -74609,7 +74609,7 @@ async fn pr_f5_the_cut_off_device_never_moves_the_key_or_the_lock_back() {
     let after = w3c1_device_op(&sid, &master, &tag_kp(d1_tag), fresh(0x72), 60_000);
     carry_as(&k, &j, crdt_broadcast(&sid, &after)).await;
     relay.set_online(&d1.device_id, true);
-    d1.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: sid.clone() }).await.unwrap();
+    d1.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: sid.clone(), reply: None }).await.unwrap();
     // ABSENCE: a key or lock that counted would land with the frames above.
     assert!(
         !wait_until(10, async || {
@@ -76006,7 +76006,7 @@ async fn an_invite_reset_after_a_kick_never_reaches_the_kicked_member() {
     let mark = super::sync_handler::secret_sends_mark();
     let old = live_join_key(&o, &sid).await;
     o.cmd_tx.send(NodeCommand::KickMember { server_id: sid.clone(), peer_id: k_master.clone() }).await.unwrap();
-    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: sid.clone() }).await.unwrap();
+    o.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: sid.clone(), reply: None }).await.unwrap();
     assert!(wait_until(15, async || live_join_key(&o, &sid).await.is_some_and(|key| Some(&key) != old.as_ref())).await, "the reset never folded");
     assert!(o.live_server_state(&sid).await.is_some_and(|s| !s.is_member(&k_master)), "precondition: the kick folded");
     let key = live_join_key(&o, &sid).await.unwrap();
@@ -76187,7 +76187,7 @@ async fn a_key_in_force_at_the_trigger_admits_nobody_during_the_hold() {
     let (r_tag, f_tag, n_tag) = (254u8, 255u8, 253u8);
     let w = f5sl_world([247, 248, 249, r_tag, 251, 252], false).await;
     let (j, sid, master) = (&w.j, &w.sid, &w.master);
-    w.d2.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: sid.clone() }).await.unwrap();
+    w.d2.cmd_tx.send(NodeCommand::ResetInviteLink { server_id: sid.clone(), reply: None }).await.unwrap();
     let d2_key = async || {
         let s = w.d2.live_server_state(sid).await?;
         let reg = s.join_secret.as_ref()?;
@@ -76220,6 +76220,10 @@ async fn a_key_in_force_at_the_trigger_admits_nobody_during_the_hold() {
     let held = async || j.live_server_state(sid).await.is_some_and(|s| s.in_recovery() && s.join_key_waits() && !s.join_key_dropped(&s.authority));
     assert!(wait_until(60, held).await, "precondition: J holds the server in the owner's recovery under D2's key");
     assert!(f.live_server_state(sid).await.is_some_and(|s| s.join_public_text().as_deref() == Some(key.as_str())), "precondition: F holds D2's key");
+    // The owner's notice (`invite_links_paused`): F, the owner's device, sees the pause;
+    // J, a member whose replica pauses the key too, sees nothing.
+    assert!(wait_until(20, async || sec235_invite_paused(&f, sid).await).await, "the owner's device never shows its invite links paused");
+    assert!(!sec235_invite_paused(j, sid).await, "a member is shown the owner's paused invite links");
     let n = spawn_node_with_friends(&w.relay, n_tag, n_tag, &[&j.master_id]).await;
     n.cmd_tx
         .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: Some(key.clone()) })
@@ -76256,6 +76260,7 @@ async fn a_key_in_force_at_the_trigger_admits_nobody_during_the_hold() {
         node.live_server_state(sid).await.is_some_and(|s| !s.in_recovery() && s.join_public_text().is_some_and(|k| k != key))
     };
     assert!(wait_until(60, async || rekeyed(j).await && rekeyed(&f).await).await, "the settling never replaced the key at J and F");
+    assert!(!sec235_invite_paused(&f, sid).await, "the notice outlives the settling's fresh key");
     w.relay.set_online(&j.device_id, false);
     w.relay.set_online(&j.device_id, true);
     assert!(
@@ -76265,4 +76270,11 @@ async fn a_key_in_force_at_the_trigger_admits_nobody_during_the_hold() {
     );
     assert!(!admitted(j).await && !admitted(&f).await, "the old key admitted the newcomer after the settling");
     drop((w, f, n));
+}
+
+/// The owner's paused-invite notice as `api::crdt::invite_links_paused` reads it.
+async fn sec235_invite_paused(node: &TestNode, sid: &str) -> bool {
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    node.cmd_tx.send(NodeCommand::InviteLinksPaused { server_id: sid.to_string(), reply }).await.unwrap();
+    rx.await.unwrap_or(false)
 }

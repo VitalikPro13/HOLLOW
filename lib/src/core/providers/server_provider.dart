@@ -260,6 +260,39 @@ final serverCapacityProvider = Provider.autoDispose
   }
 });
 
+/// Whether the owner's invite links are paused (HOL-SEC-235): the key in force
+/// lets nobody in until a reset (it predates the owner's newest cut-off, or a
+/// cut-off device set it). Rust decides, owners only. `null` = not known yet; a
+/// read that cannot answer keeps the last answer, so "unknown" never reads as
+/// "lifted". Refreshed on `ServerUpdated`.
+final inviteLinksPausedProvider = AsyncNotifierProvider.autoDispose
+    .family<InviteLinksPausedNotifier, bool?, String>(
+        InviteLinksPausedNotifier.new);
+
+class InviteLinksPausedNotifier
+    extends AutoDisposeFamilyAsyncNotifier<bool?, String> {
+  @override
+  Future<bool?> build(String serverId) async {
+    final known = state.valueOrNull;
+    try {
+      return await crdt_api.inviteLinksPaused(serverId: serverId) ?? known;
+    } catch (_) {
+      return known;
+    }
+  }
+}
+
+/// The server's invite key as stored, so a shown link follows every reset
+/// (another device's too). Refreshed on `ServerUpdated`.
+final serverInviteKeyProvider =
+    Provider.autoDispose.family<String?, String>((ref, serverId) {
+  try {
+    return crdt_api.serverInviteKey(serverId: serverId);
+  } catch (_) {
+    return null;
+  }
+});
+
 /// Whether [capacity] says the server takes nobody new.
 bool serverIsFull(crdt_api.ServerCapacityFfi? capacity) =>
     capacity != null && capacity.members >= capacity.limit;

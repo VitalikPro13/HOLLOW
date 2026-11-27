@@ -2,11 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
-import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
-import 'package:hollow/src/ui/chat/hollow_link_utils.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
 import 'package:hollow/src/ui/components/hollow_list_row.dart';
 import 'package:hollow/src/ui/components/hollow_sheet.dart';
@@ -24,10 +22,7 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 /// Opens the invite dialog for [serverId] with a link on this install's relay.
 void showMobileServerInvite(
         BuildContext context, WidgetRef ref, String serverId) =>
-    showInviteDialog(
-        context,
-        serverInviteLinkFor(serverId, relay: ref.read(relayDomainProvider)),
-        serverId);
+    showInviteDialog(context, serverId);
 
 /// The desktop strip menu's rows, minus folders, which a phone has none of.
 /// An owner deletes and everyone else leaves: an owner cannot leave.

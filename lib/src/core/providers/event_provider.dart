@@ -443,6 +443,8 @@ class EventStreamNotifier extends Notifier<bool> {
     ref.invalidate(myMuteStatusProvider(serverId));
     ref.invalidate(serverRecoveryProvider(serverId));
     ref.invalidate(refoldReviewsProvider(serverId));
+    ref.invalidate(inviteLinksPausedProvider(serverId));
+    ref.invalidate(serverInviteKeyProvider(serverId));
     ref.invalidate(restoreChoicesProvider);
     // Server events reach us once the CRDT actor has committed (the Rust event
     // forwarder waits up to 2 s), so a read here is current; the ramp covers a

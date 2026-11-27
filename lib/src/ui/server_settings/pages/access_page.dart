@@ -20,6 +20,8 @@ import 'package:hollow/src/ui/components/hollow_text_field.dart';
 import 'package:hollow/src/ui/components/hollow_text_link.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_toggle.dart';
+import 'package:hollow/src/ui/dialogs/invite_dialog.dart'
+    show PausedInviteReset, kInvitePausedReason, kInvitePausedStartsSoon;
 import 'package:hollow/src/ui/server_settings/server_settings_widgets.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:hollow/src/ui/settings/settings_shared.dart';
@@ -52,7 +54,8 @@ class AccessPage extends ConsumerStatefulWidget {
   ConsumerState<AccessPage> createState() => _AccessPageState();
 }
 
-class _AccessPageState extends ConsumerState<AccessPage> {
+class _AccessPageState extends ConsumerState<AccessPage>
+    with PausedInviteReset {
   final Map<String, String> _values = {};
   bool _loaded = false;
 
@@ -79,6 +82,17 @@ class _AccessPageState extends ConsumerState<AccessPage> {
     super.initState();
     _load();
   }
+
+  @override
+  String get pausedServerId => _sid;
+
+  @override
+  void onPausedResetLifted() => HollowToast.show(context, 'Invite link reset',
+      type: HollowToastType.success);
+
+  @override
+  void onPausedResetFailed(String message) =>
+      HollowToast.show(context, message, type: HollowToastType.error);
 
   Future<void> _load() async {
     try {
@@ -169,6 +183,7 @@ class _AccessPageState extends ConsumerState<AccessPage> {
 
   /// Owner only: a new join key, so every invite link out there stops working.
   Future<void> _confirmResetInviteLink() async {
+    var held = false;
     final done = await showHollowConfirm(
       context: context,
       title: 'Reset the invite link?',
@@ -178,11 +193,14 @@ class _AccessPageState extends ConsumerState<AccessPage> {
           'gives you the new link.',
       confirmLabel: 'Reset link',
       destructive: true,
-      onConfirm: () async => crdt_api.resetServerInviteLink(serverId: _sid),
+      onConfirm: () async => held =
+          (await crdt_api.resetServerInviteLink(serverId: _sid)).startsAtMs !=
+              null,
     );
     if (done && mounted) {
-      HollowToast.show(context, 'Invite link reset',
-          type: HollowToastType.success);
+      // A reset held for this device's clock has no new link yet.
+      HollowToast.show(context, held ? kInvitePausedStartsSoon : 'Invite link reset',
+          type: held ? HollowToastType.info : HollowToastType.success);
     }
   }
 
@@ -194,6 +212,9 @@ class _AccessPageState extends ConsumerState<AccessPage> {
     final isOwner = ref.watch(myRoleProvider(_sid)).valueOrNull == 'owner';
     final oldRelay =
         isOwner && relayPredatesDeviceLock(ref.watch(relayStatusProvider));
+    listenForPausedLift();
+    final paused = isOwner &&
+        (ref.watch(inviteLinksPausedProvider(_sid)).valueOrNull ?? false);
     final twitchOn = _flag('twitch_verification_enabled');
     final catchup = _catchupDays;
     final channelName = _values['twitch_channel_name'] ?? '';
@@ -263,7 +284,19 @@ class _AccessPageState extends ConsumerState<AccessPage> {
                 ),
               ),
             ),
-            if (isOwner)
+            // Paused links stop nothing that works, so the reset needs no confirm.
+            if (paused)
+              SettingsRow(
+                title: 'Invite links are paused',
+                subtitle: pausedResetNote ?? kInvitePausedReason,
+                trailing: HollowButton.outline(
+                  compact: true,
+                  loading: pausedResetWaiting,
+                  onPressed: resetPausedLinks,
+                  child: const Text('Reset link'),
+                ),
+              )
+            else if (isOwner)
               SettingsRow(
                 title: 'Reset invite link',
                 subtitle: 'Every invite link shared so far stops working. '

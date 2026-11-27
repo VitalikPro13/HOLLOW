@@ -1800,8 +1800,31 @@ pub(crate) async fn handle_rename_server(
 
 // ── 4b. ResetInviteLink ───────────────────────────────────────────────
 
+/// What our invite reset did (HOL-SEC-235).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InviteReset {
+    /// The new key stands and admits.
+    Done,
+    /// Held until our clock passes the owner's cut (ms): a key set before then would wait.
+    Pending(u64),
+}
+
+/// Resets held for our clock, by server id: in RAM only, so a restart drops them.
+pub(crate) type PendingInviteResets = HashMap<String, u64>;
+
+/// Longest a reset is held for our clock: a recovery is dated at most 10 min ahead of the
+/// device that took it, so a wait past this means our own clock is wrong.
+const INVITE_RESET_HOLD_MAX_MS: u64 = crate::identity::roster::MAX_FUTURE_SKEW_MS as u64 + 60_000;
+
+pub(crate) const INVITE_RESET_OWNER_ONLY: &str = "Only the owner can reset the invite link";
+const INVITE_RESET_FAILED: &str = "Couldn't reset the invite link. Try again.";
+const INVITE_RESET_STILL_PAUSED: &str = "Your invite links are still paused. Try resetting the link again in a few minutes.";
+const INVITE_RESET_CLOCK: &str = "This device's clock is too far behind to reset the invite link. Check its date and time.";
+
 /// The owner's invite reset: a new join key, so every invite link made before it stops
-/// working; the fold makes the lock due to move at once, as a kick does.
+/// working; the fold makes the lock due to move at once, as a kick does. A key is never
+/// set where it would still wait (`ServerState::invite_reset_due_ms`): such a reset is
+/// held in `pending` and set by [`reset_due_invite_links`] once our clock passes the cut.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_reset_invite_link(
     server_states: &mut ServerStates,
@@ -1814,20 +1837,72 @@ pub(crate) async fn handle_reset_invite_link(
     server_id: String,
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
-) -> bool {
-    let Some(secret) = super::sealed_box::new_secret() else { return false };
+    pending: &mut PendingInviteResets,
+    wall: u64,
+) -> Result<InviteReset, &'static str> {
+    pending.remove(&server_id);
+    let Some(state) = server_states.get(&server_id) else { return Err(INVITE_RESET_FAILED) };
+    if !gate_allows(state, local_peer_str, &OpGate::Owner) {
+        return Err(INVITE_RESET_OWNER_ONLY);
+    }
+    if let Some(due) = state.invite_reset_due_ms(wall) {
+        if due > wall.saturating_add(INVITE_RESET_HOLD_MAX_MS) {
+            return Err(INVITE_RESET_CLOCK);
+        }
+        hollow_log!("[HOLLOW-CRDT] Invite reset in {server_id} held until our clock passes the owner's cut");
+        pending.insert(server_id, due);
+        return Ok(InviteReset::Pending(due));
+    }
+    let Some(secret) = super::sealed_box::new_secret() else { return Err(INVITE_RESET_FAILED) };
     let secret = crate::crdt::operations::JoinSecret(hex::encode(secret.as_slice()));
-    author_broadcast_op(
+    let refused = author_broadcast_op(
         server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
         &server_id,
         OpGate::Owner,
-        Some("Only the owner can reset the invite link"),
+        None,
         CrdtPayload::JoinKeySet { secret },
         "Resetting the invite link",
         NetworkEvent::ServerUpdated { server_id: server_id.clone() },
         OpBroadcast::MlsFirst { mls, crypto_store },
         crdt_store,
-    ).await
+    ).await;
+    if refused {
+        return Err(INVITE_RESET_FAILED);
+    }
+    if server_states.get(&server_id).is_none_or(|s| crate::api::crdt::invite_paused_for(s, local_peer_str)) {
+        return Err(INVITE_RESET_STILL_PAUSED);
+    }
+    Ok(InviteReset::Done)
+}
+
+/// Sets every held invite reset whose time has come (see [`handle_reset_invite_link`]);
+/// the `ServerUpdated` of the key tells the UI the pause lifted, and a UI hearing
+/// nothing says so once its own wait runs out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reset_due_invite_links(
+    server_states: &mut ServerStates,
+    mls: &mut Option<MlsManager>,
+    event_tx: &EventTx,
+    ws_cmd_tx: &WsCmdTx,
+    ws_room_peers: &WsRoomPeers,
+    gossip_overlays: &mut GossipOverlays,
+    local_peer_str: &str,
+    crypto_store: &CryptoStore,
+    crdt_store: &CrdtStore,
+    pending: &mut PendingInviteResets,
+    wall: u64,
+) {
+    let due: Vec<String> = pending.iter().filter(|(_, at)| **at <= wall).map(|(sid, _)| sid.clone()).collect();
+    for server_id in due {
+        let sid = server_id.clone();
+        let out = handle_reset_invite_link(
+            server_states, mls, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
+            server_id, crypto_store, crdt_store, pending, wall,
+        ).await;
+        if let Err(why) = out {
+            hollow_log!("[HOLLOW-CRDT] Held invite reset in {sid} not set: {why}");
+        }
+    }
 }
 
 // ── 5. RenameChannel ──────────────────────────────────────────────────
@@ -6306,5 +6381,74 @@ mod sec234_tests {
         let mut both = vec![moderator, newcomer];
         both.sort();
         assert_eq!(carried(&rename), both, "control: an ordinary op's twin reaches every member");
+    }
+
+    /// HOL-SEC-235 (review, finding 2): under an owner cut dated ahead of our clock a reset
+    /// sets no key (it would wait for ever, and every tap would set another), is held and
+    /// says when the new link starts working; once our clock passes the cut the held reset
+    /// sets the key, which admits. Nobody but the owner gets that far.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn an_invite_reset_under_a_cut_dated_ahead_sets_its_key_once_our_clock_passes() {
+        use crate::crdt::hold::tests::{baseless_replica, baseless_world, view_removed, with_owner_cut, LAPTOP, MEMBER, OWNER, PHONE};
+        let _g = crate::node::resolver::test_lock();
+        let (_, log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let _ = laptop.author_checked(CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([5u8; 32])) }).unwrap();
+        let (sid, owner) = (laptop.server_id.clone(), keys(OWNER).1);
+        let wall = crate::crdt::hlc::wall_clock_ms();
+        let ahead = wall + 9 * 60 * 1000;
+        with_owner_cut(&mut laptop, Some(ahead as i64));
+        assert!(crate::api::crdt::invite_paused_for(&laptop, &owner), "precondition: paused");
+        let mut far = laptop.clone();
+        with_owner_cut(&mut far, Some((wall + 20 * 60 * 1000) as i64));
+        let mut states: ServerStates = HashMap::from([(sid.clone(), laptop), ("far".to_string(), far)]);
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("reset.db").to_string_lossy().into_owned();
+        let pass = "5e".repeat(32);
+        crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let crypto_store = CryptoStore::open(path.clone(), pass.clone()).unwrap();
+        let crdt_store = CrdtStore::open(path, pass).unwrap();
+        let mut mls = None;
+        let (event_tx, mut events) = tokio::sync::mpsc::channel(64);
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rooms: WsRoomPeers = HashMap::new();
+        let mut overlays: GossipOverlays = HashMap::new();
+        let mut pending = PendingInviteResets::new();
+        let keys_set = |states: &ServerStates| states[&sid].op_log.iter().filter(|o| matches!(o.payload, CrdtPayload::JoinKeySet { .. })).count();
+        let before = keys_set(&states);
+        macro_rules! reset {
+            ($me:expr, $sid:expr, $wall:expr) => {
+                handle_reset_invite_link(&mut states, &mut mls, &event_tx, &ws_tx, &rooms, &mut overlays, $me, $sid.to_string(), &crypto_store, &crdt_store, &mut pending, $wall).await
+            };
+        }
+        assert_eq!(reset!(&keys(MEMBER).1, sid, wall), Err(INVITE_RESET_OWNER_ONLY));
+        assert!(pending.is_empty() && keys_set(&states) == before, "a member's reset is refused, nothing held");
+        assert_eq!(reset!(&owner, sid, wall), Ok(InviteReset::Pending(ahead + 1)), "held until our clock passes the cut");
+        assert_eq!(reset!(&owner, sid, wall), Ok(InviteReset::Pending(ahead + 1)), "a second tap is held the same");
+        assert_eq!(keys_set(&states), before, "no key that would wait is set");
+        assert_eq!(pending.get(&sid), Some(&(ahead + 1)));
+        assert_eq!(reset!(&owner, "far", wall), Err(INVITE_RESET_CLOCK), "a cut further ahead than any recovery may be dated");
+        assert!(!pending.contains_key("far"));
+        reset_due_invite_links(&mut states, &mut mls, &event_tx, &ws_tx, &rooms, &mut overlays, &owner, &crypto_store, &crdt_store, &mut pending, ahead).await;
+        assert!(keys_set(&states) == before && pending.contains_key(&sid), "at the cut itself the reset stays held");
+        let state = states.get_mut(&sid).unwrap();
+        state.set_hlc(crate::crdt::hlc::Hlc::for_device_at(owner.clone(), &keys(LAPTOP).1, ahead + 1));
+        while events.try_recv().is_ok() {}
+        reset_due_invite_links(&mut states, &mut mls, &event_tx, &ws_tx, &rooms, &mut overlays, &owner, &crypto_store, &crdt_store, &mut pending, ahead + 1).await;
+        assert_eq!(keys_set(&states), before + 1, "the held reset sets one key once our clock passes the cut");
+        assert!(pending.is_empty() && !crate::api::crdt::invite_paused_for(&states[&sid], &owner), "and the pause lifts");
+        let told = std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(ev, NetworkEvent::ServerUpdated { server_id } if server_id == sid));
+        assert!(told, "the UI hears the pause lift");
+        assert_eq!(reset!(&owner, sid, ahead + 2), Ok(InviteReset::Done), "a reset past the cut sets its key at once");
+        assert_eq!(keys_set(&states), before + 2);
+        // A device the owner's roster no longer counts cannot set a key that admits anyone.
+        let (mut phone, mut plog) = baseless_world();
+        plog.push(phone.author_checked(CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([9u8; 32])) }).unwrap());
+        let mut lost = baseless_replica(&plog, OWNER, PHONE, true);
+        lost.authority = view_removed();
+        assert!(crate::api::crdt::invite_paused_for(&lost, &owner), "precondition: the removed phone's key is paused");
+        states.insert("lost".into(), lost);
+        assert_eq!(reset!(&owner, "lost", wall), Err(INVITE_RESET_FAILED), "never told done while the pause stands");
     }
 }

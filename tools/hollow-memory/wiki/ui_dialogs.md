@@ -145,13 +145,14 @@ After Welcome pops `'link_device'` the node starts (the "Connecting" placeholder
 
 **File:** `lib/src/ui/dialogs/invite_dialog.dart`
 **Trigger:** Invite in the channel sidebar header / server strip menu (`server_context_menus.dart`) / the phone's Chats tab.
-**Entry point:** `showInviteDialog(BuildContext context, String link, String serverId)` -- void. Server invites only (rooms no longer come here).
+**Entry point:** `showInviteDialog(BuildContext context, String serverId)` -- void. Server invites only (rooms no longer come here). The link is built on EVERY build from the key in force (`serverInviteLinkFor`, watching `serverInviteKeyProvider`, invalidated on `ServerUpdated`), never a copy taken once: another owner device's reset shows at once (HOL-SEC-235 review).
 
 `HollowDialog(title: 'Invite link', showClose: true, width: 420)`, no Done button (nothing to confirm):
 - "Anyone with this link can join <server name>." (`serverListProvider`; "your server" when unnamed).
 - `HollowCopyField(value: link, name: 'invite link', wrap: false)`: the link on ONE line with an ellipsis, a labelled copy button that toasts "Copied". The id is not shown separately (the link carries it).
+- **Paused links (HOL-SEC-235, Nov 27):** while `inviteLinksPausedProvider(serverId)` is true (Rust `invite_links_paused`: owner only, the key in force lets nobody in), the text and copy field give way to "Your invite links are paused. " + `kInvitePausedReason` and ONE filled "Reset invite link", no confirm (paused links stop nothing that works). The reset runs through `PausedInviteReset` (shared with Access, `invite_dialog.dart`): busy only while the FFI call runs, the button loads until the pause lifts, "Invite link reset" ONLY when the provider answers a definite false after a reset sent from THIS dialog (an unknown read keeps the last answer; a false with no reset here toasts nothing); a held reset (`startsAtMs`) shows `kInvitePausedStartsSoon` in place of the reason; no lift within `kInvitePausedSettle` (10 s, past `startsAtMs` for a held one) = `kInvitePausedStill` inside the dialog. Never a copy field for a paused link. `test/widget/invite_paused_notice_test.dart`, shots `invite_paused_screenshot_test.dart` (before|after + a states sheet: light, 375, 320, text scale 2.0, held).
 
-### No FFI calls -- purely display.
+### FFI: `invite_links_paused` (via the provider), `reset_server_invite_link` while links are paused, `server_invite_key/owner/home_relay` (the link).
 
 ---
 

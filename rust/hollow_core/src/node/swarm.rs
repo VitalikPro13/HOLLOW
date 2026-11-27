@@ -1431,6 +1431,10 @@ async fn run_event_loop(
     // What this computer last told the relay to silence on our siblings, at which roster.
     let mut sib_sent: Option<(super::age_gate::SiblingMute, u64)> = None;
     age_gate_timer.tick().await; // consume immediate first tick
+    // Invite resets held until our clock passes the owner's cut (HOL-SEC-235).
+    let mut pending_invite_resets = sync_handler::PendingInviteResets::new();
+    let mut invite_reset_timer = tokio::time::interval(Duration::from_secs(2));
+    invite_reset_timer.tick().await; // consume immediate first tick
 
     let mut rebootstrap_timer = tokio::time::interval(Duration::from_secs(30));
     rebootstrap_timer.tick().await; // consume immediate first tick
@@ -1763,14 +1767,20 @@ async fn run_event_loop(
                         ).await { continue; }
                     }
 
-                    NodeCommand::ResetInviteLink { server_id } => {
+                    NodeCommand::ResetInviteLink { server_id, reply } => {
                         lock_keeper.nudge(&server_id);
-                        if sync_handler::handle_reset_invite_link(
+                        // Boxed: inline, its frame overflowed the Windows debug worker stack.
+                        let out = Box::pin(sync_handler::handle_reset_invite_link(
                             &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
                             &ws_room_peers, &mut gossip_overlays, &local_peer_str,
                             server_id,
                             &crypto_store, &crdt_store,
-                        ).await { continue; }
+                            &mut pending_invite_resets, crate::crdt::hlc::wall_clock_ms(),
+                        )).await;
+                        if let Some(reply) = reply {
+                            let _ = reply.send(out);
+                        }
+                        if out != Ok(sync_handler::InviteReset::Done) { continue; }
                     }
 
                     NodeCommand::RenameChannel { server_id, channel_id, new_name } => {
@@ -2018,6 +2028,11 @@ async fn run_event_loop(
                             &server_id, cp, &db_path, &db_passphrase,
                         );
                         let _ = reply.send(chosen);
+                    }
+
+                    NodeCommand::InviteLinksPaused { server_id, reply } => {
+                        let paused = server_states.get(&server_id).is_some_and(|s| crate::api::crdt::invite_paused_for(s, &local_peer_str));
+                        let _ = reply.send(paused);
                     }
 
                     NodeCommand::RefoldReviews { server_id, reply } => {
@@ -7758,6 +7773,17 @@ async fn run_event_loop(
             // it (a flag, a gate change, a join not caught up yet), and tells Dart.
             // A computer re-tells the relay what to silence on our other devices when the
             // set, the choice or our roster moved (a flag, a join or leave, a sibling's entry).
+            _ = invite_reset_timer.tick(), if !pending_invite_resets.is_empty() => {
+                arm_started = Some(("timer", "invite_reset", std::time::Instant::now()));
+                let step: BoxedStep<'_> = Box::pin(sync_handler::reset_due_invite_links(
+                    &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
+                    &ws_room_peers, &mut gossip_overlays, &local_peer_str,
+                    &crypto_store, &crdt_store,
+                    &mut pending_invite_resets, crate::crdt::hlc::wall_clock_ms(),
+                ));
+                step.await;
+            }
+
             _ = age_gate_timer.tick() => {
                 arm_started = Some(("timer", "age_gate", std::time::Instant::now()));
                 if super::age_gate::Platform::current() == super::age_gate::Platform::Desktop {

@@ -285,6 +285,16 @@ impl ServerState {
         reg.hlc().physical_ms <= cut && !self.key_from_settling_after_cut()
     }
 
+    /// HOL-SEC-235: when a key we set would no longer wait (`join_key_waits`): `None` =
+    /// now, `Some(ms)` = once our clock is past the owner's cut, which a recovery may date
+    /// up to 10 min ahead of us. Stamping past our wall instead would break the drift
+    /// bound peers hold our ops to.
+    pub(crate) fn invite_reset_due_ms(&self, wall: u64) -> Option<u64> {
+        let cut = self.owner_cut_ms().filter(|_| self.cut)?;
+        let minted = self.hlc.as_ref().map_or(0, |h| h.latest().physical_ms).max(wall);
+        (minted <= cut).then(|| cut.saturating_add(1))
+    }
+
     /// Whether the base is a settling the owner wrote holding every cut this replica knows
     /// of: its roster names the current base and every counted removal of the owner's
     /// devices, so none of the devices it drops holds what it set.
@@ -1802,7 +1812,7 @@ pub(crate) mod tests {
     }
 
     /// The owner's laptop removes the phone the ordinary way (a retire, no phrase).
-    fn view_removed() -> Arc<AuthorityView> {
+    pub(crate) fn view_removed() -> Arc<AuthorityView> {
         let (mut r, _) = owner_rosters();
         let base = r.base();
         r.add_removal(sign_removal(&keys(LAPTOP).0, &keys(OWNER).1, &base, &keys(PHONE).1, &[keys(LAPTOP).1]));
@@ -1894,7 +1904,7 @@ pub(crate) mod tests {
     }
 
     /// `s`'s view with the owner's cut (`Authority::cut_ms`) at `ms`.
-    fn with_owner_cut(s: &mut ServerState, ms: Option<i64>) {
+    pub(crate) fn with_owner_cut(s: &mut ServerState, ms: Option<i64>) {
         let mut v = (*s.authority).clone();
         let mut e = v.entry(&keys(OWNER).1).cloned().expect("an owner entry");
         if let Some(a) = e.auth.as_mut() {
@@ -2541,5 +2551,79 @@ pub(crate) mod tests {
         let k6 = laptop.author_checked(join_key(6)).unwrap();
         m.ingest_remote(std::slice::from_ref(&k6));
         assert!(!m.may_hand(&k6, &keys(NEWCOMER).1), "a newcomer let in on the pre-loss key during the hold takes the key set during it");
+    }
+
+    /// HOL-SEC-235, the owner's notice (`api::crdt::invite_links_paused`): shown on the
+    /// owner's own replica exactly while the key in force waits, never to anyone else,
+    /// and gone once the owner resets the link.
+    #[test]
+    fn the_paused_invite_notice_shows_only_the_owner_a_key_that_waits() {
+        use crate::api::crdt::invite_paused_for as paused;
+        let (owner, member) = (keys(OWNER).1, keys(MEMBER).1);
+        let (_, mut log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        assert!(!paused(&laptop, &owner), "a fresh key: no notice");
+        with_owner_cut(&mut laptop, Some(k5.hlc.physical_ms as i64));
+        assert!(laptop.join_key_waits() && paused(&laptop, &owner), "the owner sees the key that waits");
+        assert!(!paused(&laptop, &member), "nobody but the owner sees it");
+        pass(k5.hlc.physical_ms);
+        let _ = laptop.author_checked(join_key(6)).unwrap();
+        assert!(!paused(&laptop, &owner), "the reset key stands: the notice goes");
+        log.push(k5);
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        assert!(m.join_key_waits() && !paused(&m, &member), "a member whose replica pauses the key sees nothing");
+    }
+
+    /// HOL-SEC-235 (review, finding 3): the notice also names the gate's other clause, a
+    /// key set by a device the owner's roster no longer counts (`link_refusal`), and one
+    /// reset clears it.
+    #[test]
+    fn the_paused_invite_notice_names_a_key_a_cut_off_device_set() {
+        use crate::api::crdt::invite_paused_for as paused;
+        let owner = keys(OWNER).1;
+        let (mut phone, mut log) = baseless_world();
+        log.push(phone.author_checked(join_key(9)).unwrap());
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        assert!(!paused(&laptop, &owner), "control: the phone still counts");
+        laptop.authority = view_removed();
+        assert!(laptop.join_key_dropped(&laptop.authority) && !laptop.join_key_waits(), "precondition: dropped, not waiting");
+        assert!(paused(&laptop, &owner), "a key the removed phone set lets nobody in: the owner is told");
+        assert_eq!(laptop.invite_reset_due_ms(super::super::hlc::wall_clock_ms()), None, "nothing to wait for");
+        let _ = laptop.author_checked(join_key(10)).unwrap();
+        assert!(!paused(&laptop, &owner), "the reset key stands");
+    }
+
+    /// HOL-SEC-235 (review, finding 2): a recovery dated ahead of our clock would make a
+    /// key set now wait forever, so a reset is due only once our clock passes the cut, and
+    /// the key set then admits.
+    #[test]
+    fn an_invite_reset_waits_for_our_clock_to_pass_a_cut_dated_ahead() {
+        use crate::api::crdt::invite_paused_for as paused;
+        let owner = keys(OWNER).1;
+        let (_, log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        let wall = super::super::hlc::wall_clock_ms();
+        assert_eq!(laptop.invite_reset_due_ms(wall), None, "control: no cut ahead, a reset is due now");
+        let ahead = wall + 9 * 60 * 1000;
+        with_owner_cut(&mut laptop, Some(ahead as i64));
+        assert!(paused(&laptop, &owner) && k5.hlc.physical_ms <= ahead, "precondition: the key waits");
+        assert_eq!(laptop.invite_reset_due_ms(wall), Some(ahead + 1), "held until our clock passes the cut");
+        assert_eq!(laptop.invite_reset_due_ms(ahead), Some(ahead + 1), "at the cut itself a key still waits");
+        let mut now = laptop.clone();
+        let _ = now.author_checked(join_key(6)).unwrap();
+        assert!(now.join_key_waits(), "control: a key set before the cut passes would wait");
+        let mut uncut = laptop.clone();
+        uncut.cut = false;
+        assert_eq!(uncut.invite_reset_due_ms(wall), None, "no cut in force: nothing waits");
+        let mut later = laptop.clone();
+        later.set_hlc(super::super::hlc::Hlc::for_device_at(owner.clone(), &keys(LAPTOP).1, ahead + 1));
+        assert_eq!(later.invite_reset_due_ms(wall), None, "a clock that minted past the cut is due now");
+        assert_eq!(laptop.invite_reset_due_ms(ahead + 1), None, "a wall past the cut is due now");
+        let k7 = later.author_checked(join_key(7)).unwrap();
+        assert!(k7.hlc.physical_ms > ahead && !later.join_key_waits() && !paused(&later, &owner), "the key set once the clock passed admits");
     }
 }

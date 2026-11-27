@@ -494,6 +494,29 @@ pub fn server_capacity(server_id: String) -> Result<ServerCapacityFfi, String> {
     })
 }
 
+/// Whether the owner's invite links are paused (HOL-SEC-235): the key in force was set
+/// no later than the owner's newest cut-off, or by a device the owner's roster no longer
+/// counts, so it admits nobody until the owner resets the link. Read from the node's live
+/// state; `Some(false)` for anyone but the owner, `None` (unknown) while the node is down
+/// or does not answer within 3 s. Refresh on `ServerUpdated`.
+#[frb]
+pub fn invite_links_paused(server_id: String) -> Option<bool> {
+    let node = get_node();
+    let cmd_tx = node.lock().ok().and_then(|g| g.as_ref().map(|n| n.cmd_tx.clone()))?;
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    get_runtime().block_on(async {
+        cmd_tx.send(node::NodeCommand::InviteLinksPaused { server_id, reply }).await.ok()?;
+        tokio::time::timeout(std::time::Duration::from_secs(3), rx).await.ok()?.ok()
+    })
+}
+
+/// [`invite_links_paused`] on one replica, for `me` (our master): the join gate's own
+/// clauses that refuse every newcomer on the key in force (`join_key_waits` in `verdict`,
+/// `join_key_dropped` in `link_refusal`), shown only on a server `me` owns.
+pub(crate) fn invite_paused_for(state: &crate::crdt::server_state::ServerState, me: &str) -> bool {
+    state.anchor_owner().as_deref() == Some(me) && (state.join_key_waits() || state.join_key_dropped(&state.authority))
+}
+
 /// Rename a server.
 #[frb]
 pub fn rename_server(server_id: String, new_name: String) -> Result<(), String> {
@@ -514,19 +537,35 @@ pub fn rename_server(server_id: String, new_name: String) -> Result<(), String> 
     Ok(())
 }
 
-/// Reset a server's invite link (owner only): every invite link made before stops
-/// working, and asks made with one are refused.
+/// What an invite reset did (HOL-SEC-235).
 #[frb]
-pub fn reset_server_invite_link(server_id: String) -> Result<(), String> {
+pub struct InviteResetFfi {
+    /// `None`: the new link stands. Otherwise when it starts working (ms since the epoch):
+    /// the owner's cut-off is dated ahead of this device's clock, so the reset waits for
+    /// the clock to pass it, in RAM only (a restart before then drops it).
+    pub starts_at_ms: Option<i64>,
+}
+
+/// Reset a server's invite link (owner only): every invite link made before stops
+/// working, and asks made with one are refused. Answers once the node has set the new
+/// key (or held the reset, see [`InviteResetFfi`]); an error says why nothing changed.
+#[frb]
+pub fn reset_server_invite_link(server_id: String) -> Result<InviteResetFfi, String> {
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
     drop(guard);
 
-    get_runtime()
-        .block_on(cmd_tx.send(node::NodeCommand::ResetInviteLink { server_id }))
-        .map_err(|e| format!("Failed to send command: {e}"))?;
-    Ok(())
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    let out = get_runtime().block_on(async {
+        cmd_tx.send(node::NodeCommand::ResetInviteLink { server_id, reply: Some(reply) }).await.ok()?;
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx).await.ok()?.ok()
+    });
+    match out.ok_or("Couldn't reset the invite link. Try again.")? {
+        Ok(node::sync_handler::InviteReset::Done) => Ok(InviteResetFfi { starts_at_ms: None }),
+        Ok(node::sync_handler::InviteReset::Pending(at)) => Ok(InviteResetFfi { starts_at_ms: Some(i64::try_from(at).unwrap_or(i64::MAX)) }),
+        Err(why) => Err(why.to_string()),
+    }
 }
 
 /// Rename a channel in a server.

@@ -267,6 +267,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   IdentityInfo dco_decode_identity_info(dynamic raw);
 
   @protected
+  InviteResetFfi dco_decode_invite_reset_ffi(dynamic raw);
+
+  @protected
   KeptRedeemCode dco_decode_kept_redeem_code(dynamic raw);
 
   @protected
@@ -1131,6 +1134,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   IdentityInfo sse_decode_identity_info(SseDeserializer deserializer);
+
+  @protected
+  InviteResetFfi sse_decode_invite_reset_ffi(SseDeserializer deserializer);
 
   @protected
   KeptRedeemCode sse_decode_kept_redeem_code(SseDeserializer deserializer);
@@ -2248,6 +2254,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_identity_info(IdentityInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_invite_reset_ffi(
+    InviteResetFfi self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_kept_redeem_code(

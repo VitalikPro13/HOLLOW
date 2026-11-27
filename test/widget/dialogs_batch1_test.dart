@@ -564,7 +564,7 @@ void main() {
         })),
       ),
     ));
-    showInviteDialog(_ctx, 'https://hollow.chat/join#server=srv1', 'srv1');
+    showInviteDialog(_ctx, 'srv1');
     await tester.pumpAndSettle();
     expect(find.text('Anyone with this link can join Night Owls.'),
         findsOneWidget);
