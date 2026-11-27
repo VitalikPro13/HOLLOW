@@ -2386,6 +2386,7 @@ async fn run_event_loop(
                     NodeCommand::SetChannelVisibility { server_id, channel_id, visibility } => {
                         let sid = server_id.clone();
                         let cid = channel_id.clone();
+                        let was_restricted = server_states.get(&sid).is_some_and(|s| s.channel_uses_subgroup(&cid));
                         let handled = sync_handler::handle_set_channel_visibility(
                             &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
                             &ws_room_peers, &mut gossip_overlays, &bundle_keypair, &local_peer_str,
@@ -2396,6 +2397,7 @@ async fn run_event_loop(
                         // (create + pull qualifying members' KeyPackages). Teardown of
                         // a now-Everyone channel already happened inside the handler.
                         if let (Some(mls_mgr), Some(state)) = (mls.as_mut(), server_states.get(&sid)) {
+                            crate::node::crypto_handler::note_fresh_restriction(mls_mgr, was_restricted, state, &cid);
                             crate::node::crypto_handler::reconcile_subgroups_for_server(
                                 mls_mgr, &ws_cmd_tx, &ws_room_peers,
                                 &mut pending_mls_key_packages, &mut pending_mls_removals,
@@ -2459,6 +2461,7 @@ async fn run_event_loop(
                     NodeCommand::SetChannelVisibilityLabels { server_id, channel_id, labels } => {
                         let sid = server_id.clone();
                         let cid = channel_id.clone();
+                        let was_restricted = server_states.get(&sid).is_some_and(|s| s.channel_uses_subgroup(&cid));
                         let handled = sync_handler::handle_set_channel_visibility_labels(
                             &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
                             &ws_room_peers, &mut gossip_overlays, &local_peer_str,
@@ -2468,6 +2471,7 @@ async fn run_event_loop(
                         // A gated channel needs its subgroup populated with the
                         // label holders (and pruned of everyone else).
                         if let (Some(mls_mgr), Some(state)) = (mls.as_mut(), server_states.get(&sid)) {
+                            crate::node::crypto_handler::note_fresh_restriction(mls_mgr, was_restricted, state, &cid);
                             crate::node::crypto_handler::reconcile_subgroups_for_server(
                                 mls_mgr, &ws_cmd_tx, &ws_room_peers,
                                 &mut pending_mls_key_packages, &mut pending_mls_removals,
@@ -3937,6 +3941,7 @@ async fn run_event_loop(
                                 if let Some(auth) = mls_mgr.epoch_auth_digest(&sid) {
                                     snap.mls_epoch_auth.insert(sid.clone(), auth);
                                 }
+                                snap.mls_silent.insert(sid.clone(), mls_mgr.lead.skipped(&sid).into_iter().collect());
                             }
                             (snap.mls_held_commits, snap.mls_lapsed_commits, snap.mls_held_welcomes) = mls_mgr.held_and_lapsed();
                         }
@@ -4231,6 +4236,11 @@ async fn run_event_loop(
                         nick_hold.on_disconnected();
                         let _ = event_tx.send(NetworkEvent::RelayDisconnected).await;
                         ws_room_peers.clear();
+                        // Every fresh `Connected` follows this or the app's start: no room is
+                        // listed until the new session lists it.
+                        if let Some(m) = mls.as_ref() {
+                            m.lead.forget_listings();
+                        }
                         super::door_room::forget_heard();
                         synced_peers.clear();
                         // A sibling's call is unknown until it re-announces on reconnect.
@@ -4791,6 +4801,9 @@ async fn run_event_loop(
                         if ws_room_peers.remove(&room).is_some() {
                             hollow_log!("[HOLLOW-WS] Left room {room} — purged its peer snapshot from routing");
                         }
+                        if let Some(m) = mls.as_ref() {
+                            m.lead.list_room(&room, false);
+                        }
                         super::roster_reach::on_room_left(&device_peer_id, &room);
                     }
                     WsEvent::PeerLeft { room, peer_id } => {
@@ -4987,6 +5000,10 @@ async fn run_event_loop(
                             }
                         }
                         ws_room_peers.insert(room.clone(), room_set);
+                        // A hidden member's list shows only itself: it lists no room.
+                        if let Some(m) = mls.as_ref() {
+                            m.lead.list_room(&room, !door_rooms.is_hidden(&room));
+                        }
                         kept_frames.release(&room);
                         carry_unseen_ops(&mut crdt_resync, &server_states, &ws_cmd_tx, &ws_room_peers, &local_peer_str, &room);
                         hand_unsent_ops(
@@ -6532,6 +6549,9 @@ async fn run_event_loop(
                         &mut pending_mls_key_packages, &mut pending_mls_removals,
                         &mls_welcome_grace, &mut mls_bootstrap_requested, &local_peer_str,
                     );
+                    super::mls_authority::found_on_held_packages(
+                        mls_mgr, &server_states, &local_peer_str, &ws_room_peers, &mut pending_mls_key_packages,
+                    );
 
                     let our_turn = mls_turn.take();
 
@@ -6548,6 +6568,9 @@ async fn run_event_loop(
                     crate::node::crypto_handler::sweep_unseated_leaves(
                         mls_mgr, &ws_cmd_tx, &ws_room_peers, &server_states,
                         &mut pending_mls_removals, &mut mls_epoch_hint_cooldown, &local_peer_str,
+                    );
+                    crate::node::crypto_handler::probe_silent_owners(
+                        mls_mgr, &ws_cmd_tx, &ws_room_peers, &server_states, &mut mls_epoch_hint_cooldown, &local_peer_str,
                     );
                     if mls_mgr.discard_stale_key_packages(crate::crypto::KEY_PACKAGE_MAX_AGE) > 0 {
                         persist_mls_state(mls_mgr, &crypto_store);
@@ -12890,9 +12913,8 @@ async fn handle_incoming_request_inner(
                         .filter(|m| !super::resolver::same_identity(&member_master, m))
                         .cloned()
                         .collect();
-                    let rule = mls.as_ref().map(|m| super::standing::rule(m, state, &server_id)).unwrap_or_default();
-                    let coordinator = crate::node::crypto_handler::elect_server_coordinator(
-                        state, &candidates, local_peer_str, election_view, &rule,
+                    let coordinator = crate::node::crypto_handler::join_coordinator(
+                        mls.as_ref().map(|m| -> &crate::crypto::MlsManager { m }), state, &candidates, local_peer_str, election_view,
                     );
                     if coordinator.as_deref()
                         .is_some_and(|c| !super::resolver::same_identity(c, local_peer_str))
@@ -13639,6 +13661,7 @@ async fn handle_incoming_request_inner(
                         return;
                     }
                     hollow_log!("[HOLLOW-MLS] Received MlsChannelMessage for unknown group {group_key}");
+                    mls_mgr.lead.heard(&group_key, &super::resolver::resolve(peer_str));
 
                     // A member of this server without its MLS group lost the Welcome, so
                     // send a KeyPackage to the coordinator for bootstrap. Once per group
@@ -14316,7 +14339,7 @@ async fn handle_incoming_request_inner(
             };
             if let crate::crypto::Verdict::Hold(why) = rules.membership(&sender_leaf.master, "sender") {
                 hollow_log!("[HOLLOW-SECURITY] REJECTED MlsKeyPackage from {peer_str} for {group_key}: {why}");
-                ack(super::standing::KpOutcome::Cannot);
+                ack(super::mls_authority::refusal_outcome(mls.as_ref(), state, &group_key, &sender_leaf));
                 return;
             }
             // The exact package already seated its device: a slow committer and a later
@@ -14391,16 +14414,23 @@ async fn handle_incoming_request_inner(
                                 super::standing::KpOutcome::Forwarded, coordinator.as_deref(),
                             );
                         } else {
-                            ack(super::standing::KpOutcome::Cannot);
+                            // We hold the group: never "no copy here", which an asker founds on.
+                            ack(super::standing::KpOutcome::Holds);
                         }
                         return;
                     }
-                } else if !super::mls_authority::founds_on_key_package(
-                    mls_mgr, state, &group_key, kp_channel_id.as_deref(), &sender_leaf, from_sibling,
-                    local_peer_str, ws_room_peers,
-                ) {
-                    ack(super::standing::KpOutcome::Cannot);
-                    return;
+                } else {
+                    let founding = super::mls_authority::founding_on_key_package(
+                        mls_mgr, state, &group_key, kp_channel_id.as_deref(), &sender_leaf, from_sibling,
+                        local_peer_str, ws_room_peers,
+                    );
+                    if founding != super::mls_authority::FoundOn::Found {
+                        if founding == super::mls_authority::FoundOn::AsksFirst {
+                            super::mls_authority::hold_while_asking(mls_mgr, &group_key, &sender_leaf, &kp_bytes, from_sibling);
+                        }
+                        ack(super::standing::KpOutcome::Cannot);
+                        return;
+                    }
                 }
             } } // close `if let Some(mls_mgr)` + `if !sibling_readd`
 
@@ -14409,7 +14439,8 @@ async fn handle_incoming_request_inner(
                 // for pre-MLS servers; subgroup: first restricted-channel join). Not while
                 // the app is away: nobody else would see the group, and the sender asks again.
                 if !mls_mgr.has_group(&group_key)
-                    && (super::ws_client::backgrounded() || !super::mls_authority::found_group(mls_mgr, &group_key))
+                    && (super::ws_client::backgrounded()
+                        || !super::mls_authority::found_group(mls_mgr, state, &group_key, pending_mls_key_packages))
                 {
                     ack(super::standing::KpOutcome::Cannot);
                     return;
@@ -14546,6 +14577,13 @@ async fn handle_incoming_request_inner(
         HavenMessage::MlsCommit { server_id, commit, channel_id: cm_channel_id, epoch: cm_epoch } => {
             hollow_log!("[HOLLOW-MLS] MlsCommit from {peer_str} for {server_id} (cid={cm_channel_id:?})");
             if let Some(mls_mgr) = mls {
+                let cm_group = match &cm_channel_id {
+                    Some(cid) => crate::crypto::subgroup_id(&server_id, cid),
+                    None => server_id.clone(),
+                };
+                if !mls_mgr.has_group(&cm_group) {
+                    mls_mgr.lead.heard(&cm_group, &super::resolver::resolve(peer_str));
+                }
                 let outcome = crate::node::crypto_handler::handle_mls_commit_frame(
                     mls_mgr, crypto_store, server_states, crdt_resync, ws_cmd_tx, ws_room_peers,
                     mls_bootstrap_requested, mls_epoch_hint_cooldown, event_tx, local_peer_str,

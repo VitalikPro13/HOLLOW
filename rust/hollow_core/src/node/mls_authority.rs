@@ -516,6 +516,10 @@ pub(crate) fn may_found_group(
     local_master: &str,
     ws_room_peers: &std::collections::HashMap<String, std::collections::HashSet<String>>,
 ) -> bool {
+    // Before this relay session lists the room, seeing no sibling proves none is online.
+    if !mls.lead.room_listed(&crate::crypto::split_group_key(group_key).0) {
+        return false;
+    }
     let local_device = mls.credential_identity();
     let siblings: Vec<String> = super::crypto_handler::online_devices_for(ws_room_peers, local_master)
         .into_iter()
@@ -579,16 +583,69 @@ pub(crate) fn founds_on_key_package(
     local_master: &str,
     ws_room_peers: &std::collections::HashMap<String, std::collections::HashSet<String>>,
 ) -> bool {
+    founding_on_key_package(mls, state, group_key, channel, sender, from_sibling, local_master, ws_room_peers) == FoundOn::Found
+}
+
+/// What a KeyPackage for a group we hold no copy of does here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FoundOn {
+    Found,
+    /// We would found it, once our ask first seats nobody: the package waits for that.
+    AsksFirst,
+    NotHere,
+}
+
+/// [`founds_on_key_package`] saying why not; the KeyPackage arm's, for a package just received.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn founding_on_key_package(
+    mls: &MlsManager,
+    state: &ServerState,
+    group_key: &str,
+    channel: Option<&str>,
+    sender: &LeafIdentity,
+    from_sibling: bool,
+    local_master: &str,
+    ws_room_peers: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+) -> FoundOn {
+    // A device we refuse to seat speaks for nothing here: no hold, no seatless mark.
+    if refused(sender) || super::resolver::is_bare_master(&sender.device) {
+        crate::hollow_log!("[HOLLOW-MLS] KeyPackage for {group_key} from a device we refuse to seat, not founding on it");
+        return FoundOn::NotHere;
+    }
+    // A member device asking us, who hold no copy, for a leaf holds none either (ask first).
+    if !from_sibling {
+        mls.lead.note_seatless(group_key, &sender.device, &sender.master);
+    }
+    judge_founding(mls, state, group_key, channel, sender, from_sibling, local_master, ws_room_peers)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn judge_founding(
+    mls: &MlsManager,
+    state: &ServerState,
+    group_key: &str,
+    channel: Option<&str>,
+    sender: &LeafIdentity,
+    from_sibling: bool,
+    local_master: &str,
+    ws_room_peers: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+) -> FoundOn {
     match channel {
         Some(cid) => {
             let rule = super::standing::rule(mls, state, group_key);
             let coordinator = if from_sibling {
                 super::crypto_handler::elect_subgroup_coordinator(state, cid, local_master, ws_room_peers, &rule)
             } else if rule.on() {
+                // The sender stands too: none of us holds a copy, so one it would found is
+                // its own to found once its ask first seats nobody, never ours beside it.
                 let qualifying = state.members.keys()
                     .filter(|m| state.can_see_channel(m, cid))
-                    .filter(|m| !super::resolver::same_identity(&sender.device, m) && **m != sender.master)
-                    .filter(|m| m.as_str() == local_master || super::crypto_handler::peer_is_reachable(ws_room_peers, m))
+                    .filter(|m| {
+                        m.as_str() == local_master
+                            || **m == sender.master
+                            || super::crypto_handler::peer_is_reachable(ws_room_peers, m)
+                    })
                     .cloned();
                 super::standing::first_by_standing(state, qualifying)
             } else {
@@ -601,7 +658,10 @@ pub(crate) fn founds_on_key_package(
             };
             if coordinator.as_deref() != Some(local_master) {
                 crate::hollow_log!("[HOLLOW-MLS] Not subgroup coordinator for {group_key}, skipping KeyPackage");
-                return false;
+                return FoundOn::NotHere;
+            }
+            if asks_members_first(mls, state, group_key, local_master, ws_room_peers) {
+                return FoundOn::AsksFirst;
             }
         }
         None => {
@@ -609,22 +669,46 @@ pub(crate) fn founds_on_key_package(
                 .is_some_and(|r| *r.read() == crate::crdt::operations::MemberRole::Owner);
             if !is_owner {
                 crate::hollow_log!("[HOLLOW-MLS] No MLS group for {group_key} and not owner, skipping KeyPackage");
-                return false;
+                return FoundOn::NotHere;
             }
             // The members hold the group; a copy founded before our settling forks it.
             if super::crypto_handler::leaf_ask_waits_for_settling(state, local_master) {
                 crate::hollow_log!("[HOLLOW-MLS] No copy of {group_key} here and our settling is owed, not founding one");
-                return false;
+                return FoundOn::NotHere;
+            }
+            if asks_members_first(mls, state, group_key, local_master, ws_room_peers) {
+                return FoundOn::AsksFirst;
             }
         }
     }
-    may_found_here(mls, group_key, local_master, ws_room_peers)
+    if may_found_here(mls, group_key, local_master, ws_room_peers) { FoundOn::Found } else { FoundOn::NotHere }
+}
+
+/// [`super::crypto_handler::founding_waits_on_members`], saying so in the log.
+fn asks_members_first(
+    mls: &MlsManager,
+    state: &ServerState,
+    group_key: &str,
+    local_master: &str,
+    ws_room_peers: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+) -> bool {
+    let waits = super::crypto_handler::founding_waits_on_members(mls, state, group_key, local_master, ws_room_peers);
+    if waits {
+        crate::hollow_log!("[HOLLOW-MLS] No copy of {group_key} here and a member may hold it: asking the members before founding one");
+    }
+    waits
 }
 
 /// Found `group_key` on a KeyPackage (a server from before MLS, a subgroup's first
 /// leaf). A subgroup is marked for the batch tick to pull in everyone else who qualifies.
+/// The packages held while we asked first are queued with it.
 #[inline(never)]
-pub(crate) fn found_group(mls: &mut MlsManager, group_key: &str) -> bool {
+pub(crate) fn found_group(
+    mls: &mut MlsManager,
+    state: &ServerState,
+    group_key: &str,
+    pending_mls_key_packages: &mut std::collections::HashMap<String, Vec<(String, Vec<u8>)>>,
+) -> bool {
     crate::hollow_log!("[HOLLOW-MLS] Lazily creating MLS group {group_key}");
     if let Err(e) = mls.create_group(group_key) {
         crate::hollow_log!("[HOLLOW-MLS] Failed to create MLS group: {e}");
@@ -633,7 +717,79 @@ pub(crate) fn found_group(mls: &mut MlsManager, group_key: &str) -> bool {
     if crate::crypto::split_group_key(group_key).1.is_some() {
         mls.note_founded_subgroup(group_key);
     }
+    queue_held_packages(mls, state, group_key, pending_mls_key_packages);
     true
+}
+
+/// What a KeyPackage refused by the membership gate is acked with: a device holding the
+/// group never says it holds no copy, which the asker's ask first would found on. A
+/// sender the server does not count as a member learns nothing of our copy.
+pub(crate) fn refusal_outcome(mls: Option<&MlsManager>, state: &ServerState, group_key: &str, sender: &LeafIdentity) -> super::standing::KpOutcome {
+    let holds = mls.is_some_and(|m| m.has_group(group_key));
+    if holds && state.members.contains_key(&sender.master) && !state.is_banned(&sender.master) {
+        super::standing::KpOutcome::Holds
+    } else {
+        super::standing::KpOutcome::Cannot
+    }
+}
+
+/// A KeyPackage that came while we held no copy of `group_key` and asked first (the arm
+/// answered Cannot): kept, so the founding seats its device without a pass's wait.
+#[inline(never)]
+pub(crate) fn hold_while_asking(mls: &MlsManager, group_key: &str, sender: &LeafIdentity, package: &[u8], from_sibling: bool) {
+    if !mls.lead.hold_package(group_key, sender, package, from_sibling) {
+        crate::hollow_log!("[HOLLOW-MLS] KeyPackage hold for {group_key} is full, not keeping {}'s", sender.device);
+    }
+}
+
+/// Move the KeyPackages held for `group_key`, just founded here, into the batch queue,
+/// each judged again by the membership the KeyPackage arm asks for.
+pub(crate) fn queue_held_packages(
+    mls: &MlsManager,
+    state: &ServerState,
+    group_key: &str,
+    pending_mls_key_packages: &mut std::collections::HashMap<String, Vec<(String, Vec<u8>)>>,
+) {
+    let (_, channel) = crate::crypto::split_group_key(group_key);
+    let rules = GroupRules::Server { state, channel: channel.as_deref() };
+    for held in mls.lead.take_held_packages(group_key) {
+        if refused(&held.leaf) || rules.membership(&held.leaf.master, "sender") != Verdict::Accept {
+            continue;
+        }
+        crate::hollow_log!("[HOLLOW-MLS] Queued {}'s KeyPackage held while we asked first, for {group_key}", held.leaf.device);
+        pending_mls_key_packages.entry(group_key.to_string()).or_default().push((held.leaf.device, held.package));
+    }
+}
+
+/// The batch tick founds a group we hold no copy of on a KeyPackage held while we asked
+/// first, once a held package passes the very gates the KeyPackage arm founds on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn found_on_held_packages(
+    mls: &mut MlsManager,
+    server_states: &std::collections::HashMap<String, ServerState>,
+    local_master: &str,
+    ws_room_peers: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+    pending_mls_key_packages: &mut std::collections::HashMap<String, Vec<(String, Vec<u8>)>>,
+) {
+    if super::ws_client::backgrounded() {
+        return;
+    }
+    for group_key in mls.lead.held_groups() {
+        let (server_id, channel) = crate::crypto::split_group_key(&group_key);
+        let Some(state) = server_states.get(&server_id) else { continue };
+        if mls.has_group(&group_key) || state.is_deleted() || !state.members.contains_key(local_master) {
+            continue;
+        }
+        let rules = GroupRules::Server { state, channel: channel.as_deref() };
+        let founds = mls.lead.held_packages(&group_key).iter().any(|h| {
+            !refused(&h.leaf)
+                && rules.membership(&h.leaf.master, "sender") == Verdict::Accept
+                && judge_founding(mls, state, &group_key, channel.as_deref(), &h.leaf, h.from_sibling, local_master, ws_room_peers) == FoundOn::Found
+        });
+        if founds {
+            found_group(mls, state, &group_key, pending_mls_key_packages);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1287,6 +1443,8 @@ mod tests {
         let (me, sibling) = (master.peer_id(), high.peer_id());
         crate::node::resolver::update_many(&me, [low.peer_id().as_str(), sibling.as_str()]);
         let mut mls = MlsManager::new(&low, &master).unwrap();
+        mls.lead.list_room("g", true);
+        mls.lead.list_room("h", true);
         let mut rooms = std::collections::HashMap::new();
         rooms.insert("inbox".to_string(), std::collections::HashSet::from(["stranger-d".to_string(), me.clone(), low.peer_id()]));
         assert!(may_found_group(&mls, "g", &me, &rooms), "no other device of ours is online, and a bare master is none");
@@ -1409,9 +1567,14 @@ mod tests {
         let mut rooms = std::collections::HashMap::new();
         rooms.insert(sid.clone(), std::collections::HashSet::from([low.peer_id(), high.peer_id(), member_dev.clone()]));
         let mut mls = MlsManager::new(&low, &master).unwrap();
+        mls.lead.list_room(&sid, true);
         mls.note_sibling_ask(&sid, &high.peer_id());
         let sibling = LeafIdentity { device: high.peer_id(), master: me.clone() };
         let joiner = LeafIdentity { device: member_dev.clone(), master: member.clone() };
+        // Ask first: the member said it cannot seat us.
+        let span = crate::node::standing::membership_span(&settled, &me);
+        mls.lead.note_walk_ask(&sid, &member, vec![member_dev.clone()], b"pkg".to_vec(), false, span);
+        mls.lead.note_ack(&sid, &member_dev, &crate::node::standing::package_tag(b"pkg"), crate::node::standing::KpOutcome::Cannot);
         let founds = |s: &ServerState, l: &LeafIdentity, from_sibling: bool| founds_on_key_package(&mls, s, &sid, None, l, from_sibling, &me, &rooms);
         assert!(founds(&settled, &sibling, true) && founds(&settled, &joiner, false), "precondition: a settled lower owner device founds");
         assert!(!founds(&owed, &sibling, true), "the lower of two leafless owner devices founds a copy before the settling");

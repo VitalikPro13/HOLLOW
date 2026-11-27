@@ -1736,6 +1736,19 @@ impl MlsManager {
         server_id: &str,
         ciphertext: &[u8],
     ) -> Result<Decrypted, DecryptFail> {
+        let opened = self.open_fresh(server_id, ciphertext);
+        // A frame from a bound leaf proves its master holds a copy: never silent to us.
+        if let Ok(Decrypted::Fresh { sender, .. }) = &opened {
+            self.lead.heard(server_id, &sender.master);
+        }
+        opened
+    }
+
+    fn open_fresh(
+        &mut self,
+        server_id: &str,
+        ciphertext: &[u8],
+    ) -> Result<Decrypted, DecryptFail> {
         let group = self.groups.get_mut(server_id)
             .ok_or_else(|| DecryptFail::Garbage(format!("No MLS group for server {server_id}")))?;
 
@@ -1831,6 +1844,10 @@ impl MlsManager {
             Sender::Member(index) => group.member_at(*index).map(|m| member_view(&self.leaf_cache, &m)),
             _ => None,
         };
+        // An authenticated commit proves its committer holds a copy, whatever its verdict.
+        if let Some(leaf) = committer.as_ref().and_then(LeafView::bound) {
+            self.lead.heard(server_id, &leaf.master);
+        }
         let staged = match processed.into_content() {
             ProcessedMessageContent::StagedCommitMessage(staged) => *staged,
             _ => return Err(CommitError::Other("Expected a commit message".to_string())),
@@ -2605,6 +2622,36 @@ mod tests {
         let (decrypted2, sender2) = sender_of(&mut alice, "server1", &bob_ct);
         assert_eq!(decrypted2, b"Hello from Bob!".to_vec());
         assert_eq!(sender2.device, bob_dev);
+    }
+
+    /// A frame or a commit from a bound leaf proves its master holds a copy: our skip of
+    /// it as a silent owner ends at once (a16 review R1).
+    #[test]
+    fn a_frame_or_a_commit_from_a_master_ends_its_silence() {
+        use crate::node::standing::SILENCE_AFTER;
+        let (mut alice, _) = bound(1, 2);
+        alice.create_group("server1").unwrap();
+        let (mut bob, _) = bound(3, 4);
+        let (_, welcome) = alice.add_member("server1", &bob.generate_key_package().unwrap()).unwrap();
+        alice.merge_pending_commit("server1").unwrap();
+        bob.join_from_welcome("server1", &welcome).unwrap();
+        let owner = keypair(1).peer_id();
+        let t0 = std::time::Instant::now();
+        let silence = |bob: &MlsManager, at: std::time::Instant| {
+            bob.lead.note_owner("server1", &owner);
+            bob.lead.note_probe_at("server1", &owner, true, at);
+            bob.lead.skipped_at("server1", at + SILENCE_AFTER).contains(&owner)
+        };
+        assert!(silence(&bob, t0), "precondition: the owner is silent to bob");
+        let ct = alice.encrypt("server1", b"still here").unwrap();
+        bob.decrypt("server1", &ct).unwrap();
+        assert!(!bob.lead.skipped("server1").contains(&owner), "the owner's frame left it silent");
+        assert!(silence(&bob, t0 + std::time::Duration::from_secs(60)), "precondition: silent again");
+        let (carol, _) = bound(5, 6);
+        let (commit, _) = alice.add_member("server1", &carol.generate_key_package().unwrap()).unwrap();
+        alice.merge_pending_commit("server1").unwrap();
+        bob.process_commit("server1", &commit).unwrap();
+        assert!(!bob.lead.skipped("server1").contains(&owner), "the owner's commit left it silent");
     }
 
     #[test]
