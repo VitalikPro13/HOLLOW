@@ -50,9 +50,17 @@ void FlutterVideoRenderer::OnFrame(scoped_refptr<RTCVideoFrame> frame) {
     params[EncodableValue("event")] = "didFirstFrameRendered";
     params[EncodableValue("id")] = EncodableValue(texture_id_);
     event_channel_->Success(EncodableValue(params));
-    pixel_buffer_.reset(new FlutterDesktopPixelBuffer());
-    pixel_buffer_->width = 0;
-    pixel_buffer_->height = 0;
+    {
+      // HOLLOW (#166): made once, never replaced. The engine reads the struct
+      // CopyPixelBuffer hands it after that call unlocks, on the raster
+      // thread; a new track's first frame replacing it freed it under the read.
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!pixel_buffer_) {
+        pixel_buffer_.reset(new FlutterDesktopPixelBuffer());
+        pixel_buffer_->width = 0;
+        pixel_buffer_->height = 0;
+      }
+    }
     first_frame_rendered = true;
   }
   if (rotation_ != frame->rotation()) {
@@ -79,6 +87,11 @@ void FlutterVideoRenderer::OnFrame(scoped_refptr<RTCVideoFrame> frame) {
   frame_ = frame;
   mutex_.unlock();
   registrar_->MarkTextureFrameAvailable(texture_id_);
+}
+
+void FlutterVideoRenderer::ReleaseFrame() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  frame_ = nullptr;
 }
 
 void FlutterVideoRenderer::SetVideoTrack(scoped_refptr<RTCVideoTrack> track) {
@@ -168,13 +181,20 @@ void FlutterVideoRendererManager::VideoRendererDispose(
   auto it = renderers_.find(texture_id);
   if (it != renderers_.end()) {
     it->second->SetVideoTrack(nullptr);
-#if defined(_WINDOWS)
-    base_->textures_->UnregisterTexture(texture_id,
-                                        [&, it] { renderers_.erase(it); });
-#else
-    base_->textures_->UnregisterTexture(texture_id);
+    it->second->ReleaseFrame();
+    // HOLLOW (#166): the raster thread may still be copying this renderer's
+    // pixels, so the registrar's callback keeps it alive until it cannot be.
+    // Windows runs that callback on the raster thread, so the map is left here
+    // (a second dispose finds nothing) and the last reference goes back to the
+    // platform thread, where the renderer's event channel must be torn down.
+    scoped_refptr<FlutterVideoRenderer> renderer = it->second;
     renderers_.erase(it);
-#endif
+    TaskRunner* task_runner = base_->task_runner_;
+    base_->textures_->UnregisterTexture(
+        texture_id, [renderer = std::move(renderer), task_runner]() mutable {
+          task_runner->EnqueueTask(
+              [last = std::move(renderer)]() mutable { last = nullptr; });
+        });
     result->Success();
     return;
   }

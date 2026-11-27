@@ -97,7 +97,7 @@ index be024c8..0f232c5 100644
    webrtc::VideoSourceInterface<webrtc::VideoFrame>* source() override {
      return static_cast<RTCDesktopCapturerImpl*>(capturer_.get());
 diff --git a/src/rtc_desktop_capturer_impl.cc b/src/rtc_desktop_capturer_impl.cc
-index 9ebf17e..2dc607c 100644
+index 9ebf17e..d234635 100644
 --- a/src/rtc_desktop_capturer_impl.cc
 +++ b/src/rtc_desktop_capturer_impl.cc
 @@ -18,12 +18,108 @@
@@ -211,7 +211,7 @@ index 9ebf17e..2dc607c 100644
  
  enum { kCaptureDelay = 33, kCaptureMessageId = 1000 };
  
-@@ -44,22 +140,49 @@ RTCDesktopCapturerImpl::RTCDesktopCapturerImpl(
+@@ -44,27 +140,55 @@ RTCDesktopCapturerImpl::RTCDesktopCapturerImpl(
    options_.set_allow_directx_capturer(true);
  #endif
  #ifdef WEBRTC_LINUX
@@ -271,7 +271,13 @@ index 9ebf17e..2dc607c 100644
      }
    });
  }
-@@ -99,6 +222,13 @@ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
+ 
+ RTCDesktopCapturerImpl::~RTCDesktopCapturerImpl() {
++  capture_state_ = CS_STOPPED;
+   thread_->Stop();
+   capturer_.reset();
+ }
+@@ -99,6 +223,13 @@ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
      capture_delay_ = uint32_t(1000.0 / fps);
    }
  
@@ -285,7 +291,42 @@ index 9ebf17e..2dc607c 100644
    if (source_id_ != -1) {
      if (!capturer_->SelectSource(source_id_)) {
        capture_state_ = CS_FAILED;
-@@ -137,6 +267,7 @@ bool RTCDesktopCapturerImpl::IsRunning() {
+@@ -115,21 +246,28 @@ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
+   thread_->BlockingCall([this] { capturer_->Start(this); });
+   capture_state_ = CS_RUNNING;
+   thread_->PostTask([this] { CaptureFrame(); });
+-  if (observer_) {
+-    signaling_thread_->BlockingCall([&, this]() { observer_->OnStart(this); });
++  if (DesktopCapturerObserver* observer = observer_.load()) {
++    signaling_thread_->BlockingCall([&, this]() { observer->OnStart(this); });
+   }
+   return capture_state_;
+ }
+ 
+ void RTCDesktopCapturerImpl::Stop() {
+-  if (observer_) {
++  // HOLLOW: end the loop and wait out a capture already running, so nothing
++  // captures or notifies once Stop returns. Every owner calls Stop before it
++  // drops its reference (ScreenCapturerTrackSource's destructor), which is
++  // what lets NotifyFromCapture take one.
++  capture_state_ = CS_STOPPED;
++  if (!thread_->IsCurrent()) {
++    thread_->BlockingCall([] {});
++  }
++  if (DesktopCapturerObserver* observer = observer_.load()) {
+     if (!signaling_thread_->IsCurrent()) {
+-      signaling_thread_->BlockingCall([&, this]() { observer_->OnStop(this); });
++      signaling_thread_->BlockingCall([&, this]() { observer->OnStop(this); });
+     } else {
+-      observer_->OnStop(this);
++      observer->OnStop(this);
+     }
+   }
+-  capture_state_ = CS_STOPPED;
+ }
+ 
+ bool RTCDesktopCapturerImpl::IsRunning() {
+@@ -137,6 +275,7 @@ bool RTCDesktopCapturerImpl::IsRunning() {
  }
  
  #ifdef WEBRTC_WIN
@@ -293,7 +334,36 @@ index 9ebf17e..2dc607c 100644
  int filterException(int code, PEXCEPTION_POINTERS ex) {
    return EXCEPTION_EXECUTE_HANDLER;
  }
-@@ -173,47 +304,105 @@ void RTCDesktopCapturerImpl::OnCaptureResult(
+@@ -147,73 +286,151 @@ void RTCDesktopCapturerImpl::OnCaptureResult(
+     std::unique_ptr<webrtc::DesktopFrame> frame) {
+   if (result != result_) {
+     if (result == webrtc::DesktopCapturer::Result::ERROR_PERMANENT) {
+-      if (observer_) {
+-        signaling_thread_->BlockingCall(
+-            [&, this]() { observer_->OnError(this); });
+-      }
++      NotifyFromCapture(CaptureEvent::kError);
+       capture_state_ = CS_FAILED;
+       return;
+     }
+ 
+     if (result == webrtc::DesktopCapturer::Result::ERROR_TEMPORARY) {
+       result_ = result;
+-      if (observer_) {
+-        signaling_thread_->BlockingCall(
+-            [&, this]() { observer_->OnPaused(this); });
+-      }
++      NotifyFromCapture(CaptureEvent::kPaused);
+       return;
+     }
+ 
+     if (result == webrtc::DesktopCapturer::Result::SUCCESS) {
+       result_ = result;
+-      if (observer_) {
+-        signaling_thread_->BlockingCall(
+-            [&, this]() { observer_->OnStart(this); });
+-      }
++      NotifyFromCapture(CaptureEvent::kStart);
      }
    }
  
@@ -426,14 +496,43 @@ index 9ebf17e..2dc607c 100644
 +                        << canvas_w_ << "x" << canvas_h_ << " buffer";
 +  }
 +  return buffer;
++}
++
++void RTCDesktopCapturerImpl::NotifyFromCapture(CaptureEvent event) {
++  if (!observer_.load()) {
++    return;
++  }
++  // HOLLOW: posted, never a BlockingCall. The signaling thread destroys the
++  // capturer and joins this thread there (a share stopped while a PipeWire
++  // stream renegotiates its size), so waiting on it froze both threads. The
++  // reference keeps the capturer alive until the observer has heard.
++  scoped_refptr<RTCDesktopCapturer> self(this);
++  signaling_thread_->PostTask([self, event] {
++    DesktopCapturerObserver* observer =
++        static_cast<RTCDesktopCapturerImpl*>(self.get())->observer_.load();
++    if (!observer) {
++      return;
++    }
++    switch (event) {
++      case CaptureEvent::kStart:
++        observer->OnStart(self);
++        break;
++      case CaptureEvent::kPaused:
++        observer->OnPaused(self);
++        break;
++      case CaptureEvent::kError:
++        observer->OnError(self);
++        break;
++    }
++  });
  }
  
  void RTCDesktopCapturerImpl::CaptureFrame() {
 diff --git a/src/rtc_desktop_capturer_impl.h b/src/rtc_desktop_capturer_impl.h
-index 4343754..91f8fcc 100644
+index 4343754..f5f39cb 100644
 --- a/src/rtc_desktop_capturer_impl.h
 +++ b/src/rtc_desktop_capturer_impl.h
-@@ -25,10 +25,13 @@
+@@ -25,10 +25,14 @@
  #include "modules/desktop_capture/desktop_capture_options.h"
  #include "modules/desktop_capture/desktop_capturer.h"
  #include "modules/desktop_capture/desktop_frame.h"
@@ -442,18 +541,23 @@ index 4343754..91f8fcc 100644
  #include "src/internal/vcm_capturer.h"
  #include "src/internal/video_capturer.h"
  
++#include <atomic>
 +#include <vector>
 +
  namespace libwebrtc {
  
  class RTCDesktopCapturerImpl : public RTCDesktopCapturer,
-@@ -64,11 +67,24 @@ class RTCDesktopCapturerImpl : public RTCDesktopCapturer,
+@@ -64,15 +68,33 @@ class RTCDesktopCapturerImpl : public RTCDesktopCapturer,
        std::unique_ptr<webrtc::DesktopFrame> frame) override;
  
   private:
 +  using CanvasBuffer = webrtc::RefCountedObject<webrtc::I420Buffer>;
 +
++  enum class CaptureEvent { kStart, kPaused, kError };
++
    void CaptureFrame();
++  // HOLLOW: tells the observer on the signaling thread without waiting for it.
++  void NotifyFromCapture(CaptureEvent event);
 +  // HOLLOW: a canvas no queued frame still holds; a one-off buffer when every
 +  // pooled one is held, so one stalled encoder never stops the share.
 +  webrtc::scoped_refptr<CanvasBuffer> FreeCanvas();
@@ -461,6 +565,7 @@ index 4343754..91f8fcc 100644
    std::unique_ptr<webrtc::DesktopCapturer> capturer_;
    std::unique_ptr<webrtc::Thread> thread_;
 -  webrtc::scoped_refptr<webrtc::I420Buffer> i420_buffer_;
+-  CaptureState capture_state_ = CS_STOPPED;
 +  // HOLLOW: every frame leaves at ONE size, fixed by the first real frame; a
 +  // source that later changes size (a resized or minimized window) is fitted
 +  // inside it with black bars, so the encoder never reconfigures mid-share.
@@ -470,9 +575,15 @@ index 4343754..91f8fcc 100644
 +  std::vector<webrtc::scoped_refptr<CanvasBuffer>> canvas_pool_;
 +  std::vector<uint8_t> scaled_argb_;
 +  int64_t pool_exhausted_logged_ms_ = 0;
-   CaptureState capture_state_ = CS_STOPPED;
++  // HOLLOW: atomic because Stop() runs on another thread than the loop.
++  std::atomic<CaptureState> capture_state_{CS_STOPPED};
    DesktopType type_;
    webrtc::DesktopCapturer::SourceId source_id_;
+-  DesktopCapturerObserver* observer_ = nullptr;
++  std::atomic<DesktopCapturerObserver*> observer_{nullptr};
+   uint32_t capture_delay_ = 1000;  // 1s
+   webrtc::DesktopCapturer::Result result_ =
+       webrtc::DesktopCapturer::Result::SUCCESS;
 diff --git a/src/rtc_desktop_device_impl.cc b/src/rtc_desktop_device_impl.cc
 index 2c512dc..2c38594 100644
 --- a/src/rtc_desktop_device_impl.cc

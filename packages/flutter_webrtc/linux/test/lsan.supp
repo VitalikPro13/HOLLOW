@@ -1,0 +1,4 @@
+# libwebrtc's portable::vector destroys its elements but never frees its array
+# (third_party/libwebrtc/include/base/portable.h, destroy_all); every
+# RTCMediaStream::video_tracks() call leaks it, in the app as here.
+leak:portable::vector

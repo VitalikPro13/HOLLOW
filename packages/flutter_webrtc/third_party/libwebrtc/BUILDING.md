@@ -11,9 +11,9 @@ Both binaries were built 2026-07-19 from the same pinned sources: Windows on
 the maintainer machine (`D:\libwebrtc-build`), Linux on the build VM
 (`~/libwebrtc-build`) — both trees remain warm for incremental rebuilds. The
 Linux binary was relinked 2026-09-10 with `hollow-pulse-reinit.patch` (below).
-The Windows binary was rebuilt 2026-11-25 with item 5 of
-`hollow-screencast.patch` (issue #165). The Linux `.so` predates item 5 and
-still runs the old frame conversion until it is rebuilt from this patch.
+Both were rebuilt 2026-11-27 with items 5 and 6 of `hollow-screencast.patch`
+(issues #165, #166): `libwebrtc.dll` sha256 `d6f20b38…9782` (its import
+library unchanged), `libwebrtc.so` sha256 `0156ccfb…3931` (same 65 exports).
 
 ## What the custom build changes
 
@@ -93,7 +93,30 @@ braces. Upstream WebRTC main still carries the bug as of 2026-09-10.
    every 10 s, so one slow watcher never freezes the preview or the other
    watchers. A capturer that fails for good (the
    window closed) still reports `OnError`; the plugin turns that into the
-   `desktopCaptureEnded` event (not part of the binary).
+   `desktopCaptureEnded` event (not part of the binary). Upstream also kept
+   one output buffer and reused it whenever the AREA matched, so a 1280x720
+   share whose window turned 720x1280 was written past the buffer's end.
+6. **The capture thread never waits on the signaling thread** (issue #166,
+   same files). Upstream reported a paused, failed or resumed capture with a
+   `BlockingCall` into the signaling thread, while the signaling thread
+   destroys a stopped share's capturer (its track source dies there) and
+   joins the capture thread: a share stopped while a PipeWire stream
+   renegotiated its size froze both threads, and the app with them. Those
+   reports are now posted, each holding a reference so the capturer outlives
+   the observer call. `Stop()` ends the loop and waits out a capture already
+   running before it returns, so no frame reaches a sink its owner tears
+   down after it; every owner (`ScreenCapturerTrackSource`) calls `Stop()`
+   before it drops its reference. `capture_state_` and `observer_` are
+   atomic.
+
+The probe in [`capture_probe/`](capture_probe/) proves items 5 and 6 from the
+wrapper source itself (no display needed): copy the folder to
+`src/hollow_capture_probe/`, add `"hollow_capture_probe:capture_probe"` to
+the root `BUILD.gn` default group, `ninja -C out/Linux-x64
+hollow_capture_probe:capture_probe`, then run `capture_probe canvas`,
+`capture_probe freeze 20` and `capture_probe inflight 20`. Exit 0 = PASS. On
+the pre-#165 wrapper `canvas` crashes (the area-only reuse) and `freeze`
+deadlocks; with item 5 alone `freeze` and `inflight` still deadlock.
 
 Related but *not* in the binary: the flutter_webrtc plugin's
 `updateRtpParameters` (`common/cpp/src/flutter_peerconnection.cc`) must call
