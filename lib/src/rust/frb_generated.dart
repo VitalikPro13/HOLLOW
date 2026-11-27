@@ -203,6 +203,7 @@ abstract class RustLibApi extends BaseApi {
     required String appDir,
     required String version,
     required int build,
+    required String expectedSha256,
   });
 
   Future<void> crateApiRosterApproveDevice({required String devicePeerId});
@@ -489,6 +490,7 @@ abstract class RustLibApi extends BaseApi {
     required String url,
     required String destPath,
     required String expectedSha256,
+    required BigInt expectedSize,
   });
 
   Future<DuressStatus> crateApiIdentityDuressStatus();
@@ -2674,6 +2676,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required String appDir,
     required String version,
     required int build,
+    required String expectedSha256,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -2683,6 +2686,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_String(appDir, serializer);
           sse_encode_String(version, serializer);
           sse_encode_u_32(build, serializer);
+          sse_encode_String(expectedSha256, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -2695,7 +2699,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiUpdaterApplyUpdateConstMeta,
-        argValues: [zipPath, appDir, version, build],
+        argValues: [zipPath, appDir, version, build, expectedSha256],
         apiImpl: this,
       ),
     );
@@ -2703,7 +2707,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiUpdaterApplyUpdateConstMeta => const TaskConstMeta(
     debugName: "apply_update",
-    argNames: ["zipPath", "appDir", "version", "build"],
+    argNames: ["zipPath", "appDir", "version", "build", "expectedSha256"],
   );
 
   @override
@@ -5074,6 +5078,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required String url,
     required String destPath,
     required String expectedSha256,
+    required BigInt expectedSize,
   }) {
     final sink = RustStreamSink<DownloadProgress>();
     unawaited(
@@ -5084,6 +5089,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             sse_encode_String(url, serializer);
             sse_encode_String(destPath, serializer);
             sse_encode_String(expectedSha256, serializer);
+            sse_encode_u_64(expectedSize, serializer);
             sse_encode_StreamSink_download_progress_Sse(sink, serializer);
             pdeCallFfi(
               generalizedFrbRustBinding,
@@ -5097,7 +5103,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             decodeErrorData: sse_decode_String,
           ),
           constMeta: kCrateApiUpdaterDownloadUpdateConstMeta,
-          argValues: [url, destPath, expectedSha256, sink],
+          argValues: [url, destPath, expectedSha256, expectedSize, sink],
           apiImpl: this,
         ),
       ),
@@ -5108,7 +5114,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiUpdaterDownloadUpdateConstMeta =>
       const TaskConstMeta(
         debugName: "download_update",
-        argNames: ["url", "destPath", "expectedSha256", "sink"],
+        argNames: ["url", "destPath", "expectedSha256", "expectedSize", "sink"],
       );
 
   @override

@@ -71,6 +71,13 @@ const RELEASE_URLS: &[&str] = &[
 ];
 const RELEASE_HASHES: &[&str] = &["sha256_windows", "sha256_macos", "sha256_linux", "sha256_linux_targz"];
 
+/// The platforms the in-app updater downloads; each hash rides with its size.
+const UPDATER_PLATFORMS: &[&str] = &["windows", "macos", "linux", "linux_targz"];
+
+/// The largest download size an entry may name (`MAX_DOWNLOAD` in the app's
+/// updater.rs, which caps every download at its entry's size).
+const MAX_DOWNLOAD: u64 = 4 * 1024 * 1024 * 1024;
+
 const LEVELS: &[&str] = &["operational", "info", "maintenance", "warning", "critical"];
 const RELAYS: &[&str] = &["official", "self_hosted", "all"];
 const PLATFORMS: &[&str] = &["windows", "linux", "macos", "android", "ios"];
@@ -137,12 +144,29 @@ pub fn check_manifest(root: &Value) -> Result<(), String> {
         {
             return Err(format!("versions[{i}].critical must be true or false, got {c}"));
         }
+        check_sizes(i, entry)?;
         let parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
         if !seen.insert((parts, build)) {
             return Err(format!("versions[{i}] repeats {v} build {build}; which one an app picks would depend on order"));
         }
     }
     check_full_release_first(latest, versions)
+}
+
+/// Every hashed download names its size (the app caps the download at it), a
+/// whole number of bytes from 1 to [`MAX_DOWNLOAD`]. `fill-hashes` writes both.
+fn check_sizes(i: usize, entry: &Value) -> Result<(), String> {
+    for p in UPDATER_PLATFORMS {
+        let key = format!("size_{p}");
+        let hashed = entry.get(format!("sha256_{p}")).and_then(Value::as_str).is_some_and(|h| !h.is_empty());
+        match entry.get(&key) {
+            None if hashed => return Err(format!("versions[{i}] has sha256_{p} but no {key}; run fill-hashes")),
+            None => {}
+            Some(n) if n.as_u64().is_some_and(|n| (1..=MAX_DOWNLOAD).contains(&n)) => {}
+            Some(n) => return Err(format!("versions[{i}].{key} must be a byte count from 1 to {MAX_DOWNLOAD}, got {n}")),
+        }
+    }
+    Ok(())
 }
 
 /// versions[0] is the full release `latest` names: no build, every download and
@@ -859,7 +883,35 @@ mod tests {
         for k in ["sha256_windows", "sha256_macos", "sha256_linux", "sha256_linux_targz"] {
             e[k] = json!("a".repeat(64));
         }
+        for k in ["size_windows", "size_macos", "size_linux", "size_linux_targz"] {
+            e[k] = json!(98_263_651u64);
+        }
         e
+    }
+
+    /// HOL-SEC-238 N2: the app caps each download at its entry's size, so every
+    /// hashed download must name one the app can use.
+    #[test]
+    fn sign_refuses_a_hashed_download_without_a_usable_size() {
+        let ok = json!({"latest":"0.12.2","versions":[full_release("0.12.2")]});
+        assert!(check_manifest(&ok).is_ok(), "{:?}", check_manifest(&ok));
+        for key in ["size_windows", "size_macos", "size_linux", "size_linux_targz"] {
+            let mut missing = full_release("0.12.2");
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(check_manifest(&json!({"latest":"0.12.2","versions":[missing]})).is_err(), "no {key}");
+            for bad in [json!(0), json!(-1), json!("98263651"), json!(1.5), json!(MAX_DOWNLOAD + 1)] {
+                let mut e = full_release("0.12.2");
+                e[key] = bad.clone();
+                assert!(check_manifest(&json!({"latest":"0.12.2","versions":[e]})).is_err(), "{key}={bad}");
+            }
+        }
+        let patch = json!({"version":"0.12.2","build":1,"url_windows":"https://h/b.zip","sha256_windows":"a".repeat(64)});
+        let m = json!({"latest":"0.12.2","versions":[full_release("0.12.2"), patch.clone()]});
+        assert!(check_manifest(&m).is_err(), "a hashed patch download without a size");
+        let mut sized = patch;
+        sized["size_windows"] = json!(1234);
+        let m = json!({"latest":"0.12.2","versions":[full_release("0.12.2"), sized]});
+        assert!(check_manifest(&m).is_ok(), "{:?}", check_manifest(&m));
     }
 
     /// Old apps and the website read the FIRST entry whose version is `latest`;

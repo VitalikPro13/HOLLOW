@@ -5,11 +5,13 @@
 .DESCRIPTION
     The app only installs an update when (a) manifest.json.sig verifies against
     the Ed25519 key baked into rust/hollow_core/src/api/updater.rs and (b) the
-    downloaded zip hashes to the sha256_<platform> field of its entry. This
-    script produces both from the files ALREADY UPLOADED to the release folder,
-    so the hashes describe exactly what clients will download:
+    downloaded zip hashes to the sha256_<platform> field of its entry, and
+    the download is capped at its size_<platform> byte count (HOL-SEC-238). This
+    script produces all of them from the files ALREADY UPLOADED to the release
+    folder, so they describe exactly what clients will download:
 
-      1. hollow-manifest fill-hashes legal/manifest.json   (downloads each url_*)
+      1. hollow-manifest fill-hashes legal/manifest.json   (downloads each url_*;
+         writes sha256_<platform> and size_<platform>)
       2. hollow-manifest sign        legal/manifest.json   -> legal/manifest.json.sig
       3. scp manifest.json + manifest.json.sig to the release host
       4. hollow-manifest verify --url <live manifest>       (the app's check)
@@ -94,7 +96,7 @@ if ($SkipProvenance -and $patches.Count -eq 0) {
     throw "-SkipProvenance is for a manifest that carries a quick patch; a release always signs its provenance"
 }
 
-Write-Host "[1/4] Hashing every url_* in $manifest" -ForegroundColor Cyan
+Write-Host "[1/4] Hashing and sizing every url_* in $manifest" -ForegroundColor Cyan
 $hashArgs = @('fill-hashes', $manifest)
 if ($LocalDir) { $hashArgs += @('--dir', $LocalDir) }
 & $tool @hashArgs

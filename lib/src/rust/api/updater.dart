@@ -6,8 +6,8 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `apply_update_at`, `apply_update_impl`, `carried_args`, `detect_common_prefix`, `download_inner`, `exec_line`, `extract_zip_to`, `feed_message`, `fetch_bytes`, `fetch_cap`, `install_kind_impl`, `is_deep_link`, `is_release_version`, `launch_update_script_impl`, `macos_relaunch_line`, `manifest_versions_well_formed`, `never_installed`, `normalise_expected_sha256`, `readable_build`, `relaunch_args`, `relaunch_snippet`, `release_display`, `release_tag`, `self_restart_snippet_for`, `self_restart_snippet`, `sh_quote`, `signature_url`, `signature_verifies`, `signed_feed_text`, `spawn_waiter`, `verify_feed_signature_with`, `verify_manifest_signature_with`, `verify_manifest_signature`, `write_macos_update_script`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ReleaseName`
+// These functions are ignored because they are not marked as `pub`: `apply_update_at`, `apply_update_impl`, `carried_args`, `claim_archive`, `detect_common_prefix`, `download_cap`, `download_to`, `exec_line`, `extract_zip_to`, `feed_message`, `fetch_bytes`, `fetch_cap`, `install_kind_impl`, `is_deep_link`, `is_release_version`, `launch_update_script_impl`, `macos_relaunch_line`, `macos_update_script`, `manifest_versions_well_formed`, `never_installed`, `normalise_expected_sha256`, `part_path`, `readable_build`, `relaunch_args`, `relaunch_snippet`, `release_display`, `release_tag`, `self_restart_snippet_for`, `self_restart_snippet`, `sh_quote`, `sha256_file`, `signature_url`, `signature_verifies`, `signed_feed_text`, `spawn_waiter`, `stream_to_part`, `verify_feed_signature_with`, `verify_manifest_signature_with`, `verify_manifest_signature`, `write_macos_update_script`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `MacPlan`, `ReleaseName`, `Release`
 
 String getCurrentVersion() =>
     RustLib.instance.api.crateApiUpdaterGetCurrentVersion();
@@ -36,29 +36,35 @@ Future<String> fetchVersionManifest({required String manifestUrl}) => RustLib
 Future<String> fetchSignedFeed({required String url, required String feed}) =>
     RustLib.instance.api.crateApiUpdaterFetchSignedFeed(url: url, feed: feed);
 
-/// Downloads `url` to `dest_path` and keeps the file ONLY if its SHA-256 matches the
-/// value from the signed manifest. Any failure, a mismatch included, deletes the
-/// partial file and ends the stream with `DownloadProgress::error` set.
+/// Downloads `url` and leaves it at `dest_path` ONLY once its SHA-256 matches the
+/// signed manifest's, capped at `expected_size` (0 = the manifest names none). Any
+/// failure, a mismatch included, ends the stream with `DownloadProgress::error` set.
 Stream<DownloadProgress> downloadUpdate({
   required String url,
   required String destPath,
   required String expectedSha256,
+  required BigInt expectedSize,
 }) => RustLib.instance.api.crateApiUpdaterDownloadUpdate(
   url: url,
   destPath: destPath,
   expectedSha256: expectedSha256,
+  expectedSize: expectedSize,
 );
 
+/// Stages the archive [`download_update`] verified and writes the script that
+/// installs it; the archive is hashed again against `expected_sha256` first.
 Future<String> applyUpdate({
   required String zipPath,
   required String appDir,
   required String version,
   required int build,
+  required String expectedSha256,
 }) => RustLib.instance.api.crateApiUpdaterApplyUpdate(
   zipPath: zipPath,
   appDir: appDir,
   version: version,
   build: build,
+  expectedSha256: expectedSha256,
 );
 
 /// Starts the script [`apply_update`] returned so that it OUTLIVES this

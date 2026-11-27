@@ -302,96 +302,239 @@ fn normalise_expected_sha256(expected: &str) -> Result<String, String> {
     Ok(e)
 }
 
-/// Downloads `url` to `dest_path` and keeps the file ONLY if its SHA-256 matches the
-/// value from the signed manifest. Any failure, a mismatch included, deletes the
-/// partial file and ends the stream with `DownloadProgress::error` set.
+/// The read cap for an entry that names no size (a manifest signed before sizes existed);
+/// a full release is under 200 MB.
+const DEFAULT_DOWNLOAD_CAP: u64 = 1024 * 1024 * 1024;
+
+/// The largest size a manifest entry may name.
+const MAX_DOWNLOAD: u64 = 4 * 1024 * 1024 * 1024;
+
+/// How slowly a download may go before it ends with an error.
+#[derive(Clone, Copy)]
+struct Pace {
+    /// No byte for this long ends it.
+    stall: std::time::Duration,
+    /// The whole download ends after `base` plus a second per `floor_rate` bytes of
+    /// its cap, so a host trickling a byte just inside `stall` cannot hold it forever.
+    base: std::time::Duration,
+    floor_rate: u64,
+}
+
+impl Pace {
+    fn deadline(&self, cap: u64) -> std::time::Duration {
+        self.base + std::time::Duration::from_secs(cap / self.floor_rate.max(1))
+    }
+}
+
+/// A 200 MB build at 32 KiB/s still finishes (under 2 h); a 4 GiB cap ends within 37 h.
+const RELEASE_PACE: Pace = Pace {
+    stall: std::time::Duration::from_secs(60),
+    base: std::time::Duration::from_secs(10 * 60),
+    floor_rate: 32 * 1024,
+};
+
+const CHECKSUM_MISMATCH: &str = "Checksum mismatch: the downloaded file is not the one the signed manifest describes. Nothing was installed.";
+
+/// How many bytes a download may bring: the signed size when the entry has one.
+fn download_cap(expected_size: u64) -> Result<u64, String> {
+    match expected_size {
+        0 => Ok(DEFAULT_DOWNLOAD_CAP),
+        n if n <= MAX_DOWNLOAD => Ok(n),
+        _ => Err("The manifest lists a download larger than the updater accepts. Nothing was installed.".to_string()),
+    }
+}
+
+/// Downloads `url` and leaves it at `dest_path` ONLY once its SHA-256 matches the
+/// signed manifest's, capped at `expected_size` (0 = the manifest names none). Any
+/// failure, a mismatch included, ends the stream with `DownloadProgress::error` set.
 #[frb]
 pub fn download_update(
     url: String,
     dest_path: String,
     expected_sha256: String,
+    expected_size: u64,
     sink: StreamSink<DownloadProgress>,
 ) -> Result<(), String> {
     let rt = get_runtime();
     rt.spawn(async move {
-        if let Err(e) = download_inner(&url, &dest_path, &expected_sha256, &sink).await {
-            let _ = tokio::fs::remove_file(&dest_path).await;
-            let _ = sink.add(DownloadProgress {
-                bytes_downloaded: 0,
-                total_bytes: 0,
-                error: Some(e.clone()),
-            });
+        let result = async {
+            if !url.starts_with("https://") {
+                return Err("Update downloads must use https".to_string());
+            }
+            let client = reqwest::Client::builder()
+                .connect_timeout(RELEASE_PACE.stall)
+                .build()
+                .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+            download_to(&client, &url, Path::new(&dest_path), &expected_sha256, expected_size, RELEASE_PACE, |done, total| {
+                sink.add(DownloadProgress { bytes_downloaded: done, total_bytes: total, error: None }).is_ok()
+            })
+            .await
+        }
+        .await;
+        if let Err(e) = result {
+            let _ = sink.add(DownloadProgress { bytes_downloaded: 0, total_bytes: 0, error: Some(e.clone()) });
             crate::hollow_log!("[updater] Download failed: {e}");
         }
     });
     Ok(())
 }
 
-async fn download_inner(
+/// The bytes stream into a file of their own beside `dest` and are renamed onto it
+/// only once verified, so two downloads never write one file and `dest` only ever
+/// holds a whole, checked archive. `progress` returning false (Dart let go of the
+/// stream) ends the download, and so does `pace`: a silence or the whole download
+/// running past its deadline.
+async fn download_to(
+    client: &reqwest::Client,
     url: &str,
-    dest_path: &str,
+    dest: &Path,
     expected_sha256: &str,
-    sink: &StreamSink<DownloadProgress>,
+    expected_size: u64,
+    pace: Pace,
+    progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
-
     let expected = normalise_expected_sha256(expected_sha256)?;
-    if !url.starts_with("https://") {
-        return Err("Update downloads must use https".to_string());
-    }
-    let resp = reqwest::get(url)
+    let cap = download_cap(expected_size)?;
+    let parent = dest.parent().ok_or("The download has no folder to land in")?;
+    tokio::fs::create_dir_all(parent)
         .await
+        .map_err(|e| format!("Failed to create download directory: {e}"))?;
+    let part = part_path(dest)?;
+    let fetched = tokio::time::timeout(pace.deadline(cap), fetch_to_part(client, url, &part, &expected, expected_size, cap, pace.stall, progress))
+        .await
+        .unwrap_or_else(|_| Err("The download took too long and was stopped. Try again.".to_string()));
+    let landed = match fetched {
+        Ok(()) => tokio::fs::rename(&part, dest).await.map_err(|e| format!("Failed to keep the download: {e}")),
+        Err(e) => Err(e),
+    };
+    if landed.is_err() {
+        let _ = tokio::fs::remove_file(&part).await;
+    }
+    landed
+}
+
+/// Requests `url` into `part` and checks its size and hash against the manifest's.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_to_part(
+    client: &reqwest::Client,
+    url: &str,
+    part: &Path,
+    expected: &str,
+    expected_size: u64,
+    cap: u64,
+    stall: std::time::Duration,
+    progress: impl FnMut(u64, u64) -> bool,
+) -> Result<(), String> {
+    let stalled = || "The download stalled because the server sent nothing for a minute. Try again.".to_string();
+    let resp = tokio::time::timeout(stall, client.get(url).send())
+        .await
+        .map_err(|_| stalled())?
         .map_err(|e| format!("Request failed: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("Server returned {}", resp.status()));
     }
-
-    let total_bytes = resp.content_length().unwrap_or(0);
-    let mut hasher = Sha256::new();
-
-    let dest = PathBuf::from(dest_path);
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("Failed to create download directory: {e}"))?;
+    let announced = resp.content_length();
+    if announced.is_some_and(|n| n > cap || (expected_size > 0 && n != expected_size)) {
+        return Err("The download's size does not match the signed manifest. Nothing was installed.".to_string());
     }
+    let total = if expected_size > 0 { expected_size } else { announced.unwrap_or(0) };
+    let (n, actual) = stream_to_part(resp, part, cap, stall, total, progress).await?;
+    if expected_size > 0 && n != expected_size {
+        Err("The download's size does not match the signed manifest. Nothing was installed.".to_string())
+    } else if actual != expected {
+        Err(CHECKSUM_MISMATCH.to_string())
+    } else {
+        Ok(())
+    }
+}
 
-    let mut file = tokio::fs::File::create(&dest)
+/// Writes the body to `part`, hashing as it goes; returns the byte count and digest.
+async fn stream_to_part(
+    resp: reqwest::Response,
+    part: &Path,
+    cap: u64,
+    stall: std::time::Duration,
+    total: u64,
+    mut progress: impl FnMut(u64, u64) -> bool,
+) -> Result<(u64, String), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::create(part)
         .await
         .map_err(|e| format!("Failed to create file: {e}"))?;
-
-    let mut bytes_downloaded: u64 = 0;
+    let mut hasher = Sha256::new();
+    let mut done: u64 = 0;
     let mut stream = resp.bytes_stream();
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Stream error: {e}"))?;
-        file.write_all(&chunk)
+    loop {
+        let next = tokio::time::timeout(stall, stream.next())
             .await
-            .map_err(|e| format!("Write error: {e}"))?;
+            .map_err(|_| "The download stalled because the server sent nothing for a minute. Try again.".to_string())?;
+        let Some(chunk) = next else { break };
+        let chunk = chunk.map_err(|e| format!("Stream error: {e}"))?;
+        if done + chunk.len() as u64 > cap {
+            return Err("The download is larger than the signed manifest says. Nothing was installed.".to_string());
+        }
+        file.write_all(&chunk).await.map_err(|e| format!("Write error: {e}"))?;
         hasher.update(&chunk);
-        bytes_downloaded += chunk.len() as u64;
-
-        if sink
-            .add(DownloadProgress {
-                bytes_downloaded,
-                total_bytes,
-                error: None,
-            })
-            .is_err()
-        {
-            // Dart dropped the stream (cancel). The caller deletes the partial file.
+        done += chunk.len() as u64;
+        if !progress(done, total) {
             return Err("Download cancelled".to_string());
         }
     }
     file.flush().await.map_err(|e| format!("Write error: {e}"))?;
-    drop(file);
+    Ok((done, hex::encode(hasher.finalize())))
+}
 
-    let actual = hex::encode(hasher.finalize());
-    if actual != expected {
-        return Err("Checksum mismatch: the downloaded file is not the one the signed manifest describes. Nothing was installed.".to_string());
+/// A name beside `dest` that no other download uses. Parts an earlier process left
+/// (a crash mid-download) are removed first; this process's own parts belong to
+/// downloads that may still run, and each removes its own.
+fn part_path(dest: &Path) -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = dest.file_name().and_then(|n| n.to_str()).ok_or("The download has no usable file name")?;
+    let prefix = format!("{name}.part-");
+    let ours = format!("{prefix}{}-", std::process::id());
+    if let Some(entries) = dest.parent().and_then(|p| fs::read_dir(p).ok()) {
+        for e in entries.flatten() {
+            if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix) && !n.starts_with(&ours)) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
     }
+    Ok(dest.with_file_name(format!("{ours}{}", NEXT.fetch_add(1, Ordering::Relaxed))))
+}
 
-    Ok(())
+/// SHA-256 (hex) of the file at `path`, read in full.
+fn sha256_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| format!("The downloaded update could not be read: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("The downloaded update could not be read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Takes the archive for one apply: renamed to a name no download writes, then
+/// hashed AS IT SITS ON DISK against the signed manifest, so what is extracted is
+/// exactly what was checked. A mismatch deletes it and installs nothing.
+fn claim_archive(archive: &str, expected_sha256: &str) -> Result<String, String> {
+    let expected = normalise_expected_sha256(expected_sha256)?;
+    let archive = Path::new(archive);
+    let name = archive.file_name().and_then(|n| n.to_str()).ok_or("The downloaded update has no usable file name")?;
+    let claimed = archive.with_file_name(format!("applying-{name}"));
+    fs::rename(archive, &claimed)
+        .map_err(|e| format!("The downloaded update could not be prepared: {e}. Nothing was installed."))?;
+    if sha256_file(&claimed)? != expected {
+        let _ = fs::remove_file(&claimed);
+        crate::hollow_log!("[updater] The archive on disk does not hash to the manifest's; nothing was installed");
+        return Err(CHECKSUM_MISMATCH.to_string());
+    }
+    claimed.to_str().map(str::to_string).ok_or_else(|| "The downloaded update path is not valid UTF-8".to_string())
 }
 
 #[cfg(test)]
@@ -695,7 +838,8 @@ mod integrity_tests {
         fs::create_dir_all(&app).expect("app dir");
         // The platform's later steps may refuse this fake archive; the staging name is
         // chosen before them.
-        let _ = apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), "0.12.2", 1, &[]);
+        let sha = sha256_file(&zip).unwrap();
+        let _ = apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), &rel("0.12.2", 1, &sha), &[]);
         assert!(tmp.path().join("updates").join("staging-0.12.2-b1").exists());
         assert!(!tmp.path().join("updates").join("staging-0.12.2").exists());
     }
@@ -706,21 +850,295 @@ mod integrity_tests {
         let zip = zip_with_one_file(tmp.path());
         let app = tmp.path().join("app");
         fs::create_dir_all(&app).expect("app dir");
-        let r = apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), "0.12.2", MAX_BUILD + 1, &[]);
+        let sha = sha256_file(&zip).unwrap();
+        let r = apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), &rel("0.12.2", MAX_BUILD + 1, &sha), &[]);
         assert!(r.is_err(), "an out-of-range build was applied: {r:?}");
         assert!(!tmp.path().join("updates").exists(), "an out-of-range build staged files");
     }
+
+    // ── HOL-SEC-238: the download and the archive it applies ──────────────────
+
+    fn sha_hex(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    /// Serves `body` in `pieces` writes `gap` apart, announcing `announce` as the
+    /// Content-Length (None = chunked), then holds the socket for `hold`.
+    fn serve_slow(body: Vec<u8>, announce: Option<usize>, pieces: usize, gap: std::time::Duration, hold: std::time::Duration) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else { return };
+            let mut req = [0u8; 4096];
+            let _ = sock.read(&mut req);
+            let head = match announce {
+                Some(n) => format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"),
+                None => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_string(),
+            };
+            if sock.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            for part in body.chunks(body.len().div_ceil(pieces.max(1)).max(1)) {
+                let framed = if announce.is_some() {
+                    part.to_vec()
+                } else {
+                    [format!("{:x}\r\n", part.len()).into_bytes(), part.to_vec(), b"\r\n".to_vec()].concat()
+                };
+                if sock.write_all(&framed).is_err() {
+                    return;
+                }
+                let _ = sock.flush();
+                std::thread::sleep(gap);
+            }
+            if announce.is_none() {
+                let _ = sock.write_all(b"0\r\n\r\n");
+            }
+            std::thread::sleep(hold);
+        });
+        format!("http://{addr}/u.zip")
+    }
+
+    /// Accepts and never answers.
+    fn serve_silence(hold: std::time::Duration) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let held = listener.accept();
+            std::thread::sleep(hold);
+            drop(held);
+        });
+        format!("http://{addr}/u.zip")
+    }
+
+    const SEC: std::time::Duration = std::time::Duration::from_secs(1);
+    const NONE: std::time::Duration = std::time::Duration::ZERO;
+
+    /// Only the stall bounds it (a minute in all for the download).
+    fn paced(stall: std::time::Duration) -> Pace {
+        Pace { stall, base: 60 * SEC, floor_rate: u64::MAX }
+    }
+
+    fn download(url: &str, dest: &Path, body_sha: &str, size: u64, stall: std::time::Duration) -> Result<(), String> {
+        download_paced(url, dest, body_sha, size, paced(stall))
+    }
+
+    fn download_paced(url: &str, dest: &Path, body_sha: &str, size: u64, pace: Pace) -> Result<(), String> {
+        get_runtime().block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().expect("client");
+            download_to(&client, url, dest, body_sha, size, pace, |_, _| true).await
+        })
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .map(|d| d.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.contains(".part-")).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_download_lands_only_whole_and_verified() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let dest = tmp.path().join("updates").join("0.14.4.zip");
+        let body = vec![7u8; 100_000];
+        for (announce, size) in [(Some(body.len()), body.len() as u64), (None, body.len() as u64), (None, 0)] {
+            let url = serve_slow(body.clone(), announce, 4, NONE, NONE);
+            download(&url, &dest, &sha_hex(&body), size, 10 * SEC).expect("a good download failed");
+            assert_eq!(fs::read(&dest).unwrap(), body);
+            assert!(leftovers(dest.parent().unwrap()).is_empty(), "a part file stayed");
+        }
+        let url = serve_slow(body.clone(), Some(body.len()), 1, NONE, NONE);
+        let e = download(&url, &tmp.path().join("bad.zip"), &sha_hex(b"other"), 0, 10 * SEC);
+        assert_eq!(e, Err(CHECKSUM_MISMATCH.to_string()));
+        assert!(!tmp.path().join("bad.zip").exists() && leftovers(tmp.path()).is_empty(), "a refused download stayed on disk");
+    }
+
+    /// N2: the signed size caps the stream, announced or not, and a body short of it
+    /// is refused as well.
+    #[test]
+    fn a_download_is_capped_at_its_signed_size() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let body = vec![1u8; 50_000];
+        let sha = sha_hex(&body);
+        for (i, (announce, size)) in [
+            (Some(body.len()), body.len() as u64 - 1),
+            (None, body.len() as u64 - 1),
+            (Some(body.len()), body.len() as u64 + 1),
+            (None, body.len() as u64 + 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dest = tmp.path().join(format!("{i}.zip"));
+            let url = serve_slow(body.clone(), announce, 5, NONE, NONE);
+            let e = download(&url, &dest, &sha, size, 10 * SEC);
+            // An unannounced body over the size stops as it passes it, not at its end.
+            let want = if i == 1 { "larger" } else { "size" };
+            assert!(e.as_ref().is_err_and(|e| e.contains(want)), "case {i}: {e:?}");
+            assert!(!dest.exists(), "case {i}: an oversized or short download was kept");
+        }
+        assert!(leftovers(tmp.path()).is_empty(), "a part file stayed");
+        assert_eq!(download_cap(0), Ok(DEFAULT_DOWNLOAD_CAP));
+        assert_eq!(download_cap(MAX_DOWNLOAD), Ok(MAX_DOWNLOAD));
+        assert!(download_cap(MAX_DOWNLOAD + 1).is_err());
+    }
+
+    /// N2: an announced length other than the signed size is refused before a byte
+    /// of the body is read, not after the host has held the download open.
+    #[test]
+    fn an_announced_length_other_than_the_signed_size_is_refused_unread() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let dest = tmp.path().join("0.zip");
+        let url = serve_slow(vec![5u8; 10], Some(DEFAULT_DOWNLOAD_CAP as usize + 1), 1, NONE, 20 * SEC);
+        let started = std::time::Instant::now();
+        let e = download(&url, &dest, &sha_hex(b"x"), 0, 5 * SEC);
+        assert!(e.as_ref().is_err_and(|e| e.contains("size")), "{e:?}");
+        assert!(started.elapsed() < 3 * SEC, "the body was waited for");
+        assert!(!dest.exists() && leftovers(tmp.path()).is_empty());
+    }
+
+    /// N2: a host that stops sending, before the headers or mid-body, ends the
+    /// download instead of holding it open forever.
+    #[test]
+    fn a_stalled_download_ends() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let body = vec![2u8; 40_000];
+        for (i, url) in [
+            serve_slow(body.clone(), Some(body.len() * 2), 1, NONE, 20 * SEC),
+            serve_silence(20 * SEC),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dest = tmp.path().join(format!("{i}.zip"));
+            let started = std::time::Instant::now();
+            let e = download(&url, &dest, &sha_hex(&body), 0, SEC);
+            assert!(e.as_ref().is_err_and(|e| e.contains("stalled")), "case {i}: {e:?}");
+            assert!(started.elapsed() < 10 * SEC, "case {i}: the stall was not timed out");
+            assert!(!dest.exists() && leftovers(tmp.path()).is_empty(), "case {i}: a stalled download stayed");
+        }
+    }
+
+    /// Review F5: a host sending a byte just inside the stall time held a download
+    /// open forever; the whole download has a deadline set by its signed size.
+    #[test]
+    fn a_trickling_download_ends_at_its_deadline() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let dest = tmp.path().join("0.zip");
+        let body = vec![3u8; 40_000];
+        let url = serve_slow(body.clone(), Some(body.len()), 40, SEC / 10, NONE);
+        let started = std::time::Instant::now();
+        let pace = Pace { stall: 2 * SEC, base: SEC, floor_rate: u64::MAX };
+        let e = download_paced(&url, &dest, &sha_hex(&body), body.len() as u64, pace);
+        assert!(e.as_ref().is_err_and(|e| e.contains("too long")), "{e:?}");
+        assert!(started.elapsed() < 3 * SEC, "the deadline did not end it");
+        assert!(!dest.exists() && leftovers(tmp.path()).is_empty(), "a part file stayed");
+        assert!(RELEASE_PACE.deadline(200_000_000) > std::time::Duration::from_secs(200_000_000 / (32 * 1024)));
+        assert!(RELEASE_PACE.deadline(MAX_DOWNLOAD) < std::time::Duration::from_secs(37 * 3600));
+        assert_eq!(RELEASE_PACE.deadline(0), RELEASE_PACE.base);
+    }
+
+    /// N1: two downloads into one destination each write their own file, so the
+    /// second one's bytes never reach the first one's verified archive.
+    #[test]
+    fn two_downloads_never_write_one_file() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let dest = tmp.path().join("0.14.4.zip");
+        let good = vec![3u8; 80_000];
+        let other = vec![9u8; 80_000];
+        let sha = sha_hex(&good);
+        let slow = serve_slow(good.clone(), Some(good.len()), 8, std::time::Duration::from_millis(150), NONE);
+        let fast = serve_slow(other, Some(good.len()), 8, std::time::Duration::from_millis(40), NONE);
+        let (a, b) = get_runtime().block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().expect("client");
+            tokio::join!(
+                download_to(&client, &slow, &dest, &sha, good.len() as u64, paced(10 * SEC), |_, _| true),
+                download_to(&client, &fast, &dest, &sha, good.len() as u64, paced(10 * SEC), |_, _| true),
+            )
+        });
+        assert_eq!(a, Ok(()));
+        assert_eq!(b, Err(CHECKSUM_MISMATCH.to_string()));
+        assert_eq!(fs::read(&dest).unwrap(), good, "another download's bytes reached the verified archive");
+        assert!(leftovers(tmp.path()).is_empty(), "a part file stayed");
+    }
+
+    #[test]
+    fn a_cancelled_download_leaves_nothing() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let dest = tmp.path().join("0.14.4.zip");
+        let body = vec![4u8; 60_000];
+        let url = serve_slow(body.clone(), Some(body.len()), 6, std::time::Duration::from_millis(30), NONE);
+        let e = get_runtime().block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().expect("client");
+            download_to(&client, &url, &dest, &sha_hex(&body), 0, paced(10 * SEC), |done, _| done < 20_000).await
+        });
+        assert_eq!(e, Err("Download cancelled".to_string()));
+        assert!(!dest.exists() && leftovers(tmp.path()).is_empty(), "a cancelled download stayed on disk");
+    }
+
+    /// N1: the apply hashes the archive as it sits on disk, so a file that changed
+    /// after its download was verified is never extracted or scripted.
+    #[test]
+    fn the_apply_rehashes_the_archive_before_extracting() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let zip = zip_with_one_file(tmp.path());
+        let sha = sha256_file(&zip).unwrap();
+        let mut bytes = fs::read(&zip).unwrap();
+        bytes.extend_from_slice(b"appended after the check");
+        fs::write(&zip, &bytes).unwrap();
+        let app = tmp.path().join("app");
+        fs::create_dir_all(&app).expect("app dir");
+        let r = apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), &rel("0.12.2", 0, &sha), &[]);
+        assert_eq!(r, Err(CHECKSUM_MISMATCH.to_string()));
+        let updates = tmp.path().join("updates");
+        let staged = fs::read_dir(updates.join("staging-0.12.2")).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(staged, 0, "a changed archive was extracted");
+        for script in ["update.bat", "update.sh", "relaunch.sh"] {
+            assert!(!updates.join(script).exists(), "{script} was written");
+        }
+        assert!(!zip.exists() && !tmp.path().join("applying-update.zip").exists(), "the refused archive stayed");
+        assert!(claim_archive(zip.to_str().unwrap(), "zz").is_err(), "a malformed checksum was accepted");
+    }
+
+    /// What is applied is the claimed copy: a later download landing on the old name
+    /// cannot swap the bytes under the extractor.
+    #[test]
+    fn a_claimed_archive_no_longer_shares_the_download_name() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let zip = zip_with_one_file(tmp.path());
+        let sha = sha256_file(&zip).unwrap();
+        let claimed = claim_archive(zip.to_str().unwrap(), &sha).expect("a verified archive was refused");
+        fs::write(&zip, b"a later download").unwrap();
+        assert_eq!(sha256_file(Path::new(&claimed)).unwrap(), sha);
+        assert_ne!(Path::new(&claimed), zip.as_path());
+    }
 }
 
+/// Stages the archive [`download_update`] verified and writes the script that
+/// installs it; the archive is hashed again against `expected_sha256` first.
 #[frb]
 pub fn apply_update(
     zip_path: String,
     app_dir: String,
     version: String,
     build: u32,
+    expected_sha256: String,
 ) -> Result<String, String> {
     let data = data_dir()?;
-    apply_update_at(&data, &zip_path, &app_dir, &version, build, &relaunch_args()?)
+    let release = Release { version: &version, build, sha256: &expected_sha256 };
+    apply_update_at(&data, &zip_path, &app_dir, &release, &relaunch_args()?)
+}
+
+/// The manifest entry an apply installs.
+struct Release<'a> {
+    version: &'a str,
+    build: u32,
+    sha256: &'a str,
+}
+
+#[cfg(test)]
+fn rel<'a>(version: &'a str, build: u32, sha256: &'a str) -> Release<'a> {
+    Release { version, build, sha256 }
 }
 
 /// Why an update refused: the relaunch would have dropped one of the app's arguments.
@@ -757,6 +1175,7 @@ fn is_deep_link(arg: &str) -> bool {
 struct ReleaseName {
     tag: String,
     display: String,
+    sha256: String,
 }
 
 /// Every platform's apply, behind the version check: nothing is extracted,
@@ -766,14 +1185,18 @@ fn apply_update_at(
     data: &Path,
     archive_path: &str,
     app_dir: &str,
-    version: &str,
-    build: u32,
+    release: &Release,
     relaunch_args: &[String],
 ) -> Result<String, String> {
+    let (version, build) = (release.version, release.build);
     if !is_release_version(version) || build > MAX_BUILD {
         return Err("Update version is malformed; nothing was installed.".to_string());
     }
-    let rel = ReleaseName { tag: release_tag(version, build), display: release_display(version, build) };
+    let rel = ReleaseName {
+        tag: release_tag(version, build),
+        display: release_display(version, build),
+        sha256: release.sha256.to_string(),
+    };
     apply_update_impl(data, archive_path, app_dir, &rel, relaunch_args)
 }
 
@@ -789,7 +1212,7 @@ fn apply_update_impl(
     _relaunch_args: &[String],
 ) -> Result<String, String> {
     match linux_install_kind_inner() {
-        "flatpak" => apply_update_flatpak(data, archive_path, &rel.display),
+        "flatpak" => apply_update_flatpak(data, archive_path, rel),
         _ => apply_update_tarball(data, archive_path, app_dir, rel, std::process::id()),
     }
 }
@@ -819,14 +1242,15 @@ fn apply_update_impl(
         let staging_str = staging_dir
             .to_str()
             .ok_or("Staging dir path is not valid UTF-8")?;
+        let zip_path = claim_archive(zip_path, &rel.sha256)?;
         let status = std::process::Command::new("/usr/bin/ditto")
-            .args(["-x", "-k", zip_path, staging_str])
+            .args(["-x", "-k", &zip_path, staging_str])
             .status()
             .map_err(|e| format!("Failed to run ditto: {e}"))?;
         if !status.success() {
             return Err(format!("ditto extraction failed (exit {status})"));
         }
-        return write_macos_update_script(data, staging_str, zip_path, app_dir, version, relaunch_args);
+        return write_macos_update_script(data, staging_str, &zip_path, app_dir, version, relaunch_args);
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -842,24 +1266,34 @@ fn apply_update_impl(
             .to_str()
             .ok_or("Staging dir path is not valid UTF-8")?,
     )?;
-    let zip_path_str = bat_quoted_path(&zip_path.replace('/', "\\"))?;
-    let app_dir = bat_quoted_path(app_dir)?;
+    let app_dir = app_dir.trim_end_matches(['\\', '/']);
+    if Path::new(app_dir).file_name().is_none() {
+        return Err("The app folder has no name the update can use. Nothing was installed.".to_string());
+    }
+    let app_q = bat_quoted_path(app_dir)?;
+    let exe = format!("{app_dir}\\hollow.exe");
     // Refused before anything is extracted: an argument the script cannot carry
     // must never relaunch the app without it.
-    let relaunch = bat_relaunch_line(&format!("{app_dir}\\hollow.exe"), relaunch_args)?;
+    let relaunch = bat_relaunch_line(&format!("{app_q}\\hollow.exe"), relaunch_args)?;
 
-    extract_zip_to(zip_path, &staging_dir)?;
+    let zip_path = claim_archive(zip_path, &rel.sha256)?;
+    let zip_path_str = bat_quoted_path(&zip_path.replace('/', "\\"))?;
+    extract_zip_to(&zip_path, &staging_dir)?;
+    let entries = staged_entries(&staging_dir)?;
 
     let bat_path = data.join("updates").join("update.bat");
-    let bat_content = update_bat_script(
+    let bat_content = update_bat_script(&BatPlan {
         version,
-        &staging_str,
-        &zip_path_str,
-        &app_dir,
-        "hollow.exe",
-        std::process::id(),
-        &relaunch,
-    );
+        staging: &staging_str,
+        zip: &zip_path_str,
+        app: &app_q,
+        entries: &entries,
+        wait_image: "hollow.exe",
+        wait_pid: std::process::id(),
+        relaunch: &relaunch,
+        alive: &bat_alive_check(&exe)?,
+        settle_pings: NEW_BUILD_SETTLE_SECS + 1,
+    });
 
     fs::write(&bat_path, bat_content)
         .map_err(|e| format!("Failed to write update script: {e}"))?;
@@ -871,6 +1305,63 @@ fn apply_update_impl(
     }
 }
 
+/// How long a started build must stay up before the update counts and the previous
+/// one is deleted (the Linux script's `sleep 8`).
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const NEW_BUILD_SETTLE_SECS: u32 = 8;
+
+/// Where the Windows swap keeps the new build before it moves in, and the old one
+/// until the new one has started: inside the app folder, so every move is a rename.
+#[cfg(any(target_os = "windows", test))]
+const WIN_NEW: &str = ".hollow-update-new";
+#[cfg(any(target_os = "windows", test))]
+const WIN_OLD: &str = ".hollow-update-old";
+
+/// The top-level names of a staged Windows build, as `update.bat` may write them.
+/// A build without `hollow.exe`, or one naming the person's data, a marker or the
+/// swap's own folders, installs nothing. Windows resolves a name in the app folder
+/// by its 8.3 alias too (`HOLLOW~1` can be `hollow_data`), drops a trailing dot or
+/// space, and folds case beyond ASCII, so a name with `~`, such an ending or any
+/// non-ASCII character refuses as well: the build's own names have none.
+#[cfg(any(target_os = "windows", test))]
+fn staged_entries(staging: &Path) -> Result<Vec<String>, String> {
+    let refused = || "The downloaded archive does not look like a Hollow Windows build. Nothing was installed.".to_string();
+    let mut names = Vec::new();
+    for e in fs::read_dir(staging).map_err(|e| format!("Failed to read staging dir: {e}"))? {
+        let e = e.map_err(|e| format!("Failed to read staging entry: {e}"))?;
+        let name = e.file_name().into_string().map_err(|_| refused())?;
+        let lower = name.to_ascii_lowercase();
+        if BUNDLE_PROFILE_NAMES.contains(&lower.as_str())
+            || lower.starts_with(".hollow-update")
+            || !name.is_ascii()
+            || name.contains('~')
+            || name.ends_with(['.', ' '])
+        {
+            return Err(refused());
+        }
+        names.push(bat_quoted_path(&name).map_err(|_| refused())?);
+    }
+    if !names.iter().any(|n| n.eq_ignore_ascii_case("hollow.exe")) {
+        return Err(refused());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// A command whose exit code is 7 exactly when no `hollow` process runs, or every one
+/// runs from a path other than `exe`. One whose path Windows PowerShell cannot read
+/// (it reports `$null` for another bitness, an elevated process, one security software
+/// guards) counts as running, and so does any failure of the probe itself: a good
+/// update must never be rolled back on what the probe could not see.
+#[cfg(any(target_os = "windows", test))]
+fn bat_alive_check(exe: &str) -> Result<String, String> {
+    let exe = bat_quoted_path(exe)?;
+    Ok(format!(
+        "powershell -NoProfile -NonInteractive -Command \"if (Get-Process -Name 'hollow' -ErrorAction SilentlyContinue | Where-Object {{ -not $_.Path -or $_.Path -eq {} }}) {{ exit 0 }}; exit 7\"",
+        ps_quote(&exe)
+    ))
+}
+
 /// What a copy still failing after its retries leaves on screen, before the key press
 /// that tries again (`echo` lines: no characters cmd reads; the path rides quoted).
 #[cfg(any(target_os = "windows", test))]
@@ -880,39 +1371,85 @@ const COPY_FAILED_2: &str = "The new version is waiting in";
 #[cfg(any(target_os = "windows", test))]
 const COPY_FAILED_3: &str = "Close anything that uses the Hollow folder, then press any key to try again.";
 
+/// A new build that exits within [`NEW_BUILD_SETTLE_SECS`] puts the previous one back.
+#[cfg(any(target_os = "windows", test))]
+const NEW_BUILD_DIED: &str = "The new version did not start, so Hollow went back to the previous one.";
+
+/// Some files could not be put back: neither build is whole, and the old one's
+/// files stay where the person can find them.
+#[cfg(any(target_os = "windows", test))]
+const SWAP_STUCK_1: &str = "The update could not put every file back. The previous version's files are in";
+#[cfg(any(target_os = "windows", test))]
+const SWAP_STUCK_2: &str = "Reinstall Hollow from the website to repair it.";
+
 /// How often a failed copy is tried again on its own, two seconds apart, before it asks.
 #[cfg(any(target_os = "windows", test))]
 const COPY_TRIES: u32 = 5;
 
 /// Shipped up to 0.14.3 though nothing loads them (libssl; the ffmpeg of an older mdk
-/// SDK). xcopy never deletes, so an update removes each unless the new build carries
-/// it again. The installer's twin is `[InstallDelete]` in installer/hollow.iss.
+/// SDK). The swap moves only the new build's own names, so an update deletes each once
+/// the new build runs, unless it ships it again. The installer's twin is `[InstallDelete]` in installer/hollow.iss.
 #[cfg(any(target_os = "windows", test))]
 const RETIRED_BESIDE_EXE: &[&str] = &["libssl-3-x64.dll", "ffmpeg-8.dll"];
 
+/// `update.bat`'s inputs. Every path and entry is already [`bat_quoted_path`] output.
+#[cfg(any(target_os = "windows", test))]
+struct BatPlan<'a> {
+    version: &'a str,
+    staging: &'a str,
+    zip: &'a str,
+    app: &'a str,
+    /// The build's top-level names (from [`staged_entries`]): only these move.
+    entries: &'a [String],
+    wait_image: &'a str,
+    wait_pid: u32,
+    relaunch: &'a str,
+    /// From [`bat_alive_check`]: exit 7 = the new build is not running.
+    alive: &'a str,
+    /// `ping -n` count before the alive check (one second per ping after the first).
+    settle_pings: u32,
+}
+
 /// `update.bat`: waits until process `wait_pid` (named `wait_image`, so a reused pid
-/// is not waited on) is gone, copies the staged files over `app_dir`, cleans up and
-/// runs `relaunch`. A copy that fails relaunches nothing (a half-copied app could
-/// start on mismatched parts): it is tried again a few times, then again on each key
-/// press, from the staged files it keeps. Every path argument is already
-/// [`bat_quoted_path`] output. The script is UTF-8, so the code page switches before
-/// the first line that may hold a non-ASCII path, and delayed expansion is off
+/// is not waited on) is gone, copies the staged build into a folder beside the
+/// installed files, then swaps each of the build's top-level entries by rename,
+/// keeping the old ones aside until the new build has stayed up for the settle time;
+/// a new build that exits by then is swapped back out and the old one started.
+/// Nothing outside the build's own names moves (the person's data, the uninstaller).
+/// A copy or swap that fails puts back what it moved and relaunches nothing; it is
+/// tried again a few times, then again on each key press, and closing the window
+/// leaves the previous version whole. The script is UTF-8, so the code page switches
+/// before the first line that may hold a non-ASCII path, and delayed expansion is off
 /// whatever the registry says, so a `!` in a path or argument stays literal. The
 /// retry delay is `ping`, not `timeout`, which fails at once without console input.
 #[cfg(any(target_os = "windows", test))]
-fn update_bat_script(
-    version: &str,
-    staging_str: &str,
-    zip_path_str: &str,
-    app_dir: &str,
-    wait_image: &str,
-    wait_pid: u32,
-    relaunch: &str,
-) -> String {
+fn update_bat_script(p: &BatPlan) -> String {
+    let (app, new, old) = (p.app, format!("{}\\{WIN_NEW}", p.app), format!("{}\\{WIN_OLD}", p.app));
+    let mut swap = String::new();
+    let mut undo = String::new();
+    let mut stuck = String::new();
+    for e in p.entries {
+        swap.push_str(&format!(
+            "if exist \"{app}\\{e}\" move /Y \"{app}\\{e}\" \"{old}\\{e}\" >NUL 2>&1\r\n\
+             if exist \"{app}\\{e}\" goto undo\r\n\
+             move /Y \"{new}\\{e}\" \"{app}\\{e}\" >NUL 2>&1\r\n\
+             if not exist \"{app}\\{e}\" goto undo\r\n"
+        ));
+        undo.push_str(&format!(
+            "if not exist \"{new}\\{e}\" if exist \"{app}\\{e}\" move /Y \"{app}\\{e}\" \"{new}\\{e}\" >NUL 2>&1\r\n\
+             if exist \"{old}\\{e}\" if not exist \"{app}\\{e}\" move /Y \"{old}\\{e}\" \"{app}\\{e}\" >NUL 2>&1\r\n"
+        ));
+        stuck.push_str(&format!("if exist \"{old}\\{e}\" goto stuck\r\n"));
+    }
+    // Deleted only once the new build runs, so a rollback leaves them in place;
+    // one the new build ships is its own entry and swaps like any other.
     let retire: String = RETIRED_BESIDE_EXE
         .iter()
-        .map(|f| format!("if not exist \"{staging_str}\\{f}\" del /F /Q \"{app_dir}\\{f}\" >NUL 2>&1\r\n"))
+        .filter(|f| !p.entries.iter().any(|e| e.eq_ignore_ascii_case(f)))
+        .map(|f| format!("del /F /Q \"{app}\\{f}\" >NUL 2>&1\r\n"))
         .collect();
+    let (version, staging, zip, relaunch, alive) = (p.version, p.staging, p.zip, p.relaunch, p.alive);
+    let (wait_image, wait_pid, settle) = (p.wait_image, p.wait_pid, p.settle_pings);
     format!(
         "@echo off\r\n\
          setlocal DisableDelayedExpansion\r\n\
@@ -930,11 +1467,24 @@ fn update_bat_script(
              timeout /t 1 /nobreak >NUL\r\n\
              goto wait\r\n\
          )\r\n\
-         echo   Copying files...\r\n\
          set HOLLOW_COPY_TRIES=0\r\n\
          :copy\r\n\
-         xcopy /E /Y /Q \"{staging_str}\\*\" \"{app_dir}\\\" >NUL\r\n\
-         if not errorlevel 1 goto copied\r\n\
+         echo   Copying files...\r\n\
+         rd /S /Q \"{new}\" >NUL 2>&1\r\n\
+         if exist \"{new}\" goto retry\r\n\
+         xcopy /E /I /H /K /Y /Q \"{staging}\\*\" \"{new}\\\" >NUL\r\n\
+         if errorlevel 1 goto retry\r\n\
+         rd /S /Q \"{old}\" >NUL 2>&1\r\n\
+         if exist \"{old}\" goto retry\r\n\
+         mkdir \"{old}\" >NUL 2>&1\r\n\
+         if not exist \"{old}\" goto retry\r\n\
+         echo   Installing...\r\n\
+         {swap}\
+         goto started\r\n\
+         :undo\r\n\
+         {undo}\
+         {stuck}\
+         :retry\r\n\
          set /a HOLLOW_COPY_TRIES+=1\r\n\
          if %HOLLOW_COPY_TRIES% GEQ {COPY_TRIES} goto copyfailed\r\n\
          ping -n 3 127.0.0.1 >NUL\r\n\
@@ -942,36 +1492,45 @@ fn update_bat_script(
          :copyfailed\r\n\
          echo.\r\n\
          echo   {COPY_FAILED_1}\r\n\
-         echo   {COPY_FAILED_2} \"{staging_str}\".\r\n\
+         echo   {COPY_FAILED_2} \"{staging}\".\r\n\
          echo   {COPY_FAILED_3}\r\n\
          echo.\r\n\
          pause >NUL\r\n\
-         echo   Copying files...\r\n\
          set HOLLOW_COPY_TRIES=0\r\n\
          goto copy\r\n\
-         :copied\r\n\
-         echo.\r\n\
+         :started\r\n\
+         echo   Starting the new version...\r\n\
+         {relaunch}\r\n\
+         ping -n {settle} 127.0.0.1 >NUL\r\n\
+         {alive}\r\n\
+         if errorlevel 7 if not errorlevel 8 goto died\r\n\
          echo   Cleaning up...\r\n\
          {retire}\
-         rd /S /Q \"{staging_str}\" >NUL 2>&1\r\n\
-         del /Q \"{zip_path_str}\" >NUL 2>&1\r\n\
+         rd /S /Q \"{old}\" >NUL 2>&1\r\n\
+         rd /S /Q \"{new}\" >NUL 2>&1\r\n\
+         rd /S /Q \"{staging}\" >NUL 2>&1\r\n\
+         del /Q \"{zip}\" >NUL 2>&1\r\n\
          echo.\r\n\
          echo   Successfully updated to v{version}!\r\n\
+         ping -n 3 127.0.0.1 >NUL\r\n\
+         exit\r\n\
+         :died\r\n\
          echo.\r\n\
-         echo   Launching Hollow in:\r\n\
-         echo.\r\n\
-         echo     5...\r\n\
-         timeout /t 1 /nobreak >NUL\r\n\
-         echo     4...\r\n\
-         timeout /t 1 /nobreak >NUL\r\n\
-         echo     3...\r\n\
-         timeout /t 1 /nobreak >NUL\r\n\
-         echo     2...\r\n\
-         timeout /t 1 /nobreak >NUL\r\n\
-         echo     1...\r\n\
-         timeout /t 1 /nobreak >NUL\r\n\
-         echo.\r\n\
+         echo   {NEW_BUILD_DIED}\r\n\
+         {undo}\
+         {stuck}\
+         rd /S /Q \"{old}\" >NUL 2>&1\r\n\
+         rd /S /Q \"{new}\" >NUL 2>&1\r\n\
          {relaunch}\r\n\
+         ping -n 4 127.0.0.1 >NUL\r\n\
+         exit\r\n\
+         :stuck\r\n\
+         echo.\r\n\
+         echo   {SWAP_STUCK_1}\r\n\
+         echo   \"{old}\".\r\n\
+         echo   {SWAP_STUCK_2}\r\n\
+         echo.\r\n\
+         pause >NUL\r\n\
          exit\r\n"
     )
 }
@@ -1007,9 +1566,9 @@ fn bat_quoted_arg(arg: &str) -> Result<String, String> {
 /// Builds the `.app`-swap shell script used on macOS.
 ///
 /// The zip holds a single `*.app` bundle and `app_dir` is where the running one lives.
-/// The script waits for this process to exit, replaces the bundle via `ditto` (which
-/// preserves structure and signature), clears the quarantine attribute, then
-/// relaunches with `open`, carrying `relaunch_args` and the data-root override.
+/// The script ([`macos_update_script`]) waits for this process to exit, swaps the
+/// bundle (`ditto` preserves structure and signature) with a rollback, and relaunches
+/// with `open`, carrying `relaunch_args` and the data-root override.
 #[cfg(target_os = "macos")]
 fn write_macos_update_script(
     data: &std::path::Path,
@@ -1041,7 +1600,8 @@ fn write_macos_update_script(
         .ok_or("Staged app path is not valid UTF-8")?;
     // Install path: keep the bundle's own name, placed back in app_dir.
     let installed_app = format!("{app_dir}/{bundle_name}");
-    // The swap deletes the old bundle whole; a data root inside it would go with it.
+    // The swap deletes the old bundle whole once the new one runs; a data root inside
+    // it would go with it.
     // A portable copy keeps `hollow_data` beside the bundle, never in it.
     if let (Ok(d), Ok(a)) = (fs::canonicalize(data), fs::canonicalize(&installed_app))
         && d.starts_with(&a)
@@ -1058,36 +1618,16 @@ fn write_macos_update_script(
         relaunch_args,
         std::env::var("HOLLOW_DATA_DIR").ok().filter(|v| !v.is_empty()).as_deref(),
     );
-    let log_q = sh_quote(log_str);
-    let installed_q = sh_quote(&installed_app);
-    let staged_q = sh_quote(staged_app_str);
-    let staging_q = sh_quote(staging_str);
-    let zip_q = sh_quote(zip_path);
-    // `pgrep -f` matches the installed bundle's binaries, so it waits for *this* app.
-    let pgrep_q = sh_quote(&format!("{installed_app}/Contents/MacOS/"));
-    let version_q = sh_quote(&format!("Hollow update -> v{version}"));
-    let sh_content = format!(
-        "#!/bin/sh\n\
-         set -e\n\
-         LOG={log_q}\n\
-         echo {version_q} > \"$LOG\"\n\
-         echo \"Waiting for Hollow to close...\" >> \"$LOG\"\n\
-         while pgrep -f {pgrep_q} >/dev/null 2>&1; do\n\
-         \tsleep 1\n\
-         done\n\
-         sleep 1\n\
-         echo \"Replacing bundle...\" >> \"$LOG\"\n\
-         rm -rf {installed_q} >> \"$LOG\" 2>&1 || true\n\
-         /usr/bin/ditto {staged_q} {installed_q} >> \"$LOG\" 2>&1\n\
-         echo \"Clearing quarantine...\" >> \"$LOG\"\n\
-         /usr/bin/xattr -dr com.apple.quarantine {installed_q} >> \"$LOG\" 2>&1 || true\n\
-         echo \"Cleaning up...\" >> \"$LOG\"\n\
-         rm -rf {staging_q} >> \"$LOG\" 2>&1 || true\n\
-         rm -f {zip_q} >> \"$LOG\" 2>&1 || true\n\
-         echo \"Relaunching...\" >> \"$LOG\"\n\
-         {relaunch} >> \"$LOG\" 2>&1\n\
-         exit 0\n"
-    );
+    let sh_content = macos_update_script(&MacPlan {
+        log: log_str,
+        installed: &installed_app,
+        staged: staged_app_str,
+        staging: staging_str,
+        zip: zip_path,
+        version,
+        relaunch: &relaunch,
+        settle_secs: NEW_BUILD_SETTLE_SECS,
+    });
 
     fs::write(&sh_path, &sh_content)
         .map_err(|e| format!("Failed to write update script: {e}"))?;
@@ -1106,6 +1646,118 @@ fn write_macos_update_script(
         .to_str()
         .map(|s| s.to_string())
         .ok_or_else(|| "Script path is not valid UTF-8".to_string())
+}
+
+/// `update.sh`'s inputs, raw (quoted here); `relaunch` is a finished command line.
+#[cfg(target_os = "macos")]
+struct MacPlan<'a> {
+    log: &'a str,
+    installed: &'a str,
+    staged: &'a str,
+    staging: &'a str,
+    zip: &'a str,
+    version: &'a str,
+    relaunch: &'a str,
+    settle_secs: u32,
+}
+
+/// The macOS swap, after the Linux tarball's: the new bundle is copied BESIDE the
+/// installed one first (a failed copy leaves it untouched and starts it again), then
+/// both move by rename, and the old bundle is kept until the new one is still running
+/// after the settle time; a new bundle that exits by then is replaced by the old one,
+/// which starts again. `pgrep -f` on the installed bundle's binaries, anchored at the
+/// start of the command line, waits for and watches *this* app, not another copy whose
+/// path ends in this one's. A swap folder `rm -rf` cannot clear stops the update before
+/// anything moves: `mv` into an existing folder would nest the bundle in it.
+#[cfg(target_os = "macos")]
+fn macos_update_script(p: &MacPlan) -> String {
+    format!(
+        "#!/bin/sh\n\
+         LOG={log_q}\n\
+         APP={installed_q}\n\
+         NEW=\"$APP.update-new\"\n\
+         OLD=\"$APP.update-old\"\n\
+         note() {{ echo \"$1\" >> \"$LOG\" 2>/dev/null; }}\n\
+         running() {{ pgrep -f {pgrep_q} >/dev/null 2>&1; }}\n\
+         relaunch() {{ {relaunch} >> \"$LOG\" 2>&1; }}\n\
+         cleared() {{ rm -rf \"$1\" >> \"$LOG\" 2>&1; ! [ -e \"$1\" ] && ! [ -L \"$1\" ]; }}\n\
+         echo {version_q} > \"$LOG\"\n\
+         note \"Waiting for Hollow to close...\"\n\
+         while running; do sleep 1; done\n\
+         sleep 1\n\
+         note \"Copying the new bundle...\"\n\
+         if ! cleared \"$NEW\"; then\n\
+         note \"could not clear $NEW, the installed bundle was not touched\"\n\
+         relaunch\n\
+         exit 1\n\
+         fi\n\
+         if ! /usr/bin/ditto {staged_q} \"$NEW\" >> \"$LOG\" 2>&1; then\n\
+         note \"could not copy the new bundle, the installed one was not touched\"\n\
+         rm -rf \"$NEW\" >> \"$LOG\" 2>&1\n\
+         relaunch\n\
+         exit 1\n\
+         fi\n\
+         /usr/bin/xattr -dr com.apple.quarantine \"$NEW\" >> \"$LOG\" 2>&1\n\
+         if ! cleared \"$OLD\"; then\n\
+         note \"could not clear $OLD, the installed bundle was not touched\"\n\
+         rm -rf \"$NEW\" >> \"$LOG\" 2>&1\n\
+         relaunch\n\
+         exit 1\n\
+         fi\n\
+         note \"Swapping the bundle...\"\n\
+         if ! mv \"$APP\" \"$OLD\" >> \"$LOG\" 2>&1; then\n\
+         note \"could not move the installed bundle aside, nothing was changed\"\n\
+         rm -rf \"$NEW\" >> \"$LOG\" 2>&1\n\
+         relaunch\n\
+         exit 1\n\
+         fi\n\
+         if ! mv \"$NEW\" \"$APP\" >> \"$LOG\" 2>&1; then\n\
+         note \"could not move the new bundle into place, restoring the previous version\"\n\
+         mv \"$OLD\" \"$APP\" >> \"$LOG\" 2>&1\n\
+         rm -rf \"$NEW\" >> \"$LOG\" 2>&1\n\
+         relaunch\n\
+         exit 1\n\
+         fi\n\
+         note \"Relaunching...\"\n\
+         relaunch\n\
+         sleep {settle}\n\
+         if ! running; then\n\
+         note \"the new version exited early, restoring the previous one\"\n\
+         if cleared \"$APP\" && mv \"$OLD\" \"$APP\" >> \"$LOG\" 2>&1; then relaunch; else note \"could not restore, the previous version stays in $OLD\"; fi\n\
+         exit 1\n\
+         fi\n\
+         note \"Cleaning up...\"\n\
+         rm -rf \"$OLD\" >> \"$LOG\" 2>&1\n\
+         rm -rf {staging_q} >> \"$LOG\" 2>&1\n\
+         rm -f {zip_q} >> \"$LOG\" 2>&1\n\
+         note \"updated to v{version}\"\n\
+         exit 0\n",
+        log_q = sh_quote(p.log),
+        installed_q = sh_quote(p.installed),
+        pgrep_q = sh_quote(&format!("^{}", ere_literal(&format!("{}/Contents/MacOS/", p.installed)))),
+        relaunch = p.relaunch,
+        version_q = sh_quote(&format!("Hollow update -> v{}", p.version)),
+        staged_q = sh_quote(p.staged),
+        staging_q = sh_quote(p.staging),
+        zip_q = sh_quote(p.zip),
+        settle = p.settle_secs,
+        version = p.version,
+    )
+}
+
+/// `s` as an extended regex matching only itself: `pgrep -f` takes a pattern, and a
+/// path holding `$` or `(` never matched, so the script neither waited for the app
+/// nor saw the new one start.
+#[cfg(target_os = "macos")]
+fn ere_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if "\\.[]()*+?{}|^$".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `open -n` of the installed bundle. LaunchServices starts the app with its
@@ -1239,6 +1891,7 @@ fn apply_update_tarball(
     let staging_str = staging
         .to_str()
         .ok_or("Staging dir path is not valid UTF-8")?;
+    let archive_path = &claim_archive(archive_path, &rel.sha256)?;
 
     crate::hollow_log!(
         "[updater] Extracting {} into {}",
@@ -1550,8 +2203,11 @@ fn parse_flatpak_info(text: &str) -> Result<FlatpakInfo, String> {
 fn apply_update_flatpak(
     data: &Path,
     bundle_path: &str,
-    version: &str,
+    rel: &ReleaseName,
 ) -> Result<String, String> {
+    // The host's `flatpak install` reads the file by path: it must be the one hashed.
+    let bundle_path = &claim_archive(bundle_path, &rel.sha256)?;
+    let version = &rel.display;
     let info_text = fs::read_to_string("/.flatpak-info")
         .map_err(|e| {
             crate::hollow_log!("[updater] Could not read /.flatpak-info: {e}");
@@ -2010,7 +2666,8 @@ mod extract_zip_tests {
         }
         let app = tmp.join("app");
         std::fs::create_dir_all(&app).expect("app dir");
-        let r = super::apply_update_at(&tmp, zip_path.to_str().unwrap(), app.to_str().unwrap(), "0.12.0 & calc", 0, &[]);
+        let sha = super::sha256_file(&zip_path).unwrap();
+        let r = super::apply_update_at(&tmp, zip_path.to_str().unwrap(), app.to_str().unwrap(), &super::rel("0.12.0 & calc", 0, &sha), &[]);
         let staged = tmp.join("updates").exists();
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(r.is_err(), "a malformed version was applied: {r:?}");
@@ -2415,6 +3072,22 @@ org.freedesktop.portal.Desktop=talk
         )
     }
 
+    /// HOL-SEC-238 N1: the host's `flatpak install` reads the bundle by path, so it
+    /// is hashed on disk before anything else; a changed bundle installs nothing.
+    #[test]
+    fn a_flatpak_bundle_is_rehashed_before_the_install() {
+        let tmp = unique_tmp("flatpak_rehash");
+        let bundle = tmp.join("0.14.4.flatpak");
+        fs::write(&bundle, b"bundle").unwrap();
+        let sha = sha256_file(&bundle).unwrap();
+        fs::write(&bundle, b"bundle, changed after its download was checked").unwrap();
+        let rel = ReleaseName { tag: "0.14.4".into(), display: "0.14.4".into(), sha256: sha };
+        let r = apply_update_flatpak(&tmp, bundle.to_str().unwrap(), &rel);
+        assert_eq!(r, Err(CHECKSUM_MISMATCH.to_string()));
+        assert!(!bundle.exists() && !tmp.join("applying-0.14.4.flatpak").exists(), "the refused bundle stayed");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn flatpak_info_parse_picks_scope_and_instance() {
         let info = parse_flatpak_info(REAL_FLATPAK_INFO).expect("real /.flatpak-info parses");
@@ -2513,7 +3186,7 @@ org.freedesktop.portal.Desktop=talk
             &data,
             archive.to_str().unwrap(),
             app.to_str().unwrap(),
-            &ReleaseName { tag: "9.9.9".into(), display: "9.9.9".into() },
+            &ReleaseName { tag: "9.9.9".into(), display: "9.9.9".into(), sha256: sha256_file(&archive).unwrap() },
             watched,
         )
         .expect("generate the update script");
@@ -2594,7 +3267,7 @@ org.freedesktop.portal.Desktop=talk
             &data,
             archive.to_str().unwrap(),
             app.to_str().unwrap(),
-            &ReleaseName { tag: "9.9.9".into(), display: "9.9.9".into() },
+            &ReleaseName { tag: "9.9.9".into(), display: "9.9.9".into(), sha256: sha256_file(&archive).unwrap() },
             watched,
         )
         .expect("generate the update script");
@@ -2679,7 +3352,7 @@ org.freedesktop.portal.Desktop=talk
             &c.app.join("hollow_data"),
             c.archive.to_str().unwrap(),
             c.app.to_str().unwrap(),
-            &ReleaseName { tag: "9.9.9".into(), display: "9.9.9".into() },
+            &ReleaseName { tag: "9.9.9".into(), display: "9.9.9".into(), sha256: sha256_file(&c.archive).unwrap() },
             child.id(),
         )
         .expect("generate the update script");
@@ -2769,7 +3442,7 @@ org.freedesktop.portal.Desktop=talk
             &data,
             c.archive.to_str().unwrap(),
             c.app.to_str().unwrap(),
-            &ReleaseName { tag: "9.9.9".into(), display: "9.9.9".into() },
+            &ReleaseName { tag: "9.9.9".into(), display: "9.9.9".into(), sha256: sha256_file(&c.archive).unwrap() },
             1,
         );
         assert_eq!(r, Err(DATA_INSIDE_APP.to_string()));
@@ -2781,6 +3454,7 @@ org.freedesktop.portal.Desktop=talk
 #[cfg(test)]
 mod relaunch_args_tests {
     use super::{bat_quoted_arg, bat_relaunch_line, macos_relaunch_line, update_bat_script};
+    use std::fs;
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -2822,41 +3496,140 @@ mod relaunch_args_tests {
         assert!(r.is_err(), "relaunch written without an argument: {r:?}");
     }
 
+    fn bat_for_test(line: &str, entries: &[String]) -> String {
+        update_bat_script(&super::BatPlan {
+            version: "0.14.2",
+            staging: r"C:\D\staging",
+            zip: r"C:\D\applying-u.zip",
+            app: r"C:\App",
+            entries,
+            wait_image: "hollow.exe",
+            wait_pid: 4242,
+            relaunch: line,
+            alive: &super::bat_alive_check(r"C:\App\hollow.exe").unwrap(),
+            settle_pings: 9,
+        })
+    }
+
     #[test]
     fn the_update_script_relaunches_with_the_original_arguments() {
         let line = bat_relaunch_line(r"C:\App\hollow.exe", &strings(&["--portable", "x y", "%TEMP%"])).unwrap();
         assert_eq!(line, r#"start "" "C:\App\hollow.exe" "--portable" "x y" "%%TEMP%%""#);
-        let bat = update_bat_script("0.14.2", r"C:\D\staging", r"C:\D\u.zip", r"C:\App", "hollow.exe", 4242, &line);
+        let bat = bat_for_test(&line, &strings(&["data", "hollow.exe"]));
         let lines: Vec<&str> = bat.split("\r\n").collect();
-        assert!(lines.contains(&line.as_str()), "relaunch line missing:\n{bat}");
-        assert_eq!(lines.iter().filter(|l| l.starts_with("start ")).count(), 1, "{bat}");
         let pos = |needle: &str| lines.iter().position(|l| l.starts_with(needle)).unwrap();
+        // The new build starts once; the old one again only after a rollback.
+        let starts: Vec<usize> = (0..lines.len()).filter(|i| lines[*i] == line).collect();
+        assert_eq!(starts.len(), 2, "{bat}");
+        assert!(starts[0] > pos(":started") && starts[0] < pos(":died") && starts[1] > pos(":died"), "{bat}");
+        assert_eq!(lines.iter().filter(|l| l.starts_with("start ")).count(), 2, "{bat}");
         // Both settings must be in force before the first line carrying a path.
         assert!(pos("setlocal DisableDelayedExpansion") < pos("xcopy"));
         assert!(pos("chcp 65001") < pos("xcopy"));
-        assert!(pos("xcopy") < pos("start "));
         // It waits for the process that wrote it, by pid.
         assert!(lines[pos("tasklist")].contains("/FI \"PID eq 4242\""), "{bat}");
-        // Only a copy that succeeded reaches the relaunch; a failed one loops back to it.
-        assert_eq!(lines[pos("xcopy") + 1], "if not errorlevel 1 goto copied", "{bat}");
-        assert!(pos(":copy") < pos("xcopy") && pos(":copied") < pos("start "), "{bat}");
-        assert_eq!(lines[..pos(":copied")].iter().filter(|l| l.starts_with("start ")).count(), 0);
-        let failed = &lines[pos(":copyfailed")..pos(":copied")];
+        // The staged build is copied beside the installed files, never over them.
+        assert!(lines[pos("xcopy")].contains(r#""C:\D\staging\*" "C:\App\.hollow-update-new\""#), "{bat}");
+        assert_eq!(lines[pos("xcopy") + 1], "if errorlevel 1 goto retry", "{bat}");
+        let failed = &lines[pos(":copyfailed")..pos(":started")];
         assert_eq!(failed.last(), Some(&"goto copy"), "{bat}");
         assert!(failed.iter().any(|l| l.contains(r#"waiting in "C:\D\staging"."#)), "the message must name the staged files:\n{bat}");
     }
 
     #[test]
     fn the_update_removes_retired_dlls_only_after_a_copy_and_only_if_not_shipped() {
-        let bat = update_bat_script("0.15.0", r"C:\D\staging", r"C:\D\u.zip", r"C:\App", "hollow.exe", 1, "start \"\" x");
+        let line = bat_relaunch_line(r"C:\App\hollow.exe", &[]).unwrap();
+        for shipped in [false, true] {
+            let mut entries = strings(&["data", "hollow.exe"]);
+            if shipped {
+                entries.extend(strings(&["LIBSSL-3-x64.dll", "ffmpeg-8.dll"]));
+            }
+            let bat = bat_for_test(&line, &entries);
+            let lines: Vec<&str> = bat.split("\r\n").collect();
+            let pos = |needle: &str| lines.iter().position(|l| l.starts_with(needle)).unwrap();
+            for dll in super::RETIRED_BESIDE_EXE {
+                let want = format!(r#"del /F /Q "C:\App\{dll}" >NUL 2>&1"#);
+                let at: Vec<usize> = (0..lines.len()).filter(|i| lines[*i] == want).collect();
+                if shipped {
+                    assert!(at.is_empty(), "{dll} the new build ships is deleted:\n{bat}");
+                    continue;
+                }
+                assert_eq!(at.len(), 1, "no single {dll} removal:\n{bat}");
+                // Once the new build is seen running; never before, never on a rollback.
+                assert!(pos(":started") < at[0] && pos("powershell ") < at[0] && at[0] < pos(":died"), "{bat}");
+            }
+        }
+    }
+
+    /// HOL-SEC-238 N3: nothing of the installed build is deleted before the new one
+    /// has stayed up; the old one is only moved aside, and back on any failure.
+    #[test]
+    fn the_windows_update_keeps_the_old_build_until_the_new_one_runs() {
+        let line = bat_relaunch_line(r"C:\App\hollow.exe", &[]).unwrap();
+        let bat = bat_for_test(&line, &strings(&["data", "hollow.exe"]));
         let lines: Vec<&str> = bat.split("\r\n").collect();
         let pos = |needle: &str| lines.iter().position(|l| l.starts_with(needle)).unwrap();
-        for dll in ["libssl-3-x64.dll", "ffmpeg-8.dll"] {
-            let want = format!(r#"if not exist "C:\D\staging\{dll}" del /F /Q "C:\App\{dll}" >NUL 2>&1"#);
-            let at = lines.iter().position(|l| *l == want).unwrap_or_else(|| panic!("no {dll} removal:\n{bat}"));
-            assert!(pos(":copied") < at && at < pos("rd /S /Q"), "{bat}");
-            assert_eq!(lines.iter().filter(|l| l.contains(dll)).count(), 1, "{bat}");
+        let alive = pos("powershell ");
+        assert!(lines[alive].contains(r#"$_.Path -eq 'C:\App\hollow.exe'"#), "{bat}");
+        assert_eq!(lines[alive + 1], "if errorlevel 7 if not errorlevel 8 goto died", "{bat}");
+        assert!(pos(":started") < alive && alive < pos(":died"), "{bat}");
+        let old = r#"rd /S /Q "C:\App\.hollow-update-old""#;
+        let removes_old: Vec<usize> = (0..lines.len()).filter(|i| lines[*i].starts_with(old)).collect();
+        // Cleared before a swap (a leftover), after the alive check, after a rollback.
+        assert!(removes_old.iter().all(|i| *i < pos("echo   Installing") || *i > alive), "{bat}");
+        assert!(removes_old.iter().any(|i| *i > alive && *i < pos(":died")), "the old build is never cleaned up:\n{bat}");
+        // Until the alive check, no line deletes anything but the swap's own folders.
+        for l in &lines[..alive] {
+            if l.starts_with("rd ") || l.starts_with("del ") {
+                assert!(l.contains(".hollow-update-"), "deletes before the new build runs: {l}\n{bat}");
+            }
         }
+        for e in ["data", "hollow.exe"] {
+            let aside = format!(r#"if exist "C:\App\{e}" move /Y "C:\App\{e}" "C:\App\.hollow-update-old\{e}" >NUL 2>&1"#);
+            let into = format!(r#"move /Y "C:\App\.hollow-update-new\{e}" "C:\App\{e}" >NUL 2>&1"#);
+            assert!(pos(&aside) < pos(&into), "{bat}");
+            let back = format!(r#"if exist "C:\App\.hollow-update-old\{e}" if not exist "C:\App\{e}" move /Y "C:\App\.hollow-update-old\{e}" "C:\App\{e}" >NUL 2>&1"#);
+            let backs: Vec<usize> = (0..lines.len()).filter(|i| lines[*i] == back).collect();
+            assert!(backs.iter().any(|i| *i > pos(":undo") && *i < pos(":retry")), "{bat}");
+            assert!(backs.iter().any(|i| *i > pos(":died") && *i < pos(":stuck")), "{bat}");
+        }
+    }
+
+    #[test]
+    fn a_staged_windows_build_names_only_its_own_files() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let ok = tmp.path().join("ok");
+        fs::create_dir_all(ok.join("data")).unwrap();
+        fs::write(ok.join("hollow.exe"), b"x").unwrap();
+        fs::write(ok.join("flutter_windows.dll"), b"x").unwrap();
+        assert_eq!(super::staged_entries(&ok).unwrap(), strings(&["data", "flutter_windows.dll", "hollow.exe"]));
+        // 8.3 aliases of the data folder, a marker and the swap folder; Windows itself
+        // drops a trailing dot or space, so those two are written only elsewhere.
+        let mut bad_names = vec![
+            "hollow_data", "Portable.txt", "portable", ".hollow-update-old", "no exe", "HOLLOW~1", "PORTAB~1.TXT",
+            "HOLLOW~2", "_HOLLO~1", "x~y.dll", "unı.dll",
+        ];
+        if !cfg!(windows) {
+            bad_names.extend(["hollow_data.", "hollow_data "]);
+        }
+        for (i, bad) in bad_names.iter().enumerate() {
+            let dir = tmp.path().join(format!("bad{i}"));
+            fs::create_dir_all(&dir).unwrap();
+            if *bad != "no exe" {
+                fs::write(dir.join("hollow.exe"), b"x").unwrap();
+                fs::write(dir.join(bad), b"x").unwrap();
+            }
+            assert!(super::staged_entries(&dir).is_err(), "{bad} was staged");
+        }
+    }
+
+    #[test]
+    fn the_alive_check_quotes_the_path_for_cmd_and_powershell() {
+        let line = super::bat_alive_check(r"C:\It's 100% mine\hollow.exe").unwrap();
+        assert!(line.contains(r#"$_.Path -eq 'C:\It''s 100%% mine\hollow.exe' }) { exit 0 }; exit 7""#), "{line}");
+        // A process whose path PowerShell cannot read counts as running (review F4).
+        assert!(line.contains("Where-Object { -not $_.Path -or $_.Path -eq '"), "{line}");
+        assert!(super::bat_alive_check("C:\\a\"b\\hollow.exe").is_err());
     }
 
     /// The self-restart hands Start-Process ONE command line: as a list, Windows
@@ -2997,7 +3770,7 @@ mod relaunch_args_tests {
 /// powershell reporting the argv its CommandLineToArgvW-style parse produced.
 #[cfg(all(test, windows))]
 mod update_bat_tests {
-    use super::{bat_quoted_path, bat_relaunch_line, update_bat_script};
+    use super::{bat_quoted_path, bat_relaunch_line, update_bat_script, BatPlan};
     use std::fs;
     use std::time::{Duration, Instant};
 
@@ -3033,14 +3806,22 @@ mod update_bat_tests {
         args
     }
 
+    /// The alive checks a test hands the script: the relaunched "app" here is
+    /// powershell, so the real check (a `hollow.exe` at the app path) cannot see it.
+    const ALIVE: &str = "cmd /c exit 0";
+    const DEAD: &str = "cmd /c exit 7";
+
     /// Writes the real update.bat under `root` (a path full of cmd metacharacters),
     /// whose "app" is powershell reporting its argv, and starts it the way cmd would
-    /// with delayed expansion forced on. `before` runs once the folders exist and
-    /// returns what must stay alive until the script ends (a lock, a process).
+    /// with delayed expansion forced on. The installed folder also holds what the
+    /// build does not name (the uninstaller, the person's data), which nothing may
+    /// touch. `before` runs once the folders exist and returns what must stay alive
+    /// until the script ends (a lock, a process).
     fn start_bat<T>(
         tmp: &std::path::Path,
         wait: (&str, u32),
         extra: &[String],
+        alive: &str,
         before: impl FnOnce(&std::path::Path) -> T,
     ) -> (std::process::Child, Run, T) {
         use std::os::windows::process::CommandExt;
@@ -3052,6 +3833,17 @@ mod update_bat_tests {
         fs::create_dir_all(&app).unwrap();
         fs::write(staging.join("marker.txt"), b"new build").unwrap();
         fs::write(app.join("marker.txt"), b"old build").unwrap();
+        fs::write(staging.join("a.txt"), b"new a").unwrap();
+        fs::write(app.join("a.txt"), b"old a").unwrap();
+        // A directory entry swaps whole: a file only the old build had goes with it.
+        fs::create_dir_all(staging.join("data")).unwrap();
+        fs::write(staging.join("data").join("app.so"), b"new so").unwrap();
+        fs::create_dir_all(app.join("data")).unwrap();
+        fs::write(app.join("data").join("app.so"), b"old so").unwrap();
+        fs::write(app.join("data").join("only_old.txt"), b"old only").unwrap();
+        fs::write(app.join("unins000.exe"), b"uninstaller").unwrap();
+        fs::create_dir_all(app.join("hollow_data")).unwrap();
+        fs::write(app.join("hollow_data").join("keep.txt"), b"data").unwrap();
         let zip = root.join("u.zip");
         fs::write(&zip, b"zip").unwrap();
         let dumper = root.join("dump argv.ps1");
@@ -3062,7 +3854,22 @@ mod update_bat_tests {
             .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
         let relaunch = bat_relaunch_line(&bat_quoted_path(ps.to_str().unwrap()).unwrap(), &ps_args(&dumper, extra)).unwrap();
         let q = |p: &std::path::Path| bat_quoted_path(p.to_str().unwrap()).unwrap();
-        let bat = update_bat_script("9.9.9", &q(&staging), &q(&zip), &q(&app), wait.0, wait.1, &relaunch);
+        // What `staged_entries` lists, after `before` may have added to the build.
+        let mut entries: Vec<String> =
+            fs::read_dir(&staging).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        entries.sort();
+        let bat = update_bat_script(&BatPlan {
+            version: "9.9.9",
+            staging: &q(&staging),
+            zip: &q(&zip),
+            app: &q(&app),
+            entries: &entries,
+            wait_image: wait.0,
+            wait_pid: wait.1,
+            relaunch: &relaunch,
+            alive,
+            settle_pings: 2,
+        });
         let bat_path = tmp.join("update.bat");
         fs::write(&bat_path, bat).unwrap();
         let console = tmp.join("console.txt");
@@ -3101,7 +3908,7 @@ mod update_bat_tests {
     #[test]
     fn update_bat_relaunches_with_every_argument_intact() {
         let tmp = crate::test_tmp::tempdir().expect("tmp");
-        let (child, run, ()) = start_bat(tmp.path(), ("hollow-test-absent.exe", 1), &weird_args(), |_| ());
+        let (child, run, ()) = start_bat(tmp.path(), ("hollow-test-absent.exe", 1), &weird_args(), ALIVE, |_| ());
         // Its exit code is the last command's (a `timeout` with no console input
         // fails), so only what the script did counts.
         let run = finish(child, run);
@@ -3110,9 +3917,39 @@ mod update_bat_tests {
         let got: Vec<&str> = dumped.split('\n').collect();
         let want = weird_args();
         assert_eq!(&got[6..], &want.iter().map(String::as_str).collect::<Vec<_>>()[..], "{got:?}");
-        assert_eq!(fs::read(run.app.join("marker.txt")).unwrap(), b"new build", "xcopy did not install");
+        assert_eq!(fs::read(run.app.join("marker.txt")).unwrap(), b"new build", "the swap did not install");
+        assert_eq!(fs::read(run.app.join("a.txt")).unwrap(), b"new a", "the swap did not install");
+        assert_eq!(fs::read(run.app.join("data").join("app.so")).unwrap(), b"new so", "the folder did not swap");
+        assert!(!run.app.join("data").join("only_old.txt").exists(), "the old folder's file stayed in the new build");
+        assert_untouched(&run);
         assert!(!run.staging.exists(), "staging was not cleaned up");
         assert!(!run.zip.exists(), "the zip was not deleted");
+    }
+
+    /// What the build does not name stays exactly as it was, and the swap's own
+    /// folders are gone once the update ends either way.
+    fn assert_untouched(run: &Run) {
+        assert_eq!(fs::read(run.app.join("unins000.exe")).unwrap(), b"uninstaller", "the uninstaller was touched");
+        assert_eq!(fs::read(run.app.join("hollow_data").join("keep.txt")).unwrap(), b"data", "the data was touched");
+        assert!(!run.app.join(super::WIN_NEW).exists() && !run.app.join(super::WIN_OLD).exists(), "a swap folder stayed");
+    }
+
+    /// HOL-SEC-238 N3: a new build that does not stay up is swapped back out, and
+    /// the previous one starts again.
+    #[test]
+    fn a_new_build_that_dies_is_swapped_back() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let (child, run, ()) = start_bat(tmp.path(), ("hollow-test-absent.exe", 1), &[], DEAD, |_| ());
+        let run = finish(child, run);
+        let text = console(&run);
+        assert!(text.contains(super::NEW_BUILD_DIED), "console:\n{text}");
+        assert_eq!(fs::read(run.app.join("marker.txt")).unwrap(), b"old build", "the old build was not put back:\n{text}");
+        assert_eq!(fs::read(run.app.join("a.txt")).unwrap(), b"old a", "the old build was not put back:\n{text}");
+        assert_eq!(fs::read(run.app.join("data").join("app.so")).unwrap(), b"old so", "the old folder was not put back:\n{text}");
+        assert_eq!(fs::read(run.app.join("data").join("only_old.txt")).unwrap(), b"old only", "the old folder lost a file:\n{text}");
+        assert!(wait_for(&run.out, 60), "nothing was started again; console:\n{text}");
+        assert_untouched(&run);
+        assert!(!text.contains("Successfully updated"), "console:\n{text}");
     }
 
     fn ping(seconds: u32) -> std::process::Child {
@@ -3145,7 +3982,7 @@ mod update_bat_tests {
         let tmp = crate::test_tmp::tempdir().expect("tmp");
         let mut other = ping(90);
         let mut own = ping(6);
-        let (child, run, ()) = start_bat(tmp.path(), ("PING.EXE", own.id()), &[], |_| ());
+        let (child, run, ()) = start_bat(tmp.path(), ("PING.EXE", own.id()), &[], ALIVE, |_| ());
         while own.try_wait().unwrap().is_none() {
             assert!(!run.out.exists(), "relaunched while its own process still ran");
             std::thread::sleep(Duration::from_millis(100));
@@ -3158,13 +3995,14 @@ mod update_bat_tests {
         assert!(other_alive, "the relaunch waited for another process of the same name");
     }
 
-    /// 0.14.3 and older shipped DLLs nothing loads that xcopy leaves behind; the update
-    /// removes each, unless the new build ships it again.
+    /// 0.14.3 and older shipped DLLs nothing loads; the swap moves only the build's own
+    /// names, so the update deletes each once the new build runs, unless the new build
+    /// ships it again, and a rollback leaves them where they were.
     #[test]
     fn update_bat_removes_retired_dlls_unless_the_new_build_ships_them() {
-        for shipped in [false, true] {
+        for (shipped, alive) in [(false, ALIVE), (true, ALIVE), (false, DEAD)] {
             let tmp = crate::test_tmp::tempdir().expect("tmp");
-            let (child, run, ()) = start_bat(tmp.path(), ("hollow-test-absent.exe", 1), &[], |app| {
+            let (child, run, ()) = start_bat(tmp.path(), ("hollow-test-absent.exe", 1), &[], alive, |app| {
                 for dll in super::RETIRED_BESIDE_EXE {
                     fs::write(app.join(dll), b"old").unwrap();
                     if shipped {
@@ -3173,16 +4011,85 @@ mod update_bat_tests {
                 }
             });
             let run = finish(child, run);
-            assert!(wait_for(&run.out, 60), "the relaunched app never ran; console:\n{}", console(&run));
+            let text = console(&run);
+            assert!(wait_for(&run.out, 60), "nothing was relaunched; console:\n{text}");
             for dll in super::RETIRED_BESIDE_EXE {
                 let left = fs::read(run.app.join(dll)).ok();
-                if shipped {
-                    assert_eq!(left.as_deref(), Some(&b"new"[..]), "{dll} the new build ships was removed");
-                } else {
-                    assert_eq!(left, None, "the old {dll} was left beside the app");
-                }
+                let want: Option<&[u8]> = match (shipped, alive == DEAD) {
+                    (_, true) => Some(&b"old"[..]),
+                    (true, false) => Some(&b"new"[..]),
+                    (false, false) => None,
+                };
+                assert_eq!(left.as_deref(), want, "{dll} (shipped {shipped}, rollback {}):\n{text}", alive == DEAD);
             }
-            assert_eq!(fs::read(run.app.join("marker.txt")).unwrap(), b"new build", "xcopy did not install");
+            let marker: &[u8] = if alive == DEAD { b"old build" } else { b"new build" };
+            assert_eq!(fs::read(run.app.join("marker.txt")).unwrap(), marker, "console:\n{text}");
+            assert_untouched(&run);
+        }
+    }
+
+    /// Review F4: Windows PowerShell gives a `hollow` whose image it cannot open
+    /// (another bitness, elevated, guarded by security software) a null `Path`; that
+    /// one counts as running, so a build is dead only when no `hollow` runs at all or
+    /// every one runs from elsewhere. The real line runs through cmd with a stand-in
+    /// `Get-Process`.
+    #[test]
+    fn the_alive_probe_counts_a_process_whose_path_it_cannot_read() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let line = super::bat_alive_check(r"C:\It's 100% mine\hollow.exe").unwrap();
+        let one = |path: &str| format!("[pscustomobject]@{{ Path = {path} }}");
+        let (other, third) = (one(r"'C:\Other\hollow.exe'"), one(r"'C:\Third\hollow.exe'"));
+        let cases = [
+            (String::new(), 7),
+            (one("$null"), 0),
+            (one("''"), 0),
+            (other.clone(), 7),
+            (one(r"'c:\IT''S 100% MINE\HOLLOW.EXE'"), 0),
+            (format!("{other}, {}", one("$null")), 0),
+            (format!("{other}, {third}"), 7),
+        ];
+        for (i, (procs, want)) in cases.iter().enumerate() {
+            let fake = format!("function Get-Process {{ @({procs}) }}; ").replace('%', "%%");
+            let probe = line.replacen("-Command \"", &format!("-Command \"{fake}"), 1);
+            let bat = tmp.path().join(format!("probe{i}.bat"));
+            fs::write(&bat, format!("@echo off\r\n{probe}\r\nexit /b %ERRORLEVEL%\r\n")).unwrap();
+            let code = std::process::Command::new("cmd").args(["/V:ON", "/C"]).arg(&bat).status().unwrap().code();
+            assert_eq!(code, Some(*want), "case {i}: {probe}");
+        }
+    }
+
+    /// The real check through cmd sees a real `hollow.exe` at a path holding `'` and
+    /// `%` (a renamed `ping`), and no longer once it has ended.
+    #[test]
+    fn the_alive_check_sees_a_real_process_at_its_path() {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let dir = tmp.path().join("It's 100% here");
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("hollow.exe");
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        fs::copy(std::path::Path::new(&system).join(r"System32\PING.EXE"), &exe).unwrap();
+        let bat = tmp.path().join("probe.bat");
+        let line = super::bat_alive_check(exe.to_str().unwrap()).unwrap();
+        fs::write(&bat, format!("@echo off\r\n{line}\r\nexit /b %ERRORLEVEL%\r\n")).unwrap();
+        let probe = || std::process::Command::new("cmd").args(["/V:ON", "/C"]).arg(&bat).status().unwrap().code();
+        let mut child = std::process::Command::new(&exe)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let running = probe();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(running, Some(0), "the check missed the running build: {line}");
+        // Another `hollow` whose path cannot be read (an elevated copy) counts as running.
+        let unreadable = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "if (Get-Process -Name 'hollow' -ErrorAction SilentlyContinue | Where-Object { -not $_.Path }) { exit 1 }; exit 0"])
+            .status()
+            .unwrap()
+            .code();
+        if unreadable == Some(0) {
+            assert_eq!(probe(), Some(7), "the check saw a build that had ended: {line}");
         }
     }
 
@@ -3218,7 +4125,7 @@ mod update_bat_tests {
     #[test]
     fn a_copy_blocked_for_a_moment_retries_and_finishes() {
         let tmp = crate::test_tmp::tempdir().expect("tmp");
-        let (child, run, lock) = start_bat(tmp.path(), ("hollow-test-absent.exe", 1), &[], hold_marker);
+        let (child, run, lock) = start_bat(tmp.path(), ("hollow-test-absent.exe", 1), &[], ALIVE, hold_marker);
         let mut kill = KillOnDrop(Some(child.id()));
         // Held from before the first copy for longer than five tries without a pause
         // take, and well inside the five tries two seconds apart.
@@ -3234,6 +4141,7 @@ mod update_bat_tests {
         let run = finish(child, run);
         assert_eq!(fs::read(run.app.join("marker.txt")).unwrap(), b"new build", "xcopy did not install");
         assert!(!run.staging.exists() && !run.zip.exists(), "the update was not cleaned up");
+        assert_untouched(&run);
     }
 
     /// A copy still failing after its retries starts nothing (a half-copied app could
@@ -3243,7 +4151,7 @@ mod update_bat_tests {
     fn a_copy_still_blocked_asks_and_tries_again_on_a_key() {
         use std::io::Write;
         let tmp = crate::test_tmp::tempdir().expect("tmp");
-        let (mut child, run, lock) = start_bat(tmp.path(), ("hollow-test-absent.exe", 1), &[], hold_marker);
+        let (mut child, run, lock) = start_bat(tmp.path(), ("hollow-test-absent.exe", 1), &[], ALIVE, hold_marker);
         let mut kill = KillOnDrop(Some(child.id()));
         let asked = wait_until(60, || console(&run).contains(super::COPY_FAILED_3));
         let text = console(&run);
@@ -3251,6 +4159,10 @@ mod update_bat_tests {
         assert!(text.contains(super::COPY_FAILED_1) && text.contains(super::COPY_FAILED_2), "console:\n{text}");
         assert!(!run.out.exists(), "a half-copied app was started; console:\n{text}");
         assert!(run.zip.exists() && run.staging.exists(), "a failed update threw its files away");
+        // HOL-SEC-238 N3: `a.txt` moved before the held `marker.txt` refused, and was
+        // put back, so closing this window now leaves the previous build whole.
+        assert_eq!(fs::read(run.app.join("a.txt")).unwrap(), b"old a", "a half-swapped build was left; console:\n{text}");
+        assert!(!run.app.join(super::WIN_OLD).join("a.txt").exists(), "the old file stayed aside");
         drop(lock);
         child.stdin.as_mut().unwrap().write_all(b"\r\n").unwrap();
         let relaunched = wait_for(&run.out, 60);
@@ -3276,12 +4188,13 @@ mod update_bat_tests {
         let app = tmp.path().join("app");
         fs::create_dir_all(&app).unwrap();
         let bad = vec!["--portable".to_string(), "x\" & calc & \"".to_string()];
-        let r = super::apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), "0.14.2", 0, &bad);
+        let sha = super::sha256_file(&zip).unwrap();
+        let r = super::apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), &super::rel("0.14.2", 0, &sha), &bad);
         assert!(r.is_err(), "an uncarriable argument was accepted: {r:?}");
         assert!(!tmp.path().join("updates").join("update.bat").exists(), "a script was written");
         let staged = tmp.path().join("updates").join("staging-0.14.2").join("hollow.exe");
         assert!(!staged.exists(), "the update was extracted");
-        let ok = super::apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), "0.14.2", 0, &bad[..1]);
+        let ok = super::apply_update_at(tmp.path(), zip.to_str().unwrap(), app.to_str().unwrap(), &super::rel("0.14.2", 0, &sha), &bad[..1]);
         let bat = fs::read_to_string(ok.expect("a carriable argument was refused")).unwrap();
         assert!(bat.contains(r#"\hollow.exe" "--portable""#), "{bat}");
         assert!(bat.contains(&format!("/FI \"PID eq {}\"", std::process::id())), "it must wait for the app that wrote it:\n{bat}");
@@ -3343,5 +4256,234 @@ mod macos_update_script_tests {
         let script = fs::read_to_string(path).unwrap();
         let removes: Vec<&str> = script.lines().filter(|l| l.starts_with("rm ")).collect();
         assert!(removes.iter().all(|l| !l.contains("hollow_data'") && !l.contains("Apps' ")), "{script}");
+    }
+
+    /// A fake bundle whose binary is `sleep` (up for a minute) or `true` (exits at
+    /// once) under the bundle's name, so its command line starts with the bundle's
+    /// binary folder as a real app's does.
+    fn fake_bundle(dir: &std::path::Path, tag: &str, stays: bool) {
+        let macos = dir.join("Hollow.app").join("Contents").join("MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        fs::write(dir.join("Hollow.app").join("Contents").join("which"), tag).unwrap();
+        let binary = if stays { "/bin/sleep" } else { "/usr/bin/true" };
+        std::os::unix::fs::symlink(binary, macos.join("Hollow")).unwrap();
+    }
+
+    /// Starts a fake bundle's binary as the script's relaunch does, noting its tag.
+    fn start_fake(bundle: &std::path::Path, ran: &std::path::Path) {
+        let tag = fs::read_to_string(bundle.join("Contents").join("which")).unwrap();
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(ran).unwrap();
+        std::io::Write::write_all(&mut f, format!("{tag}\n").as_bytes()).unwrap();
+        let mut child = std::process::Command::new(bundle.join("Contents").join("MacOS").join("Hollow")).arg("60").spawn().unwrap();
+        std::thread::spawn(move || child.wait());
+    }
+
+    struct MacRun {
+        _tmp: crate::test_tmp::TestDir,
+        root: std::path::PathBuf,
+        apps: std::path::PathBuf,
+        staging: std::path::PathBuf,
+        zip: std::path::PathBuf,
+        ran: std::path::PathBuf,
+        log: std::path::PathBuf,
+        ok: bool,
+    }
+
+    /// Ends every fake this run started: they all run from under its own root.
+    impl Drop for MacRun {
+        fn drop(&mut self) {
+            let mine = format!("^{}", super::ere_literal(self.root.to_str().unwrap()));
+            let _ = std::process::Command::new("pkill").args(["-f", &mine]).status();
+        }
+    }
+
+    impl MacRun {
+        fn which(&self) -> String {
+            fs::read_to_string(self.apps.join("Hollow.app").join("Contents").join("which")).unwrap_or_default()
+        }
+        fn ran(&self) -> Vec<String> {
+            fs::read_to_string(&self.ran).unwrap_or_default().split_whitespace().map(str::to_string).collect()
+        }
+        fn log(&self) -> String {
+            fs::read_to_string(&self.log).unwrap_or_default()
+        }
+    }
+
+    /// Runs the real swap script on a fake installed bundle ("old") and a staged one
+    /// ("new"); the relaunch notes the started bundle's tag, then starts its binary
+    /// instead of `open`.
+    fn run_mac_update(new_stays: bool, stage: bool) -> MacRun {
+        run_mac_update_while(new_stays, stage, None)
+    }
+
+    /// `old_runs_for`: the installed binary is running when the script starts and
+    /// quits after that long.
+    fn run_mac_update_while(new_stays: bool, stage: bool, old_runs_for: Option<std::time::Duration>) -> MacRun {
+        run_mac_update_with(new_stays, stage, old_runs_for, |_| ())
+    }
+
+    /// The test's folders, for `prep` to add to before the script runs.
+    struct MacPrep<'a> {
+        apps: &'a std::path::Path,
+        ran: &'a std::path::Path,
+    }
+
+    fn run_mac_update_with(
+        new_stays: bool,
+        stage: bool,
+        old_runs_for: Option<std::time::Duration>,
+        prep: impl FnOnce(&MacPrep),
+    ) -> MacRun {
+        let tmp = crate::test_tmp::tempdir().expect("tmp");
+        let root = tmp.path().join("It's a $dir");
+        let apps = root.join("Apps");
+        let staging = root.join("data").join("updates").join("staging-9.9.9");
+        let ran = root.join("ran.txt");
+        fake_bundle(&apps, "old", true);
+        if stage {
+            fake_bundle(&staging, "new", new_stays);
+        } else {
+            fs::create_dir_all(&staging).unwrap();
+        }
+        let zip = root.join("data").join("updates").join("applying-9.9.9.zip");
+        fs::write(&zip, b"zip").unwrap();
+        let installed = apps.join("Hollow.app");
+        let log = root.join("update.log");
+        prep(&MacPrep { apps: &apps, ran: &ran });
+        let ran_q = super::sh_quote(ran.to_str().unwrap());
+        let relaunch = format!(
+            "{{ cat \"$APP/Contents/which\"; echo; }} >> {ran_q}; nohup \"$APP/Contents/MacOS/Hollow\" 60 >/dev/null 2>&1 &"
+        );
+        let script = super::macos_update_script(&super::MacPlan {
+            log: log.to_str().unwrap(),
+            installed: installed.to_str().unwrap(),
+            staged: staging.join("Hollow.app").to_str().unwrap(),
+            staging: staging.to_str().unwrap(),
+            zip: zip.to_str().unwrap(),
+            version: "9.9.9",
+            relaunch: &relaunch,
+            settle_secs: 2,
+        });
+        let path = root.join("update.sh");
+        fs::write(&path, script).unwrap();
+        if let Some(after) = old_runs_for {
+            fs::write(&ran, "old\n").unwrap();
+            let mut old = std::process::Command::new(installed.join("Contents").join("MacOS").join("Hollow")).arg("60").spawn().unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(after);
+                let _ = old.kill();
+                let _ = old.wait();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let ok = std::process::Command::new("/bin/sh").arg(&path).status().unwrap().success();
+        MacRun { _tmp: tmp, root, apps, staging, zip, ran, log, ok }
+    }
+
+    fn swap_folders_gone(r: &MacRun) -> bool {
+        !r.apps.join("Hollow.app.update-new").exists() && !r.apps.join("Hollow.app.update-old").exists()
+    }
+
+    #[test]
+    fn the_macos_update_swaps_the_bundle_once_the_new_one_runs() {
+        let r = run_mac_update(true, true);
+        assert!(r.ok, "log:\n{}", r.log());
+        assert_eq!(r.which(), "new", "log:\n{}", r.log());
+        assert_eq!(r.ran(), ["new"], "log:\n{}", r.log());
+        assert!(swap_folders_gone(&r), "the swap left a folder behind");
+        assert!(!r.staging.exists() && !r.zip.exists(), "the update was not cleaned up");
+    }
+
+    /// The script waits for the running app before it touches its bundle, whatever
+    /// regex characters its path holds (`$` here).
+    #[test]
+    fn the_macos_update_waits_for_the_running_app() {
+        let started = std::time::Instant::now();
+        let r = run_mac_update_while(true, true, Some(std::time::Duration::from_secs(4)));
+        assert!(r.ok, "log:\n{}", r.log());
+        assert!(started.elapsed() >= std::time::Duration::from_secs(6), "it swapped while the app still ran; log:\n{}", r.log());
+        assert_eq!(r.which(), "new");
+        assert_eq!(r.ran(), ["old", "new"], "log:\n{}", r.log());
+    }
+
+    /// HOL-SEC-238 N3: a new bundle that exits at once is replaced by the old one,
+    /// which starts again.
+    #[test]
+    fn the_macos_update_rolls_back_when_the_new_bundle_dies() {
+        let r = run_mac_update(false, true);
+        assert!(!r.ok, "a failed update reported success; log:\n{}", r.log());
+        assert_eq!(r.which(), "old", "the old bundle was not put back; log:\n{}", r.log());
+        assert_eq!(r.ran(), ["new", "old"], "log:\n{}", r.log());
+        assert!(swap_folders_gone(&r), "the rollback left a folder behind");
+        assert!(r.log().contains("exited early"), "log:\n{}", r.log());
+    }
+
+    /// HOL-SEC-238 N3: the copy happens before the installed bundle is touched, so a
+    /// copy that fails (a full disk, a missing bundle) leaves it whole and running.
+    #[test]
+    fn a_failed_macos_copy_leaves_the_installed_bundle() {
+        let r = run_mac_update(true, false);
+        assert!(!r.ok, "a failed copy reported success; log:\n{}", r.log());
+        assert_eq!(r.which(), "old", "the installed bundle was touched; log:\n{}", r.log());
+        assert_eq!(r.ran(), ["old"], "the installed bundle did not start again; log:\n{}", r.log());
+        assert!(swap_folders_gone(&r), "the failed copy left a folder behind");
+    }
+
+    /// Review F2: a swap folder an earlier run left and `rm -rf` cannot clear would
+    /// take the installed bundle inside it (`mv` into a folder), so a rollback put
+    /// back the leftover; the update stops before it moves anything and starts the
+    /// installed bundle again.
+    #[test]
+    fn a_leftover_swap_folder_stops_the_update_before_the_swap() {
+        use std::os::unix::fs::PermissionsExt;
+        /// Makes every folder under `dir` writable again, wherever the swap moved it.
+        fn unstick(dir: &std::path::Path) {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+            for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    unstick(&e.path());
+                }
+            }
+        }
+        for leftover in ["Hollow.app.update-old", "Hollow.app.update-new"] {
+            let r = run_mac_update_with(false, true, None, |p| {
+                let stuck = p.apps.join(leftover).join("stuck");
+                fs::create_dir_all(&stuck).unwrap();
+                fs::write(stuck.join("file"), b"x").unwrap();
+                fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
+            });
+            unstick(&r.apps);
+            let nested = r.apps.join("Hollow.app").join("Hollow.app").exists();
+            assert!(!r.ok, "{leftover}: reported success; log:\n{}", r.log());
+            assert_eq!(r.which(), "old", "{leftover}: no working bundle (nested old bundle: {nested}); log:\n{}", r.log());
+            assert_eq!(r.ran(), ["old"], "{leftover}: log:\n{}", r.log());
+            assert!(!nested, "{leftover}: the bundle was moved into the leftover; log:\n{}", r.log());
+            if leftover.ends_with("old") {
+                assert!(!r.apps.join("Hollow.app.update-new").exists(), "the copy stayed; log:\n{}", r.log());
+            }
+        }
+    }
+
+    /// Review F3: `pgrep -f` matched the bundle path anywhere in a command line, so
+    /// another install whose path ends in this one's (`~/Applications/Hollow.app` for
+    /// `/Applications/Hollow.app`) kept a dead new build as a success.
+    #[test]
+    fn another_install_does_not_hide_a_dead_new_build() {
+        let r = run_mac_update_with(false, true, None, |p| {
+            let elsewhere = p.apps.parent().unwrap().join("elsewhere").join(p.apps.strip_prefix("/").unwrap());
+            fake_bundle(&elsewhere, "other", true);
+            let (bundle, ran) = (elsewhere.join("Hollow.app"), p.ran.to_path_buf());
+            // After the script's wait for this app, before it checks the new one.
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                start_fake(&bundle, &ran);
+            });
+        });
+        assert!(!r.ok, "a dead new build reported success; which {}, ran {:?}; log:\n{}", r.which(), r.ran(), r.log());
+        assert_eq!(r.which(), "old", "log:\n{}", r.log());
+        let mut ran = r.ran();
+        assert_eq!(ran.pop().as_deref(), Some("old"), "the old bundle did not start again; log:\n{}", r.log());
+        ran.sort();
+        assert_eq!(ran, ["new", "other"], "log:\n{}", r.log());
     }
 }

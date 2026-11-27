@@ -31,7 +31,8 @@ hollow-manifest <command> [args]
   fill-hashes <manifest.json> [--dir <folder>]
       For every url_windows / url_macos / url_linux / url_linux_targz in every
       version entry, write the matching sha256_windows / sha256_macos /
-      sha256_linux / sha256_linux_targz field. url_linux is the Flatpak bundle
+      sha256_linux / sha256_linux_targz field and its size_<platform> byte
+      count (the app caps the download at it). url_linux is the Flatpak bundle
       and url_linux_targz the portable Linux tarball, so a Linux release
       carries two hashes. A file is read from --dir by its URL basename when
       present there, otherwise DOWNLOADED from the URL, so the hash is of what
@@ -39,8 +40,9 @@ hollow-manifest <command> [args]
 
   sign <manifest.json> --key <key-file> [--out <manifest.json.sig>]
       Check the manifest (three-part versions, a bounded `build`, a boolean
-      `critical`, no repeated version and build, and versions[0] = the full
-      `latest` release with every download URL and hash, since apps up to
+      `critical`, no repeated version and build, a size beside every hash,
+      and versions[0] = the full `latest` release with every download URL,
+      hash and size, since apps up to
       0.12.1 and the website read that entry), then write the base64 Ed25519
       signature over its exact bytes.
 
@@ -303,13 +305,15 @@ fn fill_hashes(args: &[String]) -> Result<(), String> {
                 format!("sha256_{platform}"),
                 serde_json::Value::String(digest),
             );
+            // The app caps the download at this size (apps up to 0.14.3 ignore it).
+            obj.insert(format!("size_{platform}"), serde_json::Value::from(bytes.len() as u64));
             written += 1;
         }
     }
     let out = serde_json::to_string_pretty(&root).map_err(|e| format!("serialise: {e}"))?;
     fs::write(manifest_path, format!("{out}\n"))
         .map_err(|e| format!("write {manifest_path}: {e}"))?;
-    println!("wrote {written} sha256 field(s) to {manifest_path}");
+    println!("wrote {written} sha256 and size field pair(s) to {manifest_path}");
     Ok(())
 }
 
@@ -807,6 +811,36 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// HOL-SEC-238 N2: every hash `fill-hashes` writes comes with the byte count the
+    /// app caps that download at, and the result passes the signing check.
+    #[test]
+    fn fill_hashes_writes_each_hash_with_its_size() {
+        let dir = scratch("fill");
+        let mut entry = serde_json::json!({"version": "0.14.4", "date": "d", "notes": "n"});
+        let mut sizes = Vec::new();
+        for (i, k) in ["windows", "windows_setup", "macos", "macos_dmg", "linux", "linux_targz", "android"].iter().enumerate() {
+            let name = format!("f-{k}.bin");
+            let body = vec![b'x'; 100 + i];
+            fs::write(dir.join(&name), &body).unwrap();
+            entry[format!("url_{k}")] = serde_json::json!(format!("https://h/{name}"));
+            sizes.push((k.to_string(), body));
+        }
+        let manifest = dir.join("manifest.json");
+        fs::write(&manifest, serde_json::json!({"latest": "0.14.4", "versions": [entry]}).to_string()).unwrap();
+        fill_hashes(&[manifest.to_str().unwrap().into(), "--dir".into(), dir.to_str().unwrap().into()]).unwrap();
+        let root: serde_json::Value = serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+        let e = &root["versions"][0];
+        for (k, body) in &sizes {
+            let hashed = ["windows", "macos", "linux", "linux_targz"].contains(&k.as_str());
+            assert_eq!(e.get(format!("size_{k}")).and_then(|v| v.as_u64()), hashed.then_some(body.len() as u64), "{k}");
+            if hashed {
+                assert_eq!(e[format!("sha256_{k}")], serde_json::json!(sha256_hex(body)), "{k}");
+            }
+        }
+        assert!(feeds::check_manifest(&root).is_ok(), "{:?}", feeds::check_manifest(&root));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn sign_status(dir: &Path, body: &str, extra: &[&str]) -> Result<u64, String> {

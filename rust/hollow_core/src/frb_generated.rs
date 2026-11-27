@@ -796,6 +796,7 @@ fn wire__crate__api__updater__apply_update_impl(
             let api_app_dir = <String>::sse_decode(&mut deserializer);
             let api_version = <String>::sse_decode(&mut deserializer);
             let api_build = <u32>::sse_decode(&mut deserializer);
+            let api_expected_sha256 = <String>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
                 transform_result_sse::<_, String>((move || {
@@ -804,6 +805,7 @@ fn wire__crate__api__updater__apply_update_impl(
                         api_app_dir,
                         api_version,
                         api_build,
+                        api_expected_sha256,
                     )?;
                     Ok(output_ok)
                 })())
@@ -3363,6 +3365,7 @@ fn wire__crate__api__updater__download_update_impl(
             let api_url = <String>::sse_decode(&mut deserializer);
             let api_dest_path = <String>::sse_decode(&mut deserializer);
             let api_expected_sha256 = <String>::sse_decode(&mut deserializer);
+            let api_expected_size = <u64>::sse_decode(&mut deserializer);
             let api_sink = <StreamSink<
                 crate::api::updater::DownloadProgress,
                 flutter_rust_bridge::for_generated::SseCodec,
@@ -3374,6 +3377,7 @@ fn wire__crate__api__updater__download_update_impl(
                         api_url,
                         api_dest_path,
                         api_expected_sha256,
+                        api_expected_size,
                         api_sink,
                     )?;
                     Ok(output_ok)
