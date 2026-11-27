@@ -221,7 +221,8 @@ pub(crate) fn carry_marks_to_keep(
         let Ok(op_json) = serde_json::to_string(op) else { continue };
         let msg = super::types::HavenMessage::CrdtOpBroadcast { server_id: state.server_id.clone(), op_json };
         let Some(json) = super::olm_lane::carried_json(&msg) else { continue };
-        super::olm_lane::carry_to_identities(ws_cmd_tx, ws_room_peers, held.iter(), local_peer_str, &json, super::olm_lane::NoSession::Queue);
+        let to = held.iter().filter(|m| state.may_hand(op, m));
+        super::olm_lane::carry_to_identities(ws_cmd_tx, ws_room_peers, to, local_peer_str, &json, super::olm_lane::NoSession::Queue);
     }
 }
 

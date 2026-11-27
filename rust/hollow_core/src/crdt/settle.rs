@@ -54,6 +54,15 @@ fn fresh_key_holds(settled: &ServerState, op: &CrdtOp) -> bool {
     settled.join_secret.as_ref().is_some_and(|r| *r.hlc() == op.hlc && r.read() == secret)
 }
 
+/// HOL-SEC-234: whether the key in force in `settled` is the one the settling `on` stands
+/// on put there. Any other key went to every member of its day, the members this settling
+/// drops among them (a kept member serves a peer the recovery hold keeps), so it never
+/// stands.
+fn key_from_settling(settled: &ServerState, on: &super::fold::Base) -> bool {
+    let (Some(now), Some(then)) = (settled.join_secret.as_ref(), on.state.join_secret.as_ref()) else { return false };
+    on.state.cp_settles.is_some() && now.hlc() == then.hlc() && now.read() == then.read()
+}
+
 fn is_checkpoint(op: &CrdtOp) -> bool {
     matches!(op.payload, CrdtPayload::ServerCheckpoint { .. })
 }
@@ -186,6 +195,11 @@ impl ServerState {
     }
 
     #[cfg(test)]
+    pub(crate) fn key_from_settling_for_test(settled: &ServerState, on: &super::fold::Base) -> bool {
+        key_from_settling(settled, on)
+    }
+
+    #[cfg(test)]
     pub(crate) fn fresh_key_holds_for_test(settled: &ServerState, op: &CrdtOp) -> bool {
         fresh_key_holds(settled, op)
     }
@@ -221,7 +235,8 @@ impl ServerState {
         }
         // The key and the lock move inside the settled state itself (item 12): no member
         // folding the settling holds a key from before it.
-        let key = if self.anchor_owner().as_deref() == Some(me) && !self.key_stands(&scratch, me, s.keys_after_ms) {
+        let stands = self.key_stands(&scratch, me, s.keys_after_ms) && key_from_settling(&scratch, &current);
+        let key = if self.anchor_owner().as_deref() == Some(me) && !stands {
             let mut secret = [0u8; 32];
             getrandom::fill(&mut secret).ok()?;
             let op = self.create_op(CrdtPayload::JoinKeySet { secret: super::operations::JoinSecret(hex::encode(secret)) });
@@ -316,9 +331,8 @@ impl ServerState {
             changed.push(ingested);
         }
         let (state, stamp, key) = self.settling_json_on(me, &device.peer_id(), s, now, on)?;
-        if let Some(key) = key {
-            changed.push(self.ingest_remote(std::slice::from_ref(&key)));
-            ops.push(key);
+        if let Some(key) = &key {
+            changed.push(self.ingest_remote(std::slice::from_ref(key)));
         }
         let covers = self.checkpoint_covers();
         // The mark first: a held mark keeps every settling but its line's ineligible.
@@ -326,7 +340,9 @@ impl ServerState {
         changed.push(ingested);
         let (settling, ingested) = self.author_checkpoint(CrdtPayload::ServerCheckpoint { state, covers })?;
         changed.push(ingested);
-        ops.extend([sign, settling]);
+        // The fresh key goes out last (F5 3.3, HOL-SEC-234): a member folding it before the
+        // settling would still hold the server under its recovery hold.
+        ops.extend([sign, settling].into_iter().chain(key));
         Some((ops, changed))
     }
 
@@ -542,9 +558,13 @@ pub(crate) mod tests {
         let (before, after) = rosters();
         let s = Settling { before: view_of(&[&before]), dropped: &[keys(LAPTOP).1], t_ms: 3_000, seen: &w.seen, roster: after.clone(), home: None, keys_after_ms: None };
         judged_by(&mut w.owner, after);
-        let (mut ops, _) = w.owner.author_settling(&keys(OWNER).1, &s, &keys(PHONE).0).expect("the settling is written");
-        let settling = ops.pop().unwrap();
-        (settling, ops.pop().unwrap())
+        let (ops, _) = w.owner.author_settling(&keys(OWNER).1, &s, &keys(PHONE).0).expect("the settling is written");
+        (settling_of(&ops), ops.iter().find(|o| matches!(o.payload, P::SettleSign { .. })).cloned().expect("the settle sign"))
+    }
+
+    /// The settling among a settling's ops: its last checkpoint (the fresh key goes after it).
+    fn settling_of(ops: &[CrdtOp]) -> CrdtOp {
+        ops.iter().rev().find(|o| matches!(o.payload, P::ServerCheckpoint { .. })).cloned().expect("the settling")
     }
 
     /// Section 8.3, two settlings at once: two siblings settle two lost devices on one
@@ -872,7 +892,7 @@ pub(crate) mod tests {
         assert_eq!(t_ms, 3_000, "precondition: \"not sure\" reads T as the first fold of the phone's oldest restore point");
         let s = Settling { before: view_of(&[&before]), dropped: &[keys(LAPTOP).1], t_ms, seen, roster: after.clone(), home: home.map(str::to_string), keys_after_ms: None };
         judged_by(phone, after);
-        phone.author_settling(&keys(OWNER).1, &s, &keys(PHONE).0).map(|(mut ops, _)| ops.pop().unwrap())
+        phone.author_settling(&keys(OWNER).1, &s, &keys(PHONE).0).map(|(ops, _)| settling_of(&ops))
     }
 
     /// HOL-SEC-221: a "not sure" settling of a server the lost device founded, on a device
@@ -1448,7 +1468,7 @@ pub(crate) mod tests {
         let s = Settling { before: w.owner.authority.clone(), dropped: &dropped, t_ms: 3_000, seen: &seen, roster: after, home: None, keys_after_ms: None };
         let on = SettleOn::Witnessed(Box::new(w.cp1.clone()));
         let (ops, _) = w.owner.author_settling_on(&keys(OWNER).1, &s, &keys(PHONE).0, &on).expect("the settling is written");
-        let settling = ops.last().unwrap();
+        let settling = &settling_of(&ops);
         let state = settled_state(settling);
         assert_eq!(state.cp_parent.as_deref(), Some(hex::encode(w.cp1.content_hash()).as_str()), "a child of X");
         assert!(!["before T", "after T"].contains(&state.name.read().as_str()), "the dropped device's rename survived: {}", state.name.read());
@@ -1479,7 +1499,7 @@ pub(crate) mod tests {
         assert_eq!(w.owner.rollback_point(&keys(OWNER).1).map(|o| o.hlc), Some(w.cp1.hlc.clone()), "R is the phone's checkpoint");
         let parent = w.owner.base.as_ref().map(|b| b.hash_hex());
         let (ops, _) = w.owner.author_settling_on(&keys(OWNER).1, &s, &keys(PHONE).0, &SettleOn::Rollback).expect("the rollback is written");
-        let state = settled_state(ops.last().unwrap());
+        let state = settled_state(&settling_of(&ops));
         assert_eq!(state.cp_parent, parent, "a child of our base");
         assert!(!["before T", "after T"].contains(&state.name.read().as_str()), "the dropped device's rename survived: {}", state.name.read());
     }

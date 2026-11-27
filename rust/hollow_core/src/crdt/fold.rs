@@ -2702,7 +2702,8 @@ impl ServerState {
     /// authority closure of the joiner's admission (every admission its admitters' spans
     /// rest on back to the base, and the role changes of those members), then the newest
     /// other ops while they fit in `budget` bytes; the base and the closure are outside the
-    /// budget. The joiner's paced digest catch-up pulls the rest. Fold order.
+    /// budget. The joiner's paced digest catch-up pulls the rest. Fold order. Nothing
+    /// [`Self::may_hand`] withholds from the joiner (HOL-SEC-234).
     pub fn join_answer(&self, joiner: &str, budget: usize) -> Vec<&CrdtOp> {
         let mut pick: Vec<&CrdtOp> = Vec::new();
         let mut taken: HashSet<OpKey> = HashSet::new();
@@ -2750,6 +2751,7 @@ impl ServerState {
             bytes += serde_json::to_string(op).map_or(0, |j| j.len());
             take(op, &mut pick, &mut taken);
         }
+        pick.retain(|op| self.may_hand(op, joiner));
         pick.sort_by(|a, b| fold_order(a, b));
         pick
     }

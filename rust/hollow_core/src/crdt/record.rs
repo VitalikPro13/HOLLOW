@@ -355,7 +355,7 @@ pub(crate) mod tests {
         let dropped = [keys(PHONE).1];
         let s = super::super::settle::Settling { before: f.authority.clone(), dropped: &dropped, t_ms: T, seen: &seen, roster: after, home: None, keys_after_ms: None };
         let (ops, _) = f.author_settling_on(&keys(OWNER).1, &s, &keys(LAPTOP).0, &super::super::settle::SettleOn::Record(ids.clone())).expect("the settling is written");
-        let P::ServerCheckpoint { state, .. } = &ops.last().unwrap().payload else { panic!("a checkpoint") };
+        let P::ServerCheckpoint { state, .. } = &ops.iter().rev().find(|o| matches!(o.payload, P::ServerCheckpoint { .. })).unwrap().payload else { panic!("a checkpoint") };
         let st = crate::crdt::server_state::parse_state(state).expect("a state");
         for (tag, want) in [(MEMBER, true), (MOD, true), (LATE, false)] {
             assert_eq!(st.members.contains_key(&keys(tag).1), want, "member {tag}");
@@ -410,7 +410,7 @@ pub(crate) mod tests {
         let (ops, _) = settle(&mut f, Some(T));
         let key = ops.iter().find(|o| matches!(o.payload, P::JoinKeySet { .. })).expect("a fresh key rides the settling");
         assert_eq!((key.author.as_str(), key.proven_device()), (keys(OWNER).1.as_str(), Some(keys(LAPTOP).1.as_str())), "ours, from the counted laptop");
-        let P::ServerCheckpoint { state, .. } = &ops.last().unwrap().payload else { panic!("the settling last") };
+        let P::ServerCheckpoint { state, .. } = &ops.iter().rev().find(|o| matches!(o.payload, P::ServerCheckpoint { .. })).unwrap().payload else { panic!("the settling last") };
         let st = crate::crdt::server_state::parse_state(state).unwrap();
         let P::JoinKeySet { secret } = &key.payload else { unreachable!() };
         assert!(st.join_secret.as_ref().is_some_and(|r| r.read() == secret), "the settled state holds the fresh key itself");
@@ -424,6 +424,47 @@ pub(crate) mod tests {
         assert!(late.iter().any(|o| matches!(o.payload, P::JoinKeySet { .. })), "a key set before a dropped device's cut-off is replaced");
         let (unknown, _) = settle(&mut f, None);
         assert!(unknown.iter().any(|o| matches!(o.payload, P::JoinKeySet { .. })), "an unknown cut-off never lets a key stand");
+    }
+
+    /// HOL-SEC-234: a key our counted device set after the cut-off OUTSIDE a settling (an
+    /// invite reset, or the missing-key tick, during the recovery hold) reached every
+    /// member of its day, the ones a settling drops among them: the next settling replaces
+    /// it. A key a settling put there still stands.
+    #[test]
+    fn a_key_set_outside_a_settling_never_stands() {
+        let w = recorded_world();
+        let mut f = baseless_replica(&w.log, OWNER, LAPTOP, true);
+        f.authority = view_after(false);
+        let _ = f.rebuild_now();
+        let (_, after) = crate::crdt::hold::tests::owner_rosters();
+        let seen = SeenAt::new();
+        let dropped = [keys(PHONE).1];
+        let ids: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let settle = |f: &mut ServerState| {
+            let s = super::super::settle::Settling { before: f.authority.clone(), dropped: &dropped, t_ms: T, seen: &seen, roster: after.clone(), home: None, keys_after_ms: Some(T) };
+            f.author_settling_on(&keys(OWNER).1, &s, &keys(LAPTOP).0, &super::super::settle::SettleOn::Record(ids.clone())).expect("the settling is written").0
+        };
+        let _ = settle(&mut f);
+        let reset = f.author_checked(P::JoinKeySet { secret: JoinSecret(hex::encode([9u8; 32])) }).expect("our reset, from the counted laptop");
+        assert!(f.join_secret.as_ref().is_some_and(|r| *r.hlc() == reset.hlc), "precondition: the reset is the key in force");
+        let base = f.base.as_deref().cloned().expect("the settled base");
+        assert!(!ServerState::key_from_settling_for_test(&f, &base), "the reset is not the settled base's key");
+        assert!(f.key_stands_for_test(&f.clone(), &keys(OWNER).1, Some(T)), "precondition: the old rule lets the reset stand");
+        let again = settle(&mut f);
+        let fresh = again.iter().find(|o| matches!(o.payload, P::JoinKeySet { .. })).expect("the settling replaces a key set outside a settling");
+        assert_ne!(fresh.hlc, reset.hlc);
+        assert!(matches!(again.last().map(|o| &o.payload), Some(P::JoinKeySet { .. })), "the fresh key goes out after the settling, not before it");
+        let base = f.base.as_deref().cloned().expect("the new settled base");
+        assert!(ServerState::key_from_settling_for_test(&f, &base), "control: the key a settling set is its base's");
+        assert!(!settle(&mut f).iter().any(|o| matches!(o.payload, P::JoinKeySet { .. })), "and it stands at the next settling");
+        // An ordinary checkpoint holding a reset is no settling's key either.
+        let reset = f.author_checked(P::JoinKeySet { secret: JoinSecret(hex::encode([10u8; 32])) }).expect("another reset");
+        let covers = f.checkpoint_covers();
+        let json = f.checkpoint_json(&keys(OWNER).1, &[], crate::crdt::hlc::wall_clock_ms()).expect("a checkpoint");
+        let _ = f.author_checkpoint(P::ServerCheckpoint { state: json, covers }).expect("the checkpoint becomes the base");
+        let base = f.base.as_deref().cloned().expect("the ordinary base");
+        assert!(base.state.cp_settles.is_none() && base.state.join_secret.as_ref().is_some_and(|r| *r.hlc() == reset.hlc), "precondition: an ordinary base holding the reset");
+        assert!(!ServerState::key_from_settling_for_test(&f, &base), "an ordinary checkpoint's key");
     }
 
     /// Review F5c item 8 (fail closed): the fresh key must be the key in force in the
@@ -447,7 +488,7 @@ pub(crate) mod tests {
         let out = f.author_settling_on(&keys(OWNER).1, &s, &keys(LAPTOP).0, &super::super::settle::SettleOn::Record(BTreeSet::new()));
         if let Some((ops, _)) = out {
             let key = ops.iter().find(|o| matches!(o.payload, P::JoinKeySet { .. })).expect("a settling past the cut-off sets a key");
-            let P::ServerCheckpoint { state, .. } = &ops.last().unwrap().payload else { panic!("the settling last") };
+            let P::ServerCheckpoint { state, .. } = &ops.iter().rev().find(|o| matches!(o.payload, P::ServerCheckpoint { .. })).unwrap().payload else { panic!("the settling last") };
             let st = crate::crdt::server_state::parse_state(state).unwrap();
             assert!(
                 ServerState::fresh_key_holds_for_test(&st, key),

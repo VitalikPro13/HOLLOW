@@ -274,6 +274,58 @@ impl ServerState {
             .max_by(|a, b| a.hlc.cmp(&b.hlc))
     }
 
+    /// HOL-SEC-234: whether `peer` may be handed an op that `carries_secret`. Outside a
+    /// recovery the existing gates decide (true here). During one, only a fold member whose
+    /// admission the NEW view counts, through every admitter back to the base or the owner:
+    /// not one only the hold keeps counted. The members a settling may drop thus never get
+    /// a key or door set while the person picks, and only kept members hand out links.
+    pub(crate) fn takes_secrets(&self, peer: &str) -> bool {
+        if !self.in_recovery() {
+            return true;
+        }
+        let mut seen = HashSet::new();
+        self.admitted_by_view(&super::resolve_identity(peer), &mut seen)
+    }
+
+    /// [`Self::takes_secrets`] for `op` going to `peer`: false when the rule withholds it.
+    /// A checkpoint this replica held before its recovery began (the base it recorded at
+    /// the trigger, that base's lineage, or one first folded earlier) is every member's of
+    /// that day (the floor pins one for KEEP), never one set while the person picks.
+    pub(crate) fn may_hand(&self, op: &CrdtOp, peer: &str) -> bool {
+        !op.payload.carries_secret() || self.takes_secrets(peer) || self.folded_before_recovery(op)
+    }
+
+    fn folded_before_recovery(&self, op: &CrdtOp) -> bool {
+        let Some(r) = self.recovery.as_deref() else { return false };
+        if !matches!(op.payload, CrdtPayload::ServerCheckpoint { .. }) {
+            return false;
+        }
+        // A step back drops the old base's first fold; the recovery row keeps its id.
+        let id = hex::encode(self.content_of(op));
+        r.base.as_deref() == Some(id.as_str())
+            || r.pre.cp_lineage.contains(&id)
+            || self.first_folds.get(&id).is_some_and(|ms| *ms < r.trigger_ms)
+    }
+
+    fn admitted_by_view(&self, master: &str, seen: &mut HashSet<String>) -> bool {
+        if !self.is_member(master) || self.is_banned(master) {
+            return false;
+        }
+        if self.anchor_owner().as_deref() == Some(master) {
+            return true;
+        }
+        // A cycle of admissions proves nothing.
+        if !seen.insert(master.to_string()) {
+            return false;
+        }
+        let added = self.op_log.iter().rev().find(|o| matches!(&o.payload, CrdtPayload::MemberAdded { peer_id, .. } if peer_id == master));
+        match added {
+            // Seated by the base, which the view judged eligible.
+            None => true,
+            Some(o) => (self.direct_verdict(o) == Verdict::Counted || self.is_endorsed(o)) && self.admitted_by_view(&o.author, seen),
+        }
+    }
+
     /// D34-1: `master`'s current span opens with an admission the NEW view counts.
     fn counted_admission(&self, master: &str) -> bool {
         self.op_log
@@ -722,7 +774,7 @@ pub(crate) mod tests {
         owner: ServerState,
         log: Vec<CrdtOp>,
         cp0: CrdtOp,
-        cp1: CrdtOp,
+        pub(crate) cp1: CrdtOp,
         /// A sibling of cp1 on cp0, by the same phone: off cp1's line.
         fork: CrdtOp,
     }
@@ -1919,5 +1971,96 @@ pub(crate) mod tests {
         m.ingest_remote(std::slice::from_ref(&dr));
         assert!(!m.in_recovery() && m.is_member(&keys(MEMBER).1), "precondition: the retire ends the hold");
         assert_eq!(door_of(&m), None, "the dropped phone's lock holds no door once the hold ended");
+    }
+
+    // a16-sec234b
+    pub(crate) const NEWCOMER: u8 = 20;
+    pub(crate) const MODS_PICK: u8 = 21;
+
+    /// HOL-SEC-234: during part A's hold the fold still seats every member the dropped
+    /// phone admitted, the ones the settling will drop among them, so membership is not the
+    /// test: only a member whose admission the new view counts, back through every admitter
+    /// to the owner or the base, takes the join key, a door or a checkpoint. A newcomer the
+    /// owner's counted laptop admits during the hold does; one MOD (admitted by the phone)
+    /// admits does not. Outside a recovery nothing is withheld.
+    /// MEMBER's replica under part A's hold (the owner's phone dropped), holding a newcomer
+    /// and an invite reset from the owner's counted laptop, a rename, and a newcomer MOD
+    /// admitted; and MOD's replica, which lacks the laptop's ops. Returns (MEMBER's, MOD's,
+    /// the reset, the rename).
+    pub(crate) fn hold_with_a_reset() -> (ServerState, ServerState, CrdtOp, CrdtOp) {
+        let (_, log) = baseless_world();
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        assert!(!m.in_recovery() && m.takes_secrets(&keys(MOD).1), "control: no hold, nothing withheld");
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        assert!(m.recovery.as_deref().is_some_and(Recovery::keeps_fold), "precondition: part A holds");
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        laptop.authority = view_after(false);
+        let _ = laptop.rebuild_now();
+        let newcomer = admit(&mut laptop, NEWCOMER);
+        let key = laptop.author_checked(P::JoinKeySet { secret: super::super::operations::JoinSecret(hex::encode([7u8; 32])) }).expect("the owner's reset");
+        let rename = laptop.author_checked(P::ServerRenamed { new_name: "kept".into() }).expect("an ordinary op");
+        let mut moderator = baseless_replica(&log, MOD, MOD_PHONE, true);
+        moderator.authority = view_after(false);
+        let _ = moderator.rebuild_now();
+        let picked = admit(&mut moderator, MODS_PICK);
+        m.ingest_remote(&[newcomer, picked, key.clone(), rename.clone()]);
+        (m, moderator, key, rename)
+    }
+
+    #[test]
+    fn during_a_hold_only_a_member_the_new_view_admitted_takes_a_secret() {
+        let (mut m, _, key, rename) = hold_with_a_reset();
+        for who in [MOD, LATE, MODS_PICK, NEWCOMER] {
+            assert!(m.is_member(&keys(who).1), "precondition: the fold seats {who}");
+        }
+        assert!(m.takes_secrets(&keys(OWNER).1) && m.takes_secrets(&keys(NEWCOMER).1), "the owner and the laptop's newcomer");
+        assert!(!m.takes_secrets(&keys(MOD).1) && !m.takes_secrets(&keys(LATE).1), "a member only the hold keeps counted");
+        assert!(!m.takes_secrets(&keys(MODS_PICK).1), "a newcomer admitted by such a member");
+        assert!(!m.takes_secrets(&keys(STRANGER).1), "a banned identity");
+        assert!(m.may_hand(&rename, &keys(MOD).1) && !m.may_hand(&key, &keys(MOD).1) && m.may_hand(&key, &keys(NEWCOMER).1));
+        // A ban the fold holds beside a seat (a ban removes the seat; this one is set by hand).
+        let mut banned = m.clone();
+        banned.banned_members.insert(keys(NEWCOMER).1, super::super::admin_lww::AdminLwwReg::new(true, rename.hlc.clone(), 0));
+        assert!(banned.is_member(&keys(NEWCOMER).1) && !banned.takes_secrets(&keys(NEWCOMER).1), "a banned identity the fold still seats");
+        let (_, _, lock) = locked_world();
+        let mut lock_op = |door: Option<super::super::operations::JoinSecret>| m.create_op(P::JoinLock { link: lock.link.clone(), door, grants: Default::default() });
+        let (door, bare) = (lock_op(Some(super::super::operations::JoinSecret(hex::encode(lock.door.as_slice())))), lock_op(None));
+        assert!(!m.may_hand(&door, &keys(MOD).1) && m.may_hand(&bare, &keys(MOD).1), "a lock's door is withheld, a lock without one is not");
+    }
+
+    /// HOL-SEC-234: a join answer during the hold hands the join key only to a newcomer
+    /// the view admitted through its admitter; one a member only the hold counts admitted
+    /// gets every other op (the legacy whole-log answer comes from a server no recovery holds).
+    #[test]
+    fn a_join_answer_during_a_hold_hands_the_key_only_to_a_newcomer_the_view_admitted() {
+        let (m, _, key, rename) = hold_with_a_reset();
+        let has = |ops: &[&CrdtOp], op: &CrdtOp| ops.iter().any(|o| o.hlc == op.hlc && o.author == op.author);
+        let to_picked = m.join_answer(&keys(MODS_PICK).1, usize::MAX);
+        assert!(has(&to_picked, &rename) && !has(&to_picked, &key), "the join answer handed the key to a newcomer the view never admitted");
+        assert!(has(&m.join_answer(&keys(NEWCOMER).1, usize::MAX), &key), "control: the newcomer the laptop admitted");
+    }
+
+    /// HOL-SEC-234: a hold that keeps a member the fold no longer seats (a base step-back, or
+    /// a hold that outlives the settling which dropped it) withholds every secret from it but
+    /// the checkpoints this replica folded before the hold began, which every member of
+    /// that day held and the floor pins for KEEP.
+    #[test]
+    fn a_hold_hands_a_member_it_only_keeps_no_secret_set_since() {
+        let w = world();
+        let mut held = member_of(&w, MEMBER, MEMBER_PHONE, false);
+        hears_of_recovery(&mut held);
+        let m = keys(MOD).1;
+        assert!(!held.is_member(&m) && held.keeps_peer(&m) && !held.takes_secrets(&m), "precondition: KEEP holds MOD, the fold does not");
+        assert!(held.may_hand(&w.cp1, &m), "a checkpoint folded before the hold");
+        let mut laptop = member_of(&w, OWNER, LAPTOP, true);
+        let (_, after) = owner_rosters();
+        laptop.authority = view(&after);
+        let _ = laptop.rebuild_now();
+        let key = laptop.author_checked(P::JoinKeySet { secret: super::super::operations::JoinSecret(hex::encode([8u8; 32])) }).expect("the owner's reset");
+        assert!(!held.may_hand(&key, &m), "the key set while the hold lasts");
+        let mut fresh = w.cp1.clone();
+        fresh.hlc.physical_ms += 1;
+        assert!(!held.may_hand(&fresh, &m), "a checkpoint this replica never folded before the hold");
     }
 }

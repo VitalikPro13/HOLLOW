@@ -8599,7 +8599,7 @@ fn hand_unsent_ops(
     if !unsent.marked(&state.server_id) || denials.is_denied(room) {
         return;
     }
-    let ops = unsent.ours(state, local_peer_str);
+    let ops = unsent.ours(state, local_peer_str, &|_| true);
     if !unsent.own_told(&state.server_id) {
         for msg in &ops {
             super::olm_lane::carry_to_every_own_device(ws_cmd_tx, ws_room_peers, local_peer_str, device_peer_id, msg);
@@ -8626,7 +8626,7 @@ fn hand_unsent_ops(
     members.sort();
     members.dedup();
     for device in &members {
-        for msg in &ops {
+        for msg in &unsent.ours_to(state, local_peer_str, device) {
             super::frame_budget::pace_carried(frame_budget, ws_cmd_tx, device_peer_id, device, msg);
         }
     }
@@ -8796,15 +8796,13 @@ async fn apply_remote_crdt_op_inner(
                 server_id: server_id.clone(),
             }).await;
         }
+        // The author's own fan-out (MLS, the carried twin to every member device and our
+        // siblings, catch-up sync) delivers the op; a receiver only re-floods the mesh, at
+        // most once per op, never one that carries a secret. A relay re-forward by every
+        // receiver was N^2 frames.
+        super::gossip_relay::after_ingest(gossip_overlays, event_tx, state, &op, &op_json, peer_str, op_is_new, ingested.rebuilt);
 
         if op_is_new {
-
-            // The author's own fan-out (MLS, the carried twin to every member device and our
-            // siblings, catch-up sync) delivers the op; a receiver only re-floods the mesh,
-            // at most once per op. A relay re-forward by every receiver was N^2 frames.
-            super::gossip_relay::flood_crdt_op(
-                gossip_overlays, event_tx, &server_id, &op_json, Some(peer_str),
-            );
 
             // Emit specific events based on op payload so Dart UI updates correctly.
             // Set when a MemberRemoved or MemberBanned op evicts OUR OWN identity — the durable
@@ -10326,7 +10324,7 @@ async fn handle_sync_request(
                 Some(ask) if member && state.anchor() == crate::crdt::server_state::Anchor::Legacy => {
                     Some(("[]".to_string(), Some(reply_to(ask, true))))
                 }
-                Some(ask) if member => match crdt_resync.answer_digest(state, ask, given.as_ref()) {
+                Some(ask) if member => match crdt_resync.answer_digest(state, ask, given.as_ref(), peer_str) {
                     Some((ops_json, mut reply)) => {
                         reply.rd = super::sync_rosters::rd_for(db_path, db_passphrase, state, ask);
                         Some((ops_json, Some(reply)))
@@ -10346,7 +10344,7 @@ async fn handle_sync_request(
                 None if !super::op_sync::reads_vector(&server_id) => None,
                 None => serde_json::from_str::<StateVector>(&state_vector_json).ok().and_then(|their_vector| {
                     let ops = if member {
-                        crdt_sync::compute_delta(&state.op_log, &their_vector)
+                        crdt_sync::compute_delta(&state.op_log, &their_vector).into_iter().filter(|op| state.may_hand(op, peer_str)).collect()
                     } else {
                         former_member_ops(state, peer_str, &crdt_sync::vector_lacks(&their_vector))
                     };

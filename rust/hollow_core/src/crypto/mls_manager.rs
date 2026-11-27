@@ -2480,6 +2480,14 @@ pub(crate) mod test_keys {
         let master = keypair(master_tag);
         (MlsManager::new(&device, &master).unwrap(), device.peer_id())
     }
+
+    /// Seat `joiner` (device id `joiner_id`) in `owner`'s `group` from a KeyPackage it mints,
+    /// for node/ tests, whose source a guard keeps free of raw mints.
+    pub(crate) fn seat(owner: &mut MlsManager, group: &str, joiner: &MlsManager, joiner_id: &str) {
+        let kp = joiner.generate_key_package_for(group, false).unwrap();
+        owner.add_members_batch(group, &[(joiner_id.to_string(), kp)]).unwrap();
+        owner.merge_pending_commit(group).unwrap();
+    }
 }
 
 #[cfg(test)]
