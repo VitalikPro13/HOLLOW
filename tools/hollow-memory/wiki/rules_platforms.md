@@ -154,6 +154,44 @@ release pipeline is the `release` skill.
   embedded mdk twice; fvp's podspec still says 0.39, ignore it). Never let fvp fall back to
   the SourceForge nightly. `test/mdk_pin_guard_test.dart` fails when the three pins and the
   resolved fvp's `Package.swift` name different mdk versions.
+- Every native binary taken from outside the repo is pinned by SHA-256 and refused on a mismatch
+  (tmp7 item 3, Nov 27): ffmpeg in `third_party/ffmpeg/ffmpeg_pins.txt` (win-x64 = our
+  `build-ffmpeg.yml` release, the only ffmpeg we ship; the macOS/Linux lines are GPL builds
+  for local tests only and are never bundled, the app on those desktops runs a system ffmpeg
+  if one exists); `fetch_ffmpeg.{ps1,sh}` delete a download with another digest and have no
+  fallback; `windows/CMakeLists.txt` stops on a vendor copy off the pin
+  (`third_party/ffmpeg/ffmpeg_pin.cmake`). The Windows libcrypto is the build PC's Win64
+  OpenSSL, pinned (version + DLL digest) in `third_party/openssl/openssl_win64_pin.txt`; an
+  OpenSSL upgrade on the PC = that ONE line (CMake, the guard and the provenance all read it).
+  CMake stops on any other. A Win64 OpenSSL setup run over a NEWER install left the newer DLLs
+  in place (Nov 27: 3.5.9 LTS over 3.6.1 kept 3.6.1's), so uninstall first; check the DLL's
+  version before bumping the pin. libssl is NOT shipped
+  (dumpbin and a byte scan of every PE: nothing imports or names it). The Windows mdk DLLs
+  are pinned one by one in `third_party/mdk/mdk_windows_x64_dlls.txt` (taken from the
+  archive `mdk_pin.cmake` pins; its `archive` line must name that version and digest, so an
+  mdk bump re-extracts it). Builds up to 0.14.3 shipped an unused libssl and the old mdk's
+  `ffmpeg-8.dll`; the installer (`[InstallDelete]`) and the in-app update
+  (`RETIRED_BESIDE_EXE` in `api/updater.rs`, each unless the new build carries it) remove
+  them. The Android WebRTC AAR is pinned in `android/gradle/verification-metadata.xml`
+  (every other group trusted, so Flutter/AGP/plugin bumps and F-Droid's own Flutter checkout
+  never trip it); a version bump there = new digests. audioswitch is SOURCE in the fork
+  (`packages/flutter_webrtc/android/third_party/audioswitch`, davidliu 89582c47, Apache-2.0):
+  no JitPack, no committed binary (F-Droid's scanner fails any .aar/.jar in the tree).
+  `build_release.ps1` runs `release_pins_guard.ps1` before signing: ffmpeg.exe, libcrypto
+  and every pinned mdk DLL in the Release folder are compared by PE content digest
+  (checksum, certificate directory and trailing signature left out, zero-padded to 8 bytes
+  like signing pads), since `sign_release.ps1` re-signs every exe/dll; a leftover libssl or
+  an mdk/ffmpeg-N DLL no pin names is removed (install never deletes). It names a quick
+  patch's outputs `hollow-X.Y.Z-bN-*` from `APP_BUILD`, so a patch never overwrites the
+  release's files in installer\Output. `release_provenance.py` records all of these (the
+  Windows binaries checked inside the win64 zip; `--build N` = a patch's subset, written to
+  `hollow-X.Y.Z-bN.provenance.json`), and `sign_manifest.ps1 -LocalDir` signs the statement
+  of what the manifest ships (the newest patch of `latest`, else the release) with the
+  manifest key under its own domain (`feed-sign --feed provenance`: exact `hollow-<tag>`
+  artifact names, every subject hashing to the files beside it, no key named twice), checks
+  every `url_*` of that entry is a subject, and uploads it before the manifest.
+  `-SkipProvenance` is refused for a release. `test/build_pins_guard_test.dart`,
+  `scripts/release_pins_guard_selftest.ps1`.
 - `build_release.ps1` refuses to build with any `NATIVEAPI_*` variable set (tray_manager 0.7
   would bundle a WinUI runtime). Linux build deps are the X11 and Xi headers (libx11-dev,
   libxi-dev), not AppIndicator (the flatpak still carries its AppIndicator module).

@@ -9,8 +9,10 @@
 
 use serde_json::Value;
 
-/// The feeds a signature may name.
-pub const FEEDS: &[&str] = &["status", "news", "relay"];
+/// The feeds a signature may name. `provenance` (the release's SLSA statement) is
+/// signed for people checking a download, never read by the app, whose list stops at
+/// status and news.
+pub const FEEDS: &[&str] = &["status", "news", "relay", "provenance"];
 
 const FEED_SIG_CONTEXT: &[u8] = b"hollow-feed-sig-v1\0";
 
@@ -25,6 +27,8 @@ pub const MANIFEST_CAP_BYTES: usize = 1024 * 1024;
 /// `relay-uws/deploy/lib/release_feed.sh` reads relay.json and each tarball
 /// under these caps (`_HF_FEED_CAP`, `_HF_TARBALL_CAP`).
 pub const RELAY_CAP_BYTES: usize = 16 * 1024;
+/// Far above a release statement (about 4 KiB); anything near it is not one.
+pub const PROVENANCE_CAP_BYTES: usize = 256 * 1024;
 pub const MAX_RELAY_TARBALL_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Where every relay tarball is served; the installer refuses any other URL.
@@ -44,6 +48,7 @@ pub fn check_size(what: &str, len: usize) -> Result<(), String> {
         "news" => NEWS_CAP_BYTES,
         "manifest" => MANIFEST_CAP_BYTES,
         "relay" => RELAY_CAP_BYTES,
+        "provenance" => PROVENANCE_CAP_BYTES,
         _ => return Err(format!("unknown file kind {what:?}")),
     };
     if len > cap {
@@ -205,6 +210,7 @@ pub fn check_feed(feed: &str, root: &Value) -> Result<Vec<String>, String> {
         "status" => check_status(root, unix_now()?),
         "news" => check_news(root),
         "relay" => check_relay(root, unix_now()?),
+        "provenance" => check_provenance(root).map(|_| Vec::new()),
         _ => Err(format!("unknown feed {feed:?}")),
     }
 }
@@ -555,6 +561,130 @@ pub fn check_relay_not_older(feed: &Value, live: &Value, allow_downgrade: bool) 
     Ok(())
 }
 
+/// The seven release files, as `hollow-<tag><suffix>` with tag `X.Y.Z` or, for a
+/// quick patch, `X.Y.Z-bN` (scripts/release_provenance.py `ARTIFACTS`).
+pub const PROVENANCE_ARTIFACT_SUFFIXES: &[&str] = &[
+    "-win64-setup.exe",
+    "-win64.zip",
+    "-android.apk",
+    "-linux.tar.gz",
+    "-linux-x86_64.flatpak",
+    ".dmg",
+    "-macos.zip",
+];
+
+/// The release statement scripts/release_provenance.py writes: an in-toto Statement v1
+/// with a SLSA Provenance v1 predicate whose subjects are release files of its version
+/// (and patch build, if any), each named once with a sha256. Returns (name, sha256) per
+/// subject, which feed-sign then finds and hashes in the artifact folder.
+pub fn check_provenance(root: &Value) -> Result<Vec<(String, String)>, String> {
+    if root.get("_type").and_then(Value::as_str) != Some("https://in-toto.io/Statement/v1") {
+        return Err("`_type` is not https://in-toto.io/Statement/v1".into());
+    }
+    if root.get("predicateType").and_then(Value::as_str) != Some("https://slsa.dev/provenance/v1") {
+        return Err("`predicateType` is not https://slsa.dev/provenance/v1".into());
+    }
+    let params = "/predicate/buildDefinition/externalParameters";
+    let version = root
+        .pointer(&format!("{params}/version"))
+        .and_then(Value::as_str)
+        .filter(|v| is_release_version(v))
+        .ok_or("externalParameters.version must be a three-part release version")?;
+    let tag = match root.pointer(&format!("{params}/build")) {
+        None => version.to_string(),
+        Some(b) => {
+            let n = b
+                .as_u64()
+                .filter(|n| (1..=MAX_BUILD).contains(n))
+                .ok_or_else(|| format!("externalParameters.build must be an integer from 1 to {MAX_BUILD}, got {b}"))?;
+            format!("{version}-b{n}")
+        }
+    };
+    let commit = root
+        .pointer(&format!("{params}/source/commit"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        return Err("externalParameters.source.commit must be a 40-hex git commit".into());
+    }
+    let subjects = root
+        .get("subject")
+        .and_then(Value::as_array)
+        .filter(|s| !s.is_empty())
+        .ok_or("`subject` must be a non-empty array")?;
+    let mut out: Vec<(String, String)> = Vec::new();
+    for s in subjects {
+        let name = s.get("name").and_then(Value::as_str).unwrap_or_default();
+        let digest = s.pointer("/digest/sha256").and_then(Value::as_str).unwrap_or_default();
+        // An exact release name never holds a separator, so it never leaves the folder.
+        if !PROVENANCE_ARTIFACT_SUFFIXES.iter().any(|suffix| name == format!("hollow-{tag}{suffix}")) {
+            return Err(format!("subject {name:?} is not one of the hollow-{tag} release files"));
+        }
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+            return Err(format!("subject {name} needs digest.sha256 as 64 lowercase hex"));
+        }
+        if out.iter().any(|(n, _)| n == name) {
+            return Err(format!("subject {name} is named twice"));
+        }
+        out.push((name.to_string(), digest.to_string()));
+    }
+    Ok(out)
+}
+
+/// Refuses JSON in which any object names a key twice: serde_json keeps the last copy
+/// and other readers the first, so a signed statement must mean one thing to all.
+pub fn refuse_duplicate_keys(bytes: &[u8]) -> Result<(), String> {
+    use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+    struct Unique;
+    impl<'de> DeserializeSeed<'de> for Unique {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Unique {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element_seed(Unique)?.is_some() {}
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(A::Error::custom(format!("key {key:?} appears twice in one object")));
+                }
+                map.next_value_seed(Unique)?;
+            }
+            Ok(())
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    Unique.deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())
+}
+
 fn check_news(root: &Value) -> Result<Vec<String>, String> {
     let posts = root.as_array().ok_or("news.json must be a JSON array of posts")?;
     for (i, p) in posts.iter().enumerate() {
@@ -652,6 +782,7 @@ mod tests {
         assert_eq!(m, b"hollow-feed-sig-v1\0status\0{}".to_vec());
         assert_ne!(m, feed_message("news", b"{}").unwrap());
         assert!(feed_message("manifest", b"{}").is_err());
+        assert_eq!(feed_message("provenance", b"{}").unwrap(), b"hollow-feed-sig-v1\0provenance\0{}".to_vec());
     }
 
     #[test]

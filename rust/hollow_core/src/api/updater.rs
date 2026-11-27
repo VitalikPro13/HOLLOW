@@ -884,6 +884,12 @@ const COPY_FAILED_3: &str = "Close anything that uses the Hollow folder, then pr
 #[cfg(any(target_os = "windows", test))]
 const COPY_TRIES: u32 = 5;
 
+/// Shipped up to 0.14.3 though nothing loads them (libssl; the ffmpeg of an older mdk
+/// SDK). xcopy never deletes, so an update removes each unless the new build carries
+/// it again. The installer's twin is `[InstallDelete]` in installer/hollow.iss.
+#[cfg(any(target_os = "windows", test))]
+const RETIRED_BESIDE_EXE: &[&str] = &["libssl-3-x64.dll", "ffmpeg-8.dll"];
+
 /// `update.bat`: waits until process `wait_pid` (named `wait_image`, so a reused pid
 /// is not waited on) is gone, copies the staged files over `app_dir`, cleans up and
 /// runs `relaunch`. A copy that fails relaunches nothing (a half-copied app could
@@ -903,6 +909,10 @@ fn update_bat_script(
     wait_pid: u32,
     relaunch: &str,
 ) -> String {
+    let retire: String = RETIRED_BESIDE_EXE
+        .iter()
+        .map(|f| format!("if not exist \"{staging_str}\\{f}\" del /F /Q \"{app_dir}\\{f}\" >NUL 2>&1\r\n"))
+        .collect();
     format!(
         "@echo off\r\n\
          setlocal DisableDelayedExpansion\r\n\
@@ -942,6 +952,7 @@ fn update_bat_script(
          :copied\r\n\
          echo.\r\n\
          echo   Cleaning up...\r\n\
+         {retire}\
          rd /S /Q \"{staging_str}\" >NUL 2>&1\r\n\
          del /Q \"{zip_path_str}\" >NUL 2>&1\r\n\
          echo.\r\n\
@@ -2835,6 +2846,19 @@ mod relaunch_args_tests {
         assert!(failed.iter().any(|l| l.contains(r#"waiting in "C:\D\staging"."#)), "the message must name the staged files:\n{bat}");
     }
 
+    #[test]
+    fn the_update_removes_retired_dlls_only_after_a_copy_and_only_if_not_shipped() {
+        let bat = update_bat_script("0.15.0", r"C:\D\staging", r"C:\D\u.zip", r"C:\App", "hollow.exe", 1, "start \"\" x");
+        let lines: Vec<&str> = bat.split("\r\n").collect();
+        let pos = |needle: &str| lines.iter().position(|l| l.starts_with(needle)).unwrap();
+        for dll in ["libssl-3-x64.dll", "ffmpeg-8.dll"] {
+            let want = format!(r#"if not exist "C:\D\staging\{dll}" del /F /Q "C:\App\{dll}" >NUL 2>&1"#);
+            let at = lines.iter().position(|l| *l == want).unwrap_or_else(|| panic!("no {dll} removal:\n{bat}"));
+            assert!(pos(":copied") < at && at < pos("rd /S /Q"), "{bat}");
+            assert_eq!(lines.iter().filter(|l| l.contains(dll)).count(), 1, "{bat}");
+        }
+    }
+
     /// The self-restart hands Start-Process ONE command line: as a list, Windows
     /// PowerShell joins it unquoted and an argument holding a space splits.
     #[test]
@@ -3132,6 +3156,34 @@ mod update_bat_tests {
         let run = finish(child, run);
         assert!(ok, "never relaunched after its own process ended; console:\n{}", console(&run));
         assert!(other_alive, "the relaunch waited for another process of the same name");
+    }
+
+    /// 0.14.3 and older shipped DLLs nothing loads that xcopy leaves behind; the update
+    /// removes each, unless the new build ships it again.
+    #[test]
+    fn update_bat_removes_retired_dlls_unless_the_new_build_ships_them() {
+        for shipped in [false, true] {
+            let tmp = crate::test_tmp::tempdir().expect("tmp");
+            let (child, run, ()) = start_bat(tmp.path(), ("hollow-test-absent.exe", 1), &[], |app| {
+                for dll in super::RETIRED_BESIDE_EXE {
+                    fs::write(app.join(dll), b"old").unwrap();
+                    if shipped {
+                        fs::write(app.parent().unwrap().join("staging").join(dll), b"new").unwrap();
+                    }
+                }
+            });
+            let run = finish(child, run);
+            assert!(wait_for(&run.out, 60), "the relaunched app never ran; console:\n{}", console(&run));
+            for dll in super::RETIRED_BESIDE_EXE {
+                let left = fs::read(run.app.join(dll)).ok();
+                if shipped {
+                    assert_eq!(left.as_deref(), Some(&b"new"[..]), "{dll} the new build ships was removed");
+                } else {
+                    assert_eq!(left, None, "the old {dll} was left beside the app");
+                }
+            }
+            assert_eq!(fs::read(run.app.join("marker.txt")).unwrap(), b"new build", "xcopy did not install");
+        }
     }
 
     /// Ends a script a test gave up on, by its pid (its `pause` would wait forever).

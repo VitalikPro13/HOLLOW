@@ -31,6 +31,9 @@
 
 .PARAMETER Version
     Version string for output filenames + installer. Defaults to the version in pubspec.yaml.
+    A quick patch (APP_BUILD N > 0 in rust/hollow_core/src/api/updater.rs) names every
+    output hollow-<Version>-bN-*, so it never overwrites the release's files in
+    installer\Output and release_provenance.py --build N finds it there.
 
 .PARAMETER SkipBuild
     Skip 'flutter build windows' (use the existing Release folder as-is).
@@ -112,14 +115,16 @@ function Read-EnvFile($path) {
 $cfg = Read-EnvFile (Join-Path $PSScriptRoot 'release.local.env')
 
 # Pull one or more remote files into installer\Output via scp. Missing = warn.
+# The remote builds name their files hollow-<Version>-*; each lands as hollow-<Tag>-*.
 function Pull-Remote($label, $sshTarget, $remoteFiles) {
     if (-not $sshTarget) {
         Write-Host "[WARN] $label - no SSH target in release.local.env, skipping" -ForegroundColor Yellow
         return
     }
     foreach ($rf in $remoteFiles) {
-        Write-Host "  pulling $label : $(Split-Path $rf -Leaf)" -ForegroundColor Gray
-        & scp "${sshTarget}:`"$rf`"" $outDir
+        $leaf = (Split-Path $rf -Leaf).Replace("hollow-$Version", "hollow-$Tag")
+        Write-Host "  pulling $label : $leaf" -ForegroundColor Gray
+        & scp "${sshTarget}:`"$rf`"" (Join-Path $outDir $leaf)
         if ($LASTEXITCODE -ne 0) {
             Write-Host "[WARN] $label - not found / scp failed: $rf (skipped)" -ForegroundColor Yellow
         }
@@ -132,7 +137,12 @@ if (-not $Version) {
     if ($line -match '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)') { $Version = $Matches[1] }
     else { throw 'Could not parse version from pubspec.yaml; pass -Version explicitly.' }
 }
-Write-Host "Hollow release pipeline - version $Version" -ForegroundColor Green
+$updaterRs = Get-Content (Join-Path $repo 'rust\hollow_core\src\api\updater.rs') -Raw
+$buildMatch = [regex]::Match($updaterRs, 'pub\(crate\) const APP_BUILD: u32 = ([0-9]+);')
+if (-not $buildMatch.Success) { throw 'Could not read APP_BUILD from updater.rs.' }
+$AppBuild = [int]$buildMatch.Groups[1].Value
+$Tag = if ($AppBuild -gt 0) { "$Version-b$AppBuild" } else { $Version }
+Write-Host "Hollow release pipeline - version $Version$(if ($AppBuild -gt 0) { " quick patch $AppBuild (files hollow-$Tag-*)" })" -ForegroundColor Green
 
 # Release builds never use the shared debug Rust build (cargokit ignores it too).
 Remove-Item Env:HOLLOW_CARGOKIT_SHARED_DIR -ErrorAction SilentlyContinue
@@ -156,6 +166,9 @@ if (-not (Test-Path $releaseDir)) { throw "Release folder not found: $releaseDir
 # moves their copy onto it (#155). Checked before anything is signed or packed.
 . (Join-Path $PSScriptRoot 'release_payload_guard.ps1')
 Assert-ReleasePayloadClean $releaseDir
+# The ffmpeg and libcrypto that get signed and packed are the pinned ones.
+. (Join-Path $PSScriptRoot 'release_pins_guard.ps1')
+Assert-ReleasePins $releaseDir $repo
 
 # --- 2. Sign payload binaries ---
 if (-not $SkipSign) {
@@ -180,10 +193,10 @@ if (-not $SkipInstaller) {
     if (-not $iscc) { throw 'Inno Setup compiler (ISCC.exe) not found. Install Inno Setup 6.' }
 
     $iss = Join-Path $repo 'installer\hollow.iss'
-    & $iscc "/DAppVersion=$Version" $iss
+    & $iscc "/DAppVersion=$Version" "/Fhollow-$Tag-win64-setup" $iss
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile failed with exit code $LASTEXITCODE" }
 
-    $setupExe = Join-Path $repo "installer\Output\hollow-$Version-win64-setup.exe"
+    $setupExe = Join-Path $repo "installer\Output\hollow-$Tag-win64-setup.exe"
     if (-not (Test-Path $setupExe)) { throw "Expected installer not produced: $setupExe" }
 
     if (-not $SkipSign) {
@@ -197,7 +210,7 @@ $zipPath = $null
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 if (-not $SkipZip) {
     Step 5 'Zip portable Release folder'
-    $zipPath = Join-Path $outDir "hollow-$Version-win64.zip"
+    $zipPath = Join-Path $outDir "hollow-$Tag-win64.zip"
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
     # Exclude build/link artifacts and local logs so the portable ZIP matches the installer payload.
     $excludeExt = '.lib', '.exp', '.pdb', '.log'
@@ -235,7 +248,7 @@ if (-not $SkipZip) {
     # DB and downloads live in hollow_data\ next to the exe (USB-stick install).
     # Kept as a SEPARATE artifact — adding the marker to the plain zip would
     # silently detach existing zip users from their %APPDATA% profile.
-    $portableZipPath = Join-Path $outDir "hollow-$Version-win64-portable.zip"
+    $portableZipPath = Join-Path $outDir "hollow-$Tag-win64-portable.zip"
     if (Test-Path $portableZipPath) { Remove-Item $portableZipPath -Force }
     $markerPath = Join-Path $env:TEMP 'portable.txt'
     @(
@@ -282,7 +295,7 @@ if (-not $SkipAndroid) {
     } finally { Pop-Location }
     $builtApk = Join-Path $repo 'build\app\outputs\flutter-apk\app-release.apk'
     if (Test-Path $builtApk) {
-        $apkPath = Join-Path $outDir "hollow-$Version-android.apk"
+        $apkPath = Join-Path $outDir "hollow-$Tag-android.apk"
         Copy-Item $builtApk $apkPath -Force
     } else {
         Write-Host "[WARN] APK not found at $builtApk (skipped)" -ForegroundColor Yellow
@@ -309,12 +322,12 @@ if (-not $SkipLinuxPull) {
 } else { Step 8 'Linux pull (SKIPPED)' }
 
 # --- Summary ---
-Write-Host "`n==== DONE - version $Version ====" -ForegroundColor Green
+Write-Host "`n==== DONE - version $Version (files hollow-$Tag-*) ====" -ForegroundColor Green
 if ($setupExe) { Write-Host "  Installer: $setupExe" -ForegroundColor Green }
 if ($zipPath)  { Write-Host "  Portable:  $zipPath"  -ForegroundColor Green }
 if ($apkPath)  { Write-Host "  Android:   $apkPath"  -ForegroundColor Green }
 Write-Host "`n  installer\Output\ now holds:" -ForegroundColor Green
-Get-ChildItem $outDir -File | Where-Object { $_.Name -like "*$Version*" } |
+Get-ChildItem $outDir -File | Where-Object { $_.Name -like "*$Tag*" } |
     Sort-Object Name | ForEach-Object {
         Write-Host ("    {0,-42} {1,8:N1} MB" -f $_.Name, ($_.Length / 1MB)) -ForegroundColor Gray
     }

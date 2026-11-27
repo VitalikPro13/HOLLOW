@@ -5,8 +5,9 @@
 //! `hollow_core/src/api/updater.rs`, then checks every downloaded zip against
 //! the `sha256_<platform>` field of its version entry. Everything here mirrors
 //! that check byte for byte; `verify` IS that check, run outside the app.
-//! `feed-sign` / `feed-verify` do the same for `status.json`, `news.json` and
-//! `relay.json` (the self-hosted relay's installer feed) under a
+//! `feed-sign` / `feed-verify` do the same for `status.json`, `news.json`,
+//! `relay.json` (the self-hosted relay's installer feed) and the release's
+//! `provenance.json` (for people checking a download), each under a
 //! domain-separated message (see `feeds`).
 
 mod feeds;
@@ -46,8 +47,8 @@ hollow-manifest <command> [args]
   verify (<manifest.json> <manifest.json.sig> | --url <manifest-url>) --pubkey <hex>
       Replay the app's check. Exit 0 only when the signature verifies.
 
-  feed-sign <feed.json> --feed status|news|relay --key <key-file> [--out <sig>] [--stamp] [--live <url>]
-            [--tarballs <folder>] [--allow-downgrade]
+  feed-sign <feed.json> --feed status|news|relay|provenance --key <key-file> [--out <sig>] [--stamp]
+            [--live <url>] [--tarballs <folder>] [--artifacts <folder>] [--allow-downgrade]
       Check the feed's shape (status: `issued` no more than an hour ahead
       of this clock, and every notice's id, level, expires and targeting;
       relay: version, build, issued, commit and every tarball's URL, hash
@@ -59,8 +60,12 @@ hollow-manifest <command> [args]
       folder) with the feed's size and sha256, pass the installer's
       checks and carry the setup's own copy; with --live, a version and build below the live feed's is
       refused unless --allow-downgrade.
+      provenance: the release's SLSA statement (release_provenance.py); every
+      subject must sit in --artifacts (default: the file's folder) with the
+      statement's sha256. Apps never read it; it is signed for people checking
+      a download against the same key as the manifest.
 
-  feed-verify (<feed.json> <sig> | --url <feed-url>) --feed status|news|relay --pubkey <hex>
+  feed-verify (<feed.json> <sig> | --url <feed-url>) --feed status|news|relay|provenance --pubkey <hex>
       Replay the app's (or the relay installer's) feed check. Exit 0 only
       when the signature verifies for that feed name.
 
@@ -179,6 +184,35 @@ fn load_key(path: &str) -> Result<SigningKey, String> {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+/// Streams the file (release artifacts run to hundreds of MB).
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// provenance: every subject is a file in `dir` that hashes to the statement's digest,
+/// so a signature never vouches for a statement about other bytes.
+fn check_provenance_artifacts(root: &serde_json::Value, dir: &Path) -> Result<usize, String> {
+    let subjects = feeds::check_provenance(root)?;
+    for (name, digest) in &subjects {
+        let path = dir.join(name);
+        let got = sha256_file(&path).map_err(|e| format!("{e}; feed-sign hashes every subject first (--artifacts <folder>)"))?;
+        if &got != digest {
+            return Err(format!("{}: sha256 {got}, the statement says {digest}; rerun release_provenance.py", path.display()));
+        }
+    }
+    Ok(subjects.len())
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
@@ -359,7 +393,7 @@ pub fn verify_feed_bytes(feed: &str, bytes: &[u8], sig_text: &str, pubkey_hex: &
 }
 
 fn feed_name(args: &[String]) -> Result<String, String> {
-    let feed = flag(args, "--feed").ok_or("needs --feed status|news|relay")?;
+    let feed = flag(args, "--feed").ok_or("needs --feed status|news|relay|provenance")?;
     feeds::feed_message(&feed, b"")?;
     Ok(feed)
 }
@@ -485,6 +519,9 @@ fn feed_sign(args: &[String]) -> Result<(), String> {
     let root: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("{path} is not JSON, refusing to sign it: {e}"))?;
     feeds::check_size(&feed, bytes.len()).map_err(|e| format!("{path}: {e}; not signing"))?;
+    if feed == "provenance" {
+        feeds::refuse_duplicate_keys(&bytes).map_err(|e| format!("{path}: {e}; not signing"))?;
+    }
     for warning in feeds::check_feed(&feed, &root).map_err(|e| format!("{path}: {e}; not signing"))? {
         eprintln!("warning: {warning}");
     }
@@ -494,6 +531,14 @@ fn feed_sign(args: &[String]) -> Result<(), String> {
             PathBuf::from,
         );
         check_relay_tarballs(&root, &dir).map_err(|e| format!("{e}; not signing"))?;
+    }
+    if feed == "provenance" {
+        let dir = flag(args, "--artifacts").map_or_else(
+            || Path::new(&path).parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+            PathBuf::from,
+        );
+        let n = check_provenance_artifacts(&root, &dir).map_err(|e| format!("{e}; not signing"))?;
+        println!("{n} subject(s) hash to the statement in {}", dir.display());
     }
     let key = load_key(&key_path)?;
     let sig = key.sign(&feeds::feed_message(&feed, &bytes)?);
@@ -529,6 +574,9 @@ fn feed_verify(args: &[String]) -> Result<(), String> {
     verify_feed_bytes(&feed, &bytes, &sig_text, &pubkey)?;
     let root: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("{label} is not JSON: {e}"))?;
+    if feed == "provenance" {
+        feeds::refuse_duplicate_keys(&bytes).map_err(|e| format!("{label}: {e}"))?;
+    }
     let detail = match feed.as_str() {
         "status" => format!(
             "issued {}, {} notice(s)",
@@ -545,6 +593,12 @@ fn feed_verify(args: &[String]) -> Result<(), String> {
                 .and_then(|v| v.as_object())
                 .map(|a| a.keys().cloned().collect::<Vec<_>>().join(", "))
                 .unwrap_or_default()
+        ),
+        "provenance" => format!(
+            "release {}, commit {}, {} subject(s)",
+            root.pointer("/predicate/buildDefinition/externalParameters/version").and_then(|v| v.as_str()).unwrap_or("?"),
+            root.pointer("/predicate/buildDefinition/externalParameters/source/commit").and_then(|v| v.as_str()).unwrap_or("?"),
+            root.get("subject").and_then(|v| v.as_array()).map_or(0, Vec::len)
         ),
         _ => format!("{} post(s)", root.as_array().map_or(0, Vec::len)),
     };
@@ -1388,5 +1442,174 @@ mod tests {
         bad.push(setup_file("setup/bin/evil.sh"));
         let bad = tar_gz(bad);
         assert!(live_tarball_ok(&feed_for(&bad, COMMIT), "linux-x86_64", &bad).is_err(), "a bad setup member");
+    }
+
+    fn statement(version: &str, subjects: &[(&str, &str)]) -> serde_json::Value {
+        serde_json::json!({
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": subjects.iter().map(|(n, d)| serde_json::json!({"name": n, "digest": {"sha256": d}})).collect::<Vec<_>>(),
+            "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {"buildDefinition": {"externalParameters": {
+                "version": version,
+                "source": {"uri": "git+https://github.com/VitalikPro13/HOLLOW", "commit": "0123456789abcdef0123456789abcdef01234567"}
+            }}}
+        })
+    }
+
+    /// Writes two artifacts and their statement, then runs feed-sign on it.
+    fn sign_provenance(dir: &Path, doc: Option<serde_json::Value>, extra: &[&str]) -> Result<PathBuf, String> {
+        let key = dir.join("key");
+        if !key.exists() {
+            keygen(&["--out".into(), key.to_str().unwrap().into()]).unwrap();
+        }
+        let files = [("hollow-9.8.7-win64.zip", "zip bytes"), ("hollow-9.8.7.dmg", "dmg bytes")];
+        for (n, body) in files {
+            fs::write(dir.join(n), body).unwrap();
+        }
+        let doc = doc.unwrap_or_else(|| {
+            let subjects: Vec<(String, String)> =
+                files.iter().map(|(n, b)| (n.to_string(), sha256_hex(b.as_bytes()))).collect();
+            let refs: Vec<(&str, &str)> = subjects.iter().map(|(n, d)| (n.as_str(), d.as_str())).collect();
+            statement("9.8.7", &refs)
+        });
+        let path = dir.join("hollow-9.8.7.provenance.json");
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        let mut args: Vec<String> = vec![
+            path.to_str().unwrap().into(), "--feed".into(), "provenance".into(),
+            "--key".into(), key.to_str().unwrap().into(),
+        ];
+        args.extend(extra.iter().map(|s| s.to_string()));
+        feed_sign(&args)?;
+        Ok(path)
+    }
+
+    fn key_hex(dir: &Path) -> String {
+        let key = load_key(dir.join("key").to_str().unwrap()).unwrap();
+        hex::encode(key.verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn provenance_signs_and_verifies_only_as_provenance() {
+        let dir = scratch("prov-ok");
+        let path = sign_provenance(&dir, None, &[]).unwrap();
+        let sig = format!("{}.sig", path.display());
+        let pk = key_hex(&dir);
+        let ok = feed_verify(&[path.to_str().unwrap().into(), sig.clone(), "--feed".into(), "provenance".into(), "--pubkey".into(), pk.clone()]);
+        let bytes = fs::read(&path).unwrap();
+        let sig_text = fs::read_to_string(&sig).unwrap();
+        let as_manifest = verify_bytes(&bytes, &sig_text, &pk);
+        let as_news = verify_feed_bytes("news", &bytes, &sig_text, &pk);
+        let as_status = verify_feed_bytes("status", &bytes, &sig_text, &pk);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(ok.is_ok(), "{ok:?}");
+        assert!(as_manifest.is_err() && as_news.is_err() && as_status.is_err());
+    }
+
+    #[test]
+    fn provenance_is_refused_when_an_artifact_differs_or_is_missing() {
+        let dir = scratch("prov-art");
+        sign_provenance(&dir, None, &[]).unwrap();
+        // The statement keeps naming the old bytes; the file on disk changed.
+        let doc: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("hollow-9.8.7.provenance.json")).unwrap()).unwrap();
+        let changed = {
+            let r = sign_provenance(&dir, Some(doc.clone()), &[]);
+            fs::write(dir.join("hollow-9.8.7.dmg"), "other bytes").unwrap();
+            let path = dir.join("hollow-9.8.7.provenance.json");
+            let args: Vec<String> = vec![path.to_str().unwrap().into(), "--feed".into(), "provenance".into(),
+                "--key".into(), dir.join("key").to_str().unwrap().into()];
+            (r, feed_sign(&args))
+        };
+        let other_dir = scratch("prov-empty");
+        let path = dir.join("hollow-9.8.7.provenance.json");
+        let missing = feed_sign(&[path.to_str().unwrap().into(), "--feed".into(), "provenance".into(),
+            "--key".into(), dir.join("key").to_str().unwrap().into(), "--artifacts".into(), other_dir.to_str().unwrap().into()]);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&other_dir);
+        assert!(changed.0.is_ok(), "{:?}", changed.0);
+        assert!(changed.1.unwrap_err().contains("the statement says"));
+        assert!(missing.unwrap_err().contains("--artifacts"));
+    }
+
+    #[test]
+    fn provenance_shape_is_checked_before_signing() {
+        let d = "a".repeat(64);
+        let good = statement("9.8.7", &[("hollow-9.8.7.dmg", &d)]);
+        assert!(feeds::check_provenance(&good).is_ok());
+        let with = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut v = good.clone();
+            f(&mut v);
+            v
+        };
+        for (what, bad) in [
+            ("no statement type", with(&|v| v["_type"] = "x".into())),
+            ("no SLSA predicate", with(&|v| v["predicateType"] = "https://slsa.dev/provenance/v0.2".into())),
+            ("a build version", with(&|v| v["predicate"]["buildDefinition"]["externalParameters"]["version"] = "9.8.7+1".into())),
+            ("a short commit", with(&|v| v["predicate"]["buildDefinition"]["externalParameters"]["source"]["commit"] = "0123abc".into())),
+            ("no subjects", with(&|v| v["subject"] = serde_json::json!([]))),
+            ("a path", with(&|v| v["subject"][0]["name"] = "../hollow-9.8.7.dmg".into())),
+            ("a folder", with(&|v| v["subject"][0]["name"] = "x/hollow-9.8.7.dmg".into())),
+            ("a separator", with(&|v| v["subject"][0]["name"] = "hollow-9.8.7/../../x.dmg".into())),
+            ("a backslash", with(&|v| v["subject"][0]["name"] = "hollow-9.8.7\\..\\x.dmg".into())),
+            ("another version", with(&|v| v["subject"][0]["name"] = "hollow-9.8.6.dmg".into())),
+            ("a version inside another", with(&|v| v["subject"][0]["name"] = "hollow-19.8.7.dmg".into())),
+            ("not a release file", with(&|v| v["subject"][0]["name"] = "hollow-9.8.7-extra.dmg".into())),
+            ("a patch file in a full release", with(&|v| v["subject"][0]["name"] = "hollow-9.8.7-b1.dmg".into())),
+            ("build 0", with(&|v| {
+                v["predicate"]["buildDefinition"]["externalParameters"]["build"] = 0.into();
+                v["subject"][0]["name"] = "hollow-9.8.7-b0.dmg".into();
+            })),
+            ("a build as text", with(&|v| v["predicate"]["buildDefinition"]["externalParameters"]["build"] = "1".into())),
+            ("a build past the cap", with(&|v| v["predicate"]["buildDefinition"]["externalParameters"]["build"] = 10000.into())),
+            ("a patch naming the full release", with(&|v| v["predicate"]["buildDefinition"]["externalParameters"]["build"] = 2.into())),
+            ("an upper-case digest", with(&|v| v["subject"][0]["digest"]["sha256"] = "A".repeat(64).into())),
+            ("a short digest", with(&|v| v["subject"][0]["digest"]["sha256"] = "ab".into())),
+            ("a repeated subject", with(&|v| {
+                let s = v["subject"][0].clone();
+                v["subject"].as_array_mut().unwrap().push(s);
+            })),
+        ] {
+            assert!(feeds::check_provenance(&bad).is_err(), "{what}");
+        }
+        let patch = with(&|v| {
+            v["predicate"]["buildDefinition"]["externalParameters"]["build"] = 2.into();
+            v["subject"][0]["name"] = "hollow-9.8.7-b2-win64.zip".into();
+        });
+        assert_eq!(feeds::check_provenance(&patch).unwrap()[0].0, "hollow-9.8.7-b2-win64.zip");
+        for suffix in feeds::PROVENANCE_ARTIFACT_SUFFIXES {
+            let full = with(&|v| v["subject"][0]["name"] = format!("hollow-9.8.7{suffix}").into());
+            assert!(feeds::check_provenance(&full).is_ok(), "{suffix}");
+        }
+        let dir = scratch("prov-shape");
+        let refused = sign_provenance(&dir, Some(with(&|v| v["_type"] = "x".into())), &[]);
+        let stamp = sign_provenance(&dir, None, &["--stamp"]);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(refused.is_err());
+        assert!(stamp.unwrap_err().contains("--stamp"));
+    }
+
+    #[test]
+    fn provenance_with_a_key_named_twice_is_neither_signed_nor_verified() {
+        let dir = scratch("prov-dup");
+        let path = sign_provenance(&dir, None, &[]).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        // A second `subject` that a first-wins reader would take instead.
+        let dup = text.replacen("{\n", "{\n  \"subject\": [],\n", 1);
+        assert_ne!(dup, text);
+        fs::write(&path, &dup).unwrap();
+        let key = dir.join("key");
+        let signed = feed_sign(&[path.to_str().unwrap().into(), "--feed".into(), "provenance".into(),
+            "--key".into(), key.to_str().unwrap().into()]);
+        // Signed by hand, as an older tool would have.
+        let sig = load_key(key.to_str().unwrap()).unwrap().sign(&feeds::feed_message("provenance", dup.as_bytes()).unwrap());
+        let sig_path = dir.join("dup.sig");
+        fs::write(&sig_path, format!("{}\n", B64.encode(sig.to_bytes()))).unwrap();
+        let verified = feed_verify(&[path.to_str().unwrap().into(), sig_path.to_str().unwrap().into(),
+            "--feed".into(), "provenance".into(), "--pubkey".into(), key_hex(&dir)]);
+        let nested = feeds::refuse_duplicate_keys(br#"{"a":[{"b":1,"b":2}]}"#);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(signed.unwrap_err().contains("appears twice"));
+        assert!(verified.unwrap_err().contains("appears twice"));
+        assert!(nested.is_err(), "a key twice in a nested object");
+        assert!(feeds::refuse_duplicate_keys(br#"{"a":{"b":1},"c":{"b":2}}"#).is_ok(), "the same key in two objects");
     }
 }
