@@ -152,6 +152,11 @@ pub(crate) struct DeclinedFiles {
     files: HashMap<String, String>,
     /// Identity -> its files, oldest first.
     by_sender: HashMap<String, std::collections::VecDeque<String>>,
+    /// Declined files whose pushed bytes have not arrived yet -> the pushing device.
+    owed: HashMap<String, String>,
+    /// Files an ask of ours un-declined while their pushed bytes were still owed ->
+    /// the pushing device. Those bytes share the answer's stream id but not its key.
+    lifted: HashMap<String, String>,
 }
 
 impl DeclinedFiles {
@@ -166,6 +171,8 @@ impl DeclinedFiles {
         if self.files.contains_key(fid) {
             return;
         }
+        self.lifted.remove(fid);
+        self.owed.insert(fid.to_string(), sender.to_string());
         if self.files.len() >= Self::CAP {
             let heaviest = self
                 .by_sender
@@ -176,6 +183,7 @@ impl DeclinedFiles {
                 let list = self.by_sender.get_mut(&heaviest);
                 if let Some(old) = list.and_then(|l| l.pop_front()) {
                     self.files.remove(&old);
+                    self.owed.remove(&old);
                 }
                 if self.by_sender.get(&heaviest).is_some_and(|l| l.is_empty()) {
                     self.by_sender.remove(&heaviest);
@@ -189,6 +197,7 @@ impl DeclinedFiles {
 
     pub(crate) fn remove(&mut self, fid: &str) -> bool {
         let Some(share) = self.files.remove(fid) else { return false };
+        self.owed.remove(fid);
         if let Some(list) = self.by_sender.get_mut(&share) {
             list.retain(|f| f != fid);
             if list.is_empty() {
@@ -196,6 +205,43 @@ impl DeclinedFiles {
             }
         }
         true
+    }
+
+    /// The declined push of `fid` delivered its bytes, which were deleted.
+    pub(crate) fn note_discarded(&mut self, fid: &str) {
+        self.owed.remove(fid);
+    }
+
+    /// An ask of ours wants `fid` after all: its answer must pass, and pushed bytes
+    /// still on their way are remembered as the push's.
+    pub(crate) fn lift(&mut self, fid: &str) {
+        let owed = self.owed.get(fid).cloned();
+        if !self.remove(fid) {
+            return;
+        }
+        let Some(device) = owed else { return };
+        if self.lifted.len() >= Self::CAP {
+            // Fair under a flood of pushes: the identity holding the most gives one up.
+            let mut held: HashMap<String, Vec<&String>> = HashMap::new();
+            for (f, d) in &self.lifted {
+                held.entry(crate::node::resolver::resolve(d)).or_default().push(f);
+            }
+            let evict = held.into_values().max_by_key(Vec::len).and_then(|fs| fs.into_iter().min().cloned());
+            if let Some(evict) = evict {
+                self.lifted.remove(&evict);
+            }
+        }
+        self.lifted.insert(fid.to_string(), device);
+    }
+
+    /// Whether `sender`'s pushed bytes of `fid` were still owed when an ask lifted its
+    /// decline; answers once.
+    pub(crate) fn take_lifted(&mut self, fid: &str, sender: &str) -> bool {
+        if self.lifted.get(fid).is_some_and(|d| d == sender) {
+            self.lifted.remove(fid);
+            return true;
+        }
+        false
     }
 
     fn ids(&self) -> impl Iterator<Item = &String> {
@@ -2857,6 +2903,10 @@ pub(crate) fn park_early_stream(
 ) -> Vec<PathBuf> {
     let mut evicted = Vec::new();
     let (sender, path) = (stream.sender.clone(), stream.temp_path.clone());
+    let mut stream = stream;
+    if let Some(prior) = early.get(&stream_id) {
+        stream.displaced |= prior.displaced || prior.temp_path != path;
+    }
     if let Some(replaced) = early.insert(stream_id, stream)
         && replaced.temp_path != path
     {
@@ -2883,6 +2933,24 @@ pub(crate) fn park_early_stream(
         evicted.extend(early.remove(&id).map(|s| s.temp_path));
     }
     evicted
+}
+
+/// The bytes of `sender`'s declined push under `stream_id` that an answer's header may
+/// meet: parked ones that took no other bytes' place, else a stream arriving now.
+/// Either may instead be the answer's own, which its key opens.
+pub(crate) fn declined_push_bytes(
+    stream_id: &str,
+    sender: &str,
+    receiving: &HashMap<String, ws_stream_transfer::WsTransferState>,
+    early: &HashMap<String, EarlyStream>,
+) -> Option<PathBuf> {
+    if let Some(parked) = early.get(stream_id).filter(|e| e.sender == sender) {
+        return (!parked.displaced).then(|| parked.temp_path.clone());
+    }
+    receiving
+        .get(stream_id)
+        .filter(|s| s.sender == sender && matches!(s.kind, ws_stream_transfer::StreamKind::File))
+        .map(|s| s.temp_path.clone())
 }
 
 /// Why a FileHeader's size may not land, `None` when it may: a declared size over
@@ -3085,6 +3153,7 @@ async fn handle_file_stream_complete(
             size: request.size,
             sender: sender_peer.to_string(),
             parked_at: std::time::Instant::now(),
+            displaced: false,
         };
         for evicted in park_early_stream(early_file_streams, stream_id, parked) {
             let _ = tokio::fs::remove_file(&evicted).await;
@@ -3095,6 +3164,12 @@ async fn handle_file_stream_complete(
     match try_decrypt_file_stream(request, &file_id, &pfs, db_path, db_passphrase).await {
         StreamOutcome::Done(disk_path) => {
             let _ = tokio::fs::remove_file(&request.temp_path).await;
+            // Bytes still parked under this stream id (a declined push's) complete nothing now.
+            if let Some(stale) = early_file_streams.remove(&stream_id)
+                && stale.temp_path != request.temp_path
+            {
+                let _ = tokio::fs::remove_file(&stale.temp_path).await;
+            }
             let _ = event_tx.send(NetworkEvent::FileCompleted { file_id, disk_path }).await;
         }
         StreamOutcome::WrongKey(fail_reason) => {
@@ -3212,6 +3287,14 @@ fn hold_early_arrival_and_retry(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
 ) {
+    // The declined push's own bytes, still arriving when we asked: no header carries
+    // their key again, and the answer's stream is a separate one behind them.
+    if pfs.stale_push.as_deref() == Some(request.temp_path.as_path()) {
+        hollow_log!("[HOLLOW-STREAM] File {file_id}: dropped the declined push's bytes; waiting for the answer's stream");
+        let _ = std::fs::remove_file(&request.temp_path);
+        pending_file_streams.insert(file_id.to_string(), PendingFileStream { stale_push: None, ..pfs });
+        return;
+    }
     hollow_log!(
         "[HOLLOW-STREAM] File {file_id} {fail_reason} — bytes arrived before their header; holding as early-arrival for the matching key"
     );
@@ -3220,6 +3303,7 @@ fn hold_early_arrival_and_retry(
         size: request.size,
         sender: sender_peer.to_string(),
         parked_at: std::time::Instant::now(),
+        displaced: false,
     };
     for evicted in park_early_stream(early_file_streams, request.id.clone(), parked) {
         let _ = std::fs::remove_file(&evicted);
@@ -3737,7 +3821,7 @@ pub(crate) async fn handle_envelope_file_header(
     let Ok(meta_proof) = header_meta_judged(&store, server_states, place, &card_owner, ts, &meta_digest, meta_dev, None) else { return };
     requested_file_receipts.remove(&fid);
     if explicitly_requested {
-        declined_file_ids.remove(&fid);
+        declined_file_ids.lift(&fid);
     }
 
     // Envelope-borne thumb: image blur placeholder or video poster,
@@ -3788,6 +3872,7 @@ pub(crate) async fn handle_envelope_file_header(
         declined_file_ids.insert(&fid, &sender_peer_id);
         if let Some(early) = early_file_streams.remove(&stream_id) {
             let _ = tokio::fs::remove_file(&early.temp_path).await;
+            declined_file_ids.note_discarded(&fid);
         }
         hollow_log!("[HOLLOW-FILE] Auto-download gate declined pushed MLS file {fid} ({size} bytes, server:{server_id}) — metadata kept, manual download available");
         // Header-time decline signal — see the DM/Olm arm twin.
@@ -3960,6 +4045,9 @@ async fn register_pending_file_stream_and_reprocess(
         retry_count: 0,
         size,
         pushed,
+        // Only the Olm answer to our ask names a declined push's bytes: a push header
+        // drops the mark, which costs at worst one extra re-request.
+        stale_push: None,
     });
     hollow_log!("[HOLLOW-FILE] Registered pending stream for {fid} (MLS streamed transfer)");
 
@@ -4129,6 +4217,7 @@ mod tests {
         }
         let retired = arm(&swarm, "Ok(MessageEnvelope::FileHeader { inner }) => {", "file_asks::retire(");
         assert!(retired.contains("requested_file_receipts.remove(&fid)"), "swarm.rs: the Olm header arm ends a pull before its gates");
+        assert!(retired.contains("declined_file_ids.lift(&fid)"), "swarm.rs: the Olm header arm un-declines without lift");
         assert!(retired.contains("meta_dev, asked.then_some(fid.as_str()),"), "swarm.rs: a header we did not ask for is judged by the proof we keep");
         assert!(read("file_handler.rs").contains("&meta_digest, meta_dev, None)"), "file_handler.rs: an MLS push is judged by the proof we keep");
         let push = arm(&fetch, "fn handle_file_header(", "inline_bytes.is_some()");
@@ -4137,7 +4226,8 @@ mod tests {
         assert!(sized.contains("file_handler::header_size_refused("), "A-T06: the Olm header arm skips the size gate");
         assert!(push.contains("header_size_refused("), "A-T06: the push header skips the size gate");
         let mls_arm = |to: &str| arm(&read("file_handler.rs"), "pub(crate) async fn handle_envelope_file_header(", to);
-        for to in ["requested_file_receipts.remove(&fid)", "declined_file_ids.remove(&fid)"] {
+        assert!(mls_arm("\n}\n").contains("declined_file_ids.lift(&fid)"), "file_handler.rs: the MLS header arm un-declines without lift");
+        for to in ["requested_file_receipts.remove(&fid)", "declined_file_ids.lift(&fid)"] {
             let before = mls_arm(to);
             for gate in ["file_header_refused(", "mls_file_header_exceeds_cap(", "mls_file_header_dropped(", "header_meta_judged("] {
                 assert!(before.contains(gate), "file_handler.rs: the MLS header arm reaches {to} before {gate}");
@@ -4170,7 +4260,7 @@ mod tests {
         PendingFileStream {
             aes_key: String::new(), aes_nonce: String::new(), file_name: "a.bin".into(), ext: "bin".into(),
             sender: sender.into(), server_id: String::new(), channel_id: String::new(), message_id: String::new(),
-            is_image: false, width: None, height: None, retry_count: 0, size, pushed: true,
+            is_image: false, width: None, height: None, retry_count: 0, size, pushed: true, stale_push: None,
         }
     }
 
@@ -4191,6 +4281,41 @@ mod tests {
         assert!(d.remove("honest-1") && !d.contains("honest-1") && !d.remove("honest-1"));
         d.insert("flood-0", "mallory");
         assert_eq!(d.files.len(), DeclinedFiles::CAP, "a removal's room went unused");
+        assert!(d.owed.len() <= DeclinedFiles::CAP, "the owed pushes outgrew the declined set");
+    }
+
+    /// An ask remembers a declined push only while its bytes are still owed, names only
+    /// the device that pushed, answers once, and stays bounded under a flood.
+    #[test]
+    fn a_lifted_decline_remembers_only_an_owed_push_once() {
+        let mut d = DeclinedFiles::default();
+        d.insert("owed", "alice-dev");
+        d.insert("arrived", "alice-dev");
+        d.note_discarded("arrived");
+        d.lift("owed");
+        d.lift("arrived");
+        d.lift("never-declined");
+        assert!(!d.contains("owed") && !d.contains("arrived"), "a lift left the decline pin on");
+        assert!(!d.take_lifted("arrived", "alice-dev"), "a push whose bytes were deleted is still owed");
+        assert!(!d.take_lifted("never-declined", "alice-dev"));
+        assert!(!d.take_lifted("owed", "bob-dev"), "another device's bytes are not the push's");
+        assert!(d.take_lifted("owed", "alice-dev"));
+        assert!(!d.take_lifted("owed", "alice-dev"), "a lift answered twice");
+
+        d.insert("again", "alice-dev");
+        d.lift("again");
+        d.insert("again", "alice-dev");
+        assert!(!d.take_lifted("again", "alice-dev"), "a fresh decline kept the older lift");
+
+        d.insert("honest", "alice-dev");
+        d.lift("honest");
+        for i in 0..DeclinedFiles::CAP * 2 {
+            let f = format!("flood-{i}");
+            d.insert(&f, "mallory-dev");
+            d.lift(&f);
+        }
+        assert_eq!(d.lifted.len(), DeclinedFiles::CAP, "the lifted set grew past its cap");
+        assert!(d.take_lifted("honest", "alice-dev"), "a flood evicted another sender's lift");
     }
 
     /// A channel push cut mid-stream is asked for again only while its channel is on
@@ -4434,6 +4559,7 @@ mod tests {
     fn early_streams_cap_each_sender_and_evict_its_own_oldest() {
         let base = std::time::Instant::now();
         let parked = |who: &str, size: u64, n: u64| EarlyStream {
+            displaced: false,
             temp_path: PathBuf::from(format!("{who}_{n}.tmp")),
             size,
             sender: who.into(),
@@ -4522,7 +4648,7 @@ mod tests {
         let parked = |name: &str| {
             let temp = tmp.path().join(name);
             std::fs::write(&temp, b"ciphertext").unwrap();
-            EarlyStream { temp_path: temp, size: 10, sender: bob.clone(), parked_at: std::time::Instant::now() }
+            EarlyStream { temp_path: temp, size: 10, sender: bob.clone(), parked_at: std::time::Instant::now(), displaced: false }
         };
         let (named, other) = (file_stream_id("f1", &bob, "us"), file_stream_id("f1", &bob, "sibling"));
         early.insert(named.clone(), parked("named.tmp"));

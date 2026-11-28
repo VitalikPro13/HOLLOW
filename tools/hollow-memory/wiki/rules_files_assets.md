@@ -50,6 +50,15 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   (`node/on_screen.rs`) is process-global and defaults to "nothing" in builds, "everything" under `cfg(test)`
   (tests that predate it); its own tests set channels under `OnScreenReset`. Wiki
   `security_write_gates` §77.
+- A declined push and the answer to a later ask share ONE stream id (`file_stream_id`), so
+  everything that un-declines goes through `DeclinedFiles::lift`, never `remove`: it remembers
+  a push whose bytes are still on their way, and the answering Olm header names those exact
+  bytes (`declined_push_bytes`, a temp path in `PendingFileStream.stale_push`; none found =
+  no mark), so only they are dropped without the safety re-request. Never skip "the next
+  failure": the push may already be gone and the failure the answer's own. On the sender, a
+  peer's ask REPLACES our own push of that stream (`relay_plan`); only a running answer meets
+  `Running`. Fixed Nov 26 (a16-flakes), wiki `rust_file_handler` "A declined push still on
+  its way".
 - The sender side needs the `FileCompleted` emit too: a new `FileHeader`/`StoredFile`
   field misses the sender's UI unless the send path emits it. `feedback_sender_file_completed`.
 - Share-backed large files (>34 MB): `FileHeader.share_ref` bypasses the size checks in 3

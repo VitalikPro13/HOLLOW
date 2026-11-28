@@ -229,7 +229,11 @@ fn relay_rank(us: &str, target: &str, rank: RelayRank) -> RelayRank {
 fn relay_plan(streams: &[RelayEntry], id: &str, asker: &str, rank: RelayRank, bytes: u64) -> Result<Vec<u64>, RelayAdmit> {
     let mut displaced = Vec::new();
     if let Some(running) = streams.iter().find(|s| s.id == id) {
-        if !running.stale {
+        // A push of ours (`Own` to a device outside our identity) is what a peer asking
+        // for the file says it cannot use: it declined that push or lost its key, and
+        // only the answer's header gives it one. A running answer is the ask's own.
+        let our_push = running.rank == RelayRank::Own && rank != RelayRank::Own;
+        if !running.stale && !our_push {
             return Err(RelayAdmit::Running);
         }
         displaced.push(running.seq);
@@ -321,6 +325,14 @@ pub(crate) fn pause_relay_streams(us: &str, paused: bool) {
 #[cfg(test)]
 pub(crate) fn relay_streams_running(us: &str) -> usize {
     relay_senders().get(us).map_or(0, |s| s.streams.len())
+}
+
+/// TEST-ONLY: how many frames a file stream of `total_size` bytes takes over the relay.
+#[cfg(test)]
+pub(crate) fn file_stream_frames(total_size: u64) -> usize {
+    let first = (WS_CHUNK_SIZE - 73) as u64;
+    let rest = (WS_CHUNK_SIZE - 65) as u64;
+    1 + total_size.saturating_sub(first).div_ceil(rest) as usize
 }
 
 /// TEST-ONLY: keep holding the relay streams `us` runs now and let later ones go.
@@ -1331,6 +1343,25 @@ mod tests {
 
     fn stream_of(us: &str, asker: &str, n: usize) -> String {
         super::super::file_handler::file_stream_id(&format!("{n}"), us, asker)
+    }
+
+    /// A peer's ask for a file our push to it still streams replaces the push (its key
+    /// serves nobody who asks); a repeat of an answer still running starts nothing, and
+    /// neither does an ask from our own device while our send to it runs.
+    #[test]
+    fn an_ask_replaces_our_push_of_the_same_stream_but_not_an_answer() {
+        let us = "push_us";
+        let id = stream_of(us, "asker", 1);
+        let push = start_relay_stream(us, "asker", &id, RelayRank::Own, 10).expect("our push starts");
+        assert_eq!(relay_stream_admits(us, "asker", &id, RelayRank::Member, 10), RelayAdmit::Start, "the ask waits behind a push it cannot use");
+        let answer = start_relay_stream(us, "asker", &id, RelayRank::Member, 10).expect("the answer replaces the push");
+        assert_eq!(relay_streams_running(us), 1, "the push kept streaming beside its replacement");
+        assert_eq!(relay_stream_admits(us, "asker", &id, RelayRank::Member, 10), RelayAdmit::Running, "a repeat ask restarted its own answer");
+        drop((push, answer));
+
+        let own = stream_of(us, "sibling", 2);
+        let _mirror = start_relay_stream(us, "sibling", &own, RelayRank::Own, 10).expect("a send to our own device");
+        assert_eq!(relay_stream_admits(us, "sibling", &own, RelayRank::Own, 10), RelayAdmit::Running);
     }
 
     /// One asker's relay streams are bounded, and a stream's place is free once it ends;

@@ -2980,6 +2980,14 @@ impl MockRelay {
             .unwrap_or_default()
     }
 
+    /// Lose the first `n` stream frames held from `from` to `target`; keep holding.
+    pub(crate) fn discard_streams_first(&self, from: &str, target: &str, n: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(held) = inner.held_streams.get_mut(&(from.to_string(), target.to_string())) {
+            held.drain(..n.min(held.len()));
+        }
+    }
+
     /// Deliver the first `n` stream frames held from `from` to `target`; keep holding.
     pub(crate) fn release_streams_first(&self, from: &str, target: &str, n: usize) {
         let mut inner = self.inner.lock().unwrap();
@@ -75842,4 +75850,362 @@ async fn fms309_a_samsung_video_sent_on_leaves_without_its_sef_box() {
         assert!(!got.windows(gone.len()).any(|w| w == gone), "the receiver holds {}", String::from_utf8_lossy(gone));
     }
     assert_eq!(got, super::media_strip::strip_for_send("mp4", original).unwrap(), "the cleaned copy");
+}
+
+// a16-flakes
+
+/// Whether a stream with this id is being received right now.
+fn stream_in_progress(stream_id: &str) -> bool {
+    super::ws_stream_transfer::stream_progress().lock().is_ok_and(|m| m.contains_key(stream_id))
+}
+
+/// The `FileRequest`s for `fid` that `node` sent `holder` over the Olm lane. Only the
+/// holder counts: the ask's own walk moves on to other holders while an answer is late.
+async fn file_asks_to(node: &TestNode, holder: &str, fid: &str) -> usize {
+    // A loaded loop can miss one snapshot's deadline, which must not read as "none sent".
+    let mut snapshot = None;
+    for _ in 0..6 {
+        snapshot = node.debug_snapshot().await;
+        if snapshot.is_some() {
+            break;
+        }
+    }
+    snapshot
+        .expect("the node answers a debug snapshot")
+        .carried
+        .into_iter()
+        .filter(|(to, _)| to == holder)
+        .filter_map(|(_, json)| match serde_json::from_str::<super::types::MessageEnvelope>(&json) {
+            Ok(super::types::MessageEnvelope::Carried { msg, .. }) => Some(*msg),
+            _ => None,
+        })
+        .filter(|m| matches!(m, super::types::HavenMessage::FileRequest { file_id, .. } if file_id == fid))
+        .count()
+}
+
+/// B declines A's push, then asks for the file while the push's bytes are still on
+/// their way. Those bytes share the answer's stream id but not its key: B waits for
+/// the answer's own stream instead of asking A a second time, and the file lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a16_a_declined_push_still_arriving_when_asked_costs_no_second_ask() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(241)).peer_id();
+    let (a, mut b) = blip_pair(&relay, 241, 242).await;
+    super::file_handler::set_auto_download_conf(169, std::collections::HashMap::from([(format!("dm:{a_master}"), false)]));
+    let _conf = T14AutoDl;
+    relay.hold_streams(&a.device_id, &b.device_id);
+    let (fid, contents) = blip_send(&a, &mut b, global_tmp.path(), "a16_late_push").await;
+    // The relay takes a stream's frames after its sender has queued them all.
+    let push_frames = super::ws_stream_transfer::file_stream_frames(contents.len() as u64 + 16);
+    assert!(
+        wait_until(20, async || relay.held_stream_count(&a.device_id, &b.device_id) == push_frames).await,
+        "A pushes the file into the relay",
+    );
+    let stream_id = super::file_handler::file_stream_id(&fid, &a.device_id, &b.device_id);
+
+    // A's answering header waits at the relay, so the pushed bytes land before it.
+    relay.hold_direct(&a.device_id, &b.device_id);
+    b.cmd_tx
+        .send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: a_master.clone(), chunks: Vec::new() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(20, async || relay.held_stream_count(&a.device_id, &b.device_id) == 2 * push_frames).await,
+        "A answers B's ask with a stream of its own",
+    );
+    relay.release_streams_first(&a.device_id, &b.device_id, push_frames);
+    let recv_prefix = format!(".ws_recv_{stream_id}");
+    assert!(
+        wait_until(20, async || !stream_in_progress(&stream_id) && !transfer_temps(&recv_prefix).is_empty()).await,
+        "precondition: B holds the pushed bytes, which no header names now",
+    );
+    assert_eq!(file_asks_to(&b, &a.device_id, &fid).await, 1, "precondition: B asked A once");
+
+    relay.release_held(&a.device_id, &b.device_id);
+    relay.release_streams(&a.device_id, &b.device_id, true);
+    expect_file_lands(&mut b, &fid, &contents).await;
+    assert_eq!(file_asks_to(&b, &a.device_id, &fid).await, 1, "B asked A again for a file whose answer was already on its way");
+    assert!(
+        wait_until(10, async || transfer_temps(&recv_prefix).is_empty()).await,
+        "the pushed bytes outlived the file they could not complete",
+    );
+}
+
+/// The channel twin: A declines O's post in #general and pulls it while the pushed
+/// bytes are still on their way; the answer's stream completes it, and A asks once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a16_a_declined_channel_push_still_arriving_when_pulled_costs_no_second_ask() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut a, _b, server_id) = fanout_trio(&relay, [(243, 244), (245, 246), (247, 248)]).await;
+    super::file_handler::set_auto_download_conf(169, std::collections::HashMap::from([(format!("server:{server_id}"), false)]));
+    let _conf = T14AutoDl;
+    relay.hold_streams(&o.device_id, &a.device_id);
+    let plaintext = fanout_bytes();
+    let src = global_tmp.path().join("a16-late-pull.bin");
+    std::fs::write(&src, &plaintext).expect("write the file");
+    let fid = post_fanout_file(&mut o, &server_id, &src, "a16-late-pull").await;
+    let declined = wait_event(&mut a, std::time::Duration::from_secs(20), |ev| {
+        matches!(ev, NetworkEvent::FileFailed { file_id, error } if *file_id == fid && error == "auto_download_off")
+    })
+    .await;
+    assert!(declined, "A keeps the card and declines the push");
+    let push_frames = super::ws_stream_transfer::file_stream_frames(plaintext.len() as u64 + 16);
+    assert!(
+        wait_until(20, async || relay.held_stream_count(&o.device_id, &a.device_id) == push_frames).await,
+        "O pushes the file into the relay",
+    );
+    let stream_id = super::file_handler::file_stream_id(&fid, &o.device_id, &a.device_id);
+
+    relay.hold_direct(&o.device_id, &a.device_id);
+    a.cmd_tx
+        .send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: o.master_id.clone(), chunks: Vec::new() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(20, async || relay.held_stream_count(&o.device_id, &a.device_id) == 2 * push_frames).await,
+        "O answers A's pull with a stream of its own",
+    );
+    relay.release_streams_first(&o.device_id, &a.device_id, push_frames);
+    let recv_prefix = format!(".ws_recv_{stream_id}");
+    assert!(
+        wait_until(20, async || !stream_in_progress(&stream_id) && !transfer_temps(&recv_prefix).is_empty()).await,
+        "precondition: A holds the pushed bytes, which no header names now",
+    );
+    assert_eq!(file_asks_to(&a, &o.device_id, &fid).await, 1, "precondition: A asked O once");
+
+    relay.release_held(&o.device_id, &a.device_id);
+    relay.release_streams(&o.device_id, &a.device_id, true);
+    expect_file_lands(&mut a, &fid, &plaintext).await;
+    assert_eq!(file_asks_to(&a, &o.device_id, &fid).await, 1, "A asked O again for a file whose answer was already on its way");
+    assert!(
+        wait_until(10, async || transfer_temps(&recv_prefix).is_empty()).await,
+        "the pushed bytes outlived the file they could not complete",
+    );
+}
+
+/// B declines A's push and asks for the file while A is still streaming that push:
+/// A answers at once, its new stream in place of the push, and the file lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a16_an_ask_during_the_declined_push_is_answered_at_once() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(249)).peer_id();
+    let (a, mut b) = blip_pair(&relay, 249, 250).await;
+    super::file_handler::set_auto_download_conf(169, std::collections::HashMap::from([(format!("dm:{a_master}"), false)]));
+    let _conf = T14AutoDl;
+    super::ws_stream_transfer::pause_relay_streams(&a.device_id, true);
+    let (fid, contents) = blip_send(&a, &mut b, global_tmp.path(), "a16_running_push").await;
+    assert!(
+        wait_until(20, async || super::ws_stream_transfer::relay_streams_running(&a.device_id) == 1).await,
+        "precondition: A's push to B is still streaming",
+    );
+    super::ws_stream_transfer::pause_only_running_relay_streams(&a.device_id);
+
+    b.cmd_tx
+        .send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: a_master.clone(), chunks: Vec::new() })
+        .await
+        .unwrap();
+    expect_file_lands(&mut b, &fid, &contents).await;
+    super::ws_stream_transfer::pause_relay_streams(&a.device_id, false);
+}
+
+// a16-flakes2
+
+/// What a data channel hands the node for a file stream: `bytes` under `stream_id`
+/// from `from`, written to a temp of the given name.
+async fn data_channel_delivers(node: &TestNode, stream_id: &str, from: &str, name: &str, bytes: &[u8]) {
+    let temp = crate::node::file_transfer::files_dir().join(name);
+    std::fs::write(&temp, bytes).expect("write the data channel's temp");
+    node.cmd_tx
+        .send(NodeCommand::WebRtcTransferComplete {
+            transfer_id: stream_id.to_string(),
+            temp_path: temp.to_string_lossy().into_owned(),
+            sender_peer_id: from.to_string(),
+            kind: "file".into(),
+            shard_index: 0,
+            chunk_index: 0,
+        })
+        .await
+        .unwrap();
+}
+
+/// The answering header lands while B still receives A's declined push: those bytes,
+/// finished after it, fail its key and cost no second ask; the answer's own stream
+/// completes the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a16_a_declined_push_finishing_after_the_answer_header_costs_no_second_ask() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(253)).peer_id();
+    let (a, mut b) = blip_pair(&relay, 253, 254).await;
+    super::file_handler::set_auto_download_conf(169, std::collections::HashMap::from([(format!("dm:{a_master}"), false)]));
+    let _conf = T14AutoDl;
+    relay.hold_streams(&a.device_id, &b.device_id);
+    let (fid, contents) = blip_send(&a, &mut b, global_tmp.path(), "a16_header_mid_push").await;
+    let push_frames = super::ws_stream_transfer::file_stream_frames(contents.len() as u64 + 16);
+    assert!(
+        wait_until(20, async || relay.held_stream_count(&a.device_id, &b.device_id) == push_frames).await,
+        "A pushes the file into the relay",
+    );
+    let stream_id = super::file_handler::file_stream_id(&fid, &a.device_id, &b.device_id);
+    relay.release_streams_first(&a.device_id, &b.device_id, 1);
+    assert!(wait_until(20, async || stream_in_progress(&stream_id)).await, "precondition: B receives the push");
+
+    relay.hold_direct(&a.device_id, &b.device_id);
+    b.cmd_tx
+        .send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: a_master.clone(), chunks: Vec::new() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(20, async || relay.held_stream_count(&a.device_id, &b.device_id) == 2 * push_frames - 1).await,
+        "A answers B's ask with a stream of its own",
+    );
+    relay.release_held(&a.device_id, &b.device_id);
+    let answered = wait_event(&mut b, std::time::Duration::from_secs(20), |ev| {
+        matches!(ev, NetworkEvent::FileHeaderReceived { file_id, .. } if *file_id == fid)
+    })
+    .await;
+    assert!(answered && stream_in_progress(&stream_id), "precondition: A's answer lands while the push still arrives");
+
+    relay.release_streams(&a.device_id, &b.device_id, true);
+    expect_file_lands(&mut b, &fid, &contents).await;
+    assert_eq!(file_asks_to(&b, &a.device_id, &fid).await, 1, "B asked A again for a file whose answer was already on its way");
+    let recv_prefix = format!(".ws_recv_{stream_id}");
+    assert!(
+        wait_until(10, async || transfer_temps(&recv_prefix).is_empty()).await,
+        "the pushed bytes outlived the file they could not complete",
+    );
+}
+
+/// The answer's first frame drops the declined push's partial bytes, so nothing of the
+/// push is left to fail the answer's key. Other bytes under its stream id that fail it
+/// (damaged on the data channel) keep the safety re-request, and the file lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a16_bytes_failing_the_answer_after_the_push_was_cut_still_ask_again() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(251)).peer_id();
+    let (a, mut b) = blip_pair(&relay, 251, 252).await;
+    super::file_handler::set_auto_download_conf(169, std::collections::HashMap::from([(format!("dm:{a_master}"), false)]));
+    let _conf = T14AutoDl;
+    relay.hold_streams(&a.device_id, &b.device_id);
+    let (fid, contents) = blip_send(&a, &mut b, global_tmp.path(), "a16_cut_push").await;
+    let push_frames = super::ws_stream_transfer::file_stream_frames(contents.len() as u64 + 16);
+    assert!(
+        wait_until(20, async || relay.held_stream_count(&a.device_id, &b.device_id) == push_frames).await,
+        "A pushes the file into the relay",
+    );
+    let stream_id = super::file_handler::file_stream_id(&fid, &a.device_id, &b.device_id);
+    let recv_prefix = format!(".ws_recv_{stream_id}");
+    relay.release_streams_first(&a.device_id, &b.device_id, 1);
+    assert!(wait_until(20, async || stream_in_progress(&stream_id)).await, "precondition: B receives the push");
+    let push_temp = transfer_temps(&recv_prefix);
+
+    relay.hold_direct(&a.device_id, &b.device_id);
+    b.cmd_tx
+        .send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: a_master.clone(), chunks: Vec::new() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(20, async || relay.held_stream_count(&a.device_id, &b.device_id) == 2 * push_frames - 1).await,
+        "A answers B's ask with a stream of its own",
+    );
+    relay.release_held(&a.device_id, &b.device_id);
+    let answered = wait_event(&mut b, std::time::Duration::from_secs(20), |ev| {
+        matches!(ev, NetworkEvent::FileHeaderReceived { file_id, .. } if *file_id == fid)
+    })
+    .await;
+    assert!(answered, "B takes A's answering header");
+    // A's answer took the push's place, so the push's last frames never come.
+    relay.discard_streams_first(&a.device_id, &b.device_id, push_frames - 1);
+    relay.release_streams_first(&a.device_id, &b.device_id, 1);
+    assert!(
+        wait_until(20, async || {
+            let temps = transfer_temps(&recv_prefix);
+            temps.len() == 1 && temps != push_temp
+        })
+        .await,
+        "precondition: the answer's first frame dropped the push's partial bytes",
+    );
+
+    data_channel_delivers(&b, &stream_id, &a.device_id, ".a16_damaged.tmp", &[7u8; 4096]).await;
+    assert!(
+        wait_until(20, async || file_asks_to(&b, &a.device_id, &fid).await >= 2).await,
+        "bytes that were not the declined push's failed the answer's key and B never asked again",
+    );
+    relay.release_streams(&a.device_id, &b.device_id, true);
+    expect_file_lands(&mut b, &fid, &contents).await;
+    let damaged = crate::node::file_transfer::files_dir().join(".a16_damaged.tmp");
+    assert!(wait_until(10, async || !damaged.exists()).await, "bytes parked under the answer's stream id outlived the file");
+}
+
+/// Mixed lanes: A's declined push rides the data channel and its answer the relay. The
+/// answer's bytes park before its header, then the push's land in their place, so the
+/// bytes the header meets are not known to be the push's alone: they keep the safety
+/// re-request, and the file lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a16_a_data_channel_push_parked_in_the_answers_place_is_asked_again() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(255)).peer_id();
+    let (a, mut b) = blip_pair(&relay, 255, 235).await;
+    super::file_handler::set_auto_download_conf(169, std::collections::HashMap::from([(format!("dm:{a_master}"), false)]));
+    let _conf = T14AutoDl;
+    relay.hold_streams(&a.device_id, &b.device_id);
+    let (fid, contents) = blip_send(&a, &mut b, global_tmp.path(), "a16_mixed_lanes").await;
+    let push_frames = super::ws_stream_transfer::file_stream_frames(contents.len() as u64 + 16);
+    assert!(
+        wait_until(20, async || relay.held_stream_count(&a.device_id, &b.device_id) == push_frames).await,
+        "A pushes the file",
+    );
+    // The push goes the data channel's way: none of it comes over the relay.
+    relay.release_streams(&a.device_id, &b.device_id, false);
+    relay.hold_streams(&a.device_id, &b.device_id);
+    let stream_id = super::file_handler::file_stream_id(&fid, &a.device_id, &b.device_id);
+    let recv_prefix = format!(".ws_recv_{stream_id}");
+
+    relay.hold_direct(&a.device_id, &b.device_id);
+    b.cmd_tx
+        .send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: a_master.clone(), chunks: Vec::new() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(20, async || relay.held_stream_count(&a.device_id, &b.device_id) == push_frames).await,
+        "A answers B's ask over the relay",
+    );
+    relay.release_streams(&a.device_id, &b.device_id, true);
+    assert!(
+        wait_until(20, async || !stream_in_progress(&stream_id) && transfer_temps(&recv_prefix).len() == 1).await,
+        "precondition: B parks the answer's bytes, which no header names yet",
+    );
+    data_channel_delivers(&b, &stream_id, &a.device_id, ".a16_dc_push.tmp", &[9u8; 4096]).await;
+    assert!(
+        wait_until(20, async || transfer_temps(&recv_prefix).is_empty()).await,
+        "precondition: the push's bytes took the parked answer's place",
+    );
+
+    relay.release_held(&a.device_id, &b.device_id);
+    expect_file_lands(&mut b, &fid, &contents).await;
+    let pushed = crate::node::file_transfer::files_dir().join(".a16_dc_push.tmp");
+    assert!(wait_until(10, async || !pushed.exists()).await, "the push's bytes outlived the file they could not complete");
 }

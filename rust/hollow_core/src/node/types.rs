@@ -5303,6 +5303,10 @@ pub(crate) struct PendingFileStream {
     /// The header came as a push the auto-download gate let in, not as the answer to an
     /// ask of ours: a cut stream of it is asked for again even with no ask left.
     pub pushed: bool,
+    /// The temp file of this sender's declined push, when an ask un-declined it while
+    /// those bytes were still arriving: they fail this header's key and are deleted with
+    /// no re-request. Any other bytes failing it keep the safety re-request.
+    pub stale_push: Option<std::path::PathBuf>,
 }
 
 /// A completed file stream whose FileHeader has not landed yet, held under its stream id.
@@ -5311,6 +5315,9 @@ pub(crate) struct EarlyStream {
     pub size: u64,
     pub sender: String,
     pub parked_at: std::time::Instant,
+    /// These bytes took the place of other bytes parked under the same stream id, which
+    /// may have been the ones a header names: never taken for a declined push's.
+    pub displaced: bool,
 }
 
 /// Pending streamed shard transfer — metadata stored here until stream bytes arrive.
