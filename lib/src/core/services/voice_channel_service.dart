@@ -232,6 +232,10 @@ class VoiceChannelService {
   /// reaches for a direct pair.
   final Set<String> _relayOnlyLegs = {};
 
+  /// Moves on every [rejudgeLegs]: a leg whose config was read before a move
+  /// is built again from the new verdict before it is stored.
+  int _legEpoch = 0;
+
   FrameCryptorService? frameCryptor;
 
   /// SFrame heal hook, fired on every cryptor state transition with the
@@ -2205,13 +2209,25 @@ class VoiceChannelService {
   Future<RTCPeerConnection> _createPeerConnection(String peerId) async {
     await closePeer(peerId);
 
-    final config = iceConfigFor?.call(peerId) ?? iceServers;
-    if (isRelayOnlyConfig(config)) {
-      _relayOnlyLegs.add(peerId);
-    } else {
-      _relayOnlyLegs.remove(peerId);
+    var epoch = _legEpoch;
+    var config = iceConfigFor?.call(peerId) ?? iceServers;
+    _noteLegPolicy(peerId, config);
+    var pc = await createPeerConnection(config);
+    // Who we trust moved while it was built: nothing has used it yet.
+    for (var tries = 0; epoch != _legEpoch && tries < 3; tries++) {
+      _vcLog('[HOLLOW-VC] $peerId: leg policy moved while building, '
+          'building it again');
+      try {
+        await pc.close();
+      } catch (_) {}
+      try {
+        await pc.dispose();
+      } catch (_) {}
+      epoch = _legEpoch;
+      config = iceConfigFor?.call(peerId) ?? iceServers;
+      _noteLegPolicy(peerId, config);
+      pc = await createPeerConnection(config);
     }
-    final pc = await createPeerConnection(config);
     _peerConnections[peerId] = pc;
     // Never resets the held candidates: what the peer trickled since closePeer
     // began is this leg's (signals are not awaited one by one), and the flush
@@ -2226,6 +2242,42 @@ class VoiceChannelService {
     pc.onTrack = (RTCTrackEvent event) => _onPeerTrack(peerId, pc, event);
 
     return pc;
+  }
+
+  void _noteLegPolicy(String peerId, Map<String, dynamic> config) {
+    if (isRelayOnlyConfig(config)) {
+      _relayOnlyLegs.add(peerId);
+    } else {
+      _relayOnlyLegs.remove(peerId);
+    }
+  }
+
+  /// Rebuilds relay-only each leg built direct to a peer the verdict now
+  /// relays (HOL-SEC-237), and returns their peers: its checks would keep
+  /// reaching our host sockets. Never the reverse: a leg the verdict loosened
+  /// stays relayed until its next rebuild. The dialing side redials; the other
+  /// drops its leg now and asks for one.
+  Future<List<String>> rejudgeLegs() async {
+    _legEpoch++;
+    final tightened = <String>[];
+    for (final peerId in _peerConnections.keys.toList()) {
+      if (_relayOnlyLegs.contains(peerId)) continue;
+      if (!isRelayOnlyConfig(iceConfigFor?.call(peerId) ?? iceServers)) {
+        continue;
+      }
+      tightened.add(peerId);
+      _vcLog('[HOLLOW-VC] $peerId: leg policy moved to relay-only, rebuilding');
+      _legRebuiltAt[peerId] = DateTime.now();
+      if (shouldInitiateIceRepair(localPeerId, peerId)) {
+        await _redialLeg(peerId);
+      } else {
+        await closePeer(peerId);
+        onLinkHealth?.call(peerId,
+            const LinkHealthSnapshot(health: LinkHealth.reconnecting));
+        await _sendLegRestart(peerId);
+      }
+    }
+    return tightened;
   }
 
   /// onIceCandidate handler: relays each locally gathered candidate to the

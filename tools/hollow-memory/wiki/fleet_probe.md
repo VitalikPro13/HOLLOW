@@ -1395,7 +1395,9 @@ or `inactive` only, the others stop the frames the probe answers with), `clock`,
 (`request`/`accept` through the provider), `autoreply` (answers `ping:` DMs with `pong:`),
 `health` (time to `connected`, then a DM round trip through an autoreplying friend, with
 device epochs), `stream_start` / `stream_stop` / `stream_stats` (a counted `soak:<tag>:<n>`
-DM stream; received = the DATABASE, where every delivery path ends).
+DM stream; received = the DATABASE, where every delivery path ends), `call_rebuild` (the
+live DM call rebuilds its media session the way a link lost past its hold does, since no run
+may cut a real network; `t7_dm_call_direct`).
 
 - `scripts/fleet_time_to_healthy.ps1 -Peers e,f -Trip background|net|pause -Repeats N
   [-Befriend]`: the first peer is sent away and back N times, p50/p95 of back-to-connected and

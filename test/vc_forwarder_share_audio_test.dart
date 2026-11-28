@@ -101,6 +101,26 @@ void main() {
     'vc',
   );
 
+  // HOL-SEC-237, T7-DMLANE3: a trust move reaches the share legs already open.
+  group('when who we trust moves', () {
+    test('our direct share to a member no longer trusted is offered again',
+        () async {
+      final ex = _Leg();
+      final kept = _Leg();
+      final r = await sharing(
+        direct: {'f1-device': ex, 'f2-device': kept},
+        friends: {'f1-device', 'f2-device'},
+      );
+      api.direct.remove('f1-device');
+      r.vc.debugRejudgeLegs();
+      await pumpEventQueue();
+      expect(ex.closes, 1, reason: 'the direct leg kept checking our sockets');
+      expect(api.offers, ['f1-device']);
+      expect(r.vc.debugDirectLeg('f1-device'), isNot(same(ex)));
+      expect(kept.closes, 0, reason: 'a leg that still fits is left alone');
+    });
+  });
+
   // HOL-SEC-237 fan-out: the sharer uploads once wherever a leg allows it.
   group('fan-out under the per-peer policy', () {
     test('strangers on a relayed path all ride the ONE infra branch', () async {

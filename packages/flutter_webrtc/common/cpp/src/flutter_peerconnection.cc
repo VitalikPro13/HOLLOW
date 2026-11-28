@@ -381,6 +381,11 @@ void FlutterPeerConnection::CreateRTCPeerConnection(
     std::unique_ptr<MethodResultProxy> result) {
   // std::cout << " configuration = " << configurationMap.StringValue() <<
   // std::endl;
+  // HOLLOW: every connection starts from defaults. The parser writes only the
+  // keys a map names, so a reused config kept the last connection's ICE policy
+  // and servers: one relay-only leg made every later connection in the process
+  // relay-only, and a zero-server forwarder leg kept old TURN entries.
+  base_->configuration_ = RTCConfiguration();
   base_->ParseRTCConfiguration(configurationMap, base_->configuration_);
   // std::cout << " constraints = " << constraintsMap.StringValue() <<
   // std::endl;

@@ -1667,7 +1667,8 @@ class EventStreamNotifier extends Notifier<bool> {
         final callMaster =
             ref.read(deviceLinkProvider).identityOf(peerId);
         ref.read(callProvider.notifier).handleCallSignal(
-              callMaster, signalType, payload);
+              callMaster, signalType, payload,
+              fromDevice: peerId);
 
       case NetworkEvent_VoiceChannelJoined(
             :final serverId, :final channelId, :final peerId, :final isSelf):

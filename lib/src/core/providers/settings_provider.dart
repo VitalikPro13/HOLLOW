@@ -957,12 +957,17 @@ class AlwaysRelayCallsNotifier extends Notifier<bool> {
       key: 'always_relay_calls',
       value: value.toString(),
     );
+    ref.read(legSettingLandedProvider.notifier).state++;
   }
 }
 
 final alwaysRelayCallsProvider =
     NotifierProvider<AlwaysRelayCallsNotifier, bool>(
         AlwaysRelayCallsNotifier.new);
+
+/// Bumped once a toggle the leg verdict reads is saved where Rust reads it:
+/// each toggle's own state moves before the write.
+final legSettingLandedProvider = StateProvider<int>((_) => 0);
 
 /// Settings key of [directWithNonFriendsProvider]; the Rust node reads the
 /// same row (`node/ice_privacy.rs`).
@@ -998,6 +1003,7 @@ class DirectWithNonFriendsNotifier extends Notifier<bool> {
       key: kDirectWithNonFriendsKey,
       value: value.toString(),
     );
+    ref.read(legSettingLandedProvider.notifier).state++;
   }
 }
 

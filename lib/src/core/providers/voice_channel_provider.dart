@@ -17,6 +17,7 @@ import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/viewer_display.dart';
 import 'package:hollow/src/core/providers/forwarder_info_provider.dart';
 import 'package:hollow/src/core/providers/ice_config_provider.dart';
+import 'package:hollow/src/core/providers/no_turn_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
@@ -386,6 +387,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
   final Map<String, ScreenShareService> _incomingScreenShares = {};
 
+  /// The member each DIRECT incoming share leg runs to, by originator: the
+  /// peer its policy was judged on.
+  final Map<String, String> _incomingShareDeliverer = {};
+
   /// Early ICE candidates that arrived before the service was created.
   /// Key: "incoming:peerId" or "outgoing:peerId"
   final Map<String, List<Map<String, dynamic>>> _earlyScreenIce = {};
@@ -593,7 +598,42 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     ref.listen<Duration>(voicePollIntervalProvider, (_, next) {
       _service?.setPollInterval(next);
     });
+    // Who we trust moved: a leg built direct to someone now relayed is rebuilt.
+    ref.listen(legTrustRevisionProvider, (_, _) => _rejudgeLegs());
     return const VoiceChannelState();
+  }
+
+  /// Rebuilds relay-only every leg of this room built direct to a member the
+  /// verdict now relays (HOL-SEC-237): voice legs, our share to a viewer, and
+  /// a share we watch directly. A loosening waits for the next natural
+  /// rebuild. Forwarder legs keep their own gates.
+  @visibleForTesting
+  void debugRejudgeLegs() => _rejudgeLegs();
+
+  void _rejudgeLegs() {
+    if (!state.isInVoiceChannel) return;
+    _service?.rejudgeLegs().catchError((_) => const <String>[]);
+    final ice = ref.read(iceConfigProvider.notifier);
+    for (final e in _outgoingScreenShares.entries.toList()) {
+      if (e.value.forwarderLeg || e.value.relayOnly) continue;
+      if (!ice.relayOnlyWith(e.key)) continue;
+      _vcLog('[HOLLOW-VC] Our share to ${e.key}: leg policy moved to '
+          'relay-only, offering it again');
+      unawaited(_sendScreenShareToPeer(e.key).catchError((_) {}));
+    }
+    for (final e in _incomingScreenShares.entries.toList()) {
+      final deliverer = _incomingShareDeliverer[e.key];
+      if (e.value.forwarderLeg || e.value.relayOnly || deliverer == null) {
+        continue;
+      }
+      if (!ice.relayOnlyWith(deliverer)) continue;
+      _vcLog('[HOLLOW-VC] Share of ${e.key}: leg policy moved to relay-only, '
+          'watching it again');
+      unawaited(() async {
+        await stopWatchingScreenShare(e.key);
+        await watchScreenShare(e.key);
+      }().catchError((_) {}));
+    }
   }
 
   /// Whether share audio arriving from [peerId] may play (HOL-SEC-058). Sharers
@@ -2472,6 +2512,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       iceServers: iceConfig,
       forwarderLeg: viaForwarder,
     );
+    if (!viaForwarder) _incomingShareDeliverer[originPeer] = delivererPeer;
 
     service.preferredAudioOutputDeviceId =
         await ref.read(audioOutputDeviceProvider.future);

@@ -47,6 +47,9 @@ class ScreenShareService {
   /// Always-relay client the old label even read "TURN (relayed)".
   final bool forwarderLeg;
 
+  /// Whether this leg was built relay-only (HOL-SEC-237).
+  bool get relayOnly => isRelayOnlyConfig(iceServers);
+
   RTCPeerConnection? _pc;
   MediaStream? _screenStream; // Local screen capture (outgoing only)
   // Whether THIS service owns _screenStream and must dispose it on close().

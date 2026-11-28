@@ -17,13 +17,19 @@ enum NoTurnLine {
   alwaysRelay,
 }
 
-/// Moves whenever who we trust may have changed in Rust: the friend list
-/// (loaded from the store, so it moves after the write), a block that landed,
-/// a device link or revocation.
+/// Moves whenever a leg's verdict may have changed: the friend list (loaded
+/// from the store, so it moves after the write), a block that landed, a device
+/// link or revocation, Always relay as Dart holds it (the verdict reads it
+/// there too), and either toggle once Rust holds it: "Direct connections with
+/// non-friends" moves before its write, so its own state would be judged
+/// early. Watching here never rebuilds [IceConfigNotifier], whose
+/// credentials a rebuild would drop.
 final legTrustRevisionProvider = Provider<Object>((ref) {
   ref.watch(friendsProvider);
   ref.watch(blockListLandedProvider);
   ref.watch(deviceLinkProvider);
+  ref.watch(alwaysRelayCallsProvider);
+  ref.watch(legSettingLandedProvider);
   return Object();
 });
 

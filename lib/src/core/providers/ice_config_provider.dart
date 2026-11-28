@@ -96,8 +96,11 @@ class IceConfigNotifier extends Notifier<Map<String, dynamic>> {
         'iceTransportPolicy': 'relay',
       };
     }
+    // The policy is named, never left out: the desktop native layer used to
+    // keep the last connection's policy for a map without one.
     return {
       'iceServers': [..._stunServers(), ...turnServers],
+      'iceTransportPolicy': 'all',
     };
   }
 

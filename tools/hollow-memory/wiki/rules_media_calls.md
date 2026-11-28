@@ -53,19 +53,64 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   verdict), never our leg policy: the far side's toggle can relay a leg ours lets go direct.
   Rooms and meetings only (`CallStageSource.seatsNonFriends`), DEVICE ids only: a master
   reads as a stranger (G1), so never ask the verdict or the trust read about one.
+- A DM call keeps addressing the friend's MASTER (call_book routes it), but every leg of it
+  asks the verdict through `CallNotifier.legIceConfig`/`legRelayOnly` (`legPeer` = `_legDevice`,
+  the raw device the invite or accept came from: `event_provider` hands it over as
+  `fromDevice`), never `forPeer(state.peerId)` or `answeredBy` (both are the collapsed
+  master): asked about the master, every DM call leg went relay-only between friends (TURN
+  always, no call at all on a relay without TURN). The share-audio data channel dials the
+  device. The node's scrub judges a master-addressed call signal by the device the call
+  book sends it to, and by the master (relay-only) when the book holds no device for it.
+  Harness `t7dm_*`, `test/nonfriend_relay_only_test.dart` "a DM call addressed by master".
+  The lost-call replace (`lapsingCallWithThisDevice`) compares the RAW devices
+  (`_isCallDevice`: `fromDevice` with `_legDevice`), never `peerId` with the call's ids: both
+  are the master, so any sibling's invite ended the call (`call_lost_by_peer_test`, "as
+  production hands signals over"). Harness tests of a DM or call lane pair devices that are
+  not their masters (`call_trio`, `t7ip_device_pair`): `friend_pair` has device == master
+  and hid this lane's bug.
+- Open legs follow a trust move (`legTrustRevisionProvider`: friend list from the store, a
+  landed block, a device link, Always relay as Dart holds it, and `legSettingLandedProvider`
+  once a toggle is saved; never watch "Direct connections with non-friends" itself, it moves
+  before Rust holds it). Data channels: `WebRtcService.rejudgeGeneralLegs` closes and redials
+  every connection whose built policy no longer fits, BOTH ways (they are dialled on
+  `SessionEstablished`, which a friend request already reaches, so the first one is often
+  built before the friend row lands). A DM call with a device no longer trusted (unfriended,
+  revoked; `peer_leg_trusted`) ENDS: both nodes leave the DM room and drop its call signals, so
+  no leg can be rebuilt (fleet: every rebuild signal "UNREACHABLE", the call died 90 s later).
+  Otherwise calls and rooms only TIGHTEN: a leg built direct to someone now relayed is rebuilt
+  relay-only (`CallNotifier._rejudgeCallLegs`: `_restartMediaSession` by the rebuild owner at once, the other side after
+  `trustRebuildDelay` unless the owner's rebuild reached it, a move during setup or a
+  rebuild judged at `onConnected`; our DM share re-offered, a watched one unwatched and
+  watched; `VoiceChannelService.rejudgeLegs`: the dialing side redials, the other drops the
+  leg and sends `leg_restart`; `VoiceChannelNotifier._rejudgeLegs` re-offers or re-watches
+  direct share legs). A loosening waits for the leg's next natural rebuild. A dial, answer or
+  VC leg whose verdict moved while its PC was built is built again BEFORE any description or
+  queued candidate reaches it (`_legEpoch`), with a late re-judge in a `finally`.
+- Every ICE config NAMES its `iceTransportPolicy` (`all` too), and the desktop fork resets
+  `base_->configuration_` before parsing each `createPeerConnection` (Windows and Linux share
+  ONE native `RTCConfiguration`, and its parser writes only the keys a map names): before the
+  reset, one relay-only leg made every later connection in the process relay-only (a DM call
+  gathered no host candidate, "Relayed" between friends on one LAN), and a zero-server
+  forwarder or STUN-only share leg kept the previous call's TURN entries. `CreateIceServers`
+  stops at `kMaxIceServerSize` (8) and the node keeps at most `MAX_TURN_URIS` (7) of the
+  relay's TURN URIs (`turn_uris_on_relay`): the relay picks them (HOL-SEC-273). Native test
+  `packages/flutter_webrtc/linux/test/run_native_tests.sh ice-servers` (ASan, the shipped
+  body); source guards in `test/nonfriend_relay_only_test.dart` "wiring".
 - The call route badge (Direct, Relayed, Forwarded, Partly relayed) reads the transport's
   SELECTED pair (`ice_route_probe`) from the link watchdog's existing stats sample; never add
   a separate getStats poll for it, and never show it in the desktop VC dock (4099fdd4).
 
 ## Call surfaces
 
-- Calls = ONE stage (`ui/call/`): focus moves only on a click; an INCOMING DM call's
-  `peerId` is a DEVICE, outgoing a MASTER: compare via `isDmCallWith`. A call change
+- Calls = ONE stage (`ui/call/`): focus moves only on a click; a DM call's `peerId` is the
+  MASTER both ways once the device is placed (`event_provider` collapses every call signal's
+  sender; an unplaced device stays itself): compare via `isDmCallWith`. A call change
   reaches all 3 CallStage hosts (DM, voice channel, meeting). Wiki `ui_call_surfaces`,
   `feedback_call_stage_three_hosts`.
 - 1:1 calls across devices = `node/call_book.rs`: ring EVERY online device, first accept wins,
   everything after routes by call_id to the device that answered (caller side) or rang (callee
-  side). Dart keeps addressing the MASTER; never re-add a lowest-device pick for call signals.
+  side); an invite for a call id another device already rang us with is dropped
+  (`note_incoming`). Dart keeps addressing the MASTER; never re-add a lowest-device pick for call signals.
   A device in a DM call, voice channel or meeting blocks the others from starting or joining
   one (buttons say why). An incoming call is BUSY only while a device is in a DM call; while one
   is in a voice channel or meeting, that device alone rings ("Answering will leave #channel")

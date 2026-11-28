@@ -432,7 +432,12 @@ scoped_refptr<RTCMediaConstraints> FlutterWebRTCBase::ParseMediaConstraints(
 
 bool FlutterWebRTCBase::CreateIceServers(const EncodableList& iceServersArray,
                                          IceServer* ice_servers) {
+  // HOLLOW: the native array holds kMaxIceServerSize entries, and TURN URIs
+  // come from the relay; any past it are dropped, never written beyond it.
   size_t size = iceServersArray.size();
+  if (size > static_cast<size_t>(kMaxIceServerSize)) {
+    size = kMaxIceServerSize;
+  }
   for (size_t i = 0; i < size; i++) {
     IceServer& ice_server = ice_servers[i];
     EncodableMap iceServerMap = GetValue<EncodableMap>(iceServersArray[i]);

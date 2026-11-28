@@ -45,6 +45,9 @@ class VoiceService {
   /// candidates may leave, in SDP or trickled.
   bool _relayOnly = false;
 
+  /// Whether the call's current connection was built relay-only.
+  bool get relayOnly => _relayOnly;
+
   String _outgoingSdp(String sdp) =>
       _relayOnly ? scrubSdpForRelayOnly(sdp) : sdp;
 

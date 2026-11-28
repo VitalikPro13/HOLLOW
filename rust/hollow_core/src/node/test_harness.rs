@@ -76146,3 +76146,282 @@ fn t7ip_our_forwarder_judges_every_leg_before_serving() {
     let embedded = include_str!("embedded_forwarder.rs").replace("\r\n", "\n");
     assert!(embedded.contains("super::ice_privacy::strip_fwd_envelope(\n                            MessageEnvelope::FwdIngestOffer"), "a feed strips too");
 }
+
+// t7-dmlane HOL-SEC-237: a DM call addressed by MASTER is judged as the device in the call.
+
+/// The call's ICE and share signals, as Dart sends them.
+fn t7dm_ice(call_id: &str, candidate: &str, screen: bool) -> String {
+    let mut v = serde_json::json!({"call_id": call_id, "candidate": candidate, "sdpMid": "0", "sdpMLineIndex": 0});
+    if screen {
+        v["role"] = "offerer".into();
+    }
+    v.to_string()
+}
+
+/// What `rx` received of one signal `from` sent to `to`, if anything within `secs`.
+async fn t7dm_relay(from: &TestNode, to: &str, rx: &mut TestNode, signal_type: &str, payload: String, secs: u64) -> Option<String> {
+    drain_events(rx);
+    send_call_signal(from, to, signal_type, payload).await;
+    next_call_signal(rx, signal_type, secs).await.map(|(_, p)| p)
+}
+
+/// Every address-carrying signal of a live call, addressed to `to` (a master),
+/// arrives at `rx` (the device in the call) whole.
+async fn t7dm_expect_direct(from: &TestNode, to: &str, rx: &mut TestNode, call_id: &str) {
+    for kind in ["sdp_offer", "screen_offer"] {
+        let got = t7dm_relay(from, to, rx, kind, serde_json::json!({"call_id": call_id, "sdp": t7ip_sdp()}).to_string(), 15)
+            .await
+            .unwrap_or_else(|| panic!("the friend's {kind} arrives"));
+        assert!(got.contains("192.168.77.20"), "a friend's {kind} addressed by master lost our host candidate:\n{got}");
+    }
+    for (kind, screen) in [("ice", false), ("screen_ice", true)] {
+        let got = t7dm_relay(from, to, rx, kind, t7dm_ice(call_id, T7IP_HOST, screen), 15).await;
+        assert!(got.is_some_and(|p| p.contains("typ host")), "a friend's {kind} host candidate addressed by master was kept back");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn t7dm_a_friends_call_keeps_host_candidates_after_a_restart_and_on_a_share() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut f, mut n1, mut n2) = call_trio(&relay, 243, 244, 245, 246).await;
+    let m_master = n1.master_id.clone();
+    super::resolver::note_roster(&m_master);
+    assert!(super::resolver::is_bare_master(&m_master), "precondition: the friend's master is a bare id (G1)");
+
+    // F calls M by master, D2 takes it; F's rebuild and share stay addressed by master.
+    send_call_signal(&f, &m_master, "invite", invite_json("t7dm-out")).await;
+    assert!(next_call_signal(&mut n2, "invite", 15).await.is_some(), "D2 rings");
+    send_call_signal(&n2, &f.device_id, "accept", serde_json::json!({"call_id": "t7dm-out", "sframe_key": ""}).to_string()).await;
+    assert!(next_call_signal(&mut f, "accept", 15).await.is_some(), "the caller hears D2's accept");
+    assert!(
+        t7dm_relay(&f, &m_master, &mut n2, "media_restart", "t7dm-out".to_string(), 15).await.is_some(),
+        "the rebuild reaches the device in the call",
+    );
+    t7dm_expect_direct(&f, &m_master, &mut n2, "t7dm-out").await;
+    assert!(next_call_signal(&mut n1, "sdp_offer", 1).await.is_none(), "the sibling sees none of it");
+    send_call_signal(&f, &m_master, "end", "t7dm-out".to_string()).await;
+    assert!(next_call_signal(&mut n2, "end", 15).await.is_some());
+
+    // The other direction: D2 calls F, and F answers M by master.
+    send_call_signal(&n2, &f.master_id, "invite", invite_json("t7dm-in")).await;
+    assert!(next_call_signal(&mut f, "invite", 15).await.is_some(), "F rings");
+    assert!(
+        t7dm_relay(&f, &m_master, &mut n2, "accept", serde_json::json!({"call_id": "t7dm-in", "sframe_key": ""}).to_string(), 15)
+            .await
+            .is_some(),
+        "the device that rang hears the accept",
+    );
+    t7dm_expect_direct(&f, &m_master, &mut n2, "t7dm-in").await;
+    drop((f, n1, n2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn t7dm_a_master_signal_with_no_trusted_call_device_is_still_scrubbed() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut f, mut n1, mut n2) = call_trio(&relay, 247, 248, 249, 250).await;
+    let m_master = n1.master_id.clone();
+    super::resolver::note_roster(&m_master);
+    assert!(super::resolver::is_bare_master(&m_master), "precondition: the friend's master is a bare id (G1)");
+
+    // No call the book holds: the master is all there is to judge, and it is no device.
+    let lowest = if n1.device_id < n2.device_id { &mut n1 } else { &mut n2 };
+    let got = t7dm_relay(&f, &m_master, lowest, "sdp_offer", serde_json::json!({"call_id": "t7dm-none", "sdp": t7ip_sdp()}).to_string(), 15)
+        .await
+        .expect("an offer for no known call still reaches a device");
+    assert!(t7ip_names_no_address(&got), "an unknown call's master-addressed offer named our address:\n{got}");
+    assert_eq!(
+        t7dm_relay(&f, &m_master, lowest, "ice", t7dm_ice("t7dm-none", T7IP_HOST, false), 3).await,
+        None,
+        "a host candidate for no known call must not leave",
+    );
+
+    // A call the book holds, with a device that is no friend of F's any more.
+    send_call_signal(&f, &m_master, "invite", invite_json("t7dm-gone")).await;
+    assert!(next_call_signal(&mut n2, "invite", 15).await.is_some(), "D2 rings");
+    send_call_signal(&n2, &f.device_id, "accept", serde_json::json!({"call_id": "t7dm-gone", "sframe_key": ""}).to_string()).await;
+    assert!(next_call_signal(&mut f, "accept", 15).await.is_some());
+    f.store().remove_friend(&m_master).unwrap();
+    let got = t7dm_relay(&f, &m_master, &mut n2, "screen_offer", serde_json::json!({"call_id": "t7dm-gone", "sdp": t7ip_sdp()}).to_string(), 15)
+        .await
+        .expect("the share offer still leaves");
+    assert!(t7ip_names_no_address(&got), "a stranger's answered device got our address:\n{got}");
+    assert_eq!(
+        t7dm_relay(&f, &m_master, &mut n2, "screen_ice", t7dm_ice("t7dm-gone", T7IP_HOST, true), 3).await,
+        None,
+        "a host candidate must not reach a stranger's device",
+    );
+    drop((f, n1, n2));
+}
+// t7-dmlane2 HOL-SEC-237: the per-leg verdict between FRESH installs (device != master on both sides).
+
+/// Two friends whose devices are not their masters, as every fresh install is.
+async fn t7ip_device_pair(relay: &MockRelay, a_m: u8, a_d: u8, b_m: u8, b_d: u8) -> (TestNode, TestNode) {
+    let id = |t: u8| NativeKeypair::from_secret_bytes(&seed_bytes(t)).peer_id();
+    let (am, ad, bm, bd) = (id(a_m), id(a_d), id(b_m), id(b_d));
+    super::resolver::seed_self(&am, std::slice::from_ref(&ad));
+    super::resolver::update_many(&am, [ad.as_str()]);
+    super::resolver::seed_self(&bm, std::slice::from_ref(&bd));
+    super::resolver::update_many(&bm, [bd.as_str()]);
+    let a = spawn_node_full(relay, a_m, a_d, &[&bm], Some(&[a_d])).await;
+    assert!(wait_until(10, async || relay.online_devices().contains(&a.device_id)).await);
+    let b = spawn_node_full(relay, b_m, b_d, &[&am], Some(&[b_d])).await;
+    expect_dm_pair_ready(relay, &a, &b, 20).await;
+    super::resolver::note_roster(&am);
+    super::resolver::note_roster(&bm);
+    assert!(a.device_id != a.master_id && b.device_id != b.master_id, "precondition: fresh installs");
+    assert!(super::resolver::is_bare_master(&bm), "precondition: the friend's master is a bare id (G1)");
+    (a, b)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn t7ip_dev_a_friends_device_gets_a_direct_data_channel_both_ways_until_unfriended() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut a, mut b) = t7ip_device_pair(&relay, 231, 232, 233, 234).await;
+    let ice = |c: &str| serde_json::json!({"candidate": c, "sdpMid": "0", "sdpMLineIndex": 0}).to_string();
+
+    for a_to_b in [true, false] {
+        let (from, to) = if a_to_b { (&a, &mut b) } else { (&b, &mut a) };
+        let offer = t7ip_rtc(from, to, "offer", t7ip_sdp()).await.expect("the friend's offer arrives");
+        assert!(offer.contains("192.168.77.20"), "a friend's DEVICE lost our host candidate:\n{offer}");
+        assert!(
+            t7ip_rtc(from, to, "ice", ice(T7IP_HOST)).await.is_some_and(|p| p.contains("typ host")),
+            "a friend's device gets our trickled host candidate",
+        );
+    }
+
+    // A no longer counts B: A's side of the leg to B's device is relay-only.
+    a.store().remove_friend(&b.master_id).unwrap();
+    let answer = t7ip_rtc(&a, &mut b, "answer", t7ip_sdp()).await.expect("the answer still leaves");
+    assert!(t7ip_names_no_address(&answer), "an unfriended device's answer named our address:\n{answer}");
+    assert_eq!(t7ip_rtc(&a, &mut b, "ice", ice(T7IP_HOST)).await, None, "a host candidate must not reach an unfriended device");
+    drop((a, b));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn t7ip_dev_each_voice_leg_to_a_device_picks_its_own_policy() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut j) = t7ip_device_pair(&relay, 225, 226, 227, 228).await;
+
+    let server_id = create_server_and_wait(&mut o, "T7 VC dev").await;
+    o.cmd_tx
+        .send(NodeCommand::CreateChannel {
+            server_id: server_id.clone(),
+            channel_id: crate::node::new_channel_id(&server_id),
+            name: "Voice".to_string(),
+            category: None,
+            channel_type: "voice".to_string(),
+        })
+        .await
+        .unwrap();
+    let mut voice_cid = None;
+    assert!(
+        wait_event(&mut o, std::time::Duration::from_secs(3), |ev| match ev {
+            NetworkEvent::ChannelAdded { channel_id, channel_type, .. } if channel_type == "voice" => {
+                voice_cid = Some(channel_id.clone());
+                true
+            }
+            _ => false,
+        })
+        .await,
+        "a voice channel"
+    );
+    let voice_cid = voice_cid.unwrap();
+    j.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(15), |ev| {
+            matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)
+        })
+        .await,
+        "the joiner joins"
+    );
+    // No fixed sleep (the harness sleep budget): the join is asked again until the owner seats it.
+    let mut seated = false;
+    for _ in 0..4 {
+        j.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: server_id.clone(), channel_id: voice_cid.clone() }).await.unwrap();
+        if wait_event(&mut o, std::time::Duration::from_secs(4), |ev| {
+            matches!(ev, NetworkEvent::VoiceChannelJoined { channel_id, .. } if *channel_id == voice_cid)
+        })
+        .await
+        {
+            seated = true;
+            break;
+        }
+    }
+    assert!(seated, "the owner sees the joiner in the channel");
+
+    // Voice legs address DEVICES, as VC participants are.
+    let offer = async |j: &TestNode, o: &mut TestNode| {
+        drain_events(o);
+        j.cmd_tx
+            .send(NodeCommand::VoiceChannelSendSignal {
+                server_id: server_id.clone(),
+                channel_id: voice_cid.clone(),
+                peer_id: o.device_id.clone(),
+                signal_type: "sdp_offer".to_string(),
+                payload: serde_json::json!({"sdp": t7ip_sdp()}).to_string(),
+            })
+            .await
+            .unwrap();
+        let mut got = None;
+        wait_event(o, std::time::Duration::from_secs(6), |ev| match ev {
+            NetworkEvent::VoiceChannelSignal { signal_type, payload, .. } if signal_type == "sdp_offer" => {
+                got = Some(payload.clone());
+                true
+            }
+            _ => false,
+        })
+        .await;
+        got.expect("the voice offer arrives")
+    };
+    let direct = offer(&j, &mut o).await;
+    assert!(direct.contains("192.168.77.20"), "a friend's device voice leg lost our host candidate:\n{direct}");
+    j.store().remove_friend(&o.master_id).unwrap();
+    let relayed = offer(&j, &mut o).await;
+    assert!(t7ip_names_no_address(&relayed), "a co-member's device voice leg named our address:\n{relayed}");
+    assert!(relayed.contains("typ relay"), "the relay candidate still leaves");
+    drop((o, j));
+}
+// t7-dmlane3 call book: a second device never re-points a call id that already rang us.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn t7dm3_a_second_device_reusing_a_call_id_never_takes_the_calls_answers() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut f, mut n1, mut n2) = call_trio(&relay, 251, 252, 253, 254).await;
+    let m_master = n1.master_id.clone();
+
+    send_call_signal(&n1, &f.master_id, "invite", invite_json("t7dm3-held")).await;
+    assert!(next_call_signal(&mut f, "invite", 15).await.is_some(), "F rings for D1");
+    send_call_signal(&n2, &f.master_id, "invite", invite_json("t7dm3-held")).await;
+    assert!(next_call_signal(&mut f, "invite", 3).await.is_none(), "D2's invite for the held call id is dropped");
+
+    // F answers by master: the accept goes to the device that rang first, never D2.
+    drain_events(&mut n1);
+    drain_events(&mut n2);
+    send_call_signal(&f, &m_master, "accept", serde_json::json!({"call_id": "t7dm3-held", "sframe_key": ""}).to_string()).await;
+    assert!(next_call_signal(&mut n1, "accept", 15).await.is_some(), "the device that rang hears the accept");
+    assert!(next_call_signal(&mut n2, "accept", 2).await.is_none(), "the second device took over the call");
+    drop((f, n1, n2));
+}
