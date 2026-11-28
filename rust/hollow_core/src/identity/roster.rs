@@ -207,6 +207,10 @@ pub(crate) struct Authority {
     /// Every removal the walk counted, sorted.
     pub counted_removals: Vec<Removal>,
     pub digest: String,
+    /// When the current base's recovery was signed ([`Roster::base_at`]); a view built
+    /// from this device's store raises it to the newest cut its own record holds. A join
+    /// key set no later than it waits (HOL-SEC-235).
+    pub cut_ms: Option<i64>,
 }
 
 impl Authority {
@@ -926,6 +930,7 @@ impl Roster {
     fn authority_parts(&self) -> AuthorityParts<'_> {
         let consented: BTreeSet<&str> = self.consents.iter().map(|c| c.device.as_str()).collect();
         let (current, roots) = self.base_roots();
+        let cut_ms = current.as_ref().map(|c| c.at);
         let base = current.map_or_else(|| LEGACY_BASE.to_string(), |c| c.base);
         let roots: BTreeSet<String> = roots.into_iter().filter(|d| consented.contains(d.as_str())).collect();
         let asked: BTreeSet<&str> = self
@@ -950,7 +955,7 @@ impl Roster {
         let voids = Voids::of(walk.counted);
         let paths = valid_closure(&roots, &vouches, &voids);
         let counted = paths.keys().filter(|d| !removed.contains_key(*d)).cloned().collect();
-        let auth = Authority { key: self.r_pub.clone(), base, counted, removed, counted_removals, digest: self.digest() };
+        let auth = Authority { key: self.r_pub.clone(), base, counted, removed, counted_removals, digest: self.digest(), cut_ms };
         AuthorityParts { auth, paths, roots, vouches, voids }
     }
 

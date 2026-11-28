@@ -19,17 +19,18 @@ use super::types::*;
 /// member except our own identity. Members are master-keyed and a master has no
 /// socket, so a direct `send_message_to_peer(master)` is dropped: every
 /// member-broadcast loop must go through this.
+/// Only the members [`ServerState::may_hand`] lets take `op` (HOL-SEC-234).
 fn carry_to_members(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     state: &ServerState,
     local_peer_str: &str,
+    op: &crate::crdt::operations::CrdtOp,
     msg: &HavenMessage,
 ) {
     let Some(json) = super::olm_lane::carried_json(msg) else { return };
-    super::olm_lane::carry_to_identities(
-        ws_cmd_tx, ws_room_peers, state.members.keys(), local_peer_str, &json, super::olm_lane::NoSession::Queue,
-    );
+    let members = state.members.keys().filter(|m| state.may_hand(op, m));
+    super::olm_lane::carry_to_identities(ws_cmd_tx, ws_room_peers, members, local_peer_str, &json, super::olm_lane::NoSession::Queue);
 }
 
 /// Multi-device: fan pre-serialized bytes to our OWN online sibling devices,
@@ -66,8 +67,10 @@ pub(crate) fn fan_to_own_siblings(
 /// inside Olm: the path that does not depend on anyone's MLS epoch, and the author's
 /// guarantee, since no receiver forwards an op on over the relay.
 ///
-/// The WebRTC mesh gets it too when the server's overlay has live data channels; it is a
-/// faster path, never the only one (`reports/shipped/relay-and-sync/LARGE_SERVER_SCALING_2026.md`).
+/// The WebRTC mesh gets it too when the server's overlay has live data channels; it is
+/// a faster path, never the only one (`reports/shipped/relay-and-sync/LARGE_SERVER_SCALING_2026.md`),
+/// and never one for an op that `carries_secret`. Such an op reaches only the members
+/// [`ServerState::may_hand`] lets take it (HOL-SEC-234).
 #[allow(clippy::too_many_arguments)]
 fn broadcast_crdt_op_to_members(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -77,12 +80,13 @@ fn broadcast_crdt_op_to_members(
     state: &ServerState,
     local_peer_str: &str,
     local_device_id: &str,
-    server_id: &str,
+    op: &crate::crdt::operations::CrdtOp,
     op_json: &str,
 ) {
-    super::gossip_relay::flood_crdt_op(gossip_overlays, event_tx, server_id, op_json, None);
-    let msg = HavenMessage::CrdtOpBroadcast { server_id: server_id.to_string(), op_json: op_json.to_string() };
-    carry_to_members(ws_cmd_tx, ws_room_peers, state, local_peer_str, &msg);
+    super::gossip_relay::prune_overlay(gossip_overlays, event_tx, state);
+    super::gossip_relay::flood_crdt_op(gossip_overlays, event_tx, state, op, op_json, None);
+    let msg = HavenMessage::CrdtOpBroadcast { server_id: state.server_id.clone(), op_json: op_json.to_string() };
+    carry_to_members(ws_cmd_tx, ws_room_peers, state, local_peer_str, op, &msg);
     super::olm_lane::carry_to_own_siblings(
         ws_cmd_tx, ws_room_peers, local_peer_str, local_device_id, &msg, super::olm_lane::NoSession::Queue,
     );
@@ -144,18 +148,56 @@ pub(crate) fn broadcast_op_mls_first(
     crypto_store: &CryptoStore,
 ) {
     let Ok(op_json) = serde_json::to_string(op) else { return };
-    if mls.as_ref().is_some_and(|m| m.has_group(server_id)) {
+    let rides_mls = mls.as_ref().is_some_and(|m| m.has_group(server_id) && (!op.payload.carries_secret() || secret_may_ride_mls(m, server_id, state)));
+    if rides_mls {
         #[cfg(test)]
         super::lock_keeper::note_door_send(server_id, &op.payload, mls.as_ref().map(|m| m.group_members(server_id)).unwrap_or_default());
         let envelope = MessageEnvelope::CrdtOp { sid: server_id.to_string(), op_json: op_json.clone() };
-        if let Err(e) = send_mls_broadcast(mls.as_mut().unwrap(), ws_cmd_tx, server_id, &envelope, crypto_store, Some(state)) {
-            hollow_log!("[HOLLOW-MLS] CrdtOp broadcast failed, the Olm twin still goes: {e}");
+        match send_mls_broadcast(mls.as_mut().unwrap(), ws_cmd_tx, server_id, &envelope, crypto_store, Some(state)) {
+            Err(e) => {
+                hollow_log!("[HOLLOW-MLS] CrdtOp broadcast failed, the Olm twin still goes: {e}");
+            }
+            #[cfg(test)]
+            Ok(()) if op.payload.carries_secret() => note_secret_send(server_id, mls.as_ref().map(|m| m.group_members(server_id)).unwrap_or_default()),
+            Ok(()) => {}
         }
     }
     // The room peer lists never hold this device, so skipping it needs no device id.
-    broadcast_crdt_op_to_members(
-        ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, "", server_id, &op_json,
-    );
+    broadcast_crdt_op_to_members(ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, "", op, &op_json);
+}
+
+/// The leaves of every group a secret (`carries_secret`) went out under, per server.
+#[cfg(test)]
+static SECRET_SENDS: std::sync::Mutex<Vec<(String, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_secret_send(server_id: &str, leaves: Vec<String>) {
+    SECRET_SENDS.lock().unwrap_or_else(|p| p.into_inner()).push((server_id.to_string(), leaves));
+}
+
+/// How many secret sends were noted so far: a mark for [`secret_reached_leaf_since`].
+#[cfg(test)]
+pub(crate) fn secret_sends_mark() -> usize {
+    SECRET_SENDS.lock().unwrap_or_else(|p| p.into_inner()).len()
+}
+
+/// Whether a secret of `server_id` went out over MLS, since `mark`, under a tree listing `leaf`.
+#[cfg(test)]
+pub(crate) fn secret_reached_leaf_since(mark: usize, server_id: &str, leaf: &str) -> bool {
+    SECRET_SENDS.lock().unwrap_or_else(|p| p.into_inner()).iter().skip(mark).any(|(s, leaves)| s == server_id && leaves.iter().any(|l| l == leaf))
+}
+
+/// HOL-SEC-234: a secret rides MLS only while every leaf of the group (ours too) is bound, no
+/// roster refuses it, and its master holds a seat in the FOLD and may take secrets
+/// (`takes_secrets`). `seats_only_members` also counts a seat a recovery hold keeps, and
+/// during a part A hold the fold itself still seats the members a settling may drop; the
+/// Olm twin reaches the members that may take it meanwhile.
+fn secret_may_ride_mls(mls: &MlsManager, server_id: &str, state: &ServerState) -> bool {
+    mls.group_leaves(server_id).iter().all(|leaf| {
+        leaf.bound().is_some_and(|l| {
+            !super::mls_authority::refused(l) && state.members.contains_key(&l.master) && !state.is_banned(&l.master) && state.takes_secrets(&l.master)
+        })
+    })
 }
 
 /// Carry an op with no MLS copy to all members AND to our OWN online sibling
@@ -170,13 +212,10 @@ fn broadcast_op_with_fan(
     state: &ServerState,
     local_peer_str: &str,
     local_device_id: &str,
-    server_id: &str,
     op: &crate::crdt::operations::CrdtOp,
 ) {
     let Ok(op_json) = serde_json::to_string(op) else { return };
-    broadcast_crdt_op_to_members(
-        ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, server_id, &op_json,
-    );
+    broadcast_crdt_op_to_members(ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, op, &op_json);
 }
 
 /// Permission gate for [`author_broadcast_op`], evaluated against the acting
@@ -269,7 +308,7 @@ async fn author_broadcast_op(
             mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, server_id, &op, crypto_store,
         ),
         OpBroadcast::WithFan { local_device_id } => broadcast_op_with_fan(
-            ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, server_id, &op,
+            ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, &op,
         ),
     }
     false
@@ -1761,8 +1800,31 @@ pub(crate) async fn handle_rename_server(
 
 // ── 4b. ResetInviteLink ───────────────────────────────────────────────
 
+/// What our invite reset did (HOL-SEC-235).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InviteReset {
+    /// The new key stands and admits.
+    Done,
+    /// Held until our clock passes the owner's cut (ms): a key set before then would wait.
+    Pending(u64),
+}
+
+/// Resets held for our clock, by server id: in RAM only, so a restart drops them.
+pub(crate) type PendingInviteResets = HashMap<String, u64>;
+
+/// Longest a reset is held for our clock: a recovery is dated at most 10 min ahead of the
+/// device that took it, so a wait past this means our own clock is wrong.
+const INVITE_RESET_HOLD_MAX_MS: u64 = crate::identity::roster::MAX_FUTURE_SKEW_MS as u64 + 60_000;
+
+pub(crate) const INVITE_RESET_OWNER_ONLY: &str = "Only the owner can reset the invite link";
+const INVITE_RESET_FAILED: &str = "Couldn't reset the invite link. Try again.";
+const INVITE_RESET_STILL_PAUSED: &str = "Your invite links are still paused. Try resetting the link again in a few minutes.";
+const INVITE_RESET_CLOCK: &str = "This device's clock is too far behind to reset the invite link. Check its date and time.";
+
 /// The owner's invite reset: a new join key, so every invite link made before it stops
-/// working; the fold makes the lock due to move at once, as a kick does.
+/// working; the fold makes the lock due to move at once, as a kick does. A key is never
+/// set where it would still wait (`ServerState::invite_reset_due_ms`): such a reset is
+/// held in `pending` and set by [`reset_due_invite_links`] once our clock passes the cut.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_reset_invite_link(
     server_states: &mut ServerStates,
@@ -1775,20 +1837,72 @@ pub(crate) async fn handle_reset_invite_link(
     server_id: String,
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
-) -> bool {
-    let Some(secret) = super::sealed_box::new_secret() else { return false };
+    pending: &mut PendingInviteResets,
+    wall: u64,
+) -> Result<InviteReset, &'static str> {
+    pending.remove(&server_id);
+    let Some(state) = server_states.get(&server_id) else { return Err(INVITE_RESET_FAILED) };
+    if !gate_allows(state, local_peer_str, &OpGate::Owner) {
+        return Err(INVITE_RESET_OWNER_ONLY);
+    }
+    if let Some(due) = state.invite_reset_due_ms(wall) {
+        if due > wall.saturating_add(INVITE_RESET_HOLD_MAX_MS) {
+            return Err(INVITE_RESET_CLOCK);
+        }
+        hollow_log!("[HOLLOW-CRDT] Invite reset in {server_id} held until our clock passes the owner's cut");
+        pending.insert(server_id, due);
+        return Ok(InviteReset::Pending(due));
+    }
+    let Some(secret) = super::sealed_box::new_secret() else { return Err(INVITE_RESET_FAILED) };
     let secret = crate::crdt::operations::JoinSecret(hex::encode(secret.as_slice()));
-    author_broadcast_op(
+    let refused = author_broadcast_op(
         server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
         &server_id,
         OpGate::Owner,
-        Some("Only the owner can reset the invite link"),
+        None,
         CrdtPayload::JoinKeySet { secret },
         "Resetting the invite link",
         NetworkEvent::ServerUpdated { server_id: server_id.clone() },
         OpBroadcast::MlsFirst { mls, crypto_store },
         crdt_store,
-    ).await
+    ).await;
+    if refused {
+        return Err(INVITE_RESET_FAILED);
+    }
+    if server_states.get(&server_id).is_none_or(|s| crate::api::crdt::invite_paused_for(s, local_peer_str)) {
+        return Err(INVITE_RESET_STILL_PAUSED);
+    }
+    Ok(InviteReset::Done)
+}
+
+/// Sets every held invite reset whose time has come (see [`handle_reset_invite_link`]);
+/// the `ServerUpdated` of the key tells the UI the pause lifted, and a UI hearing
+/// nothing says so once its own wait runs out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reset_due_invite_links(
+    server_states: &mut ServerStates,
+    mls: &mut Option<MlsManager>,
+    event_tx: &EventTx,
+    ws_cmd_tx: &WsCmdTx,
+    ws_room_peers: &WsRoomPeers,
+    gossip_overlays: &mut GossipOverlays,
+    local_peer_str: &str,
+    crypto_store: &CryptoStore,
+    crdt_store: &CrdtStore,
+    pending: &mut PendingInviteResets,
+    wall: u64,
+) {
+    let due: Vec<String> = pending.iter().filter(|(_, at)| **at <= wall).map(|(sid, _)| sid.clone()).collect();
+    for server_id in due {
+        let sid = server_id.clone();
+        let out = handle_reset_invite_link(
+            server_states, mls, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
+            server_id, crypto_store, crdt_store, pending, wall,
+        ).await;
+        if let Err(why) = out {
+            hollow_log!("[HOLLOW-CRDT] Held invite reset in {sid} not set: {why}");
+        }
+    }
 }
 
 // ── 5. RenameChannel ──────────────────────────────────────────────────
@@ -2864,7 +2978,7 @@ pub(crate) async fn handle_change_role(
         // Role-change has no MLS copy, and the member broadcast skips our
         // identity, so the helper also fans to our OWN siblings.
         broadcast_op_with_fan(
-            ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, &server_id, &op,
+            ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, &op,
         );
     }
     false
@@ -5791,12 +5905,13 @@ mod g13_twin_tests {
             .expect("the owner admits");
         let rooms: WsRoomPeers = HashMap::from([(sid.clone(), std::collections::HashSet::from([member.clone()]))]);
         let mut overlay = super::super::gossip::GossipOverlay::new(sid.clone());
-        overlay.add_known_peer("neighbour");
-        overlay.peer_scores.get_mut("neighbour").expect("scored").mark_connected();
+        overlay.add_known_peer(&member);
+        overlay.peer_scores.get_mut(&member).expect("scored").mark_connected();
         let mut overlays: GossipOverlays = HashMap::from([(sid.clone(), overlay)]);
         let (event_tx, mut events) = tokio::sync::mpsc::channel(8);
         let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
-        broadcast_crdt_op_to_members(&ws_tx, &rooms, &mut overlays, &event_tx, &state, &owner, "our-device", &sid, "{}");
+        let op = state.create_op(CrdtPayload::ServerRenamed { new_name: "r".into() });
+        broadcast_crdt_op_to_members(&ws_tx, &rooms, &mut overlays, &event_tx, &state, &owner, "our-device", &op, "{}");
         assert!(matches!(events.try_recv(), Ok(NetworkEvent::GossipRelayOp { .. })), "the mesh took the op");
         let mut carried_to = Vec::new();
         while let Ok(cmd) = ws_rx.try_recv() {
@@ -5805,6 +5920,38 @@ mod g13_twin_tests {
             }
         }
         assert_eq!(carried_to, [member], "the member got no carried twin over the relay");
+    }
+
+    // a16-sec234c
+    /// HOL-SEC-234: the author takes a neighbour its fold no longer keeps (kicked, banned,
+    /// dropped by a settling) out of the overlay before it floods; the rest of the mesh
+    /// still gets the op.
+    #[test]
+    fn the_author_prunes_a_neighbour_its_fold_no_longer_keeps_before_it_floods() {
+        let (kp, owner, pk) = keys(1);
+        let (mut state, _) = ServerState::found("S".into(), owner.clone(), kp, pk);
+        let sid = state.server_id.clone();
+        let member = keys(2).1;
+        let ask = crate::crdt::operations::JoinAsk::sign(&sid, 1, &keys(2).0);
+        state
+            .author_checked(CrdtPayload::MemberAdded { peer_id: member.clone(), display_name: "m".into(), follow: None, ask: Some(ask) })
+            .expect("the owner admits");
+        let gone = keys(3).1;
+        let mut overlay = super::super::gossip::GossipOverlay::new(sid.clone());
+        for p in [&member, &gone] {
+            overlay.add_known_peer(p);
+            overlay.peer_scores.get_mut(p).expect("scored").mark_connected();
+        }
+        assert!(overlay.neighbors.contains(&gone), "precondition: the stranger is a neighbour");
+        let mut overlays: GossipOverlays = HashMap::from([(sid.clone(), overlay)]);
+        let (event_tx, mut events) = tokio::sync::mpsc::channel(8);
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let op = state.create_op(CrdtPayload::ServerRenamed { new_name: "r".into() });
+        broadcast_crdt_op_to_members(&ws_tx, &HashMap::new(), &mut overlays, &event_tx, &state, &owner, "our-device", &op, "{}");
+        let evs: Vec<NetworkEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let flooded: Vec<&Vec<String>> = evs.iter().filter_map(|e| match e { NetworkEvent::GossipRelayOp { targets, .. } => Some(targets), _ => None }).collect();
+        assert_eq!(flooded, [&vec![member.clone()]], "the flood reached {flooded:?}");
+        assert!(!overlays[&sid].known_peers.contains(&gone), "the stranger stayed in the overlay");
     }
 }
 
@@ -6282,5 +6429,217 @@ mod roster_ask_tests {
             assert_eq!(server_id, &sid);
             assert_eq!(x.as_ref().map(|x| x.rosters_wanted.clone()), Some(vec![member.clone()]));
         }
+    }
+}
+
+// a16-sec234
+#[cfg(test)]
+mod sec234_tests {
+    use super::*;
+    use crate::crdt::hold::tests::{hears_of_recovery, member_of, world, MEMBER, MEMBER_PHONE, MOD, MOD_PHONE};
+    use crate::crdt::testkeys::keys;
+
+    fn mls_sends(rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::ws_client::WsCommand>) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok()).filter(|cmd| matches!(cmd, super::super::ws_client::WsCommand::AfterMlsSave { .. })).count()
+    }
+
+    /// HOL-SEC-234: during a recovery the hold keeps the seat of a member the coming
+    /// settling may drop (MOD here: the fold no longer counts it), so `seats_only_members`
+    /// lets an ordinary op ride MLS to its leaf. The join key, a door and a checkpoint go
+    /// over MLS only under a tree whose every other leaf the FOLD seats; the Olm twin
+    /// reaches the fold's members meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_secret_rides_mls_only_under_a_tree_the_fold_seats() {
+        let _g = crate::node::resolver::test_lock();
+        let w = world();
+        let seated = member_of(&w, MEMBER, MEMBER_PHONE, true);
+        // A replica that cannot sign writes no floor mark, so its fold steps back.
+        let mut held = member_of(&w, MEMBER, MEMBER_PHONE, false);
+        hears_of_recovery(&mut held);
+        let (sid, m) = (held.server_id.clone(), keys(MOD).1);
+        assert!(seated.is_member(&m) && !held.is_member(&m) && held.keeps_peer(&m), "precondition: the recovery's fold drops MOD, its hold keeps it");
+        let mut ours = MlsManager::new(&keys(MEMBER_PHONE).0, &keys(MEMBER).0).unwrap();
+        ours.create_group(&sid).unwrap();
+        let theirs = MlsManager::new(&keys(MOD_PHONE).0, &keys(MOD).0).unwrap();
+        crate::crypto::mls_manager_test_keys::seat(&mut ours, &sid, &theirs, &keys(MOD_PHONE).1);
+        assert!(super::super::crypto_handler::unseated_leaves_in(&ours, &sid, &held).is_empty(), "precondition: the hold keeps MOD's leaf seated");
+        assert!(secret_may_ride_mls(&ours, &sid, &seated) && !secret_may_ride_mls(&ours, &sid, &held));
+        let mut author = seated.clone();
+        let renamed = author.create_op(CrdtPayload::ServerRenamed { new_name: "r".into() });
+        let key = author.create_op(CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([3u8; 32])) });
+        let checkpoint = author.create_op(CrdtPayload::ServerCheckpoint { state: "{}".into(), covers: held.checkpoint_covers() });
+        let mut banned = seated.clone();
+        banned.banned_members.insert(m.clone(), crate::crdt::admin_lww::AdminLwwReg::new(true, renamed.hlc.clone(), 0));
+        assert!(!secret_may_ride_mls(&ours, &sid, &banned), "a banned master's leaf");
+        let mut left = seated.clone();
+        left.members.remove(&m);
+        assert!(!left.in_recovery() && !secret_may_ride_mls(&ours, &sid, &left), "a leaf of a master the fold no longer seats");
+        super::super::resolver::mark_revoked(std::slice::from_ref(&keys(MOD_PHONE).1));
+        let revoked = secret_may_ride_mls(&ours, &sid, &seated);
+        super::super::resolver::unmark_revoked(std::slice::from_ref(&keys(MOD_PHONE).1));
+        assert!(!revoked, "a revoked device's leaf");
+        let mut legacy = MlsManager::new_legacy(&keys(MEMBER).1);
+        legacy.create_group(&sid).unwrap();
+        assert!(!secret_may_ride_mls(&legacy, &sid, &seated), "an unbound leaf, ours included");
+        // Part A: the fold itself still seats MOD, whom the new view never admitted.
+        let (part_a, _, _, _) = crate::crdt::hold::tests::hold_with_a_reset();
+        let mut ours_a = MlsManager::new(&keys(MEMBER_PHONE).0, &keys(MEMBER).0).unwrap();
+        ours_a.create_group(&part_a.server_id).unwrap();
+        crate::crypto::mls_manager_test_keys::seat(&mut ours_a, &part_a.server_id, &theirs, &keys(MOD_PHONE).1);
+        assert!(part_a.is_member(&m) && !secret_may_ride_mls(&ours_a, &part_a.server_id, &part_a), "a fold seat the new view never admitted");
+
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("crypto.db").to_string_lossy().into_owned();
+        let pass = "5e".repeat(32);
+        crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let crypto_store = CryptoStore::open(path, pass).unwrap();
+        let mut mls = Some(ours);
+        let (event_tx, mut events) = tokio::sync::mpsc::channel(8);
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rooms: WsRoomPeers = HashMap::new();
+        let mut overlay = super::super::gossip::GossipOverlay::new(sid.clone());
+        overlay.add_known_peer(&m);
+        overlay.peer_scores.get_mut(&m).expect("scored").mark_connected();
+        let mut overlays: GossipOverlays = HashMap::from([(sid.clone(), overlay)]);
+        let me = keys(MEMBER).1;
+        let mut sent = |state: &ServerState, op: &crate::crdt::operations::CrdtOp| {
+            broadcast_op_mls_first(&mut mls, &ws_tx, &rooms, &mut overlays, &event_tx, state, &me, &sid, op, &crypto_store);
+            mls_sends(&mut ws_rx)
+        };
+        assert_eq!(sent(&held, &renamed), 1, "control: an ordinary op rides MLS to the seat the hold keeps");
+        assert_eq!(sent(&held, &key), 0, "the join key rode MLS to a leaf the fold drops");
+        assert_eq!(sent(&held, &checkpoint), 0, "a checkpoint rode MLS to a leaf the fold drops");
+        assert_eq!(sent(&seated, &key), 1, "control: the key rides MLS where the fold seats every leaf");
+        let flooded = std::iter::from_fn(|| events.try_recv().ok()).filter(|ev| matches!(ev, NetworkEvent::GossipRelayOp { .. })).count();
+        assert_eq!(flooded, 1, "only the ordinary op floods the mesh, whose neighbours a drop does not prune");
+    }
+
+    /// HOL-SEC-234: the floor's carry to the members KEEP holds (the fold no longer seats
+    /// them) hands them a checkpoint this replica held before the hold, never the join key
+    /// or a checkpoint set since; ordinary ops go too.
+    #[test]
+    fn the_floor_carry_hands_a_member_only_the_hold_keeps_no_secret_set_since() {
+        let _g = crate::node::resolver::test_lock();
+        let w = world();
+        let mut held = member_of(&w, MEMBER, MEMBER_PHONE, false);
+        hears_of_recovery(&mut held);
+        let m = keys(MOD).1;
+        assert!(!held.is_member(&m) && held.keeps_peer(&m), "precondition: KEEP holds MOD, the fold does not");
+        // A replica that cannot sign mints nothing: a signing one's ops.
+        let mut author = member_of(&w, MEMBER, MEMBER_PHONE, true);
+        let key = author.create_op(CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([5u8; 32])) });
+        let ordinary = author.create_op(CrdtPayload::ServerRenamed { new_name: "r".into() });
+        let mut fresh = w.cp1.clone();
+        fresh.hlc.physical_ms += 1;
+        let rooms: WsRoomPeers = HashMap::from([(held.server_id.clone(), std::collections::HashSet::from([m.clone()]))]);
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut carries = |op: &crate::crdt::operations::CrdtOp| {
+            super::super::floor::carry_marks_to_keep(&held, std::slice::from_ref(op), &ws_tx, &rooms, &keys(MEMBER).1);
+            std::iter::from_fn(|| ws_rx.try_recv().ok()).filter(|c| matches!(c, super::super::ws_client::WsCommand::Carry { device, .. } if *device == m)).count()
+        };
+        assert_eq!(carries(&w.cp1), 1, "control: the checkpoint held before the hold");
+        assert_eq!(carries(&ordinary), 1, "control: an ordinary op");
+        assert_eq!(carries(&key), 0, "the join key reached a member only KEEP holds");
+        assert_eq!(carries(&fresh), 0, "a checkpoint set since reached a member only KEEP holds");
+    }
+
+    /// HOL-SEC-234: under part A's hold the fold seats MOD, whom the new view never
+    /// admitted: the carried twin of the join key reaches only the members the view admitted
+    /// (the laptop's newcomer), the twin of an ordinary op every member.
+    #[test]
+    fn during_a_hold_the_olm_twin_of_a_secret_reaches_only_a_member_the_view_admitted() {
+        use crate::crdt::hold::tests::{hold_with_a_reset, NEWCOMER};
+        let _g = crate::node::resolver::test_lock();
+        let (m, _, key, rename) = hold_with_a_reset();
+        let (moderator, newcomer) = (keys(MOD).1, keys(NEWCOMER).1);
+        assert!(m.is_member(&moderator) && m.is_member(&newcomer), "precondition: the fold seats both");
+        let rooms: WsRoomPeers = HashMap::from([(m.server_id.clone(), std::collections::HashSet::from([moderator.clone(), newcomer.clone()]))]);
+        let mut overlays: GossipOverlays = HashMap::new();
+        let (event_tx, _events) = tokio::sync::mpsc::channel(8);
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut carried = |op: &crate::crdt::operations::CrdtOp| {
+            broadcast_crdt_op_to_members(&ws_tx, &rooms, &mut overlays, &event_tx, &m, &keys(MEMBER).1, "our-device", op, "{}");
+            let mut to: Vec<String> = std::iter::from_fn(|| ws_rx.try_recv().ok())
+                .filter_map(|cmd| match cmd {
+                    super::super::ws_client::WsCommand::Carry { device, .. } => Some(device),
+                    _ => None,
+                })
+                .collect();
+            to.sort();
+            to
+        };
+        assert_eq!(carried(&key), vec![newcomer.clone()], "the key's twin reached a member only the hold counts");
+        let mut both = vec![moderator, newcomer];
+        both.sort();
+        assert_eq!(carried(&rename), both, "control: an ordinary op's twin reaches every member");
+    }
+
+    /// HOL-SEC-235 (review, finding 2): under an owner cut dated ahead of our clock a reset
+    /// sets no key (it would wait for ever, and every tap would set another), is held and
+    /// says when the new link starts working; once our clock passes the cut the held reset
+    /// sets the key, which admits. Nobody but the owner gets that far.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn an_invite_reset_under_a_cut_dated_ahead_sets_its_key_once_our_clock_passes() {
+        use crate::crdt::hold::tests::{baseless_replica, baseless_world, view_removed, with_owner_cut, LAPTOP, MEMBER, OWNER, PHONE};
+        let _g = crate::node::resolver::test_lock();
+        let (_, log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let _ = laptop.author_checked(CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([5u8; 32])) }).unwrap();
+        let (sid, owner) = (laptop.server_id.clone(), keys(OWNER).1);
+        let wall = crate::crdt::hlc::wall_clock_ms();
+        let ahead = wall + 9 * 60 * 1000;
+        with_owner_cut(&mut laptop, Some(ahead as i64));
+        assert!(crate::api::crdt::invite_paused_for(&laptop, &owner), "precondition: paused");
+        let mut far = laptop.clone();
+        with_owner_cut(&mut far, Some((wall + 20 * 60 * 1000) as i64));
+        let mut states: ServerStates = HashMap::from([(sid.clone(), laptop), ("far".to_string(), far)]);
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("reset.db").to_string_lossy().into_owned();
+        let pass = "5e".repeat(32);
+        crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let crypto_store = CryptoStore::open(path.clone(), pass.clone()).unwrap();
+        let crdt_store = CrdtStore::open(path, pass).unwrap();
+        let mut mls = None;
+        let (event_tx, mut events) = tokio::sync::mpsc::channel(64);
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rooms: WsRoomPeers = HashMap::new();
+        let mut overlays: GossipOverlays = HashMap::new();
+        let mut pending = PendingInviteResets::new();
+        let keys_set = |states: &ServerStates| states[&sid].op_log.iter().filter(|o| matches!(o.payload, CrdtPayload::JoinKeySet { .. })).count();
+        let before = keys_set(&states);
+        macro_rules! reset {
+            ($me:expr, $sid:expr, $wall:expr) => {
+                handle_reset_invite_link(&mut states, &mut mls, &event_tx, &ws_tx, &rooms, &mut overlays, $me, $sid.to_string(), &crypto_store, &crdt_store, &mut pending, $wall).await
+            };
+        }
+        assert_eq!(reset!(&keys(MEMBER).1, sid, wall), Err(INVITE_RESET_OWNER_ONLY));
+        assert!(pending.is_empty() && keys_set(&states) == before, "a member's reset is refused, nothing held");
+        assert_eq!(reset!(&owner, sid, wall), Ok(InviteReset::Pending(ahead + 1)), "held until our clock passes the cut");
+        assert_eq!(reset!(&owner, sid, wall), Ok(InviteReset::Pending(ahead + 1)), "a second tap is held the same");
+        assert_eq!(keys_set(&states), before, "no key that would wait is set");
+        assert_eq!(pending.get(&sid), Some(&(ahead + 1)));
+        assert_eq!(reset!(&owner, "far", wall), Err(INVITE_RESET_CLOCK), "a cut further ahead than any recovery may be dated");
+        assert!(!pending.contains_key("far"));
+        reset_due_invite_links(&mut states, &mut mls, &event_tx, &ws_tx, &rooms, &mut overlays, &owner, &crypto_store, &crdt_store, &mut pending, ahead).await;
+        assert!(keys_set(&states) == before && pending.contains_key(&sid), "at the cut itself the reset stays held");
+        let state = states.get_mut(&sid).unwrap();
+        state.set_hlc(crate::crdt::hlc::Hlc::for_device_at(owner.clone(), &keys(LAPTOP).1, ahead + 1));
+        while events.try_recv().is_ok() {}
+        reset_due_invite_links(&mut states, &mut mls, &event_tx, &ws_tx, &rooms, &mut overlays, &owner, &crypto_store, &crdt_store, &mut pending, ahead + 1).await;
+        assert_eq!(keys_set(&states), before + 1, "the held reset sets one key once our clock passes the cut");
+        assert!(pending.is_empty() && !crate::api::crdt::invite_paused_for(&states[&sid], &owner), "and the pause lifts");
+        let told = std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(ev, NetworkEvent::ServerUpdated { server_id } if server_id == sid));
+        assert!(told, "the UI hears the pause lift");
+        assert_eq!(reset!(&owner, sid, ahead + 2), Ok(InviteReset::Done), "a reset past the cut sets its key at once");
+        assert_eq!(keys_set(&states), before + 2);
+        // A device the owner's roster no longer counts cannot set a key that admits anyone.
+        let (mut phone, mut plog) = baseless_world();
+        plog.push(phone.author_checked(CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([9u8; 32])) }).unwrap());
+        let mut lost = baseless_replica(&plog, OWNER, PHONE, true);
+        lost.authority = view_removed();
+        assert!(crate::api::crdt::invite_paused_for(&lost, &owner), "precondition: the removed phone's key is paused");
+        states.insert("lost".into(), lost);
+        assert_eq!(reset!(&owner, "lost", wall), Err(INVITE_RESET_FAILED), "never told done while the pause stands");
     }
 }

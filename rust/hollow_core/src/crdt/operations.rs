@@ -734,6 +734,14 @@ pub enum CrdtPayload {
     },
 }
 
+impl CrdtPayload {
+    /// HOL-SEC-234: an op holding the join key or a door: `JoinKeySet`, a `JoinLock` with
+    /// its door, and any checkpoint, whose state carries both.
+    pub(crate) fn carries_secret(&self) -> bool {
+        matches!(self, Self::JoinKeySet { .. } | Self::ServerCheckpoint { .. } | Self::JoinLock { door: Some(_), .. })
+    }
+}
+
 /// A settling's stamp (section 7): the settling id covers every field before `sigs`, and
 /// each signature is a device key over that id, so a stamp verifies without the
 /// checkpoint's state and another device can co-sign the same settling.

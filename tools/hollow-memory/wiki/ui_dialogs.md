@@ -145,13 +145,15 @@ After Welcome pops `'link_device'` the node starts (the "Connecting" placeholder
 
 **File:** `lib/src/ui/dialogs/invite_dialog.dart`
 **Trigger:** Invite in the channel sidebar header / server strip menu (`server_context_menus.dart`) / the phone's Chats tab.
-**Entry point:** `showInviteDialog(BuildContext context, String link, String serverId)` -- void. Server invites only (rooms no longer come here).
+**Entry point:** `showInviteDialog(BuildContext context, String serverId)` -- void. Server invites only (rooms no longer come here). The link is built on EVERY build from the key `inviteLinkProvider` (Rust `invite_link`, invalidated on `ServerUpdated`) hands with the read that judged it usable (`serverInviteLinkFor(..., key:)`), never a copy taken once and never the stored key, which can lag the live read: another owner device's reset shows at once (HOL-SEC-235 review, t7 review F2). Only an answered, unpaused read shows a link: before the first answer a delayed `HollowSpinner.medium`, an unknown answer (`None`: node down or slow) `kInviteLinkUnknown`, never a link that may let nobody in (t7 review F1).
 
 `HollowDialog(title: 'Invite link', showClose: true, width: 420)`, no Done button (nothing to confirm):
 - "Anyone with this link can join <server name>." (`serverListProvider`; "your server" when unnamed).
 - `HollowCopyField(value: link, name: 'invite link', wrap: false)`: the link on ONE line with an ellipsis, a labelled copy button that toasts "Copied". The id is not shown separately (the link carries it).
+- **Paused links (HOL-SEC-235, Nov 27):** while the read says ours and paused (`ownLinksPaused`, Rust `invite_link`: the key in force lets nobody in, or none is in force), the text and copy field give way to "Your invite links are paused. " + `kInvitePausedReason` and ONE filled "Reset invite link", no confirm (paused links stop nothing that works). The reset runs through `PausedInviteReset` (shared with Access, `invite_dialog.dart`): busy only while the FFI call runs, the button loads until the pause lifts, "Invite link reset" ONLY when the provider answers a definite unpaused read after a reset sent from THIS dialog (an unknown read keeps the last answer; a false with no reset here toasts nothing); a held reset (`startsAtMs`) shows `kInvitePausedStartsSoon` in place of the reason; no lift within `kInvitePausedSettle` (10 s, past `startsAtMs` for a held one) = `kInvitePausedStill` inside the dialog. Never a copy field for a paused link. `test/widget/invite_paused_notice_test.dart`, shots `invite_paused_screenshot_test.dart` (before|after + a states sheet: light, 375, 320, text scale 2.0, held).
+- **Paused links, everyone else (tmp7 item 11):** every member can open this dialog, so a non-owner whose replica pauses the links (`othersLinksPaused`: the same read, not ours) sees `kInvitePausedAskOwner` ("... Ask the owner to reset the link.") in place of the text and copy field, with NO button; one read, so the two notices never both show. The line goes on the `ServerUpdated` that brings the owner's reset. Tests `invite_paused_notice_test.dart` group "Everyone else", shots `invite_paused_admin_screenshot_test.dart`.
 
-### No FFI calls -- purely display.
+### FFI: `invite_link` (via `inviteLinkProvider`: pause and key in one read), `reset_server_invite_link` while links are paused, `server_invite_owner/home_relay` (the link).
 
 ---
 

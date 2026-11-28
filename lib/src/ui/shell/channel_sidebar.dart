@@ -4,7 +4,6 @@ import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/ui/components/hollow_count_badge.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
-import 'package:hollow/src/ui/chat/hollow_link_utils.dart';
 
 import 'package:flutter/material.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
@@ -63,7 +62,6 @@ import 'package:hollow/src/ui/shell/user_context_menu.dart';
 import 'package:hollow/src/ui/shell/voice_channel_panel.dart';
 import 'package:hollow/src/ui/sidebar/peer_card.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 
 /// Full height of the server banner header (issue #25) when the sidebar has
@@ -386,10 +384,7 @@ class ChannelSidebar extends StatelessWidget {
                   onTap: () {
                     // Web form: clickable anywhere, since the browser bounces
                     // into the app, and new clients still render a Join card.
-                    final link = serverInviteLinkFor(selectedServer!.serverId,
-                        relay: ref.read(relayDomainProvider));
-                    showInviteDialog(
-                        context, link, selectedServer!.serverId);
+                    showInviteDialog(context, selectedServer!.serverId);
                   },
                   borderRadius: BorderRadius.circular(hollow.radiusMd),
                   padding: const EdgeInsets.all(HollowSpacing.xs),
@@ -610,9 +605,7 @@ class _ServerContentState extends State<_ServerContent> {
                 onOpenSettings: w.onOpenSettings,
                 onInvite: () {
                   // The same web-form link the header's invite button copies.
-                  final link = serverInviteLinkFor(w.serverId,
-                      relay: ref.read(relayDomainProvider));
-                  showInviteDialog(context, link, w.serverId);
+                  showInviteDialog(context, w.serverId);
                 },
                 anchor: anchor,
               ),

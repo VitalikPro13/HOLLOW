@@ -63,13 +63,22 @@ pub(crate) async fn handle_webrtc_broadcast_received(
 /// is not usable here and the caller MUST fall back to the relay path.
 ///
 /// Uses `try_send`, so a full event channel returns 0 and the relay carries it.
+///
+/// An op that `carries_secret` never floods (HOL-SEC-234): the mesh reaches whoever its
+/// neighbours are, and the withholding rule (`ServerState::may_hand`) is judged per
+/// recipient on the relay paths only. Callers run [`prune_overlay`] first.
 pub(crate) fn flood_crdt_op(
     gossip_overlays: &mut HashMap<String, super::gossip::GossipOverlay>,
     event_tx: &mpsc::Sender<NetworkEvent>,
-    server_id: &str,
+    state: &crate::crdt::server_state::ServerState,
+    op: &crate::crdt::operations::CrdtOp,
     op_json: &str,
     exclude_peer: Option<&str>,
 ) -> usize {
+    if op.payload.carries_secret() {
+        return 0;
+    }
+    let server_id = state.server_id.as_str();
     let Some(overlay) = gossip_overlays.get_mut(server_id) else {
         return 0;
     };
@@ -98,6 +107,55 @@ pub(crate) fn flood_crdt_op(
             n
         }
         Err(_) => 0,
+    }
+}
+
+/// A receiver's mesh step after an ingest from `from`: prune when the op was new or the
+/// fold rebuilt (a kick, a ban or a settling may have dropped a neighbour, and a settling
+/// never floods, so the flood is not where it happens), then re-flood a new op once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn after_ingest(
+    gossip_overlays: &mut HashMap<String, super::gossip::GossipOverlay>,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    state: &crate::crdt::server_state::ServerState,
+    op: &crate::crdt::operations::CrdtOp,
+    op_json: &str,
+    from: &str,
+    op_is_new: bool,
+    rebuilt: bool,
+) {
+    if op_is_new || rebuilt {
+        prune_overlay(gossip_overlays, event_tx, state);
+    }
+    if op_is_new {
+        flood_crdt_op(gossip_overlays, event_tx, state, op, op_json, Some(from));
+    }
+}
+
+/// HOL-SEC-234: take every peer whose identity `state` no longer keeps (kicked, banned,
+/// left, or dropped by a settling) out of the server's overlay, so no flood or relayed
+/// file reaches it; a replacement neighbour is asked for. Its data channel stays open, as
+/// on a room leave: it may carry a DM or a file with a friend.
+pub(crate) fn prune_overlay(
+    gossip_overlays: &mut HashMap<String, super::gossip::GossipOverlay>,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    state: &crate::crdt::server_state::ServerState,
+) {
+    let Some(overlay) = gossip_overlays.get_mut(&state.server_id) else { return };
+    let mut gone: Vec<String> = overlay.known_peers.iter().chain(overlay.neighbors.iter()).filter(|p| !state.keeps_peer(p)).cloned().collect();
+    gone.sort();
+    gone.dedup();
+    // Out of the known set first, so no replacement is one of them.
+    for peer in &gone {
+        overlay.known_peers.remove(peer);
+        overlay.peer_scores.remove(peer);
+    }
+    for peer in gone {
+        let (_, replacement) = overlay.remove_known_peer(&peer);
+        hollow_log!("[HOLLOW-GOSSIP] Pruned {peer} from {}: no longer a member", state.server_id);
+        if let Some(repl) = replacement {
+            let _ = event_tx.try_send(NetworkEvent::GossipConnect { peer_id: repl });
+        }
     }
 }
 
@@ -218,5 +276,41 @@ mod tests {
             ttl < MAX_BROADCAST_TTL,
             "relayed ttl {ttl} must be under MAX_BROADCAST_TTL ({MAX_BROADCAST_TTL})",
         );
+    }
+
+    // a16-sec234c
+    /// HOL-SEC-234: after an ingest that added an op or rebuilt the fold, a receiver takes
+    /// every neighbour its fold no longer keeps out of the overlay, a settling or key it
+    /// never floods included; a duplicate that changed nothing prunes nothing.
+    #[test]
+    fn a_receiver_prunes_a_neighbour_its_fold_no_longer_keeps_after_an_ingest() {
+        use crate::crdt::operations::CrdtPayload;
+        use crate::crdt::testkeys::keys;
+        let (kp, owner, pk) = keys(1);
+        let (mut state, _) = crate::crdt::server_state::ServerState::found("S".into(), owner, kp, pk);
+        let sid = state.server_id.clone();
+        let member = keys(2).1;
+        let ask = crate::crdt::operations::JoinAsk::sign(&sid, 1, &keys(2).0);
+        state
+            .author_checked(CrdtPayload::MemberAdded { peer_id: member.clone(), display_name: "m".into(), follow: None, ask: Some(ask) })
+            .expect("the owner admits");
+        let gone = keys(3).1;
+        let overlays = || {
+            let mut overlay = super::super::gossip::GossipOverlay::new(sid.clone());
+            for p in [&member, &gone] {
+                overlay.add_known_peer(p);
+                overlay.peer_scores.get_mut(p).expect("scored").mark_connected();
+            }
+            HashMap::from([(sid.clone(), overlay)])
+        };
+        let key = state.create_op(CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([9u8; 32])) });
+        let (event_tx, mut events) = mpsc::channel(8);
+        for (op_is_new, rebuilt) in [(true, false), (false, true), (false, false)] {
+            let mut o = overlays();
+            after_ingest(&mut o, &event_tx, &state, &key, "{}", "the-sender", op_is_new, rebuilt);
+            assert_eq!(o[&sid].known_peers.contains(&gone), !op_is_new && !rebuilt, "new {op_is_new}, rebuilt {rebuilt}");
+            assert!(o[&sid].known_peers.contains(&member), "a member stays");
+        }
+        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, NetworkEvent::GossipRelayOp { .. })), "the key flooded");
     }
 }

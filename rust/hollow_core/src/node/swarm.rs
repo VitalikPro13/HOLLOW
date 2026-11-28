@@ -1332,6 +1332,10 @@ async fn run_event_loop(
     // What this computer last told the relay to silence on our siblings, at which roster.
     let mut sib_sent: Option<(super::age_gate::SiblingMute, u64)> = None;
     age_gate_timer.tick().await; // consume immediate first tick
+    // Invite resets held until our clock passes the owner's cut (HOL-SEC-235).
+    let mut pending_invite_resets = sync_handler::PendingInviteResets::new();
+    let mut invite_reset_timer = tokio::time::interval(Duration::from_secs(2));
+    invite_reset_timer.tick().await; // consume immediate first tick
 
     let mut rebootstrap_timer = tokio::time::interval(Duration::from_secs(30));
     rebootstrap_timer.tick().await; // consume immediate first tick
@@ -1664,14 +1668,20 @@ async fn run_event_loop(
                         ).await { continue; }
                     }
 
-                    NodeCommand::ResetInviteLink { server_id } => {
+                    NodeCommand::ResetInviteLink { server_id, reply } => {
                         lock_keeper.nudge(&server_id);
-                        if sync_handler::handle_reset_invite_link(
+                        // Boxed: inline, its frame overflowed the Windows debug worker stack.
+                        let out = Box::pin(sync_handler::handle_reset_invite_link(
                             &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
                             &ws_room_peers, &mut gossip_overlays, &local_peer_str,
                             server_id,
                             &crypto_store, &crdt_store,
-                        ).await { continue; }
+                            &mut pending_invite_resets, crate::crdt::hlc::wall_clock_ms(),
+                        )).await;
+                        if let Some(reply) = reply {
+                            let _ = reply.send(out);
+                        }
+                        if out != Ok(sync_handler::InviteReset::Done) { continue; }
                     }
 
                     NodeCommand::RenameChannel { server_id, channel_id, new_name } => {
@@ -1919,6 +1929,10 @@ async fn run_event_loop(
                             &server_id, cp, &db_path, &db_passphrase,
                         );
                         let _ = reply.send(chosen);
+                    }
+
+                    NodeCommand::InviteLink { server_id, reply } => {
+                        let _ = reply.send(server_states.get(&server_id).map(|s| crate::api::crdt::invite_link_read(s, &local_peer_str)));
                     }
 
                     NodeCommand::RefoldReviews { server_id, reply } => {
@@ -7698,6 +7712,17 @@ async fn run_event_loop(
             // it (a flag, a gate change, a join not caught up yet), and tells Dart.
             // A computer re-tells the relay what to silence on our other devices when the
             // set, the choice or our roster moved (a flag, a join or leave, a sibling's entry).
+            _ = invite_reset_timer.tick(), if !pending_invite_resets.is_empty() => {
+                arm_started = Some(("timer", "invite_reset", std::time::Instant::now()));
+                let step: BoxedStep<'_> = Box::pin(sync_handler::reset_due_invite_links(
+                    &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
+                    &ws_room_peers, &mut gossip_overlays, &local_peer_str,
+                    &crypto_store, &crdt_store,
+                    &mut pending_invite_resets, crate::crdt::hlc::wall_clock_ms(),
+                ));
+                step.await;
+            }
+
             _ = age_gate_timer.tick() => {
                 arm_started = Some(("timer", "age_gate", std::time::Instant::now()));
                 if super::age_gate::Platform::current() == super::age_gate::Platform::Desktop {
@@ -8669,7 +8694,7 @@ fn hand_unsent_ops(
     if !unsent.marked(&state.server_id) || denials.is_denied(room) {
         return;
     }
-    let ops = unsent.ours(state, local_peer_str);
+    let ops = unsent.ours(state, local_peer_str, &|_| true);
     if !unsent.own_told(&state.server_id) {
         for msg in &ops {
             super::olm_lane::carry_to_every_own_device(ws_cmd_tx, ws_room_peers, local_peer_str, device_peer_id, msg);
@@ -8696,7 +8721,7 @@ fn hand_unsent_ops(
     members.sort();
     members.dedup();
     for device in &members {
-        for msg in &ops {
+        for msg in &unsent.ours_to(state, local_peer_str, device) {
             super::frame_budget::pace_carried(frame_budget, ws_cmd_tx, device_peer_id, device, msg);
         }
     }
@@ -8866,15 +8891,13 @@ async fn apply_remote_crdt_op_inner(
                 server_id: server_id.clone(),
             }).await;
         }
+        // The author's own fan-out (MLS, the carried twin to every member device and our
+        // siblings, catch-up sync) delivers the op; a receiver only re-floods the mesh, at
+        // most once per op, never one that carries a secret. A relay re-forward by every
+        // receiver was N^2 frames.
+        super::gossip_relay::after_ingest(gossip_overlays, event_tx, state, &op, &op_json, peer_str, op_is_new, ingested.rebuilt);
 
         if op_is_new {
-
-            // The author's own fan-out (MLS, the carried twin to every member device and our
-            // siblings, catch-up sync) delivers the op; a receiver only re-floods the mesh,
-            // at most once per op. A relay re-forward by every receiver was N^2 frames.
-            super::gossip_relay::flood_crdt_op(
-                gossip_overlays, event_tx, &server_id, &op_json, Some(peer_str),
-            );
 
             // Emit specific events based on op payload so Dart UI updates correctly.
             // Set when a MemberRemoved or MemberBanned op evicts OUR OWN identity — the durable
@@ -10392,7 +10415,7 @@ async fn handle_sync_request(
                 Some(ask) if member && state.anchor() == crate::crdt::server_state::Anchor::Legacy => {
                     Some(("[]".to_string(), Some(reply_to(ask, true))))
                 }
-                Some(ask) if member => match crdt_resync.answer_digest(state, ask, given.as_ref()) {
+                Some(ask) if member => match crdt_resync.answer_digest(state, ask, given.as_ref(), peer_str) {
                     Some((ops_json, mut reply)) => {
                         reply.rd = super::sync_rosters::rd_for(db_path, db_passphrase, state, ask);
                         Some((ops_json, Some(reply)))
@@ -10412,7 +10435,7 @@ async fn handle_sync_request(
                 None if !super::op_sync::reads_vector(&server_id) => None,
                 None => serde_json::from_str::<StateVector>(&state_vector_json).ok().and_then(|their_vector| {
                     let ops = if member {
-                        crdt_sync::compute_delta(&state.op_log, &their_vector)
+                        crdt_sync::compute_delta(&state.op_log, &their_vector).into_iter().filter(|op| state.may_hand(op, peer_str)).collect()
                     } else {
                         former_member_ops(state, peer_str, &crdt_sync::vector_lacks(&their_vector))
                     };
@@ -13060,6 +13083,12 @@ async fn handle_incoming_request_inner(
                     super::join_verdict::Verdict::Admit => {}
                     // Only the owner admits here; it is online and answers itself.
                     super::join_verdict::Verdict::OwnersCall => return,
+                    // No answer and no resolution: a refusal in the ring would close the
+                    // parked ask for every member, and a new key may admit it.
+                    super::join_verdict::Verdict::Later => {
+                        hollow_log!("[HOLLOW-SECURITY] Left {peer_str}'s join ask for {server_id} unanswered: its key predates the owner's newest cut");
+                        return;
+                    }
                     super::join_verdict::Verdict::Refuse { reason, settles } => {
                         hollow_log!("[HOLLOW-CRDT] Rejecting join from {peer_str} (master {member_master}) for server {server_id}: {reason}");
                         if settles && requested_at != 0 {

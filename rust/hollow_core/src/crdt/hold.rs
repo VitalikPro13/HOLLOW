@@ -49,6 +49,10 @@ pub(crate) struct Recovery {
     /// The ops those devices proved that the fold held at the trigger, by (author, ms,
     /// counter) to content id: they keep counting here until the recovery decides them.
     pub(crate) kept: BTreeMap<(String, u64, u32), [u8; 32]>,
+    /// HOL-SEC-235: when this replica learned the recovery cut one of the owner's devices
+    /// (`of_owner`): the trigger, or the moment a part A hold first grew by one. A removal
+    /// carries no time, so this is the cut a member can see for it.
+    pub(crate) owner_at: Option<u64>,
 }
 
 /// The owner as the previous view judged it, while the round runs.
@@ -84,6 +88,8 @@ struct Row {
     dropped: Vec<(String, String)>,
     #[serde(default)]
     kept: Vec<(String, u64, u32, String)>,
+    #[serde(default)]
+    owner_at: Option<u64>,
 }
 
 impl Recovery {
@@ -99,6 +105,7 @@ impl Recovery {
             floor_b: self.floor_b.clone(),
             dropped: self.dropped.clone(),
             kept: self.kept.iter().map(|((a, ms, c), h)| (a.clone(), *ms, *c, hex::encode(h))).collect(),
+            owner_at: self.owner_at,
         };
         // The row carries a whole state: serde's frames for it take a few hundred KB in a
         // Windows debug build, more than a node task has left (as `parse_state`).
@@ -125,12 +132,20 @@ impl Recovery {
             floor_b: row.floor_b,
             dropped: row.dropped,
             kept,
+            owner_at: row.owner_at,
         })
     }
 
     /// A part A hold: the fold keeps what it held, no base was stepped back.
     pub(crate) fn keeps_fold(&self) -> bool {
         !self.dropped.is_empty()
+    }
+
+    /// Whether this recovery cut off one of `owner`'s devices: a base step-back (only the
+    /// owner writes checkpoints) or a part A hold of an owner device. Only such a recovery
+    /// ends in the owner's settling, which replaces the join key.
+    pub(crate) fn of_owner(&self, owner: Option<&str>) -> bool {
+        self.base.is_some() || self.dropped.iter().any(|(m, _)| Some(m.as_str()) == owner)
     }
 
     /// Whether this hold keeps `op` counted: one of the ops it recorded, proved by a
@@ -145,6 +160,18 @@ impl Recovery {
     /// Whether `master` held a bound leaf in `group` at the trigger.
     fn had_leaf(&self, group: &str, master: &str) -> bool {
         self.leaves.as_ref().and_then(|l| l.get(group)).is_some_and(|s| s.contains(master))
+    }
+}
+
+/// HOL-SEC-235: whether `op` admits a newcomer after `after_ms` on a key from before it
+/// (an older client, or a member that had not heard of the cut): a device cut off then may
+/// hold that key. `fresh` = `ServerState::keys_set_after(after_ms)`.
+pub(crate) fn stale_admission(op: &CrdtOp, after_ms: u64, fresh: &HashSet<String>) -> bool {
+    match &op.payload {
+        CrdtPayload::MemberAdded { ask, .. } => {
+            op.hlc.physical_ms > after_ms && !ask.as_ref().and_then(|a| a.key.as_ref()).is_some_and(|k| fresh.contains(k))
+        }
+        _ => false,
     }
 }
 
@@ -236,6 +263,95 @@ impl ServerState {
         })
     }
 
+    /// HOL-SEC-235: the newest moment the owner identity cut a device off, as this replica
+    /// can tell: the owner roster's newest recovery (on the owner's own devices raised by
+    /// their cut-off record, lost removals included) and, during a recovery of the owner's
+    /// devices, when this replica learned of it, since a removal carries no time. Wall
+    /// clocks: a recovery may be dated up to 10 min ahead and op stamps drift up to 5 min,
+    /// so a key or admission stamped that close to the cut is judged by its stamp alone.
+    pub(crate) fn owner_cut_ms(&self) -> Option<u64> {
+        let owner = self.anchor_owner()?;
+        let roster = self.authority.entry(&owner).and_then(|e| e.auth.as_ref()).and_then(|a| a.cut_ms).and_then(|ms| u64::try_from(ms).ok());
+        let held = self.recovery.as_deref().filter(|r| r.of_owner(Some(&owner))).map(|r| r.owner_at.unwrap_or(r.trigger_ms));
+        roster.max(held)
+    }
+
+    /// HOL-SEC-235 (Vitalik, Nov 27): whether a newcomer naming the key in force waits: it
+    /// was set no later than the owner's newest cut, so a device cut off then may hold it.
+    /// However a hold ends, only a key set since (or the one the owner's settling put in
+    /// force after the cut) admits again; the ask stays open (`Verdict::Later`).
+    pub(crate) fn join_key_waits(&self) -> bool {
+        let (Some(reg), Some(cut)) = (self.join_secret.as_ref().filter(|_| self.cut), self.owner_cut_ms()) else { return false };
+        reg.hlc().physical_ms <= cut && !self.key_from_settling_after_cut()
+    }
+
+    /// HOL-SEC-235: whether the join gate turns away every newcomer whatever its link
+    /// names: `link_refusal` matches every ask against `join_public_text`, so none in force
+    /// refuses all, as does `join_key_dropped`; `verdict` holds all on `join_key_waits`. The
+    /// paused invite notices, the owner's and everyone else's, read exactly this.
+    pub(crate) fn join_key_admits_nobody(&self) -> bool {
+        self.join_public_text().is_none() || self.join_key_waits() || self.join_key_dropped(&self.authority)
+    }
+
+    /// HOL-SEC-235: when a key we set would no longer wait (`join_key_waits`): `None` =
+    /// now, `Some(ms)` = once our clock is past the owner's cut, which a recovery may date
+    /// up to 10 min ahead of us. Stamping past our wall instead would break the drift
+    /// bound peers hold our ops to.
+    pub(crate) fn invite_reset_due_ms(&self, wall: u64) -> Option<u64> {
+        let cut = self.owner_cut_ms().filter(|_| self.cut)?;
+        let minted = self.hlc.as_ref().map_or(0, |h| h.latest().physical_ms).max(wall);
+        (minted <= cut).then(|| cut.saturating_add(1))
+    }
+
+    /// Whether the base is a settling the owner wrote holding every cut this replica knows
+    /// of: its roster names the current base and every counted removal of the owner's
+    /// devices, so none of the devices it drops holds what it set.
+    fn settled_after_cut(&self) -> bool {
+        let (Some(base), Some(owner)) = (self.base.as_ref(), self.anchor_owner()) else { return false };
+        let (Some(_), Some(roster)) = (base.state.cp_settles.as_ref(), base.state.cp_roster.as_ref()) else { return false };
+        let Some(now) = self.authority.entry(&owner).and_then(|e| e.auth.as_ref()) else { return false };
+        if roster.master != owner {
+            return false;
+        }
+        let theirs = roster.reverified().authority();
+        theirs.base == now.base && now.removed.keys().all(|d| theirs.removed.contains_key(d))
+    }
+
+    /// The key in force is the one a settling after the cut put there (finding 4: a
+    /// recovery dated ahead never makes the settling's own fresh key wait).
+    fn key_from_settling_after_cut(&self) -> bool {
+        let (Some(reg), Some(base)) = (self.join_secret.as_ref(), self.base.as_ref()) else { return false };
+        base.state.join_secret.as_ref().is_some_and(|then| then.hlc() == reg.hlc() && then.read() == reg.read()) && self.settled_after_cut()
+    }
+
+    /// HOL-SEC-235: the invite keys (as an ask names them) set after `after_ms`: by the
+    /// owner, proven by a device the view counts; or, set by no held op (a base brought
+    /// them), the key in force or a retired one stamped after it, or the key a settling
+    /// after the cut put in force. No device cut off by then can hold one.
+    pub(super) fn keys_set_after(&self, after_ms: u64) -> HashSet<String> {
+        let Some(owner) = self.anchor_owner() else { return Default::default() };
+        let key_ops: Vec<&CrdtOp> = self.held_ops().filter(|o| matches!(o.payload, CrdtPayload::JoinKeySet { .. })).collect();
+        let mut out: HashSet<String> = key_ops
+            .iter()
+            .filter(|o| o.author == owner && o.hlc.physical_ms > after_ms)
+            .filter(|o| o.proven_device().is_some_and(|d| self.authority.counts(&owner, d)))
+            .filter_map(|o| match &o.payload {
+                CrdtPayload::JoinKeySet { secret } => super::server_state::join_key_text(secret),
+                _ => None,
+            })
+            .collect();
+        let from_base = |at: &super::hlc::HlcTimestamp| !key_ops.iter().any(|o| o.hlc == *at);
+        if let Some(reg) = self.join_secret.as_ref().filter(|r| from_base(r.hlc()))
+            && (reg.hlc().physical_ms > after_ms || self.key_from_settling_after_cut())
+        {
+            out.extend(super::server_state::join_key_text(reg.read()));
+        }
+        for (_, secret) in self.join_secrets_retired.iter().filter(|(at, _)| at.physical_ms > after_ms && from_base(at)) {
+            out.extend(super::server_state::join_key_text(secret));
+        }
+        out
+    }
+
     pub(crate) fn keeps_peer(&self, peer: &str) -> bool {
         self.is_member(peer) || self.recovery_hold(None, peer) != Hold::Out
     }
@@ -272,6 +388,83 @@ impl ServerState {
             .filter(|o| removal_target(o) == Some(master))
             .filter(|o| !r.removals.contains(&(o.author.clone(), o.hlc.clone())))
             .max_by(|a, b| a.hlc.cmp(&b.hlc))
+    }
+
+    /// HOL-SEC-234: whether `peer` may be handed an op that `carries_secret`. Outside a
+    /// recovery the existing gates decide (true here). During one, only a fold member whose
+    /// admission the NEW view counts, through every admitter back to the base or the owner:
+    /// not one only the hold keeps counted. The members a settling may drop thus never get
+    /// a key or door set while the person picks, and only kept members hand out links.
+    /// HOL-SEC-235: nor one let in after the owner's cut on a key from before it (the
+    /// settling drops it, `stale_admission`); the owner's devices, never in a hold, apply
+    /// that part until a checkpoint of theirs follows the cut.
+    pub(crate) fn takes_secrets(&self, peer: &str) -> bool {
+        let hold = self.in_recovery();
+        // A cut the base already follows: the owner's checkpoint since seats whom it seats.
+        let cut = self.owner_cut_ms().filter(|c| self.cut_since_base(*c));
+        let ours = self.hlc.as_ref().map(|h| h.actor()).is_some_and(|me| self.anchor_owner().as_deref() == Some(me));
+        let judged = hold || (ours && cut.is_some());
+        if !judged {
+            return true;
+        }
+        let cut = cut.map(|c| (c, self.keys_set_after(c)));
+        let mut seen = HashSet::new();
+        self.admitted_by_view(&super::resolve_identity(peer), hold, cut.as_ref(), &mut seen)
+    }
+
+    /// Whether `cut_ms` falls after the base was written (after the founding op, without
+    /// one): admissions since it are judged one by one, not seated by the base.
+    fn cut_since_base(&self, cut_ms: u64) -> bool {
+        let at = match self.base.as_ref() {
+            Some(b) => Some(b.hlc.physical_ms),
+            None => super::authority::founding_op(self).map(|o| o.hlc.physical_ms),
+        };
+        at.is_none_or(|at| cut_ms >= at)
+    }
+
+    /// [`Self::takes_secrets`] for `op` going to `peer`: false when the rule withholds it.
+    /// A checkpoint this replica held before its recovery began (the base it recorded at
+    /// the trigger, that base's lineage, or one first folded earlier) is every member's of
+    /// that day (the floor pins one for KEEP), never one set while the person picks.
+    pub(crate) fn may_hand(&self, op: &CrdtOp, peer: &str) -> bool {
+        !op.payload.carries_secret() || self.takes_secrets(peer) || self.folded_before_recovery(op)
+    }
+
+    fn folded_before_recovery(&self, op: &CrdtOp) -> bool {
+        let Some(r) = self.recovery.as_deref() else { return false };
+        if !matches!(op.payload, CrdtPayload::ServerCheckpoint { .. }) {
+            return false;
+        }
+        // A step back drops the old base's first fold; the recovery row keeps its id.
+        let id = hex::encode(self.content_of(op));
+        r.base.as_deref() == Some(id.as_str())
+            || r.pre.cp_lineage.contains(&id)
+            || self.first_folds.get(&id).is_some_and(|ms| *ms < r.trigger_ms)
+    }
+
+    /// `hold`: the new view must count each admission; `cut`: the owner's cut and the keys
+    /// set since, against which an admission after it must name one.
+    fn admitted_by_view(&self, master: &str, hold: bool, cut: Option<&(u64, HashSet<String>)>, seen: &mut HashSet<String>) -> bool {
+        if !self.is_member(master) || self.is_banned(master) {
+            return false;
+        }
+        if self.anchor_owner().as_deref() == Some(master) {
+            return true;
+        }
+        // A cycle of admissions proves nothing.
+        if !seen.insert(master.to_string()) {
+            return false;
+        }
+        let added = self.op_log.iter().rev().find(|o| matches!(&o.payload, CrdtPayload::MemberAdded { peer_id, .. } if peer_id == master));
+        match added {
+            // Seated by the base, which the view judged eligible.
+            None => true,
+            Some(o) => {
+                (!hold || self.direct_verdict(o) == Verdict::Counted || self.is_endorsed(o))
+                    && !cut.is_some_and(|(at, fresh)| stale_admission(o, *at, fresh))
+                    && self.admitted_by_view(&o.author, hold, cut, seen)
+            }
+        }
     }
 
     /// D34-1: `master`'s current span opens with an admission the NEW view counts.
@@ -330,8 +523,9 @@ impl ServerState {
             .filter(|o| removal_target(o).is_some())
             .map(|o| (o.author.clone(), o.hlc.clone()))
             .collect();
+        let now_ms = super::hlc::wall_clock_ms();
         Some(Recovery {
-            trigger_ms: super::hlc::wall_clock_ms(),
+            trigger_ms: now_ms,
             base: Some(old.hash_hex()),
             base_op,
             pre: Arc::new(self.lean_snapshot()),
@@ -342,6 +536,7 @@ impl ServerState {
             floor_b: None,
             dropped: Vec::new(),
             kept: BTreeMap::new(),
+            owner_at: Some(now_ms),
         })
     }
 
@@ -417,6 +612,7 @@ impl ServerState {
                 floor_b: None,
                 dropped: Vec::new(),
                 kept: BTreeMap::new(),
+                owner_at: None,
             },
         };
         for ((author, hlc), dev, h) in lost {
@@ -427,6 +623,9 @@ impl ServerState {
             r.kept.insert((author, hlc.physical_ms, hlc.counter), h);
         }
         r.dropped.sort();
+        if r.owner_at.is_none() && r.of_owner(owner.as_deref()) {
+            r.owner_at = Some(super::hlc::wall_clock_ms().max(r.trigger_ms));
+        }
         Some(r)
     }
 
@@ -722,7 +921,7 @@ pub(crate) mod tests {
         owner: ServerState,
         pub(crate) log: Vec<CrdtOp>,
         cp0: CrdtOp,
-        cp1: CrdtOp,
+        pub(crate) cp1: CrdtOp,
         /// A sibling of cp1 on cp0, by the same phone: off cp1's line.
         fork: CrdtOp,
     }
@@ -1621,7 +1820,7 @@ pub(crate) mod tests {
     }
 
     /// The owner's laptop removes the phone the ordinary way (a retire, no phrase).
-    fn view_removed() -> Arc<AuthorityView> {
+    pub(crate) fn view_removed() -> Arc<AuthorityView> {
         let (mut r, _) = owner_rosters();
         let base = r.base();
         r.add_removal(sign_removal(&keys(LAPTOP).0, &keys(OWNER).1, &base, &keys(PHONE).1, &[keys(LAPTOP).1]));
@@ -1683,6 +1882,265 @@ pub(crate) mod tests {
         let mut retired = m.clone();
         retired.ingest_remote(std::slice::from_ref(&dr));
         assert!(!retired.join_key_dropped(&view_removed()), "a retire endorses the phone's key: it is not dropped");
+    }
+
+    /// The view after MOD's phrase dropped MOD_PHONE, with the owner's roster untouched.
+    fn view_mod_only() -> Arc<AuthorityView> {
+        let (before, _) = owner_rosters();
+        let mut v = (*view(&before)).clone();
+        let mut r = Roster::genesis(&keys(MOD).0, &keys(MOD_RECOVERY).0, &keys(MOD_PHONE).0, 1_000);
+        r.add_vouch(sign_vouch(&keys(MOD_PHONE).0, &keys(MOD).1, &r.base(), &keys(MOD_LAPTOP).1));
+        r.add_consent(sign_consent(&keys(MOD_LAPTOP).0, &keys(MOD).1));
+        let rec = sign_recovery(&keys(MOD).0, &keys(MOD_RECOVERY).0, 2_000, std::slice::from_ref(&keys(MOD_LAPTOP).1), false);
+        r.add_phrase_statement(&r_pub_of(&keys(MOD_RECOVERY).0), Some(rec), None).expect("the phrase drops the moderator's phone");
+        v.insert(keys(MOD).1, authority::judge(&keys(MOD).1, &KeyRule::FirstHeld, &[&r]));
+        Arc::new(v)
+    }
+
+    fn join_key(b: u8) -> P {
+        P::JoinKeySet { secret: super::super::operations::JoinSecret(hex::encode([b; 32])) }
+    }
+
+    fn key_text(b: u8) -> String {
+        crate::node::sealed_box::key_to_text(&crate::node::sealed_box::public_of(&[b; 32]))
+    }
+
+    fn pass(ms: u64) {
+        while super::super::hlc::wall_clock_ms() <= ms {
+            std::thread::yield_now();
+        }
+    }
+
+    /// `s`'s view with the owner's cut (`Authority::cut_ms`) at `ms`.
+    pub(crate) fn with_owner_cut(s: &mut ServerState, ms: Option<i64>) {
+        let mut v = (*s.authority).clone();
+        let mut e = v.entry(&keys(OWNER).1).cloned().expect("an owner entry");
+        if let Some(a) = e.auth.as_mut() {
+            a.cut_ms = ms;
+        }
+        v.insert(keys(OWNER).1, e);
+        s.authority = Arc::new(v);
+    }
+
+    /// The view after the owner's phrase dropped its phone, the recovery signed at `at`.
+    fn view_after_at(at: i64) -> Arc<AuthorityView> {
+        let (before, _) = owner_rosters();
+        let mut after = before.clone();
+        let recovery = sign_recovery(&keys(OWNER).0, &keys(RECOVERY).0, at, std::slice::from_ref(&keys(LAPTOP).1), false);
+        after.add_phrase_statement(&r_pub_of(&keys(RECOVERY).0), Some(recovery), None).expect("the phrase drops the phone");
+        let mut v = (*view(&before)).clone();
+        v.insert(keys(OWNER).1, authority::judge(&keys(OWNER).1, &KeyRule::FirstHeld, &[&after]));
+        Arc::new(v)
+    }
+
+    /// HOL-SEC-235: during a recovery of the owner's devices the key in force when this
+    /// member learned of it is one the cut-off phone knew, even though the laptop, still
+    /// counted, set it: it waits until a key set since replaces it. A recovery of another
+    /// member's device cuts none of the owner's and leaves the key alone.
+    #[test]
+    fn a_key_in_force_at_the_owners_recovery_waits_until_a_new_one_is_set() {
+        let (_, mut log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        log.push(laptop.author_checked(join_key(5)).unwrap());
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        assert!(m.cut && !m.join_key_waits(), "control: no recovery, nothing waits");
+        let mut other = m.clone();
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        let r = m.recovery.clone().expect("the owner's recovery holds");
+        assert!(r.of_owner(Some(&keys(OWNER).1)) && !m.join_key_dropped(&m.authority), "precondition: the owner's hold, a key the phone did not set");
+        assert!(m.join_key_waits(), "the key in force at the owner's recovery admits");
+        let mut uncut = m.clone();
+        uncut.cut = false;
+        assert!(!uncut.join_key_waits(), "no settling replaces a key where no cut is in force");
+        pass(r.owner_at.expect("the owner's cut, as this member learned it"));
+        m.ingest_remote(std::slice::from_ref(&laptop.author_checked(join_key(6)).unwrap()));
+        assert!(m.in_recovery() && !m.join_key_waits(), "a key set during the hold waits");
+        other.authority = view_mod_only();
+        let _ = other.rebuild_now();
+        let r = other.recovery.clone().expect("the moderator's lost phone holds");
+        assert!(!r.of_owner(Some(&keys(OWNER).1)) && r.owner_at.is_none() && !other.join_key_waits(), "another member's lost device makes the key wait");
+        assert!(other.takes_secrets(&keys(LATE).1), "a cut the base or founding op already follows withholds from a member admitted since");
+    }
+
+    /// HOL-SEC-235, Vitalik's decision (Nov 27): the pause outlives the hold. The owner's
+    /// recovery was signed after the laptop set the key; a counted retire of the phone ends
+    /// the hold with no settling, and the key still waits, by the roster's recovery time,
+    /// until the owner sets a new one.
+    #[test]
+    fn a_hold_that_ends_without_a_settling_keeps_the_old_key_waiting() {
+        let (_, mut log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        log.push(k5.clone());
+        pass(k5.hlc.physical_ms);
+        let view = view_after_at(super::super::hlc::wall_clock_ms() as i64);
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        m.authority = view.clone();
+        let _ = m.rebuild_now();
+        assert!(m.in_recovery() && m.join_key_waits(), "precondition: held under the laptop's key");
+        let named: Vec<CrdtOp> = log.iter().filter(|o| o.proven_device() == Some(keys(PHONE).1.as_str())).cloned().collect();
+        let mut refs: Vec<super::super::operations::OpRef> = named.iter().map(super::super::operations::OpRef::of).collect();
+        refs.sort();
+        laptop.authority = view;
+        let dr = laptop.create_op(P::DeviceRetired { device: keys(PHONE).1, ops: refs, posts_until_ms: None, restore: None });
+        m.ingest_remote(std::slice::from_ref(&dr));
+        assert!(!m.in_recovery(), "precondition: the retire ends the hold, no settling");
+        assert_eq!(m.join_public_text(), Some(key_text(5)), "precondition: the laptop's key is still in force");
+        assert!(m.join_key_waits(), "the key from before the owner's recovery admits once the hold ends");
+        let k6 = laptop.author_checked(join_key(6)).unwrap();
+        m.ingest_remote(std::slice::from_ref(&k6));
+        assert!(!m.join_key_waits(), "a key the owner set after the recovery waits");
+    }
+
+    /// HOL-SEC-235, the owner's side (never in a recovery): a key set no later than the
+    /// cut its own view holds (the roster's recovery, raised by its cut-off record) waits,
+    /// one set since admits, and a server another identity owns reads that identity's cut.
+    #[test]
+    fn on_a_server_we_own_a_key_from_before_our_cut_off_waits() {
+        let (_, log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let key = laptop.author_checked(join_key(5)).unwrap();
+        let at = key.hlc.physical_ms as i64;
+        assert!(!laptop.join_key_waits(), "control: the genesis cut predates the key");
+        with_owner_cut(&mut laptop, Some(at));
+        assert!(!laptop.in_recovery() && laptop.join_key_waits(), "a key set at the cut");
+        with_owner_cut(&mut laptop, Some(at - 1));
+        assert!(!laptop.join_key_waits(), "a key set after it");
+        with_owner_cut(&mut laptop, None);
+        assert!(!laptop.join_key_waits(), "no cut known");
+        with_owner_cut(&mut laptop, Some(at));
+        let mut uncut = laptop.clone();
+        uncut.cut = false;
+        assert!(!uncut.join_key_waits(), "no settling replaces a key where no cut is in force");
+        pass(key.hlc.physical_ms);
+        let _ = laptop.author_checked(join_key(6)).unwrap();
+        assert!(!laptop.join_key_waits(), "a key set since the cut-off admits");
+    }
+
+    /// HOL-SEC-235 (review, finding 3), the owner's side: until a checkpoint of ours follows
+    /// the cut, an owner device hands no secret to a newcomer a lagging member let in after
+    /// the cut on the key from before it; one asked with the key set since takes it, and
+    /// with no cut known nothing is withheld.
+    #[test]
+    fn an_owner_device_hands_no_secret_to_a_newcomer_let_in_on_a_key_from_before_the_cut() {
+        let (_, mut log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        log.push(k5.clone());
+        let mut lagging = baseless_replica(&log, MOD, MOD_PHONE, true);
+        pass(k5.hlc.physical_ms);
+        let cut = super::super::hlc::wall_clock_ms();
+        with_owner_cut(&mut laptop, Some(cut as i64));
+        pass(cut);
+        let sid = laptop.server_id.clone();
+        let ask = |tag: u8, key: u8| super::super::operations::JoinAsk::sign_for_invite(&sid, 1, &key_text(key), &keys(tag).0).unwrap();
+        let admit = |by: &mut ServerState, tag: u8, key: u8| {
+            by.author_checked(P::MemberAdded { peer_id: keys(tag).1, display_name: "n".into(), follow: None, ask: Some(ask(tag, key)) }).expect("the lagging member admits")
+        };
+        let stale = admit(&mut lagging, NEWCOMER, 5);
+        laptop.ingest_remote(std::slice::from_ref(&stale));
+        let k6 = laptop.author_checked(join_key(6)).unwrap();
+        assert!(laptop.is_member(&keys(NEWCOMER).1) && !laptop.in_recovery(), "precondition: our fold seats the newcomer, no hold here");
+        assert!(laptop.takes_secrets(&keys(MOD).1), "control: a member from before the cut");
+        assert!(!laptop.may_hand(&k6, &keys(NEWCOMER).1), "a newcomer let in on the key from before the cut takes the key set since");
+        lagging.ingest_remote(std::slice::from_ref(&k6));
+        let fine = admit(&mut lagging, MEMBER_OLD, 6);
+        laptop.ingest_remote(std::slice::from_ref(&fine));
+        assert!(laptop.is_member(&keys(MEMBER_OLD).1) && laptop.takes_secrets(&keys(MEMBER_OLD).1), "a newcomer asked with the key set since");
+        let mut uncut = laptop.clone();
+        with_owner_cut(&mut uncut, None);
+        assert!(uncut.takes_secrets(&keys(NEWCOMER).1), "no cut known: nothing withheld");
+        let mut checkpointed = laptop.clone();
+        let _ = checkpoint(&mut checkpointed);
+        assert!(checkpointed.base.is_some() && checkpointed.takes_secrets(&keys(NEWCOMER).1), "a checkpoint of ours since the cut seats whom it seats");
+        let mut member = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        member.ingest_remote(&[stale, k6]);
+        with_owner_cut(&mut member, Some(cut as i64));
+        assert!(!member.in_recovery() && member.takes_secrets(&keys(NEWCOMER).1), "a member outside a hold withholds nothing (HOL-SEC-234)");
+    }
+
+    /// HOL-SEC-235 (review, finding 4): a recovery may be dated ahead of the clock that
+    /// sets the settling's key; the settling's own key still admits, and the same key
+    /// under a cut the settling's roster does not hold waits.
+    #[test]
+    fn the_settlings_own_key_never_waits_on_a_recovery_dated_ahead() {
+        let (_, log) = baseless_world();
+        let mut f = baseless_replica(&log, OWNER, LAPTOP, true);
+        f.authority = view_after(false);
+        let _ = f.rebuild_now();
+        let (_, after) = owner_rosters();
+        let seen = super::super::settle::SeenAt::new();
+        let dropped = [keys(PHONE).1];
+        let s = super::super::settle::Settling { before: f.authority.clone(), dropped: &dropped, t_ms: 3_000, seen: &seen, roster: after, home: None, keys_after_ms: None };
+        let _ = f.author_settling_on(&keys(OWNER).1, &s, &keys(LAPTOP).0, &super::super::settle::SettleOn::Record(BTreeSet::new())).expect("the settling is written");
+        assert!(f.base.as_ref().is_some_and(|b| b.state.cp_settles.is_some()), "precondition: the settling is the base");
+        let ahead = super::super::hlc::wall_clock_ms() as i64 + 10 * 60 * 1000;
+        with_owner_cut(&mut f, Some(ahead));
+        assert!(f.key_from_settling_after_cut() && !f.join_key_waits(), "the settling's own key waits on a recovery dated ahead");
+        let mut later = f.clone();
+        let mut v = (*later.authority).clone();
+        let mut e = v.entry(&keys(OWNER).1).cloned().unwrap();
+        e.auth.as_mut().unwrap().base = "a later recovery".into();
+        v.insert(keys(OWNER).1, e);
+        later.authority = Arc::new(v);
+        assert!(later.join_key_waits(), "a settling from before a later cut keeps its key admitting");
+        let mut removed = f.clone();
+        let mut v = (*removed.authority).clone();
+        let mut e = v.entry(&keys(OWNER).1).cloned().unwrap();
+        e.auth.as_mut().unwrap().removed.insert(keys(LAPTOP).1, keys(LAPTOP).1);
+        v.insert(keys(OWNER).1, e);
+        removed.authority = Arc::new(v);
+        assert!(removed.join_key_waits(), "a settling whose roster lacks a removal we hold keeps its key admitting");
+        let mut reset = f.clone();
+        let _ = reset.author_checked(join_key(9)).unwrap();
+        assert!(reset.join_key_waits(), "a key the settling did not set admits under a cut dated ahead");
+    }
+
+    /// HOL-SEC-235: a key the cut-off phone set after the cut (folded here before this
+    /// member heard of the recovery, so the hold keeps it in force) is no key set since:
+    /// a newcomer the laptop let in on it takes no secret during the hold.
+    #[test]
+    fn a_key_the_cut_off_phone_set_after_the_cut_is_no_fresh_key() {
+        let (mut phone, log) = baseless_world();
+        let k7 = phone.author_checked(join_key(7)).unwrap();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        laptop.ingest_remote(std::slice::from_ref(&k7));
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        m.ingest_remote(std::slice::from_ref(&k7));
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        let cut = k7.hlc.physical_ms - 1;
+        let mut r = (*m.recovery.clone().expect("the owner's hold")).clone();
+        r.owner_at = Some(cut);
+        m.recovery = Some(Arc::new(r));
+        assert!(m.join_public_text() == Some(key_text(7)) && m.join_key_dropped(&m.authority), "precondition: the phone's key, kept in force by the hold");
+        pass(k7.hlc.physical_ms);
+        let ask = super::super::operations::JoinAsk::sign_for_invite(&m.server_id, 1, &key_text(7), &keys(NEWCOMER).0).unwrap();
+        let add = laptop.author_checked(P::MemberAdded { peer_id: keys(NEWCOMER).1, display_name: "n".into(), follow: None, ask: Some(ask) }).expect("the laptop admits on K7");
+        m.ingest_remote(std::slice::from_ref(&add));
+        assert!(m.is_member(&keys(NEWCOMER).1), "precondition: the fold seats the newcomer");
+        assert!(!m.keys_set_after(cut).contains(&key_text(7)), "the cut-off phone's key counts as set since the cut");
+        assert!(!m.takes_secrets(&keys(NEWCOMER).1), "a newcomer let in on the cut-off phone's key takes a secret during the hold");
+    }
+
+    /// HOL-SEC-235: the keys a stale-admission test counts as set after a cut: an owner
+    /// op stamped after it, and, where no held op set them, the key in force and the
+    /// retired ones a base brought, by their own stamps.
+    #[test]
+    fn keys_set_after_reads_the_keys_a_base_brought_by_their_stamps() {
+        let (_, log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        pass(k5.hlc.physical_ms);
+        let k6 = laptop.author_checked(join_key(6)).unwrap();
+        let before = k5.hlc.physical_ms - 1;
+        assert_eq!(laptop.keys_set_after(before), [key_text(5), key_text(6)].into_iter().collect(), "the owner's ops");
+        assert_eq!(laptop.keys_set_after(k5.hlc.physical_ms), [key_text(6)].into_iter().collect(), "only those stamped after");
+        let mut based = laptop.clone();
+        based.op_log.retain(|o| !matches!(o.payload, P::JoinKeySet { .. }));
+        assert_eq!(based.keys_set_after(before), [key_text(5), key_text(6)].into_iter().collect(), "the key in force and a retired one a base brought");
+        assert!(based.keys_set_after(k6.hlc.physical_ms).is_empty(), "by their own stamps");
     }
 
     #[test]
@@ -1919,5 +2377,334 @@ pub(crate) mod tests {
         m.ingest_remote(std::slice::from_ref(&dr));
         assert!(!m.in_recovery() && m.is_member(&keys(MEMBER).1), "precondition: the retire ends the hold");
         assert_eq!(door_of(&m), None, "the dropped phone's lock holds no door once the hold ended");
+    }
+
+    // a16-sec234b
+    pub(crate) const NEWCOMER: u8 = 20;
+    pub(crate) const MODS_PICK: u8 = 21;
+
+    /// HOL-SEC-234: during part A's hold the fold still seats every member the dropped
+    /// phone admitted, the ones the settling will drop among them, so membership is not the
+    /// test: only a member whose admission the new view counts, back through every admitter
+    /// to the owner or the base, takes the join key, a door or a checkpoint. A newcomer the
+    /// owner's counted laptop admits during the hold does; one MOD (admitted by the phone)
+    /// admits does not. Outside a recovery nothing is withheld.
+    /// MEMBER's replica under part A's hold (the owner's phone dropped), holding a newcomer
+    /// and an invite reset from the owner's counted laptop, a rename, and a newcomer MOD
+    /// admitted; and MOD's replica, which lacks the laptop's ops. Returns (MEMBER's, MOD's,
+    /// the reset, the rename).
+    pub(crate) fn hold_with_a_reset() -> (ServerState, ServerState, CrdtOp, CrdtOp) {
+        let (_, log) = baseless_world();
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        assert!(!m.in_recovery() && m.takes_secrets(&keys(MOD).1), "control: no hold, nothing withheld");
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        assert!(m.recovery.as_deref().is_some_and(Recovery::keeps_fold), "precondition: part A holds");
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        laptop.authority = view_after(false);
+        let _ = laptop.rebuild_now();
+        // HOL-SEC-235: after the owner's cut a newcomer asks with a key set since.
+        pass(m.recovery.as_ref().and_then(|r| r.owner_at).expect("the owner's cut"));
+        let key = laptop.author_checked(P::JoinKeySet { secret: super::super::operations::JoinSecret(hex::encode([7u8; 32])) }).expect("the owner's reset");
+        let ask = super::super::operations::JoinAsk::sign_for_invite(&laptop.server_id, 1, &key_text(7), &keys(NEWCOMER).0).unwrap();
+        let newcomer = laptop.author_checked(P::MemberAdded { peer_id: keys(NEWCOMER).1, display_name: "m".into(), follow: None, ask: Some(ask) }).unwrap();
+        let rename = laptop.author_checked(P::ServerRenamed { new_name: "kept".into() }).expect("an ordinary op");
+        let mut moderator = baseless_replica(&log, MOD, MOD_PHONE, true);
+        moderator.authority = view_after(false);
+        let _ = moderator.rebuild_now();
+        let picked = admit(&mut moderator, MODS_PICK);
+        m.ingest_remote(&[newcomer, picked, key.clone(), rename.clone()]);
+        (m, moderator, key, rename)
+    }
+
+    #[test]
+    fn during_a_hold_only_a_member_the_new_view_admitted_takes_a_secret() {
+        let (mut m, _, key, rename) = hold_with_a_reset();
+        for who in [MOD, LATE, MODS_PICK, NEWCOMER] {
+            assert!(m.is_member(&keys(who).1), "precondition: the fold seats {who}");
+        }
+        assert!(m.takes_secrets(&keys(OWNER).1) && m.takes_secrets(&keys(NEWCOMER).1), "the owner and the laptop's newcomer");
+        assert!(!m.takes_secrets(&keys(MOD).1) && !m.takes_secrets(&keys(LATE).1), "a member only the hold keeps counted");
+        assert!(!m.takes_secrets(&keys(MODS_PICK).1), "a newcomer admitted by such a member");
+        assert!(!m.takes_secrets(&keys(STRANGER).1), "a banned identity");
+        assert!(m.may_hand(&rename, &keys(MOD).1) && !m.may_hand(&key, &keys(MOD).1) && m.may_hand(&key, &keys(NEWCOMER).1));
+        // A ban the fold holds beside a seat (a ban removes the seat; this one is set by hand).
+        let mut banned = m.clone();
+        banned.banned_members.insert(keys(NEWCOMER).1, super::super::admin_lww::AdminLwwReg::new(true, rename.hlc.clone(), 0));
+        assert!(banned.is_member(&keys(NEWCOMER).1) && !banned.takes_secrets(&keys(NEWCOMER).1), "a banned identity the fold still seats");
+        let (_, _, lock) = locked_world();
+        let mut lock_op = |door: Option<super::super::operations::JoinSecret>| m.create_op(P::JoinLock { link: lock.link.clone(), door, grants: Default::default() });
+        let (door, bare) = (lock_op(Some(super::super::operations::JoinSecret(hex::encode(lock.door.as_slice())))), lock_op(None));
+        assert!(!m.may_hand(&door, &keys(MOD).1) && m.may_hand(&bare, &keys(MOD).1), "a lock's door is withheld, a lock without one is not");
+    }
+
+    /// HOL-SEC-234: a join answer during the hold hands the join key only to a newcomer
+    /// the view admitted through its admitter; one a member only the hold counts admitted
+    /// gets every other op (the legacy whole-log answer comes from a server no recovery holds).
+    #[test]
+    fn a_join_answer_during_a_hold_hands_the_key_only_to_a_newcomer_the_view_admitted() {
+        let (m, _, key, rename) = hold_with_a_reset();
+        let has = |ops: &[&CrdtOp], op: &CrdtOp| ops.iter().any(|o| o.hlc == op.hlc && o.author == op.author);
+        let to_picked = m.join_answer(&keys(MODS_PICK).1, usize::MAX);
+        assert!(has(&to_picked, &rename) && !has(&to_picked, &key), "the join answer handed the key to a newcomer the view never admitted");
+        assert!(has(&m.join_answer(&keys(NEWCOMER).1, usize::MAX), &key), "control: the newcomer the laptop admitted");
+    }
+
+    /// HOL-SEC-234: a hold that keeps a member the fold no longer seats (a base step-back, or
+    /// a hold that outlives the settling which dropped it) withholds every secret from it but
+    /// the checkpoints this replica folded before the hold began, which every member of
+    /// that day held and the floor pins for KEEP.
+    #[test]
+    fn a_hold_hands_a_member_it_only_keeps_no_secret_set_since() {
+        let w = world();
+        let mut held = member_of(&w, MEMBER, MEMBER_PHONE, false);
+        hears_of_recovery(&mut held);
+        let m = keys(MOD).1;
+        assert!(!held.is_member(&m) && held.keeps_peer(&m) && !held.takes_secrets(&m), "precondition: KEEP holds MOD, the fold does not");
+        assert!(held.may_hand(&w.cp1, &m), "a checkpoint folded before the hold");
+        let mut laptop = member_of(&w, OWNER, LAPTOP, true);
+        let (_, after) = owner_rosters();
+        laptop.authority = view(&after);
+        let _ = laptop.rebuild_now();
+        let key = laptop.author_checked(P::JoinKeySet { secret: super::super::operations::JoinSecret(hex::encode([8u8; 32])) }).expect("the owner's reset");
+        assert!(!held.may_hand(&key, &m), "the key set while the hold lasts");
+        let mut fresh = w.cp1.clone();
+        fresh.hlc.physical_ms += 1;
+        assert!(!held.may_hand(&fresh, &m), "a checkpoint this replica never folded before the hold");
+    }
+
+    // HOL-SEC-235 review proofs (finding 1: judged by stamp, not by value; finding 3).
+    /// A key the owner's counted laptop set BEFORE the loss (so the phone held it), which
+    /// this member folds only after it heard of the recovery, must wait like the one in
+    /// force at its trigger.
+    #[test]
+    fn a_pre_loss_key_folded_after_the_trigger_waits() {
+        let (_, log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        assert!(m.recovery.as_ref().is_some_and(|r| r.of_owner(Some(&keys(OWNER).1))), "precondition: the owner's hold");
+        m.ingest_remote(std::slice::from_ref(&k5));
+        assert_eq!(m.join_public_text(), Some(key_text(5)), "precondition: the laptop's pre-loss key is in force");
+        assert!(m.in_recovery() && !m.join_key_dropped(&m.authority), "precondition: still held, not a dropped key");
+        assert!(m.join_key_waits(), "a key the lost phone held admits newcomers during the owner's hold");
+    }
+
+    /// A part A hold opened for MOD's lost phone, later grown by the owner's lost phone: the
+    /// key in force at the OWNER's loss (set by the laptop between the two) must wait.
+    #[test]
+    fn a_hold_grown_by_the_owners_loss_judges_by_when_it_grew() {
+        let (_, mut log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        log.push(laptop.author_checked(join_key(5)).unwrap());
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        m.authority = view_mod_only();
+        let _ = m.rebuild_now();
+        assert!(m.recovery.as_ref().is_some_and(|r| !r.of_owner(Some(&keys(OWNER).1))), "precondition: MOD's hold only");
+        pass(m.recovery.as_ref().unwrap().trigger_ms);
+        let k6 = laptop.author_checked(join_key(6)).unwrap();
+        m.ingest_remote(std::slice::from_ref(&k6));
+        m.authority = view_after(true);
+        let _ = m.rebuild_now();
+        let r = m.recovery.clone().expect("held");
+        assert!(r.of_owner(Some(&keys(OWNER).1)), "precondition: the hold grew by the owner's phone: {:?}", r.dropped);
+        assert_eq!(m.join_public_text(), Some(key_text(6)), "precondition: K6, set while the owner's phone counted, is in force");
+        assert!(m.join_key_waits(), "K6 (held by the owner's lost phone) admits during the owner's recovery");
+    }
+
+    /// A base step-back drops the lost phone's own reset, so the laptop's earlier key (which
+    /// the phone also held) is in force again: it must wait.
+    #[test]
+    fn a_step_back_that_restores_an_older_key_keeps_it_waiting() {
+        let w = world();
+        let mut laptop = member_of(&w, OWNER, LAPTOP, true);
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        let mut phone = w.owner.clone();
+        phone.ingest_remote(std::slice::from_ref(&k5));
+        let k9 = phone.author_checked(join_key(9)).unwrap();
+        let mut m = member_of(&w, MEMBER, MEMBER_PHONE, true);
+        m.ingest_remote(&[k5, k9]);
+        assert_eq!(m.join_public_text(), Some(key_text(9)), "precondition: the phone's reset is in force");
+        hears_of_recovery(&mut m);
+        assert!(m.in_recovery() && m.recovery.as_ref().is_some_and(|r| r.of_owner(Some(&keys(OWNER).1))), "precondition: the owner's hold");
+        assert!(m.is_member(&keys(MEMBER).1), "precondition: the floor keeps us a member (we answer asks)");
+        assert_eq!(m.join_public_text(), Some(key_text(5)), "precondition: the step back put the laptop's K5 in force again");
+        assert!(!m.join_key_dropped(&m.authority), "precondition: K5 is no dropped key");
+        assert!(m.join_key_waits(), "K5, which the lost phone held and retired, admits during the hold");
+    }
+
+    /// A newcomer a lagging member lets in on the pre-loss key during the hold is one the
+    /// settling drops (HOL-SEC-235), yet it takes the key the laptop sets during the hold.
+    #[test]
+    fn a_stale_admission_during_the_hold_takes_no_fresh_key() {
+        let w = world();
+        let mut laptop = member_of(&w, OWNER, LAPTOP, true);
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        let mut m = member_of(&w, MEMBER, MEMBER_PHONE, true);
+        m.ingest_remote(std::slice::from_ref(&k5));
+        hears_of_recovery(&mut m);
+        assert!(m.in_recovery() && m.join_key_waits(), "precondition: the owner's hold under K5");
+        let mut lagging = member_of(&w, MOD, MOD_PHONE, true);
+        lagging.ingest_remote(std::slice::from_ref(&k5));
+        let trig = m.recovery.as_ref().unwrap().trigger_ms;
+        while crate::crdt::hlc::wall_clock_ms() <= trig {
+            std::thread::yield_now();
+        }
+        let ask = super::super::operations::JoinAsk::sign_for_invite(&w.owner.server_id, 1, &key_text(5), &keys(NEWCOMER).0).unwrap();
+        let add = lagging.author_checked(P::MemberAdded { peer_id: keys(NEWCOMER).1, display_name: "n".into(), follow: None, ask: Some(ask) }).expect("the lagging member admits on K5");
+        m.ingest_remote(std::slice::from_ref(&add));
+        assert!(m.is_member(&keys(NEWCOMER).1), "precondition: the fold seats the stale newcomer");
+        let k6 = laptop.author_checked(join_key(6)).unwrap();
+        m.ingest_remote(std::slice::from_ref(&k6));
+        assert!(!m.may_hand(&k6, &keys(NEWCOMER).1), "a newcomer let in on the pre-loss key during the hold takes the key set during it");
+    }
+
+    /// HOL-SEC-235, the owner's notice (`api::crdt::invite_links_paused`): shown on the
+    /// owner's own replica exactly while the key in force waits, never to anyone else,
+    /// and gone once the owner resets the link.
+    #[test]
+    fn the_paused_invite_notice_shows_only_the_owner_a_key_that_waits() {
+        use crate::api::crdt::invite_paused_for as paused;
+        let (owner, member) = (keys(OWNER).1, keys(MEMBER).1);
+        let (_, mut log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        assert!(!paused(&laptop, &owner), "a fresh key: no notice");
+        with_owner_cut(&mut laptop, Some(k5.hlc.physical_ms as i64));
+        assert!(laptop.join_key_waits() && paused(&laptop, &owner), "the owner sees the key that waits");
+        assert!(!paused(&laptop, &member), "nobody but the owner sees it");
+        pass(k5.hlc.physical_ms);
+        let _ = laptop.author_checked(join_key(6)).unwrap();
+        assert!(!paused(&laptop, &owner), "the reset key stands: the notice goes");
+        log.push(k5);
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        assert!(m.join_key_waits() && !paused(&m, &member), "a member whose replica pauses the key sees nothing");
+    }
+
+    /// HOL-SEC-235 (review, finding 3): the notice also names the gate's other clause, a
+    /// key set by a device the owner's roster no longer counts (`link_refusal`), and one
+    /// reset clears it.
+    #[test]
+    fn the_paused_invite_notice_names_a_key_a_cut_off_device_set() {
+        use crate::api::crdt::invite_paused_for as paused;
+        let owner = keys(OWNER).1;
+        let (mut phone, mut log) = baseless_world();
+        log.push(phone.author_checked(join_key(9)).unwrap());
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        assert!(!paused(&laptop, &owner), "control: the phone still counts");
+        laptop.authority = view_removed();
+        assert!(laptop.join_key_dropped(&laptop.authority) && !laptop.join_key_waits(), "precondition: dropped, not waiting");
+        assert!(paused(&laptop, &owner), "a key the removed phone set lets nobody in: the owner is told");
+        assert_eq!(laptop.invite_reset_due_ms(super::super::hlc::wall_clock_ms()), None, "nothing to wait for");
+        let _ = laptop.author_checked(join_key(10)).unwrap();
+        assert!(!paused(&laptop, &owner), "the reset key stands");
+    }
+
+    /// HOL-SEC-235 (review, finding 2): a recovery dated ahead of our clock would make a
+    /// key set now wait forever, so a reset is due only once our clock passes the cut, and
+    /// the key set then admits.
+    #[test]
+    fn an_invite_reset_waits_for_our_clock_to_pass_a_cut_dated_ahead() {
+        use crate::api::crdt::invite_paused_for as paused;
+        let owner = keys(OWNER).1;
+        let (_, log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        let wall = super::super::hlc::wall_clock_ms();
+        assert_eq!(laptop.invite_reset_due_ms(wall), None, "control: no cut ahead, a reset is due now");
+        let ahead = wall + 9 * 60 * 1000;
+        with_owner_cut(&mut laptop, Some(ahead as i64));
+        assert!(paused(&laptop, &owner) && k5.hlc.physical_ms <= ahead, "precondition: the key waits");
+        assert_eq!(laptop.invite_reset_due_ms(wall), Some(ahead + 1), "held until our clock passes the cut");
+        assert_eq!(laptop.invite_reset_due_ms(ahead), Some(ahead + 1), "at the cut itself a key still waits");
+        let mut now = laptop.clone();
+        let _ = now.author_checked(join_key(6)).unwrap();
+        assert!(now.join_key_waits(), "control: a key set before the cut passes would wait");
+        let mut uncut = laptop.clone();
+        uncut.cut = false;
+        assert_eq!(uncut.invite_reset_due_ms(wall), None, "no cut in force: nothing waits");
+        let mut later = laptop.clone();
+        later.set_hlc(super::super::hlc::Hlc::for_device_at(owner.clone(), &keys(LAPTOP).1, ahead + 1));
+        assert_eq!(later.invite_reset_due_ms(wall), None, "a clock that minted past the cut is due now");
+        assert_eq!(laptop.invite_reset_due_ms(ahead + 1), None, "a wall past the cut is due now");
+        let k7 = later.author_checked(join_key(7)).unwrap();
+        assert!(k7.hlc.physical_ms > ahead && !later.join_key_waits() && !paused(&later, &owner), "the key set once the clock passed admits");
+    }
+
+    /// HOL-SEC-235, everyone else's notice (`api::crdt::invite_link` on a server we do not
+    /// own, tmp7 item 11): a member's replica reads the pause its own join gate holds a key
+    /// from before the owner's recovery to, never the owner's notice, and the pause goes
+    /// once the owner's reset reaches it.
+    #[test]
+    fn a_member_replica_reads_the_paused_invite_links_until_the_owner_resets() {
+        use crate::api::crdt::invite_paused_for as owner_paused;
+        let (owner, member) = (keys(OWNER).1, keys(MEMBER).1);
+        let (_, mut log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        log.push(k5.clone());
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        assert!(!member_paused(&m, &member), "control: no recovery, no notice");
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        assert!(m.join_key_waits() && !m.join_key_dropped(&m.authority), "precondition: the key from before the owner's recovery waits");
+        assert!(member_paused(&m, &member), "the member is told the links are paused");
+        assert!(!owner_paused(&m, &member), "the owner's notice, with its reset, stays the owner's");
+        let mut cut = laptop.clone();
+        with_owner_cut(&mut cut, Some(k5.hlc.physical_ms as i64));
+        assert!(owner_paused(&cut, &owner) && !member_paused(&cut, &owner), "the owner's own replica shows only the owner's notice");
+        pass(m.recovery.as_ref().and_then(|r| r.owner_at).expect("the owner's cut, as this member learned it"));
+        m.ingest_remote(std::slice::from_ref(&laptop.author_checked(join_key(6)).unwrap()));
+        assert!(!m.join_key_waits() && !member_paused(&m, &member), "the owner's reset key stands: the notice goes");
+    }
+
+    /// HOL-SEC-235, everyone else's notice: the gate's other clause, a key set by an owner
+    /// device the roster no longer counts (`link_refusal`), pauses the links for members too.
+    #[test]
+    fn a_member_replica_reads_a_key_a_cut_off_owner_device_set_as_paused() {
+        let member = keys(MEMBER).1;
+        let (mut phone, mut log) = baseless_world();
+        log.push(phone.author_checked(join_key(9)).unwrap());
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        assert!(!member_paused(&m, &member), "control: the phone still counts");
+        m.authority = view_removed();
+        assert!(m.join_key_dropped(&m.authority) && !m.join_key_waits(), "precondition: dropped, not waiting");
+        assert!(member_paused(&m, &member), "a key the removed phone set lets nobody in: the member is told");
+    }
+
+    /// Everyone else's notice as `api::crdt::invite_link` answers it.
+    fn member_paused(s: &ServerState, me: &str) -> bool {
+        let read = crate::api::crdt::invite_link_read(s, me);
+        !read.ours && read.paused
+    }
+
+    /// HOL-SEC-235 (t7 review, F3 and F2): with no key in force `link_refusal` refuses every
+    /// ask, so the read says paused for the owner and members alike and hands no key; once a
+    /// key stands the read hands exactly that key, from the same state that judged it.
+    #[test]
+    fn no_key_in_force_reads_as_paused_and_a_key_that_admits_is_handed_with_it() {
+        use crate::api::crdt::{invite_link_read as read, InviteLinkFfi};
+        let (owner, member) = (keys(OWNER).1, keys(MEMBER).1);
+        let (_, mut log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        assert!(laptop.join_public_text().is_none(), "precondition: no key in force");
+        let keyless = InviteLinkFfi { ours: true, paused: true, key: None };
+        assert_eq!(read(&laptop, &owner), keyless, "the owner is told, and handed no key");
+        let m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        assert_eq!(read(&m, &member), InviteLinkFfi { ours: false, ..keyless.clone() }, "a member is told, and handed no key");
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        let key = laptop.join_public_text();
+        assert!(key.is_some(), "precondition: the key stands");
+        assert_eq!(read(&laptop, &owner), InviteLinkFfi { ours: true, paused: false, key: key.clone() }, "the key in force, with the read that judged it");
+        log.push(k5);
+        let m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        assert_eq!(read(&m, &member), InviteLinkFfi { ours: false, paused: false, key });
+        let set_at = laptop.join_secret.as_ref().unwrap().hlc().physical_ms as i64;
+        with_owner_cut(&mut laptop, Some(set_at));
+        assert_eq!(read(&laptop, &owner), keyless, "a key that waits is never handed out");
     }
 }

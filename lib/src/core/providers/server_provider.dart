@@ -297,6 +297,41 @@ final serverCapacityProvider = Provider.autoDispose
   }
 });
 
+/// A server's invite link as Rust judges it from its live state (HOL-SEC-235):
+/// whether it is ours, whether the links let nobody in (until the owner's
+/// reset), and the key in force from that same read, so no link is built from a
+/// key the read did not judge. `null` = not known yet; a read that cannot answer
+/// keeps the last answer, so "unknown" never reads as "lifted" or "usable".
+/// Refreshed on `ServerUpdated`.
+final inviteLinkProvider = AsyncNotifierProvider.autoDispose
+    .family<InviteLinkNotifier, crdt_api.InviteLinkFfi?, String>(
+        InviteLinkNotifier.new);
+
+class InviteLinkNotifier
+    extends AutoDisposeFamilyAsyncNotifier<crdt_api.InviteLinkFfi?, String> {
+  @override
+  Future<crdt_api.InviteLinkFfi?> build(String serverId) async {
+    final known = state.valueOrNull;
+    try {
+      return await crdt_api.inviteLink(serverId: serverId) ?? known;
+    } catch (_) {
+      return known;
+    }
+  }
+}
+
+/// The owner's notice with its reset: our own links are paused.
+bool ownLinksPaused(crdt_api.InviteLinkFfi? read) =>
+    read != null && read.ours && read.paused;
+
+/// Anyone else's notice: the links are paused and only the owner can reset them.
+bool othersLinksPaused(crdt_api.InviteLinkFfi? read) =>
+    read != null && !read.ours && read.paused;
+
+/// The key a shown link carries, only once a read judged the links usable.
+String? usableInviteKey(crdt_api.InviteLinkFfi? read) =>
+    read == null || read.paused ? null : read.key;
+
 /// Whether [capacity] says the server takes nobody new.
 bool serverIsFull(crdt_api.ServerCapacityFfi? capacity) =>
     capacity != null && capacity.members >= capacity.limit;

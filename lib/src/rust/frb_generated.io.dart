@@ -133,6 +133,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
+  InviteLinkFfi dco_decode_box_autoadd_invite_link_ffi(dynamic raw);
+
+  @protected
   LinkPreviewRef dco_decode_box_autoadd_link_preview_ref(dynamic raw);
 
   @protected
@@ -265,6 +268,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   IdentityInfo dco_decode_identity_info(dynamic raw);
+
+  @protected
+  InviteLinkFfi dco_decode_invite_link_ffi(dynamic raw);
+
+  @protected
+  InviteResetFfi dco_decode_invite_reset_ffi(dynamic raw);
 
   @protected
   KeptRedeemCode dco_decode_kept_redeem_code(dynamic raw);
@@ -542,6 +551,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
+
+  @protected
+  InviteLinkFfi? dco_decode_opt_box_autoadd_invite_link_ffi(dynamic raw);
 
   @protected
   LinkPreviewRef? dco_decode_opt_box_autoadd_link_preview_ref(dynamic raw);
@@ -974,6 +986,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
+  InviteLinkFfi sse_decode_box_autoadd_invite_link_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   LinkPreviewRef sse_decode_box_autoadd_link_preview_ref(
     SseDeserializer deserializer,
   );
@@ -1134,6 +1151,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   IdentityInfo sse_decode_identity_info(SseDeserializer deserializer);
+
+  @protected
+  InviteLinkFfi sse_decode_invite_link_ffi(SseDeserializer deserializer);
+
+  @protected
+  InviteResetFfi sse_decode_invite_reset_ffi(SseDeserializer deserializer);
 
   @protected
   KeptRedeemCode sse_decode_kept_redeem_code(SseDeserializer deserializer);
@@ -1505,6 +1528,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
+  InviteLinkFfi? sse_decode_opt_box_autoadd_invite_link_ffi(
+    SseDeserializer deserializer,
+  );
 
   @protected
   LinkPreviewRef? sse_decode_opt_box_autoadd_link_preview_ref(
@@ -2039,6 +2067,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_invite_link_ffi(
+    InviteLinkFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_link_preview_ref(
     LinkPreviewRef self,
     SseSerializer serializer,
@@ -2256,6 +2290,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_identity_info(IdentityInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_invite_link_ffi(InviteLinkFfi self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_invite_reset_ffi(
+    InviteResetFfi self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_kept_redeem_code(
@@ -2740,6 +2783,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_i_64(
     PlatformInt64? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_invite_link_ffi(
+    InviteLinkFfi? self,
     SseSerializer serializer,
   );
 

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::crdt::operations::CrdtOp;
 use crate::crdt::server_state::ServerState;
 
 use super::types::HavenMessage;
@@ -100,13 +101,19 @@ impl UnsentOps {
         self.stored.marks.contains_key(server)
     }
 
-    /// Our identity's ops on `state` from its mark on, in fold order.
-    pub(crate) fn ours(&self, state: &ServerState, us: &str) -> Vec<HavenMessage> {
+    /// [`Self::ours`] for one member `device`: nothing `ServerState::may_hand` withholds
+    /// from it (HOL-SEC-234).
+    pub(crate) fn ours_to(&self, state: &ServerState, us: &str, device: &str) -> Vec<HavenMessage> {
+        self.ours(state, us, &|op| state.may_hand(op, device))
+    }
+
+    /// Our identity's ops on `state` from its mark on that `keep` keeps, in fold order.
+    pub(crate) fn ours(&self, state: &ServerState, us: &str, keep: &dyn Fn(&CrdtOp) -> bool) -> Vec<HavenMessage> {
         let Some(&mark) = self.stored.marks.get(&state.server_id) else { return Vec::new() };
         state
             .op_log
             .iter()
-            .filter(|op| op.hlc.physical_ms >= mark && super::resolver::same_identity(&op.author, us))
+            .filter(|op| op.hlc.physical_ms >= mark && super::resolver::same_identity(&op.author, us) && keep(op))
             .filter_map(|op| serde_json::to_string(op).ok())
             .map(|op_json| HavenMessage::CrdtOpBroadcast { server_id: state.server_id.clone(), op_json })
             .collect()
@@ -181,8 +188,8 @@ mod tests {
         unsent.refused(&s);
         assert_eq!(unsent.stored.marks[&sid], first, "a refusal seen again keeps the first mark");
 
-        assert!(unsent.ours(&s, "someone_else").is_empty(), "another identity's ops are not ours to hand out");
-        let carried: Vec<String> = unsent.ours(&s, &us).iter().map(op_json).collect();
+        assert!(unsent.ours(&s, "someone_else", &|_| true).is_empty(), "another identity's ops are not ours to hand out");
+        let carried: Vec<String> = unsent.ours(&s, &us, &|_| true).iter().map(op_json).collect();
         let made: Vec<String> = s.op_log[s.op_log.len() - 100..].iter().map(|op| serde_json::to_string(op).unwrap()).collect();
         assert!(carried.ends_with(&made), "every op made while refused, in fold order, uncapped");
 
@@ -205,6 +212,25 @@ mod tests {
         assert!(unsent.stored.marks[&s.server_id] >= ahead - MARGIN_MS);
         s.author_checked(CrdtPayload::ServerSettingChanged { key: "later".into(), value: "v".into() });
         let us = s.current_owner().unwrap();
-        assert!(!unsent.ours(&s, &us).is_empty(), "an op minted after the mark is above it");
+        assert!(!unsent.ours(&s, &us, &|_| true).is_empty(), "an op minted after the mark is above it");
+    }
+
+    // a16-sec234c
+    /// HOL-SEC-234: an op re-sent after a refusal ends carries a join key, a door or a
+    /// checkpoint only to a member device the new view admitted while a recovery holds;
+    /// every other op still reaches each member.
+    #[test]
+    fn a_re_sent_secret_reaches_only_a_member_the_view_admitted_during_a_hold() {
+        use crate::crdt::hold::tests::{hold_with_a_reset, MOD, NEWCOMER, OWNER};
+        let (m, _, key, rename) = hold_with_a_reset();
+        let mut unsent = UnsentOps::default();
+        unsent.stored.marks.insert(m.server_id.clone(), 0);
+        let sent = |device: &str| -> Vec<(String, crate::crdt::hlc::HlcTimestamp)> {
+            unsent.ours_to(&m, &keys(OWNER).1, device).iter().map(|msg| serde_json::from_str::<CrdtOp>(&op_json(msg)).unwrap()).map(|o| (o.author, o.hlc)).collect()
+        };
+        let (k, r) = ((key.author.clone(), key.hlc.clone()), (rename.author.clone(), rename.hlc.clone()));
+        let to_mod = sent(&keys(MOD).1);
+        assert!(to_mod.contains(&r) && !to_mod.contains(&k), "the re-sent key reached a member only the hold counts");
+        assert!(sent(&keys(NEWCOMER).1).contains(&k), "control: the newcomer the laptop admitted");
     }
 }

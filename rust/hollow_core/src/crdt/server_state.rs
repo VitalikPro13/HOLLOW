@@ -2902,6 +2902,12 @@ fn epoch_ms_now() -> u64 {
         .as_millis() as u64
 }
 
+/// The public half of a `JoinKeySet` secret, in the one text form an ask names.
+pub(crate) fn join_key_text(secret: &super::operations::JoinSecret) -> Option<String> {
+    let secret = join_secret_shape(&secret.0)?;
+    Some(crate::node::sealed_box::key_to_text(&crate::node::sealed_box::public_of(&secret)))
+}
+
 /// A join secret's bytes, when it has the one shape `JoinKeySet` may carry.
 fn join_secret_shape(secret: &str) -> Option<zeroize::Zeroizing<[u8; 32]>> {
     if secret.len() != 64 {

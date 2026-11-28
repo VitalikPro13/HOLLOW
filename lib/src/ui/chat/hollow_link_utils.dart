@@ -17,14 +17,15 @@ String webServerInviteLink(String serverId,
 
 /// The invite link to a server we hold, with its join key, pinning its owner
 /// when its id cannot. It names the relay the server's owner says it lives on,
-/// [relay] (ours) only when the owner has not said (#151).
-String serverInviteLinkFor(String serverId, {required String relay}) {
+/// [relay] (ours) only when the owner has not said (#151). [key], when given,
+/// is the key a live read judged usable (`inviteLink`); else the stored key.
+String serverInviteLinkFor(String serverId,
+    {required String relay, String? key}) {
   String? owner;
-  String? key;
   String? home;
   try {
     owner = crdt_api.serverInviteOwner(serverId: serverId);
-    key = crdt_api.serverInviteKey(serverId: serverId);
+    key ??= crdt_api.serverInviteKey(serverId: serverId);
     home = crdt_api.serverHomeRelay(serverId: serverId);
   } catch (_) {
     // No Rust library (a widget test): the link goes out without them.
