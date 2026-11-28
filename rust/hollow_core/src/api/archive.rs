@@ -636,6 +636,8 @@ fn bundle_manifest_refused(
     let channel = manifest.channel_id.as_str();
     if !crate::vault::content_store::is_content_id(&manifest.content_id) {
         Some("malformed manifest")
+    } else if let Some(why) = manifest.shape_refused() {
+        Some(why)
     } else if !state.is_member(&crate::node::resolver::resolve(&manifest.creator_peer_id)) {
         Some("its creator is not a member of the server")
     } else if !state.channels.contains_key(channel) || !crate::node::crypto_handler::channel_readable_by(state, us, channel) {
@@ -1163,9 +1165,12 @@ mod tests {
         let (unseen, s5) = item(6, US, "srv-general");
         let (squat, s6) = item(7, US, "srv-general");
         card_by(&squat, &crate::crdt::testkeys::keys(STRANGER).1);
+        let (mut huge, s7) = item(8, US, "srv-general");
+        huge.original_size = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+        card(&huge);
         let got = import(
             &work,
-            &bundle_of("srv", &[(&good, &good_shard), (&stranger, &s1), (&restricted, &s2), (&nowhere, &s3), (&malformed, &s4), (&unseen, &s5), (&squat, &s6)]),
+            &bundle_of("srv", &[(&good, &good_shard), (&stranger, &s1), (&restricted, &s2), (&nowhere, &s3), (&malformed, &s4), (&unseen, &s5), (&squat, &s6), (&huge, &s7)]),
         )
         .unwrap();
         let vault = vault_of(&work);
@@ -1175,6 +1180,7 @@ mod tests {
             (&nowhere, "a channel the server lacks"),
             (&unseen, "we hold no file card for its message"),
             (&squat, "its message's card is another member's"),
+            (&huge, "it names a file over the send limit"),
         ] {
             assert!(vault.load_manifest(&m.content_id).unwrap().is_none(), "a manifest was stored though {why}");
         }

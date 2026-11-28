@@ -887,7 +887,7 @@ signed by the target, into `ingest_remote`: any order plus one catch-up round fo
 same state, which saves and loads), `crdt_digest`, `roster` and `kill_order` (cases shaped
 like `roster_vectors.json`/`kill_vectors.json`), `join_lock`, `file_names` (`safe_file_name`
 keeps only inert names, `parse_id`, file commitments), `message_sig` (two different messages
-never sign the same bytes), `share_wire`, `link_preview` (cards and our own fetch's page and
+never sign the same bytes), `link_preview` (cards and our own fetch's page and
 FxEmbed readers), `hollowpack`, `snapshot_zip`, `archive_zip`, `push_wake` (the sidecar
 fixture's keys), `profile_card` (a sealed card's plaintext), `mls_message` (KeyPackages,
 frames, commits, Welcomes into a one-member group), `peer_images` (thumbs, card thumbs,

@@ -3,8 +3,7 @@
 //!
 //! Containers are edited, never decoded. A video keeps every byte position: a
 //! metadata box or element becomes padding of the same length, so chunk
-//! offsets, the size committed in the file id and a share's manifest all stay
-//! valid. A still image loses its metadata segments and keeps only its
+//! offsets and the size committed in the file id stay valid. A still image loses its metadata segments and keeps only its
 //! orientation, which changes how it displays. Media that does not parse is
 //! refused, never sent with whatever it carries; any other file keeps its bytes.
 
@@ -1746,8 +1745,8 @@ mod tests {
         assert!(holds(&out, b"HEVC-PICTURE"), "only the Exif item is zeroed");
     }
 
-    /// Each read of a file the user is sending goes through the strip: the two
-    /// FFI reads (vault upload, large-file share) have no harness of their own.
+    /// Each read of a file the user is sending goes through the strip: the vault
+    /// upload's FFI read has no harness of its own.
     #[test]
     fn every_send_read_goes_through_the_strip() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1758,8 +1757,6 @@ mod tests {
             s[start..start + end].to_string()
         };
         assert!(body("api/crdt.rs", "pub fn vault_upload_file(").contains("media_strip::read_for_send("), "the vault keeps the original photo");
-        assert!(body("api/share.rs", "pub fn share_create_for_send(").contains("cleaned_send_source("), "a large send shares the user's own file");
-        assert!(body("node/share_handler.rs", "pub(crate) fn cleaned_send_source(").contains("media_strip::read_for_send("));
         assert!(body("node/file_handler.rs", "pub(crate) async fn handle_send_file(").contains("media_strip::read_for_send("));
     }
 

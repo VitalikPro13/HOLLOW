@@ -20,7 +20,6 @@ import 'api/push.dart';
 import 'api/recovery.dart';
 import 'api/roster.dart';
 import 'api/screen_audio.dart';
-import 'api/share.dart';
 import 'api/shop.dart';
 import 'api/showcase.dart';
 import 'api/simple.dart';
@@ -459,9 +458,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<SettingEntry> dco_decode_list_setting_entry(dynamic raw);
 
   @protected
-  List<ShareEntry> dco_decode_list_share_entry(dynamic raw);
-
-  @protected
   List<ShopFile> dco_decode_list_shop_file(dynamic raw);
 
   @protected
@@ -752,12 +748,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ShardImportResultFfi dco_decode_shard_import_result_ffi(dynamic raw);
-
-  @protected
-  ShareEntry dco_decode_share_entry(dynamic raw);
-
-  @protected
-  ShareLinkInfo dco_decode_share_link_info(dynamic raw);
 
   @protected
   ShopArtist dco_decode_shop_artist(dynamic raw);
@@ -1395,9 +1385,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  List<ShareEntry> sse_decode_list_share_entry(SseDeserializer deserializer);
-
-  @protected
   List<ShopFile> sse_decode_list_shop_file(SseDeserializer deserializer);
 
   @protected
@@ -1754,12 +1741,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ShardImportResultFfi sse_decode_shard_import_result_ffi(
     SseDeserializer deserializer,
   );
-
-  @protected
-  ShareEntry sse_decode_share_entry(SseDeserializer deserializer);
-
-  @protected
-  ShareLinkInfo sse_decode_share_link_info(SseDeserializer deserializer);
 
   @protected
   ShopArtist sse_decode_shop_artist(SseDeserializer deserializer);
@@ -2595,12 +2576,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_list_share_entry(
-    List<ShareEntry> self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_list_shop_file(List<ShopFile> self, SseSerializer serializer);
 
   @protected
@@ -3076,12 +3051,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     ShardImportResultFfi self,
     SseSerializer serializer,
   );
-
-  @protected
-  void sse_encode_share_entry(ShareEntry self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_share_link_info(ShareLinkInfo self, SseSerializer serializer);
 
   @protected
   void sse_encode_shop_artist(ShopArtist self, SseSerializer serializer);

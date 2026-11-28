@@ -238,19 +238,6 @@ final iceServers = turnUris.map((uri) => {
 {'video': {'optional': [{'sourceId': deviceId}], 'width': 640, 'height': 480}}
 ```
 
-### Share WebRTC reconnection: receiver-initiates, sender-catches
-
-**Rule:** For Share (file sharing) WebRTC connections, the downloader (receiver) drives reconnection. The seeder (sender) only accepts incoming offers passively.
-
-**Why:** Without a single reconnection driver, both peers could attempt reconnection simultaneously, causing glare (duplicate offers). The `connectToPeer` call has a 10-second stale-offer timeout specifically to prevent dead connections from blocking all future attempts. If the seeder drove reconnection, it would need to track download state it does not own.
-
-**Where:**
-- Receiver side: Share tick's `ShareNeedWebRtc` signal in `share_handler.rs`
-- Sender side: `swarm.rs` accepts incoming SDP offers from Share peers
-- `lib/src/core/services/webrtc_service.dart:connectToPeer()` -- 10s timeout
-
-**Correct approach:** Receiver requests reconnection via `ShareNeedWebRtc`. Sender passively accepts offers. `forget_peer` in Share state keeps `peer_have` intact (which peers have which chunks) but clears `inflight` (active transfers). This lets reconnection resume from where it left off without re-discovering chunk availability.
-
 ### Forked flutter_webrtc: WASAPI audio track must NOT attach to returned stream
 
 **Rule:** When using `getDisplayMedia({audio: true})` on the forked flutter_webrtc (Windows), the WASAPI loopback audio track must NOT be attached to the returned MediaStream at the native C++ level. Dart adds it via `pc.addTrack(audioTrack, stream)` on the screen-share PC.
@@ -320,44 +307,13 @@ socket and tells nobody, mirroring the field.
 
 **Why:** The minimal build (`--disable-everything --enable-small`) rejected `-pred mixed` outright and has no `webp` muxer (output format can't be guessed from a `.webp` extension — needs explicit `-f image2 -update 1`). This silently killed every video thumbnail/dimension/poster extraction for months; the failure log truncated stderr from the head, showing only the version banner. Error logs for subprocess ffmpeg must log the stderr TAIL. See memory `project_ffmpeg_minimal_build`. Its only video filter is `scale` (no `thumbnail`, `blackframe`, `signalstats`, `select`, `fps`), so a choice that needs pixel statistics samples tiny WebP frames with output `-r` and measures them in Dart (the video poster, wiki `services_media_storage`). A system ffmpeg is no stand-in either way: Homebrew's 9.x has no `libwebp` encoder at all.
 
-### Explicit file requests carry a receipt that bypasses the size cap
+### Explicit file requests carry a receipt that bypasses the server's size cap
 
-**Rule:** Every explicit pull (`NodeCommand::RequestFile` / `RequestPublicFile`) records `requested_file_receipts[fid]`; the answering FileHeader bypasses the per-context size cap AND the auto-download gate. Never remove this — the >34 MB share-backed fallback re-serve arrives WITHOUT a share_ref and would be rejected by the requester's own 34 MB cap (the pre-#41 "manual download of big files is broken" bug). The persisted `files.share_ref_json` column is the other half of that fix.
+**Rule:** Every explicit pull (`NodeCommand::RequestFile` / `RequestPublicFile`) records `requested_file_receipts[fid]`; the answering FileHeader bypasses the auto-download gate and is judged against the larger of the server limit and the send limit, so a file a lowered limit would refuse still downloads. Since Hollow Share was removed (Nov 2026) nothing over the send limit downloads at all; `files.share_ref_json` is never read.
 
 ### Portable mode: the data folder is `hollow_data`, never `data`
 
 **Rule:** Portable detection (marker next to the exe) pins the data root to `<exe dir>/hollow_data`. The Flutter runner already ships a `data\` folder next to the exe — naming collision would corrupt the runner assets. Markers accepted: `portable.txt`, `portable.txt.txt` (Explorer hidden-extensions trap — a real user hit this), bare `portable`, an existing `hollow_data/` holding `identity.key` or `identity.device` (a database alone is not an identity: 0.12.1 to 0.14.1 shipped a stray `hollow_data/messages.db` and every updated copy went portable on it, #155), or `--portable`. The plain release zip and the installer must NEVER include the marker or any profile data (it would detach existing users from their APPDATA profile); only `-portable.zip` ships `portable.txt`. `build_release.ps1` refuses such a Release folder (`release_payload_guard.ps1`), `hollow.iss` excludes it, and the updater never installs a `hollow_data/` entry or a marker beside the exe (`never_installed`). See memory `project_portable_mode`.
-
-### Share-backed files (>34 MB) bypass size checks in THREE places
-
-**Rule:** `FileHeader.share_ref` must bypass size validation and `PendingFileStream` registration in exactly three code locations.
-
-**Why:** Files larger than 34 MB use a hidden Share for delivery instead of the normal WSS/WebRTC binary stream. The Share system handles chunking, encryption, and multi-peer distribution independently. If the size check is not bypassed, the sender cannot send the file. If `PendingFileStream` is registered, the system waits forever for binary stream data that will never arrive (Share delivers it through a completely different path).
-
-**Where (all three bypass points):**
-
-| # | File | What is bypassed |
-|---|------|-----------------|
-| 1 | `rust/hollow_core/src/node/file_handler.rs:handle_send_file()` ~line 83 | Sender-side size limit: `if share_ref.is_none() && file_data.len() > max_size` |
-| 2 | `rust/hollow_core/src/node/file_handler.rs:handle_envelope_file_header()` ~line 978 | Receiver-side MLS path: size check + PendingFileStream registration |
-| 3 | `swarm.rs` DM FileHeader handler ~line 3451 | Receiver-side Olm/DM path: size check + PendingFileStream registration |
-
-Additionally, `handle_send_file()` skips writing ciphertext to temp file and skips all binary streaming when `share_ref.is_some()`.
-
-**Correct approach:** Guard each of the three locations with `if share_ref.is_none()` before the size check and before registering `PendingFileStream`. When adding new file transfer features, verify they handle `share_ref.is_some()` as a special case (no binary stream, no chunk tracking, Share handles everything).
-
-### Auto-download of share-backed files requires two-step activation
-
-**Rule:** Auto-download of share-backed files follows `ShareOpenLink` -> `ShareManifestReady` -> `ShareStart`. It cannot be a single step.
-
-**Why:** The Share system needs to first join the swarm, discover peers, and download the manifest before it can begin the actual file download. The Dart event handler bridges `ShareProgress`/`ShareCompleted` events to `fileTransferProvider` via the `_shareToFileId` map so that file cards in the chat UI show download progress.
-
-**Where:**
-- `lib/src/core/providers/event_provider.dart:_dispatch()` -- `_pendingAutoDownloads` map and `_shareToFileId` map
-- `FileHeaderReceived` event handler triggers `ShareOpenLink` for share-backed files
-- Share events bridge to file transfer provider
-
-**Correct approach:** On `FileHeaderReceived` with `share_ref`: call `ShareOpenLink` with the root hash and key. When `ShareManifestReady` fires, call `ShareStart`. Bridge progress via `_shareToFileId[rootHash] = fileId`.
 
 ### Sender-side FileCompleted emit is required
 

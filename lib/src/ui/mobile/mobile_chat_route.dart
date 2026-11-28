@@ -81,7 +81,7 @@ import 'package:hollow/src/ui/chat/voice_recorder_bar.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/media/media_item.dart';
 import 'package:hollow/src/ui/media/media_viewer_scope.dart';
-import 'package:hollow/src/ui/components/large_file_share_dialog.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/ui/components/identity_destroyed_banner.dart';
 import 'package:hollow/src/ui/components/security_alert_banner.dart';
 import 'package:hollow/src/ui/components/status_dot.dart';
@@ -1068,7 +1068,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     required String errorToast,
   }) async {
     // The full pipeline rather than raw sendFile: transfer progress, video
-    // thumbnail pre-extraction and >34 MB share-backed routing.
+    // thumbnail pre-extraction and the size refusal.
     final members = widget.isDm
         ? null
         : ref.read(serverMembersProvider(widget.serverId!)).valueOrNull;
@@ -1147,8 +1147,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     if (result == null || result.files.isEmpty || !mounted) return;
 
     // STAGED rather than auto-sent, so a caption can be added and more files
-    // joined into an album. Over 34 MB they are offered as Hollow Shares, one
-    // question for the batch. The re-focus waits for the OS to return window
+    // joined into an album; a file over the send limit is left out with a
+    // notice. The re-focus waits for the OS to return window
     // focus from the file dialog, which a synchronous requestFocus would race.
     final accepted = await admitStagedAttachments(
       context,
@@ -1292,14 +1292,13 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     final file = File(result.filePath);
     if (!await file.exists()) return;
     final size = await file.length();
-    if (size > kLargeFileThresholdBytes) {
-      final ok = mounted &&
-          await confirmLargeFileShare(context,
-              fileName: _kVoiceMessageName, sizeBytes: size);
-      if (!ok) {
-        try { await file.delete(); } catch (_) {}
-        return;
+    if (fileTooLargeToSend(size)) {
+      try { await file.delete(); } catch (_) {}
+      if (mounted) {
+        HollowToast.show(context, kVoiceMessageTooLargeNotice,
+            type: HollowToastType.info);
       }
+      return;
     }
     // Optimistic insert first, so the FileCompleted reload repoints diskPath to
     // the files/ copy before the temp file below is deleted.
@@ -2802,23 +2801,6 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       }
       if (attachment.diskPath != null) {
         _saveFile(attachment);
-      } else if (attachment.shareRootHash != null &&
-          attachment.shareKeyHex != null) {
-        // Share-backed (>34 MB): rejoin the swarm through the persisted ref,
-        // because a direct FileRequest response carries no share_ref and our own
-        // size cap rejects it (issue #41).
-        ref.read(eventStreamProvider.notifier).startManualShareDownload(
-              fileId: attachment.fileId,
-              rootHash: attachment.shareRootHash!,
-              keyHex: attachment.shareKeyHex!,
-              serverId: widget.serverId ?? '',
-              sequential: false,
-            ).catchError((e) {
-          if (mounted) {
-            HollowToast.show(context, friendlyError(e, fallback: "Couldn't download the file. Try again."),
-                type: HollowToastType.error);
-          }
-        });
       } else {
         _requestFileFromPeer(attachment, senderId);
       }

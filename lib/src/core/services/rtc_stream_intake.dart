@@ -1,14 +1,14 @@
 import 'dart:async';
 import 'dart:collection';
 
+import 'package:hollow/src/core/file_send_limit.dart';
+
 /// The WS stream lane's limits in Rust (`file_transfer::DEFAULT_MAX_FILE_SIZE`,
-/// `file_handler::AES_GCM_TAG` and `SHARD_HEADER_SLACK`, `share_handler::CHUNK_SIZE`,
-/// `ws_stream_transfer`'s receive caps), pinned equal by
-/// `test/rtc_stream_intake_test.dart`.
-const int kRtcSendLimit = 34 * 1024 * 1024;
+/// `file_handler::AES_GCM_TAG` and `SHARD_HEADER_SLACK`, `ws_stream_transfer`'s
+/// receive caps), pinned equal by `test/rtc_stream_intake_test.dart`.
+const int kRtcSendLimit = kMaxFileSendBytes;
 const int kRtcGcmTag = 16;
 const int kRtcShardHeaderSlack = 4096;
-const int kRtcShareChunkSize = 262144;
 const int kMaxRtcStreamsPerSender = 16;
 const int kMaxRtcStreams = 128;
 const Duration kRtcStreamTakeoverIdle = Duration(seconds: 10);
@@ -17,21 +17,15 @@ const Duration kRtcStreamTakeoverIdle = Duration(seconds: 10);
 /// sender, so our own bursts never meet that cap.
 const int kMaxRtcSendsPerConn = 8;
 
-/// Whether a send of [kind] may ride a sibling device's channel when the target
-/// device has none open. A file or shard stream id names the one device it is for,
-/// so those ride that device's own channel or fail over to Rust's relay retry.
-bool rtcSendMayUseSibling(String kind) => kind == 'share_chunk';
-
 /// The most bytes a data channel stream of [kind] may declare.
 int rtcStreamCeiling(String kind) => switch (kind) {
       'shard' => kRtcSendLimit + kRtcGcmTag + kRtcShardHeaderSlack,
-      'share_chunk' => kRtcShareChunkSize + kRtcGcmTag,
       _ => kRtcSendLimit + kRtcGcmTag,
     };
 
 /// An incoming data channel stream as the receive gate sees it.
 abstract interface class RtcIncomingStream {
-  /// The connection that opened it, lane included: only it extends the stream.
+  /// The connection that opened it: only it extends the stream.
   String get sender;
   int get totalSize;
   int get bytesReceived;
@@ -50,6 +44,9 @@ class RtcStreamOpen {
 
 /// Judges a first frame from [sender] opening stream [id] among the [open] ones.
 ///
+/// [ceiling] lowers the bound for [kind] to what Rust expects of this very stream
+/// (a shard our pull asked for); it never raises it.
+///
 /// An id stays its opener's until it idles past [kRtcStreamTakeoverIdle]. A
 /// sender past its share pays with its own stalest stream; past the total, the
 /// sender holding the most pays, so a flood never evicts a light peer.
@@ -61,8 +58,11 @@ RtcStreamOpen rtcStreamOpen<T extends RtcIncomingStream>(
   required int totalSize,
   required int firstPayload,
   required DateTime now,
+  int? ceiling,
 }) {
-  final limit = rtcStreamCeiling(kind);
+  final kindLimit = rtcStreamCeiling(kind);
+  final limit =
+      ceiling != null && ceiling < kindLimit ? ceiling : kindLimit;
   if (totalSize > limit) {
     return RtcStreamOpen.refused(
         'it declares $totalSize bytes, $limit allowed');

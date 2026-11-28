@@ -299,13 +299,13 @@ The `onDownload` callback in `MessageHoverWrapper` handles three scenarios:
 
 ## File Dropping and Clipboard Paste
 
-**ChatDropZone**: Wraps the entire pane. `onFilesDropped: _stageFiles` receives every dropped file. `_stageFiles` runs `admitStagedAttachments(context, current: _staged, incoming:, mediaOnly: _channelMediaOnly)` (media-only channel filter with a toast, 10-item cap, ONE `confirmLargeFilesShare` for the batch) then `appendStaged`. The picker (`_pickAndStageFile`) uses `allowMultiple: true`, restricted to media extensions in a media-only channel.
+**ChatDropZone**: Wraps the entire pane. `onFilesDropped: _stageFiles` receives every dropped file. `_stageFiles` runs `admitStagedAttachments(context, current: _staged, incoming:, mediaOnly: _channelMediaOnly)` (media-only channel filter with a toast, the 34 MB send limit with one notice for what it leaves out, 10-item cap) then `appendStaged`. The picker (`_pickAndStageFile`) uses `allowMultiple: true`, restricted to media extensions in a media-only channel.
 
 **Clipboard image paste**: `_stageClipboardImage(path, name)` called from `handleChatInputKey()` when Ctrl+V contains an image. Stages it via `_stageFiles` and focuses input.
 
 ## Voice Messages
 
-`_stageVoiceMessage(VoiceRecordingResult)`: Called by `VoiceRecorderBar.onFinished`. Validates the file exists; over the large-file threshold it asks `confirmLargeFileShare` (declined = delete the file). Then sends it at once via `_sendFiles([...])` as "Voice message.ogg".
+`_stageVoiceMessage(VoiceRecordingResult)`: Called by `VoiceRecorderBar.onFinished`. Validates the file exists; over the 34 MB send limit it deletes the file and shows `kVoiceMessageTooLargeNotice`. Then sends it at once via `_sendFiles([...])` as "Voice message.ogg".
 
 ## Providers Read by This Widget
 

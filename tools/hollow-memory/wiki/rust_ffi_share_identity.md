@@ -1,81 +1,10 @@
-# FFI Share, Identity, Twitch, Updater, and Archive API
+# FFI Identity, Twitch, Updater, and Archive API (Share removed)
 
 Covers the remaining `api/` FFI modules that bridge Dart to Rust for file sharing, identity/keypair management, Twitch OAuth, application updates, and cryptographic archive export/import. All functions are `#[frb]`-annotated for flutter_rust_bridge codegen.
 
-## Share API (`api/share.rs`)
+## Share API (REMOVED Nov 2026)
 
-Phase 7A file-sharing surface. Every function except `share_decode_link` and `evict_vault_cache` pushes a `NodeCommand` into the swarm event loop via `cmd_tx.send()` and returns immediately. Results stream back to Dart via `watch_network_events()` as `Share*` network events.
-
-### Command dispatch pattern
-
-All share commands follow an identical lock-send pattern:
-1. `get_node()` acquires the global `Mutex<Option<RunningNode>>`.
-2. Extracts the `cmd_tx` (tokio mpsc sender) from the running node state.
-3. `get_runtime().block_on(cmd_tx.send(NodeCommand::Share*))` to dispatch.
-4. Returns `Ok(())` immediately; the swarm event loop processes asynchronously.
-
-### `share_decode_link(link: String) -> Result<ShareLinkInfo, String>`
-
-Pure synchronous helper with no I/O. Delegates to `share_handler::decode_link()`. Returns `ShareLinkInfo { root_hash: String, room_id: String }`. The link format is `hollow://share/{base64url}` where the payload is `[version:1][root_hash:32][key:32]` (65 bytes, URL_SAFE_NO_PAD base64). The `room_id` is `"share:{root_hash_hex}"` used as the relay room identifier.
-
-### `share_create_from_file(source_path: String) -> Result<(), String>`
-
-Sends `NodeCommand::ShareCreate { source_path }`. The swarm event loop builds a manifest from the local file, encrypts every chunk with a fresh random AES-256-GCM key (256 KiB chunks matching `ws_stream_transfer` framing), persists the share row in SQLCipher, writes the encrypted stream to `~/.hollow/shares/{root_hash}.{ext}`, joins the swarm relay room, and starts seeding. Emits `NetworkEvent::ShareCreated { root_hash, link, file_name, total_size }` on success or `ShareFailed` on error.
-
-### `share_open_link(link: String) -> Result<(), String>`
-
-Sends `NodeCommand::ShareOpenLink { link, server_id: None, context_type: None }`. Decodes the share link, persists a placeholder row, joins the swarm relay room, and queues a manifest request. Emits `NetworkEvent::ShareManifestReady` when the manifest arrives from a seeder. This is the first step for a receiver -- download does not begin until `share_start_download` is called.
-
-### `share_start_download(root_hash, save_dir, link, sequential: bool) -> Result<(), String>`
-
-Sends `NodeCommand::ShareStart { root_hash, save_dir, link, sequential }`. Called after `ShareManifestReady`. When `sequential` is true, chunks are fetched in order (0, 1, 2, ...) for progressive video streaming instead of rarest-first order. Emits `ShareProgress` events during download and `ShareCompleted` when finished.
-
-### `share_cancel(root_hash: String) -> Result<(), String>`
-
-Sends `NodeCommand::ShareCancel { root_hash }`. Stops an in-flight download but keeps the partial file and bitmap on disk so that a subsequent `share_start_download` resumes from where it left off.
-
-### `share_set_seeding(root_hash: String, seeding: bool) -> Result<(), String>`
-
-Sends `NodeCommand::ShareSetSeeding { root_hash, seeding }`. Toggles seeding for a completed share. When enabled, the node serves chunk requests to other peers in the swarm room.
-
-### `share_remove(root_hash: String, delete_file: bool) -> Result<(), String>`
-
-Sends `NodeCommand::ShareRemove { root_hash, delete_file }`. Drops the share entry from SQLCipher. If `delete_file` is true, also unlinks the on-disk file (including partial downloads).
-
-### `share_start_from_ref(root_hash, key_hex, save_dir, sequential, server_id, context_type) -> Result<(), String>`
-
-Used when a `FileHeader` carries a `ShareRef` (hidden share-backed large files >34 MB). Reconstructs a share link from raw `root_hash` (32 bytes hex) + `key_hex` (32 bytes hex) via `share_handler::encode_link()`, then sends `NodeCommand::ShareOpenLink` with the synthesized link and optional `server_id`/`context_type` for context tracking. Validates both hex strings are exactly 32 bytes. This is the receiver-side entry point for share-backed channel files.
-
-### `share_list() -> Result<(), String>`
-
-Sends `NodeCommand::ShareList`. The swarm enumerates all persisted shares from SQLCipher and emits `NetworkEvent::ShareList { entries: Vec<ShareEntryRef> }` back to Dart.
-
-### `evict_vault_cache(exempt_paths: Vec<String>) -> Result<u64, String>`
-
-Synchronous function (not a NodeCommand). Calls `vault::pipeline::evict_cache_if_needed()` with `VAULT_CACHE_CAP` (1 GB = 1,073,741,824 bytes). Evicts LRU files from `~/.hollow/vault_cache/` that exceed the cap, skipping any paths in `exempt_paths` (e.g., currently playing video). Returns bytes freed. Runs every 30 minutes from the Dart side.
-
-### `share_keep_and_seed(root_hash: String) -> Result<String, String>`
-
-"Keep & Seed" action for share-backed video/file cards. Copies the completed file from `vault_cache` to `~/.hollow/files/{filename}`, deletes the cache copy, updates the share's `disk_path` in SQLCipher via `update_share_disk_path()`, sets seeding to true via `set_share_seeding()`, and sends `NodeCommand::ShareSetSeeding` to the swarm. Returns the new file path string. Operates in two phases: first acquires the message store lock for DB + filesystem operations, releases it, then acquires the node lock to dispatch the seeding command.
-
-### Share link format (from `share_handler.rs`)
-
-- Scheme: `hollow://share/`
-- Payload: `[LINK_VERSION:u8=1][root_hash:32 bytes][key:32 bytes]` = 65 bytes total
-- Encoding: base64url no-pad
-- Room ID derived as: `"share:{hex(root_hash)}"`
-- Chunk size: 262,144 bytes (256 KiB), matching `ws_stream_transfer` framing
-- Encryption: AES-256-GCM per chunk, nonce derived as `[0;4] || chunk_index_be:8` (12 bytes)
-
-### NetworkEvent variants for Share
-
-- `ShareCreated { root_hash, link, file_name, total_size }` -- share created and seeding started
-- `ShareCreatedHidden { root_hash, key_hex, file_name, total_size }` -- hidden share (no link URL, used for channel file backing)
-- `ShareManifestReady` -- manifest received from seeder, ready to start download
-- `ShareProgress` -- chunk download progress
-- `ShareCompleted` -- download finished
-- `ShareFailed` -- error during any share operation
-- `ShareList { entries: Vec<ShareEntryRef> }` -- response to `share_list()`
+`api/share.rs` went with Hollow Share (tmp7 item 13). Its two non-Share helpers moved to `api/storage.rs`: `safe_save_name` (sync; the Save dialog's default name through `node::file_name::safe_file_name`) and `evict_vault_cache(exempt_paths)` (frees vault cache past its 1 GB cap). Wiki `security_write_gates` §81.
 
 ## Identity API (`api/identity.rs`)
 

@@ -1890,10 +1890,18 @@ pub fn vault_upload_file(
     file_path: String,
     message_id: String,
 ) -> Result<String, String> {
+    // Nothing carries a file past the send limit, so one is never read (HOL-SEC-270).
+    let limit = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE;
+    if let Some(len) = crate::node::file_handler::file_over_limit(std::path::Path::new(&file_path), limit) {
+        return Err(format!("File too large ({len} bytes, {}MB limit)", limit / 1024 / 1024));
+    }
     // The vault keeps the ORIGINAL photo, not the converted one, so it is
     // cleaned of its metadata here (C-FILES-03).
     let file_data = crate::node::media_strip::read_for_send(std::path::Path::new(&file_path))?;
     let original_size = file_data.len() as u64;
+    if original_size > limit {
+        return Err(format!("File too large ({}MB limit)", limit / 1024 / 1024));
+    }
 
     let path = std::path::Path::new(&file_path);
     let file_name = path
@@ -2027,5 +2035,26 @@ mod tests {
         }
         assert_ne!(join_server(sid.clone(), None, false, None, None), refused, "a server id gets past it");
         assert_ne!(request_public_channels(sid), refused);
+    }
+
+    /// HOL-SEC-270: the vault takes nothing over the send limit, judged before the file
+    /// is read (an unreadable file over it says "too large", never a read error).
+    #[test]
+    fn vault_upload_refuses_a_file_over_the_send_limit() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let limit = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE;
+        let big = tmp.path().join("big.bin");
+        std::fs::File::create(&big).unwrap().set_len(limit + 1).unwrap();
+        let upload = |p: &std::path::Path| vault_upload_file("srv".into(), "ch".into(), p.to_string_lossy().into_owned(), "mid".into());
+        let refused = upload(&big).expect_err("a file over the limit was taken");
+        assert!(refused.contains("too large"), "{refused}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let refused = upload(&big).expect_err("an unreadable file over the limit was taken");
+            std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(refused.contains("too large"), "the file was read before its size was judged: {refused}");
+        }
     }
 }

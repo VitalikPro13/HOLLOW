@@ -491,8 +491,8 @@ G1 friends + DM both ways; G2 b returns alone to a DM file, taps Download, the c
 offline sender, a returns and the bytes land with NO tap (the queued ask self-heals); G2b hover the
 row, `Stop waiting for this file` in the bar, the card is back to Download, ask again, re-queued;
 G3 a's own copy of file two is deleted from disk while a is closed, a returns, b's card reads
-`probe-a no longer has this file` (the chat-open sweep asks on its own under the default
-auto-download threshold, so the caption can appear BEFORE any tap: every download step waits for
+`probe-a no longer has this file` (the chat-open sweep asks on its own with auto-download
+on, the default, so the caption can appear BEFORE any tap: every download step waits for
 the control OR the caption); G4 the same round trip in #general with the channel wording; C the
 owner deletes the server. Files land on disk as `{file_id}.{ext}`, so copies are matched by
 size + SHA-256, never by name (the sender's `.stream_send_*.tmp` ciphertext has the right size and
@@ -605,7 +605,7 @@ for killed instances to exit (a still-locked `messages.db` broke the next reset 
 rename and delete reaching members, edit/react/reply/delete in a channel, pin, @mention marker,
 public channel), `regress_social` (fresh: profile audience while a request is pending, nickname
 claim + lookup, block/unblock), `regress_media` (fresh, `-StepTimeoutSeconds 300`: video,
-auto-download gate at Off, a 40 MB share-backed file, a `Voice message.ogg` attachment that
+auto-download gate at Off, a 40 MB file (share-backed until Nov 2026; since Hollow Share was removed it is refused with the "too big to send" notice, so the scenario needs updating), a `Voice message.ogg` attachment that
 goes out as a voice note), `regress_voice3` (three in a voice channel, one leaves, screen-share
 watch opt-in). Fixtures: `python scripts/make_regress_fixtures.py` (needs an ffmpeg with
 libx264 and libopus; `C:/ffmpeg/bin` has both). `regress_app_lock` is NOT in fleet_all and

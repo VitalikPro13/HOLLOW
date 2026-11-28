@@ -15,11 +15,9 @@ import 'package:hollow/src/core/providers/audio_playback_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/video_playback_provider.dart';
-import 'package:hollow/src/core/providers/share_tab_provider.dart';
 import 'package:hollow/src/core/services/video_thumbnail_service.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
-import 'package:hollow/src/rust/api/share.dart' as share_api;
 import 'package:hollow/src/theme/hollow_colors.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -318,15 +316,6 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
     return result;
   }
 
-  /// The share root hash for a file, matched on its disk path.
-  String? _findShareRootHash(String diskPath) {
-    final shares = ref.read(shareTabProvider);
-    for (final s in shares) {
-      if (s.diskPath == diskPath) return s.rootHash;
-    }
-    return null;
-  }
-
   /// The session for [videoPath], reusing the live one so that opening the
   /// fullscreen view never restarts playback from zero.
   Future<MediaPlaybackSession?> _ensureSession(String videoPath) async {
@@ -490,7 +479,7 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
     final progress = isDownloading ? transfer.progress : 0.0;
     final control = widget.status.control;
     // Why the bytes are missing, said over the poster instead of behind an
-    // inert button. A share with an empty swarm is one more peer to wait for.
+    // inert button.
     final blocked = !canPlay &&
         !isDownloading &&
         widget.status.caption != null &&
@@ -500,15 +489,7 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
     final showDownload = !canPlay &&
         !isDownloading &&
         widget.onDownload != null &&
-        (control == FileCardControl.download ||
-            control == FileCardControl.retry);
-    // "Keep & Seed" only applies to a cached channel download in vault_cache/.
-    final resolvedDiskPath = transfer?.diskPath ?? widget.attachment.diskPath;
-    final isInVaultCache = resolvedDiskPath != null &&
-        resolvedDiskPath.contains('vault_cache');
-    final shareRoot = transfer?.shareRootHash ??
-        (isInVaultCache ? _findShareRootHash(resolvedDiskPath!) : null);
-    final showKeepAndSeed = shareRoot != null && isInVaultCache;
+        control == FileCardControl.download;
 
     final isTile = widget.tileSize != null;
     final tapAction = canPlay
@@ -621,15 +602,6 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
                 hollow: hollow,
               ),
             ),
-            if (showKeepAndSeed && !isTile && _state == _PlaybackState.thumbnail)
-              Positioned(
-                right: HollowSpacing.sm,
-                top: HollowSpacing.sm,
-                child: _KeepAndSeedButton(
-                  rootHash: shareRoot!,
-                  hollow: hollow,
-                ),
-              ),
           ],
         ),
         ),
@@ -1002,103 +974,6 @@ class _IconBtn extends StatelessWidget {
       borderRadius: BorderRadius.circular(HollowTheme.of(context).radiusXs),
       padding: const EdgeInsets.all(HollowSpacing.sm),
       child: Icon(icon, color: HollowColors.onMedia, size: 16),
-    );
-  }
-}
-
-class _KeepAndSeedButton extends ConsumerStatefulWidget {
-  final String rootHash;
-  final HollowTheme hollow;
-
-  const _KeepAndSeedButton({required this.rootHash, required this.hollow});
-
-  @override
-  ConsumerState<_KeepAndSeedButton> createState() => _KeepAndSeedButtonState();
-}
-
-class _KeepAndSeedButtonState extends ConsumerState<_KeepAndSeedButton> {
-  bool _loading = false;
-  bool? _kept;
-
-  bool _isSeeding() {
-    final shares = ref.read(shareTabProvider);
-    for (final s in shares) {
-      if (s.rootHash == widget.rootHash) return s.seeding;
-    }
-    return false;
-  }
-
-  bool _isKept() {
-    if (_kept != null) return _kept!;
-    final shares = ref.read(shareTabProvider);
-    for (final s in shares) {
-      if (s.rootHash == widget.rootHash) {
-        final dp = s.diskPath;
-        if (dp != null && !dp.contains('vault_cache')) return true;
-      }
-    }
-    return false;
-  }
-
-  Future<void> _onTap() async {
-    if (_loading) return;
-    setState(() => _loading = true);
-    try {
-      if (!_isKept()) {
-        await share_api.shareKeepAndSeed(rootHash: widget.rootHash);
-        _kept = true;
-      } else {
-        final nowSeeding = _isSeeding();
-        await share_api.shareSetSeeding(
-            rootHash: widget.rootHash, seeding: !nowSeeding);
-      }
-    } catch (e) {
-      debugPrint('[VideoBubble] Keep & Seed toggle failed: $e');
-    }
-    if (mounted) setState(() => _loading = false);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final shares = ref.watch(shareTabProvider);
-    final seeding = shares
-        .where((s) => s.rootHash == widget.rootHash)
-        .map((s) => s.seeding)
-        .firstOrNull ?? false;
-    final kept = _isKept();
-
-    return GestureDetector(
-      onTap: _onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(
-          horizontal: HollowSpacing.sm,
-          vertical: HollowSpacing.xxs,
-        ),
-        decoration: BoxDecoration(
-          color: seeding
-              ? widget.hollow.accent.withValues(alpha: 0.8)
-              : HollowColors.mediaBlack.withValues(alpha: 0.65),
-          borderRadius: BorderRadius.circular(widget.hollow.radiusXs),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (_loading)
-              const HollowSpinner(color: HollowColors.onMedia)
-            else
-              Icon(
-                seeding ? LucideIcons.check : (kept ? LucideIcons.pause : LucideIcons.hardDrive),
-                color: HollowColors.onMedia, size: 12,
-              ),
-            const SizedBox(width: HollowSpacing.xs),
-            Text(
-              seeding ? 'Seeding' : (kept ? 'Paused' : 'Keep & Seed'),
-              style: HollowTypography.micro.copyWith(
-                color: HollowColors.onMedia),
-            ),
-          ],
-        ),
-      ),
     );
   }
 }

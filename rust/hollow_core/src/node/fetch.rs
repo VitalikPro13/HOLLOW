@@ -1588,8 +1588,8 @@ fn handle_file_header(
         return None;
     }
     if let Some(reason) = crate::node::file_handler::header_size_refused(
-        &std::collections::HashMap::new(), None, p.size, p.share_ref.is_some(),
-        p.inline_bytes.as_ref().map_or(0, String::len),
+        &std::collections::HashMap::new(), None, p.size,
+        p.inline_bytes.as_ref().map_or(0, String::len), false,
     ) {
         hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {} from {convo} in fetch (size {}): {reason}", p.fid, p.size);
         return None;
@@ -1702,13 +1702,8 @@ fn load_auto_download_conf_from_settings(db_path: &str, db_passphrase: &str) {
     let Ok(store) = crate::storage::MessageStore::open(db_path, db_passphrase) else {
         return;
     };
-    let threshold = store
-        .load_setting("auto_download_threshold_mb")
-        .ok()
-        .flatten()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|mb| *mb == 0 || *mb >= 34)
-        .unwrap_or(169);
+    let stored = store.load_setting("auto_download_threshold_mb").ok().flatten();
+    let threshold = crate::node::file_handler::auto_download_mb_from_setting(stored.as_deref());
     let overrides = store
         .load_setting("auto_download_overrides")
         .ok()

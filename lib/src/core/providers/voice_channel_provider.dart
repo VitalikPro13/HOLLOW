@@ -2824,7 +2824,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   ///
   /// DELIBERATELY not [iceConfigProvider]: "Always relay calls" forces a relay
   /// policy there and a forced-TURN leg would blackhole it - the forwarder IS
-  /// the relay replacement. Not [shareIceConfigProvider] either (file lane).
+  /// the relay replacement.
   ///
   /// CRITICAL - the list must stay EMPTY. Configuring STUN servers BREAKS the
   /// leg: libwebrtc withholds its host candidates while it waits on them, so a

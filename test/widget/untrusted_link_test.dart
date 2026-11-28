@@ -139,6 +139,17 @@ void main() {
       expect(osLaunches, isEmpty);
     });
 
+    testWidgets('an old Hollow Share link is plain text with nothing to tap',
+        (tester) async {
+      const old = 'hollow://share/0123abcd:4567ef';
+      await tester.pumpWidget(app(const MessageText(old)));
+      await tester.tap(find.text(old, findRichText: true));
+      await tester.pump();
+      expect(routedInApp, isEmpty);
+      expect(launched, isEmpty);
+      expect(osLaunches, isEmpty);
+    });
+
     testWidgets('an http link a person posted still opens', (tester) async {
       await tester.pumpWidget(app(const MessageText('http://example.com/x')));
       await tester.tap(find.text('http://example.com/x'));

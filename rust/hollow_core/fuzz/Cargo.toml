@@ -178,9 +178,3 @@ test = false
 doc = false
 bench = false
 
-[[bin]]
-name = "share_wire"
-path = "fuzz_targets/share_wire.rs"
-test = false
-doc = false
-bench = false

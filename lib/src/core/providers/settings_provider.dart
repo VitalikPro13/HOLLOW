@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/reduce_motion.dart';
 import 'package:hollow/src/core/voice_note_name.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
@@ -668,41 +669,62 @@ class RingtoneEndNotifier extends AsyncNotifier<double> {
   }
 }
 
-/// Auto-download threshold in MB. Gates share-backed auto-starts (Dart) AND
-/// pushed/pulled regular files (pushed to Rust via setAutoDownloadConfig).
-/// 0 = automatic downloads OFF (issue #41); otherwise 34–2048. Default: 169 MB.
-final autoDownloadThresholdProvider =
-    AsyncNotifierProvider<AutoDownloadThresholdNotifier, int>(
-        AutoDownloadThresholdNotifier.new);
+/// What "on" pushes to Rust: everything that can be sent, since nothing over
+/// the send limit leaves. Rust's own default is the same figure.
+const int kAutoDownloadOnMb = kMaxFileSendBytes ~/ (1024 * 1024);
 
-class AutoDownloadThresholdNotifier extends AsyncNotifier<int> {
+const _kAutoDownloadKey = 'auto_download_threshold_mb';
+
+/// Automatic downloads on or off (issue #41), pushed to Rust via
+/// setAutoDownloadConfig as [kAutoDownloadOnMb] or 0. Stored under the old
+/// slider's key: any value but 0 reads as on, nothing stored is on.
+final autoDownloadOnProvider =
+    AsyncNotifierProvider<AutoDownloadOnNotifier, bool>(
+        AutoDownloadOnNotifier.new);
+
+class AutoDownloadOnNotifier extends AsyncNotifier<bool> {
   @override
-  Future<int> build() async {
-    final val = await storage_api.loadSetting(key: 'auto_download_threshold_mb');
-    if (val != null && val.isNotEmpty) {
-      final mb = int.tryParse(val);
-      if (mb != null && (mb == 0 || mb >= 34)) return mb;
+  Future<bool> build() async {
+    final val = await storage_api.loadSetting(key: _kAutoDownloadKey);
+    if (val == null || val.isEmpty) return true;
+    final mb = int.tryParse(val.trim());
+    if (mb == 0) return false;
+    // An old slider value (169, 2048) is rewritten, so the push fetch node,
+    // which reads this row itself, never sees more than the send limit.
+    if (mb != kAutoDownloadOnMb) {
+      storage_api
+          .saveSetting(key: _kAutoDownloadKey, value: '$kAutoDownloadOnMb')
+          .catchError((_) {});
     }
-    return 169;
+    return true;
   }
 
-  Future<void> setThreshold(int mb) async {
-    final clamped = mb <= 0 ? 0 : mb.clamp(34, 2048);
+  Future<void> setOn(bool on) async {
     await storage_api.saveSetting(
-      key: 'auto_download_threshold_mb',
-      value: clamped.toString(),
+      key: _kAutoDownloadKey,
+      value: on ? '$kAutoDownloadOnMb' : '0',
     );
-    state = AsyncData(clamped);
+    state = AsyncData(on);
     final overrides = await ref
         .read(autoDownloadOverridesProvider.future)
         .catchError((_) => const <String, bool>{});
-    await pushAutoDownloadConfig(thresholdMb: clamped, overrides: overrides);
+    await pushAutoDownloadConfig(on: on, overrides: overrides);
+  }
+
+  /// Pushes the saved config into Rust (from _bootstrap). An unreadable
+  /// setting pushes on, the permissive default Rust starts with anyway.
+  Future<void> pushToNode() async {
+    final on = await future.catchError((_) => true);
+    final overrides = await ref
+        .read(autoDownloadOverridesProvider.future)
+        .catchError((_) => const <String, bool>{});
+    await pushAutoDownloadConfig(on: on, overrides: overrides);
   }
 }
 
 /// Per-conversation auto-download overrides (issue #41). Keys are
 /// `dm:{master}` / `server:{server_id}`; false = never here, true = here even
-/// when the global threshold is 0. Absent = follow the global. One JSON object.
+/// when the global switch is off. Absent = follow the global. One JSON object.
 final autoDownloadOverridesProvider =
     AsyncNotifierProvider<AutoDownloadOverridesNotifier, Map<String, bool>>(
         AutoDownloadOverridesNotifier.new);
@@ -733,34 +755,34 @@ class AutoDownloadOverridesNotifier extends AsyncNotifier<Map<String, bool>> {
       value: jsonEncode(current),
     );
     state = AsyncData(current);
-    final threshold = await ref
-        .read(autoDownloadThresholdProvider.future)
-        .catchError((_) => 169);
-    await pushAutoDownloadConfig(thresholdMb: threshold, overrides: current);
+    final on = await ref
+        .read(autoDownloadOnProvider.future)
+        .catchError((_) => true);
+    await pushAutoDownloadConfig(on: on, overrides: current);
   }
 }
 
 /// Push the combined auto-download config into Rust. Called from _bootstrap
 /// (explicitly — never rely on a lazy provider build reaching Rust, same rule
-/// as setRelayUrl) and after every threshold/override change.
+/// as setRelayUrl) and after every switch/override change.
 Future<void> pushAutoDownloadConfig({
-  required int thresholdMb,
+  required bool on,
   required Map<String, bool> overrides,
 }) async {
   await network_api
       .setAutoDownloadConfig(
-        thresholdMb: thresholdMb,
+        thresholdMb: on ? kAutoDownloadOnMb : 0,
         overridesJson: jsonEncode(overrides),
       )
       .catchError((_) {});
 }
 
-/// Effective auto-download threshold in MB for one conversation
-/// (`dm:{master}` / `server:{server_id}`). 0 = off. Mirrors the Rust-side
-/// `effective_auto_download_mb` — keep the two in sync.
+/// Effective auto-download limit in MB for one conversation
+/// (`dm:{master}` / `server:{server_id}`): [kAutoDownloadOnMb] or 0 = off.
+/// Mirrors the Rust-side `effective_auto_download_mb` — keep the two in sync.
 int effectiveAutoDownloadMb(WidgetRef ref, String contextKey) =>
     _effectiveAutoDownloadMb(
-      ref.watch(autoDownloadThresholdProvider).valueOrNull ?? 169,
+      ref.watch(autoDownloadOnProvider).valueOrNull ?? true,
       ref.watch(autoDownloadOverridesProvider).valueOrNull ?? const {},
       contextKey,
     );
@@ -768,17 +790,17 @@ int effectiveAutoDownloadMb(WidgetRef ref, String contextKey) =>
 /// Read-only variant for providers/notifiers holding a [Ref].
 int effectiveAutoDownloadMbRead(Ref ref, String contextKey) =>
     _effectiveAutoDownloadMb(
-      ref.read(autoDownloadThresholdProvider).valueOrNull ?? 169,
+      ref.read(autoDownloadOnProvider).valueOrNull ?? true,
       ref.read(autoDownloadOverridesProvider).valueOrNull ?? const {},
       contextKey,
     );
 
 int _effectiveAutoDownloadMb(
-    int global, Map<String, bool> overrides, String contextKey) {
+    bool on, Map<String, bool> overrides, String contextKey) {
   final override = overrides[contextKey];
   if (override == false) return 0;
-  if (override == true) return global == 0 ? 169 : global;
-  return global;
+  if (override == true || on) return kAutoDownloadOnMb;
+  return 0;
 }
 
 /// Ceiling for a recorded voice note, in bytes. Opus at speech bitrate makes
@@ -1030,9 +1052,6 @@ final soundEffectsVolumeProvider =
 
 /// Description shown under the "Always relay calls" toggle on desktop AND
 /// mobile, so the two can't drift.
-///
-/// The Hollow Share sentence is NOT optional: Share stays peer-to-peer even
-/// with this on (HOLLOW_PLAN §7A), and an undisclosed carve-out is an overclaim.
 const String alwaysRelayCallsDescription =
     'Routes calls, video, screen share and file transfers through the relay so '
     'other participants never see your IP address. May reduce quality and '

@@ -111,7 +111,7 @@ Emitted via `StreamSink` from the Rust event loop to Dart. Consumed by `EventStr
 
 ### File Transfer
 
-- **`FileHeaderReceived { file_id, file_name, size_bytes, is_image, width, height, message_id, sender_id, server_id, channel_id, video_thumb, share_ref }`** — file metadata header received. `server_id` empty for DMs, `channel_id` is peer_id for DMs. `video_thumb: Option<VideoThumbRef>` present when the file is a thumbnail for a vault video. `share_ref: Option<ShareRef>` present when file bytes come via Share P2P instead of direct stream.
+- **`FileHeaderReceived { file_id, file_name, size_bytes, is_image, width, height, message_id, sender_id, server_id, channel_id, video_thumb, thumb_b64 }`** — file metadata header received. `server_id` empty for DMs, `channel_id` is peer_id for DMs. `video_thumb: Option<VideoThumbRef>` present when the file is a thumbnail for a vault video.
 - **`FileProgress { file_id, chunks_received, total_chunks }`** — file download progress.
 - **`FileCompleted { file_id, disk_path }`** — file download finished, written to disk. CRITICAL: sender side must also emit this for new FileHeader fields to appear in sender's UI.
 - **`FileFailed { file_id, error }`** — file transfer failed.
@@ -144,7 +144,7 @@ Emitted via `StreamSink` from the Rust event loop to Dart. Consumed by `EventStr
 ### WebRTC Events
 
 - **`WebRtcSignal { peer_id, signal_type, payload, conn_id }`** — forward incoming WebRTC signaling to Dart (SDP offer/answer, ICE candidate). `conn_id` identifies the specific connection.
-- **`WebRtcSendFile { peer_id, transfer_id, file_path, total_size, kind, shard_index, chunk_index }`** — tells Dart to send a file over WebRTC data channel. `kind` is "file", "shard", or "share_chunk". `chunk_index` only meaningful for "share_chunk".
+- **`WebRtcSendFile { peer_id, transfer_id, file_path, total_size, kind, shard_index }`** — tells Dart to send a file over WebRTC data channel. `kind` is "file" or "shard".
 
 ### Voice Call Events
 
@@ -175,18 +175,6 @@ Emitted via `StreamSink` from the Rust event loop to Dart. Consumed by `EventStr
 - **`RecoveryPoolShardTransferred { server_id, content_id, shard_index }`** — a shard was transferred within the recovery pool.
 - **`RecoveryPoolFileRecovered { server_id, content_id, disk_path }`** — a file was fully recovered from pool shards.
 - **`RecoveryPoolStopped { server_id }`** — recovery pool stopped.
-
-### Hollow Share Events (Phase 7A)
-
-- **`ShareManifestReady { root_hash, file_name, total_size, chunk_count }`** — manifest fetched and verified; download can be started.
-- **`ShareProgress { root_hash, chunks_have, chunks_total, seeders, leechers, bytes_per_sec }`** — periodic progress for active share download or seed.
-- **`ShareCompleted { root_hash, disk_path }`** — download finished, file written.
-- **`ShareFailed { root_hash, error }`** — fatal error, swarm state dropped.
-- **`ShareSeedingChanged { root_hash, seeding, seeders, leechers, bytes_uploaded }`** — seeding flag toggled (manual or auto-seed on completion).
-- **`ShareCreated { root_hash, link, file_name, total_size }`** — `share_create_from_file` finished; share link ready.
-- **`ShareCreatedHidden { root_hash, key_hex, file_name, total_size }`** — hidden share created for large file / video streaming. Contains root_hash + key_hex needed to build a `ShareRef` for the FileHeader.
-- **`ShareList { entries: Vec<ShareEntryRef> }`** — result of `ShareList` command, streamed back via event.
-- **`ShareNeedWebRtc { peer_id, hidden }`** — a share peer needs a WebRTC connection. Dart should call `ensureConnection`. `hidden` = true means use TURN-enabled ICE config.
 
 ### License & Misc
 
@@ -297,7 +285,7 @@ Commands sent from the Flutter FFI layer into the Rust swarm event loop via `mps
 
 ### File Sharing
 
-- **`SendFile(Box<SendFilePayload>)`** — send a file. Boxed to reduce enum size. `SendFilePayload` fields: `peer_id` (DMs), `server_id`+`channel_id` (channels), `file_path`, `message_id`, `message_text`, `vthumb: Option<VideoThumbRef>`, `override_width`/`override_height` (video preview), `share_ref: Option<ShareRef>` (>34 MB files), `album: Option<String>` (signed album grouping id). Handler: `file_handler.rs:handle_send_file()`. `DirectMessagePayload`, `ChannelMessagePayload` and `FileHeaderPayload` also carry `album` (serde default, skipped when none, so album-less traffic serializes byte-identically).
+- **`SendFile(Box<SendFilePayload>)`** — send a file. Boxed to reduce enum size. `SendFilePayload` fields: `peer_id` (DMs), `server_id`+`channel_id` (channels), `file_path`, `message_id`, `message_text`, `vthumb: Option<VideoThumbRef>`, `override_width`/`override_height` (video preview), `album: Option<String>` (signed album grouping id). Handler: `file_handler.rs:handle_send_file()`. `DirectMessagePayload`, `ChannelMessagePayload` and `FileHeaderPayload` also carry `album` (serde default, skipped when none, so album-less traffic serializes byte-identically).
 - **`RequestFile { file_id, peer_id, chunks }`** — request file chunks from a peer. `chunks` empty = all. Handler: `file_handler.rs:handle_request_file()`.
 
 ### Storage Pledge
@@ -317,7 +305,7 @@ Commands sent from the Flutter FFI layer into the Rust swarm event loop via `mps
 - **`WebRtcPeerConnected { peer_id }`** — Dart notifies Rust that a WebRTC data channel is established. Handler: swarm.rs.
 - **`WebRtcPeerDisconnected { peer_id }`** — Dart notifies Rust that a WebRTC data channel closed. Handler: swarm.rs.
 - **`WebRtcSendSignal { peer_id, signal_type, payload, conn_id }`** — Dart sends a WebRTC signal (SDP/ICE) to relay to a peer. Handler: swarm.rs.
-- **`WebRtcTransferComplete { transfer_id, temp_path, sender_peer_id, kind, shard_index, chunk_index }`** — Dart reports a completed WebRTC file receive. `kind` is "file", "shard", or "share_chunk". Handler: `file_handler.rs` / `vault_ops.rs` depending on kind.
+- **`WebRtcTransferComplete { transfer_id, temp_path, sender_peer_id, kind, shard_index }`** — Dart reports a completed WebRTC file receive. `kind` is "file" or "shard". Handler: `file_handler.rs` / `vault_ops.rs` depending on kind.
 - **`WebRtcSendComplete { transfer_id }`** — Dart reports a completed WebRTC file send. Handler: swarm.rs.
 - **`WebRtcTransferFailed { transfer_id, peer_id, error }`** — WebRTC transfer failed. Handler: swarm.rs.
 - **`WebRtcBroadcastReceived { transfer_id, broadcast_id, ttl, origin_peer_id, sender_peer_id, temp_path, total_size, kind, shard_index }`** — Dart reports a completed broadcast file transfer for gossip relay decision. Handler: `gossip_relay.rs`.
@@ -342,19 +330,6 @@ Commands sent from the Flutter FFI layer into the Rust swarm event loop via `mps
 - **`InitiateRecoveryPool { server_id, token }`** — create a recovery pool for a dead server. Handler: `recovery_pool.rs`.
 - **`JoinRecoveryPool { server_id, token }`** — join an existing recovery pool. Handler: `recovery_pool.rs`.
 - **`StopRecoveryPool { server_id }`** — stop a recovery pool. Handler: `recovery_pool.rs`.
-
-### Hollow Share Commands (Phase 7A)
-
-- **`ShareCreate { source_path }`** — build ShareManifest from a local file, persist, generate link, start auto-seeding. Emits `ShareCreated`. Handler: `swarm.rs` (share module).
-- **`ShareCreateHidden { source_path }`** — create a hidden share (not shown in Share tab) for large file / video streaming. Emits `ShareCreatedHidden`. Handler: `swarm.rs` (share module).
-- **`ShareOpenLink { link, server_id, context_type }`** — decode a `hollow://share/` link, join swarm room, fetch manifest. `server_id`/`context_type` are optional metadata. Emits `ShareManifestReady` or `ShareFailed`. Handler: `swarm.rs`.
-- **`ShareStart { root_hash, save_dir, link, sequential }`** — begin downloading chunks. `sequential: true` for video streaming (in-order fetch). Handler: `swarm.rs`.
-- **`ShareCancel { root_hash }`** — stop an in-flight download (keeps partial + bitmap for resume). Handler: `swarm.rs`.
-- **`ShareSetSeeding { root_hash, seeding }`** — toggle seeding for a completed share (joins/leaves swarm room). Handler: `swarm.rs`.
-- **`ShareRemove { root_hash, delete_file }`** — drop a share entry. `delete_file: true` also unlinks file/partial. Handler: `swarm.rs`.
-- **`ShareList`** — enumerate persisted shares; result returned via `NetworkEvent::ShareList`. Handler: `swarm.rs`.
-
----
 
 ## HavenMessage (Wire Protocol)
 
@@ -462,11 +437,7 @@ Helper struct: `PublicChannelEntry { channel_id, name, category }`. FFI structs:
 - **`RtcOffer { sdp, conn_id }`** — `"rtc_offer"` — SDP offer for WebRTC data channel connection.
 - **`RtcAnswer { sdp, conn_id }`** — `"rtc_answer"` — SDP answer for WebRTC data channel connection.
 - **`RtcIceCandidate { candidate, sdp_mid, sdp_mline_index, conn_id }`** — `"rtc_ice"` — ICE candidate for WebRTC connection establishment.
-- **`RtcShareOffer { sdp, conn_id }`** — `"rtc_share_offer"` — SDP offer for the DEDICATED Hollow Share data channel.
-- **`RtcShareAnswer { sdp, conn_id }`** — `"rtc_share_answer"` — SDP answer for the Share data channel.
-- **`RtcShareIceCandidate { candidate, sdp_mid, sdp_mline_index, conn_id }`** — `"rtc_share_ice"` — ICE candidate for the Share data channel.
-
-Share signalling has its OWN variants rather than a flag on the three above, and that is load-bearing: Share needs a second, STUN-only peer connection (HOLLOW_PLAN §7A), and a client that predates it cannot parse these tags so it DROPS them here at the envelope layer. Reusing `rtc_offer` would hand a Share offer to that client's single-connection data-channel layer, where the glare tiebreaker tears down (or flaps) the live `hollow-data` connection its DMs, files and screen audio depend on. `RtcShareOffer` carries the same `MAX_SDP_SIZE` + blocklist guards as `RtcOffer`. See memory `project_share_data_channel_reuse_turn`.
+Hollow Share's `rtc_share_offer` / `rtc_share_answer` / `rtc_share_ice` are gone (Nov 2026): they no longer parse, so an older client's offer drops unread (`retired_share_frames_are_refused_at_parse`).
 
 ### Voice Call Signaling (1:1 Calls)
 
@@ -508,17 +479,9 @@ These use plaintext HavenMessage instead of MLS MessageEnvelope so they survive 
 - **`RecoveryStatus { status_json }`** — `"recovery_status"` — coordinator broadcasts pool-wide status for the dashboard.
 - **`RecoveryStop`** — `"recovery_stop"` — initiator stops the pool.
 
-### Hollow Share (Phase 7A)
+### Hollow Share (REMOVED Nov 2026)
 
-Share control lives in HavenMessage (not MessageEnvelope) because share swarms have no stable MLS group — anyone with the link joins/leaves freely.
-
-- **`ShareManifestRequest { root_hash }`** — `"share_manifest_req"` — peer just joined a share swarm and needs the manifest. Any seeder responds.
-- **`ShareManifestResponse { root_hash, manifest_b64 }`** — `"share_manifest_resp"` — manifest payload (base64 JSON of ShareManifest). Receiver verifies SHA-256(manifest_bytes) == root_hash.
-- **`ShareHave { root_hash, bitmap_b64, chunk_count }`** — `"share_have"` — periodic broadcast of which chunks sender holds. `bitmap_b64` is base64(little-endian-packed bits, MSB-first within each byte).
-- **`ShareChunkRequest { root_hash, indices }`** — `"share_chunk_req"` — request a batch of chunks from a specific peer.
-- **`ShareChunkResponse { root_hash, index, data_b64 }`** — `"share_chunk_resp"` — inline chunk delivery for very small chunks. Bulk path uses ws_stream binary frames + WebRtcSendFile pipeline with kind = "share_chunk". Receiver verifies SHA-256(data) == manifest.chunk_hashes[index] then AES-GCM decrypts.
-
----
+`share_manifest_req`, `share_manifest_resp`, `share_have`, `share_chunk_req`, `share_chunk_resp` and `share_sealed` (and `Lane::Share`) are gone; a frame of them fails to parse. Wiki `security_write_gates` §81.
 
 ## MessageEnvelope (Encrypted Message Formats)
 
@@ -609,7 +572,6 @@ Many variants include a `target: Option<String>` field — when present, only th
   - `aes_nonce` — AES-256-GCM nonce (hex); present with aes_key
   - `target` — only targeted peer processes
   - `vthumb: Option<VideoThumbRef>` — video thumbnail back-reference (Phase 6.75); present when this file is a thumbnail for a vault video
-  - `share_ref: Option<ShareRef>` — hidden share back-reference; when present, file bytes delivered via Share P2P instead of direct stream
 
 - **`FileChunk` (`"file_chunk"`)** — a single file chunk.
   - `fid` — file ID
@@ -788,34 +750,6 @@ pub(crate) struct DiscoveredPeer {
 ```
 A discovered peer on the local network. Used in `NetworkEvent::PeerDiscovered`.
 
-### `ShareEntryRef`
-Lightweight share entry for streaming lists to Dart. The persisted row is wider (manifest_json, encryption_key blob, etc.); Dart only needs what it renders.
-- `root_hash: String` — share identifier
-- `file_name: String` — original file name
-- `total_size: u64` — file size in bytes
-- `chunks_have: u32` — chunks downloaded so far
-- `chunks_total: u32` — total chunk count
-- `state: String` — "downloading" | "completed" | "paused" | "failed"
-- `seeding: bool` — whether actively seeding
-- `disk_path: Option<String>` — path to completed file
-- `bytes_uploaded: u64` — total bytes uploaded while seeding
-- `share_link: String` — the `hollow://share/` link
-- `created_at: i64` — Unix timestamp at creation
-- `server_id: Option<String>` — server context (for hidden shares backing channel files)
-- `context_type: Option<String>` — context metadata
-
-### `ShareManifest`
-Describes a shared file. Transmitted in the clear over the swarm room (the manifest's SHA-256 IS the root_hash from the share link, so encrypting it would prevent discovery). The decryption key is in the link only, never in the manifest.
-- `version: u16` — format version (bump if chunk hash domain or nonce derivation changes)
-- `file_name: String` — original file name
-- `mime: String` — MIME type
-- `total_size: u64` — total file size
-- `chunk_size: u32` — 262144 (256 KiB) for v1
-- `chunk_count: u32` — number of chunks
-- `chunk_hashes: Vec<[u8; 32]>` — SHA-256 of each encrypted chunk (ciphertext || GCM tag), in order
-- `created_at: u64` — Unix seconds at creation
-- `note: Option<String>` — optional creator-supplied note
-
 ### `VideoThumbRef`
 Back-reference from a thumbnail image (sent via P2P image path) to the underlying video bytes (stored in vault). Carried in `MessageEnvelope::FileHeader` and persisted alongside file metadata. Phase 6.75 video preview.
 - `cid: String` — vault content_id (SHA-256 of ciphertext) of the underlying video
@@ -823,11 +757,6 @@ Back-reference from a thumbnail image (sent via P2P image path) to the underlyin
 - `name: String` — original video file name (for Save As dialog)
 - `size: u64` — video size in bytes
 - `dur_ms: u32` — video duration in milliseconds
-
-### `ShareRef`
-Back-reference to a hidden Share for large files (>34 MB) or progressive video streaming. Embedded in `MessageEnvelope::FileHeader` so receiver can join the share swarm.
-- `root_hash: String` — root hash of the share manifest (hex, 64 chars)
-- `key: String` — AES-256-GCM encryption key for share chunks (hex, 64 chars)
 
 ### `LinkPreviewRef`
 Sender-generated URL preview embedded in outgoing DMs/channel messages. Receivers render the card from these fields and NEVER make HTTP requests to the previewed URL (privacy requirement).

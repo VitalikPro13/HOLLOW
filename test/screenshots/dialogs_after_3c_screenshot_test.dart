@@ -11,48 +11,27 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge.dart'
     show AnyhowException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/owned_art_provider.dart';
-import 'package:hollow/src/core/providers/share_tab_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
-import 'package:hollow/src/rust/api/share.dart' as share_api;
 import 'package:hollow/src/rust/api/shop.dart' as shop_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/archive/shared/archive_sender_filter.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
-import 'package:hollow/src/ui/components/large_file_share_dialog.dart';
-import 'package:hollow/src/ui/share/paste_link_dialog.dart';
 import 'package:hollow/src/ui/shop/hollowpack_import.dart';
 import 'package:hollow/src/ui/shop/owned_art_panel.dart';
 import 'package:hollow/src/ui/shop/redeem_code_dialog.dart';
 
 import '../helpers/test_app.dart';
 
-/// Dialogs pass, agent 3 part C: share, shop, archive and the large-file
-/// question after the fixes. Invented content only; FFI mocked.
+/// Dialogs pass, agent 3 part C: shop and archive after the fixes. Invented content only; FFI mocked.
 ///
 /// Output: build/ui_screenshots/dialogs_after/3/c_*.png
 final _desktop = TargetPlatformVariant.only(TargetPlatform.windows);
 final _phone = TargetPlatformVariant.only(TargetPlatform.android);
 
-const _root = 'r00t';
-
 class _Api implements RustLibApi {
-  Object? openError;
   shop_api.RedeemLookup? lookup;
-
-  @override
-  Future<share_api.ShareLinkInfo> crateApiShareShareDecodeLink(
-          {required String link}) async =>
-      const share_api.ShareLinkInfo(rootHash: _root, roomId: 'room');
-
-  @override
-  Future<void> crateApiShareShareOpenLink({required String link}) async {
-    if (openError != null) throw openError!;
-  }
-
-  @override
-  Future<void> crateApiShareShareCancel({required String rootHash}) async {}
 
   @override
   Future<String?> crateApiStorageLoadSetting({required String key}) async =>
@@ -169,9 +148,7 @@ void main() {
   });
 
   setUp(() {
-    api
-      ..openError = null
-      ..lookup = null;
+    api.lookup = null;
   });
 
   Future<void> capture(WidgetTester tester, String name) async {
@@ -232,33 +209,6 @@ void main() {
   }
 
   final scenarios = <String, Future<void> Function(WidgetTester)>{
-    'paste_link_network_error': (tester) async {
-      api.openError = AnyhowException('relay not connected');
-      unawaited(showHollowDialog<void>(
-          context: host, builder: (_) => const PasteLinkDialog()));
-      await settle(tester);
-      await tester.enterText(find.byType(TextField), 'hollow://share/7QX2');
-      await tester.pump();
-      await tester.tap(find.text('Open'));
-      await tester.pump();
-      await tester.pump();
-      await settle(tester);
-    },
-    'paste_link_confirm': (tester) async {
-      unawaited(showHollowDialog<void>(
-          context: host, builder: (_) => const PasteLinkDialog()));
-      await settle(tester);
-      await tester.enterText(find.byType(TextField), 'hollow://share/7QX2');
-      await tester.pump();
-      await tester.tap(find.text('Open'));
-      await tester.pump();
-      await tester.pump();
-      await settle(tester);
-      ProviderScope.containerOf(host)
-          .read(shareTabProvider.notifier)
-          .handleShareManifestReady(_root, 'Holiday footage.mp4', 734003200, 1);
-      await settle(tester);
-    },
     'imported_bundle': (tester) async {
       unawaited(showImportedPackDialog(
         host,
@@ -323,18 +273,6 @@ void main() {
       await tester.tap(find.text('Look up'));
       await tester.pump();
       await tester.pump();
-      await settle(tester);
-    },
-    'large_file': (tester) async {
-      unawaited(confirmLargeFileShare(host,
-          fileName: 'Holiday footage.mp4', sizeBytes: 700 * 1024 * 1024));
-      await settle(tester);
-    },
-    'large_files': (tester) async {
-      unawaited(confirmLargeFilesShare(host, files: [
-        (name: 'Holiday footage.mp4', sizeBytes: 700 * 1024 * 1024),
-        (name: 'Raw photos.zip', sizeBytes: 2200 * 1024 * 1024),
-      ]));
       await settle(tester);
     },
     'owned_remove_confirm': (tester) async {

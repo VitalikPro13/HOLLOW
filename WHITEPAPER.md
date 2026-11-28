@@ -27,7 +27,7 @@ The client is a native application for Windows, macOS, Linux, Android, and iOS (
 5. [Server Encryption (MLS)](#5-server-encryption-mls)
 6. [Voice, Video, and Screen Share Encryption (SFrame)](#6-voice-video-and-screen-share-encryption-sframe)
 7. [File Transfer Encryption](#7-file-transfer-encryption)
-8. [Hollow Share (Private P2P File Distribution)](#8-hollow-share-private-p2p-file-distribution)
+8. [Large Files](#8-large-files)
 9. [Vault (Distributed Encrypted Storage)](#9-vault-distributed-encrypted-storage)
 10. [CRDT Synchronization](#10-crdt-synchronization)
 11. [Authorization and Permission Model](#11-authorization-and-permission-model)
@@ -167,7 +167,7 @@ Total: 119 bytes. The ciphertext contains the AES-256-GCM encrypted keypair (68-
 
 All local data is stored in **SQLCipher** (AES-256-CBC encrypted SQLite). The database encryption key is derived from the first 32 bytes of the **master** keypair's protobuf encoding, hex-encoded as a passphrase. The database is inaccessible without the keypair. Because the passphrase is a deterministic function of the master identity, an encrypted database transferred to another of the same person's devices (device linking, §3.4) opens transparently under the transferred master key.
 
-**Content files at rest.** Attachments, voice notes, videos, thumbnails, the vault cache and Hollow Share downloads are stored under the data root as ciphertext, never as the files a peer sent. Each file is encrypted under its own random 256-bit key with AES-256-GCM in independent chunks (1 MiB, or the transport's chunk size for out-of-order downloads); the nonce is a per-file random prefix concatenated with the chunk index, and the additional authenticated data binds the file's random identifier, the chunk index and a last-chunk flag, so a chunk cannot be moved, swapped between files or truncated away without failing authentication. The per-file keys live in a table of the SQLCipher database, so they inherit exactly the identity protection the person chose (§2.3) and deleting a file's row is a cryptographic erase: message deletion, cache limits and retention all remove the key with the bytes. File names are unchanged and a per-boot sweep converts what an older version left in plaintext. Every write seals into a temporary file of its own, and each change to a file's bytes retires the replaced file's key under one lock, so two writers of one file never leave bytes no key opens, and a reader that meets a replacement mid-read reads the newer file instead of reporting the file gone. Media players that take only a URL read through a loopback HTTP server bound to 127.0.0.1 with a random port and a per-launch token that decrypts on the way out; taking a file out of the application (Save as) is an explicit decrypt-to-destination and the interface says the copy is unprotected. The guarantee is bounded: it protects the disk after the application is closed, uninstalled, stolen or browsed, and against a remote reader while the identity is locked. A running, unlocked session holds the keys in memory, and with no identity protection mode enabled the identity file itself is plaintext, so every key below it is derivable from the folder.
+**Content files at rest.** Attachments, voice notes, videos, thumbnails and the vault cache are stored under the data root as ciphertext, never as the files a peer sent. Each file is encrypted under its own random 256-bit key with AES-256-GCM in independent chunks (1 MiB, or the transport's chunk size for out-of-order downloads); the nonce is a per-file random prefix concatenated with the chunk index, and the additional authenticated data binds the file's random identifier, the chunk index and a last-chunk flag, so a chunk cannot be moved, swapped between files or truncated away without failing authentication. The per-file keys live in a table of the SQLCipher database, so they inherit exactly the identity protection the person chose (§2.3) and deleting a file's row is a cryptographic erase: message deletion, cache limits and retention all remove the key with the bytes. File names are unchanged and a per-boot sweep converts what an older version left in plaintext. Every write seals into a temporary file of its own, and each change to a file's bytes retires the replaced file's key under one lock, so two writers of one file never leave bytes no key opens, and a reader that meets a replacement mid-read reads the newer file instead of reporting the file gone. Media players that take only a URL read through a loopback HTTP server bound to 127.0.0.1 with a random port and a per-launch token that decrypts on the way out; taking a file out of the application (Save as) is an explicit decrypt-to-destination and the interface says the copy is unprotected. The guarantee is bounded: it protects the disk after the application is closed, uninstalled, stolen or browsed, and against a remote reader while the identity is locked. A running, unlocked session holds the keys in memory, and with no identity protection mode enabled the identity file itself is plaintext, so every key below it is derivable from the folder.
 
 **iOS shared-database constraint.** On iOS, the SQLCipher database is migrated into a shared **App Group container** (`group.com.anonlisten.hollow`) so the push Notification Service Extension can open the same encrypted database to decrypt incoming messages on-device (§13.5). Because two processes (the app and the extension) may open the database, it uses **rollback-journal mode (`journal_mode=TRUNCATE`) on iOS rather than WAL**. WAL keeps a persistent shared-memory lock; an app suspended while holding a file lock in a shared container is killed by iOS (`EXC_CRASH 0xdead10cc`). Rollback-journal mode locks only during a transaction, and a 4-second busy timeout lets the two processes wait on each other. All other platforms use WAL.
 
@@ -644,7 +644,7 @@ File metadata (name, size, AES key, nonce, and, for images and videos, a small p
 
 All images are auto-converted to Balanced WebP on send (~95% smaller than PNG/JPEG; similar quality). Configurable quality tiers: Lossless (100%), Balanced (50%), Small (30%).
 
-**Location and camera metadata.** Photos and videos lose their location, camera and capture-time metadata before they leave the device, on every send path including vault uploads and large files sent through Hollow Share. The stripping works in place on the container (MP4 and MOV, WebM and MKV, AVI, HEIF and AVIF, JPEG, PNG, WebP) without decoding the media, so a video keeps its exact streams. The short video inside a HEIC motion photo is cleaned the same way as any other video, and a JPEG motion photo is sent as a still picture without its video. A file of one of these types that cannot be parsed is refused with a message rather than sent as it is. An MKV keeps the fonts its subtitles use and its chapters, and loses any other attached file. These still leave with their metadata: subtitle tracks, the GPS log some dashcams write inside the video data, MKV chapter titles (a person may have named one after a place), and TIFF or RAW images sent as plain files.
+**Location and camera metadata.** Photos and videos lose their location, camera and capture-time metadata before they leave the device, on every send path including vault uploads. The stripping works in place on the container (MP4 and MOV, WebM and MKV, AVI, HEIF and AVIF, JPEG, PNG, WebP) without decoding the media, so a video keeps its exact streams. The short video inside a HEIC motion photo is cleaned the same way as any other video, and a JPEG motion photo is sent as a still picture without its video. A file of one of these types that cannot be parsed is refused with a message rather than sent as it is. An MKV keeps the fonts its subtitles use and its chapters, and loses any other attached file. These still leave with their metadata: subtitle tracks, the GPS log some dashcams write inside the video data, MKV chapter titles (a person may have named one after a place), and TIFF or RAW images sent as plain files.
 
 Image sends additionally embed a tiny (≤32 px) placeholder thumbnail inside the encrypted `FileHeader`; video sends embed a size-bounded poster frame the same way. Receivers enforce an independent size cap on this field before storing or displaying it. Because the thumbnail rides the same encrypted envelope as the rest of the file metadata, it reveals nothing to the relay.
 
@@ -652,7 +652,7 @@ Image sends additionally embed a tiny (≤32 px) placeholder thumbnail inside th
 
 ### 7.4 Receiver Download Consent
 
-Automatic downloading is a receiver-side policy (a global size threshold with per-conversation overrides; zero disables it). Enforcement is local: a receiver whose policy rejects a transfer keeps the encrypted metadata (so the message still renders, with the embedded thumbnail as its preview) but never stores the file bytes; an explicit manual request always overrides the policy for exactly the requested file.
+Automatic downloading is a receiver-side policy (on or off, with per-conversation overrides). Enforcement is local: a receiver whose policy rejects a transfer keeps the encrypted metadata (so the message still renders, with the embedded thumbnail as its preview) but never stores the file bytes; an explicit manual request always overrides the policy for exactly the requested file.
 
 In a server, a pushed file's bytes are kept without a tap only while its channel is on screen on the receiving device. Every member device hears every channel's messages as they are sent, so without this rule an image posted in a channel the person never opened would land on their disk unseen. The app tells its node which server channels it shows, and it shows none while the window is hidden or minimized, while Settings or another full-screen view covers the chat (on a phone, another page opened on top of it), or while the app is in the background or locked. A file pushed into any other channel keeps its card and its embedded thumbnail, and its bytes are discarded on arrival. When the person opens the channel, the files in view are fetched within the same size limit. Voice messages are exempt only in the channel on screen. A phone woken by a push never stores the bytes of a channel file.
 
@@ -668,74 +668,13 @@ On the requesting side a negative answer is accepted only from a device this req
 
 ---
 
-## 8. Hollow Share (Private P2P File Distribution)
+## 8. Large Files
 
-Share is a chunked, resumable, multi-source P2P file distribution system, conceptually similar to BitTorrent but with end-to-end encryption, no tracker, and no public DHT. Because transfers are peer-to-peer, the peers in a given swarm see each other's IP addresses; unlike a torrent there is no tracker or DHT from which a non-participant could enumerate them (§8.4).
+Hollow sends files up to 34 MB. Every send path refuses a larger file before reading it, and a receiver refuses a file card that names a larger size, whoever sent it. A server's own file limit can only lower this one. Over the relay, a transfer may carry no more bytes than its card names, and no more than 34 MB before its card arrives, even from a device the receiver asked for the file. A direct connection does not see the card, so it caps a transfer at 34 MB; either way the receiver keeps the bytes only if they decrypt and match the file the card names. A vault record for a file over 34 MB is refused, and so is one whose shard count no upload makes, so neither a download nor a repair starts from one. Over either connection, a download takes a shard no larger than its file makes of it, even when the record pins that shard's hash. A device asked for a file over 34 MB that it still holds answers as if it did not have it.
 
-### 8.1 Chunk Encryption
+Hollow Share, the peer-to-peer distribution system that used to carry larger files (chunked, resumable, multi-source, over a STUN-only connection of its own), has been removed. It needed the two peers to reach each other directly, so it failed behind strict NATs, and every peer in a swarm saw the others' addresses. Storage nodes, planned for a later version, are meant to carry larger files.
 
-- **Algorithm:** AES-256-GCM
-- **Key:** 32 bytes, randomly generated per share
-- **Chunk size:** 262,144 bytes (256 KiB)
-- **Nonce derivation:** `[0x00; 4] || chunk_index_big_endian_u64` (12 bytes)
-  - Deterministic: same key + different chunk index = unique nonce
-  - No nonce reuse within a share's lifetime
-
-### 8.2 Manifest
-
-```json
-{
-  "version": 1,
-  "file_name": "...",
-  "mime": "...",
-  "total_size": 123456789,
-  "chunk_size": 262144,
-  "chunk_count": 472,
-  "chunk_hashes": ["<SHA-256 hex of each ciphertext chunk>", ...],
-  "created_at": 1713456789
-}
-```
-
-**Root hash:** SHA-256 of the canonical JSON manifest. It is the content identifier.
-
-### 8.3 Share Link
-
-```
-hollow://share/<base64url([version: 1 byte][root_hash: 32 bytes][key: 32 bytes])>
-```
-
-65-byte payload, 87 base64url characters, QR-code compatible. The link encodes everything needed to verify and decrypt the file. Anyone with the link can download; anyone without it cannot. The link IS the access control.
-
-### 8.4 Peer Discovery and Chunk Transport
-
-- **Relay rendezvous:** Peers join a relay room keyed by the root hash. The relay forwards only signaling; zero file bytes ever touch the relay.
-- **Sealed swarm control:** anyone who knows the root hash can join the room, the relay included, so the swarm's control traffic (the manifest, the have-maps and chunk requests) is sealed under a key derived from the link key and bound to the root hash. A peer without the link reads nothing and is answered by nobody; the manifest's file name, size and chunk hashes stay with the link's holders.
-- **STUN-only WebRTC on a dedicated connection:** Share negotiates its own peer connection to each swarm member, separate from the general-purpose data channel that carries messaging file transfers, screen-share audio and gossip. That separation is what makes the guarantee hold: the general connection is configured with a TURN relay for peers behind symmetric NATs, so a share sharing it would silently inherit a relayed path. The Share connection is offered, answered and re-established only from a STUN-only configuration, and relayed candidates proposed by the remote peer are refused locally rather than trusted not to appear. If no direct path can be established, chunks are skipped, never relayed.
-- **Address visibility, stated precisely:** ICE candidates are exchanged through the encrypted relay and never published to a public DHT or tracker, so no third party can enumerate the participants in a share. The peers *within* a swarm do observe each other's addresses, which is inherent to any direct peer-to-peer transfer. This is a deliberate trade: the alternative is relaying multi-gigabyte payloads through infrastructure that is funded for messaging and voice.
-- **ISP-invisible:** Looks like normal WebRTC traffic with no protocol fingerprint to throttle.
-
-### 8.5 Download Protocol
-
-- **Have-map exchange:** Compact bitmaps (MSB-first, 1 bit per chunk) broadcast every 10 seconds.
-- **Rarest-first scheduling:** BitTorrent-style piece selection across all connected peers.
-- **Chunk verification:** SHA-256 of each received ciphertext chunk is verified against the manifest before decryption. Tampered chunks are rejected and re-requested from a different peer.
-- **Max 4 inflight chunks per peer** to avoid WebRTC data channel buffer overflow.
-- **Receiver-initiated WebRTC reconnection** with 10-second stale-offer timeout.
-- **Bandwidth management:** Process-wide token bucket (20 MiB/s refill, 40 MiB burst). Scheduler pauses for 200ms after any messaging or voice traffic to avoid interference. Two scheduling modes: rarest-first (default, optimizes swarm health) and sequential (optimizes single-file completion).
-
-### 8.6 Share-Backed Large Files
-
-Files larger than 34 MB sent in DMs or server channels transparently use Share as the transport layer instead of direct WebRTC data channel streaming. The sender creates a hidden Share, and the `FileHeader` message includes a `ShareRef` (root hash + AES key) instead of triggering a binary stream.
-
-The receiver downloads via the Share protocol (chunked, resumable, multi-source) and the file appears in the UI identically to a direct transfer. This integration bypasses the normal file size check in three places: sender-side size validation, receiver-side MLS/Olm path size validation, and `PendingFileStream` registration (which is skipped entirely for share-backed files).
-
-Share-backed transfers ride the same dedicated **STUN-only** Share connection as ordinary shares (§8.4), including to a peer the sender is already exchanging messages with over a TURN-capable connection, so large-file traffic never consumes relay bandwidth.
-
-### 8.7 Persistence and Seeding
-
-- Download state (have-bitmap, chunk progress) is persisted to the local database. Paused or interrupted downloads resume without re-fetching.
-- Completed files automatically seed. Seeding state survives app restarts.
-- Zero-copy seeding: the original file is read directly. Chunks are encrypted on-the-fly with AES-256-GCM (~50µs per 256 KiB chunk on AES-NI hardware).
+An older client may still send share control messages, share connection offers or a file card that names a share. A current client cannot parse the share messages and drops them unread; it judges such a file card by its size like any other, so a card over 34 MB is refused. On the first start after the update, the client erases what Share kept in its data folder (its downloads, cleaned copies of sent media and unfinished chunks), each file together with its at-rest key, and deletes the share records, each share's link key included, from its database. A share download saved to a folder the user picked is decrypted in place, so it stays readable once its key is gone; an unfinished one there is erased.
 
 ---
 
@@ -1357,7 +1296,7 @@ A relay operator can refuse three things and nothing finer: a server or a meetin
 - **A refused identity:** refused at login, together with every device the relay's own roster fold counts for it. Its offline buffers, inbox and push tokens are dropped, and a resumed session cannot put its frames back. Servers it founded are not refused with it.
 - **A refused network:** refused at the login challenge, every identity behind it alike.
 
-**What members see.** A client takes a refusal only for its own servers, pending joins, guest rooms and meetings, never for an inbox, direct-message, own-device, forwarder, link or share room, so a relay cannot use a refusal to cut a conversation. While a server is refused, nothing scoped to it leaves through that relay by any room, and its MLS groups take no commit or KeyPackage and keep their queued changes. History stays readable. In place of the message box a notice gives the reason, with Try again, the relay's Terms of use, Clear messages and Leave server; members show offline, and a voice room or meeting in it is left. On a relay Hollow does not run, the Terms open with a note that its operator sets its own rules. Changes made meanwhile wait behind a saved mark and reach the members once the relay carries the server again. A refused login stops dialling until a retry about every six hours or the person's own Try again, never switches relays, and shows "Refused by this relay".
+**What members see.** A client takes a refusal only for its own servers, pending joins, guest rooms and meetings, never for an inbox, direct-message, own-device, forwarder or link room, so a relay cannot use a refusal to cut a conversation. While a server is refused, nothing scoped to it leaves through that relay by any room, and its MLS groups take no commit or KeyPackage and keep their queued changes. History stays readable. In place of the message box a notice gives the reason, with Try again, the relay's Terms of use, Clear messages and Leave server; members show offline, and a voice room or meeting in it is left. On a relay Hollow does not run, the Terms open with a note that its operator sets its own rules. Changes made meanwhile wait behind a saved mark and reach the members once the relay carries the server again. A refused login stops dialling until a retry about every six hours or the person's own Try again, never switches relays, and shows "Refused by this relay".
 
 A block does not touch what members already hold, what is already connected directly between devices (calls in progress, transfers under way), or members moving the server to another relay. Since 0.14.2 a server stays on the relay its owner named (§12.11). A server founded again under a new ID, or a new identity, starts unrefused.
 
@@ -1453,8 +1392,7 @@ The WebSocket relay handles signaling (SDP offers/answers, ICE candidates). WebR
 - **STUN servers:** Public STUN servers + self-hosted coturn for server-reflexive candidate discovery.
 - **TURN server:** Self-hosted coturn on the VPS for peers behind symmetric NATs.
 - **Dual-stack (IPv4 + IPv6):** The relay, STUN, and TURN infrastructure all listen on both address families, and clients gather IPv6 ICE candidates wherever the OS provides them. The app dials a relay's IPv6 and IPv4 addresses side by side (Happy Eyeballs, RFC 8305), so a relay whose IPv6 address never answers still connects over IPv4 within a second. When both peers have IPv6 there is no NAT in the path, so connections that would fail IPv4 hole-punching (symmetric NAT, carrier-grade NAT, common on mobile networks) complete directly instead of falling back to TURN. This benefits exactly the peer pairs most likely to need relayed media otherwise.
-- **Share exception:** Hollow Share runs on a separate peer connection per peer, configured STUN-only (no TURN), so share traffic never consumes relay bandwidth (§8.4). It is negotiated with its own signaling message types, which a peer running an older build cannot parse and therefore discards; a share with such a peer simply does not start, rather than degrading its existing general-purpose connection.
-- **Optional relay-only mode:** an off-by-default per-account setting restricts candidate gathering to relay candidates for real-time connections, hiding the user's address from co-participants at the cost of latency and quality (§6.4). Share is outside its scope.
+- **Optional relay-only mode:** an off-by-default per-account setting restricts candidate gathering to relay candidates for real-time connections, hiding the user's address from co-participants at the cost of latency and quality (§6.4).
 
 ### 14.3 Signaling Flow
 
@@ -1470,7 +1408,6 @@ The WebSocket relay handles signaling (SDP offers/answers, ICE candidates). WebR
 |---------|----------------|------------|
 | File transfer | RTCDataChannel | DTLS + AES-256-GCM file encryption |
 | Vault shard transfer | RTCDataChannel | DTLS + AES-256-GCM shard encryption |
-| Share chunks | RTCDataChannel | DTLS + AES-256-GCM chunk encryption |
 | Voice calls | RTCPeerConnection audio tracks | DTLS-SRTP + SFrame |
 | Video calls | RTCPeerConnection video tracks | DTLS-SRTP + SFrame |
 | Screen share video | Separate RTCPeerConnection | DTLS-SRTP + SFrame |
@@ -1482,7 +1419,7 @@ When two peers simultaneously attempt to establish a connection, the **polite-pe
 
 ### 14.6 Backpressure
 
-`getBufferedAmount()` monitoring prevents WebRTC data channel SCTP buffer overflow. The sender pauses when the buffer exceeds the threshold and resumes when it drains. Max 4 inflight chunks per peer for Share.
+`getBufferedAmount()` monitoring prevents WebRTC data channel SCTP buffer overflow. The sender pauses when the buffer exceeds the threshold and resumes when it drains.
 
 ---
 
@@ -1782,7 +1719,6 @@ The relay's parsers have libFuzzer targets of their own, ten of them, run every 
 | Server encryption | MLS (X25519 + AES-128-GCM + SHA-256 + Ed25519) | 128-bit AEAD | Group message encryption with O(log n) member changes |
 | Voice/video/screen share | SFrame (AES-128-GCM, MLS-derived keys) | 128-bit | Per-frame real-time media encryption |
 | File encryption | AES-256-GCM | 256-bit key, 96-bit nonce | Per-file encryption before transfer/storage |
-| Share chunks | AES-256-GCM (deterministic nonce per index) | 256-bit key, 96-bit nonce | Per-chunk encryption for P2P distribution |
 | Vault shards | AES-256-GCM (pre-erasure-coding) | 256-bit key, 96-bit nonce | File encryption before shard distribution |
 | Erasure coding | Reed-Solomon | Adaptive k/m | Fault-tolerant distributed storage |
 | Message signing | Ed25519 | 256-bit | Non-repudiable authorship proof |
@@ -1875,7 +1811,7 @@ The two auxiliary feeds served from the same location, news and service status, 
 - **Single relay dependency:** multi-relay support with cross-relay room gossip is designed but not yet deployed. Horizontal scaling to millions of users via a swarm of relay nodes is the planned architecture.
 - **No social recovery:** Shamir's Secret Sharing for key recovery via trusted contacts is designed but not implemented.
 - **No web client:** Windows, macOS, Linux, Android, and iOS are supported. A Flutter Web build is a future target with no working build today.
-- **Mobile media constraints:** voice and video calls (with SFrame E2EE), file transfer, DMs, MLS servers, vault, archive, and screen sharing with system audio (§6.8) all work on mobile. The remaining gap: the large-file Share transport (>34 MB, STUN-only) is excluded on mobile because it does not survive carrier-grade NAT. macOS below 13.0 cannot send screen-share audio (no capture API).
+- **Mobile media constraints:** voice and video calls (with SFrame E2EE), file transfer, DMs, MLS servers, vault, archive, and screen sharing with system audio (§6.8) all work on mobile. macOS below 13.0 cannot send screen-share audio (no capture API).
 - **MLS post-compromise recovery:** since 0.13 devices refresh their own leaf keys in turns (§5.4), but a device that is rarely online with the app open keeps an old leaf longer, and in a large server each device's turn comes less often than daily.
 - **Backdated writes from a stolen device:** server authority past the cut (§10.6) still compares a date the author picks, so a stolen device can place content at an old date through a replica that has not heard of its removal.
 - **Voice channels above 16 people:** voice forwarding is off in 0.14 (§6.5), so in a larger voice channel a member hears only the people it has a direct leg to, until the media forwarder carries voice.

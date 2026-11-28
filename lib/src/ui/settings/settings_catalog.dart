@@ -178,7 +178,7 @@ const List<SettingsSearchEntry> kSettingsSearchIndex = [
   SettingsSearchEntry('Show link previews', SettingsCategory.network, 'link preview embed card hide'),
   SettingsSearchEntry('Previews for links I send', SettingsCategory.network, 'link preview embed card'),
   SettingsSearchEntry('Storage used', SettingsCategory.storage, 'space disk clean clear'),
-  SettingsSearchEntry('Download automatically', SettingsCategory.storage, 'auto download threshold'),
+  SettingsSearchEntry('Download automatically', SettingsCategory.storage, 'auto download files off'),
   SettingsSearchEntry('Image quality', SettingsCategory.storage, 'webp compression lossless'),
   SettingsSearchEntry('Data folder', SettingsCategory.storage, 'location path'),
   SettingsSearchEntry('Recordings', SettingsCategory.storage, 'record screen call video folder'),

@@ -58,10 +58,10 @@ void main() {
       expect(web.fullUrl, 'hollow://join?room=code42');
     });
 
-    test('share link', () {
-      final link = classifyHollowLink('hollow://share/roothash:keyhex');
-      expect(link!.type, HollowLinkType.share);
-      expect(link.id, 'roothash:keyhex');
+    test('an old Hollow Share link is plain text', () {
+      // Hollow Share is gone: its links from older clients get no card.
+      expect(classifyHollowLink('hollow://share/roothash:keyhex'), isNull);
+      expect(classifyHollowLink('hollow://share/'), isNull);
     });
 
     test('recovery link requires server and token', () {
@@ -114,7 +114,6 @@ void main() {
           'a hollow://share/payload b hollow://recovery?server=s&token=t c '
           'https://hollow.anonlisten.com/join#server=xyz');
       expect(links.map((l) => l.type), [
-        HollowLinkType.share,
         HollowLinkType.recovery,
         HollowLinkType.serverInvite,
       ]);

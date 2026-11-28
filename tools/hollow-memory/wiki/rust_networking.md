@@ -457,7 +457,7 @@ Chunked binary streaming of files, vault shards, and Share chunks over WebSocket
 - `WS_CHUNK_SIZE` = 256 KB — max payload per WS binary frame
 - `TYPE_FILE` = `0x00` — file transfer
 - `TYPE_SHARD` = `0x01` — vault shard transfer
-- `TYPE_SHARE_CHUNK` = `0x02` — Hollow Share encrypted chunk
+- `0x02` — retired (Hollow Share's chunk type); a frame of it opens no stream
 - `TYPE_CONTINUATION` = `0xFF` — continuation chunk (not the first)
 
 ### StreamKind Enum

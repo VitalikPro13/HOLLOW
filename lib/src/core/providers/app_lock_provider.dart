@@ -2,7 +2,6 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/providers/duress_provider.dart';
-import 'package:hollow/src/core/providers/share_tab_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/ui/components/hollow_toast.dart';
@@ -54,9 +53,6 @@ final appLockBusyProvider = Provider<String?>((ref) {
       vc.isInVoiceChannel ||
       vc.isScreenSharing) {
     return 'Finish the call first.';
-  }
-  if (downloadingShares(ref.watch(shareTabProvider)).isNotEmpty) {
-    return 'Wait for the transfer to finish.';
   }
   return null;
 });

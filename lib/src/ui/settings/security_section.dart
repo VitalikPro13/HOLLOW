@@ -410,11 +410,9 @@ class AlwaysRelayCallsToggle extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     return SettingsSwitchRow(
       title: 'Always relay calls',
-      subtitle: 'Calls, video, screen shares and files up to 34 MB go through '
-          "the relay, so the people you talk to don't see your IP address. "
-          'Bigger files go straight to the person you send them to, who can '
-          'see your IP address. Quality may drop a little. Applies after a '
-          'restart.',
+      subtitle: 'Calls, video, screen shares and files go through the relay, '
+          "so the people you talk to don't see your IP address. Quality may "
+          'drop a little. Applies after a restart.',
       value: ref.watch(alwaysRelayCallsProvider),
       onChanged: (val) async {
         final notifier = ref.read(alwaysRelayCallsProvider.notifier);

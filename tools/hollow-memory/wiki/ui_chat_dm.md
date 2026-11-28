@@ -121,7 +121,7 @@ Takes the composer's `expandedText()` as the caption, clears the controller, and
 ## File Staging
 
 ### _stageFiles(List<StagedAttachment> incoming)
-The one staging entry (paste, drop, picker). `admitStagedAttachments(context, current: _staged, incoming:)` applies the 10-item album cap (toast for the overflow) and asks ONE `confirmLargeFilesShare` for every file over `kLargeFileThresholdBytes` in the batch (declined ones drop out); then `appendStaged` re-applies the cap against whatever `_staged` became while the question was open. Requests focus.
+The one staging entry (paste, drop, picker). `admitStagedAttachments(context, current: _staged, incoming:)` leaves out every file over `kMaxFileSendBytes` (34 MB, `core/file_send_limit.dart`) with ONE info toast (`fileTooLargeNotice(name)` for one, `filesTooLargeNotice(n)` for several; the rest of the batch stages; Hollow Share and its confirm dialog were removed Nov 2026), then applies the 10-item album cap (toast for the overflow); `appendStaged` re-applies the cap against whatever `_staged` became meanwhile. Requests focus.
 
 ### _stageClipboardImage(String path, String name)
 Called by the clipboard paste handler when an image is found; stages it via `_stageFiles`.
@@ -132,7 +132,7 @@ Opens `FilePicker.platform.pickFiles(allowMultiple: true)` and stages every pick
 ## Voice Recording
 
 ### _stageVoiceMessage(VoiceRecordingResult result)
-Callback from `VoiceRecorderBar` when the user finishes recording. Checks that the `.ogg` file exists; over the large-file threshold it asks `confirmLargeFileShare` (declined = delete the temp file). Otherwise sends it at once via `_sendFiles([...])` named "Voice message.ogg" (the name sets `isVoice`) -- voice messages auto-send without a confirmation step. Sets `_isRecordingVoice = false`.
+Callback from `VoiceRecorderBar` when the user finishes recording. Checks that the `.ogg` file exists; over the 34 MB send limit it deletes the temp file and shows `kVoiceMessageTooLargeNotice` (info toast), nothing is sent. Otherwise sends it at once via `_sendFiles([...])` named "Voice message.ogg" (the name sets `isVoice`) -- voice messages auto-send without a confirmation step. Sets `_isRecordingVoice = false`.
 
 Voice recording is toggled by tapping the microphone button in the input bar. When `_isRecordingVoice` is true, the entire text input row is replaced by `VoiceRecorderBar`. The mic button is disabled when a file is already staged.
 

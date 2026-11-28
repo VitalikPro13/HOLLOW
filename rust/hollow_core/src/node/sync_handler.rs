@@ -5267,7 +5267,6 @@ fn apply_sync_item_extras(
             sender_id: msg.s.clone(),
             server_id: sid.to_string(), channel_id: cid.to_string(),
             video_thumb: fm.vthumb.clone(),
-            share_ref: None,
             thumb_b64: thumb,
         });
     }

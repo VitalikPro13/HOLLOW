@@ -810,8 +810,6 @@ Future<void> sendFile({
   VideoThumbRef? vthumb,
   int? overrideWidth,
   int? overrideHeight,
-  String? shareRootHash,
-  String? shareKeyHex,
   bool? isVoice,
   Uint8List? posterBytes,
   String? album,
@@ -825,8 +823,6 @@ Future<void> sendFile({
   vthumb: vthumb,
   overrideWidth: overrideWidth,
   overrideHeight: overrideHeight,
-  shareRootHash: shareRootHash,
-  shareKeyHex: shareKeyHex,
   isVoice: isVoice,
   posterBytes: posterBytes,
   album: album,
@@ -878,35 +874,6 @@ Future<void> webrtcPeerConnected({required String peerId}) =>
 Future<void> webrtcPeerDisconnected({required String peerId}) =>
     RustLib.instance.api.crateApiNetworkWebrtcPeerDisconnected(peerId: peerId);
 
-/// Notify Rust that the DEDICATED Hollow Share data channel is open with a peer.
-///
-/// Tracked in its own set: Share runs a second, STUN-only peer connection so its
-/// bytes never ride the relay, and reporting it as a general channel would let Rust
-/// schedule Share chunks over the TURN-capable one.
-Future<void> webrtcSharePeerConnected({required String peerId}) => RustLib
-    .instance
-    .api
-    .crateApiNetworkWebrtcSharePeerConnected(peerId: peerId);
-
-/// Notify Rust that the dedicated Hollow Share data channel has closed.
-Future<void> webrtcSharePeerDisconnected({required String peerId}) => RustLib
-    .instance
-    .api
-    .crateApiNetworkWebrtcSharePeerDisconnected(peerId: peerId);
-
-/// Notify Rust that a Share chunk transfer failed on the Share data channel.
-/// Kept apart from [`webrtc_transfer_failed`], which also evicts the peer from the
-/// general set and drives the WS relay retry; neither applies to Share.
-Future<void> webrtcShareTransferFailed({
-  required String transferId,
-  required String peerId,
-  required String error,
-}) => RustLib.instance.api.crateApiNetworkWebrtcShareTransferFailed(
-  transferId: transferId,
-  peerId: peerId,
-  error: error,
-);
-
 /// Send a WebRTC signaling message to a peer, routed through the WSS relay.
 Future<void> webrtcSendSignal({
   required String peerId,
@@ -936,18 +903,15 @@ Future<void> webrtcTransferComplete({
   shardIndex: shardIndex,
 );
 
-/// Notify Rust that a WebRTC share-chunk transfer completed. Distinct from
-/// `webrtc_transfer_complete` because share chunks need a 32-bit chunk_index.
-Future<void> webrtcShareChunkComplete({
+/// The most bytes a data channel shard stream `transfer_id` from device `sender_peer_id`
+/// may declare: the shard our pull of it expects, else the shard send limit (HOL-SEC-270).
+/// Safe before the node starts.
+BigInt webrtcShardStreamCeiling({
   required String transferId,
-  required String tempPath,
   required String senderPeerId,
-  required int chunkIndex,
-}) => RustLib.instance.api.crateApiNetworkWebrtcShareChunkComplete(
+}) => RustLib.instance.api.crateApiNetworkWebrtcShardStreamCeiling(
   transferId: transferId,
-  tempPath: tempPath,
   senderPeerId: senderPeerId,
-  chunkIndex: chunkIndex,
 );
 
 /// Report bytes received so far on a WebRTC file stream; Rust shows them on the card of
@@ -2099,10 +2063,6 @@ sealed class NetworkEvent with _$NetworkEvent {
     /// for a vault video.
     VideoThumbRef? videoThumb,
 
-    /// Hidden Share back-reference for large files / progressive video streaming.
-    String? shareRootHash,
-    String? shareKeyHex,
-
     /// Tiny base64 WebP placeholder thumbnail — rendered blurred under the
     /// Download button for gated/undownloaded images (issue #41 carry-over).
     String? thumbB64,
@@ -2277,7 +2237,6 @@ sealed class NetworkEvent with _$NetworkEvent {
     required BigInt totalSize,
     required String kind,
     required int shardIndex,
-    required int chunkIndex,
   }) = NetworkEvent_WebRtcSendFile;
 
   /// Forward incoming voice call signaling message to Dart.
@@ -2464,53 +2423,6 @@ sealed class NetworkEvent with _$NetworkEvent {
   }) = NetworkEvent_RecoveryPoolFileRecovered;
   const factory NetworkEvent.recoveryPoolStopped({required String serverId}) =
       NetworkEvent_RecoveryPoolStopped;
-  const factory NetworkEvent.shareManifestReady({
-    required String rootHash,
-    required String fileName,
-    required BigInt totalSize,
-    required int chunkCount,
-  }) = NetworkEvent_ShareManifestReady;
-  const factory NetworkEvent.shareProgress({
-    required String rootHash,
-    required int chunksHave,
-    required int chunksTotal,
-    required int seeders,
-    required int leechers,
-    required BigInt bytesPerSec,
-  }) = NetworkEvent_ShareProgress;
-  const factory NetworkEvent.shareCompleted({
-    required String rootHash,
-    required String diskPath,
-  }) = NetworkEvent_ShareCompleted;
-  const factory NetworkEvent.shareFailed({
-    required String rootHash,
-    required String error,
-  }) = NetworkEvent_ShareFailed;
-  const factory NetworkEvent.shareSeedingChanged({
-    required String rootHash,
-    required bool seeding,
-    required int seeders,
-    required int leechers,
-    required BigInt bytesUploaded,
-  }) = NetworkEvent_ShareSeedingChanged;
-  const factory NetworkEvent.shareCreated({
-    required String rootHash,
-    required String link,
-    required String fileName,
-    required BigInt totalSize,
-  }) = NetworkEvent_ShareCreated;
-  const factory NetworkEvent.shareCreatedHidden({
-    required String rootHash,
-    required String keyHex,
-    required String fileName,
-    required BigInt totalSize,
-  }) = NetworkEvent_ShareCreatedHidden;
-  const factory NetworkEvent.shareList({required List<ShareEntry> entries}) =
-      NetworkEvent_ShareList;
-  const factory NetworkEvent.shareNeedWebRtc({
-    required String peerId,
-    required bool hidden,
-  }) = NetworkEvent_ShareNeedWebRtc;
   const factory NetworkEvent.licenseError({required String reason}) =
       NetworkEvent_LicenseError;
 
@@ -2814,74 +2726,6 @@ class ReadMarkerEntry {
           key == other.key &&
           messageId == other.messageId &&
           ts == other.ts;
-}
-
-/// Lightweight FFI mirror of node::types::ShareEntryRef.
-class ShareEntry {
-  final String rootHash;
-  final String fileName;
-  final BigInt totalSize;
-  final int chunksHave;
-  final int chunksTotal;
-  final String state;
-  final bool seeding;
-  final String? diskPath;
-  final BigInt bytesUploaded;
-  final String shareLink;
-  final PlatformInt64 createdAt;
-  final String? serverId;
-  final String? contextType;
-
-  const ShareEntry({
-    required this.rootHash,
-    required this.fileName,
-    required this.totalSize,
-    required this.chunksHave,
-    required this.chunksTotal,
-    required this.state,
-    required this.seeding,
-    this.diskPath,
-    required this.bytesUploaded,
-    required this.shareLink,
-    required this.createdAt,
-    this.serverId,
-    this.contextType,
-  });
-
-  @override
-  int get hashCode =>
-      rootHash.hashCode ^
-      fileName.hashCode ^
-      totalSize.hashCode ^
-      chunksHave.hashCode ^
-      chunksTotal.hashCode ^
-      state.hashCode ^
-      seeding.hashCode ^
-      diskPath.hashCode ^
-      bytesUploaded.hashCode ^
-      shareLink.hashCode ^
-      createdAt.hashCode ^
-      serverId.hashCode ^
-      contextType.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is ShareEntry &&
-          runtimeType == other.runtimeType &&
-          rootHash == other.rootHash &&
-          fileName == other.fileName &&
-          totalSize == other.totalSize &&
-          chunksHave == other.chunksHave &&
-          chunksTotal == other.chunksTotal &&
-          state == other.state &&
-          seeding == other.seeding &&
-          diskPath == other.diskPath &&
-          bytesUploaded == other.bytesUploaded &&
-          shareLink == other.shareLink &&
-          createdAt == other.createdAt &&
-          serverId == other.serverId &&
-          contextType == other.contextType;
 }
 
 /// FFI-facing sender profile for guest sync.

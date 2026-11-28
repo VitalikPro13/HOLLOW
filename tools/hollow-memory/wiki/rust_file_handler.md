@@ -15,7 +15,7 @@ Orchestrates all file transfer flows: sending files in DMs and channels, receivi
 `file_handler.rs:handle_send_file()` -- Entry point for `NodeCommand::SendFile`. Handles both DM and channel file sends.
 
 ### Parameters
-Receives: `peer_id` (Some for DM), `server_id`+`channel_id` (Some for channel), `file_path`, `message_id`, `message_text`, `vthumb` (video thumbnail back-reference), `override_width`/`override_height` (Dart-supplied dimensions for video previews), `share_ref` (hidden Share back-reference for >34 MB files), `album` (signed album id, bound into the v3 payload), plus the full swarm state suite (event_tx, server_states, keypair, olm, mls, ws_cmd_tx, ws_room_peers, webrtc_peers, pending_webrtc_sends, gossip_overlays).
+Receives: `peer_id` (Some for DM), `server_id`+`channel_id` (Some for channel), `file_path`, `message_id`, `message_text`, `vthumb` (video thumbnail back-reference), `override_width`/`override_height` (Dart-supplied dimensions for video previews), `album` (signed album id, bound into the v3 payload), plus the full swarm state suite (event_tx, server_states, keypair, olm, mls, ws_cmd_tx, ws_room_peers, webrtc_peers, pending_webrtc_sends, gossip_overlays).
 
 ### Step-by-step flow
 
@@ -23,7 +23,7 @@ Receives: `peer_id` (Some for DM), `server_id`+`channel_id` (Some for channel), 
 
 2. **Extract filename and extension.** Original name preserved for metadata; extension lowercased for MIME detection.
 
-3. **Size limit check (share_ref bypass #1).** Default 34 MB for DMs (`file_transfer::DEFAULT_MAX_FILE_SIZE`). For channels, reads `max_file_size_mb` from the server's CRDT settings (falls back to 34). **When `share_ref.is_some()`, the size check is skipped entirely** -- Share handles delivery with no size limit. This is the first of three share_ref bypass points. On size violation, emits `FileFailed`.
+3. **Size limit check.** Default 34 MB for DMs (`file_transfer::DEFAULT_MAX_FILE_SIZE`). For channels, `file_size_limit` reads `max_file_size_mb` from the server's CRDT settings, which can only LOWER the send limit (HOL-SEC-270). Judged on `at_rest::plaintext_len` BEFORE the file is read (no exemption since Hollow Share was removed, Nov 2026), and again on the bytes read. On violation, emits `FileFailed`.
 
 3b. **Mint the send stamp.** `order_us = chat_clock::next_send_stamp_us()` is taken BEFORE the conversion / video-poster hop and rides `SendFileConvertedPayload` (with `album`) into `finish_send_file`, whose `timestamp` is `order_us / 1000`. Conversions finish in any order (an animated GIF encodes slowest); stamping after them reordered an album's items.
 
@@ -58,10 +58,9 @@ Receives: `peer_id` (Some for DM), `server_id`+`channel_id` (Some for channel), 
     - Sends text message via MLS single encrypt + relay fan-out to all reachable members.
     - **Vault-only optimization:** When `use_vault_only` (6+ members, non-image), calls `pipeline::aes_generate_key_nonce()` to generate only the key+nonce WITHOUT encrypting the file. Skips temp file write entirely. The actual encryption happens later in the vault upload path (`crdt.rs`).
     - **Normal path:** AES-encrypts file data via `pipeline::aes_encrypt()`, writes ciphertext to `.stream_send_{file_id}.tmp`.
-    - Builds `MessageEnvelope::FileHeader` with AES key/nonce and optional `share_ref`.
+    - Builds `MessageEnvelope::FileHeader` with AES key/nonce.
     - Broadcasts FileHeader via MLS (`send_mls_broadcast()`) or Olm fallback.
     - **Binary streaming decision:**
-      - `share_ref.is_some()`: Skip all binary streaming (Share handles delivery).
       - `use_vault_only` (6+ members, non-image): Skip streaming (vault shards distribute separately). No temp file created.
       - Gossip overlay exists: Gossip broadcast to neighbors. Sends `BroadcastMeta` via MLS, then `broadcast_to_gossip_neighbors()`.
       - Small server (no gossip): Full replication -- stream to each reachable member via `stream_to_peer()`.
@@ -80,7 +79,7 @@ Receives: `peer_id` (Some for DM), `server_id`+`channel_id` (Some for channel), 
 
 **A refused answer never ends the pull.** The Olm header arm only peeks at the receipt while it judges; the receipt is spent and the ask retired (`file_asks::retire`) only once every gate passed (`file_header_refused`, the claim check, the card gate `header_meta_judged`, size, mute, channel, media-only, block). A refused answer writes no card and registers no key, so its stream parks as an undecryptable early temp (bounded, `MAX_EARLY_STREAMS_PER_SENDER`); the ask stays in flight with that holder in `asked`, and the retry sweep moves it to the next holder after `FILE_ASK_TIMEOUT_SECS` (nobody left = the card hears `waiting`; a holder appearing later is asked). Before 0.14 round 2 the receipt and ask went first, so one refused answer ended the pull with no event (harness `t14_a_wrong_proof_answer_is_refused_and_the_pull_goes_on`, order guard `file_header_gate_stays_wired`).
 
-**The negative answer.** The FileRequest RESPONDER (swarm.rs) answers `HavenMessage::FileUnavailable { file_id, reason: gone | expired }` (`file_unavail`; like `file_req` and `pub_file_hdr` it rides the Olm lane, `olm_lane::carry`, since 2026-09-28, so the relay reads no file id) ONLY after the same entitlement gate the positive answer passes and only when a row exists; blocked, unknown id and non-entitled requesters keep getting silence (an answer to "unknown" would let a stranger tell "holds a row for X" from "does not": a membership leak). Not servable = `expired_at` set, `disk_path` None, or the read fails. A channel file's positive answer header carries the card's kept device proof (`meta_dev`, from `files.meta_dev`): the asker judges that header with `header_meta_judged` like a live one, so past the server's cut a proof-less answer is refused and the bytes never land (0.14 fleet `fleet_channel_file_catchup` G3, `fleet_file_card_states` G4). A 0.13 holder serves no proof: when the asker asked that holder and keeps a proof for the file, it judges the answer by its own proof, which counts only when it signs the answer's exact card (`header_meta_judged(.., pulled)`); a carried proof is always judged alone, and a holder whose proof fails is refused like any other.
+**The negative answer.** The FileRequest RESPONDER (swarm.rs) answers `HavenMessage::FileUnavailable { file_id, reason: gone | expired }` (`file_unavail`; like `file_req` and `pub_file_hdr` it rides the Olm lane, `olm_lane::carry`, since 2026-09-28, so the relay reads no file id) ONLY after the same entitlement gate the positive answer passes and only when a row exists; blocked, unknown id and non-entitled requesters keep getting silence (an answer to "unknown" would let a stranger tell "holds a row for X" from "does not": a membership leak). Not servable = `expired_at` set, `disk_path` None, the read fails, or the file is over the send limit by its recorded size or its bytes on disk, judged before a relay place is taken and before the read (`file_unservable`, then `servable_file_bytes` judges the length read again; reason `too_large`, counted as gone by the asker; an old Hollow Share download, HOL-SEC-270). Judging before relay admission matters: an over-limit file asked while the asker's relay places are full would otherwise sit as a silent `Busy` instead of ending the ask. A channel file's positive answer header carries the card's kept device proof (`meta_dev`, from `files.meta_dev`): the asker judges that header with `header_meta_judged` like a live one, so past the server's cut a proof-less answer is refused and the bytes never land (0.14 fleet `fleet_channel_file_catchup` G3, `fleet_file_card_states` G4). A 0.13 holder serves no proof: when the asker asked that holder and keeps a proof for the file, it judges the answer by its own proof, which counts only when it signs the answer's exact card (`header_meta_judged(.., pulled)`); a carried proof is always judged alone, and a holder whose proof fails is refused like any other.
 
 **Deleted public posts (HOL-SEC-194, 0.14):** a non-member asking for the file of a DELETED post in a public channel gets silence, never bytes and never `file_unavail` (members keep deleted posts as evidence; the guest page leaves them out). A read failing because a concurrent write retired the key no longer reads as "gone" (the at-rest race below, 9dca9022).
 
@@ -122,7 +121,7 @@ A file send AES-encrypts the plaintext into a `.stream_send_{file_id}*.tmp` ciph
 
 ## handle_webrtc_send_complete()
 
-`file_handler.rs:handle_webrtc_send_complete()` -- Handles `NodeCommand::WebRtcSendComplete`. Cleans up after a successful send: removes the entry from `pending_webrtc_sends`, deletes temp `.stream_send_*` files. Also cleans Share chunk temps: if the transfer_id contains `:` (format `{short_root}:{chunk_index}`), removes `.send_{short_root}_{idx}.tmp` from the shares directory.
+`file_handler.rs:handle_webrtc_send_complete()` -- Handles `NodeCommand::WebRtcSendComplete`. Cleans up after a successful send: removes the entry from `pending_webrtc_sends`, deletes temp `.stream_send_*` files.
 
 ---
 
@@ -141,9 +140,6 @@ A relay file stream is never judged dead by presence: the relay reports a sender
 ## handle_completed_stream()
 
 `file_handler.rs:handle_completed_stream()` -- Core handler for completed stream transfers. Dispatches on `StreamKind`:
-
-### StreamKind::ShareChunk
-Early return -- share chunks have their own completion path (`share_handler::handle_webrtc_share_chunk_complete()`).
 
 ### StreamKind::File
 1. Looks up `PendingFileStream` by file_id.
@@ -168,26 +164,26 @@ Early return -- share chunks have their own completion path (`share_handler::han
 
 `file_handler.rs:handle_envelope_file_header()` -- Handles `MessageEnvelope::FileHeader` received via MLS decryption in the channel path.
 
-### Share_ref bypass #2 (size check)
-When `share_ref.is_none()`, validates file size against server's `max_file_size_mb` setting. When `share_ref.is_some()`, skips the size check entirely.
+### Size check
+Every header is judged against `file_size_limit` (the server's `max_file_size_mb` where it is lower than the send limit; `mls_file_header_exceeds_cap` -> `header_size_refused`); an explicit pull is judged against the send limit, so a limit lowered later never strands an old file and a raised one lifts nothing (HOL-SEC-270). An older client's `share_ref` key is ignored at parse.
 
 ### Flow
-1. Logs the FileHeader with share_ref status.
-2. Explicit-pull receipt check (`requested_file_receipts.get(fid)`, 300s TTL) — a matching receipt bypasses the size cap AND the auto-download gate.
-3. Size validation (with share_ref + explicit-request bypass), the mute and media-only drop, then the card gate (`header_meta_judged`, no kept-proof borrowing: a push is never an answer we asked for). Only now is the receipt spent and the decline pin cleared: a refused push used to spend them, so the asked holder's answer then met the auto-download gate and was declined (unit `a_refused_mls_push_keeps_the_pull_receipt`, order guard `file_header_gate_stays_wired`). The MLS arm keeps no ask table, so it never ends an ask; the retry sweep retires one whose bytes landed.
-4. Saves file metadata to DB (`insert_file_metadata()`); persists `share_ref` via `set_file_share_ref()` when present.
+1. Logs the FileHeader.
+2. Explicit-pull receipt check (`requested_file_receipts.get(fid)`, 300s TTL) — a matching receipt bypasses the auto-download gate and is held to the send limit.
+3. Size validation, the mute and media-only drop, then the card gate (`header_meta_judged`, no kept-proof borrowing: a push is never an answer we asked for). Only now is the receipt spent and the decline pin cleared: a refused push used to spend them, so the asked holder's answer then met the auto-download gate and was declined (unit `a_refused_mls_push_keeps_the_pull_receipt`, order guard `file_header_gate_stays_wired`). The MLS arm keeps no ask table, so it never ends an ask; the retry sweep retires one whose bytes landed.
+4. Saves file metadata to DB (`insert_file_metadata()`).
 5. **Auto-download gate (issue #41):** `auto_ok = explicitly_requested || pending_file_streams.contains_key(fid) || auto_download_allows(size, name, "server:{sid}", voice)`. When gated: fid → `declined_file_ids`, early-arrival temp deleted, `FileFailed { error: "auto_download_off" }` emitted (Dart pins the bubble on its Download button), NO stream registration.
-6. **PendingFileStream registration (share_ref bypass):** When `auto_ok`, `share_ref.is_none()` and AES key/nonce are present, registers a `PendingFileStream` for binary stream completion. When `share_ref.is_some()`, skips registration entirely -- Share handles delivery.
+6. **PendingFileStream registration:** When `auto_ok` and AES key/nonce are present, registers a `PendingFileStream` for binary stream completion.
 7. **Early arrival check:** If an early file stream exists (WebRTC bytes arrived before header), immediately processes it via `handle_completed_stream()`.
-8. Emits `NetworkEvent::FileHeaderReceived` with `share_ref` passed through (Dart uses this to trigger Share-based download).
+8. Emits `NetworkEvent::FileHeaderReceived`.
 
 ---
 
 ## Auto-download gate (issue #41)
 
-Config global lives at the top of `file_handler.rs`: `AutoDownloadConf { threshold_mb, overrides }` behind a `OnceLock<Mutex<_>>`, default-permissive (169 MB) until Dart pushes via the `set_auto_download_config` FFI (api/network.rs, runtime-effective). `threshold_mb == 0` = off. Overrides keyed `dm:{master}` / `server:{server_id}`; `false` = never auto, `true` = auto even when global is 0 (falls back to 169). Helpers: `global_auto_download_mb()`, `effective_auto_download_mb(context_key)`, `auto_download_allows(size, file_name, context_key, voice)` — voice messages exempt via the header's `voice: bool` flag (0.9.4+, from the `send_file` FFI `is_voice` param) OR the legacy filename pattern `is_voice_message_name()` (`voice_*.ogg` recorder temp basename / `"Voice message.ogg"`; the Dart twin is `isVoiceMessageFile` in settings_provider.dart — gated Dart sweeps still pull voice files).
+Config global lives at the top of `file_handler.rs`: `AutoDownloadConf { threshold_mb, overrides }` behind a `OnceLock<Mutex<_>>`, default ON (`AUTO_DOWNLOAD_DEFAULT_MB` = the send limit in MB, 34) until Dart pushes via the `set_auto_download_config` FFI (api/network.rs, runtime-effective). The setting is a plain on/off switch since nothing over 34 MB can be sent: Dart pushes 34 or 0, and an old stored size reads as on (`auto_download_mb_from_setting`, also the push fetch's reading). `threshold_mb == 0` = off. Overrides keyed `dm:{master}` / `server:{server_id}`; `false` = never auto, `true` = auto even when global is 0 (falls back to 34). Helpers: `global_auto_download_mb()`, `effective_auto_download_mb(context_key)`, `auto_download_allows(size, file_name, context_key, voice)` — voice messages exempt via the header's `voice: bool` flag (0.9.4+, from the `send_file` FFI `is_voice` param) OR the legacy filename pattern `is_voice_message_name()` (`voice_*.ogg` recorder temp basename / `"Voice message.ogg"`; the Dart twin is `isVoiceMessageFile` in settings_provider.dart — gated Dart sweeps still pull voice files).
 
-The gate applies to PUSHED streams only (metadata always lands so the card renders). Pull paths (DM/channel/guest sweeps, share auto-start) are gated in **Dart** before any request is made. The FCM background-fetch node loads the same config from the SQLCipher settings table at fetch start (`fetch.rs::load_auto_download_conf_from_settings`) and gates its inline-image write. Event-loop state: `requested_file_receipts` (explicit pulls; also inserted by `RequestPublicFile`; cleared on WS disconnect) and `declined_file_ids` (RAM, survives reconnect). Declined bytes that arrive anyway are deleted at BOTH stream-completion entry points (WsEvent::BinaryDirect intercept + WebRtcTransferComplete arm) with a `FileFailed("auto_download_off")` emit; the 500ms stream-progress poll also skips declined fids.
+The gate applies to PUSHED streams only (metadata always lands so the card renders). Pull paths (DM/channel/guest sweeps) are gated in **Dart** before any request is made. The FCM background-fetch node loads the same config from the SQLCipher settings table at fetch start (`fetch.rs::load_auto_download_conf_from_settings`) and gates its inline-image write. Event-loop state: `requested_file_receipts` (explicit pulls; also inserted by `RequestPublicFile`; cleared on WS disconnect) and `declined_file_ids` (RAM, survives reconnect). Declined bytes that arrive anyway are deleted at BOTH stream-completion entry points (WsEvent::BinaryDirect intercept + WebRtcTransferComplete arm) with a `FileFailed("auto_download_off")` emit; the 500ms stream-progress poll also skips declined fids.
 
 **Sender-side pre-negotiation (0.9.4):** each device advertises its effective threshold to DM peers via `HavenMessage::AutoDownloadPref { mb }` over the Olm lane — on `is_new` DM-room join (both PeerJoined and RoomMembers paths, `advertise_auto_dl_pref_to_peer`) and re-broadcast on config change (`set_auto_download_config` enqueues `NodeCommand::ReadvertiseAutoDlPref` → `advertise_auto_dl_pref_to_all`). Counterparty devices get `effective("dm:{their_master}")`; own siblings get the global. The receive arm clamps to 0..=2048 and stores into `peer_auto_dl: HashMap<device, u32>` (swarm local, cleared on `WsEvent::SessionLost`). `send_dm_file_to_device` consults it via `receiver_pref_declines()`: gated live target → metadata-only header (no AES material, no bytes on the wire); gated offline image → companion envelope + metadata-only card instead of inlined bytes. Voice bypasses. No advert (old client / server-room-only peer) → push as before; the receive gate stays as enforcement.
 
@@ -197,28 +193,14 @@ The gate applies to PUSHED streams only (metadata always lands so the card rende
 
 ---
 
-## DM FileHeader handler in swarm.rs (share_ref bypass #3)
+## DM FileHeader handler in swarm.rs
 
-`swarm.rs` -- Handles `MessageEnvelope::FileHeader` received via Olm decryption in the DM path. Same bypass points as the MLS path:
+`swarm.rs` -- Handles `MessageEnvelope::FileHeader` received via Olm decryption in the DM path, mirroring the MLS path:
 
-1. **Size check bypass:** `if share_ref.is_none() && !explicitly_requested` gates the size validation against 34 MB default or server setting.
+1. **Size check:** `header_size_refused` against the server setting (`file_size_limit`: the send limit for a DM, the server's limit where lower; the send limit for an explicit pull).
 2. **Auto-download gate** (context key `dm:{master}` / `server:{sid}`), mirroring the MLS arm; the inline-image (0x08 relay-buffered) branch stores the sentinel MESSAGE row regardless but drops the ciphertext when gated (manual download re-pulls from the sender).
-3. **PendingFileStream skip:** `if auto_ok && share_ref.is_none() && let (Some(ak), Some(an)) = (aes_key, aes_nonce)` gates stream registration.
-4. Emits `FileHeaderReceived` with `share_ref` for Dart to handle.
-
----
-
-## The THREE share_ref Bypass Points (Critical)
-
-Files >34 MB use a hidden Share for delivery. `ShareRef` in the `FileHeader` signals this. Three code locations must skip size checks and P2P stream registration:
-
-| # | Location | What is bypassed |
-|---|----------|-----------------|
-| 1 | `file_handler.rs:handle_send_file()` line ~83 | Sender-side size limit check (`if share_ref.is_none() && file_data.len() > max_size`) |
-| 2 | `file_handler.rs:handle_envelope_file_header()` line ~978 | Receiver-side MLS path size check + PendingFileStream registration |
-| 3 | `swarm.rs` DM FileHeader handler line ~3451 | Receiver-side Olm/DM path size check + PendingFileStream registration |
-
-Additionally, `handle_send_file()` skips writing ciphertext to temp and skips binary streaming when `share_ref.is_some()` (line ~468 and ~494).
+3. **PendingFileStream registration:** `if auto_ok && let (Some(ak), Some(an)) = (aes_key, aes_nonce)`.
+4. Emits `FileHeaderReceived`.
 
 ---
 
@@ -437,15 +419,12 @@ bytes is the right side of that deal every time.
 ## Key Types (from types.rs)
 
 ### PendingFileStream
-Stored in `pending_file_streams: HashMap<String, PendingFileStream>` keyed by file_id. Holds AES key/nonce, file metadata, and sender info. Created when a FileHeader arrives with AES key (non-share-ref). Consumed when the binary stream completes.
+Stored in `pending_file_streams: HashMap<String, PendingFileStream>` keyed by file_id. Holds AES key/nonce, file metadata, and sender info. Created when a FileHeader arrives with AES key. Consumed when the binary stream completes.
 
 Fields: `aes_key`, `aes_nonce`, `file_name`, `ext`, `sender`, `server_id`, `channel_id`, `message_id`, `is_image`, `width`, `height`.
 
 ### VideoThumbRef
 Back-reference from a thumbnail image to the underlying video stored in the vault. Carried in `MessageEnvelope::FileHeader`. Fields: `cid` (vault content_id), `ext`, `name`, `size`, `dur_ms`.
-
-### ShareRef
-Back-reference to a hidden Share for large file delivery. Fields: `root_hash` (hex, 64 chars), `key` (AES-256-GCM key, hex, 64 chars). Embedded in `MessageEnvelope::FileHeader` so the receiver joins the share swarm.
 
 ---
 

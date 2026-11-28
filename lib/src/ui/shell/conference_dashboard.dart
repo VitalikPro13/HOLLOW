@@ -503,7 +503,6 @@ class _JoinConferenceDialogState extends ConsumerState<_JoinConferenceDialog>
         setState(() => _error = "That's a ${switch (link.type) {
               HollowLinkType.serverInvite => 'server invite',
               HollowLinkType.roomInvite => 'room invite',
-              HollowLinkType.share => 'share link',
               HollowLinkType.recovery => 'recovery link',
               HollowLinkType.conference => 'conference link',
               HollowLinkType.redeem => 'support code',

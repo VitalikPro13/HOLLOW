@@ -65,6 +65,15 @@ fn mid_hash(mid: &str) -> u64 {
     })
 }
 
+/// A Hollow Share download waiting to be unsealed (`share_unseal_pending`).
+pub(crate) struct ShareUnsealNote {
+    pub path: String,
+    pub partial: bool,
+    /// The key id its file had when noted; `None` when that could not be read.
+    pub uid: Option<[u8; 16]>,
+    pub tries: u32,
+}
+
 /// A user profile stored locally (ours or a peer's).
 #[derive(Default)]
 pub(crate) struct StoredProfile {
@@ -252,9 +261,6 @@ pub(crate) struct StoredFile {
     /// Link back to the underlying vault video when this file is its thumbnail,
     /// persisted as JSON.
     pub video_thumb: Option<crate::node::VideoThumbRef>,
-    /// Share back-reference for share-backed (>34 MB) files, persisted so a
-    /// manual download can rejoin the share swarm after a restart (issue #41).
-    pub share_ref: Option<crate::node::ShareRef>,
     /// Tiny base64 WebP placeholder, rendered blurred under the Download button while
     /// the real bytes are gated or undownloaded.
     pub thumb_b64: Option<String>,
@@ -525,6 +531,98 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
     conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
         .and_then(|mut s| s.exists([name]))
         .unwrap_or(false)
+}
+
+/// Hollow Share's tables, gone with the feature: their rows held each share's link
+/// key and paths, so they are erased with zeroed pages, and the share reference a
+/// file row kept goes with them. The downloads a share saved are noted first for
+/// `at_rest::unseal_retired_share_downloads`; the tables stay for the next open while
+/// that note cannot be written.
+fn drop_share_tables(conn: &Connection) {
+    if !table_exists(conn, "shares") && !table_exists(conn, "share_chunks") {
+        return;
+    }
+    if let Err(e) = note_share_downloads(conn) {
+        crate::hollow_log!("[HOLLOW] Share tables kept for now, their downloads not noted: {e}");
+        return;
+    }
+    let secure: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0)).unwrap_or(0);
+    migrate(conn, "PRAGMA secure_delete = ON;");
+    migrate(conn, "UPDATE files SET share_ref_json = NULL WHERE share_ref_json IS NOT NULL;");
+    migrate(conn, "DELETE FROM share_chunks;");
+    migrate(conn, "DELETE FROM shares;");
+    migrate(conn, "DROP TABLE IF EXISTS share_chunks;");
+    migrate(conn, "DROP TABLE IF EXISTS shares;");
+    migrate(conn, "DELETE FROM app_settings WHERE key = 'share_download_path';");
+    migrate(conn, &format!("PRAGMA secure_delete = {secure};"));
+}
+
+/// Where each share saved its file, and the unfinished download it left in the folder
+/// it saved to: a folder the user picked holds bytes only this database's keys open.
+fn note_share_downloads(conn: &Connection) -> Result<(), String> {
+    create_share_unseal_table(conn)?;
+    if !table_exists(conn, "shares") {
+        return Ok(());
+    }
+    let has_save_dir = conn
+        .prepare("SELECT save_dir FROM shares LIMIT 0")
+        .is_ok();
+    let sql = if has_save_dir {
+        "SELECT root_hash, disk_path, save_dir FROM shares"
+    } else {
+        "SELECT root_hash, disk_path, NULL FROM shares"
+    };
+    let mut stmt = conn.prepare(sql).map_err(|e| format!("read shares: {e}"))?;
+    let rows: Vec<(String, Option<String>, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(|e| format!("read shares: {e}"))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("read shares: {e}"))?;
+    for (root_hash, disk_path, save_dir) in rows {
+        let mut noted = Vec::new();
+        if let Some(p) = disk_path.filter(|p| !p.is_empty()) {
+            noted.push((p, false));
+        }
+        let hash_ok = root_hash.len() == 64 && root_hash.bytes().all(|b| b.is_ascii_hexdigit());
+        if let Some(dir) = save_dir.filter(|d| hash_ok && !d.is_empty()) {
+            noted.push((std::path::Path::new(&dir).join(format!("{root_hash}.partial")).to_string_lossy().into_owned(), true));
+        }
+        for (path, partial) in noted {
+            note_share_path(conn, &path, partial)?;
+        }
+    }
+    Ok(())
+}
+
+/// `uid` = the key id of the sealed file the path held when noted, NULL when it could
+/// not be read then; `tries` = the starts its unseal failed on.
+fn create_share_unseal_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS share_unseal_pending (
+            path    TEXT PRIMARY KEY,
+            partial INTEGER NOT NULL DEFAULT 0,
+            uid     BLOB,
+            tries   INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .map_err(|e| format!("share_unseal_pending table: {e}"))
+}
+
+/// Note one share path bound to the sealed file it holds now, so a later start unseals
+/// only that file there; a path holding nothing of ours is not noted.
+fn note_share_path(conn: &Connection, path: &str, partial: bool) -> Result<(), String> {
+    use crate::node::at_rest::{NoteUid, uid_to_note};
+    let uid = match uid_to_note(std::path::Path::new(path)) {
+        NoteUid::Nothing => return Ok(()),
+        NoteUid::Sealed(uid) => Some(uid.to_vec()),
+        NoteUid::Unknown => None,
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO share_unseal_pending (path, partial, uid) VALUES (?1, ?2, ?3)",
+        params![path, partial, uid],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("note a share download: {e}"))
 }
 
 /// Run `body` in one `BEGIN IMMEDIATE` transaction: committed whole, or rolled back
@@ -921,7 +1019,7 @@ fn dm_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessag
 }
 
 /// Column list every files query selects, in [`stored_file_from_row`] order.
-const FILE_COLS: &str = "file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, chunks_received, is_image, width, height, message_id, context_type, context_id, sender_id, is_mine, created_at, completed_at, disk_path, hidden_at, video_thumb_json, expired_at, share_ref_json, thumb_b64, sha256";
+const FILE_COLS: &str = "file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, chunks_received, is_image, width, height, message_id, context_type, context_id, sender_id, is_mine, created_at, completed_at, disk_path, hidden_at, video_thumb_json, expired_at, thumb_b64, sha256";
 
 /// Map one row selected via [`FILE_COLS`] to a StoredFile.
 fn stored_file_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFile> {
@@ -947,11 +1045,8 @@ fn stored_file_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFile>
         hidden_at: row.get(18)?,
         expired_at: row.get(20)?,
         video_thumb: MessageStore::parse_video_thumb_json(row.get::<_, Option<String>>(19)?),
-        share_ref: row
-            .get::<_, Option<String>>(21)?
-            .and_then(|s| serde_json::from_str(&s).ok()),
-        thumb_b64: row.get(22)?,
-        sha256: row.get(23)?,
+        thumb_b64: row.get(21)?,
+        sha256: row.get(22)?,
     })
 }
 
@@ -1549,10 +1644,8 @@ impl MessageStore {
         // from disk with the row kept as a placeholder.
         migrate(conn, "ALTER TABLE files ADD COLUMN expired_at INTEGER;");
 
-        // Persisted ShareRef for share-backed (>34 MB) files. The share root hash and key
-        // used to live only in the live FileHeader, so a manual download after a restart
-        // had no way back into the swarm: the fallback FileRequest re-serves the bytes
-        // with share_ref None and the requester's own 34 MB cap rejects them.
+        // A share-backed file's ShareRef until Hollow Share was removed; never read since,
+        // emptied by `drop_share_tables` and kept so an older build still opens the file.
         migrate(conn, "ALTER TABLE files ADD COLUMN share_ref_json TEXT;");
 
         // Tiny base64 WebP placeholder, rendered blurred under the Download button while
@@ -1839,35 +1932,7 @@ impl MessageStore {
                 pinned_at      INTEGER NOT NULL
             )")?;
 
-        // One row per share created, opened or downloaded. If the user loses the link and
-        // the row is gone the file is unrecoverable, which is the point.
-        ddl(conn, "shares table",
-            "CREATE TABLE IF NOT EXISTS shares (
-                root_hash       TEXT PRIMARY KEY,
-                file_name       TEXT NOT NULL,
-                file_ext        TEXT NOT NULL,
-                mime            TEXT NOT NULL,
-                total_size      INTEGER NOT NULL,
-                chunk_size      INTEGER NOT NULL,
-                chunk_count     INTEGER NOT NULL,
-                manifest_json   TEXT NOT NULL,
-                encryption_key  BLOB NOT NULL,
-                share_link      TEXT NOT NULL,
-                state           TEXT NOT NULL,
-                seeding         INTEGER NOT NULL DEFAULT 1,
-                disk_path       TEXT,
-                save_dir        TEXT,
-                bytes_uploaded  INTEGER NOT NULL DEFAULT 0,
-                created_at      INTEGER NOT NULL,
-                completed_at    INTEGER
-            )")?;
-        migrate(conn, "ALTER TABLE shares ADD COLUMN save_dir TEXT;");
-        migrate(conn, "ALTER TABLE shares ADD COLUMN server_id TEXT;");
-        migrate(conn, "ALTER TABLE shares ADD COLUMN context_type TEXT;");
-        ddl(conn, "idx_shares_state",
-            "CREATE INDEX IF NOT EXISTS idx_shares_state ON shares(state)")?;
-        ddl(conn, "idx_shares_seeding",
-            "CREATE INDEX IF NOT EXISTS idx_shares_seeding ON shares(seeding)")?;
+        drop_share_tables(conn);
 
         // -- Server blobs (CrdtStore: large settings like server_avatar) --
         ddl(conn, "server_blobs table",
@@ -1876,15 +1941,6 @@ impl MessageStore {
                 key       TEXT NOT NULL,
                 value     TEXT NOT NULL,
                 PRIMARY KEY (server_id, key)
-            )")?;
-
-        // Have-bitmap per share, persisted so paused/restarted downloads resume
-        // without re-fetching. bitmap_blob is little-endian-packed bits.
-        ddl(conn, "share_chunks table",
-            "CREATE TABLE IF NOT EXISTS share_chunks (
-                root_hash    TEXT PRIMARY KEY,
-                bitmap_blob  BLOB NOT NULL,
-                updated_at   INTEGER NOT NULL
             )")?;
 
         // Durable "my meeting room" objects. access_code_hash is the conf-scoped code key,
@@ -2296,6 +2352,58 @@ impl MessageStore {
             )
             .map(|_| ())
             .map_err(|e| format!("Failed to store file key: {e}"))
+    }
+
+    /// The share downloads still waiting to be unsealed.
+    pub(crate) fn share_unseals_pending(&self) -> Vec<ShareUnsealNote> {
+        if !table_exists(&self.conn, "share_unseal_pending") {
+            return Vec::new();
+        }
+        let Ok(mut stmt) = self.conn.prepare("SELECT path, partial, uid, tries FROM share_unseal_pending") else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            let uid: Option<Vec<u8>> = r.get(2)?;
+            Ok(ShareUnsealNote {
+                path: r.get(0)?,
+                partial: r.get(1)?,
+                uid: uid.and_then(|u| <[u8; 16]>::try_from(u.as_slice()).ok()),
+                tries: r.get(3)?,
+            })
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    pub(crate) fn forget_share_unseal(&self, path: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM share_unseal_pending WHERE path = ?1", params![path])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to forget a share download: {e}"))
+    }
+
+    /// Count one more start on which this path's unseal failed.
+    pub(crate) fn retry_share_unseal(&self, path: &str) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE share_unseal_pending SET tries = tries + 1 WHERE path = ?1", params![path])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to count a share download's try: {e}"))
+    }
+
+    /// Note `path` as the update's first open notes a share download.
+    #[cfg(test)]
+    pub(crate) fn note_share_unseal_for_test(&self, path: &str, partial: bool) {
+        create_share_unseal_table(&self.conn).unwrap();
+        note_share_path(&self.conn, path, partial).unwrap();
+    }
+
+    /// Note `path` as one whose file could not be read when noted.
+    #[cfg(test)]
+    pub(crate) fn note_share_unseal_unbound_for_test(&self, path: &str, partial: bool) {
+        create_share_unseal_table(&self.conn).unwrap();
+        self.conn
+            .execute("INSERT OR IGNORE INTO share_unseal_pending (path, partial) VALUES (?1, ?2)", params![path, partial])
+            .unwrap();
     }
 
     pub fn delete_file_key(&self, uid: &[u8; 16]) -> Result<(), String> {
@@ -9203,24 +9311,6 @@ impl MessageStore {
         json.and_then(|s| serde_json::from_str(&s).ok())
     }
 
-    /// Persist the ShareRef of a share-backed file. Kept out of `insert_file_metadata`
-    /// so a re-arriving header without one never blanks a stored ShareRef.
-    pub fn set_file_share_ref(
-        &self,
-        file_id: &str,
-        share_ref: &crate::node::ShareRef,
-    ) -> Result<(), String> {
-        let json = serde_json::to_string(share_ref)
-            .map_err(|e| format!("Failed to serialize share ref: {e}"))?;
-        self.conn
-            .execute(
-                "UPDATE files SET share_ref_json = ?2 WHERE file_id = ?1",
-                params![file_id, json],
-            )
-            .map_err(|e| format!("Failed to set share ref: {e}"))?;
-        Ok(())
-    }
-
     /// Mark a file as fully received.
     pub fn mark_file_complete(
         &self,
@@ -9682,7 +9772,6 @@ impl MessageStore {
             }
         }
         let files_dir = data_root.join("files");
-        let shares_dir = data_root.join("shares");
         // `final_file_path`'s shape: a trailing dot or an empty extension would name
         // another file on Windows.
         let content_name = |id: Option<&str>, ext: Option<&str>| {
@@ -9707,10 +9796,6 @@ impl MessageStore {
             Ok(out)
         };
         let files = read_rows("SELECT rowid, file_id, file_ext, disk_path FROM files WHERE disk_path IS NOT NULL", 3)?;
-        let shares = read_rows(
-            "SELECT rowid, disk_path, save_dir FROM shares WHERE disk_path IS NOT NULL OR save_dir IS NOT NULL",
-            2,
-        )?;
 
         let mut changed = 0u32;
         self.conn.execute_batch("BEGIN").map_err(|e| format!("BEGIN: {e}"))?;
@@ -9746,34 +9831,6 @@ impl MessageStore {
                 };
                 changed += 1;
             }
-            for (rowid, row) in &shares {
-                let foreign_file = row[0].as_ref().is_some_and(|p| {
-                    !p.as_deref().is_some_and(|p| {
-                        let p = Path::new(p);
-                        p.parent() == Some(shares_dir.as_path())
-                            && p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(crate::node::share_handler::is_inert_file_name)
-                    })
-                });
-                if foreign_file {
-                    self.conn
-                        .execute(
-                            "UPDATE shares SET disk_path = NULL, seeding = 0,
-                                 state = CASE WHEN state = 'completed' THEN 'stale' ELSE state END
-                             WHERE rowid = ?1",
-                            params![rowid],
-                        )
-                        .map_err(|e| format!("Failed to reset a share: {e}"))?;
-                    changed += 1;
-                }
-                if row[1].as_ref().is_some_and(|p| p.as_deref().map(Path::new) != Some(shares_dir.as_path())) {
-                    self.conn
-                        .execute("UPDATE shares SET save_dir = NULL WHERE rowid = ?1", params![rowid])
-                        .map_err(|e| format!("Failed to reset a share folder: {e}"))?;
-                    changed += 1;
-                }
-            }
             // Both name a file or folder the user picked on the device that made the
             // database, never one in a content folder here.
             let settings = self
@@ -9781,6 +9838,14 @@ impl MessageStore {
                 .execute("DELETE FROM app_settings WHERE key IN ('ringtone_path', 'share_download_path')", [])
                 .map_err(|e| format!("Failed to forget path settings: {e}"))?;
             changed += settings as u32;
+            // Share downloads saved there: never unsealed from here.
+            if table_exists(&self.conn, "share_unseal_pending") {
+                let noted = self
+                    .conn
+                    .execute("DELETE FROM share_unseal_pending", [])
+                    .map_err(|e| format!("Failed to forget share downloads: {e}"))?;
+                changed += noted as u32;
+            }
             Ok(())
         })();
         match result {
@@ -9976,167 +10041,6 @@ impl MessageStore {
             )
             .map_err(|e| format!("Failed to query content_id: {e}"))
     }
-
-    // -- Hollow Share (Phase 7A) --
-
-    /// Insert or replace a share row, both at create time and when a link is opened
-    /// before its manifest arrives.
-    #[allow(clippy::too_many_arguments)]
-    pub fn upsert_share(
-        &self,
-        root_hash: &str,
-        file_name: &str,
-        file_ext: &str,
-        mime: &str,
-        total_size: u64,
-        chunk_size: u32,
-        chunk_count: u32,
-        manifest_json: &str,
-        encryption_key: &[u8],
-        share_link: &str,
-        state: &str,
-        seeding: bool,
-        disk_path: Option<&str>,
-        save_dir: Option<&str>,
-        created_at: i64,
-        server_id: Option<&str>,
-        context_type: Option<&str>,
-    ) -> Result<(), String> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO shares (
-                root_hash, file_name, file_ext, mime, total_size, chunk_size, chunk_count,
-                manifest_json, encryption_key, share_link, state, seeding, disk_path, save_dir,
-                bytes_uploaded, created_at, completed_at, server_id, context_type
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,
-                COALESCE((SELECT bytes_uploaded FROM shares WHERE root_hash = ?1), 0),
-                ?15,
-                (SELECT completed_at FROM shares WHERE root_hash = ?1),
-                ?16, ?17
-            )",
-            params![
-                root_hash, file_name, file_ext, mime,
-                total_size as i64, chunk_size as i64, chunk_count as i64,
-                manifest_json, encryption_key, share_link, state, seeding as i32,
-                disk_path, save_dir, created_at, server_id, context_type,
-            ],
-        ).map_err(|e| format!("Failed to upsert share: {e}"))?;
-        Ok(())
-    }
-
-    /// Update only the save_dir for a share.
-    pub fn set_share_save_dir(&self, root_hash: &str, save_dir: &str) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE shares SET save_dir = ?2 WHERE root_hash = ?1",
-            params![root_hash, save_dir],
-        ).map_err(|e| format!("Failed to set save_dir: {e}"))?;
-        Ok(())
-    }
-
-    pub fn load_share(&self, root_hash: &str) -> Result<Option<StoredShare>, String> {
-        let mut stmt = self.conn.prepare(
-            "SELECT root_hash, file_name, file_ext, mime, total_size, chunk_size, chunk_count,
-                    manifest_json, encryption_key, share_link, state, seeding, disk_path,
-                    bytes_uploaded, created_at, completed_at, save_dir, server_id, context_type
-             FROM shares WHERE root_hash = ?1",
-        ).map_err(|e| format!("Failed to prepare load_share: {e}"))?;
-        let mut rows = stmt.query(params![root_hash])
-            .map_err(|e| format!("Failed to query share: {e}"))?;
-        if let Some(row) = rows.next().map_err(|e| format!("Row error: {e}"))? {
-            Ok(Some(stored_share_from_row(row)?))
-        } else {
-            Ok(None)
-        }
-    }
-
-    pub fn load_shares(&self) -> Result<Vec<StoredShare>, String> {
-        let mut stmt = self.conn.prepare(
-            "SELECT root_hash, file_name, file_ext, mime, total_size, chunk_size, chunk_count,
-                    manifest_json, encryption_key, share_link, state, seeding, disk_path,
-                    bytes_uploaded, created_at, completed_at, save_dir, server_id, context_type
-             FROM shares ORDER BY created_at DESC",
-        ).map_err(|e| format!("Failed to prepare load_shares: {e}"))?;
-        let mut rows = stmt.query([])
-            .map_err(|e| format!("Failed to query shares: {e}"))?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().map_err(|e| format!("Row error: {e}"))? {
-            out.push(stored_share_from_row(row)?);
-        }
-        Ok(out)
-    }
-
-    pub fn mark_share_complete(&self, root_hash: &str, disk_path: &str, completed_at: i64) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE shares SET state = 'completed', disk_path = ?2, completed_at = ?3 WHERE root_hash = ?1",
-            params![root_hash, disk_path, completed_at],
-        ).map_err(|e| format!("Failed to mark share complete: {e}"))?;
-        Ok(())
-    }
-
-    pub fn update_share_disk_path(&self, root_hash: &str, disk_path: &str) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE shares SET disk_path = ?2 WHERE root_hash = ?1",
-            params![root_hash, disk_path],
-        ).map_err(|e| format!("Failed to update share disk_path: {e}"))?;
-        Ok(())
-    }
-
-    pub fn set_share_state(&self, root_hash: &str, state: &str) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE shares SET state = ?2 WHERE root_hash = ?1",
-            params![root_hash, state],
-        ).map_err(|e| format!("Failed to set share state: {e}"))?;
-        Ok(())
-    }
-
-    pub fn set_share_seeding(&self, root_hash: &str, seeding: bool) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE shares SET seeding = ?2 WHERE root_hash = ?1",
-            params![root_hash, seeding as i32],
-        ).map_err(|e| format!("Failed to set share seeding: {e}"))?;
-        Ok(())
-    }
-
-    pub fn add_share_bytes_uploaded(&self, root_hash: &str, delta: u64) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE shares SET bytes_uploaded = bytes_uploaded + ?2 WHERE root_hash = ?1",
-            params![root_hash, delta as i64],
-        ).map_err(|e| format!("Failed to add share bytes_uploaded: {e}"))?;
-        Ok(())
-    }
-
-    pub fn delete_share(&self, root_hash: &str) -> Result<(), String> {
-        self.conn.execute(
-            "DELETE FROM share_chunks WHERE root_hash = ?1",
-            params![root_hash],
-        ).map_err(|e| format!("Failed to delete share_chunks row: {e}"))?;
-        self.conn.execute(
-            "DELETE FROM shares WHERE root_hash = ?1",
-            params![root_hash],
-        ).map_err(|e| format!("Failed to delete share row: {e}"))?;
-        Ok(())
-    }
-
-    pub fn save_chunk_bitmap(&self, root_hash: &str, bitmap: &[u8], updated_at: i64) -> Result<(), String> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO share_chunks (root_hash, bitmap_blob, updated_at) VALUES (?1, ?2, ?3)",
-            params![root_hash, bitmap, updated_at],
-        ).map_err(|e| format!("Failed to save chunk bitmap: {e}"))?;
-        Ok(())
-    }
-
-    pub fn load_chunk_bitmap(&self, root_hash: &str) -> Result<Option<Vec<u8>>, String> {
-        self.conn
-            .query_row(
-                "SELECT bitmap_blob FROM share_chunks WHERE root_hash = ?1",
-                params![root_hash],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(format!("Failed to load chunk bitmap: {other}")),
-            })
-    }
 }
 
 /// A recorded identity event for a contact. `kind` is one of the
@@ -10203,53 +10107,6 @@ pub struct ConferenceRow {
     pub co_hosts: String,
     pub broadcast_mode: bool,
     pub created_at: i64,
-}
-
-/// Persisted share row.
-pub struct StoredShare {
-    pub root_hash: String,
-    pub file_name: String,
-    pub file_ext: String,
-    pub mime: String,
-    pub total_size: u64,
-    pub chunk_size: u32,
-    pub chunk_count: u32,
-    pub manifest_json: String,
-    pub encryption_key: Vec<u8>,
-    pub share_link: String,
-    pub state: String,
-    pub seeding: bool,
-    pub disk_path: Option<String>,
-    pub bytes_uploaded: u64,
-    pub created_at: i64,
-    pub completed_at: Option<i64>,
-    pub save_dir: Option<String>,
-    pub server_id: Option<String>,
-    pub context_type: Option<String>,
-}
-
-fn stored_share_from_row(row: &rusqlite::Row<'_>) -> Result<StoredShare, String> {
-    Ok(StoredShare {
-        root_hash:      row.get(0).map_err(|e| format!("col 0: {e}"))?,
-        file_name:      row.get(1).map_err(|e| format!("col 1: {e}"))?,
-        file_ext:       row.get(2).map_err(|e| format!("col 2: {e}"))?,
-        mime:           row.get(3).map_err(|e| format!("col 3: {e}"))?,
-        total_size:     row.get::<_, i64>(4).map_err(|e| format!("col 4: {e}"))? as u64,
-        chunk_size:     row.get::<_, i64>(5).map_err(|e| format!("col 5: {e}"))? as u32,
-        chunk_count:    row.get::<_, i64>(6).map_err(|e| format!("col 6: {e}"))? as u32,
-        manifest_json:  row.get(7).map_err(|e| format!("col 7: {e}"))?,
-        encryption_key: row.get(8).map_err(|e| format!("col 8: {e}"))?,
-        share_link:     row.get(9).map_err(|e| format!("col 9: {e}"))?,
-        state:          row.get(10).map_err(|e| format!("col 10: {e}"))?,
-        seeding:        row.get::<_, i32>(11).map_err(|e| format!("col 11: {e}"))? != 0,
-        disk_path:      row.get::<_, Option<String>>(12).map_err(|e| format!("col 12: {e}"))?,
-        bytes_uploaded: row.get::<_, i64>(13).map_err(|e| format!("col 13: {e}"))? as u64,
-        created_at:     row.get(14).map_err(|e| format!("col 14: {e}"))?,
-        completed_at:   row.get::<_, Option<i64>>(15).map_err(|e| format!("col 15: {e}"))?,
-        save_dir:       row.get::<_, Option<String>>(16).map_err(|e| format!("col 16: {e}"))?,
-        server_id:      row.get::<_, Option<String>>(17).unwrap_or(None),
-        context_type:   row.get::<_, Option<String>>(18).unwrap_or(None),
-    })
 }
 
 #[cfg(test)]
@@ -11693,15 +11550,6 @@ mod md_link_paths {
         }
         store.conn.execute("UPDATE files SET disk_path = X'00' WHERE file_id = 'aa11'", []).unwrap();
         store.conn.execute("UPDATE files SET file_ext = X'01' WHERE file_id = 'bb22'", []).unwrap();
-        let shared = root.join("shares").join("doc.pdf");
-        store
-            .upsert_share(
-                &"aa".repeat(32), "doc", "pdf", "application/pdf", 6, 6, 1, "{}", &[7u8; 32], "link", "completed", true,
-                Some(shared.to_str().unwrap()), Some(root.join("shares").to_str().unwrap()), 1000, None, None,
-            )
-            .unwrap();
-        store.conn.execute("UPDATE shares SET disk_path = X'00', save_dir = X'01'", []).unwrap();
-
         store.forget_foreign_paths(&root).unwrap();
         let kind = |id: &str| -> String {
             store.conn.query_row("SELECT typeof(disk_path) FROM files WHERE file_id = ?1", [id], |r| r.get(0)).unwrap()
@@ -11709,19 +11557,11 @@ mod md_link_paths {
         assert_eq!(kind("aa11"), "null", "a path that is not text was kept");
         assert_eq!(kind("bb22"), "null", "a row whose extension is not text kept its path");
         assert_eq!(kind("cc33"), "text", "a readable path of our own was dropped");
-        let share: (String, String, i64) = store
-            .conn
-            .query_row("SELECT typeof(disk_path), typeof(save_dir), seeding FROM shares", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .unwrap();
-        assert_eq!(share, ("null".into(), "null".into(), 0), "a share kept a path that is not text");
     }
 
-    /// Our content folder under another file's name is not ours, and a share is ours
-    /// only in `shares/`, never as a file elsewhere under the root.
+    /// Our content folder under another file's name is not ours.
     #[test]
-    fn a_path_under_another_files_name_or_outside_shares_is_forgotten() {
+    fn a_path_under_another_files_name_is_forgotten() {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let root = tmp.path().join("ours");
         std::fs::create_dir_all(root.join("files")).unwrap();
@@ -11734,24 +11574,57 @@ mod md_link_paths {
             )
             .unwrap();
         store.mark_file_complete("dd44", root.join("files").join("aa11.png").to_str().unwrap()).unwrap();
-        let share = |hash: &str, path: &std::path::Path| {
-            store
-                .upsert_share(
-                    hash, "doc", "pdf", "application/pdf", 6, 6, 1, "{}", &[7u8; 32], "link", "completed", true,
-                    Some(path.to_str().unwrap()), None, 1000, None, None,
-                )
-                .unwrap();
-        };
-        share(&"aa".repeat(32), &root.join("messages.db"));
-        share(&"bb".repeat(32), &root.join("shares").join("doc.pdf"));
-
         store.forget_foreign_paths(&root).unwrap();
         let f = store.get_file_metadata("dd44").unwrap().unwrap();
         assert_eq!(f.disk_path, None, "a row kept another file's bytes");
-        let outside = store.load_share(&"aa".repeat(32)).unwrap().unwrap();
-        assert_eq!((outside.disk_path, outside.seeding), (None, false), "a share serves the database");
-        let inside = store.load_share(&"bb".repeat(32)).unwrap().unwrap();
-        assert!(inside.disk_path.is_some() && inside.seeding, "a share in its own folder was dropped");
+    }
+
+    /// Hollow Share is gone: a database a sharing build left loses the share rows
+    /// (link keys, paths) and every file's share reference, and its file rows still load.
+    #[test]
+    fn an_old_database_loses_its_shares_and_keeps_its_files() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("messages.db");
+        let key = "ac".repeat(32);
+        {
+            let store = MessageStore::open(db.to_str().unwrap(), &key).unwrap();
+            store
+                .insert_file_metadata(
+                    "big1", "big.bin", "bin", "application/octet-stream", 40_000_000, 0, false, None, None, None,
+                    "dm", "friend", "friend", false, 1000, None, None, None,
+                )
+                .unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "CREATE TABLE shares (root_hash TEXT PRIMARY KEY, encryption_key BLOB NOT NULL, disk_path TEXT, save_dir TEXT);
+                     INSERT INTO shares VALUES ('aa', X'0707', '/home/u/shares/big.bin', NULL);
+                     INSERT INTO shares VALUES ('abababababababababababababababababababababababababababababababab', X'0707', NULL, '/home/u/Downloads');
+                     CREATE TABLE share_chunks (root_hash TEXT PRIMARY KEY, bitmap_blob BLOB NOT NULL, updated_at INTEGER NOT NULL);
+                     INSERT INTO share_chunks VALUES ('aa', X'ff', 1);
+                     UPDATE files SET share_ref_json = '{\"root_hash\":\"aa\",\"key\":\"cd\"}' WHERE file_id = 'big1';",
+                )
+                .unwrap();
+        }
+        let store = MessageStore::open(db.to_str().unwrap(), &key).unwrap();
+        // The schema runs once per process per path: the updated app's first open.
+        MessageStore::init_schema(&store.conn).unwrap();
+        assert!(!table_exists(&store.conn, "shares") && !table_exists(&store.conn, "share_chunks"), "a share table survived");
+        let kept: Option<String> =
+            store.conn.query_row("SELECT share_ref_json FROM files WHERE file_id = 'big1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, None, "a file kept its share reference");
+        let f = store.get_file_metadata("big1").unwrap().expect("the file row still loads");
+        assert_eq!((f.file_name.as_str(), f.size_bytes), ("big.bin", 40_000_000));
+        // HOL-SEC-270: what each share saved is noted for unsealing before its row goes.
+        let mut noted: Vec<(String, bool)> = store.share_unseals_pending().into_iter().map(|n| (n.path, n.partial)).collect();
+        noted.sort();
+        let partial = std::path::Path::new("/home/u/Downloads").join(format!("{}.partial", "ab".repeat(32)));
+        let mut want = vec![("/home/u/shares/big.bin".to_string(), false), (partial.to_string_lossy().into_owned(), true)];
+        want.sort();
+        assert_eq!(noted, want, "a share download was forgotten with its row");
+        // An imported database's notes name another device's folders: never unsealed here.
+        store.forget_foreign_paths(tmp.path()).unwrap();
+        assert!(store.share_unseals_pending().is_empty(), "an imported database's share downloads stayed noted");
     }
 }
 

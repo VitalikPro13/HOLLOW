@@ -206,8 +206,6 @@ class MediaLibrary {
         isComplete: true,
         diskPath: file.diskPath,
         videoThumb: file.videoThumb,
-        shareRootHash: file.shareRootHash,
-        shareKeyHex: file.shareKeyHex,
         thumbB64: file.thumbB64,
       ),
       messageId: file.messageId,

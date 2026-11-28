@@ -24,9 +24,6 @@ EventStreamNotifier is the SINGLE funnel through which ALL Rust-to-Dart events f
 ### Internal State Maps
 
 - `_syncTimeouts: Map<String, Timer>` -- Per-server 10-second timers that clear stale sync status if no progress/completion arrives.
-- `_pendingAutoDownloads: Map<String, ({bool sequential, String link, String fileId})>` -- Keyed by share rootHash. Tracks share-backed files awaiting manifest before auto-download can begin.
-- `_shareToFileId: Map<String, String>` -- Maps share rootHash to file ID. Bridges Share progress/completion events to the file transfer provider so file cards show download state.
-- `_serverSyncDone: Set<String>` -- Servers that have completed initial message sync. Share-backed file auto-downloads are suppressed during sync burst to prevent cache thrash on reconnection.
 
 ### The _dispatch() Method -- Complete Event Routing
 
@@ -210,7 +207,6 @@ The entire body is wrapped in `try-catch` to prevent unhandled exceptions from k
 - Starts a 10-second timeout timer. On expiration, clears status to `idle` and clears syncing peers.
 
 **`NetworkEvent_MessageSyncCompleted`** (serverId, newMessageCount)
-- Adds serverId to `_serverSyncDone` set (enables share auto-download for future messages).
 - Cancels sync timeout timer.
 - Clears syncing peers and sync progress for the server.
 - Sets sync status to `synced`.
@@ -261,13 +257,12 @@ The entire body is wrapped in `try-catch` to prevent unhandled exceptions from k
 
 #### File Transfer Events
 
-**`NetworkEvent_FileHeaderReceived`** (fileId, fileName, sizeBytes, isImage, width, height, messageId, senderId, serverId, channelId, videoThumb, shareRootHash, shareKeyHex)
+**`NetworkEvent_FileHeaderReceived`** (fileId, fileName, sizeBytes, isImage, width, height, messageId, senderId, serverId, channelId, videoThumb, thumbB64)
 - Determines vault mode: `serverId != null && members >= 6`.
 - `fileTransferProvider.notifier.onFileHeaderReceived(...)` with isVaultMode flag.
 - Calls `_reloadChatForFile(fileId)` to update message UI.
-- If share-backed (shareRootHash + shareKeyHex present): `shareAutoDownloadScope()` picks the setting, `dm:<sender master>` for a DM (empty serverId, no catch-up to wait out) or `server:$serverId` once that server's sync is done (null = skip while it runs). Before session 24 a DM header waited for a server sync that DM sync never completes, so a DM file over 34 MB never auto-started; `test/share_auto_download_scope_test.dart`. Then it checks the EFFECTIVE auto-download threshold (per-conversation override then global; 0 = off, issue #41). If allowed and within threshold, initiates auto-download via `share_api.shareStartFromRef()`. Maps rootHash to fileId in `_shareToFileId` and stores pending download info in `_pendingAutoDownloads`. If sync not yet done, skips auto-download to prevent cache thrash.
 - `FileFailed` with the sentinel error `"auto_download_off"` routes to `fileTransferProvider.markDeclined()` (pins the bubble on its manual Download button; `onFileProgress` ignores pinned files from ANY source incl. the Dart WebRTC receive) instead of `onFileFailed`.
-- `startManualShareDownload()` (public, issue #41): manual restart of a share-backed download from the PERSISTED `files.share_ref_json` ref — registers the same `_shareToFileId`/`_pendingAutoDownloads` bridging as the auto path. Used by all Download buttons for share-backed files (a direct FileRequest response is share-less and rejected by our own size cap).
+- Hollow Share is gone (Nov 2026): headers carry no share ref, and Dart starts no download of its own; every pull is a FileRequest (or the vault), gated in Rust.
 
 **`NetworkEvent_FileProgress`** (fileId, chunksReceived, totalChunks)
 - `fileTransferProvider.notifier.onFileProgress(fileId, chunksReceived, totalChunks)`
@@ -401,39 +396,6 @@ The entire body is wrapped in `try-catch` to prevent unhandled exceptions from k
 **`NetworkEvent_RecoveryPoolStopped`** (serverId)
 - `recoveryPoolProvider.notifier.onPoolStopped(serverId)`
 
-#### Hollow Share Events
-
-**`NetworkEvent_ShareManifestReady`** (rootHash, fileName, totalSize, chunkCount)
-- `shareTabProvider.notifier.handleShareManifestReady(rootHash, fileName, totalSize.toInt(), chunkCount)`
-- Checks `_pendingAutoDownloads` for this rootHash. If found, auto-starts download via `share_api.shareStartDownload()`.
-
-**`NetworkEvent_ShareProgress`** (rootHash, chunksHave, chunksTotal, seeders, leechers, bytesPerSec)
-- `shareTabProvider.notifier.handleShareProgress(...)`
-- If rootHash is mapped in `_shareToFileId`: bridges to `fileTransferProvider.notifier.onFileProgress()` and `onSeedersUpdate()`.
-
-**`NetworkEvent_ShareCompleted`** (rootHash, diskPath)
-- `shareTabProvider.notifier.handleShareCompleted(rootHash, diskPath)`
-- If rootHash is mapped in `_shareToFileId`: calls `storage_api.markFileComplete(fileId, diskPath)`, then `fileTransferProvider.notifier.onFileCompleted()`, then `_reloadChatForFile()`.
-
-**`NetworkEvent_ShareFailed`** (rootHash, error)
-- `shareTabProvider.notifier.handleShareFailed(rootHash, error)`
-
-**`NetworkEvent_ShareSeedingChanged`** (rootHash, seeding, seeders, leechers, bytesUploaded)
-- `shareTabProvider.notifier.handleShareSeedingChanged(...)`
-
-**`NetworkEvent_ShareCreated`** (rootHash, link, fileName, totalSize)
-- `shareTabProvider.notifier.handleShareCreated(rootHash, link, fileName, totalSize.toInt())`
-- `fileTransferProvider.notifier.onShareCreatedForFile(link, fileName, rootHash)`
-
-**`NetworkEvent_ShareCreatedHidden`** (rootHash, keyHex, fileName, totalSize)
-- Debug print only (hidden shares are internal, no UI tab entry needed).
-
-**`NetworkEvent_ShareList`** (entries)
-- `shareTabProvider.notifier.handleShareList(entries)`
-
-**`NetworkEvent_ShareNeedWebRtc`** (peerId, hidden)
-- `webRtcProvider.notifier.ensureShareConnection(peerId, config)` -- dials the DEDICATED STUN-only Share connection (never the general `hollow-data` one). Uses `streamIceConfigProvider` for hidden shares, `shareIceConfigProvider` for public shares.
-
 #### License and Budget Events
 
 **`NetworkEvent_LicenseError`** (reason)
@@ -443,7 +405,7 @@ The entire body is wrapped in `try-catch` to prevent unhandled exceptions from k
 - Sets `roomBudgetProvider` state to `RoomBudget(joined: joined, limit: limit)`.
 
 **`NetworkEvent_RoomCapHit`** (room)
-- Shows a HollowToast error. Determines kind from room prefix: `'share:'` -> Share, `'inbox:'` -> Inbox, otherwise Connection.
+- Shows a HollowToast error. Determines kind from room prefix: `'inbox:'` -> Inbox, otherwise Connection; the line says "Try leaving unused servers."
 
 #### Twitch Events
 
@@ -658,19 +620,20 @@ Two synchronous `Notifier`s (the bootstrap-`load()` exception above), both mirro
 
 **Why statics instead of a `ref` read:** the sounds fire from inside `VoiceChannelNotifier` / `CallNotifier` / `SystemNotificationNotifier`, including teardown paths where re-entering the provider container is unsafe. The notifiers push their value out; `SoundService` never reads back. That also means the `load()` calls in `_bootstrap()` are load-bearing: skip them and the service keeps the compiled-in defaults for the whole session.
 
-### Auto-Download Threshold (issue #41)
-Provider: `autoDownloadThresholdProvider` -- `AsyncNotifierProvider<AutoDownloadThresholdNotifier, int>`
-- Key: `'auto_download_threshold_mb'`
-- Default: `169` MB. `0` = auto-download OFF. Otherwise [34, 2048] (sub-34 slider values snap to 0).
-- Gates ALL automatic file delivery: share-backed auto-starts (Dart), pushed streams (Rust receive gate), and the missing-file sweeps (DM/channel/guest — the sweeps ARE the auto-download for offline-sent files).
-- `setThreshold(int mb)` -- `mb <= 0 ? 0 : clamp(34, 2048)`; re-pushes the combined config to Rust.
+### Auto-Download On/Off (issue #41)
+Provider: `autoDownloadOnProvider` -- `AsyncNotifierProvider<AutoDownloadOnNotifier, bool>`. A plain switch since Nov 2026: Hollow Share is gone and nothing over `kMaxFileSendBytes` (34 MiB) can be sent, so a size to pick meant nothing.
+- Key: `'auto_download_threshold_mb'` (the old slider's key, kept). Reads: `'0'` = OFF, anything else or nothing stored = ON (the old default, 169, was on). An old slider value other than 34 (169, 2048) is rewritten to `'34'` on read, because the push fetch node reads this row itself.
+- Rust only ever gets `kAutoDownloadOnMb` (= `kMaxFileSendBytes ~/ 1 MiB`, never a literal) or `0`: `pushAutoDownloadConfig(on:, overrides:)` is the one place that turns the bool into MB, so an old 169 never reaches the node.
+- Gates ALL automatic file delivery: pushed streams (Rust receive gate), and the missing-file sweeps (DM/channel/guest — the sweeps ARE the auto-download for offline-sent files). ON = everything sendable, OFF = nothing; voice notes exempt either way.
+- `setOn(bool)` saves `'34'`/`'0'` and re-pushes the combined config. `pushToNode()` pushes the saved config from `_bootstrap` (an unreadable setting pushes ON, Rust's own default).
+- UI: one `SettingsSwitchRow` "Download automatically" in Settings > Files & storage > Downloads, desktop and phone (`storage_settings_cards.dart`). Tests `test/auto_download_setting_test.dart` (migration), `test/widget/auto_download_switch_test.dart`.
 
 ### Auto-Download Overrides (issue #41)
 Provider: `autoDownloadOverridesProvider` -- `AsyncNotifierProvider<AutoDownloadOverridesNotifier, Map<String, bool>>`
-- Key: `'auto_download_overrides'` (one JSON object). Keys `dm:{master}` / `server:{server_id}`; `false` = never auto there, `true` = auto even when global is 0 (falls back to 169), absent = follow global.
+- Key: `'auto_download_overrides'` (one JSON object). Keys `dm:{master}` / `server:{server_id}`; `false` = never auto there, `true` = auto even when the switch is off (pulls up to the send limit), absent = follow global.
 - `setOverride(contextKey, bool?)` -- null removes; re-pushes config to Rust. UI: per-conversation menu on Files & storage rows (`_AutoDownloadOverrideButton`, server-level for channel rows).
-- Helpers `effectiveAutoDownloadMb(WidgetRef, key)` / `effectiveAutoDownloadMbRead(Ref, key)` mirror Rust's `effective_auto_download_mb` — keep in sync.
-- `pushAutoDownloadConfig(thresholdMb:, overrides:)` → `set_auto_download_config` FFI; pushed explicitly in `_bootstrap` next to `setRelayUrl` (never rely on lazy provider builds reaching Rust) and on every change.
+- Helpers `effectiveAutoDownloadMb(WidgetRef, key)` / `effectiveAutoDownloadMbRead(Ref, key)` return `kAutoDownloadOnMb` or 0 (a not-yet-loaded setting counts as ON) and mirror Rust's `effective_auto_download_mb` — keep in sync.
+- `pushAutoDownloadConfig(on:, overrides:)` → `set_auto_download_config` FFI (threshold 34 or 0); pushed explicitly in `_bootstrap` next to `setRelayUrl` (never rely on lazy provider builds reaching Rust) and on every change.
 
 ### Vault Cache Capacity
 Provider: `vaultCacheCapProvider` -- `AsyncNotifierProvider<VaultCacheCapNotifier, int>`
@@ -948,7 +911,7 @@ Provider: `roomBudgetProvider` -- `StateProvider<RoomBudget>`
 - `isNearLimit` -- `usage >= 0.9`.
 - `isAtLimit` -- `joined >= limit`.
 
-Updated by `NetworkEvent_RoomBudgetUpdate` from the event provider. The relay enforces a 2000 room cap per connection. Rooms include server rooms, inbox rooms, share rooms, and voice rooms.
+Updated by `NetworkEvent_RoomBudgetUpdate` from the event provider. The relay enforces a 2000 room cap per connection. Rooms include server rooms, inbox rooms and voice rooms.
 
 ---
 
@@ -1167,7 +1130,7 @@ The recovery pool is also fed by `NetworkEvent_VaultDownloadComplete` in the eve
 
 File: `lib/src/core/providers/guest_provider.dart`
 
-Providers managing the Public Channel Browser panel — a first-class shell panel (like Share/Archive) for browsing public channels on servers you're not a member of.
+Providers managing the Public Channel Browser panel — a first-class shell panel (like Archive) for browsing public channels on servers you're not a member of.
 
 ### Panel & Selection State
 

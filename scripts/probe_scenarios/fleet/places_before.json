@@ -1,11 +1,11 @@
 {
  "_": [
-  "Archive, Share and Conferences before the redesign, on throwaway peers.",
-  "a and b befriend and trade DMs, a creates a server, posts, and attaches a",
-  "40 MB file (a Share-backed server file). Then every Archive tab, Share,",
+  "Archive and Conferences before the redesign, on throwaway peers (the Share place is gone with Hollow Share).",
+  "a and b befriend and trade DMs, a creates a server, posts, and tries to attach a",
+  "40 MB file, which is refused with the 'is too big to send' notice. Then every Archive tab",
   "and Conferences: empty, a room, the join dialog, a live meeting and its",
   "manage drawer. Cleanup ends the meeting and deletes the server.",
-  "attach_file sends build/regress_fixtures/synth-session-stems.zip (40 MiB of random bytes, over the direct cap, so it rides a Share): run python scripts/make_regress_fixtures.py first.",
+  "attach_file tries build/regress_fixtures/synth-session-stems.zip (40 MiB of random bytes, over the 34 MiB send limit): run python scripts/make_regress_fixtures.py first.",
   "run (after places_setup): powershell -File scripts\fleet.ps1 -Scenario places_before -Peers a,b -Attach"
  ],
  "peers": [
@@ -92,9 +92,9 @@
   },
   {
    "peer": "a",
-   "op": "tap",
-   "target": "text:Send as Share",
-   "index": 0,
+   "op": "wait_for",
+   "target": "contains:is too big to send",
+   "timeout_ms": 10000,
    "soft": true
   },
   {
@@ -264,66 +264,6 @@
    "peer": "a",
    "op": "theme",
    "value": "dark"
-  },
-  {
-   "peer": "a",
-   "op": "tap",
-   "target": "semantics:Share",
-   "index": 0
-  },
-  {
-   "peer": "a",
-   "op": "wait",
-   "ms": 1500
-  },
-  {
-   "peer": "a",
-   "op": "shot",
-   "name": "pb-08-share-mine"
-  },
-  {
-   "peer": "a",
-   "op": "tap",
-   "target": "text:Server Files",
-   "index": 0,
-   "soft": true
-  },
-  {
-   "peer": "a",
-   "op": "wait",
-   "ms": 1200
-  },
-  {
-   "peer": "a",
-   "op": "shot",
-   "name": "pb-09-share-server"
-  },
-  {
-   "peer": "a",
-   "op": "tap",
-   "target": "text:My Shares",
-   "index": 0
-  },
-  {
-   "peer": "a",
-   "op": "tap",
-   "target": "text:Paste Link",
-   "index": 0
-  },
-  {
-   "peer": "a",
-   "op": "wait",
-   "ms": 800
-  },
-  {
-   "peer": "a",
-   "op": "shot",
-   "name": "pb-10-share-paste"
-  },
-  {
-   "peer": "a",
-   "op": "key",
-   "value": "escape"
   },
   {
    "peer": "a",

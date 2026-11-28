@@ -18,7 +18,7 @@ void _iceLog(String msg) {
 ///
 /// Also the single chokepoint for "Always relay calls"
 /// ([alwaysRelayCallsProvider]), so the policy cannot be forgotten at a call
-/// site. Hollow Share is deliberately NOT covered ([shareIceConfigProvider]).
+/// site.
 class IceConfigNotifier extends Notifier<Map<String, dynamic>> {
   // Latest TURN credentials, kept so the config can be recomposed when the
   // privacy toggle flips without waiting for the next 50-minute refresh.
@@ -104,28 +104,3 @@ class IceConfigNotifier extends Notifier<Map<String, dynamic>> {
 final iceConfigProvider =
     NotifierProvider<IceConfigNotifier, Map<String, dynamic>>(
         IceConfigNotifier.new);
-
-/// STUN-only ICE config used by Hollow Share data channels.
-///
-/// Per HOLLOW_PLAN.md §7A share traffic must NOT consume relay (TURN)
-/// bandwidth; that capacity is reserved for messaging and voice. About 85% of
-/// peers connect via STUN.
-///
-/// Builds its own server list on purpose: it must stay STUN-only even when
-/// "Always relay calls" is ON. NEVER add TURN or an `iceTransportPolicy` here.
-final shareIceConfigProvider = Provider<Map<String, dynamic>>((ref) {
-  final domain = ref.watch(relayDomainProvider);
-  return {
-    'iceServers': [
-      {'urls': 'stun:$domain:3478'},
-      {'urls': 'stun:stun.cloudflare.com:3478'},
-      {'urls': 'stun:stun.l.google.com:19302'},
-    ],
-  };
-});
-
-/// ICE config for hidden Share connections (video streaming, large files).
-/// STUN-only — large file transfers through TURN would saturate relay bandwidth.
-final streamIceConfigProvider = Provider<Map<String, dynamic>>((ref) {
-  return ref.watch(shareIceConfigProvider);
-});

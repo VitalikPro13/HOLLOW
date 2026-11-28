@@ -388,8 +388,6 @@ class ChannelChatNotifier
                 diskPath: info.diskPath,
                 videoThumb: info.videoThumb,
                 expiredAt: info.expiredAt?.toInt(),
-                shareRootHash: info.shareRootHash,
-                shareKeyHex: info.shareKeyHex,
                 thumbB64: info.thumbB64,
               );
             }

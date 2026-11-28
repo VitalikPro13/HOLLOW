@@ -149,13 +149,22 @@ String? normalizeRelayHost(String input) {
   return '$host$port';
 }
 
+/// A link to the removed Hollow Share, from an older client: it stays plain
+/// text in a message, with no card and nothing to tap, and opening it does
+/// nothing.
+bool isRetiredHollowLink(String url) {
+  final uri = Uri.tryParse(url);
+  return uri != null &&
+      uri.scheme.toLowerCase() == 'hollow' &&
+      uri.host.toLowerCase() == 'share';
+}
+
 /// Cheap gate for per-row bubble builds, so the extractor's regexes never run
 /// on the overwhelmingly common no-link message.
 bool mightContainHollowLinks(String text) =>
     text.contains('hollow://') || text.contains('hollow.anonlisten.com/join');
 
 enum HollowLinkType {
-  share,
   serverInvite,
   roomInvite,
   recovery,
@@ -192,8 +201,8 @@ class HollowLink {
   });
 }
 
-/// Classifies a single URL: the `hollow://` share, join, conference, recovery
-/// and redeem forms, plus the web `/join` link. The web form carries its id in
+/// Classifies a single URL: the `hollow://` join, conference, recovery and
+/// redeem forms, plus the web `/join` link. The web form carries its id in
 /// the FRAGMENT, with a `?query` tolerated. Null when unrecognised.
 HollowLink? classifyHollowLink(String url) {
   final uri = Uri.tryParse(url);
@@ -218,13 +227,7 @@ HollowLink? classifyHollowLink(String url) {
   if (uri.scheme == 'hollow') {
     final params = uri.queryParameters;
     final relay = relayOf(params);
-    if (uri.host == 'share') {
-      final payload = uri.path.length > 1 ? uri.path.substring(1) : '';
-      if (payload.isNotEmpty) {
-        return HollowLink(
-            type: HollowLinkType.share, fullUrl: url, id: payload);
-      }
-    } else if (uri.host == 'join') {
+    if (uri.host == 'join') {
       final serverId = params['server']?.toLowerCase();
       final roomCode = params['room'];
       if (serverId != null && serverId.isNotEmpty) {

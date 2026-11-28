@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::Aead;
+use aes_gcm::aead::generic_array::typenum::Unsigned;
+use aes_gcm::aead::{Aead, AeadCore};
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +38,38 @@ pub struct VaultManifest {
 }
 
 impl VaultManifest {
+    /// Why this manifest cannot describe a file Hollow sends, `None` when it can: a file
+    /// over the send limit, or a shard geometry no upload makes (erasure names k + m
+    /// shards, k at least one, no more than the widest geometry the vault uses). A
+    /// download pulls k shards a manifest names, so its size bounds what a tap fetches.
+    pub fn shape_refused(&self) -> Option<&'static str> {
+        if self.original_size > crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE {
+            return Some("the file is over the send limit");
+        }
+        if self.k == 0 && self.m == 0 {
+            return None;
+        }
+        let widest = match compute_adaptive_params(usize::MAX) {
+            VaultMode::ErasureCoding { k, m } => k + m,
+            VaultMode::FullReplication => 1,
+        };
+        let n = self.k as usize + self.m as usize;
+        let hashes_fit = self.shard_hashes.is_empty() || self.shard_hashes.len() == n;
+        (self.k == 0 || n > widest || self.shard_count as usize != n || !hashes_fit)
+            .then_some("its shard count does not fit an erasure geometry")
+    }
+
+    /// The most bytes stored shard `si` of this content may hold: what an upload makes
+    /// of a file of `original_size`, the whole ciphertext under replication, else its
+    /// packed erasure shard. Its pinned hash proves which bytes, never how many.
+    pub fn shard_len_bound(&self, si: u16) -> u64 {
+        let sealed = self.original_size.saturating_add(GCM_TAG_LEN);
+        if self.k == 0 && self.m == 0 {
+            return sealed;
+        }
+        erasure::packed_shard_len(sealed, self.k as usize, self.m as usize, &self.content_id, si)
+    }
+
     /// The SHA-256 a stored shard `si` must have, when the manifest pins one. A replicated
     /// copy is the whole ciphertext, so its hash is the content id.
     pub fn shard_hash(&self, si: u16) -> Option<&str> {
@@ -52,6 +85,9 @@ impl VaultManifest {
             .filter(|hash| super::content_store::is_content_id(hash))
     }
 }
+
+/// What `aes_encrypt` adds to a file: the vault's ciphertext is this much longer.
+const GCM_TAG_LEN: u64 = <<Aes256Gcm as AeadCore>::TagSize as Unsigned>::U64;
 
 /// AES-256-GCM encrypted output.
 pub struct EncryptedFile {
@@ -407,6 +443,88 @@ mod tests {
     use super::*;
 
     // ── AES-256-GCM ──────────────────────────────────────────
+
+    /// HOL-SEC-270: the manifest shapes a download may pull.
+    #[test]
+    fn a_manifest_shape_is_judged_against_the_send_limit_and_its_geometry() {
+        let limit = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE;
+        let shaped = |size: u64, k: u16, m: u16, count: u16, hashes: usize| VaultManifest {
+            content_id: "c".repeat(64),
+            encryption_key: "00".repeat(32),
+            nonce: "00".repeat(12),
+            original_size: size,
+            k,
+            m,
+            shard_count: count,
+            file_name: "f.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            storage_tier: "standard".into(),
+            created_at: 1,
+            creator_peer_id: "p".into(),
+            channel_id: "ch".into(),
+            message_id: String::new(),
+            shard_hashes: vec!["a".repeat(64); hashes],
+        };
+        for (m, fits) in [
+            (shaped(limit, 0, 0, 0, 0), true),
+            (shaped(10, 0, 0, 1, 0), true),
+            (shaped(limit, 20, 10, 30, 30), true),
+            (shaped(limit, 3, 2, 5, 0), true),
+            (shaped(limit + 1, 0, 0, 0, 0), false),
+            (shaped(limit + 1, 3, 2, 5, 5), false),
+            (shaped(10, 3, 2, 4, 0), false),
+            (shaped(10, 0, 2, 2, 0), false),
+            (shaped(10, 21, 10, 31, 0), false),
+            (shaped(10, 3, 2, 5, 4), false),
+        ] {
+            assert_eq!(m.shape_refused().is_none(), fits, "size {} k {} m {} count {} hashes {}", m.original_size, m.k, m.m, m.shard_count, m.shard_hashes.len());
+        }
+    }
+
+    /// HOL-SEC-270: every shard an upload makes is exactly as long as its manifest
+    /// allows, under replication, at k = 3 and at the widest geometry.
+    #[test]
+    fn a_manifest_bounds_each_shard_at_the_length_its_upload_made() {
+        let names = make_members(&["a", "b", "c", "d", "e", "f"]);
+        let pledges = make_pledges(&["a", "b", "c", "d", "e", "f"], 1 << 30);
+        for size in [1usize, 16, 70_001] {
+            let plaintext: Vec<u8> = (0..size).map(|i| (i * 7) as u8).collect();
+            let sealed = aes_encrypt(&plaintext).unwrap();
+            let cid = content_id(&sealed.ciphertext);
+            for members in [3usize, 6] {
+                let plan = prepare_upload(
+                    &sealed.ciphertext, &cid, &sealed.key, &sealed.nonce, "f.bin", "application/octet-stream",
+                    "ch", size as u64, "a", &names[..members], &pledges, "",
+                )
+                .unwrap();
+                assert_eq!(plan.manifest.k == 0, members == 3);
+                for (si, shard) in &plan.shards {
+                    assert_eq!(shard.len() as u64, plan.manifest.shard_len_bound(*si), "shard {si} of {size} bytes, {members} members");
+                }
+            }
+            let VaultMode::ErasureCoding { k, m } = compute_adaptive_params(usize::MAX) else { unreachable!("the widest geometry is erasure") };
+            let widest = VaultManifest {
+                content_id: cid.clone(),
+                encryption_key: String::new(),
+                nonce: String::new(),
+                original_size: size as u64,
+                k: k as u16,
+                m: m as u16,
+                shard_count: (k + m) as u16,
+                file_name: "f.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                storage_tier: "standard".into(),
+                created_at: 0,
+                creator_peer_id: "a".into(),
+                channel_id: "ch".into(),
+                message_id: String::new(),
+                shard_hashes: Vec::new(),
+            };
+            for (si, shard) in erasure::encode(&sealed.ciphertext, k, m, &cid).unwrap().iter().enumerate() {
+                assert_eq!(shard.len() as u64, widest.shard_len_bound(si as u16), "shard {si} of {size} bytes at k={k}");
+            }
+        }
+    }
 
     #[test]
     fn aes_encrypt_decrypt_round_trip() {

@@ -11,6 +11,19 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CheckedSnapshot`, `LandingFlag`, `LinkImportFailure`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `drop`
 
+/// A file name someone else chose, as the one inert path component a Save dialog
+/// may suggest: the rule received files already follow.
+String safeSaveName({required String raw}) =>
+    RustLib.instance.api.crateApiStorageSafeSaveName(raw: raw);
+
+/// Evict vault cache files that exceed the 1 GB cap.
+/// `exempt_paths` lists files that should NOT be evicted (e.g. currently playing video).
+/// Returns bytes freed.
+Future<BigInt> evictVaultCache({required List<String> exemptPaths}) => RustLib
+    .instance
+    .api
+    .crateApiStorageEvictVaultCache(exemptPaths: exemptPaths);
+
 /// Open the encrypted message database, once at app start after the identity loads.
 Future<void> openMessageStore() =>
     RustLib.instance.api.crateApiStorageOpenMessageStore();
@@ -889,13 +902,6 @@ class StoredFileInfo {
   /// UI uses to draw the play overlay and start the vault download on tap.
   final VideoThumbRef? videoThumb;
 
-  /// Persisted share swarm root hash for share-backed (>34 MB) files —
-  /// lets a manual download rejoin the share after a restart (issue #41).
-  final String? shareRootHash;
-
-  /// Persisted share AES key (hex) paired with `share_root_hash`.
-  final String? shareKeyHex;
-
   /// Tiny base64 WebP placeholder, rendered blurred under the Download button while
   /// the real bytes are gated or undownloaded.
   final String? thumbB64;
@@ -921,8 +927,6 @@ class StoredFileInfo {
     this.diskPath,
     this.expiredAt,
     this.videoThumb,
-    this.shareRootHash,
-    this.shareKeyHex,
     this.thumbB64,
   });
 
@@ -948,8 +952,6 @@ class StoredFileInfo {
       diskPath.hashCode ^
       expiredAt.hashCode ^
       videoThumb.hashCode ^
-      shareRootHash.hashCode ^
-      shareKeyHex.hashCode ^
       thumbB64.hashCode;
 
   @override
@@ -977,8 +979,6 @@ class StoredFileInfo {
           diskPath == other.diskPath &&
           expiredAt == other.expiredAt &&
           videoThumb == other.videoThumb &&
-          shareRootHash == other.shareRootHash &&
-          shareKeyHex == other.shareKeyHex &&
           thumbB64 == other.thumbB64;
 }
 
