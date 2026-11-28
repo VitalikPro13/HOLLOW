@@ -2009,6 +2009,11 @@ sealed class NetworkEvent with _$NetworkEvent {
   const factory NetworkEvent.friendsBackfilled({required int count}) =
       NetworkEvent_FriendsBackfilled;
 
+  /// Friend requests turned away for a full share started or stopped waiting:
+  /// read `waiting_friend_requests` again.
+  const factory NetworkEvent.friendRequestsWaitingChanged() =
+      NetworkEvent_FriendRequestsWaitingChanged;
+
   /// Multi-device: another device of ours blocked or unblocked someone.
   const factory NetworkEvent.blockListChanged() = NetworkEvent_BlockListChanged;
 

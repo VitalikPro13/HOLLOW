@@ -270,6 +270,9 @@ pub enum NetworkEvent {
     FriendRemoved { peer_id: String },
     /// Multi-device: a sibling device backfilled `count` new friends (Phase 6).
     FriendsBackfilled { count: u32 },
+    /// Friend requests turned away for a full share started or stopped waiting:
+    /// read `waiting_friend_requests` again.
+    FriendRequestsWaitingChanged,
     /// Multi-device: another device of ours blocked or unblocked someone.
     BlockListChanged,
     /// Which servers this device hides as age-restricted may have changed; reload
@@ -1129,6 +1132,7 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::FriendsBackfilled { count } => {
             NetworkEvent::FriendsBackfilled { count }
         }
+        node::NetworkEvent::FriendRequestsWaitingChanged => NetworkEvent::FriendRequestsWaitingChanged,
         node::NetworkEvent::BlockListChanged => NetworkEvent::BlockListChanged,
         node::NetworkEvent::AgeGateChanged { allowed } => NetworkEvent::AgeGateChanged { allowed },
         node::NetworkEvent::NicknameClaimed { nickname } => {

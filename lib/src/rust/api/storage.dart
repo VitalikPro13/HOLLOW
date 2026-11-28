@@ -212,6 +212,11 @@ Future<List<String>> getDmPeerIds() =>
 Future<List<FriendFfi>> loadFriends({String? status}) =>
     RustLib.instance.api.crateApiStorageLoadFriends(status: status);
 
+/// How many friend requests were turned away because their share of the pending
+/// incoming requests was full, and still wait for room (0 = none). RAM only.
+Future<int> waitingFriendRequests() =>
+    RustLib.instance.api.crateApiStorageWaitingFriendRequests();
+
 /// Block an identity (MASTER-keyed): persists the row and warms the in-memory set the
 /// Rust ingest guards read, so it takes effect immediately. Purely local, so the
 /// blocked peer learns nothing. Any of their ids works; it is collapsed to the master.

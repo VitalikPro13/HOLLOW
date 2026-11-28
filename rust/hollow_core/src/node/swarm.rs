@@ -744,6 +744,8 @@ async fn run_event_loop(
 ) {
     // Warm store connections for this loop's whole life (dropped with it, abort included).
     let _store_pool = crate::storage::store_pool::enable(&db_path, &db_passphrase);
+    // Refusals counted by an earlier node in this process were judged against its store.
+    social::forget_waiting_for_room();
     let pub_key_proto = bundle_keypair.public_key_protobuf();
     let pub_key_b64 = base64::engine::general_purpose::STANDARD.encode(&pub_key_proto);
 
@@ -4230,6 +4232,10 @@ async fn run_event_loop(
                         pending_nickname_resolve = None;
                         nick_hold.on_disconnected();
                         let _ = event_tx.send(NetworkEvent::RelayDisconnected).await;
+                        // The fresh session's inbox join hands the whole mailbox back.
+                        if social::forget_waiting_for_room() {
+                            emit_boxed(&event_tx, NetworkEvent::FriendRequestsWaitingChanged).await;
+                        }
                         ws_room_peers.clear();
                         super::door_room::forget_heard();
                         synced_peers.clear();
@@ -14799,11 +14805,19 @@ async fn handle_incoming_request_inner(
             // The bound comes before anything is written, the roster first: the master the
             // roster claims is only a lookup here, and a false one fails its ingest below.
             let claimed = device_list.as_ref().map_or_else(|| super::resolver::resolve(peer_str), |l| l.master.clone());
-            let has_room = crate::storage::MessageStore::lease(db_path, db_passphrase).is_ok_and(|store| {
-                social::incoming_request_has_room(&store, server_states, local_peer_str, &claimed, peer_str, requested_at)
-            });
-            if !has_room {
+            let (room, tell) = crate::storage::MessageStore::lease(db_path, db_passphrase).map_or(
+                (social::RequestRoom::Unread, false),
+                |store| {
+                    let now = super::types::now_ms();
+                    social::judge_incoming_request(&store, server_states, local_peer_str, &claimed, peer_str, requested_at, now)
+                },
+            );
+            if !matches!(room, social::RequestRoom::Room { .. } | social::RequestRoom::Held) {
                 hollow_log!("[HOLLOW-SECURITY] Dropped a friend request from {peer_str}: no room for another incoming request");
+                // A count in RAM, never who: the Requests list says more are waiting.
+                if tell {
+                    emit_boxed(event_tx, NetworkEvent::FriendRequestsWaitingChanged).await;
+                }
                 return;
             }
 
