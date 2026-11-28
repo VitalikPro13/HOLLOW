@@ -175,6 +175,23 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   (BUILDING.md). Shares ride `ScreenContentProfile`, NEVER hint 'motion'; encoding caps
   ride `addTransceiver` init `sendEncodings` (a pre-negotiation setParameters is DROPPED).
   `project_webrtc_engine_screenshare_research`.
+- The wrapper's `portable::vector`/`string` cross the plugin/libwebrtc boundary, and the two
+  sides never share a CRT on Windows (libwebrtc = static release CRT, a debug plugin = the
+  debug one): a vector frees its array through the `m_free` pointer the ALLOCATING side
+  stored (`BUILDING.md` item 7; upstream leaked every array instead), strings through the
+  DLL's exported `destroy`. Never `delete[]`/`free` memory the other side made, and never
+  pair a changed `include/base/` header with an older binary (the vector's layout is in the
+  ABI). A fresh array sits in `new_array_guard` until it is filled (a throwing element frees
+  it); a string assignment skips self-assignment. `third_party/libwebrtc/vector_probe` measures
+  it against the vendored binary; the native tests' `vector` and `string` modes and
+  LeakSanitizer (no suppressions) guard the header. ANY `portable.h` change re-runs
+  vector_probe under `/MDd` on the PC against the rebuilt DLL: a caller-side `delete[]` of a
+  DLL array survives every other check (Linux has one glibc heap, `/MD` a shared UCRT heap)
+  and only the debug CRT aborts on it (`_CrtIsValidHeapPointer`).
+- A wrapper `RTCMediaStream` lists each track ONCE, as the object the caller added
+  (`BUILDING.md` item 8): the native `AddTrack` runs `OnChanged` before it returns, and
+  `OnChanged` keeps the wrapper already listed for a native track. Plugin code may compare
+  listed track objects and keep sinks on them; never rebuild the lists from new wrappers.
 
 ## Audio
 
@@ -297,12 +314,42 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 - Linux call stability: every WebRTC teardown fully awaited with ownership flags (no
   shared-stream double-free); open V4L2 ONCE per call, toggle via `track.enabled` (never
   stop/dispose mid-call). `feedback_linux_thread_leak_heap_corruption`.
+- Desktop video textures (#166, HOL-SEC-239): the engine copies a texture's pixels on the
+  RASTER thread holding no reference, frames arrive on WebRTC threads, Dart disposes on the
+  platform thread. So `VideoRendererDispose` takes the renderer out of `renderers_` AT ONCE on
+  the platform thread (a second dispose finds nothing), drops its frame (`ReleaseFrame`), and
+  hands its last reference to `UnregisterTexture(id, callback)`, whose callback POSTS the
+  release to the platform task runner: Windows runs that callback on the raster thread, the
+  Linux wrapper (`linux/flutter/`, the only TextureRegistrar Linux has, its table
+  mutex-guarded) from the main loop 2 s after unregistering. 2 s is a margin over a copy of
+  milliseconds, not a guarantee (a stalled GPU). Never free a renderer's pixels, touch
+  `renderers_` or drop the last reference anywhere else, never replace `pixel_buffer_`
+  (made once). `EventChannelState` is locked; while listen hands over the queued events a
+  newer one joins the queue (`draining`), else it reaches Dart first. Both task runners run a
+  task WITHOUT their queue lock (a task that waits on a thread posting a task deadlocked the
+  platform thread); on Linux a task posted from inside a task runs after it.
+  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (10 modes, TSan + ASan, any host
+  with GLib) compiles the real renderer manager, event channel, Linux registrar and task
+  runner against a fake engine, incl. a Windows-style registrar (`winrenderer`).
 
 ## Screen share
 
 - Screen capture: native (WGC/SCK); desktop share audio = the out-of-process
   `screen_audio_capturer` over `0x03`; SCK audio-only needs an ignored `.screen` output.
   `project_screen_capture`.
+- Windows/Linux share VIDEO = the wrapper's `RTCDesktopCapturerImpl` (the plugin's WGC
+  `NativeScreenCapturer` is gated off, not even compiled): a frame is read ONLY by its own
+  size and `stride()`, never a window rect, and leaves at the share's ONE output size (first
+  real frame), letterboxed (#165, `BUILDING.md` item 5). A change there means a DLL rebuild on
+  the PC's warm tree and a `.so` rebuild on the VM; the patch file moves with both.
+- That capturer's thread NEVER waits on the signaling thread (#166, `BUILDING.md` item 6): the
+  signaling thread destroys a stopped share's capturer and joins the capture thread, so a
+  paused/failed/resumed report is POSTED with a reference, and `Stop()` ends the loop and
+  waits out a capture in flight before it returns (every owner calls it first). Proven by
+  `third_party/libwebrtc/capture_probe` (`freeze`, `inflight`, `canvas`, RED on the old code).
+- A capture that fails for good (shared window closed) ends the share through the ONE existing
+  path: wrapper `OnError` -> plugin `desktopCaptureEnded` -> track `muted` -> the 2 s share
+  pollers -> `stopScreenShare()`. Never a second stop path. Wiki `services_voice_webrtc`.
 - A voice channel share runs ONE audio capture (`_shareAudioCapture`), every platform; each
   packet goes from the SHARER over its own data channel to `shareAudioTargets` (current watchers
   it serves, direct or forwarder-routed), read per packet; a forwarder carries video only and is

@@ -168,7 +168,7 @@ Called by event_provider on the `VoiceChannelLeft` event for the local peer. Two
 5. Sets state: `isScreenSharing: true`, `screenShareLabel`, auto-focuses self.
 6. Iterates all channel participants, calls `_sendScreenShareToPeer(peerId)` for each.
 7. Broadcasts `screen_state(enabled: true)` to all peers.
-8. Starts track poller (2s interval, detects window close via `track.muted`).
+8. Starts track poller (2s interval, detects window close via `track.muted`; on Windows/Linux the plugin's `desktopCaptureEnded` event sets it when the shared window closes, #165).
 
 **`stopScreenShare()`**
 Guarded by `_stoppingScreenShare` flag:

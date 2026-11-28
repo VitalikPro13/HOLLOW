@@ -223,16 +223,47 @@ TextureRegistrarImpl::TextureRegistrarImpl(
 
 TextureRegistrarImpl::~TextureRegistrarImpl() = default;
 
+namespace {
+
+// HOLLOW (#166): the engine looks a texture up WITHOUT a reference and copies
+// its pixels on the raster thread, so an unregister from the platform thread
+// can land mid-copy, and a Linux plugin gets no signal when that copy ends.
+// Freeing the texture (and the renderer whose buffer it hands out) at once
+// let the copy read freed, often unmapped, memory. A copy takes milliseconds;
+// this is the margin.
+constexpr guint kTextureReleaseDelayMs = 2000;
+
+struct DeferredTextureRelease {
+  FlTextureProxy* texture;
+  std::function<void()> callback;
+};
+
+gboolean ReleaseTexture(gpointer data) {
+  std::unique_ptr<DeferredTextureRelease> release(
+      static_cast<DeferredTextureRelease*>(data));
+  g_object_unref(release->texture);
+  if (release->callback) {
+    release->callback();
+  }
+  return G_SOURCE_REMOVE;
+}
+
+}  // namespace
+
 int64_t TextureRegistrarImpl::RegisterTexture(TextureVariant* texture) {
   auto texture_proxy = fl_texture_proxy_new(texture);
   fl_texture_registrar_register_texture(texture_registrar_ref_,
                                         FL_TEXTURE(texture_proxy));
   int64_t texture_id = reinterpret_cast<int64_t>(texture_proxy);
+  std::lock_guard<std::mutex> lock(textures_mutex_);
   textures_[texture_id] = texture_proxy;
   return texture_id;
 }
 
 bool TextureRegistrarImpl::MarkTextureFrameAvailable(int64_t texture_id) {
+  // Held across the call: an unregister must not drop the texture between
+  // the lookup and the engine reading its id.
+  std::lock_guard<std::mutex> lock(textures_mutex_);
   auto it = textures_.find(texture_id);
   if (it != textures_.end()) {
     return fl_texture_registrar_mark_texture_frame_available(
@@ -242,16 +273,36 @@ bool TextureRegistrarImpl::MarkTextureFrameAvailable(int64_t texture_id) {
 }
 
 bool TextureRegistrarImpl::UnregisterTexture(int64_t texture_id) {
-  auto it = textures_.find(texture_id);
-  if (it != textures_.end()) {
-    auto texture = it->second;
-    textures_.erase(it);
-    bool success = fl_texture_registrar_unregister_texture(
-        texture_registrar_ref_, FL_TEXTURE(texture));
-    g_object_unref(texture);
-    return success;
+  return Unregister(texture_id, nullptr);
+}
+
+void TextureRegistrarImpl::UnregisterTexture(int64_t texture_id,
+                                             std::function<void()> callback) {
+  Unregister(texture_id, std::move(callback));
+}
+
+bool TextureRegistrarImpl::Unregister(int64_t texture_id,
+                                      std::function<void()> callback) {
+  FlTextureProxy* texture = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(textures_mutex_);
+    auto it = textures_.find(texture_id);
+    if (it != textures_.end()) {
+      texture = it->second;
+      textures_.erase(it);
+    }
   }
-  return false;
+  if (texture == nullptr) {
+    if (callback) {
+      callback();
+    }
+    return false;
+  }
+  bool success = fl_texture_registrar_unregister_texture(
+      texture_registrar_ref_, FL_TEXTURE(texture));
+  g_timeout_add(kTextureReleaseDelayMs, ReleaseTexture,
+                new DeferredTextureRelease{texture, std::move(callback)});
+  return success;
 }
 
 }  // namespace flutter

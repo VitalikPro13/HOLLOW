@@ -1,0 +1,40 @@
+import("../webrtc.gni")
+import("//build/config/linux/pkg_config.gni")
+
+pkg_config("gio") {
+  packages = [
+    "gio-2.0",
+    "gio-unix-2.0",
+  ]
+}
+
+# Harness for the wrapper's desktop capturer (Hollow #165, #166): compiles
+# libwebrtc/src/rtc_desktop_capturer_impl.cc itself, no shared library.
+rtc_executable("capture_probe") {
+  testonly = true
+  sources = [
+    "../libwebrtc/src/internal/video_capturer.cc",
+    "../libwebrtc/src/rtc_desktop_capturer_impl.cc",
+    "capture_probe.cc",
+  ]
+  include_dirs = [
+    "../libwebrtc",
+    "../libwebrtc/include",
+  ]
+  configs += [ ":gio" ]
+  defines = [
+    "USE_LIBYUV",
+    "RTC_DESKTOP_DEVICE",
+  ]
+  deps = [
+    "//api/video:video_frame",
+    "//media:rtc_media_base",
+    "//media:video_adapter",
+    "//media:video_broadcaster",
+    "//modules/desktop_capture",
+    "//rtc_base:logging",
+    "//rtc_base:threading",
+    "//rtc_base:timeutils",
+    "//third_party/libyuv",
+  ]
+}
