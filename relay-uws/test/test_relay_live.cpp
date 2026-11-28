@@ -1409,10 +1409,15 @@ static void test_guests() {
     check("claims no nickname", !got(*g, typed("nickname_claimed")) && !got(*g, typed("nickname_error")));
     check("claims no link code", !got(*g, typed("link_code_claimed")));
     check("and resolves none", !got(*g, typed("link_code_resolved")) && !got(*g, typed("link_code_error")));
-    check("a member files a report", ask(*n, report, "report_ack").has_value());
+    auto filed = ask(*n, report, "report_ack");
+    check("a member files a report", filed.has_value());
+    check("and its ack names the report", filed && filed->value("target", "") == m->id.peer &&
+                                              filed->value("category", "") == "spam");
     json block_count = report;
     block_count["category"] = "blocked";
-    check("and the count a block sends", ask(*n, block_count, "report_ack").has_value());
+    auto blocked_ack = ask(*n, block_count, "report_ack");
+    check("and the count a block sends", blocked_ack.has_value());
+    check("each ack naming its own", blocked_ack && blocked_ack->value("category", "") == "blocked");
     json unknown = report;
     unknown["category"] = "muted";
     n->send(unknown);

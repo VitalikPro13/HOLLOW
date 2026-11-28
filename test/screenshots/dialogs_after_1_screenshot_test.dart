@@ -53,6 +53,7 @@ import '../helpers/test_data.dart';
 /// build/ui_screenshots/dialogs_after/1.
 class _Api implements RustLibApi {
   Object? proofError;
+  bool reportAcked = true;
 
   @override
   Future<network_api.MessageProofV2> crateApiNetworkVerifyMessageProofV2({
@@ -112,6 +113,11 @@ class _Api implements RustLibApi {
           {required String target, required String category}) async {}
 
   @override
+  Future<bool> crateApiNetworkReportUserConfirmed(
+          {required String target, required String category}) async =>
+      reportAcked;
+
+  @override
   Future<void> crateApiStorageSaveSetting(
           {required String key, required String value}) async {}
 
@@ -167,6 +173,12 @@ class _AlwaysRelay extends AlwaysRelayCallsNotifier {
 
 const _desktop = Size(1440, 900);
 const _phone = Size(390, 844);
+const _small = [
+  ('desktop', _desktop),
+  ('phone', _phone),
+  ('phone375', Size(375, 812)),
+  ('phone320', Size(320, 568)),
+];
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -283,14 +295,18 @@ void main() {
     await tester.pump();
   }
 
-  /// Shoots [open] at both sizes as `<name>_desktop` and `<name>_phone`.
+  /// Shoots [open] at each of [sizes] as `<name>_<label>`.
   void shoot(
     String name,
     FutureOr<void> Function(WidgetTester tester) open, {
     List<Override> extra = const [],
     FutureOr<void> Function(WidgetTester tester)? then,
+    List<(String, Size)> sizes = const [
+      ('desktop', _desktop),
+      ('phone', _phone),
+    ],
   }) {
-    for (final (label, size) in [('desktop', _desktop), ('phone', _phone)]) {
+    for (final (label, size) in sizes) {
       testWidgets('$name $label', (tester) async {
         await pumpHost(tester, size, extra: extra);
         // Never awaited: most helpers resolve only when their dialog closes.
@@ -409,7 +425,17 @@ void main() {
     await t.tap(find.text('Spam'));
     await t.pump();
     await t.tap(find.text('Report'));
-  });
+  }, sizes: _small);
+  shoot('report_not_confirmed', (t) async {
+    api.reportAcked = false;
+    addTearDown(() => api.reportAcked = true);
+    unawaited(showReportUserDialog(host,
+        masterId: 'm1', displayName: 'Juno', aboutMessage: true));
+  }, then: (t) async {
+    await t.tap(find.text('Spam'));
+    await t.pump();
+    await t.tap(find.text('Report'));
+  }, sizes: _small);
   shoot('terms_agreement', (t) => showTermsAgreementDialog(host));
   shoot('new_message', (t) => showNewMessageDialog(host));
   shoot('twitch_code', (t) => showTwitchDeviceCodeDialog(host));

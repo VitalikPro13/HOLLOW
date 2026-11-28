@@ -200,3 +200,38 @@ t_host_ssh() {
     has "a value this check does not know fails" "$out" "FAIL sshd -T gives PermitRootLogin maybe, which this check does not know"
 }
 in_sub t_host_ssh
+
+# check_host_flags_report_copies_left_aside: a damaged reports file kept aside and a backup
+# whose reports file is gone each fail by name; a clean relay state passes.
+echo "check-host: copies of the reports"
+t_host_reports() {
+    local block d=$TMP/hostreports out
+    block=$(sed -n '/^# report_copies <dir>/,/^report_copies \/var\/lib\/hollow-relay$/p' "$DEPLOY/check-host.sh" | sed '$d')
+    has "check-host looks for copies of the reports" "$block" "report_copies()"
+    # In a subshell of its own, so its ok and bad never replace the counters.
+    report_copies_in() (
+        ok() { echo "ok $1"; }
+        bad() { echo "FAIL $1"; }
+        eval "$block"
+        report_copies "$1"
+    )
+    mkdir -p "$d"
+    : >"$d/reports.json"; : >"$d/reports.json.bak"
+    out=$(report_copies_in "$d")
+    eq "a reports file and its backup pass" "$out" "ok no copy of the reports left aside"
+    : >"$d/reports.json.damaged-1795870910"
+    out=$(report_copies_in "$d")
+    has "a damaged copy fails by name" "$out" "FAIL a damaged reports file was kept aside; look at it, then delete it: $d/reports.json.damaged-1795870910"
+    lacks "and nothing passes beside it" "$out" "ok no copy"
+    rm -f "$d/reports.json.damaged-1795870910"
+    : >"$d/reports.json.bak.damaged-1795870911-1"
+    has "so does a damaged backup" "$(report_copies_in "$d")" "$d/reports.json.bak.damaged-1795870911-1"
+    rm -f "$d/reports.json.bak.damaged-1795870911-1" "$d/reports.json"
+    out=$(report_copies_in "$d")
+    has "a backup whose reports file is gone fails" "$out" "FAIL a reports backup is left without its reports file; restart the relay or delete it: $d/reports.json.bak"
+    rm -f "$d/reports.json.bak"
+    eq "an empty state directory passes" "$(report_copies_in "$d")" "ok no copy of the reports left aside"
+    eq "and so does none at all" "$(report_copies_in "$d/none")" "ok no copy of the reports left aside"
+    rm -rf "$d"
+}
+in_sub t_host_reports

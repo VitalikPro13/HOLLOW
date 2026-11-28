@@ -16,15 +16,18 @@
 #include "json.hpp"
 
 #include <sodium.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 using json = nlohmann::json;
 
@@ -69,6 +72,41 @@ static std::string salt_id_for(const unsigned char* key) {
     unsigned char h[8];
     crypto_generichash(h, sizeof(h), reinterpret_cast<const unsigned char*>(label.data()), label.size(), key, 32);
     return hex_encode(h, sizeof(h));
+}
+
+// The copies of damaged files in `dir` whose names start with `prefix`.
+static std::vector<std::string> damaged_list(const std::string& dir, const std::string& prefix) {
+    std::vector<std::string> out;
+    if (DIR* d = ::opendir(dir.c_str())) {
+        while (dirent* e = ::readdir(d)) {
+            const std::string name = e->d_name;
+            if (name.rfind(prefix, 0) == 0) out.push_back(dir + "/" + name);
+        }
+        ::closedir(d);
+    }
+    return out;
+}
+
+static std::string damaged_copy(const std::string& dir, const std::string& prefix) {
+    auto all = damaged_list(dir, prefix);
+    return all.empty() ? std::string() : all.front();
+}
+
+static size_t damaged_copies(const std::string& dir, const std::string& prefix) {
+    return damaged_list(dir, prefix).size();
+}
+
+static bool exists(const std::string& p) { return ::access(p.c_str(), F_OK) == 0; }
+
+// `p` parses as a reports file whose counts give `target` `n` in `category`.
+static bool parses_with(const std::string& p, const std::string& target, const std::string& category,
+                        uint64_t n) {
+    try {
+        const json j = json::parse(slurp(p));
+        return j.at("counts").at(target).at(category).get<uint64_t>() == n;
+    } catch (...) {
+        return false;
+    }
 }
 
 static uint64_t counted(const ReportsState& r) {
@@ -411,6 +449,277 @@ int main() {
         check("the smallest count gives way first",
               r.carried.size() == 2 && !r.counts.count("12D3KooWOne") && r.counts["12D3KooWMany"]["spam"] == 50 &&
                   r.counts["12D3KooWSome"]["blocked"] == 7);
+    }
+
+    printf("a damaged file\n");
+    {
+        const std::string dpath = dir + "/damaged.json";
+        const std::string junk = "{\"version\":3,\"reports\":[[\"cut off";
+        { std::ofstream f(dpath, std::ios::trunc); f << junk; }
+        ::chmod(dpath.c_str(), 0644);
+        ReportsState r;
+        check("a damaged file loads nothing", !r.load_from_file(dpath) && r.counts.empty());
+        check("and leaves its name free", ::access(dpath.c_str(), F_OK) != 0);
+        const std::string kept = damaged_copy(dir, "damaged.json.damaged-");
+        check("it is kept aside beside the reports", !kept.empty());
+        check("byte for byte", !kept.empty() && slurp(kept) == junk);
+        struct stat qst {};
+        check("owner-only, whatever it was", !kept.empty() && ::stat(kept.c_str(), &qst) == 0 && (qst.st_mode & 0777) == 0600);
+        r.add(A, B, "spam", 1);
+        r.save_if_dirty();
+        check("the next save writes a fresh file", r.counts[B]["spam"] == 1 && json::parse(slurp(dpath)).value("version", 0) == 3);
+        check("and never touches the copy", slurp(kept) == junk);
+        check("a file that was not ours leaves no backup", ::access((dpath + ".bak").c_str(), F_OK) != 0);
+
+        // A second damage the same second keeps both copies.
+        { std::ofstream f(dpath, std::ios::trunc); f << "[1,"; }
+        ReportsState again;
+        again.load_from_file(dpath);
+        { std::ofstream f(dpath, std::ios::trunc); f << "nope"; }
+        ReportsState third;
+        third.load_from_file(dpath);
+        check("each damaged file keeps its own copy", damaged_copies(dir, "damaged.json.damaged-") == 3);
+    }
+
+    printf("the last good save\n");
+    {
+        const std::string gpath = dir + "/good.json";
+        unsigned char key[32];
+        randombytes_buf(key, sizeof(key));
+        const std::string k(reinterpret_cast<const char*>(key), sizeof(key));
+        ReportsState r;
+        r.adopt_key(k);
+        r.load_from_file(gpath);
+        r.add(A, B, "spam", 1);
+        r.save_if_dirty();
+        check("a first save has nothing to back up", ::access((gpath + ".bak").c_str(), F_OK) != 0);
+        const std::string first = slurp(gpath);
+        r.add(A, B, "harassment", 1);
+        r.save_if_dirty();
+        check("each save keeps the one before it", slurp(gpath + ".bak") == first);
+        struct stat bst {};
+        check("the backup is owner-only", ::stat((gpath + ".bak").c_str(), &bst) == 0 && (bst.st_mode & 0777) == 0600);
+        check("and leaves no temp behind", ::access((gpath + ".bak.tmp").c_str(), F_OK) != 0);
+
+        { std::ofstream f(gpath, std::ios::trunc); f << "\x01garbage"; }
+        ReportsState back;
+        back.adopt_key(k);
+        check("a damaged file loads the last good save", back.load_from_file(gpath));
+        check("with its counts and its dedup", back.counts[B]["spam"] == 1 && !back.add(A, B, "spam", 1));
+        check("the damaged one is kept aside", !damaged_copy(dir, "good.json.damaged-").empty());
+        check("the table is back under its own name before the load returns",
+              !back.dirty && parses_with(gpath, B, "spam", 1));
+        check("and the backup is left as it was", slurp(gpath + ".bak") == first);
+        back.save_if_dirty();
+        check("a backup taken back stays as it was", slurp(gpath + ".bak") == first);
+
+        // Both damaged: nothing to load, both kept.
+        { std::ofstream f(gpath, std::ios::trunc); f << "x"; }
+        { std::ofstream f(gpath + ".bak", std::ios::trunc); f << "y"; }
+        ReportsState none;
+        none.adopt_key(k);
+        check("with the backup damaged too nothing loads", !none.load_from_file(gpath) && none.counts.empty());
+        check("and the damaged backup is kept aside as well", !damaged_copy(dir, "good.json.bak.damaged-").empty());
+        check("leaving neither name behind", !exists(gpath) && !exists(gpath + ".bak"));
+
+        // A damaged file that cannot be moved aside (every name taken) is never kept as the
+        // backup: the next save leaves the good one alone.
+        {
+            ReportsState g;
+            g.adopt_key(k);
+            g.load_from_file(gpath);
+            g.add(A, B, "spam", 1);
+            g.save_if_dirty();
+            g.add(A, B, "harassment", 1);
+            g.save_if_dirty();
+            const std::string good = slurp(gpath + ".bak");
+            const long long now = static_cast<long long>(::time(nullptr));
+            for (long long t = now; t <= now + 3; t++) {
+                const std::string base = gpath + ".damaged-" + std::to_string(t);
+                for (int i = 0; i < 64; i++) {
+                    std::ofstream(i == 0 ? base : base + "-" + std::to_string(i)) << "taken";
+                }
+            }
+            { std::ofstream f(gpath, std::ios::trunc); f << "{broken"; }
+            ReportsState stuck;
+            stuck.adopt_key(k);
+            check("(a damaged file with no free name still loads the backup)", stuck.load_from_file(gpath));
+            stuck.add(A, B, "impersonation", 1);
+            stuck.save_if_dirty();
+            check("a damaged file never becomes the backup", slurp(gpath + ".bak") == good);
+            for (long long t = now; t <= now + 3; t++) {
+                const std::string base = gpath + ".damaged-" + std::to_string(t);
+                for (int i = 0; i < 64; i++) ::unlink((i == 0 ? base : base + "-" + std::to_string(i)).c_str());
+            }
+        }
+
+        // A missing file is a reset by hand: the backup is not taken back.
+        ReportsState w;
+        w.adopt_key(k);
+        w.load_from_file(gpath);
+        w.add(A, B, "spam", 1);
+        w.save_if_dirty();
+        w.add(A, B, "impersonation", 1);
+        w.save_if_dirty();
+        ::unlink(gpath.c_str());
+        ReportsState reset;
+        reset.adopt_key(k);
+        check("a removed file starts empty", !reset.load_from_file(gpath) && reset.counts.empty());
+    }
+
+    printf("a recovery a stop cuts short\n");
+    {
+        // Every instant has a copy of the good table on disk that a start reads, so a stop
+        // right after a recovery (a failed listen, a crash, SIGKILL) never reads as a reset.
+        const std::string rpath = dir + "/recover.json";
+        unsigned char key[32];
+        randombytes_buf(key, sizeof(key));
+        const std::string k(reinterpret_cast<const char*>(key), sizeof(key));
+        {
+            ReportsState r;
+            r.adopt_key(k);
+            r.load_from_file(rpath);
+            for (int i = 0; i < 50; i++) r.add(A, "12D3KooWTarget" + std::to_string(i), "spam", 1);
+            r.save_if_dirty();
+            r.add(A, B, "harassment", 1);
+            r.save_if_dirty();
+        }
+        { std::ofstream f(rpath, std::ios::trunc); f << "{broken"; }
+        {
+            ReportsState boot1;
+            boot1.adopt_key(k);
+            check("(the first start takes the 50 back from the backup)",
+                  boot1.load_from_file(rpath) && boot1.held.size() == 50);
+            check("and has them in the main file before it serves anyone",
+                  parses_with(rpath, "12D3KooWTarget49", "spam", 1));
+            // Stopped here, before any flush.
+        }
+        ReportsState boot2;
+        boot2.adopt_key(k);
+        check("the next start still has the 50 recovered reports", boot2.load_from_file(rpath) && boot2.held.size() == 50);
+        boot2.add(A, B, "impersonation", 1);
+        boot2.save_if_dirty();
+        boot2.add(A, B, "spam", 1);
+        boot2.save_if_dirty();
+        size_t on_bak = 0;
+        try { on_bak = json::parse(slurp(rpath + ".bak"))["reports"].size(); } catch (...) {}
+        check("and two saves later the backup still holds them", on_bak >= 50);
+
+        // A recovery whose write fails leaves the damaged file where it was, so the next
+        // start recovers again; a later save never keeps the damaged file as the backup.
+        const std::string good = slurp(rpath + ".bak");
+        { std::ofstream f(rpath, std::ios::trunc); f << "{broken again"; }
+        ::mkdir((rpath + ".tmp").c_str(), 0700);  // the write's temp name taken
+        {
+            ReportsState boot3;
+            boot3.adopt_key(k);
+            check("(a recovery that cannot write still loads)", boot3.load_from_file(rpath) && boot3.held.size() == 51);
+            check("(and is still dirty)", boot3.dirty);
+            check("the damaged file keeps its name", slurp(rpath) == "{broken again");
+            ::rmdir((rpath + ".tmp").c_str());
+            boot3.save_if_dirty();
+            check("a later save writes the table", parses_with(rpath, B, "impersonation", 1));
+            check("and never keeps the damaged file as the backup", slurp(rpath + ".bak") == good);
+        }
+        { std::ofstream f(rpath, std::ios::trunc); f << "{broken a third time"; }
+        ::mkdir((rpath + ".tmp").c_str(), 0700);
+        { ReportsState boot4; boot4.adopt_key(k); boot4.load_from_file(rpath); }
+        ::rmdir((rpath + ".tmp").c_str());
+        ReportsState boot5;
+        boot5.adopt_key(k);
+        check("a stop after a failed recovery write recovers again", boot5.load_from_file(rpath) && boot5.held.size() == 51);
+    }
+
+    printf("a reset by hand\n");
+    {
+        const std::string spath = dir + "/reset.json";
+        ReportsState r;
+        r.load_from_file(spath);
+        r.add(A, B, "spam", 1);
+        r.save_if_dirty();
+        r.add(A, B, "harassment", 1);
+        r.save_if_dirty();
+        { std::ofstream f(spath + ".tmp"); f << "a write a crash cut short"; }
+        { std::ofstream f(spath + ".bak.tmp"); f << "a backup a crash cut short"; }
+        ::unlink(spath.c_str());
+        ReportsState fresh;
+        check("(a reset starts empty)", !fresh.load_from_file(spath) && fresh.counts.empty());
+        check("and removes the backup", !exists(spath + ".bak"));
+        check("and every temp beside it", !exists(spath + ".tmp") && !exists(spath + ".bak.tmp"));
+
+        // A file this account cannot open is no reset: its backup stays.
+        if (::geteuid() != 0) {
+            ReportsState w;
+            w.load_from_file(spath);
+            w.add(A, B, "spam", 1);
+            w.save_if_dirty();
+            w.add(A, B, "harassment", 1);
+            w.save_if_dirty();
+            ::chmod(spath.c_str(), 0);
+            ReportsState locked;
+            locked.load_from_file(spath);
+            check("a file that is there but cannot be read keeps its backup", exists(spath + ".bak"));
+            ::chmod(spath.c_str(), 0600);
+        }
+    }
+
+    printf("a rewrite that drops old fingerprints\n");
+    {
+        const std::string ppath = dir + "/purge.json";
+        ReportsState r;
+        r.load_from_file(ppath);
+        r.add(A, B, "spam", 1);
+        r.save_if_dirty();
+        r.add(A, B, "harassment", 1);
+        r.save_if_dirty();
+        check("(a backup exists)", ::access((ppath + ".bak").c_str(), F_OK) == 0);
+        // A reboot: a new key, so the old fingerprints are dropped and the file rewritten.
+        ReportsState rebooted;
+        rebooted.load_from_file(ppath);
+        check("the counts stay", rebooted.counts[B]["spam"] == 1);
+        check("no backup keeps the dropped fingerprints", ::access((ppath + ".bak").c_str(), F_OK) != 0);
+        check("nor the file", !has_fingerprint(json::parse(slurp(ppath))));
+    }
+
+    printf("flush cadence\n");
+    {
+        const std::string fpath = dir + "/cadence.json";
+        ReportsState r;
+        r.load_from_file(fpath);
+        r.flush_if_due(1000);
+        check("a clean table writes nothing", ::access(fpath.c_str(), F_OK) != 0);
+        r.add(A, B, "spam", 1);
+        r.flush_if_due(1000);
+        check("a new report reaches the disk at the next tick", !r.dirty && ::access(fpath.c_str(), F_OK) == 0);
+        r.add(A, B, "harassment", 1);
+        r.flush_if_due(1000 + ReportsState::FLUSH_MIN_GAP_MS - 1);
+        check("a burst waits out the gap", r.dirty);
+        r.flush_if_due(1000 + ReportsState::FLUSH_MIN_GAP_MS);
+        check("then writes once", !r.dirty);
+
+        // A big file waits in proportion to its size, never past the ceiling.
+        check("a small file waits the least", ReportsState::flush_gap_ms(100) == ReportsState::FLUSH_MIN_GAP_MS);
+        const size_t big = ReportsState::FLUSH_BYTES_PER_SEC * 60;
+        check("a big one in proportion", ReportsState::flush_gap_ms(big) == 60000);
+        check("never past five minutes", ReportsState::flush_gap_ms(size_t(1) << 40) == ReportsState::FLUSH_MAX_GAP_MS);
+        r.last_write_bytes = big;
+        r.add(A, B, "impersonation", 1);
+        r.flush_if_due(r.last_write_ms + 59999);
+        check("a flood of reports into a big file waits its gap", r.dirty);
+        r.flush_if_due(r.last_write_ms + 60000);
+        check("and then flushes", !r.dirty);
+
+        // An unwritable path retries on the same cadence, never every tick.
+        ReportsState u;
+        u.load_from_file(dir + "/no/such/dir/reports.json");
+        u.add(A, B, "spam", 1);
+        u.flush_if_due(5000);
+        check("(a failed write stays dirty)", u.dirty);
+        const size_t tried = u.writes_tried;
+        u.flush_if_due(5000 + ReportsState::FLUSH_MIN_GAP_MS - 1);
+        check("a failed write is not retried before its gap", u.writes_tried == tried && tried == 1);
+        u.flush_if_due(5000 + ReportsState::FLUSH_MIN_GAP_MS);
+        check("but is after it", u.writes_tried == 2 && u.dirty);
     }
 
     std::string cmd = "rm -rf '" + dir + "'";

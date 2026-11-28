@@ -2304,7 +2304,8 @@ static void handle_set_offline_buffer(PerSocketData* data, const json& j, RelayS
 // keyed by a relay secret that never touches a disk, so the file cannot
 // confirm who reported whom; only per-target category totals are
 // readable (e.g. for restricting relay access).
-// Ack is sent even on dedup: from the client's view the report "is filed".
+// Ack is sent even on dedup: from the client's view the report "is filed". It names the
+// report back, so the app tells which of its reports the relay has and says so only then.
 static void handle_report(SSLWebSocket* ws, PerSocketData* data, const json& j,
                           RelayState& state) {
     if (data->is_guest) return;
@@ -2315,7 +2316,7 @@ static void handle_report(SSLWebSocket* ws, PerSocketData* data, const json& j,
     if (!is_peer_id_shape(target) || target == data->peer_id) return;
     if (!ReportsState::is_category(category)) return;
     state.reports.add(data->peer_id, target, category, socket_share(state, data));
-    send_json(ws, {{"type", "report_ack"}});
+    send_json(ws, {{"type", "report_ack"}, {"target", target}, {"category", category}});
     // No logging — reporter/target peer ids are user-identifying.
 }
 

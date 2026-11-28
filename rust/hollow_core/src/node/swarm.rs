@@ -843,6 +843,7 @@ async fn run_event_loop(
     // Pending multi-device link snapshots awaiting reassembly. Key: link session id,
     // Value: the AES key/nonce to decrypt the assembled snapshot bytes with.
     let mut pending_link_snapshots: HashMap<String, file_handler::LinkSnapshotState> = HashMap::new();
+    let mut report_acks = super::report_acks::ReportAcks::default();
 
     // Pending vault downloads waiting for remote shards.
     // Key: content_id, Value: (server_id, shards_needed: k, shards_requested: count)
@@ -2900,10 +2901,15 @@ async fn run_event_loop(
                         });
                     }
 
-                    NodeCommand::ReportUser { target, category } => {
-                        let _ = ws_cmd_tx.send(super::ws_client::WsCommand::ReportUser {
-                            target, category,
+                    NodeCommand::ReportUser { target, category, reply } => {
+                        let sent = ws_cmd_tx.send(super::ws_client::WsCommand::ReportUser {
+                            target: target.clone(), category: category.clone(),
                         });
+                        if sent.is_ok() {
+                            report_acks.sent(target, category, reply, std::time::Instant::now());
+                        } else if let Some(reply) = reply {
+                            let _ = reply.send(false);
+                        }
                     }
 
                     NodeCommand::AcceptFriendRequest { peer_id: peer_id_str } => {
@@ -4213,6 +4219,7 @@ async fn run_event_loop(
                     }
                     WsEvent::SessionLost => {
                         hollow_log!("[HOLLOW-WS] Relay session lost: purging, a fresh one follows");
+                        report_acks.session_lost();
                         mls_turn.on_session(false);
                         turn_book.on_session();
                         super::roster_reach::on_session_down(&device_peer_id, true);
@@ -5875,6 +5882,9 @@ async fn run_event_loop(
                         let _ = event_tx.send(NetworkEvent::LinkCodeClaimed { code }).await;
                     }
                     WsEvent::LinkCodeReleased => {}
+                    WsEvent::ReportAck { target, category } => {
+                        report_acks.acked(&target, &category, std::time::Instant::now());
+                    }
                     WsEvent::LinkCodeError { error, code } => {
                         link_handler::on_code_error(&mut link, &code);
                         let _ = event_tx.send(NetworkEvent::LinkCodeError { error, code }).await;

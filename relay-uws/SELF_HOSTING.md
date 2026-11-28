@@ -268,7 +268,7 @@ the programs yourself.
    share it under. See [Fair share of the upload](#fair-share-of-the-upload).
 10. **Who may connect.** Open to anyone with the address (recommended), or
     members-only with keys. See [Members-only relay](#members-only-relay).
-11. **The public stats page**, recommended on. See [Public stats](#public-stats).
+11. **The public stats page**, on or off. See [Public stats](#public-stats).
 12. **Waiting for dropped connections**, 120 seconds unless you change it. See
     [Dropped connections](#dropped-connections).
 13. **Log in with a key instead of a password**, recommended yes. See
@@ -1000,11 +1000,11 @@ same figures.
 
 Turned off, the page leaves out the online count and the traffic, rounds the
 memory to whole percent, and the relay card shows only memory. On a relay for a
-small group, the online count can tell an outsider when your friends are around,
-so turn it off if that matters to you. The setup asks. By hand, it is
-`PUBLIC_STATS=off` in `.env` under Docker or in `/etc/hollow-relay/relay.env`
-under systemd. Empty means on, and any value the relay doesn't know counts as
-off.
+small group, the online count and the traffic can tell an outsider when your
+friends are around, so turn it off if that matters to you. The setup asks. By
+hand, it is `PUBLIC_STATS=off` in `.env` under Docker or in
+`/etc/hollow-relay/relay.env` under systemd. Empty means on, and any value the
+relay doesn't know counts as off.
 
 ### Dropped connections
 
@@ -1539,6 +1539,15 @@ Docker, gives the relay a new key. It then drops the old fingerprints and keeps
 the counts, so a repeat of an old report counts once more. Relays before 0.13
 kept the key in `reports.json.key`, and the first start of a newer relay
 overwrites that file with zeros and deletes it.
+
+A new report reaches the file within a few seconds, and the save before it stays
+beside it as `reports.json.bak`. If `reports.json` ever can't be read, say after
+a disk fault or a hand edit, the relay keeps it as `reports.json.damaged-<time>`
+and writes the reports from `reports.json.bak` back into `reports.json` before
+anyone can connect. The damaged copy can still hold counts and fingerprints, so
+look at it, then delete it. `check-host.sh` names any it finds. To start the
+counts over, stop the relay and delete `reports.json`. At its next start the
+relay sees the file is gone and deletes `reports.json.bak` as well.
 
 ## Operator changelog
 

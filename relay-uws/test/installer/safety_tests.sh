@@ -819,7 +819,7 @@ t_public_stats_norm() {
 }
 in_sub t_public_stats_norm
 
-# public_stats_has_its_own_question_recommended_on
+# public_stats_has_its_own_question_and_recommends_neither
 t_public_stats_question() {
     local out
     UI_MODE=answers
@@ -839,11 +839,12 @@ t_public_stats_question() {
     out=$(cat "$TMP/ps.text")
     eq "its own screen" "$(cat "$TMP/ps.title")" "The public stats page"
     eq "on is the default" "$(cat "$TMP/ps.default")" on
-    eq "and recommended" "$(tr '\n' '|' <"$TMP/ps.items")" "on|On (recommended)|off|Off|"
+    eq "and recommends neither" "$(tr '\n' '|' <"$TMP/ps.items")" "on|On|off|Off|"
+    lacks "no word steers the choice" "$out" "ecommend"
     has "it says what is public" "$out" "how many people are online, how much traffic the relay carries and how much memory it uses"
     has "what off leaves out" "$out" "leaves out the online count and the traffic and rounds the memory to whole percent"
-    has "what the app then shows" "$out" "The app's relay card then shows only memory."
-    has "and why a small group may want it off" "$out" "the online count can tell an outsider when its people are around"
+    has "what the app then shows" "$out" "The app's relay card then shows only memory, so your members can't see how busy the relay is."
+    has "and what on tells an outsider" "$out" "the online count and the traffic can tell an outsider when its people are around"
     fits "the public stats screen" "$out" 9
     has "a first install asks it" "$(sed -n '/^# -* main/,$p' "$RELAY/install.sh")" "ask_public_stats"
     has "the answer file knows it" " ${ANSWER_KEYS//$'\n'/ } " " public_stats "
