@@ -180,6 +180,8 @@ fn point_resolver(master: &str, state: &RosterState, local_master: &str, local_d
     } else {
         super::resolver::update_many(master, members.iter().map(String::as_str));
     }
+    #[cfg(test)]
+    super::resolver::learned_for_test(local_device, members.iter().map(String::as_str));
     let removed = removed_ids(state, local_device);
     if !removed.is_empty() {
         super::resolver::mark_revoked_by(master, &removed);
@@ -203,6 +205,8 @@ fn follow(master: &str, state: &RosterState, changed: bool, local_master: &str, 
     } else {
         super::resolver::update_many(master, state.members.iter().map(String::as_str));
     }
+    #[cfg(test)]
+    super::resolver::learned_for_test(local_device, state.members.iter().map(String::as_str));
 }
 
 /// What following the stored rosters did, for the caller to act on.

@@ -680,6 +680,11 @@ class ProbeRunner {
 
       case 'enter_text':
         final finder = _finder(step, fallbackTarget: 'field');
+        // The binding asks for the keyboard only when the field differs from
+        // the one it last focused, so a field that lost focus since (a button
+        // press) would take the text nowhere. Forget it, so the field is
+        // focused again as a click would.
+        tester.binding.focusedEditable = null;
         await tester.enterText(finder, '${step['value']}');
         await settle(frames: step['frames'] as int? ?? 10);
         return 'typed "${step['value']}"';

@@ -323,6 +323,14 @@ scrim, which also works).
 
 ## Traps, each of which cost a run
 
+- **A second `enter_text` into the same field typed into nothing (fixed Nov 26, A16).** The
+  test binding asks for the keyboard only when `focusedEditable` changes, and on a live app no
+  mock text input clears it when the field loses focus (a button press), so typing into the field
+  it focused last went nowhere: F5 setup run 1's second friend request from an open Friends
+  manager "never left the node" (the field was empty and Send request returns silently on an empty
+  field). `enter_text` now resets `focusedEditable` first, so the field is focused again as a
+  click would. Also: with a dialog open, `semantics:Add friend` index 0 is the rail button under
+  the barrier (not hittable); tap the dialog's own tab instead.
 - **An in-app restart (`relaunchApp`, e.g. "Restart now" under Always relay calls) replays
   the peer's inbox** (t18, #146). The waiter relaunches the same probe exe with the same env,
   and the new probe re-runs `inbox.jsonl` from line 1: on 11-19 it re-toggled the setting and

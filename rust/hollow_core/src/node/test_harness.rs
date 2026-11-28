@@ -62980,6 +62980,12 @@ async fn w3c1_cut_server_by(tags: [u8; 5], j_owner: Option<(u8, u8)>) -> W3c1Cut
 /// As `w3c1_cut_server_by`; with `d2_away`, d2 is offline from before the founding and
 /// stays so (back with `relay.set_online`).
 async fn w3c1_cut_server_with(tags: [u8; 5], j_owner: Option<(u8, u8)>, d2_away: bool) -> W3c1Cut {
+    w3c1_cut_server_full(tags, j_owner, d2_away, None).await
+}
+
+/// As `w3c1_cut_server_with`; `j_dev` gives J a device of its own (device != master),
+/// as on every real install.
+async fn w3c1_cut_server_full(tags: [u8; 5], j_owner: Option<(u8, u8)>, d2_away: bool, j_dev: Option<u8>) -> W3c1Cut {
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
@@ -63003,7 +63009,7 @@ async fn w3c1_cut_server_with(tags: [u8; 5], j_owner: Option<(u8, u8)>, d2_away:
             let roster = crate::identity::roster::Roster::genesis(&tag_kp(j_tag), &tag_kp(jr_tag), &tag_kp(jd_tag), super::roster_book::now_ms());
             spawn_node_seeded(&relay, j_tag, jd_tag, &[&m_id], Some(roster)).await
         }
-        None => spawn_node_with_friends(&relay, j_tag, j_tag, &[&m_id]).await,
+        None => spawn_node_with_friends(&relay, j_tag, j_dev.unwrap_or(j_tag), &[&m_id]).await,
     };
     expect_siblings_ready(&relay, &d1, &d2, 15).await;
     expect_dm_pair_ready(&relay, &d1, &j, 15).await;
@@ -74386,11 +74392,19 @@ async fn pr_f5_keyless(tags: [u8; 7]) -> PrF5 {
 }
 
 async fn pr_f5_keyless_with(tags: [u8; 7], j_mod: bool) -> PrF5 {
+    pr_f5_keyless_devs(tags, j_mod, None).await
+}
+
+/// As `pr_f5_keyless_with`; `devs` = (J's, K's) device tags, so neither device is its master.
+async fn pr_f5_keyless_devs(tags: [u8; 7], j_mod: bool, devs: Option<(u8, u8)>) -> PrF5 {
     let [m_tag, d1_tag, d2_tag, r_tag, j_tag, k_tag, f_tag] = tags;
-    let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } = w3c1_cut_server([m_tag, d1_tag, d2_tag, r_tag, j_tag]).await;
+    early_off(&tag_kp(m_tag).peer_id(), true);
+    early_off(&tag_kp(j_tag).peer_id(), true);
+    let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } =
+        w3c1_cut_server_full([m_tag, d1_tag, d2_tag, r_tag, j_tag], None, false, devs.map(|d| d.0)).await;
     let m_id = master.peer_id();
     let k_master = tag_kp(k_tag).peer_id();
-    let k = spawn_node_with_friends(&relay, k_tag, k_tag, &[&m_id]).await;
+    let k = spawn_node_with_friends(&relay, k_tag, devs.map_or(k_tag, |d| d.1), &[&m_id]).await;
     k.cmd_tx
         .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
         .await
@@ -76211,4 +76225,191 @@ async fn a16_a_data_channel_push_parked_in_the_answers_place_is_asked_again() {
     expect_file_lands(&mut b, &fid, &contents).await;
     let pushed = crate::node::file_transfer::files_dir().join(".a16_dc_push.tmp");
     assert!(wait_until(10, async || !pushed.exists()).await, "the push's bytes outlived the file they could not complete");
+}
+
+// a16-social-names
+async fn a16_set_name(n: &TestNode, name: &str) {
+    n.cmd_tx
+        .send(NodeCommand::UpdateProfile {
+            display_name: name.to_string(),
+            status: String::new(),
+            about_me: String::new(),
+            avatar_bytes: None,
+            banner_bytes: None,
+            twitch_username: String::new(),
+            showcase_board: None,
+            showcase_assets: None,
+            avatar_frame: None,
+            avatar_anim: None,
+            banner_anim: None,
+            support_creds: None,
+            name_color: None,
+        })
+        .await
+        .unwrap();
+    let own = n.master_id.clone();
+    assert!(
+        wait_until(10, async || n.store().load_profile(&own).ok().flatten().is_some_and(|p| p.display_name == name)).await,
+        "precondition: {name} kept its own profile",
+    );
+}
+
+fn a16_name_of(n: &TestNode, master: &str) -> Option<String> {
+    n.store().load_profile(master).ok().flatten().map(|p| p.display_name).filter(|d| !d.is_empty())
+}
+
+/// Fleet F5 (Nov 24): after the owner's sync re-entry and the settling, the fresh device
+/// showed a co-member by id. Before the settling F's fold seats nobody but F, so it
+/// drops K's profile (K is no friend), and F cannot place K's device until a roster
+/// reaches it. F holds no leaf yet (its KeyPackages never land), so no Welcome asks
+/// for it: the settling does, and never a stranger in the room whose master F knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16_a_reentered_owner_learns_its_co_members_names() {
+    a16_reentry([231, 232, 233, 234, 235, 236, 237], (238, 239), false).await;
+}
+
+/// As above, but F asked K by another path just before the settling: K waits, and the
+/// tick's sweep asks it once the window passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16_a_co_member_asked_recently_is_asked_again_by_the_sweep() {
+    a16_reentry([231, 232, 233, 234, 235, 236, 237], (238, 239), true).await;
+}
+
+#[allow(clippy::await_holding_lock)]
+async fn a16_reentry(tags: [u8; 7], devs: (u8, u8), k_waits: bool) {
+    use super::witness::Stage;
+    let _g = test_guard();
+    let PrF5 { relay, master: _m, d1, j, k, f, server_id: sid, old_key: _old, _tmp } = pr_f5_keyless_devs(tags, false, Some(devs)).await;
+    a16_set_name(&j, "member-j").await;
+    a16_set_name(&k, "member-k").await;
+    let (j_master, k_master) = (j.master_id.clone(), k.master_id.clone());
+    super::resolver::blind_until_roster_for_test(&f.device_id, &k.device_id);
+    relay.swallow_kind(&f.device_id, "mls_kp");
+    // A relay without the room's lock (D1's links are dead there): F and K meet in the
+    // room before the settling, and no door move re-introduces them after it.
+    relay.keep_in_view(&f.device_id, &sid);
+    relay.keep_in_view(&k.device_id, &sid);
+    // Nothing keeps a stranger out of such a room; F knows its master, no member.
+    let (s_master, s_dev) = (tag_kp(230).peer_id(), tag_kp(240).peer_id());
+    let (s_tx, _s_rx) = relay.attach_raw(&s_dev);
+    relay.keep_in_view(&s_dev, &sid);
+    s_tx.send(WsCommand::JoinRoom { room_code: sid.clone() }).unwrap();
+    super::resolver::update(&s_dev, &s_master);
+    relay.start_wiretap();
+    pr_f5_readd(&f, &[&j_master]).await;
+    assert!(pr_f5_back(&f, &sid, 60).await, "precondition: F got the server back by sync");
+    // K is no friend, so only J's word names the point (the chooser's one-point stage).
+    assert!(
+        wait_until(150, async || pr_f5_restore(&f, &sid).is_some_and(|r| matches!(r.stage, Stage::Pick | Stage::OnlyOne))).await,
+        "precondition: F is offered J's point",
+    );
+    let snap = pr_f5_restore(&f, &sid).expect("the restore");
+    let cp = snap.pick.or_else(|| snap.points.first().cloned()).expect("a point").cp;
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    f.cmd_tx.send(NodeCommand::ChooseRestore { server_id: sid.clone(), cp: Some(cp), reply }).await.unwrap();
+    if k_waits {
+        super::name_asks::mark_asked_for_test(&f.device_id, &k.device_id);
+    }
+    rx.await.expect("an answer").expect("the choice is taken");
+    let both = [j_master.as_str(), k_master.as_str()];
+    assert!(wait_until(40, async || pr_f5_settled(&f, &sid, &both).await).await, "precondition: the settling seats J and K");
+    if k_waits {
+        assert!(
+            wait_until(10, async || super::name_asks::waiting_for_test(&f.device_id).contains(&k.device_id)).await,
+            "precondition: K waits for the sweep",
+        );
+        assert!(a16_name_of(&f, &k_master).is_none(), "precondition: K is not named yet");
+        super::name_asks::age_for_test(&f.device_id, std::time::Duration::from_secs(120));
+    }
+    assert!(
+        wait_until(30, async || a16_name_of(&f, &k_master).is_some()).await,
+        "F shows its co-member K by id after the settling",
+    );
+    assert!(f.mls_members(&sid).await.is_empty(), "precondition: F holds no leaf, so no Welcome asked");
+    assert!(relay.room_devices(&sid).contains(&s_dev) && f.sees_peer(&s_dev).await, "precondition: F sees the stranger in the room");
+    // Every room peer gets a proactive key request on joining, so the wire cannot tell
+    // an ask's apart: F's ask book can.
+    assert!(super::name_asks::touched_for_test(&f.device_id).contains(&k.device_id), "precondition: the settling asked K");
+    assert!(!super::name_asks::touched_for_test(&f.device_id).contains(&s_dev), "F asked a stranger in the room for its profile");
+    let to_stranger = relay.wiretap().frames.iter().filter(|fr| fr.from == f.device_id && fr.to.as_deref() == Some(s_dev.as_str()) && fr.label() == "profile_request").count();
+    assert_eq!(to_stranger, 0, "F asked a stranger in the room for its profile");
+    drop((d1, j, k, f));
+}
+
+/// Fleet F5 setup run 1: J befriended O, then a second request from the same session
+/// (to Q) never reached Q. Three fresh installs (device != master), all online.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16_a_second_friend_request_in_a_row_reaches_its_target() {
+    let _g = test_guard();
+    let relay = MockRelay::new();
+    let j = spawn_node_with_friends(&relay, 241, 242, &[]).await;
+    let o = spawn_node_with_friends(&relay, 243, 244, &[]).await;
+    let q = spawn_node_with_friends(&relay, 245, 246, &[]).await;
+    let (j_m, o_m, q_m) = (j.master_id.clone(), o.master_id.clone(), q.master_id.clone());
+    j.cmd_tx.send(NodeCommand::SendFriendRequest { peer_id: o_m.clone() }).await.unwrap();
+    assert!(wait_until(30, async || o.friend_status(&j_m).as_deref() == Some("pending")).await, "precondition: O got J's request");
+    o.cmd_tx.send(NodeCommand::AcceptFriendRequest { peer_id: j_m.clone() }).await.unwrap();
+    assert!(wait_until(30, async || j.friend_status(&o_m).as_deref() == Some("accepted")).await, "precondition: O's accept reached J");
+    j.cmd_tx.send(NodeCommand::SendFriendRequest { peer_id: q_m.clone() }).await.unwrap();
+    assert!(wait_until(30, async || q.friend_status(&j_m).as_deref() == Some("pending")).await, "J's second request never reached Q");
+    q.cmd_tx.send(NodeCommand::AcceptFriendRequest { peer_id: j_m.clone() }).await.unwrap();
+    assert!(wait_until(30, async || j.friend_status(&q_m).as_deref() == Some("accepted")).await, "Q's accept never reached J");
+    drop((j, o, q));
+}
+
+/// Fleet F5: a re-added friend's device could not place F when F joined their DM room
+/// (F's roster came only with the request), so its announce sent nothing, and its
+/// already-accepted answer is an accept alone. F still learns the friend's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16_a_re_added_friend_s_name_reaches_the_fresh_device() {
+    let _g = test_guard();
+    let PrF5 { relay: _relay, master: _m, d1, j, k, f, server_id: _sid, old_key: _old, _tmp } = pr_f5_keyless_devs([211, 212, 213, 214, 215, 216, 217], false, Some((218, 219))).await;
+    a16_set_name(&j, "member-j").await;
+    let j_master = j.master_id.clone();
+    super::resolver::blind_until_roster_for_test(&f.device_id, &j.device_id);
+    super::resolver::blind_until_roster_for_test(&j.device_id, &f.device_id);
+    pr_f5_readd(&f, &[&j_master]).await;
+    assert!(wait_until(20, async || a16_name_of(&f, &j_master).is_some()).await, "F shows its re-added friend J by id");
+    drop((d1, j, k, f));
+}
+
+/// A16 review: the Welcome's ask reaches the members' devices, never a stranger in the
+/// room (nothing keeps one out of a room the relay holds no lock for) whose master the
+/// joiner knows and the server does not count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16_a_joiners_welcome_asks_no_stranger_in_the_room() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let now = super::roster_book::now_ms();
+    let mut o = spawn_node_seeded(&relay, 249, 250, &[], Some(protected_roster(249, &[250], now - 60_000))).await;
+    let mut j = spawn_node_seeded(&relay, 251, 252, &[], Some(protected_roster(251, &[252], now - 60_000))).await;
+    let server_id = create_server_and_wait(&mut o, "Strangers").await;
+    let (s_master, s_dev) = (tag_kp(253).peer_id(), tag_kp(254).peer_id());
+    let (s_tx, _s_rx) = relay.attach_raw(&s_dev);
+    relay.keep_in_view(&s_dev, &server_id);
+    relay.keep_in_view(&j.device_id, &server_id);
+    s_tx.send(WsCommand::JoinRoom { room_code: server_id.clone() }).unwrap();
+    super::resolver::update(&s_dev, &s_master);
+    assert!(wait_until(10, async || relay.room_devices(&server_id).contains(&s_dev)).await, "precondition: the stranger is in the room");
+    j.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    let me = j.device_id.clone();
+    assert!(wait_until(30, async || o.mls_members(&server_id).await.contains(&me)).await, "precondition: J gets its leaf");
+    let o_dev = o.device_id.clone();
+    assert!(
+        wait_until(20, async || super::name_asks::touched_for_test(&me).contains(&o_dev)).await,
+        "precondition: J's Welcome asked the owner's nameless device",
+    );
+    assert!(j.sees_peer(&s_dev).await, "precondition: J sees the stranger");
+    assert!(!super::name_asks::touched_for_test(&me).contains(&s_dev), "J's Welcome asked a stranger in the room for its profile");
+    drop((o, j));
 }

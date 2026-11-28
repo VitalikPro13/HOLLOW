@@ -6840,7 +6840,7 @@ async fn run_event_loop(
                                     mls_mgr, &master_keypair, &crypto_store, &event_tx, &ws_cmd_tx, &ws_room_peers,
                                     &crdt_store, &server_states, &mut crdt_resync, &mut channel_asks, &mut mls_bootstrap_requested,
                                     &mut mls_welcome_grace, &mut awaiting_mls_after_parked_join,
-                                    &mut relay_catchup_done, &db_path, &db_passphrase, &local_peer_str,
+                                    &mut relay_catchup_done, &db_path, &db_passphrase, &local_peer_str, &device_peer_id,
                                     sync_peer, &server_id, &channel_id, &group_key,
                                     sender.as_ref().map(|s| s.master.as_str()),
                                 ).await;
@@ -6881,6 +6881,11 @@ async fn run_event_loop(
                         }
                         co_member_introductions.insert(leaf.device.clone(), std::time::Instant::now());
                         candidates.push((leaf.device, leaf.master));
+                    }
+                    if sweep_due {
+                        super::name_asks::sweep_in_background(
+                            &ws_cmd_tx, &db_path, &db_passphrase, &ws_room_peers, &server_states, &local_peer_str, &device_peer_id,
+                        );
                     }
                     if !candidates.is_empty() {
                         let (tx, kp, me) = (ws_cmd_tx.clone(), master_keypair.clone(), local_peer_str.clone());
@@ -9119,6 +9124,7 @@ async fn after_welcome_joined(
     db_path: &str,
     db_passphrase: &str,
     local_peer_str: &str,
+    local_device: &str,
     sync_peer: Option<(&str, String)>,
     server_id: &str,
     channel_id: &Option<String>,
@@ -9139,22 +9145,16 @@ async fn after_welcome_joined(
 
     // Co-members met as strangers while this join was pending, so each side's
     // first-contact profile exchange carried no roster. Everyone online has admitted
-    // us by the time a Welcome lands: ask each device we cannot place for its profile.
+    // us by the time a Welcome lands: ask each device we cannot name for its profile.
     if channel_id.is_none() && !super::conference::is_conference_sid(server_id) {
         let devices: Vec<String> = ws_room_peers.get(server_id)
             .map(|p| p.iter().cloned().collect())
             .unwrap_or_default();
-        let (tx, me) = (ws_cmd_tx.clone(), local_peer_str.to_string());
-        let (path, pass) = (db_path.to_string(), db_passphrase.to_string());
-        tokio::task::spawn_blocking(move || {
-            let placed: std::collections::HashSet<String> = crate::storage::MessageStore::lease(&path, &pass)
-                .and_then(|s| s.get_all_device_links())
-                .map(|links| links.into_iter().map(|(device, _)| device).collect())
-                .unwrap_or_default();
-            for device in devices.iter().filter(|d| !placed.contains(*d) && !super::resolver::same_identity(d, &me)) {
-                super::olm_lane::carry(&tx, device, None, &HavenMessage::ProfileRequest, super::olm_lane::NoSession::Queue);
-            }
-        });
+        let among = super::name_asks::Among::Server {
+            id: server_id.to_string(),
+            members: super::name_asks::members_of(server_states, server_id),
+        };
+        super::name_asks::ask_in_background(ws_cmd_tx, db_path, db_passphrase, devices, among, local_peer_str, local_device);
     }
 
     // A parked join is only truly finished HERE: it has held the
@@ -14539,7 +14539,7 @@ async fn handle_incoming_request_inner(
                             mls_mgr, master_keypair, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
                             crdt_store_actor, server_states, crdt_resync, channel_asks, mls_bootstrap_requested,
                             mls_welcome_grace, awaiting_mls_after_parked_join, relay_catchup_done,
-                            db_path, db_passphrase, local_peer_str, sync_peer,
+                            db_path, db_passphrase, local_peer_str, device_peer_id, sync_peer,
                             &server_id, &wl_channel_id, &group_key, welcome_leaf.as_ref().map(|s| s.master.as_str()),
                         ).await;
                     }
@@ -15169,6 +15169,11 @@ async fn handle_incoming_request_inner(
                 local_peer_str, master_keypair, peer_str,
                 is_invisible,
                 db_path, db_passphrase,
+            );
+            // A friend who already counted us answers a re-add with the accept alone, and
+            // its announce went out before it could place this device: pull the name.
+            super::name_asks::ask_in_background(
+                ws_cmd_tx, db_path, db_passphrase, vec![peer_str.to_string()], super::name_asks::Among::Friend, local_peer_str, device_peer_id,
             );
 
             let _ = event_tx.send(NetworkEvent::FriendRequestAccepted {
