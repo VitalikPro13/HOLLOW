@@ -70670,6 +70670,9 @@ async fn t15_a_member_readmits_no_leaver_on_a_spare_ask() {
     drain_events(&mut j);
     j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
     assert!(wait_until(20, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await, "precondition: J rejoins");
+    // The owner counts J before J's own join completes (J may still hold the answer until
+    // the relay shows the lock): a leave sent before then finds no server to leave.
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J completes its rejoin");
     let rejoin_named = o.live_server_state(&server_id).await.and_then(|s| {
         s.op_log.iter().rev().find_map(|op| match &op.payload {
             crate::crdt::operations::CrdtPayload::MemberAdded { peer_id, ask: Some(ask), .. } if *peer_id == jm => {
