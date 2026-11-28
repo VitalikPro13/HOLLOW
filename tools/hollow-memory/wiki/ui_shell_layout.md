@@ -310,6 +310,7 @@ The zoom trio ignores Shift on `+`/`-` (on most layouts `+` IS Shift+`=`) and ac
 2. `shareTabOpenProvider == true` → `ShareDashboard`
 3. `archiveTabOpenProvider == true` → `ArchiveDashboard`
 4. `conferenceTabOpenProvider == true` → `ConferenceDashboard`
+4b. The open server is held out (`heldOutPaneForOpenServer`: `serverHeldOutProvider`, our own fold no longer counts us) → `HeldOutServerPane`, whatever channel was open ("You may no longer be a member of X" + Leave; wiki `providers_server`). The channel sidebar then lists nothing and drops its invite button (`ChannelSidebar` reads `selectedServer.heldOut`), the member panel slot stays closed in Classic and Dock, and the rail menu drops Invite people. Split view's panes still show the chat, with the `held-out-banner` strip and a closed composer. `test/widget/held_out_shell_test.dart` pumps the real HollowShell (identity on disk, unlock pending) for both layouts.
 5. `selectedChannelId != null`:
    - If `channel.channelType == ChannelType.voice` → `VoiceChannelPane` (keyed by `'vc:$channelId'`)
    - Otherwise → `ChannelChatPane` (keyed by `'ch:$channelId'`)

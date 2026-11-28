@@ -21477,14 +21477,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ServerFfi dco_decode_server_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
     return ServerFfi(
       serverId: dco_decode_String(arr[0]),
       name: dco_decode_String(arr[1]),
       memberCount: dco_decode_u_32(arr[2]),
       channelCount: dco_decode_u_32(arr[3]),
       isNsfw: dco_decode_bool(arr[4]),
+      heldOut: dco_decode_bool(arr[5]),
     );
   }
 
@@ -26481,12 +26482,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_memberCount = sse_decode_u_32(deserializer);
     var var_channelCount = sse_decode_u_32(deserializer);
     var var_isNsfw = sse_decode_bool(deserializer);
+    var var_heldOut = sse_decode_bool(deserializer);
     return ServerFfi(
       serverId: var_serverId,
       name: var_name,
       memberCount: var_memberCount,
       channelCount: var_channelCount,
       isNsfw: var_isNsfw,
+      heldOut: var_heldOut,
     );
   }
 
@@ -31092,6 +31095,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_32(self.memberCount, serializer);
     sse_encode_u_32(self.channelCount, serializer);
     sse_encode_bool(self.isNsfw, serializer);
+    sse_encode_bool(self.heldOut, serializer);
   }
 
   @protected

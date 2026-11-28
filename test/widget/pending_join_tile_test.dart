@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/pending_join_info.dart';
+import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/models/strip_item.dart';
 import 'package:hollow/src/core/providers/pending_join_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
@@ -137,6 +138,10 @@ void main() {
                 )),
             awaitingSetupProvider
                 .overrideWith(() => _SeededAwaitingSetup(const {'srv-1'})),
+            // Admitted, so listed: the strip draws no tile for an unlisted id.
+            serverListProvider.overrideWith(() => _SeededServers(const {
+                  'srv-1': ServerInfo(serverId: 'srv-1', name: 'Admitted'),
+                })),
           ]),
           child: MaterialApp(
             debugShowCheckedModeBanner: false,
@@ -232,4 +237,12 @@ class _SeededAwaitingSetup extends AwaitingSetupNotifier {
 
   @override
   Set<String> build() => seed;
+}
+
+class _SeededServers extends ServerListNotifier {
+  final Map<String, ServerInfo> seed;
+  _SeededServers(this.seed);
+
+  @override
+  Map<String, ServerInfo> build() => seed;
 }

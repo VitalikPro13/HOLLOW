@@ -76,7 +76,7 @@ The places and Help exist here because this strip is Classic mode's ONLY permane
 
 For each `ServerStripItem` at a given `index`:
 
-1. Watches `serverListProvider[serverId]` for the server name.
+1. Watches `serverListProvider[serverId]` for the server name. A layout entry the list does not hold draws NOTHING (the layout is reconciled only at `loadLayout`, so a server that left the list mid-session kept a nameless, empty "ghost" tile); an empty name's tooltip reads "Unnamed server" (`serverNameShown`, the one fallback the leave and delete dialogs share). The dock's `_buildServer` does the same. A server our own fold no longer counts us in stays listed under its name (`ServerInfo.heldOut`, wiki `providers_server`). `test/widget/held_out_server_test.dart` "the rail".
 2. Checks `notificationSettingsProvider.notifier.isServerMuted(serverId)`. If muted, `serverUnreads = 0`. Otherwise reads `unreadProvider.notifier.serverUnreadCount(serverId)`.
 3. Watches `serverAvatarProvider[serverId]`. If non-null, renders `Image.memory` (44x44, `BoxFit.cover`, 8px border radius). Otherwise renders initials text (white, 18px, w600).
 4. Wraps in `DragTarget<_StripDragData>`:

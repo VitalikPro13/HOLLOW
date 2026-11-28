@@ -99,7 +99,8 @@ The canonical source of truth for which servers the local user has joined. State
 
 ### Initialization
 - `build()` returns empty `{}`.
-- `ServerListNotifier.loadFromDb()` calls `crdt_api.getJoinedServers()` (Rust FFI), iterates the returned list, maps each to `ServerInfo(serverId, name, memberCount, channelCount)`, and replaces the entire state map.
+- `ServerListNotifier.loadFromDb()` calls `crdt_api.getJoinedServers()` (Rust FFI), iterates the returned list, maps each to `ServerInfo(serverId, name, memberCount, channelCount, isNsfw, heldOut)`, and replaces the entire state map.
+- `heldOut` (R-CR-19 residual) is Rust's verdict (`ServerFfi.held_out`, `sync_handler::own_listing`): our own fold no longer counts us there, typically after a recovery's settling dropped us. Such a server STAYS listed under its name; read `serverHeldOutProvider(serverId)` (never re-derive it). It opens to `HeldOutServerPane` ("You may no longer be a member of X" + Leave through `confirmLeaveServer`) on the desktop centre (`heldOutPaneForOpenServer`) and the phone's server page, a `held-out-banner` strip in `ServerRecoveryNotices`, and `kHeldOutComposer` in place of the composer (`recoveryComposerBlock`). Nothing is sent to anyone; the Leave drops it locally (`leaves_without_op`), and `confirmLeaveServer` says so (`kHeldOutLeaveMessage`, toast `heldOutLeftToast`). Nothing else of the server shows: the channel sidebar lists no channel or voice room and offers no invite (`ServerInfo.heldOut`), the member panel slot stays closed (both layouts), the phone drops Invite people from its bar and sheet and the chat route's members button and drag; every invite entry hides because an invite would hand out a key the recovery may have retired. The copy names no cause (the app cannot know one). A server with no name reads through `serverNameShown` ("Unnamed server" as a label, "this server" in a sentence). `onServerUpdated` coalesces: one `getJoinedServers` read per burst. Tests `test/widget/held_out_server_test.dart`, `held_out_shell_test.dart` (the real HollowShell, Classic and Dock), `mobile_server_page_test` "a server that no longer counts us", "a channel already open of a held-out server offers no members".
 
 ### Mutation Methods
 
@@ -110,7 +111,7 @@ The canonical source of truth for which servers the local user has joined. State
 **`onServerDeleted(serverId)`** — called on `ServerDeleted` network events. Removes the entry directly.
 
 ### Consumer Relationship
-- Read by `serverStripLayoutProvider` during reconciliation (`_syncWithServers()` reads `ref.read(serverListProvider)`)
+- Read by `serverStripLayoutProvider` during reconciliation (`_syncWithServers()` reads `ref.read(serverListProvider)`). Reconciliation runs at `loadLayout` only, so a server that leaves the list mid-session (left elsewhere, a re-asked join) keeps its layout entry until the next launch: the Classic strip and the dock draw NOTHING for a `ServerStripItem` the list does not hold (once a nameless, empty "ghost" tile), and a listed server with an empty name says "Unnamed server".
 - Read by `channelListProvider` event handlers to check `selectedServerProvider`
 - UI widgets (server strip, server settings, dashboard) watch this provider
 

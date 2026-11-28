@@ -3384,6 +3384,75 @@ pub(crate) fn leaves_without_op(state: &ServerState, local_master: &str, joining
     !joining && !state.is_member(local_master)
 }
 
+/// How our own app lists a server we hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnListing {
+    Member,
+    /// We held a membership here that our own fold no longer counts (a recovery's
+    /// settling dropped us; our own hold may stay open, since the settling reaches only
+    /// the settled state's members): listed with a Leave that drops it here. Nobody is
+    /// told (R-CR-19).
+    HeldOut,
+    Hidden,
+}
+
+/// We held a membership in `state` that our own fold no longer counts: the state a
+/// recovery started from listed us, a rebuild refused our own admission, or our record's
+/// last event admits us. A declined join's batch, which never admitted us, holds none.
+pub(crate) fn held_membership(state: &ServerState, local_master: &str) -> bool {
+    state.recovery.as_ref().is_some_and(|r| r.pre.is_member(local_master))
+        || state.refused_own_admission(local_master)
+        || matches!(state.events_of(local_master).last(), Some(crate::crdt::members::MemberEvent::Admit { .. }))
+}
+
+/// [`OwnListing`] of `server_id` for `local_master`. `joining`: a join of ours is pending,
+/// whose fold lacks us until its admission folds (its tile stands in for the server).
+pub(crate) fn own_listing(server_id: &str, state: &ServerState, local_master: &str, joining: bool) -> OwnListing {
+    if state.is_deleted() {
+        return OwnListing::Hidden;
+    }
+    // A state with no members yet is a fresh one mid-bootstrap.
+    if state.members.is_empty() || state.is_member(local_master) {
+        return OwnListing::Member;
+    }
+    // A meeting is no listed server, and a Legacy one has no recovery to settle.
+    if joining
+        || super::conference::is_conference_sid(server_id)
+        || state.anchor() == crate::crdt::server_state::Anchor::Legacy
+    {
+        return OwnListing::Hidden;
+    }
+    // A removal of us the recovery may still undo (R33-11) has its own banner and Leave.
+    if state.recovery.as_ref().is_some_and(|r| r.shell.is_some()) {
+        return OwnListing::Member;
+    }
+    // The silent re-ask (M2) is about to readmit us: hidden until it does, as before.
+    if state.may_reask_admission(local_master) {
+        return OwnListing::Hidden;
+    }
+    if held_membership(state, local_master) { OwnListing::HeldOut } else { OwnListing::Hidden }
+}
+
+/// Whether a join we gave up takes `state` with it: our app would list nothing of it
+/// once the join is gone (a batch that folded while the join was pending, a skeleton
+/// with no members yet). A counted member, and a server listed held out, stay.
+pub(crate) fn discard_drops_state(server_id: &str, state: &ServerState, local_master: &str) -> bool {
+    state.members.is_empty() || own_listing(server_id, state, local_master, false) == OwnListing::Hidden
+}
+
+/// [`own_listing`] of every server the event loop holds, a pending join of ours judged as
+/// joining.
+pub(crate) fn own_listings(
+    server_states: &HashMap<String, ServerState>,
+    pending_server_joins: &HashMap<String, PendingJoin>,
+    local_master: &str,
+) -> Vec<(String, OwnListing)> {
+    server_states
+        .iter()
+        .map(|(sid, state)| (sid.clone(), own_listing(sid, state, local_master, pending_server_joins.contains_key(sid))))
+        .collect()
+}
+
 pub(crate) async fn handle_leave_server(
     server_states: &mut HashMap<String, ServerState>,
     mls: &mut Option<MlsManager>,
@@ -4757,21 +4826,38 @@ pub(crate) fn end_join_we_left(
 ///
 /// Nothing reaches the relay: the ring copy cannot be recalled and just ages
 /// out. What makes the discard STICK is local — no row, so no boot rejoin of
-/// that room, so a late admission's buffered snapshot is never collected.
+/// that room, so a late admission's buffered snapshot is never collected. A state
+/// the join folded that our fold does not count us in goes too, with its stored rows
+/// ([`discard_drops_state`]), or it would outlive the join as a server we never had.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_discard_pending_join(
     pending_server_joins: &mut HashMap<String, PendingJoin>,
+    server_states: &mut HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     mls: &mut Option<MlsManager>,
     crypto_store: &CryptoStore,
     server_id: String,
     crdt_store: &CrdtStore,
+    local_master: &str,
 ) {
     hollow_log!("[HOLLOW-CRDT] Discarding pending join for {server_id}");
     super::relay_denial::forget(&server_id);
     let spent = pending_server_joins.remove(&server_id).and_then(|p| p.key_package);
     crdt_store.delete_pending_join(server_id.clone());
+    if server_states.get(&server_id).is_some_and(|s| discard_drops_state(&server_id, s, local_master))
+        && let Some(state) = server_states.remove(&server_id)
+    {
+        hollow_log!("[HOLLOW-CRDT] The given-up join of {server_id} never made us a member: dropping its state");
+        if let Some(mls_mgr) = mls.as_mut() {
+            mls_mgr.remove_group(&server_id);
+            for cid in state.subgroup_channel_ids() {
+                mls_mgr.remove_group(&crate::crypto::subgroup_id(&server_id, &cid));
+            }
+            persist_mls_state(mls_mgr, crypto_store);
+        }
+        crdt_store.delete_server(server_id.clone());
+    }
     let _ = ws_cmd_tx.send(super::ws_client::WsCommand::LeaveRoom {
         room_code: server_id.clone(),
     });
@@ -5309,6 +5395,111 @@ mod tests {
         assert!(!leaves_without_op(&held, &member, false), "a member writes its signed leave");
         assert!(!leaves_without_op(&dropped, &owner, false), "the owner is always a member");
         assert!(!leaves_without_op(&held, &stranger, true), "a joiner whose admission has not folded yet keeps its join");
+    }
+
+    /// R-CR-19 residual: only a member a recovery's settling dropped, with no join of ours
+    /// pending, is listed as held out; a counted member, one the hold still keeps, a
+    /// joiner, a meeting, a Legacy and a deleted server never are.
+    #[test]
+    fn only_a_member_the_settling_dropped_is_listed_held_out() {
+        use crate::crdt::hold::tests::{hears_of_recovery, member_of, world, MEMBER, MEMBER_PHONE, OWNER};
+        use crate::crdt::testkeys::keys;
+        use OwnListing::{HeldOut, Hidden, Member};
+        let held = member_of(&world(), MEMBER, MEMBER_PHONE, false);
+        let mut dropped = held.clone();
+        hears_of_recovery(&mut dropped);
+        let (member, owner) = (keys(MEMBER).1, keys(OWNER).1);
+        let sid = held.server_id.clone();
+        assert!(!dropped.is_member(&member) && dropped.keeps_peer(&member), "precondition: the fold drops the member, its own hold keeps it");
+        assert_eq!(own_listing(&sid, &dropped, &member, false), HeldOut, "the dropped member sees its server honestly, its hold open or not");
+        assert!(leaves_without_op(&dropped, &member, false), "and its Leave drops it here, sending nothing");
+        let mut settled = dropped.clone();
+        settled.recovery = None;
+        let admits_last = matches!(settled.events_of(&member).last(), Some(crate::crdt::members::MemberEvent::Admit { .. }));
+        assert_eq!(own_listing(&sid, &settled, &member, false), if admits_last { HeldOut } else { Hidden }, "the hold closed");
+        assert_eq!(own_listing(&sid, &dropped, &member, true), Hidden, "a join of ours pending: its tile stands in");
+        assert_eq!(own_listing(&sid, &held, &member, false), Member, "a counted member");
+        assert_eq!(own_listing(&sid, &held, &member, true), Member, "a counted member asking again stays listed");
+        assert_eq!(own_listing(&sid, &dropped, &owner, false), Member, "the owner is always counted");
+        let mut shell = dropped.clone();
+        let mut r = (**shell.recovery.as_ref().expect("the hold")).clone();
+        r.shell = Some(owner.clone());
+        shell.recovery = Some(std::sync::Arc::new(r));
+        assert_eq!(own_listing(&sid, &shell, &member, false), Member, "a removal the recovery may undo keeps its own banner");
+        assert_eq!(own_listing("conf:m", &dropped, &member, false), Hidden, "a meeting is no listed server");
+        let mut fresh = dropped.clone();
+        fresh.members.clear();
+        assert_eq!(own_listing(&sid, &fresh, &member, false), Member, "a state mid-bootstrap has no members yet");
+        let mut gone = dropped.clone();
+        gone.deleted = true;
+        assert_eq!(own_listing(&sid, &gone, &member, false), Hidden, "a deleted server");
+        let legacy = crate::crdt::server_state::ServerState::new("legacy".into(), "l".into(), owner.clone());
+        assert_eq!(legacy.anchor(), crate::crdt::server_state::Anchor::Legacy, "precondition");
+        assert_eq!(own_listing("legacy", &legacy, &member, false), Hidden, "a Legacy server keeps hiding a membership it lacks");
+        let states: HashMap<String, ServerState> = [(sid.clone(), dropped.clone())].into_iter().collect();
+        assert!(held_membership(&dropped, &member), "the state the recovery started from lists the member");
+        let mut pending = HashMap::new();
+        assert_eq!(own_listings(&states, &pending, &member), vec![(sid.clone(), HeldOut)], "the event loop's answer");
+        pending.insert(sid.clone(), PendingJoin::default());
+        assert_eq!(own_listings(&states, &pending, &member), vec![(sid.clone(), Hidden)], "a join of ours the loop holds");
+    }
+
+    /// R-CR-19: only a membership we held is listed held out. A state that never admitted
+    /// us (a declined join's batch) is hidden, and so is a refused admission of ours the
+    /// silent re-ask is about to ask again for; during a recovery that refusal is held out.
+    #[test]
+    fn a_state_that_never_admitted_us_is_never_listed_held_out() {
+        use crate::crdt::fold::RowKind;
+        use crate::crdt::hold::tests::{hears_of_recovery, member_of, world, MEMBER, MEMBER_PHONE, STRANGER};
+        use crate::crdt::operations::CrdtPayload as P;
+        use crate::crdt::testkeys::keys;
+        use OwnListing::{HeldOut, Hidden};
+        let w = world();
+        let held = member_of(&w, MEMBER, MEMBER_PHONE, false);
+        let sid = held.server_id.clone();
+        let (member, stranger) = (keys(MEMBER).1, keys(STRANGER).1);
+        assert!(!held.is_member(&stranger) && !held.members.is_empty(), "precondition: a server whose fold never had us");
+        assert!(!held_membership(&held, &stranger));
+        assert_eq!(own_listing(&sid, &held, &stranger, false), Hidden, "a declined join's batch is no server of ours");
+        assert!(discard_drops_state(&sid, &held, &stranger), "and a given-up join takes it along");
+        let mut skeleton = held.clone();
+        skeleton.members.clear();
+        assert!(discard_drops_state(&sid, &skeleton, &stranger), "a skeleton the join made goes too");
+        assert!(!discard_drops_state(&sid, &held, &member), "a member asking again keeps its server");
+
+        let mut stepped = held.clone();
+        hears_of_recovery(&mut stepped);
+        assert!(!stepped.is_member(&member), "precondition: the hold drops the member's seat from its fold");
+        let ours = w.log.iter().find(|o| matches!(&o.payload, P::MemberAdded { peer_id, .. } if *peer_id == member)).cloned().expect("the member's admission");
+        let mut parked = stepped.clone();
+        parked.stored.push((ours.clone(), RowKind::Parked(u64::MAX)));
+        let mut refused = parked.clone();
+        refused.recovery = None;
+        assert!(refused.may_reask_admission(&member), "precondition: the silent re-ask is due");
+        assert_eq!(own_listing(&sid, &refused, &member, false), Hidden, "the re-ask readmits us; nothing to leave");
+        assert!(discard_drops_state(&sid, &refused, &member), "a given-up re-ask takes the server along");
+        // Each source of a membership we held counts alone.
+        let mut unseated = held.clone();
+        unseated.members.remove(&member);
+        // A record whose last event admits us (a base member has none of its own).
+        let admit = crate::crdt::members::MemberEvent::Admit { at: ours.hlc.clone(), by: String::new(), ask: 1, name: String::new() };
+        unseated.member_events.insert(member.clone(), vec![admit]);
+        assert!(matches!(unseated.events_of(&member).last(), Some(crate::crdt::members::MemberEvent::Admit { .. })), "precondition: our record still admits us");
+        assert!(unseated.recovery.is_none() && !unseated.refused_own_admission(&member), "precondition: nothing else says we held a seat");
+        assert!(held_membership(&unseated, &member), "our record's last event admits us");
+        let mut only_refused = refused.clone();
+        only_refused.member_events = Default::default();
+        only_refused.member_record = Default::default();
+        assert!(!matches!(only_refused.events_of(&member).last(), Some(crate::crdt::members::MemberEvent::Admit { .. })), "precondition: no admitting event");
+        assert!(held_membership(&only_refused, &member), "a refused admission of ours");
+        let mut only_pre = stepped.clone();
+        only_pre.member_events = Default::default();
+        only_pre.member_record = Default::default();
+        assert!(!only_pre.refused_own_admission(&member), "precondition: no refusal");
+        assert!(held_membership(&only_pre, &member), "the state the recovery started from lists us");
+        assert!(parked.refused_own_admission(&member) && !parked.may_reask_admission(&member), "precondition: no re-ask in a recovery");
+        assert_eq!(own_listing(&sid, &parked, &member, false), HeldOut, "a refusal the recovery keeps from a re-ask");
+        assert!(!discard_drops_state(&sid, &parked, &member), "a server listed held out waits for its own Leave");
     }
 
     use super::*;

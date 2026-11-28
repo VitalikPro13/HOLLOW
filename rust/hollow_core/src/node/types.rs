@@ -1183,6 +1183,11 @@ pub(crate) enum NodeCommand {
         server_id: String,
         reply: tokio::sync::oneshot::Sender<Option<crate::crdt::server_state::ServerState>>,
     },
+    /// Request/reply: how the app lists each server the event loop holds, judged on the
+    /// live state with the pending joins in hand (`sync_handler::own_listing`).
+    GetOwnServerListings {
+        reply: tokio::sync::oneshot::Sender<Vec<(String, super::sync_handler::OwnListing)>>,
+    },
     MuteMember { server_id: String, peer_id: String, expires_at: u64 },
     UnmuteMember { server_id: String, peer_id: String },
     SetChannelSlowMode { server_id: String, channel_id: String, seconds: u32 },
@@ -1656,6 +1661,7 @@ impl NodeCommand {
             Self::SetChannelPosting { .. } => "SetChannelPosting",
             Self::SetChannelPublic { .. } => "SetChannelPublic",
             Self::GetServerStateSnapshot { .. } => "GetServerStateSnapshot",
+            Self::GetOwnServerListings { .. } => "GetOwnServerListings",
             Self::MuteMember { .. } => "MuteMember",
             Self::UnmuteMember { .. } => "UnmuteMember",
             Self::SetChannelSlowMode { .. } => "SetChannelSlowMode",

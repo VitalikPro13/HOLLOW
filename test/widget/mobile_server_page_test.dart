@@ -14,6 +14,8 @@ import 'package:hollow/src/core/providers/system_notification_provider.dart';
 import 'package:hollow/src/core/reduce_motion.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
+import 'package:hollow/src/core/device_proof_copy.dart';
+import 'package:hollow/src/ui/chat/held_out_server.dart';
 import 'package:hollow/src/ui/animations/hollow_curves.dart';
 import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_member_panel.dart';
@@ -42,8 +44,11 @@ class _PendingApi implements RustLibApi {
 class _QuietTray extends FlutterLocalNotificationsPlatform {}
 
 class _Servers extends ServerListNotifier {
+  final Map<String, ServerInfo> seed;
+  _Servers(this.seed);
+
   @override
-  Map<String, ServerInfo> build() => testServers;
+  Map<String, ServerInfo> build() => seed;
 }
 
 class _Banners extends ServerBannerNotifier {
@@ -115,6 +120,7 @@ Future<void> _pumpHost(
   TextScaler textScaler = TextScaler.noScaling,
   List<Override> extra = const [],
   List<MobileChannelEntry>? entries,
+  Map<String, ServerInfo>? servers,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
@@ -123,7 +129,7 @@ Future<void> _pumpHost(
   _nav = GlobalKey<NavigatorState>();
   await tester.pumpWidget(ProviderScope(
     overrides: hollowTestOverrides(extra: [
-      serverListProvider.overrideWith(_Servers.new),
+      serverListProvider.overrideWith(() => _Servers(servers ?? testServers)),
       serverBannerProvider.overrideWith(() => _Banners({
             if (banner)
               kServerId1:
@@ -209,6 +215,60 @@ void main() {
     expect(find.bySemanticsLabel('Invite people'), findsOneWidget);
     expect(find.bySemanticsLabel('Server options'), findsOneWidget);
     expect(find.textContaining('0 online · 5 members'), findsWidgets);
+  });
+
+  testWidgets('a server that no longer counts us opens to Leave, not channels',
+      (tester) async {
+    _tester = tester;
+    await _pumpHost(tester, servers: {
+      for (final e in testServers.entries)
+        e.key: e.key == kServerId1 ? e.value.copyWith(heldOut: true) : e.value,
+    });
+    await _openServer(tester);
+    expect(find.byType(HeldOutServerPane), findsOneWidget);
+    expect(find.text(heldOutTitle('Test Server')), findsOneWidget);
+    expect(find.text('Leave server'), findsOneWidget);
+    expect(find.text('general'), findsNothing);
+    expect(find.text('Hangout'), findsNothing);
+    // The server's name and controls stay in the bar; an invite does not:
+    // its key may be retired.
+    expect(find.text('Test Server'), findsWidgets);
+    expect(find.bySemanticsLabel('Back to servers'), findsOneWidget);
+    expect(find.bySemanticsLabel('Invite people'), findsNothing);
+    await tester.tap(find.bySemanticsLabel('Server options'));
+    await _settle(tester);
+    expect(find.text('Leave server'), findsWidgets);
+    expect(find.text('Invite people'), findsNothing,
+        reason: 'the server sheet offers no invite either');
+  });
+
+  testWidgets('a member server keeps its invite in the bar and the sheet',
+      (tester) async {
+    _tester = tester;
+    await _pumpHost(tester);
+    await _openServer(tester);
+    expect(find.bySemanticsLabel('Invite people'), findsOneWidget);
+    await tester.tap(find.bySemanticsLabel('Server options'));
+    await _settle(tester);
+    expect(find.text('Invite people'), findsOneWidget);
+  });
+
+  testWidgets('a channel already open of a held-out server offers no members',
+      (tester) async {
+    _tester = tester;
+    await _pumpHost(tester, servers: {
+      for (final e in testServers.entries)
+        e.key: e.key == kServerId1 ? e.value.copyWith(heldOut: true) : e.value,
+    });
+    unawaited(openMobileChannelOn(_nav.currentState!,
+        serverId: kServerId1, channelId: kChannelId1, channelName: 'general'));
+    await _settle(tester);
+    expect(find.byType(MobileChatRoute), findsOneWidget);
+    expect(find.bySemanticsLabel('Members'), findsNothing);
+    expect(find.byType(MobileMemberSidePanel), findsNothing);
+    await _drag(tester, const Offset(300, 400), const Offset(-220, 0));
+    expect(find.bySemanticsLabel('Close members'), findsNothing,
+        reason: 'no drag pulls the members in either');
   });
 
   testWidgets('the banner folds into the plain bar as the list scrolls',
@@ -547,6 +607,22 @@ void main() {
 
   // Review L9: a voice room's chat is reached through the room (its text
   // chat may be off, or you left the room), never by the list's drag.
+  testWidgets('the leftward drag brings back no channel of a held-out server',
+      (tester) async {
+    _tester = tester;
+    await _pumpHost(tester, servers: {
+      for (final e in testServers.entries)
+        e.key: e.key == kServerId1 ? e.value.copyWith(heldOut: true) : e.value,
+    });
+    _container.read(mobileLastChannelProvider.notifier).state = {
+      kServerId1: kChannelId2,
+    };
+    await _openServer(tester);
+    await _drag(tester, const Offset(300, 400), const Offset(-220, 0));
+    expect(_stack.names, ['/', 'server:$kServerId1']);
+    expect(find.byType(MobileChatRoute), findsNothing);
+  });
+
   testWidgets('the leftward drag never brings back a voice room',
       (tester) async {
     _tester = tester;

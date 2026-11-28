@@ -91,6 +91,7 @@ import 'package:hollow/src/ui/animations/ambient_background.dart';
 import 'package:hollow/src/core/services/desktop_notification_service.dart';
 import 'package:hollow/src/ui/chat/channel_chat_pane.dart';
 import 'package:hollow/src/ui/chat/chat_pane.dart';
+import 'package:hollow/src/ui/chat/held_out_server.dart';
 import 'package:hollow/src/ui/chat/voice_channel_pane.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
@@ -2016,6 +2017,9 @@ class _HollowShellState extends ConsumerState<HollowShell>
       return const ShopDashboard();
     }
 
+    final heldOut = heldOutPaneForOpenServer(ref);
+    if (heldOut != null) return heldOut;
+
     if (selectedChannelId != null) {
       final channel = channels[selectedChannelId];
       final serverId = ref.read(selectedServerProvider);
@@ -2346,7 +2350,10 @@ class _HollowShellState extends ConsumerState<HollowShell>
               // Docked at every width: re-opening it has to PUSH the chat
               // over, because an overlay would cover the header's own toggle.
               _MemberPanelSlot(
-                visible: selectedServerId != null && memberPanelOpen && !voiceRoomSelected,
+                visible: selectedServerId != null &&
+                    memberPanelOpen &&
+                    !voiceRoomSelected &&
+                    !(selectedServer?.heldOut ?? false),
               ),
               HelpPanelSlider(visible: helpPanelOpen),
               ],
@@ -2518,7 +2525,8 @@ class _HollowShellState extends ConsumerState<HollowShell>
                 _MemberPanelSlot(
                   visible: effectiveServerId != null &&
                       memberPanelOpen &&
-                      !voiceRoomSelected,
+                      !voiceRoomSelected &&
+                      !(selectedServer?.heldOut ?? false),
                 ),
               HelpPanelSlider(visible: helpPanelOpen),
             ],

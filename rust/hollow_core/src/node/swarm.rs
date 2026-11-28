@@ -2332,6 +2332,10 @@ async fn run_event_loop(
                         let _ = reply.send(server_states.get(&server_id).cloned());
                     }
 
+                    NodeCommand::GetOwnServerListings { reply } => {
+                        let _ = reply.send(sync_handler::own_listings(&server_states, &pending_server_joins, &local_peer_str));
+                    }
+
                     NodeCommand::MuteMember { server_id, peer_id, expires_at } => {
                         if sync_handler::handle_mute_member(
                             &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
@@ -3549,8 +3553,8 @@ async fn run_event_loop(
                     // -- Parked joins: user actions on the pending tile --
                     NodeCommand::DiscardPendingJoin { server_id } => {
                         sync_handler::handle_discard_pending_join(
-                            &mut pending_server_joins, &event_tx, &ws_cmd_tx,
-                            &mut mls, &crypto_store, server_id, &crdt_store,
+                            &mut pending_server_joins, &mut server_states, &event_tx, &ws_cmd_tx,
+                            &mut mls, &crypto_store, server_id, &crdt_store, &local_peer_str,
                         ).await;
                     }
                     // "Request again": the same code path as the original ask,
