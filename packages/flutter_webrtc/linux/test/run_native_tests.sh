@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Builds and runs texture_registrar_race_test.cc under ThreadSanitizer (race,
 # events, order, winrenderer, runner) and AddressSanitizer (lifetime, renderer,
-# firstframe). Needs clang++ and GLib (Linux: pkg-config glib-2.0 gio-2.0;
-# macOS: Homebrew glib). Exit 0 = every mode passed. Extra compiler flags
-# (e.g. -DHOLLOW_OLD_CALLER) ride CXXFLAGS_EXTRA; WRAPPER_DIR, COMMON_DIR and
-# LINUX_DIR point at another copy of the sources under test; MODES picks modes.
+# firstframe, vector, string). Needs clang++ and GLib (Linux: pkg-config glib-2.0
+# gio-2.0; macOS: Homebrew glib). Exit 0 = every mode passed. Extra compiler
+# flags (e.g. -DHOLLOW_OLD_CALLER) ride CXXFLAGS_EXTRA; WRAPPER_DIR,
+# COMMON_DIR, LINUX_DIR and LIBWEBRTC_INCLUDE point at another copy of the
+# sources under test; MODES picks modes. ASan runs LeakSanitizer on Linux with
+# no suppressions: a leak fails its mode.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -12,7 +14,7 @@ plugin="$(cd "$here/../.." && pwd)"
 wrapper="${WRAPPER_DIR:-$plugin/linux/flutter}"
 common="${COMMON_DIR:-$plugin/common/cpp}"
 linux="${LINUX_DIR:-$plugin/linux}"
-libwebrtc="$plugin/third_party/libwebrtc/include"
+libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
@@ -48,17 +50,17 @@ build thread "$out/registrar_tsan"
 build address "$out/registrar_asan"
 
 status=0
-all_modes="race lifetime events order renderer firstframe winrenderer runner"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string"
 for mode in ${MODES:-$all_modes}; do
   case "$mode" in
-    lifetime|renderer|firstframe) binary=registrar_asan ;;
+    lifetime|renderer|firstframe|vector|string) binary=registrar_asan ;;
     *) binary=registrar_tsan ;;
   esac
   set -- "$binary" "$mode"
   echo "== $2"
   if ! TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1" \
        ASAN_OPTIONS="halt_on_error=1 alloc_dealloc_mismatch=1" \
-       LSAN_OPTIONS="suppressions=$here/lsan.supp" "$out/$1" "$2"; then
+       "$out/$1" "$2"; then
     echo "FAILED: $2"
     status=1
   fi

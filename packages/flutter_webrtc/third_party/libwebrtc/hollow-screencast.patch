@@ -1,3 +1,222 @@
+diff --git a/include/base/portable.h b/include/base/portable.h
+index 6f42380..d74209a 100644
+--- a/include/base/portable.h
++++ b/include/base/portable.h
+@@ -59,8 +59,11 @@ class string {
+   }
+ 
+   inline string& operator=(const string& o) {
+-    destroy();
+-    init(o.m_dynamic == 0 ? o.m_buf : o.m_dynamic, o.m_length);
++    // destroy() frees the buffer a self-assignment would copy from.
++    if (this != &o) {
++      destroy();
++      init(o.m_dynamic == 0 ? o.m_buf : o.m_dynamic, o.m_length);
++    }
+     return *this;
+   }
+ 
+@@ -90,14 +93,43 @@ class identity {
+   T operator()(const T& x) { return x; }
+ };
+ 
++// Owns an array from new[] while its elements are filled in, so a throwing
++// element assignment or converter frees it.
+ template <typename T>
+-class vector {
+- protected:
+-  using raw_type = typename std::aligned_storage<sizeof(T), alignof(T)>::type;
++class new_array_guard {
++ public:
++  explicit new_array_guard(size_t size) : m_array(size ? new T[size] : 0) {}
++  ~new_array_guard() { delete[] m_array; }
++  T* get() const { return m_array; }
++  T* release() {
++    T* array = m_array;
++    m_array = 0;
++    return array;
++  }
+ 
++ private:
++  T* m_array;
++  new_array_guard(const new_array_guard&);
++  new_array_guard& operator=(const new_array_guard&);
++};
++
++template <typename T>
++class vector {
+  private:
+   T* m_array;
+   size_t m_size;
++  // Frees m_array in the library that allocated it (see the note at the top):
++  // a vector made in libwebrtc is destroyed by its caller and the reverse,
++  // and the two need not share an allocator (Windows CRTs, debug builds).
++  void (*m_free)(T*);
++
++  static void free_array(T* array) { delete[] array; }
++
++  void adopt(T* array, size_t size) {
++    m_array = array;
++    m_size = size;
++    m_free = array ? &free_array : 0;
++  }
+ 
+  public:
+   class move_ref {
+@@ -108,74 +140,63 @@ class vector {
+     move_ref(vector<T>& ref) : m_ref(ref) {}
+   };
+ 
+-  vector() : m_array(0), m_size(0) {}
+-  vector(T* array, size_t s) : m_array(array), m_size(s) {}
++  vector() : m_array(0), m_size(0), m_free(0) {}
++  // Takes an array made with new[] in this library.
++  vector(T* array, size_t s) { adopt(array, s); }
+ 
+   template <typename Iterable>
+   vector(const Iterable& v) {
+-    m_size = v.size();
+-    if (v.size() == 0) {
+-      m_array = 0;
+-    } else {
+-      m_array = new T[v.size()];
+-      size_t i = 0;
+-      for (typename Iterable::const_iterator it = v.begin(); it != v.end();
+-           ++it) {
+-        m_array[i++] = *it;
+-      }
++    new_array_guard<T> array(v.size());
++    size_t i = 0;
++    for (typename Iterable::const_iterator it = v.begin(); it != v.end();
++         ++it) {
++      array.get()[i++] = *it;
+     }
++    adopt(array.release(), v.size());
+   }
+ 
+   template <typename Iterable, typename Converter>
+   vector(const Iterable& v, Converter convert) {
+-    m_size = v.size();
+-    if (v.size() == 0) {
+-      m_array = 0;
+-    } else {
+-      m_array = new T[v.size()];
+-      size_t i = 0;
+-      for (typename Iterable::const_iterator it = v.begin(); it != v.end();
+-           ++it) {
+-        m_array[i++] = convert(*it);
+-      }
++    new_array_guard<T> array(v.size());
++    size_t i = 0;
++    for (typename Iterable::const_iterator it = v.begin(); it != v.end();
++         ++it) {
++      array.get()[i++] = convert(*it);
+     }
++    adopt(array.release(), v.size());
+   }
+ 
+-  vector(const vector<T>& o) {
+-    m_size = o.m_size;
+-    if (m_size != 0) {
+-      m_array = new T[o.m_size];
+-      for (size_t i = 0; i < o.m_size; ++i) {
+-        m_array[i] = o.m_array[i];
+-      }
+-    }
+-  }
++  vector(const vector<T>& o) { adopt(copy_of(o), o.m_size); }
+ 
+   ~vector() { destroy_all(); }
+ 
+   vector<T>& operator=(const vector<T>& o) {
+-    if (m_size < o.m_size) {
+-      destroy_all();
+-      m_array = new T[o.m_size];
+-    } else if (o.m_size == 0 && m_size != 0) {
++    if (this != &o) {
++      T* array = copy_of(o);
+       destroy_all();
+-    }
+-    m_size = o.m_size;
+-    for (size_t i = 0; i < o.m_size; ++i) {
+-      m_array[i] = o.m_array[i];
++      adopt(array, o.m_size);
+     }
+     return *this;
+   }
+ 
+-  vector(move_ref mr) : m_array(mr.m_ref.m_array), m_size(mr.m_ref.m_size) {}
++  vector(move_ref mr)
++      : m_array(mr.m_ref.m_array),
++        m_size(mr.m_ref.m_size),
++        m_free(mr.m_ref.m_free) {
++    mr.m_ref.m_array = 0;
++    mr.m_ref.m_size = 0;
++    mr.m_ref.m_free = 0;
++  }
+   vector<T>& operator=(move_ref mr) {
+-    if (m_size != 0) {
++    if (&mr.m_ref != this) {
+       destroy_all();
++      m_array = mr.m_ref.m_array;
++      m_size = mr.m_ref.m_size;
++      m_free = mr.m_ref.m_free;
++      mr.m_ref.m_array = 0;
++      mr.m_ref.m_size = 0;
++      mr.m_ref.m_free = 0;
+     }
+-    m_size = mr.m_ref.m_size;
+-    m_array = mr.m_ref.m_array;
+-    mr.m_ref.m_size = 0;
+-    mr.m_ref.m_array = 0;
+     return *this;
+   }
+   /**
+@@ -203,14 +224,20 @@ class vector {
+ 
+   void clear() { destroy_all(); }
+ 
+- protected:
+-  void destroy(T* rt) { reinterpret_cast<const T*>(rt)->~T(); }
++ private:
++  static T* copy_of(const vector<T>& o) {
++    new_array_guard<T> array(o.m_size);
++    for (size_t i = 0; i < o.m_size; ++i) {
++      array.get()[i] = o.m_array[i];
++    }
++    return array.release();
++  }
+ 
+   void destroy_all() {
+-    for (size_t i = 0; i < m_size; ++i) {
+-      destroy(&m_array[i]);
+-    }
++    if (m_array) m_free(m_array);
++    m_array = 0;
+     m_size = 0;
++    m_free = 0;
+   }
+ };
+ 
+@@ -245,15 +272,15 @@ class map {
+   template <typename K2, typename KC, typename V2, typename VC>
+   static my_pair* to_array(const std::map<K2, V2>& m, KC convertKey,
+                            VC convertValue) {
+-    my_pair* data = new my_pair[m.size()];
+-    my_pair* dp = data;
++    new_array_guard<my_pair> data(m.size());
++    my_pair* dp = data.get();
+     for (typename std::map<K2, V2>::const_iterator it = m.begin();
+          it != m.end(); ++it) {
+       dp->key = convertKey(it->first);
+       dp->value = convertValue(it->second);
+       ++dp;
+     }
+-    return data;
++    return data.release();
+   }
+ 
+  public:
 diff --git a/include/rtc_desktop_device.h b/include/rtc_desktop_device.h
 index 7d69aae..36af2df 100644
 --- a/include/rtc_desktop_device.h
@@ -687,6 +906,95 @@ index a777bcb..4f2eb5f 100644
  }
  
  #ifdef WEBRTC_WIN
+diff --git a/src/rtc_media_stream_impl.cc b/src/rtc_media_stream_impl.cc
+index 95ba8e7..2de727e 100644
+--- a/src/rtc_media_stream_impl.cc
++++ b/src/rtc_media_stream_impl.cc
+@@ -8,6 +8,38 @@
+ 
+ namespace libwebrtc {
+ 
++namespace {
++
++// The wrapper already listed for a native track, so OnChanged keeps the
++// caller's object (and the sinks and renderers on it) instead of a new one.
++template <typename Impl, typename Wrapper, typename Native>
++scoped_refptr<Wrapper> ListedFor(
++    const std::vector<scoped_refptr<Wrapper>>& tracks, Native* native) {
++  for (const auto& track : tracks) {
++    if (static_cast<Impl*>(track.get())->rtc_track().get() == native) {
++      return track;
++    }
++  }
++  return scoped_refptr<Wrapper>();
++}
++
++// The native AddTrack already ran OnChanged, which listed a wrapper of its
++// own for the track: list the caller's object in its place, once.
++template <typename Impl, typename Wrapper>
++void ListOnce(std::vector<scoped_refptr<Wrapper>>& tracks,
++              scoped_refptr<Wrapper> track) {
++  auto native = static_cast<Impl*>(track.get())->rtc_track();
++  for (auto& listed : tracks) {
++    if (static_cast<Impl*>(listed.get())->rtc_track() == native) {
++      listed = track;
++      return;
++    }
++  }
++  tracks.push_back(track);
++}
++
++}  // namespace
++
+ MediaStreamImpl::MediaStreamImpl(
+     webrtc::scoped_refptr<webrtc::MediaStreamInterface> rtc_media_stream)
+     : rtc_media_stream_(rtc_media_stream) {
+@@ -38,7 +70,7 @@ MediaStreamImpl::~MediaStreamImpl() {
+ bool MediaStreamImpl::AddTrack(scoped_refptr<RTCAudioTrack> track) {
+   AudioTrackImpl* track_impl = static_cast<AudioTrackImpl*>(track.get());
+   if (rtc_media_stream_->AddTrack(track_impl->rtc_track())) {
+-    audio_tracks_.push_back(track);
++    ListOnce<AudioTrackImpl>(audio_tracks_, track);
+     return true;
+   }
+   return false;
+@@ -47,7 +79,7 @@ bool MediaStreamImpl::AddTrack(scoped_refptr<RTCAudioTrack> track) {
+ bool MediaStreamImpl::AddTrack(scoped_refptr<RTCVideoTrack> track) {
+   VideoTrackImpl* track_impl = static_cast<VideoTrackImpl*>(track.get());
+   if (rtc_media_stream_->AddTrack(track_impl->rtc_track())) {
+-    video_tracks_.push_back(track);
++    ListOnce<VideoTrackImpl>(video_tracks_, track);
+     return true;
+   }
+   return false;
+@@ -114,8 +146,11 @@ scoped_refptr<RTCVideoTrack> MediaStreamImpl::FindVideoTrack(
+ void MediaStreamImpl::OnChanged() {
+   std::vector<scoped_refptr<RTCAudioTrack>> audio_tracks;
+   for (auto track : rtc_media_stream_->GetAudioTracks()) {
+-    scoped_refptr<AudioTrackImpl> audio_track = scoped_refptr<AudioTrackImpl>(
+-        new RefCountedObject<AudioTrackImpl>(track));
++    scoped_refptr<RTCAudioTrack> audio_track =
++        ListedFor<AudioTrackImpl>(audio_tracks_, track.get());
++    if (!audio_track) {
++      audio_track = new RefCountedObject<AudioTrackImpl>(track);
++    }
+     audio_tracks.push_back(audio_track);
+   }
+ 
+@@ -123,8 +158,11 @@ void MediaStreamImpl::OnChanged() {
+ 
+   std::vector<scoped_refptr<RTCVideoTrack>> video_tracks;
+   for (auto track : rtc_media_stream_->GetVideoTracks()) {
+-    scoped_refptr<VideoTrackImpl> video_track = scoped_refptr<VideoTrackImpl>(
+-        new RefCountedObject<VideoTrackImpl>(track));
++    scoped_refptr<RTCVideoTrack> video_track =
++        ListedFor<VideoTrackImpl>(video_tracks_, track.get());
++    if (!video_track) {
++      video_track = new RefCountedObject<VideoTrackImpl>(track);
++    }
+     video_tracks.push_back(video_track);
+   }
+ 
 diff --git a/src/rtc_video_track_impl.cc b/src/rtc_video_track_impl.cc
 index 0c3d78b..94c418a 100644
 --- a/src/rtc_video_track_impl.cc

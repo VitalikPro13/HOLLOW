@@ -165,6 +165,23 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   (BUILDING.md). Shares ride `ScreenContentProfile`, NEVER hint 'motion'; encoding caps
   ride `addTransceiver` init `sendEncodings` (a pre-negotiation setParameters is DROPPED).
   `project_webrtc_engine_screenshare_research`.
+- The wrapper's `portable::vector`/`string` cross the plugin/libwebrtc boundary, and the two
+  sides never share a CRT on Windows (libwebrtc = static release CRT, a debug plugin = the
+  debug one): a vector frees its array through the `m_free` pointer the ALLOCATING side
+  stored (`BUILDING.md` item 7; upstream leaked every array instead), strings through the
+  DLL's exported `destroy`. Never `delete[]`/`free` memory the other side made, and never
+  pair a changed `include/base/` header with an older binary (the vector's layout is in the
+  ABI). A fresh array sits in `new_array_guard` until it is filled (a throwing element frees
+  it); a string assignment skips self-assignment. `third_party/libwebrtc/vector_probe` measures
+  it against the vendored binary; the native tests' `vector` and `string` modes and
+  LeakSanitizer (no suppressions) guard the header. ANY `portable.h` change re-runs
+  vector_probe under `/MDd` on the PC against the rebuilt DLL: a caller-side `delete[]` of a
+  DLL array survives every other check (Linux has one glibc heap, `/MD` a shared UCRT heap)
+  and only the debug CRT aborts on it (`_CrtIsValidHeapPointer`).
+- A wrapper `RTCMediaStream` lists each track ONCE, as the object the caller added
+  (`BUILDING.md` item 8): the native `AddTrack` runs `OnChanged` before it returns, and
+  `OnChanged` keeps the wrapper already listed for a native track. Plugin code may compare
+  listed track objects and keep sinks on them; never rebuild the lists from new wrappers.
 
 ## Audio
 
@@ -301,7 +318,7 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   newer one joins the queue (`draining`), else it reaches Dart first. Both task runners run a
   task WITHOUT their queue lock (a task that waits on a thread posting a task deadlocked the
   platform thread); on Linux a task posted from inside a task runs after it.
-  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (8 modes, TSan + ASan, any host
+  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (10 modes, TSan + ASan, any host
   with GLib) compiles the real renderer manager, event channel, Linux registrar and task
   runner against a fake engine, incl. a Windows-style registrar (`winrenderer`).
 

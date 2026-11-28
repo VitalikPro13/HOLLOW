@@ -35,6 +35,7 @@
 #include <deque>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -518,7 +519,8 @@ int RunOrder() {
 // ---- the renderer manager over fake libwebrtc and a fake plugin base ------
 
 // The few out-of-line libwebrtc and plugin symbols the renderer needs; the
-// real ones live in libwebrtc and flutter_webrtc_base.cc.
+// real ones live in libwebrtc and flutter_webrtc_base.cc. destroy() frees
+// without clearing the pointer, as libwebrtc's src/base/portable.cc does.
 namespace portable {
 string::string() : m_dynamic(nullptr), m_length(0) { m_buf[0] = 0; }
 void string::init(const char* str, size_t len) {
@@ -533,10 +535,7 @@ void string::init(const char* str, size_t len) {
     m_dynamic[len] = 0;
   }
 }
-void string::destroy() {
-  delete[] m_dynamic;
-  m_dynamic = nullptr;
-}
+void string::destroy() { delete[] m_dynamic; }
 string::~string() { destroy(); }
 }  // namespace portable
 
@@ -1150,6 +1149,201 @@ int RunRunner() {
 
 }  // namespace
 
+// portable::vector (third_party/libwebrtc/include/base/portable.h) frees each
+// array it made or took exactly once, and destroys each element exactly once,
+// on every construct, copy, assign, move and clear path.
+struct Counted {
+  static int live;
+  static int arrays;
+  int v = 0;
+  Counted() { ++live; }
+  Counted(const Counted& o) : v(o.v) { ++live; }
+  Counted& operator=(const Counted& o) = default;
+  ~Counted() { --live; }
+  static void* operator new[](size_t n) {
+    ++arrays;
+    return ::operator new[](n);
+  }
+  static void operator delete[](void* p) {
+    --arrays;
+    ::operator delete[](p);
+  }
+};
+int Counted::live = 0;
+int Counted::arrays = 0;
+
+// An element whose assignment throws on the countdown-th call.
+struct Thrower {
+  static int live;
+  static int arrays;
+  static int countdown;
+  int v = 0;
+  Thrower() { ++live; }
+  Thrower(const Thrower& o) : v(o.v) { ++live; }
+  Thrower& operator=(const Thrower& o) {
+    if (countdown > 0 && --countdown == 0) {
+      throw std::runtime_error("element assignment");
+    }
+    v = o.v;
+    return *this;
+  }
+  ~Thrower() { --live; }
+  static void* operator new[](size_t n) {
+    ++arrays;
+    return ::operator new[](n);
+  }
+  static void operator delete[](void* p) {
+    --arrays;
+    ::operator delete[](p);
+  }
+};
+int Thrower::live = 0;
+int Thrower::arrays = 0;
+int Thrower::countdown = 0;
+
+int RunVector() {
+  int failed = 0;
+  auto check = [&](bool ok, const char* what) {
+    if (!ok) {
+      std::fprintf(stderr, "FAIL: vector: %s\n", what);
+      ++failed;
+    }
+  };
+  using CV = portable::vector<Counted>;
+  auto make = [](size_t n) {
+    std::vector<Counted> v(n);
+    for (size_t i = 0; i < n; ++i) v[i].v = static_cast<int>(i + 1);
+    return CV(v);
+  };
+  {
+    CV empty;
+    CV three = make(3);
+    CV copy(three);
+    check(copy.size() == 3 && copy[2].v == 3, "copy");
+    CV small = make(1);
+    small = three;  // grows
+    check(small.size() == 3 && small[1].v == 2, "grow assign");
+    three = make(2);  // shrinks
+    check(three.size() == 2 && three[1].v == 2, "shrink assign");
+    copy = empty;  // empties
+    check(copy.size() == 0, "empty assign");
+    CV& alias = small;
+    small = alias;  // self
+    check(small.size() == 3 && small[2].v == 3, "self assign");
+    CV moved(small.move());
+    check(moved.size() == 3 && small.size() == 0, "move ctor");
+    CV target = make(4);
+    target = moved.move();
+    check(target.size() == 3 && moved.size() == 0, "move assign");
+    target = target.move();  // self move
+    check(target.size() == 3, "self move");
+    three.clear();
+    check(three.size() == 0, "clear");
+    three = target;  // reuse after clear
+    CV adopted(new Counted[2], size_t{2});
+    CV from_converter(std::vector<int>{7, 8}, [](int x) {
+      Counted c;
+      c.v = x;
+      return c;
+    });
+    check(from_converter[1].v == 8, "converter");
+  }
+  check(Counted::live == 0, "an element leaked or died twice");
+  check(Counted::arrays == 0, "an array leaked or was freed twice");
+
+  // A throw while a fresh array is filled frees that array, and a throwing
+  // copy assignment leaves its target as it was.
+  using TV = portable::vector<Thrower>;
+  int throws = 0;
+  {
+    std::vector<Thrower> three(3);
+    for (size_t i = 0; i < three.size(); ++i) three[i].v = static_cast<int>(i);
+    TV a(three);
+    TV b(std::vector<Thrower>(1));
+    b[0].v = 9;
+    Thrower::countdown = 2;
+    try {
+      b = a;
+    } catch (const std::runtime_error&) {
+      ++throws;
+    }
+    check(b.size() == 1 && b[0].v == 9, "a throwing copy assignment changed its target");
+    Thrower::countdown = 2;
+    try {
+      TV c(a);
+    } catch (const std::runtime_error&) {
+      ++throws;
+    }
+    Thrower::countdown = 2;
+    try {
+      TV d(three);
+    } catch (const std::runtime_error&) {
+      ++throws;
+    }
+    try {
+      TV e(std::vector<int>{1, 2, 3}, [](int x) {
+        if (x == 2) throw std::runtime_error("converter");
+        Thrower t;
+        t.v = x;
+        return t;
+      });
+    } catch (const std::runtime_error&) {
+      ++throws;
+    }
+    try {
+      auto key = [](int k) { return k; };
+      auto value = [](int x) {
+        if (x == 2) throw std::runtime_error("converter");
+        Thrower t;
+        t.v = x;
+        return t;
+      };
+      portable::map<int, Thrower> m(std::map<int, int>{{1, 1}, {2, 2}}, key,
+                                    value);
+    } catch (const std::runtime_error&) {
+      ++throws;
+    }
+    Thrower::countdown = 0;
+  }
+  check(throws == 5, "an element assignment or converter did not throw");
+  check(Thrower::live == 0, "a throw left elements alive (array leaked)");
+  check(Thrower::arrays == 0, "a throw leaked an array");
+  if (failed) return 1;
+  std::printf("PASS vector: every array and element freed exactly once\n");
+  return 0;
+}
+
+// portable::string assignment, self-assignment included, copies the text and
+// never reads a buffer it freed (ASan reports a use after free otherwise).
+int RunString() {
+  int failed = 0;
+  auto check = [&](bool ok, const char* what) {
+    if (!ok) {
+      std::fprintf(stderr, "FAIL: string: %s\n", what);
+      ++failed;
+    }
+  };
+  const std::string long_text(100, 'x');
+  portable::string heap(long_text);
+  portable::string& heap_alias = heap;
+  heap = heap_alias;
+  check(heap.std_string() == long_text, "self-assignment of a heap string");
+  portable::string short_one("short");
+  portable::string& short_alias = short_one;
+  short_one = short_alias;
+  check(short_one.std_string() == "short", "self-assignment of a short string");
+  portable::string other("y");
+  other = heap;
+  check(other.std_string() == long_text, "a heap string over a short one");
+  heap = short_one;
+  check(heap.std_string() == "short", "a short string over a heap one");
+  other = std::string(60, 'z');
+  check(other.std_string() == std::string(60, 'z'), "a std::string over a heap one");
+  if (failed) return 1;
+  std::printf("PASS string: assignment and self-assignment keep the text\n");
+  return 0;
+}
+
 int main(int argc, char** argv) {
   const std::string mode = argc > 1 ? argv[1] : "";
   if (mode == "race") {
@@ -1176,9 +1370,15 @@ int main(int argc, char** argv) {
   if (mode == "runner") {
     return RunRunner();
   }
+  if (mode == "vector") {
+    return RunVector();
+  }
+  if (mode == "string") {
+    return RunString();
+  }
   std::fprintf(stderr,
                "usage: %s race|lifetime|events|order|renderer|firstframe|"
-               "winrenderer|runner\n",
+               "winrenderer|runner|vector|string\n",
                argv[0]);
   return 2;
 }

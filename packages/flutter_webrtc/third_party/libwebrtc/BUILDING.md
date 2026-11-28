@@ -12,8 +12,9 @@ the maintainer machine (`D:\libwebrtc-build`), Linux on the build VM
 (`~/libwebrtc-build`) — both trees remain warm for incremental rebuilds. The
 Linux binary was relinked 2026-09-10 with `hollow-pulse-reinit.patch` (below).
 Both were rebuilt 2026-11-27 with items 5 and 6 of `hollow-screencast.patch`
-(issues #165, #166): `libwebrtc.dll` sha256 `d6f20b38…9782` (its import
-library unchanged), `libwebrtc.so` sha256 `0156ccfb…3931` (same 65 exports).
+(issues #165, #166), then 2026-11-28 with items 7 and 8: `libwebrtc.dll`
+sha256 `9f162edd…fb2f` (its import library unchanged, `b9e7d1c9…4ac6`),
+`libwebrtc.so` sha256 `971369e7…1afa` (same 65 exports).
 
 ## What the custom build changes
 
@@ -108,6 +109,38 @@ braces. Upstream WebRTC main still carries the bug as of 2026-09-10.
    down after it; every owner (`ScreenCapturerTrackSource`) calls `Stop()`
    before it drops its reference. `capture_state_` and `observer_` are
    atomic.
+7. **`portable::vector` frees its array** (`include/base/portable.h`, a
+   template, so the plugin compiles the same code from `include/`).
+   Upstream destroyed a vector's elements but never `delete[]`d the
+   array, so every vector the plugin got back
+   (`video_tracks()`, `tracks()`, `stream_ids()`, `encodings()`, ...)
+   leaked its array, and the copy assignment leaked the old one. The array
+   is now freed by a function pointer the ALLOCATING library stored with it
+   (`m_free`), because a vector made in libwebrtc dies in the plugin and the
+   reverse (MSVC destroys a by-value argument in the callee), and the two do
+   not share a CRT: libwebrtc links the static release CRT, a debug plugin
+   the debug one, so a plain `delete[]` on the wrong side corrupts the heap.
+   The move constructor also no longer leaves its source owning the same
+   array. A fresh array is held by `new_array_guard` while its elements are
+   copied or converted, so a throwing element (or converter) frees it
+   (`vector` and `map` alike), and a throwing copy assignment leaves its
+   target as it was. `portable::string`'s copy assignment skips a
+   self-assignment, which used to free the buffer and then copy from it.
+   This adds a member to `portable::vector` (24 bytes, was 16): the header
+   and both binaries must change together, and nothing may pair the new
+   header with an older binary.
+8. **A stream lists each track once, as the caller's object**
+   (`src/rtc_media_stream_impl.cc`). The native `AddTrack` runs the
+   stream's `OnChanged` before it returns, and upstream `OnChanged` rebuilt
+   `audio_tracks_`/`video_tracks_` from new wrapper objects; `AddTrack` then
+   appended the caller's object too, so one `AddTrack` listed the track
+   twice, and every change swapped the listed objects for new ones.
+   `OnChanged` now keeps the wrapper already listed for a native track and
+   makes one only for a new track, and `AddTrack` lists the caller's object
+   in place of the one `OnChanged` made. `RemoveTrack` is unchanged
+   (`OnChanged` already dropped the track). A remote stream's `OnChanged`
+   still runs on the signaling thread while the plugin may read the lists
+   on its own: that race predates this item and is not fixed here.
 
 The probe in [`capture_probe/`](capture_probe/) proves items 5 and 6 from the
 wrapper source itself (no display needed): copy the folder to
@@ -117,6 +150,25 @@ hollow_capture_probe:capture_probe`, then run `capture_probe canvas`,
 `capture_probe freeze 20` and `capture_probe inflight 20`. Exit 0 = PASS. On
 the pre-#165 wrapper `canvas` crashes (the area-only reuse) and `freeze`
 deadlocks; with item 5 alone `freeze` and `inflight` still deadlock.
+
+The probe in [`vector_probe/`](vector_probe/) proves items 7 and 8 against
+a vendored binary, built the way the plugin is (system compiler, `include/`,
+`lib/`): on Linux `clang++ -std=c++17 -DRTC_DESKTOP_DEVICE -I include
+vector_probe/vector_probe.cc lib/libwebrtc.so -Wl,-rpath,$PWD/lib -o
+vector_probe`, on Windows `cl /std:c++17 /EHsc /MDd /DLIB_WEBRTC_API_DLL
+/DRTC_DESKTOP_DEVICE /I include vector_probe\vector_probe.cc /link
+lib\libwebrtc.dll.lib` with the DLL beside the exe (the debug CRT turns a
+wrong-heap free into an abort). Then `vector_probe 100000`; exit 0 = PASS.
+With the item 6 headers and binaries the heap grows by about 1.1 KB a
+round on Linux (1.5 KB under the Windows debug CRT): the leaked arrays.
+With item 7 it grows by none, and a caller-side plain `delete[]` aborts on
+`_CrtIsValidHeapPointer` in the debug build. Before the rounds it checks
+item 8 (one audio track after one `AddTrack`, the listed objects are the
+caller's through video adds and removes and 200 remove and re-add cycles)
+and a `portable::string` self-assignment; the item 7 binary fails the
+item 8 checks. Any change to `include/base/portable.h` re-runs the probe
+under `/MDd` on Windows: a wrong-heap free passes everywhere else (one
+glibc heap on Linux, a shared process heap under the release UCRT).
 
 Related but *not* in the binary: the flutter_webrtc plugin's
 `updateRtpParameters` (`common/cpp/src/flutter_peerconnection.cc`) must call
