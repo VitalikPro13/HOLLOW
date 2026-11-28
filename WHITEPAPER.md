@@ -537,13 +537,13 @@ Voice and video calls are available on all platforms, including mobile (Android 
 
 ### 6.4 Transport
 
-Voice, video, and screen share video travel over **WebRTC peer-to-peer connections** (DTLS-SRTP as the base transport, SFrame as the application-layer encryption). In the default case the relay is not in the media path at all; it carries only WebRTC signaling (SDP offers/answers, ICE candidates). Two exceptions exist for peers that cannot establish a direct path, both carrying ciphertext only: the TURN relay and the packet-forwarder role described below.
+Voice, video, and screen share video travel over **WebRTC peer-to-peer connections** (DTLS-SRTP as the base transport, SFrame as the application-layer encryption). Between friends the relay is not in the media path at all by default; it carries only WebRTC signaling (SDP offers/answers, ICE candidates). Two other paths carry media, ciphertext only, for every connection the user's address policy keeps relayed (by default, everyone who is not a friend; see address visibility below) and for peers that cannot establish a direct path: the TURN relay and the packet-forwarder role described below.
 
 **Screen shares are consent-based per viewer.** A sharer announces the share's existence with a lightweight state signal, but never negotiates a media connection to a participant until that participant explicitly requests it (a targeted watch signal; the request is revocable, and revocation tears the per-viewer connection down). Receivers symmetrically discard share offers they did not request. This is both a bandwidth property and a consent property. In a per-viewer mesh the sharer uploads one copy per *watching* peer, so participants who joined only to talk cost the sharer nothing; and no participant's client decodes another's screen content without an explicit local action. A share belongs to the room or call it started in: a share whose room, call or membership ends while the screen picker is still open never starts, and joining another room drops any share left over, so a capture never carries into a room it was not started for.
 
 **Streams are sized to their audience.** The watch request also carries the viewer's display resolution, and the sharer, which encodes independently per viewer, sends each watcher a stream no larger than that viewer can display. A 4K share watched from 1080p screens costs each viewer-connection 1080p, not 4K, cutting both the sharer's upload and encoding cost roughly in proportion to the pixel difference. The bound is the viewer's own display, so the sizing is automatic and carries no per-viewer override: a viewer already receives every pixel it can render. Where a single encoded stream is shared by several viewers (the forwarder role described below), it is sized to the largest display among them, a consequence of sharing one encode rather than a policy choice. Clients that predate the field simply receive the share at its chosen quality.
 
-For peers behind symmetric NATs (~10-15% of users), a **TURN server** relays the encrypted media. The TURN server sees only ciphertext (SFrame inside DTLS-SRTP).
+A **TURN server** relays the encrypted media on every connection the address policy keeps relayed, and for peers behind symmetric NATs (~10-15% of users). The TURN server sees only ciphertext (SFrame inside DTLS-SRTP).
 
 **Packet forwarding: a role, not a server.** TURN is a blind per-connection pipe with no concept of a *stream*, so it cannot share bytes between two viewers of the same screen share, and a sharer with k restricted-NAT viewers pays k separate encoded copies while the relay carries `2·B·k` (ingress plus egress per viewer). Hollow therefore defines a **forwarder role**: a participant that receives SFrame-encrypted RTP for one stream and fans the packets to downstream viewers. One ingest, k egresses: `B + B·k` at the relay, and exactly one encoded copy from the sharer regardless of audience size. Quality adaptation preserves the same boundary: the sharer may encode the stream as a small set of simulcast layers, each independently encrypted under the same sender key, and a forwarder serves each viewer the layer the sharer designated by *selecting which packets to forward*, never by transcoding, which would require keys it does not hold. A source that carries no layers passes through byte-identical.
 
@@ -1189,7 +1189,7 @@ A further direct frame type carries an Olm-encrypted file header with inlined, e
 
 ### 12.6 TURN Credential Management
 
-For peers behind symmetric NATs, the relay provides time-limited TURN credentials:
+For relayed connections (by default every connection with someone who is not a friend, §6.4) and for peers behind symmetric NATs, the relay provides time-limited TURN credentials:
 
 - HMAC-SHA1 credentials with 1-hour TTL.
 - Delivered **only** over the client's authenticated relay WebSocket (a `get_turn_credentials` request on the live connection). Unauthenticated and guest connections are refused, so relay bandwidth cannot be farmed anonymously. The former unauthenticated HTTP endpoint has been removed outright rather than deprecated: an HTTP request carries no caller identity to bind a credential to, so any such endpoint is farmable by construction.
@@ -1219,7 +1219,7 @@ For peers behind symmetric NATs, the relay provides time-limited TURN credential
 | File contents | **No** (encrypted) |
 | Message signatures | **No** (inside encrypted envelope) |
 | User profiles | **No** (encrypted) |
-| Voice/video media | **No**: direct by default; when TURN or the forwarder carries it, only ciphertext (§6.4) |
+| Voice/video media | **No**: direct between friends by default and through TURN with everyone else; when TURN or the forwarder carries it, only ciphertext (§6.4) |
 | File transfer bytes | Ciphertext only, when a transfer falls back to the relay stream (§7.2) |
 | IP addresses | In memory only, for connection limits; never logged (TURN logging disabled) |
 | User reports | Partially: per-target abuse-category **counts** are persisted (§12.14); the reporter's identity is never written in readable form, only inside a keyed fingerprint |
