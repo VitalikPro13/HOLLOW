@@ -3,6 +3,7 @@
 #include <openssl/ssl.h>
 #include <csignal>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <string>
 #include <sys/stat.h>
@@ -231,9 +232,25 @@ int main(int argc, char** argv) {
                 sweep_kill_list(*s);
                 sweep_link_codes(*s);
                 sweep_link_guesses(*s);
-                s->reports.save_if_dirty();
             }, 300000, 300000);
             g_shutdown.timers.push_back(buffer_timer);
+
+            // Reports reach the disk within seconds of arriving, on the cadence
+            // ReportsState::flush_if_due paces by file size. Guarded like the reloads:
+            // a throw out of a uSockets callback ends the process without its snapshot.
+            auto* reports_timer = us_create_timer(loop, 0, sizeof(RelayState*));
+            *reinterpret_cast<RelayState**>(us_timer_ext(reports_timer)) = &state;
+            us_timer_set(reports_timer, [](struct us_timer_t* t) {
+                auto* s = *reinterpret_cast<RelayState**>(us_timer_ext(t));
+                const auto now = std::chrono::steady_clock::now().time_since_epoch();
+                try {
+                    s->reports.flush_if_due(static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(now).count()));
+                } catch (...) {
+                    fprintf(stderr, "[reports] save failed, keeping reports in memory\n");
+                }
+            }, 1000, 1000);
+            g_shutdown.timers.push_back(reports_timer);
 
             // Door grace sweep (5s): a removed member stops seeing its server's room
             // within seconds of the grace, not minutes.

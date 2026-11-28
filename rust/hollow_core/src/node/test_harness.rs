@@ -344,6 +344,8 @@ struct RelayInner {
     cmd_log: Vec<(String, &'static str, Option<String>, CmdSource)>,
     /// Rooms the operator's denylist names ([`MockRelay::deny_room`]).
     denied_rooms: HashSet<String>,
+    /// Takes reports and never acks them ([`MockRelay::ack_no_reports`]).
+    silent_reports: bool,
     /// Every refusal a node confirmed to its ws_client: (device, room).
     refused: Vec<(String, String)>,
     /// While set, every frame's server scope, read through Olm too: (device, scope).
@@ -978,6 +980,11 @@ impl MockRelay {
     pub(crate) fn sees_room(&self, room: &str, device: &str) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.peer_in_room(room, device) && inner.receives(room, device)
+    }
+
+    /// From now on the relay takes reports without a `report_ack`, as one that drops them.
+    pub(crate) fn ack_no_reports(&self) {
+        self.inner.lock().unwrap().silent_reports = true;
     }
 
     /// The operator adds `room` to the denylist: every member is told and the room goes,
@@ -2204,6 +2211,14 @@ impl RelayInner {
                     return;
                 }
                 inner.channel_copies.push((from.to_string(), room_code, target_peer));
+            }
+            // The relay acks every report it takes, naming it back (ws_handler.cpp handle_report).
+            WsCommand::ReportUser { target, category } => {
+                let category_ok = ["spam", "harassment", "illegal_content", "impersonation", "blocked"].contains(&category.as_str());
+                if inner.silent_reports || !category_ok || target == from {
+                    return;
+                }
+                inner.write(from, WsEvent::ReportAck { target, category });
             }
             // The push registries: not needed for the current tests, so a no-op
             // (add when a test does).
@@ -75842,4 +75857,71 @@ async fn fms309_a_samsung_video_sent_on_leaves_without_its_sef_box() {
         assert!(!got.windows(gone.len()).any(|w| w == gone), "the receiver holds {}", String::from_utf8_lossy(gone));
     }
     assert_eq!(got, super::media_strip::strip_for_send("mp4", original).unwrap(), "the cleaned copy");
+}
+
+// t7-relaybits
+/// Claim 3: the Report dialog says "Report sent" only once the relay acked THIS report.
+async fn t7rb_report(node: &TestNode, target: &str, category: &str) -> Option<bool> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    node.cmd_tx
+        .send(NodeCommand::ReportUser { target: target.to_string(), category: category.to_string(), reply: Some(tx) })
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx).await.ok().and_then(Result::ok)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn t7rb_a_report_is_confirmed_once_the_relay_acks_it() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a = spawn_node_on(&relay, 201, 202).await;
+    let target = NativeKeypair::from_secret_bytes(&seed_bytes(203)).peer_id();
+    assert_eq!(t7rb_report(&a, &target, "spam").await, Some(true), "the relay's ack confirms the report");
+    assert_eq!(t7rb_report(&a, &target, "spam").await, Some(true), "a repeat is acked too");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn t7rb_a_report_the_relay_never_acks_is_never_confirmed() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a = spawn_node_on(&relay, 204, 205).await;
+    let target = NativeKeypair::from_secret_bytes(&seed_bytes(206)).peer_id();
+    relay.ack_no_reports();
+    assert_ne!(t7rb_report(&a, &target, "spam").await, Some(true), "no ack, no confirmation");
+    assert!(
+        relay.inner.lock().unwrap().cmd_log.iter().any(|(dev, kind, _, _)| dev == &a.device_id && *kind == "report_user"),
+        "the report itself still went to the relay",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn t7rb_a_lost_session_answers_a_waiting_report_at_once() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a = spawn_node_on(&relay, 207, 208).await;
+    let target = NativeKeypair::from_secret_bytes(&seed_bytes(209)).peer_id();
+    relay.ack_no_reports();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    a.cmd_tx
+        .send(NodeCommand::ReportUser { target: target.clone(), category: "spam".into(), reply: Some(tx) })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(10, async || relay.inner.lock().unwrap().cmd_log.iter().any(|(d, k, _, _)| d == &a.device_id && *k == "report_user")).await,
+        "the report reached the relay",
+    );
+    relay.suspend(&a.device_id);
+    relay.expire_session(&a.device_id);
+    relay.resume(&a.device_id);
+    let heard = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
+    assert_eq!(heard.ok().and_then(Result::ok), Some(false), "a report the lost session carried is answered no at once");
 }

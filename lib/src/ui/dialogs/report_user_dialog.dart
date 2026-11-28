@@ -23,9 +23,10 @@ enum ReportOutcome { reported, reportedAndBlocked }
 
 /// Shows the "Report user" dialog for [masterId]; [aboutMessage] words it for
 /// a message the person points at. Only [masterId] and the reason leave the
-/// device, whatever was pointed at. The report is sent from inside the dialog,
-/// so a failure shows there with the pick kept, and the same dialog then
-/// offers to block. Reports are deduped server-side, so a repeat is safe.
+/// device, whatever was pointed at. The report is sent from inside the dialog
+/// and counts as sent only once the relay acks it, so a failure or a missing
+/// ack shows there with the pick kept, and the same dialog then offers to
+/// block. Reports are deduped server-side, so a repeat is safe.
 Future<ReportOutcome?> showReportUserDialog(
   BuildContext context, {
   required String masterId,
@@ -92,6 +93,10 @@ Future<void> confirmAndBlockUser(
   }
 }
 
+/// Shown when the relay never acked a report (offline, a lost session).
+const reportNotConfirmed =
+    "The relay didn't confirm your report. Check your connection and try again.";
+
 /// What a block does, said the same way wherever someone is blocked.
 const blockConsequences =
     "They can't send you friend requests or direct messages, or call you. "
@@ -139,11 +144,20 @@ class _ReportUserDialogState extends State<_ReportUserDialog>
   Future<void> _send() async {
     final category = _selected;
     if (category == null) return;
+    var confirmed = false;
     final sent = await runDialogAction(
-      () => network_api.reportUser(target: widget.masterId, category: category),
+      () async => confirmed = await network_api.reportUserConfirmed(
+          target: widget.masterId, category: category),
       fallback: "Couldn't send the report. Try again.",
     );
     if (!sent || !mounted) return;
+    if (!confirmed) {
+      setState(() {
+        actionRunning = false;
+        actionError = reportNotConfirmed;
+      });
+      return;
+    }
     final container = ProviderScope.containerOf(context, listen: false);
     if (container.read(blockedUsersProvider).contains(widget.masterId)) {
       Navigator.of(context).pop(ReportOutcome.reported);

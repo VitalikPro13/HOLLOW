@@ -47,6 +47,7 @@ class _Api implements RustLibApi {
   Object? joinServerError;
   Object? saveSettingError;
   Object? reportError;
+  bool reportAcked = true;
   Object? twitchStartError;
   final created = <String>[];
   final joined = <String>[];
@@ -109,6 +110,16 @@ class _Api implements RustLibApi {
   }) async {
     if (reportError != null) throw reportError!;
     reports.add('$target:$category');
+  }
+
+  @override
+  Future<bool> crateApiNetworkReportUserConfirmed({
+    required String target,
+    required String category,
+  }) async {
+    if (reportError != null) throw reportError!;
+    reports.add('$target:$category');
+    return reportAcked;
   }
 
   @override
@@ -216,6 +227,7 @@ void main() {
       ..joinServerError = null
       ..saveSettingError = null
       ..reportError = null
+      ..reportAcked = true
       ..twitchStartError = null
       ..created.clear()
       ..joined.clear()
@@ -429,6 +441,22 @@ void main() {
       expect(find.text('Report user'), findsOneWidget);
       expect(find.textContaining("can't reach the relay"), findsOneWidget);
       expect(api.reports, isEmpty);
+    });
+
+    testWidgets('a report the relay never acks is not called sent',
+        (tester) async {
+      api.reportAcked = false;
+      await _pump(tester);
+      unawaited(showReportUserDialog(_ctx, masterId: 'm1', displayName: 'Sam'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Spam'));
+      await tester.pump();
+      await tester.tap(find.text('Report'));
+      await tester.pumpAndSettle();
+      expect(api.reports, ['m1:spam']);
+      expect(find.text('Report user'), findsOneWidget);
+      expect(find.text(reportNotConfirmed), findsOneWidget);
+      expect(find.text('Report sent'), findsNothing);
     });
 
     testWidgets('a sent report closes, then says so', (tester) async {

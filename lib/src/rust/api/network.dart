@@ -9,7 +9,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 import 'showcase.dart';
 part 'network.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `a_node_runs`, `built_once`, `event_forwarding_task`, `flat`, `get_event_rx`, `get_http_runtime`, `get_license_key`, `get_node`, `get_relay_domain`, `get_runtime`, `import_hollowpack_bytes`, `import_verified_pack`, `open_local_store`, `openable_card_url`, `push_channel_meta_in`, `push_profile_in`, `reads_persisted_server_state`, `refuse_oversized_message`, `send_node_command`, `store_profile_media`, `to_ffi_event`
+// These functions are ignored because they are not marked as `pub`: `a_node_runs`, `built_once`, `event_forwarding_task`, `flat`, `get_event_rx`, `get_http_runtime`, `get_license_key`, `get_node`, `get_relay_domain`, `get_runtime`, `import_hollowpack_bytes`, `import_verified_pack`, `open_local_store`, `openable_card_url`, `push_channel_meta_in`, `push_profile_in`, `reads_persisted_server_state`, `refuse_oversized_message`, `send_node_command`, `store_profile_media`, `to_ffi_event`, `wait_for_report_ack`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventFeed`, `NodeState`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
 
@@ -437,15 +437,27 @@ Future<void> resolveNickname({required String nickname}) =>
 Future<void> claimNickname({required String nickname}) =>
     RustLib.instance.api.crateApiNetworkClaimNickname(nickname: nickname);
 
-/// File a user report with the relay ("spam", "harassment", "illegal_content" or
-/// "impersonation"). Fire-and-forget: the relay keeps only per-(target, category)
-/// counts, deduped by fingerprints keyed with a relay secret kept outside its
-/// reports file, so that file alone cannot confirm who reported whom.
+/// File a user report with the relay ("spam", "harassment", "illegal_content",
+/// "impersonation" or "blocked") without waiting for its answer: the count a block sends.
+/// The relay keeps only per-(target, category) counts, deduped by fingerprints keyed with
+/// a relay secret kept outside its reports file, so that file alone cannot confirm who
+/// reported whom.
 Future<void> reportUser({required String target, required String category}) =>
     RustLib.instance.api.crateApiNetworkReportUser(
       target: target,
       category: category,
     );
+
+/// File a user report and wait for the relay to take it: true once the relay acks it,
+/// false when no ack came within 10 seconds (offline, an older relay that drops the
+/// category, a lost session). A repeat is safe, the relay counts a report once.
+Future<bool> reportUserConfirmed({
+  required String target,
+  required String category,
+}) => RustLib.instance.api.crateApiNetworkReportUserConfirmed(
+  target: target,
+  category: category,
+);
 
 /// Release the currently claimed temporary nickname.
 Future<void> releaseNickname() =>

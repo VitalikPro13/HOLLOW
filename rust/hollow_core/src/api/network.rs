@@ -2624,21 +2624,32 @@ pub fn claim_nickname(nickname: String) -> Result<(), String> {
     Ok(())
 }
 
-/// File a user report with the relay ("spam", "harassment", "illegal_content" or
-/// "impersonation"). Fire-and-forget: the relay keeps only per-(target, category)
-/// counts, deduped by fingerprints keyed with a relay secret kept outside its
-/// reports file, so that file alone cannot confirm who reported whom.
+/// File a user report with the relay ("spam", "harassment", "illegal_content",
+/// "impersonation" or "blocked") without waiting for its answer: the count a block sends.
+/// The relay keeps only per-(target, category) counts, deduped by fingerprints keyed with
+/// a relay secret kept outside its reports file, so that file alone cannot confirm who
+/// reported whom.
 #[frb]
 pub fn report_user(target: String, category: String) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
+    send_node_command(node::NodeCommand::ReportUser { target, category, reply: None })
+}
 
-    let rt = get_runtime();
-    rt.block_on(cmd_tx.send(node::NodeCommand::ReportUser { target, category }))
-        .map_err(|e| format!("Failed to send command: {e}"))?;
-    Ok(())
+/// How long the Report dialog waits for the relay's `report_ack`.
+const REPORT_ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// File a user report and wait for the relay to take it: true once the relay acks it,
+/// false when no ack came within 10 seconds (offline, an older relay that drops the
+/// category, a lost session). A repeat is safe, the relay counts a report once.
+#[frb]
+pub fn report_user_confirmed(target: String, category: String) -> Result<bool, String> {
+    let (reply, heard) = tokio::sync::oneshot::channel();
+    send_node_command(node::NodeCommand::ReportUser { target, category, reply: Some(reply) })?;
+    Ok(get_runtime().block_on(wait_for_report_ack(heard, REPORT_ACK_WAIT)))
+}
+
+/// True only for an ack the node heard; a timeout or a dropped reply is false.
+async fn wait_for_report_ack(heard: tokio::sync::oneshot::Receiver<bool>, wait: std::time::Duration) -> bool {
+    matches!(tokio::time::timeout(wait, heard).await, Ok(Ok(true)))
 }
 
 /// Release the currently claimed temporary nickname.
@@ -4711,5 +4722,26 @@ mod http_runtime_tests {
         assert_eq!(built_once(&CELL, &START, || Ok(7)).ok(), Some(&7));
         assert_eq!(built_once(&CELL, &START, || Ok(8)).ok(), Some(&7), "built once");
         assert!(get_http_runtime().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests_t7_report_ack {
+    use super::wait_for_report_ack;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn only_an_ack_the_node_heard_counts_as_confirmed() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(true).unwrap();
+        assert!(wait_for_report_ack(rx, Duration::from_millis(50)).await);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(false).unwrap();
+        assert!(!wait_for_report_ack(rx, Duration::from_millis(50)).await, "told no");
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        drop(tx);
+        assert!(!wait_for_report_ack(rx, Duration::from_millis(50)).await, "the node went away");
+        let (_tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        assert!(!wait_for_report_ack(rx, Duration::from_millis(50)).await, "no answer in time");
     }
 }

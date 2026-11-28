@@ -70,6 +70,7 @@ pub(crate) mod home_relay;
 pub(crate) mod unsent_ops;
 pub(crate) mod relay_pace;
 pub(crate) mod relay_session;
+pub(crate) mod report_acks;
 pub(crate) mod resolver;
 pub(crate) mod restore_flow;
 pub(crate) mod retire_round;

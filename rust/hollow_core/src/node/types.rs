@@ -1264,7 +1264,8 @@ pub(crate) enum NodeCommand {
     RemoveFriend { peer_id: String },
     /// File a report against a peer with the relay (deduped relay-side, one per
     /// reporter per target per category). Blocking itself is FFI-direct and local.
-    ReportUser { target: String, category: String },
+    /// `reply` hears true once the relay acks this report, false when it cannot.
+    ReportUser { target: String, category: String, reply: Option<tokio::sync::oneshot::Sender<bool>> },
     /// The FFI just stored a block (or its removal) of `master`; the node acts on it.
     BlockChanged { master: String, blocked: bool },
     /// The FFI just stored the identity's age-restricted choice (or this phone's own):

@@ -344,6 +344,9 @@ pub enum WsEvent {
     LinkCodeError { error: String, code: String },
     /// Link code resolved to the populated sibling's peer_id.
     LinkCodeResolved { code: String, peer_id: String },
+    /// The relay took one of our reports: `report_acks` matches it (both empty = an
+    /// older relay's bare ack).
+    ReportAck { target: String, category: String },
     /// A destruction order the relay parked for this device, handed over right
     /// after auth. Opaque here: the swarm verifies it against OUR master.
     KillSignal { blob: String, signal: KillSignalId },
@@ -395,6 +398,7 @@ impl WsEvent {
             Self::LinkCodeReleased => "LinkCodeReleased",
             Self::LinkCodeError { .. } => "LinkCodeError",
             Self::LinkCodeResolved { .. } => "LinkCodeResolved",
+            Self::ReportAck { .. } => "ReportAck",
             Self::KillSignal { .. } => "KillSignal",
             Self::LockChain { .. } => "LockChain",
             Self::RelayRosterCheck { .. } => "RelayRosterCheck",
@@ -516,6 +520,8 @@ enum ServerMsg {
     LinkCodeReleased,
     LinkCodeError { error: String, #[serde(default)] code: String },
     LinkCodeResolved { code: String, peer_id: String },
+    /// The relay took a report; it names it back (empty from a relay before 0.15).
+    ReportAck { #[serde(default)] target: String, #[serde(default)] category: String },
     KillSignal { #[serde(default)] blob: String, #[serde(default)] issued_at_ms: i64, #[serde(default)] issuer: String },
     KillDeposited { #[serde(default)] stored: u32 },
     LockChain {
@@ -3654,6 +3660,7 @@ fn handle_server_message(
             hollow_log!("[HOLLOW-DESTROY] Kill signal received from the relay");
             WsEvent::KillSignal { blob, signal: KillSignalId { issuer, issued_at_ms } }
         }
+        ServerMsg::ReportAck { target, category } => WsEvent::ReportAck { target, category },
         ServerMsg::KillDeposited { stored } => {
             hollow_log!("[HOLLOW-DESTROY] Relay parked {stored} destruction order(s)");
             return;
@@ -4127,6 +4134,22 @@ mod tests {
             "a stamp alone cannot tell junk from an order sharing it",
         );
         assert_eq!(kill_ack_frame(None), serde_json::json!({ "type": "kill_ack" }), "only a wipe acks everything");
+    }
+
+    /// The relay's report ack reaches the swarm, naming the report or (an older relay) bare.
+    #[tokio::test]
+    async fn a_report_ack_reaches_the_swarm_named_or_bare() {
+        let mut rooms = Rooms::default();
+        let mut joins = HashMap::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for (frame, want) in [
+            (r#"{"type":"report_ack","target":"12D3KooWT","category":"spam"}"#, ("12D3KooWT", "spam")),
+            (r#"{"type":"report_ack"}"#, ("", "")),
+        ] {
+            handle_server_message(&tx, serde_json::from_str(frame).unwrap(), &mut rooms, &mut joins, "", "me", false);
+            let Ok(WsEvent::ReportAck { target, category }) = rx.try_recv() else { panic!("no report ack for {frame}") };
+            assert_eq!((target.as_str(), category.as_str()), want);
+        }
     }
 
     fn auth_frames(msg: Message) -> impl futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin {
