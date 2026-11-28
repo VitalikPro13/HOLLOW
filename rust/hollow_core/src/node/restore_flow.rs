@@ -443,7 +443,9 @@ fn settle(
     // Until now our fold seated no member, so their profiles were dropped on arrival and
     // nothing announces again to a device already met.
     let room: Vec<String> = ws_room_peers.get(server_id).map(|p| p.iter().cloned().collect()).unwrap_or_default();
-    let among = super::name_asks::Among::Server { id: server_id.to_string(), members: state.members.keys().cloned().collect() };
+    let members = state.members.keys().cloned().collect();
+    let seated = mls.as_ref().map(|m| super::keyx_reach::seated_in(m, server_states, server_id).into_iter().collect()).unwrap_or_default();
+    let among = super::name_asks::Among::Server { id: server_id.to_string(), members, seated };
     super::name_asks::ask_in_background(ws_cmd_tx, db_path, db_passphrase, room, among, local_master, &device.peer_id());
 }
 

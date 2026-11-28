@@ -352,6 +352,15 @@ pub struct Restored {
     pub recovery: Option<String>,
 }
 
+/// Moves whenever a remote fold may have admitted a member, in any server of this
+/// process, so state derived from membership knows to look again.
+static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The current [`ADMISSIONS`].
+pub(crate) fn admissions() -> u64 {
+    ADMISSIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What an ingest did.
 #[derive(Debug, Default)]
 pub struct Ingested {
@@ -1059,6 +1068,9 @@ impl ServerState {
             for op in &out.admitted {
                 hlc.witness(&op.hlc);
             }
+        }
+        if out.rebuilt || out.admitted.iter().any(|op| matches!(op.payload, CrdtPayload::MemberAdded { .. })) {
+            ADMISSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         out
     }

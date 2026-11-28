@@ -27,16 +27,17 @@ const TRIES: u8 = 2;
 /// The scope of an accepted friend's ask; server ids never start with `~`.
 const FRIEND: &str = "~friend";
 
-/// Whom an ask is for. A server's ask reaches only its members' devices and devices no
-/// one places (a device the resolver or a stored link places under a non-member is a
-/// stranger in the room: asking it would start a key exchange and tell it we cannot
-/// name it).
+/// Whom an ask is for. A server's ask reaches only its members' devices: one placed under
+/// a member, or one nothing places that the server's group seats under a member. Anything
+/// else in the room is a stranger (a legacy room has no door): asking it would start a key
+/// exchange and tell it we cannot name it (HOL-SEC-236).
 pub(crate) enum Among {
     /// The device of a friend whose accept we just took: no queue, it is asked again
     /// by its next accept.
     Friend,
-    /// A server's room, with the masters its state counts as members.
-    Server { id: String, members: HashSet<String> },
+    /// A server's room, with the masters its state counts as members and the devices
+    /// its group seats under one (`keyx_reach::seated_in`).
+    Server { id: String, members: HashSet<String>, seated: HashSet<String> },
 }
 
 impl Among {
@@ -53,6 +54,7 @@ impl Among {
 pub(crate) struct ServerView {
     pub room: HashSet<String>,
     pub members: HashSet<String>,
+    pub seated: HashSet<String>,
 }
 
 struct Waiting {
@@ -148,12 +150,13 @@ fn named(store: &crate::storage::MessageStore, master: &str) -> bool {
 
 /// Whether `device` should be asked for, `Some(placed)` if so: never our own, a revoked,
 /// blocked or disowned device or a bare master id; never a device placed under a master
-/// we can name already or, for a server, under a master that is not its member.
+/// we can name already or, for a server, under a master that is not its member, nor an
+/// unplaced device its group does not seat. `server` = (members, seated).
 fn wanted(
     store: &crate::storage::MessageStore,
     links: &HashMap<String, String>,
     device: &str,
-    members: Option<&HashSet<String>>,
+    server: Option<(&HashSet<String>, &HashSet<String>)>,
     local_master: &str,
 ) -> Option<bool> {
     if super::resolver::is_bare_master(device)
@@ -163,11 +166,13 @@ fn wanted(
     {
         return None;
     }
-    let Some(master) = master_of(links, device) else { return Some(false) };
+    let Some(master) = master_of(links, device) else {
+        return server.is_none_or(|(_, seated)| seated.contains(device)).then_some(false);
+    };
     if master == local_master
         || super::blocklist::is_blocked(&master)
         || super::resolver::disowns(&master, device)
-        || members.is_some_and(|m| !m.contains(&master))
+        || server.is_some_and(|(m, _)| !m.contains(&master))
         || named(store, &master)
     {
         return None;
@@ -183,15 +188,15 @@ fn candidates(
     local_master: &str,
 ) -> Vec<(String, bool)> {
     let links = stored_links(store);
-    let members = match among {
+    let server = match among {
         Among::Friend => None,
-        Among::Server { members, .. } => Some(members),
+        Among::Server { members, seated, .. } => Some((members, seated)),
     };
     let mut out: Vec<(String, bool)> = devices
         .into_iter()
         .collect::<HashSet<String>>()
         .into_iter()
-        .filter_map(|d| wanted(store, &links, &d, members, local_master).map(|placed| (d, placed)))
+        .filter_map(|d| wanted(store, &links, &d, server, local_master).map(|placed| (d, placed)))
         .collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
@@ -295,7 +300,7 @@ pub(crate) fn sweep(
     let keep: HashSet<(String, String)> = listed
         .iter()
         .filter(|(scope, device)| {
-            views.get(scope).is_some_and(|v| v.room.contains(device) && wanted(store, &links, device, Some(&v.members), local_master).is_some())
+            views.get(scope).is_some_and(|v| v.room.contains(device) && wanted(store, &links, device, Some((&v.members, &v.seated)), local_master).is_some())
         })
         .cloned()
         .collect();
@@ -354,6 +359,7 @@ pub(crate) fn sweep(
 /// [`sweep`] off the event loop, on a leased store; does nothing while nobody waits.
 pub(crate) fn sweep_in_background(
     ws_cmd_tx: &WsCmdTx,
+    mls: Option<&crate::crypto::MlsManager>,
     db_path: &str,
     db_passphrase: &str,
     ws_room_peers: &HashMap<String, HashSet<String>>,
@@ -370,7 +376,8 @@ pub(crate) fn sweep_in_background(
         .filter_map(|sid| {
             let members = server_states.get(&sid)?.members.keys().cloned().collect();
             let room = ws_room_peers.get(&sid).cloned().unwrap_or_default();
-            Some((sid, ServerView { room, members }))
+            let seated = mls.map(|m| super::keyx_reach::seated_in(m, server_states, &sid).into_iter().collect()).unwrap_or_default();
+            Some((sid, ServerView { room, members, seated }))
         })
         .collect();
     let (tx, path, pass) = (ws_cmd_tx.clone(), db_path.to_string(), db_passphrase.to_string());
@@ -449,8 +456,8 @@ mod tests {
         (g, tx, rx)
     }
 
-    fn server(id: &str, members: &[&str]) -> Among {
-        Among::Server { id: id.to_string(), members: members.iter().map(|m| m.to_string()).collect() }
+    fn server(id: &str, members: &[&str], seated: &[String]) -> Among {
+        Among::Server { id: id.to_string(), members: members.iter().map(|m| m.to_string()).collect(), seated: seated.iter().cloned().collect() }
     }
 
     fn ids(v: &[&str]) -> Vec<String> {
@@ -465,7 +472,8 @@ mod tests {
     /// master we hold no name for; never our own, a revoked, blocked or disowned device,
     /// a bare master id, a device placed under a master we can name already (by the
     /// resolver or by a stored link alone), nor a server's stranger: placed under a
-    /// master that is not its member. Once per window per asking device.
+    /// master that is not its member, or placed nowhere and unseated by its group
+    /// (HOL-SEC-236). Once per window per asking device.
     #[test]
     fn only_a_device_we_cannot_name_is_asked_and_only_once() {
         let (_g, tx, _rx) = fresh();
@@ -502,20 +510,21 @@ mod tests {
         crate::node::blocklist::block("a16-blocked");
         let members = [me, "a16-named", "a16-linked", "a16-nameless", "a16-blank", "a16-bare", "a16-nameless2", "a16-revoked", "a16-blocked"];
         let all = [
-            "a16-named-dev", "a16-unlinked-dev", "a16-linked-dev", "a16-nameless-dev", "a16-a-unplaced", "a16-blank-dev", "a16-stranger-dev",
+            "a16-named-dev", "a16-unlinked-dev", "a16-linked-dev", "a16-nameless-dev", "a16-a-unplaced", "a16-blank-dev", "a16-stranger-dev", "a16-unseated",
             "a16-bare", "a16-disowned-dev", sibling, my_dev, me, "a16-own-linked-dev", "a16-revoked", "a16-blocked", "a16-blocked-linked-dev",
         ];
-        let asked = ask(&tx, &store, ids(&all), &server("s1", &members), me, my_dev);
+        let seated = ids(&["a16-a-unplaced"]);
+        let asked = ask(&tx, &store, ids(&all), &server("s1", &members, &seated), me, my_dev);
         crate::node::blocklist::unblock("a16-blocked");
         assert_eq!(asked, ["a16-blank-dev", "a16-nameless-dev", "a16-a-unplaced"], "only the devices we cannot name, placed ones first");
-        assert!(ask(&tx, &store, ids(&["a16-nameless-dev", "a16-a-unplaced"]), &server("s1", &members), me, my_dev).is_empty(), "asked again inside the window");
+        assert!(ask(&tx, &store, ids(&["a16-nameless-dev", "a16-a-unplaced"]), &server("s1", &members, &seated), me, my_dev).is_empty(), "asked again inside the window");
         assert_eq!(ask(&tx, &store, ids(&["a16-a-unplaced"]), &Among::Friend, me, "a16-other-node"), ["a16-a-unplaced"], "the window is per asking device");
         // A friend's ask knows no member list: a device placed under its master is asked.
         assert_eq!(ask(&tx, &store, ids(&["a16-stranger-dev"]), &Among::Friend, me, my_dev), ["a16-stranger-dev"], "a friend's device");
         // Our own device by a stored link alone, before the resolver holds our roster.
         resolver::clear_all();
         forget_for_test();
-        assert!(ask(&tx, &store, ids(&["a16-own-linked-dev"]), &server("s1", &members), me, my_dev).is_empty(), "our own device by its link");
+        assert!(ask(&tx, &store, ids(&["a16-own-linked-dev"]), &server("s1", &members, &seated), me, my_dev).is_empty(), "our own device by its link");
     }
 
     /// A16: one call asks at most its share now; the rest of a server's devices, and
@@ -529,13 +538,13 @@ mod tests {
         let big = many("a16-big", 20);
         let small = many("a16-small", 3);
         let tiny = many("a16-tiny", 3);
-        let asked = ask(&tx, &store, big.clone(), &server("big", &[]), me, dev);
+        let asked = ask(&tx, &store, big.clone(), &server("big", &[], &big), me, dev);
         assert_eq!(asked, big[..ASKS_NOW], "one call asks its share now, in order");
         let views = |room: &[String]| {
             HashMap::from([
-                ("big".to_string(), ServerView { room: room.iter().cloned().collect(), members: HashSet::from(["a16-named-now".to_string()]) }),
-                ("small".to_string(), ServerView { room: small.iter().cloned().collect(), members: HashSet::new() }),
-                ("tiny".to_string(), ServerView { room: tiny.iter().cloned().collect(), members: HashSet::new() }),
+                ("big".to_string(), ServerView { room: room.iter().cloned().collect(), members: HashSet::from(["a16-named-now".to_string()]), seated: big.iter().cloned().collect() }),
+                ("small".to_string(), ServerView { room: small.iter().cloned().collect(), members: HashSet::new(), seated: small.iter().cloned().collect() }),
+                ("tiny".to_string(), ServerView { room: tiny.iter().cloned().collect(), members: HashSet::new(), seated: tiny.iter().cloned().collect() }),
             ])
         };
         // Small servers' devices joined the list after the big one's: the sweep takes turns.
@@ -582,10 +591,10 @@ mod tests {
         let (_tmp, store) = store("stranger.db");
         let (me, dev) = ("a16-me", "a16-dev");
         let room = many("a16-room", ASKS_NOW + 2);
-        ask(&tx, &store, room.clone(), &server("s", &["a16-member"]), me, dev);
+        ask(&tx, &store, room.clone(), &server("s", &["a16-member"], &room), me, dev);
         let late = &room[ASKS_NOW];
         resolver::update(late, "a16-not-member");
-        let views = HashMap::from([("s".to_string(), ServerView { room: room.iter().cloned().collect(), members: HashSet::from(["a16-member".to_string()]) })]);
+        let views = HashMap::from([("s".to_string(), ServerView { room: room.iter().cloned().collect(), members: HashSet::from(["a16-member".to_string()]), seated: room.iter().cloned().collect() })]);
         let swept = sweep(&tx, &store, &views, me, dev);
         assert_eq!(swept, [room[ASKS_NOW + 1].clone()], "the stranger stays unasked");
     }
@@ -599,19 +608,19 @@ mod tests {
         let (me, dev) = ("a16-me", "a16-dev");
         let flood = many("a16-flood", ASKED_HELD + 64);
         for chunk in flood.chunks(ASKS_NOW) {
-            ask(&tx, &store, chunk.to_vec(), &server("flooded", &[]), me, dev);
+            ask(&tx, &store, chunk.to_vec(), &server("flooded", &[], chunk), me, dev);
         }
         let (asked, waiting) = with_desk(dev, |d| (d.asked.len(), d.waiting.len()));
         assert_eq!((asked, waiting), (ASKED_HELD, WAITING_HELD), "both stay bounded");
-        assert_eq!(ask(&tx, &store, ids(&["a16-other"]), &server("other", &[]), me, dev), ["a16-other"], "another server still asks");
+        assert_eq!(ask(&tx, &store, ids(&["a16-other"]), &server("other", &[], &ids(&["a16-other"])), me, dev), ["a16-other"], "another server still asks");
         assert_eq!(ask(&tx, &store, ids(&["a16-friend"]), &Among::Friend, me, dev), ["a16-friend"], "a friend's ask too");
         let kept = with_desk(dev, |d| (d.asked.contains_key("a16-other"), d.waiting.iter().any(|w| w.device == "a16-other")));
         assert_eq!(kept, (true, true), "the newcomer's entries evict the flood's, not its own");
         // A device placed under a member is kept before an unplaced one.
         resolver::update("a16-member-dev", "a16-member");
-        ask(&tx, &store, ids(&["a16-member-dev"]), &server("flooded", &["a16-member"]), me, dev);
+        ask(&tx, &store, ids(&["a16-member-dev"]), &server("flooded", &["a16-member"], &[]), me, dev);
         for chunk in many("a16-flood2", 64).chunks(ASKS_NOW) {
-            ask(&tx, &store, chunk.to_vec(), &server("flooded", &[]), me, dev);
+            ask(&tx, &store, chunk.to_vec(), &server("flooded", &[], chunk), me, dev);
         }
         assert!(with_desk(dev, |d| d.waiting.iter().any(|w| w.device == "a16-member-dev")), "a member's device outlives the unplaced flood");
     }

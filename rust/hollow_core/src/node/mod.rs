@@ -43,6 +43,7 @@ pub(crate) mod join_lane;
 pub(crate) mod join_stash;
 pub(crate) mod join_verdict;
 pub(crate) mod join_lock;
+pub(crate) mod keyx_reach;
 pub(crate) mod leave_book;
 pub(crate) mod lock_keeper;
 pub(crate) mod link_handler;

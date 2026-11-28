@@ -53839,32 +53839,48 @@ async fn g13_matching_audit_sends_nothing_more() {
 }
 
 // The old full-list answer key-exchanged with every room peer every 30 s, placed or
-// not. The sweep keeps that for a co-present device we cannot place as a member.
+// not, and the sweep kept that for any co-present device. Since HOL-SEC-236 it re-keys
+// only a peer it has a relationship with: the silent devices of a friend and of someone
+// we asked are asked again in the active room, a stranger beside them never.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)]
-async fn g13_sweep_rekeys_an_unplaced_room_peer() {
+async fn g13_sweep_rekeys_a_friend_but_never_a_stranger_in_the_room() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
-    let b = spawn_node_with_friends(&relay, 163, 163, &[]).await;
-    // B's active room, where X is a stranger: no relationship and nothing queued for it,
-    // so only its presence in an audited room asks the sweep to re-key it.
+    let friend = tag_kp(165).peer_id();
+    let b = spawn_node_with_friends(&relay, 163, 163, &[&friend]).await;
+    let asked = tag_kp(167).peer_id();
+    b.store().save_friend(&asked, "pending", "outgoing", 0).unwrap();
     let room = "g13-active-room".to_string();
     b.cmd_tx.send(NodeCommand::JoinRoom { room_code: room.clone() }).await.unwrap();
     assert!(wait_until(10, async || relay.room_devices(&room).contains(&b.device_id)).await);
     let x = tag_kp(164).peer_id();
+    let f = tag_kp(166).peer_id();
+    let a = tag_kp(168).peer_id();
+    super::resolver::update(&f, &friend);
+    super::resolver::update(&a, &asked);
     let (x_tx, _x_rx) = relay.attach_raw(&x);
+    let (f_tx, _f_rx) = relay.attach_raw(&f);
+    let (a_tx, _a_rx) = relay.attach_raw(&a);
     relay.set_recording(&b.device_id, true);
-    x_tx.send(WsCommand::JoinRoom { room_code: room.clone() }).unwrap();
-    assert!(wait_until(10, async || relay.told(&b.device_id, &room).unwrap_or_default().contains(&x)).await);
-    // Whatever the join itself asked, the first sweep tick past its freshness (10 s) asks
-    // again: X never answers and no full peer list comes any more.
-    let asked = key_requests(&relay, &b.device_id, &x);
+    for tx in [&x_tx, &f_tx, &a_tx] {
+        tx.send(WsCommand::JoinRoom { room_code: room.clone() }).unwrap();
+    }
+    assert!(wait_until(10, async || {
+        let told = relay.told(&b.device_id, &room).unwrap_or_default();
+        told.contains(&x) && told.contains(&f) && told.contains(&a)
+    }).await);
+    // The join asks each once; a sweep tick past its freshness (10 s) asks again.
     assert!(
-        wait_until(45, async || key_requests(&relay, &b.device_id, &x) > asked).await,
-        "the sweep re-keys a room peer it holds no session with"
+        wait_until(45, async || {
+            key_requests(&relay, &b.device_id, &f) >= 2 && key_requests(&relay, &b.device_id, &a) >= 2
+        })
+        .await,
+        "the sweep re-keys a friend's device and an asked one it holds no session with"
     );
+    assert_eq!(key_requests(&relay, &b.device_id, &x), 0, "a stranger in the room was keyed");
     drop(b);
 }
 
@@ -71209,6 +71225,8 @@ async fn fix152r_a_stranger_is_never_asked_back() {
     let relay = MockRelay::new();
     let x = spawn_node_with_friends(&relay, 164, 165, &[]).await;
     let y = spawn_node_with_friends(&relay, 166, 167, &[]).await;
+    // X asked Y to be friends (a row on X's side only), so X keys Y; to Y it is a stranger.
+    x.store().save_friend(&y.master_id, "pending", "outgoing", 0).unwrap();
     for node in [&x, &y] {
         node.cmd_tx.send(NodeCommand::JoinRoom { room_code: "fix152-lobby".into() }).await.unwrap();
     }
@@ -77533,4 +77551,322 @@ async fn t7_invite_link(node: &TestNode, sid: &str) -> Option<crate::api::crdt::
 /// Everyone else's paused-invite notice as `api::crdt::invite_link` reads it.
 async fn t7_member_invite_paused(node: &TestNode, sid: &str) -> bool {
     t7_invite_link(node, sid).await.is_some_and(|r| !r.ours && r.paused)
+}
+
+// t7-keyx (HOL-SEC-236): room presence alone starts no key exchange
+
+/// O and B hold a legacy server (a random id, so no door locks its room) and are not
+/// friends: membership alone must still key them, and a stranger in that room or in
+/// O's inbox must hear no KeyRequest from either, on arrival, on a member's return or
+/// from the 30 s reconciliation sweep. A friend's device that never answers, in the
+/// same room, is what proves the sweep ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7_keyx_a_stranger_in_a_legacy_server_room_draws_no_key_request() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O: u8 = 231;
+    const B: u8 = 232;
+    let o = spawn_node_with_friends(&relay, O, O, &[]).await;
+    let b = spawn_node_with_friends(&relay, B, B, &[]).await;
+
+    let server_id = "7e7a".repeat(8);
+    let mut legacy = ServerState::new(server_id.clone(), "Old Server".into(), o.master_id.clone());
+    super::swarm::install_master_signer_for_test(&mut legacy, &keys(O));
+    let add_b = legacy.author_checked(crate::crdt::operations::CrdtPayload::MemberAdded {
+        peer_id: b.master_id.clone(), display_name: "b".into(), follow: None,
+        ask: join_ask(&server_id, 1, &keys(B)),
+    }).unwrap();
+    legacy.owner_pin = None;
+    let json = serde_json::to_string(&legacy).unwrap();
+    // F is a friend of both whose device never answers: the sweep keeps asking it.
+    let friend = keys(236).peer_id();
+    for node in [&o, &b] {
+        let store = node.store();
+        store.save_server_state(&server_id, &json).unwrap();
+        store.insert_crdt_op(&add_b).unwrap();
+        store.save_friend(&friend, "accepted", "outgoing", 0).unwrap();
+    }
+    let mut o = restart_node(&relay, o, O, O).await;
+    let mut b = restart_node(&relay, b, B, B).await;
+    // Membership is the relationship here: they share no friendship.
+    expect_olm_confirmed(&o, &b, 20).await;
+    // B's Welcome asks every device it cannot place for its profile (a co-member met as
+    // a stranger), which keys it: by design, and not this path, so it lands first.
+    for node in [&o, &b] {
+        assert!(
+            wait_until(20, async || {
+                let seated = node.mls_members(&server_id).await;
+                seated.contains(&o.device_id) && seated.contains(&b.device_id)
+            })
+            .await,
+            "both members hold the server group"
+        );
+    }
+
+    let (o_dev, b_dev) = (o.device_id.clone(), b.device_id.clone());
+    relay.set_recording(&o_dev, true);
+    relay.set_recording(&b_dev, true);
+    let asked = |who: &str| key_requests(&relay, &o_dev, who) + key_requests(&relay, &b_dev, who);
+    let (stranger, mut sock) = stranger_in_room(&relay, 234, &server_id).await;
+    let sees_members = sock.events(2000).await.iter().any(|ev| matches!(
+        ev, WsEvent::RoomMembers { peers, .. } if peers.contains(&o.device_id) && peers.contains(&b.device_id)
+    ));
+    assert!(sees_members, "the room has no door: the stranger sees both members");
+    let (inbox_stranger, _inbox_sock) = stranger_in_room(&relay, 235, &format!("inbox:{}", o.master_id)).await;
+    flush_frames(&relay, &mut o).await;
+    flush_frames(&relay, &mut b).await;
+    assert_eq!(asked(&stranger), 0, "a member keyed a stranger in the server room on its arrival");
+    assert_eq!(asked(&inbox_stranger), 0, "O keyed a stranger in its inbox on its arrival");
+
+    // B comes back: it now meets the stranger in the room's member list.
+    b = restart_node(&relay, b, B, B).await;
+    expect_olm_confirmed(&o, &b, 20).await;
+    flush_frames(&relay, &mut b).await;
+    assert_eq!(asked(&stranger), 0, "a returning member keyed the stranger it found in the room");
+
+    // The friend's device arrives (one ask each), then a sweep past its freshness asks
+    // it again on both members: by then the sweep has judged the strangers too.
+    let friend_dev = keys(237).peer_id();
+    super::resolver::update(&friend_dev, &friend);
+    let (_, _friend_sock) = stranger_in_room(&relay, 237, &server_id).await;
+    assert!(
+        wait_until(75, async || {
+            key_requests(&relay, &o_dev, &friend_dev) >= 2 && key_requests(&relay, &b_dev, &friend_dev) >= 2
+        })
+        .await,
+        "both members' sweeps re-key a friend's silent device"
+    );
+    assert_eq!(asked(&stranger), 0, "the sweep keyed a stranger in the server room");
+    assert_eq!(asked(&inbox_stranger), 0, "the sweep keyed a stranger in O's inbox");
+    drop(b);
+}
+
+// t7-keyx2 (HOL-SEC-236 fix round)
+
+/// Host H admits A, then C, to a meeting: A and C met as strangers in the room before
+/// either held a leaf, so nothing keyed them on arrival. The seat each one's group now
+/// holds is the relationship: A's first call offer to C must arrive without waiting
+/// for the 30 s sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7_keyx_admitted_meeting_strangers_reach_each_others_call_at_once() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut host = spawn_node_on(&relay, 201, 201).await;
+    let mut a = spawn_node_on(&relay, 202, 202).await;
+    let mut c = spawn_node_on(&relay, 203, 203).await;
+    expect_on_relay(&relay, &[&host, &a, &c]).await;
+    let conf_id = start_pinned_meeting(&relay, &mut host, "t7-keyx2-n1", None).await;
+    let conf_sid = super::conference::conf_server_id(&conf_id);
+    admit_to_meeting(&mut host, &mut a, &conf_id, "Ay").await;
+    admit_to_meeting(&mut host, &mut c, &conf_id, "Cee").await;
+    let epoch = host.mls_epoch(&conf_sid).await.expect("the host holds the meeting");
+    for node in [&a, &c] {
+        assert!(wait_until(10, async || node.mls_epoch(&conf_sid).await == Some(epoch)).await, "{} reaches the epoch", node.device_id);
+    }
+    // Keyed by the seats themselves, well before the 30 s sweep could.
+    expect_olm_confirmed(&a, &c, 5).await;
+    let join_call = || NodeCommand::VoiceChannelJoin { server_id: conf_sid.clone(), channel_id: "main".to_string() };
+    a.cmd_tx.send(join_call()).await.unwrap();
+    c.cmd_tx.send(join_call()).await.unwrap();
+    let (a_dev, c_dev) = (a.device_id.clone(), c.device_id.clone());
+    assert!(wait_event(&mut c, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::VoiceChannelJoined { server_id, peer_id, .. } if *server_id == conf_sid && *peer_id == a_dev)).await, "C sees A in the call");
+    assert!(wait_event(&mut a, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::VoiceChannelJoined { server_id, peer_id, .. } if *server_id == conf_sid && *peer_id == c_dev)).await, "A sees C in the call");
+    drain_events(&mut c);
+    a.cmd_tx
+        .send(NodeCommand::VoiceChannelSendSignal {
+            server_id: conf_sid.clone(),
+            channel_id: "main".to_string(),
+            peer_id: c_dev.clone(),
+            signal_type: "sdp_offer".to_string(),
+            payload: serde_json::json!({ "sdp": "v=0 t7-keyx2" }).to_string(),
+        })
+        .await
+        .unwrap();
+    let got = wait_event(&mut c, std::time::Duration::from_secs(4), |ev| {
+        matches!(ev, NetworkEvent::VoiceChannelSignal { signal_type, .. } if signal_type == "sdp_offer")
+    })
+    .await;
+    assert!(got, "A's first call offer to C, a stranger the host admitted beside it, never arrived (A->C Olm {:?})", a.olm_status(&c_dev).await);
+}
+
+/// A call offer to a seat we hold no session with yet waits for the session and starts
+/// the exchange, instead of failing: C's answers to A are held back until A has sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7_keyx_a_call_offer_to_a_seat_not_yet_keyed_waits_for_the_session() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut host = spawn_node_on(&relay, 241, 241).await;
+    let mut a = spawn_node_on(&relay, 242, 242).await;
+    let mut c = spawn_node_on(&relay, 243, 243).await;
+    expect_on_relay(&relay, &[&host, &a, &c]).await;
+    let conf_id = start_pinned_meeting(&relay, &mut host, "t7-keyx2-n2", None).await;
+    let conf_sid = super::conference::conf_server_id(&conf_id);
+    let (a_dev, c_dev) = (a.device_id.clone(), c.device_id.clone());
+    relay.hold_direct(&c_dev, &a_dev);
+    admit_to_meeting(&mut host, &mut a, &conf_id, "Ay").await;
+    admit_to_meeting(&mut host, &mut c, &conf_id, "Cee").await;
+    let epoch = host.mls_epoch(&conf_sid).await.expect("the host holds the meeting");
+    for node in [&a, &c] {
+        assert!(wait_until(10, async || node.mls_epoch(&conf_sid).await == Some(epoch)).await, "{} reaches the epoch", node.device_id);
+    }
+    let join_call = || NodeCommand::VoiceChannelJoin { server_id: conf_sid.clone(), channel_id: "main".to_string() };
+    a.cmd_tx.send(join_call()).await.unwrap();
+    c.cmd_tx.send(join_call()).await.unwrap();
+    assert!(wait_event(&mut a, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::VoiceChannelJoined { server_id, peer_id, .. } if *server_id == conf_sid && *peer_id == c_dev)).await, "A sees C in the call");
+    assert_eq!(a.olm_status(&c_dev).await, "absent", "precondition: A holds no session with C");
+    drain_events(&mut c);
+    a.cmd_tx
+        .send(NodeCommand::VoiceChannelSendSignal {
+            server_id: conf_sid.clone(),
+            channel_id: "main".to_string(),
+            peer_id: c_dev.clone(),
+            signal_type: "sdp_offer".to_string(),
+            payload: serde_json::json!({ "sdp": "v=0 t7-keyx2-wait" }).to_string(),
+        })
+        .await
+        .unwrap();
+    flush_frames(&relay, &mut a).await;
+    relay.release_held(&c_dev, &a_dev);
+    let got = wait_event(&mut c, std::time::Duration::from_secs(10), |ev| {
+        matches!(ev, NetworkEvent::VoiceChannelSignal { signal_type, payload, .. } if signal_type == "sdp_offer" && payload.contains("t7-keyx2-wait"))
+    })
+    .await;
+    assert!(got, "the offer sent before the session existed was lost (A->C Olm {:?})", a.olm_status(&c_dev).await);
+}
+
+/// O and B hold a legacy server (no door on its room) and a stranger sits in that room
+/// before B's Welcome lands: B asks the co-member it cannot place for its profile, and
+/// the stranger for nothing, so no Olm exchange with it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7_keyx_a_joiners_welcome_asks_no_stranger_in_the_room() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O: u8 = 244;
+    const B: u8 = 245;
+    let o = spawn_node_with_friends(&relay, O, O, &[]).await;
+    let b = spawn_node_with_friends(&relay, B, B, &[]).await;
+    let server_id = "7e7b".repeat(8);
+    let mut legacy = ServerState::new(server_id.clone(), "Old Server".into(), o.master_id.clone());
+    super::swarm::install_master_signer_for_test(&mut legacy, &keys(O));
+    let add_b = legacy.author_checked(crate::crdt::operations::CrdtPayload::MemberAdded {
+        peer_id: b.master_id.clone(), display_name: "b".into(), follow: None,
+        ask: join_ask(&server_id, 1, &keys(B)),
+    }).unwrap();
+    legacy.owner_pin = None;
+    let json = serde_json::to_string(&legacy).unwrap();
+    for node in [&o, &b] {
+        let store = node.store();
+        store.save_server_state(&server_id, &json).unwrap();
+        store.insert_crdt_op(&add_b).unwrap();
+    }
+    let b_dev = b.device_id.clone();
+    let o = restart_node(&relay, o, O, O).await;
+    assert!(wait_until(10, async || relay.room_devices(&server_id).contains(&o.device_id)).await, "O is in the server room");
+    let (stranger, _sock) = stranger_in_room(&relay, 246, &server_id).await;
+    relay.set_recording(&b_dev, true);
+    let b = restart_node(&relay, b, B, B).await;
+    assert!(
+        wait_until(20, async || b.mls_members(&server_id).await.contains(&b.device_id)).await,
+        "B's Welcome lands"
+    );
+    let asks_to = async |to: &str| {
+        b.carried_to(to).await.iter().filter(|m| matches!(m, super::types::HavenMessage::ProfileRequest)).count()
+    };
+    let o_linked = b.store().get_all_device_links().unwrap_or_default().iter().any(|(d, _)| *d == o.device_id);
+    assert!(
+        o_linked || wait_until(10, async || asks_to(&o.device_id).await > 0).await,
+        "control: B's Welcome asks the co-member's seat it cannot place"
+    );
+    assert_eq!(asks_to(&stranger).await, 0, "B's Welcome asked a stranger in the room for its profile");
+    assert_eq!(key_requests(&relay, &b_dev, &stranger), 0, "B keyed a stranger in the room");
+}
+
+/// A stranger hands us a valid KeyBundle nobody asked for: we build a half session from
+/// it, and the sweep must not take that half session for a relationship and re-key the
+/// stranger every 30 s. A friend's silent device beside it proves the sweep ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7_keyx_a_strangers_unasked_bundle_is_not_re_keyed_by_the_sweep() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let friend = tag_kp(248).peer_id();
+    let mut b = spawn_node_with_friends(&relay, 247, 247, &[&friend]).await;
+    let inbox = "t7-keyx2-bundle-room".to_string();
+    b.cmd_tx.send(NodeCommand::JoinRoom { room_code: inbox.clone() }).await.unwrap();
+    assert!(wait_until(10, async || relay.room_devices(&inbox).contains(&b.device_id)).await);
+    let friend_dev = tag_kp(249).peer_id();
+    super::resolver::update(&friend_dev, &friend);
+    relay.set_recording(&b.device_id, true);
+    let (_friend_dev, _friend_sock) = stranger_in_room(&relay, 249, &inbox).await;
+    let p_key = tag_kp(250);
+    let (p_id, _p_sock) = stranger_in_room(&relay, 250, &inbox).await;
+    let mut p_olm = OlmManager::new();
+    let otk = p_olm.generate_one_time_key();
+    let bundle = super::crypto_handler::signed_key_bundle(&p_key, &p_id, &b.device_id, p_olm.identity_key_base64(), otk);
+    relay.inject_direct(&inbox, &p_id, &b.device_id, serde_json::to_vec(&bundle).unwrap());
+    flush_frames(&relay, &mut b).await;
+    assert_eq!(b.olm_status(&p_id).await, "unconfirmed", "precondition: B built a half session from the bundle");
+    assert!(
+        wait_until(75, async || key_requests(&relay, &b.device_id, &friend_dev) >= 2).await,
+        "control: the sweep re-keys the friend's silent device"
+    );
+    assert_eq!(key_requests(&relay, &b.device_id, &p_id), 0, "the sweep re-keyed a stranger for its unasked bundle");
+}
+
+/// Our card reaches either side of a pending friend request, but only a request of ours
+/// may start a key exchange for it: a stranger who asked us draws none from our card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7_keyx_a_requesters_card_starts_no_key_exchange() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut b = spawn_node_with_friends(&relay, 251, 251, &[]).await;
+    let (asker, asked) = (tag_kp(252).peer_id(), tag_kp(254).peer_id());
+    b.store().save_friend(&asker, "pending", "incoming", 0).unwrap();
+    b.store().save_friend(&asked, "pending", "outgoing", 0).unwrap();
+    b.store().save_profile(&b.master_id, "Bea", "", "", 1, None, None, "", None, None, None, None, None, None, None).unwrap();
+    let room = "t7-keyx2-card-room".to_string();
+    b.cmd_tx.send(NodeCommand::JoinRoom { room_code: room.clone() }).await.unwrap();
+    assert!(wait_until(10, async || relay.room_devices(&room).contains(&b.device_id)).await);
+    let (asker_dev, asked_dev) = (tag_kp(253).peer_id(), tag_kp(255).peer_id());
+    super::resolver::update(&asker_dev, &asker);
+    super::resolver::update(&asked_dev, &asked);
+    relay.set_recording(&b.device_id, true);
+    let (_x, _x_sock) = stranger_in_room(&relay, 253, &room).await;
+    let (_y, _y_sock) = stranger_in_room(&relay, 255, &room).await;
+    flush_frames(&relay, &mut b).await;
+    let cards_to = async |to: &str| {
+        b.carried_to(to).await.iter().filter(|m| matches!(m, super::types::HavenMessage::ProfileCard { .. })).count()
+    };
+    assert!(wait_until(10, async || cards_to(&asker_dev).await > 0).await, "precondition: B hands the requester its card");
+    assert!(key_requests(&relay, &b.device_id, &asked_dev) > 0, "control: B keys the device of someone it asked");
+    assert_eq!(key_requests(&relay, &b.device_id, &asker_dev), 0, "B's card keyed a stranger who asked to be friends");
+
+    // A profile edit fans the card out again, the same way.
+    let cards = cards_to(&asker_dev).await;
+    b.cmd_tx.send(NodeCommand::UpdateProfile {
+        display_name: "Bea two".to_string(), status: String::new(), about_me: String::new(),
+        avatar_bytes: None, banner_bytes: None, twitch_username: String::new(),
+        showcase_board: None, showcase_assets: None, avatar_frame: None, avatar_anim: None,
+        banner_anim: None, support_creds: None, name_color: None,
+    }).await.unwrap();
+    assert!(wait_until(10, async || cards_to(&asker_dev).await > cards).await, "precondition: the edit hands the requester our card");
+    flush_frames(&relay, &mut b).await;
+    assert_eq!(key_requests(&relay, &b.device_id, &asker_dev), 0, "B's profile edit keyed a stranger who asked to be friends");
 }
