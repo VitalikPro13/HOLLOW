@@ -1885,19 +1885,6 @@ fn process_still_square(
     ))
 }
 
-/// Resize an existing avatar to a 64x64 thumbnail for public channel sync responses.
-pub fn process_sync_avatar(data: &[u8]) -> Result<Vec<u8>, String> {
-    let img = load_bounded(data)
-        .map_err(|e| format!("Failed to decode avatar for sync: {e}"))?;
-    let resized = img.resize_exact(64, 64, FilterType::Lanczos3);
-    let mut buf = Vec::new();
-    let mut cursor = std::io::Cursor::new(&mut buf);
-    resized
-        .write_to(&mut cursor, ImageFormat::WebP)
-        .map_err(|e| format!("Failed to encode sync avatar: {e}"))?;
-    Ok(buf)
-}
-
 /// Process an IGDB game cover for the showcase board: keep aspect (covers are
 /// ~3:4), cap the longest side at 400px, encode as WebP.
 pub fn process_showcase_cover(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -2122,29 +2109,6 @@ pub fn process_server_banner_image(data: &[u8]) -> Result<(Vec<u8>, bool), Strin
         return Err("Banner image too large after processing (>150KB)".into());
     }
     Ok((buf, false))
-}
-
-/// Downscale a stored server banner to a 400x133 still thumbnail for the
-/// public-browse wire path (sent to strangers pre-join — never the full
-/// blob). Animated banners contribute their first frame.
-pub fn process_server_banner_thumb(data: &[u8]) -> Result<Vec<u8>, String> {
-    let img = load_bounded(data)
-        .map_err(|e| format!("Failed to decode banner for thumb: {e}"))?;
-    let (w, h) = (img.width(), img.height());
-    if w == 0 || h == 0 {
-        return Err("Banner has zero dimensions".into());
-    }
-    // Same 3:1 center crop as authoring — a passthrough animated WebP may
-    // not be 3:1, and the thumb must match what BoxFit.cover shows.
-    let (cw, ch) = if w >= h * 3 { (h * 3, h) } else { (w, (w / 3).max(1)) };
-    let cropped = img.crop_imm((w - cw) / 2, (h - ch) / 2, cw, ch);
-    let resized = cropped.resize_exact(400, 133, FilterType::Lanczos3);
-    let rgba = resized.to_rgba8();
-    let buf = encode_lossy_webp_still(rgba.as_raw(), 400, 133, 75.0)?;
-    if buf.len() > 40_000 {
-        return Err("Banner thumb too large (>40KB)".into());
-    }
-    Ok(buf)
 }
 
 /// True when the raw bytes are an animated source: a GIF, a WebP whose VP8X

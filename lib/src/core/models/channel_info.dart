@@ -9,7 +9,6 @@ class ChannelInfo {
   final ChannelType channelType;
   final String visibility;
   final String posting;
-  final bool isPublic;
 
   /// Slow mode: minimum seconds between messages per member (0 = off).
   final int slowModeSecs;
@@ -39,8 +38,7 @@ class ChannelInfo {
   /// 'off'. Only for the settings control; visibility reads [chatOpen].
   final String voiceChat;
 
-  /// Whether only some members may see it. Mirrors Rust `ChannelInfo::restricted`:
-  /// a restricted channel is never public.
+  /// Whether only some members may see it. Mirrors Rust `ChannelInfo::restricted`.
   bool get restricted =>
       visibility != 'everyone' || visibilityLabels.isNotEmpty;
 
@@ -56,7 +54,6 @@ class ChannelInfo {
     this.channelType = ChannelType.text,
     this.visibility = 'everyone',
     this.posting = 'everyone',
-    this.isPublic = false,
     this.slowModeSecs = 0,
     this.mediaOnly = false,
     this.visibilityLabels = const [],
@@ -74,7 +71,6 @@ class ChannelInfo {
     ChannelType? channelType,
     String? visibility,
     String? posting,
-    bool? isPublic,
     int? slowModeSecs,
     bool? mediaOnly,
     List<String>? visibilityLabels,
@@ -91,7 +87,6 @@ class ChannelInfo {
       channelType: channelType ?? this.channelType,
       visibility: visibility ?? this.visibility,
       posting: posting ?? this.posting,
-      isPublic: isPublic ?? this.isPublic,
       slowModeSecs: slowModeSecs ?? this.slowModeSecs,
       mediaOnly: mediaOnly ?? this.mediaOnly,
       visibilityLabels: visibilityLabels ?? this.visibilityLabels,

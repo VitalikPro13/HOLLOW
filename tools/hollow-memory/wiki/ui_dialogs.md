@@ -41,7 +41,7 @@ Built by design language session 24 (the dialogs pass); rules in `HOLLOW_DESIGN_
 - **`shell/identity_unlock_dialogs.dart`**: `UnlockDialog` (launch + app lock) and `RecoveryPhraseDialog`, see "Keyboard-Aware & Phone-Adaptive Dialogs" below.
 
 ### Removed
-- `dialogs/browse_public_dialog.dart` (`showBrowsePublicDialog`, dead: guest browsing is the Browse Public Channels tab, `ShellTab.guest`).
+- `dialogs/browse_public_dialog.dart` (`showBrowsePublicDialog`) and later the whole Browse Public Channels tab (`ShellTab.guest`, `lib/src/ui/guest/`): public channels were removed (Nov 2026).
 - The phone Chats tab's "New" dialog (`NewConversationDialog` / `showNewConversationDialog` in `mobile_chats_tab.dart`); its add-server entry now opens `showCreateServerDialog`.
 - Per-site confirm/rename/nickname/pledge/retention dialogs that the helpers above replaced.
 - `dialogs/storage_dashboard_dialog.dart` and `mobile/mobile_storage_route.dart` (2026-09-26): the storage dashboard became Server settings > Files & storage, a page (wiki `ui_server_settings`). The pledge is a slider and retention a chip menu there, so `editStoragePledge` / `editRetentionPolicy` went with them.
@@ -393,7 +393,7 @@ Replaced by the Server settings page Files & storage (`server_settings/pages/fil
 ## MessageProofDialog -- Cryptographic Message Proof Verification
 
 **File:** `lib/src/ui/dialogs/message_proof_dialog.dart`
-**Trigger:** the message More / right-click menu -> "Message proof" (DM, channel, guest view), and the Archive viewers' info action (live and imported archives).
+**Trigger:** the message More / right-click menu -> "Message proof" (DM, channel), and the Archive viewers' info action (live and imported archives).
 **Entry point:** `showMessageProofDialog(BuildContext context, MessageProofData proof)`
 
 ### Data class: `MessageProofData`

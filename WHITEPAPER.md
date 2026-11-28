@@ -474,7 +474,7 @@ Server-context operations that target a specific peer (shard requests/responses,
 
 After a WebSocket reconnection, a peer's MLS epoch may be stale. Messages that must work right after a reconnection (sync requests, shard coordination, voice channel state changes) therefore travel in the pairwise Olm channel to each device instead of under MLS.
 
-None of them crosses the relay in the clear. Since 0.12 every relay frame is signed by the sending device and bound to its room and route, and every message type has a fixed lane: the relay may read routing data only, while content and state changes ride Olm, MLS, or, for meeting lobbies and Hollow Share, a key carried in the link. Public channels (§11.6) stay readable by design.
+None of them crosses the relay in the clear. Since 0.12 every relay frame is signed by the sending device and bound to its room and route, and every message type has a fixed lane: the relay may read routing data only, while content and state changes ride Olm, MLS, or, for meeting lobbies and Hollow Share, a key carried in the link.
 
 ### 5.7 Conferences (Ad-Hoc MLS Groups)
 
@@ -1036,26 +1036,13 @@ The full visibility predicate is therefore evaluated in order: Owner always; an 
 
 **Scope:** restricted *voice* channels derive their SFrame media key from the channel subgroup's `export_secret`, so non-qualifying members cannot decrypt restricted-channel media; joining a restricted voice channel is additionally rejected when the member's role fails `can_see_channel`.
 
-### 11.6 Public Channels
+### 11.6 Public Channels (Removed)
 
-Individual channels can be marked as **public** via a per-channel `is_public` boolean flag in the ChannelInfo CRDT (toggled by members with `MANAGE_CHANNELS` permission).
+Public channels were removed in 0.15. They were the one part of a server that people outside it could read. Their posts crossed the relay as signed plaintext, anyone in the server's room could read them, and the project's website showed them to anyone holding the server's identifier. A channel that was public is now an ordinary channel. Its members and history stay, and new posts, edits, reactions and files go through the server's MLS group like any other channel. A community that wants to stay open shares an open invite link, and everything inside stays end-to-end encrypted.
 
-**Encryption model:** Public channels bypass MLS entirely. Messages are sent as plaintext `HavenMessage::PublicChannelMessage` variants (including Edit, Delete, AddReaction, RemoveReaction) broadcast via `SendToRoom`. All public channel messages are still **Ed25519-signed** by the sender, so authenticity is verifiable, but content is readable by anyone in the WebSocket room.
+A client older than 0.15 may still send public posts, edits, reactions and deletions, and the old guest requests. A current client drops each of them before any handler reads it, so nothing in them is stored or shown. Posts an older client sends to a formerly public channel therefore reach only other older clients until those update.
 
-**Guest access protocol:** Non-members can browse public channels read-only via the **Public Channel Browser**:
-- Guests connect to the server's WebSocket room with `"guest": true` authentication (invisible to members, rate-limited).
-- `PublicChannelListRequest`/`PublicChannelListResponse` HavenMessage variants serve channel metadata, including the server avatar as base64.
-- `PublicChannelSyncRequest`/`PublicChannelSyncResponse` serve paginated message history (50 messages per batch, latest first).
-- `PublicChannelSyncResponse` includes `sender_profiles: HashMap<String, SyncSenderProfile>`: display name + 64×64 WebP avatar thumbnail per unique sender, resolved from the responding peer's local profile database.
-- Real-time updates: `PublicChannelConfigChanged` HavenMessage broadcast via `SendToRoom` when a channel's public flag changes. Guests receive new messages in real time because `SendToRoom` delivers to all peers in the room, including guests.
-
-**Deleted posts stay with members.** A member's own sync page carries deleted posts with their text, which members keep as evidence (§16). A member serves that page only to a current member who may see the channel. A guest reading a public channel gets the guest page, which leaves deleted posts out, and a non-member asking for a deleted post's file gets no answer.
-
-**Scope:** Only text channels may be public, and an age-restricted server has no public channels at all (§11.8). A voice channel's public flag is refused at authoring and at ingest, and ignored at every read; publishing one would expose its text sidebar to history sync and silently move the channel out of its per-channel media-encryption key domain.
-
-**File attachments:** Public message history and live public messages carry attachment *metadata* only (name, size, type, dimensions), never bytes. Bytes are fetched on demand from a peer in the room, and the serving peer enforces an access predicate before reading anything from disk: direct-message files are served only to the two conversation parties (and the holder's own linked devices); channel files only to server members, or to anyone while the file's channel is public. Because the sender's identity on the transport never proves entitlement to a file identifier, this predicate is evaluated against the serving peer's own record of where the file belongs. For public-channel files the response's per-request transfer key travels in plaintext, consistent with the content itself being relay-readable; a receiver accepts such a response only for a file it explicitly requested from that server, so a third party cannot push unsolicited content onto a client's disk.
-
-**Broadcast channels:** A public channel with posting set to `AdminPlus` functions as a broadcast/announcement channel: publicly readable, admin-only posting.
+Older clients can also still leak. A 0.14 client that holds a channel as public keeps answering guests' requests for it in the clear through the relay, and that includes the posts and files current clients sent over MLS. So current clients close each such channel with the same `ChannelPublicChanged` operation a 0.14 client wrote when an admin turned the switch off. A 0.14 client keeps whichever of an opening and a close is newer, so the close is dated after the newest opening the current client knows of. Each member who may manage channels writes it from one caught-up, on-screen device, once per opening, so a member still on 0.14 cannot hold it up. Older clients apply the close and stop serving the channel. Turning the flag off is the only form of that operation a current client accepts, and an owner's checkpoint carries the flag forward only until the owner's client has applied the close. A 0.14 client serves the channel until the close reaches it. If a 0.14 admin turns the switch back on, current clients refuse that operation and never pass it on. They close the channel again once an admin's current client sees the reopening. The flag still parses in stored server state, and no access, sending or serving rule reads it.
 
 ### 11.7 Moderation Primitives
 
@@ -1073,7 +1060,7 @@ An owner can mark a server as 18+. Apple's rule for apps that carry other people
 
 While a server is hidden it is out of the server list, unread counts, badges, mention previews, banners and notification taps, the iOS notification extension included. Its files are neither fetched nor listed under storage, a voice room or meeting in it is left, and its pushes are muted (§13.3). Hiding never leaves the server, and direct messages are never gated. GIFs and stickers rated R stay hidden on the iPhone everywhere, direct messages included.
 
-An age-restricted server has no public channels. Marking a server 18+ unpublishes its channels, an owner cannot publish one, and a member's guest list names none of its channels even if a channel's flag is still on. Joining one from a computer asks for consent first, and the consent belongs to the device that joins.
+Joining an age-restricted server from a computer asks for consent first, and the consent belongs to the device that joins.
 
 ---
 
@@ -1249,7 +1236,7 @@ The design invariant is **availability, not authority**. The relay buffers only 
 Two tiers exist:
 
 - **Direct messages:** a per-device queue (enabled by default; the recipient controls an on/off toggle and a retention window of 1–7 days, registered per connection). Buffered entries are text and file *metadata* only, never file bytes, plus a small bounded set of inlined image previews. Delivered entries are deleted on replay.
-- **Server channels:** one ciphertext ring per channel (bounded per-channel message and byte caps), populated from the channel's topic-routed frames and replayed on request to any member of the room. Public channels, whose messages are plaintext room broadcasts readable by guests, emit the same signed bytes as a topic frame as well, so they enter the ring like encrypted channels do; a member that receives both copies keeps one, deduplicating by message id. Deletion is by retention expiry, never by delivery, because "all members received it" is unknowable to a relay that refuses to learn server membership. Enabled per server via a CRDT-replicated setting (default on; the server owner can disable it).
+- **Server channels:** one ciphertext ring per channel (bounded per-channel message and byte caps), populated from the channel's topic-routed frames and replayed on request to any member of the room. Deletion is by retention expiry, never by delivery, because "all members received it" is unknowable to a relay that refuses to learn server membership. Enabled per server via a CRDT-replicated setting (default on; the server owner can disable it).
 
 A global byte budget bounds total buffer memory; past it, the address share holding the most loses its oldest frame first (§12.5). Because MLS enforces forward secrecy, replayed channel ciphertext is decryptable only within a bounded window: Hollow configures its MLS groups with an enlarged out-of-order tolerance and a small number of retained past-epoch secrets, deliberately trading a bounded amount of forward secrecy for offline deliverability. Frames outside that window are recovered through ordinary peer synchronization instead.
 
@@ -1348,7 +1335,7 @@ When the woken client later joins the DM room, the relay replays all buffered fr
 
 ### 13.3 Channel Message Push Flow
 
-The same privacy invariants extend to server channels. After the normal room broadcast, the **sender**, the only party holding the plaintext and the membership list, selects the offline members from its own CRDT state and sends each one a `0x09` channel-direct frame whose payload is **the same MLS (or public-channel) ciphertext the room broadcast carried**. The relay never learns server membership; it only buffers and forwards. The sender also computes a per-target mention bit (an `@everyone`, a name/nickname mention, or a reply to that member) so mentions can be prioritized.
+The same privacy invariants extend to server channels. After the normal room broadcast, the **sender**, the only party holding the plaintext and the membership list, selects the offline members from its own CRDT state and sends each one a `0x09` channel-direct frame whose payload is **the same MLS ciphertext the room broadcast carried**. The relay never learns server membership; it only buffers and forwards. The sender also computes a per-target mention bit (an `@everyone`, a name/nickname mention, or a reply to that member) so mentions can be prioritized.
 
 The relay buffers offline channel messages under a separate per-peer cap and applies two filters before contacting the push sidecar:
 
@@ -1506,7 +1493,7 @@ The timestamp in the signature payload is authoritative. The UI hydrates its dis
 
 Message edits and deletions carry their own signatures over canonical payloads. An edit signs the edit timestamp and the new text; a deletion signs the deletion timestamp and the text at deletion time (evidence of what was removed). Under payload v2 both also bind the row's structural fields, message_id included, so an edit or delete signature cannot be replayed onto a different message, and a sync responder cannot graft forged attachments onto an edited row. The edit chain is preserved: each edit records the previous signature, public key, and timestamp, creating a verifiable history. Deletion operations are signed events, not tombstones.
 
-Live ingest requires a valid signature on edits, deletions, and reactions on every surface (MLS channels, public channels, DMs). On plaintext public channels the signature is the only thing binding these actions to an identity, and an unauthenticated delete would otherwise be a censorship primitive available to a hostile relay.
+Live ingest requires a valid signature on edits, deletions, and reactions on every surface (MLS channels and DMs).
 
 ---
 
@@ -1710,7 +1697,7 @@ Multi-device bugs hide in the gap between the *master-collapsed* view that the U
 
 ### 21.3 Coverage and Scope
 
-The harness self-verifies the **distributed-logic core**: DM messaging and sync/backfill (direction, signatures, deduplication, edits/deletes/reactions), friends and profiles, presence and typing, CRDT servers/channels/roles/permissions/bans, MLS group formation across per-device leaves at a shared epoch with cross-device channel decryption, public channels, device revocation (tombstone propagation, Olm/MLS cutoff, and the ghost-device liveness guard), and Olm key exchange and glare. It also covers the **control and signaling plane** for calls, voice channels, recovery pools, and file transfer (including the actual bytes over the relay fallback path). The harness runs in continuous integration as a required check, gating merges.
+The harness self-verifies the **distributed-logic core**: DM messaging and sync/backfill (direction, signatures, deduplication, edits/deletes/reactions), friends and profiles, presence and typing, CRDT servers/channels/roles/permissions/bans, MLS group formation across per-device leaves at a shared epoch with cross-device channel decryption, device revocation (tombstone propagation, Olm/MLS cutoff, and the ghost-device liveness guard), and Olm key exchange and glare. It also covers the **control and signaling plane** for calls, voice channels, recovery pools, and file transfer (including the actual bytes over the relay fallback path). The harness runs in continuous integration as a required check, gating merges.
 
 It deliberately does **not** cover the WebRTC media plane (audio/video pixels, SFrame on live tracks, ICE/TURN/DTLS), the Flutter UI, the FFI bridge, native push delivery (FCM/APNs and the iOS extension), identity at-rest unlock, or the real relay's C++ implementation. The application layer is addressed separately (§21.4); the remainder stays the subject of manual platform testing. The honest claim when the harness is green is therefore precise: *the distributed-logic core and the control/signaling plane behave correctly across many devices*, not that the entire application is verified.
 

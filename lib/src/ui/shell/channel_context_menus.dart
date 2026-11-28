@@ -151,17 +151,16 @@ List<HollowMenuEntry> _channelTileEntries(
             forVisibility: false,
           ),
         ),
-      if (!channel.isPublic)
-        HollowMenuItem(
-          icon: LucideIcons.userPlus,
-          label: 'Temporary access',
-          onTap: () => showChannelGrantsDialog(
-            context,
-            serverId: serverId,
-            channelId: channel.channelId,
-            channelName: channel.name,
-          ),
+      HollowMenuItem(
+        icon: LucideIcons.userPlus,
+        label: 'Temporary access',
+        onTap: () => showChannelGrantsDialog(
+          context,
+          serverId: serverId,
+          channelId: channel.channelId,
+          channelName: channel.name,
         ),
+      ),
       const HollowMenuDivider(),
       HollowMenuItem(
         icon: LucideIcons.trash2,
@@ -550,9 +549,7 @@ Future<void> _bulkCategoryAccess(BuildContext context, WidgetRef ref,
     final item = layout[i];
     if (item is CategoryItem || item is SeparatorItem) break;
     if (item is ChannelItem) {
-      // Public channels have no access gates: they are plaintext by design.
-      final info = channels[item.channelId];
-      if (info != null && !info.isPublic) channelIds.add(item.channelId);
+      if (channels.containsKey(item.channelId)) channelIds.add(item.channelId);
     }
   }
   return runCategoryBulkAccess(

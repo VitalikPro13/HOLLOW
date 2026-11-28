@@ -629,7 +629,6 @@ void main() {
       expect(_urls(cfg).where((u) => u.startsWith('stun:')), [
         'stun:relay.test:3478',
       ]);
-      expect(_urls(c.read(shareIceConfigProvider)), ['stun:relay.test:3478']);
     });
   });
 

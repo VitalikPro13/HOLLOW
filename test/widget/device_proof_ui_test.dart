@@ -42,10 +42,9 @@ class _Api implements RustLibApi {
     required String device,
     String? below,
     required List<String> chosen,
-    required List<String> putBack,
   }) async {
-    answers.add([serverId, member, device, below, chosen, putBack]);
-    return refoldAppliedFor(chosen, putBack);
+    answers.add([serverId, member, device, below, chosen]);
+    return refoldAppliedFor(chosen);
   }
 
   @override
@@ -155,7 +154,6 @@ void main() {
         keepAllMessage(total: 7, picked: 3),
         keepAllMessage(total: 1, picked: 1),
         refoldChangedSince('A was banned'),
-        putBackChangedSince('#c'),
         kRestoreNothing,
         refoldNotice(['A', 'B'], 'S'),
         shellBanner('A', 'S'),
@@ -203,12 +201,12 @@ void main() {
 
       expect(find.text("Changes from Mira's lost device"), findsOneWidget);
       for (final key in [
-        'k-ban', 'k-join', 'k-role', 'k-mute', 'k-public', 'k-joinrules', //
+        'k-ban', 'k-join', 'k-role', 'k-mute', 'k-access', 'k-joinrules', //
         'k-deleted'
       ]) {
         expect(_toggleOn(tester, 'refold-item-$key'), isFalse, reason: key);
       }
-      expect(_toggleOn(tester, 'put-back-$kChannelId1'), isFalse);
+      expect(find.byKey(const ValueKey('put-back-$kChannelId1')), findsNothing);
       expect(_button(tester, 'Apply selected').onPressed, isNull);
 
       // What each undo opens, in the words of appendix A.
@@ -216,10 +214,7 @@ void main() {
           find.text('Tomas was banned. Undoing lifts the ban and brings Tomas '
               'back as Moderator.'),
           findsOneWidget);
-      expect(
-          find.text('Anyone, including people outside Test Server, can then '
-              'read new posts there.'),
-          findsOneWidget);
+      expect(find.text('More people can then see #random.'), findsOneWidget);
       expect(find.text('More people can then join Test Server.'), findsOneWidget);
       expect(
           find.text('A channel was deleted. Undoing brings a channel back for '
@@ -228,9 +223,10 @@ void main() {
       expect(find.text('Ilse became Admin. Undoing makes Ilse a member again.'),
           findsOneWidget);
 
-      // Groups in appendix A order, "Already undone" first.
+      // Groups in appendix A order; public channels are removed, so nothing is
+      // "Already undone".
+      expect(find.text('Already undone'), findsNothing);
       final order = [
-        kAlreadyUndoneHeading,
         'Members removed or banned',
         'People it let in',
         'Roles',
@@ -263,7 +259,6 @@ void main() {
                 device: 'device_tomas_desk_000000000001',
                 dr: 'dr02',
                 listed: true,
-                unpublished: [],
                 items: [],
                 moreItems: 0,
                 answered: dp.RefoldAnswered(
@@ -307,19 +302,6 @@ void main() {
       expect(line, 'Ilse became admin. Undoing makes Ilse moderator again.');
     });
 
-    testWidgets('Put back names what it opens once on', (tester) async {
-      await _pump(tester, const LostDevicesPage(serverId: kServerId1),
-          overrides: deviceProofOverrides(reviews: fixtureReviews));
-      final opens = find.text(putBackOpens('Test Server'));
-      expect(opens, findsOneWidget); // the stopped-public item only
-      await tester.tap(find.descendant(
-          of: find.byKey(const ValueKey('put-back-$kChannelId1')),
-          matching: find.byType(HollowToggle)));
-      await tester.pump();
-      expect(opens, findsNWidgets(2));
-      expect(_button(tester, 'Apply selected').onPressed, isNotNull);
-    });
-
     testWidgets('Apply selected sends exactly the chosen items', (tester) async {
       await _pump(tester, const LostDevicesPage(serverId: kServerId1),
           overrides: deviceProofOverrides(reviews: fixtureReviews));
@@ -330,12 +312,12 @@ void main() {
       await tester.tap(find.text('Apply selected'));
       await tester.pump();
       expect(_api.answers, [
-        [kServerId1, kMira, fixtureOpenReview.device, null, ['k-ban'], <String>[]],
+        [kServerId1, kMira, fixtureOpenReview.device, null, ['k-ban']],
       ]);
       await tester.pump(const Duration(seconds: 4));
     });
 
-    testWidgets('Select all picks every item and never a Put back',
+    testWidgets('Select all picks every item',
         (tester) async {
       await _pump(tester, const LostDevicesPage(serverId: kServerId1),
           overrides: deviceProofOverrides(reviews: fixtureReviews));
@@ -344,7 +326,6 @@ void main() {
       for (final i in fixtureOpenReview.items) {
         expect(_toggleOn(tester, 'refold-item-${i.key}'), isTrue, reason: i.key);
       }
-      expect(_toggleOn(tester, 'put-back-$kChannelId1'), isFalse);
     });
 
     testWidgets('Keep all answers with nothing undone', (tester) async {
@@ -352,7 +333,7 @@ void main() {
           overrides: deviceProofOverrides(reviews: fixtureReviews));
       await tester.tap(find.text('Keep all'));
       await tester.pump();
-      expect(_api.answers.single.sublist(4), [<String>[], <String>[]]);
+      expect(_api.answers.single.sublist(4), [<String>[]]);
       await tester.pump(const Duration(seconds: 4));
     });
 

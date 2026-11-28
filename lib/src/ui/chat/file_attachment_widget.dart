@@ -10,8 +10,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
-import 'package:hollow/src/core/providers/server_provider.dart';
-import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/ui/components/hollow_toast.dart';
@@ -603,8 +601,7 @@ class FileAttachmentWidget extends ConsumerWidget {
 /// Starts a manual download, the placeholder twin of the hover-bar Download
 /// button (issue #41).
 ///
-/// A guest in a public channel goes through the receipt-gated
-/// RequestPublicFile; everything else is a FileRequest.
+/// A FileRequest to the file's holder: the DM peer, or a channel file's sender.
 Future<void> startManualAttachmentDownload(
   BuildContext context, WidgetRef ref, FileAttachment attachment) async {
   final transfer = ref.read(fileTransferProvider)[attachment.fileId];
@@ -619,34 +616,12 @@ Future<void> startManualAttachmentDownload(
         await storage_api.getFileMetadata(fileId: attachment.fileId);
     final contextType = info?.contextType ?? '';
     final contextId = info?.contextId ?? '';
-    final isChannel = contextType == 'channel' && contextId.contains(':');
-    final serverId = isChannel ? contextId.split(':').first : '';
-
-    // A FileRequest answers itself on the card; the guest branch has no such
-    // state, so it keeps its toast.
-    var announce = true;
-
-    if (isChannel &&
-        !ref.read(serverListProvider).containsKey(serverId)) {
-      // A guest viewing a public channel.
-      await crdt_api.requestPublicFile(
-        serverId: serverId,
-        fileId: attachment.fileId,
-        peerHint: info?.senderId,
-      );
-    } else {
-      final target = contextType == 'dm' ? contextId : info?.senderId;
-      if (target == null || target.isEmpty) {
-        throw Exception('no known holder for this file');
-      }
-      await network_api.requestFileFromPeer(
-          fileId: attachment.fileId, peerId: target, chunks: []);
-      announce = false;
+    final target = contextType == 'dm' ? contextId : info?.senderId;
+    if (target == null || target.isEmpty) {
+      throw Exception('no known holder for this file');
     }
-    if (announce && context.mounted) {
-      HollowToast.show(context, 'Requesting file...',
-          type: HollowToastType.info);
-    }
+    await network_api.requestFileFromPeer(
+        fileId: attachment.fileId, peerId: target, chunks: []);
   } catch (e) {
     if (context.mounted) {
       HollowToast.show(context, friendlyError(e, fallback: "Couldn't download the file. Try again."),

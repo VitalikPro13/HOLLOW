@@ -125,7 +125,7 @@
               "text": "Here's a quick map of the app so the rest of these guides make sense."
             },
 			{
-              "text": "Let's start with what you always see on the screen. The top bar is the Friends strip, which also holds this Help panel. It lists all your friends or the ones you add as favourites (see 2.2). The bottom Server strip lists your little profile preview and the Home button on the left, server icons you're part of in the center that you can group into a folder if needed, and the \"+\" button to create/join server with additional panels such as Public Channels Viewer, Share, Archive, Downloads, and Settings."
+              "text": "Let's start with what you always see on the screen. The top bar is the Friends strip, which also holds this Help panel. It lists all your friends or the ones you add as favourites (see 2.2). The bottom Server strip lists your little profile preview and the Home button on the left, server icons you're part of in the center that you can group into a folder if needed, and the \"+\" button to create/join server with additional panels such as Share, Archive, Downloads, and Settings."
             },
             {
               "text": "The Home tab consists of three columns: your full profile preview on the left, recent conversations in the center, and Network status on the right with additional information such as friends count, relay server stats, news, and the total online count of all connected peers."
@@ -289,7 +289,7 @@
         },
         {
           "id": "4.2",
-          "title": "Channels, categories and public channels",
+          "title": "Channels and categories",
           "sections": [
             {
               "text": "Channels are the rooms inside your server, and categories are the groups you sort them into. Select the Channels tab from Server Settings."
@@ -298,10 +298,7 @@
               "text": "Break allows you to add a simple divider between the categories and channels. Category is like a folder that can hold your channels (useful for organizing). Channel itself (either text or voice) is the heart of your server. You can create multiple channels, sort them however you like and easily change their name or delete them."
             },
             {
-              "text": "Public Channels is a feature that allows you to make a specific channel public. Toggle the globe icon of a channel. It automatically becomes public, and anyone can read it from just the server ID or a join link, without even creating an identity. Public channels skip the group encryption since they're meant to be public, but messages in them are still signed, so authorship is still provable."
-            },
-            {
-              "text": "If you want to change who can view or write in the channel (permissions for such), check the dropdown list when you click on either buttons on the left side from the globe public channel icon. Choose who you want to have access to viewing or writing in specific channel, and you're done."
+              "text": "If you want to change who can view or write in the channel (permissions for such), click the channel to open its settings and use the Who can see it and Who can post dropdown lists. Choose who you want to have access to viewing or writing in specific channel, and you're done."
             }
           ]
         },

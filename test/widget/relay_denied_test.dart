@@ -47,7 +47,6 @@ class _PendingApi implements RustLibApi {
           channelType: 'voice',
           visibility: 'everyone',
           posting: 'everyone',
-          isPublic: false,
           slowMode: 0,
           mediaOnly: false,
           visibilityLabels: [],

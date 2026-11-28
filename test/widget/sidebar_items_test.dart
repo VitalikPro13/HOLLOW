@@ -1,5 +1,5 @@
-/// Issue #141: the optional places beside the servers (Public channels,
-/// Archive, Conferences, the Shop) can each be hidden from the Classic
+/// Issue #141: the optional places beside the servers (Archive,
+/// Conferences, the Shop) can each be hidden from the Classic
 /// rail and the dock, Home never; every hidden place still opens from the Home
 /// menu; the Shop sits at the bottom of the rail beside the guides.
 library;
@@ -199,7 +199,6 @@ Future<void> _tapText(WidgetTester tester, String text) async {
 }
 
 const _placeLabels = {
-  SidebarItem.publicChannels: 'Public channels',
   SidebarItem.archive: 'Archive',
   SidebarItem.conferences: 'Conferences',
   SidebarItem.shop: 'Hollow Shop',
@@ -253,7 +252,6 @@ void main() {
 
     test('the saved names never change', () {
       expect([for (final i in SidebarItem.values) i.key], [
-        'public_channels',
         'archive',
         'conferences',
         'shop',
@@ -402,7 +400,6 @@ void main() {
       expect(_label('Archive'), findsNothing);
       expect(_label('Conferences'), findsNothing);
       expect(_label('Hollow Shop'), findsNothing);
-      expect(_label('Public channels'), findsWidgets);
     });
 
     testWidgets('Home has no hide', (tester) async {
@@ -582,7 +579,6 @@ void main() {
       final xs = [
         for (final label in [
           'Conferences',
-          'Public channels',
           'Archive',
           'Hollow Shop',
         ])
@@ -660,7 +656,7 @@ void main() {
       await tester.tap(_label('Places').first, warnIfMissed: false);
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('Archive'), findsNothing);
-      expect(find.text('Public channels'), findsOneWidget);
+      expect(find.text('Conferences'), findsOneWidget);
     });
 
     testWidgets('everything hidden: no Places button', (tester) async {

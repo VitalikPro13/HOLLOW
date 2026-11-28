@@ -561,8 +561,7 @@ widgets, not copy, wherever one exists:
   `type:_MemberRow` keyed `member:<master>`; device rows `type:_DeviceRow`.
 - link: 10-char code regex `([A-Z2-9](?: [A-Z2-9]){5} - [A-Z2-9](?: [A-Z2-9]){3})`, prompt
   `Add this device?` / `Add device`; destroy-everywhere also types the fixture phrase.
-- GIFs: `semantics:Emoji, GIFs and stickers` then `semantics:GIFs`; `reveal` a `type:_GifCell` index before its tap (the masonry fills column by column and the trending feed changes daily, so a tall first GIF puts index 1 under the panel's fold); a channel's Public
-  switch: Server settings > Channels > `semantics:<name>. Open its settings` > `semantics:Public`.
+- GIFs: `semantics:Emoji, GIFs and stickers` then `semantics:GIFs`; `reveal` a `type:_GifCell` index before its tap (the masonry fills column by column and the trending feed changes daily, so a tall first GIF puts index 1 under the panel's fold).
 - An edited message is ONE text `body (edited)`: wait with `contains:`, and a reply's quote
   repeats the original, so `contains:` on it hits the quote first.
 
@@ -610,8 +609,8 @@ needs "no contacts yet" cannot share fixtures with friend_dm. `Stop-Fleet` waits
 for killed instances to exit (a still-locked `messages.db` broke the next reset once).
 
 **The regression scenarios (session 24, `fleet/regress_*.json`).** `regress_channels` (a,b,c:
-rename and delete reaching members, edit/react/reply/delete in a channel, pin, @mention marker,
-public channel), `regress_social` (fresh: profile audience while a request is pending, nickname
+rename and delete reaching members, edit/react/reply/delete in a channel, pin, @mention marker),
+`regress_social` (fresh: profile audience while a request is pending, nickname
 claim + lookup, block/unblock), `regress_media` (fresh, `-StepTimeoutSeconds 300`: video,
 auto-download gate at Off, a 40 MB file (share-backed until Nov 2026; since Hollow Share was removed it is refused with the "too big to send" notice, so the scenario needs updating), a `Voice message.ogg` attachment that
 goes out as a voice note), `regress_voice3` (three in a voice channel, one leaves, screen-share

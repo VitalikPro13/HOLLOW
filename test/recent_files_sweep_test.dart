@@ -165,7 +165,7 @@ void main() {
       _file('held', completedAt: 1),
       _file('expired', expiredAt: 1),
       _file('in-flight'),
-      _file('guest', context: 'guest'),
+      _file('unknown', context: 'unknown'),
       _file('wanted'),
     ], busy: {'in-flight'});
     expect(picked, ['wanted']);

@@ -672,10 +672,6 @@ pub(crate) enum NetworkEvent {
     // -- Room budget events --
     RoomBudgetUpdate { joined: u32, limit: u32 },
     RoomCapHit { room: String },
-    // -- Guest sync events (Public Channels Phase 3) --
-    PublicChannelListReceived { server_id: String, server_name: String, channels: Vec<PublicChannelEntryFfi>, server_avatar: Option<Vec<u8>>, server_banner_thumb: Option<Vec<u8>> },
-    PublicChannelSyncReceived { server_id: String, channel_id: String, messages: Vec<GuestSyncMessageFfi>, has_more: bool, sender_profiles: Vec<SyncSenderProfileFfi> },
-    PublicChannelConfigChanged { server_id: String, channel_id: String, is_public: bool, channel_name: String, category: Option<String> },
     // -- Stream overlay (#97) --
     /// A look for `master` arrived (theirs, or ours from a sibling): reload it.
     OverlayLookReceived { master: String },
@@ -689,73 +685,6 @@ pub(crate) enum NetworkEvent {
     OverlayPortChanged { port: u16 },
     /// How many overlay pages hold an event stream open right now.
     OverlayStreamsChanged { open: u32 },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct PublicChannelEntry {
-    pub channel_id: String,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
-}
-
-#[derive(Clone)]
-pub(crate) struct PublicChannelEntryFfi {
-    pub channel_id: String,
-    pub name: String,
-    pub category: Option<String>,
-}
-
-#[derive(Clone)]
-pub(crate) struct GuestSyncMessageFfi {
-    pub sender_id: String,
-    pub text: String,
-    pub timestamp: i64,
-    pub message_id: Option<String>,
-    pub signature: Option<String>,
-    pub public_key: Option<String>,
-    pub edited_at: Option<i64>,
-    pub reply_to: Option<String>,
-    pub hidden_at: Option<i64>,
-    pub reactions: Vec<GuestReactionFfi>,
-    /// Attachment metadata: name, size and type only, never bytes.
-    pub file_meta: Option<GuestFileMetaFfi>,
-    /// The message's link preview. Guests hold no rows, so the card comes straight
-    /// off the wire; `guest_item_accepted` folds it into the signature check, which
-    /// is what stops a relay pasting its own card onto a plaintext public batch.
-    pub link_preview: Option<LinkPreviewRef>,
-}
-
-/// FFI-visible file metadata for a guest message. Metadata ONLY — a guest
-/// obtains bytes separately via the gated public-file request path.
-#[derive(Clone)]
-pub(crate) struct GuestFileMetaFfi {
-    pub file_id: String,
-    pub file_name: String,
-    pub file_ext: String,
-    pub mime_type: String,
-    pub size_bytes: u64,
-    pub is_image: bool,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    /// LOCAL branch only (previewing our own server): the completed file's path on
-    /// OUR disk, so the card renders with no peer fetch. Never populated from the
-    /// wire, where a responder's path is meaningless.
-    pub disk_path: Option<String>,
-}
-
-#[derive(Clone)]
-pub(crate) struct GuestReactionFfi {
-    pub emoji: String,
-    pub peer_id: String,
-    pub added_at: i64,
-}
-
-#[derive(Clone)]
-pub(crate) struct SyncSenderProfileFfi {
-    pub peer_id: String,
-    pub name: Option<String>,
-    pub avatar: Option<Vec<u8>>,
 }
 
 pub(crate) struct SendFilePayload {
@@ -1190,7 +1119,6 @@ pub(crate) enum NodeCommand {
     UnbanMember { server_id: String, peer_id: String },
     SetChannelVisibility { server_id: String, channel_id: String, visibility: String },
     SetChannelPosting { server_id: String, channel_id: String, posting: String },
-    SetChannelPublic { server_id: String, channel_id: String, is_public: bool },
     /// Request/reply: a LIVE clone of one server's in-memory CRDT state. Preferred
     /// over the persisted snapshot because the CrdtStore flush is fire-and-forget,
     /// so a DB read racing a fresh toggle returns the PREVIOUS value and reverts
@@ -1215,15 +1143,6 @@ pub(crate) enum NodeCommand {
     /// `expires_at` epoch ms; `u64::MAX` = until revoked.
     GrantChannelAccess { server_id: String, channel_id: String, peer_id: String, expires_at: u64 },
     RevokeChannelAccess { server_id: String, channel_id: String, peer_id: String },
-    // -- Guest sync commands (Public Channels Phase 3) --
-    RequestPublicChannels { server_id: String },
-    RequestPublicChannelSync { server_id: String, channel_id: String, before_timestamp: Option<i64> },
-    /// Guest download of a PUBLIC-channel file: one FileRequest to a single room
-    /// peer (`peer_hint` preferred when live), arming the receipt cap. ONE target
-    /// only, because each holder re-encrypts with its own AES key and a fan-out
-    /// would poison the single header key.
-    RequestPublicFile { server_id: String, file_id: String, peer_hint: Option<String> },
-    LeaveGuestRoom { server_id: String },
     CreateLabel { server_id: String, name: String, color: String, access: bool },
     DeleteLabel { server_id: String, label_id: String },
     UpdateLabel { server_id: String, label_id: String, name: String, color: String, access: bool },
@@ -1617,15 +1536,14 @@ pub(crate) enum NodeCommand {
     InviteLink { server_id: String, reply: tokio::sync::oneshot::Sender<Option<crate::api::crdt::InviteLinkFfi>> },
     /// The owner's re-fold review lists of one server (section 8.3).
     RefoldReviews { server_id: String, reply: tokio::sync::oneshot::Sender<Result<crate::api::device_proof::RefoldReviews, String>> },
-    /// The owner answered one re-fold review: per chosen item and put-back channel,
-    /// whether it still stood when the answer was taken.
+    /// The owner answered one re-fold review: per chosen item, whether it still stood
+    /// when the answer was taken.
     AnswerRefold {
         server_id: String,
         member: String,
         device: String,
         below: Option<crate::crdt::hlc::HlcTimestamp>,
         chosen: Vec<String>,
-        put_back: Vec<String>,
         reply: tokio::sync::oneshot::Sender<Result<crate::crdt::refold_write::Outcomes, String>>,
     },
 }
@@ -1656,7 +1574,6 @@ impl NodeCommand {
             Self::UnbanMember { .. } => "UnbanMember",
             Self::SetChannelVisibility { .. } => "SetChannelVisibility",
             Self::SetChannelPosting { .. } => "SetChannelPosting",
-            Self::SetChannelPublic { .. } => "SetChannelPublic",
             Self::GetServerStateSnapshot { .. } => "GetServerStateSnapshot",
             Self::GetOwnServerListings { .. } => "GetOwnServerListings",
             Self::MuteMember { .. } => "MuteMember",
@@ -1668,10 +1585,6 @@ impl NodeCommand {
             Self::SetChannelPostingLabels { .. } => "SetChannelPostingLabels",
             Self::GrantChannelAccess { .. } => "GrantChannelAccess",
             Self::RevokeChannelAccess { .. } => "RevokeChannelAccess",
-            Self::RequestPublicChannels { .. } => "RequestPublicChannels",
-            Self::RequestPublicChannelSync { .. } => "RequestPublicChannelSync",
-            Self::RequestPublicFile { .. } => "RequestPublicFile",
-            Self::LeaveGuestRoom { .. } => "LeaveGuestRoom",
             Self::CreateLabel { .. } => "CreateLabel",
             Self::DeleteLabel { .. } => "DeleteLabel",
             Self::UpdateLabel { .. } => "UpdateLabel",
@@ -2579,8 +2492,7 @@ pub(crate) enum HavenMessage {
         /// Owner MASTER public key (base64 protobuf) paired with `profile_sig`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile_pk: Option<String>,
-        /// The sender's own signed card, which a member may show a guest beside the
-        /// sender's public posts (D6).
+        /// The sender's own signed card (D6).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         card: Option<Box<SignedCard>>,
         /// The stream overlay field. Absent (an older client) = `show`; a field that
@@ -2806,184 +2718,27 @@ pub(crate) enum HavenMessage {
         reply_to_sender: Option<String>,
     },
 
-    // -- Public channels --
+    // -- Public channels: removed --
 
-    /// Plaintext channel message for public channels. Ed25519-signed but NOT
-    /// MLS-encrypted. Broadcast via SendToRoom so guests (non-members) receive it.
-    #[serde(rename = "pub_ch_msg")]
-    PublicChannelMessage {
-        server_id: String,
-        channel_id: String,
-        text: String,
-        ts: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pk: Option<String>,
-        mid: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reply_to: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        link_preview: Option<LinkPreviewRef>,
-        /// Microsecond send stamp (Lamport). The v2 message signature binds it, so the
-        /// receive path must persist the SENDER's value, never a local `ts*1000`
-        /// default. `None` from a pre-0.8.3 sender, whose v1 signature omits it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        order_us: Option<i64>,
-        /// Album grouping id, bound by the v3 message signature.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        album: Option<BoxedAlbumId>,
-        /// Attachment metadata for GUESTS, who cannot decrypt the MLS FileHeader
-        /// (never bytes). The v2 signature binds `file_id`, not this blob, so receivers
-        /// require `file_meta.fid == file_id`; members ignore it entirely and take
-        /// their metadata from the MLS header.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_meta: Option<SyncFileMetaItem>,
-        /// The sending device's proof of the post (`post_proof`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev: Option<Box<crate::crdt::operations::DevProof>>,
-    },
-
-    #[serde(rename = "pub_ch_edit")]
-    PublicChannelEdit {
-        server_id: String,
-        channel_id: String,
-        mid: String,
-        text: String,
-        ts: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pk: Option<String>,
-        /// The editing device's proof (`post_proof`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev: Option<Box<crate::crdt::operations::DevProof>>,
-    },
-
-    /// Attach (or clear) a link preview on an existing PUBLIC channel message.
-    /// Plaintext twin of `MessageEnvelope::LinkPreviewSet` — see that variant
-    /// for why this is not an edit. Issue #45.
-    #[serde(rename = "pub_lp_set")]
-    PublicLinkPreviewSet {
-        server_id: String,
-        channel_id: String,
-        mid: String,
-        /// `None` clears the card (an edit removed the URL).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lp: Option<Box<LinkPreviewRef>>,
-        /// The ORIGINAL message timestamp, not "now".
-        ts: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pk: Option<String>,
-        /// The device proof of the change (`post_proof::Change`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev: Option<Box<CardProof>>,
-    },
-
-    #[serde(rename = "pub_ch_del")]
-    PublicChannelDelete {
-        server_id: String,
-        channel_id: String,
-        mid: String,
-        ts: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pk: Option<String>,
-        /// The device proof of the change (`post_proof::Change`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev: Option<Box<crate::crdt::operations::DevProof>>,
-    },
-
-    #[serde(rename = "pub_ch_react")]
-    PublicChannelAddReaction {
-        server_id: String,
-        channel_id: String,
-        mid: String,
-        emoji: String,
-        ts: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pk: Option<String>,
-        /// The device proof of the change (`post_proof::Change`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev: Option<Box<crate::crdt::operations::DevProof>>,
-    },
-
-    #[serde(rename = "pub_ch_unreact")]
-    PublicChannelRemoveReaction {
-        server_id: String,
-        channel_id: String,
-        mid: String,
-        emoji: String,
-        ts: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pk: Option<String>,
-        /// The device proof of the change (`post_proof::Change`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev: Option<Box<crate::crdt::operations::DevProof>>,
-    },
-
-    // -- Guest sync (Public Channels Phase 3) --
-
-    #[serde(rename = "pub_ch_list_req")]
-    PublicChannelListRequest {
-        server_id: String,
-    },
-
-    #[serde(rename = "pub_ch_list_resp")]
-    PublicChannelListResponse {
-        server_id: String,
-        #[serde(default)]
-        server_name: String,
-        #[serde(default)]
-        channels: Vec<PublicChannelEntry>,
-        #[serde(default)]
-        server_avatar_b64: String,
-        /// 400x133 still THUMBNAIL of the server banner — never the full
-        /// blob (this is a pre-join wire path to strangers).
-        #[serde(default)]
-        server_banner_thumb_b64: String,
-    },
-
-    #[serde(rename = "pub_ch_sync_req")]
-    PublicChannelSyncRequest {
-        server_id: String,
-        channel_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        before_timestamp: Option<i64>,
-    },
-
-    #[serde(rename = "pub_ch_sync_resp")]
-    PublicChannelSyncResponse {
-        server_id: String,
-        channel_id: String,
-        #[serde(default)]
-        messages: Vec<SyncMessageItem>,
-        #[serde(default)]
-        has_more: bool,
-        /// Each sender's own signed card, keyed by master: the only names a guest shows.
-        #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
-        sender_cards: std::collections::HashMap<String, SenderCard>,
-    },
-
-    #[serde(rename = "pub_ch_config")]
-    PublicChannelConfigChanged {
-        server_id: String,
-        channel_id: String,
-        is_public: bool,
-        #[serde(default)]
-        channel_name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        category: Option<String>,
-    },
+    /// Every frame of the removed public channels (0.14.x and older): posts, edits,
+    /// link cards, deletions, reactions, the guest list and page, the channel config
+    /// notice and the guest file header. It parses so that one arriving from an old
+    /// client is refused by name; nothing in it is read, and it is never sent.
+    #[serde(
+        rename = "pub_ch_msg",
+        alias = "pub_ch_edit",
+        alias = "pub_lp_set",
+        alias = "pub_ch_del",
+        alias = "pub_ch_react",
+        alias = "pub_ch_unreact",
+        alias = "pub_ch_list_req",
+        alias = "pub_ch_list_resp",
+        alias = "pub_ch_sync_req",
+        alias = "pub_ch_sync_resp",
+        alias = "pub_ch_config",
+        alias = "pub_file_hdr"
+    )]
+    RetiredPublic {},
 
     // -- Typing indicators --
 
@@ -3047,37 +2802,6 @@ pub(crate) enum HavenMessage {
         /// unknown variants, so this whole message is invisible to them.
         #[serde(default)]
         reason: String,
-    },
-
-    /// FileHeader answering a FileRequest from a NON-member for a file in a PUBLIC
-    /// channel, over the Olm lane like the request. Members get
-    /// `MessageEnvelope::FileHeader` instead, whose ingest requires membership.
-    /// Receivers accept it ONLY for a file they explicitly requested, against the
-    /// `pending_public_file_requests` receipt cap.
-    #[serde(rename = "pub_file_hdr")]
-    PublicFileHeader {
-        file_id: String,
-        name: String,
-        ext: String,
-        mime: String,
-        size: u64,
-        img: bool,
-        #[serde(default)]
-        w: Option<u32>,
-        #[serde(default)]
-        h: Option<u32>,
-        #[serde(default)]
-        mid: Option<String>,
-        sid: String,
-        cid: String,
-        ts: i64,
-        aes_key: String,
-        aes_nonce: String,
-        /// The commitment a committed file id hashes from (`node::file_commit`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        author: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sha256: Option<String>,
     },
 
     // -- WebRTC signaling --
@@ -4562,13 +4286,6 @@ impl HavenMessage {
             | Self::FriendReject { .. }
             | Self::FriendRemove { .. }
             | Self::IdentityDestroyed { .. }
-            | Self::PublicChannelMessage { .. }
-            | Self::PublicChannelEdit { .. }
-            | Self::PublicLinkPreviewSet { .. }
-            | Self::PublicChannelDelete { .. }
-            | Self::PublicChannelAddReaction { .. }
-            | Self::PublicChannelRemoveReaction { .. }
-            | Self::PublicChannelSyncResponse { .. }
             | Self::ProfileCard { .. }
             | Self::RosterNotice { .. }
             | Self::RosterSync { .. }
@@ -4615,16 +4332,12 @@ impl HavenMessage {
             | Self::LinkDeclined
             | Self::LinkSnapshotAck { .. }
             | Self::ChannelNotificationHint { .. }
-            | Self::PublicChannelListRequest { .. }
-            | Self::PublicChannelListResponse { .. }
-            | Self::PublicChannelSyncRequest { .. }
-            | Self::PublicChannelConfigChanged { .. }
+            | Self::RetiredPublic {}
             | Self::TypingIndicator { .. }
             | Self::StatusUpdate { .. }
             | Self::AutoDownloadPref { .. }
             | Self::FileRequest { .. }
             | Self::FileUnavailable { .. }
-            | Self::PublicFileHeader { .. }
             | Self::RtcOffer { .. }
             | Self::RtcAnswer { .. }
             | Self::RtcIceCandidate { .. }
@@ -4685,6 +4398,7 @@ impl HavenMessage {
     /// must pick one.
     pub(crate) fn lane(&self) -> Lane {
         match self {
+            Self::RetiredPublic {} => Lane::Retired,
             Self::FriendListSync { .. }
             | Self::TypingIndicator { .. }
             | Self::StatusUpdate { .. }
@@ -4712,7 +4426,6 @@ impl HavenMessage {
             | Self::AutoDownloadPref { .. }
             | Self::FileRequest { .. }
             | Self::FileUnavailable { .. }
-            | Self::PublicFileHeader { .. }
             | Self::EmoteRequest { .. }
             | Self::EmoteAssets { .. }
             | Self::OverlayLookAsk { .. }
@@ -4778,13 +4491,6 @@ impl HavenMessage {
             | Self::FriendAccept { .. }
             | Self::FriendReject { .. }
             | Self::FriendRemove { .. }
-            | Self::PublicChannelMessage { .. }
-            | Self::PublicChannelEdit { .. }
-            | Self::PublicLinkPreviewSet { .. }
-            | Self::PublicChannelDelete { .. }
-            | Self::PublicChannelAddReaction { .. }
-            | Self::PublicChannelRemoveReaction { .. }
-            | Self::PublicChannelSyncResponse { .. }
             | Self::KeyRequest { .. }
             | Self::KeyBundle { .. }
             | Self::MlsKeyPackageRequest { .. }
@@ -4798,10 +4504,6 @@ impl HavenMessage {
             | Self::LinkSealed { .. }
             | Self::LinkDeclined
             | Self::LinkSnapshotAck { .. }
-            | Self::PublicChannelListRequest { .. }
-            | Self::PublicChannelListResponse { .. }
-            | Self::PublicChannelSyncRequest { .. }
-            | Self::PublicChannelConfigChanged { .. }
             | Self::RtcOffer { .. }
             | Self::RtcAnswer { .. }
             | Self::RtcIceCandidate { .. }
@@ -4849,17 +4551,6 @@ impl HavenMessage {
             | Self::MlsUpdateTurnDeclined { server_id, .. }
             | Self::MlsCommitCatchup { server_id, .. }
             | Self::ChannelNotificationHint { server_id, .. }
-            | Self::PublicChannelMessage { server_id, .. }
-            | Self::PublicChannelEdit { server_id, .. }
-            | Self::PublicLinkPreviewSet { server_id, .. }
-            | Self::PublicChannelDelete { server_id, .. }
-            | Self::PublicChannelAddReaction { server_id, .. }
-            | Self::PublicChannelRemoveReaction { server_id, .. }
-            | Self::PublicChannelListRequest { server_id, .. }
-            | Self::PublicChannelListResponse { server_id, .. }
-            | Self::PublicChannelSyncRequest { server_id, .. }
-            | Self::PublicChannelSyncResponse { server_id, .. }
-            | Self::PublicChannelConfigChanged { server_id, .. }
             | Self::TypingIndicator { server_id, .. }
             | Self::PeerExchange { server_id, .. }
             | Self::VoiceChannelJoin { server_id, .. }
@@ -4869,7 +4560,6 @@ impl HavenMessage {
             | Self::VoiceChannelCameraState { server_id, .. }
             | Self::VoiceChannelRecordingState { server_id, .. }
             | Self::RecoveryHello { server_id, .. } => server(server_id),
-            Self::PublicFileHeader { sid, .. } => server(sid),
             Self::ConferenceJoinRequest { conf_id, .. }
             | Self::ConferenceJoinDenied { conf_id, .. }
             | Self::ConferenceLobbyInfo { conf_id, .. }
@@ -4877,6 +4567,7 @@ impl HavenMessage {
             | Self::ConferenceEnded { conf_id, .. }
             | Self::ConferenceKicked { conf_id, .. } => meeting(conf_id),
             Self::KeyRequest { .. }
+            | Self::RetiredPublic {}
             | Self::KeyBundle { .. }
             | Self::Encrypted { .. }
             | Self::JoinSealed { .. }
@@ -4964,6 +4655,8 @@ pub(crate) enum Lane {
     Recovery,
     /// Only inside [`HavenMessage::MeetingSealed`], under the meeting link's key.
     Meeting,
+    /// Nowhere: a removed feature's frame, which every lane check refuses.
+    Retired,
 }
 
 impl MessageEnvelope {
@@ -5219,15 +4912,6 @@ pub(crate) struct PendingShardStream {
     pub recovery: bool,
 }
 
-/// A public post's author as a guest is shown it: the author's own signed card, and the
-/// avatar whose hash it signs when the answer had room for it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct SenderCard {
-    pub card: SignedCard,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub avatar_b64: String,
-}
-
 /// A single message in a sync batch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SyncMessageItem {
@@ -5260,8 +4944,7 @@ pub(crate) struct SyncMessageItem {
     /// Author's own deletion signature for `hidden_at`: the "ch-delete" proof
     /// stored in `message_deletions` at deletion time. Receivers REJECT-ABSENT,
     /// because a bare `hidden_at` in a sync batch is a censorship primitive: any
-    /// responder, or a relay tampering with a plaintext public-channel batch,
-    /// could hide arbitrary messages on the victim.
+    /// responder could hide arbitrary messages on the victim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_sig: Option<String>,
     /// Author public key (base64 protobuf) paired with `hidden_sig`.
@@ -5481,8 +5164,7 @@ pub struct LinkPreviewRef {
     /// Social-post extras (issue #45), absent for a plain OpenGraph card.
     ///
     /// BOXED ON PURPOSE. A `LinkPreviewRef` sits BY VALUE inside
-    /// `ChannelMessagePayload`, `DirectMessagePayload` and
-    /// `HavenMessage::PublicChannelMessage`, all of which live in the swarm event
+    /// `ChannelMessagePayload` and `DirectMessagePayload`, both of which live in the swarm event
     /// loop's async state machines; five inline fields grew every one of those
     /// frames by ~80 bytes and overflowed the 2 MB tokio worker stack in debug
     /// builds. Behind one pointer the same data costs 8 bytes, so anything added

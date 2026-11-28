@@ -4,7 +4,7 @@ Covers the remaining `api/` FFI modules that bridge Dart to Rust for file sharin
 
 ## Share API (REMOVED Nov 2026)
 
-`api/share.rs` went with Hollow Share (tmp7 item 13). Its two non-Share helpers moved to `api/storage.rs`: `safe_save_name` (sync; the Save dialog's default name through `node::file_name::safe_file_name`) and `evict_vault_cache(exempt_paths)` (frees vault cache past its 1 GB cap). Wiki `security_write_gates` §81.
+`api/share.rs` went with Hollow Share (tmp7 item 13). Its two non-Share helpers moved to `api/storage.rs`: `safe_save_name` (sync; the Save dialog's default name through `node::file_name::safe_file_name`) and `evict_vault_cache(exempt_paths)` (frees vault cache past its 1 GB cap). Wiki `security_write_gates` §84.
 
 ## Identity API (`api/identity.rs`)
 

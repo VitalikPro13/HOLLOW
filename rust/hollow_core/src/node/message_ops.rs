@@ -192,80 +192,6 @@ pub(crate) fn apply_verified_dm_deletion(
     !already_hidden
 }
 
-/// Guest-preview half: verify a public-channel sync item's CONTENT signature from
-/// the item's own fields. `false` = drop the item entirely.
-///
-/// Public-channel sync is PLAINTEXT, so a responder or the relay can rewrite a
-/// batch wholesale. Members already refuse an unverified item at the four
-/// backfill sites; without this the guest browser, the one surface strangers see,
-/// renders whatever arrived. Same rule as the member path: signer = `resolve(m.s)`,
-/// context "{sid}:{cid}", and edited rows verified against their edit signature.
-pub(crate) fn guest_item_accepted(
-    m: &super::types::SyncMessageItem,
-    sid: &str,
-    cid: &str,
-    pk_cache: &mut PkCache,
-) -> bool {
-    // Digest from the shipped card, so the card is covered by the same check that
-    // covers the text. Without binding the card, a relay could paste a phishing
-    // one onto any message a stranger reads.
-    let lp_digest = super::crypto_handler::backfill_lp_digest(
-        m.lp.as_deref(), m.lp_digest.as_deref(),
-    );
-    let extras = SignedExtras {
-        mid: m.mid.as_deref(),
-        reply_to: m.reply_to.as_deref(),
-        file_id: m.file_id.as_deref(),
-        order_us: m.order_us,
-        lp_digest: lp_digest.as_deref(),
-        album: m.album.as_deref(),
-    };
-    let verdict = super::crypto_handler::check_backfill_signature(
-        &super::resolver::resolve(&m.s), "ch", &format!("{sid}:{cid}"),
-        m.ts, m.edited_at, &extras, &m.t,
-        m.sig.as_deref(), m.pk.as_deref(), pk_cache,
-    );
-    if !verdict.is_acceptable() {
-        hollow_log!(
-            "[HOLLOW-SECURITY] DROPPED guest public-channel message in {sid}/{cid} claiming sender {} — {} (mid={:?}, ts={})",
-            m.s, verdict.reject_reason(), m.mid, m.ts
-        );
-        return false;
-    }
-    true
-}
-
-/// Guest-preview half: verify a public-channel sync item's hidden flag from the
-/// item's own fields (guests hold no rows to check against). Returns the
-/// `hidden_at` to honor, or `None` to strip the flag. The pubkey-to-signer binding
-/// stops a non-author forging a proof; a replayed REAL deletion is propagation.
-pub(crate) fn verified_guest_hidden_at(
-    m: &super::types::SyncMessageItem,
-    sid: &str,
-    cid: &str,
-    pk_cache: &mut PkCache,
-) -> Option<i64> {
-    let hidden_ts = m.hidden_at?;
-    let (sig, pk) = (m.hidden_sig.as_deref()?, m.hidden_pk.as_deref()?);
-    let signer = super::resolver::resolve(&m.s);
-    let lp_digest = super::crypto_handler::backfill_lp_digest(
-        m.lp.as_deref(), m.lp_digest.as_deref(),
-    );
-    let extras = SignedExtras {
-        mid: m.mid.as_deref(),
-        reply_to: m.reply_to.as_deref(),
-        file_id: m.file_id.as_deref(),
-        order_us: m.order_us,
-        lp_digest: lp_digest.as_deref(),
-        album: m.album.as_deref(),
-    };
-    verify_message_signature_v2(
-        &signer, Some(sig), Some(pk), "ch-delete", &format!("{sid}:{cid}"),
-        hidden_ts, &extras, &m.t, pk_cache,
-    )
-    .then_some(hidden_ts)
-}
-
 // ── 1. SendMessage (DM) ──────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
@@ -863,8 +789,7 @@ pub(crate) async fn handle_send_channel_message(
     let order_us = crate::chat_clock::next_send_stamp_us();
     let timestamp = order_us / 1000;
 
-    // The v2 signature binds the structured fields as they ride BOTH wire forms:
-    // the MLS envelope and the public-channel plaintext both carry
+    // The v2 signature binds the structured fields the envelope carries:
     // mid/reply_to/link_preview/order_us.
     let lp_digest = link_preview.as_ref().map(link_preview_digest);
     let extras = SignedExtras {
@@ -888,29 +813,10 @@ pub(crate) async fn handle_send_channel_message(
     let (has_everyone, mentioned_names) = channel_mention_meta(&text);
 
     // Wire bytes as broadcast to the room, re-delivered to OFFLINE members via
-    // targeted 0x09 frames. The MLS ciphertext or signed plaintext is decryptable
-    // by any member, so one encryption serves both paths. None on the legacy Olm
+    // targeted 0x09 frames. The MLS ciphertext is decryptable by any member, so one
+    // encryption serves both paths. None on the legacy Olm
     // fan-out, where pairwise sessions cannot pre-encrypt without burning ratchets.
-    let offline_wire_bytes: Option<OfflineCopy> = if server.is_channel_public(&channel_id) {
-        // Public channels: plaintext broadcast (no MLS/Olm). Guests receive it too.
-        let msg = HavenMessage::PublicChannelMessage {
-            server_id: server_id.clone(),
-            channel_id: channel_id.clone(),
-            text: text.clone(),
-            ts: timestamp,
-            sig: sig.clone(),
-            pk: pk.clone(),
-            mid: message_id.clone(),
-            reply_to: reply_to_mid.clone(),
-            file_id: None,
-            link_preview: link_preview.clone(),
-            order_us: Some(order_us),
-            album: None,
-            file_meta: None,
-            dev: dev.clone(),
-        };
-        send_public_channel_msg(ws_cmd_tx, server, &channel_id, &msg).map(|data| (data, None))
-    } else {
+    let offline_wire_bytes: Option<OfflineCopy> = {
         let envelope = MessageEnvelope::ChannelMessage {
             inner: Box::new(ChannelMessagePayload {
                 sid: server_id.clone(),
@@ -1133,40 +1039,11 @@ fn channel_mention_meta(text: &str) -> (bool, Vec<String>) {
     (has_everyone, mentioned_names)
 }
 
-/// Serialize and broadcast one public-channel `HavenMessage` to the server room
-/// (plaintext, still Ed25519-signed; guests receive it too). Returns the wire
-/// bytes for the offline 0x09 push fan-out.
-///
-/// Sent TWICE on purpose, and the second copy is what reaches a member who was
-/// away: the room broadcast is for guests, who never subscribe to a channel topic,
-/// but the relay only tees a 0x07 TOPIC frame into a channel's catch-up ring. Both
-/// copies are the same signed bytes, and every ingest pre-checks
-/// `channel_message_exists(mid)`, so a member receiving both stores one row and
-/// the second arrival is emitted with `duplicate`.
-pub(crate) fn send_public_channel_msg(
-    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
-    server: &ServerState,
-    channel_id: &str,
-    msg: &HavenMessage,
-) -> Option<Vec<u8>> {
-    let data = serde_json::to_vec(msg).ok()?;
-    let _ = ws_cmd_tx.send(super::ws_client::WsCommand::SendPublic {
-        room_code: server.server_id.clone(),
-        data: data.clone(),
-    });
-    let _ = ws_cmd_tx.send(super::ws_client::WsCommand::SendToRoomTopic {
-        room_code: server.server_id.clone(),
-        topic: super::ring_auth::topic(server, channel_id),
-        data: data.clone(),
-    });
-    Some(data)
-}
-
 /// A channel post's wire bytes for the offline 0x09 copies, with the MLS save they
-/// wait on (none for a public channel's plaintext).
+/// wait on.
 type OfflineCopy = (Vec<u8>, Option<crate::crypto::MlsSaved>);
 
-/// Broadcast one non-public channel envelope to the server. MLS path: encrypt once
+/// Broadcast one channel envelope to the server. MLS path: encrypt once
 /// into a single WS topic broadcast; restricted channels encrypt under their own
 /// per-channel subgroup. Olm per-device fan-out is the fallback on MLS failure and
 /// the pre-bootstrap path. Returns the MLS wire bytes for the offline 0x09 fan-out
@@ -1476,31 +1353,21 @@ pub(crate) async fn handle_edit_channel_message(
         }
     }
 
-    if server.is_channel_public(&channel_id) {
-        let msg = HavenMessage::PublicChannelEdit {
-            server_id: server_id.clone(), channel_id: channel_id.clone(),
-            mid: message_id.clone(), text: new_text.clone(),
-            ts: edit_timestamp, sig: sig.clone(), pk: pk.clone(),
-            dev: edev.clone(),
-        };
-        send_public_channel_msg(ws_cmd_tx, server, &channel_id, &msg);
-    } else {
-        let envelope = MessageEnvelope::EditMessage {
-            mid: message_id.clone(),
-            text: new_text.clone(),
-            ts: edit_timestamp,
-            sig: sig.clone(),
-            pk: pk.clone(),
-            sid: Some(server_id.clone()),
-            cid: Some(channel_id.clone()),
-            dev: edev.clone(),
-        };
-        broadcast_channel_envelope(
-            olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
-            server, local_peer_str, &server_id, &channel_id, &envelope,
-            "Edit encrypt failed, falling back to Olm", /*bootstrap_subgroup*/ true,
-        ).await;
-    }
+    let envelope = MessageEnvelope::EditMessage {
+        mid: message_id.clone(),
+        text: new_text.clone(),
+        ts: edit_timestamp,
+        sig: sig.clone(),
+        pk: pk.clone(),
+        sid: Some(server_id.clone()),
+        cid: Some(channel_id.clone()),
+        dev: edev.clone(),
+    };
+    broadcast_channel_envelope(
+        olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
+        server, local_peer_str, &server_id, &channel_id, &envelope,
+        "Edit encrypt failed, falling back to Olm", /*bootstrap_subgroup*/ true,
+    ).await;
 
     let _ = event_tx.send(NetworkEvent::ChannelMessageEdited {
         server_id,
@@ -1982,36 +1849,22 @@ pub(crate) async fn handle_attach_channel_link_preview(
     }
     let Some((signed, cdev)) = attached else { return };
 
-    if server.is_channel_public(&channel_id) {
-        let msg = HavenMessage::PublicLinkPreviewSet {
-            server_id: server_id.clone(),
-            channel_id: channel_id.clone(),
-            mid: message_id.clone(),
-            lp: preview.clone(),
-            ts: signed.ts,
-            sig: signed.sig.clone(),
-            pk: signed.pk.clone(),
-            dev: cdev.clone(),
-        };
-        send_public_channel_msg(ws_cmd_tx, server, &channel_id, &msg);
-    } else {
-        let envelope = MessageEnvelope::LinkPreviewSet {
-            mid: message_id.clone(),
-            lp: preview.clone(),
-            ts: signed.ts,
-            sig: signed.sig.clone(),
-            pk: signed.pk.clone(),
-            sid: Some(server_id.clone()),
-            cid: Some(channel_id.clone()),
-            dev: cdev.clone(),
-        };
-        broadcast_channel_envelope(
-            olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
-            server, local_peer_str, &server_id, &channel_id, &envelope,
-            "Link preview attach encrypt failed, falling back to Olm",
-            /*bootstrap_subgroup*/ true,
-        ).await;
-    }
+    let envelope = MessageEnvelope::LinkPreviewSet {
+        mid: message_id.clone(),
+        lp: preview.clone(),
+        ts: signed.ts,
+        sig: signed.sig.clone(),
+        pk: signed.pk.clone(),
+        sid: Some(server_id.clone()),
+        cid: Some(channel_id.clone()),
+        dev: cdev.clone(),
+    };
+    broadcast_channel_envelope(
+        olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
+        server, local_peer_str, &server_id, &channel_id, &envelope,
+        "Link preview attach encrypt failed, falling back to Olm",
+        /*bootstrap_subgroup*/ true,
+    ).await;
 
     let _ = event_tx.send(NetworkEvent::ChannelLinkPreviewUpdated {
         server_id,
@@ -2212,29 +2065,20 @@ pub(crate) async fn handle_delete_channel_message(
         }
     }
 
-    if server.is_channel_public(&channel_id) {
-        let msg = HavenMessage::PublicChannelDelete {
-            server_id: server_id.clone(), channel_id: channel_id.clone(),
-            mid: message_id.clone(), ts: delete_timestamp,
-            sig: sig.clone(), pk: pk.clone(), dev: cdev.clone(),
-        };
-        send_public_channel_msg(ws_cmd_tx, server, &channel_id, &msg);
-    } else {
-        let envelope = MessageEnvelope::DeleteMessage {
-            mid: message_id.clone(),
-            ts: delete_timestamp,
-            sig: sig.clone(),
-            pk: pk.clone(),
-            sid: Some(server_id.clone()),
-            cid: Some(channel_id.clone()),
-            dev: cdev.clone(),
-        };
-        broadcast_channel_envelope(
-            olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
-            server, local_peer_str, &server_id, &channel_id, &envelope,
-            "Delete encrypt failed, falling back to Olm", /*bootstrap_subgroup*/ true,
-        ).await;
-    }
+    let envelope = MessageEnvelope::DeleteMessage {
+        mid: message_id.clone(),
+        ts: delete_timestamp,
+        sig: sig.clone(),
+        pk: pk.clone(),
+        sid: Some(server_id.clone()),
+        cid: Some(channel_id.clone()),
+        dev: cdev.clone(),
+    };
+    broadcast_channel_envelope(
+        olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
+        server, local_peer_str, &server_id, &channel_id, &envelope,
+        "Delete encrypt failed, falling back to Olm", /*bootstrap_subgroup*/ true,
+    ).await;
 
     let _ = event_tx.send(NetworkEvent::ChannelMessageDeleted {
         server_id,
@@ -2384,30 +2228,21 @@ pub(crate) async fn handle_add_channel_reaction(
         let _ = store.set_reaction_dev(&message_id, &emoji, &local_peer, reaction_ts, dev);
     }
 
-    if server.is_channel_public(&channel_id) {
-        let msg = HavenMessage::PublicChannelAddReaction {
-            server_id: server_id.clone(), channel_id: channel_id.clone(),
-            mid: message_id.clone(), emoji: emoji.clone(),
-            ts: reaction_ts, sig: sig.clone(), pk: pk.clone(), dev: cdev.clone(),
-        };
-        send_public_channel_msg(ws_cmd_tx, server, &channel_id, &msg);
-    } else {
-        let envelope = MessageEnvelope::AddReaction {
-            mid: message_id.clone(),
-            emoji: emoji.clone(),
-            ts: reaction_ts,
-            sig: sig.clone(),
-            pk: pk.clone(),
-            sid: Some(server_id.clone()),
-            cid: Some(channel_id.clone()),
-            dev: cdev.clone(),
-        };
-        broadcast_channel_envelope(
-            olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
-            server, local_peer_str, &server_id, &channel_id, &envelope,
-            "Reaction encrypt failed, falling back to Olm", /*bootstrap_subgroup*/ true,
-        ).await;
-    }
+    let envelope = MessageEnvelope::AddReaction {
+        mid: message_id.clone(),
+        emoji: emoji.clone(),
+        ts: reaction_ts,
+        sig: sig.clone(),
+        pk: pk.clone(),
+        sid: Some(server_id.clone()),
+        cid: Some(channel_id.clone()),
+        dev: cdev.clone(),
+    };
+    broadcast_channel_envelope(
+        olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
+        server, local_peer_str, &server_id, &channel_id, &envelope,
+        "Reaction encrypt failed, falling back to Olm", /*bootstrap_subgroup*/ true,
+    ).await;
 
     let _ = event_tx.send(NetworkEvent::ChannelReactionAdded {
         server_id,
@@ -2552,30 +2387,21 @@ pub(crate) async fn handle_remove_channel_reaction(
     };
     let cdev = reaction_proof(device_keypair, &server_id, &channel_id, &local_peer, &message_id, &emoji, remove_ts, false);
 
-    if server.is_channel_public(&channel_id) {
-        let msg = HavenMessage::PublicChannelRemoveReaction {
-            server_id: server_id.clone(), channel_id: channel_id.clone(),
-            mid: message_id.clone(), emoji: emoji.clone(),
-            ts: remove_ts, sig: sig.clone(), pk: pk.clone(), dev: cdev.clone(),
-        };
-        send_public_channel_msg(ws_cmd_tx, server, &channel_id, &msg);
-    } else {
-        let envelope = MessageEnvelope::RemoveReaction {
-            mid: message_id.clone(),
-            emoji: emoji.clone(),
-            ts: remove_ts,
-            sig: sig.clone(),
-            pk: pk.clone(),
-            sid: Some(server_id.clone()),
-            cid: Some(channel_id.clone()),
-            dev: cdev.clone(),
-        };
-        broadcast_channel_envelope(
-            olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
-            server, local_peer_str, &server_id, &channel_id, &envelope,
-            "Remove reaction encrypt failed, Olm fallback", /*bootstrap_subgroup*/ true,
-        ).await;
-    }
+    let envelope = MessageEnvelope::RemoveReaction {
+        mid: message_id.clone(),
+        emoji: emoji.clone(),
+        ts: remove_ts,
+        sig: sig.clone(),
+        pk: pk.clone(),
+        sid: Some(server_id.clone()),
+        cid: Some(channel_id.clone()),
+        dev: cdev.clone(),
+    };
+    broadcast_channel_envelope(
+        olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
+        server, local_peer_str, &server_id, &channel_id, &envelope,
+        "Remove reaction encrypt failed, Olm fallback", /*bootstrap_subgroup*/ true,
+    ).await;
 
     let _ = event_tx.send(NetworkEvent::ChannelReactionRemoved {
         server_id,
@@ -2695,10 +2521,14 @@ pub(crate) async fn handle_envelope_channel_message(
         hollow_log!("[HOLLOW-SECURITY] Dropped ChannelMessage envelope for conference sid {sid}");
         return;
     }
+    // No state, no judge: a post for a server we hold no state for is never kept (HOL-SEC-272).
+    let Some(state) = server_state else {
+        hollow_log!("[HOLLOW-SECURITY] Dropped a channel post for {sid}, a server we hold no state for");
+        return;
+    };
 
     // SECURITY: a missing OR invalid signature is rejected, mirroring the direct
-    // twin in swarm.rs. Covers MLS-decrypted private channels and plaintext PUBLIC
-    // channels, where this is the only authorship binding there is. The v2 extras
+    // twin in swarm.rs. Covers the MLS and Olm paths alike. The v2 extras
     // come from the same wire fields persisted below.
     let lp_digest = link_preview.as_ref().map(link_preview_digest);
     let extras = SignedExtras {
@@ -2715,7 +2545,7 @@ pub(crate) async fn handle_envelope_channel_message(
         return;
     }
     let version = super::post_proof::Version { sid: &sid, cid: &cid, sender: &sender_peer_id, ts, edited_at: None, text: &text, x: &extras };
-    if super::post_proof::refused(server_state, &version, dev.as_deref(), "live") {
+    if super::post_proof::refused(state, &version, dev.as_deref(), "live") {
         return;
     }
     let dev = super::post_proof::verified(dev, &version);
@@ -2725,13 +2555,11 @@ pub(crate) async fn handle_envelope_channel_message(
 
     // Moderation trio (receive-side): drop LIVE messages that violate the
     // channel's rules — see `live_channel_moderation_drop`.
-    if let Some(state) = server_state {
-        if live_channel_moderation_drop(
-            state, slow_mode_clock, &sender_peer_id, &sid, &cid, mid.as_deref(),
-            file_id.is_some(), ts, db_path, db_passphrase,
-        ).await {
-            return;
-        }
+    if live_channel_moderation_drop(
+        state, slow_mode_clock, &sender_peer_id, &sid, &cid, mid.as_deref(),
+        file_id.is_some(), ts, db_path, db_passphrase,
+    ).await {
+        return;
     }
 
     let Some((stored, reply_author)) = persist_incoming_channel_message(
@@ -2781,9 +2609,7 @@ pub(crate) async fn handle_envelope_channel_message(
 /// `if sig.is_none() { return false }` early-out IS the bypass, because stripping
 /// `sig`/`pk` then skips verification entirely.
 ///
-/// This matters most for PUBLIC channels, which carry no MLS layer, so the
-/// signature is the ONLY thing binding content and authorship to an identity; on
-/// MLS channels it is defence in depth behind group membership. Sync backfill
+/// On MLS channels it is defence in depth behind group membership. Sync backfill
 /// applies the same rule (`REQUIRE_SIGNED_BACKFILL`); the live-enforce /
 /// backfill-tolerate split survives ONLY for the moderation trio, because a mute
 /// may legitimately postdate the history being synced.
@@ -2941,26 +2767,6 @@ pub(crate) fn channel_signal_accepted(
         && state.can_see_channel(local_master, cid)
 }
 
-/// Whether a PLAINTEXT public-channel frame for `sid`/`cid` may be taken in at all.
-/// A member takes one only for a channel that is public in its own state (the frame
-/// is unencrypted, so anyone in the room can send one); a node with no state for the
-/// server only while it is viewing that server as a guest.
-pub(crate) fn public_frame_accepted(
-    state: Option<&ServerState>,
-    viewing_as_guest: bool,
-    sid: &str,
-    cid: &str,
-) -> bool {
-    let ok = match state {
-        Some(state) => state.is_channel_public(cid),
-        None => viewing_as_guest,
-    };
-    if !ok {
-        hollow_log!("[HOLLOW-SECURITY] REJECTED public-channel frame for {sid}/{cid}: not a public channel here");
-    }
-    ok
-}
-
 /// True = drop an Olm channel change (edit, card, delete, reaction) for a server we
 /// hold no state for: one we never joined or have left keeps its rows as history, and
 /// its posts are refused the same way.
@@ -2976,12 +2782,30 @@ pub(crate) fn olm_change_for_unknown_server(
     unknown
 }
 
+/// The state a live channel change is judged by. None = we hold none for its server
+/// (never joined, or left with its rows kept as history) and the change is dropped,
+/// as a post is: nothing could judge it (HOL-SEC-272).
+fn live_change_state<'a>(server_state: Option<&'a ServerState>, sid: &str, action: &str) -> Option<&'a ServerState> {
+    if server_state.is_none() {
+        hollow_log!("[HOLLOW-SECURITY] Dropped a live {action} for {sid}, a server we hold no state for");
+    }
+    server_state
+}
+
+/// [`live_change_state`] for an MLS arm: holding a server's group proves nothing
+/// without its state.
+pub(crate) fn mls_change_state<'a>(
+    server_states: &'a HashMap<String, ServerState>,
+    sid: Option<&str>,
+    action: &str,
+) -> Option<&'a ServerState> {
+    live_change_state(sid.and_then(|s| server_states.get(s)), sid.unwrap_or_default(), action)
+}
+
 /// LIVE gate shared by the edit, card and add-reaction handlers: true = drop, by
 /// [`live_channel_change_refusal`] on the server the frame names, where the handler
-/// then requires the row to sit. With no state for it (a guest) nothing is judged,
-/// as for posts. Deletes and reaction removals stay allowed.
-fn live_change_dropped(server_state: Option<&ServerState>, sender: &str, cid: &str, action: &str) -> bool {
-    let Some(state) = server_state else { return false; };
+/// then requires the row to sit. Deletes and reaction removals stay allowed.
+fn live_change_dropped(state: &ServerState, sender: &str, cid: &str, action: &str) -> bool {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -3077,9 +2901,10 @@ pub(crate) async fn handle_envelope_edit_message(
     // The row must sit where the edit says, or the gate below would read a server
     // the sender picked.
     let (Some(s), Some(c)) = (sid.as_deref(), cid.as_deref()) else { return };
+    let Some(state) = live_change_state(server_state, s, "edit") else { return };
     // LIVE only: a modified client cannot author through the edit path once removed,
     // out of the channel's sight, or muted.
-    if live_change_dropped(server_state, peer_str, c, "edit") {
+    if live_change_dropped(state, peer_str, c, "edit") {
         return;
     }
     let mut edit_applied = false;
@@ -3088,8 +2913,7 @@ pub(crate) async fn handle_envelope_edit_message(
         let scope = RowScope::Channel { sid: s, cid: c, signer: peer_str };
         if sender.is_some() && change_may_touch_row(&store, &scope, Some(&mid)) {
             // SECURITY: a LIVE edit must carry a signature that verifies. The
-            // row-ownership check above trusts the transport-reported sender,
-            // which on plaintext PUBLIC channels is relay-controlled. The extras
+            // row-ownership check above trusts the transport-reported sender. The extras
             // come from OUR row, matching what the editor's signature bound.
             let ctx = format!("{s}:{c}");
             let row = RowExtras::load_channel(&store, &mid);
@@ -3104,7 +2928,7 @@ pub(crate) async fn handle_envelope_edit_message(
             let version = super::post_proof::Version {
                 sid: s, cid: c, sender: peer_str, ts: row.timestamp.unwrap_or(ts), edited_at: Some(ts), text: &new_text, x: &extras,
             };
-            if super::post_proof::refused(server_state, &version, dev.as_deref(), "live") {
+            if super::post_proof::refused(state, &version, dev.as_deref(), "live") {
                 return;
             }
             let dev = super::post_proof::verified(dev, &version);
@@ -3131,8 +2955,7 @@ pub(crate) async fn handle_envelope_edit_message(
     }
 }
 
-/// Handle `MessageEnvelope::LinkPreviewSet` / `HavenMessage::PublicLinkPreviewSet`
-/// (issue #45). One handler for all three ingest paths, because the rule is the
+/// Handle `MessageEnvelope::LinkPreviewSet` (issue #45). One handler for every ingest path, because the rule is the
 /// same everywhere: the card only lands if the AUTHOR signed it.
 ///
 /// `peer_str` is the transport sender (a DEVICE id on the DM path); `sid` present
@@ -3158,8 +2981,18 @@ pub(crate) async fn handle_envelope_link_preview_set(
     db_path: &str,
     db_passphrase: &str,
 ) {
+    // A DM card names no server and carries no state.
+    let state = match sid.as_deref() {
+        Some(s) => match live_change_state(server_state, s, "link preview") {
+            Some(state) => Some(state),
+            None => return,
+        },
+        None => None,
+    };
     // LIVE: a card is authored content too, so it takes the edit gate.
-    if cid.as_deref().is_some_and(|c| live_change_dropped(server_state, &super::resolver::resolve(peer_str), c, "link preview")) {
+    if let (Some(state), Some(c)) = (state, cid.as_deref())
+        && live_change_dropped(state, &super::resolver::resolve(peer_str), c, "link preview")
+    {
         return;
     }
 
@@ -3196,8 +3029,8 @@ pub(crate) async fn handle_envelope_link_preview_set(
     };
 
     // SECURITY: the signature must verify over the row we hold with the NEW digest
-    // folded in. That is what stops a relay pasting a card of its choosing onto a
-    // plaintext public-channel message, and it REJECTS; there is no accept path.
+    // folded in. That is what stops a sender pasting a card of its choosing onto
+    // someone else's message, and it REJECTS; there is no accept path.
     let lp_digest = lp.as_deref().map(link_preview_digest);
     let extras = SignedExtras {
         mid: Some(&mid),
@@ -3222,12 +3055,12 @@ pub(crate) async fn handle_envelope_link_preview_set(
     // A channel card is the author's change, judged at the latest of its post's date,
     // the date its device signed and when its frame was sealed.
     let mut card_dev = None;
-    if let (Some(s), Some(c)) = (sid.as_deref(), cid.as_deref()) {
+    if let (Some(s), Some(c), Some(state)) = (sid.as_deref(), cid.as_deref(), state) {
         let digest = lp_digest.clone().unwrap_or_default();
         let at = dev.as_deref().map_or(sealed_at, |d| d.at);
         let change = super::post_proof::Change { sid: s, cid: c, signer: &signer, mid: &mid, at, kind: super::post_proof::ChangeKind::Card { lp_digest: &digest } };
         let proof = dev.as_deref().map(super::types::CardProof::proof);
-        if super::post_proof::change_refused(server_state, &change, row.timestamp.max(sealed_at), proof.as_ref(), "live") {
+        if super::post_proof::change_refused(state, &change, row.timestamp.max(sealed_at), proof.as_ref(), "live") {
             return;
         }
         card_dev = dev.filter(|_| super::post_proof::change_proven(proof.as_ref(), &change).is_some());
@@ -3281,16 +3114,15 @@ pub(crate) async fn handle_envelope_delete_message(
     db_passphrase: &str,
 ) {
     let (Some(s), Some(c)) = (sid.as_deref(), cid.as_deref()) else { return };
+    let Some(state) = live_change_state(server_state, s, "delete") else { return };
     // Dart hears of a delete only once every check below passed: no store, no event.
     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
     let scope = RowScope::Channel { sid: s, cid: c, signer: sender_peer_id };
     if !store.channel_message_exists(&mid) || !change_may_touch_row(&store, &scope, Some(&mid)) {
         return;
     }
-    // SECURITY: a LIVE delete must carry a signature that verifies. On
-    // plaintext PUBLIC channels the transport-reported sender is
-    // relay-controlled, and an unauthenticated delete is a censorship
-    // primitive. A receiver whose text lags rejects and converges via sync.
+    // SECURITY: a LIVE delete must carry a signature that verifies: an
+    // unauthenticated delete is a censorship primitive. A receiver whose text lags rejects and converges via sync.
     let ctx = format!("{s}:{c}");
     let row = RowExtras::load_channel(&store, &mid);
     let current_text = row.text.clone().unwrap_or_default();
@@ -3302,7 +3134,7 @@ pub(crate) async fn handle_envelope_delete_message(
         return;
     }
     let change = super::post_proof::Change { sid: s, cid: c, signer: sender_peer_id, mid: &mid, at: ts, kind: super::post_proof::ChangeKind::Delete };
-    if super::post_proof::change_refused(server_state, &change, row.timestamp.unwrap_or(ts), dev.as_deref(), "live") {
+    if super::post_proof::change_refused(state, &change, row.timestamp.unwrap_or(ts), dev.as_deref(), "live") {
         return;
     }
     if store.hide_channel_message(&mid, ts, sig.as_deref(), pk.as_deref()).is_err() {
@@ -3428,13 +3260,13 @@ pub(crate) async fn handle_envelope_add_reaction(
         return;
     }
     let (Some(s_id), Some(c_id)) = (sid, cid) else { return };
+    let Some(state) = live_change_state(server_state, &s_id, "reaction") else { return };
     // LIVE only, mirroring the post gate; reaction REMOVALS stay allowed.
-    if live_change_dropped(server_state, peer_str, &c_id, "reaction") {
+    if live_change_dropped(state, peer_str, &c_id, "reaction") {
         return;
     }
-    // SECURITY: a LIVE reaction must carry a signature that verifies. On plaintext
-    // PUBLIC channels the reactor is relay-controlled, so an unsigned reaction is
-    // attributable to anyone. The payload has its own grammar, so no v2 is needed.
+    // SECURITY: a LIVE reaction must carry a signature that verifies, or an unsigned
+    // reaction is attributable to anyone. The payload has its own grammar, so no v2 is needed.
     if reaction_sig_rejected(peer_str, "reaction", &mid, &emoji, ts, sig.as_deref(), pk.as_deref()) {
         return;
     }
@@ -3446,7 +3278,7 @@ pub(crate) async fn handle_envelope_add_reaction(
         sid: &s_id, cid: &c_id, signer: peer_str, mid: &mid, at: ts, kind: super::post_proof::ChangeKind::React { emoji: &emoji, add: true },
     };
     let post_ts = store.get_channel_message_sig_row(&mid).map_or(ts, |r| r.timestamp);
-    if super::post_proof::change_refused(server_state, &change, post_ts, dev.as_deref(), "live") {
+    if super::post_proof::change_refused(state, &change, post_ts, dev.as_deref(), "live") {
         return;
     }
     let dev = dev.filter(|d| super::post_proof::change_proven(Some(d), &change).is_some());
@@ -3472,7 +3304,7 @@ pub(crate) async fn handle_envelope_add_reaction(
 /// SECURITY: `true` = this SYNCED reaction may be stored. Reactions riding a sync
 /// batch used to be inserted unverified: the item-level backfill check covers the
 /// MESSAGE, not the reaction rows hanging off it, and each names its own reactor,
-/// so a responder (or the relay, on a plaintext public channel) could attribute
+/// so a responder could attribute
 /// any reaction to any member. Same grammar and signer rule as the live path,
 /// `reaction:{mid}:{emoji}:{ts}` signed by the reactor's MASTER; sync items only
 /// carry ADDITIONS. Absent is refused alongside invalid.
@@ -3548,6 +3380,7 @@ pub(crate) async fn handle_envelope_remove_reaction(
     db_passphrase: &str,
 ) {
     let (Some(s_id), Some(c_id)) = (sid, cid) else { return };
+    let Some(state) = live_change_state(server_state, &s_id, "reaction removal") else { return };
     // SECURITY: same rule as the add path — see `reaction_sig_rejected`.
     if reaction_sig_rejected(peer_str, "unreaction", &mid, &emoji, ts, sig.as_deref(), pk.as_deref()) {
         return;
@@ -3557,7 +3390,7 @@ pub(crate) async fn handle_envelope_remove_reaction(
     };
     let removed = crate::storage::MessageStore::lease(db_path, db_passphrase).is_ok_and(|store| {
         let post_ts = store.get_channel_message_sig_row(&mid).map_or(ts, |r| r.timestamp);
-        !super::post_proof::change_refused(server_state, &change, post_ts, dev.as_deref(), "live")
+        !super::post_proof::change_refused(state, &change, post_ts, dev.as_deref(), "live")
             && store.remove_reaction(&mid, &emoji, peer_str, ts, sig.as_deref(), pk.as_deref()) == Ok(true)
     });
     if !removed {
@@ -3578,22 +3411,8 @@ mod tests {
     use super::*;
     use crate::identity::native_identity::NativeKeypair;
 
-    /// A member keeps no plaintext post for a channel of an age-restricted server,
-    /// whatever the channel's own flag says.
-    #[test]
-    fn authz_a_member_keeps_no_public_post_of_an_age_restricted_server() {
-        use crate::crdt::admin_lww::AdminLwwReg;
-        use crate::crdt::hlc::HlcTimestamp;
-        let mut state = ServerState::new("s".into(), "s".into(), "o".into());
-        let cid = state.channels.keys().next().cloned().expect("a channel");
-        state.channels.get_mut(&cid).unwrap().is_public = true;
-        assert!(public_frame_accepted(Some(&state), false, "s", &cid), "control: a public channel");
-        state.settings.insert("is_nsfw".into(), AdminLwwReg::new("true".into(), HlcTimestamp::zero(""), 0));
-        assert!(!public_frame_accepted(Some(&state), false, "s", &cid));
-    }
-
     /// The offline 0x09 copy of an MLS post waits on the post's save, as the room
-    /// frame does; a public post's plaintext copy waits on nothing.
+    /// frame does; a copy with no save to wait on goes at once.
     #[test]
     fn an_offline_copy_of_an_mls_post_waits_on_its_save() {
         let _g = crate::node::resolver::test_lock();
@@ -3783,103 +3602,7 @@ mod tests {
         assert_eq!(deletion_proof_fields(&store, None, Some("m-signed")), (None, None, None));
     }
 
-    /// Guest preview: the hidden flag verifies from the item's own fields;
-    /// a tampered or missing proof strips it (REJECT-ABSENT).
-    #[test]
-    fn guest_hidden_flag_requires_valid_item_proof() {
-        let _g = crate::node::resolver::test_lock();
-        let author = kp(235);
-        let author_id = author.peer_id();
-        let author_pk = pk_b64(&author);
-        let (sid, cid) = ("srv-g", "chan-g");
-        let extras = SignedExtras {
-            mid: Some("g-1"), reply_to: None, file_id: None,
-            order_us: Some(42), lp_digest: None,
-            album: None,
-        };
-        let (sig, pk) = sign_message_versioned(
-            &author, &author_pk, "ch-delete", &format!("{sid}:{cid}"),
-            &author_id, 5_000, &extras, "guest text",
-        );
-        let mut item = crate::node::types::SyncMessageItem { hidden_dev: None, lp_dev: None,
-            s: author_id.clone(),
-            t: "guest text".to_string(),
-            ts: 4_000,
-            sig: None,
-            pk: None,
-            mid: Some("g-1".to_string()),
-            edited_at: None,
-            reply_to: None,
-            file_id: None,
-            file_meta: None,
-            hidden_at: Some(5_000),
-            hidden_sig: sig.clone(),
-            hidden_pk: pk.clone(),
-            order_us: Some(42),
-            lp_digest: None,
-            lp: None,
-            reactions: Vec::new(),
-            dev: None,
-            album: None,
-        };
-        let mut cache = PkCache::new();
-        assert_eq!(verified_guest_hidden_at(&item, sid, cid, &mut cache), Some(5_000));
-
-        // Tampered text (a relay rewriting the plaintext batch) → stripped.
-        item.t = "not what the author deleted".to_string();
-        assert_eq!(verified_guest_hidden_at(&item, sid, cid, &mut cache), None);
-        item.t = "guest text".to_string();
-
-        // No proof at all → stripped (REJECT-ABSENT).
-        item.hidden_sig = None;
-        item.hidden_pk = None;
-        assert_eq!(verified_guest_hidden_at(&item, sid, cid, &mut cache), None);
-    }
-
-    // ── 0.8.5: sync-batch reactions + guest content signatures ────────────
-
-    /// Build a bare channel sync item (no reactions, no hidden flag) whose
-    /// content signature is produced by `signer` over the v2 payload.
-    fn signed_channel_item(
-        signer: &NativeKeypair,
-        claimed_sender: &str,
-        sid: &str,
-        cid: &str,
-        mid: &str,
-        ts: i64,
-        text: &str,
-    ) -> crate::node::types::SyncMessageItem {
-        let extras = SignedExtras {
-            mid: Some(mid), reply_to: None, file_id: None,
-            order_us: Some(ts * 1000), lp_digest: None,
-            album: None,
-        };
-        let (sig, pk) = sign_message_versioned(
-            signer, &pk_b64(signer), "ch", &format!("{sid}:{cid}"),
-            claimed_sender, ts, &extras, text,
-        );
-        crate::node::types::SyncMessageItem { hidden_dev: None, lp_dev: None,
-            s: claimed_sender.to_string(),
-            t: text.to_string(),
-            ts,
-            sig,
-            pk,
-            mid: Some(mid.to_string()),
-            edited_at: None,
-            reply_to: None,
-            file_id: None,
-            file_meta: None,
-            hidden_at: None,
-            hidden_sig: None,
-            hidden_pk: None,
-            order_us: Some(ts * 1000),
-            lp_digest: None,
-            lp: None,
-            reactions: Vec::new(),
-            dev: None,
-            album: None,
-        }
-    }
+    // ── 0.8.5: sync-batch reactions ────────────
 
     fn reaction_item(
         signer: Option<&NativeKeypair>,
@@ -4069,56 +3792,6 @@ mod tests {
         assert!(!sync_reaction_accepted(mid, &restamped));
     }
 
-    /// Guest public-channel preview: content signatures are verified from the
-    /// item's own fields, because public-channel sync is PLAINTEXT and the
-    /// relay can rewrite the batch. Failures drop the whole item.
-    #[test]
-    fn guest_item_requires_valid_content_signature() {
-        let _g = crate::node::resolver::test_lock();
-        let author = kp(242);
-        let mallory = kp(243);
-        let author_id = author.peer_id();
-        let (sid, cid) = ("srv-gp", "chan-gp");
-        let mut cache = PkCache::new();
-
-        let good = signed_channel_item(&author, &author_id, sid, cid, "gp-1", 1_000, "hello");
-        assert!(guest_item_accepted(&good, sid, cid, &mut cache));
-
-        // Relay rewrites the text on an otherwise-valid item.
-        let mut tampered = signed_channel_item(&author, &author_id, sid, cid, "gp-1", 1_000, "hello");
-        tampered.t = "visit evil.example".to_string();
-        assert!(
-            !guest_item_accepted(&tampered, sid, cid, &mut cache),
-            "rewritten text must drop the item",
-        );
-
-        // Relay grafts an attachment onto it — v2 binds file_id.
-        let mut grafted = signed_channel_item(&author, &author_id, sid, cid, "gp-1", 1_000, "hello");
-        grafted.file_id = Some("evil-file".to_string());
-        assert!(!guest_item_accepted(&grafted, sid, cid, &mut cache));
-
-        // Wholly fabricated, unsigned — the pre-0.8.5 guest browser rendered it.
-        let mut unsigned = signed_channel_item(&author, &author_id, sid, cid, "gp-2", 1_100, "fake");
-        unsigned.sig = None;
-        unsigned.pk = None;
-        assert!(
-            !guest_item_accepted(&unsigned, sid, cid, &mut cache),
-            "an unsigned guest item must be dropped",
-        );
-
-        // Mallory signs a message claiming to be from the author.
-        let impersonated =
-            signed_channel_item(&mallory, &author_id, sid, cid, "gp-3", 1_200, "not mine");
-        assert!(
-            !guest_item_accepted(&impersonated, sid, cid, &mut cache),
-            "a message must not be attributable to someone who did not sign it",
-        );
-
-        // Wrong channel context: a real message from another channel cannot be
-        // replayed into this one.
-        assert!(!guest_item_accepted(&good, sid, "other-chan", &mut cache));
-    }
-
     // ── Sync items never rewrite a row they do not own (HOL-SEC-004) ──────
 
     /// A channel sync item signed by `k` as its own author.
@@ -4214,8 +3887,8 @@ mod tests {
     }
 
     /// C-OLM-01: a member serving another member's message cannot move a colon-led
-    /// chunk of its text into the preview slot, not onto a row we hold, not as a
-    /// fresh row, and not to a guest; the genuine copy still lands.
+    /// chunk of its text into the preview slot, not onto a row we hold and not as a
+    /// fresh row; the genuine copy still lands.
     #[test]
     fn authz_a_synced_item_cannot_move_text_into_another_slot() {
         let _g = crate::node::resolver::test_lock();
@@ -4232,10 +3905,6 @@ mod tests {
         let mut resplit = genuine.clone();
         resplit.t = " https://x.example".to_string();
         resplit.lp_digest = Some(":Do not click this".to_string());
-
-        let mut cache = PkCache::new();
-        assert!(guest_item_accepted(&genuine, sid, cid, &mut cache), "control: the guest takes the genuine item");
-        assert!(!guest_item_accepted(&resplit, sid, cid, &mut cache), "a guest must not take the re-split");
 
         assert_eq!(ingest(&resplit).0, 0, "a fresh row must not land from the re-split");
         assert!(store.get_channel_message_sig_row(mid).is_none());
@@ -4343,12 +4012,12 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     async fn live_card(
         path: &str, pass: &str, k: &NativeKeypair, local: &str, ctx: &str, mid: &str,
-        place: Option<(&str, &str)>,
+        place: Option<(&str, &str)>, state: Option<&ServerState>,
     ) {
         let att = card_sig(path, pass, place.is_some(), k, ctx, mid);
         let (tx, _rx) = mpsc::channel(16);
         handle_envelope_link_preview_set(
-            &tx, None, &k.peer_id(), local, mid.into(), Some(Box::new(evil_card())),
+            &tx, state, &k.peer_id(), local, mid.into(), Some(Box::new(evil_card())),
             att.ts, att.sig, att.pk,
             place.map(|p| p.0.to_string()), place.map(|p| p.1.to_string()), None,
             crate::node::frame_auth::now_ms(), path, pass,
@@ -4383,11 +4052,11 @@ mod tests {
         assert_eq!(open(&path, &pass).get_dm_message_hidden_at("b1"), None);
         assert_eq!(open(&path, &pass).get_dm_message_hidden_at("a1"), None);
 
-        live_card(&path, &pass, &mallory, &a, &a, "b1", None).await;
+        live_card(&path, &pass, &mallory, &a, &a, "b1", None, None).await;
         assert_eq!(row("b1").link_preview, None);
 
         // The row's own author, and our sibling on our own row, still go through.
-        live_card(&path, &pass, &bob, &a, &a, "b1", None).await;
+        live_card(&path, &pass, &bob, &a, &a, "b1", None, None).await;
         assert_eq!(row("b1").link_preview, Some(evil_card()));
         live_dm_edit(&path, &pass, &bob, &a, &a, "b1", "from bob, edited").await;
         live_dm_edit(&path, &pass, &alice, &a, &b, "a1", "to bob, edited").await;
@@ -4484,34 +4153,39 @@ mod tests {
         let named = |place: Option<(&str, &str)>| {
             (place.map(|p| p.0.to_string()), place.map(|p| p.1.to_string()))
         };
+        // Both servers held, bob and mallory members of each: only the row's place counts.
+        let states: HashMap<String, ServerState> = [sid, "srv-b"].into_iter()
+            .map(|s| (s.to_string(), test_members_state(s, &[cid, "chan-b"], &[&b, &m])))
+            .collect();
+        let judged = |place: Option<(&str, &str)>| place.and_then(|(s, _)| states.get(s));
 
         for place in [Some(("srv-b", "chan-b")), Some((sid, "chan-b")), None] {
             let ctx = place.map(|(s, c)| format!("{s}:{c}")).unwrap_or_else(|| ":".to_string());
             let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", &ctx, "c1", 5_000, "moved");
             let (s, c) = named(place);
-            handle_envelope_edit_message(&tx, &bob, None, &b, "c1".into(), "moved".into(), 5_000, sig, pk, s, c, None, &path, &pass).await;
+            handle_envelope_edit_message(&tx, &bob, judged(place), &b, "c1".into(), "moved".into(), 5_000, sig, pk, s, c, None, &path, &pass).await;
         }
         assert_eq!(text(), "hello");
 
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch-delete", "srv-b:chan-b", "c1", 6_000, "hello");
         let (s, c) = named(Some(("srv-b", "chan-b")));
-        handle_envelope_delete_message(&tx, &bob, None, &b, "c1".into(), 6_000, sig, pk, s, c, None, &path, &pass).await;
+        handle_envelope_delete_message(&tx, &bob, judged(Some(("srv-b", "chan-b"))), &b, "c1".into(), 6_000, sig, pk, s, c, None, &path, &pass).await;
         assert_eq!(open(&path, &pass).get_channel_message_hidden_at("c1"), None);
 
-        live_card(&path, &pass, &bob, &a, "srv-b:chan-b", "c1", Some(("srv-b", "chan-b"))).await;
+        live_card(&path, &pass, &bob, &a, "srv-b:chan-b", "c1", Some(("srv-b", "chan-b")), judged(Some(("srv-b", "chan-b")))).await;
         assert_eq!(open(&path, &pass).get_channel_message_sig_row("c1").unwrap().link_preview, None);
 
         for (place, emoji) in [(Some(("srv-b", "chan-b")), "elsewhere"), (None, "as a DM"), (Some((sid, cid)), "here")] {
             let (sig, pk) = sign_message(&mallory, &pk_b64(&mallory), &format!("reaction:c1:{emoji}:7000"));
             let (s, c) = named(place);
-            handle_envelope_add_reaction(&tx, &mallory, None, &m, "c1".into(), emoji.into(), 7_000, sig, pk, s, c, None, &path, &pass).await;
+            handle_envelope_add_reaction(&tx, &mallory, judged(place), &m, "c1".into(), emoji.into(), 7_000, sig, pk, s, c, None, &path, &pass).await;
         }
         let reactions = open(&path, &pass).load_reactions_for_messages(&["c1".to_string()]).unwrap();
         assert_eq!(reactions.get("c1"), Some(&vec![("here".to_string(), m.clone(), 7_000)]));
 
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", &format!("{sid}:{cid}"), "c1", 5_000, "hello again");
         let (s, c) = named(Some((sid, cid)));
-        handle_envelope_edit_message(&tx, &bob, None, &b, "c1".into(), "hello again".into(), 5_000, sig, pk, s, c, None, &path, &pass).await;
+        handle_envelope_edit_message(&tx, &bob, judged(Some((sid, cid))), &b, "c1".into(), "hello again".into(), 5_000, sig, pk, s, c, None, &path, &pass).await;
         assert_eq!(text(), "hello again");
     }
 
@@ -4531,22 +4205,24 @@ mod tests {
         ).unwrap();
         let (tx, mut rx) = mpsc::channel(64);
         let place = || (Some(sid.to_string()), Some(cid.to_string()));
+        let state = test_members_state(sid, &[cid], &[&b, &m]);
+        let held = Some(&state);
 
         let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch-delete", &format!("{sid}:{cid}"), "c1", 6_000, "hello");
         let (s, c) = place();
         let unopenable = format!("{path}-gone/no/such.db");
-        handle_envelope_delete_message(&tx, &bob, None, &b, "c1".into(), 6_000, sig, pk, s, c, None, &unopenable, &pass).await;
+        handle_envelope_delete_message(&tx, &bob, held, &b, "c1".into(), 6_000, sig, pk, s, c, None, &unopenable, &pass).await;
         assert!(rx.try_recv().is_err(), "a delete nobody could check reached Dart");
 
         let react = |kind: &str, ts: i64| sign_message(&mallory, &pk_b64(&mallory), &format!("{kind}:c1:here:{ts}"));
         let (sig, pk) = react("reaction", 7_000);
         let (s, c) = place();
-        handle_envelope_add_reaction(&tx, &mallory, None, &m, "c1".into(), "here".into(), 7_000, sig.clone(), pk.clone(), s, c, None, &path, &pass).await;
+        handle_envelope_add_reaction(&tx, &mallory, held, &m, "c1".into(), "here".into(), 7_000, sig.clone(), pk.clone(), s, c, None, &path, &pass).await;
         let (usig, upk) = react("unreaction", 8_000);
         let (s, c) = place();
-        handle_envelope_remove_reaction(&tx, &mallory, None, &m, "c1".into(), "here".into(), 8_000, usig, upk, s, c, None, &path, &pass).await;
+        handle_envelope_remove_reaction(&tx, &mallory, held, &m, "c1".into(), "here".into(), 8_000, usig, upk, s, c, None, &path, &pass).await;
         let (s, c) = place();
-        handle_envelope_add_reaction(&tx, &mallory, None, &m, "c1".into(), "here".into(), 7_000, sig, pk, s, c, None, &path, &pass).await;
+        handle_envelope_add_reaction(&tx, &mallory, held, &m, "c1".into(), "here".into(), 7_000, sig, pk, s, c, None, &path, &pass).await;
 
         let mut added = 0;
         while let Ok(ev) = rx.try_recv() {
@@ -4583,9 +4259,25 @@ mod tests {
             let body = &swarm[start..start + swarm[start..].find(handler).unwrap_or_else(|| panic!("{arm}: no {handler}"))];
             assert!(body.contains("olm_change_for_unknown_server("), "{arm} takes a change for a server we do not hold");
         }
+        // HOL-SEC-272: so does every MLS change arm, holding the group being no state.
+        for (arm, handler) in [
+            ("MessageEnvelope::EditMessage { mid, text: new_text, ts, sig, pk, sid, cid, dev } => {", "handle_envelope_edit_message("),
+            ("MessageEnvelope::LinkPreviewSet { mid, lp, ts, sig, pk, sid, cid, dev } => {", "handle_envelope_link_preview_set("),
+            ("MessageEnvelope::DeleteMessage { mid, ts, sig, pk, sid, cid, dev } => {", "handle_envelope_delete_message("),
+            ("MessageEnvelope::AddReaction { mid, emoji, ts, sig, pk, sid, cid, dev } => {", "handle_envelope_add_reaction("),
+            ("MessageEnvelope::RemoveReaction { mid, emoji, ts, sig, pk, sid, cid, dev } => {", "handle_envelope_remove_reaction("),
+        ] {
+            let start = swarm.find(&format!("                            {arm}")).unwrap_or_else(|| panic!("missing MLS {arm}"));
+            let body = &swarm[start..start + swarm[start..].find(").await;").unwrap_or_else(|| panic!("{arm}: no {handler}"))];
+            assert!(
+                body.contains("let Some(state) = message_ops::mls_change_state(server_states, sid.as_deref(),")
+                    && body.contains(handler) && body.contains("Some(state), "),
+                "MLS {arm} takes a change for a server we hold no state for",
+            );
+        }
     }
 
-    /// C1, C4, C5 at handler level: the Olm, MLS and public arms all run this ingest
+    /// C1, C4, C5 at handler level: the Olm and MLS arms both run this ingest
     /// with our state, so a validly signed post from a stranger, or into a channel the
     /// member may not post in, is never stored.
     #[tokio::test]
@@ -4637,6 +4329,37 @@ mod tests {
         assert!(!store.channel_message_exists("from-stranger"));
         assert!(!store.channel_message_exists("into-admin-only"));
         assert!(store.channel_message_exists("fine"));
+    }
+
+    /// HOL-SEC-272: a node holding the group but no state for the server judges a post
+    /// by nothing, so a validly signed post from someone who is not a member, into a
+    /// channel nobody created, must be neither stored nor shown.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn review_t7_an_mls_post_for_a_server_we_hold_no_state_for_is_not_stored() {
+        let _g = crate::node::resolver::test_lock();
+        let (_tmp, path, pass) = file_db();
+        let (stranger, us) = (kp(191), kp(192));
+        let (tx, mut rx) = mpsc::channel(16);
+        let extras = SignedExtras {
+            mid: Some("no-state-post"), reply_to: None, file_id: None, order_us: Some(1_000_000),
+            lp_digest: None, album: None,
+        };
+        let (sig, pk) = sign_message_versioned(
+            &stranger, &pk_b64(&stranger), "ch", "srv-gone:any", &stranger.peer_id(), 1_000, &extras, "hello",
+        );
+        handle_envelope_channel_message(
+            &tx, &stranger, None, &mut SlowModeClock::default(), &us.peer_id(), stranger.peer_id(),
+            "srv-gone".into(), "any".into(), "hello".into(), 1_000, sig, pk, Some("no-state-post".into()),
+            None, None, None, Some(1_000_000), None, None, &path, &pass,
+        ).await;
+        let store = open(&path, &pass);
+        let emitted = matches!(rx.try_recv(), Ok(NetworkEvent::ChannelMessageReceived { .. }));
+        assert!(
+            !store.channel_message_exists("no-state-post") && !emitted,
+            "a post for a server we hold no state for was stored={} emitted={emitted}",
+            store.channel_message_exists("no-state-post"),
+        );
     }
 
     // ── Section 2 items 5 and 6: live changes need a member who can see the channel ──
@@ -4725,6 +4448,91 @@ mod tests {
         let reactions = open(&path, &pass).load_reactions_for_messages(&["r1".to_string(), "r2".to_string()]).unwrap();
         assert!(reactions.contains_key("r1"), "a reaction in a channel bob can see lands");
         assert!(!reactions.contains_key("r2"), "a member reacted in a channel it cannot see");
+    }
+
+    /// HOL-SEC-272: with no state for the server a live change has nothing to be judged
+    /// by, so an edit, card, deletion, reaction, reaction removal or file card the author
+    /// validly signed is dropped. The same changes land once we hold the server.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn authz_a_live_change_for_a_server_we_hold_no_state_for_is_dropped() {
+        let _g = crate::node::resolver::test_lock();
+        let (_tmp, path, pass) = file_db();
+        let (bob, us) = (kp(241), kp(242));
+        let b = bob.peer_id();
+        let (sid, cid) = ("srv-n", "general");
+        let ctx = format!("{sid}:{cid}");
+        let state = test_member_state(sid, cid, &b);
+        open(&path, &pass).insert_channel_message(
+            sid, cid, &b, "hello", false, 1_000, None, None, Some("n1"), None, None, Some(1_000_000), None,
+        ).unwrap();
+        open(&path, &pass).add_reaction("n1", "held", &b, 1_500, None, None).unwrap();
+        let (tx, mut rx) = mpsc::channel(64);
+        let place = || (Some(sid.to_string()), Some(cid.to_string()));
+        let row = || open(&path, &pass).get_channel_message_sig_row("n1").unwrap();
+        let emojis = || -> Vec<String> {
+            open(&path, &pass).load_reactions_for_messages(&["n1".to_string()]).unwrap()
+                .remove("n1").unwrap_or_default().into_iter().map(|(e, _, _)| e).collect()
+        };
+        let react = |kind: &str, emoji: &str, ts: i64| sign_message(&bob, &pk_b64(&bob), &format!("{kind}:n1:{emoji}:{ts}"));
+        let file_card = |states: &HashMap<String, ServerState>| crate::node::file_handler::header_meta_judged(
+            &open(&path, &pass), states, Some(((sid, cid), "n1")), &b, 1_000, "d", None, None,
+        );
+
+        for held in [None, Some(&state)] {
+            let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch", &ctx, "n1", 5_000, "edited");
+            let (s, c) = place();
+            handle_envelope_edit_message(&tx, &us, held, &b, "n1".into(), "edited".into(), 5_000, sig, pk, s, c, None, &path, &pass).await;
+
+            let att = card_sig(&path, &pass, true, &bob, &ctx, "n1");
+            let (s, c) = place();
+            handle_envelope_link_preview_set(
+                &tx, held, &b, &us.peer_id(), "n1".into(), Some(Box::new(evil_card())),
+                att.ts, att.sig, att.pk, s, c, None, crate::node::frame_auth::now_ms(), &path, &pass,
+            ).await;
+
+            let (sig, pk) = react("reaction", "added", 7_000);
+            let (s, c) = place();
+            handle_envelope_add_reaction(&tx, &us, held, &b, "n1".into(), "added".into(), 7_000, sig, pk, s, c, None, &path, &pass).await;
+
+            let (sig, pk) = react("unreaction", "held", 8_000);
+            let (s, c) = place();
+            handle_envelope_remove_reaction(&tx, &us, held, &b, "n1".into(), "held".into(), 8_000, sig, pk, s, c, None, &path, &pass).await;
+
+            let current = row().text;
+            let (sig, pk) = row_sig(&path, &pass, true, &bob, "ch-delete", &ctx, "n1", 9_000, &current);
+            let (s, c) = place();
+            handle_envelope_delete_message(&tx, &us, held, &b, "n1".into(), 9_000, sig, pk, s, c, None, &path, &pass).await;
+
+            let mut shown = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                shown.push(match ev {
+                    NetworkEvent::ChannelMessageEdited { .. } => "edit",
+                    NetworkEvent::ChannelLinkPreviewUpdated { .. } => "card",
+                    NetworkEvent::ChannelReactionAdded { .. } => "reaction",
+                    NetworkEvent::ChannelReactionRemoved { .. } => "removal",
+                    NetworkEvent::ChannelMessageDeleted { .. } => "deletion",
+                    _ => "other",
+                });
+            }
+            let r = row();
+            let hidden = open(&path, &pass).get_channel_message_hidden_at("n1").is_some();
+            let states: HashMap<String, ServerState> = held.map(|s| (sid.to_string(), s.clone())).into_iter().collect();
+            let card_ok = file_card(&states).is_ok();
+            if held.is_none() {
+                assert!(
+                    r.text == "hello" && r.link_preview.is_none() && emojis() == ["held"] && !hidden && !card_ok && shown.is_empty(),
+                    "with no state: edited={} carded={} reactions={:?} deleted={hidden} file card={card_ok} shown={shown:?}",
+                    r.text != "hello", r.link_preview.is_some(), emojis(),
+                );
+            } else {
+                assert!(
+                    r.text == "edited" && r.link_preview.is_some() && emojis() == ["added"] && hidden && card_ok && shown.len() == 5,
+                    "control with the server held: edited={} carded={} reactions={:?} deleted={hidden} file card={card_ok} shown={shown:?}",
+                    r.text == "edited", r.link_preview.is_some(), emojis(),
+                );
+            }
+        }
     }
 
     /// Section 2 item 6: a reaction riding a backfilled DM row counts only from one of
@@ -4897,6 +4705,27 @@ pub(crate) async fn deliver_channel_hint(
     }).await;
 }
 
+/// A server `sid` with a text channel `cid` everyone may post in and `member` in it: the
+/// least state a live post is judged against (a post for a server with no state drops).
+#[cfg(test)]
+pub(crate) fn test_member_state(sid: &str, cid: &str, member: &str) -> ServerState {
+    test_members_state(sid, &[cid], &[member])
+}
+
+/// [`test_member_state`] with several text channels and members.
+#[cfg(test)]
+pub(crate) fn test_members_state(sid: &str, cids: &[&str], members: &[&str]) -> ServerState {
+    use crate::crdt::operations::CrdtPayload;
+    let (mut state, _owner) = crate::crdt::testkeys::owned_state(sid, "S", 250);
+    let members = members.iter().map(|m| CrdtPayload::MemberAdded { peer_id: (*m).into(), display_name: "m".into(), follow: None, ask: None });
+    let channels = cids.iter().map(|c| CrdtPayload::ChannelAdded { channel_id: (*c).into(), name: (*c).into(), category: None, channel_type: "text".into() });
+    for payload in members.chain(channels).collect::<Vec<_>>() {
+        let op = state.create_op(payload);
+        state.apply_op(&op).unwrap();
+    }
+    state
+}
+
 // w2-c
 #[cfg(test)]
 mod w2c_cleared {
@@ -4910,8 +4739,9 @@ mod w2c_cleared {
         let pk = base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf());
         let extras = SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None };
         let (sig, pk) = sign_message_versioned(k, &pk, "ch", "srv:ch", &k.peer_id(), ts, &extras, "hello");
+        let state = super::test_member_state("srv", "ch", &k.peer_id());
         handle_envelope_channel_message(
-            tx, k, None, &mut SlowModeClock::default(), local, k.peer_id(), "srv".into(), "ch".into(),
+            tx, k, Some(&state), &mut SlowModeClock::default(), local, k.peer_id(), "srv".into(), "ch".into(),
             "hello".into(), ts, sig, pk, Some(mid.into()), None, None, None, Some(ts * 1000), None, None, path, pass,
         ).await;
     }
@@ -4965,7 +4795,7 @@ mod w2c_cleared {
         let olm = arm(&swarm, "Ok(MessageEnvelope::FileHeader { inner }) => {", "insert_file_metadata(");
         assert!(olm.contains("channel_floor_refuses("), "swarm.rs: the Olm header arm stores cleared history's files");
         assert_eq!(
-            fetch.matches("== Some(ChannelInsert::Cleared) {\n").count(), 2,
+            fetch.matches("== Some(ChannelInsert::Cleared) {\n").count(), 1,
             "fetch.rs: a push channel arm shows a banner for cleared history",
         );
         let api = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("api").join("network.rs");

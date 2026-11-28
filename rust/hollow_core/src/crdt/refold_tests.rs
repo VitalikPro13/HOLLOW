@@ -125,7 +125,7 @@ fn classes_follow_the_owners_review_rule() {
     w.write(false, P::ServerSettingChanged { key: "is_private".into(), value: "true".into() });
     let lane = w.lane();
     let writes = lane_writes(&w.owner, &w.r, &w.r.name.hlc().clone(), &lane);
-    let judge = Judge { base: &w.owner, r: &w.r, t_ms: Some(0), at: refold_at(), held: &[], lane: &lane };
+    let judge = Judge { base: &w.owner, r: &w.r, at: refold_at(), lane: &lane };
     let class_of = |k: &ElementKey| writes.iter().find(|x| x.key == *k).map(|x| judge.class(x));
     assert_eq!(class_of(&ElementKey::Remove(member.clone())), Some(RefoldClass::Review), "a kick waits");
     assert_eq!(class_of(&ElementKey::ChannelField(w.general.clone(), ChannelField::Visibility)), Some(RefoldClass::Review), "access waits");
@@ -140,27 +140,6 @@ fn classes_follow_the_owners_review_rule() {
     let judge = Judge { base: &demoted, ..judge };
     let renamed = writes.iter().find(|x| x.key == ElementKey::ChannelField(w.general.clone(), ChannelField::Name)).unwrap();
     assert_eq!(judge.class(renamed), RefoldClass::Review, "a member may not rename a channel: review");
-}
-
-/// Decision 21: a channel the lane made public after T reverts at once; at or before T,
-/// or one R already had public, waits.
-#[test]
-fn unpublish_needs_a_stamp_after_t_and_a_revert_that_closes_it() {
-    let mut w = world();
-    let op = w.write(false, P::ChannelPublicChanged { channel_id: w.general.clone(), is_public: true });
-    let lane = w.lane();
-    let writes = lane_writes(&w.owner, &w.r, &w.r.name.hlc().clone(), &lane);
-    let unit = writes.iter().find(|x| x.key == ElementKey::ChannelPublic(w.general.clone())).expect("the public unit is the lane's");
-    let at = refold_at();
-    let t_before = Some(op.hlc.physical_ms as i64 - 1);
-    let judge = Judge { base: &w.owner, r: &w.r, t_ms: t_before, at: at.clone(), held: &[], lane: &lane };
-    assert_eq!(judge.class(unit), RefoldClass::Unpublish);
-    let judge_t = Judge { t_ms: Some(op.hlc.physical_ms as i64), ..judge };
-    assert_eq!(judge_t.class(unit), RefoldClass::Review, "a stamp at T is the member's own, before the theft");
-    let mut r_public = w.r.clone();
-    r_public.channels.get_mut(&w.general).unwrap().is_public = true;
-    let judge_r = Judge { base: &w.owner, r: &r_public, t_ms: t_before, at, held: &[], lane: &lane };
-    assert_eq!(judge_r.class(unit), RefoldClass::Review, "R had it public: nothing says the lane opened it");
 }
 
 /// The entry and its answer bind the writer and the judgment; a changed byte voids them.

@@ -8,7 +8,6 @@ import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 /// Home is not one of them: it is the way back to everything, so it can never
 /// be hidden. The order here is the order they show in.
 enum SidebarItem {
-  publicChannels('public_channels', ShellTab.guest),
   archive('archive', ShellTab.archive),
   conferences('conferences', ShellTab.conference),
   shop('shop', ShellTab.shop);

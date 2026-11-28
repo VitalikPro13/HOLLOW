@@ -403,9 +403,6 @@ void main() {
     final channel = read('lib/src/ui/chat/channel_chat_pane.dart');
     expect(channel.contains('onReport: _reportFor(context, msg, links),'), isTrue);
     expect(channel.contains('final master = links.identityOf(msg.senderId);'), isTrue);
-    final guest = read('lib/src/ui/guest/guest_chat_pane.dart');
-    expect(guest.contains('senderMaster: links\n'), isTrue);
-    expect(guest.contains('!blocked.contains(links.identityOf(m.senderId))'), isTrue);
     final phone = read('lib/src/ui/mobile/mobile_chat_route.dart');
     expect(
         phone.contains('senderMaster: ref.read(deviceLinkProvider).identityOf(widget.peerId!),'),

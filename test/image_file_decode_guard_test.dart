@@ -19,19 +19,15 @@ final _rawDecode = RegExp(
   r'|ImmutableBuffer\s*\.\s*from\w+|ImageDescriptor\s*\.\s*\w+'
   r'|showGameCardDialog|showcaseImageStats|renderOsCallAvatar)\b'
   r'|\bimageBytes\s*:'
-  r'|\.\s*(?:setAvatar|seed|applyLocalWrite)\s*\('
-  r'|\bguestServer\w*Provider\s*\.\s*notifier\s*\)\s*\.\s*'
-  r'(?:state\s*=(?!=)|update\s*\()',
+  r'|\.\s*(?:setAvatar|seed|applyLocalWrite)\s*\(',
 );
 
 /// Gated = the bytes passed `image_gate` (`shown`, `rail_blob_shown`,
-/// `read_at_rest_image`, `judge_for_ffi`, `guest_event_checked`, the catalog and
-/// shop fetches) or Rust's own re-encode (`peer_thumb_for_display`). Own = bytes
-/// this device picked, captured or encoded. A catalog our own search asked is
+/// `read_at_rest_image`, `judge_for_ffi`, the catalog and shop fetches) or
+/// Rust's own re-encode (`peer_thumb_for_display`). Own = bytes this device
+/// picked, captured or encoded. A catalog our own search asked is
 /// gated too: its art comes from strangers upstream.
 const _allowed = <String, (int, String)>{
-  'lib/src/core/providers/event_provider.dart': (3,
-      'gated: guest server icon, banner and sender avatars (guest_event_checked)'),
   'lib/src/core/providers/owned_art_provider.dart':
       (4, 'gated: worn shop art via get_emote_bytes (rail_blob_shown)'),
   'lib/src/core/providers/profile_draft_provider.dart':
@@ -97,8 +93,6 @@ const _allowed = <String, (int, String)>{
       (3, 'own: the editor draft (own assets and own processed picks)'),
   'lib/src/ui/dialogs/showcase_editor_phone.dart':
       (2, 'own: the editor draft (own assets and own processed picks)'),
-  'lib/src/ui/guest/guest_server_sidebar.dart':
-      (2, 'gated: guest_event_checked, else the member caches above'),
   'lib/src/ui/media/media_strip.dart':
       (1, 'gated: the poster is re-encoded by peer_thumb_for_display'),
   'lib/src/ui/media/media_video_page.dart':
@@ -317,13 +311,9 @@ void main() {
       'items.map(Image.memory)',
       'ref.read(profileAnimProvider.notifier).seed(hash, bytes)',
       'ref.read(serverBannerProvider.notifier).applyLocalWrite(sid, bytes)',
-      'ref.read(guestServerAvatarProvider.notifier).state = map',
-      'ref.read(guestServerBannerProvider.notifier).update((m) => m)',
     ]) {
       expect(rawDecodeSites(site), 1, reason: site);
     }
-    expect(rawDecodeSites('if (ref.read(guestServerAvatarProvider.notifier).state == m) {}'),
-        0);
   });
 
   test('a push banner icon is never the peer\'s encoded bytes', () {

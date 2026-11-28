@@ -68,7 +68,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   refuses a size over the limit, a server's own limit can only LOWER it, an explicit pull is held to the send limit, a stream with no
   header of its own never declares past it, and a holder answers a pull of a bigger held file as unavailable (HOL-SEC-270); an old client's
   `share_ref` is ignored at parse. Device linking is not a file send. Wiki
-  `security_write_gates` §81.
+  `security_write_gates` §84.
 - Sender stream temps (`.stream_send_*.tmp`) are deleted after WS-relay sends unless
   `pending_webrtc_sends` owns them; a boot-time sweep mops orphans.
   `feedback_stream_send_temp_cleanup`.
@@ -150,7 +150,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   `FadeInImage.memory*`, `instantiateImageCodec*`, `decodeImageFromList`, `ImmutableBuffer.from*`,
   `ImageDescriptor`, the byte-taking widgets `AnimatedGifImage`, `HollowAvatar(imageBytes:)`,
   the showcase views, and the caches those widgets paint from: `setAvatar`, frame and profile
-  animation `seed`, the server icon/banner `applyLocalWrite`, the `guestServer*Provider` writes;
+  animation `seed`, the server icon/banner `applyLocalWrite`;
   tear-offs and calls split across lines count too) is counted per file in
   `test/image_file_decode_guard_test.dart`, each file
   with where its bytes come from (gated, own, or a catalog our own search asked). A new site

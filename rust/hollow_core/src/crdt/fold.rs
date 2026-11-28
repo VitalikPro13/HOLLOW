@@ -744,6 +744,11 @@ impl ServerState {
     pub fn author_checked(&mut self, payload: CrdtPayload) -> Option<CrdtOp> {
         let me = self.hlc.as_ref().map(|h| h.actor().to_string()).unwrap_or_default();
         let payload = self.with_seen(payload, &me);
+        // A close must date after the opening it answers, which we refused and so never
+        // witnessed, or 0.14 replicas' LWW keeps the opening.
+        if let CrdtPayload::ChannelPublicChanged { channel_id, is_public: false } = &payload {
+            self.witness_public_writes(channel_id);
+        }
         let op = self.create_op(payload);
         let probe = op.clone();
         self.fill_view(std::iter::once(&probe));
@@ -1003,6 +1008,12 @@ impl ServerState {
                     base.member_events.remove(&who);
                 }
             }
+        }
+        // Public channels are removed. A 0.14 flag our fold still keeps stays until our close
+        // lands: 0.14 replicas serve the channel anyway, and a cleared flag reads as closed,
+        // so nobody would close it. A flag a re-fold put back from R never does.
+        for (id, channel) in base.channels.iter_mut() {
+            channel.is_public &= self.channels.get(id).is_some_and(|c| c.is_public);
         }
         serde_json::to_string(&base).ok()
     }
@@ -3430,8 +3441,8 @@ mod tests {
             founding.clone(),
             op_at(1, &sid, t + 1, add(&sid, 2)),
             op_at(1, &sid, t + 2, P::RoleChanged { peer_id: id(2), role: MemberRole::Admin, priority: 2 }),
-            op_at(2, &sid, t + 3, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true }),
-            op_at(1, &sid, t + 4, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }),
+            op_at(2, &sid, t + 3, P::ChannelPostingChanged { channel_id: ch.clone(), posting: "admin".into() }),
+            op_at(1, &sid, t + 4, P::ChannelPostingChanged { channel_id: ch.clone(), posting: "everyone".into() }),
             op_at(2, &sid, t + 5, P::ChannelRenamed { channel_id: ch.clone(), new_name: "before".into() }),
             op_at(1, &sid, t + 6, P::RoleChanged { peer_id: id(2), role: MemberRole::Member, priority: 3 }),
             op_at(2, &sid, t + 7, P::ChannelRenamed { channel_id: ch.clone(), new_name: "after".into() }),
@@ -3449,7 +3460,7 @@ mod tests {
         }
         for s in [&in_order, &shuffled] {
             let c = &s.channels[&ch];
-            assert!(!c.is_public, "the owner's later write wins");
+            assert_eq!(c.posting, crate::crdt::server_state::ChannelPosting::Everyone, "the owner's later write wins");
             assert_eq!(c.name, "before", "the admin's pre-demotion rename stands, the later one never");
             assert_eq!(s.get_role(&id(2)), MemberRole::Member);
         }
@@ -3479,7 +3490,7 @@ mod tests {
     }
 
     /// E3, E15: an old op replayed after far more than the old 1000-op window changes
-    /// nothing: a kicked member is not re-admitted, a closed channel does not reopen,
+    /// nothing: a kicked member is not re-admitted, a channel's posting rule does not go back,
     /// and the founding op does not reset the name.
     #[test]
     fn authz_a_replayed_old_op_never_undoes_a_later_one() {
@@ -3487,13 +3498,13 @@ mod tests {
         let sid = owner.server_id.clone();
         let ch = general(&owner);
         let t = founding.hlc.physical_ms;
-        let opened = op_at(1, &sid, t + 2, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let opened = op_at(1, &sid, t + 2, P::ChannelPostingChanged { channel_id: ch.clone(), posting: "admin".into() });
         let admitted = op_at(1, &sid, t + 1, add(&sid, 2));
         let mut ops = vec![
             founding.clone(),
             admitted.clone(),
             opened.clone(),
-            op_at(1, &sid, t + 3, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }),
+            op_at(1, &sid, t + 3, P::ChannelPostingChanged { channel_id: ch.clone(), posting: "everyone".into() }),
             op_at(1, &sid, t + 4, P::MemberRemoved { peer_id: id(2), seen: None }),
             op_at(1, &sid, t + 5, P::ServerRenamed { new_name: "Renamed".into() }),
         ];
@@ -3505,7 +3516,7 @@ mod tests {
         let replay = r.ingest_remote(&[admitted, opened, founding]);
         assert!(replay.admitted.is_empty() && !replay.rebuilt, "a replay is a duplicate, however old");
         assert!(!r.is_member(&id(2)), "the kicked member stays out");
-        assert!(!r.channels[&ch].is_public, "the closed channel stays closed");
+        assert_eq!(r.channels[&ch].posting, crate::crdt::server_state::ChannelPosting::Everyone, "the reopened channel stays open");
         assert_eq!(r.name(), "Renamed", "the founding op does not reset the name");
     }
 
@@ -5056,13 +5067,10 @@ mod tests {
         assert!(small.checkpoint_witnessed(&id(1), &w(&[2])), "a two-member server can checkpoint");
     }
 
-    /// U2 for every element kind the base dates with its own stamp: channels, the public
-    /// flag, pins, emotes and label assignments. An admin's ops the owner never saw land
-    /// on every replica as history folds them; an assignment older than the label's
-    /// deletion stays gone after the label is made again, and a restriction older than a
-    /// later visibility write still takes the channel off the public list (HOL-SEC-094),
-    /// also when it held its field across the owner's later `public` write, and not when
-    /// the owner's own visibility write ended it before that.
+    /// U2 for every element kind the base dates with its own stamp: channels, visibility,
+    /// pins, emotes and label assignments. An admin's ops the owner never saw land on
+    /// every replica as history folds them, and an assignment older than the label's
+    /// deletion stays gone after the label is made again.
     #[test]
     fn a_checkpoint_keeps_late_writes_to_every_stamped_element() {
         let (mut owner, mut history, t) = staffed();
@@ -5071,23 +5079,18 @@ mod tests {
         let [c2, c3, c4, c5] = ["c2", "c3", "c4", "c5"].map(|c| format!("{}-{c}", &sid[..8]));
         let text = |c: &str| P::ChannelAdded { channel_id: c.into(), name: "c".into(), category: None, channel_type: "text".into() };
         let vis = |c: &str, v: &str| P::ChannelVisibilityChanged { channel_id: c.into(), visibility: v.into() };
-        let public = |c: &str| P::ChannelPublicChanged { channel_id: c.into(), is_public: true };
         let seen = vec![
             op_at(1, &sid, t + 6, text(&c2)),
             op_at(1, &sid, t + 7, text(&c3)),
             op_at(1, &sid, t + 8, text(&c4)),
             op_at(1, &sid, t + 9, vis(&c4, "everyone")),
             op_at(1, &sid, t + 10, text(&c5)),
-            op_at(1, &sid, t + 27, public(&c5)),
             op_at(1, &sid, t + 36, P::ChannelVisibilityLabelsChanged { channel_id: c5.clone(), labels: vec![] }),
             op_at(1, &sid, t + 35, vis(&c3, "everyone")),
-            op_at(1, &sid, t + 40, public(&c3)),
-            op_at(1, &sid, t + 41, public(&c4)),
             op_at(1, &sid, t + 50, vis(&c4, "everyone")),
             op_at(1, &sid, t + 20, P::LabelCreated { label_id: "l1".into(), name: "L".into(), color: "#fff".into(), access: false }),
             op_at(1, &sid, t + 24, P::LabelDeleted { label_id: "l1".into() }),
             op_at(1, &sid, t + 26, P::LabelCreated { label_id: "l1".into(), name: "L".into(), color: "#fff".into(), access: false }),
-            op_at(1, &sid, t + 30, P::ChannelPublicChanged { channel_id: c2.clone(), is_public: true }),
             op_at(1, &sid, t + 32, P::ChannelVisibilityChanged { channel_id: c2.clone(), visibility: "everyone".into() }),
         ];
         owner.ingest_remote(&seen);
@@ -5095,7 +5098,6 @@ mod tests {
         let c1 = format!("{}-c1", &sid[..8]);
         let unseen = vec![
             op_at(2, &sid, t + 11, P::ChannelAdded { channel_id: c1.clone(), name: "c1".into(), category: None, channel_type: "text".into() }),
-            op_at(2, &sid, t + 12, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true }),
             op_at(2, &sid, t + 13, P::MessagePinned { channel_id: ch.clone(), message_id: "m1".into() }),
             op_at(2, &sid, t + 14, P::EmojiAdded { name: "e1".into(), hash: format!("{:064x}", 7), animated: false }),
             op_at(2, &sid, t + 22, P::LabelAssigned { label_id: "l1".into(), peer_id: id(4) }),
@@ -5117,7 +5119,7 @@ mod tests {
         let mut fresh = joiner(&sid, 6);
         fresh.ingest_remote(&[history[0].clone(), cp.clone()]);
         fresh.ingest_remote(&unseen);
-        let late_assignment = &unseen[4];
+        let late_assignment = &unseen[3];
         assert!(after.base.as_ref().unwrap().judge().dominates(late_assignment, true), "the label's deletion decides the late assignment");
         assert!(!after.op_log.iter().any(|o| o.hlc == late_assignment.hlc), "a decided assignment never folds");
         let mut oracle = joiner(&sid, 7);
@@ -5125,14 +5127,9 @@ mod tests {
         oracle.ingest_remote(&unseen);
         for (who, s) in [("history", &oracle), ("before", &before), ("after", &after), ("owner", &owner), ("fresh", &fresh)] {
             assert!(s.channels.contains_key(&c1), "{who}: the admin's channel lands");
-            assert!(s.channels[&ch].is_public, "{who}: the admin's public flag lands");
             assert_eq!(s.pinned_messages.get(&ch).map(Vec::as_slice), Some(&["m1".to_string()][..]), "{who}: the admin's pin lands");
             assert!(s.emotes.contains_key("e1"), "{who}: the admin's emote lands");
             assert!(s.label_assignments.get(&id(4)).is_none_or(|l| l.is_empty()), "{who}: the deletion took the label back");
-            assert!(!s.channels[&c2].is_public, "{who}: the restriction closed the channel for good");
-            assert!(s.channels[&c3].is_public, "{who}: a restriction ended before the public write closes nothing");
-            assert!(!s.channels[&c4].is_public, "{who}: a restriction held across the public write closed it");
-            assert!(!s.channels[&c5].is_public, "{who}: a label gate closes it like a visibility tier");
             assert_eq!(view(s), view(&oracle), "{who}: the rebase equals the fold from history");
         }
     }
@@ -6759,5 +6756,260 @@ mod tests {
         r.ingest_remote(&[founding.clone(), cp.clone()]);
         r.ingest_remote(std::slice::from_ref(&evil));
         assert_eq!(r.home_relay(), None, "a 0.14.2 replica took the admin's home relay from a 0.14.1 owner's checkpoint");
+    }
+
+    // t7-pubch2
+    /// F1: public channels are removed, but a 0.14 member still serves a channel its fold
+    /// holds as public. The update's rebuild refuses the 0.14 opening op (parked), so the
+    /// flag is gone from our fold, yet the channel is still named for the close; once a
+    /// close is folded it is named no more, across a restart too.
+    #[test]
+    fn t7_b_an_upgraded_replica_names_a_channel_old_clients_serve_until_it_is_closed() {
+        let (s, _) = founded(1);
+        let mut s = s;
+        let ch = s.channels.keys().next().expect("a founded server has a channel").clone();
+        let opened = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let rows_of = |s: &ServerState| -> Vec<(CrdtOp, Option<u64>)> {
+            s.op_log
+                .iter()
+                .map(|o| (o.clone(), None))
+                .chain(s.stored.iter().filter_map(|(o, k)| k.parked_until().map(|u| (o.clone(), Some(u)))))
+                .collect()
+        };
+        let mut rows = rows_of(&s);
+        rows.push((opened, None));
+        let mut upgraded = s.clone();
+        upgraded.restore_op_log(rows);
+        assert!(!upgraded.channels[&ch].is_public, "precondition: the rebuild folded the refused opening");
+        assert_eq!(upgraded.channels_old_clients_serve(), vec![ch.clone()], "a channel 0.14 members serve is not named");
+        let close = upgraded.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false });
+        let close = close.expect("the owner may not close it");
+        // F3: the close is served as a 0.14 replica serves it, so their digests agree on it;
+        // the refused opening is never served.
+        let served = upgraded.served_log();
+        assert!(served.iter().any(|o| o.author == close.author && o.hlc == close.hlc), "the close is not served");
+        assert!(!served.iter().any(|o| matches!(&o.payload, P::ChannelPublicChanged { is_public: true, .. })), "the opening is served");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "a closed channel is named again");
+        let mut restarted = upgraded.clone();
+        restarted.restore_op_log(rows_of(&upgraded));
+        assert!(
+            restarted.stored.iter().any(|(o, _)| matches!(&o.payload, P::ChannelPublicChanged { is_public: true, .. })),
+            "precondition: the restart keeps the refused opening",
+        );
+        assert!(restarted.channels_old_clients_serve().is_empty(), "a restart names a closed channel again");
+    }
+
+    // review2 (T7-PUBCH2/3 hostile review)
+    fn review2_rows_of(s: &ServerState) -> Vec<(CrdtOp, Option<u64>)> {
+        s.op_log
+            .iter()
+            .map(|o| (o.clone(), None))
+            .chain(s.stored.iter().filter_map(|(o, k)| k.parked_until().map(|u| (o.clone(), Some(u)))))
+            .collect()
+    }
+
+    /// A 0.14 history that closed a channel and then opened it again: a 0.14 replica folds
+    /// the newest write (the reopening) and serves the channel to guests; the upgraded
+    /// replica must still name it for the close.
+    #[test]
+    fn review2_a_channel_reopened_after_an_older_close_is_still_named() {
+        let (mut s, _) = founded(1);
+        let ch = s.channels.keys().next().expect("a channel").clone();
+        let open1 = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let close = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false });
+        let open2 = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        assert!(open1.hlc < close.hlc && close.hlc < open2.hlc, "precondition: open, close, open in clock order");
+        let mut rows = review2_rows_of(&s);
+        rows.extend([open1, close, open2].into_iter().map(|o| (o, None)));
+        let mut upgraded = s.clone();
+        upgraded.restore_op_log(rows);
+        assert_eq!(
+            upgraded.channels_old_clients_serve(),
+            vec![ch.clone()],
+            "REVIEW2-A: a channel 0.14 replicas hold public (newest write = the reopening) is never closed",
+        );
+    }
+
+    /// An opening dated ahead of our clock (inside the drift bound): our close must date
+    /// after it, or a 0.14 replica's LWW on `public` keeps the opening.
+    #[test]
+    fn review2_the_close_dates_after_the_opening_it_answers() {
+        let (s, _) = founded(1);
+        let sid = s.server_id.clone();
+        let ch = s.channels.keys().next().expect("a channel").clone();
+        let ahead = crate::crdt::hlc::wall_clock_ms() + 120_000;
+        let opened = op_at(1, &sid, ahead, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let mut rows = review2_rows_of(&s);
+        rows.push((opened.clone(), None));
+        let mut upgraded = s.clone();
+        upgraded.restore_op_log(rows);
+        assert_eq!(upgraded.channels_old_clients_serve(), vec![ch.clone()], "precondition: named");
+        let close = upgraded
+            .author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false })
+            .expect("the owner may close");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "precondition: our fold counts it closed");
+        assert!(
+            close.hlc > opened.hlc,
+            "REVIEW2-B: the close {:?} dates before the opening {:?}, so 0.14 replicas keep the channel public while we count it closed",
+            close.hlc, opened.hlc,
+        );
+    }
+
+    /// Once the owner's checkpoint covers the close, the channel is not named again.
+    #[test]
+    fn review2_a_checkpoint_over_the_close_names_the_channel_no_more() {
+        let (mut s, _) = founded(1);
+        let ch = s.channels.keys().next().expect("a channel").clone();
+        let opened = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let mut rows = review2_rows_of(&s);
+        rows.push((opened, None));
+        let mut upgraded = s.clone();
+        upgraded.restore_op_log(rows);
+        upgraded.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }).expect("closed");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "precondition: closed");
+        let _cp = checkpoint(&mut upgraded);
+        let close_in_log = upgraded.op_log.iter().any(|o| matches!(&o.payload, P::ChannelPublicChanged { is_public: false, .. }));
+        let open_kept = upgraded.every_held().any(|o| matches!(&o.payload, P::ChannelPublicChanged { is_public: true, .. }));
+        assert!(
+            upgraded.channels_old_clients_serve().is_empty(),
+            "REVIEW2-C: after the owner's checkpoint the closed channel is named again (close in op_log={close_in_log}, opening still held={open_kept})",
+        );
+        let mut restarted = upgraded.clone();
+        restarted.restore_op_log(review2_rows_of(&upgraded));
+        assert!(restarted.channels_old_clients_serve().is_empty(), "REVIEW2-C: a restart after the checkpoint names the channel again");
+    }
+
+    // t7-pubch4
+    fn t7c_named_after(rows_from: &ServerState, extra: Vec<CrdtOp>) -> ServerState {
+        let mut rows = review2_rows_of(rows_from);
+        rows.extend(extra.into_iter().map(|o| (o, None)));
+        let mut upgraded = rows_from.clone();
+        upgraded.restore_op_log(rows);
+        upgraded
+    }
+
+    /// A 0.14 admin reopens a channel after our close: the reopening arrives live, is
+    /// refused and held, names the channel again, and our next close dates after it and
+    /// ends it; one close per opening, never one per tick.
+    #[test]
+    fn t7_c_a_reopening_after_our_close_is_closed_again_once() {
+        let (s, _) = founded(1);
+        let (sid, ch) = (s.server_id.clone(), s.channels.keys().next().expect("a channel").clone());
+        let mut s = s;
+        let open1 = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let mut upgraded = t7c_named_after(&s, vec![open1]);
+        let close1 = upgraded.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }).expect("closed");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "precondition: closed");
+        let reopen = op_at(1, &sid, close1.hlc.physical_ms + 60_000, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        upgraded.ingest_remote(std::slice::from_ref(&reopen));
+        assert!(upgraded.every_held().any(|o| o.hlc == reopen.hlc), "precondition: the refused reopening is held");
+        assert_eq!(upgraded.channels_old_clients_serve(), vec![ch.clone()], "a reopening after our close is not named");
+        let close2 = upgraded.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }).expect("closed again");
+        assert!(close2.hlc > reopen.hlc, "the second close dates before the reopening");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "a second close does not end the reopening");
+    }
+
+    /// Once a close exists, an opening by a member who may not manage channels (0.14
+    /// refuses it too) names nothing, so no member can make every admin write closes.
+    /// Before any close, every held opening counts (the first close).
+    #[test]
+    fn t7_c_after_a_close_only_a_channel_managers_opening_counts() {
+        let (mut s, founding) = founded(1);
+        let (sid, ch) = (s.server_id.clone(), s.channels.keys().next().expect("a channel").clone());
+        let t = founding.hlc.physical_ms + 10_000;
+        s.ingest_remote(&[op_at(1, &sid, t - 5_000, add(&sid, 2))]);
+        assert!(s.members.contains_key(&id(2)), "precondition: a member");
+        assert!(!s.has_permission(&id(2), crate::crdt::operations::Permission::MANAGE_CHANNELS), "precondition: a plain member");
+        let first = op_at(2, &sid, t, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let mut upgraded = t7c_named_after(&s, vec![first]);
+        assert_eq!(upgraded.channels_old_clients_serve(), vec![ch.clone()], "before any close a held opening is not named");
+        let close = upgraded.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }).expect("closed");
+        let later = op_at(2, &sid, close.hlc.physical_ms + 1_000, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        upgraded.ingest_remote(std::slice::from_ref(&later));
+        assert!(upgraded.every_held().any(|o| o.hlc == later.hlc), "precondition: held");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "a plain member's opening after a close names the channel");
+    }
+
+    /// An opening dated past the drift bound waits: our clock cannot pass it, so a close
+    /// now would lose on 0.14 and be written again every tick.
+    #[test]
+    fn t7_c_an_opening_past_the_drift_bound_is_not_named_yet() {
+        let (s, _) = founded(1);
+        let (sid, ch) = (s.server_id.clone(), s.channels.keys().next().expect("a channel").clone());
+        let far = crate::crdt::hlc::wall_clock_ms() + crate::crdt::hlc::MAX_DRIFT_MS + 60_000;
+        let upgraded = t7c_named_after(&s, vec![op_at(1, &sid, far, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true })]);
+        assert!(upgraded.every_held().any(|o| o.hlc.physical_ms == far), "precondition: held");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "an opening past the drift bound is named");
+    }
+
+    /// A flag a checkpoint cleared (a re-fold's put-back keeps R's stamps): its `set` stamp
+    /// is then the opening's own and no close, even when the opener may no longer manage channels.
+    #[test]
+    fn t7_c_a_flag_our_checkpoint_cleared_is_no_close() {
+        let (mut s, founding) = founded(1);
+        let (sid, ch) = (s.server_id.clone(), s.channels.keys().next().expect("a channel").clone());
+        let t = founding.hlc.physical_ms + 10_000;
+        s.ingest_remote(&[op_at(1, &sid, t - 5_000, add(&sid, 2))]);
+        assert!(s.members.contains_key(&id(2)), "precondition: a member");
+        let opened = op_at(2, &sid, t, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let mut carried = t7c_named_after(&s, vec![opened.clone()]);
+        carried.stamps.channels.entry(ch.clone()).or_default().set = Some(opened.hlc.clone());
+        assert!(!carried.channels[&ch].is_public, "precondition: the flag is off");
+        assert_eq!(carried.channels_old_clients_serve(), vec![ch.clone()], "the cleared flag's own stamp counts as a close");
+    }
+
+    /// The close dates after the channel's `public` stamp too (a base can carry it ahead of
+    /// our clock): else our own fold refuses the close and names the channel every tick.
+    #[test]
+    fn t7_c_the_close_dates_after_the_channels_public_stamp() {
+        let (mut s, _) = founded(1);
+        let ch = s.channels.keys().next().expect("a channel").clone();
+        let ahead = HlcTimestamp { physical_ms: crate::crdt::hlc::wall_clock_ms() + 120_000, counter: 0, actor: id(1) };
+        s.channels.get_mut(&ch).unwrap().is_public = true;
+        s.stamps.channels.entry(ch.clone()).or_default().public = Some(ahead.clone());
+        assert_eq!(s.channels_old_clients_serve(), vec![ch.clone()], "precondition: named");
+        let close = s.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }).expect("closed");
+        assert!(close.hlc > ahead, "the close dates before the public stamp");
+        assert!(s.channels_old_clients_serve().is_empty(), "our own close did not land");
+    }
+
+    /// A close that did not land (a newer `public` stamp kept the flag) closes nothing:
+    /// while our fold keeps the flag the channel stays named.
+    #[test]
+    fn t7_c_a_close_that_did_not_land_leaves_the_channel_named() {
+        let (mut s, _) = founded(1);
+        let ch = s.channels.keys().next().expect("a channel").clone();
+        let ahead = HlcTimestamp { physical_ms: crate::crdt::hlc::wall_clock_ms() + 120_000, counter: 0, actor: id(1) };
+        s.channels.get_mut(&ch).unwrap().is_public = true;
+        s.stamps.channels.entry(ch.clone()).or_default().public = Some(ahead);
+        let close = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false });
+        let _ = s.apply_op(&close);
+        assert!(s.channels[&ch].is_public && s.op_log.iter().any(|o| o.hlc == close.hlc), "precondition: folded, flag kept");
+        assert_eq!(s.channels_old_clients_serve(), vec![ch.clone()], "a close that did not land counts");
+    }
+
+    // t7-pubch5
+    /// A 0.14 owner checkpoint's flag that no close has answered (its opening op covered and
+    /// gone) survives our owner's checkpoint: 0.14 replicas serve the channel anyway, and a
+    /// cleared flag would read as closed and the channel go unclosed. After our close lands,
+    /// later checkpoints carry no flag.
+    #[test]
+    fn t7_c_our_checkpoint_before_the_close_keeps_the_channel_named() {
+        let (mut s, _) = founded(1);
+        let ch = s.channels.keys().next().expect("a channel").clone();
+        let was = HlcTimestamp { physical_ms: crate::crdt::hlc::wall_clock_ms() - 60_000, counter: 0, actor: id(1) };
+        s.channels.get_mut(&ch).unwrap().is_public = true;
+        let st = s.stamps.channels.entry(ch.clone()).or_default();
+        (st.public, st.set) = (Some(was.clone()), Some(was));
+        assert_eq!(s.channels_old_clients_serve(), vec![ch.clone()], "precondition: named");
+        checkpoint(&mut s);
+        let carried = |s: &ServerState| s.base.as_ref().expect("a base").state.channels[&ch].is_public;
+        assert!(carried(&s), "our checkpoint cleared a flag no close has answered");
+        assert_eq!(s.channels_old_clients_serve(), vec![ch.clone()], "our checkpoint before the close left the channel unnamed");
+        s.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }).expect("closed");
+        assert!(s.channels_old_clients_serve().is_empty(), "precondition: closed");
+        checkpoint(&mut s);
+        assert!(!carried(&s), "a checkpoint after the close carries the flag");
+        assert!(s.channels_old_clients_serve().is_empty(), "a checkpoint after the close names the channel again");
     }
 }

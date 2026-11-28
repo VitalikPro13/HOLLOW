@@ -269,7 +269,6 @@ fn cmd_room(cmd: &WsCommand) -> Option<&str> {
         | WsCommand::JoinInbox { room_code, .. }
         | WsCommand::LeaveRoom { room_code }
         | WsCommand::SendToRoom { room_code, .. }
-        | WsCommand::SendPublic { room_code, .. }
         | WsCommand::SendDirect { room_code, .. }
         | WsCommand::SendDirectImage { room_code, .. }
         | WsCommand::SendBinaryDirect { room_code, .. }
@@ -288,7 +287,6 @@ fn cmd_kind(cmd: &WsCommand) -> &'static str {
         WsCommand::RoomBound { .. } => "room_bound",
         WsCommand::LeaveRoom { .. } => "leave",
         WsCommand::SendToRoom { .. } => "send_room",
-        WsCommand::SendPublic { .. } => "send_public",
         WsCommand::SendDirect { .. } => "send_direct",
         WsCommand::SendDirectImage { .. } => "send_direct_image",
         WsCommand::SendBinaryDirect { .. } => "send_binary",
@@ -611,8 +609,7 @@ impl Wiretap {
                 self.rooms.insert(room_code.clone());
                 return;
             }
-            WsCommand::SendToRoom { room_code, data }
-            | WsCommand::SendPublic { room_code, data } => (room_code, None, None, data),
+            WsCommand::SendToRoom { room_code, data } => (room_code, None, None, data),
             WsCommand::SendToRoomTopic { room_code, topic, data } => (room_code, None, Some(topic), data),
             WsCommand::SendDirect { room_code, target_peer, data }
             | WsCommand::SendDirectImage { room_code, target_peer, data }
@@ -1776,26 +1773,6 @@ impl RelayInner {
                     m.deliveries += delivered;
                     m.broadcast_deliveries += delivered;
                     m.bytes_out += delivered * n;
-                }
-            }
-            WsCommand::SendPublic { room_code, data } => {
-                // 0x0A: a prover's public frame reaches everyone a locked room hides too.
-                let data = inner.on_the_wire(from, &room_code, super::frame_auth::ROUTE_ROOM, data);
-                let to_all = inner.room_door(&room_code).is_some() && inner.receives(&room_code, from);
-                let reach = inner.hidden_reach(&room_code, from, &data, None);
-                let members = inner.room_slots(&room_code);
-                for m in members {
-                    if m == from || inner.broadcast_deaf.contains(&m) || !(to_all || inner.shares(&room_code, &m, from)) {
-                        continue;
-                    }
-                    if reach.as_ref().is_some_and(|picks| !picks.contains(&m)) {
-                        continue;
-                    }
-                    inner.write(&m, WsEvent::Message {
-                        room: room_code.clone(),
-                        from: from.to_string(),
-                        data: data.clone(),
-                    });
                 }
             }
             WsCommand::SendDirect { room_code, target_peer, data }
@@ -5219,138 +5196,6 @@ async fn server_join_forms_mls_and_channel_message_decrypts() {
 // sender's DEVICE id, so the receiver must attribute the message to that sender's
 // MASTER in BOTH the live event and the raw stored row. A device-keyed row breaks
 // the name in the bubble and the signature check alike.
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
-async fn public_channel_message_from_multidevice_sender_attributes_to_master() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-
-    let relay = MockRelay::new();
-
-    // O = owner/sender, J = joiner. BOTH are real fresh installs (device != master,
-    // the shape every fresh friend has since ad7b49e). Resolver NOT pre-seeded —
-    // J must learn O's device→master purely from the organic friend handshake, so
-    // resolving the relay frame's device `from` to O's master is a real lookup.
-    const O_MASTER: u8 = 50;
-    const O_DEV: u8 = 51;
-    const J_MASTER: u8 = 52;
-    const J_DEV: u8 = 53;
-    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
-    let o_dev = NativeKeypair::from_secret_bytes(&seed_bytes(O_DEV)).peer_id();
-    let j_master = NativeKeypair::from_secret_bytes(&seed_bytes(J_MASTER)).peer_id();
-    let j_dev = NativeKeypair::from_secret_bytes(&seed_bytes(J_DEV)).peer_id();
-    // Precondition: meaningless unless the sender's device != master.
-    assert_ne!(o_dev, o_master, "O must be a real fresh install (device != master)");
-    assert_ne!(j_dev, j_master, "J must be a real fresh install (device != master)");
-
-    let mut o = spawn_node_with_friends(&relay, O_MASTER, O_DEV, &[]).await;
-    let mut j = spawn_node_with_friends(&relay, J_MASTER, J_DEV, &[]).await;
-    sleep_ms(1500).await;
-    drain_events(&mut o);
-    drain_events(&mut j);
-
-    // Organic friend handshake O <-> J (drives the device-list/profile pushes both
-    // directions, warming J's resolver with O_DEV → O_MASTER and vice versa).
-    o.cmd_tx
-        .send(NodeCommand::SendFriendRequest { peer_id: j_master.clone() })
-        .await
-        .unwrap();
-    let j_got_req = wait_event(&mut j, std::time::Duration::from_secs(8), |ev| {
-        matches!(ev, NetworkEvent::FriendRequestReceived { .. })
-    })
-    .await;
-    assert!(j_got_req, "J must receive O's friend request");
-    j.cmd_tx
-        .send(NodeCommand::AcceptFriendRequest { peer_id: o_master.clone() })
-        .await
-        .unwrap();
-    expect_dm_pair_ready(&relay, &o, &j, 15).await;
-    // ...and J's resolver has learned O's device -> master mapping, which is
-    // the precondition the assertion below states.
-    wait_until(15, async || super::resolver::resolve(&o_dev) == o_master).await;
-    drain_events(&mut o);
-    drain_events(&mut j);
-
-    // Precondition: J's resolver maps O's device → O's master. Without this, the
-    // resolve in the PublicChannelMessage handler is a no-op and the test can't
-    // distinguish the fix.
-    assert_eq!(
-        super::resolver::resolve(&o_dev), o_master,
-        "J's resolver must map O's device → O's master after the friend handshake"
-    );
-
-    // O creates a server (+ implicit #general); J joins (forms the shared room so a
-    // SendToRoom public broadcast reaches J).
-    let server_id = create_server_and_wait(&mut o, "Public Test Server").await;
-    let general = general_channel_of(&server_id);
-    sleep_ms(300).await;
-    drain_events(&mut o);
-    drain_events(&mut j);
-
-    j.cmd_tx
-        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
-        .await
-        .unwrap();
-    let joined = wait_event(&mut j, std::time::Duration::from_secs(8), |ev| {
-        matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)
-    })
-    .await;
-    assert!(joined, "J must join the server");
-    sleep_ms(3000).await; // let membership + the shared server room settle
-
-    o.cmd_tx
-        .send(NodeCommand::SetChannelPublic {
-            server_id: server_id.clone(),
-            channel_id: general.clone(),
-            is_public: true,
-        })
-        .await
-        .unwrap();
-    sleep_ms(2000).await; // let the ChannelPublicChanged CRDT op converge to J
-    drain_events(&mut j);
-
-    // --- THE PAYOFF: O sends a PUBLIC channel message from its DEVICE; J must
-    // attribute it to O's MASTER (not O_DEV) ---
-    o.cmd_tx
-        .send(NodeCommand::SendChannelMessage {
-            server_id: server_id.clone(),
-            channel_id: general.clone(),
-            text: "public from a device".to_string(),
-            message_id: "pub-md-1".to_string(),
-            reply_to_mid: None,
-            link_preview: None,
-        })
-        .await
-        .unwrap();
-
-    // Live event: from_peer is the raw value handle_envelope_channel_message was
-    // called with — O's MASTER with the fix, O_DEV without it.
-    let attributed_to_master = wait_event(&mut j, std::time::Duration::from_secs(6), |ev| {
-        matches!(ev, NetworkEvent::ChannelMessageReceived { text, from_peer, .. }
-            if text == "public from a device" && *from_peer == o_master)
-    })
-    .await;
-    assert!(
-        attributed_to_master,
-        "J must receive the public channel message attributed to O's MASTER ({o_master}), not O's device ({o_dev})"
-    );
-    sleep_ms(200).await;
-
-    // Raw layer (device-keyed truth): the stored row's sender is O's MASTER. This
-    // is the assertion the master-collapsed `channel_messages` inspector can't make
-    // — it resolves device→master on read and would pass even on a device-keyed row.
-    assert_eq!(
-        j.raw_channel_message_sender("pub-md-1").as_deref(),
-        Some(o_master.as_str()),
-        "the stored public-channel row must be MASTER-keyed (raw), not device-keyed"
-    );
-    let msgs = j.channel_messages(&server_id, &general);
-    let row = msgs.iter().find(|m| m.text == "public from a device").expect("public message stored");
-    assert_eq!(row.sender_master, o_master, "public channel message attributed to O's master");
-    assert!(!row.is_mine, "received public message is not is_mine on J");
-}
 
 // A node emits a real RelayConnected event once its WS connection is up, which is
 // the signal the UI shows "Connected" from.
@@ -16543,139 +16388,6 @@ async fn channel_relay_catchup_covers_all_channels() {
     drop(j);
 }
 
-// Relay catch-up must deliver a PUBLIC channel's file caption too. The caption is a
-// plaintext `PublicChannelMessage` sent as a 0x03 broadcast, because guests cannot
-// decrypt an MLS topic frame, and a 0x03 broadcast never enters the ring while the
-// FileHeader rides the topic either way. The member came back to file metadata with
-// no message row to hang it on, so the post showed as nothing at all.
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
-async fn channel_relay_catchup_delivers_public_channel_file_caption() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-
-    let relay = MockRelay::new();
-
-    const O_MASTER: u8 = 114;
-    const J_MASTER: u8 = 124;
-    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
-    let j_master = NativeKeypair::from_secret_bytes(&seed_bytes(J_MASTER)).peer_id();
-
-    let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&j_master]).await;
-    sleep_ms(1200).await;
-    let mut j = spawn_node_with_friends(&relay, J_MASTER, J_MASTER, &[&o_master]).await;
-    expect_dm_pair_ready(&relay, &o, &j, 15).await;
-
-    let server_id = create_server_and_wait(&mut o, "Public Catchup Server").await;
-    let general = general_channel_of(&server_id);
-
-    j.cmd_tx
-        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
-        .await
-        .unwrap();
-    let joined = wait_event(&mut j, std::time::Duration::from_secs(8), |ev| {
-        matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)
-    })
-    .await;
-    assert!(joined, "joiner should join the server");
-    expect_mls_group(&[&o, &j], &server_id, 15).await;
-
-    o.cmd_tx
-        .send(NodeCommand::SetChannelPublic {
-            server_id: server_id.clone(),
-            channel_id: general.clone(),
-            is_public: true,
-        })
-        .await
-        .unwrap();
-    let published = wait_until(10, async || {
-        j.server_state(&server_id)
-            .is_some_and(|s| s.is_channel_public(&general))
-    })
-    .await;
-    assert!(published, "the member must know #general is public before it leaves");
-    drain_events(&mut o);
-    drain_events(&mut j);
-
-    // Member offline, owner posts a file with a caption, owner offline. The
-    // relay's ring is the only path either half can take.
-    relay.set_online(&j.device_id, false);
-    sleep_ms(500).await;
-    drain_events(&mut j);
-
-    let src = global_tmp.path().join("public.txt");
-    std::fs::write(&src, b"public channel file catch-up").expect("write src file");
-    o.cmd_tx
-        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
-            peer_id: None,
-            server_id: Some(server_id.clone()),
-            channel_id: Some(general.clone()),
-            file_path: src.to_str().unwrap().to_string(),
-            message_id: "public-file-catchup-1".to_string(),
-            message_text: "public-caption-test".to_string(),
-            vthumb: None,
-            override_width: None,
-            override_height: None,
-            voice: false,
-            poster: None,
-            album: None,
-        })))
-        .await
-        .unwrap();
-    // Wait on the ring rather than the clock. Both halves BELONG there; before
-    // the fix only the header arrived, so this is deliberately not an assertion
-    // — the verdict is the caption assertion further down, which says what the
-    // member actually ends up with.
-    let _ = wait_until(10, async || {
-        relay.topic_frames(&server_id, &general).len() >= 2
-    })
-    .await;
-    relay.set_online(&o.device_id, false);
-    sleep_ms(300).await;
-    drain_events(&mut o);
-
-    relay.set_online(&j.device_id, true);
-    let mut got_msg = false;
-    let mut got_fid: Option<String> = None;
-    wait_event(&mut j, std::time::Duration::from_secs(12), |ev| {
-        match ev {
-            NetworkEvent::ChannelMessageReceived { text, .. } if text == "public-caption-test" => {
-                got_msg = true;
-            }
-            NetworkEvent::FileHeaderReceived { file_id, file_name, .. }
-                if file_name.starts_with("public") =>
-            {
-                got_fid = Some(file_id.clone());
-            }
-            _ => {}
-        }
-        got_msg && got_fid.is_some()
-    })
-    .await;
-    let fid = got_fid.expect("the FileHeader must arrive via relay catch-up");
-    sleep_ms(500).await;
-
-    // The header alone is the bug: a files row with no message row renders as
-    // nothing, because the channel list is built from `channel_messages`.
-    assert!(
-        got_msg,
-        "a PUBLIC channel's file caption must reach a returning member: only the header replayed, so the card has no row to hang on"
-    );
-    assert!(
-        j.channel_messages(&server_id, &general).iter().any(|m| m.text == "public-caption-test"),
-        "caption row stored"
-    );
-    assert!(
-        j.file_meta(&fid).is_some(),
-        "file metadata row persisted from the replayed header"
-    );
-
-    drop(o);
-    drop(j);
-}
-
 // Relay catch-up must survive a channel subscribe that BEATS the room join. Dart
 // subscribes the moment the shell picks a channel, well before the socket has joined
 // the server room, and the relay answers neither `set_topic_buffer` nor
@@ -17071,234 +16783,6 @@ async fn channel_file_request_reroutes_to_online_holder_when_sender_offline() {
     drop(c);
 }
 
-// FileRequest gate and guest public downloads. Serving used to be UNGATED, so any
-// peer that learned a file_id could pull any file. Now a NON-member is refused a
-// private channel's file entirely; once the channel is PUBLIC, guest sync carries the
-// file's metadata, RequestPublicFile serves the bytes against the receipt cap, and a
-// file posted live reaches the guest as a plaintext message plus metadata.
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
-async fn file_request_gate_refuses_stranger_and_serves_guest_public() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-
-    let relay = MockRelay::new();
-    relay.start_wiretap();
-
-    const O_MASTER: u8 = 230;
-    const G_MASTER: u8 = 231; // stranger/guest — no friendship, never a member
-    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
-
-    let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[]).await;
-    sleep_ms(1200).await;
-    let mut g = spawn_node_with_friends(&relay, G_MASTER, G_MASTER, &[]).await;
-    sleep_ms(1200).await;
-
-    let server_id = create_server_and_wait(&mut o, "Gate Server").await;
-    let general = general_channel_of(&server_id);
-    sleep_ms(500).await;
-
-    let contents: &[u8] = b"gated bytes - guests only once public";
-    let src = global_tmp.path().join("gated.txt");
-    std::fs::write(&src, contents).expect("write src file");
-    drain_events(&mut o);
-    o.cmd_tx
-        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
-            peer_id: None,
-            server_id: Some(server_id.clone()),
-            channel_id: Some(general.clone()),
-            file_path: src.to_str().unwrap().to_string(),
-            message_id: "gate-file-1".to_string(),
-            message_text: String::new(),
-            vthumb: None,
-            override_width: None,
-            override_height: None,
-            voice: false,
-            poster: None,
-            album: None,
-        })))
-        .await
-        .unwrap();
-    let mut got_fid: Option<String> = None;
-    wait_event(&mut o, std::time::Duration::from_secs(8), |ev| {
-        if let NetworkEvent::FileCompleted { file_id, .. } = ev {
-            got_fid = Some(file_id.clone());
-        }
-        got_fid.is_some()
-    })
-    .await;
-    let fid = got_fid.expect("sender-side FileCompleted carries the file id");
-
-    // G joins the WS room as a GUEST (not-a-member branch of
-    // RequestPublicChannels) so direct sends to O can route.
-    g.cmd_tx
-        .send(NodeCommand::RequestPublicChannels { server_id: server_id.clone() })
-        .await
-        .unwrap();
-    sleep_ms(2500).await; // room join + presence settle
-    drain_events(&mut g);
-
-    g.cmd_tx
-        .send(NodeCommand::RequestFile {
-            file_id: fid.clone(),
-            peer_id: o_master.clone(),
-            chunks: vec![],
-        })
-        .await
-        .unwrap();
-    let leaked = wait_event(&mut g, std::time::Duration::from_secs(5), |ev| {
-        matches!(ev, NetworkEvent::FileCompleted { file_id, .. } if *file_id == fid)
-            || matches!(ev, NetworkEvent::FileHeaderReceived { file_id, .. } if *file_id == fid)
-    })
-    .await;
-    assert!(!leaked, "a non-member must NOT be served a private-channel file");
-    assert!(
-        g.file_meta(&fid).map(|m| m.completed_at.is_none()).unwrap_or(true),
-        "no bytes may have landed on the stranger's disk"
-    );
-
-    o.cmd_tx
-        .send(NodeCommand::SetChannelPublic {
-            server_id: server_id.clone(),
-            channel_id: general.clone(),
-            is_public: true,
-        })
-        .await
-        .unwrap();
-    sleep_ms(2000).await;
-    drain_events(&mut g);
-
-    g.cmd_tx
-        .send(NodeCommand::RequestPublicChannelSync {
-            server_id: server_id.clone(),
-            channel_id: general.clone(),
-            before_timestamp: None,
-        })
-        .await
-        .unwrap();
-    let mut synced_meta = false;
-    wait_event(&mut g, std::time::Duration::from_secs(8), |ev| {
-        if let NetworkEvent::PublicChannelSyncReceived { messages, .. } = ev {
-            synced_meta = messages.iter().any(|m| {
-                m.file_meta.as_ref().is_some_and(|fm| {
-                    fm.file_id == fid && fm.file_name == "gated.txt" && !fm.is_image
-                })
-            });
-        }
-        synced_meta
-    })
-    .await;
-    assert!(synced_meta, "guest sync must carry file metadata for the card");
-
-    drain_events(&mut g);
-    g.cmd_tx
-        .send(NodeCommand::RequestPublicFile {
-            server_id: server_id.clone(),
-            file_id: fid.clone(),
-            peer_hint: None,
-        })
-        .await
-        .unwrap();
-    let g_done = wait_event(&mut g, std::time::Duration::from_secs(10), |ev| {
-        matches!(ev, NetworkEvent::FileCompleted { file_id, .. } if *file_id == fid)
-    })
-    .await;
-    assert!(g_done, "guest must receive the public-channel file bytes");
-    assert_eq!(
-        relay.wiretap().lane_leaks(),
-        Vec::<String>::new(),
-        "the guest's request and the header with its key ride Olm"
-    );
-    sleep_ms(300).await;
-    let meta = g.file_meta(&fid).expect("guest persisted the files row");
-    let disk = meta.disk_path.expect("guest's completed file has a disk path");
-    assert_eq!(super::at_rest::read_all(std::path::Path::new(&disk)).unwrap(), contents, "guest holds the original bytes");
-
-    // 4. A file posted LIVE into the now-public channel reaches the guest as
-    // a plaintext message + metadata header (no MLS involved).
-    let live_src = global_tmp.path().join("live.txt");
-    std::fs::write(&live_src, b"live public file").expect("write live src");
-    drain_events(&mut g);
-    o.cmd_tx
-        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
-            peer_id: None,
-            server_id: Some(server_id.clone()),
-            channel_id: Some(general.clone()),
-            file_path: live_src.to_str().unwrap().to_string(),
-            message_id: "gate-file-live".to_string(),
-            message_text: "live caption".to_string(),
-            vthumb: None,
-            override_width: None,
-            override_height: None,
-            voice: false,
-            poster: None,
-            album: None,
-        })))
-        .await
-        .unwrap();
-    let mut live_row = false;
-    let mut live_meta = false;
-    wait_event(&mut g, std::time::Duration::from_secs(8), |ev| {
-        if matches!(ev, NetworkEvent::ChannelMessageReceived { text, .. } if text == "live caption") {
-            live_row = true;
-        }
-        if matches!(ev, NetworkEvent::FileHeaderReceived { file_name, .. } if file_name == "live.txt") {
-            live_meta = true;
-        }
-        live_row && live_meta
-    })
-    .await;
-    assert!(live_row, "guest must receive the live public file message");
-    assert!(live_meta, "guest must receive the live file's metadata header");
-
-    // 5. Owner-preview window: the LOCAL sync branch must return the LATEST page like
-    // the remote responder. `messages_since(0)` returned the OLDEST 50, landing a
-    // cold-started owner at the top of history.
-    for i in 0..55 {
-        o.cmd_tx
-            .send(NodeCommand::SendChannelMessage {
-                server_id: server_id.clone(),
-                channel_id: general.clone(),
-                text: format!("filler-{i}"),
-                message_id: format!("gate-filler-{i}"),
-                reply_to_mid: None,
-                link_preview: None,
-            })
-            .await
-            .unwrap();
-        // Distinct ms timestamps — the page query orders by `timestamp`, and
-        // 55 same-ms rows would make the window cut arbitrary (flaky).
-        sleep_ms(10).await;
-    }
-    sleep_ms(3000).await; // let the sends persist
-    drain_events(&mut o);
-    o.cmd_tx
-        .send(NodeCommand::RequestPublicChannelSync {
-            server_id: server_id.clone(),
-            channel_id: general.clone(),
-            before_timestamp: None,
-        })
-        .await
-        .unwrap();
-    let mut window_ok = false;
-    wait_event(&mut o, std::time::Duration::from_secs(8), |ev| {
-        if let NetworkEvent::PublicChannelSyncReceived { messages, .. } = ev {
-            let has_newest = messages.iter().any(|m| m.text == "filler-54");
-            let has_oldest = messages.iter().any(|m| m.text == "filler-0");
-            window_ok = has_newest && !has_oldest;
-            return true;
-        }
-        false
-    })
-    .await;
-    assert!(window_ok, "owner preview must load the LATEST page, not the oldest");
-
-    drop(o);
-    drop(g);
-}
-
 /// `node` posts the file at `path` in a channel; returns its file id once its own copy
 /// is complete.
 async fn post_channel_file(node: &mut TestNode, server_id: &str, channel_id: &str, path: &std::path::Path, mid: &str) -> String {
@@ -17329,122 +16813,6 @@ async fn post_channel_file(node: &mut TestNode, server_id: &str, channel_id: &st
     })
     .await;
     fid.expect("the sender's own copy completes")
-}
-
-/// A-F5: a guest takes a public file header only from the peer it asked, for the server
-/// it asked in. A friend copying the card's claim answers in the owner's place and the
-/// owner's own answer still lands; the peer asked answers naming another server the
-/// guest browses, and nothing lands.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn authz_a_guest_takes_a_public_file_header_only_from_the_peer_it_asked() {
-    use super::types::HavenMessage;
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-
-    let relay = MockRelay::new();
-    let id = |tag: u8| NativeKeypair::from_secret_bytes(&seed_bytes(tag)).peer_id();
-    let (o_tag, g_tag, m_tag) = (232u8, 233u8, 234u8);
-    // Friends, so the owner's answer needs no key exchange while the relay holds it.
-    let mut o = spawn_node_with_friends(&relay, o_tag, o_tag, &[&id(g_tag)]).await;
-    let mut g = spawn_node_with_friends(&relay, g_tag, g_tag, &[&id(o_tag), &id(m_tag)]).await;
-    let m = spawn_node_with_friends(&relay, m_tag, m_tag, &[&id(g_tag)]).await;
-    expect_dm_pair_ready(&relay, &o, &g, 30).await;
-    expect_dm_pair_ready(&relay, &g, &m, 30).await;
-
-    let first = create_server_and_wait(&mut o, "Guest Pull").await;
-    let second = create_server_and_wait(&mut o, "Guest Browse").await;
-    let general = general_channel_of(&first);
-    o.cmd_tx
-        .send(NodeCommand::SetChannelPublic { server_id: first.clone(), channel_id: general.clone(), is_public: true })
-        .await
-        .unwrap();
-    assert!(
-        wait_until(10, async || o.live_server_state(&first).await.is_some_and(|s| s.is_channel_public(&general))).await,
-        "the owner makes #general public",
-    );
-    let (one, two) = (global_tmp.path().join("one.txt"), global_tmp.path().join("two.txt"));
-    std::fs::write(&one, b"the first public file").unwrap();
-    std::fs::write(&two, b"the second public file").unwrap();
-    let fid = post_channel_file(&mut o, &first, &general, &one, "guest-pull-1").await;
-    let fid2 = post_channel_file(&mut o, &first, &general, &two, "guest-pull-2").await;
-
-    for sid in [&first, &second] {
-        g.cmd_tx.send(NodeCommand::RequestPublicChannels { server_id: sid.clone() }).await.unwrap();
-        assert!(wait_until(10, async || relay.room_devices(sid).contains(&g.device_id)).await, "G browses {sid}");
-    }
-    // G hears the owner and the friend in #general's server, as it would from a post.
-    for speaker in [&o.device_id, &m.device_id] {
-        relay.inject(&first, speaker, &g.device_id, serde_json::to_vec(&HavenMessage::RecoveryStop).unwrap());
-    }
-    flush_frames(&relay, &mut g).await;
-
-    // What the owner's header claims, which anyone who saw the card can copy.
-    let header_for = |file_id: &str, sid: &str| {
-        let card = o.file_meta(file_id).expect("the owner's card");
-        HavenMessage::PublicFileHeader {
-            file_id: file_id.to_string(),
-            name: card.file_name,
-            ext: card.file_ext,
-            mime: card.mime_type,
-            size: card.size_bytes,
-            img: false,
-            w: None,
-            h: None,
-            mid: card.message_id,
-            sid: sid.to_string(),
-            cid: general.clone(),
-            ts: card.created_at,
-            aes_key: "00".repeat(32),
-            aes_nonce: "00".repeat(12),
-            author: Some(o.master_id.clone()),
-            sha256: card.sha256,
-        }
-    };
-    // Whether G takes a header for `file_id` before the friend's barrier arrives.
-    let taken_before_barrier = async |g: &mut TestNode, file_id: &str| {
-        carry_as(&m, g, HavenMessage::TypingIndicator { server_id: String::new(), channel_id: g.master_id.clone() }).await;
-        let mut taken = false;
-        assert!(
-            wait_event(g, std::time::Duration::from_secs(15), |ev| {
-                taken |= matches!(ev, NetworkEvent::FileHeaderReceived { file_id: f, .. } if f == file_id);
-                matches!(ev, NetworkEvent::TypingStarted { peer_id, .. } if *peer_id == m.master_id)
-            })
-            .await,
-            "the barrier arrives",
-        );
-        taken
-    };
-
-    // G asks the owner, whose answer the relay keeps back; the friend answers instead.
-    relay.hold_direct(&o.device_id, &g.device_id);
-    relay.hold_streams(&o.device_id, &g.device_id);
-    g.cmd_tx
-        .send(NodeCommand::RequestPublicFile { server_id: first.clone(), file_id: fid.clone(), peer_hint: Some(o.device_id.clone()) })
-        .await
-        .unwrap();
-    assert!(wait_until(20, async || relay.held_stream_count(&o.device_id, &g.device_id) > 0).await, "the owner answers");
-    carry_as(&m, &g, header_for(&fid, &first)).await;
-    assert!(!taken_before_barrier(&mut g, &fid).await, "A-F5: a header from a peer we did not ask was taken");
-    relay.release_held(&o.device_id, &g.device_id);
-    relay.release_streams(&o.device_id, &g.device_id, true);
-    assert!(
-        wait_event(&mut g, std::time::Duration::from_secs(15), |ev| {
-            matches!(ev, NetworkEvent::FileCompleted { file_id, .. } if *file_id == fid)
-        })
-        .await,
-        "the owner's own answer still lands",
-    );
-
-    // G asks the friend, which answers for the other server G browses.
-    g.cmd_tx
-        .send(NodeCommand::RequestPublicFile { server_id: first.clone(), file_id: fid2.clone(), peer_hint: Some(m.device_id.clone()) })
-        .await
-        .unwrap();
-    carry_as(&m, &g, header_for(&fid2, &second)).await;
-    assert!(!taken_before_barrier(&mut g, &fid2).await, "A-F5: a header naming another server answered the pull");
-    assert!(g.file_meta(&fid2).is_none_or(|meta| meta.completed_at.is_none()), "A-F5: bytes landed for the other server");
 }
 
 // SELF-DM ("Saved messages"): a DM whose recipient is our OWN master is a
@@ -21905,7 +21273,6 @@ async fn authz_a_stranger_in_a_forwarder_room_meets_only_the_forwarder() {
     let to = |target: &str, data: &[u8]| WsCommand::SendDirect { room_code: room.clone(), target_peer: target.to_string(), data: data.to_vec() };
     s_tx.send(WsCommand::JoinRoom { room_code: room.clone() }).unwrap();
     s_tx.send(WsCommand::SendToRoom { room_code: room.clone(), data: b"to the room".to_vec() }).unwrap();
-    s_tx.send(WsCommand::SendPublic { room_code: room.clone(), data: b"to everyone".to_vec() }).unwrap();
     s_tx.send(to(&viewer, b"to the viewer")).unwrap();
     s_tx.send(WsCommand::SendBinaryDirect { room_code: room.clone(), target_peer: viewer.clone(), data: b"stream".to_vec(), credit: Default::default() }).unwrap();
     barrier(&s_tx);
@@ -33565,299 +32932,6 @@ async fn a_join_restored_after_a_restart_still_carries_its_ask() {
     );
 }
 
-/// D6: a channel closed to most members never shows to a guest: a guest browsing when
-/// it closes is told, and an admin flagging it public again changes nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn authz_a_hidden_channel_never_shows_to_a_guest() {
-    use crate::crdt::operations::CrdtPayload;
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    let (o, m, x, server_id) = three_member_server(&relay, 226, 227, 228).await;
-    let mut g = spawn_node_with_friends(&relay, 229, 229, &[]).await;
-    let general = general_channel_of(&server_id);
-    let lobby = format!("{}-lobby", &server_id[..8]);
-
-    let commands = [
-        NodeCommand::CreateChannel {
-            server_id: server_id.clone(), channel_id: lobby.clone(), name: "lobby".into(), category: None,
-            channel_type: "text".into(),
-        },
-        NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: lobby.clone(), is_public: true },
-        NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: general.clone(), is_public: true },
-        NodeCommand::ChangeRole { server_id: server_id.clone(), peer_id: m.master_id.clone(), new_role: "admin".into() },
-    ];
-    for command in commands {
-        o.cmd_tx.send(command).await.unwrap();
-    }
-    let settled = async |node: &TestNode| node.live_server_state(&server_id).await.is_some_and(|s| {
-        s.is_channel_public(&lobby)
-            && s.is_channel_public(&general)
-            && s.get_role(&m.master_id) == crate::crdt::operations::MemberRole::Admin
-    });
-    assert!(wait_until(15, async || settled(&o).await && settled(&x).await).await, "O and X hold the setup");
-
-    // Any member can tell a guest anything about the server's name and channels (the
-    // preview is unauthenticated, accepted); the honest ones never name a closed one.
-    relay.swallow_direct(&m.device_id, &g.device_id);
-    // A guest asks again on every relay connect, so answers to an earlier ask can still
-    // be on their way: `lobby_named` picks the answers given after the room held that name.
-    let guest_lists = async |g: &mut TestNode, lobby_named: &str| {
-        g.cmd_tx.send(NodeCommand::RequestPublicChannels { server_id: server_id.clone() }).await.unwrap();
-        let mut listed: Vec<Vec<String>> = Vec::new();
-        wait_event(g, std::time::Duration::from_secs(10), |ev| {
-            if let NetworkEvent::PublicChannelListReceived { server_id: sid, channels, .. } = ev
-                && *sid == server_id
-                && channels.iter().any(|c| c.channel_id == lobby && c.name == lobby_named)
-            {
-                listed.push(channels.iter().map(|c| c.channel_id.clone()).collect());
-            }
-            listed.len() == 2
-        })
-        .await;
-        assert_eq!(listed.len(), 2, "O and X both answer the guest");
-        listed
-    };
-    for ids in guest_lists(&mut g, "lobby").await {
-        assert!(ids.contains(&general), "the guest sees the public channel");
-    }
-
-    o.cmd_tx
-        .send(NodeCommand::SetChannelVisibility { server_id: server_id.clone(), channel_id: general.clone(), visibility: "admin".into() })
-        .await
-        .unwrap();
-    assert!(
-        wait_event(&mut g, std::time::Duration::from_secs(10), |ev| matches!(
-            ev, NetworkEvent::PublicChannelConfigChanged { channel_id, is_public: false, .. } if *channel_id == general
-        ))
-        .await,
-        "the guest browsing is told the channel closed"
-    );
-    let closed = async |node: &TestNode| node.live_server_state(&server_id).await
-        .is_some_and(|s| s.channels.get(&general).is_some_and(|c| c.restricted()));
-    assert!(wait_until(10, async || closed(&o).await && closed(&x).await).await, "O and X close it");
-
-    // M, an admin now, flags the closed channel public again. A rename behind it on
-    // the same session is the barrier: once it lands, the flag was judged.
-    let reopen = forge_crdt_op(&server_id, &m.master_id,
-        CrdtPayload::ChannelPublicChanged { channel_id: general.clone(), is_public: true }, 0, Some(&m.master_kp));
-    let rename = forge_crdt_op(&server_id, &m.master_id,
-        CrdtPayload::ChannelRenamed { channel_id: lobby.clone(), new_name: "hall".into() }, 1, Some(&m.master_kp));
-    for target in [&o, &x] {
-        carry_as(&m, target, crdt_broadcast(&server_id, &reopen)).await;
-        carry_as(&m, target, crdt_broadcast(&server_id, &rename)).await;
-    }
-    let renamed = async |node: &TestNode| node.live_server_state(&server_id).await
-        .is_some_and(|s| s.channels.get(&lobby).is_some_and(|c| c.name == "hall"));
-    assert!(wait_until(10, async || renamed(&o).await && renamed(&x).await).await, "the barrier lands");
-    for (node, who) in [(&o, "O"), (&x, "X")] {
-        assert!(!node.live_server_state(&server_id).await.unwrap().is_channel_public(&general), "{who} holds a closed channel public");
-    }
-    for ids in guest_lists(&mut g, "hall").await {
-        assert!(!ids.contains(&general), "a guest was shown {ids:?}");
-    }
-}
-
-/// D6: a guest keeps a public channel's posts in memory only. None reaches its
-/// database, a member's delete still takes one away, and leaving forgets them all.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn authz_a_guest_keeps_public_posts_in_memory_only() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    let mut o = spawn_node_with_friends(&relay, 232, 232, &[]).await;
-    let mut g = spawn_node_with_friends(&relay, 233, 233, &[]).await;
-    let server_id = create_server_and_wait(&mut o, "Open Door").await;
-    let general = general_channel_of(&server_id);
-    o.cmd_tx
-        .send(NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: general.clone(), is_public: true })
-        .await
-        .unwrap();
-    assert!(
-        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_channel_public(&general))).await,
-        "the channel goes public"
-    );
-
-    let browse = async |g: &mut TestNode| {
-        g.cmd_tx.send(NodeCommand::RequestPublicChannels { server_id: server_id.clone() }).await.unwrap();
-        assert!(
-            wait_event(g, std::time::Duration::from_secs(10), |ev| matches!(
-                ev, NetworkEvent::PublicChannelListReceived { server_id: sid, .. } if *sid == server_id
-            ))
-            .await,
-            "the guest sees the server's public channels"
-        );
-    };
-    let post = async |mid: &str| {
-        o.cmd_tx
-            .send(NodeCommand::SendChannelMessage {
-                server_id: server_id.clone(), channel_id: general.clone(), text: mid.into(),
-                message_id: mid.into(), reply_to_mid: None, link_preview: None,
-            })
-            .await
-            .unwrap();
-    };
-    let delete = async |mid: &str| {
-        o.cmd_tx
-            .send(NodeCommand::DeleteChannelMessage {
-                server_id: server_id.clone(), channel_id: general.clone(), message_id: mid.into(),
-            })
-            .await
-            .unwrap();
-    };
-
-    browse(&mut g).await;
-    post("d6-first").await;
-    assert!(
-        wait_event(&mut g, std::time::Duration::from_secs(10), |ev| matches!(
-            ev, NetworkEvent::ChannelMessageReceived { message_id, .. } if message_id == "d6-first"
-        ))
-        .await,
-        "the guest sees the post live"
-    );
-    assert!(g.channel_messages(&server_id, &general).is_empty(), "a guest stored a public post");
-    delete("d6-first").await;
-    assert!(
-        wait_event(&mut g, std::time::Duration::from_secs(10), |ev| matches!(
-            ev, NetworkEvent::ChannelMessageDeleted { message_id, .. } if message_id == "d6-first"
-        ))
-        .await,
-        "a member's delete still reaches the guest"
-    );
-
-    post("d6-second").await;
-    assert!(
-        wait_event(&mut g, std::time::Duration::from_secs(10), |ev| matches!(
-            ev, NetworkEvent::ChannelMessageReceived { message_id, .. } if message_id == "d6-second"
-        ))
-        .await,
-        "the guest sees the second post"
-    );
-    g.cmd_tx.send(NodeCommand::LeaveGuestRoom { server_id: server_id.clone() }).await.unwrap();
-    browse(&mut g).await;
-    // A delete of the post from before the leave, then a new post as the barrier: the
-    // guest no longer holds the old post, so the delete has nothing to take away.
-    delete("d6-second").await;
-    post("d6-third").await;
-    let mut forgot = true;
-    assert!(
-        wait_event(&mut g, std::time::Duration::from_secs(10), |ev| match ev {
-            NetworkEvent::ChannelMessageDeleted { message_id, .. } if message_id == "d6-second" => {
-                forgot = false;
-                false
-            }
-            NetworkEvent::ChannelMessageReceived { message_id, .. } => message_id == "d6-third",
-            _ => false,
-        })
-        .await,
-        "the guest sees the third post"
-    );
-    assert!(forgot, "the guest kept a post from before it left");
-    assert!(g.channel_messages(&server_id, &general).is_empty());
-}
-
-/// D6: a guest learns who wrote a public post only from that author's own signed card,
-/// which a member holds from the author's profile update; a name a member makes up is
-/// never shown.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn authz_a_guest_shows_an_author_only_by_its_own_card() {
-    use base64::Engine as _;
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    let (o, m, x, server_id) = three_member_server(&relay, 234, 235, 236).await;
-    let mut g = spawn_node_with_friends(&relay, 237, 237, &[]).await;
-    let general = general_channel_of(&server_id);
-
-    o.cmd_tx
-        .send(NodeCommand::UpdateProfile {
-            display_name: "Owen".into(), status: String::new(), about_me: String::new(), avatar_bytes: None,
-            banner_bytes: None, twitch_username: String::new(), showcase_board: None, showcase_assets: None,
-            avatar_frame: None, avatar_anim: None, banner_anim: None, support_creds: None, name_color: None,
-        })
-        .await
-        .unwrap();
-    assert!(
-        wait_until(10, async || x.store().load_signed_card(&o.master_id).is_some_and(|c| c.display_name == "Owen")).await,
-        "X keeps the card O's profile update carried"
-    );
-    o.cmd_tx
-        .send(NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: general.clone(), is_public: true })
-        .await
-        .unwrap();
-    o.cmd_tx
-        .send(NodeCommand::SendChannelMessage {
-            server_id: server_id.clone(), channel_id: general.clone(), text: "for guests".into(),
-            message_id: "d6-card".into(), reply_to_mid: None, link_preview: None,
-        })
-        .await
-        .unwrap();
-    assert!(
-        wait_until(10, async || x.channel_messages(&server_id, &general).iter().any(|m| m.text == "for guests")).await,
-        "X holds the post"
-    );
-
-    // Only X answers the guest.
-    relay.swallow_direct(&o.device_id, &g.device_id);
-    relay.swallow_direct(&m.device_id, &g.device_id);
-    g.cmd_tx.send(NodeCommand::RequestPublicChannels { server_id: server_id.clone() }).await.unwrap();
-    assert!(
-        wait_event(&mut g, std::time::Duration::from_secs(10), |ev| matches!(
-            ev, NetworkEvent::PublicChannelListReceived { server_id: sid, .. } if *sid == server_id
-        ))
-        .await,
-        "the guest sees the public channel"
-    );
-    g.cmd_tx
-        .send(NodeCommand::RequestPublicChannelSync { server_id: server_id.clone(), channel_id: general.clone(), before_timestamp: None })
-        .await
-        .unwrap();
-    let mut owen = false;
-    wait_event(&mut g, std::time::Duration::from_secs(10), |ev| {
-        if let NetworkEvent::PublicChannelSyncReceived { sender_profiles, .. } = ev {
-            owen = sender_profiles.iter().any(|p| p.peer_id == o.master_id && p.name.as_deref() == Some("Owen"));
-        }
-        owen
-    })
-    .await;
-    assert!(owen, "the guest shows the author by the card X held");
-
-    // M labels O's posts with a name of its own, under its own key.
-    let payload = super::crypto_handler::card_signing_payload(&o.master_id, 99, "Not Owen", "");
-    let pk = base64::engine::general_purpose::STANDARD.encode(m.master_kp.public_key_protobuf());
-    let (Some(sig), Some(pk)) = super::crypto_handler::sign_message(&m.master_kp, &pk, &payload) else { panic!("signs") };
-    let forged = super::types::SignedCard {
-        master: o.master_id.clone(), display_name: "Not Owen".into(), avatar_hash: String::new(), updated_at: 99, sig, pk, stream_overlay: None,
-    };
-    let answer = super::types::HavenMessage::PublicChannelSyncResponse {
-        server_id: server_id.clone(),
-        channel_id: general.clone(),
-        messages: Vec::new(),
-        has_more: false,
-        sender_cards: [(o.master_id.clone(), super::types::SenderCard { card: forged, avatar_b64: String::new() })].into(),
-    };
-    // M's own answer to the guest's request stays swallowed: under load it leaves after
-    // this point and would carry O's real card. Only the forged page is empty.
-    send_as(&relay, &server_id, &m, &g, answer).await;
-    let mut shown: Option<Vec<(String, Option<String>)>> = None;
-    wait_event(&mut g, std::time::Duration::from_secs(10), |ev| {
-        if let NetworkEvent::PublicChannelSyncReceived { sender_profiles, messages, .. } = ev
-            && messages.is_empty()
-        {
-            shown = Some(sender_profiles.iter().map(|p| (p.peer_id.clone(), p.name.clone())).collect());
-        }
-        shown.is_some()
-    })
-    .await;
-    assert_eq!(shown, Some(Vec::new()), "the guest showed a name M made up");
-}
-
 /// E4: a member backfills a channel post signed by someone who was never a member.
 /// It verifies, but the receiver's membership record refuses it; the member's own
 /// post in the same batch lands.
@@ -38528,163 +37602,6 @@ async fn authz_a_sibling_lane_stamp_never_runs_ahead_of_its_frame() {
     );
     let since = b.store().get_friend_row(&friend).unwrap().map(|row| row.2);
     assert!(since.is_some_and(|s| s <= ceiling), "a far-future friendship stamp landed: {since:?}");
-}
-
-/// The first frame `from` sent whose body is `kind` and contains `marker`.
-fn recorded_frame(relay: &MockRelay, from: &str, kind: &str, marker: &str) -> Vec<u8> {
-    relay
-        .recorded_frames(from)
-        .into_iter()
-        .find(|data| {
-            let body = super::frame_auth::unchecked_body(data);
-            let named = serde_json::from_slice::<serde_json::Value>(body)
-                .is_ok_and(|v| v.get("type").and_then(|t| t.as_str()) == Some(kind));
-            named && body.windows(marker.len()).any(|w| w == marker.as_bytes())
-        })
-        .unwrap_or_else(|| panic!("{from} never sent a {kind} frame holding {marker}"))
-}
-
-/// A29 (B11 variants). A public channel's frames are plaintext and wait in the
-/// relay's ring, so the relay can hand an old one back at will: an old unreaction
-/// took away a later re-add, and an old card replaced a newer one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
-async fn authz_a_replayed_public_unreaction_or_card_never_undoes_a_later_one() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-
-    let relay = MockRelay::new();
-    const O_MASTER: u8 = 115;
-    const J_MASTER: u8 = 125;
-    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
-    let j_master = NativeKeypair::from_secret_bytes(&seed_bytes(J_MASTER)).peer_id();
-    let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&j_master]).await;
-    let dm_room = super::types::dm_room_code(&o_master, &j_master);
-    assert!(wait_until(10, async || relay.room_devices(&dm_room).contains(&o.device_id)).await, "O is up before J keys it");
-    let mut j = spawn_node_with_friends(&relay, J_MASTER, J_MASTER, &[&o_master]).await;
-    expect_dm_pair_ready(&relay, &o, &j, 15).await;
-
-    let server_id = create_server_and_wait(&mut o, "Public Replay Server").await;
-    let general = general_channel_of(&server_id);
-    j.cmd_tx
-        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
-        .await
-        .unwrap();
-    assert!(
-        wait_event(&mut j, std::time::Duration::from_secs(8), |ev| {
-            matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)
-        })
-        .await,
-        "the member joins"
-    );
-    expect_mls_group(&[&o, &j], &server_id, 15).await;
-    o.cmd_tx
-        .send(NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: general.clone(), is_public: true })
-        .await
-        .unwrap();
-    assert!(
-        wait_until(10, async || j.server_state(&server_id).is_some_and(|s| s.is_channel_public(&general))).await,
-        "the member knows #general is public"
-    );
-
-    const MID: &str = "pub-replay-1";
-    drain_events(&mut j);
-    o.cmd_tx
-        .send(NodeCommand::SendChannelMessage {
-            server_id: server_id.clone(),
-            channel_id: general.clone(),
-            text: "see https://example.com/replay".to_string(),
-            message_id: MID.to_string(),
-            reply_to_mid: None,
-            link_preview: None,
-        })
-        .await
-        .unwrap();
-    assert!(
-        wait_event(&mut j, std::time::Duration::from_secs(10), |ev| {
-            matches!(ev, NetworkEvent::ChannelMessageReceived { message_id, .. } if message_id == MID)
-        })
-        .await,
-        "the member gets the post"
-    );
-    relay.set_recording(&o.device_id, true);
-    relay.set_recording(&j.device_id, true);
-
-    // J reacts, takes it back and reacts again; the relay replays the take-back.
-    let react = |add: bool| {
-        let (server_id, channel_id) = (server_id.clone(), general.clone());
-        let (message_id, emoji) = (MID.to_string(), "👍".to_string());
-        if add {
-            NodeCommand::AddChannelReaction { server_id, channel_id, message_id, emoji }
-        } else {
-            NodeCommand::RemoveChannelReaction { server_id, channel_id, message_id, emoji }
-        }
-    };
-    for add in [true, false, true] {
-        drain_events(&mut o);
-        j.cmd_tx.send(react(add)).await.unwrap();
-        assert!(
-            wait_event(&mut o, std::time::Duration::from_secs(10), |ev| match ev {
-                NetworkEvent::ChannelReactionAdded { message_id, .. } => add && message_id == MID,
-                NetworkEvent::ChannelReactionRemoved { message_id, .. } => !add && message_id == MID,
-                _ => false,
-            })
-            .await,
-            "the owner sees the reaction change (add = {add})"
-        );
-    }
-    let unreact = recorded_frame(&relay, &j.device_id, "pub_ch_unreact", MID);
-    relay.inject(&server_id, &j.device_id, &o.device_id, unreact);
-    let removed = seen_before_flush(&relay, &mut o, |ev| matches!(ev, NetworkEvent::ChannelReactionRemoved { .. })).await;
-    assert!(!removed, "a replayed unreaction was shown as removing the re-add");
-    let held = o.store().load_reactions_for_messages(&[MID.to_string()]).unwrap_or_default();
-    assert!(
-        held.get(MID).is_some_and(|r| r.iter().any(|(emoji, reactor, _)| emoji == "👍" && *reactor == j_master)),
-        "a replayed unreaction removed the re-add: {held:?}"
-    );
-
-    // O sets card A, then card B over the same text; the relay replays A.
-    let card = |title: &str| crate::node::LinkPreviewRef {
-        url: "https://example.com/replay".to_string(),
-        title: title.to_string(),
-        description: String::new(),
-        domain: "example.com".to_string(),
-        site_name: String::new(),
-        thumb_webp_b64: None,
-        thumb_w: None,
-        thumb_h: None,
-        rich: None,
-    };
-    for title in ["replay-card-a", "replay-card-b"] {
-        drain_events(&mut j);
-        o.cmd_tx
-            .send(NodeCommand::AttachChannelLinkPreview {
-                server_id: server_id.clone(),
-                channel_id: general.clone(),
-                message_id: MID.to_string(),
-                preview: Some(Box::new(card(title))),
-            })
-            .await
-            .unwrap();
-        assert!(
-            wait_event(&mut j, std::time::Duration::from_secs(10), |ev| {
-                matches!(ev, NetworkEvent::ChannelLinkPreviewUpdated { preview: Some(p), .. } if p.title == title)
-            })
-            .await,
-            "the member gets {title}"
-        );
-    }
-    let first_card = recorded_frame(&relay, &o.device_id, "pub_lp_set", "replay-card-a");
-    relay.inject(&server_id, &o.device_id, &j.device_id, first_card);
-    // Card B can arrive twice (public channel ops ride two transports), so only the
-    // replayed card counts as a flip.
-    let flipped = seen_before_flush(&relay, &mut j, |ev| {
-        matches!(ev, NetworkEvent::ChannelLinkPreviewUpdated { preview: Some(p), .. } if p.title == "replay-card-a")
-    })
-    .await;
-    let shown = j.store().get_channel_message_sig_row(MID).and_then(|r| r.link_preview).map(|c| c.title);
-    assert!(!flipped && shown.as_deref() == Some("replay-card-b"), "a replayed older card replaced the newer one: {shown:?}");
 }
 
 /// HOL-SEC-056. A sibling's announce for a server we already hold used to run the
@@ -50444,7 +49361,6 @@ pub(crate) mod g1_probe {
         }
         let key = match cmd {
             WsCommand::SendToRoom { data, .. }
-            | WsCommand::SendPublic { data, .. }
             | WsCommand::SendToRoomTopic { data, .. } => format!("bcast:{}", payload_kind(data)),
             WsCommand::SendDirect { data, .. }
             | WsCommand::SendDirectImage { data, .. }
@@ -50460,7 +49376,7 @@ pub(crate) mod g1_probe {
             | WsCommand::SendDirectImage { target_peer, data, .. }
             | WsCommand::SendBinaryDirect { target_peer, data, .. }
             | WsCommand::SendChannelDirect { target_peer, data, .. } => (false, hash(target_peer.as_bytes()).max(1), data.len()),
-            WsCommand::SendToRoom { data, .. } | WsCommand::SendPublic { data, .. } | WsCommand::SendToRoomTopic { data, .. } => {
+            WsCommand::SendToRoom { data, .. } | WsCommand::SendToRoomTopic { data, .. } => {
                 (false, 0, data.len())
             }
             _ => (false, 0, 64),
@@ -60100,66 +59016,6 @@ async fn w2c_a_cleared_holder_never_ends_a_returning_members_catch_up() {
     assert!(whole, "J kept {} of {ROWS} rows: the holder that cleared ended its catch-up", g13w3_rows(&j, &server_id, &general));
 }
 
-/// A guest reading a public channel where the one member answering cleared its copy:
-/// the page says more follows, never that the channel starts there.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn w2c_a_cleared_member_never_shows_a_guest_the_channels_start() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    let (o, m, x, server_id) = three_member_server(&relay, 232, 233, 234).await;
-    let mut g = spawn_node_with_friends(&relay, 235, 235, &[]).await;
-    let general = general_channel_of(&server_id);
-    o.cmd_tx
-        .send(NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: general.clone(), is_public: true })
-        .await
-        .unwrap();
-    assert!(wait_until(10, async || x.server_state(&server_id).is_some_and(|s| s.is_channel_public(&general))).await, "X learns the channel is public");
-    let post = async |text: &str, mid: &str| {
-        o.cmd_tx
-            .send(NodeCommand::SendChannelMessage {
-                server_id: server_id.clone(), channel_id: general.clone(), text: text.into(),
-                message_id: mid.into(), reply_to_mid: None, link_preview: None,
-            })
-            .await
-            .unwrap();
-        assert!(
-            wait_until(10, async || x.channel_messages(&server_id, &general).iter().any(|m| m.text == text)).await,
-            "X holds {text}",
-        );
-    };
-    post("before the clear", "w2c2-g1").await;
-    x.store().clear_channel_history(super::types::now_ms()).expect("X clears its history");
-    post("after the clear", "w2c2-g2").await;
-
-    // Only X answers the guest.
-    relay.swallow_direct(&o.device_id, &g.device_id);
-    relay.swallow_direct(&m.device_id, &g.device_id);
-    g.cmd_tx.send(NodeCommand::RequestPublicChannels { server_id: server_id.clone() }).await.unwrap();
-    assert!(
-        wait_event(&mut g, std::time::Duration::from_secs(10), |ev| matches!(
-            ev, NetworkEvent::PublicChannelListReceived { server_id: sid, .. } if *sid == server_id
-        ))
-        .await,
-        "the guest sees the public channel"
-    );
-    g.cmd_tx
-        .send(NodeCommand::RequestPublicChannelSync { server_id: server_id.clone(), channel_id: general.clone(), before_timestamp: None })
-        .await
-        .unwrap();
-    let mut page = None;
-    wait_event(&mut g, std::time::Duration::from_secs(10), |ev| {
-        if let NetworkEvent::PublicChannelSyncReceived { messages, has_more, .. } = ev {
-            page = Some((messages.iter().map(|m| m.text.clone()).collect::<Vec<_>>(), *has_more));
-        }
-        page.is_some()
-    })
-    .await;
-    assert_eq!(page, Some((vec!["after the clear".to_string()], true)), "a cleared member showed the guest the channel's start");
-}
-
 // w2-e
 
 impl MockRelay {
@@ -61866,10 +60722,9 @@ fn channel_batch_rows_sent(relay: &MockRelay, from: &TestNode, to: &TestNode) ->
         .collect()
 }
 
-/// A server with a public #general holding one kept post and one the owner deleted,
-/// a stranger `g` in its room as a guest; with `files`, each post is a file and its id
-/// comes back, kept first.
-async fn public_channel_with_a_deleted_post(relay: &MockRelay, o: &mut TestNode, g: &TestNode, files: Option<&std::path::Path>) -> (String, String, Vec<String>) {
+/// A server whose #general holds one kept post and one the owner deleted; with `files`,
+/// each post is a file and its id comes back, kept first.
+async fn channel_with_a_deleted_post(o: &mut TestNode, files: Option<&std::path::Path>) -> (String, String, Vec<String>) {
     let server_id = create_server_and_wait(o, "Evidence Server").await;
     let general = general_channel_of(&server_id);
     let mut fids = Vec::new();
@@ -61904,39 +60759,12 @@ async fn public_channel_with_a_deleted_post(relay: &MockRelay, o: &mut TestNode,
         wait_until(10, async || o.store().get_channel_message_hidden_at("gp1-del").is_some()).await,
         "the owner deletes its post"
     );
-    o.cmd_tx
-        .send(NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: general.clone(), is_public: true })
-        .await
-        .unwrap();
-    assert!(
-        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_channel_public(&general))).await,
-        "the channel goes public"
-    );
-    g.cmd_tx.send(NodeCommand::RequestPublicChannels { server_id: server_id.clone() }).await.unwrap();
-    assert!(wait_until(10, async || relay.room_devices(&server_id).contains(&g.device_id)).await, "the stranger is in the room");
     (server_id, general, fids)
 }
 
-/// The guest page `g` gets for `general`: what a stranger may read, and proof the holder answers it.
-async fn guest_page(g: &mut TestNode, server_id: &str, general: &str) -> Vec<super::types::GuestSyncMessageFfi> {
-    g.cmd_tx
-        .send(NodeCommand::RequestPublicChannelSync { server_id: server_id.to_string(), channel_id: general.to_string(), before_timestamp: None })
-        .await
-        .unwrap();
-    let mut page = None;
-    wait_event(g, std::time::Duration::from_secs(10), |ev| {
-        if let NetworkEvent::PublicChannelSyncReceived { messages, .. } = ev {
-            page = Some(messages.clone());
-        }
-        page.is_some()
-    })
-    .await;
-    page.expect("the stranger gets the guest page")
-}
-
 // HOL-SEC-194: the member channel sync responder answers only a member who may see
-// the channel; its page carries deleted posts' text. A public channel's stranger reads
-// the guest page, which leaves them out.
+// the channel; its page carries deleted posts' text. A stranger with an Olm session (a
+// friend who is no member) gets nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
 async fn a_non_member_channel_sync_ask_gets_no_deleted_text() {
@@ -61945,9 +60773,9 @@ async fn a_non_member_channel_sync_ask_gets_no_deleted_text() {
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
     relay.start_wiretap();
-    let mut o = spawn_node_with_friends(&relay, 230, 230, &[]).await;
-    let mut g = spawn_node_with_friends(&relay, 231, 231, &[]).await; // a stranger: never a member
-    let (server_id, general, _) = public_channel_with_a_deleted_post(&relay, &mut o, &g, None).await;
+    let mut o = spawn_node_with_friends(&relay, 230, 230, &[&keys(231).peer_id()]).await;
+    let g = spawn_node_with_friends(&relay, 231, 231, &[&keys(230).peer_id()]).await; // a friend, never a member
+    let (server_id, general, _) = channel_with_a_deleted_post(&mut o, None).await;
 
     for since_timestamp in [0, 1] {
         let ask = super::types::HavenMessage::ChannelSyncRequest {
@@ -61961,9 +60789,6 @@ async fn a_non_member_channel_sync_ask_gets_no_deleted_text() {
         carry_as(&g, &o, ask).await;
     }
     expect_olm_confirmed(&o, &g, 30).await;
-    let page = guest_page(&mut g, &server_id, &general).await;
-    assert!(page.iter().any(|m| m.text == "still here"), "the holder answers the stranger's guest page");
-    assert!(page.iter().all(|m| m.message_id.as_deref() != Some("gp1-del")), "the guest page leaves the deleted post out");
     // Absence proof: a member page would be paced out by now.
     sleep_ms(500).await;
     let rows = channel_batch_rows_sent(&relay, &o, &g);
@@ -61972,48 +60797,6 @@ async fn a_non_member_channel_sync_ask_gets_no_deleted_text() {
         "a non-member was served the member sync page: {:?}",
         rows.iter().map(|m| (m.mid.clone(), m.t.clone(), m.hidden_at)).collect::<Vec<_>>(),
     );
-}
-
-// HOL-SEC-194: a deleted public post's file stays with members; a stranger who knows
-// its id gets nothing, while the kept post's file still reaches it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn a_stranger_gets_no_file_of_a_deleted_public_post() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    let mut o = spawn_node_with_friends(&relay, 230, 230, &[]).await;
-    let mut g = spawn_node_with_friends(&relay, 231, 231, &[]).await;
-    let (server_id, general, fids) = public_channel_with_a_deleted_post(&relay, &mut o, &g, Some(global_tmp.path())).await;
-    let (kept, deleted) = (fids[0].clone(), fids[1].clone());
-    assert!(o.file_meta(&deleted).is_some_and(|f| f.disk_path.is_some()), "precondition: the owner still holds the deleted post's file");
-    guest_page(&mut g, &server_id, &general).await;
-
-    // The deleted file is asked first, so its answer would come before the kept one's.
-    for fid in [&deleted, &kept] {
-        g.cmd_tx
-            .send(NodeCommand::RequestPublicFile { server_id: server_id.clone(), file_id: fid.clone(), peer_hint: Some(o.device_id.clone()) })
-            .await
-            .unwrap();
-    }
-    let mut leaked = false;
-    let got_kept = wait_event(&mut g, std::time::Duration::from_secs(15), |ev| {
-        match ev {
-            NetworkEvent::FileHeaderReceived { file_id, .. } | NetworkEvent::FileCompleted { file_id, .. } if *file_id == deleted => leaked = true,
-            _ => {}
-        }
-        matches!(ev, NetworkEvent::FileCompleted { file_id, .. } if *file_id == kept)
-    })
-    .await;
-    assert!(got_kept, "the stranger still gets the kept public post's file");
-    // Absence proof: the earlier ask's header would have arrived first.
-    sleep_ms(300).await;
-    while let Ok(ev) = g.event_rx.try_recv() {
-        leaked |= matches!(&ev, NetworkEvent::FileHeaderReceived { file_id, .. } | NetworkEvent::FileCompleted { file_id, .. } if *file_id == deleted);
-    }
-    assert!(!leaked, "a stranger was served a deleted post's file");
-    assert!(g.file_meta(&deleted).is_none_or(|f| f.completed_at.is_none()), "no bytes of the deleted post's file on the stranger's disk");
 }
 
 // w3-r2
@@ -64298,78 +63081,6 @@ async fn w3c1h_an_edit_from_a_removed_device_is_refused_after_the_cut() {
     drop(d1);
 }
 
-/// Section 13: a guest holds no view to judge a post's device, so the public answer a
-/// member serves keeps only what its own ingest would take: a stale replica's rows of a
-/// retired device past its window, unproven posts and edits stay out.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)]
-async fn w3c1h_a_public_answer_serves_only_what_a_counted_device_proves() {
-    use base64::Engine as _;
-    let _g = test_guard();
-    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, g_tag] = [166u8, 167, 168, 169, 170, 171];
-    let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } = w3c1_cut_server([m_tag, d1_tag, d2_tag, r_tag, j_tag]).await;
-    let (m_id, d1_id) = (master.peer_id(), tag_kp(d1_tag).peer_id());
-    let general = general_channel_of(&server_id);
-    d2.cmd_tx.send(NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: general.clone(), is_public: true }).await.unwrap();
-    assert!(wait_until(15, async || j.live_server_state(&server_id).await.is_some_and(|s| s.is_channel_public(&general))).await, "the member holds the channel public");
-    w3c1h_post(&d1, &[&j, &d2], &server_id, &general, "w3c1h-live", &d1_id).await;
-    let window = w3c1h_retire(&d2, &j, &server_id, &m_id, &d1_id).await;
-    d2.cmd_tx
-        .send(NodeCommand::EditChannelMessage { server_id: server_id.clone(), channel_id: general.clone(), message_id: "w3c1h-live".into(), new_text: "edited in public".into() })
-        .await
-        .unwrap();
-    let live_proof = || j.store().channel_post_proofs(&["w3c1h-live"]).get("w3c1h-live").map(|d| d.device.clone());
-    assert!(
-        wait_until(15, async || j.store().get_channel_message_sig_row("w3c1h-live").is_some_and(|r| r.text == "edited in public") && live_proof() == Some(tag_kp(d2_tag).peer_id())).await,
-        "a counted sibling's public edit lands with its proof",
-    );
-
-    // Rows a stale replica took in before it learned of the retire.
-    let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
-    let plant = |mid: &str, ts: i64, by: Option<u8>| {
-        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None };
-        let (sig, pk) = super::crypto_handler::sign_message_versioned(&master, &pk, "ch", &format!("{server_id}:{general}"), &m_id, ts, &x, mid);
-        let store = j.store();
-        store
-            .insert_channel_message(&server_id, &general, &m_id, mid, false, ts, sig.as_deref(), pk.as_deref(), Some(mid), None, None, Some(ts * 1000), None)
-            .unwrap();
-        let version = super::post_proof::Version { sid: &server_id, cid: &general, sender: &m_id, ts, edited_at: None, text: mid, x: &x };
-        if let Some(dev) = by.and_then(|t| super::post_proof::sign(&tag_kp(t), &version)) {
-            store.set_channel_post_proof(mid, &dev).unwrap();
-        }
-    };
-    plant("w3c1h-in", window - 1_000, Some(d1_tag));
-    plant("w3c1h-out", window + 1_000, Some(d1_tag));
-    plant("w3c1h-sib", window + 1_000, Some(d2_tag));
-    plant("w3c1h-bare", window + 1_000, None);
-    plant("w3c1h-edited", window + 1_000, Some(d2_tag));
-    let (sig, epk, dev, _) = w3c1h_edit(&j, &master, Some(d1_tag), &server_id, &general, "w3c1h-edited", window + 2_000, "the laptop's words");
-    assert!(j.store().edit_channel_message("w3c1h-edited", "the laptop's words", window + 2_000, sig.as_deref(), epk.as_deref(), dev.as_deref()).unwrap());
-
-    // Only J answers the guest.
-    let mut g = spawn_node_with_friends(&relay, g_tag, g_tag, &[]).await;
-    relay.swallow_direct(&d1.device_id, &g.device_id);
-    relay.swallow_direct(&d2.device_id, &g.device_id);
-    g.cmd_tx.send(NodeCommand::RequestPublicChannels { server_id: server_id.clone() }).await.unwrap();
-    assert!(
-        wait_event(&mut g, std::time::Duration::from_secs(15), |ev| matches!(ev, NetworkEvent::PublicChannelListReceived { server_id: sid, .. } if *sid == server_id)).await,
-        "the guest sees the public channel",
-    );
-    g.cmd_tx.send(NodeCommand::RequestPublicChannelSync { server_id: server_id.clone(), channel_id: general.clone(), before_timestamp: None }).await.unwrap();
-    let mut served: Option<Vec<String>> = None;
-    wait_event(&mut g, std::time::Duration::from_secs(15), |ev| {
-        if let NetworkEvent::PublicChannelSyncReceived { messages, .. } = ev {
-            served = Some(messages.iter().filter_map(|m| m.message_id.clone()).collect());
-        }
-        served.is_some()
-    })
-    .await;
-    let mut served = served.expect("J answers the guest");
-    served.sort();
-    assert_eq!(served, vec!["w3c1h-in".to_string(), "w3c1h-live".to_string(), "w3c1h-sib".to_string()], "the public answer served what no counted device, window or pre-cut date proves");
-    drop(d1);
-}
-
 // t14-c1-fixB
 /// Review part B finding 1: a remover that stops between a lost-or-stolen removal's
 /// roster save and its settling settles at its next start, from the views it held before
@@ -66145,7 +64856,6 @@ mod t14_deny {
         }
         let data = match cmd {
             WsCommand::SendToRoom { data, .. }
-            | WsCommand::SendPublic { data, .. }
             | WsCommand::SendToRoomTopic { data, .. }
             | WsCommand::SendDirect { data, .. }
             | WsCommand::SendDirectImage { data, .. }
@@ -66631,152 +65341,6 @@ async fn agegate_a_sibling_joined_server_settles_after_catch_up() {
     assert!(phone_hides(&c), "an unsettled server hides on a closed phone");
 }
 
-/// An age-restricted server has no public channel: guests are told it closed, every
-/// member's own state refuses their list, and posts no longer go out in the clear.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)]
-async fn authz_an_age_restricted_server_shows_guests_no_public_channel() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    let (o, _m, x, server_id) = three_member_server(&relay, 85, 86, 87).await;
-    let mut g = spawn_node_with_friends(&relay, 88, 88, &[]).await;
-    let general = general_channel_of(&server_id);
-
-    o.cmd_tx
-        .send(NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: general.clone(), is_public: true })
-        .await
-        .unwrap();
-    let public = async |node: &TestNode| node.live_server_state(&server_id).await.is_some_and(|s| s.is_channel_public(&general));
-    assert!(wait_until(15, async || public(&o).await && public(&x).await).await, "O and X hold it public");
-
-    let guest_lists = async |g: &mut TestNode| {
-        g.cmd_tx.send(NodeCommand::RequestPublicChannels { server_id: server_id.clone() }).await.unwrap();
-        let mut listed: Vec<Vec<String>> = Vec::new();
-        wait_event(g, std::time::Duration::from_secs(10), |ev| {
-            if let NetworkEvent::PublicChannelListReceived { server_id: sid, channels, .. } = ev
-                && *sid == server_id
-            {
-                listed.push(channels.iter().map(|c| c.channel_id.clone()).collect());
-            }
-            listed.len() == 2
-        })
-        .await;
-        listed
-    };
-    let before = guest_lists(&mut g).await;
-    assert!(before.iter().any(|ids| ids.contains(&general)), "control: the guest sees the public channel, {before:?}");
-    assert!(ag_posts_in_the_clear(&relay, &o, &server_id, &general, "hello guests", true).await > 0, "control: a public post goes out in the clear");
-
-    drain_events(&mut g);
-    o.cmd_tx
-        .send(NodeCommand::UpdateServerSetting { server_id: server_id.clone(), key: "is_nsfw".into(), value: "true".into() })
-        .await
-        .unwrap();
-    assert!(
-        wait_event(&mut g, std::time::Duration::from_secs(10), |ev| matches!(
-            ev, NetworkEvent::PublicChannelConfigChanged { channel_id, is_public: false, .. } if *channel_id == general
-        ))
-        .await,
-        "the guest browsing is told the channel closed",
-    );
-    let adult = async |node: &TestNode| node.live_server_state(&server_id).await.is_some_and(|s| s.is_nsfw());
-    assert!(wait_until(15, async || adult(&o).await && adult(&x).await).await, "O and X hold the 18+ flag");
-    let flag_gone = async |node: &TestNode| {
-        node.live_server_state(&server_id).await.is_some_and(|s| s.channels.get(&general).is_some_and(|c| !c.is_public))
-    };
-    assert!(wait_until(15, async || flag_gone(&o).await && flag_gone(&x).await).await, "the public flag goes too");
-
-    // X's own fold answers the guest: whatever any channel's flag says, none is public.
-    x.cmd_tx
-        .send(NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: general.clone(), is_public: true })
-        .await
-        .unwrap();
-    for ids in guest_lists(&mut g).await {
-        assert!(!ids.contains(&general), "a member named a public channel of an 18+ server: {ids:?}");
-    }
-
-    assert_eq!(ag_posts_in_the_clear(&relay, &o, &server_id, &general, "members only", false).await, 0, "a post in an 18+ server went out in the clear");
-}
-
-/// How many plain public sends `node` makes for one post to `channel_id`; `expect_some`
-/// polls for the first one, otherwise the window is an absence proof.
-async fn ag_posts_in_the_clear(relay: &MockRelay, node: &TestNode, server_id: &str, channel_id: &str, text: &str, expect_some: bool) -> usize {
-    let mark = relay.log_mark();
-    node.cmd_tx
-        .send(NodeCommand::SendChannelMessage {
-            server_id: server_id.to_string(), channel_id: channel_id.to_string(), text: text.to_string(),
-            message_id: format!("ag-{}", text.replace(' ', "-")), reply_to_mid: None, link_preview: None,
-        })
-        .await
-        .unwrap();
-    let count = || relay.commands_since(&node.device_id, mark).iter().filter(|(kind, ..)| *kind == "send_public").count();
-    if expect_some {
-        wait_until(10, async || count() > 0).await;
-    } else {
-        sleep_ms(1500).await; // absence: a public send nobody makes
-    }
-    count()
-}
-
-/// A member whose fold holds the 18+ flag while a channel's public flag is still on
-/// (it heard the flag before the unpublish, or from an old author) names no channel to
-/// a guest: the list answer reads the server rule, not the channel flag.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)]
-async fn authz_a_member_holding_the_18_plus_flag_but_a_public_channel_lists_none_to_guests() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    let (o, m, x, server_id) = three_member_server(&relay, 89, 90, 91).await;
-    let mut g = spawn_node_with_friends(&relay, 92, 92, &[]).await;
-    let general = general_channel_of(&server_id);
-
-    o.cmd_tx
-        .send(NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: general.clone(), is_public: true })
-        .await
-        .unwrap();
-    let public = async |node: &TestNode| node.live_server_state(&server_id).await.is_some_and(|s| s.is_channel_public(&general));
-    assert!(wait_until(15, async || public(&o).await && public(&m).await && public(&x).await).await, "every member holds it public");
-
-    // The owner's flag alone, without the unpublish its own client sends with it.
-    let flag = forge_crdt_op(
-        &server_id,
-        &o.master_id,
-        crate::crdt::operations::CrdtPayload::ServerSettingChanged { key: "is_nsfw".into(), value: "true".into() },
-        0,
-        Some(&o.master_kp),
-    );
-    carry_as(&x, &o, crdt_broadcast(&server_id, &flag)).await;
-    carry_as(&o, &m, crdt_broadcast(&server_id, &flag)).await;
-    carry_as(&o, &x, crdt_broadcast(&server_id, &flag)).await;
-    let flagged_but_open = async |node: &TestNode| {
-        node.live_server_state(&server_id)
-            .await
-            .is_some_and(|s| s.is_nsfw() && s.channels.get(&general).is_some_and(|c| c.effective_public()))
-    };
-    assert!(
-        wait_until(15, async || flagged_but_open(&o).await && flagged_but_open(&m).await && flagged_but_open(&x).await).await,
-        "precondition: every member holds the 18+ flag with the channel flag still on",
-    );
-
-    drain_events(&mut g);
-    g.cmd_tx.send(NodeCommand::RequestPublicChannels { server_id: server_id.clone() }).await.unwrap();
-    sleep_ms(1500).await; // absence: a guest list no member answers
-    let listed: Vec<Vec<String>> = take_events(&mut g)
-        .into_iter()
-        .filter_map(|ev| match ev {
-            NetworkEvent::PublicChannelListReceived { server_id: sid, channels, .. } if sid == server_id => {
-                Some(channels.iter().map(|c| c.channel_id.clone()).collect())
-            }
-            _ => None,
-        })
-        .collect();
-    assert!(listed.is_empty(), "a member named a public channel of an 18+ server to a guest: {listed:?}");
-}
-
 /// The phone's own node: every thread of this test process is an iPhone until the
 /// guard drops, so the event loops judge as one.
 fn ag_phone() -> super::age_gate::TestPlatformGuard {
@@ -66888,38 +65452,6 @@ async fn agegate_a_closed_phone_joins_with_no_18_plus_consent() {
         wait_event(&mut j, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)).await,
         "control: a computer's consent joins",
     );
-}
-
-/// The owner's own client refuses to publish a channel of an 18+ server: the raw flag
-/// stays off and the person is told why, whatever the read-time rule would hide.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)]
-async fn authz_an_owner_cannot_publish_a_channel_of_an_18_plus_server() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    let mut o = spawn_node_with_friends(&relay, 97, 97, &[]).await;
-    let server_id = create_server_and_wait(&mut o, "No public").await;
-    let general = general_channel_of(&server_id);
-    o.cmd_tx
-        .send(NodeCommand::UpdateServerSetting { server_id: server_id.clone(), key: "is_nsfw".into(), value: "true".into() })
-        .await
-        .unwrap();
-    assert!(wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_nsfw())).await);
-    drain_events(&mut o);
-
-    o.cmd_tx
-        .send(NodeCommand::SetChannelPublic { server_id: server_id.clone(), channel_id: general.clone(), is_public: true })
-        .await
-        .unwrap();
-    let told = wait_event(&mut o, std::time::Duration::from_secs(10), |ev| {
-        matches!(ev, NetworkEvent::Error { message } if message == super::sync_handler::PUBLIC_OFF_FOR_ADULT_SERVERS)
-    })
-    .await;
-    assert!(told, "the owner was not told public channels are off");
-    let raw = o.live_server_state(&server_id).await.and_then(|s| s.channels.get(&general).map(|c| c.is_public));
-    assert_eq!(raw, Some(false), "the channel flag went on in an 18+ server");
 }
 
 /// A catch-up answer from someone who is not a member says nothing about what the
@@ -79544,4 +78076,241 @@ async fn a_pinned_oversized_shard_is_refused_at_its_ceiling() {
     assert!((0..2u16).all(|si| !held(si)), "an oversized pinned shard landed");
     assert_eq!(opened(), 0, "a refused stream's continuation opened it");
     drop((o, m));
+}
+
+// t7-pubch
+/// Public channels are removed: a 0.14 member's plaintext public post, edit, card,
+/// deletion, reaction, guest list or page and guest file header, validly signed and
+/// sealed by its own device into the server room and onto the channel's ring, stores
+/// nothing and shows nothing. A post from the same member over MLS still lands, and
+/// neither side's posts ever leave in the clear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn t7_a_public_frame_from_an_old_client_is_dropped() {
+    use base64::Engine as _;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let (mut o, mut j, server_id) = session_server_pair(&relay, 236, 238).await;
+    let general = general_channel_of(&server_id);
+
+    // What a 0.14 client sends for a post in a channel it holds as public.
+    let kp = tag_kp(238);
+    let pk_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
+    let ts = crate::node::frame_auth::now_ms();
+    let mid = "0123456789abcdef0123456789abcd01";
+    let text = "an old client's plaintext post";
+    let extras = super::crypto_handler::SignedExtras {
+        mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None,
+    };
+    let (sig, pk) = super::crypto_handler::sign_message_versioned(
+        &kp, &pk_b64, "ch", &format!("{server_id}:{general}"), &j.master_id, ts, &extras, text,
+    );
+    let post = serde_json::json!({
+        "type": "pub_ch_msg", "server_id": server_id, "channel_id": general, "text": text, "ts": ts,
+        "sig": sig, "pk": pk, "mid": mid, "order_us": ts * 1000,
+    });
+    let frames = [
+        post.clone(),
+        serde_json::json!({"type": "pub_ch_edit", "server_id": server_id, "channel_id": general, "mid": mid, "text": "edited", "ts": ts + 1}),
+        serde_json::json!({"type": "pub_lp_set", "server_id": server_id, "channel_id": general, "mid": mid, "ts": ts}),
+        serde_json::json!({"type": "pub_ch_del", "server_id": server_id, "channel_id": general, "mid": mid, "ts": ts + 2}),
+        serde_json::json!({"type": "pub_ch_react", "server_id": server_id, "channel_id": general, "mid": mid, "emoji": "x", "ts": ts + 3}),
+        serde_json::json!({"type": "pub_ch_unreact", "server_id": server_id, "channel_id": general, "mid": mid, "emoji": "x", "ts": ts + 4}),
+        serde_json::json!({"type": "pub_ch_list_req", "server_id": server_id}),
+        serde_json::json!({"type": "pub_ch_list_resp", "server_id": server_id, "server_name": "S", "channels": [{"channel_id": general, "name": "general"}]}),
+        serde_json::json!({"type": "pub_ch_sync_req", "server_id": server_id, "channel_id": general}),
+        serde_json::json!({"type": "pub_ch_sync_resp", "server_id": server_id, "channel_id": general, "messages": []}),
+        serde_json::json!({"type": "pub_ch_config", "server_id": server_id, "channel_id": general, "is_public": true}),
+        serde_json::json!({"type": "pub_file_hdr", "file_id": "f", "name": "a.png", "ext": "png", "mime": "image/png", "size": 1, "img": true, "sid": server_id, "cid": general, "ts": ts, "aes_key": "00", "aes_nonce": "00"}),
+    ];
+    for frame in &frames {
+        let kind = frame["type"].as_str().unwrap().to_string();
+        let parsed: super::types::HavenMessage = serde_json::from_value(frame.clone()).unwrap_or_else(|e| panic!("{kind} does not parse: {e}"));
+        assert!(matches!(parsed, super::types::HavenMessage::RetiredPublic {}), "{kind} parsed as something live");
+        assert_eq!(parsed.lane(), super::types::Lane::Retired, "{kind} rides a lane a receiver takes");
+        assert!(parsed.live_only() && parsed.server_scope().is_none(), "{kind} is classed as something kept or scoped");
+    }
+    drain_events(&mut o);
+    let topic = o.live_server_state(&server_id).await.map(|s| super::ring_auth::topic(&s, &general)).expect("o holds the server");
+    for frame in &frames {
+        relay.inject(&server_id, &j.device_id, &o.device_id, serde_json::to_vec(frame).unwrap());
+    }
+    relay.inject_topic(&server_id, &topic, &j.device_id, serde_json::to_vec(&post).unwrap());
+    let shown = surfaces_before_barrier(&relay, &mut o, |ev| {
+        matches!(ev, NetworkEvent::ChannelMessageReceived { message_id, .. } if message_id == mid)
+    })
+    .await;
+    assert!(!shown, "a removed public post was shown");
+    assert!(!o.store().channel_message_exists(mid), "a removed public post was stored");
+
+    // The same member's post over MLS still lands, and no post leaves in the clear.
+    let mls_mid = "0123456789abcdef0123456789abcd02";
+    for (node, id, words) in [(&j, mls_mid, "a member's post over MLS"), (&o, "0123456789abcdef0123456789abcd03", "the owner's post over MLS")] {
+        node.cmd_tx
+            .send(NodeCommand::SendChannelMessage {
+                server_id: server_id.clone(),
+                channel_id: general.clone(),
+                text: words.to_string(),
+                message_id: id.to_string(),
+                reply_to_mid: None,
+                link_preview: None,
+            })
+            .await
+            .unwrap();
+    }
+    assert!(
+        wait_until(15, async || o.store().channel_message_exists(mls_mid)).await,
+        "control: the member's MLS post reaches the owner"
+    );
+    assert!(
+        wait_until(15, async || j.store().channel_message_exists("0123456789abcdef0123456789abcd03")).await,
+        "control: the owner's MLS post reaches the member"
+    );
+    for words in ["a member's post over MLS", "the owner's post over MLS"] {
+        let seen = relay.wiretap().readable(words);
+        assert!(seen.is_empty(), "the relay read {words:?} in {seen:?}");
+    }
+    let plain: Vec<String> = relay.wiretap().frames.iter().map(|f| f.kind()).filter(|k| k.starts_with("pub_")).collect();
+    assert!(plain.is_empty(), "a public-channel frame left a node: {plain:?}");
+    drain_events(&mut j);
+    drop((o, j));
+}
+
+// t7-pubch2
+/// F1: a channel 0.14 members still hold as public is closed once per opening. The owner
+/// and a member made admin both run the update with the 0.14 opening op on disk (refused
+/// by their rebuild, so their folds no longer flag it). The owner's device stands in for
+/// one still on 0.14 (it never closes): the admin closes with no election, the close
+/// reaches both, and once the owner's device closes too it finds nothing to close. A
+/// 0.14 device of the owner then reopens it, dated ahead of the clock: it is closed
+/// again, at most once per identity, after the reopening, and nothing follows. A 0.14
+/// replica's flag goes off on applying a close; the owner's checkpoint carries no flag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn t7_b_a_channel_old_members_serve_as_public_is_closed_once() {
+    use crate::crdt::operations::CrdtPayload;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    const O: u8 = 246;
+    const J: u8 = 248;
+    let relay = MockRelay::new();
+    let (o, j, server_id) = session_server_pair(&relay, O, J).await;
+    let general = general_channel_of(&server_id);
+    let (o_master, j_master) = (o.master_id.clone(), j.master_id.clone());
+    struct Off(Vec<String>);
+    impl Drop for Off {
+        fn drop(&mut self) {
+            let mut off = super::sync_handler::PUBLIC_CLOSE_OFF.lock().unwrap_or_else(|e| e.into_inner());
+            for m in &self.0 {
+                off.remove(m);
+            }
+        }
+    }
+    let off = Off(vec![o_master.clone(), j_master.clone()]);
+    super::sync_handler::PUBLIC_CLOSE_OFF.lock().unwrap().extend(off.0.iter().cloned());
+
+    o.cmd_tx
+        .send(NodeCommand::ChangeRole { server_id: server_id.clone(), peer_id: j_master.clone(), new_role: "admin".to_string() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(20, async || j.live_role(&server_id, &j_master).await == crate::crdt::operations::MemberRole::Admin).await,
+        "J is made admin"
+    );
+
+    // What the owner's 0.14 device wrote before the update: admitted there, refused here.
+    let opened = w3c1_device_op(
+        &server_id, &tag_kp(O), &tag_kp(O + 1),
+        CrdtPayload::ChannelPublicChanged { channel_id: general.clone(), is_public: true }, 0,
+    );
+    let stage = |op: crate::crdt::operations::CrdtOp| {
+        move |db: &str, pass: &str| crate::storage::MessageStore::open(db, pass).unwrap().insert_crdt_op(&op).unwrap()
+    };
+    let o = restart_node_with(&relay, o, O, O + 1, stage(opened.clone())).await;
+    let j = restart_node_with(&relay, j, J, J + 1, stage(opened.clone())).await;
+    expect_mls_group(&[&o, &j], &server_id, 30).await;
+    expect_dm_pair_ready(&relay, &o, &j, 20).await;
+    let before = j.live_server_state(&server_id).await.expect("J holds the server");
+    assert!(!before.channels[&general].is_public, "precondition: the update's rebuild refused the opening");
+
+    let closes = |rows: Vec<(crate::crdt::operations::CrdtOp, Option<u64>)>| -> Vec<crate::crdt::operations::CrdtOp> {
+        rows.into_iter()
+            .map(|(op, _)| op)
+            .filter(|op| matches!(&op.payload, CrdtPayload::ChannelPublicChanged { channel_id, is_public: false } if *channel_id == general))
+            .collect()
+    };
+    let rows_of = |n: &TestNode| n.store().load_op_rows(&server_id).unwrap();
+    let written = |o: &TestNode, j: &TestNode| -> Vec<(String, crate::crdt::hlc::HlcTimestamp)> {
+        let mut w: Vec<_> = closes(rows_of(o)).into_iter().chain(closes(rows_of(j))).map(|op| (op.author, op.hlc)).collect();
+        w.sort();
+        w.dedup();
+        w
+    };
+    super::sync_handler::PUBLIC_CLOSE_OFF.lock().unwrap().remove(&j_master);
+    assert!(
+        wait_until(30, async || {
+            o.crdt_committed().await;
+            j.crdt_committed().await;
+            !closes(rows_of(&o)).is_empty() && !closes(rows_of(&j)).is_empty()
+        })
+        .await,
+        "the admin wrote no close while the owner that never closes was online: O {:?}, J {:?}",
+        closes(rows_of(&o)).len(), closes(rows_of(&j)).len(),
+    );
+    drop(off);
+    // Several turns of the tick that writes it: a second writer would have written by now.
+    sleep_ms(8000).await;
+    o.crdt_committed().await;
+    j.crdt_committed().await;
+    let first = written(&o, &j);
+    assert_eq!(first.len(), 1, "a second close followed the first: {first:?}");
+    assert_eq!(first[0].0, j_master, "the close is not the admin's");
+
+    // What the owner's 0.14 device writes after it: refused here, held, naming it again.
+    let reopened = w3c1_device_op(
+        &server_id, &tag_kp(O), &tag_kp(O + 1),
+        CrdtPayload::ChannelPublicChanged { channel_id: general.clone(), is_public: true }, 60_000,
+    );
+    carry_as(&o, &j, crdt_broadcast(&server_id, &reopened)).await;
+    carry_as(&j, &o, crdt_broadcast(&server_id, &reopened)).await;
+    let after = |w: &[(String, crate::crdt::hlc::HlcTimestamp)]| -> Vec<(String, crate::crdt::hlc::HlcTimestamp)> {
+        w.iter().filter(|(_, h)| *h > first[0].1).cloned().collect()
+    };
+    assert!(
+        wait_until(30, async || {
+            o.crdt_committed().await;
+            j.crdt_committed().await;
+            let w = after(&written(&o, &j));
+            !w.is_empty() && closes(rows_of(&o)).len() == closes(rows_of(&j)).len()
+        })
+        .await,
+        "the reopening was not closed again on both: {:?}", after(&written(&o, &j)),
+    );
+    sleep_ms(8000).await;
+    o.crdt_committed().await;
+    j.crdt_committed().await;
+    let second = after(&written(&o, &j));
+    let mut authors: Vec<&String> = second.iter().map(|(a, _)| a).collect();
+    authors.dedup();
+    assert!(authors.len() == second.len() && second.len() <= 2, "more than one close per identity for the reopening: {second:?}");
+    assert!(second.iter().all(|(_, h)| *h > reopened.hlc), "a close dates before the reopening it answers: {second:?} vs {:?}", reopened.hlc);
+
+    // A 0.14 replica answers a guest's page ask only while its fold flags the channel.
+    let close = closes(rows_of(&j)).remove(0);
+    let mut old = before.clone();
+    old.channels.get_mut(&general).unwrap().is_public = true;
+    old.apply_op(&close).unwrap();
+    assert!(!old.channels[&general].is_public, "a 0.14 replica still serves the channel after the close");
+
+    // Once the close landed, the owner's checkpoint carries no flag.
+    let live = o.live_server_state(&server_id).await.expect("O holds the server");
+    assert!(!live.channels[&general].is_public, "precondition: the close landed in the owner's fold");
+    let json = live.checkpoint_json(&o_master, &[], crate::crdt::hlc::wall_clock_ms()).expect("a checkpoint");
+    let carried: ServerState = serde_json::from_str(&json).unwrap();
+    assert!(!carried.channels[&general].is_public, "the owner's checkpoint after the close carries the public flag on");
+    drop((o, j));
 }

@@ -592,49 +592,6 @@ pub(crate) fn rail_blob_shown(hash: &str) -> Result<Option<Vec<u8>>, String> {
     })
 }
 
-/// A guest event with every stranger image checked, inside one budget for the whole
-/// event: what is not judged in time leaves as `None`. Runs off the node loop and
-/// off the event forwarder, so a page of hostile avatars delays only itself.
-pub(crate) fn guest_event_checked(event: crate::node::NetworkEvent) -> crate::node::NetworkEvent {
-    use crate::node::NetworkEvent as E;
-    let deadline = std::time::Instant::now() + GUEST_EVENT_BUDGET;
-    let check = |bytes: Option<Vec<u8>>| {
-        let wait = deadline.saturating_duration_since(std::time::Instant::now());
-        bytes.filter(|b| !wait.is_zero() && judge_shared(b, wait) == Verdict::Pass)
-    };
-    match event {
-        E::PublicChannelListReceived { server_id, server_name, channels, server_avatar, server_banner_thumb } => {
-            E::PublicChannelListReceived {
-                server_id,
-                server_name,
-                channels,
-                server_avatar: check(server_avatar),
-                server_banner_thumb: check(server_banner_thumb),
-            }
-        }
-        E::PublicChannelSyncReceived { server_id, channel_id, messages, has_more, mut sender_profiles } => {
-            for profile in &mut sender_profiles {
-                profile.avatar = check(profile.avatar.take());
-            }
-            E::PublicChannelSyncReceived { server_id, channel_id, messages, has_more, sender_profiles }
-        }
-        other => other,
-    }
-}
-
-/// What checking one guest event's images may take before the rest go out unpainted.
-const GUEST_EVENT_BUDGET: Duration = Duration::from_secs(20);
-
-/// Emit a guest event once its images are checked, from a task of its own.
-pub(crate) fn emit_guest_event(event_tx: &tokio::sync::mpsc::Sender<crate::node::NetworkEvent>, event: crate::node::NetworkEvent) {
-    let tx = event_tx.clone();
-    tokio::spawn(async move {
-        if let Ok(event) = tokio::task::spawn_blocking(move || guest_event_checked(event)).await {
-            let _ = tx.send(event).await;
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,43 +911,6 @@ mod crossing_tests {
         let read = |p: &std::path::Path| crate::api::at_rest::read_at_rest_image(p.to_string_lossy().into_owned());
         assert_eq!(read(&gp).unwrap(), good(), "a valid image passes unchanged");
         assert!(read(&bp).is_err(), "an undecodable image never reaches Dart");
-    }
-
-    #[test]
-    fn a_strangers_images_on_a_guest_event_cross_only_after_the_check() {
-        let _l = store_test_lock();
-        set_test_store(fresh_store());
-        let ev = crate::node::NetworkEvent::PublicChannelListReceived {
-            server_id: "s".into(),
-            server_name: "S".into(),
-            channels: vec![],
-            server_avatar: Some(bad()),
-            server_banner_thumb: Some(good()),
-        };
-        match super::guest_event_checked(ev) {
-            crate::node::NetworkEvent::PublicChannelListReceived { server_avatar, server_banner_thumb, .. } => {
-                assert_eq!(server_avatar, None);
-                assert_eq!(server_banner_thumb, Some(good()));
-            }
-            _ => unreachable!(),
-        }
-        let ev = crate::node::NetworkEvent::PublicChannelSyncReceived {
-            server_id: "s".into(),
-            channel_id: "c".into(),
-            messages: vec![],
-            has_more: false,
-            sender_profiles: vec![
-                crate::node::types::SyncSenderProfileFfi { peer_id: "a".into(), name: None, avatar: Some(bad()) },
-                crate::node::types::SyncSenderProfileFfi { peer_id: "b".into(), name: None, avatar: Some(good()) },
-            ],
-        };
-        match super::guest_event_checked(ev) {
-            crate::node::NetworkEvent::PublicChannelSyncReceived { sender_profiles, .. } => {
-                assert_eq!(sender_profiles[0].avatar, None);
-                assert_eq!(sender_profiles[1].avatar, Some(good()));
-            }
-            _ => unreachable!(),
-        }
     }
 
     #[test]

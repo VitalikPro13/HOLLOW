@@ -1694,21 +1694,20 @@ pub(crate) fn leafless_member_devices_where(
 ///
 /// MEMBERSHIP IS THE FIRST RUNG. `can_see_channel` alone is not a gate: an
 /// unknown peer's role resolves to plain `Member`, so a stranger in the server's
-/// WS room would pass the ladder for every `Everyone` channel. PUBLIC channels
-/// are the one exception, which is what public means.
+/// WS room would pass the ladder for every `Everyone` channel. There is no
+/// exception: the public channels that once let strangers read are removed, and a
+/// flag an old client left set opens nothing.
 pub(crate) fn channel_readable_by(
     state: &crate::crdt::server_state::ServerState,
     requester_peer_id: &str,
     channel_id: &str,
 ) -> bool {
     let master = super::resolver::resolve(requester_peer_id);
-    (state.is_member(&master) || state.is_channel_public(channel_id))
-        && state.can_see_channel(&master, channel_id)
+    state.is_member(&master) && state.can_see_channel(&master, channel_id)
 }
 
 /// Whether `sender` may BACKFILL `channel_id` to us: a current member who can
-/// read it. Stricter than [`channel_readable_by`], which also lets guests read a
-/// public channel: a guest may read history, never write it into ours.
+/// read it, not revoked.
 pub(crate) fn channel_backfill_allowed_from(
     state: Option<&crate::crdt::server_state::ServerState>,
     sender_peer_id: &str,
@@ -3132,7 +3131,7 @@ pub(crate) fn ws_room_for_peer(
 }
 
 /// Where a frame for `peer_str` goes: a room that shows it to us, else the room a peer
-/// the relay hides from us last spoke from (a guest reading public channels). Never
+/// the relay hides from us last spoke from (a joiner a locked room hides). Never
 /// a sign that the peer is online: only sends use it.
 pub(crate) fn send_room_for_peer(
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
@@ -6057,7 +6056,7 @@ mod tests {
     }
 
     /// Each rich field is bound: flipping one changes the digest, so a relay
-    /// cannot repaint a public-channel card's author line or point its play
+    /// cannot repaint a card's author line or point its play
     /// button somewhere else while the signature still verifies.
     #[test]
     fn rich_fields_are_bound_by_the_digest() {
@@ -6877,9 +6876,9 @@ mod tests {
 
     /// The channel ingest gates are only as good as their callers: a unit test on a
     /// rule cannot see a receive path that stopped asking. Every MLS receiver binds
-    /// the envelope to its group before acting, every plaintext public arm asks
-    /// `public_frame_accepted`, the Olm fallback runs the shared ingest, and the push
-    /// path applies the live post gate.
+    /// the envelope to its group before acting, no plaintext channel arm is left (the
+    /// removed public channels' frames are refused by name), the Olm fallback runs the
+    /// shared ingest, and the push path applies the live post gate.
     #[test]
     fn channel_ingest_gates_stay_wired() {
         let node = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("node");
@@ -6894,14 +6893,13 @@ mod tests {
             let arm = between(src, "HavenMessage::MlsChannelMessage {", "match envelope {");
             assert!(arm.contains("mls_envelope_fits_group("), "{name}: MLS envelope not bound to its group");
         }
-        for kind in [
-            "PublicChannelMessage", "PublicChannelEdit", "PublicLinkPreviewSet",
-            "PublicChannelDelete", "PublicChannelAddReaction", "PublicChannelRemoveReaction",
-        ] {
-            let arm = between(&swarm, &format!("        HavenMessage::{kind} {{"), "=> {");
-            let body = between(&swarm, &arm, "message_ops::handle_envelope_");
-            assert!(body.contains("public_frame_accepted("), "swarm.rs: {kind} skips the public check");
+        for (name, src) in [("swarm.rs", &swarm), ("fetch.rs", &fetch)] {
+            assert!(!src.contains("HavenMessage::Public"), "{name}: a public-channel arm is back");
         }
+        assert!(
+            between(&swarm, "HavenMessage::RetiredPublic {} => {", "\n        }").contains("Dropped a removed public-channel frame"),
+            "swarm.rs: a removed public-channel frame reaches a handler",
+        );
         for arm in ["HavenMessage::ChannelNotificationHint { server_id", "MessageEnvelope::ChannelHint { sid"] {
             assert!(between(&swarm, arm, ").await;").contains("message_ops::deliver_channel_hint("), "swarm.rs: {arm} skips the shared hint gate");
         }
@@ -6927,8 +6925,14 @@ mod tests {
         );
         let olm = between(&swarm, "Ok(MessageEnvelope::ChannelMessage { inner }) => {", "Ok(MessageEnvelope::ChannelSyncBatch");
         assert!(olm.contains("message_ops::handle_envelope_channel_message("), "swarm.rs: the Olm arm has its own ingest again");
-        let public = between(&fetch, "HavenMessage::PublicChannelMessage {", "insert_channel_row(");
-        assert!(public.contains("public_frame_accepted(") && public.contains("fetch_post_refused("));
+        // HOL-SEC-272: both live arms drop a post for a server we hold no state for.
+        for arm in ["Ok(MessageEnvelope::ChannelMessage { inner }) => {", "                            MessageEnvelope::ChannelMessage { inner } => {"] {
+            let body = between(&swarm, arm, ").await;");
+            assert!(
+                body.contains("let Some(state) = server_states.get(&sid) else {") && body.contains("Some(state), slow_mode_clock"),
+                "swarm.rs: {arm} ingests a post for a server it holds no state for",
+            );
+        }
         let mls = between(&fetch, "MessageEnvelope::ChannelMessage { inner } => {", "insert_channel_row(");
         assert!(mls.contains("fetch_post_refused("), "fetch.rs: MLS posts skip the live post gate");
         // ID-1: a leaf the master certified but its roster does not admit is nobody.
@@ -6952,11 +6956,7 @@ mod tests {
             assert!(body.contains("backfill_filter("), "swarm.rs: {arm} skips the author and reactor filter");
             assert!(body.contains("channel_known("), "swarm.rs: {arm} notes a hole for a channel the server lacks");
         }
-        // Section 13: a guest cannot judge a post's device, so the public answer serves
-        // only what our own gate takes, and every live arm hands the proof to the ingest.
-        let served = between(&swarm, "HavenMessage::PublicChannelSyncRequest { server_id, channel_id, before_timestamp } => {", "HavenMessage::PublicChannelSyncResponse {");
-        assert!(served.contains("post_proof::filter_page("), "swarm.rs: the public sync answer serves posts or changes no device proves");
-        assert!(served.contains("attach_change_proofs("), "swarm.rs: the public sync answer serves changes without their proofs");
+        // Section 13: every live arm hands the proof to the ingest.
         for handler in ["handle_envelope_delete_message(", "handle_envelope_add_reaction(", "handle_envelope_remove_reaction(", "handle_envelope_link_preview_set("] {
             assert!(between(&ops, &format!("pub(crate) async fn {handler}"), "\n}\n").contains("post_proof::change_refused("), "message_ops.rs: {handler} is not judged by its device");
         }
@@ -6964,16 +6964,15 @@ mod tests {
             "Ok(MessageEnvelope::DeleteMessage {", "Ok(MessageEnvelope::AddReaction {", "Ok(MessageEnvelope::RemoveReaction {", "Ok(MessageEnvelope::LinkPreviewSet {",
             "MessageEnvelope::DeleteMessage { mid, ts, sig, pk, sid, cid, dev } => {", "MessageEnvelope::AddReaction { mid, emoji, ts, sig, pk, sid, cid, dev } => {",
             "MessageEnvelope::RemoveReaction { mid, emoji, ts, sig, pk, sid, cid, dev } => {", "MessageEnvelope::LinkPreviewSet { mid, lp, ts, sig, pk, sid, cid, dev } => {",
-            "HavenMessage::PublicChannelDelete {", "HavenMessage::PublicChannelAddReaction {", "HavenMessage::PublicChannelRemoveReaction {", "HavenMessage::PublicLinkPreviewSet {",
         ] {
             assert!(between(&swarm, arm, ").await;").contains(" dev,"), "swarm.rs: {arm} drops the change's proof");
         }
         assert!(between(&ops, "pub(crate) async fn handle_envelope_channel_message(", "persist_incoming_channel_message(").contains("post_proof::refused("));
-        for arm in ["Ok(MessageEnvelope::ChannelMessage { inner }) => {", "MessageEnvelope::ChannelMessage { inner } => {", "HavenMessage::PublicChannelMessage { server_id,"] {
+        for arm in ["Ok(MessageEnvelope::ChannelMessage { inner }) => {", "MessageEnvelope::ChannelMessage { inner } => {"] {
             assert!(between(&swarm, arm, ").await;").contains(", dev,"), "swarm.rs: {arm} drops the post's proof");
         }
         assert!(between(&ops, "pub(crate) async fn handle_envelope_edit_message(", "edit_channel_message(").contains("post_proof::refused("), "message_ops.rs: a live edit is not judged by its device");
-        for arm in ["Ok(MessageEnvelope::EditMessage {", "MessageEnvelope::EditMessage { mid, text: new_text, ts, sig, pk, sid, cid, dev } => {", "HavenMessage::PublicChannelEdit {"] {
+        for arm in ["Ok(MessageEnvelope::EditMessage {", "MessageEnvelope::EditMessage { mid, text: new_text, ts, sig, pk, sid, cid, dev } => {"] {
             assert!(between(&swarm, arm, ").await;").contains(" dev,"), "swarm.rs: {arm} drops the edit's proof");
         }
         for (arm, until) in [

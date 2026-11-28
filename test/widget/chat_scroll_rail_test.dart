@@ -11,13 +11,9 @@ import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:hollow/src/core/models/channel_chat_message.dart';
-import 'package:hollow/src/core/providers/channel_chat_provider.dart';
-import 'package:hollow/src/core/providers/guest_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/chat_pane_shared.dart';
-import 'package:hollow/src/ui/guest/guest_chat_pane.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
 import '../helpers/test_app.dart';
@@ -642,49 +638,5 @@ group('rows of very different heights (#158)', () {
     expect(tops.last, closeTo(track.top, 0.5),
         reason: 'the oldest message puts the thumb at the top');
   });
-});
-
-// #158 review: the guest pane built its rail without row keys, so measured
-// heights were kept by index and slid onto the wrong row with every arrival.
-testWidgets('the guest pane keys its rail rows by message id', (tester) async {
-  tester.view.physicalSize = const Size(900, 800);
-  tester.view.devicePixelRatio = 1.0;
-  addTearDown(tester.view.reset);
-  final container = ProviderContainer(overrides: hollowTestOverrides());
-  addTearDown(container.dispose);
-  const key = 'srv:general';
-  List<ChannelChatMessage> rows(int n) => [
-        for (var i = 0; i < n; i++)
-          ChannelChatMessage(
-              senderId: 'carol',
-              text: 'message $i',
-              isMe: false,
-              messageId: 'm$i',
-              timestamp: DateTime(2026, 11, 22, 12, i)),
-      ];
-  container.read(guestHasMoreProvider.notifier).state = {key: true};
-  container.read(channelChatProvider.notifier).state = {key: rows(40)};
-  await tester.pumpWidget(UncontrolledProviderScope(
-    container: container,
-    child: MaterialApp(
-      theme: HollowThemeData.dark(),
-      home: const Scaffold(
-          body: GuestChatPane(serverId: 'srv', channelId: 'general')),
-    ),
-  ));
-  await tester.pump();
-  ChatScrollRail rail() => tester.widget(find.byType(ChatScrollRail));
-  expect(rail().rowKeyAt, isNotNull);
-  expect(rail().rowKeyAt!(0), 'm39', reason: 'the newest row');
-  expect(rail().rowKeyAt!(39), 'm0');
-  expect(rail().rowKeyAt!(40), isNot(anyOf('m0', 40)),
-      reason: '"Load more" has a key of its own');
-
-  container.read(channelChatProvider.notifier).state = {key: rows(41)};
-  await tester.pump();
-  expect(rail().rowKeyAt!(1), 'm39',
-      reason: 'a row keeps its key when a new message shifts every index');
-  await tester.pumpWidget(const SizedBox());
-  await tester.pump(const Duration(seconds: 13));
 });
 }

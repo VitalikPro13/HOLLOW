@@ -228,6 +228,8 @@ pub struct ChannelInfo {
     pub visibility: ChannelVisibility,
     #[serde(default)]
     pub posting: ChannelPosting,
+    /// The removed public-channel flag: kept so stored states and old checkpoints
+    /// parse, and read by nothing.
     #[serde(default)]
     pub is_public: bool,
     /// Slow mode: minimum seconds between messages per member (0 = off).
@@ -257,15 +259,6 @@ pub struct ChannelInfo {
 }
 
 impl ChannelInfo {
-    /// Whether this channel is EFFECTIVELY public. Voice channels can never be public:
-    /// only their text chat would be browsable, and a public voice channel silently
-    /// changes the SFrame key domain. Nor can a restricted channel, whatever order its
-    /// flags were set in (D6). A stale or malicious `is_public` is neutralized HERE, so
-    /// every read must go through this, never the raw flag.
-    pub fn effective_public(&self) -> bool {
-        self.is_public && self.channel_type == ChannelType::Text && !self.restricted()
-    }
-
     /// Whether only some members may see it: a tier above everyone, or a label gate.
     pub fn restricted(&self) -> bool {
         self.visibility != ChannelVisibility::Everyone || !self.visibility_labels.is_empty()
@@ -1506,9 +1499,8 @@ impl ServerState {
                 self.record_event(peer_id, event, at);
             }
 
-            // Closing a channel also takes it off the public list for good, so lifting
-            // the restriction later never reopens it to guests. Both visibility arms date
-            // `is_public`, so a late `public = true` never reopens it either.
+            // Both visibility arms still clear and date the inert `is_public` flag, as old
+            // replicas do, so the fold stays the same on every build.
             CrdtPayload::ChannelVisibilityChanged { channel_id, visibility } => {
                 let visibility = parse_visibility(visibility);
                 let restricts = visibility != ChannelVisibility::Everyone;
@@ -1531,20 +1523,22 @@ impl ServerState {
                 }
             }
 
-            CrdtPayload::ChannelPublicChanged { channel_id, is_public } => {
+            // Public channels are removed. The one op still admitted closes the flag
+            // exactly as a 0.14 replica applies it, so both builds fold it alike; the
+            // flag itself is read only by `channels_old_clients_serve`.
+            CrdtPayload::ChannelPublicChanged { channel_id, is_public: false } => {
                 if self.channel_field(channel_id, at, |c| &mut c.public) {
                     let st = self.stamps.channels.entry(channel_id.clone()).or_default();
                     st.set = Some(at.clone());
                     st.set_vis = st.visibility.clone();
                     st.set_labels = st.vis_labels.clone();
                     let ch = self.channel_mut(channel_id);
-                    // Voice channels can never be public (#44): drop the flag at apply so
-                    // a pre-guard client's op can't wedge one in.
                     if ch.channel_type == ChannelType::Text {
-                        ch.is_public = *is_public && !ch.restricted();
+                        ch.is_public = false;
                     }
                 }
             }
+            CrdtPayload::ChannelPublicChanged { .. } => {}
 
             CrdtPayload::ChannelSlowModeChanged { channel_id, seconds } => {
                 if self.channel_field(channel_id, at, |c| &mut c.slow) {
@@ -1815,6 +1809,76 @@ impl ServerState {
         }
         raise(&mut stamps.public, at);
         ch.is_public &= !ch.restricted();
+    }
+
+    /// Text channels a 0.14 replica may still serve to guests as public, sorted. 0.14 keeps
+    /// the newest public write (LWW), so a channel is named while the newest opening we
+    /// know of dates at or after the newest close ([`Self::public_writes`]). A close we
+    /// fold stops it until a newer opening comes, at most one close per opening.
+    pub fn channels_old_clients_serve(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .public_writes()
+            .into_iter()
+            .filter(|(_, (open, close))| open.as_ref().is_some_and(|o| close.as_ref().is_none_or(|c| o >= c)))
+            .map(|(id, _)| id)
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Per unrestricted text channel, the newest opening and the newest close we know of.
+    /// Openings: one we refused but hold (parked by the update's rebuild, or held live), or
+    /// the flag a pre-update state kept, dated by its `set` stamp. Closes: none while our
+    /// fold keeps the flag; else one folded here, or the `set` stamp, which outlives the op
+    /// once a checkpoint covers it (unless it is a held opening's own: a flag a checkpoint
+    /// cleared, such as one a re-fold put back). Once a close exists, only an opening by
+    /// someone who may manage channels counts: 0.14 refuses anyone else's, and they must not
+    /// make every admin write closes.
+    /// Openings past the drift bound wait: nobody folds them yet, our clock cannot pass them.
+    fn public_writes(&self) -> HashMap<String, (Option<HlcTimestamp>, Option<HlcTimestamp>)> {
+        let bound = super::hlc::wall_clock_ms().saturating_add(super::hlc::MAX_DRIFT_MS);
+        let mut held_open: HashMap<&str, Vec<&CrdtOp>> = HashMap::new();
+        for o in self.every_held() {
+            if let CrdtPayload::ChannelPublicChanged { channel_id, is_public: true } = &o.payload
+                && o.hlc.physical_ms <= bound
+            {
+                held_open.entry(channel_id.as_str()).or_default().push(o);
+            }
+        }
+        let mut folded_close: HashMap<&str, &HlcTimestamp> = HashMap::new();
+        for o in &self.op_log {
+            if let CrdtPayload::ChannelPublicChanged { channel_id, is_public: false } = &o.payload {
+                let e = folded_close.entry(channel_id.as_str()).or_insert(&o.hlc);
+                if o.hlc > **e {
+                    *e = &o.hlc;
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        for ch in self.channels.values().filter(|ch| ch.channel_type == ChannelType::Text && !ch.restricted()) {
+            let id = ch.channel_id.as_str();
+            let opens = held_open.get(id).map(Vec::as_slice).unwrap_or_default();
+            let set = self.stamps.channels.get(id).and_then(|st| st.set.clone());
+            let stamp_close = set.filter(|s| !opens.iter().any(|o| o.hlc == *s));
+            let close = if ch.is_public { None } else { folded_close.get(id).map(|c| (*c).clone()).max(stamp_close) };
+            let counts = |o: &&&CrdtOp| close.is_none() || self.has_permission(&o.author, Permission::MANAGE_CHANNELS);
+            let flag_open = ch.is_public.then(|| self.stamps.channels.get(id).and_then(|st| st.set.clone()).unwrap_or_else(|| HlcTimestamp::zero("")));
+            let open = opens.iter().filter(counts).map(|o| o.hlc.clone()).max().max(flag_open);
+            out.insert(ch.channel_id.clone(), (open, close));
+        }
+        out
+    }
+
+    /// Move our clock past every public write a close must win against on a 0.14 replica:
+    /// the newest opening that counts and the channel's `public` stamp. Bounded by the
+    /// drift rule, so a far-future stamp never moves it.
+    pub(crate) fn witness_public_writes(&mut self, channel_id: &str) {
+        let open = self.public_writes().remove(channel_id).and_then(|(open, _)| open);
+        let stamp = self.stamps.channels.get(channel_id).and_then(|st| st.public.clone());
+        let bound = super::hlc::wall_clock_ms().saturating_add(super::hlc::MAX_DRIFT_MS);
+        let newest = open.into_iter().chain(stamp).filter(|h| h.physical_ms <= bound).max();
+        let (Some(newest), Some(hlc)) = (newest, self.hlc.as_mut()) else { return };
+        hlc.witness(&newest);
     }
 
     /// A pin list is kept in pin-clock order, so a late pin lands where history put it.
@@ -2458,13 +2522,12 @@ impl ServerState {
                     && role.outranks(&target)
                     && permissions & !perms == 0
             }
+            // Public channels are removed: only the close a 0.14 replica still needs is
+            // admitted, on the terms it judges it by; opening one is refused for everyone.
             CrdtPayload::ChannelPublicChanged { channel_id, is_public } => {
-                // Voice channels can never be public (#44), nor restricted ones (D6).
-                has(Permission::MANAGE_CHANNELS)
-                    && self
-                        .channels
-                        .get(channel_id)
-                        .is_some_and(|ch| ch.channel_type == ChannelType::Text && !(*is_public && ch.restricted()))
+                !*is_public
+                    && has(Permission::MANAGE_CHANNELS)
+                    && self.channels.get(channel_id).is_some_and(|ch| ch.channel_type == ChannelType::Text)
             }
             CrdtPayload::LabelCreated { .. } | CrdtPayload::LabelDeleted { .. } => has(Permission::MANAGE_ROLES),
             CrdtPayload::LabelUpdated { label_id, .. } => has(Permission::MANAGE_ROLES) && self.labels.contains_key(label_id),
@@ -2805,19 +2868,6 @@ impl ServerState {
             ChannelVisibility::ModeratorPlus => role.priority() >= MemberRole::Moderator.priority(),
             ChannelVisibility::AdminPlus => role.priority() >= MemberRole::Admin.priority(),
         }
-    }
-
-    /// Effective public flag — voice channels are never public (#44), even if
-    /// a stale CRDT still carries `is_public = true` for one.
-    /// An age-restricted server has none: guests skip the 18+ consent.
-    pub fn is_channel_public(&self, channel_id: &str) -> bool {
-        !self.is_nsfw() && self.channels.get(channel_id).is_some_and(ChannelInfo::effective_public)
-    }
-
-    /// Every channel guests may read: none on an age-restricted server.
-    pub fn public_channels(&self) -> impl Iterator<Item = &ChannelInfo> {
-        let open = !self.is_nsfw();
-        self.channels.values().filter(move |ch| open && ch.effective_public())
     }
 
     /// Check if a peer can post in a channel (at the current wall clock).
@@ -3184,7 +3234,12 @@ mod tests {
             // Channel access / moderation settings: MANAGE_CHANNELS.
             ("admin", CrdtPayload::ChannelVisibilityChanged { channel_id: "c".into(), visibility: "everyone".into() }, true),
             ("alice", CrdtPayload::ChannelPostingChanged { channel_id: "c".into(), posting: "everyone".into() }, false),
-            ("admin", CrdtPayload::ChannelPublicChanged { channel_id: "c".into(), is_public: true }, true),
+            // Public channels are removed: nobody opens one; MANAGE_CHANNELS closes one.
+            ("owner", CrdtPayload::ChannelPublicChanged { channel_id: "c".into(), is_public: true }, false),
+            ("admin", CrdtPayload::ChannelPublicChanged { channel_id: "c".into(), is_public: false }, true),
+            ("moder", CrdtPayload::ChannelPublicChanged { channel_id: "c".into(), is_public: false }, false),
+            ("admin", CrdtPayload::ChannelPublicChanged { channel_id: "vc".into(), is_public: false }, false),
+            ("admin", CrdtPayload::ChannelPublicChanged { channel_id: "nope".into(), is_public: false }, false),
             ("alice", CrdtPayload::ChannelSlowModeChanged { channel_id: "c".into(), seconds: 5 }, false),
             ("admin", CrdtPayload::ChannelMediaOnlyChanged { channel_id: "c".into(), media_only: true }, true),
             // Text chat in voice rooms (#107): MANAGE_CHANNELS for the server's setting
@@ -4288,8 +4343,8 @@ mod tests {
     }
 
     /// Stored channel content is served only to a current member who can see the
-    /// channel, or to anyone for a public one; an unknown peer's role resolves to
-    /// plain Member, so membership is the first rung.
+    /// channel; an unknown peer's role resolves to plain Member, so membership is the
+    /// first rung, and a public flag an old client left set opens nothing.
     #[test]
     fn authz_channel_served_only_to_a_member_who_can_read_it() {
         let _g = crate::node::resolver::test_lock();
@@ -4297,9 +4352,8 @@ mod tests {
         let mut s = label_gate_fixture();
         assert!(readable(&s, "member", "ch"));
         assert!(!readable(&s, "stranger", "ch"), "an Everyone channel that is not public");
-        let op = s.create_op(CrdtPayload::ChannelPublicChanged { channel_id: "ch".into(), is_public: true });
-        s.apply_op(&op).unwrap();
-        assert!(readable(&s, "stranger", "ch"), "a public channel");
+        s.channels.get_mut("ch").unwrap().is_public = true;
+        assert!(!readable(&s, "stranger", "ch"), "a channel left flagged public");
         let op = s.create_op(CrdtPayload::ChannelVisibilityLabelsChanged {
             channel_id: "ch".into(),
             labels: vec!["vip".into()],
@@ -4700,60 +4754,42 @@ mod tests {
         assert!(state.can_post_in_channel("owner", "ch-announce"));
     }
 
+    /// REVIEW (t7-pubch, finding 1): a channel a 0.14 replica holds as public stays
+    /// public for every 0.14 member after the upgrade unless a new admin can author the
+    /// closing op or the new owner's checkpoint drops the old flag.
     #[test]
-    fn channel_public_flag() {
-        let mut state = test_state("s1".into(), "Test".into(), "owner".into());
-        let general_id = state.channels.keys().next().unwrap().clone();
-
-        assert!(!state.is_channel_public(&general_id));
-
-        let op = state.create_op(CrdtPayload::ChannelPublicChanged {
-            channel_id: general_id.clone(),
-            is_public: true,
-        });
-        state.apply_op(&op).unwrap();
-        assert!(state.is_channel_public(&general_id));
-
-        let op = state.create_op(CrdtPayload::ChannelPublicChanged {
-            channel_id: general_id.clone(),
-            is_public: false,
-        });
-        state.apply_op(&op).unwrap();
-        assert!(!state.is_channel_public(&general_id));
+    fn review_t7_a_new_owner_can_close_a_channel_old_clients_still_serve_as_public() {
+        let (mut s, owner) = crate::crdt::testkeys::owned_state("s-pub", "P", 41);
+        let ch = s.channels.keys().next().unwrap().clone();
+        // As the 0.14 fold left it, before the update.
+        s.channels.get_mut(&ch).unwrap().is_public = true;
+        let closed = s.author_checked(CrdtPayload::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }).is_some();
+        let json = s.checkpoint_json(&owner, &[], crate::crdt::hlc::wall_clock_ms()).unwrap();
+        let carried: ServerState = serde_json::from_str(&json).unwrap();
+        assert!(
+            closed || !carried.channels[&ch].is_public,
+            "no way to close the channel for 0.14 members: closing op authored={closed}, checkpoint is_public={}",
+            carried.channels[&ch].is_public,
+        );
     }
 
-    /// Voice channels can never be public (#44): the op is refused at
-    /// op_allowed, dropped at apply, and even a stale persisted flag is
-    /// neutralized by the effective read.
+    /// Public channels are removed (0.15): no fold admits opening one, the owner's own
+    /// op included, and one applied anyway changes nothing; the close a 0.14 replica
+    /// still needs is admitted and clears the flag as 0.14 applies it.
     #[test]
-    fn voice_channel_never_public() {
+    fn t7_a_public_flag_op_changes_nothing() {
         let mut state = test_state("s1".into(), "Test".into(), "owner".into());
-        let op = state.create_op(CrdtPayload::ChannelAdded {
-            channel_id: "ch-vc".into(),
-            name: "Voice".into(),
-            category: None,
-            channel_type: "voice".into(),
-        });
-        state.apply_op(&op).unwrap();
-
-        // op_allowed refuses it even for the owner.
-        let public_op = state.create_op(CrdtPayload::ChannelPublicChanged {
-            channel_id: "ch-vc".into(),
-            is_public: true,
-        });
-        assert!(!state.op_allowed(&public_op));
-
-        // Apply (a pre-guard client's op) leaves the raw flag untouched.
-        state.apply_op(&public_op).unwrap();
-        assert!(!state.channels["ch-vc"].is_public);
-        assert!(!state.is_channel_public("ch-vc"));
-
-        // A stale persisted flag (pre-0.9.1 state snapshot) is neutralized by
-        // the effective read — and the channel still counts as a subgroup
-        // candidate when restricted (SFrame key domain must not flip).
-        state.channels.get_mut("ch-vc").unwrap().is_public = true;
-        assert!(!state.is_channel_public("ch-vc"));
-        assert!(!state.channels["ch-vc"].effective_public());
+        let general_id = state.channels.keys().next().unwrap().clone();
+        let open = state.create_op(CrdtPayload::ChannelPublicChanged { channel_id: general_id.clone(), is_public: true });
+        assert!(!state.op_allowed(&open), "the owner may open a public channel");
+        state.apply_op(&open).unwrap();
+        assert!(!state.channels[&general_id].is_public, "an applied opening op set the flag");
+        // As the 0.14 fold left it.
+        state.channels.get_mut(&general_id).unwrap().is_public = true;
+        let close = state.author_checked(CrdtPayload::ChannelPublicChanged { channel_id: general_id.clone(), is_public: false });
+        assert!(close.is_some(), "the owner may not close a channel 0.14 replicas hold as public");
+        assert!(!state.channels[&general_id].is_public, "the close left the flag on");
+        assert!(close.as_ref().is_some_and(|c| state.op_log.iter().any(|o| o.author == c.author && o.hlc == c.hlc)), "the close is not in the log the replicas are served");
     }
 
     #[test]
@@ -5515,23 +5551,6 @@ mod tests {
         }
     }
 
-    /// C1: a plaintext public-channel frame is unencrypted, so anyone in the room can
-    /// send one; it is taken in only for a channel that is public in our own state.
-    #[test]
-    fn authz_public_frame_only_for_a_channel_public_here() {
-        let accepted = crate::node::message_ops::public_frame_accepted;
-        let mut s = label_gate_fixture();
-        assert!(!accepted(Some(&s), false, "s1", "ch"), "a private channel");
-        let op = s.create_op(CrdtPayload::ChannelPublicChanged {
-            channel_id: "ch".into(), is_public: true,
-        });
-        s.apply_op(&op).unwrap();
-        assert!(accepted(Some(&s), false, "s1", "ch"));
-        assert!(!accepted(Some(&s), true, "s1", "missing"), "a channel we do not have");
-        assert!(!accepted(None, false, "s1", "ch"), "a server we neither hold nor view");
-        assert!(accepted(None, true, "s1", "ch"), "the guest preview");
-    }
-
     /// A legacy-shaped server: owner, an admin, a moderator and two members, with the
     /// signer installed so tests can author as the owner and override `op.author`.
     fn ranked_fixture() -> ServerState {
@@ -5669,61 +5688,6 @@ mod tests {
         assert!(!allowed(&mut s, "alice", add(ask("s1", 9, &carol_kp))), "F9: newer than the last ask, older than her leave");
         let after_leave = crate::crdt::hlc::wall_clock_ms() as i64 + 1_000;
         assert!(allowed(&mut s, "alice", add(ask("s1", after_leave, &carol_kp))), "an ask newer than her leave");
-    }
-
-    /// D6: a restricted channel is never public: it cannot be flagged public, restricting
-    /// it clears the flag for good, and a state holding both reads it as restricted.
-    #[test]
-    fn authz_a_restricted_channel_is_never_public() {
-        let mut s = ranked_fixture();
-        let ch = "s1-general".to_string();
-        let public = |on: bool| CrdtPayload::ChannelPublicChanged { channel_id: ch.clone(), is_public: on };
-        let tier = |v: &str| CrdtPayload::ChannelVisibilityChanged { channel_id: ch.clone(), visibility: v.into() };
-        let labels = |l: &[&str]| CrdtPayload::ChannelVisibilityLabelsChanged {
-            channel_id: ch.clone(), labels: l.iter().map(|x| x.to_string()).collect(),
-        };
-
-        apply_as(&mut s, "admin", public(true));
-        assert!(s.is_channel_public(&ch));
-        apply_as(&mut s, "admin", tier("admin"));
-        assert!(!s.is_channel_public(&ch), "restricting closes it");
-        assert!(s.subgroup_channel_ids().contains(&ch), "and its posts ride its own group");
-        assert!(!allowed(&mut s, "admin", public(true)), "a restricted channel is flagged public");
-        assert!(allowed(&mut s, "admin", public(false)));
-        apply_as(&mut s, "admin", tier("everyone"));
-        assert!(!s.is_channel_public(&ch), "lifting the restriction reopens it to guests");
-
-        apply_as(&mut s, "admin", public(true));
-        apply_as(&mut s, "admin", labels(&["vip"]));
-        assert!(!s.is_channel_public(&ch), "a label gate closes it");
-        assert!(!allowed(&mut s, "admin", public(true)), "a label-gated channel is flagged public");
-        apply_as(&mut s, "admin", labels(&[]));
-        assert!(!s.is_channel_public(&ch));
-
-        apply_as(&mut s, "admin", public(true));
-        let both = s.channels.get_mut(&ch).unwrap();
-        both.visibility = ChannelVisibility::ModeratorPlus;
-        assert!(!s.is_channel_public(&ch), "a state holding both flags reads as restricted");
-    }
-
-    /// An age-restricted server has no public channel, in either order of the flags,
-    /// and every public read (the list, the per-channel check) agrees.
-    #[test]
-    fn authz_an_age_restricted_servers_channels_are_never_public() {
-        let mut s = ranked_fixture();
-        let ch = "s1-general".to_string();
-        let public = |on: bool| CrdtPayload::ChannelPublicChanged { channel_id: ch.clone(), is_public: on };
-        let nsfw = |on: bool| CrdtPayload::ServerSettingChanged { key: "is_nsfw".into(), value: on.to_string() };
-
-        apply_as(&mut s, "admin", public(true));
-        assert!(s.is_channel_public(&ch) && s.public_channels().count() == 1);
-        apply_as(&mut s, "admin", nsfw(true));
-        assert!(!s.is_channel_public(&ch), "flagging the server 18+ closes its public channel");
-        assert_eq!(s.public_channels().count(), 0, "and the guest list is empty");
-        apply_as(&mut s, "admin", public(true));
-        assert!(!s.is_channel_public(&ch), "a channel flagged public on an 18+ server stays closed");
-        apply_as(&mut s, "admin", nsfw(false));
-        assert!(s.is_channel_public(&ch));
     }
 
     /// B-05: a channel id is 1 to 64 bytes of `[A-Za-z0-9_-]`, so none is the join

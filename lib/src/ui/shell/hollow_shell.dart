@@ -165,8 +165,6 @@ import 'package:hollow/src/ui/dialogs/restore_chooser.dart';
 import 'package:hollow/src/ui/shell/restore_pick_banner.dart';
 import 'package:hollow/src/ui/shell/roster_lock.dart';
 import 'package:hollow/src/ui/shell/server_strip.dart';
-import 'package:hollow/src/core/providers/guest_provider.dart';
-import 'package:hollow/src/ui/guest/public_channel_browser.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
@@ -1982,11 +1980,6 @@ class _HollowShellState extends ConsumerState<HollowShell>
     required String? selectedChannelId,
     required Map<String, ChannelInfo> channels,
   }) {
-    final guestOpen = ref.watch(guestTabOpenProvider);
-    if (guestOpen) {
-      return const PublicChannelBrowser();
-    }
-
     final archiveOpen = ref.watch(archiveTabOpenProvider);
     if (archiveOpen) {
       return const ArchiveDashboard();
@@ -2353,7 +2346,6 @@ class _HollowShellState extends ConsumerState<HollowShell>
     required String? selectedChannelId,
     required String? selectedPeerId,
   }) {
-    if (ref.watch(guestTabOpenProvider)) return 'guest';
     if (ref.watch(archiveTabOpenProvider)) return 'archive';
     if (ref.watch(conferenceTabOpenProvider)) return 'conference';
     if (ref.watch(shopTabOpenProvider)) return 'shop';

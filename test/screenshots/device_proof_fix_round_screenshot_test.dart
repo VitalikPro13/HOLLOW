@@ -33,7 +33,7 @@ import '../helpers/test_data.dart';
 
 /// The device-proof screens in the states the UI review asked to see: 320 px
 /// at text scale 1 and 2, phone light, a chosen restore point, a running
-/// Restore or Apply, Put back on, an answered review and the real channel pane.
+/// Restore or Apply, an answered review and the real channel pane.
 /// One pane per file, labelled by HOLLOW_SHOT_LABEL, so a run on the old code
 /// and one on the new code pair up into one before|after image.
 /// Output: HOLLOW_SHOT_DIR, else build/ui_screenshots/device_proof_fix.
@@ -54,10 +54,9 @@ class _Api implements RustLibApi {
     required String device,
     String? below,
     required List<String> chosen,
-    required List<String> putBack,
   }) async {
     await _maybeHold();
-    return refoldAppliedFor(chosen, putBack, changedSince: changedSince);
+    return refoldAppliedFor(chosen, changedSince: changedSince);
   }
 
   @override
@@ -373,7 +372,7 @@ void main() {
         scale: 2.0);
     await capture(tester, 'review_320_x2');
   });
-  testWidgets('review put back on, applying', (tester) async {
+  testWidgets('review applying', (tester) async {
     _api.hold = true;
     await mount(tester,
         pane: page(false),
@@ -381,13 +380,13 @@ void main() {
         width: 900,
         height: 2000);
     await tester.tap(find.descendant(
-        of: find.byKey(const ValueKey('put-back-$kChannelId1')),
+        of: find.byKey(const ValueKey('refold-item-k-ban')),
         matching: find.byType(HollowToggle)));
     await tester.pump();
     await tester.tap(find.text('Apply selected'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
-    await capture(tester, 'review_put_back_applying_desktop_dark');
+    await capture(tester, 'review_applying_desktop_dark');
   });
   testWidgets('review answered', (tester) async {
     await mount(tester,

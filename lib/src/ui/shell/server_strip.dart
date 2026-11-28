@@ -7,7 +7,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/providers/archive_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
-import 'package:hollow/src/core/providers/guest_provider.dart';
 import 'package:hollow/src/core/providers/help_panel_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/core/providers/shop_tab_provider.dart';
@@ -72,7 +71,6 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
 
     final dmUnreadTotal = ref.watch(dmUnreadBadgeProvider);
     final archiveOpen = ref.watch(archiveTabOpenProvider);
-    final guestOpen = ref.watch(guestTabOpenProvider);
     final conferencesOpen = ref.watch(conferenceTabOpenProvider);
     final helpOpen = ref.watch(helpPanelOpenProvider);
     final shopOpen = ref.watch(shopTabOpenProvider);
@@ -118,7 +116,6 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
       open: ref.watch(openShellTabProvider),
     );
     final placeOpen = {
-      SidebarItem.publicChannels: guestOpen,
       SidebarItem.archive: archiveOpen,
       SidebarItem.conferences: conferencesOpen,
       SidebarItem.shop: shopOpen,
@@ -329,16 +326,11 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
         ref.invalidate(archiveDmListProvider);
         ref.invalidate(archiveChannelListProvider);
         selectArchiveConversation(ref.read);
-      case SidebarItem.publicChannels:
-        break;
     }
     setShellTab(ref.read, item.tab);
     ref.read(selectedServerProvider.notifier).state = null;
     ref.read(channelListProvider.notifier).clear();
     ref.read(selectedChannelProvider.notifier).state = null;
-    if (item == SidebarItem.publicChannels) {
-      ref.read(selectedPeerProvider.notifier).state = null;
-    }
     ref.read(serverSettingsOpenProvider.notifier).state = false;
   }
 

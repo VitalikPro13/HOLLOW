@@ -69,8 +69,6 @@ String refoldGroupHeading(dp.RefoldGroup g) => switch (g) {
       dp.RefoldGroup.other => 'Other changes',
     };
 
-const kAlreadyUndoneHeading = 'Already undone';
-
 /// A role above member, the only kind an undo names.
 bool _aboveMember(String? role) =>
     role != null && role.isNotEmpty && role != 'member';
@@ -98,8 +96,6 @@ String _roleNoun(String role, RefoldNames n) =>
   // `role` is what an undo gives back; for a role change `oldRole` is the role
   // the lost device gave.
   final role = item.role == null ? null : _roleNoun(item.role!, n);
-  final readable =
-      'Anyone, including people outside ${n.server}, can then read new posts there.';
   ({String what, String line, String? opens}) t(String what, String undo,
           [String? opens]) =>
       (what: what, line: '$what. $undo', opens: opens);
@@ -128,12 +124,6 @@ String _roleNoun(String role, RefoldNames n) =>
         'Undoing puts back what ${role ?? 'it'} could do before.'),
     dp.RefoldItemKind.nickname => t(
         "$w's nickname was changed", 'Undoing puts back the earlier one.'),
-    dp.RefoldItemKind.stoppedPublic => t('${_lead(ch)} stopped being public',
-        'Undoing makes it public again.', readable),
-    dp.RefoldItemKind.madePublic => t(
-        '${_lead(ch)} was made public',
-        'Undoing makes it not public, so people outside ${n.server} '
-            "can't read it. Members still can."),
     dp.RefoldItemKind.accessRules => t(
         'Who can see or post in $ch was changed',
         'Undoing puts back the earlier rules.',
@@ -171,30 +161,12 @@ String _roleNoun(String role, RefoldNames n) =>
 String refoldChangedSince(String what) =>
     '$what. Someone changed this since, so it stays.';
 
-/// A put back that stays undone because someone changed the channel since.
-String putBackChangedSince(String channel) =>
-    "${_lead(channel)} wasn't put back. Someone changed it since, so it stays "
-    'as it is.';
-
-/// A channel the re-fold already closed ("Already undone").
-String unpublishedText(String channel, String server) =>
-    "${_lead(channel)} was made public. Hollow made it not public again, so people "
-    "outside $server can't read it. Members still can.";
-
-/// What a Put back that is on opens.
-String putBackOpens(String server) =>
-    'Anyone, including people outside $server, can then read new posts there.';
-
 String refoldTitle(String member) => "Changes from $member's lost device";
 
 String refoldIntro(String member) =>
     'Hollow already undid what $member can still change on their own. These '
     "changes need you, because $member can't make them now or because they "
     'change who can see, post or join. Nothing else changes until you choose.';
-
-String refoldClosedChannels(String member, String server) =>
-    'Channels the lost device made public after $member last had it are '
-    'already closed to people outside $server.';
 
 const kRefoldTimeoutNote =
     "If you don't answer within 30 days, these changes stay.";

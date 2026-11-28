@@ -156,7 +156,7 @@ Binary name: `hollow-relay`
   forwarder pairing below: every roster, presence, co-member and broadcast fan-out asks it.
 - **0x09 from a hidden socket** (HOL-SEC-127, session 33): `handle_binary_channel_direct`
   takes a channel copy or push only from a socket that `sees` the room.
-- **0x0A** = public broadcast, delivered as 0x05; a prover's reaches hidden sockets too.
+- **0x0A** = public broadcast, delivered as 0x05; a prover's reaches hidden sockets too. Only old clients send it: public channels were removed from the client in 0.15 (`WsCommand::SendPublic` is gone) and every channel rides MLS over 0x03/0x07. The relay still parses 0x0A unchanged; retiring it here is a later relay change.
 - **A hidden sender** (0.14, `door_room::ReachPicks`, `Cast` in ws_handler.cpp): its 0x03/0x0A/`msg` reaches only the three live, on-screen provers its frame's seal head ranks first (clients mirror the order in `door_room::reached`), its 0x07 only the `~join` ring and those three; never a session in grace.
 - **Lock move** (`relock_room` from `handle_lock_put`): who saw keeps it for
   `door_room::GRACE_MS` (60 s); a stored proof that opens the new door (a lock put back)
@@ -1219,6 +1219,7 @@ The type change from 0x04 to 0x06 lets receivers distinguish forwarded direct me
 | `0x03` | `0x05` (type change + sender inject) | Broadcast | NUL-delimited string |
 | `0x04` | `0x06` (type change + sender inject) | Direct | NUL-delimited string |
 | `0x08` | `0x06` (same as 0x04) | Direct (image) | NUL-delimited string |
+| `0x0A` | `0x05` (as 0x03; a prover's also reaches hidden sockets) | Public broadcast, sent only by pre-0.15 clients | NUL-delimited string |
 
 Every surviving type rewrites the routing header to inject the AUTHENTICATED sender, so a client cannot forge who a frame came from at the relay layer. (The removed `0x01` was the one exception — it forwarded verbatim.) `0x08` is identical to `0x04` on the wire/forward path — the only difference is the offline buffer tags it `is_image` so it counts against the per-peer image cap (1) instead of the text cap (100). Used for offline inlined-image delivery (see Push notifications section).
 
@@ -1611,7 +1612,7 @@ Generalizes the push buffer into user-facing offline delivery. **Availability, n
 - **Client wiring** (swarm.rs): CRDT setting `relay_catchup_secs` (Owner/Admin `ServerSettingChanged`; ABSENT = default ON 259200s, explicit "0" = off). Per-channel `relay_catchup_done` gate (cleared on Disconnected); catch-up fires on RoomMembers sweep AND on `SubscribeChannels` (channel open). `register_relay_catchup` re-registers on toggle, connect, channel open, channel create.
 - **MLS late-delivery windows** (mls_manager.rs `hollow_join_config`): `out_of_order_tolerance=512`, `maximum_forward_distance=2000`, past epochs 3 (kept by `crypto/mls_past.rs` since 0.13, OpenMLS itself runs `max_past_epochs=0`), applied at create/join AND upgraded onto loaded groups via `set_configuration` — OpenMLS defaults (5, 1000, 0) made replayed ring frames permanently undecryptable after newer traffic or an epoch bump.
 - **Iron rule**: anything that must reach OFFLINE channel members rides `0x07` topic frames — 0x03 room broadcasts and targeted direct sends are invisible to the rings (channel FileHeaders + file companion messages were both moved to `send_mls_broadcast_topic`).
-- **NOT covered**: public channels (0x03, no topic); file BYTES (metadata-only headers; bytes via request-on-open). **OPEN BUG**: channel files still don't render post-catch-up in the real client (harness guard green — see memory `project_relay_availability_cache`).
+- **NOT covered**: file BYTES (metadata-only headers; bytes via request-on-open). **OPEN BUG**: channel files still don't render post-catch-up in the real client (harness guard green — see memory `project_relay_availability_cache`).
 - **Pending server joins (rung 1, 2026-08-29) reuse this EXACT machinery with ZERO relay changes.** The client treats a server room's join queue as just another topic, `~join` (`JOIN_TOPIC` in `node/types.rs`), registered via the same `set_topic_buffer` call that registers text channels, teed into on `SendToRoomTopic` the same way, and read back via the same `topic_catchup`. This works because the relay validates topic strings for LENGTH only: it has no notion of "channel" versus anything else, so a client-invented topic name is indistinguishable from a real channel id to the C++ side. A parked join request, and a member's resolution of one, are just frames on a ring like any other.
 
 ### Channel push (0x09, 2026-06-10)

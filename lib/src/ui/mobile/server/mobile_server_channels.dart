@@ -345,11 +345,6 @@ class _ChannelRow extends ConsumerWidget {
             : hollow.textSecondary;
 
     final trailing = <Widget>[
-      if (channel.isPublic)
-        Semantics(
-          label: 'Public channel',
-          child: Icon(LucideIcons.globe, size: 16, color: hollow.textTertiary),
-        ),
       if (muted)
         Semantics(
           label: 'Muted',

@@ -33,7 +33,7 @@ Extras ride `SignedExtras { mid, reply_to, file_id, order_us, lp_digest, album }
 
 **Critical invariants:**
 - Dart timestamps MUST be hydrated from Rust's signed value (the `ts` in the `MessageSent`/`ChannelMessageSent` event), not `DateTime.now()`. The signing payload embeds the timestamp, so any mismatch breaks verification.
-- **`order_us` is SIGNED** — every row-creating path must persist the SENDER's wire value; `insert()`'s `ts*1000` default on `None` produces a row whose v2 signature fails when re-served through sync. Carriers: DM/MLS envelopes, `PublicChannelMessage.order_us`, `FileHeaderPayload.order_us` (inline-image sentinel rows), sync items, fetch inserts.
+- **`order_us` is SIGNED** — every row-creating path must persist the SENDER's wire value; `insert()`'s `ts*1000` default on `None` produces a row whose v2 signature fails when re-served through sync. Carriers: DM/MLS envelopes, `FileHeaderPayload.order_us` (inline-image sentinel rows), sync items, fetch inserts.
 - Sync items (`SyncMessageItem`/`DmSyncItem`) carry the FULL preview in `lp` (boxed) plus `lp_digest`. They used to carry the digest alone, which meant a peer catching up got a bare link AND — because it then re-served `lp_digest: None` from its own empty column — the next peer rejected the message as forged. When `lp` is present the digest is RECOMPUTED from it (`crypto_handler::backfill_lp_digest`) and the wire's `lp_digest` ignored, so a swapped card fails the backfill signature instead of landing. `lp_digest` alone still verifies and stores card-less (older responder).
 - `message_ops::apply_synced_link_preview()` lands a synced card. It writes card AND signature together (`update_*_link_preview_and_sig`) because the v2 payload binds `lp_digest` — a card grafted onto an older signature reproduces the broken row above — and it is guarded on the item's text matching the row's, so a stale item cannot overwrite an edited row's newer signature.
 
@@ -58,7 +58,7 @@ Returns `bool`. Three-step verification:
 
 Returns `false` when `sig` or `pk` is `None`, so callers must NOT pre-gate on the signature being present.
 
-**ENFORCEMENT (0.8.2) — callers must reject, not log.** Until 0.8.2 the DM receive path called this and only `hollow_log!`'d on failure, with no `return`, AND skipped it entirely behind `if sig.is_some()`. That combination meant a relay in the middle could FORGE DM content, not merely read it. Both the DM path (`swarm.rs`, `MessageEnvelope::DirectMessage`) and the live channel path (`channel_sig_rejected()`, which serves both MLS private channels and plaintext PUBLIC channels) now drop the message and require a signature to be present.
+**ENFORCEMENT (0.8.2) — callers must reject, not log.** Until 0.8.2 the DM receive path called this and only `hollow_log!`'d on failure, with no `return`, AND skipped it entirely behind `if sig.is_some()`. That combination meant a relay in the middle could FORGE DM content, not merely read it. Both the DM path (`swarm.rs`, `MessageEnvelope::DirectMessage`) and the live channel path (`channel_sig_rejected()`, every channel post over MLS) now drop the message and require a signature to be present.
 
 Two rules that fall out of this:
 - **Verify BEFORE normalising the signed bytes.** The DM path clamps text to 4,000 BYTES, but the composer limit is 4,000 CHARACTERS — up to ~16,000 bytes in Cyrillic/CJK/emoji. Verification runs against the RAW text; clamping first would drop every long non-Latin message.
@@ -124,13 +124,9 @@ Parameters: `olm`, `crypto_store`, `mls`, `server_states`, `event_tx`, `ws_cmd_t
 7. **Persist locally** — `store.insert_channel_message()` with `is_mine=true` and the Rust timestamp. Link preview persisted if present via `store.update_channel_link_preview()`.
 8. **Emit event** — `NetworkEvent::ChannelMessageSent { server_id, channel_id, message_id, timestamp, signature, public_key }`.
 
-### MLS vs Olm vs Public Channel broadcasting pattern
+### MLS vs Olm broadcasting pattern
 
-All 5 channel operations (send, edit, delete, add reaction, remove reaction) branch on `server.is_channel_public(&channel_id)` before choosing the transport path:
-
-**Public channel path:** When `is_channel_public()` returns `true`, the handler builds a plaintext `HavenMessage` variant (e.g., `PublicChannelMessage`, `PublicChannelEdit`, `PublicChannelDelete`, `PublicChannelAddReaction`, `PublicChannelRemoveReaction`) and sends via `WsCommand::SendToRoom` broadcast. Messages are Ed25519-signed but NOT MLS-encrypted. All room participants (members and guests) receive the same plaintext broadcast — no per-peer fan-out, no duplication.
-
-**Private channel path (default):** The existing dual-path MLS/Olm pattern. Try MLS, fall back to Olm fan-out:
+All 5 channel operations (send, edit, delete, add reaction, remove reaction) take the same dual-path MLS/Olm pattern for every channel (public channels were removed in 0.15; there is no plaintext path any more). Try MLS, fall back to Olm fan-out:
 
 ```
 let use_mls = mls.as_ref().is_some_and(|m| m.has_group(&server_id));
@@ -143,8 +139,6 @@ if use_mls {
     /* Olm fan-out to all members */
 }
 ```
-
-The public/private branch happens BEFORE the MLS/Olm decision — public channels skip MLS entirely.
 
 ---
 
@@ -286,13 +280,11 @@ Same pattern as DM reaction add with `"unreaction:..."` signing, `store.remove_r
 
 ---
 
-## Incoming Envelope Handlers (MLS-decrypted and public channel path)
+## Incoming Envelope Handlers (MLS-decrypted path)
 
 These handle envelopes received via MLS group decryption in `swarm.rs`. They are called from the MLS decrypt match block (around line 5414 in swarm.rs). DM envelopes via Olm are handled inline in swarm.rs (around line 3087).
 
-**Public channel reuse:** The 5 `HavenMessage::PublicChannel*` variants received in `swarm.rs` are unpacked and delegated to the SAME `handle_envelope_*` functions below. No separate receive handlers exist for public channels — the existing handlers are transport-agnostic.
-
-**Multi-device sender resolution (caller's responsibility):** A channel message is SIGNED by, and must be attributed to, the sender's MASTER (the send path signs `message_signing_payload(..., &local_peer, ...)` where `local_peer` is the master). But the transport author differs by path: the MLS leaf credential is the sender's DEVICE id, and the public-channel relay frame's `from` is also the DEVICE id. So BOTH callers in `swarm.rs` resolve `sender_master = resolver::resolve(<device>)` and pass the MASTER as `sender_peer_id`/`peer_str` to the handlers below (the MLS decrypt arm and each `HavenMessage::PublicChannel*` arm). The push-fetch node does the same in `fetch.rs::try_process_channel_msg` (both the public branch and the MLS-leaf `sender` branch). Without this, the row is stored + the event emitted under the DEVICE id (raw `12D3KooW…` in the bubble) AND the signature fails verification (signed against master, verified against device). Single-device senders resolve to themselves (no-op).
+**Multi-device sender resolution (caller's responsibility):** A channel message is SIGNED by, and must be attributed to, the sender's MASTER (the send path signs `message_signing_payload(..., &local_peer, ...)` where `local_peer` is the master). But the transport author differs by path: the MLS leaf credential is the sender's DEVICE id. So the MLS decrypt arm in `swarm.rs` resolves `sender_master = resolver::resolve(<device>)` and passes the MASTER as `sender_peer_id`/`peer_str` to the handlers below. The push-fetch node does the same in `fetch.rs::try_process_channel_msg` (the MLS-leaf `sender`). Without this, the row is stored + the event emitted under the DEVICE id (raw `12D3KooW…` in the bubble) AND the signature fails verification (signed against master, verified against device). Single-device senders resolve to themselves (no-op).
 
 ### handle_envelope_channel_message()
 
@@ -453,10 +445,11 @@ DB path: `~/.hollow/messages.db`.
 8. **DM edits/deletes have no offline queue** — If peer has no Olm session or is unreachable, the edit/delete is persisted locally but never transmitted. Only `handle_send_message()` queues into `pending_messages`.
 9. **Channel permission check** — Only `handle_send_channel_message()` checks `server.can_post_in_channel()`. Edit/delete/reaction handlers do NOT re-check permissions (they verify ownership instead).
 10. **PeerId-pubkey binding** — `verify_message_signature()` derives PeerId from the public key protobuf and checks it matches the claimed sender, preventing key substitution attacks.
-11. **Sync deletion propagation is authenticated (0.8.4, REJECT-ABSENT)** — a sync item's `hidden_at` is applied only when `hidden_sig`/`hidden_pk` verify as the row AUTHOR's `"ch-delete"`/`"dm-delete"` proof (`apply_verified_channel_deletion` / `apply_verified_dm_deletion`; author derived from the receiver's ROW — `get_channel_message_sender` / `get_dm_message_is_mine` — never from the item's `s`/`mine` fields). Absent or invalid proof → the flag is dropped. Verified applies store the proof (`set_*_hidden_verified`) so the deletion re-propagates; `deletion_proof_fields()` attaches it on the build side; `verified_guest_hidden_at()` covers the guest preview.
+11. **Sync deletion propagation is authenticated (0.8.4, REJECT-ABSENT)** — a sync item's `hidden_at` is applied only when `hidden_sig`/`hidden_pk` verify as the row AUTHOR's `"ch-delete"`/`"dm-delete"` proof (`apply_verified_channel_deletion` / `apply_verified_dm_deletion`; author derived from the receiver's ROW — `get_channel_message_sender` / `get_dm_message_is_mine` — never from the item's `s`/`mine` fields). Absent or invalid proof → the flag is dropped. Verified applies store the proof (`set_*_hidden_verified`) so the deletion re-propagates; `deletion_proof_fields()` attaches it on the build side.
 
-12. **Channel posts carry a DEVICE proof (0.14, track C, `node/post_proof.rs`)** beside the master signature: a post (`hollow-msg-dev1`) or an edit (`hollow-edit-dev1`) is signed by the device over the version it holds, its words included; deletions (`hollow-del-dev1`), reactions (`hollow-react-dev1`), link cards (`hollow-card-dev1`) and file cards (`hollow-filemeta-dev1`) carry their own domain-separated proofs. `post_proof::refused` / `change_refused` / `item_refused` judge them live (`handle_envelope_channel_message` and every live transport), in backfill and on the public answer a member serves: each needs a counted device, a carried post window (`DeviceRetired.posts_until_ms`) or a date before the server's cut. A backfilled edit is judged at the held post's date; a 0.13 member's proof-less post past the cut is refused. A post refused because no roster of its member is held asks one member of another identity for that roster and catches the channel up once it lands. A row keeps the proof of the version it holds.
-13. **A public channel's deleted posts stay with members (HOL-SEC-194, c7caff62).** The member sync page (deleted rows with their text) goes only to a current member who may see the channel (`crypto_handler::sync_partner`); a public channel's other readers get the guest page, and a non-member asking for a deleted public post's file gets no answer.
+12. **Channel posts carry a DEVICE proof (0.14, track C, `node/post_proof.rs`)** beside the master signature: a post (`hollow-msg-dev1`) or an edit (`hollow-edit-dev1`) is signed by the device over the version it holds, its words included; deletions (`hollow-del-dev1`), reactions (`hollow-react-dev1`), link cards (`hollow-card-dev1`) and file cards (`hollow-filemeta-dev1`) carry their own domain-separated proofs. `post_proof::refused` / `change_refused` / `item_refused` judge them live (`handle_envelope_channel_message` and every live transport) and in backfill: each needs a counted device, a carried post window (`DeviceRetired.posts_until_ms`) or a date before the server's cut. A backfilled edit is judged at the held post's date; a 0.13 member's proof-less post past the cut is refused. A post refused because no roster of its member is held asks one member of another identity for that roster and catches the channel up once it lands. A row keeps the proof of the version it holds.
+13. **No state, no change (HOL-SEC-272).** Every live channel ingest (post, edit, card, deletion, reaction add and remove, file card) needs our state for the server the frame names: each handler takes it through `live_change_state` (posts: their own let-else), and the gates (`live_change_dropped`, `post_proof::refused`, `change_refused`) take a `&ServerState`, never an Option, so no caller can pass "nothing to judge". The swarm arms drop first: Olm via `olm_change_for_unknown_server`, MLS via `mls_change_state` (holding a server's group is no state). A server we left keeps its rows as history; sync backfill for servers we hold is unchanged.
+14. **Deleted posts stay with members (HOL-SEC-194, c7caff62).** The sync page (deleted rows with their text) goes only to a current member who may see the channel (`crypto_handler::sync_partner`), and a non-member asking for any channel file gets no answer (`channel_readable_by` is membership AND `can_see_channel` since public channels went in 0.15).
 
 ---
 

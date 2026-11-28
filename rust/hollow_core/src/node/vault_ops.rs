@@ -1609,7 +1609,7 @@ mod tests {
         let ceiling = super::super::file_handler::stream_ceiling(
             &super::super::ws_stream_transfer::StreamKind::Shard { shard_index: 1 },
             &shard_stream_id(&cid, 1, "bob", "us"), "bob", "us",
-            &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(),
+            &HashMap::new(), &HashMap::new(), &HashMap::new(),
         );
         assert_eq!(ceiling, bound, "the stream lane took no bound from the ask");
 

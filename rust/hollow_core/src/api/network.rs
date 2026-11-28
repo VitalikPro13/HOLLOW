@@ -518,10 +518,6 @@ pub enum NetworkEvent {
     // -- Room budget events --
     RoomBudgetUpdate { joined: u32, limit: u32 },
     RoomCapHit { room: String },
-    // -- Guest sync events (Public Channels Phase 3) --
-    PublicChannelListReceived { server_id: String, server_name: String, channels: Vec<PublicChannelEntryFfi>, server_avatar: Option<Vec<u8>>, server_banner_thumb: Option<Vec<u8>> },
-    PublicChannelSyncReceived { server_id: String, channel_id: String, messages: Vec<GuestSyncMessageFfi>, has_more: bool, sender_profiles: Vec<SyncSenderProfileFfi> },
-    PublicChannelConfigChanged { server_id: String, channel_id: String, is_public: bool, channel_name: String, category: Option<String> },
     // -- Stream overlay (#97) --
     /// A look for `master` arrived (theirs, or ours from another of our devices).
     OverlayLookReceived { master: String },
@@ -541,61 +537,6 @@ pub struct ReadMarkerEntry {
     pub message_id: String,
     /// Millisecond timestamp of that message on the reporting device.
     pub ts: i64,
-}
-
-/// FFI-facing public channel entry for guest viewer.
-pub struct PublicChannelEntryFfi {
-    pub channel_id: String,
-    pub name: String,
-    pub category: Option<String>,
-}
-
-/// FFI-facing guest sync message.
-pub struct GuestSyncMessageFfi {
-    pub sender_id: String,
-    pub text: String,
-    pub timestamp: i64,
-    pub message_id: Option<String>,
-    pub signature: Option<String>,
-    pub public_key: Option<String>,
-    pub edited_at: Option<i64>,
-    pub reply_to: Option<String>,
-    pub hidden_at: Option<i64>,
-    pub reactions: Vec<GuestReactionFfi>,
-    /// Attachment metadata (never bytes) — Dart builds the file card from it.
-    pub file_meta: Option<GuestFileMetaFfi>,
-    /// The message's link preview card, signature-covered before it got here, so the
-    /// guest browser renders it like a member would and never fetches the URL.
-    pub link_preview: Option<LinkPreviewRef>,
-}
-
-/// FFI-facing file metadata for a guest message (metadata only, no bytes).
-pub struct GuestFileMetaFfi {
-    pub file_id: String,
-    pub file_name: String,
-    pub file_ext: String,
-    pub mime_type: String,
-    pub size_bytes: u64,
-    pub is_image: bool,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    /// Set ONLY when previewing our own server and the file is complete on OUR disk,
-    /// so the card renders without any peer fetch.
-    pub disk_path: Option<String>,
-}
-
-/// FFI-facing guest reaction.
-pub struct GuestReactionFfi {
-    pub emoji: String,
-    pub peer_id: String,
-    pub added_at: i64,
-}
-
-/// FFI-facing sender profile for guest sync.
-pub struct SyncSenderProfileFfi {
-    pub peer_id: String,
-    pub name: Option<String>,
-    pub avatar: Option<Vec<u8>>,
 }
 
 /// Holds all mutable state for the running node.
@@ -918,15 +859,6 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         }
         node::NetworkEvent::CallSignal { peer_id, signal_type, .. } => {
             hollow_log!("[HOLLOW-CALL] Signal {signal_type} from {peer_id}");
-        }
-        node::NetworkEvent::PublicChannelListReceived { server_id, .. } => {
-            hollow_log!("[HOLLOW] Public channel list received for {server_id}");
-        }
-        node::NetworkEvent::PublicChannelSyncReceived { server_id, channel_id, messages, .. } => {
-            hollow_log!("[HOLLOW] Public channel sync received: {} messages for {channel_id} in {server_id}", messages.len());
-        }
-        node::NetworkEvent::PublicChannelConfigChanged { server_id, channel_id, is_public, .. } => {
-            hollow_log!("[HOLLOW] Public channel config changed: {channel_id} in {server_id} is_public={is_public}");
         }
         _ => {}
     }
@@ -1375,58 +1307,6 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
             hollow_log!("[HOLLOW] Room cap hit — failed to join: {room}");
             NetworkEvent::RoomCapHit { room }
         }
-        // -- Guest sync events (Public Channels Phase 3) --
-        node::NetworkEvent::PublicChannelListReceived { server_id, server_name, channels, server_avatar, server_banner_thumb } => {
-            NetworkEvent::PublicChannelListReceived {
-                server_id, server_name,
-                channels: channels.into_iter().map(|c| PublicChannelEntryFfi {
-                    channel_id: c.channel_id,
-                    name: c.name,
-                    category: c.category,
-                }).collect(),
-                server_avatar,
-                server_banner_thumb,
-            }
-        }
-        node::NetworkEvent::PublicChannelSyncReceived { server_id, channel_id, messages, has_more, sender_profiles } => {
-            NetworkEvent::PublicChannelSyncReceived {
-                server_id, channel_id, has_more,
-                messages: messages.into_iter().map(|m| GuestSyncMessageFfi {
-                    sender_id: m.sender_id,
-                    text: m.text,
-                    timestamp: m.timestamp,
-                    message_id: m.message_id,
-                    signature: m.signature,
-                    public_key: m.public_key,
-                    edited_at: m.edited_at,
-                    reply_to: m.reply_to,
-                    hidden_at: m.hidden_at,
-                    reactions: m.reactions.into_iter().map(|r| GuestReactionFfi {
-                        emoji: r.emoji, peer_id: r.peer_id, added_at: r.added_at,
-                    }).collect(),
-                    file_meta: m.file_meta.map(|fm| GuestFileMetaFfi {
-                        file_id: fm.file_id,
-                        file_name: fm.file_name,
-                        file_ext: fm.file_ext,
-                        mime_type: fm.mime_type,
-                        size_bytes: fm.size_bytes,
-                        is_image: fm.is_image,
-                        width: fm.width,
-                        height: fm.height,
-                        disk_path: fm.disk_path,
-                    }),
-                    link_preview: m.link_preview.map(Into::into),
-                }).collect(),
-                sender_profiles: sender_profiles.into_iter().map(|p| SyncSenderProfileFfi {
-                    peer_id: p.peer_id, name: p.name, avatar: p.avatar,
-                }).collect(),
-            }
-        }
-        node::NetworkEvent::PublicChannelConfigChanged { server_id, channel_id, is_public, channel_name, category } => {
-            NetworkEvent::PublicChannelConfigChanged {
-                server_id, channel_id, is_public, channel_name, category,
-            }
-        }
         node::NetworkEvent::OverlayLookReceived { master } => NetworkEvent::OverlayLookReceived { master },
         node::NetworkEvent::OverlayPersonRemoved { master } => NetworkEvent::OverlayPersonRemoved { master },
         node::NetworkEvent::OverlayFieldChanged { master } => NetworkEvent::OverlayFieldChanged { master },
@@ -1727,7 +1607,6 @@ fn reads_persisted_server_state(event: &node::NetworkEvent) -> bool {
             | E::MemberJoined { .. }
             | E::MemberLeft { .. }
             | E::RoleChanged { .. }
-            | E::PublicChannelConfigChanged { .. }
     )
 }
 
@@ -3509,7 +3388,7 @@ pub struct ProcessedProfileMedia {
     pub bytes: Vec<u8>,
     /// The STILL companion (frame 0, same ceiling), which the caller must pass as
     /// `avatar_bytes` / `banner_bytes`: it stays inside the pushed profile so old
-    /// clients and the guest thumb still see a face.
+    /// clients still see a face.
     pub still: Vec<u8>,
 }
 

@@ -14,5 +14,5 @@ files are meant for Storage Nodes. Since then:
   `shares` and `share_chunks` tables and empties `files.share_ref_json`.
 - `safe_file_name` / `is_inert_file_name` now live in `node/file_name.rs`.
 
-Gates: wiki `security_write_gates` §81. The old design (manifest, link codec, sealed control
+Gates: wiki `security_write_gates` §84. The old design (manifest, link codec, sealed control
 lane, seeding) is in git history before the removal.

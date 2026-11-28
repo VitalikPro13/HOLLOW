@@ -18,14 +18,12 @@ enum PlacesHost {
 
 extension SidebarItemUi on SidebarItem {
   String get label => switch (this) {
-        SidebarItem.publicChannels => 'Public channels',
         SidebarItem.archive => 'Archive',
         SidebarItem.conferences => 'Conferences',
         SidebarItem.shop => 'Hollow Shop',
       };
 
   IconData get icon => switch (this) {
-        SidebarItem.publicChannels => LucideIcons.globe,
         SidebarItem.archive => LucideIcons.archive,
         SidebarItem.conferences => LucideIcons.video,
         SidebarItem.shop => LucideIcons.store,

@@ -1,8 +1,8 @@
 //! The owner re-fold (DEVICE_PROOF_DESIGN section 8.3, decisions 20 and 21): what a
 //! member's lost-or-stolen device wrote after T that an owner checkpoint already folded.
 //! Only that device's own HLC lane is ever reverted; what the member could write again
-//! itself reverts at once (AUTO), a channel the lane made public after T goes back to
-//! not public (UNPUBLISH), and everything else waits for the owner's answer (REVIEW).
+//! itself reverts at once (AUTO), and everything else waits for the owner's answer
+//! (REVIEW). Public channels are removed, so no write of the old flag is listed or put back.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::hlc::{lane_of, HlcTimestamp, LANES};
 use super::members::MemberEvent;
 use super::operations::{CrdtOp, CrdtPayload, OpRef};
-use super::server_state::{ChannelInfo, ServerState};
+use super::server_state::ServerState;
 use crate::identity::native_identity::NativeKeypair;
 
 /// Settings a member may have the re-fold put back without the owner (decision 20).
@@ -20,8 +20,6 @@ pub const AUTO_SETTINGS: [&str; 7] =
     ["server_avatar", "server_banner", "description", "is_nsfw", "max_file_size_mb", "relay_catchup_secs", "voice_text_chat"];
 /// REVIEW items one entry lists; the rest open as continuation entries.
 pub const MAX_REVIEW: usize = 256;
-/// Unpublish records one entry carries.
-pub const MAX_UNPUBLISHED: usize = 64;
 /// Entries listed at once per server, one per DR author.
 pub const MAX_LISTED: usize = 8;
 /// Unanswered entries one server keeps.
@@ -67,8 +65,6 @@ pub enum ElementKey {
     /// A channel's existence with its sub-stamps.
     ChannelExist(String),
     ChannelField(String, ChannelField),
-    /// `public`, `set`, `set_vis`, `set_labels`: what one `ChannelPublicChanged` writes.
-    ChannelPublic(String),
     /// (channel, message).
     Pin(String, String),
     LabelExist(String),
@@ -107,7 +103,6 @@ impl ElementKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefoldClass {
     Auto,
-    Unpublish,
     Review,
 }
 
@@ -249,7 +244,6 @@ pub fn lane_writes(base: &ServerState, r: &ServerState, r_covers: &HlcTimestamp,
         let held = r.channels.contains_key(c);
         let rst = |f: fn(&super::dominance::ChannelStamps) -> &Option<HlcTimestamp>| r_stamp(r, r_covers, rc.and_then(|x| f(x).as_ref()), held);
         take(ElementKey::ChannelExist(c.clone()), st.exist.as_ref(), rst(|x| &x.exist));
-        take(ElementKey::ChannelPublic(c.clone()), st.public.as_ref(), rst(|x| &x.public));
         for (f, s, rf) in [
             (ChannelField::Name, &st.name, (|x: &super::dominance::ChannelStamps| &x.name) as fn(&super::dominance::ChannelStamps) -> &Option<HlcTimestamp>),
             (ChannelField::Posting, &st.posting, |x| &x.posting),
@@ -314,12 +308,8 @@ pub fn lane_writes(base: &ServerState, r: &ServerState, r_covers: &HlcTimestamp,
 pub struct Judge<'a> {
     pub base: &'a ServerState,
     pub r: &'a ServerState,
-    /// The DR's `posts_until_ms` (T on the member's clock).
-    pub t_ms: Option<i64>,
     /// The re-fold checkpoint's clock.
     pub at: HlcTimestamp,
-    /// Held ops this replica would fold onto a reverted unit.
-    pub held: &'a [CrdtOp],
     pub lane: &'a Lane<'a>,
 }
 
@@ -335,13 +325,6 @@ impl Judge<'_> {
             K::ChannelExist(_) | K::LabelExist(_) | K::Emote(_) | K::Sticker(_) => RefoldClass::Review,
             K::ChannelField(_, ChannelField::Posting | ChannelField::Visibility | ChannelField::VisLabels | ChannelField::PostLabels) => {
                 RefoldClass::Review
-            }
-            K::ChannelPublic(c) => {
-                if self.unpublishes(c, &w.stamp) {
-                    RefoldClass::Unpublish
-                } else {
-                    RefoldClass::Review
-                }
             }
             K::Nickname(m) | K::Twitch(m) | K::Pledge(m) => {
                 if m == author {
@@ -369,41 +352,6 @@ impl Judge<'_> {
                 auto()
             }
         }
-    }
-
-    /// Decision 21: the base shows the channel effectively public, the lane's winning
-    /// `public` stamp is after T, and reverting the unit leaves it not effectively public.
-    fn unpublishes(&self, channel: &str, stamp: &HlcTimestamp) -> bool {
-        let Some(now) = self.base.channels.get(channel).filter(|c| c.effective_public()) else { return false };
-        if !self.t_ms.is_some_and(|t| t >= 0 && stamp.physical_ms > t as u64) {
-            return false;
-        }
-        !self.reverted_public(channel, now).effective_public()
-    }
-
-    /// The channel with its `public` unit at R's value, then every held op on that unit
-    /// folded on top except the lane's own.
-    fn reverted_public(&self, channel: &str, now: &ChannelInfo) -> ChannelInfo {
-        let mut c = now.clone();
-        let r_public = self.r.channels.get(channel).is_some_and(|x| x.is_public);
-        c.is_public = r_public;
-        let mut stamp = self.r.stamps.channels.get(channel).and_then(|s| s.public.clone());
-        let mut ops: Vec<&CrdtOp> = self
-            .held
-            .iter()
-            .filter(|o| !self.lane.holds(&o.hlc))
-            .filter(|o| matches!(&o.payload, CrdtPayload::ChannelPublicChanged { channel_id, .. } if channel_id == channel))
-            .collect();
-        ops.sort_by(|a, b| a.hlc.cmp(&b.hlc));
-        for o in ops {
-            if let CrdtPayload::ChannelPublicChanged { is_public, .. } = &o.payload
-                && stamp.as_ref().is_none_or(|s| o.hlc > *s)
-            {
-                c.is_public = *is_public;
-                stamp = Some(o.hlc.clone());
-            }
-        }
-        c
     }
 
     /// `op_allowed` on the base for a synthetic op by the author, at the re-fold clock,
@@ -464,7 +412,8 @@ pub struct RefoldItem {
     pub stamp: HlcTimestamp,
 }
 
-/// One Unpublish revert: the channel and the lane's `public` stamp it reverted.
+/// One Unpublish revert of a removed public channel: kept so the signed entries an older
+/// owner wrote still verify, and never written any more.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unpublished {
     pub channel: String,
@@ -565,26 +514,20 @@ impl Refolded {
     }
 }
 
-/// The REVIEW items and Unpublish records a lane walk gives an entry, newest first and
-/// capped; AUTO writes are reverted by the caller and listed nowhere.
-pub fn classify(judge: &Judge<'_>, writes: &[LaneWrite]) -> (Vec<(LaneWrite, RefoldClass)>, Vec<RefoldItem>, Vec<Unpublished>) {
+/// The REVIEW items a lane walk gives an entry, newest first and capped; AUTO writes are
+/// reverted by the caller and listed nowhere.
+pub fn classify(judge: &Judge<'_>, writes: &[LaneWrite]) -> (Vec<(LaneWrite, RefoldClass)>, Vec<RefoldItem>) {
     let mut classed = Vec::with_capacity(writes.len());
     let mut review = Vec::new();
-    let mut unpublished = Vec::new();
     for w in writes {
         let class = judge.class(w);
         match class {
             RefoldClass::Review if review.len() < MAX_REVIEW => review.push(RefoldItem { key: w.key.to_key(), stamp: w.stamp.clone() }),
-            RefoldClass::Unpublish if unpublished.len() < MAX_UNPUBLISHED => {
-                if let ElementKey::ChannelPublic(c) = &w.key {
-                    unpublished.push(Unpublished { channel: c.clone(), stamp: w.stamp.clone() });
-                }
-            }
             _ => {}
         }
         classed.push((w.clone(), class));
     }
-    (classed, review, unpublished)
+    (classed, review)
 }
 
 /// The stamp an element carries in `state` now: what an item's re-check compares.
@@ -606,7 +549,6 @@ pub fn winning_stamp(state: &ServerState, key: &ElementKey) -> Option<HlcTimesta
         K::Grant(c, m) => state.channel_grants.get(c).and_then(|p| p.get(m)).map(|x| x.hlc().clone()),
         K::JoinSecret => state.join_secret.as_ref().map(|x| x.hlc().clone()),
         K::ChannelExist(c) => ch(c).and_then(|x| x.exist.clone()),
-        K::ChannelPublic(c) => ch(c).and_then(|x| x.public.clone()),
         K::ChannelField(c, f) => ch(c).and_then(|x| {
             match f {
                 ChannelField::Name => &x.name,
@@ -735,13 +677,6 @@ pub fn apply_revert(state: &mut ServerState, r: &ServerState, key: &ElementKey, 
                 ChannelField::Media => st.media = back.media,
                 ChannelField::Voice => st.voice = back.voice,
             }
-        }
-        K::ChannelPublic(c) => {
-            let Some(now) = state.channels.get_mut(c) else { return false };
-            now.is_public = r.channels.get(c).is_some_and(|x| x.is_public);
-            let back = r.stamps.channels.get(c).cloned().unwrap_or_default();
-            let st = state.stamps.channels.entry(c.clone()).or_default();
-            (st.public, st.set, st.set_vis, st.set_labels) = (back.public, back.set, back.set_vis, back.set_labels);
         }
         K::Pin(c, msg) => {
             let pinned = r.pinned_messages.get(c).is_some_and(|v| v.contains(msg));
