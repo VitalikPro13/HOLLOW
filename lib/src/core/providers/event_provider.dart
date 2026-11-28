@@ -2078,7 +2078,7 @@ class EventStreamNotifier extends Notifier<bool> {
                   'reached its member limit${max.isEmpty ? '' : ' ($max)'}.',
             );
           }
-        } else if (reason == 'invite_outdated' || reason == 'invite_reset') {
+        } else if (reason == 'invite_outdated' || reason == 'invite_reset' || reason == 'join_withdrawn') {
           final msg = pendingJoinReasonText(reason);
           final handled = handleTwitchJoinResult(success: false, error: msg);
           if (!handled) {

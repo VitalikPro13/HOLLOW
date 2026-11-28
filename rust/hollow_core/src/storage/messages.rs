@@ -2128,6 +2128,8 @@ impl MessageStore {
         // The invite's join key and our reply key for the row (join lane, claim C-24).
         migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN join_key TEXT;");
         migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN reply_secret TEXT;");
+        // When our leave met the join while it could still land (state 'leaving').
+        migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN left_at INTEGER NOT NULL DEFAULT 0;");
 
         // Art imported from a `.hollowpack`, keyed by the art's HASH because that is its
         // identity everywhere else. The bytes live in `emote_blobs` under the ordinary
@@ -7455,8 +7457,8 @@ impl MessageStore {
                 "INSERT INTO pending_server_joins
                     (server_id, requested_at, nsfw_confirmed, twitch_proof_json,
                      state, reason, last_deposited_at, created_at, key_package, owner_pin,
-                     join_key, reply_secret)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                     join_key, reply_secret, left_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(server_id) DO UPDATE SET
                     requested_at      = excluded.requested_at,
                     nsfw_confirmed    = excluded.nsfw_confirmed,
@@ -7467,7 +7469,8 @@ impl MessageStore {
                     key_package       = excluded.key_package,
                     owner_pin         = excluded.owner_pin,
                     join_key          = excluded.join_key,
-                    reply_secret      = excluded.reply_secret",
+                    reply_secret      = excluded.reply_secret,
+                    left_at           = excluded.left_at",
                 params![
                     row.server_id,
                     row.requested_at,
@@ -7481,6 +7484,7 @@ impl MessageStore {
                     row.owner_pin,
                     row.join_key,
                     row.reply_secret,
+                    row.left_at,
                 ],
             )
             .map_err(|e| format!("Failed to upsert pending join: {e}"))?;
@@ -7502,7 +7506,7 @@ impl MessageStore {
             .prepare(
                 "SELECT server_id, requested_at, nsfw_confirmed, twitch_proof_json,
                         state, reason, last_deposited_at, created_at, key_package, owner_pin,
-                        join_key, reply_secret
+                        join_key, reply_secret, left_at
                  FROM pending_server_joins ORDER BY requested_at DESC",
             )
             .map_err(|e| format!("Failed to prepare pending join query: {e}"))?;
@@ -7521,6 +7525,7 @@ impl MessageStore {
                     owner_pin: row.get(9)?,
                     join_key: row.get(10)?,
                     reply_secret: row.get(11)?,
+                    left_at: row.get(12)?,
                 })
             })
             .map_err(|e| format!("Failed to query pending joins: {e}"))?;
@@ -10174,7 +10179,8 @@ pub struct PendingJoinRow {
     pub requested_at: i64,
     pub nsfw_confirmed: bool,
     pub twitch_proof_json: Option<String>,
-    /// `pending` (still waiting) or `rejected` (a member said no).
+    /// `pending` (still waiting), `rejected` (a member said no) or `leaving` (our leave
+    /// waits for it to land; no tile shows it).
     pub state: String,
     /// The reject reason string; empty while pending.
     pub reason: String,
@@ -10192,6 +10198,25 @@ pub struct PendingJoinRow {
     pub join_key: Option<String>,
     /// Our reply key's secret half, hex: answers to the parked copy are sealed to it.
     pub reply_secret: Option<String>,
+    /// Unix MILLISECONDS of our leave, for a `leaving` row; 0 otherwise.
+    pub left_at: i64,
+}
+
+/// The row state of a join our leave waits on.
+pub const LEAVING_JOIN_STATE: &str = "leaving";
+/// The same, once an answer to it came in.
+pub const LEAVING_ANSWERED_JOIN_STATE: &str = "leaving-answered";
+
+impl PendingJoinRow {
+    /// Whether our leave waits on this join.
+    pub fn is_leaving(&self) -> bool {
+        self.state == LEAVING_JOIN_STATE || self.state == LEAVING_ANSWERED_JOIN_STATE
+    }
+
+    /// Whether the strip shows a tile for it: never for a join the user left.
+    pub fn shows_tile(&self) -> bool {
+        !self.is_leaving()
+    }
 }
 
 /// Persisted conference room (host-local; reports/shipped/voice-and-media/CONFERENCES_PLAN.md).

@@ -2133,16 +2133,36 @@ pub(crate) async fn handle_delete_server(
 // ── 8. JoinServer ─────────────────────────────────────────────────────
 
 /// Keep the row of a join the user made. One another device of ours announced gets
-/// none: a row outlives this run, and boot turns it into a master-signed ask.
+/// none: a row outlives this run, and boot turns it into a master-signed ask. A join
+/// our leave waits on keeps a [`LEAVING_ROW`], whatever `state` the caller names.
 pub(crate) fn save_pending_join(crdt_store: &CrdtStore, server_id: &str, pending: &PendingJoin, state: &str, reason: &str) {
-    if pending.unasked() {
+    if pending.from_sibling || pending.reentry {
         return;
     }
+    let (state, reason) = match &pending.leaving {
+        Some(wait) if wait.answered => (LEAVING_ANSWERED_ROW, ""),
+        Some(_) => (LEAVING_ROW, ""),
+        None => (state, reason),
+    };
     crdt_store.upsert_pending_join(pending_join_row(server_id, pending, state, reason));
 }
 
+/// The row state of a join our leave waits on: boot rebuilds it to take the answer
+/// and leave, and no tile shows it (`PendingJoinRow::shows_tile`).
+pub(crate) const LEAVING_ROW: &str = crate::storage::messages::LEAVING_JOIN_STATE;
+/// [`LEAVING_ROW`] once an answer came in (`LeaveWait::answered`).
+pub(crate) const LEAVING_ANSWERED_ROW: &str = crate::storage::messages::LEAVING_ANSWERED_JOIN_STATE;
+
+/// An answer to a join our leave waits on is held: the row says so, for a restart.
+pub(crate) fn note_answer_while_leaving(crdt_store: &CrdtStore, server_id: &str, pending: &mut PendingJoin) {
+    if let Some(wait) = pending.leaving.as_mut().filter(|w| !w.answered) {
+        wait.answered = true;
+        save_pending_join(crdt_store, server_id, pending, LEAVING_ANSWERED_ROW, "");
+    }
+}
+
 /// The persisted twin of a live [`PendingJoin`], for the CrdtStore actor.
-fn pending_join_row(
+pub(crate) fn pending_join_row(
     server_id: &str,
     pending: &PendingJoin,
     state: &str,
@@ -2166,6 +2186,7 @@ fn pending_join_row(
         owner_pin: pending.owner_pin.clone(),
         join_key: pending.join_key.clone(),
         reply_secret: pending.reply_secret.as_ref().map(|r| r.to_stored()),
+        left_at: pending.leaving.as_ref().map_or(0, |w| w.at_ms),
     }
 }
 
@@ -2180,6 +2201,9 @@ pub(crate) fn deposit_parked_join(
     our_device: &str,
     pending: &PendingJoin,
 ) -> bool {
+    if pending.leaving.is_some() {
+        return false;
+    }
     let Some(data) = super::join_lane::request_frame(server_id, our_device, pending, true) else {
         hollow_log!("[HOLLOW-CRDT] No verified join lock for {server_id} yet: nothing deposited in the join ring");
         return false;
@@ -2226,6 +2250,109 @@ pub(crate) fn publish_join_resolution(
         });
     }
     hollow_log!("[HOLLOW-CRDT] Published join resolution for {} on {} (admitted {admitted})", answer.joiner_master, answer.server_id);
+}
+
+/// The refusal of an ask its joiner withdrew (`ServerJoinWithdrawn`).
+pub(crate) const JOIN_WITHDRAWN: &str = "join_withdrawn";
+
+/// A joiner's own withdrawal of its ask, opened from a join box, live or out of the
+/// ring: noted in RAM only (`join_withdrawals`), never written, so withdrawals a
+/// stranger signs for identities it mints cost no op. An ask it spends that reaches us
+/// later is refused and recorded then ([`refuse_withdrawn_ask`]).
+pub(crate) fn handle_join_withdrawn(
+    server_states: &ServerStates,
+    local_peer_str: &str,
+    from: &str,
+    server_id: &str,
+    joiner: &str,
+    withdrawal: Box<crate::crdt::operations::JoinWithdrawal>,
+) {
+    let Some(state) = server_states.get(server_id) else { return };
+    if state.is_deleted()
+        || !state.is_member(local_peer_str)
+        || super::resolver::same_identity(joiner, local_peer_str)
+        || state.is_member(joiner)
+    {
+        return;
+    }
+    if super::resolver::is_revoked(from) || !withdrawal.verifies(server_id, joiner) {
+        hollow_log!("[HOLLOW-SECURITY] Ignoring a join withdrawal from {from} for {joiner} on {server_id}: a revoked sender or not the joiner's own signature");
+        return;
+    }
+    hollow_log!("[HOLLOW-CRDT] {joiner} withdrew its ask for {server_id} (nonce {}): noted", withdrawal.at);
+    super::join_withdrawals::note(server_id, joiner, from, withdrawal);
+}
+
+/// The withdrawal we noted (`join_withdrawals`) that spends `joiner`'s ask made at
+/// `ask_at`, sealed from `ask_sender`, counted only from a sender
+/// [`withdrawal_sender_counts`] binds. Kept out of the request handler's frame.
+#[inline(never)]
+pub(crate) fn withdrawal_noted(
+    server_id: &str,
+    joiner: &str,
+    ask_at: i64,
+    roster: Option<&crate::identity::roster::Roster>,
+    ask_sender: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) -> Option<Box<crate::crdt::operations::JoinWithdrawal>> {
+    super::join_withdrawals::covering(server_id, joiner, ask_at, |sender| {
+        withdrawal_sender_counts(sender, joiner, roster, ask_sender, db_path, db_passphrase)
+    })
+}
+
+/// Whether a withdrawal noted from `sender` counts for an ask of `joiner` carrying
+/// `roster` and sealed from `ask_sender`: from a device nobody revoked that the ask's own
+/// roster counts, or, for an ask with none (an older client, a roster too big to carry),
+/// the very device that sealed the ask. A removed device keeps the master key and can
+/// sign one; the resolver never places a stranger's device.
+pub(crate) fn withdrawal_sender_counts(
+    sender: &str,
+    joiner: &str,
+    roster: Option<&crate::identity::roster::Roster>,
+    ask_sender: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) -> bool {
+    !super::resolver::is_revoked(sender)
+        && match roster {
+            Some(list) => list.master == joiner && super::roster_book::carried_member(list, sender, db_path, db_passphrase),
+            None => sender == ask_sender,
+        }
+}
+
+/// Refuse an ask its joiner withdrew (`withdrawal`, a note its roster binds), and,
+/// where we may kick the joiner, record the withdrawal as a `JoinWithdrawn` op, so no
+/// member admits that ask after this. A member without kick rights refuses only: its
+/// record would count for nothing in the fold.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn refuse_withdrawn_ask(
+    state: &mut ServerState,
+    mls: &mut Option<MlsManager>,
+    crypto_store: &CryptoStore,
+    crdt_store: &CrdtStore,
+    ws_cmd_tx: &WsCmdTx,
+    ws_room_peers: &WsRoomPeers,
+    gossip_overlays: &mut GossipOverlays,
+    event_tx: &EventTx,
+    local_peer_str: &str,
+    answer: &super::join_lane::Answer<'_>,
+    withdrawal: Box<crate::crdt::operations::JoinWithdrawal>,
+    catchup_secs: i64,
+) {
+    let (server_id, joiner, at) = (answer.server_id, answer.joiner_master, withdrawal.at);
+    hollow_log!("[HOLLOW-CRDT] Refusing {joiner}'s ask for {server_id} (nonce {}): withdrawn at {at}", answer.requested_at);
+    send_join_rejection(ws_cmd_tx, answer, JOIN_WITHDRAWN, catchup_secs);
+    if state.ask_withdrawn(joiner, at) || !state.can_kick(local_peer_str, joiner) {
+        return;
+    }
+    let Some(op) = author_op(state, crdt_store, server_id, CrdtPayload::JoinWithdrawn { joiner: joiner.to_string(), withdrawal }) else {
+        hollow_log!("[HOLLOW-CRDT] Not recording {joiner}'s withdrawal for {server_id}: the rules refuse it here");
+        return;
+    };
+    hollow_log!("[HOLLOW-CRDT] Recorded {joiner}'s withdrawal for {server_id} (nonce {at})");
+    broadcast_op_mls_first(mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, server_id, &op, crypto_store);
 }
 
 /// Drop the MLS KeyPackage a join will now never use.
@@ -2479,6 +2606,7 @@ pub(crate) async fn handle_join_server(
         opened_at: requested_at,
         ..Default::default()
     };
+    pending.sign_withdrawal(&server_id, master_keypair);
     // Persist BEFORE anything can go wrong: a crash inside the 15s live window
     // still leaves a row the boot path picks up, and a join that completes
     // deletes it.
@@ -2594,18 +2722,36 @@ fn ask_join_lock(
 
 /// An answer to our join counts only against a read of the lock asked after it
 /// arrived: that read reflects every removal before it, so an answer from the door
-/// of someone removed by then is never taken. Returns false when too many wait.
+/// of someone removed by then is never taken. Returns false when it is not kept.
 pub(crate) fn hold_join_answer(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     server_id: &str,
     pending: &mut PendingJoin,
     held: HeldAnswer,
 ) -> bool {
-    if pending.held.len() >= MAX_HELD_ANSWERS {
+    if pending.held.len() >= MAX_HELD_ANSWERS && !make_room_for_answer(&mut pending.held, &held.from) {
         return false;
     }
     pending.held.push(held);
     ask_join_lock(ws_cmd_tx, server_id, pending);
+    true
+}
+
+/// A full hold gives up the oldest answer of the sender holding the most, counting the
+/// newcomer, whose own share loses on a tie: anyone can send these before any read
+/// judges them, so one flooding sender only ever pushes out its own. False when the
+/// newcomer would be the only one of its share and so is the one refused.
+fn make_room_for_answer(held: &mut Vec<HeldAnswer>, from: &str) -> bool {
+    let share = |who: &str| held.iter().filter(|h| h.from == who).count();
+    let mine = share(from) + 1;
+    let heaviest = held.iter().map(|h| h.from.as_str()).filter(|w| *w != from).max_by_key(|w| share(w));
+    let loser = match heaviest {
+        Some(other) if share(other) > mine => other.to_string(),
+        _ if mine > 1 => from.to_string(),
+        _ => return false,
+    };
+    let Some(oldest) = held.iter().position(|h| h.from == loser) else { return false };
+    held.remove(oldest);
     true
 }
 
@@ -2631,7 +2777,7 @@ pub(crate) fn handle_join_lock_chain(
     }
     let first = pending.lock.is_none();
     pending.lock = Some(super::join_lock::VerifiedLock { links, checked_at: std::time::Instant::now() });
-    if first && !pending.asked {
+    if first && !pending.stops_asking() {
         // A locked room hides its members from a joiner: ask the whole room.
         if hidden && super::join_lane::send_request_to_room(ws_cmd_tx, server_id, our_device, pending) {
             hollow_log!("[HOLLOW-CRDT] Sent our join request for {server_id} to the whole room");
@@ -2663,7 +2809,8 @@ pub(crate) fn reask_join_locks(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
 ) {
     for (server_id, pending) in pending_server_joins.iter_mut() {
-        let waiting = pending.lock.is_none() || !pending.held.is_empty();
+        // A join our leave waits on asks nobody, so it reads the lock only to judge.
+        let waiting = (pending.lock.is_none() && pending.leaving.is_none()) || !pending.held.is_empty();
         if waiting && pending.lock_asked_at.is_none_or(|t| t.elapsed() >= JOIN_LOCK_REASK) {
             request_join_lock(ws_cmd_tx, server_id, pending);
         }
@@ -2674,6 +2821,8 @@ pub(crate) fn reask_join_locks(
 /// member who answered just before the lock moved, or from someone it moved to shut
 /// out. Ask again, once per lock, sealed to the newest door under a new nonce, so a
 /// member answers from that door (one that already admitted us sends our state).
+/// A join our leave waits on asks once more in all, and only on an answer that
+/// `admits` us: a member may count us, and only that answer lets the leave reach it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reask_join(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -2684,13 +2833,18 @@ pub(crate) fn reask_join(
     master_keypair: &crate::identity::native_identity::NativeKeypair,
     pending: &mut PendingJoin,
     hidden: bool,
+    admits: bool,
 ) {
     let Some(tip) = pending.lock.as_ref().and_then(|l| l.newest()).map(|l| l.n) else { return };
-    if pending.asked || pending.reasked_for == Some(tip) {
+    let for_leave = admits && pending.leaving.as_ref().is_some_and(|w| !w.reasked);
+    if (pending.stops_asking() && !for_leave) || pending.reasked_for == Some(tip) {
         return;
     }
     hollow_log!("[HOLLOW-CRDT] Asking again to join {server_id} from join lock {tip}");
     pending.reasked_for = Some(tip);
+    if let Some(wait) = pending.leaving.as_mut() {
+        wait.reasked = true;
+    }
     pending.ask_again(server_id, super::types::now_ms(), master_keypair);
     if hidden {
         super::join_lane::send_request_to_room(ws_cmd_tx, server_id, our_device, pending);
@@ -2714,7 +2868,7 @@ pub(crate) fn send_pending_request(
     pending: &mut PendingJoin,
     target: &str,
 ) {
-    if pending.asked {
+    if pending.stops_asking() {
         return;
     }
     if super::join_lane::send_request(ws_cmd_tx, server_id, our_device, pending, target) {
@@ -2727,8 +2881,9 @@ pub(crate) fn send_pending_request(
 /// What becomes of a sealed answer to our join.
 pub(crate) enum JoinAnswer {
     Open(Box<HavenMessage>),
-    /// From a door older than the relay's newest: see `reask_join`.
-    Stale,
+    /// From a door older than the relay's newest: see `reask_join`. `admits` when its
+    /// box opens to a sync answer, which only an admission sends.
+    Stale { admits: bool },
     Dropped,
 }
 
@@ -2746,12 +2901,12 @@ pub(crate) fn judge_join_answer(pending: &PendingJoin, server_id: &str, our_devi
     if held.n == tip.n {
         return tip.door_key().and_then(open_with).map_or(JoinAnswer::Dropped, |msg| JoinAnswer::Open(Box::new(msg)));
     }
-    let from_its_door = held.n < tip.n && super::sealed_box::key_from_text(&held.door).and_then(open_with).is_some();
-    if !from_its_door {
+    let from_its_door = if held.n < tip.n { super::sealed_box::key_from_text(&held.door).and_then(open_with) } else { None };
+    let Some(msg) = from_its_door else {
         return JoinAnswer::Dropped;
-    }
+    };
     hollow_log!("[HOLLOW-SECURITY] Dropped an answer to our join of {server_id} from {} sealed from door {}, the relay's newest is {}", held.from, held.n, tip.n);
-    JoinAnswer::Stale
+    JoinAnswer::Stale { admits: matches!(msg, HavenMessage::SyncResponse { .. }) }
 }
 
 /// What a join about to complete leaves behind for `recent_join_answer`.
@@ -2905,7 +3060,7 @@ pub(crate) fn handle_retry_pending_join(
     hidden: bool,
 ) {
     let Some(pending) = pending_server_joins.get_mut(&server_id) else { return };
-    if pending.opened_at != opened_at || pending.asked {
+    if pending.opened_at != opened_at || pending.stops_asking() {
         return;
     }
     let waited = pending.first_sent_at.map_or(Duration::ZERO, |t| t.elapsed());
@@ -3489,13 +3644,12 @@ pub(crate) async fn handle_approve_device(
 
 // ── 10b. LeaveServer ─────────────────────────────────────────────────
 
-/// Whether our leave of a server we hold drops it here with no op: a recovery's settling
-/// dropped us, so our fold no longer counts us and our own rules refuse any leave op
-/// (only a member authors), and nobody can be told. Never while a join of ours is
-/// pending (`joining`): a joiner's fold lacks us until its admission folds, and its join
-/// would bring the server back. A member always writes its signed leave.
-pub(crate) fn leaves_without_op(state: &ServerState, local_master: &str, joining: bool) -> bool {
-    !joining && !state.is_member(local_master)
+/// Whether our leave of a server we hold drops it here with no op: our fold no longer
+/// counts us (a recovery's settling dropped us), so our own rules refuse any leave op
+/// (only a member authors), and nobody can be told. Asked only where no join of ours
+/// may still land ([`leave_waits_for_join`]). A member always writes its signed leave.
+pub(crate) fn leaves_without_op(state: &ServerState, local_master: &str) -> bool {
+    !state.is_member(local_master)
 }
 
 /// How our own app lists a server we hold.
@@ -3567,6 +3721,150 @@ pub(crate) fn own_listings(
         .collect()
 }
 
+/// TEST-ONLY: our own rules refuse our next leave op, as an over-share author's would.
+#[cfg(test)]
+pub(crate) static REFUSE_OUR_LEAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn own_leave_refused_for_test() -> bool {
+    #[cfg(test)]
+    if REFUSE_OUR_LEAVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    false
+}
+
+/// How long a leave keeps the state and groups a join it met adopted, waiting for that
+/// join to land. Past [`JOIN_LIVE_WINDOW`] in tests too, so a join the user left
+/// reaches its park point.
+pub(crate) const LEAVE_WAITS_FOR_JOIN: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 90 });
+
+/// How long a join our leave waits on stays for its answer (quiet once
+/// [`LEAVE_WAITS_FOR_JOIN`] is over): our ask can sit in the relay's offline buffer for
+/// a member that went away, and the answer in ours, each at most the relay's longest
+/// retention (7 days). Past both, nothing the relay holds can still admit us.
+pub(crate) const LEAVING_JOIN_KEEPS: Duration = Duration::from_secs(14 * 24 * 3600);
+
+/// Whether a join our leave waits on is past [`LEAVING_JOIN_KEEPS`] at `now_ms`.
+pub(crate) fn leaving_join_expired(left_at_ms: i64, now_ms: i64) -> bool {
+    now_ms.saturating_sub(left_at_ms) >= LEAVING_JOIN_KEEPS.as_millis() as i64
+}
+
+/// Whether our leave must wait for `pending` to land: a member may already count us
+/// (our ask went out live, an answer waits for its lock read, a state we adopted lists
+/// us, or a re-entry a friend named us in), and only a member's signed leave ends that,
+/// while our own fold refuses any leave op until the admission folds here. A parked ask
+/// nobody answered yet, one never sent and a sibling's announce end at once.
+pub(crate) fn leave_waits_for_join(pending: &PendingJoin, adopted: bool) -> bool {
+    !pending.from_sibling
+        && (adopted || pending.reentry || !pending.held.is_empty() || (pending.first_sent_at.is_some() && !pending.parked))
+}
+
+/// Our own leave ends a join of ours still pending for the server, as a discard does:
+/// no join of ours may outlive our leave. The room is left to the leave, whose book
+/// may still need it. The row goes even with no join left: a landed one keeps its
+/// `leaving` row until this leave.
+#[allow(clippy::too_many_arguments)]
+async fn end_join_for_our_leave(
+    pending_server_joins: &mut HashMap<String, PendingJoin>,
+    shared_joins: &mut super::shared_servers::Joins,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    our_device: &str,
+    mls: &mut Option<MlsManager>,
+    crypto_store: &CryptoStore,
+    crdt_store: &CrdtStore,
+    server_id: &str,
+) {
+    shared_joins.forget(server_id);
+    crdt_store.delete_pending_join(server_id.to_string());
+    let Some(mut pending) = pending_server_joins.remove(server_id) else { return };
+    hollow_log!("[HOLLOW-CRDT] Our leave of {server_id} ends the join of ours still pending");
+    // A member coming back may still read our ask out of the ring: it is withdrawn.
+    super::join_lane::withdraw(ws_cmd_tx, server_id, our_device, &mut pending);
+    if pending.leaving.is_none() {
+        let _ = event_tx.send(NetworkEvent::PendingJoinUpdated {
+            server_id: server_id.to_string(),
+            state: "discarded".to_string(),
+            reason: String::new(),
+        }).await;
+    }
+    discard_join_key_package(mls, crypto_store, server_id, pending.key_package.as_deref());
+}
+
+/// Joins our leave waits on, once [`LEAVE_WAITS_FOR_JOIN`] is over. One whose adopted
+/// state counts us leaves as a member now. Any other stays quiet for its answer,
+/// holding no state or group it adopted, but its row and room, until
+/// [`LEAVING_JOIN_KEEPS`]: then it ends, with its room unless a leave book needs it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn end_joins_our_leave_outwaited(
+    pending_server_joins: &mut HashMap<String, PendingJoin>,
+    server_states: &mut HashMap<String, ServerState>,
+    shared_joins: &mut super::shared_servers::Joins,
+    mls: &mut Option<MlsManager>,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    crypto_store: &CryptoStore,
+    crdt_store: &CrdtStore,
+    leave_book: &mut super::leave_book::LeaveBook,
+    local_master: &str,
+    our_device: &str,
+) {
+    let now_ms = super::types::now_ms();
+    let (mut due, mut expired) = (Vec::new(), Vec::new());
+    for (sid, wait) in pending_server_joins.iter().filter_map(|(sid, p)| Some((sid, p.leaving.as_ref()?))) {
+        if leaving_join_expired(wait.at_ms, now_ms) {
+            expired.push(sid.clone());
+        } else if !wait.outwaited && wait.since.elapsed() >= LEAVE_WAITS_FOR_JOIN {
+            due.push(sid.clone());
+        }
+    }
+    for sid in due {
+        if server_states.get(&sid).is_some_and(|s| s.is_member(local_master)) {
+            hollow_log!("[HOLLOW-CRDT] The state the join our leave of {sid} waited on adopted counts us: leaving it as a member");
+            pending_server_joins.remove(&sid);
+            leave_book.leave_on_landing(&sid);
+            continue;
+        }
+        hollow_log!("[HOLLOW-CRDT] The join our leave of {sid} waited on has not landed: it waits quietly for its answer");
+        if let Some(wait) = pending_server_joins.get_mut(&sid).and_then(|p| p.leaving.as_mut()) {
+            wait.outwaited = true;
+        }
+        drop_adopted_state(server_states, mls, event_tx, crypto_store, crdt_store, &sid).await;
+    }
+    for sid in expired {
+        hollow_log!("[HOLLOW-CRDT] The join our leave of {sid} waited on never landed: ending it");
+        end_join_for_our_leave(pending_server_joins, shared_joins, event_tx, ws_cmd_tx, our_device, mls, crypto_store, crdt_store, &sid).await;
+        drop_adopted_state(server_states, mls, event_tx, crypto_store, crdt_store, &sid).await;
+        if !leave_book.holds_room(&sid) {
+            let _ = ws_cmd_tx.send(super::ws_client::WsCommand::LeaveRoom { room_code: sid.clone() });
+            super::relay_denial::forget(&sid);
+        }
+    }
+}
+
+/// The state a join our leave waits on adopted, with its groups, here and stored: the
+/// room stays for the answer.
+async fn drop_adopted_state(
+    server_states: &mut HashMap<String, ServerState>,
+    mls: &mut Option<MlsManager>,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    crypto_store: &CryptoStore,
+    crdt_store: &CrdtStore,
+    sid: &str,
+) {
+    let Some(state) = server_states.remove(sid) else { return };
+    if let Some(mls_mgr) = mls {
+        mls_mgr.remove_group(sid);
+        for cid in state.subgroup_channel_ids() {
+            mls_mgr.remove_group(&crate::crypto::subgroup_id(sid, &cid));
+        }
+        persist_mls_state(mls_mgr, crypto_store);
+    }
+    crdt_store.delete_server(sid.to_string());
+    let _ = event_tx.send(NetworkEvent::ServerDeleted { server_id: sid.to_string() }).await;
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_leave_server(
     server_states: &mut HashMap<String, ServerState>,
     mls: &mut Option<MlsManager>,
@@ -3581,17 +3879,45 @@ pub(crate) async fn handle_leave_server(
     crdt_store: &CrdtStore,
     leave_book: &mut super::leave_book::LeaveBook,
     door: Option<(u64, zeroize::Zeroizing<[u8; 32]>)>,
-    joining: bool,
+    pending_server_joins: &mut HashMap<String, PendingJoin>,
+    shared_joins: &mut super::shared_servers::Joins,
 ) -> bool {
-    if let Some(state) = server_states.get_mut(&server_id) {
-        // The owner is fixed for the server's life, so the only way out is a delete.
-        if state.get_role(local_peer_str) == crate::crdt::operations::MemberRole::Owner {
-            hollow_log!("[HOLLOW-CRDT] Owner cannot leave server {server_id}");
-            return deny(event_tx, "You own this server, so you can't leave it, only delete it.").await;
+    // The owner is fixed for the server's life, so the only way out is a delete.
+    if server_states.get(&server_id).is_some_and(|s| s.get_role(local_peer_str) == crate::crdt::operations::MemberRole::Owner) {
+        hollow_log!("[HOLLOW-CRDT] Owner cannot leave server {server_id}");
+        return deny(event_tx, "You own this server, so you can't leave it, only delete it.").await;
+    }
+    let member = server_states.get(&server_id).is_some_and(|s| s.is_member(local_peer_str));
+    let adopted = server_states.contains_key(&server_id);
+    if !member
+        && let Some(pending) = pending_server_joins.get_mut(&server_id).filter(|p| leave_waits_for_join(p, adopted))
+    {
+        // No join of ours may outlive our leave, and a member may count us already: the
+        // join lands quietly and the leave runs then (`leave_book.leave_on_landing`). Its
+        // row stays as `leaving`, so a restart still takes the answer; its KeyPackage
+        // goes, since no group of a server we left may seat us.
+        if pending.leaving.is_none() {
+            hollow_log!("[HOLLOW-CRDT] Our leave of {server_id} waits for the join it met to land");
+            let mut wait = LeaveWait::new(super::types::now_ms());
+            wait.answered = !pending.held.is_empty();
+            pending.leaving = Some(wait);
+            // A member that has not admitted us yet never will; one that has, the leave answers.
+            super::join_lane::withdraw(ws_cmd_tx, &server_id, local_device_id, pending);
+            shared_joins.forget(&server_id);
+            discard_join_key_package(mls, crypto_store, &server_id, pending.key_package.take().as_deref());
+            save_pending_join(crdt_store, &server_id, pending, LEAVING_ROW, "");
+            let _ = event_tx.send(NetworkEvent::PendingJoinUpdated {
+                server_id: server_id.clone(),
+                state: "discarded".to_string(),
+                reason: String::new(),
+            }).await;
         }
-
-        if leaves_without_op(state, local_peer_str, joining) {
+        return true;
+    }
+    if let Some(state) = server_states.get_mut(&server_id) {
+        if leaves_without_op(state, local_peer_str) {
             hollow_log!("[HOLLOW-CRDT] Our fold of {server_id} no longer counts us: dropping it here without a leave op");
+            end_join_for_our_leave(pending_server_joins, shared_joins, event_tx, ws_cmd_tx, local_device_id, mls, crypto_store, crdt_store, &server_id).await;
             if let Some(mls_mgr) = mls {
                 mls_mgr.remove_group(&server_id);
                 for cid in state.subgroup_channel_ids() {
@@ -3606,12 +3932,18 @@ pub(crate) async fn handle_leave_server(
         // Collect broadcast targets BEFORE apply_op removes us.
         let targets = other_member_targets(state, local_peer_str);
         state.witness_own_ask(local_peer_str);
-        let Some(op) = author_op(state, crdt_store, &server_id, CrdtPayload::MemberRemoved {
-            peer_id: local_peer_str.to_string(),
-            seen: None,
-        }) else {
+        let authored = if own_leave_refused_for_test() {
+            None
+        } else {
+            author_op(state, crdt_store, &server_id, CrdtPayload::MemberRemoved {
+                peer_id: local_peer_str.to_string(),
+                seen: None,
+            })
+        };
+        let Some(op) = authored else {
             return deny(event_tx, "You can't leave this server right now").await;
         };
+        end_join_for_our_leave(pending_server_joins, shared_joins, event_tx, ws_cmd_tx, local_device_id, mls, crypto_store, crdt_store, &server_id).await;
 
         // Leaving is an identity-level action: our own devices drop the server on it
         // at once. The members get it from the leave book, which keeps the op, the room
@@ -3645,6 +3977,8 @@ pub(crate) async fn handle_leave_server(
             }
             persist_mls_state(mls_mgr, crypto_store);
         }
+    } else {
+        end_join_for_our_leave(pending_server_joins, shared_joins, event_tx, ws_cmd_tx, local_device_id, mls, crypto_store, crdt_store, &server_id).await;
     }
 
     drop_left_server(server_states, event_tx, ws_cmd_tx, crdt_store, leave_book, server_id).await
@@ -4868,8 +5202,9 @@ pub(crate) async fn handle_check_pending_join_timeout(
     if pending.opened_at != opened_at {
         return;
     }
-    // A member is asking the user something: it is here, and the answer asks again.
-    if pending.parked || pending.asked {
+    // A member is asking the user something: it is here, and the answer asks again. A join
+    // the user left never parks: a ring copy would outlive the wait its leave gives it.
+    if pending.parked || pending.stops_asking() {
         return;
     }
     if only_if_empty {
@@ -4938,10 +5273,10 @@ pub(crate) fn end_join_we_left(
 
 /// The user gave up on a pending or rejected tile.
 ///
-/// Nothing reaches the relay: the ring copy cannot be recalled and just ages
-/// out. What makes the discard STICK is local — no row, so no boot rejoin of
-/// that room, so a late admission's buffered snapshot is never collected. A state
-/// the join folded that our fold does not count us in goes too, with its stored rows
+/// Our signed withdrawal of the ask goes into the ring and live, so no member admits
+/// it after; what makes the discard stick here is local: no row, so no boot rejoin of
+/// that room, so a late admission's buffered snapshot is never collected. A state the
+/// join folded that our fold does not count us in goes too, with its stored rows
 /// ([`discard_drops_state`]), or it would outlive the join as a server we never had.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_discard_pending_join(
@@ -4949,6 +5284,7 @@ pub(crate) async fn handle_discard_pending_join(
     server_states: &mut HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    our_device: &str,
     mls: &mut Option<MlsManager>,
     crypto_store: &CryptoStore,
     server_id: String,
@@ -4957,7 +5293,13 @@ pub(crate) async fn handle_discard_pending_join(
 ) {
     hollow_log!("[HOLLOW-CRDT] Discarding pending join for {server_id}");
     super::relay_denial::forget(&server_id);
-    let spent = pending_server_joins.remove(&server_id).and_then(|p| p.key_package);
+    let mut pending = pending_server_joins.remove(&server_id);
+    // Before the room goes: the ring copy cannot be recalled, but every member that
+    // reads it after the withdrawal refuses it.
+    if let Some(p) = pending.as_mut() {
+        super::join_lane::withdraw(ws_cmd_tx, &server_id, our_device, p);
+    }
+    let spent = pending.and_then(|p| p.key_package);
     crdt_store.delete_pending_join(server_id.clone());
     if server_states.get(&server_id).is_some_and(|s| discard_drops_state(&server_id, s, local_master))
         && let Some(state) = server_states.remove(&server_id)
@@ -5114,7 +5456,8 @@ async fn emit_crdt_apply_event(
             | CrdtPayload::StickerRemoved { .. }
             | CrdtPayload::DeviceRetired { .. }
             | CrdtPayload::SettleSign { .. }
-            | CrdtPayload::FloorMark { .. } => {
+            | CrdtPayload::FloorMark { .. }
+            | CrdtPayload::JoinWithdrawn { .. } => {
                 let _ = event_tx.send(NetworkEvent::ServerUpdated {
                     server_id: sid.clone(),
                 }).await;
@@ -5493,10 +5836,10 @@ fn apply_sync_item_extras(
 #[cfg(test)]
 mod tests {
     /// R-CR-19: a leave drops a held server with no op only where our fold no longer
-    /// counts us and no join of ours is pending; a joiner (its fold lacks it until its
-    /// admission folds) and a member are never dropped silently.
+    /// counts us; a member is never dropped silently. A join of ours that may still land
+    /// makes the leave wait for it instead (`a_leave_waits_only_for_a_join_that_may_land`).
     #[test]
-    fn a_leave_drops_without_an_op_only_a_member_the_fold_dropped_with_no_join_pending() {
+    fn a_leave_drops_without_an_op_only_where_our_fold_does_not_count_us() {
         use crate::crdt::hold::tests::{hears_of_recovery, member_of, world, MEMBER, MEMBER_PHONE, MEMBER_RECOVERY, OWNER};
         use crate::crdt::testkeys::keys;
         let held = member_of(&world(), MEMBER, MEMBER_PHONE, false);
@@ -5504,11 +5847,262 @@ mod tests {
         hears_of_recovery(&mut dropped);
         let (member, owner, stranger) = (keys(MEMBER).1, keys(OWNER).1, keys(MEMBER_RECOVERY).1);
         assert!(held.is_member(&member) && !dropped.is_member(&member) && dropped.keeps_peer(&member), "precondition: the recovery's fold drops the member, its hold keeps it");
-        assert!(leaves_without_op(&dropped, &member, false), "the dropped member's leave cannot be an op");
-        assert!(!leaves_without_op(&dropped, &member, true), "a pending join of ours is never dropped silently");
-        assert!(!leaves_without_op(&held, &member, false), "a member writes its signed leave");
-        assert!(!leaves_without_op(&dropped, &owner, false), "the owner is always a member");
-        assert!(!leaves_without_op(&held, &stranger, true), "a joiner whose admission has not folded yet keeps its join");
+        assert!(leaves_without_op(&dropped, &member), "the dropped member's leave cannot be an op");
+        assert!(!leaves_without_op(&held, &member), "a member writes its signed leave");
+        assert!(!leaves_without_op(&dropped, &owner), "the owner is always a member");
+        assert!(leaves_without_op(&held, &stranger), "a joiner whose admission has not folded cannot author a leave");
+    }
+
+    /// R-CR-19: a leave waits only for a join a member may count us by; a parked ask
+    /// nobody answered, one never sent and a sibling's announce end at once.
+    #[test]
+    fn a_leave_waits_only_for_a_join_that_may_land() {
+        use super::{leave_waits_for_join, HeldAnswer, PendingJoin};
+        let sent = PendingJoin { first_sent_at: Some(std::time::Instant::now()), ..Default::default() };
+        let held = HeldAnswer {
+            arrived_at: std::time::Instant::now(), from: String::new(), eph: String::new(), ct: String::new(),
+            n: 0, door: String::new(), frame_ts: 0, frame_nonce: [0; crate::node::frame_auth::NONCE_LEN],
+        };
+        assert!(leave_waits_for_join(&sent, false), "an ask out live may be admitted");
+        assert!(!leave_waits_for_join(&PendingJoin::default(), false), "an ask never sent admits nobody");
+        assert!(leave_waits_for_join(&PendingJoin::default(), true), "a state the join adopted may list us");
+        let parked = PendingJoin { parked: true, ..sent.clone() };
+        assert!(!leave_waits_for_join(&parked, false), "a parked ask nobody answered ends at once");
+        assert!(leave_waits_for_join(&PendingJoin { held: vec![held], ..parked }, false), "an answer waiting for its lock read lands");
+        assert!(leave_waits_for_join(&PendingJoin { reentry: true, ..Default::default() }, false), "a re-entry lands only on a state that lists us");
+        assert!(!leave_waits_for_join(&PendingJoin { from_sibling: true, ..sent }, true), "a sibling's announce signs no ask of ours");
+    }
+
+    fn answer_from(from: &str) -> HeldAnswer {
+        HeldAnswer {
+            arrived_at: std::time::Instant::now(), from: from.to_string(), eph: String::new(), ct: String::new(),
+            n: 0, door: String::new(), frame_ts: 0, frame_nonce: [0; crate::node::frame_auth::NONCE_LEN],
+        }
+    }
+
+    /// A full hold of answers to our join: one flooding sender only ever pushes out its
+    /// own, never the answer of another; a newcomer that would be one of many single
+    /// senders is the one refused.
+    #[test]
+    fn a_flooding_sender_never_pushes_another_senders_answer_out_of_the_hold() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut pending = PendingJoin::default();
+        for _ in 0..MAX_HELD_ANSWERS {
+            assert!(hold_join_answer(&tx, "s", &mut pending, answer_from("flood")), "precondition: the hold fills");
+        }
+        assert!(hold_join_answer(&tx, "s", &mut pending, answer_from("member")), "a member's answer is refused by a full hold of one sender's");
+        for _ in 0..3 * MAX_HELD_ANSWERS {
+            assert!(hold_join_answer(&tx, "s", &mut pending, answer_from("flood")), "the flooder rotates its own share");
+        }
+        assert_eq!(pending.held.len(), MAX_HELD_ANSWERS, "the hold grew past its bound");
+        assert!(pending.held.iter().any(|h| h.from == "member"), "the flooder pushed the member's answer out");
+
+        let mut singles = PendingJoin::default();
+        for i in 0..MAX_HELD_ANSWERS {
+            assert!(hold_join_answer(&tx, "s", &mut singles, answer_from(&format!("one{i}"))), "precondition: the hold fills");
+        }
+        assert!(!hold_join_answer(&tx, "s", &mut singles, answer_from("late")), "a newcomer pushed out an equal share");
+        assert!(singles.held.iter().any(|h| h.from == "one0"), "the oldest single answer went");
+    }
+
+    /// The stores and channels a leave needs, in `dir`.
+    fn leave_kit(dir: &std::path::Path) -> (CrdtStore, CryptoStore, super::super::leave_book::LeaveBook) {
+        let db = |n: &str| dir.join(n).to_string_lossy().to_string();
+        let crdt = CrdtStore::open(db("crdt.db"), "kit".into()).expect("crdt store");
+        let crypto = CryptoStore::open(db("crypto.db"), "kit".into()).expect("crypto store");
+        let book = super::super::leave_book::LeaveBook::load(&db("book.db"), "kit");
+        (crdt, crypto, book)
+    }
+
+    /// R-CR-19: a leave that waits on a join keeps it as a `leaving` row (so a restart
+    /// still takes the answer) and takes its KeyPackage out of the MLS store at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leave_that_waits_keeps_a_leaving_row_and_no_key_package() {
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let (crdt, crypto, mut book) = leave_kit(dir.path());
+        let (event_tx, _events) = mpsc::channel(16);
+        let (ws_tx, _ws) = tokio::sync::mpsc::unbounded_channel();
+        let (kp, me, _) = crate::crdt::testkeys::keys(7);
+        let mut mls = Some(MlsManager::new(&kp, &kp).expect("mls"));
+        let package = super::super::crypto_handler::mint_group_key_package(mls.as_ref().unwrap(), &crypto, &"ab".repeat(20), true).expect("a KeyPackage");
+        assert!(mls.as_ref().unwrap().holds_key_package(&package), "precondition: the store holds the KeyPackage");
+        let sid = "ab".repeat(20);
+        let mut joins = HashMap::from([(sid.clone(), PendingJoin {
+            requested_at: 5,
+            first_sent_at: Some(std::time::Instant::now()),
+            key_package: Some(base64::engine::general_purpose::STANDARD.encode(&package)),
+            join_key: Some("k".into()),
+            reply_secret: super::super::join_lane::ReplySecret::new(),
+            ..Default::default()
+        })]);
+        let mut shared = super::super::shared_servers::Joins::default();
+        handle_leave_server(
+            &mut HashMap::new(), &mut mls, &event_tx, &ws_tx, &HashMap::new(), &kp, &me, "dev", sid.clone(),
+            &crypto, &crdt, &mut book, None, &mut joins, &mut shared,
+        ).await;
+        crdt.committed().await;
+        assert!(joins.get(&sid).is_some_and(|p| p.leaving.is_some()), "precondition: the leave waits on the join");
+        assert!(!mls.as_ref().unwrap().holds_key_package(&package), "a leave that waits kept the join's KeyPackage");
+        let row = crdt.load_pending_join(sid.clone()).await;
+        assert!(row.as_ref().is_some_and(|r| r.is_leaving() && !r.shows_tile() && r.left_at > 0 && r.reply_secret.is_some()), "the waiting join kept no leaving row: {:?}", row.map(|r| r.state));
+    }
+
+    /// R-CR-19: past the wait, a join whose adopted state counts us leaves as a member
+    /// now; any other drops what it adopted and stays, quiet, for its answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_outwaited_join_leaves_as_a_member_only_where_its_state_counts_us() {
+        use crate::crdt::hold::tests::{member_of, world, MEMBER, MEMBER_PHONE};
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let (crdt, crypto, mut book) = leave_kit(dir.path());
+        let (event_tx, _events) = mpsc::channel(16);
+        let (ws_tx, _ws) = tokio::sync::mpsc::unbounded_channel();
+        let me = crate::crdt::testkeys::keys(MEMBER).1;
+        let counts = member_of(&world(), MEMBER, MEMBER_PHONE, false);
+        let lists_not = ServerState::new("out".into(), "Out".into(), crate::crdt::testkeys::keys(9).1);
+        assert!(counts.is_member(&me) && !lists_not.is_member(&me), "precondition: one state counts us, one does not");
+        let past = || {
+            let mut wait = LeaveWait::new(super::super::types::now_ms());
+            wait.since = std::time::Instant::now().checked_sub(LEAVE_WAITS_FOR_JOIN + Duration::from_secs(1)).expect("an instant");
+            Some(wait)
+        };
+        let mut states = HashMap::from([("in".to_string(), counts), ("out".to_string(), lists_not)]);
+        let mut joins = HashMap::from([
+            ("in".to_string(), PendingJoin { leaving: past(), ..Default::default() }),
+            ("out".to_string(), PendingJoin { leaving: past(), ..Default::default() }),
+        ]);
+        let mut shared = super::super::shared_servers::Joins::default();
+        let mut mls = None;
+        end_joins_our_leave_outwaited(&mut joins, &mut states, &mut shared, &mut mls, &event_tx, &ws_tx, &crypto, &crdt, &mut book, &me, "dev").await;
+        assert!(!joins.contains_key("in") && states.contains_key("in"), "an outwaited join whose state counts us did not turn into a member's leave");
+        assert_eq!(book.take_landed(|_| true), vec!["in".to_string()], "no leave owed for the state that counts us");
+        assert!(joins.get("out").and_then(|p| p.leaving.as_ref()).is_some_and(|w| w.outwaited), "an outwaited join that nobody counts us in ended or stayed loud");
+        assert!(!states.contains_key("out"), "an outwaited join kept the state it adopted");
+    }
+
+    /// HOL-SEC-271: a withdrawal heard is only noted, never written, and only when it is
+    /// the joiner's own, from a sender nobody revoked, for a joiner not in.
+    #[tokio::test(flavor = "current_thread")]
+    async fn t7w_a_heard_withdrawal_is_only_noted_and_only_when_it_is_the_joiners_own() {
+        super::super::join_stash::with_join_stash(async {
+            let (state, owner) = crate::crdt::testkeys::owned_state("s7w", "S", 70);
+            assert!(state.is_member(&owner), "precondition: the owner is a member");
+            let states: ServerStates = HashMap::from([("s7w".to_string(), state)]);
+            let key = super::super::sealed_box::key_to_text(&[9; 32]);
+            let (j, jid, _) = crate::crdt::testkeys::keys(71);
+            let (m, _, _) = crate::crdt::testkeys::keys(72);
+            let sign = |kp: &crate::identity::native_identity::NativeKeypair| Box::new(crate::crdt::operations::JoinWithdrawal::sign("s7w", 10, &key, kp).unwrap());
+            let noted = || super::super::join_withdrawals::covering("s7w", &jid, 10, |_| true).is_some();
+            handle_join_withdrawn(&states, &owner, "t7w-dev-m", "s7w", &jid, sign(&m));
+            assert!(!noted(), "a withdrawal someone else signed was noted");
+            let revoked = "t7w-dev-revoked".to_string();
+            super::super::resolver::mark_revoked(std::slice::from_ref(&revoked));
+            handle_join_withdrawn(&states, &owner, &revoked, "s7w", &jid, sign(&j));
+            assert!(!noted(), "a withdrawal from a revoked sender was noted");
+            handle_join_withdrawn(&states, &owner, "t7w-dev-j", "s7w", &jid, sign(&j));
+            assert!(noted(), "the joiner's own withdrawal was not noted");
+            assert!(states["s7w"].op_log.is_empty() && !states["s7w"].ask_withdrawn(&jid, 10), "hearing a withdrawal wrote something");
+        })
+        .await;
+    }
+
+    /// HOL-SEC-271: a noted withdrawal counts for an ask only from a device the ask's own
+    /// roster counts, or with no roster the device that sealed the ask, and nobody revoked.
+    #[test]
+    fn t7w_a_withdrawal_counts_only_from_a_device_the_asks_roster_counts() {
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let db = dir.path().join("w.db").to_string_lossy().to_string();
+        let pass = "ab".repeat(32);
+        drop(crate::storage::MessageStore::open(&db, &pass).expect("store"));
+        let kp = |b: u8| crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[b; 32]);
+        let (master, inside, outside, other) = (kp(0x7a), kp(0x7b), kp(0x7c), kp(0x7d));
+        let roster = crate::identity::roster::Roster::legacy_for_test(&master, &[&inside]);
+        let (j, d) = (master.peer_id(), inside.peer_id());
+        let o = outside.peer_id();
+        assert!(withdrawal_sender_counts(&d, &j, Some(&roster), &o, &db, &pass), "the joiner's own device");
+        assert!(!withdrawal_sender_counts(&o, &j, Some(&roster), &o, &db, &pass), "a device the ask's roster does not count, though it sealed the ask");
+        assert!(!withdrawal_sender_counts(&d, &other.peer_id(), Some(&roster), &d, &db, &pass), "a roster of another identity");
+        // No roster: the device that sealed the ask, a stranger's device the resolver never met.
+        assert!(withdrawal_sender_counts(&o, &j, None, &o, &db, &pass), "an ask with no roster: the device that sealed it");
+        assert!(!withdrawal_sender_counts(&other.peer_id(), &j, None, &o, &db, &pass), "an ask with no roster: another device");
+        super::super::resolver::mark_revoked(std::slice::from_ref(&o));
+        assert!(!withdrawal_sender_counts(&o, &j, None, &o, &db, &pass), "an ask with no roster: its revoked sealer");
+        super::super::resolver::mark_revoked(std::slice::from_ref(&d));
+        assert!(!withdrawal_sender_counts(&d, &j, Some(&roster), &o, &db, &pass), "a revoked device");
+    }
+
+    /// HOL-SEC-271: a leaving join that ends at its bound withdraws its ask sealed as our
+    /// own device, so a member opens it; never under a sender nobody is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t7w_an_expired_leaving_join_withdraws_as_our_own_device() {
+        use super::super::sealed_box;
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let (crdt, crypto, mut book) = leave_kit(dir.path());
+        let (event_tx, _events) = mpsc::channel(16);
+        let (ws_tx, mut ws) = tokio::sync::mpsc::unbounded_channel();
+        let (kp, me, _) = crate::crdt::testkeys::keys(7);
+        let (invite_s, door_s) = (sealed_box::new_secret().unwrap(), sealed_box::new_secret().unwrap());
+        let sid = "cd".repeat(20);
+        let mut wait = LeaveWait::new(super::super::types::now_ms() - LEAVING_JOIN_KEEPS.as_millis() as i64 - 1);
+        wait.outwaited = true;
+        let link = super::super::join_lock::LockLink {
+            n: 1, door: sealed_box::key_to_text(&sealed_box::public_of(&door_s)), change: String::new(), sig: String::new(),
+            owner: None, nonce: None, dev: None,
+        };
+        let mut pending = PendingJoin {
+            requested_at: 5,
+            join_key: Some(sealed_box::key_to_text(&sealed_box::public_of(&invite_s))),
+            lock: Some(super::super::join_lock::VerifiedLock { links: vec![link], checked_at: std::time::Instant::now() }),
+            leaving: Some(wait),
+            ..Default::default()
+        };
+        pending.sign_withdrawal(&sid, &kp);
+        let mut joins = HashMap::from([(sid.clone(), pending)]);
+        let (mut states, mut shared, mut mls) = (HashMap::new(), super::super::shared_servers::Joins::default(), None);
+        end_joins_our_leave_outwaited(&mut joins, &mut states, &mut shared, &mut mls, &event_tx, &ws_tx, &crypto, &crdt, &mut book, &me, "our-dev").await;
+        assert!(!joins.contains_key(&sid), "precondition: the leaving join ended at its bound");
+        let mut opened = Vec::new();
+        while let Ok(cmd) = ws.try_recv() {
+            if let super::super::ws_client::WsCommand::SendToRoomTopic { data, .. } | super::super::ws_client::WsCommand::SendToRoom { data, .. } = cmd
+                && let Ok(HavenMessage::JoinSealed { eph, ct, n, .. }) = serde_json::from_slice::<HavenMessage>(&data)
+            {
+                opened.push(super::super::join_lane::open_for_members(&invite_s, std::slice::from_ref(&door_s), &sid, "our-dev", n, &eph, &ct));
+            }
+        }
+        assert_eq!(opened.len(), 2, "the withdrawal goes into the ring and live");
+        assert!(
+            opened.iter().all(|m| matches!(m, Some(HavenMessage::ServerJoinWithdrawn { withdrawal, .. }) if withdrawal.at == 5)),
+            "a withdrawal sealed under a sender other than our device: no member opens it",
+        );
+    }
+
+    /// R-CR-19: a join our leave waits on asks again once in all, and only on an answer
+    /// from a moved door that admits us.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leaving_join_asks_again_once_and_only_for_an_admission() {
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let db = dir.path().join("reask.db").to_string_lossy().to_string();
+        let store = CrdtStore::open(db, "reask".into()).expect("crdt store");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let master = crate::crdt::testkeys::keys(7).0;
+        let lock = |n| super::super::join_lock::VerifiedLock {
+            links: vec![super::super::join_lock::LockLink {
+                n, door: String::new(), change: String::new(), sig: String::new(), owner: None, nonce: None, dev: None,
+            }],
+            checked_at: std::time::Instant::now(),
+        };
+        let mut p = PendingJoin { requested_at: 1, lock: Some(lock(1)), leaving: Some(LeaveWait::new(1)), ..Default::default() };
+        let reask = |p: &mut PendingJoin, admits| reask_join(&tx, &HashMap::new(), &store, "s", "dev", &master, p, false, admits);
+        reask(&mut p, false);
+        assert_eq!(p.requested_at, 1, "a leaving join asked again on an answer that admits nobody");
+        reask(&mut p, true);
+        assert!(p.requested_at > 1, "an admission from a moved door gets the leaving join no new ask");
+        let once = p.requested_at;
+        p.lock = Some(lock(2));
+        reask(&mut p, true);
+        assert_eq!(p.requested_at, once, "a leaving join asked again twice");
+        let mut kept = PendingJoin { requested_at: 1, lock: Some(lock(1)), ..Default::default() };
+        reask(&mut kept, false);
+        assert!(kept.requested_at > 1, "control: a join nobody left asks again on any answer from a moved door");
     }
 
     /// R-CR-19 residual: only a member a recovery's settling dropped, with no join of ours
@@ -5526,7 +6120,7 @@ mod tests {
         let sid = held.server_id.clone();
         assert!(!dropped.is_member(&member) && dropped.keeps_peer(&member), "precondition: the fold drops the member, its own hold keeps it");
         assert_eq!(own_listing(&sid, &dropped, &member, false), HeldOut, "the dropped member sees its server honestly, its hold open or not");
-        assert!(leaves_without_op(&dropped, &member, false), "and its Leave drops it here, sending nothing");
+        assert!(leaves_without_op(&dropped, &member), "and its Leave drops it here, sending nothing");
         let mut settled = dropped.clone();
         settled.recovery = None;
         let admits_last = matches!(settled.events_of(&member).last(), Some(crate::crdt::members::MemberEvent::Admit { .. }));

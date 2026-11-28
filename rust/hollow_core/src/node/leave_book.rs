@@ -211,6 +211,8 @@ pub(crate) struct LeaveBook {
     stored: Stored,
     parked: HashMap<String, Instant>,
     probes: HashMap<String, Probe>,
+    /// Servers whose join landed after our leave waited on it: that leave runs next.
+    on_landing: Vec<String>,
     db_path: String,
     db_passphrase: String,
     /// Saves run off the event loop; the newest one written wins, whatever order the
@@ -249,6 +251,7 @@ impl LeaveBook {
             stored,
             parked: HashMap::new(),
             probes: HashMap::new(),
+            on_landing: Vec::new(),
             db_path: db_path.to_string(),
             db_passphrase: db_passphrase.to_string(),
             saves: 0,
@@ -447,6 +450,22 @@ impl LeaveBook {
         landed
     }
 
+    /// The join of `server_id` our leave waited on landed: leave it once the loop is free.
+    pub(crate) fn leave_on_landing(&mut self, server_id: &str) {
+        if !self.on_landing.iter().any(|s| s == server_id) {
+            self.on_landing.push(server_id.to_string());
+        }
+    }
+
+    /// The leaves owed to joins that landed after them, those `ready` passes (a server
+    /// still held, no join of it under way); the rest are owed no more.
+    pub(crate) fn take_landed(&mut self, ready: impl Fn(&str) -> bool) -> Vec<String> {
+        if self.on_landing.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.on_landing).into_iter().filter(|s| ready(s)).collect()
+    }
+
     /// Whether a leave of ours still holds `server_id`'s room.
     pub(crate) fn holds_room(&self, server_id: &str) -> bool {
         self.stored.pending.contains_key(server_id)
@@ -582,6 +601,7 @@ mod tests {
             stored: Stored::default(),
             parked: HashMap::new(),
             probes: HashMap::new(),
+            on_landing: Vec::new(),
             db_path: String::new(),
             db_passphrase: String::new(),
             saves: 0,
@@ -591,6 +611,18 @@ mod tests {
 
     fn mark(from: &str, at_ms: u64) -> LeftMark {
         LeftMark { op_json: String::new(), from: from.to_string(), at_ms, ..Default::default() }
+    }
+
+    /// R-CR-19: the leaves owed on landing go once, and only for a server still held
+    /// with no join of it under way.
+    #[test]
+    fn a_leave_owed_on_landing_goes_once_and_only_when_ready() {
+        let mut b = book();
+        b.leave_on_landing("s");
+        b.leave_on_landing("s");
+        b.leave_on_landing("gone");
+        assert_eq!(b.take_landed(|sid| sid == "s"), vec!["s".to_string()], "a leave owed on landing went twice or not at all");
+        assert!(b.take_landed(|_| true).is_empty(), "a leave owed on landing stayed owed after it went");
     }
 
     /// A full book of left marks gives up one of the device that told us the most,

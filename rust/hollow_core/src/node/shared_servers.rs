@@ -458,6 +458,13 @@ pub(crate) struct Joins {
 }
 
 impl Joins {
+    /// Our leave ended or outwaits the re-entry of `sid`: it is no longer on its way, so
+    /// it never lapses into one the person is asked about.
+    pub(crate) fn forget(&mut self, sid: &str) {
+        self.started.remove(sid);
+        self.queue.retain(|q| q.entry.server_id != sid);
+    }
+
     /// A re-entry of `sid`, a server we own, completed.
     pub(crate) fn note_reentered(&mut self, sid: &str) {
         if self.reentered.len() < MAX_SERVERS {

@@ -56,6 +56,9 @@ pub(crate) enum Standing {
 pub(crate) struct JoinStash {
     held: HashMap<(String, String), Held>,
     seq: u64,
+    /// The withdrawals heard (`join_withdrawals`), in the same task local: one more scope
+    /// would put one more poll frame under every step of the node loop.
+    pub(crate) withdrawals: super::join_withdrawals::Notes,
 }
 
 fn weight_of(roster: &Roster, card: Option<&HeldCard>) -> Option<usize> {
@@ -171,9 +174,15 @@ tokio::task_local! {
     static STASH: RefCell<JoinStash>;
 }
 
-/// Run a node loop with its own stash of the asks it stepped aside from.
+/// Run a node loop with its own stash of the asks it stepped aside from, and its own
+/// notes of the withdrawals it heard (`join_withdrawals`).
 pub(crate) fn with_join_stash<F: std::future::Future>(loop_: F) -> impl std::future::Future<Output = F::Output> {
     STASH.scope(RefCell::new(JoinStash::default()), loop_)
+}
+
+/// `f` on this node loop's withdrawal notes; `None` outside a node loop.
+pub(crate) fn with_withdrawals<T>(f: impl FnOnce(&mut super::join_withdrawals::Notes) -> T) -> Option<T> {
+    STASH.try_with(|s| f(&mut s.borrow_mut().withdrawals)).ok()
 }
 
 /// [`JoinStash::hold`] on this node's stash; outside a node loop nothing is held.

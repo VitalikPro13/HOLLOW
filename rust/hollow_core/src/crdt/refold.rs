@@ -129,7 +129,9 @@ pub fn payload_kind(p: &CrdtPayload) -> PayloadKind {
         | P::JoinLock { .. }
         | P::DeviceRetired { .. }
         | P::FloorMark { .. }
-        | P::SettleSign { .. } => PayloadKind::Excluded,
+        | P::SettleSign { .. }
+        // It only spends its joiner's own asks, by that joiner's word.
+        | P::JoinWithdrawn { .. } => PayloadKind::Excluded,
         P::ServerRenamed { .. }
         | P::ServerSettingChanged { .. }
         | P::ChannelAdded { .. }

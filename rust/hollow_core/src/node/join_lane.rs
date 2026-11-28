@@ -140,6 +140,45 @@ pub(crate) fn request_frame(server_id: &str, our_device: &str, pending: &Pending
     seal_to_members(&door.door_key()?, &invite, door.n, server_id, our_device, &request)
 }
 
+/// Our withdrawal of the ask `pending` made, sealed as the ask is: to the door our
+/// verified lock names and the invite's key. `None` without both, or with no ask.
+pub(crate) fn withdrawal_frame(server_id: &str, our_device: &str, pending: &PendingJoin, parked: bool) -> Option<Vec<u8>> {
+    let invite = sealed_box::key_from_text(pending.join_key.as_deref()?)?;
+    let door = pending.lock.as_ref()?.newest()?;
+    let withdrawal = pending.withdrawal.clone()?;
+    let msg = HavenMessage::ServerJoinWithdrawn {
+        server_id: server_id.to_string(),
+        joiner_master: withdrawal.signer()?,
+        withdrawal,
+        parked,
+    };
+    seal_to_members(&door.door_key()?, &invite, door.n, server_id, our_device, &msg)
+}
+
+/// Withdraw the ask of a join we give up (Leave while pending, Discard), once: a copy
+/// into the server's `~join` ring for members who come back, and one live to those
+/// here. Sent before the room is left. A join that made no ask of its own sends none.
+pub(crate) fn withdraw(ws_cmd_tx: &WsCmdTx, server_id: &str, our_device: &str, pending: &mut PendingJoin) -> bool {
+    if pending.withdrawn || pending.from_sibling || pending.reentry {
+        return false;
+    }
+    let (Some(ring), Some(live)) =
+        (withdrawal_frame(server_id, our_device, pending, true), withdrawal_frame(server_id, our_device, pending, false))
+    else {
+        hollow_log!("[HOLLOW-CRDT] No withdrawal of our ask for {server_id} could be sealed: no ask, lock or invite key");
+        return false;
+    };
+    pending.withdrawn = true;
+    let _ = ws_cmd_tx.send(WsCommand::SendToRoomTopic {
+        room_code: server_id.to_string(),
+        topic: super::ring_auth::ring_topic(server_id, pending.owner_pin.as_deref(), super::types::JOIN_TOPIC),
+        data: ring,
+    });
+    let _ = ws_cmd_tx.send(WsCommand::SendToRoom { room_code: server_id.to_string(), data: live });
+    hollow_log!("[HOLLOW-CRDT] Withdrew our ask for {server_id} (nonce {}) into the join ring and live", pending.requested_at);
+    true
+}
+
 /// A roster that would take the box past its largest bucket rides nothing: the box is
 /// never refused for it, and the members ask for it (`roster_needed`) or hear our room
 /// notice (R31-7). The avatar is the person's card, measured apart.
@@ -181,9 +220,14 @@ pub(crate) fn send_request_to_room(ws_cmd_tx: &WsCmdTx, server_id: &str, our_dev
     went_out(pending)
 }
 
-/// A copy of the ask went out: the first one starts its coordinator window.
+/// A copy of the ask went out: the first one starts its coordinator window, and spends
+/// the one ask a leaving join may owe.
 fn went_out(pending: &mut PendingJoin) -> bool {
     pending.first_sent_at.get_or_insert_with(std::time::Instant::now);
+    if let Some(wait) = pending.leaving.as_mut().filter(|w| w.ask_on_lock) {
+        wait.ask_on_lock = false;
+        wait.reasked = true;
+    }
     true
 }
 
@@ -212,6 +256,10 @@ pub(crate) fn open_for_members(
                 })
         }
         HavenMessage::ServerJoinResolved { server_id, .. } => server_id == room,
+        // A withdrawal names the invite key it was sealed to, as an ask does.
+        HavenMessage::ServerJoinWithdrawn { server_id, withdrawal, .. } => {
+            server_id == room && sealed_box::key_from_text(&withdrawal.key) == Some(sealed_box::public_of(invite))
+        }
         _ => false,
     };
     fits.then_some(msg)
@@ -384,6 +432,40 @@ mod tests {
             *avatar_b64 = "A".repeat(avatar);
         }
         msg
+    }
+
+    /// tmp7-8: a withdrawal opens for the members only in its own server's room and only
+    /// under the invite key it names, as an ask does.
+    #[test]
+    fn a_withdrawal_opens_only_under_the_invite_key_it_names() {
+        let (invite_s, invite) = key();
+        let (door_s, door) = key();
+        let kp = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[61; 32]);
+        let msg = |k: &[u8; 32]| HavenMessage::ServerJoinWithdrawn {
+            server_id: "srv".into(),
+            joiner_master: kp.peer_id(),
+            withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign("srv", 5, &sealed_box::key_to_text(k), &kp).unwrap()),
+            parked: true,
+        };
+        let fits = seal_to_members(&door, &invite, 1, "srv", "dev", &msg(&invite)).unwrap();
+        assert!(matches!(as_member(&fits, &invite_s, &door_s, "srv", "dev"), Some(HavenMessage::ServerJoinWithdrawn { .. })));
+        let other_key = seal_to_members(&door, &invite, 1, "srv", "dev", &msg(&[3; 32])).unwrap();
+        assert!(as_member(&other_key, &invite_s, &door_s, "srv", "dev").is_none(), "a withdrawal naming another invite key");
+        let elsewhere = seal_to_members(&door, &invite, 1, "other", "dev", &msg(&invite)).unwrap();
+        assert!(as_member(&elsewhere, &invite_s, &door_s, "other", "dev").is_none(), "a withdrawal for another server");
+    }
+
+    /// A join's withdrawal always covers its newest nonce: a re-ask signs a new one.
+    #[test]
+    fn a_new_nonce_signs_a_new_withdrawal() {
+        let kp = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[62; 32]);
+        let mut p = PendingJoin { join_key: Some(sealed_box::key_to_text(&[4; 32])), requested_at: 100, ..Default::default() };
+        p.sign_withdrawal("srv", &kp);
+        assert_eq!(p.withdrawal.as_ref().map(|w| w.at), Some(100));
+        p.ask_again("srv", 500, &kp);
+        let w = p.withdrawal.clone().expect("a withdrawal for the new nonce");
+        assert_eq!((w.at, p.requested_at), (500, 500));
+        assert!(w.verifies("srv", &kp.peer_id()));
     }
 
     #[test]
@@ -559,5 +641,17 @@ mod tests {
         assert_eq!(back.public_text(), reply.public_text());
         assert!(!format!("{reply:?}").contains(&stored));
         assert!(ReplySecret::from_stored("abcd").is_none());
+    }
+
+    /// R-CR-19: the one ask a restarted leaving join owes goes out in one round; after
+    /// it the join asks nothing more.
+    #[test]
+    fn a_leaving_joins_owed_ask_goes_out_once() {
+        let mut wait = super::super::types::LeaveWait::new(1);
+        wait.ask_on_lock = true;
+        let mut pending = PendingJoin { leaving: Some(wait), ..Default::default() };
+        assert!(!pending.stops_asking(), "precondition: the owed ask may go");
+        assert!(went_out(&mut pending));
+        assert!(pending.stops_asking(), "a leaving join kept asking after its one owed ask went out");
     }
 }

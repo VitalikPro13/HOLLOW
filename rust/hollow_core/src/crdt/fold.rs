@@ -3137,6 +3137,231 @@ mod tests {
         }
     }
 
+    /// tmp7-8: an admission on an ask its joiner withdrew counts for nothing when the
+    /// withdrawal folds before it, in whatever order the two arrive; one that folds first
+    /// stands, a withdrawal while the joiner is in is refused, and only the joiner's own
+    /// signature withdraws anything, recorded by a member who may kick it (HOL-SEC-271).
+    #[test]
+    fn a_withdrawn_ask_admits_nobody_after_the_withdrawal_in_any_order() {
+        let (s, founding) = founded(1);
+        let sid = s.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let key = crate::node::sealed_box::key_to_text(&[9; 32]);
+        let ask_at = (t - 5) as i64;
+        let admit = |tag: u8, at: i64| P::MemberAdded {
+            peer_id: id(tag), display_name: "m".into(), follow: None,
+            ask: Some(crate::crdt::operations::JoinAsk::sign(&sid, at, &keys(tag).0)),
+        };
+        let withdraw = |tag: u8, signer: u8, at: i64| P::JoinWithdrawn {
+            joiner: id(tag),
+            withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign(&sid, at, &key, &keys(signer).0).unwrap()),
+        };
+        let add2 = op_at(1, &sid, t + 1, add(&sid, 2));
+        let withdrawn = op_at(1, &sid, t + 2, withdraw(3, 3, ask_at));
+        let w4 = op_at(1, &sid, t + 3, withdraw(4, 4, ask_at));
+        let after = op_at(2, &sid, t + 4, admit(3, ask_at));
+        let earlier_ask = op_at(2, &sid, t + 5, admit(4, ask_at - 1));
+        let base = [founding.clone(), add2.clone()];
+
+        let mut in_order = joiner(&sid, 9);
+        let _ = in_order.ingest_remote(&[base.as_slice(), &[withdrawn.clone(), w4.clone(), after.clone(), earlier_ask.clone()]].concat());
+        let mut withdrawal_last = joiner(&sid, 9);
+        let _ = withdrawal_last.ingest_remote(&[base.as_slice(), &[after.clone(), earlier_ask.clone()]].concat());
+        assert!(withdrawal_last.is_member(&id(3)), "precondition: with no withdrawal held, the ask admits");
+        let _ = withdrawal_last.ingest_remote(&[withdrawn.clone(), w4.clone()]);
+        for s in [&in_order, &withdrawal_last] {
+            assert!(!s.is_member(&id(3)), "an admission after its ask was withdrawn counts");
+            assert!(!s.is_member(&id(4)), "an older ask a withdrawal covers counts");
+            assert!(s.ask_withdrawn(&id(3), ask_at) && !s.ask_withdrawn(&id(3), ask_at + 1));
+        }
+        // A newer ask of the same joiner is not the one withdrawn.
+        let newer = op_at(2, &sid, t + 6, admit(3, ask_at + 1));
+        let _ = in_order.ingest_remote(std::slice::from_ref(&newer));
+        assert!(in_order.is_member(&id(3)), "a withdrawal spent a newer ask of its joiner");
+
+        // An admission that folds first stands, and a withdrawal while in is refused.
+        let before = op_at(2, &sid, t + 2, admit(5, ask_at));
+        let late = op_at(1, &sid, t + 3, withdraw(5, 5, ask_at));
+        let mut first = joiner(&sid, 9);
+        let _ = first.ingest_remote(&[base.as_slice(), std::slice::from_ref(&late)].concat());
+        let _ = first.ingest_remote(std::slice::from_ref(&before));
+        assert!(first.is_member(&id(5)), "a withdrawal after the admission removed the member");
+        assert!(!first.ask_withdrawn(&id(5), ask_at), "a withdrawal while in was kept");
+
+        // Only the joiner's own key withdraws its ask.
+        let forged = op_at(1, &sid, t + 2, withdraw(6, 7, ask_at));
+        let mut f = joiner(&sid, 9);
+        let _ = f.ingest_remote(&[base.as_slice(), &[forged, op_at(2, &sid, t + 3, admit(6, ask_at))]].concat());
+        assert!(f.is_member(&id(6)), "someone else's signature withdrew an ask");
+        // Nor an ask named past the op's own clock, not by a millisecond (it would spend the
+        // joiner's next asks); one at it is kept.
+        let ahead = op_at(1, &sid, t + 2, withdraw(7, 7, (t + 3) as i64));
+        let at_clock = op_at(1, &sid, t + 4, withdraw(8, 8, (t + 4) as i64));
+        let mut g = joiner(&sid, 9);
+        let _ = g.ingest_remote(&[base.as_slice(), &[ahead, at_clock]].concat());
+        assert!(!g.ask_withdrawn(&id(7), i64::MIN), "a withdrawal naming a future ask was kept");
+        assert!(g.ask_withdrawn(&id(8), (t + 4) as i64), "a withdrawal at the op's own clock was refused");
+        // A member who may not kick the joiner records nothing: its point is its own pick.
+        let plain = op_at(2, &sid, t + 2, withdraw(9, 9, ask_at));
+        let mut p = joiner(&sid, 9);
+        let _ = p.ingest_remote(&[base.as_slice(), &[plain, op_at(1, &sid, t + 3, admit(9, ask_at))]].concat());
+        assert!(!p.ask_withdrawn(&id(9), ask_at) && p.is_member(&id(9)), "a plain member's record spent an ask");
+    }
+
+    /// tmp7-8: a checkpoint carries the withdrawals it folded: a joiner's replica built on
+    /// it refuses the withdrawn ask, and the withdrawal op itself is decided by it.
+    #[test]
+    fn a_checkpoint_carries_the_withdrawals_it_folded() {
+        let (mut owner, history, t) = staffed();
+        let sid = owner.server_id.clone();
+        let key = crate::node::sealed_box::key_to_text(&[9; 32]);
+        let ask_at = (t - 5) as i64;
+        // Distinct stamps: ops of one author at the same HLC do not both fold.
+        let withdraw = |tag: u8| op_at(2, &sid, t + u64::from(tag) + 4, P::JoinWithdrawn {
+            joiner: id(tag),
+            withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign(&sid, ask_at, &key, &keys(tag).0).unwrap()),
+        });
+        let w = withdraw(6);
+        let _ = owner.ingest_remote(&[w.clone(), withdraw(7)]);
+        assert!(owner.ask_withdrawn(&id(7), ask_at), "precondition: the owner folded both withdrawals");
+        assert!(owner.ask_withdrawn(&id(6), ask_at), "precondition: the owner folded the withdrawal");
+        let cp = checkpoint(&mut owner);
+        let mut r = joiner(&sid, 9);
+        let _ = r.ingest_remote(&history[..1]);
+        let _ = r.ingest_remote(std::slice::from_ref(&cp));
+        assert!(r.ask_withdrawn(&id(6), ask_at), "the checkpoint lost the withdrawal");
+        let judge = super::super::dominance::Judge { state: &r, covers: None, floor: None, parent_retired: &[] };
+        assert!(judge.dominates(&w, true), "the base does not decide the withdrawal it carries");
+        let admit = op_at(2, &sid, t + 20, P::MemberAdded {
+            peer_id: id(6), display_name: "m".into(), follow: None,
+            ask: Some(crate::crdt::operations::JoinAsk::sign(&sid, ask_at, &keys(6).0)),
+        });
+        let _ = r.ingest_remote(std::slice::from_ref(&admit));
+        assert!(!r.is_member(&id(6)), "an admission after a checkpointed withdrawal counts");
+        // An admission the owner never saw, from before the withdrawal, folds on top of
+        // the base at its own clock and stands.
+        let earlier = op_at(2, &sid, t + 9, P::MemberAdded {
+            peer_id: id(7), display_name: "m".into(), follow: None,
+            ask: Some(crate::crdt::operations::JoinAsk::sign(&sid, ask_at, &keys(7).0)),
+        });
+        let _ = r.ingest_remote(std::slice::from_ref(&earlier));
+        assert!(r.is_member(&id(7)), "a checkpointed withdrawal spent an admission from before it");
+    }
+
+    /// REVIEW: one plain member who holds the joiner's master signature (the joiner
+    /// colluding, or any device holding the master key, a removed one included) voids a
+    /// standing admission by backdating its record, and with it every admission the
+    /// voided member made afterwards.
+    #[test]
+    fn rev_a_backdated_record_voids_a_standing_admission_and_its_cascade() {
+        let (s, founding) = founded(1);
+        let sid = s.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let key = crate::node::sealed_box::key_to_text(&[9; 32]);
+        let ask_at = (t + 2) as i64;
+        let admit_j = op_at(1, &sid, t + 5, P::MemberAdded {
+            peer_id: id(5), display_name: "j".into(), follow: None,
+            ask: Some(crate::crdt::operations::JoinAsk::sign(&sid, ask_at, &keys(5).0)),
+        });
+        let mut log = vec![
+            founding.clone(),
+            op_at(1, &sid, t + 1, add(&sid, 2)),
+            admit_j,
+            op_at(1, &sid, t + 6, P::RoleChanged { peer_id: id(5), role: MemberRole::Admin, priority: 3 }),
+            op_at(5, &sid, t + 7, P::MemberAdded {
+                peer_id: id(6), display_name: "k".into(), follow: None,
+                ask: Some(crate::crdt::operations::JoinAsk::sign(&sid, (t + 6) as i64, &keys(6).0)),
+            }),
+        ];
+        let mut r = joiner(&sid, 9);
+        let _ = r.ingest_remote(&log);
+        assert!(r.is_member(&id(5)) && r.is_member(&id(6)), "precondition: J admitted, J admitted K");
+        // Member 2 records, backdated to before J's admission, a withdrawal signed by J's master.
+        let backdated = op_at(2, &sid, t + 4, P::JoinWithdrawn {
+            joiner: id(5),
+            withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign(&sid, ask_at, &key, &keys(5).0).unwrap()),
+        });
+        let _ = r.ingest_remote(std::slice::from_ref(&backdated));
+        log.push(backdated);
+        let mut fresh = joiner(&sid, 9);
+        let _ = fresh.ingest_remote(&log);
+        assert!(r.is_member(&id(5)), "a backdated withdrawal record voided J's standing admission");
+        assert!(r.is_member(&id(6)), "a backdated withdrawal record voided K, whom J admitted");
+    }
+
+    /// REVIEW: replicas holding the same ops (a full-log replica and one built on the
+    /// owner's checkpoint) must agree after a late withdrawal record backdated before an
+    /// admission the checkpoint decided.
+    #[test]
+    fn rev_a_backdated_record_converges_across_checkpoint_and_log_replicas() {
+        let (mut owner, history, t) = staffed();
+        let sid = owner.server_id.clone();
+        let key = crate::node::sealed_box::key_to_text(&[9; 32]);
+        let ask_at = (t + 6) as i64;
+        let admit_j = op_at(1, &sid, t + 10, P::MemberAdded {
+            peer_id: id(5), display_name: "j".into(), follow: None,
+            ask: Some(crate::crdt::operations::JoinAsk::sign(&sid, ask_at, &keys(5).0)),
+        });
+        let _ = owner.ingest_remote(std::slice::from_ref(&admit_j));
+        let mut full = joiner(&sid, 9);
+        let _ = full.ingest_remote(&[history.clone(), vec![admit_j.clone()]].concat());
+        let cp = checkpoint(&mut owner);
+        let mut based = joiner(&sid, 8);
+        let _ = based.ingest_remote(&history[..1]);
+        let _ = based.ingest_remote(std::slice::from_ref(&cp));
+        assert!(full.is_member(&id(5)) && based.is_member(&id(5)), "precondition: both count J");
+        let backdated = op_at(4, &sid, t + 9, P::JoinWithdrawn {
+            joiner: id(5),
+            withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign(&sid, ask_at, &key, &keys(5).0).unwrap()),
+        });
+        // full: the record first, the checkpoint after; based: checkpoint first, the record after.
+        let _ = full.ingest_remote(std::slice::from_ref(&backdated));
+        let full_after_record = full.is_member(&id(5));
+        let _ = full.ingest_remote(std::slice::from_ref(&cp));
+        let _ = based.ingest_remote(std::slice::from_ref(&backdated));
+        let _ = owner.ingest_remote(std::slice::from_ref(&backdated));
+        let _ = full_after_record;
+        assert_eq!(full.is_member(&id(5)), based.is_member(&id(5)), "replicas holding the same ops disagree on J");
+        assert_eq!(owner.is_member(&id(5)), based.is_member(&id(5)), "owner and checkpoint replica disagree on J");
+    }
+
+    /// The withdrawals kept per joiner stay bounded, each still spending what no later
+    /// one covers.
+    #[test]
+    fn withdrawals_per_joiner_stay_bounded() {
+        let mut stamps = super::super::dominance::Stamps::default();
+        let at = |ms: u64| HlcTimestamp { physical_ms: ms, counter: 0, actor: "a".into() };
+        for i in 0..20u64 {
+            stamps.withdraw("j", i as i64, &at(100 + i), "a");
+        }
+        assert_eq!(stamps.withdrawn["j"].len(), super::super::dominance::WITHDRAWN_PER_JOINER);
+        assert!(stamps.spends("j", 19, None) && !stamps.spends("j", 20, None));
+        assert!(!stamps.spends("j", 19, Some(&at(119))), "a withdrawal spent an admission folded before it");
+        stamps.withdraw("j", 30, &at(40), "a");
+        assert_eq!(stamps.withdrawn["j"].len(), 1, "a withdrawal that covers every other kept them all");
+        stamps.withdraw("j", 3, &at(60), "a");
+        assert_eq!(stamps.withdrawn["j"].len(), 1, "a withdrawal another covers was kept");
+        assert!(stamps.spends("j", 30, Some(&at(41))) && !stamps.spends("j", 30, Some(&at(40))));
+    }
+
+    /// HOL-SEC-271: the withdrawals kept across joiners stay bounded, and past the bound
+    /// the member that recorded the most gives way, never another's.
+    #[test]
+    fn t7w_withdrawals_across_joiners_stay_bounded_and_a_flooding_recorder_pays() {
+        use super::super::dominance::WITHDRAWN_MAX;
+        let mut stamps = super::super::dominance::Stamps::default();
+        let at = |ms: u64| HlcTimestamp { physical_ms: ms, counter: 0, actor: "a".into() };
+        stamps.withdraw("honest-joiner", 5, &at(10), "owner");
+        for i in 0..(WITHDRAWN_MAX as u64 * 2) {
+            stamps.withdraw(&format!("j{i}"), 10 + i as i64, &at(20 + i), "flooder");
+            assert!(stamps.withdrawn.values().map(Vec::len).sum::<usize>() <= WITHDRAWN_MAX, "the bound across joiners");
+        }
+        assert!(stamps.spends("honest-joiner", 5, None), "another recorder's withdrawal gave way to a flood");
+        let last = WITHDRAWN_MAX as u64 * 2 - 1;
+        assert!(stamps.spends(&format!("j{last}"), 10 + last as i64, None), "the flood's newest is kept");
+        assert!(!stamps.spends("j0", 10, None), "the flood's oldest ask is what gives way");
+    }
+
     /// A member's legacy join snapshot brings the newest eight retired keys and never the
     /// current one: a joiner folds no reset, and each key costs every later join box an open.
     #[test]
@@ -4572,7 +4797,13 @@ mod tests {
             32 => P::LabelUnassigned { label_id: label, peer_id: id(target) },
             33 => P::EmojiAdded { name: format!("e{}", next(3)), hash: format!("{:064x}", next(3)), animated: false },
             34 => P::EmojiRemoved { name: format!("e{}", next(3)) },
-            _ => match next(7) {
+            _ => match next(8) {
+                7 => P::JoinWithdrawn {
+                    joiner: id(target),
+                    withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign(
+                        sid, at as i64 - next(3) as i64 * 5, &crate::node::sealed_box::key_to_text(&[9; 32]), &keys(target).0,
+                    ).unwrap()),
+                },
                 6 => P::FloorMark { cp: format!("{:064x}", next(3)) },
                 5 => P::SettleSign {
                     stamp: crate::crdt::operations::SettleStamp {

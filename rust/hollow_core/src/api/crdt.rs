@@ -306,6 +306,7 @@ pub fn list_pending_joins() -> Result<Vec<PendingJoinFfi>, String> {
     Ok(store
         .load_pending_joins()?
         .into_iter()
+        .filter(|r| r.shows_tile())
         .map(|r| PendingJoinFfi {
             server_id: r.server_id,
             requested_at: r.requested_at,
@@ -2175,7 +2176,7 @@ mod tests {
         store.upsert_pending_join(&crate::storage::messages::PendingJoinRow {
             server_id: sid.clone(), requested_at: 1, nsfw_confirmed: false, twitch_proof_json: None,
             state: "pending".into(), reason: String::new(), last_deposited_at: 0, created_at: 1,
-            key_package: None, owner_pin: None, join_key: None, reply_secret: None,
+            key_package: None, owner_pin: None, join_key: None, reply_secret: None, left_at: 0,
         }).unwrap();
         assert_eq!(listed(None), Vec::new(), "a join of ours pending: its tile stands in");
         assert_eq!(joined_servers_in(&store, None, None).unwrap().len(), 1, "a locked identity judges nothing");
