@@ -1328,6 +1328,9 @@ async fn run_event_loop(
                         follows_leave,
                         ..Default::default()
                     });
+                    if let Some(p) = pending_server_joins.get_mut(&row.server_id) {
+                        p.sign_withdrawal(&row.server_id, &master_keypair);
+                    }
                     restored += 1;
                 }
                 if restored > 0 {
@@ -3645,7 +3648,7 @@ async fn run_event_loop(
                     // -- Parked joins: user actions on the pending tile --
                     NodeCommand::DiscardPendingJoin { server_id } => {
                         sync_handler::handle_discard_pending_join(
-                            &mut pending_server_joins, &event_tx, &ws_cmd_tx,
+                            &mut pending_server_joins, &event_tx, &ws_cmd_tx, &device_peer_id,
                             &mut mls, &crypto_store, server_id, &crdt_store,
                         ).await;
                     }
@@ -3909,6 +3912,11 @@ async fn run_event_loop(
                         if let Some(mls_mgr) = mls.as_mut() {
                             super::conference::send_group_line(mls_mgr, &crypto_store, &ws_cmd_tx, &conf_id, &line);
                         }
+                    }
+
+                    #[cfg(test)]
+                    NodeCommand::TestSealJoinBox { server_id, msg, parked } => {
+                        test_seal_join_box(&pending_server_joins, &server_states, &ws_cmd_tx, &device_peer_id, server_id, &msg, parked);
                     }
 
                     #[cfg(test)]
@@ -6466,7 +6474,7 @@ async fn run_event_loop(
                 sync_handler::reask_join_locks(&mut pending_server_joins, &ws_cmd_tx);
                 outwaited_joins_step(
                     &mut pending_server_joins, &mut server_states, &mut crdt_resync.shared_joins, &mut mls,
-                    &event_tx, &ws_cmd_tx, &crypto_store, &crdt_store, &mut leave_book, &local_peer_str,
+                    &event_tx, &ws_cmd_tx, &crypto_store, &crdt_store, &mut leave_book, &local_peer_str, &device_peer_id,
                 ).await;
                 // Before phase 3 below re-judges the commits held on a device we could not place.
                 Box::pin(land_admitted_join_asks(
@@ -8456,6 +8464,39 @@ pub(crate) fn install_op_signer(
     state.set_device_signer(device.clone());
 }
 
+/// TEST-ONLY: seal `msg` to the members of `server_id` (our pending join's door and
+/// invite key, else our state's) and send it into the join ring or live. Its own
+/// frame, off the event loop's.
+#[cfg(test)]
+fn test_seal_join_box(
+    pending_server_joins: &HashMap<String, PendingJoin>,
+    server_states: &HashMap<String, ServerState>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    device_peer_id: &str,
+    server_id: String,
+    msg: &HavenMessage,
+    parked: bool,
+) {
+    let pending = pending_server_joins.get(&server_id).and_then(|p| {
+        let door = p.lock.as_ref()?.newest()?;
+        let invite = super::sealed_box::key_from_text(p.join_key.as_deref()?)?;
+        Some((door.n, door.door_key()?, invite, super::ring_auth::ring_topic(&server_id, p.owner_pin.as_deref(), super::types::JOIN_TOPIC)))
+    });
+    let keys = pending.or_else(|| {
+        let s = server_states.get(&server_id)?;
+        let (n, door, _) = s.join_lock.newest_door()?;
+        Some((n, door, super::sealed_box::public_of(&*s.join_secret()?), super::ring_auth::topic(s, super::types::JOIN_TOPIC)))
+    });
+    let Some((n, door, invite, topic)) = keys else { return };
+    let Some(data) = super::join_lane::seal_to_members(&door, &invite, n, &server_id, device_peer_id, msg) else { return };
+    let cmd = if parked {
+        super::ws_client::WsCommand::SendToRoomTopic { room_code: server_id, topic, data }
+    } else {
+        super::ws_client::WsCommand::SendToRoom { room_code: server_id, data }
+    };
+    let _ = ws_cmd_tx.send(cmd);
+}
+
 /// [`install_op_signer`] without the device proof, for a test state whose clock has no lane.
 #[cfg(test)]
 pub(crate) fn install_master_signer_for_test(state: &mut ServerState, master: &crate::identity::native_identity::NativeKeypair) {
@@ -10106,10 +10147,11 @@ fn outwaited_joins_step<'a>(
     crdt_store: &'a super::crdt_store::CrdtStore,
     leave_book: &'a mut super::leave_book::LeaveBook,
     local_master: &'a str,
+    our_device: &'a str,
 ) -> BoxedStep<'a> {
     Box::pin(sync_handler::end_joins_our_leave_outwaited(
         pending_server_joins, server_states, shared_joins, mls, event_tx, ws_cmd_tx, crypto_store, crdt_store, leave_book,
-        local_master,
+        local_master, our_device,
     ))
 }
 
@@ -12967,6 +13009,15 @@ async fn handle_incoming_request_inner(
                 && peer_str != local_peer_str;
             let already_member = state.members_list().iter()
                 .any(|m| super::resolver::same_identity(&m.peer_id, &member_master));
+            // HOL-SEC-271: a withdrawal of this ask we heard first, from a device the ask's
+            // own roster counts (with none, the device that sealed the ask) and nobody
+            // revoked (a removed device keeps the master key).
+            let withdrawn = if already_member || is_sibling {
+                None
+            } else {
+                let ask_at = ask.as_ref().map_or(requested_at, |a| a.at);
+                sync_handler::withdrawal_noted(&server_id, &member_master, ask_at, device_list.as_ref(), peer_str, db_path, db_passphrase)
+            };
 
             // The ask keeps its roster and card only when the server would admit it or has
             // banned the asker (HOL-SEC-192): anyone with an invite link can seal one, and
@@ -12981,7 +13032,7 @@ async fn handle_incoming_request_inner(
                 let keeps = super::join_verdict::may_keep(
                     &early, &server_id, &member_master, already_member, state.is_banned(&member_master), ask.as_ref(),
                 );
-                (keeps, early == super::join_verdict::Verdict::OwnersCall)
+                (keeps && withdrawn.is_none(), early == super::join_verdict::Verdict::OwnersCall)
             };
 
             // Who answers: every member that reads a parked ask, one member per live ask.
@@ -13167,6 +13218,18 @@ async fn handle_incoming_request_inner(
                         sync_handler::send_join_rejection(ws_cmd_tx, &answer, &reason, catchup_secs);
                         return;
                     }
+                }
+                // Only an ask the server would admit: what the record costs stays within
+                // what the admission would have.
+                if let Some(withdrawal) = withdrawn {
+                    if requested_at != 0 {
+                        join_resolutions.insert(resolution_key, requested_at);
+                    }
+                    sync_handler::refuse_withdrawn_ask(
+                        state, mls, crypto_store, crdt_store, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx,
+                        local_peer_str, &answer, withdrawal, catchup_secs,
+                    );
+                    return;
                 }
 
                 // The MemberAdded op we authored, for the ring resolution: it is
@@ -13486,6 +13549,11 @@ async fn handle_incoming_request_inner(
                     server_id, op_json,
                 ).await;
             }
+        }
+
+        // A joiner gave up its ask: noted, so an ask of it we meet after this is refused.
+        HavenMessage::ServerJoinWithdrawn { server_id, joiner_master, withdrawal, .. } => {
+            sync_handler::handle_join_withdrawn(server_states, local_peer_str, peer_str, &server_id, &joiner_master, withdrawal);
         }
 
         HavenMessage::ServerJoinRejected { server_id, reason, requested_at } => {

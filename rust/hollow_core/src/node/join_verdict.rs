@@ -75,6 +75,10 @@ pub(crate) fn verdict(
     if state.is_banned(member_master) {
         return refuse("banned".into(), true);
     }
+    // The joiner gave this ask up: whatever the ring still holds of it admits nobody.
+    if !already_member && ask.is_some_and(|a| state.ask_withdrawn(member_master, a.at)) {
+        return refuse(super::sync_handler::JOIN_WITHDRAWN.into(), true);
+    }
     if !already_member && state.is_private() {
         return refuse(format!("server_private:{}", state.name()), true);
     }
@@ -214,5 +218,30 @@ mod tests {
         assert_eq!(judge(false, true, false), ask, "a returning member");
         assert_eq!(judge(false, true, true), Verdict::Admit, "a returning member who confirmed");
         assert_eq!(judge(true, true, false), Verdict::Admit, "our own device");
+    }
+
+    /// tmp7-8: a newcomer's ask its joiner withdrew is refused for good, before any gate
+    /// naming the server; a newer ask of the same joiner and a member asking again are not.
+    #[test]
+    fn a_withdrawn_ask_is_refused_and_settles() {
+        use crate::crdt::operations::{CrdtPayload, JoinWithdrawal};
+        let (mut s, _) = crate::crdt::testkeys::owned_state("s1", "S", 1);
+        let op = s.create_op(CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([5u8; 32])) });
+        let _ = s.apply_op(&op);
+        let key = super::super::sealed_box::key_to_text(&super::super::sealed_box::public_of(&[5; 32]));
+        let joiner = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[53; 32]);
+        let ask = |at: i64| JoinAsk::sign_for_invite("s1", at, &key, &joiner).unwrap();
+        let judge = |s: &ServerState, at: i64, member: bool| verdict(s, &joiner.peer_id(), false, member, Some(&ask(at)), false, None, false, "owner", |_| false);
+        assert_eq!(judge(&s, 10, false), Verdict::Admit, "precondition: the ask admits");
+        let op = s.create_op(CrdtPayload::JoinWithdrawn {
+            joiner: joiner.peer_id(),
+            withdrawal: Box::new(JoinWithdrawal::sign("s1", 10, &key, &joiner).unwrap()),
+        });
+        let _ = s.apply_op(&op);
+        let refused = Verdict::Refuse { reason: super::super::sync_handler::JOIN_WITHDRAWN.into(), settles: true };
+        assert_eq!(judge(&s, 10, false), refused, "the withdrawn ask");
+        assert_eq!(judge(&s, 9, false), refused, "an older ask the withdrawal covers");
+        assert_eq!(judge(&s, 11, false), Verdict::Admit, "a newer ask of the same joiner");
+        assert_eq!(judge(&s, 10, true), Verdict::Admit, "a member asking again");
     }
 }

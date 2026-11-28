@@ -1766,6 +1766,7 @@ impl ServerState {
                     self.stickers.remove(hash);
                 }
             }
+            CrdtPayload::JoinWithdrawn { joiner, withdrawal } => self.stamps.withdraw(joiner, withdrawal.at, at, &op.author),
             // Read by the verdict (`endorsements`) and the settle marks, never folded into state.
             CrdtPayload::DeviceRetired { .. } | CrdtPayload::SettleSign { .. } | CrdtPayload::FloorMark { .. } => {}
         }
@@ -2435,6 +2436,7 @@ impl ServerState {
             CrdtPayload::MemberAdded { peer_id, follow, ask, .. } => {
                 self.admission_allowed(&role, op, peer_id, follow.as_deref(), ask.as_ref())
             }
+            CrdtPayload::JoinWithdrawn { joiner, withdrawal } => self.withdrawal_allowed(&role, perms, op, joiner, withdrawal),
             // Self, or Owner/Admin over a member ranked below them (never the Owner).
             CrdtPayload::NicknameChanged { peer_id, .. }
             | CrdtPayload::TwitchUsernameChanged { peer_id, .. }
@@ -2553,6 +2555,10 @@ impl ServerState {
             super::members::Admission::Extends => true,
             super::members::Admission::Opens => false,
         };
+        // An ask its joiner withdrew before this point admits nobody; one already in stands.
+        if self.stamps.spends(target, ask.at, Some(&op.hlc)) {
+            return false;
+        }
         // HOL-SEC-207: a rejoin's ask names the leave it follows. When a later leave or
         // removal closed the span before this admission, the ask was made before it unless
         // signed after it: its stamp, which may sit past the wall by a clock lead, does not
@@ -2588,6 +2594,31 @@ impl ServerState {
                     })
             }
         }
+    }
+
+    /// A member records a joiner's own withdrawal of its ask: only one who may kick the
+    /// joiner here (the record's point is the author's pick, so it may do no more than a
+    /// kick it could backdate), signed by that joiner for this server, naming no ask past
+    /// the op's own clock, and only while the joiner is out (a withdrawal after an
+    /// admission changes nothing).
+    fn withdrawal_allowed(
+        &self,
+        role: &MemberRole,
+        perms: u32,
+        op: &CrdtOp,
+        joiner: &str,
+        withdrawal: &super::operations::JoinWithdrawal,
+    ) -> bool {
+        crate::node::witness::peer_id_shape(joiner)
+            && self.kick_allowed(role, perms, joiner)
+            && !self.is_member(joiner)
+            && u64::try_from(withdrawal.at).is_ok_and(|at| at <= op.hlc.physical_ms)
+            && withdrawal.verifies(&self.server_id, joiner)
+    }
+
+    /// Whether `joiner` withdrew its ask made at `ask` (any withdrawal held).
+    pub fn ask_withdrawn(&self, joiner: &str, ask: i64) -> bool {
+        self.stamps.spends(joiner, ask, None)
     }
 
     /// The founding op: only on an ownerless state, only from the owner it names, and

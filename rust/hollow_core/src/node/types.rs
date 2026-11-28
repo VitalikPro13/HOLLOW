@@ -928,6 +928,10 @@ pub(crate) struct PendingJoin {
     pub(crate) avatar_b64: String,
     /// Our signed ask for the current `requested_at` ([`PendingJoin::ask_again`]).
     pub(crate) ask: Option<crate::crdt::operations::JoinAsk>,
+    /// Our signed withdrawal of every ask up to `requested_at`, sent if the user gives
+    /// the join up (`join_lane::withdraw`); `withdrawn` once it went.
+    pub(crate) withdrawal: Option<Box<crate::crdt::operations::JoinWithdrawal>>,
+    pub(crate) withdrawn: bool,
     /// Our own leave every copy of this ask follows (`ServerJoinRequest::follows_leave`).
     pub(crate) follows_leave: Option<crate::crdt::hlc::HlcTimestamp>,
     /// The `requested_at` the user's ask opened with, which `ask_again` keeps: the
@@ -1019,6 +1023,16 @@ impl PendingJoin {
         // A key that is no key signs no ask: never a keyless one in its place.
         self.ask =
             crate::crdt::operations::JoinAsk::sign_rejoin(server_id, at, self.join_key.as_deref(), self.follows_leave.as_ref(), now_ms(), master);
+        self.sign_withdrawal(server_id, master);
+    }
+
+    /// Sign, for the current `requested_at`, the withdrawal a give-up sends.
+    pub(crate) fn sign_withdrawal(&mut self, server_id: &str, master: &crate::identity::native_identity::NativeKeypair) {
+        self.withdrawal = self
+            .join_key
+            .as_deref()
+            .and_then(|key| crate::crdt::operations::JoinWithdrawal::sign(server_id, self.requested_at, key, master))
+            .map(Box::new);
     }
 }
 
@@ -1644,6 +1658,11 @@ pub(crate) enum NodeCommand {
     /// TEST-ONLY: whether the MLS store still holds the private half of a KeyPackage.
     #[cfg(test)]
     TestHoldsKeyPackage { kp_b64: String, reply: tokio::sync::oneshot::Sender<bool> },
+    /// TEST-ONLY: any join-lane message sealed to the members of `server_id` (the door and
+    /// invite key of our pending join, else of our state), into the ring or live, as a
+    /// modified client holding the invite could send it. Absent in release builds.
+    #[cfg(test)]
+    TestSealJoinBox { server_id: String, msg: Box<HavenMessage>, parked: bool },
     // -- Stream overlay (#97) --
     /// Re-sign our `stream_overlay` field for the two toggles and announce it.
     OverlaySetFlags { allow: bool, share: bool, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
@@ -1854,6 +1873,8 @@ impl NodeCommand {
             Self::TestAgeHeldCommits { .. } => "TestAgeHeldCommits",
             #[cfg(test)]
             Self::TestHoldsKeyPackage { .. } => "TestHoldsKeyPackage",
+            #[cfg(test)]
+            Self::TestSealJoinBox { .. } => "TestSealJoinBox",
             Self::OverlaySetFlags { .. } => "OverlaySetFlags",
             Self::OverlaySetOwnLook { .. } => "OverlaySetOwnLook",
             Self::OverlayRefresh => "OverlayRefresh",
@@ -2149,6 +2170,21 @@ pub(crate) enum HavenMessage {
         /// The `MemberAdded` CrdtOp JSON when admitted, else None.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         op_json: Option<String>,
+    },
+
+    /// A joiner gave up its ask (Leave while pending, or Discard): its own signed
+    /// withdrawal, sealed to the members like the ask, into the `~join` ring and live.
+    /// Members record it as a `JoinWithdrawn` op, so the ask admits nobody after it.
+    /// A 0.14 member cannot open it and keeps its old behaviour.
+    #[serde(rename = "join_withdrawn")]
+    ServerJoinWithdrawn {
+        server_id: String,
+        /// The joiner's MASTER identity, the withdrawal's signer.
+        joiner_master: String,
+        withdrawal: Box<crate::crdt::operations::JoinWithdrawal>,
+        /// The ring copy, read back by members as they return.
+        #[serde(default)]
+        parked: bool,
     },
 
     /// A join-lane message sealed to the server's join key or to a joiner's reply key
@@ -4694,6 +4730,7 @@ impl HavenMessage {
             | Self::ServerJoinRequest { parked: true, .. }
             | Self::ServerJoinRejected { .. }
             | Self::ServerJoinResolved { .. }
+            | Self::ServerJoinWithdrawn { .. }
             | Self::JoinSealed { .. }
             | Self::DoorGrant { .. }
             | Self::MemberKickBroadcast { .. }
@@ -4886,7 +4923,8 @@ impl HavenMessage {
             Self::ServerJoinRequest { .. }
             | Self::ServerStateSnapshot { .. }
             | Self::ServerJoinRejected { .. }
-            | Self::ServerJoinResolved { .. } => Lane::Join,
+            | Self::ServerJoinResolved { .. }
+            | Self::ServerJoinWithdrawn { .. } => Lane::Join,
             Self::ShareManifestRequest { .. }
             | Self::ShareManifestResponse { .. }
             | Self::ShareHave { .. }
@@ -4992,6 +5030,7 @@ impl HavenMessage {
             | Self::ServerJoinRequest { server_id, .. }
             | Self::ServerJoinRejected { server_id, .. }
             | Self::ServerJoinResolved { server_id, .. }
+            | Self::ServerJoinWithdrawn { server_id, .. }
             | Self::DoorAsk { server_id, .. }
             | Self::DoorGrant { server_id, .. }
             | Self::MemberKickBroadcast { server_id, .. }

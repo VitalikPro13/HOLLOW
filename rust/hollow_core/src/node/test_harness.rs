@@ -26405,9 +26405,15 @@ async fn discarded_parked_join_ignores_a_late_answer() {
     super::resolver::forget_for_test(&b.device_id);
 
     relay.set_online(&a.device_id, true);
+    // tmp7-8: the discard withdrew the ask, so A, back, reads it and refuses the ask (a
+    // plain member records nothing, HOL-SEC-271).
     assert!(
-        wait_until(40, async || a.raw_crdt_member_keys(&server_id).contains(&b_master)).await,
-        "A admits from the ring, got {:?}",
+        wait_until(40, async || t7w_ring_refusals(&relay, &server_id, &a.device_id).iter().any(|r| r == super::sync_handler::JOIN_WITHDRAWN)).await,
+        "A never refused the discarded ask on its withdrawal",
+    );
+    assert!(
+        !a.raw_crdt_member_keys(&server_id).contains(&b_master),
+        "A admitted a discarded ask from the ring, got {:?}",
         a.raw_crdt_member_keys(&server_id),
     );
     go_offline(&relay, &a, &server_id).await;
@@ -36581,7 +36587,7 @@ async fn parked_join_read_beside_a_present_member_is_admitted_once() {
 }
 
 /// A relay from before the catch-up's end mark never says the join ring's replay is
-/// over: an owner back alone still admits a parked joiner, once the hold runs out.
+/// over: an owner back alone still admits a parked joiner, once the ring's wait runs out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
 async fn parked_join_is_judged_when_the_relay_never_marks_the_rings_end() {
@@ -36602,8 +36608,8 @@ async fn parked_join_is_judged_when_the_relay_never_marks_the_rings_end() {
 
     let back = std::time::Instant::now();
     relay.set_online(&o.device_id, true);
-    assert!(expect_joined(&mut j, &server_id, 40).await, "the owner admits J once the hold runs out");
-    assert!(back.elapsed() >= super::join_hold::HOLD_WAIT, "and not before: the replay's end never came");
+    assert!(expect_joined(&mut j, &server_id, 100).await, "the owner admits J once the hold runs out");
+    assert!(back.elapsed() >= super::join_hold::RING_WAIT, "and not before: the replay's end never came");
     expect_mls_leaf(&o, &server_id, &j.device_id, 30).await;
 }
 
@@ -76256,10 +76262,9 @@ async fn rv2_a_stale_answer_inside_the_wait_still_lets_the_leave_reach_the_owner
 }
 
 /// REVIEW2 (a), finding 2: an ask already parked in the ring when we leave. The owner,
-/// back, still admits us from the ring copy; ending that needs a joiner-signed withdrawal.
+/// back, reads our withdrawal with it and admits nobody (tmp7-8).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)]
-#[ignore = "finding 2: a parked ask left behind still admits us from the ~join ring until the planned joiner-signed withdrawal (tmp7)"]
 async fn rv2_a_leave_of_a_parked_join_leaves_no_member_at_the_owner() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
@@ -76424,4 +76429,462 @@ async fn a16lj_an_answer_lost_to_a_restart_after_the_leave_still_ends_the_member
     assert!(gone, "an answer lost to a restart after the leave left the owner counting J");
     assert!(wait_until(15, async || j.join_row(&sid).is_none() && j.live_server_state(&sid).await.is_none()).await, "J keeps the row or state of the server it left");
     drop((j, o, relay));
+}
+
+// t7-withdraw
+
+/// The withdrawal `kp` signs of its ask to `sid` made at `at`, with the harness invite.
+fn t7w_withdrawal(sid: &str, at: i64, kp: &NativeKeypair) -> crate::crdt::operations::JoinWithdrawal {
+    crate::crdt::operations::JoinWithdrawal::sign(sid, at, &invite_key(sid).expect("an invite key"), kp).expect("a withdrawal")
+}
+
+fn t7w_box(sid: &str, joiner: &str, withdrawal: crate::crdt::operations::JoinWithdrawal, parked: bool) -> NodeCommand {
+    let withdrawal = Box::new(withdrawal);
+    NodeCommand::TestSealJoinBox {
+        server_id: sid.to_string(),
+        msg: Box::new(super::types::HavenMessage::ServerJoinWithdrawn {
+            server_id: sid.to_string(),
+            joiner_master: joiner.to_string(),
+            withdrawal,
+            parked,
+        }),
+        parked,
+    }
+}
+
+/// tmp7-8: a Discard of a parked join withdraws its ask: the owner, back, reads the ring
+/// copy and the withdrawal and admits nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7w_a_discarded_parked_join_leaves_no_member_at_the_owner() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 157, 157, &[]).await;
+    let sid = create_server_and_wait(&mut o, "Parked then discarded").await;
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the owner registers the join ring");
+    go_offline(&relay, &o, &sid).await;
+    let mut j = spawn_node_with_friends(&relay, 158, 158, &[]).await;
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut j, &sid).await, "precondition: J parks");
+    assert!(wait_until(10, async || !ring_copies_of(&relay, &sid, &j.device_id).is_empty()).await, "precondition: J's copy is in the ring");
+    let parked = ring_copies_of(&relay, &sid, &j.device_id).len();
+    let j_master = j.master_id.clone();
+    j.cmd_tx.send(NodeCommand::DiscardPendingJoin { server_id: sid.clone() }).await.unwrap();
+    assert!(wait_until(10, async || ring_copies_of(&relay, &sid, &j.device_id).len() > parked).await, "the discard left no withdrawal in the ring");
+    relay.set_online(&o.device_id, true);
+    assert!(
+        wait_until(30, async || o.live_server_state(&sid).await.is_some_and(|s| s.ask_withdrawn(&j_master, i64::MIN))).await,
+        "the owner, back, never recorded the withdrawal",
+    );
+    let admitted = wait_until(15, async || o.live_server_state(&sid).await.is_some_and(|s| s.is_member(&j_master))).await;
+    assert!(!admitted, "J discarded its parked join, yet the owner admitted J from the ring");
+    drop((j, o, relay));
+}
+
+/// tmp7-8: only the joiner's own key withdraws its ask: a withdrawal of J's ask signed
+/// by another joiner, or carrying J's key over someone else's signature, spends nothing,
+/// and the owner, back, admits J.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7w_a_forged_withdrawal_spends_no_ask() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 157, 157, &[]).await;
+    let sid = create_server_and_wait(&mut o, "Forged withdrawal").await;
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the owner registers the join ring");
+    go_offline(&relay, &o, &sid).await;
+    let mut j = spawn_node_with_friends(&relay, 158, 158, &[]).await;
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut j, &sid).await, "precondition: J parks");
+    let mut m = spawn_node_with_friends(&relay, 159, 159, &[]).await;
+    m.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut m, &sid).await, "precondition: M holds the invite and a verified lock");
+    let at = pending_nonce_of(&j, &sid);
+    let j_master = j.master_id.clone();
+    let by_m = t7w_withdrawal(&sid, at, &tag_kp(159));
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let j_key_m_sig = crate::crdt::operations::JoinWithdrawal { pk: b64.encode(tag_kp(158).public_key_protobuf()), ..by_m.clone() };
+    let before = relay.topic_frames(&sid, super::types::JOIN_TOPIC).len();
+    for (w, parked) in [(by_m.clone(), true), (j_key_m_sig.clone(), true), (by_m, false), (j_key_m_sig, false)] {
+        m.cmd_tx.send(t7w_box(&sid, &j_master, w, parked)).await.unwrap();
+    }
+    assert!(wait_until(10, async || relay.topic_frames(&sid, super::types::JOIN_TOPIC).len() >= before + 2).await, "precondition: the forgeries are in the ring");
+    relay.set_online(&o.device_id, true);
+    assert!(
+        wait_until(40, async || o.live_server_state(&sid).await.is_some_and(|s| s.is_member(&j_master))).await,
+        "a withdrawal J never signed kept the owner from admitting J",
+    );
+    assert!(o.live_server_state(&sid).await.is_some_and(|s| !s.ask_withdrawn(&j_master, at)), "the owner recorded a forged withdrawal");
+    assert!(expect_joined(&mut j, &sid, 30).await, "J's join did not complete");
+    drop((j, m, o, relay));
+}
+
+/// tmp7-8: a withdrawal that comes after the admission it would have stopped changes
+/// nothing: the owner keeps J, records no withdrawal, and J stays in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7w_a_withdrawal_after_the_admission_changes_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 157, 157, &[]).await;
+    let sid = create_server_and_wait(&mut o, "Late withdrawal").await;
+    let mut j = spawn_node_with_friends(&relay, 158, 158, &[]).await;
+    assert!(expect_joined_after(&mut j, &sid).await, "precondition: J joins");
+    let j_master = j.master_id.clone();
+    assert!(wait_until(15, async || o.live_server_state(&sid).await.is_some_and(|s| s.is_member(&j_master))).await, "precondition: the owner counts J");
+    let at = o.live_server_state(&sid).await.and_then(|s| s.member_record.get(&j_master)?.last().map(|span| span.asked_at)).expect("J's span");
+    assert!(at > 0, "precondition: J's admission names its ask");
+    for parked in [false, true] {
+        j.cmd_tx.send(t7w_box(&sid, &j_master, t7w_withdrawal(&sid, at, &tag_kp(158)), parked)).await.unwrap();
+    }
+    // A later op of J's own reaches the owner after the withdrawal: it was read.
+    j.cmd_tx.send(NodeCommand::SetNickname { server_id: sid.clone(), peer_id: j_master.clone(), nickname: "still here".into() }).await.unwrap();
+    assert!(
+        wait_until(15, async || o.live_server_state(&sid).await.is_some_and(|s| s.nicknames.get(&j_master).is_some_and(|n| *n.read() == "still here"))).await,
+        "precondition: J's later op reached the owner",
+    );
+    let state = o.live_server_state(&sid).await.expect("the owner's state");
+    assert!(state.is_member(&j_master), "a withdrawal after the admission removed J");
+    assert!(!state.ask_withdrawn(&j_master, at), "the owner recorded a withdrawal of an ask that admitted a member");
+    drop((j, o, relay));
+}
+
+/// tmp7-8: a withdrawal spends the ask it names and older ones, never a newer ask of the
+/// same joiner: J gives up a parked join, asks again, and a replayed copy of the old
+/// withdrawal rides the ring after the new ask; the owner, back, admits the new ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7w_a_replayed_withdrawal_never_spends_a_newer_ask() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 157, 157, &[]).await;
+    let sid = create_server_and_wait(&mut o, "Asked again").await;
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the owner registers the join ring");
+    go_offline(&relay, &o, &sid).await;
+    let mut j = spawn_node_with_friends(&relay, 158, 158, &[]).await;
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut j, &sid).await, "precondition: J parks");
+    let first = pending_nonce_of(&j, &sid);
+    let j_master = j.master_id.clone();
+    j.cmd_tx.send(NodeCommand::LeaveServer { server_id: sid.clone() }).await.unwrap();
+    assert!(wait_until(10, async || j.pending_ask(&sid).await.is_none()).await, "precondition: the leave ended the parked join");
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut j, &sid).await, "precondition: J parks again");
+    let second = pending_nonce_of(&j, &sid);
+    assert!(second > first, "precondition: the new ask is newer");
+    j.cmd_tx.send(t7w_box(&sid, &j_master, t7w_withdrawal(&sid, first, &tag_kp(158)), true)).await.unwrap();
+    relay.set_online(&o.device_id, true);
+    assert!(
+        wait_until(40, async || o.live_server_state(&sid).await.is_some_and(|s| s.is_member(&j_master))).await,
+        "an old withdrawal spent J's newer ask",
+    );
+    let state = o.live_server_state(&sid).await.expect("the owner's state");
+    assert!(state.ask_withdrawn(&j_master, first), "the owner never read the first withdrawal");
+    let records = state.op_log.iter().filter(|op| matches!(&op.payload, crate::crdt::operations::CrdtPayload::JoinWithdrawn { joiner, .. } if *joiner == j_master)).count();
+    assert_eq!(records, 1, "the replayed withdrawal was recorded again");
+    assert!(!state.ask_withdrawn(&j_master, second), "the withdrawal covers the newer ask");
+    assert!(expect_joined(&mut j, &sid, 30).await, "J's second join did not complete");
+    drop((j, o, relay));
+}
+
+/// tmp7-8, the fold: a member that cannot read withdrawals (a 0.14 client) admits an ask
+/// the owner had already refused and recorded as withdrawn. Its admission counts where
+/// the withdrawal is held, and every replica holding it refuses it at its point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7w_an_old_members_admission_of_a_withdrawn_ask_counts_nowhere_the_withdrawal_is_held() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 157, 157, &[]).await;
+    let sid = create_server_and_wait(&mut o, "Old member").await;
+    let mut x = spawn_node_with_friends(&relay, 159, 159, &[]).await;
+    assert!(expect_joined_after(&mut x, &sid).await, "precondition: X joins");
+    assert!(wait_until(15, async || o.live_server_state(&sid).await.is_some_and(|s| s.is_member(&x.master_id))).await, "precondition: the owner counts X");
+    // X as a 0.14 client holds it: no withdrawal ever reaches this copy.
+    let mut old = x.live_server_state(&sid).await.expect("X's state");
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the join ring");
+    go_offline(&relay, &o, &sid).await;
+    go_offline(&relay, &x, &sid).await;
+    let (j_master, at) = t7w_park_and_leave(&relay, &sid, 158).await;
+    relay.set_online(&o.device_id, true);
+    assert!(
+        wait_until(40, async || o.live_server_state(&sid).await.is_some_and(|s| s.ask_withdrawn(&j_master, at))).await,
+        "precondition: the owner, back, refused J's ask and recorded its withdrawal",
+    );
+    let admit = old
+        .author_checked(crate::crdt::operations::CrdtPayload::MemberAdded { peer_id: j_master.clone(), display_name: "j".into(), follow: None, ask: join_ask(&sid, at, &tag_kp(158)) })
+        .expect("the old member admits the ask");
+    assert!(old.is_member(&j_master), "precondition: the old member counts J");
+    let marker = old
+        .author_checked(crate::crdt::operations::CrdtPayload::NicknameChanged { peer_id: x.master_id.clone(), nickname: "after".into() })
+        .expect("a later op of the old member");
+    relay.set_online(&x.device_id, true);
+    for op in [&admit, &marker] {
+        let msg = super::types::HavenMessage::CrdtOpBroadcast { server_id: sid.clone(), op_json: serde_json::to_string(op).unwrap() };
+        x.cmd_tx.send(NodeCommand::TestCarry { device: o.device_id.clone(), msg: Box::new(msg) }).await.unwrap();
+    }
+    assert!(
+        wait_until(30, async || o.live_server_state(&sid).await.is_some_and(|s| s.nicknames.get(&x.master_id).is_some_and(|n| *n.read() == "after"))).await,
+        "precondition: the old member's ops reached the owner",
+    );
+    let state = o.live_server_state(&sid).await.expect("the owner's state");
+    assert!(!state.is_member(&j_master), "an old member's admission of a withdrawn ask counts at the owner");
+    let mut fresh = state.clone();
+    let _ = fresh.rebuild_now();
+    assert!(!fresh.is_member(&j_master), "a rebuild of the owner's log admits the withdrawn ask");
+    drop((x, o, relay));
+}
+
+/// HOL-SEC-271: a withdrawal is recorded only for an ask the server would admit: the
+/// owner of a private server, back, refuses the parked ask for that and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7w_a_server_that_admits_nobody_records_no_withdrawal() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 157, 157, &[]).await;
+    let sid = create_server_and_wait(&mut o, "Private").await;
+    o.cmd_tx.send(NodeCommand::UpdateServerSetting { server_id: sid.clone(), key: "is_private".into(), value: "true".into() }).await.unwrap();
+    assert!(wait_until(15, async || o.live_server_state(&sid).await.is_some_and(|s| s.is_private())).await, "precondition: the server is private");
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the join ring");
+    go_offline(&relay, &o, &sid).await;
+    let (j_master, at) = t7w_park_and_leave(&relay, &sid, 158).await;
+    relay.set_online(&o.device_id, true);
+    assert!(
+        wait_until(40, async || t7w_ring_refusals(&relay, &sid, &o.device_id).iter().any(|r| r.starts_with("server_private"))).await,
+        "precondition: the owner, back, refused the parked ask as private",
+    );
+    let state = o.live_server_state(&sid).await.expect("the owner's state");
+    assert!(!state.ask_withdrawn(&j_master, at) && !state.is_member(&j_master), "a private server recorded a withdrawal of an ask it would never admit");
+    drop((o, relay));
+}
+
+/// tmp7-8: a leave that waits for a join which may land withdraws the ask as it begins
+/// waiting (into the ring), and the wait still ends with the leave reaching the owner
+/// that admitted us before the withdrawal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7w_a_leave_that_waits_withdraws_its_ask_and_still_reaches_the_owner() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 157, 157, &[]).await;
+    let sid = create_server_and_wait(&mut o, "Waiting leave").await;
+    let j = spawn_node_with_friends(&relay, 158, 158, &[]).await;
+    relay.hold_direct(&o.device_id, &j.device_id);
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    let j_master = j.master_id.clone();
+    assert!(wait_until(15, async || o.live_server_state(&sid).await.is_some_and(|s| s.is_member(&j_master))).await, "precondition: the owner admits J");
+    let at = pending_nonce_of(&j, &sid);
+    j.cmd_tx.send(NodeCommand::LeaveServer { server_id: sid.clone() }).await.unwrap();
+    let leaving = |r: Option<crate::storage::messages::PendingJoinRow>| r.is_some_and(|r| r.state == super::sync_handler::LEAVING_ROW);
+    assert!(wait_until(10, async || leaving(j.join_row(&sid))).await, "precondition: J's leave waits on the join");
+    let invite = join_secret_of(&sid).expect("the server's join secret");
+    let doors = super::join_lock::test_door_secrets();
+    let withdrawn = || {
+        ring_copies_of(&relay, &sid, &j.device_id).into_iter().any(|(n, eph, ct)| {
+            matches!(
+                super::join_lane::open_for_members(&invite, &doors, &sid, &j.device_id, n, &eph, &ct),
+                Some(super::types::HavenMessage::ServerJoinWithdrawn { withdrawal, .. }) if withdrawal.at == at
+            )
+        })
+    };
+    assert!(wait_until(10, async || withdrawn()).await, "a leave that waits left no withdrawal of its ask in the ring");
+    assert!(o.live_server_state(&sid).await.is_some_and(|s| !s.ask_withdrawn(&j_master, at)), "a withdrawal after the admission was recorded");
+    relay.release_held(&o.device_id, &j.device_id);
+    let waited = super::sync_handler::LEAVE_WAITS_FOR_JOIN.as_secs() + 25;
+    let gone = wait_until(waited, async || o.live_server_state(&sid).await.is_some_and(|s| !s.is_member(&j_master))).await;
+    assert!(gone, "the leave that withdrew its ask never reached the owner that admitted J");
+    drop((j, o, relay));
+}
+
+/// J (tag) parks an ask for `sid` while no member is online, then leaves, which puts
+/// its withdrawal in the ring after the ask: J's master and the ask's nonce.
+async fn t7w_park_and_leave(relay: &MockRelay, sid: &str, tag: u8) -> (String, i64) {
+    let mut j = spawn_node_with_friends(relay, tag, tag, &[]).await;
+    j.cmd_tx.send(join_cmd(sid)).await.unwrap();
+    assert!(expect_parked(&mut j, sid).await, "precondition: J parks");
+    assert!(wait_until(10, async || !ring_copies_of(relay, sid, &j.device_id).is_empty()).await, "precondition: J's copy is in the ring");
+    let parked = ring_copies_of(relay, sid, &j.device_id).len();
+    let at = pending_nonce_of(&j, sid);
+    j.cmd_tx.send(NodeCommand::LeaveServer { server_id: sid.to_string() }).await.unwrap();
+    assert!(wait_until(10, async || ring_copies_of(relay, sid, &j.device_id).len() > parked).await, "precondition: J's withdrawal is in the ring");
+    let master = j.master_id.clone();
+    drop(j);
+    (master, at)
+}
+
+/// The reasons of the refusals `device` wrote into `sid`'s join ring for the members.
+fn t7w_ring_refusals(relay: &MockRelay, sid: &str, device: &str) -> Vec<String> {
+    let Some(invite) = join_secret_of(sid) else { return Vec::new() };
+    let doors = super::join_lock::test_door_secrets();
+    ring_copies_of(relay, sid, device)
+        .into_iter()
+        .filter_map(|(n, eph, ct)| match super::join_lane::open_for_members(&invite, &doors, sid, device, n, &eph, &ct)? {
+            super::types::HavenMessage::ServerJoinResolved { admitted: false, reason, .. } => Some(reason),
+            _ => None,
+        })
+        .collect()
+}
+
+/// HOL-SEC-271: a member without kick rights, back, refuses a parked ask its joiner
+/// withdrew (and says so in the ring for the members after it), and records nothing: its
+/// record would count for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7w_a_member_without_kick_rights_refuses_a_withdrawn_ask_and_records_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 157, 157, &[]).await;
+    let sid = create_server_and_wait(&mut o, "Plain member").await;
+    let mut x = spawn_node_with_friends(&relay, 159, 159, &[]).await;
+    assert!(expect_joined_after(&mut x, &sid).await, "precondition: X joins");
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the join ring");
+    go_offline(&relay, &o, &sid).await;
+    go_offline(&relay, &x, &sid).await;
+    let (j_master, at) = t7w_park_and_leave(&relay, &sid, 158).await;
+    relay.set_online(&x.device_id, true);
+    assert!(
+        wait_until(40, async || t7w_ring_refusals(&relay, &sid, &x.device_id).iter().any(|r| r == super::sync_handler::JOIN_WITHDRAWN)).await,
+        "a member back refused no withdrawn ask",
+    );
+    let state = x.live_server_state(&sid).await.expect("X's state");
+    assert!(!state.is_member(&j_master), "a member admitted an ask it held a withdrawal of");
+    let records = state.op_log.iter().filter(|op| matches!(op.payload, crate::crdt::operations::CrdtPayload::JoinWithdrawn { .. })).count();
+    assert_eq!(records, 0, "a member without kick rights recorded a withdrawal");
+    assert!(!state.ask_withdrawn(&j_master, at));
+    // A refused ask keeps nothing it carried (HOL-SEC-192): no roster of the joiner.
+    assert!(super::roster_book::load(&x.store(), &j_master).is_none(), "a withdrawn ask left its joiner's roster behind");
+    drop((x, o, relay));
+}
+
+/// REVIEW: a stranger holding only the invite link (never admitted, never asked under
+/// these identities) mints throwaway identities, each signing one withdrawal of an ask it
+/// never made; the owner, back, writes one permanent `JoinWithdrawn` op and one
+/// `stamps.withdrawn` entry per identity. Nothing bounds the total.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn rev_a_strangers_minted_withdrawals_grow_the_owners_log_without_bound() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 157, 157, &[]).await;
+    let sid = create_server_and_wait(&mut o, "Flooded").await;
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the owner registers the join ring");
+    go_offline(&relay, &o, &sid).await;
+    let mut s = spawn_node_with_friends(&relay, 159, 159, &[]).await;
+    s.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut s, &sid).await, "precondition: S holds the invite and a verified lock");
+    const MINTED: u8 = 40;
+    let at = super::types::now_ms() - 1_000;
+    for tag in 0..MINTED {
+        let kp = NativeKeypair::from_secret_bytes(&[200u8.wrapping_add(tag); 32]);
+        s.cmd_tx.send(t7w_box(&sid, &kp.peer_id(), t7w_withdrawal(&sid, at, &kp), true)).await.unwrap();
+    }
+    relay.set_online(&o.device_id, true);
+    let count = |st: &crate::crdt::server_state::ServerState| {
+        st.op_log.iter().filter(|op| matches!(op.payload, crate::crdt::operations::CrdtPayload::JoinWithdrawn { .. })).count()
+    };
+    let _ = wait_until(40, async || o.live_server_state(&sid).await.is_some_and(|st| count(&st) >= MINTED as usize)).await;
+    let st = o.live_server_state(&sid).await.expect("the owner's state");
+    let ops = count(&st);
+    let entries = st.stamps.withdrawn.len();
+    assert!(ops < MINTED as usize, "a stranger's {MINTED} minted withdrawals cost the owner {ops} permanent ops ({entries} stamp entries)");
+    drop((s, o, relay));
+}
+
+/// HOL-SEC-271: a withdrawal the joiner's master key signed but a device outside the
+/// joiner's roster sent (a removed device keeps the master key) spends no ask: the owner,
+/// back, admits J.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7w_a_withdrawal_from_a_device_outside_the_joiners_roster_spends_no_ask() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 157, 157, &[]).await;
+    let sid = create_server_and_wait(&mut o, "Foreign sender").await;
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the owner registers the join ring");
+    go_offline(&relay, &o, &sid).await;
+    let mut j = spawn_node_with_friends(&relay, 158, 158, &[]).await;
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut j, &sid).await, "precondition: J parks");
+    let mut m = spawn_node_with_friends(&relay, 159, 159, &[]).await;
+    m.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut m, &sid).await, "precondition: M holds the invite and a verified lock");
+    let at = pending_nonce_of(&j, &sid);
+    let j_master = j.master_id.clone();
+    let before = relay.topic_frames(&sid, super::types::JOIN_TOPIC).len();
+    m.cmd_tx.send(t7w_box(&sid, &j_master, t7w_withdrawal(&sid, at, &tag_kp(158)), true)).await.unwrap();
+    assert!(wait_until(10, async || relay.topic_frames(&sid, super::types::JOIN_TOPIC).len() > before).await, "precondition: the withdrawal is in the ring");
+    relay.set_online(&o.device_id, true);
+    assert!(
+        wait_until(40, async || o.live_server_state(&sid).await.is_some_and(|s| s.is_member(&j_master))).await,
+        "a withdrawal sent from outside J's roster kept the owner from admitting J",
+    );
+    assert!(o.live_server_state(&sid).await.is_some_and(|s| !s.ask_withdrawn(&j_master, at)), "the owner recorded it");
+    drop((j, m, o, relay));
+}
+
+/// HOL-SEC-271: an ask carrying no roster (an older client, a roster too big to carry)
+/// counts a withdrawal only from the device that sealed the ask: the owner refuses and
+/// records T's withdrawn ask, and admits U, whose withdrawal another device sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7w_a_rosterless_ask_counts_a_withdrawal_only_from_the_device_that_sealed_it() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 157, 157, &[]).await;
+    let sid = create_server_and_wait(&mut o, "Rosterless asks").await;
+    let send = |sender: &NativeKeypair, msg: super::types::HavenMessage| {
+        let body = sealed_to_members(&relay, &sid, &sender.peer_id(), &msg);
+        relay.inject(&sid, &sender.peer_id(), &o.device_id, super::frame_auth::seal(sender, &sid, super::frame_auth::ROUTE_ROOM, &body));
+    };
+    let withdrawn = |joiner: &NativeKeypair, at: i64| super::types::HavenMessage::ServerJoinWithdrawn {
+        server_id: sid.clone(),
+        joiner_master: joiner.peer_id(),
+        withdrawal: Box::new(t7w_withdrawal(&sid, at, joiner)),
+        parked: false,
+    };
+    let asked = |joiner: &NativeKeypair, at: i64| super::types::HavenMessage::ServerJoinRequest {
+        server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, requested_at: at, device_list: None,
+        parked: false, key_package: None, reply_key: fresh_reply_key(), card: None, avatar_b64: String::new(),
+        ask: join_ask(&sid, at, joiner), follows_leave: None,
+    };
+    let (t, u, other) = (keys(171), keys(173), keys(174));
+    let at = super::frame_auth::now_ms();
+    send(&t, withdrawn(&t, at));
+    send(&other, withdrawn(&u, at));
+    sleep_ms(1_000).await;
+    send(&t, asked(&t, at));
+    send(&u, asked(&u, at));
+    assert!(
+        wait_until(20, async || o.live_server_state(&sid).await.is_some_and(|s| s.is_member(&u.peer_id()))).await,
+        "a withdrawal another device sent kept the owner from admitting U's rosterless ask",
+    );
+    let state = o.live_server_state(&sid).await.expect("the server");
+    assert!(!state.is_member(&t.peer_id()), "the owner admitted T's rosterless ask, which T's own device withdrew");
+    assert!(state.ask_withdrawn(&t.peer_id(), at), "the owner did not record T's withdrawal");
+    assert!(!state.ask_withdrawn(&u.peer_id(), at), "the owner recorded a withdrawal another device sent");
+    drop((o, relay));
 }

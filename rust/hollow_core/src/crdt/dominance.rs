@@ -35,7 +35,27 @@ pub struct Stamps {
     pub stickers: HashMap<String, HlcTimestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Stamp,
+    /// joiner -> the withdrawals of its asks folded (`JoinWithdrawn`), oldest first.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub withdrawn: HashMap<String, Vec<Withdrawn>>,
 }
+
+/// One folded withdrawal: from `at` on, an ask of its joiner at or before `ask` admits
+/// nobody. `by` is the member that recorded it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Withdrawn {
+    pub ask: i64,
+    pub at: HlcTimestamp,
+    #[serde(default)]
+    pub by: String,
+}
+
+/// Withdrawals kept per joiner. Each kept one spends a newer ask from a later point; past
+/// the cap the oldest goes, and with it only what it alone spent before the next one.
+pub(crate) const WITHDRAWN_PER_JOINER: usize = 8;
+/// Withdrawals kept across every joiner, so neither the state nor a checkpoint grows
+/// with them; past it the member that recorded the most gives way first.
+pub(crate) const WITHDRAWN_MAX: usize = 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelStamps {
@@ -121,7 +141,68 @@ impl Stamps {
         if let Some(s) = self.layout.as_mut() {
             one(s);
         }
+        for w in self.withdrawn.values_mut().flatten() {
+            one(&mut w.at);
+        }
         n
+    }
+
+    /// Whether a withdrawal folded before `at` (any held one when `None`) spends
+    /// `joiner`'s ask made at `ask`.
+    pub(crate) fn spends(&self, joiner: &str, ask: i64, at: Option<&HlcTimestamp>) -> bool {
+        self.withdrawn.get(joiner).is_some_and(|ws| ws.iter().any(|w| w.ask >= ask && at.is_none_or(|at| w.at < *at)))
+    }
+
+    /// Record `by`'s withdrawal of `joiner`'s asks up to `ask` from `at` on. Keeps only
+    /// those no other one covers (an earlier point and a newer ask), at most
+    /// [`WITHDRAWN_PER_JOINER`] per joiner and [`WITHDRAWN_MAX`] in all.
+    pub(crate) fn withdraw(&mut self, joiner: &str, ask: i64, at: &HlcTimestamp, by: &str) {
+        let ws = self.withdrawn.entry(joiner.to_string()).or_default();
+        if ws.iter().any(|w| w.ask >= ask && w.at <= *at) {
+            return;
+        }
+        ws.retain(|w| !(w.ask <= ask && w.at >= *at));
+        let pos = ws.partition_point(|w| w.at < *at);
+        ws.insert(pos, Withdrawn { ask, at: at.clone(), by: by.to_string() });
+        while ws.len() > WITHDRAWN_PER_JOINER {
+            let oldest = ws.iter().enumerate().min_by_key(|(_, w)| w.ask).map_or(0, |(i, _)| i);
+            ws.remove(oldest);
+        }
+        self.trim_withdrawn();
+    }
+
+    /// Past [`WITHDRAWN_MAX`], the recorder holding the most gives up the withdrawal of
+    /// its that spends the oldest ask: only members with kick rights record one, and one
+    /// of them flooding pushes out its own. A pure function of the folded set, so every
+    /// replica folding the same ops keeps the same ones.
+    fn trim_withdrawn(&mut self) {
+        let mut total: usize = self.withdrawn.values().map(Vec::len).sum();
+        while total > WITHDRAWN_MAX {
+            let mut shares: HashMap<&str, usize> = HashMap::new();
+            for w in self.withdrawn.values().flatten() {
+                *shares.entry(w.by.as_str()).or_default() += 1;
+            }
+            let Some(heaviest) = shares.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0))).map(|(by, _)| by.to_string()) else {
+                return;
+            };
+            let Some((joiner, i)) = self
+                .withdrawn
+                .iter()
+                .flat_map(|(j, ws)| ws.iter().enumerate().map(move |(i, w)| (j, i, w)))
+                .filter(|(_, _, w)| w.by == heaviest)
+                .min_by(|a, b| (a.2.ask, &a.2.at, a.0).cmp(&(b.2.ask, &b.2.at, b.0)))
+                .map(|(j, i, _)| (j.clone(), i))
+            else {
+                return;
+            };
+            if let Some(ws) = self.withdrawn.get_mut(&joiner) {
+                ws.remove(i);
+                if ws.is_empty() {
+                    self.withdrawn.remove(&joiner);
+                }
+            }
+            total -= 1;
+        }
     }
 }
 
@@ -261,6 +342,10 @@ impl Judge<'_> {
             P::JoinLock { link, door, grants } => s.join_lock.decides(link, door.as_ref(), grants, at),
             P::SettleSign { .. } => false,
             P::FloorMark { .. } => false,
+            // The base already spends every ask it would, from no later a point.
+            P::JoinWithdrawn { joiner, withdrawal } => s.stamps.withdrawn.get(joiner).is_some_and(|ws| {
+                ws.iter().any(|w| w.ask >= withdrawal.at && w.at <= *at)
+            }),
             P::DeviceRetired { .. } => {
                 let id = hex::encode(op.content_hash());
                 s.cp_retired.contains(&id) || self.parent_retired.contains(&id)
