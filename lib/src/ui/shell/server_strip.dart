@@ -9,7 +9,6 @@ import 'package:hollow/src/core/providers/archive_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
 import 'package:hollow/src/core/providers/guest_provider.dart';
 import 'package:hollow/src/core/providers/help_panel_provider.dart';
-import 'package:hollow/src/core/providers/share_tab_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/core/providers/shop_tab_provider.dart';
 import 'package:hollow/src/core/providers/sidebar_items_provider.dart';
@@ -73,7 +72,6 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
 
     final dmUnreadTotal = ref.watch(dmUnreadBadgeProvider);
     final archiveOpen = ref.watch(archiveTabOpenProvider);
-    final shareOpen = ref.watch(shareTabOpenProvider);
     final guestOpen = ref.watch(guestTabOpenProvider);
     final conferencesOpen = ref.watch(conferenceTabOpenProvider);
     final helpOpen = ref.watch(helpPanelOpenProvider);
@@ -121,7 +119,6 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
     );
     final placeOpen = {
       SidebarItem.publicChannels: guestOpen,
-      SidebarItem.share: shareOpen,
       SidebarItem.archive: archiveOpen,
       SidebarItem.conferences: conferencesOpen,
       SidebarItem.shop: shopOpen,
@@ -332,7 +329,7 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
         ref.invalidate(archiveDmListProvider);
         ref.invalidate(archiveChannelListProvider);
         selectArchiveConversation(ref.read);
-      case SidebarItem.publicChannels || SidebarItem.share:
+      case SidebarItem.publicChannels:
         break;
     }
     setShellTab(ref.read, item.tab);

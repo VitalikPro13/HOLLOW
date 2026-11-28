@@ -28,9 +28,6 @@ pub enum StreamKind {
     File,
     /// Vault shard transfer.
     Shard { shard_index: u16 },
-    /// Hollow Share encrypted chunk. `id` is the share's root_hash (hex);
-    /// `chunk_index` identifies which chunk this is.
-    ShareChunk { chunk_index: u32 },
     /// Multi-device link snapshot (full encrypted DB+identity bundle). `id` is the
     /// link session id (hex). Same wire shape as `File` — reassembled to a temp file,
     /// then decrypted+imported by `file_handler::handle_completed_stream`.
@@ -87,7 +84,9 @@ const WS_CHUNK_SIZE: usize = 256 * 1024;
 
 const TYPE_FILE: u8 = 0;
 const TYPE_SHARD: u8 = 1;
-const TYPE_SHARE_CHUNK: u8 = 2;
+/// A Hollow Share chunk's type before Share was removed: a frame of it never opens a stream.
+#[cfg(test)]
+const TYPE_RETIRED_SHARE_CHUNK: u8 = 2;
 const TYPE_LINK: u8 = 3;
 const TYPE_CONTINUATION: u8 = 0xFF;
 
@@ -304,6 +303,20 @@ pub(crate) fn orphan_relay_streams_to(us: &str, device: &str) -> usize {
         orphaned += 1;
     }
     orphaned
+}
+
+/// TEST-ONLY: every relay place `us` keeps for `target`'s identity, taken until dropped,
+/// so `target`'s next ask meets a busy sender.
+#[cfg(test)]
+pub(crate) struct HeldRelayPlaces(#[allow(dead_code)] Vec<RelayStart>);
+
+#[cfg(test)]
+pub(crate) fn hold_relay_places(us: &str, target: &str) -> HeldRelayPlaces {
+    HeldRelayPlaces(
+        (0..MAX_RELAY_STREAMS_PER_ASKER)
+            .filter_map(|n| start_relay_stream(us, target, &format!("{:064x}", n + 1), RelayRank::Member, 1).ok())
+            .collect(),
+    )
 }
 
 /// Streams of `us` that send nothing, by the newest sequence each pause holds.
@@ -569,20 +582,17 @@ async fn send_relay_chunks(
     // First chunk: [type:1][id:64][size:8][extra...][data]
     //   File:       extra = (none)
     //   Shard:      extra = shard_index:u16 LE (2 bytes)
-    //   ShareChunk: extra = chunk_index:u32 LE (4 bytes)
     // Continuation: [0xFF][id:64][data]
     let id_padded = pad_id(id);
     let mut header = vec![match kind {
         StreamKind::File => TYPE_FILE,
         StreamKind::Shard { .. } => TYPE_SHARD,
-        StreamKind::ShareChunk { .. } => TYPE_SHARE_CHUNK,
         StreamKind::LinkSnapshot => TYPE_LINK,
     }];
     header.extend_from_slice(&id_padded);
     header.extend_from_slice(&total_size.to_le_bytes());
     match kind {
         StreamKind::Shard { shard_index } => header.extend_from_slice(&shard_index.to_le_bytes()),
-        StreamKind::ShareChunk { chunk_index } => header.extend_from_slice(&chunk_index.to_le_bytes()),
         StreamKind::File | StreamKind::LinkSnapshot => {}
     }
 
@@ -760,7 +770,7 @@ pub fn ws_stream_receive(
             return None;
         }
         append_frame(pending, &id, &data[65..])
-    } else if type_byte == TYPE_FILE || type_byte == TYPE_SHARD || type_byte == TYPE_SHARE_CHUNK || type_byte == TYPE_LINK {
+    } else if type_byte == TYPE_FILE || type_byte == TYPE_SHARD || type_byte == TYPE_LINK {
         // First chunk: [type][id:64][size:8][extra...][data]
         let min_len = 1 + 64 + 8;
         if data.len() < min_len {
@@ -779,13 +789,6 @@ pub fn ws_stream_receive(
                 }
                 let si = u16::from_le_bytes(data[73..75].try_into().unwrap_or([0; 2]));
                 (StreamKind::Shard { shard_index: si }, 75)
-            }
-            TYPE_SHARE_CHUNK => {
-                if data.len() < min_len + 4 {
-                    return None;
-                }
-                let ci = u32::from_le_bytes(data[73..77].try_into().unwrap_or([0; 4]));
-                (StreamKind::ShareChunk { chunk_index: ci }, 77)
             }
             TYPE_LINK => (StreamKind::LinkSnapshot, 73),
             _ => (StreamKind::File, 73),
@@ -906,14 +909,14 @@ fn pad_id(id: &str) -> [u8; 64] {
 /// Parse an ID from a 64-byte padded buffer (trailing zeroes stripped).
 ///
 /// The id becomes part of a temp file name (`.ws_recv_{id}.{n}.tmp`), so this is the
-/// gate: only the characters our own ids use pass (hex, `:` for the share-chunk
-/// suffix, `_` for link snapshots, `-`). A `..` or a separator would
+/// gate: only the characters our own ids use pass (hex, `_` for link snapshots, `-`).
+/// A `:` names an NTFS alternate data stream, and a `..` or a separator would
 /// walk out of the files directory on Windows, where `..` is collapsed lexically
 /// before the filesystem is consulted. Mirrors `parseWireTransferId` in Dart.
 pub(crate) fn parse_id(buf: &[u8]) -> Option<String> {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let id = std::str::from_utf8(&buf[..end]).ok()?;
-    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-');
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
     if id.is_empty() || !id.bytes().all(allowed) {
         return None;
     }
@@ -945,7 +948,7 @@ mod tests {
     #[test]
     fn test_parse_id_accepts_every_sender_shape() {
         let hex32 = "0123456789abcdef0123456789abcdef";
-        for id in [hex32, "0123456789abcdef0123456789abcdef:7", "link_ABC123", "a-b_c"] {
+        for id in [hex32, "link_ABC123", "a-b_c"] {
             assert_eq!(parse_id(&pad_id(id)).as_deref(), Some(id), "{id}");
         }
     }
@@ -953,7 +956,7 @@ mod tests {
     #[test]
     fn test_parse_id_rejects_path_characters() {
         // The id names `.ws_recv_{id}.{n}.tmp`; none of these may ever reach a path.
-        for id in ["/../../escaped", "../x", r"..\x", r"C:\x", "a/b", "a b", "a.b", ""] {
+        for id in ["/../../escaped", "../x", r"..\x", r"C:\x", "a/b", "a b", "a.b", "", "x:stream", "0123456789abcdef0123456789abcdef:7"] {
             assert_eq!(parse_id(&pad_id(id)), None, "{id}");
         }
         let mut not_utf8 = [0u8; 64];
@@ -1029,14 +1032,14 @@ mod tests {
     }
 
     /// A-F7: a stream may not declare more than we expect of it. With no header and no
-    /// ask of ours a file stream stays within the send limit, and a share chunk never
+    /// ask of ours a file stream stays within the send limit, and an old client's share chunk never
     /// rides this lane; a refused stream leaves no temp behind.
     #[test]
     fn a_stream_cannot_declare_past_its_ceiling() {
         use super::super::file_transfer::DEFAULT_MAX_FILE_SIZE;
         let ceiling = |kind: &StreamKind, id: &str| StreamExpect {
             ceiling: super::super::file_handler::stream_ceiling(
-                kind, id, "mallory", "us", &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(),
+                kind, id, "mallory", "us", &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(),
             ),
             file_id: None,
         };
@@ -1054,14 +1057,16 @@ mod tests {
         abandon(&mut pending, huge);
         assert!(!opened && !left, "A-F7: a stream declaring past the send limit was opened");
 
-        let mut share = vec![TYPE_SHARE_CHUNK];
-        share.extend_from_slice(&pad_id("f7_share"));
+        // Under a stream id, so only the retired type itself keeps it shut.
+        let share_id = &sid("f7_share");
+        let mut share = vec![TYPE_RETIRED_SHARE_CHUNK];
+        share.extend_from_slice(&pad_id(share_id));
         share.extend_from_slice(&64u64.to_le_bytes());
         share.extend_from_slice(&7u32.to_le_bytes());
         share.extend_from_slice(&[2u8; 8]);
         ws_stream_receive(&mut pending, "mallory", &share, ceiling);
-        let opened = pending.contains_key("f7_share");
-        abandon(&mut pending, "f7_share");
+        let opened = pending.contains_key(share_id);
+        abandon(&mut pending, share_id);
         assert!(!opened, "A-F7: a share chunk opened a stream on this lane");
 
         let within = &sid("f7_within_limit");

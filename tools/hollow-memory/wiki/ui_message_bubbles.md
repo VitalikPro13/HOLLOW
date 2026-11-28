@@ -153,12 +153,10 @@ Circular 36x36 container with the accent color. Play icon is nudged 1.5px right 
 
 `_buildThumbnail(hollow)`:
 - Background: thumbnail image via `Image.file` if `_resolveThumbnailImagePath()` returns a path; black container otherwise.
-- **No seeders overlay:** When share-backed, not complete, seeders == 0, and no chunks received: dark overlay with `cloudOff` icon and "No seeders" text.
-- **Play button:** 64x64 circle, black at 55% alpha, white border (2px, 85% alpha), white play icon (28px). Always visible unless no-seeders overlay is active.
+- **Play button:** 64x64 circle, black at 55% alpha, white border (2px, 85% alpha), white play icon (28px).
 - **Download progress bar:** When downloading: 3px `LinearProgressIndicator` at bottom, and a `_Badge` showing percentage at bottom-left.
 - **Duration badge:** When not downloading and vault video has duration > 0: badge at bottom-left showing formatted duration.
 - **Size badge:** Always at bottom-right showing formatted file size.
-- **Keep & Seed button:** When the file is in `vault_cache/` and a share root hash exists: `_KeepAndSeedButton` at top-right.
 
 ### Preparing Mode
 
@@ -250,17 +248,6 @@ Time format: `m:ss` via `formatMediaDuration` (`media_viewer_controls.dart`).
 
 `_FullscreenVideoView` is gone (2026-09-14, see "Fullscreen" above). What used to be a `showHollowDialog()` video dialog is now the shared media viewer route; full detail (ownership rules, the transport, `VerticalVolumePopover`) lives in wiki `ui_media_viewer.md`.
 
-### _KeepAndSeedButton
-
-**Class:** `_KeepAndSeedButton extends ConsumerStatefulWidget` (private)
-
-For share-backed videos cached in `vault_cache/`. Three-state toggle:
-1. **Not kept:** Shows `hardDrive` icon + "Keep & Seed" label. Tapping calls `share_api.shareKeepAndSeed(rootHash:)`.
-2. **Kept but paused:** Shows `pause` icon + "Paused". Tapping calls `share_api.shareSetSeeding(rootHash:, seeding: true)`.
-3. **Seeding:** Shows `check` icon + "Seeding", accent background. Tapping calls `share_api.shareSetSeeding(rootHash:, seeding: false)`.
-
-Loading state shows a small spinner. Watches `shareTabProvider` for reactive updates.
-
 ### _Badge
 
 Small rounded container with black at 65% alpha background, white text at 11px w500. Used for duration and file size overlays on the thumbnail.
@@ -291,13 +278,12 @@ Small rounded container with black at 65% alpha background, white text at 11px w
 ### Delegation Logic
 
 1. If `attachment.isExpired` -- renders expired card.
-2. If share-backed with no seeders and no chunks received -- renders unavailable card.
-3. If `_isVideoAttachment()` -- delegates to `VideoMessageBubble`.
-4. If `_isAudioAttachment()` -- delegates to `AudioMessageBubble`.
+2. If `_isVideoAttachment()` -- delegates to `VideoMessageBubble`.
+3. If `_isAudioAttachment()` -- delegates to `AudioMessageBubble`.
 
-A manual download (placeholder tap, album chip) goes through the top-level `startManualAttachmentDownload(context, ref, attachment)` in the same file: share-backed files rejoin their swarm via the persisted share ref, a public-channel guest uses `RequestPublicFile`, everything else a FileRequest.
-5. If `attachment.isImage` -- renders inline image preview.
-6. Otherwise -- renders generic file card.
+A manual download (placeholder tap, album chip) goes through the top-level `startManualAttachmentDownload(context, ref, attachment)` in the same file: a public-channel guest uses `RequestPublicFile`, everything else a FileRequest.
+4. If `attachment.isImage` -- renders inline image preview.
+5. Otherwise -- renders generic file card.
 
 ### Video Detection
 
@@ -331,15 +317,9 @@ Watches `fileTransferProvider.select((s) => s[attachment.fileId])` for live down
 ### Manual Download (issue #41)
 
 `_startManualDownload(context, ref)` — the pressable-placeholder twin of the hover-bar Download button. Self-contained: resolves the conversation from the file's own metadata row (`getFileMetadata`), calls `clearDeclined` first, then routes:
-- share-backed (persisted `shareRootHash`/`shareKeyHex` on the attachment / metadata row) → `EventStreamNotifier.startManualShareDownload`;
 - channel where we're NOT a member (guest public channel) → `crdt_api.requestPublicFile(peerHint: senderId)`;
 - otherwise → `requestFileFromPeer` (DM: contextId master; channel: senderId — Rust reroutes to another holder when offline).
 Toasts: info on request, error on failure.
-
-### Unavailable Card (No Seeders)
-
-`_buildUnavailableCard(hollow, onDownload)`:
-- Same layout as expired card but with `cloudOff` icon and "No seeders . tap to retry . {formattedSize}" text; whole card is a `HollowPressable` that retries via `_startManualDownload`.
 
 ### Image Preview
 
@@ -547,13 +527,6 @@ Verified visually by `test/screenshots/link_preview_card_screenshot_test.dart` �
 
 Delegates to four sub-cards based on `link.type`:
 
-#### _ShareLinkCard
-
-- Icon: `share2` (20px, accent)
-- If share already exists in `shareTabProvider`: shows filename, size, chunk count, "In shares" badge (success green).
-- If not: shows "Hollow Share" title, "Click to download" subtitle, "Open" outline button.
-- Tap opens `PasteLinkDialog` with the share URL pre-filled.
-
 #### _ServerInviteCard
 
 - Icon: `server` (20px, accent)
@@ -578,30 +551,25 @@ Delegates to four sub-cards based on `link.type`:
 ### StagedHollowLinkCard
 
 **File:** `lib/src/ui/chat/staged_hollow_link_card.dart`
-**Class:** `StagedHollowLinkCard extends ConsumerStatefulWidget`
+**Class:** `StagedHollowLinkCard extends ConsumerWidget`
 **Purpose:** Compose-box preview for `hollow://` links detected while typing.
 
-**Share link validation:** On init (and when URL changes), calls `share_api.shareDecodeLink(link:)` to validate. Sets `_shareValid = false` on failure.
-
 **Display per link type:**
-- **Share (valid, existing):** filename + size/chunks + "In your shares" (success)
-- **Share (valid, new):** "Hollow Share" + "Valid share link"
-- **Share (invalid):** "Invalid Share Link" (error) + "This link could not be decoded"
 - **Server invite (joined):** server name + member count + "Already joined" (success)
 - **Server invite (not joined):** "Server Invite" + "You haven't joined this server"
 - **Room invite:** "Room Invite" + "Room: {id}"
 - **Recovery:** "Recovery Pool Invite" + "Server: {id}"
 
-Layout: 48x48 icon box (accent or error colored) + title/subtitle + dismiss X button.
+Layout: 48x48 icon box + title/subtitle + dismiss X button.
 
 ### HollowLink Model & Extraction
 
 **File:** `lib/src/ui/chat/hollow_link_utils.dart`
 
-`HollowLink` data class: `type` (share/serverInvite/roomInvite/recovery), `fullUrl` (always the CANONICAL `hollow://` form — web-form https links are normalized), `id`.
+`HollowLink` data class: `type` (serverInvite/roomInvite/recovery/conference/redeem), `fullUrl` (always the CANONICAL `hollow://` form — web-form https links are normalized), `id`.
 
 `classifyHollowLink(url)` — single-URL classifier (also used by `DeepLinkService` for OS-delivered links):
-- `hollow://share/{payload}` -- share link (payload is the root hash + encoded data).
+- `hollow://share/...` (Hollow Share, removed Nov 2026) classifies as NOTHING: an old share link from an older client is plain text in a message (`isRetiredHollowLink`, checked in `message_text_parser.dart` `_matchUrl`, so it is not even a tappable link), gets no card or composer preview, and opening one as a deep link does nothing at all (`DeepLinkService._handle` returns before raising the window or toasting "Unrecognized Hollow link"). Tests: `test/hollow_link_utils_test.dart`, `untrusted_link_test` "an old Hollow Share link is plain text", `deep_link_lock_test` "an old Hollow Share link opens nothing".
 - `hollow://join?server={id}` -- server invite.
 - `hollow://join?room={code}` -- room invite.
 - `hollow://recovery?server={id}&token={t}` -- recovery pool invite (both params required).
@@ -761,5 +729,4 @@ Both bubbles take two more flags from the pane, decided the same way `showHeader
 - **currentlyPlayingAudioProvider / currentlyPlayingVideoProvider** — global playback coordination. Starting one type stops the other. Only one audio and one video can play at a time.
 - **profileProvider + serverNicknamesProvider** — name resolution for sender display names, @mention matching.
 - **serverMembersProvider** — member list for @mention name set construction in channel messages.
-- **shareTabProvider** — share state for "Keep & Seed" buttons and `HollowLinkCard` share status.
 - **MessageActionBarScope** — inherited controller ensuring only one message's action bar is visible at a time. No dismissal on scroll: the bar follows its row through a LayerLink.

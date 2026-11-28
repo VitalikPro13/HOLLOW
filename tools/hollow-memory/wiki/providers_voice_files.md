@@ -529,8 +529,6 @@ State is a `Map<String, FileTransferState>` keyed by file ID (which is the messa
 | `width` | `int?` | `null` | Image/video pixel width. |
 | `height` | `int?` | `null` | Image/video pixel height. |
 | `videoThumb` | `VideoThumbRef?` | `null` | Video thumbnail reference. When non-null, this file is a thumbnail for a vault-stored video. UI renders play button overlay. |
-| `shareRootHash` | `String?` | `null` | Share root hash for share-backed files (>34 MB channel files). |
-| `seeders` | `int?` | `null` | Active seeder count (updated from ShareProgress events). |
 | `declined` | `bool` | `false` | Auto-download gate pin (issue #41). Set by `markDeclined()` on the `FileFailed("auto_download_off")` sentinel; while true, `onFileProgress` IGNORES progress from ANY source (Rust WS poll AND the Dart WebRTC data-channel receive) so the bubble keeps its Download button while the unwanted push is discarded. Cleared by `clearDeclined()` (called from every manual-download entry point) and on completion. |
 | `availability` | `FileAvailabilityState?` | `null` | Why the bytes are not here yet, from Rust's `FileAvailability` event (`requesting` / `waiting` / `gone` / `expired` + the MASTER peer the state is about). Set by `onFileAvailability()` (creates a minimal entry when none exists, clears a stale `declined` pin on `requesting`), cleared by `clearAvailability()`, `onFileProgress`, `onFileCompleted` and a header for the same file. `stopWaitingForFile()` = `cancelFileRequest` FFI then the clear. Read through `fileCardStatus()` / `fileBarAction()` (`lib/src/ui/chat/file_card_status.dart`). Memory `project_file_card_honest_states`. |
 
@@ -538,21 +536,16 @@ State is a `Map<String, FileTransferState>` keyed by file ID (which is the messa
 
 ### Internal State
 
-- `_pendingShareSends` (`Map<String, _PendingShareSend>`) -- context for pending share-backed file sends. Keyed by file path. Stored until `ShareCreated` fires, then the `FileHeader` is sent with `share_ref`.
 - `_videoExtensions` -- static const set: `{mp4, webm, mov, mkv, avi, m4v}`.
-
-### Helper Class: _PendingShareSend
-
-Stores context for a large file (>34 MB) that is being turned into a hidden Share:
-- `serverId`, `channelId`, `messageText`, `fileName`, `messageId`, `filePath`, `isVideo`, `videoThumb`.
 
 ### Methods: Sending
 
 **`sendFile({peerId, serverId, channelId, filePath, messageId, messageText, memberCount, isVoice, album})`**
 
-`album` (the id every item of one album shares, null for a lone file) is threaded through every branch below: the default `network_api.sendFile(album:)`, `_sendVaultVideo`, and the pending Share context (`_pendingShareSends` entry) that `onShareCreatedForFile` sends later.
+`album` (the id every item of one album shares, null for a lone file) is threaded through every branch below: the default `network_api.sendFile(album:)` and `_sendVaultVideo`.
 Complex routing logic for different file types and server sizes:
 
+0. **Size refusal (Nov 2026, Hollow Share removed):** before anything else, a file over `kMaxFileSendBytes` (34 MB, `lib/src/core/file_send_limit.dart`, the same value as Rust's `DEFAULT_MAX_FILE_SIZE` via `kRtcSendLimit`) THROWS `FriendlyException(fileTooLargeNotice(name))`: no state row, no FFI call. It is the backstop for a caller that skipped the composer's `admitStagedAttachments` (which leaves such a file out with an info toast) and `sendStagedAttachments` (which counts it as failed before its optimistic row lands, so the failure toast names it). Voice notes refuse at `_stageVoiceMessage` (desktop DM, channel, phone) with `kVoiceMessageTooLargeNotice` and delete the temp file. `test/file_send_limit_test.dart`, `test/widget/staged_large_file_test.dart`. Files over 34 MB wait for Storage Nodes (0.16).
 1. Creates optimistic `FileTransferState` entry with `isSending: true`.
 2. Detects video files by extension.
 3. Determines vault mode: `serverId != null && channelId != null && memberCount >= 6`.
@@ -560,9 +553,7 @@ Complex routing logic for different file types and server sizes:
 
 **Send path routing:**
 
-- **Large channel file (>34 MB, has serverId/channelId):** Creates a hidden Share via `share_api.shareCreateFromFile()`. Stores context in `_pendingShareSends`. Returns immediately; the `FileHeader` is sent later when `ShareCreated` fires.
 - **Video + vault mode (6+ members):** Delegates to `_sendVaultVideo()`.
-- **Large DM file (>34 MB, no serverId):** Rejected (no Share system for DMs yet). Removes the optimistic state entry.
 - **Default path:** Calls `network_api.sendFile()` for P2P streaming. If vault mode, also triggers `crdt_api.vaultUploadFile()` for erasure-coded shard distribution (P2P delivers to online peers; vault ensures offline peers can reconstruct).
 
 **`_sendVaultVideo({serverId, channelId, filePath, fileName, ext, messageId, messageText, preExtractedThumb})`**
@@ -576,12 +567,9 @@ Vault video pipeline (Phase 6.75):
 6. Updates local `FileTransferState` with `contentId` and `videoThumb` so sender's UI renders the play button immediately.
 7. Cleans up temp dir.
 
-**`onShareCreatedForFile(link, fileName, rootHash)`**
-Called when `ShareCreated` event fires. Matches against `_pendingShareSends` by filename suffix. Decodes the share link to extract `rootHash` and `keyHex`, then calls `network_api.sendFile()` with `shareRootHash` and `shareKeyHex` so receivers can download via Share.
-
 ### Methods: Receiving Events
 
-**`onFileHeaderReceived({fileId, fileName, sizeBytes, isImage, width, height, isVaultMode, videoThumb, shareRootHash})`**
+**`onFileHeaderReceived({fileId, fileName, sizeBytes, isImage, width, height, isVaultMode, videoThumb})`**
 Creates a new `FileTransferState` entry. Skips if entry already exists (prevents overwriting completed or in-progress entries from sync). Does NOT set `isDownloading: true` on header alone -- waits for actual progress.
 
 **`onFileProgress(fileId, chunksReceived, totalChunks)`**
@@ -592,8 +580,6 @@ Three cases:
 
 **`onFileCompleted(fileId, diskPath)`**
 Sets `isComplete: true`, `isDownloading: false`, `diskPath`. If no prior entry existed, creates one.
-
-**`onSeedersUpdate(fileId, seeders)`** -- updates seeder count from ShareProgress events.
 
 **`onFileFailed(fileId, error)`** -- sets error string on the transfer state.
 
@@ -628,15 +614,14 @@ The `service` getter lazily creates `WebRtcService` with `localPeerId` and `iceC
 - `onSendComplete(transferId)` -- logs completion.
 - `onReceiveComplete(transferId, tempPath, senderPeerId, kind, shardIndex)` -- logs completion. Rust handles the rest via `webrtcTransferComplete` FFI (called by `WebRtcService`).
 - `onReconnectNeeded(peerId)` -- re-establishes connection after 2s delay (e.g., after buffer overflow crash).
-- `onShareConnectionFailed(peerId)` -- shows error toast for STUN-only connections that failed (strict NAT scenario).
 
 ### Methods
 
 **`handleSignal(peerId, signalType, payload, connId)`** -- incoming signaling from Rust events. Updates peer status to `connecting` if not already tracked, then delegates to `service.handleSignal()`.
 
-**`handleSendFile(peerId, transferId, filePath, totalSize, kind, shardIndex, {chunkIndex})`** -- handles `WebRtcSendFile` event from Rust. Delegates to `service.sendFile()`.
+**`handleSendFile(peerId, transferId, filePath, totalSize, kind, shardIndex)`** -- handles `WebRtcSendFile` event from Rust. Delegates to `service.sendFile()`.
 
-**`ensureConnection(peerId, {iceConfigOverride})`** -- proactively establishes a data channel connection. No-op if `service.hasPeerChannel(peerId)` is already true. Sets peer status to `connecting`, calls `service.connectToPeer()`. Optional `iceConfigOverride` for STUN-only connections (Share system).
+**`ensureConnection(peerId, {iceConfigOverride})`** -- proactively establishes a data channel connection. No-op if `service.hasPeerChannel(peerId)` is already true. Sets peer status to `connecting`, calls `service.connectToPeer()`.
 
 **`onPeerConnected(peerId)`** -- marks peer as `connected` in state (called when data channel opens).
 
@@ -645,85 +630,6 @@ The `service` getter lazily creates `WebRtcService` with `localPeerId` and `iceC
 **`relayBroadcast({broadcastId, ttl, originPeerId, filePath, totalSize, kind, shardIndex, excludePeerId})`** -- relays a broadcast file to all connected peers except `excludePeerId`. Used for gossip overlay file distribution. Iterates `state.peers`, sends to each `connected` peer.
 
 **`disposeAll()`** -- disposes service, resets state.
-
----
-
-## ShareTabProvider
-
-**File:** `lib/src/core/providers/share_tab_provider.dart`
-**Provider:** `shareTabProvider` -- `NotifierProvider<ShareTabNotifier, List<ShareItemState>>`
-
-Manages the Share tab UI state. Shares are Hollow's BitTorrent-like P2P file distribution system for large files. The provider tracks all active shares (downloading and seeding).
-
-### Companion Providers
-
-- `shareTabOpenProvider` -- `StateProvider<bool>`, default `false`. Whether the Share tab panel is open.
-- `shareDownloadPathProvider` -- `AsyncNotifierProvider<ShareDownloadPathNotifier, String>`. Persists the user's preferred download directory via `storage_api.saveSetting(key: 'share_download_path')`.
-
-### State Shape: ShareItemState
-
-| Field | Type | Default | Purpose |
-|---|---|---|---|
-| `rootHash` | `String` | required | Unique identifier (Merkle root hash). |
-| `fileName` | `String` | required | Display name. |
-| `totalSize` | `int` | required | Total file size in bytes. |
-| `chunksHave` | `int` | `0` | Chunks downloaded. |
-| `chunksTotal` | `int` | `0` | Total chunks in manifest. |
-| `seeders` | `int` | `0` | Connected seeders. |
-| `leechers` | `int` | `0` | Connected leechers. |
-| `bytesPerSec` | `int` | `0` | Current download speed. |
-| `seeding` | `bool` | `false` | Whether this node is seeding. |
-| `bytesUploaded` | `int` | `0` | Total bytes uploaded to peers. |
-| `state` | `String` | `'downloading'` | Lifecycle state: `'downloading'`, `'completed'`, `'failed'`. |
-| `shareLink` | `String` | `''` | The `hollow://share/...` link. |
-| `diskPath` | `String?` | `null` | Path to completed file on disk. |
-| `error` | `String?` | `null` | Error message if failed. |
-| `createdAt` | `int` | `0` | Epoch ms timestamp. |
-| `serverId` | `String?` | `null` | Associated server (for context). |
-| `contextType` | `String?` | `null` | Context type label. |
-
-### Internal State
-
-- `pendingManifests` (`Map<String, (String, int, int)>`) -- manifests that have been received but not yet accepted by the user. Keyed by `rootHash`, value is `(fileName, totalSize, chunkCount)`.
-
-### Methods: Data Loading
-
-**`loadAll()`** -- calls `share_api.shareList()`. The response arrives as a `ShareList` event which triggers `handleShareList()`.
-
-**`handleShareList(entries)`** -- replaces state with mapped `ShareEntry` list from Rust. Preserves live progress fields (`chunksHave`, `seeding`, `seeders`, `leechers`, `bytesPerSec`, `bytesUploaded`) from existing state entries to prevent momentary regression when the list is refreshed.
-
-### Methods: Event Handlers
-
-**`handleShareProgress(rootHash, chunksHave, chunksTotal, seeders, leechers, bytesPerSec)`** -- updates progress fields for a specific share.
-
-**`handleShareCompleted(rootHash, diskPath)`** -- transitions share to `state: 'completed'`, sets `diskPath`, enables `seeding: true`.
-
-**`handleShareFailed(rootHash, error)`**
-- If error is `'Cancelled'` or `'No seeders found'`: removes the share from the list entirely (unless it was previously completed).
-- Otherwise: sets `state: 'failed'` and stores the error.
-
-**`handleShareCreated(rootHash, link, fileName, totalSize)`** -- either updates an existing entry to `'completed'` + seeding, or prepends a new entry to the list. Used when the local user creates a share from a file.
-
-**`handleShareManifestReady(rootHash, fileName, totalSize, chunkCount)`** -- stores in `pendingManifests` map, notifies listeners. This represents a manifest that arrived from a peer but hasn't been accepted yet (two-step download: manifest ready -> user accepts -> download starts).
-
-**`clearPendingManifest(rootHash)`** -- removes from `pendingManifests`.
-
-**`startDownload(rootHash, shareLink)`** -- consumes a pending manifest, creates a new `ShareItemState` with `state: 'downloading'`, prepends to list.
-
-**`handleShareSeedingChanged(rootHash, seeding, seeders, leechers, bytesUploaded)`** -- updates seeding status and peer counts.
-
-**`setShareLink(rootHash, link)`** -- updates the share link for an existing entry.
-
-**`removeShare(rootHash)`** -- removes a share from the list entirely.
-
-### Helper Functions (top-level)
-
-- `downloadingShares(shares)` -- filters to `state == 'downloading'` or `state == 'failed'`.
-- `seedingShares(shares)` -- filters to `state == 'completed'`.
-
-### ShareDownloadPathNotifier
-
-Persists download path via SQLCipher settings (`storage_api.loadSetting` / `storage_api.saveSetting`). Key: `'share_download_path'`. Returns empty string if unset.
 
 ---
 
@@ -767,18 +673,12 @@ gates live at provider chokepoints, so new UI entry points inherit them:
   `handleCallSignal`.
 - `VoiceChannelNotifier.startScreenShare()` checks `callProvider.isScreenSharing` and blocks if already sharing in a DM call.
 
-### FileTransferProvider <-> ShareTabProvider
-- `FileTransferNotifier.sendFile()` creates hidden shares for >34 MB files via `share_api.shareCreateFromFile()`.
-- `FileTransferNotifier.onShareCreatedForFile()` is called from `event_provider` when a `ShareCreated` event fires, linking the share back to the pending file send.
-- `FileTransferNotifier.onSeedersUpdate()` receives seeder counts from `ShareProgress` events bridged via `event_provider`.
-- `FileTransferState.shareRootHash` links a file transfer entry to its backing share.
-
 ### WebRtcProvider <-> FileTransferProvider
 - `WebRtcNotifier._wireCallbacks()` bridges `onProgress` events directly to `fileTransferProvider.notifier.onFileProgress()`.
 - Progress uses raw byte counts as chunk values (the ratio `chunksReceived/totalChunks` drives the progress bar).
 
 ### All Providers <-> event_provider
-All five providers are driven by events from `event_provider.dart`, which watches the Rust `StreamSink` and dispatches `NetworkEvent` variants to the appropriate provider methods.
+All of these providers are driven by events from `event_provider.dart`, which watches the Rust `StreamSink` and dispatches `NetworkEvent` variants to the appropriate provider methods.
 
 ## Live Device Switching (2026-07-10)
 

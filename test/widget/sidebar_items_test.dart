@@ -1,5 +1,5 @@
 /// Issue #141: the optional places beside the servers (Public channels,
-/// Share, Archive, Conferences, the Shop) can each be hidden from the Classic
+/// Archive, Conferences, the Shop) can each be hidden from the Classic
 /// rail and the dock, Home never; every hidden place still opens from the Home
 /// menu; the Shop sits at the bottom of the rail beside the guides.
 library;
@@ -200,13 +200,12 @@ Future<void> _tapText(WidgetTester tester, String text) async {
 
 const _placeLabels = {
   SidebarItem.publicChannels: 'Public channels',
-  SidebarItem.share: 'Share',
   SidebarItem.archive: 'Archive',
   SidebarItem.conferences: 'Conferences',
   SidebarItem.shop: 'Hollow Shop',
 };
 
-/// Every subset of the five places, for the exhaustive checks.
+/// Every subset of the places, for the exhaustive checks.
 Iterable<Set<SidebarItem>> _allSubsets() sync* {
   const all = SidebarItem.values;
   for (var mask = 0; mask < (1 << all.length); mask++) {
@@ -236,10 +235,25 @@ void main() {
           {SidebarItem.archive, SidebarItem.shop});
     });
 
+    test('a saved list naming the removed Share place loads without it',
+        () async {
+      // Hollow Share is gone (Nov 2026): its old key is dropped, never kept as
+      // a newer build's name and written back.
+      expect(HiddenSidebarItemsNotifier.decode('share\narchive'),
+          {SidebarItem.archive});
+      expect(HiddenSidebarItemsNotifier.unknownNames('share\nfuture_place'),
+          ['future_place']);
+      final c = _memContainer(_Mem(stored: 'share\narchive'));
+      final n = _mem(c);
+      await n.load();
+      expect(c.read(hiddenSidebarItemsProvider), {SidebarItem.archive});
+      await n.setShown(SidebarItem.shop, false);
+      expect(n.writes.single.split('\n'), isNot(contains('share')));
+    });
+
     test('the saved names never change', () {
       expect([for (final i in SidebarItem.values) i.key], [
         'public_channels',
-        'share',
         'archive',
         'conferences',
         'shop',
@@ -254,18 +268,18 @@ void main() {
       expect(c.read(hiddenSidebarItemsProvider), {SidebarItem.archive},
           reason: 'shown before the save lands');
       await saved;
-      await n.setShown(SidebarItem.share, false);
+      await n.setShown(SidebarItem.conferences, false);
       await n.setShown(SidebarItem.archive, true);
-      expect(c.read(hiddenSidebarItemsProvider), {SidebarItem.share});
-      expect(n.writes, ['archive', 'share\narchive', 'share']);
+      expect(c.read(hiddenSidebarItemsProvider), {SidebarItem.conferences});
+      expect(n.writes, ['archive', 'archive\nconferences', 'conferences']);
     });
 
     test('never saves before reading what is stored', () async {
       final c = _memContainer(_Mem(stored: 'archive'));
       final n = _mem(c);
-      await n.setShown(SidebarItem.share, false);
+      await n.setShown(SidebarItem.conferences, false);
       expect(HiddenSidebarItemsNotifier.decode(n.writes.single),
-          {SidebarItem.share, SidebarItem.archive},
+          {SidebarItem.conferences, SidebarItem.archive},
           reason: 'the stored Archive survives a change made before load');
     });
 
@@ -273,7 +287,7 @@ void main() {
       final c = _memContainer(_Mem(readThrows: true));
       final n = _mem(c);
       await n.load();
-      await expectLater(n.setShown(SidebarItem.share, false), throwsException);
+      await expectLater(n.setShown(SidebarItem.conferences, false), throwsException);
       expect(n.writes, isEmpty);
       expect(c.read(hiddenSidebarItemsProvider), isEmpty);
     });
@@ -297,16 +311,16 @@ void main() {
       final n = _mem(c);
       await n.load();
       expect(c.read(hiddenSidebarItemsProvider), {SidebarItem.archive});
-      await n.setShown(SidebarItem.share, false);
+      await n.setShown(SidebarItem.conferences, false);
       expect(n.writes.single.split('\n'),
-          containsAll(['future_place', 'share', 'archive']));
+          containsAll(['future_place', 'conferences', 'archive']));
     });
 
     test('a failed save reaches the caller', () async {
       final c = _memContainer(_Mem(writeThrows: true));
       final n = _mem(c);
       await n.load();
-      await expectLater(n.setShown(SidebarItem.share, false), throwsException);
+      await expectLater(n.setShown(SidebarItem.conferences, false), throwsException);
     });
   });
 
@@ -343,7 +357,7 @@ void main() {
               shopAvailable: true, open: ShellTab.archive),
           contains(SidebarItem.archive));
       expect(
-          sidebarItemsShown(hidden, shopAvailable: true, open: ShellTab.share),
+          sidebarItemsShown(hidden, shopAvailable: true, open: ShellTab.conference),
           isNot(contains(SidebarItem.archive)));
     });
 
@@ -389,7 +403,6 @@ void main() {
       expect(_label('Conferences'), findsNothing);
       expect(_label('Hollow Shop'), findsNothing);
       expect(_label('Public channels'), findsWidgets);
-      expect(_label('Share'), findsWidgets);
     });
 
     testWidgets('Home has no hide', (tester) async {
@@ -476,15 +489,15 @@ void main() {
 
     testWidgets('Show in sidebar on an open hidden place keeps it',
         (tester) async {
-      final c = await _pumpClassic(tester, hidden: {SidebarItem.share});
+      final c = await _pumpClassic(tester, hidden: {SidebarItem.archive});
       await _rightClick(tester, 'Home');
-      await _tapText(tester, 'Share');
-      await _rightClick(tester, 'Share');
+      await _tapText(tester, 'Archive');
+      await _rightClick(tester, 'Archive');
       await _tapText(tester, 'Show in sidebar');
       expect(c.read(hiddenSidebarItemsProvider), isEmpty);
       await tester.tap(_onBar('Home').first, warnIfMissed: false);
       await tester.pump(const Duration(milliseconds: 300));
-      expect(_onBar('Share'), findsWidgets);
+      expect(_onBar('Archive'), findsWidgets);
       await _drain(tester);
     });
 
@@ -553,13 +566,13 @@ void main() {
   group('Dock', () {
     testWidgets('hidden places leave the dock and open from Home',
         (tester) async {
-      final c = await _pumpDock(tester, hidden: {SidebarItem.share});
-      expect(_label('Share'), findsNothing);
-      expect(_label('Archive'), findsWidgets);
+      final c = await _pumpDock(tester, hidden: {SidebarItem.archive});
+      expect(_label('Archive'), findsNothing);
+      expect(_label('Conferences'), findsWidgets);
       await _rightClick(tester, 'Home');
       expect(find.text('Hidden places'), findsOneWidget);
-      await _tapText(tester, 'Share');
-      expect(c.read(openShellTabProvider), ShellTab.share);
+      await _tapText(tester, 'Archive');
+      expect(c.read(openShellTabProvider), ShellTab.archive);
       await _drain(tester);
     });
 
@@ -570,7 +583,6 @@ void main() {
         for (final label in [
           'Conferences',
           'Public channels',
-          'Share',
           'Archive',
           'Hollow Shop',
         ])
@@ -583,18 +595,18 @@ void main() {
 
     testWidgets('a hidden place that is open shows with the one mark, until '
         'you leave', (tester) async {
-      final c = await _pumpDock(tester, hidden: {SidebarItem.share});
+      final c = await _pumpDock(tester, hidden: {SidebarItem.archive});
       await _rightClick(tester, 'Home');
-      await _tapText(tester, 'Share');
-      expect(c.read(openShellTabProvider), ShellTab.share);
-      expect(_onBar('Share'), findsWidgets);
+      await _tapText(tester, 'Archive');
+      expect(c.read(openShellTabProvider), ShellTab.archive);
+      expect(_onBar('Archive'), findsWidgets);
       expect(find.byType(NavSelectionMark), findsOneWidget);
       final markX = tester.getCenter(find.byType(NavSelectionMark)).dx;
-      expect((markX - tester.getCenter(_onBar('Share').first).dx).abs(),
-          lessThan(4), reason: 'the mark sits over Share');
+      expect((markX - tester.getCenter(_onBar('Archive').first).dx).abs(),
+          lessThan(4), reason: 'the mark sits over Archive');
       await tester.tap(_onBar('Home').first, warnIfMissed: false);
       await tester.pump(const Duration(milliseconds: 300));
-      expect(_onBar('Share'), findsNothing);
+      expect(_onBar('Archive'), findsNothing);
       await _drain(tester);
     });
 
@@ -611,7 +623,7 @@ void main() {
       await tester.tap(_label('Places').first, warnIfMissed: false);
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('Archive'), findsOneWidget);
-      expect(find.text('Share'), findsNothing);
+      expect(find.text('Conferences'), findsNothing);
       await _drain(tester);
     });
 
@@ -675,7 +687,7 @@ void main() {
       expect(find.textContaining('Home always shows'), findsOneWidget);
       final toggles =
           tester.widgetList<HollowToggle>(find.byType(HollowToggle)).toList();
-      expect(toggles, hasLength(5));
+      expect(toggles, hasLength(SidebarItem.values.length));
       expect(toggles.every((t) => t.value && t.onChanged != null), isTrue);
       expect(toggles.map((t) => t.semanticLabel), isNot(contains('Home')));
     });
@@ -709,7 +721,8 @@ void main() {
 
     testWidgets('a store build has no Shop switch', (tester) async {
       await pumpSection(tester, shopAvailable: false);
-      expect(find.byType(HollowToggle), findsNWidgets(4));
+      expect(find.byType(HollowToggle),
+          findsNWidgets(SidebarItem.values.length - 1));
       expect(find.text('Hollow Shop'), findsNothing);
     });
   });

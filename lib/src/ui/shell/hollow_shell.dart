@@ -146,7 +146,6 @@ import 'package:hollow/src/ui/shell/system_status_banner.dart';
 import 'package:hollow/src/core/providers/app_lifecycle_provider.dart';
 import 'package:hollow/src/core/providers/archive_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
-import 'package:hollow/src/core/providers/share_tab_provider.dart';
 import 'package:hollow/src/core/providers/shop_tab_provider.dart';
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
@@ -154,7 +153,6 @@ import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/ui/shell/archive_dashboard.dart';
 import 'package:hollow/src/ui/shell/conference_dashboard.dart';
 import 'package:hollow/src/ui/shop/shop_dashboard.dart';
-import 'package:hollow/src/ui/share/share_dashboard.dart';
 import 'package:hollow/src/ui/shell/home_dashboard.dart';
 import 'package:hollow/src/core/providers/layout_prefs_provider.dart';
 import 'package:hollow/src/ui/components/panel_resize_handle.dart';
@@ -1412,14 +1410,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
 
     // Pushed explicitly, like the relay URL: the Rust-side gate defaults
     // permissive until this lands (issue #41).
-    await pushAutoDownloadConfig(
-      thresholdMb: await ref
-          .read(autoDownloadThresholdProvider.future)
-          .catchError((_) => 169),
-      overrides: await ref
-          .read(autoDownloadOverridesProvider.future)
-          .catchError((_) => const <String, bool>{}),
-    );
+    await ref.read(autoDownloadOnProvider.notifier).pushToNode();
 
     // GIF source settings, pushed explicitly for the same reason: proxy
     // override, the user's own key, its allowlist and the content rating.
@@ -1653,9 +1644,6 @@ class _HollowShellState extends ConsumerState<HollowShell>
     ref.read(serverAvatarProvider.notifier).loadAll(serverIds);
     ref.read(serverAvatarAnimProvider.notifier).loadAll(serverIds);
     ref.read(serverBannerProvider.notifier).loadAll(serverIds);
-
-    // So hollow://share cards in chat show the right state.
-    ref.read(shareTabProvider.notifier).loadAll();
 
     await ref.read(favouriteFriendsProvider.notifier).load();
 
@@ -1997,11 +1985,6 @@ class _HollowShellState extends ConsumerState<HollowShell>
     final guestOpen = ref.watch(guestTabOpenProvider);
     if (guestOpen) {
       return const PublicChannelBrowser();
-    }
-
-    final shareOpen = ref.watch(shareTabOpenProvider);
-    if (shareOpen) {
-      return const ShareDashboard();
     }
 
     final archiveOpen = ref.watch(archiveTabOpenProvider);
@@ -2371,7 +2354,6 @@ class _HollowShellState extends ConsumerState<HollowShell>
     required String? selectedPeerId,
   }) {
     if (ref.watch(guestTabOpenProvider)) return 'guest';
-    if (ref.watch(shareTabOpenProvider)) return 'share';
     if (ref.watch(archiveTabOpenProvider)) return 'archive';
     if (ref.watch(conferenceTabOpenProvider)) return 'conference';
     if (ref.watch(shopTabOpenProvider)) return 'shop';

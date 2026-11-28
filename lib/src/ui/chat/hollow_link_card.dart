@@ -10,7 +10,6 @@ import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
 import 'package:hollow/src/core/providers/room_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
-import 'package:hollow/src/core/providers/share_tab_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -18,15 +17,12 @@ import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/hollow_link_utils.dart';
 import 'package:hollow/src/ui/components/hollow_badge.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
-import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/dialogs/recovery_pool_dialog.dart';
 import 'package:hollow/src/ui/mobile/mobile_conferences_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
-import 'package:hollow/src/ui/share/paste_link_dialog.dart';
 import 'package:hollow/src/core/shop_availability.dart';
-import 'package:hollow/src/ui/share/share_card.dart';
 import 'package:hollow/src/ui/shop/redeem_code_dialog.dart';
 import 'package:hollow/src/ui/dialogs/relay_switch_dialog.dart';
 
@@ -37,8 +33,6 @@ class HollowLinkCard extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     switch (link.type) {
-      case HollowLinkType.share:
-        return _ShareLinkCard(link: link);
       case HollowLinkType.serverInvite:
         return _ServerInviteCard(link: link);
       case HollowLinkType.roomInvite:
@@ -74,79 +68,6 @@ Widget _cardContainer({
       ),
     ),
   );
-}
-
-class _ShareLinkCard extends ConsumerWidget {
-  final HollowLink link;
-  const _ShareLinkCard({required this.link});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final hollow = HollowTheme.of(context);
-    final shares = ref.watch(shareTabProvider);
-    final existing = shares.where((s) => s.shareLink == link.fullUrl).firstOrNull;
-
-    return _cardContainer(
-      hollow: hollow,
-      onTap: () => _openShareDialog(context),
-      child: Row(
-        children: [
-          Icon(LucideIcons.share2, size: 20, color: hollow.textSecondary),
-          const SizedBox(width: HollowSpacing.sm),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  existing != null ? existing.fileName : 'Hollow Share',
-                  style: HollowTypography.body.copyWith(
-                    color: hollow.textPrimary,
-                    fontWeight: FontWeight.w600,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                const SizedBox(height: HollowSpacing.xxs),
-                if (existing != null)
-                  Text(
-                    '${ShareCard.formatSize(existing.totalSize)}  ·  ${existing.chunksTotal} chunks',
-                    style: HollowTypography.caption.copyWith(
-                      color: hollow.textSecondary,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  )
-                else
-                  Text(
-                    'Click to download',
-                    style: HollowTypography.caption.copyWith(
-                      color: hollow.textSecondary,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          const SizedBox(width: HollowSpacing.sm),
-          if (existing != null)
-            const HollowBadge('In shares', kind: HollowBadgeKind.success)
-          else
-            HollowButton.outline(
-              compact: true,
-              onPressed: () => _openShareDialog(context),
-              child: const Text('Open'),
-            ),
-        ],
-      ),
-    );
-  }
-
-  void _openShareDialog(BuildContext context) {
-    showHollowDialog(
-      context: context,
-      builder: (ctx) => PasteLinkDialog(initialLink: link.fullUrl),
-    );
-  }
 }
 
 class _ServerInviteCard extends ConsumerWidget {

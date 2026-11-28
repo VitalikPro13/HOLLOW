@@ -432,7 +432,7 @@ Signature: `fn get_files_for_message(message_id: String) -> Result<Vec<StoredFil
 Signature: `fn get_incomplete_files() -> Result<Vec<StoredFileInfo>, String>`. Returns files where transfer is not yet complete (`completed_at` is NULL or `chunks_received < chunk_count`). Used for sync resume after reconnection.
 
 ### storage.rs:mark_file_complete()
-Signature: `fn mark_file_complete(file_id: String, disk_path: String) -> Result<(), String>`. Marks a file as complete with its disk path. Used for share-backed files where the download completes through the Share system rather than the normal chunk transfer.
+Signature: `fn mark_file_complete(file_id: String, disk_path: String) -> Result<(), String>`. Marks a file as complete with its disk path.
 
 ### storage.rs:get_missing_file_ids()
 Signature: `fn get_missing_file_ids() -> Result<Vec<String>, String>`. Finds file_ids from messages that have no completed file on disk. Used to discover files that need downloading after message sync (late joiner scenario).

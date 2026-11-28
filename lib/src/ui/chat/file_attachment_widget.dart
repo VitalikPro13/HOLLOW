@@ -8,7 +8,6 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
-import 'package:hollow/src/core/providers/event_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
@@ -113,10 +112,6 @@ class FileAttachmentWidget extends ConsumerWidget {
     // The same flow as the hover-bar Download button (issue #41).
     void onDownload() => startManualAttachmentDownload(context, ref, attachment);
 
-    if (status.control == FileCardControl.retry) {
-      return _buildUnavailableCard(hollow, status, onDownload);
-    }
-
     // The video bubble owns EVERY state, poster through download and progress
     // to play, so a video keeps one face instead of hopping between a
     // placeholder and the bubble.
@@ -214,55 +209,6 @@ class FileAttachmentWidget extends ConsumerWidget {
               ),
             ),
           ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildUnavailableCard(
-      HollowTheme hollow, FileCardStatus status, VoidCallback onDownload) {
-    return HollowPressable(
-      onTap: onDownload,
-      semanticLabel: 'Retry download of ${attachment.fileName}',
-      borderRadius: BorderRadius.circular(HollowSpacing.sm),
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 280),
-        clipBehavior: Clip.antiAlias,
-        decoration: BoxDecoration(
-          color: hollow.elevated,
-          borderRadius: BorderRadius.circular(HollowSpacing.sm),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(HollowSpacing.md),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(LucideIcons.cloudOff, size: 24, color: hollow.textSecondary),
-              const SizedBox(width: HollowSpacing.md),
-              Flexible(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      attachment.fileName,
-                      style: HollowTypography.label.copyWith(color: hollow.textSecondary),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: HollowSpacing.xxs),
-                    Text(
-                      status.caption ?? kFileCardWaitingCaption,
-                      style: HollowTypography.caption.copyWith(
-                        color: hollow.textSecondary,
-                        fontStyle: FontStyle.italic,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
         ),
       ),
     );
@@ -657,10 +603,8 @@ class FileAttachmentWidget extends ConsumerWidget {
 /// Starts a manual download, the placeholder twin of the hover-bar Download
 /// button (issue #41).
 ///
-/// A share-backed file rejoins its swarm through the PERSISTED share ref,
-/// because a FileRequest response would hit our own size cap and cannot
-/// resume a share. A guest in a public channel goes through the
-/// receipt-gated RequestPublicFile; everything else is a FileRequest.
+/// A guest in a public channel goes through the receipt-gated
+/// RequestPublicFile; everything else is a FileRequest.
 Future<void> startManualAttachmentDownload(
   BuildContext context, WidgetRef ref, FileAttachment attachment) async {
   final transfer = ref.read(fileTransferProvider)[attachment.fileId];
@@ -673,30 +617,16 @@ Future<void> startManualAttachmentDownload(
   try {
     final info =
         await storage_api.getFileMetadata(fileId: attachment.fileId);
-    final shareRoot = attachment.shareRootHash ??
-        info?.shareRootHash ??
-        transfer?.shareRootHash;
-    final shareKey = attachment.shareKeyHex ?? info?.shareKeyHex;
     final contextType = info?.contextType ?? '';
     final contextId = info?.contextId ?? '';
     final isChannel = contextType == 'channel' && contextId.contains(':');
     final serverId = isChannel ? contextId.split(':').first : '';
 
-    // A FileRequest answers itself on the card; the other two branches have
-    // no such state, so they keep their toast.
+    // A FileRequest answers itself on the card; the guest branch has no such
+    // state, so it keeps its toast.
     var announce = true;
 
-    if (shareRoot != null && shareKey != null) {
-      final isVideo =
-          _videoExtensions.contains(attachment.fileExt.toLowerCase());
-      await ref.read(eventStreamProvider.notifier).startManualShareDownload(
-            fileId: attachment.fileId,
-            rootHash: shareRoot,
-            keyHex: shareKey,
-            serverId: serverId,
-            sequential: isVideo,
-          );
-    } else if (isChannel &&
+    if (isChannel &&
         !ref.read(serverListProvider).containsKey(serverId)) {
       // A guest viewing a public channel.
       await crdt_api.requestPublicFile(

@@ -252,7 +252,7 @@ void _openPlace(WidgetRef ref, ShellTab tab) {
       _clearSelection(ref);
     case ShellTab.settings:
       openSettings(ref.read);
-    case ShellTab.guest || ShellTab.share:
+    case ShellTab.guest:
       _closeSplit(ref);
       setShellTab(ref.read, tab);
       _clearSelection(ref);
@@ -1111,7 +1111,6 @@ class _ReorderGap extends StatelessWidget {
 const _kDockPlaceOrder = [
   SidebarItem.conferences,
   SidebarItem.publicChannels,
-  SidebarItem.share,
   SidebarItem.archive,
   SidebarItem.shop,
 ];

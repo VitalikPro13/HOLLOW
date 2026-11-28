@@ -38,7 +38,7 @@ class StorageDownloadsSection extends StatelessWidget {
     return const SettingsSection(
       title: 'Downloads',
       children: [
-        _AutoDownloadSlider(),
+        _AutoDownloadSwitch(),
         _FilesCacheCapSlider(),
         _ImageQualityRow(),
       ],
@@ -46,29 +46,19 @@ class StorageDownloadsSection extends StatelessWidget {
   }
 }
 
-class _AutoDownloadSlider extends ConsumerWidget {
-  const _AutoDownloadSlider();
+/// No size to pick: nothing bigger than a download takes can be sent.
+class _AutoDownloadSwitch extends ConsumerWidget {
+  const _AutoDownloadSwitch();
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final threshold =
-        ref.watch(autoDownloadThresholdProvider).valueOrNull ?? 169;
-    final off = threshold == 0;
-    return SettingsSliderRow(
+    final on = ref.watch(autoDownloadOnProvider).valueOrNull ?? true;
+    return SettingsSwitchRow(
       title: 'Download automatically',
-      subtitle: 'Bigger files wait for a click. Voice messages always play.',
-      value: off ? 0 : threshold.toDouble().clamp(34, 2048),
-      min: 0,
-      max: 2048,
-      divisions: 50,
-      valueLabel: off ? 'Off' : _mbLabel(threshold),
-      // Below the 34 MB direct-transfer cap the range has no meaning, so
-      // anything dragged there snaps to Off.
+      subtitle: 'Files download without a click. Voice messages always play.',
+      value: on,
       onChanged: (value) => _save(
-          context,
-          ref
-              .read(autoDownloadThresholdProvider.notifier)
-              .setThreshold(value.round() < 34 ? 0 : value.round())),
+          context, ref.read(autoDownloadOnProvider.notifier).setOn(value)),
     );
   }
 }

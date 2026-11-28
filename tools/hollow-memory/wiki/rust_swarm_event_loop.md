@@ -76,11 +76,6 @@ The loop owns ~40 mutable state variables. They are NOT consolidated into a stru
 - `voice_channel_gossip_mode: HashMap<String, bool>` — true=gossip, false=mesh per voice channel.
 - `gossip_overlays: HashMap<String, GossipOverlay>` — gossip relay tree state per server room.
 
-### Hollow Share State
-- `share_registry: ShareRegistry` — registry of active share swarms.
-- `seed_budget: SeedBudget` — process-wide outbound seed bandwidth bucket.
-- `last_message_traffic: Instant` — coexistence: messaging/voice sends bump this; share scheduler pauses while recent.
-
 ### Other
 - `recovery_pool_state: Option<RecoveryPoolState>` — evidence recovery pool state.
 - `is_invisible: bool` — invisible mode flag.
@@ -113,7 +108,6 @@ loop {
         _ = gossip_rotation_timer.tick()   => { /* Gossip neighbor rotation (5 min) */ }
         _ = gossip_eviction_timer.tick()   => { /* Gossip dedup eviction (60s) */ }
         _ = gossip_exchange_timer.tick()   => { /* Gossip peer exchange (2 min) */ }
-        _ = share_tick_timer.tick()        => { /* Share scheduler (50ms) */ }
         _ = grant_sweep_timer.tick()       => { /* Temp channel-grant expiry sweep (30s prod, 2s cfg(test)) */ }
     }
 }
@@ -179,7 +173,7 @@ All timers consume their immediate first tick during initialization so they do n
 ### WebRTC (voice_handler / file_handler)
 - `WebRtcPeerConnected` / `WebRtcPeerDisconnected` -> `voice_handler::handle_webrtc_peer_*()`
 - `WebRtcSendSignal` -> `voice_handler::handle_webrtc_send_signal()`
-- `WebRtcTransferComplete` -> `file_handler::handle_webrtc_transfer_complete()` or `share_handler::handle_webrtc_share_chunk_complete()` (if kind=="share_chunk")
+- `WebRtcTransferComplete` -> `file_handler::handle_webrtc_transfer_complete()`
 - `WebRtcSendComplete` -> `file_handler::handle_webrtc_send_complete()`
 - `WebRtcTransferFailed` -> `file_handler::handle_webrtc_transfer_failed()`
 - `WebRtcPingReport` -> `voice_handler::handle_webrtc_ping_report()`
@@ -189,11 +183,6 @@ All timers consume their immediate first tick during initialization so they do n
 - `CallSendSignal` -> `voice_handler::handle_call_send_signal()`
 - `VoiceChannelJoin` / `VoiceChannelLeave` -> `voice_handler::handle_voice_channel_*()`
 - `VoiceChannelSendSignal` -> `voice_handler::handle_voice_channel_send_signal()`
-
-### Hollow Share (share_handler)
-- `ShareCreate` / `ShareCreateHidden` -> `share_handler::handle_command_share_create()`
-- `ShareOpenLink` -> `share_handler::handle_command_share_open_link()`
-- `ShareStart` / `ShareCancel` / `ShareSetSeeding` / `ShareRemove` / `ShareList` -> `share_handler::handle_command_share_*()`
 
 ### Other
 - `JoinRoom` — sets active_room, joins WS relay room, registers with signaling.
@@ -288,8 +277,7 @@ The main incoming message path:
 1. Rate limiting: token bucket check on the relay-stamped `from` (100 burst, 20/sec per peer; our own devices exempt), BEFORE the seal check and the parse, so a frame past the bucket costs a map lookup, not an Ed25519 verify (2026-10-08: the old verify-then-drop order cost ~10 ms per dropped frame under coverage, and a 300-frame burst outran the harness flush on CI). Drop if rate-limited, remembered for one repair once the sender stops (see Rate Limiting above).
 2. `frame_auth::open` against `from`'s key, then parses JSON as `HavenMessage`.
 3. **Recovery interception:** if message is a Recovery* variant, handle inline and `continue`.
-4. **Share interception:** if message is a Share* variant, dispatch to `share_handler::handle_envelope_share_*()` and `continue`.
-5. Otherwise: passes to `handle_incoming_request()`.
+4. Otherwise (Hollow Share's frames no longer parse at step 2 since its removal, Nov 2026): passes to `handle_incoming_request()`.
 
 ### WsEvent::BinaryDirect { room, from, data }
 Binary stream data. Passed to `ws_stream_transfer::ws_stream_receive()`. If complete, dispatches to `file_handler::handle_completed_stream()`.
@@ -514,9 +502,6 @@ Event-driven vault rebalance triggered by peer join/leave. Processes `rebalance_
 ### gossip_exchange_timer (2 minutes)
 `gossip_relay::handle_gossip_exchange()` — shares neighbor lists with peers.
 
-### share_tick_timer (50ms)
-Drives Hollow Share scheduler. Chunk requests, Have rebroadcast every 10s, in-flight timeout/retry. Pauses chunk requests when `last_message_traffic` is recent (coexistence with messaging/voice).
-
 ### roster_show_timer (30 min + up to 5 min jitter, 0.14)
 `roster_book::show_relay` re-shows our roster to the relay, so its fold (and `roster_check` answers) never goes stale between changes. Its first tick is spent at start (the show on connect already ran).
 
@@ -611,7 +596,7 @@ After joining from Welcome, sends plaintext `ChannelSyncRequest` for channels wi
 The architecture follows a strict delegation pattern:
 - `swarm.rs` owns all mutable state and the `select!` loop.
 - `swarm.rs:handle_incoming_request()` handles plaintext HavenMessage dispatch and Olm decryption, with inline handling for crypto handshake and some message types.
-- Domain-specific modules (`message_ops`, `sync_handler`, `file_handler`, `vault_ops`, `voice_handler`, `social`, `share_handler`, `gossip_relay`) export `pub(crate) async fn handle_*()` functions.
+- Domain-specific modules (`message_ops`, `sync_handler`, `file_handler`, `vault_ops`, `voice_handler`, `social`, `gossip_relay`) export `pub(crate) async fn handle_*()` functions.
 - Handler functions receive individual state variables as parameters (not a context struct).
 - Both Olm and MLS paths converge on the same handler functions (e.g., `message_ops::handle_envelope_channel_message()` is called from both the Olm inline match and the MLS dispatch).
 - Recovery/Share messages are intercepted before `handle_incoming_request()` in the WS event match and handled with `continue` to skip the general dispatcher.
@@ -636,7 +621,7 @@ The event loop enforces security at multiple levels:
 - **Signature verification** on messages using `message_signing_payload()` + `verify_message_signature()`.
 - **Message text truncation** to 4,000 characters.
 - **Profile field truncation** (display_name 64, status 96, about_me 256 chars).
-- **File size validation** against server limit (default 34 MB), skipped for share-backed files.
+- **File size validation** against server limit (default 34 MB), the larger of the server limit and the send limit for an explicit pull.
 - **Emoji length limit** on reactions (10 characters).
 - **Ban check** on ServerJoinRequest before any other verification.
 - **Twitch proof validation** on server join with enriched rejection reasons.

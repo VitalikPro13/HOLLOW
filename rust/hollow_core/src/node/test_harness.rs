@@ -6578,7 +6578,6 @@ async fn dm_file_transfer_completes_and_decrypts() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -6674,7 +6673,6 @@ async fn dm_auto_download_off_declines_push_then_manual_request_completes() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -6787,7 +6785,6 @@ async fn dm_receiver_pref_prenegotiation_skips_push_bytes() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -6908,7 +6905,6 @@ async fn dm_voice_message_bypasses_auto_download_gate() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: true,
             poster: None,
             album: None,
@@ -7001,7 +6997,6 @@ async fn dm_file_request_gets_honest_gone_answer_when_holder_lost_bytes() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -7077,7 +7072,6 @@ async fn dm_file_request_gets_honest_gone_answer_when_holder_lost_bytes() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -7177,7 +7171,6 @@ async fn dm_file_request_waits_for_offline_holder_then_fetches_on_return() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -7314,7 +7307,6 @@ async fn file_unavailable_from_unasked_device_changes_nothing() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -7454,7 +7446,6 @@ async fn file_unavailable_never_answers_a_non_entitled_requester() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -7597,7 +7588,6 @@ async fn channel_file_request_rotates_to_next_holder_after_gone() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -7788,7 +7778,6 @@ async fn expired_answer_is_verified_locally_before_marking_our_row() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -7945,7 +7934,6 @@ async fn cancel_file_request_drops_the_queued_ask_and_its_receipt() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -8035,7 +8023,6 @@ async fn cancel_file_request_drops_the_queued_ask_and_its_receipt() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -8178,7 +8165,6 @@ async fn forged_voice_flag_does_not_bypass_auto_download_gate() {
                 vthumb: None,
                 override_width: None,
                 override_height: None,
-                share_ref: None,
                 voice,
                 poster: None,
                 album: None,
@@ -8285,7 +8271,6 @@ async fn dm_video_send_carries_poster_thumb_and_dims() {
             // No probe dims — the header must fall back to the poster's own.
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: Some(poster_png),
             album: None,
@@ -8354,7 +8339,6 @@ async fn dm_video_send_strips_location_before_it_leaves() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -10067,7 +10051,6 @@ async fn shard_sends_over_data_channels_keep_their_own_ids_temps_and_bytes() {
             sender_peer_id: o.device_id.clone(),
             kind: "shard".into(),
             shard_index: 1,
-            chunk_index: 0,
         })
         .await
         .unwrap();
@@ -10281,7 +10264,6 @@ async fn post_fanout_file(node: &mut TestNode, server_id: &str, path: &std::path
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -10327,7 +10309,6 @@ async fn cross_data_channel(to: &TestNode, from: &TestNode, transfer_id: &str, t
             sender_peer_id: from.device_id.clone(),
             kind: "file".into(),
             shard_index: 0,
-            chunk_index: 0,
         })
         .await
         .unwrap();
@@ -10570,7 +10551,6 @@ async fn a_dm_file_between_fresh_installs_streams_under_the_sending_device() {
                 vthumb: None,
                 override_width: None,
                 override_height: None,
-                share_ref: None,
                 voice: false,
                 poster: None,
                 album: None,
@@ -16638,7 +16618,6 @@ async fn channel_relay_catchup_delivers_public_channel_file_caption() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -16759,7 +16738,6 @@ async fn channel_relay_catchup_survives_subscribe_before_room_join() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -16889,7 +16867,6 @@ async fn channel_relay_catchup_delivers_file_message_and_header() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -17011,7 +16988,6 @@ async fn channel_file_request_reroutes_to_online_holder_when_sender_offline() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -17139,7 +17115,6 @@ async fn file_request_gate_refuses_stranger_and_serves_guest_public() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -17257,7 +17232,6 @@ async fn file_request_gate_refuses_stranger_and_serves_guest_public() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -17340,7 +17314,6 @@ async fn post_channel_file(node: &mut TestNode, server_id: &str, channel_id: &st
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -20797,7 +20770,6 @@ async fn send_album_files(
                 vthumb: None,
                 override_width: None,
                 override_height: None,
-                share_ref: None,
                 voice: false,
                 poster: None,
                 album: Some(HARNESS_ALBUM.to_string()),
@@ -27673,7 +27645,6 @@ async fn channel_file_header_reaches_a_member_without_a_leaf() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -27872,7 +27843,6 @@ async fn restricted_channel_history_and_files_never_reach_a_non_qualifier() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -28297,7 +28267,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // a16-ownseat: the owner-subgroup seat tests' waits that no event marks (3.1 s).
     // a16-ghostui: two held-out tests' T margins, 1.2 s before and 0.3 s after T, which no
     // event marks (3.0 s).
-    const BUDGET_MS: u64 = 1_320_200;
+    // t7-share2 (HOL-SEC-270): the never-served test's spawn stagger, auto-download advert
+    // window and absence proof of a stream (4.2 s, less what the Share removal took out).
+    const BUDGET_MS: u64 = 1_321_000;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -30310,7 +30282,6 @@ async fn at_rest_dm_file_lands_encrypted_on_receiver_disk() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -30528,7 +30499,6 @@ async fn at_rest_delete_for_me_erases_key_row_and_bytes() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -30578,187 +30548,6 @@ async fn at_rest_delete_for_me_erases_key_row_and_bytes() {
     crate::api::storage::get_store().lock().unwrap_or_else(|e| e.into_inner()).take();
     drop(a);
     drop(b);
-}
-
-/// A Hollow Share download is the one path that writes a file out of order and
-/// across a restart, so the partial has to be at-rest encrypted from its FIRST
-/// chunk and keep its key when the app comes back.
-///
-/// Driven against the share handlers directly: chunk SERVING needs a live WebRTC
-/// share lane, which the mock relay does not model, so the bytes are handed to
-/// the same receive handler the transport calls.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
-async fn at_rest_share_partial_written_encrypted_and_resumes() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    super::at_rest::reset_for_test();
-
-    let master = NativeKeypair::from_secret_bytes(&seed_bytes(137));
-    let passphrase = passphrase_for(&master);
-    let db_path = global_tmp.path().join("messages.db").to_string_lossy().to_string();
-    super::at_rest::init(&db_path, &passphrase).expect("key ring");
-
-    // The source the sharer picked, outside the data root.
-    let outside = crate::test_tmp::tempdir().expect("source tmp");
-    const MARKER: &[u8] = b"HOLLOW-PLAIN-atrest-share-marker";
-    let contents: Vec<u8> = MARKER.repeat(30_000);
-    let src = outside.path().join("big.bin");
-    std::fs::write(&src, &contents).expect("write src");
-
-    let mut key = [0u8; 32];
-    getrandom::fill(&mut key).expect("share key");
-    let manifest = super::share_handler::build_manifest_from_file(
-        src.to_str().unwrap(),
-        &key,
-    )
-    .expect("manifest");
-    assert!(manifest.chunk_count >= 3, "the file must span several chunks");
-
-    let manifest_bytes = serde_json::to_vec(&manifest).expect("manifest json");
-    let root_hash = super::share_handler::manifest_root_hash(&manifest_bytes);
-    let root_hex = hex::encode(root_hash);
-    let link = super::share_handler::encode_link(&root_hash, &key);
-
-    let (ws_cmd_tx, _ws_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (event_tx, mut event_rx) = mpsc::channel(256);
-    let mut registry = super::share_handler::new_registry();
-
-    // What ShareOpenLink leaves behind once the manifest has arrived.
-    let seed_state = |registry: &mut super::share_handler::ShareRegistry| {
-        let now = std::time::Instant::now();
-        registry.insert(
-            root_hex.clone(),
-            super::share_handler::ShareSwarmState {
-                root_hash,
-                key,
-                manifest: Some(manifest.clone()),
-                file_ext: "bin".to_string(),
-                save_dir: None,
-                have: super::share_handler::ChunkBitmap::empty(manifest.chunk_count),
-                data_path: None,
-                writer: None,
-                seeding: false,
-                bytes_uploaded: 0,
-                bytes_downloaded: 0,
-                peer_have: std::collections::HashMap::new(),
-                inflight: std::collections::HashMap::new(),
-                dial_after: std::collections::HashMap::new(),
-                last_have_broadcast: now.into(),
-                speed_samples: Vec::new(),
-                speed_bps: 0,
-                manifest_requested_at: None,
-                last_seeding_emit: now,
-                sequential: false,
-                hidden: false,
-                server_id: None,
-                context_type: None,
-            },
-        );
-    };
-
-    let save_dir = global_tmp.path().join("shares");
-    seed_state(&mut registry);
-    super::share_handler::handle_command_share_start(
-        &mut registry,
-        &master,
-        &ws_cmd_tx,
-        &event_tx,
-        root_hex.clone(),
-        save_dir.to_string_lossy().to_string(),
-        link.clone(),
-        false,
-    )
-    .await;
-
-    let partial = save_dir.join(format!("{root_hex}.partial"));
-    assert!(
-        super::at_rest::is_encrypted(&partial),
-        "the partial must be at-rest encrypted before a single chunk lands",
-    );
-
-    let cs = manifest.chunk_size as usize;
-    let chunk_bytes = |idx: u32| -> String {
-        let lo = idx as usize * cs;
-        let hi = (lo + cs).min(contents.len());
-        let ct = super::share_handler::encrypt_chunk(&key, idx, &contents[lo..hi]).expect("encrypt");
-        <base64::engine::general_purpose::GeneralPurpose as base64::Engine>::encode(
-            &base64::engine::general_purpose::STANDARD,
-            ct,
-        )
-    };
-
-    // Half the download, then the app dies with the partial on disk.
-    for idx in 0..manifest.chunk_count / 2 {
-        super::share_handler::handle_envelope_share_chunk_response(
-            &mut registry,
-            &master,
-            &event_tx,
-            root_hex.clone(),
-            idx,
-            chunk_bytes(idx),
-        )
-        .await;
-    }
-    assert!(
-        super::at_rest::is_encrypted(&partial),
-        "the partial stays encrypted while chunks land",
-    );
-    assert!(
-        plaintext_hits_under(global_tmp.path(), MARKER).is_empty(),
-        "no downloaded chunk may sit in plaintext on disk",
-    );
-
-    // Restart: a fresh registry with no writer, exactly what a relaunch has.
-    registry = super::share_handler::new_registry();
-    seed_state(&mut registry);
-    super::share_handler::handle_command_share_start(
-        &mut registry,
-        &master,
-        &ws_cmd_tx,
-        &event_tx,
-        root_hex.clone(),
-        save_dir.to_string_lossy().to_string(),
-        link.clone(),
-        false,
-    )
-    .await;
-
-    for idx in 0..manifest.chunk_count {
-        super::share_handler::handle_envelope_share_chunk_response(
-            &mut registry,
-            &master,
-            &event_tx,
-            root_hex.clone(),
-            idx,
-            chunk_bytes(idx),
-        )
-        .await;
-    }
-
-    let mut final_path = None;
-    while let Ok(ev) = event_rx.try_recv() {
-        if let NetworkEvent::ShareCompleted { root_hash: rh, disk_path } = ev
-            && rh == root_hex
-        {
-            final_path = Some(std::path::PathBuf::from(disk_path));
-        }
-    }
-    let final_path = final_path.expect("the resumed download must complete");
-    assert!(
-        super::at_rest::is_encrypted(&final_path),
-        "the finished file keeps the partial's at-rest header",
-    );
-    assert_eq!(
-        super::at_rest::read_all(&final_path).expect("decrypt the finished file"),
-        contents,
-        "the resumed download must reassemble the original bytes",
-    );
-    assert!(
-        plaintext_hits_under(global_tmp.path(), MARKER).is_empty(),
-        "the finished share must not leave plaintext behind",
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -36988,7 +36777,6 @@ async fn authz_a_holder_cannot_substitute_a_files_bytes() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -39397,7 +39185,6 @@ async fn c24_file_and_asset_traffic_rides_olm() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -39460,149 +39247,6 @@ async fn c24_file_and_asset_traffic_rides_olm() {
         .iter()
         .any(|f| f.kind() != "binary" && f.body.windows(fid.len()).any(|w| w == fid.as_bytes()));
     assert!(!file_id_in_control, "a control frame named the file id in the clear");
-}
-
-/// C-24 for Hollow Share: the swarm room is named by the root hash, so the relay (or
-/// anyone who saw the room) can join it as a peer. Share control rides sealed under
-/// the link key: a link holder gets the manifest, a peer with only the room gets no
-/// answer at all, and nothing the relay reads names the file.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
-async fn c24_share_control_opens_only_with_the_link_key() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-
-    let relay = MockRelay::new();
-    relay.start_wiretap();
-    let mut a = spawn_node_on(&relay, 87, 87).await;
-    let mut b = spawn_node_on(&relay, 88, 88).await;
-    let m = spawn_node_on(&relay, 89, 89).await;
-
-    let src = global_tmp.path().join("c24-share-canary.bin");
-    std::fs::write(&src, vec![7u8; 300_000]).expect("write src file");
-    a.cmd_tx.send(NodeCommand::ShareCreate { source_path: src.to_str().unwrap().to_string() }).await.unwrap();
-    let mut created = None;
-    assert!(
-        wait_event(&mut a, std::time::Duration::from_secs(10), |ev| match ev {
-            NetworkEvent::ShareCreated { root_hash, link, .. } => {
-                created = Some((root_hash.clone(), link.clone()));
-                true
-            }
-            _ => false,
-        })
-        .await,
-        "A creates the share"
-    );
-    let (root_hash, link) = created.unwrap();
-    let room = format!("share:{root_hash}");
-
-    assert!(
-        wait_until(10, async || relay.room_devices(&room).contains(&a.device_id)).await,
-        "the seeder sits in its swarm room"
-    );
-
-    b.cmd_tx.send(NodeCommand::ShareOpenLink { link, server_id: None, context_type: None }).await.unwrap();
-    assert!(
-        wait_event(&mut b, std::time::Duration::from_secs(10), |ev| {
-            matches!(ev, NetworkEvent::ShareManifestReady { file_name, .. } if file_name == "c24-share-canary.bin")
-        })
-        .await,
-        "the link holder gets the manifest"
-    );
-
-    // M has the room name, as the relay does, but not the link.
-    m.cmd_tx.send(NodeCommand::JoinRoom { room_code: room.clone() }).await.unwrap();
-    assert!(
-        wait_until(10, async || relay.room_devices(&room).contains(&m.device_id)).await,
-        "M sits in the swarm room"
-    );
-    let plain = super::types::HavenMessage::ShareManifestRequest { root_hash: root_hash.clone() };
-    relay.inject(&room, &m.device_id, &a.device_id, serde_json::to_vec(&plain).unwrap());
-    let guessed = super::share_handler::seal_control(&[0u8; 32], &root_hash, &plain).expect("seal");
-    relay.inject(&room, &m.device_id, &a.device_id, guessed);
-    let answered = wait_until(3, async || {
-        relay
-            .wiretap()
-            .frames
-            .iter()
-            .any(|f| f.from == a.device_id && f.to.as_deref() == Some(m.device_id.as_str()) && f.kind().starts_with("share_"))
-    })
-    .await;
-    assert!(!answered, "a peer without the link key got an answer");
-
-    let tap = relay.wiretap();
-    assert!(tap.frames.iter().any(|f| f.kind() == "share_sealed"), "share control rode the sealed lane");
-    assert_eq!(tap.lane_leaks(), Vec::<String>::new(), "share control reached the relay in the clear");
-    assert_eq!(tap.readable("c24-share-canary"), Vec::<String>::new(), "the relay read the shared file's name");
-    drain_events(&mut a);
-}
-
-/// C-MEDIA-04: a Share-lane answer carries our addresses from a STUN-only connection,
-/// "Always relay calls" or not, so only a peer that proved a share's link key in that
-/// share's room gets one. A device that only sits in a room with us gets none.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
-async fn authz_only_a_link_holder_gets_a_share_lane_answer() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    let mut a = spawn_node_on(&relay, 46, 46).await;
-    let mut b = spawn_node_on(&relay, 47, 47).await;
-    let m = spawn_node_on(&relay, 49, 49).await;
-
-    let src = global_tmp.path().join("share-lane.bin");
-    std::fs::write(&src, vec![5u8; 300_000]).expect("write src file");
-    a.cmd_tx.send(NodeCommand::ShareCreate { source_path: src.to_str().unwrap().to_string() }).await.unwrap();
-    let mut created = None;
-    assert!(
-        wait_event(&mut a, std::time::Duration::from_secs(10), |ev| match ev {
-            NetworkEvent::ShareCreated { root_hash, link, .. } => {
-                created = Some((root_hash.clone(), link.clone()));
-                true
-            }
-            _ => false,
-        })
-        .await,
-        "A creates the share"
-    );
-    let (root_hash, link) = created.unwrap();
-    let room = format!("share:{root_hash}");
-    assert!(wait_until(10, async || relay.room_devices(&room).contains(&a.device_id)).await, "the seeder sits in its room");
-
-    m.cmd_tx.send(NodeCommand::JoinRoom { room_code: room.clone() }).await.unwrap();
-    assert!(wait_until(10, async || relay.room_devices(&room).contains(&m.device_id)).await, "M sits in the swarm room");
-    let offer = |conn_id: &str| {
-        serde_json::to_vec(&super::types::HavenMessage::RtcShareOffer { sdp: "v=0".into(), conn_id: conn_id.into() }).unwrap()
-    };
-    let answered = |ev: &NetworkEvent, who: &str| {
-        matches!(ev, NetworkEvent::WebRtcSignal { peer_id, signal_type, .. } if signal_type == "share_offer" && peer_id == who)
-    };
-    drain_events(&mut a);
-    relay.inject(&room, &m.device_id, &a.device_id, offer("from-the-room"));
-    relay.inject(&format!("inbox:{}", a.master_id), &m.device_id, &a.device_id, offer("from-the-inbox"));
-    let m_dev = m.device_id.clone();
-    assert!(
-        !surfaces_before_barrier(&relay, &mut a, |ev| answered(ev, &m_dev)).await,
-        "A answered the Share lane of a device that holds no link of its",
-    );
-
-    b.cmd_tx.send(NodeCommand::ShareOpenLink { link, server_id: None, context_type: None }).await.unwrap();
-    let b_dev = b.device_id.clone();
-    assert!(
-        wait_event(&mut a, std::time::Duration::from_secs(20), |ev| {
-            matches!(ev, NetworkEvent::ShareNeedWebRtc { peer_id, .. } if *peer_id == b_dev)
-        })
-        .await,
-        "A learns the link holder from its sealed Have"
-    );
-    relay.inject(&room, &b.device_id, &a.device_id, offer("from-the-holder"));
-    assert!(
-        wait_event(&mut a, std::time::Duration::from_secs(10), |ev| answered(ev, &b_dev)).await,
-        "control: the link holder's offer reaches the app",
-    );
-    drain_events(&mut b);
 }
 
 // ---------------------------------------------------------------------------
@@ -40786,69 +40430,6 @@ async fn a_siblings_burst_is_never_rate_limited() {
         missing(),
     );
     drop((o1, o2, c));
-}
-
-/// A DM file over the direct cap rides a Hollow Share: the friend gets a header that
-/// names the Share, never a refusal for its size, and no bytes come down the DM.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn a_share_backed_dm_file_reaches_the_friend_as_a_share() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    const A_MASTER: u8 = 202;
-    const B_MASTER: u8 = 203;
-    let a_master = tag_kp(A_MASTER).peer_id();
-    let b_master = tag_kp(B_MASTER).peer_id();
-    let a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
-    let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
-    expect_dm_pair_ready(&relay, &a, &b, 15).await;
-    drain_events(&mut b);
-
-    let src = global_tmp.path().join("big.bin");
-    std::fs::write(&src, vec![7u8; super::file_transfer::DEFAULT_MAX_FILE_SIZE as usize + 1]).unwrap();
-    let share = super::types::ShareRef { root_hash: "ab".repeat(32), key: "cd".repeat(32) };
-    a.cmd_tx
-        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
-            peer_id: Some(b_master.clone()),
-            server_id: None,
-            channel_id: None,
-            file_path: src.to_str().unwrap().to_string(),
-            message_id: "share-dm-1".to_string(),
-            message_text: String::new(),
-            vthumb: None,
-            override_width: None,
-            override_height: None,
-            share_ref: Some(share.clone()),
-            voice: false,
-            poster: None,
-            album: None,
-        })))
-        .await
-        .unwrap();
-
-    let mut header_share = None;
-    assert!(
-        wait_event(&mut b, std::time::Duration::from_secs(20), |ev| match ev {
-            NetworkEvent::FileHeaderReceived { file_name, share_ref, .. } if file_name == "big.bin" => {
-                header_share = Some(share_ref.clone());
-                true
-            }
-            _ => false,
-        })
-        .await,
-        "the friend gets the file's header",
-    );
-    let named = header_share.flatten().map(|s| (s.root_hash, s.key));
-    assert_eq!(named, Some((share.root_hash, share.key)), "the header names the Share");
-    sleep_ms(1500).await; // ABSENCE: bytes that never come have no signal to wait on
-    let mut streamed = false;
-    while let Ok(ev) = b.event_rx.try_recv() {
-        streamed |= matches!(ev, NetworkEvent::FileCompleted { .. });
-    }
-    assert!(!streamed, "no bytes come down the DM for a share-backed file");
-    drop((a, b));
 }
 
 /// Design ID-1R. The relay folds every roster our devices show it, so a device whose
@@ -43031,7 +42612,6 @@ async fn suspended_keeps_a_file_stream_and_the_resume_finishes_it() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -44260,129 +43840,6 @@ async fn a_withdrawn_push_token_is_not_registered_again_on_a_fresh_session() {
     n.cmd_tx.send(NodeCommand::UnregisterPushToken).await.unwrap();
     assert!(wait_until(5, async || sent("unregister_push_token", mark) == 1).await, "the barrier lands");
     assert_eq!(sent("register_push_token", mark), 0, "a withdrawn token came back on a fresh session");
-}
-
-// s40-share
-
-/// What the app does on the Share lane, played for `nodes` until `until`: the first
-/// `ShareNeedWebRtc` for a peer dials it once (the app keeps one pending dial per peer
-/// for 10 s), and an offer a node's gate lets through opens the channel at both ends.
-/// Returns every dial as (dialler, target, when) and every answered offer as
-/// (answerer, offerer, when).
-#[allow(clippy::type_complexity)]
-async fn share_lane_dials(
-    nodes: &mut [&mut TestNode],
-    started: tokio::time::Instant,
-    until: std::time::Duration,
-) -> (Vec<(String, String, std::time::Duration)>, Vec<(String, String, std::time::Duration)>) {
-    let mut dials: Vec<(String, String, std::time::Duration)> = Vec::new();
-    let mut answered = Vec::new();
-    let mut opened: Vec<(String, String)> = Vec::new();
-    while started.elapsed() < until {
-        for node in nodes.iter_mut() {
-            while let Ok(ev) = node.event_rx.try_recv() {
-                match ev {
-                    NetworkEvent::ShareNeedWebRtc { peer_id, .. } => {
-                        if !dials.iter().any(|(from, to, _)| *from == node.device_id && *to == peer_id) {
-                            dials.push((node.device_id.clone(), peer_id.clone(), started.elapsed()));
-                            let conn_id = format!("{}->{}", &node.device_id[..8], &peer_id[..8]);
-                            node.cmd_tx
-                                .send(NodeCommand::WebRtcSendSignal {
-                                    peer_id,
-                                    signal_type: "share_offer".into(),
-                                    payload: "v=0".into(),
-                                    conn_id,
-                                })
-                                .await
-                                .unwrap();
-                        }
-                    }
-                    NetworkEvent::WebRtcSignal { peer_id, signal_type, .. } if signal_type == "share_offer" => {
-                        answered.push((node.device_id.clone(), peer_id.clone(), started.elapsed()));
-                        opened.push((node.device_id.clone(), peer_id));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for (at, with) in opened.drain(..) {
-            for node in nodes.iter_mut() {
-                let other = if node.device_id == at { &with } else if node.device_id == with { &at } else { continue };
-                node.cmd_tx.send(NodeCommand::WebRtcSharePeerConnected { peer_id: other.clone() }).await.unwrap();
-            }
-        }
-        sleep_ms(20).await;
-    }
-    (dials, answered)
-}
-
-/// A share-backed file: the downloader's Share-lane gate (HOL-SEC-141) answers only a
-/// peer whose Have it holds, and the seeder's join-time Have reached it before its
-/// manifest, so the seeder's first offer used to be dropped and the channel waited
-/// about 10 s for the next Have rebroadcast. The seeder now answers the downloader's
-/// first Have with its own, and holds its dial so the downloader's offer goes first:
-/// the channel opens at once and the two dials never cross.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
-async fn a_share_downloaders_first_offer_from_the_seeder_connects_at_once() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    // ShareStart joins the share room again; a peer_joined there would hand A's Have over.
-    relay.set_quiet_rejoins(true);
-    let mut a = spawn_node_on(&relay, 236, 236).await;
-    let mut b = spawn_node_on(&relay, 237, 237).await;
-
-    let src = global_tmp.path().join("early-offer.bin");
-    std::fs::write(&src, vec![9u8; 300_000]).expect("write src file");
-    a.cmd_tx.send(NodeCommand::ShareCreate { source_path: src.to_str().unwrap().to_string() }).await.unwrap();
-    let mut created = None;
-    assert!(
-        wait_event(&mut a, std::time::Duration::from_secs(10), |ev| match ev {
-            NetworkEvent::ShareCreated { root_hash, link, .. } => {
-                created = Some((root_hash.clone(), link.clone()));
-                true
-            }
-            _ => false,
-        })
-        .await,
-        "A creates the share"
-    );
-    let (root_hash, link) = created.unwrap();
-    let room = format!("share:{root_hash}");
-    assert!(wait_until(10, async || relay.room_devices(&room).contains(&a.device_id)).await, "the seeder sits in its room");
-
-    b.cmd_tx.send(NodeCommand::ShareOpenLink { link: link.clone(), server_id: None, context_type: None }).await.unwrap();
-    assert!(
-        wait_event(&mut b, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::ShareManifestReady { .. })).await,
-        "the downloader gets the manifest"
-    );
-    drain_events(&mut a);
-    let save_dir = global_tmp.path().join("downloads");
-    let started = tokio::time::Instant::now();
-    b.cmd_tx
-        .send(NodeCommand::ShareStart {
-            root_hash: root_hash.clone(),
-            save_dir: save_dir.to_str().unwrap().to_string(),
-            link,
-            sequential: false,
-        })
-        .await
-        .unwrap();
-
-    let (a_dev, b_dev) = (a.device_id.clone(), b.device_id.clone());
-    let (dials, answered) = share_lane_dials(&mut [&mut a, &mut b], started, std::time::Duration::from_secs(12)).await;
-    let first = answered.first().map(|(_, _, t)| *t);
-    assert!(
-        first.is_some_and(|t| t < std::time::Duration::from_secs(3)),
-        "no Share-lane offer was answered within 3 s of the download starting (answered: {answered:?}, dials: {dials:?})",
-    );
-    assert!(
-        !dials.iter().any(|(from, to, _)| *from == a_dev && *to == b_dev),
-        "the seeder dialled the downloader as well, so the two dials could cross (dials: {dials:?})",
-    );
-    drop((a, b));
 }
 
 // s40-identity
@@ -52076,7 +51533,6 @@ async fn b3_fix_a_photo_dm_to_a_stale_roster_waits_too() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -59104,7 +58560,6 @@ async fn repeated_file_requests_stream_a_big_file_once() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -59204,7 +58659,7 @@ async fn review_b14_a_reasked_file_after_session_loss_is_served() {
             peer_id: Some(b.master_id.clone()), server_id: None, channel_id: None,
             file_path: src.to_str().unwrap().to_string(), message_id: format!("{name}-file"),
             message_text: String::new(), vthumb: None, override_width: None, override_height: None,
-            share_ref: None, voice: false, poster: None, album: None,
+            voice: false, poster: None, album: None,
         }))).await.unwrap();
         let mut got_fid = None;
         let got = wait_event(&mut b, std::time::Duration::from_secs(30), |ev| {
@@ -60760,7 +60215,6 @@ async fn a_stream_asked_again_after_a_cut_delivers_the_file_whole() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -60872,7 +60326,6 @@ async fn a_cut_push_completes(cut: PushCut) {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -61030,7 +60483,6 @@ async fn blip_send(a: &TestNode, b: &mut TestNode, dir: &std::path::Path, name: 
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -64805,7 +64257,6 @@ async fn w3c1h_an_edit_from_a_removed_device_is_refused_after_the_cut() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -66929,7 +66380,6 @@ async fn t14_deny_a_refused_server_s_file_is_served_to_nobody() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -70501,7 +69951,6 @@ async fn post_t18_file(
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice,
             poster: None,
             album: None,
@@ -75751,7 +75200,6 @@ async fn fms_a_crafted_file_sent_on_is_refused_or_cleaned_in_time() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -75838,7 +75286,6 @@ async fn fms308_a_motion_photo_sent_on_leaves_without_its_clips_location() {
                 vthumb: None,
                 override_width: None,
                 override_height: None,
-                share_ref: None,
                 voice: false,
                 poster: None,
                 album: None,
@@ -75917,7 +75364,6 @@ async fn fms309_a_samsung_video_sent_on_leaves_without_its_sef_box() {
             vthumb: None,
             override_width: None,
             override_height: None,
-            share_ref: None,
             voice: false,
             poster: None,
             album: None,
@@ -76139,7 +75585,6 @@ async fn data_channel_delivers(node: &TestNode, stream_id: &str, from: &str, nam
             sender_peer_id: from.to_string(),
             kind: "file".into(),
             shard_index: 0,
-            chunk_index: 0,
         })
         .await
         .unwrap();
@@ -79664,4 +79109,439 @@ async fn t7w_a_rosterless_ask_counts_a_withdrawal_only_from_the_device_that_seal
     assert!(state.ask_withdrawn(&t.peer_id(), at), "the owner did not record T's withdrawal");
     assert!(!state.ask_withdrawn(&u.peer_id(), at), "the owner recorded a withdrawal another device sent");
     drop((o, relay));
+}
+
+// t7-share
+
+/// Hollow Share is gone. An older client still sends a DM file over the direct cap as a
+/// metadata-only header naming its share: the receiver judges it like any other header,
+/// so its size refuses it (no card, no event) even when it was asked for, while a header
+/// within the cap from the same session still lands, the barrier the refusal is read behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn an_old_clients_share_backed_header_is_refused_for_its_size() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 212;
+    const B_MASTER: u8 = 213;
+    let a_master = tag_kp(A_MASTER).peer_id();
+    let b_master = tag_kp(B_MASTER).peer_id();
+    let a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    drain_events(&mut b);
+
+    // The header a 0.14 sender built for a share-backed DM file: no key, no bytes, a share.
+    let old_header = |mid: &str, size: u64| {
+        let sha = "5a".repeat(32);
+        let commit = super::file_commit::FileCommit {
+            author: &a_master, mid, size, sha256: &sha, name: "big.bin", ext: "bin", vthumb: None,
+        };
+        let fid = super::file_commit::file_id_for(&commit);
+        let json = serde_json::json!({
+            "t": "file_hdr", "fid": fid, "name": "big.bin", "ext": "bin", "mime": "application/octet-stream",
+            "size": size, "chunks": 0, "mid": mid, "ts": 1_700_000_000_000i64, "author": a_master, "sha256": sha,
+            "order_us": 1_700_000_000_000_000i64,
+            "share_ref": { "root_hash": "ab".repeat(32), "key": "cd".repeat(32) },
+        });
+        (fid, json.to_string())
+    };
+    let (big, big_json) = old_header("old-share-big", super::file_transfer::DEFAULT_MAX_FILE_SIZE + 1);
+    let (small, small_json) = old_header("old-share-small", 1000);
+    // Asked for, as a manual Download of an old card would: an explicit pull takes no size exemption.
+    b.cmd_tx
+        .send(NodeCommand::RequestFile { file_id: big.clone(), peer_id: a_master.clone(), chunks: Vec::new() })
+        .await
+        .unwrap();
+    for json in [big_json, small_json] {
+        a.cmd_tx.send(NodeCommand::TestEnvelopeJson { device: b.device_id.clone(), json }).await.unwrap();
+    }
+
+    let mut cards = Vec::new();
+    assert!(
+        wait_event(&mut b, std::time::Duration::from_secs(20), |ev| match ev {
+            NetworkEvent::FileHeaderReceived { file_id, .. } => {
+                cards.push(file_id.clone());
+                *file_id == small
+            }
+            _ => false,
+        })
+        .await,
+        "the header within the cap never landed, so the refusal below proves nothing",
+    );
+    assert!(!cards.contains(&big), "a header over the cap landed because it named a share");
+    assert!(b.store().get_file_metadata(&big).unwrap().is_none(), "a card was kept for a file over the cap");
+    drop((a, b));
+}
+
+/// Nothing carries a file over 34 MB since Hollow Share went: a send of one fails at once
+/// on the sender, and the friend gets no header for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_file_over_the_limit_is_refused_at_send() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 214;
+    const B_MASTER: u8 = 215;
+    let a_master = tag_kp(A_MASTER).peer_id();
+    let b_master = tag_kp(B_MASTER).peer_id();
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    drain_events(&mut a);
+    drain_events(&mut b);
+
+    let send = |name: &str, len: u64, mid: &str| {
+        let path = global_tmp.path().join(name);
+        std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+        NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: Some(b_master.clone()), server_id: None, channel_id: None,
+            file_path: path.to_str().unwrap().to_string(), message_id: mid.to_string(), message_text: String::new(),
+            vthumb: None, override_width: None, override_height: None, voice: false, poster: None, album: None,
+        }))
+    };
+    a.cmd_tx.send(send("big.bin", super::file_transfer::DEFAULT_MAX_FILE_SIZE + 1, "big-send")).await.unwrap();
+    let mut refusal = None;
+    assert!(
+        wait_event(&mut a, std::time::Duration::from_secs(10), |ev| match ev {
+            NetworkEvent::FileFailed { file_id, error } if file_id == "big-send" => {
+                refusal = Some(error.clone());
+                true
+            }
+            _ => false,
+        })
+        .await,
+        "a send over the limit did not fail on the sender",
+    );
+    assert!(refusal.is_some_and(|e| e.contains("too large")), "the send failed for another reason");
+    // Refused by its size before anything reads it: a file nobody may read says so too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = send("locked.bin", super::file_transfer::DEFAULT_MAX_FILE_SIZE + 1, "locked-send");
+        std::fs::set_permissions(global_tmp.path().join("locked.bin"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        a.cmd_tx.send(locked).await.unwrap();
+        let mut why = None;
+        assert!(
+            wait_event(&mut a, std::time::Duration::from_secs(10), |ev| match ev {
+                NetworkEvent::FileFailed { file_id, error } if file_id == "locked-send" => {
+                    why = Some(error.clone());
+                    true
+                }
+                _ => false,
+            })
+            .await,
+            "an unreadable send over the limit did not fail",
+        );
+        assert!(why.is_some_and(|e| e.contains("too large")), "the file was read before its size was judged");
+    }
+    a.cmd_tx.send(send("small.bin", 1000, "small-send")).await.unwrap();
+    let mut names = Vec::new();
+    assert!(
+        wait_event(&mut b, std::time::Duration::from_secs(20), |ev| match ev {
+            NetworkEvent::FileHeaderReceived { file_name, .. } => {
+                names.push(file_name.clone());
+                file_name == "small.bin"
+            }
+            _ => false,
+        })
+        .await,
+        "the small file never arrived, so the refusal above proves nothing",
+    );
+    assert!(!names.iter().any(|n| n == "big.bin"), "the friend got a header for a file over the limit");
+    drop((a, b));
+}
+
+/// What Hollow Share left under the data root is gone once a node of this build starts,
+/// and a download it saved to a folder the user picked is readable there (HOL-SEC-270).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_node_start_erases_what_share_left_behind() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let shares = global_tmp.path().join("shares");
+    std::fs::create_dir_all(shares.join("send_ab12")).unwrap();
+    std::fs::write(shares.join("movie.mp4"), b"an old share download").unwrap();
+    std::fs::write(shares.join("send_ab12").join("holiday.mov"), b"a cleaned send copy").unwrap();
+    let picked = crate::test_tmp::tempdir().expect("a folder the user picked");
+    let saved = picked.path().join("film.mkv");
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+    let relay = MockRelay::new();
+    let master = NativeKeypair::from_secret_bytes(&seed_bytes(216));
+    let node = spawn_node_staged_at(&relay, master, 216, &[], |store, db, pass| {
+        super::at_rest::init(db, pass).expect("key ring");
+        super::at_rest::write_all(&saved, &bytes).expect("a sealed share download");
+        store.note_share_unseal_for_test(&saved.to_string_lossy(), false);
+    })
+    .await;
+    assert!(wait_until(10, async || !shares.exists()).await, "shares/ outlived the start");
+    assert!(
+        wait_until(10, async || std::fs::read(&saved).is_ok_and(|b| b == bytes)).await,
+        "a share download in a folder the user picked stayed sealed",
+    );
+    drop(node);
+}
+
+// t7-share2
+
+/// HOL-SEC-270: a holder never serves a file over the send limit (an old Hollow Share
+/// download): it answers like one it no longer holds, so the asker's pull ends at once
+/// and no stream opens, where the bytes would only be refused for their size. The answer
+/// comes even while every relay place the asker may hold is taken: it never waits as busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_file_over_the_limit_is_never_served() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 217;
+    const B_MASTER: u8 = 218;
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    sleep_ms(1200).await;
+    let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    sleep_ms(1000).await; // auto-download advert settle, so A sends B the card alone
+    drain_events(&mut a);
+    drain_events(&mut b);
+    super::file_handler::set_auto_download_conf(
+        34,
+        std::collections::HashMap::from([(format!("dm:{a_master}"), false)]),
+    );
+
+    let src = global_tmp.path().join("small_then_big.bin");
+    std::fs::write(&src, b"a small file").expect("write src file");
+    a.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: Some(b.master_id.clone()),
+            server_id: None,
+            channel_id: None,
+            file_path: src.to_str().unwrap().to_string(),
+            message_id: "small-then-big".to_string(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: false,
+            poster: None,
+            album: None,
+        })))
+        .await
+        .unwrap();
+    let mut got_fid = None;
+    let got = wait_event(&mut b, std::time::Duration::from_secs(30), |ev| {
+        if let NetworkEvent::FileHeaderReceived { file_id, file_name, .. } = ev
+            && file_name.starts_with("small_then_big")
+        {
+            got_fid = Some(file_id.clone());
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(got, "B must get the card");
+    let fid = got_fid.expect("file id from header");
+    assert!(wait_until(20, async || a.file_meta(&fid).is_some_and(|m| m.disk_path.is_some())).await, "A keeps its copy");
+    assert!(wait_until(20, async || super::ws_stream_transfer::relay_streams_running(&a.device_id) == 0).await, "A's push never ended");
+    // What A holds under this card is now over the limit, as an old share download is.
+    let held = a.file_meta(&fid).and_then(|m| m.disk_path).expect("A's copy");
+    let over = super::file_transfer::DEFAULT_MAX_FILE_SIZE as usize + 1;
+    super::at_rest::write_all(std::path::Path::new(&held), &vec![7u8; over]).expect("grow A's copy");
+    let opened_before = relay.stream_opens(&a.device_id, &b.device_id).len();
+    drain_events(&mut b);
+    let busy = super::ws_stream_transfer::hold_relay_places(&a.device_id, &b.device_id);
+
+    b.cmd_tx
+        .send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: a_master.clone(), chunks: Vec::new() })
+        .await
+        .unwrap();
+    // A's answer is the negative one: no header for the card, and the ask ends on A's word.
+    let (mut ended, mut headed) = (None, false);
+    let answered = wait_event(&mut b, std::time::Duration::from_secs(20), |ev| match ev {
+        NetworkEvent::FileHeaderReceived { file_id, .. } if *file_id == fid => {
+            headed = true;
+            false
+        }
+        NetworkEvent::FileAvailability { file_id, state, peer_id } if *file_id == fid && state != "requesting" => {
+            ended = Some((state.clone(), peer_id.clone()));
+            true
+        }
+        _ => false,
+    })
+    .await;
+    sleep_ms(2000).await; // absence: no stream follows the answer
+    super::file_handler::set_auto_download_conf(34, std::collections::HashMap::new());
+    let opened = relay.stream_opens(&a.device_id, &b.device_id).split_off(opened_before);
+    assert!(!headed, "A answered the pull of a file over the limit with its header");
+    assert!(
+        answered && ended == Some(("gone".to_string(), a_master.clone())),
+        "the pull did not end on A's answer that it cannot serve the file: {ended:?}",
+    );
+    assert!(opened.is_empty(), "A streamed a file over the limit: {opened:?}");
+    drop((busy, a, b));
+}
+
+// t7-share3
+
+/// HOL-SEC-270: a download pulls the shards its manifest names, so a member's manifest
+/// for a file over the send limit never lands live, and one already stored (from before
+/// the ingest check) starts no download.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_vault_manifest_over_the_send_limit_pulls_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+    let (o, mut a, m, server_id) = vault_trio(&relay, 165, 166, 167).await;
+    let channel = general_channel_of(&server_id);
+    let limit = super::file_transfer::DEFAULT_MAX_FILE_SIZE;
+    let manifest = |tag: char, size: u64| crate::vault::pipeline::VaultManifest {
+        content_id: tag.to_string().repeat(64),
+        encryption_key: "00".repeat(32),
+        nonce: "00".repeat(12),
+        original_size: size,
+        k: 3,
+        m: 2,
+        shard_count: 5,
+        file_name: "huge.mkv".into(),
+        mime_type: "video/x-matroska".into(),
+        storage_tier: "standard".into(),
+        created_at: 1,
+        creator_peer_id: o.master_id.clone(),
+        channel_id: channel.clone(),
+        message_id: String::new(),
+        shard_hashes: Vec::new(),
+    };
+    let broadcast = |m: &crate::vault::pipeline::VaultManifest| super::types::MessageEnvelope::VaultManifestBroadcast {
+        sid: server_id.clone(),
+        cid: m.content_id.clone(),
+        chid: channel.clone(),
+        manifest: serde_json::to_string(m).unwrap(),
+    };
+    let (huge, fits) = (manifest('a', limit + 1), manifest('b', limit));
+    // Olm keeps order: once the second has landed, the first was judged.
+    olm_envelope_as(&o, &a, broadcast(&huge)).await;
+    olm_envelope_as(&o, &a, broadcast(&fits)).await;
+    let landed = |cid: &str| vault_store_of(&a).manifest_home(cid).unwrap().is_some();
+    assert!(wait_until(20, async || landed(&fits.content_id)).await, "a manifest at the send limit never landed");
+    assert!(!landed(&huge.content_id), "a manifest for a file over the send limit landed");
+
+    let stored = manifest('c', limit + 1);
+    vault_store_of(&a).save_manifest(&server_id, &channel, &stored).expect("an old manifest held");
+    let got = vault_download(&mut a, &server_id, &stored.content_id).await;
+    assert_eq!(
+        got,
+        Err("This file is too big to download. Hollow sends files up to 34 MB.".to_string()),
+        "a download of a file over the send limit started",
+    );
+    drop((o, m));
+}
+
+// t7-share4
+
+/// HOL-SEC-270: a manifest's creator pins the hashes of its shards, so it can pin bytes
+/// far larger than its file makes. A download's pull of such a shard is refused when its
+/// stream opens, at the size the manifest names, and a pinned oversized copy pushed
+/// inline never lands either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_pinned_oversized_shard_is_refused_at_its_ceiling() {
+    use base64::Engine as _;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+    let (o, mut a, m, server_id) = vault_trio(&relay, 165, 166, 167).await;
+    let channel = general_channel_of(&server_id);
+    let cid = "d4".repeat(32);
+    let mut manifest = crate::vault::pipeline::VaultManifest {
+        content_id: cid.clone(),
+        encryption_key: "00".repeat(32),
+        nonce: "00".repeat(12),
+        original_size: 3_000,
+        k: 3,
+        m: 2,
+        shard_count: 5,
+        file_name: "small.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        storage_tier: "standard".into(),
+        created_at: 1,
+        creator_peer_id: o.master_id.clone(),
+        channel_id: channel.clone(),
+        message_id: String::new(),
+        shard_hashes: Vec::new(),
+    };
+    let bound = manifest.shard_len_bound(4) as usize;
+    // Streamed shards span several relay frames; the inline ones fit one Olm message.
+    let sizes = [600_000, 600_000, 600_000, 10_000, bound];
+    let shards: Vec<Vec<u8>> = sizes.iter().enumerate().map(|(si, len)| vec![0x40 + si as u8; *len]).collect();
+    manifest.shard_hashes = shards.iter().map(|s| crate::vault::content_store::content_id(s)).collect();
+    let tier = crate::vault::content_store::StorageTier::Standard;
+    for si in 0..3u16 {
+        vault_store_of(&o)
+            .store_shard(&server_id, &cid, si, 3, 2, manifest.original_size, tier, &shards[si as usize])
+            .expect("the creator keeps its oversized shards");
+    }
+    let a_store = vault_store_of(&a);
+    a_store.save_manifest(&server_id, &channel, &manifest).expect("A holds the manifest");
+    let placed = |si: u16| crate::vault::placement::ShardPlacement {
+        shard_index: si,
+        target_peer: o.master_id.clone(),
+        shard_key: crate::vault::content_store::shard_key(&cid, si),
+    };
+    a_store.save_placements(&server_id, &cid, &[placed(0), placed(1), placed(2)]).expect("A knows the holder");
+    let held = |si: u16| a_store.has_shard(&crate::vault::content_store::shard_key(&cid, si)).unwrap();
+
+    let inline = |si: u16| super::types::MessageEnvelope::ShardStore {
+        inner: Box::new(super::types::ShardStorePayload {
+            sid: server_id.clone(),
+            cid: cid.clone(),
+            si,
+            sk: crate::vault::content_store::shard_key(&cid, si),
+            k: 3,
+            m: 2,
+            total_size: manifest.original_size,
+            tier: "standard".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(&shards[si as usize]),
+            chunks: 0,
+            target: None,
+        }),
+    };
+    // Olm keeps order: once the copy at its size has landed, the larger one was judged.
+    olm_envelope_as(&o, &a, inline(3)).await;
+    olm_envelope_as(&o, &a, inline(4)).await;
+    assert!(wait_until(20, async || held(4)).await, "a pinned copy at its size never landed");
+    assert!(!held(3), "a pinned copy larger than its manifest names landed");
+
+    relay.hold_streams(&o.device_id, &a.device_id);
+    a.cmd_tx
+        .send(NodeCommand::VaultDownloadFile { server_id: server_id.clone(), content_id: cid.clone() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(20, async || relay.held_stream_count(&o.device_id, &a.device_id) >= 6).await,
+        "the creator streams the two shards A asked for",
+    );
+    let ids: Vec<String> = (0..2u16).map(|si| super::vault_ops::shard_stream_id(&cid, si, &o.device_id, &a.device_id)).collect();
+    let opened = || transfer_temps(".ws_recv_").into_iter().filter(|t| ids.iter().any(|id| t.contains(id.as_str()))).count();
+    relay.release_streams_first(&o.device_id, &a.device_id, 1);
+    flush_frames(&relay, &mut a).await;
+    assert_eq!(opened(), 0, "a shard stream past the size its manifest names was opened");
+
+    relay.release_streams(&o.device_id, &a.device_id, true);
+    flush_frames(&relay, &mut a).await;
+    assert!((0..2u16).all(|si| !held(si)), "an oversized pinned shard landed");
+    assert_eq!(opened(), 0, "a refused stream's continuation opened it");
+    drop((o, m));
 }

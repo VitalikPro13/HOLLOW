@@ -457,7 +457,4 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   whose state is gone as one we are out of, and the kick/ban teardown, the delete op (both
   twins) and the sync-reconciled eviction all call it. A teardown that removes the state
   first and skips the call leaves a ghost call redialling the others (session 36).
-- The Share lane answers only a peer that proved one of our share links
-  (`holds_a_link_we_serve`); Always relay does not cover files over 34 MB (Settings says
-  so). HOL-SEC-141.
 - Log lines carrying `derived_key`/`raw_key` from libwebrtc are dropped in both sinks.

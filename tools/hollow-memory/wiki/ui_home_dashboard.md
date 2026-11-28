@@ -172,5 +172,5 @@ The Friends dialog is `dialogs/friends_manager_dialog.dart` (`showFriendsManager
 - `friendsProvider.notifier` — sendRequest, acceptRequest, rejectRequest, removeFriend
 - `favouriteFriendsProvider.notifier` — toggle, remove, reorder
 - `splitViewProvider.notifier` — navigateRightToPeer, closeSplit
-- `archiveTabOpenProvider`, `shareTabOpenProvider` — closed on friend selection
+- `archiveTabOpenProvider` — closed on friend selection
 - `newsProvider.notifier.refresh()`, `updaterProvider.notifier.checkForUpdates()` — manual refresh

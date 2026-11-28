@@ -92,7 +92,7 @@ class GuestSenderProfile {
   const GuestSenderProfile({required this.name, this.avatar});
 }
 
-/// Panel visibility — mirrors shareTabOpenProvider / archiveTabOpenProvider.
+/// Panel visibility — mirrors archiveTabOpenProvider.
 final guestTabOpenProvider = StateProvider<bool>((ref) => false);
 
 /// Which server is expanded in the accordion sidebar.

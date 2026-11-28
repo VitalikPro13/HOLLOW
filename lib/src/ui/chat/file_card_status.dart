@@ -18,9 +18,6 @@ enum FileCardControl {
   /// Nothing to press: the queued ask self-heals when a holder shows up, and
   /// the hover-bar Download still re-issues it by hand.
   none,
-
-  /// Tap to try again: a share-backed file whose swarm has no seeders.
-  retry,
 }
 
 /// The caption under the file name, and what the control does.
@@ -50,8 +47,7 @@ class FileCardStatus {
 const String kFileCardExpiredCaption =
     "Removed by this server's retention policy";
 
-/// Nobody who has the file is reachable: the channel wording, borrowed by a
-/// share-backed file with no seeders.
+/// Nobody who has the file is reachable: the channel wording.
 const String kFileCardWaitingCaption = 'Waiting for a peer who has this file';
 
 /// A request is out and unanswered.
@@ -69,8 +65,8 @@ String fileCardGoneCaption(String name) => '$name no longer has this file';
 ///
 /// [nameOf] maps a MASTER identity to a display name and is only ever called
 /// with the availability peer, so a caller may resolve that one profile alone.
-/// Precedence runs most certain first: expired row, then a share-backed file
-/// with no seeders, then Rust's ask walk, then the plain Download button.
+/// Precedence runs most certain first: expired row, then Rust's ask walk, then
+/// the plain Download button.
 /// Idle path only: a transfer in flight draws progress, a complete one content.
 FileCardStatus fileCardStatus({
   required FileAttachment attachment,
@@ -81,18 +77,6 @@ FileCardStatus fileCardStatus({
     return const FileCardStatus(
       control: FileCardControl.none,
       caption: kFileCardExpiredCaption,
-    );
-  }
-
-  final isComplete = attachment.isComplete || (transfer?.isComplete ?? false);
-  // Share-backed (>34 MB) with an empty swarm.
-  if (transfer?.shareRootHash != null &&
-      !isComplete &&
-      (transfer?.seeders ?? -1) == 0 &&
-      (transfer?.chunksReceived ?? 0) == 0) {
-    return const FileCardStatus(
-      control: FileCardControl.retry,
-      caption: kFileCardWaitingCaption,
     );
   }
 
@@ -170,7 +154,6 @@ FileBarAction fileBarAction({
   );
   switch (status.control) {
     case FileCardControl.download:
-    case FileCardControl.retry:
       return FileBarAction.download;
     case FileCardControl.busy:
       return FileBarAction.stopWaiting;

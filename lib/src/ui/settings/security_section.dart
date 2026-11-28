@@ -453,11 +453,9 @@ Future<void> _offerRestart(
 
 @visibleForTesting
 const kAlwaysRelaySubtitle =
-    "Calls, video, screen shares and files up to 34 MB go through the relay, "
-    "your friends' too, so no one you talk to sees your IP address. Bigger "
-    'files go straight to the person you send them to, who can see your IP '
-    'address. Quality may drop a little. Calls already open keep their route '
-    'until a restart.';
+    "Calls, video, screen shares and files go through the relay, your "
+    "friends' too, so no one you talk to sees your IP address. Quality may "
+    'drop a little. Calls already open keep their route until a restart.';
 
 @visibleForTesting
 const kPeerForwardingSubtitle =

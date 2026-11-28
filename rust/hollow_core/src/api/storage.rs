@@ -52,6 +52,26 @@ pub(crate) fn store_test_lock() -> std::sync::MutexGuard<'static, ()> {
     lock
 }
 
+/// A file name someone else chose, as the one inert path component a Save dialog
+/// may suggest: the rule received files already follow.
+#[frb(sync)]
+pub fn safe_save_name(raw: String) -> String {
+    crate::node::file_name::safe_file_name(&raw)
+}
+
+/// Evict vault cache files that exceed the 1 GB cap.
+/// `exempt_paths` lists files that should NOT be evicted (e.g. currently playing video).
+/// Returns bytes freed.
+#[frb]
+pub fn evict_vault_cache(exempt_paths: Vec<String>) -> Result<u64, String> {
+    let exempt: std::collections::HashSet<std::path::PathBuf> =
+        exempt_paths.iter().map(std::path::PathBuf::from).collect();
+    crate::vault::pipeline::evict_cache_if_needed(
+        crate::vault::pipeline::VAULT_CACHE_CAP,
+        &exempt,
+    )
+}
+
 static CACHED_PEER_ID: OnceLock<String> = OnceLock::new();
 
 pub(crate) fn get_peer_id() -> Result<&'static str, String> {
@@ -1028,11 +1048,6 @@ pub struct StoredFileInfo {
     /// Back-reference to the vault-stored video this file is a thumbnail for, which the
     /// UI uses to draw the play overlay and start the vault download on tap.
     pub video_thumb: Option<crate::api::network::VideoThumbRef>,
-    /// Persisted share swarm root hash for share-backed (>34 MB) files —
-    /// lets a manual download rejoin the share after a restart (issue #41).
-    pub share_root_hash: Option<String>,
-    /// Persisted share AES key (hex) paired with `share_root_hash`.
-    pub share_key_hex: Option<String>,
     /// Tiny base64 WebP placeholder, rendered blurred under the Download button while
     /// the real bytes are gated or undownloaded.
     pub thumb_b64: Option<String>,
@@ -1060,8 +1075,6 @@ fn stored_file_to_ffi(f: crate::storage::messages::StoredFile) -> StoredFileInfo
         disk_path: f.disk_path,
         expired_at: f.expired_at,
         video_thumb: f.video_thumb.map(crate::api::network::VideoThumbRef::from),
-        share_root_hash: f.share_ref.as_ref().map(|s| s.root_hash.clone()),
-        share_key_hex: f.share_ref.map(|s| s.key),
         thumb_b64: f
             .thumb_b64
             .and_then(|t| crate::node::image_convert::peer_thumb_for_display(&t))
@@ -1772,7 +1785,7 @@ fn transfer_temp(leaf: &str) -> bool {
 
 /// A file of `vault/` or `files/` a snapshot carries.
 fn snapshot_leaf(leaf: &str) -> bool {
-    !transfer_temp(leaf) && crate::node::share_handler::is_inert_file_name(leaf)
+    !transfer_temp(leaf) && crate::node::file_name::is_inert_file_name(leaf)
 }
 
 /// Where a snapshot entry lands under the data folder; `None` for a transfer temp an
@@ -3163,7 +3176,6 @@ mod tests {
             hidden_at: None,
             expired_at: None,
             video_thumb: None,
-            share_ref: None,
             thumb_b64: Some(thumb),
             sha256: None,
         };
@@ -3462,14 +3474,6 @@ mod tests {
             file("cc33", &ours);
             let climbs = data.join("files").join("..").join("..").join("presenter").join("files").join("bb22.png");
             file("dd44", &climbs.to_string_lossy());
-            let doc = theirs.join("doc.pdf");
-            std::fs::write(&doc, b"theirs").unwrap();
-            store
-                .upsert_share(
-                    &"ee".repeat(32), "doc", "pdf", "application/pdf", 6, 6, 1, "{}", &[7u8; 32], "link",
-                    "completed", true, Some(doc.to_str().unwrap()), Some(theirs.to_str().unwrap()), 1000, None, None,
-                )
-                .unwrap();
             store.save_setting("ringtone_path", &their_file("ring.mp3")).unwrap();
             store.wal_checkpoint().unwrap();
         }
@@ -3489,11 +3493,6 @@ mod tests {
         let own = data.join("files").join("cc33.png").to_string_lossy().to_string();
         assert_eq!(path_of("cc33"), (Some(own), true), "a path in our own folder was dropped");
         assert_eq!(path_of("dd44"), (None, false), "a path climbing out of our folder is read");
-        let share = store.load_share(&"ee".repeat(32)).unwrap().unwrap();
-        assert_eq!(share.disk_path, None, "a share serves the presenter's file");
-        assert!(!share.seeding, "a share seeds bytes this device does not hold");
-        assert_eq!(share.state, "stale");
-        assert_eq!(share.save_dir, None, "a share saves into the presenter's folder");
         assert_eq!(store.load_setting("ringtone_path").unwrap(), None, "the ringtone plays the presenter's file");
     }
 

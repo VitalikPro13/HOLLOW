@@ -488,8 +488,6 @@ pub(crate) enum NetworkEvent {
         channel_id: String,   // peer_id for DMs
         /// Present when this FileHeader is the thumbnail for a vault video.
         video_thumb: Option<VideoThumbRef>,
-        /// Hidden Share back-reference for large files / progressive video streaming.
-        share_ref: Option<ShareRef>,
         /// Tiny base64 WebP placeholder shown blurred under the Download button.
         /// None for non-images and pre-0.9.4 senders.
         thumb_b64: Option<String>,
@@ -589,8 +587,7 @@ pub(crate) enum NetworkEvent {
     // -- WebRTC events --
     WebRtcSignal { peer_id: String, signal_type: String, payload: String, conn_id: String },
     /// Tell Dart to send a file over WebRTC data channel.
-    /// `chunk_index` is only meaningful when kind == "share_chunk"; otherwise 0.
-    WebRtcSendFile { peer_id: String, transfer_id: String, file_path: String, total_size: u64, kind: String, shard_index: u16, chunk_index: u32 },
+    WebRtcSendFile { peer_id: String, transfer_id: String, file_path: String, total_size: u64, kind: String, shard_index: u16 },
     // -- Voice call events --
     CallSignal { peer_id: String, signal_type: String, payload: String },
     /// One of our other devices entered or left a call, a voice channel or a
@@ -658,22 +655,6 @@ pub(crate) enum NetworkEvent {
     RecoveryPoolShardTransferred { server_id: String, content_id: String, shard_index: u16 },
     RecoveryPoolFileRecovered { server_id: String, content_id: String, disk_path: String },
     RecoveryPoolStopped { server_id: String },
-    // -- Hollow Share --
-    ShareManifestReady { root_hash: String, file_name: String, total_size: u64, chunk_count: u32 },
-    ShareProgress { root_hash: String, chunks_have: u32, chunks_total: u32, seeders: u8, leechers: u8, bytes_per_sec: u64 },
-    ShareCompleted { root_hash: String, disk_path: String },
-    /// Download/seed encountered a fatal error; swarm state has been dropped.
-    ShareFailed { root_hash: String, error: String },
-    ShareSeedingChanged { root_hash: String, seeding: bool, seeders: u8, leechers: u8, bytes_uploaded: u64 },
-    ShareCreated { root_hash: String, link: String, file_name: String, total_size: u64 },
-    /// Hidden share created for a large file or video streaming; carries the
-    /// root_hash and key a `ShareRef` on the FileHeader needs.
-    ShareCreatedHidden { root_hash: String, key_hex: String, file_name: String, total_size: u64 },
-    /// Result of share_list (returned via stream so it stays uniform with other queries).
-    ShareList { entries: Vec<ShareEntryRef> },
-    /// A share peer needs a WebRTC connection — Dart should call ensureConnection.
-    /// `hidden` indicates this is a hidden share (use TURN-enabled ICE config).
-    ShareNeedWebRtc { peer_id: String, hidden: bool },
     // -- License key events --
     LicenseError { reason: String },
     // -- Relay operator denylist (t14-deny) --
@@ -708,25 +689,6 @@ pub(crate) enum NetworkEvent {
     OverlayPortChanged { port: u16 },
     /// How many overlay pages hold an event stream open right now.
     OverlayStreamsChanged { open: u32 },
-}
-
-/// Lightweight ShareEntry for streaming lists to Dart; the persisted row is
-/// wider (manifest JSON, encryption key) and Dart only needs what it renders.
-#[derive(Clone)]
-pub(crate) struct ShareEntryRef {
-    pub root_hash: String,
-    pub file_name: String,
-    pub total_size: u64,
-    pub chunks_have: u32,
-    pub chunks_total: u32,
-    pub state: String,           // "downloading" | "completed" | "paused" | "failed"
-    pub seeding: bool,
-    pub disk_path: Option<String>,
-    pub bytes_uploaded: u64,
-    pub share_link: String,
-    pub created_at: i64,
-    pub server_id: Option<String>,
-    pub context_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -806,7 +768,6 @@ pub(crate) struct SendFilePayload {
     pub vthumb: Option<VideoThumbRef>,
     pub override_width: Option<u32>,
     pub override_height: Option<u32>,
-    pub share_ref: Option<ShareRef>,
     /// True for recorded voice messages. The wire name is the recorder's temp
     /// basename, so the auto-download-gate exemption has to come from Dart.
     pub voice: bool,
@@ -828,7 +789,6 @@ pub(crate) struct SendFileConvertedPayload {
     pub message_id: String,
     pub message_text: String,
     pub vthumb: Option<VideoThumbRef>,
-    pub share_ref: Option<ShareRef>,
     pub original_name: String,
     pub is_image: bool,
     pub final_data: Vec<u8>,
@@ -1455,18 +1415,8 @@ pub(crate) enum NodeCommand {
     // -- WebRTC commands --
     WebRtcPeerConnected { peer_id: String },
     WebRtcPeerDisconnected { peer_id: String },
-    /// Hollow Share's DEDICATED STUN-only data channel. Tracked in its own set
-    /// (`webrtc_share_peers`), never mixed with the general one: that channel
-    /// carries TURN, and multi-GB Share payloads must not land on the relay.
-    WebRtcSharePeerConnected { peer_id: String },
-    WebRtcSharePeerDisconnected { peer_id: String },
-    /// A Share chunk transfer failed on the Share channel. Separate from
-    /// `WebRtcTransferFailed` so a Share hiccup cannot evict the peer from the
-    /// general set and knock DM/channel files onto the WS relay.
-    WebRtcShareTransferFailed { transfer_id: String, peer_id: String, error: String },
     WebRtcSendSignal { peer_id: String, signal_type: String, payload: String, conn_id: String },
-    /// `chunk_index` is only meaningful when kind == "share_chunk"; for "file" / "shard" it's ignored.
-    WebRtcTransferComplete { transfer_id: String, temp_path: String, sender_peer_id: String, kind: String, shard_index: u16, chunk_index: u32 },
+    WebRtcTransferComplete { transfer_id: String, temp_path: String, sender_peer_id: String, kind: String, shard_index: u16 },
     WebRtcSendComplete { transfer_id: String },
     /// Bytes of a data-channel file stream received so far; shown on the card of the file
     /// the stream id names, never on an id alone.
@@ -1592,27 +1542,6 @@ pub(crate) enum NodeCommand {
     InitiateRecoveryPool { server_id: String, token: String },
     JoinRecoveryPool { server_id: String, token: String },
     StopRecoveryPool { server_id: String },
-    // -- Hollow Share --
-    /// Build a ShareManifest from a local file, persist it, generate the link, start auto-seeding.
-    /// Emits ShareCreated on success.
-    ShareCreate { source_path: String },
-    /// Create a hidden Share (not shown in Share tab) for large file / video streaming.
-    /// Emits ShareCreatedHidden on success.
-    ShareCreateHidden { source_path: String },
-    /// Decode a hollow://share/ link, join the swarm room, fetch the manifest from any peer.
-    /// Emits ShareManifestReady or ShareFailed.
-    ShareOpenLink { link: String, server_id: Option<String>, context_type: Option<String> },
-    /// After ShareManifestReady, begin downloading chunks into save_dir.
-    /// When `sequential` is true, chunks are fetched in order (for video streaming).
-    ShareStart { root_hash: String, save_dir: String, link: String, sequential: bool },
-    /// Stop an in-flight download (keeps partial file + bitmap for resume).
-    ShareCancel { root_hash: String },
-    /// Toggle seeding for a completed share (joins/leaves the swarm room).
-    ShareSetSeeding { root_hash: String, seeding: bool },
-    /// Drop a share entry. If delete_file = true, also unlinks the file/partial.
-    ShareRemove { root_hash: String, delete_file: bool },
-    /// Enumerate persisted shares; result returned via NetworkEvent::ShareList.
-    ShareList,
 
     /// TEST-ONLY: read a live snapshot of the event loop's in-memory MLS/Olm state,
     /// which the running loop owns and nothing outside can otherwise read, and
@@ -1820,9 +1749,6 @@ impl NodeCommand {
             Self::RequestShardFromPeer { .. } => "RequestShardFromPeer",
             Self::WebRtcPeerConnected { .. } => "WebRtcPeerConnected",
             Self::WebRtcPeerDisconnected { .. } => "WebRtcPeerDisconnected",
-            Self::WebRtcSharePeerConnected { .. } => "WebRtcSharePeerConnected",
-            Self::WebRtcSharePeerDisconnected { .. } => "WebRtcSharePeerDisconnected",
-            Self::WebRtcShareTransferFailed { .. } => "WebRtcShareTransferFailed",
             Self::WebRtcSendSignal { .. } => "WebRtcSendSignal",
             Self::WebRtcTransferComplete { .. } => "WebRtcTransferComplete",
             Self::WebRtcSendComplete { .. } => "WebRtcSendComplete",
@@ -1862,14 +1788,6 @@ impl NodeCommand {
             Self::InitiateRecoveryPool { .. } => "InitiateRecoveryPool",
             Self::JoinRecoveryPool { .. } => "JoinRecoveryPool",
             Self::StopRecoveryPool { .. } => "StopRecoveryPool",
-            Self::ShareCreate { .. } => "ShareCreate",
-            Self::ShareCreateHidden { .. } => "ShareCreateHidden",
-            Self::ShareOpenLink { .. } => "ShareOpenLink",
-            Self::ShareStart { .. } => "ShareStart",
-            Self::ShareCancel { .. } => "ShareCancel",
-            Self::ShareSetSeeding { .. } => "ShareSetSeeding",
-            Self::ShareRemove { .. } => "ShareRemove",
-            Self::ShareList => "ShareList",
             #[cfg(test)]
             Self::DebugSnapshot { .. } => "DebugSnapshot",
             #[cfg(test)]
@@ -3187,39 +3105,6 @@ pub(crate) enum HavenMessage {
         conn_id: String,
     },
 
-    // -- Hollow Share data-channel signaling --
-    //
-    // Share negotiates a SECOND, dedicated peer connection per peer from the
-    // STUN-only Share ICE config so its bytes never touch the relay (HOLLOW_PLAN
-    // §7A). It gets its own variants rather than a flag on RtcOffer/RtcAnswer on
-    // purpose: a client that predates the Share lane cannot parse these and DROPS
-    // them at the envelope layer, instead of handing a Share offer to its single
-    // data-channel layer, where the glare tiebreaker would tear down the live
-    // hollow-data connection its DMs and file transfers depend on.
-
-    /// SDP offer for the dedicated Hollow Share data channel.
-    #[serde(rename = "rtc_share_offer")]
-    RtcShareOffer {
-        sdp: String,
-        conn_id: String,
-    },
-
-    /// SDP answer for the dedicated Hollow Share data channel.
-    #[serde(rename = "rtc_share_answer")]
-    RtcShareAnswer {
-        sdp: String,
-        conn_id: String,
-    },
-
-    /// ICE candidate for the dedicated Hollow Share data channel.
-    #[serde(rename = "rtc_share_ice")]
-    RtcShareIceCandidate {
-        candidate: String,
-        sdp_mid: String,
-        sdp_mline_index: u32,
-        conn_id: String,
-    },
-
     // -- Voice call signaling --
 
     /// Invite a peer to a voice/video call.
@@ -3640,87 +3525,6 @@ pub(crate) enum HavenMessage {
         ct: String,
     },
 
-    // -- Hollow Share --
-    // Share control lives in HavenMessage, not MessageEnvelope: MessageEnvelope
-    // assumes a stable MLS group membership and a share swarm has none, since
-    // anyone with the link joins and leaves freely. On the wire each rides inside
-    // `ShareSealed`.
-
-    /// Sent by a peer that just joined a share swarm and needs the manifest.
-    /// Any seeder in the room responds with ShareManifestResponse.
-    #[serde(rename = "share_manifest_req")]
-    ShareManifestRequest {
-        root_hash: String,
-    },
-
-    /// Manifest payload (raw JSON bytes of ShareManifest, base64-encoded).
-    /// Receiver verifies SHA-256(manifest_bytes) == root_hash before trusting.
-    #[serde(rename = "share_manifest_resp")]
-    ShareManifestResponse {
-        root_hash: String,
-        manifest_b64: String,
-    },
-
-    /// Periodic broadcast of which chunks the sender holds.
-    /// bitmap_b64 is base64(little-endian-packed bits, MSB-first within each byte).
-    #[serde(rename = "share_have")]
-    ShareHave {
-        root_hash: String,
-        bitmap_b64: String,
-        chunk_count: u32,
-    },
-
-    /// Request a batch of chunks from a specific peer.
-    #[serde(rename = "share_chunk_req")]
-    ShareChunkRequest {
-        root_hash: String,
-        indices: Vec<u32>,
-    },
-
-    /// Inline chunk delivery for very small chunks; bulk path uses the existing
-    /// ws_stream binary frames + WebRtcSendFile pipeline with kind = "share_chunk".
-    /// Receiver verifies SHA-256(data) == manifest.chunk_hashes[index] then AES-GCM decrypts.
-    #[serde(rename = "share_chunk_resp")]
-    ShareChunkResponse {
-        root_hash: String,
-        index: u32,
-        data_b64: String,
-    },
-
-    /// A share control message sealed under a key derived from the share link
-    /// (`share_handler::seal_control`). The swarm is open to anyone who knows the
-    /// room, the relay included, so only the link key keeps its manifest and
-    /// requests to the link's holders.
-    #[serde(rename = "share_sealed")]
-    ShareSealed {
-        root_hash: String,
-        nonce: String,
-        ct: String,
-    },
-}
-
-// -- Hollow Share manifest --
-
-/// Manifest describing a shared file. Its SHA-256 IS the root_hash in the share
-/// link, which also names the swarm room; it travels sealed under the link key
-/// like the rest of the share's control traffic.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ShareManifest {
-    /// Format version; bump if the chunk hash domain or nonce derivation changes.
-    pub version: u16,
-    pub file_name: String,
-    pub mime: String,
-    pub total_size: u64,
-    /// 262_144 (256 KiB) for v1.
-    pub chunk_size: u32,
-    pub chunk_count: u32,
-    /// SHA-256 of each *encrypted* chunk (ciphertext || GCM tag), in order.
-    pub chunk_hashes: Vec<[u8; 32]>,
-    /// Unix seconds at creation time.
-    pub created_at: u64,
-    /// Optional creator-supplied note.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3848,8 +3652,6 @@ pub(crate) struct FileHeaderPayload {
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vthumb: Option<VideoThumbRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub share_ref: Option<ShareRef>,
     /// Microsecond send stamp of the companion message (Lamport). The
     /// captionless-offline-image path creates the MESSAGE row from this header, and
     /// the v2 message signature binds `order_us`, so inserting with a local
@@ -4775,8 +4577,7 @@ impl HavenMessage {
             | Self::SiblingServerAnnounce { .. }
             // Late from our inbox is its point; the stamp orders it and the Olm ratchet
             // refuses a replay.
-            | Self::AgeGateSync { .. }
-            | Self::ShareManifestResponse { .. } => false,
+            | Self::AgeGateSync { .. } => false,
             Self::KeyRequest { .. }
             | Self::KeyBundle { .. }
             | Self::DoorAsk { .. }
@@ -4827,9 +4628,6 @@ impl HavenMessage {
             | Self::RtcOffer { .. }
             | Self::RtcAnswer { .. }
             | Self::RtcIceCandidate { .. }
-            | Self::RtcShareOffer { .. }
-            | Self::RtcShareAnswer { .. }
-            | Self::RtcShareIceCandidate { .. }
             | Self::CallInvite { .. }
             | Self::CallAccept { .. }
             | Self::CallReject { .. }
@@ -4868,12 +4666,7 @@ impl HavenMessage {
             | Self::RecoveryShardReceived { .. }
             | Self::RecoveryStop
             | Self::RecoverySealed { .. }
-            | Self::MeetingSealed { .. }
-            | Self::ShareManifestRequest { .. }
-            | Self::ShareHave { .. }
-            | Self::ShareChunkRequest { .. }
-            | Self::ShareChunkResponse { .. }
-            | Self::ShareSealed { .. } => true,
+            | Self::MeetingSealed { .. } => true,
         }
     }
 
@@ -4941,11 +4734,6 @@ impl HavenMessage {
             | Self::ServerJoinRejected { .. }
             | Self::ServerJoinResolved { .. }
             | Self::ServerJoinWithdrawn { .. } => Lane::Join,
-            Self::ShareManifestRequest { .. }
-            | Self::ShareManifestResponse { .. }
-            | Self::ShareHave { .. }
-            | Self::ShareChunkRequest { .. }
-            | Self::ShareChunkResponse { .. } => Lane::Share,
             Self::RecoveryHello { .. }
             | Self::RecoveryWelcome { .. }
             | Self::RecoveryTransferPlan { .. }
@@ -5017,14 +4805,10 @@ impl HavenMessage {
             | Self::RtcOffer { .. }
             | Self::RtcAnswer { .. }
             | Self::RtcIceCandidate { .. }
-            | Self::RtcShareOffer { .. }
-            | Self::RtcShareAnswer { .. }
-            | Self::RtcShareIceCandidate { .. }
             | Self::PeerExchange { .. }
             | Self::RosterNotice { .. }
             | Self::RecoverySealed { .. }
-            | Self::MeetingSealed { .. }
-            | Self::ShareSealed { .. } => Lane::Relay,
+            | Self::MeetingSealed { .. } => Lane::Relay,
         }
     }
 
@@ -5126,9 +4910,6 @@ impl HavenMessage {
             | Self::RtcOffer { .. }
             | Self::RtcAnswer { .. }
             | Self::RtcIceCandidate { .. }
-            | Self::RtcShareOffer { .. }
-            | Self::RtcShareAnswer { .. }
-            | Self::RtcShareIceCandidate { .. }
             | Self::CallInvite { .. }
             | Self::CallAccept { .. }
             | Self::CallReject { .. }
@@ -5162,13 +4943,7 @@ impl HavenMessage {
             | Self::RecoveryTransferPlan { .. }
             | Self::RecoveryShardReceived { .. }
             | Self::RecoveryStop
-            | Self::RecoverySealed { .. }
-            | Self::ShareManifestRequest { .. }
-            | Self::ShareManifestResponse { .. }
-            | Self::ShareHave { .. }
-            | Self::ShareChunkRequest { .. }
-            | Self::ShareChunkResponse { .. }
-            | Self::ShareSealed { .. } => None,
+            | Self::RecoverySealed { .. } => None,
         }
     }
 }
@@ -5182,8 +4957,6 @@ pub(crate) enum Lane {
     Carried,
     /// Only inside [`MessageEnvelope::CallSignal`], whose arm whitelists it again.
     CallSignal,
-    /// Only inside [`HavenMessage::ShareSealed`], under the share's link key.
-    Share,
     /// Only inside [`HavenMessage::JoinSealed`], under a server's join key or a
     /// joiner's reply key.
     Join,
@@ -5640,19 +5413,6 @@ pub struct VideoThumbRef {
     /// Video duration in milliseconds.
     #[serde(default)]
     pub dur_ms: u32,
-}
-
-/// Back-reference to a hidden Share providing chunked P2P delivery for large
-/// files (>34 MB) or progressive video streaming, so the receiver joins the
-/// share swarm instead of waiting for a direct P2P binary stream.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShareRef {
-    /// Root hash of the share manifest (hex, 64 chars).
-    #[serde(default)]
-    pub root_hash: String,
-    /// AES-256-GCM encryption key for the share chunks (hex, 64 chars).
-    #[serde(default)]
-    pub key: String,
 }
 
 /// Identifies the ORIGINATOR of a (potentially forwarded) media stream
@@ -6118,6 +5878,40 @@ mod epoch_catchup_wire_tests {
     fn retired_file_chunk_is_refused_at_parse() {
         let envelope = r#"{"t":"file_chunk","fid":"f","idx":0,"data":""}"#;
         assert!(serde_json::from_str::<MessageEnvelope>(envelope).is_err());
+    }
+
+    /// Hollow Share is gone (Nov 2026): an older client's share control, its sealed
+    /// lane and its data-channel signals never parse, so no handler sees one.
+    #[test]
+    fn retired_share_frames_are_refused_at_parse() {
+        for frame in [
+            r#"{"type":"share_manifest_req","root_hash":"ab"}"#,
+            r#"{"type":"share_manifest_resp","root_hash":"ab","manifest_b64":""}"#,
+            r#"{"type":"share_have","root_hash":"ab","bitmap_b64":"","chunk_count":1}"#,
+            r#"{"type":"share_chunk_req","root_hash":"ab","indices":[0]}"#,
+            r#"{"type":"share_chunk_resp","root_hash":"ab","index":0,"data_b64":""}"#,
+            r#"{"type":"share_sealed","root_hash":"ab","nonce":"","ct":""}"#,
+            r#"{"type":"rtc_share_offer","sdp":"v=0","conn_id":"c"}"#,
+            r#"{"type":"rtc_share_answer","sdp":"v=0","conn_id":"c"}"#,
+            r#"{"type":"rtc_share_ice","candidate":"x","sdp_mid":"0","sdp_mline_index":0,"conn_id":"c"}"#,
+        ] {
+            assert!(serde_json::from_str::<HavenMessage>(frame).is_err(), "{frame}");
+        }
+    }
+
+    /// An older client's header for a file over the direct cap still names its share:
+    /// the key is ignored, so the header is judged like any other (and its size refuses it).
+    #[test]
+    fn an_old_share_backed_header_parses_without_its_share() {
+        let old = r#"{"t":"file_hdr","fid":"f","name":"big.bin","ext":"bin","mime":"application/octet-stream","size":40000000,"chunks":0,"ts":1,"share_ref":{"root_hash":"ab","key":"cd"}}"#;
+        match serde_json::from_str::<MessageEnvelope>(old).expect("an old header still parses") {
+            MessageEnvelope::FileHeader { inner } => {
+                assert_eq!(inner.size, 40_000_000);
+                let wire = serde_json::to_string(&inner).unwrap();
+                assert!(!wire.contains("share"), "the share reference survived: {wire}");
+            }
+            other => panic!("unexpected envelope: {other:?}"),
+        }
     }
 
     /// Tag pin: the probe's wire name is part of the protocol.

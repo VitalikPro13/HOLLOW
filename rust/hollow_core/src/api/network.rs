@@ -330,9 +330,6 @@ pub enum NetworkEvent {
         /// Video thumbnail back-reference, present when the FileHeader is a thumbnail
         /// for a vault video.
         video_thumb: Option<VideoThumbRef>,
-        /// Hidden Share back-reference for large files / progressive video streaming.
-        share_root_hash: Option<String>,
-        share_key_hex: Option<String>,
         /// Tiny base64 WebP placeholder thumbnail — rendered blurred under the
         /// Download button for gated/undownloaded images (issue #41 carry-over).
         thumb_b64: Option<String>,
@@ -417,7 +414,7 @@ pub enum NetworkEvent {
     /// Forward incoming WebRTC signaling message to Dart.
     WebRtcSignal { peer_id: String, signal_type: String, payload: String, conn_id: String },
     /// Tell Dart to send a file over WebRTC data channel.
-    WebRtcSendFile { peer_id: String, transfer_id: String, file_path: String, total_size: u64, kind: String, shard_index: u16, chunk_index: u32 },
+    WebRtcSendFile { peer_id: String, transfer_id: String, file_path: String, total_size: u64, kind: String, shard_index: u16 },
     // -- Voice call events (Phase 5B) --
     /// Forward incoming voice call signaling message to Dart.
     CallSignal { peer_id: String, signal_type: String, payload: String },
@@ -503,16 +500,6 @@ pub enum NetworkEvent {
     RecoveryPoolShardTransferred { server_id: String, content_id: String, shard_index: u16 },
     RecoveryPoolFileRecovered { server_id: String, content_id: String, disk_path: String },
     RecoveryPoolStopped { server_id: String },
-    // -- Hollow Share (Phase 7A) --
-    ShareManifestReady { root_hash: String, file_name: String, total_size: u64, chunk_count: u32 },
-    ShareProgress { root_hash: String, chunks_have: u32, chunks_total: u32, seeders: u8, leechers: u8, bytes_per_sec: u64 },
-    ShareCompleted { root_hash: String, disk_path: String },
-    ShareFailed { root_hash: String, error: String },
-    ShareSeedingChanged { root_hash: String, seeding: bool, seeders: u8, leechers: u8, bytes_uploaded: u64 },
-    ShareCreated { root_hash: String, link: String, file_name: String, total_size: u64 },
-    ShareCreatedHidden { root_hash: String, key_hex: String, file_name: String, total_size: u64 },
-    ShareList { entries: Vec<ShareEntry> },
-    ShareNeedWebRtc { peer_id: String, hidden: bool },
     // -- License key events --
     LicenseError { reason: String },
     // -- Relay operator denylist --
@@ -554,23 +541,6 @@ pub struct ReadMarkerEntry {
     pub message_id: String,
     /// Millisecond timestamp of that message on the reporting device.
     pub ts: i64,
-}
-
-/// Lightweight FFI mirror of node::types::ShareEntryRef.
-pub struct ShareEntry {
-    pub root_hash: String,
-    pub file_name: String,
-    pub total_size: u64,
-    pub chunks_have: u32,
-    pub chunks_total: u32,
-    pub state: String,
-    pub seeding: bool,
-    pub disk_path: Option<String>,
-    pub bytes_uploaded: u64,
-    pub share_link: String,
-    pub created_at: i64,
-    pub server_id: Option<String>,
-    pub context_type: Option<String>,
 }
 
 /// FFI-facing public channel entry for guest viewer.
@@ -1181,13 +1151,11 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
             NetworkEvent::MessageUnpinned { server_id, channel_id, message_id }
         }
         // -- File transfer events --
-        node::NetworkEvent::FileHeaderReceived { file_id, file_name, size_bytes, is_image, width, height, message_id, sender_id, server_id, channel_id, video_thumb, share_ref, thumb_b64 } => {
+        node::NetworkEvent::FileHeaderReceived { file_id, file_name, size_bytes, is_image, width, height, message_id, sender_id, server_id, channel_id, video_thumb, thumb_b64 } => {
             NetworkEvent::FileHeaderReceived {
                 file_id, file_name, size_bytes, is_image, width, height,
                 message_id, sender_id, server_id, channel_id,
                 video_thumb: video_thumb.map(VideoThumbRef::from),
-                share_root_hash: share_ref.as_ref().map(|r| r.root_hash.clone()),
-                share_key_hex: share_ref.map(|r| r.key),
                 thumb_b64: thumb_b64
                     .and_then(|t| node::image_convert::peer_thumb_for_display(&t))
                     .map(|(b64, _, _)| b64),
@@ -1292,8 +1260,8 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::WebRtcSignal { peer_id, signal_type, payload, conn_id } => {
             NetworkEvent::WebRtcSignal { peer_id, signal_type, payload, conn_id }
         }
-        node::NetworkEvent::WebRtcSendFile { peer_id, transfer_id, file_path, total_size, kind, shard_index, chunk_index } => {
-            NetworkEvent::WebRtcSendFile { peer_id, transfer_id, file_path, total_size, kind, shard_index, chunk_index }
+        node::NetworkEvent::WebRtcSendFile { peer_id, transfer_id, file_path, total_size, kind, shard_index } => {
+            NetworkEvent::WebRtcSendFile { peer_id, transfer_id, file_path, total_size, kind, shard_index }
         }
         // -- Voice call events (Phase 5B) --
         node::NetworkEvent::CallSignal { peer_id, signal_type, payload } => {
@@ -1388,50 +1356,6 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         }
         node::NetworkEvent::RecoveryPoolStopped { server_id } => {
             NetworkEvent::RecoveryPoolStopped { server_id }
-        }
-        // -- Hollow Share (Phase 7A) --
-        node::NetworkEvent::ShareManifestReady { root_hash, file_name, total_size, chunk_count } => {
-            NetworkEvent::ShareManifestReady { root_hash, file_name, total_size, chunk_count }
-        }
-        node::NetworkEvent::ShareProgress { root_hash, chunks_have, chunks_total, seeders, leechers, bytes_per_sec } => {
-            NetworkEvent::ShareProgress { root_hash, chunks_have, chunks_total, seeders, leechers, bytes_per_sec }
-        }
-        node::NetworkEvent::ShareCompleted { root_hash, disk_path } => {
-            NetworkEvent::ShareCompleted { root_hash, disk_path }
-        }
-        node::NetworkEvent::ShareFailed { root_hash, error } => {
-            NetworkEvent::ShareFailed { root_hash, error }
-        }
-        node::NetworkEvent::ShareSeedingChanged { root_hash, seeding, seeders, leechers, bytes_uploaded } => {
-            NetworkEvent::ShareSeedingChanged { root_hash, seeding, seeders, leechers, bytes_uploaded }
-        }
-        node::NetworkEvent::ShareCreated { root_hash, link, file_name, total_size } => {
-            NetworkEvent::ShareCreated { root_hash, link, file_name, total_size }
-        }
-        node::NetworkEvent::ShareList { entries } => {
-            NetworkEvent::ShareList {
-                entries: entries.into_iter().map(|e| ShareEntry {
-                    root_hash: e.root_hash,
-                    file_name: e.file_name,
-                    total_size: e.total_size,
-                    chunks_have: e.chunks_have,
-                    chunks_total: e.chunks_total,
-                    state: e.state,
-                    seeding: e.seeding,
-                    disk_path: e.disk_path,
-                    bytes_uploaded: e.bytes_uploaded,
-                    share_link: e.share_link,
-                    created_at: e.created_at,
-                    server_id: e.server_id,
-                    context_type: e.context_type,
-                }).collect(),
-            }
-        }
-        node::NetworkEvent::ShareNeedWebRtc { peer_id, hidden } => {
-            NetworkEvent::ShareNeedWebRtc { peer_id, hidden }
-        }
-        node::NetworkEvent::ShareCreatedHidden { root_hash, key_hex, file_name, total_size } => {
-            NetworkEvent::ShareCreatedHidden { root_hash, key_hex, file_name, total_size }
         }
         node::NetworkEvent::LicenseError { reason } => {
             NetworkEvent::LicenseError { reason }
@@ -3997,8 +3921,6 @@ pub fn send_file(
     vthumb: Option<VideoThumbRef>,
     override_width: Option<u32>,
     override_height: Option<u32>,
-    share_root_hash: Option<String>,
-    share_key_hex: Option<String>,
     is_voice: Option<bool>,
     poster_bytes: Option<Vec<u8>>,
     album: Option<String>,
@@ -4014,13 +3936,6 @@ pub fn send_file(
 
     let peer = peer_id.filter(|id| !id.is_empty());
 
-    let share_ref = match (share_root_hash, share_key_hex) {
-        (Some(rh), Some(k)) if !rh.is_empty() && !k.is_empty() => {
-            Some(node::ShareRef { root_hash: rh, key: k })
-        }
-        _ => None,
-    };
-
     let rt = get_runtime();
     rt.block_on(
         state
@@ -4035,7 +3950,6 @@ pub fn send_file(
                 vthumb: vthumb.map(node::VideoThumbRef::from),
                 override_width,
                 override_height,
-                share_ref,
                 voice: is_voice.unwrap_or(false),
                 // Defensive cap: a poster is one extracted frame, a few hundred KB at most.
                 poster: poster_bytes.filter(|p| !p.is_empty() && p.len() <= 8 * 1024 * 1024),
@@ -4151,57 +4065,6 @@ pub fn webrtc_peer_disconnected(peer_id: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Notify Rust that the DEDICATED Hollow Share data channel is open with a peer.
-///
-/// Tracked in its own set: Share runs a second, STUN-only peer connection so its
-/// bytes never ride the relay, and reporting it as a general channel would let Rust
-/// schedule Share chunks over the TURN-capable one.
-#[frb]
-pub fn webrtc_share_peer_connected(peer_id: String) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-    let rt = get_runtime();
-    rt.block_on(cmd_tx.send(node::NodeCommand::WebRtcSharePeerConnected { peer_id }))
-        .map_err(|e| format!("Failed to send command: {e}"))?;
-    Ok(())
-}
-
-/// Notify Rust that the dedicated Hollow Share data channel has closed.
-#[frb]
-pub fn webrtc_share_peer_disconnected(peer_id: String) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-    let rt = get_runtime();
-    rt.block_on(cmd_tx.send(node::NodeCommand::WebRtcSharePeerDisconnected { peer_id }))
-        .map_err(|e| format!("Failed to send command: {e}"))?;
-    Ok(())
-}
-
-/// Notify Rust that a Share chunk transfer failed on the Share data channel.
-/// Kept apart from [`webrtc_transfer_failed`], which also evicts the peer from the
-/// general set and drives the WS relay retry; neither applies to Share.
-#[frb]
-pub fn webrtc_share_transfer_failed(
-    transfer_id: String,
-    peer_id: String,
-    error: String,
-) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-    let rt = get_runtime();
-    rt.block_on(cmd_tx.send(node::NodeCommand::WebRtcShareTransferFailed {
-        transfer_id, peer_id, error,
-    }))
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-    Ok(())
-}
-
 /// Send a WebRTC signaling message to a peer, routed through the WSS relay.
 #[frb]
 pub fn webrtc_send_signal(
@@ -4238,34 +4101,18 @@ pub fn webrtc_transfer_complete(
     drop(guard);
     let rt = get_runtime();
     rt.block_on(cmd_tx.send(node::NodeCommand::WebRtcTransferComplete {
-        transfer_id, temp_path, sender_peer_id, kind, shard_index, chunk_index: 0,
+        transfer_id, temp_path, sender_peer_id, kind, shard_index,
     }))
     .map_err(|e| format!("Failed to send command: {e}"))?;
     Ok(())
 }
 
-/// Notify Rust that a WebRTC share-chunk transfer completed. Distinct from
-/// `webrtc_transfer_complete` because share chunks need a 32-bit chunk_index.
-#[frb]
-pub fn webrtc_share_chunk_complete(
-    transfer_id: String,
-    temp_path: String,
-    sender_peer_id: String,
-    chunk_index: u32,
-) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-    let rt = get_runtime();
-    rt.block_on(cmd_tx.send(node::NodeCommand::WebRtcTransferComplete {
-        transfer_id, temp_path, sender_peer_id,
-        kind: "share_chunk".to_string(),
-        shard_index: 0,
-        chunk_index,
-    }))
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-    Ok(())
+/// The most bytes a data channel shard stream `transfer_id` from device `sender_peer_id`
+/// may declare: the shard our pull of it expects, else the shard send limit (HOL-SEC-270).
+/// Safe before the node starts.
+#[frb(sync)]
+pub fn webrtc_shard_stream_ceiling(transfer_id: String, sender_peer_id: String) -> u64 {
+    crate::node::vault_ops::shard_stream_ceiling(&transfer_id, &sender_peer_id)
 }
 
 /// Report bytes received so far on a WebRTC file stream; Rust shows them on the card of
@@ -4696,7 +4543,6 @@ mod link_preview_ffi_tests {
                 server_id: String::new(),
                 channel_id: "c".into(),
                 video_thumb: None,
-                share_ref: None,
                 thumb_b64: Some(thumb),
             })
         };

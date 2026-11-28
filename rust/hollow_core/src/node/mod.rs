@@ -90,7 +90,7 @@ pub(crate) mod phrase_restore;
 pub(crate) mod settle_owed;
 pub(crate) mod standing;
 pub(crate) mod security_alerts;
-pub(crate) mod share_handler;
+pub(crate) mod file_name;
 pub(crate) mod shared_servers;
 pub(crate) mod social;
 pub(crate) mod support_creds;
@@ -123,6 +123,6 @@ mod store_open_floor;
 mod test_harness;
 
 pub(crate) use crdt_store::CrdtStore;
-pub(crate) use types::{new_channel_id, CallPresence, DestroyDelegation, DestroyIdentity, LinkPreviewRef, NetworkEvent, NodeCommand, PersonalEmoteEntry, RichCard, SendFilePayload, ShareRef, SignedDeviceList, VaultUploadFilePayload, VideoThumbRef};
+pub(crate) use types::{new_channel_id, CallPresence, DestroyDelegation, DestroyIdentity, LinkPreviewRef, NetworkEvent, NodeCommand, PersonalEmoteEntry, RichCard, SendFilePayload, SignedDeviceList, VaultUploadFilePayload, VideoThumbRef};
 pub(crate) use crypto_handler::verify_message_signature;
 pub(crate) use swarm::spawn_node;

@@ -499,14 +499,14 @@ pub fn file_names(data: &[u8]) {
     let pick = c.u8();
     let raw = c.rest();
     let s = text(raw);
-    let name = crate::node::share_handler::safe_file_name(&s);
-    assert!(crate::node::share_handler::is_inert_file_name(&name), "safe_file_name kept an unsafe name: {name:?}");
+    let name = crate::node::file_name::safe_file_name(&s);
+    assert!(crate::node::file_name::is_inert_file_name(&name), "safe_file_name kept an unsafe name: {name:?}");
     let base = std::path::Path::new("/hollow/files");
     let joined = base.join(&name);
     assert_eq!(joined.parent(), Some(base), "a safe name left its folder: {name:?}");
-    assert_eq!(crate::node::share_handler::safe_file_name(&name), name, "safe_file_name is not stable: {name:?}");
+    assert_eq!(crate::node::file_name::safe_file_name(&name), name, "safe_file_name is not stable: {name:?}");
     // An inert name is one safe_file_name keeps, below the length it cuts to.
-    if crate::node::share_handler::is_inert_file_name(&s) && s.len() <= 200 {
+    if crate::node::file_name::is_inert_file_name(&s) && s.len() <= 200 {
         assert_eq!(name, s, "an inert name was changed");
     }
 
@@ -532,29 +532,6 @@ pub fn file_names(data: &[u8]) {
             assert_eq!(fc::claim_refused(&id, Some(&commit)), None, "a file id refused its own commitment");
         }
     }
-}
-
-/// A share link someone pastes, the manifest its publisher serves and the chunk
-/// bitmaps peers announce: `[count u16][bitmap len u8][bitmap][link or manifest]`.
-pub fn share_wire(data: &[u8]) {
-    use crate::node::share_handler as sh;
-    let mut c = Cursor(data);
-    let count = u32::from(c.u16()) * 17;
-    let bits = c.short().to_vec();
-    let rest = c.rest();
-    let mut bitmap = sh::ChunkBitmap::from_bytes(bits, count);
-    for i in [0, count / 2, count.saturating_sub(1), count, u32::MAX] {
-        let _ = bitmap.has(i);
-        bitmap.set(i);
-    }
-    assert!(bitmap.count_set() <= count, "a bitmap counts more chunks than it has");
-    let _ = bitmap.is_complete();
-    let text = text(rest);
-    let _ = sh::decode_link(&text);
-    if let Ok(m) = serde_json::from_slice::<crate::node::types::ShareManifest>(rest) {
-        let _ = m.well_formed();
-    }
-    let _ = sh::manifest_root_hash(rest);
 }
 
 /// Message signature payloads: two field sets that differ (with absent and empty the
@@ -990,12 +967,6 @@ mod seeds {
         let fid_seed = format!("{}\u{1f}{}\u{1f}mid\u{1f}{}\u{1f}a.png\u{1f}png", "0".repeat(64), key(1).id, "a".repeat(64));
         out.put("file_names", &[&[1u8][..], fid_seed.as_bytes()].concat());
         out.put("message_sig", &[0u8; 64]);
-        let link = crate::node::share_handler::encode_link(&[1; 32], &[2; 32]);
-        out.put("share_wire", &[&[0u8, 3, 1, 0xff][..], link.as_bytes()].concat());
-        let manifest = serde_json::json!({"version": 1, "file_name": "a.bin", "mime": "application/octet-stream",
-            "total_size": 300_000, "chunk_size": 262_144, "chunk_count": 2, "chunk_hashes": (vec![[0u8; 32], [1u8; 32]]),
-            "created_at": 5});
-        out.put("share_wire", &[&[0u8, 2, 1, 0xc0][..], manifest.to_string().as_bytes()].concat());
         for id in [key(1).id.clone(), server_id.clone(), "conf:abc".into(), crate::node::sealed_box::key_to_text(&[9; 32])] {
             out.put("peer_ids", id.as_bytes());
         }
@@ -1096,7 +1067,6 @@ pub fn by_name(name: &str) -> Option<fn(&[u8])> {
         "join_lock" => join_lock,
         "file_names" => file_names,
         "message_sig" => message_sig,
-        "share_wire" => share_wire,
         "link_preview" => link_preview,
         "hollowpack" => hollowpack,
         "snapshot_zip" => snapshot_zip,

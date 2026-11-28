@@ -23,8 +23,7 @@ void _iceLog(String msg) {
 /// ([directWithNonFriendsProvider], HOL-SEC-237): every leg is built from
 /// [forPeer], so the policy cannot be forgotten at a call site. [state] is the
 /// config for a TRUSTED peer (a friend or one of our devices); listeners use it
-/// only as a "credentials changed" signal. Hollow Share is deliberately NOT
-/// covered ([shareIceConfigProvider]).
+/// only as a "credentials changed" signal.
 ///
 /// STUN is the relay's own coturn only: a third-party STUN server would learn
 /// the address of every device that opens a direct leg.
@@ -56,7 +55,7 @@ class IceConfigNotifier extends Notifier<Map<String, dynamic>> {
       ref.read(peerLegRelayOnlyProvider)(peerId);
 
   /// The ICE config for a leg with [peerId], offer and answer side alike:
-  /// every WebRTC lane except Share and the forwarder legs.
+  /// every WebRTC lane except the forwarder legs.
   Map<String, dynamic> forPeer(String peerId) =>
       _compose(relayOnly: relayOnlyWith(peerId));
 
@@ -142,14 +141,6 @@ final relayLacksTurnProvider = Provider<bool>((ref) {
   return ref.read(iceConfigProvider.notifier).relayLacksTurn;
 });
 
-/// STUN-only ICE config used by Hollow Share data channels.
-///
-/// Per HOLLOW_PLAN.md §7A share traffic must NOT consume relay (TURN)
-/// bandwidth; that capacity is reserved for messaging and voice. About 85% of
-/// peers connect via STUN.
-///
-/// Builds its own server list on purpose: it must stay STUN-only even when
-/// "Always relay calls" is ON. NEVER add TURN or an `iceTransportPolicy` here.
 /// The ONE per-peer verdict (HOL-SEC-237): Rust's `peer_leg_relay_only`, the
 /// function the node scrubs our signals by, so Dart and Rust never disagree on
 /// who is a friend, a sibling, blocked or a bare master id. A connection built
@@ -182,19 +173,4 @@ final peerLegTrustedProvider = Provider<bool Function(String peerId)>((ref) {
       return false;
     }
   };
-});
-
-final shareIceConfigProvider = Provider<Map<String, dynamic>>((ref) {
-  final domain = ref.watch(relayDomainProvider);
-  return {
-    'iceServers': [
-      {'urls': 'stun:$domain:3478'},
-    ],
-  };
-});
-
-/// ICE config for hidden Share connections (video streaming, large files).
-/// STUN-only — large file transfers through TURN would saturate relay bandwidth.
-final streamIceConfigProvider = Provider<Map<String, dynamic>>((ref) {
-  return ref.watch(shareIceConfigProvider);
 });

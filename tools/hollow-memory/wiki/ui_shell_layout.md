@@ -46,7 +46,6 @@ Top-level function:
    - `invisibleModeProvider.notifier.load()` — UI-only sync of invisible mode toggle.
    - `offlineInboxRetentionProvider` → `offlineInboxProvider`: offline delivery inbox.
    - `serverAvatarProvider` / `serverAvatarAnimProvider` / `serverBannerProvider` `.loadAll(serverIds)`: server imagery.
-   - `shareTabProvider.notifier.loadAll()` — share entries for `hollow://share` cards.
    - `favouriteFriendsProvider.notifier.load()` — favourite friends ordering.
    - `hiddenArchiveDmsProvider.notifier.load()` — hidden archive DMs.
    - `blockedUsersProvider.notifier.load()` / `verifiedPeersProvider.notifier.load()` / `securityAlertsProvider.notifier.load()`.
@@ -95,7 +94,6 @@ The `build()` method of `_HollowShellState` reads these providers every frame:
 Additional providers read within layout builders:
 - `splitViewProvider` — read in dock layout for split view state
 - `voiceChannelProvider` — read in both layouts for voice channel full-bleed detection
-- `shareTabOpenProvider` — read for share dashboard display
 - `archiveTabOpenProvider` — read for archive dashboard display
 
 ## Responsive Breakpoints and Layout Dispatch
@@ -156,11 +154,11 @@ Column
       └── HelpPanelSlider
 ```
 
-**Reachability:** the `ServerStrip` is Classic's only permanent rail, so it carries Browse Public Channels, Conferences and Help alongside Home / Share / Archive / servers. Those three otherwise live only on the dock's `BottomBar`, which Classic never renders, so without them the features had no entry point at all in this layout (issue #58 sweep). Full rail order in `ui_server_strip.md`.
+**Reachability:** the `ServerStrip` is Classic's only permanent rail, so it carries Browse Public Channels, Conferences and Help alongside Home / Archive / servers. Those three otherwise live only on the dock's `BottomBar`, which Classic never renders, so without them the features had no entry point at all in this layout (issue #58 sweep). Full rail order in `ui_server_strip.md`.
 
 **Voice channel full-bleed detection:** When the selected channel is a voice channel AND the user is in that channel AND screen share or camera is active, the member panel is hidden (`vcScreenShareFullBleed = true`). This gives the video content maximum width.
 
-**Main pane keying:** `_mainPaneKey()` names what the pane shows: `'guest'`, `'share'`, `'archive'`, `'conference'`, `'shop'`, `'settings-{serverId}'`, else `selectedChannelId ?? selectedPeerId ?? 'empty'`. The `Container`'s `ValueKey` resets the pane's state per view. Switching is instant, with no cross-fade.
+**Main pane keying:** `_mainPaneKey()` names what the pane shows: `'guest'`, `'archive'`, `'conference'`, `'shop'`, `'settings-{serverId}'`, else `selectedChannelId ?? selectedPeerId ?? 'empty'`. The `Container`'s `ValueKey` resets the pane's state per view. Switching is instant, with no cross-fade.
 
 ## Dock Layout Mode
 
@@ -307,20 +305,19 @@ The zoom trio ignores Shift on `+`/`-` (on most layouts `+` IS Shift+`=`) and ac
 `_buildChatOrEmpty()` determines what to show in the main chat area. Resolution order:
 
 1. `guestTabOpenProvider == true` → `PublicChannelBrowser` (public channel browser panel)
-2. `shareTabOpenProvider == true` → `ShareDashboard`
-3. `archiveTabOpenProvider == true` → `ArchiveDashboard`
-4. `conferenceTabOpenProvider == true` → `ConferenceDashboard`
-4b. The open server is held out (`heldOutPaneForOpenServer`: `serverHeldOutProvider`, our own fold no longer counts us) → `HeldOutServerPane`, whatever channel was open ("You may no longer be a member of X" + Leave; wiki `providers_server`). The channel sidebar then lists nothing and drops its invite button (`ChannelSidebar` reads `selectedServer.heldOut`), the member panel slot stays closed in Classic and Dock, and the rail menu drops Invite people. Split view's panes still show the chat, with the `held-out-banner` strip and a closed composer. `test/widget/held_out_shell_test.dart` pumps the real HollowShell (identity on disk, unlock pending) for both layouts.
-5. `selectedChannelId != null`:
+2. `archiveTabOpenProvider == true` → `ArchiveDashboard`
+3. `conferenceTabOpenProvider == true` → `ConferenceDashboard`
+3b. The open server is held out (`heldOutPaneForOpenServer`: `serverHeldOutProvider`, our own fold no longer counts us) → `HeldOutServerPane`, whatever channel was open ("You may no longer be a member of X" + Leave; wiki `providers_server`). The channel sidebar then lists nothing and drops its invite button (`ChannelSidebar` reads `selectedServer.heldOut`), the member panel slot stays closed in Classic and Dock, and the rail menu drops Invite people. Split view's panes still show the chat, with the `held-out-banner` strip and a closed composer. `test/widget/held_out_shell_test.dart` pumps the real HollowShell (identity on disk, unlock pending) for both layouts.
+4. `selectedChannelId != null`:
    - If `channel.channelType == ChannelType.voice` → `VoiceChannelPane` (keyed by `'vc:$channelId'`)
    - Otherwise → `ChannelChatPane` (keyed by `'ch:$channelId'`)
    - Fallback → `_buildChannelPlaceholder()` (shows `#channelName` header + placeholder text)
-6. `selectedPeerId == null`:
+5. `selectedPeerId == null`:
    - Dock mode → `HomeDashboard`
    - Classic mode → a `HollowEmptyState` ("Select a peer to start chatting")
 
    **The Home dashboard is a DOCK surface and stays one.** Classic's centre pane is a blank slate that only ever shows what the left panels select; dropping the dock's Home tab into it makes the two layouts bleed into each other. The consequence is deliberate: everything that lives only on the dashboard, the Network column included, is Dock-only by design, and the answer for a Classic user who wants it is "switch to Dock", not "render the dock's Home tab inside Classic".
-7. `selectedPeerId != null` → `ChatPane` (keyed by peer ID)
+6. `selectedPeerId != null` → `ChatPane` (keyed by peer ID)
 
 **Steps 1–4 (plus the Hollow Shop tab, `ShellTab.shop` / `shopTabOpenProvider`, checked after Conferences since 2026-09-02, and Settings, `ShellTab.settings` / `settingsTabOpenProvider` since 2026-09-24, which replaces the whole centre row and keeps the selection underneath) are ONE exclusive selection spread across six booleans.** Because the first open tab wins, a navigation site that clears three of them leaves the fourth covering whatever it just selected — that was issue #28 (Conferences over a freshly selected server channel). Switch them ONLY through `setShellTab(ref.read, ShellTab.x)` / `setShellTab(ref.read, null)` (`lib/src/core/providers/shell_tab.dart`), which is the one place that knows the full list; watch `anyShellTabOpenProvider` for "something is covering the chat" (the Home button's selected state). A source-scan guard in `test/shell_tab_test.dart` fails if any file outside `shell_tab.dart` writes a `*TabOpenProvider.notifier`.
 
@@ -328,7 +325,7 @@ The zoom trio ignores Shift on `+`/`-` (on most layouts `+` IS Shift+`=`) and ac
 
 `_buildChannelSidebar()` constructs a `ChannelSidebar` with all necessary callbacks:
 
-**onPeerSelected:** Clears share/archive tab state, sets `selectedPeerProvider`, marks DM as read via `unreadProvider`, switches to chat tab on mobile.
+**onPeerSelected:** Clears archive tab state, sets `selectedPeerProvider`, marks DM as read via `unreadProvider`, switches to chat tab on mobile.
 
 **onChannelSelected:** Sets `selectedChannelProvider`, remembers last channel for current server in `lastChannelPerServerProvider`, marks channel as read via `unreadProvider`, switches to chat tab on mobile.
 

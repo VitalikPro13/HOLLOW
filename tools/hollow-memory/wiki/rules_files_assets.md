@@ -44,7 +44,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   never). Otherwise it is declined like #41 (card kept, bytes
   deleted, `auto_download_off` pin); the viewport sweep (`requestVisibleFiles`, desktop pane
   AND phone route) pulls on view within the limit and re-runs when the channel comes back
-  on screen; share auto-start asks the same; a cut push is re-asked only while on screen;
+  on screen; a cut push is re-asked only while on screen;
   the post-link `recent_files_sweep` takes DM files only. The push fetch node keeps no channel bytes. A
   new path that writes peer content from a server to disk asks the same question. The set
   (`node/on_screen.rs`) is process-global and defaults to "nothing" in builds, "everything" under `cfg(test)`
@@ -61,13 +61,14 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   its way".
 - The sender side needs the `FileCompleted` emit too: a new `FileHeader`/`StoredFile`
   field misses the sender's UI unless the send path emits it. `feedback_sender_file_completed`.
-- Share-backed large files (>34 MB): `FileHeader.share_ref` bypasses the size checks in 3
-  places; skip `PendingFileStream` when `share_ref.is_some()`; >34 MB prompts
-  `confirmLargeFileShare`. `feedback_share_backed_files`.
-  DM headers carry it too (`DmFileMsg.share_ref`; a share-backed DM file sends the caption
-  and a metadata-only header, never bytes): until 2026-10-01 `build_dm_file_header` dropped it,
-  so a DM file over 34 MB was refused for its size. Harness
-  `a_share_backed_dm_file_reaches_the_friend_as_a_share`; fleet `regress_media`.
+- Nothing sends a file over 34 MB (Hollow Share REMOVED Nov 2026, until Storage Nodes): a
+  notice at every Dart send site (`admitStagedAttachments` covers picker, drop and paste; the
+  three voice sites), `FileTransferNotifier.sendFile` throws the same sentence for any path
+  that skips them, and Rust `handle_send_file` refuses before reading. Every header arm
+  refuses a size over the limit, a server's own limit can only LOWER it, an explicit pull is held to the send limit, a stream with no
+  header of its own never declares past it, and a holder answers a pull of a bigger held file as unavailable (HOL-SEC-270); an old client's
+  `share_ref` is ignored at parse. Device linking is not a file send. Wiki
+  `security_write_gates` §81.
 - Sender stream temps (`.stream_send_*.tmp`) are deleted after WS-relay sends unless
   `pending_webrtc_sends` owns them; a boot-time sweep mops orphans.
   `feedback_stream_send_temp_cleanup`.
@@ -80,10 +81,9 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   `project_file_card_honest_states`.
 - A photo or video leaves WITHOUT its location (C-FILES-03): every read of a file being
   sent goes through `media_strip::read_for_send` (`handle_send_file` for videos and HEIF,
-  `vault_upload_file`, `share_create_for_send`, which shares a cleaned copy from
-  `shares/send_*/`); the image conversion's fallback arms strip the container too. A video
-  keeps every byte position (metadata becomes `free`/Void/JUNK padding), so the file id,
-  `vthumb.size` and the share manifest still match. A timed GPS track goes with its
+  `vault_upload_file`); the image conversion's fallback arms strip the container too. A video
+  keeps every byte position (metadata becomes `free`/Void/JUNK padding), so the file id
+  and `vthumb.size` still match. A timed GPS track goes with its
   samples; in a fragmented file it keeps its `trak` and loses the samples its own tables
   list (ffmpeg's `frag_keyframe` first fragment) and its `moof` runs (HOL-SEC-305); a HEIF
   holding a movie has the movie walked too (HOL-SEC-307), and so is a HEIC motion photo's clip

@@ -5,7 +5,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
 import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/providers/app_lifecycle_provider.dart';
@@ -46,19 +45,6 @@ class _Api implements RustLibApi {
   Future<List<ChannelFfi>> crateApiCrdtGetServerChannels(
           {required String serverId}) async =>
       const [];
-
-  final shareStarts = <String?>[];
-
-  @override
-  Future<void> crateApiShareShareStartFromRef({
-    required String rootHash,
-    required String keyHex,
-    required String saveDir,
-    required bool sequential,
-    String? serverId,
-    String? contextType,
-  }) async =>
-      shareStarts.add(serverId);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;
@@ -268,38 +254,6 @@ void main() {
     expect(lists(AgeGateMode.phoneRemote), isFalse);
     expect(lists(AgeGateMode.phoneLocal), isTrue);
     expect(lists(AgeGateMode.desktop), isTrue);
-  });
-
-  testWidgets("a hidden server's media is never pulled on its own", (tester) async {
-    // Both channels on screen: only the age gate may hold the hidden one back.
-    await pumpWith(tester, AgeGateMode.phoneRemote, _closed, const SizedBox(),
-        extra: [
-          channelsOnScreenProvider.overrideWithValue({
-            (serverId: 'hidden', channelId: 'ch'),
-            (serverId: 'shown', channelId: 'ch'),
-          }),
-        ]);
-    final container = ProviderScope.containerOf(
-        tester.element(find.byType(SizedBox).first));
-    final events = container.read(eventStreamProvider.notifier);
-    _api.shareStarts.clear();
-    for (final sid in ['hidden', 'shown']) {
-      events.debugDispatch(
-          NetworkEvent.messageSyncCompleted(serverId: sid, newMessageCount: 0));
-      events.debugDispatch(NetworkEvent.fileHeaderReceived(
-          fileId: 'f-$sid',
-          fileName: 'photo.webp',
-          sizeBytes: BigInt.from(1024),
-          isImage: true,
-          messageId: 'm-$sid',
-          senderId: 'poster',
-          serverId: sid,
-          channelId: 'ch',
-          shareRootHash: 'ab' * 32,
-          shareKeyHex: 'cd' * 16));
-      await tester.pump(const Duration(milliseconds: 100));
-    }
-    expect(_api.shareStarts, ['shown'], reason: 'control: a shown server pulls its small file');
   });
 
   testWidgets('a hidden server posts no unread from a live message',

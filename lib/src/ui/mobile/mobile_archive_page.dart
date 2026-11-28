@@ -33,7 +33,7 @@ import 'package:hollow/src/ui/dialogs/shard_bundle_dialog.dart';
 import 'package:hollow/src/ui/mobile/mobile_archive_viewer_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_imported_archive_viewer_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
-import 'package:hollow/src/ui/share/share_card.dart' show ShareCard;
+import 'package:hollow/src/core/byte_size_format.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 /// Opens the phone's Archive page above the shell.
@@ -646,7 +646,7 @@ class _MobileVaultServerState extends ConsumerState<_MobileVaultServer> {
                 size: 20, color: hollow.textSecondary),
             title: file.fileName,
             subtitle: '${calendarDateLabel(DateTime.fromMillisecondsSinceEpoch(file.createdAt * 1000))}'
-                ' · ${ShareCard.formatSize(file.originalSize)}',
+                ' · ${formatByteSize(file.originalSize)}',
             trailing: HollowBadge(
               file.isReconstructable
                   ? 'Recoverable'

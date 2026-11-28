@@ -474,68 +474,6 @@ CREATE TABLE IF NOT EXISTS file_chunks (
 
 Tracks individual chunk receipt for resumable file transfers. Used by `mark_chunk_received()` and `get_missing_chunks()`.
 
-## Table: shares (Hollow Share / Phase 7A)
-
-```sql
-CREATE TABLE IF NOT EXISTS shares (
-    root_hash       TEXT PRIMARY KEY,
-    file_name       TEXT NOT NULL,
-    file_ext        TEXT NOT NULL,
-    mime            TEXT NOT NULL,
-    total_size      INTEGER NOT NULL,
-    chunk_size      INTEGER NOT NULL,
-    chunk_count     INTEGER NOT NULL,
-    manifest_json   TEXT NOT NULL,
-    encryption_key  BLOB NOT NULL,
-    share_link      TEXT NOT NULL,
-    state           TEXT NOT NULL,
-    seeding         INTEGER NOT NULL DEFAULT 1,
-    disk_path       TEXT,
-    save_dir        TEXT,
-    bytes_uploaded  INTEGER NOT NULL DEFAULT 0,
-    created_at      INTEGER NOT NULL,
-    completed_at    INTEGER
-    -- Migrated columns:
-    --   save_dir TEXT       (also in CREATE, migration is idempotent)
-    --   server_id TEXT
-    --   context_type TEXT
-)
-```
-
-Indexes:
-- `idx_shares_state ON shares(state)`
-- `idx_shares_seeding ON shares(seeding)`
-
-One row per share. `encryption_key` is the AES-256-GCM key from the share link. If the user loses the link and the row is deleted, the file is unrecoverable.
-
-### Share Operations
-
-- `messages.rs:upsert_share()` -- `INSERT OR REPLACE INTO shares`. Preserves existing `bytes_uploaded` and `completed_at` via COALESCE subselect on conflict.
-- `messages.rs:set_share_save_dir()` -- `UPDATE shares SET save_dir = ?2 WHERE root_hash = ?1`.
-- `messages.rs:load_share()` -- Full SELECT by root_hash. Uses `stored_share_from_row()` helper. Returns `Option<StoredShare>`.
-- `messages.rs:load_shares()` -- `SELECT ... FROM shares ORDER BY created_at DESC`. Returns `Vec<StoredShare>`.
-- `messages.rs:mark_share_complete()` -- `UPDATE shares SET state = 'completed', disk_path, completed_at`.
-- `messages.rs:update_share_disk_path()` -- `UPDATE shares SET disk_path = ?2`.
-- `messages.rs:set_share_state()` -- `UPDATE shares SET state = ?2`.
-- `messages.rs:set_share_seeding()` -- `UPDATE shares SET seeding = ?2`.
-- `messages.rs:add_share_bytes_uploaded()` -- `UPDATE shares SET bytes_uploaded = bytes_uploaded + ?2`. Atomic increment.
-- `messages.rs:delete_share()` -- Deletes from both `share_chunks` and `shares` for the root_hash.
-
-## Table: share_chunks (Download Resume Bitmap)
-
-```sql
-CREATE TABLE IF NOT EXISTS share_chunks (
-    root_hash    TEXT PRIMARY KEY,
-    bitmap_blob  BLOB NOT NULL,
-    updated_at   INTEGER NOT NULL
-)
-```
-
-Persists little-endian-packed bit bitmap for paused/resumed share downloads.
-
-- `messages.rs:save_chunk_bitmap()` -- `INSERT OR REPLACE INTO share_chunks`.
-- `messages.rs:load_chunk_bitmap()` -- `SELECT bitmap_blob WHERE root_hash = ?1`. Returns `Option<Vec<u8>>`.
-
 ## Table: pending_server_joins (pending joins, rung 1, 2026-08-29)
 
 ```sql
@@ -641,7 +579,7 @@ Tables created in `MessageStore::open()` constructor order:
 24b. album_id migration on messages/channel_messages
 25. avatar/banner migration on user_profiles
 26. verified_peers
-27. shares + share_chunks
+27. shares + share_chunks (dropped since Hollow Share was removed: `drop_share_tables` erases them under `secure_delete` and empties `files.share_ref_json`, which stays for older builds)
 
 ---
 

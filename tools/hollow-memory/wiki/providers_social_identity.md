@@ -497,14 +497,6 @@ The provider no longer fetches anything itself. TURN credentials arrive over the
 
 Every `RTCPeerConnection` outside Share and the forwarder legs is built from `ref.read(iceConfigProvider.notifier).forPeer(peerId)`, handed to the services as their `iceConfigFor` callback (DM calls, voice channels and meetings, data channels) or passed per leg (screen shares). Never build a leg from the global `state`: it is the trusted-peer config, and `test/nonfriend_relay_only_test.dart` (wiring group) counts the global reads.
 
-### Share-Specific ICE Configs
+### No STUN-only config any more
 
-Two additional providers for Share (Phase 7A) traffic that MUST NOT use TURN:
-
-**`shareIceConfigProvider`** — `Provider<Map<String, dynamic>>` (simple computed, not a Notifier). Returns a const STUN-only config. Used for `RTCPeerConnection` calls whose room ID begins with `share:`. Rationale: Share traffic must not consume relay TURN bandwidth reserved for messaging and voice.
-
-**`streamIceConfigProvider`** — `Provider<Map<String, dynamic>>`. Delegates to `ref.watch(shareIceConfigProvider)`. Used for hidden Share connections (video streaming, large files). Also STUN-only.
-
-Both build their own server list rather than deriving from `iceConfigProvider`, which is what keeps them out of the "Always relay calls" chokepoint above. **Never add TURN entries or an `iceTransportPolicy` to either.**
-
-**The STUN-only guarantee is enforced by a dedicated transport (fixed 2026-08-03).** Share negotiates its OWN peer connection per peer (`ensureShareConnection` -> `connectShareToPeer`, `_Lane.share` in `webrtc_service.dart`) over the `rtc_share_*` envelopes, and never reuses the general `hollow-data` connection — which is TURN-capable and, with "Always relay calls" on, TURN-only. Remote `typ relay` candidates are refused locally too, so the guarantee does not depend on the peer's config. Previously the Share short-circuited onto the general connection whenever one existed (i.e. for anyone you chat with) and inherited its TURN candidates: memory `project_share_data_channel_reuse_turn`.
+Hollow Share and its STUN-only `shareIceConfigProvider` / `streamIceConfigProvider` were removed (Nov 2026, tmp7 item 13): every Dart peer connection reads `iceConfigProvider`, so "Always relay calls" covers every file transfer data channel too. `webrtc_service.dart` holds ONE connection per peer (the `hollow-data` channel); the old second Share lane (`_Lane.share`, `share_offer`/`share_answer`/`share_ice`, frame type `0x02`) is gone, and a `0x02` frame on the data channel matches no handler and drops.

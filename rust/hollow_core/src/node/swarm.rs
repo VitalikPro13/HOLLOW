@@ -930,10 +930,6 @@ async fn run_event_loop(
     // Peers with active GENERAL 'hollow-data' channels (Dart notifies us via
     // NodeCommand). Carries DM/channel files, vault shards, screen audio, gossip.
     let mut webrtc_peers: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Peers with an active HOLLOW SHARE channel: a SECOND, STUN-only peer connection
-    // (HOLLOW_PLAN section 7A). Separate on purpose, because the general channel
-    // carries TURN and a Share on it would push multi-GB through the relay.
-    let mut webrtc_share_peers: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Pending WebRTC sends — stored so we can retry via WSS on failure.
     // Key: transfer_id (one per transfer), Value: (peer_id, kind, id, own temp, total_size)
     let mut pending_webrtc_sends: super::file_handler::WebrtcSends = HashMap::new();
@@ -952,17 +948,19 @@ async fn run_event_loop(
         let mut sweep_targets = vec![
             crate::node::file_transfer::files_dir(),
             crate::vault::pipeline::vault_cache_dir(),
-            crate::node::share_handler::shares_dir().unwrap_or_default(),
         ];
-        if let Ok(root) = crate::identity::data_dir() {
+        let data_root = crate::identity::data_dir().ok();
+        if let Some(root) = &data_root {
             sweep_targets.push(root.join("audio_cache"));
             sweep_targets.push(root.join("custom_background.img"));
         }
+        let (unseal_db, unseal_pass) = (db_path.clone(), db_passphrase.clone());
         tokio::task::spawn_blocking(move || {
-            crate::node::at_rest::migrate_plaintext(&sweep_targets);
-            for dir in crate::node::share_handler::send_copy_dirs() {
-                crate::node::at_rest::sweep_folder(&dir);
+            if let Some(root) = &data_root {
+                crate::node::at_rest::unseal_retired_share_downloads(root, &unseal_db, &unseal_pass);
+                crate::node::at_rest::erase_retired_share_files(root, &crate::vault::pipeline::vault_cache_dir());
             }
+            crate::node::at_rest::migrate_plaintext(&sweep_targets);
         });
     }
 
@@ -1023,18 +1021,6 @@ async fn run_event_loop(
     // -- Recovery pool state (Evidence Recovery) --
     let mut recovery_pool_state: Option<crate::node::recovery_pool::RecoveryPoolState> = None;
 
-    // -- Hollow Share --
-    // Registry of active share swarms, owned by this loop and passed as &mut
-    // into every handler, like the other domain modules.
-    let mut share_registry: super::share_handler::ShareRegistry = super::share_handler::new_registry();
-    // Process-wide outbound seed bandwidth bucket — caps share uploads at
-    // SEED_REFILL_BPS so messaging/voice never starve.
-    let mut seed_budget = super::share_handler::SeedBudget::new();
-    // Coexistence: any messaging/voice send bumps this; the share scheduler
-    // pauses chunk requests while it's recent.
-    let mut last_message_traffic = super::types::Since::LongAgo;
-    // Auto-rejoin every share row with seeding=1 so we keep serving across restarts.
-    super::share_handler::auto_rejoin_seeders(&mut share_registry, &bundle_keypair, &ws_cmd_tx);
 
 
     // -- Multi-device resolver warm-up --
@@ -1443,8 +1429,6 @@ async fn run_event_loop(
 
     // Hollow Share scheduler: 1-second tick drives chunk requests, Have
     // rebroadcast every 10s, in-flight timeout/retry.
-    let mut share_tick_timer = tokio::time::interval(Duration::from_millis(50));
-    share_tick_timer.tick().await; // consume immediate first tick
 
     // MLS state debounce: persist dirty MLS state every 2s instead of per-message.
     let mut mls_persist_timer = tokio::time::interval(Duration::from_secs(2));
@@ -1621,7 +1605,7 @@ async fn run_event_loop(
                     &mut pending_mls_key_packages, &mut pending_mls_removals,
                     &mut mls_epoch_hint_cooldown,
                     &ws_cmd_tx, &ws_room_peers,
-                    &webrtc_peers, &share_registry, &mut pending_webrtc_sends,
+                    &webrtc_peers, &mut pending_webrtc_sends,
                     &mut channel_sync_sent,
                     &mut channel_asks,
                     &mut slow_mode_clock,
@@ -1688,7 +1672,6 @@ async fn run_event_loop(
                         });
                     }
                     NodeCommand::SendMessage { peer_id: peer_id_str, text, message_id, reply_to_mid, link_preview } => {
-                        last_message_traffic = super::types::Since::now();
                         message_ops::handle_send_message(
                             &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &cmd_tx, &ws_room_peers,
                             &mut pending_messages, &mut key_request_in_flight,
@@ -1700,7 +1683,6 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::SendChannelMessage { server_id, channel_id, text, message_id, reply_to_mid, link_preview } => {
-                        last_message_traffic = super::types::Since::now();
                         message_ops::handle_send_channel_message(
                             &mut olm, &crypto_store, &mut mls, &mut mls_bootstrap_requested, &server_states,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
@@ -3102,7 +3084,7 @@ async fn run_event_loop(
                             &mut server_states, &mut pending_vault_downloads, &mut vault_shard_asks,
                             &mut olm, &crypto_store, &mut mls,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
-                            &bundle_keypair,
+                            &bundle_keypair, &device_peer_id,
                             server_id, content_id, true,
                             &db_path, &db_passphrase,
                         ).await;
@@ -3153,8 +3135,9 @@ async fn run_event_loop(
                             &mut vault_shard_asks,
                             &mut olm, &crypto_store, &mut mls,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
-                            &bundle_keypair,
+                            &bundle_keypair, &device_peer_id,
                             server_id, content_id, shard_index, shard_key, target_peer,
+                            &db_path, &db_passphrase,
                         ).await;
                     }
 
@@ -3174,10 +3157,10 @@ async fn run_event_loop(
 
                     // -- File sharing --
                     NodeCommand::SendFile(box_payload) => {
-                        let SendFilePayload { peer_id, server_id, channel_id, file_path, message_id, message_text, vthumb, override_width, override_height, share_ref, voice, poster, album } = *box_payload;
+                        let SendFilePayload { peer_id, server_id, channel_id, file_path, message_id, message_text, vthumb, override_width, override_height, voice, poster, album } = *box_payload;
                         file_handler::handle_send_file(
                             peer_id, server_id, channel_id, file_path, message_id, message_text,
-                            vthumb, override_width, override_height, share_ref, voice, poster, album,
+                            vthumb, override_width, override_height, voice, poster, album,
                             &cmd_tx,
                             &event_tx, &server_states, &bundle_keypair, &device_keypair, &pub_key_b64, &local_peer_str,
                             &device_peer_id,
@@ -3194,12 +3177,12 @@ async fn run_event_loop(
                     NodeCommand::SendFileConverted(box_payload) => {
                         let SendFileConvertedPayload {
                             peer_id, server_id, channel_id, message_id, message_text,
-                            vthumb, share_ref, original_name, is_image,
+                            vthumb, original_name, is_image,
                             final_data, final_ext, width, height, thumb, voice, album, order_us,
                         } = *box_payload;
                         file_handler::finish_send_file(
                             peer_id, server_id, channel_id, message_id, message_text,
-                            vthumb, share_ref, original_name, is_image,
+                            vthumb, original_name, is_image,
                             final_data, final_ext, width, height, thumb, voice, album, order_us,
                             &event_tx, &server_states, &bundle_keypair, &device_keypair, &pub_key_b64, &local_peer_str,
                             &device_peer_id,
@@ -3306,21 +3289,6 @@ async fn run_event_loop(
                             peer_id, &mut webrtc_peers, &mut gossip_overlays,
                         );
                     }
-                    NodeCommand::WebRtcSharePeerConnected { peer_id } => {
-                        super::share_handler::handle_share_peer_connected(
-                            peer_id, &mut webrtc_share_peers,
-                        );
-                    }
-                    NodeCommand::WebRtcSharePeerDisconnected { peer_id } => {
-                        super::share_handler::handle_share_peer_disconnected(
-                            peer_id, &mut webrtc_share_peers,
-                        );
-                    }
-                    NodeCommand::WebRtcShareTransferFailed { transfer_id, peer_id, error } => {
-                        super::share_handler::handle_share_transfer_failed(
-                            transfer_id, peer_id, error, &mut webrtc_share_peers,
-                        );
-                    }
                     NodeCommand::WebRtcSendSignal { peer_id, signal_type, payload, conn_id } => {
                         voice_handler::handle_webrtc_send_signal(
                             peer_id, signal_type, payload, conn_id,
@@ -3328,14 +3296,8 @@ async fn run_event_loop(
                             &server_states, &local_peer_str, &db_path, &db_passphrase,
                         ).await;
                     }
-                    NodeCommand::WebRtcTransferComplete { transfer_id, temp_path, sender_peer_id, kind, shard_index, chunk_index } => {
-                        if kind == "share_chunk" {
-                            // transfer_id is the share's root_hash hex.
-                            super::share_handler::handle_webrtc_share_chunk_complete(
-                                &mut share_registry, &bundle_keypair, &event_tx,
-                                transfer_id, chunk_index, temp_path,
-                            ).await;
-                        } else if let Some(file_id) = (kind == "file")
+                    NodeCommand::WebRtcTransferComplete { transfer_id, temp_path, sender_peer_id, kind, shard_index } => {
+                        if let Some(file_id) = (kind == "file")
                             .then(|| file_handler::declined_stream(&declined_file_ids, &transfer_id, &sender_peer_id, &device_peer_id))
                             .flatten()
                         {
@@ -3359,7 +3321,7 @@ async fn run_event_loop(
                             Box::pin(vault_ops::handle_vault_repull(
                                 &mut server_states, &mut pending_vault_downloads, &mut vault_shard_asks,
                                 &mut olm, &crypto_store, &mut mls,
-                                &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair,
+                                &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair, &device_peer_id,
                                 repull, &db_path, &db_passphrase,
                             )).await;
                         }
@@ -3393,7 +3355,6 @@ async fn run_event_loop(
 
                     // -- Voice call signaling --
                     NodeCommand::CallSendSignal { peer_id, signal_type, payload } => {
-                        last_message_traffic = super::types::Since::now();
                         voice_handler::handle_call_send_signal(
                             peer_id, signal_type, payload, &mut call_book,
                             &mut olm, &crypto_store, &event_tx,
@@ -3427,7 +3388,6 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::VoiceChannelSendSignal { server_id, channel_id, peer_id, signal_type, payload } => {
-                        last_message_traffic = super::types::Since::now();
                         voice_handler::handle_voice_channel_send_signal(
                             server_id, channel_id, peer_id, signal_type, payload,
                             &mut mls, &mut olm, &crypto_store,
@@ -3452,7 +3412,6 @@ async fn run_event_loop(
                     // -- Media forwarder control plane (media forwarding step 3) --
 
                     NodeCommand::ForwarderSendSignal { forwarder_peer_id, signal_type, payload } => {
-                        last_message_traffic = super::types::Since::now();
                         // Phase 2: a signal addressed to OURSELVES is the peer
                         // forwarder's own display leg (viewer #0) — inject it
                         // straight into the embedded engine, no Olm round-trip.
@@ -3596,7 +3555,6 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::ConferenceSendChat { conf_id, text, timestamp } => {
-                        last_message_traffic = super::types::Since::now();
                         super::conference::handle_conference_send_chat(
                             &mut mls, &crypto_store, &ws_cmd_tx,
                             &conf_id, text, timestamp,
@@ -3757,7 +3715,7 @@ async fn run_event_loop(
                                 &mut pending_mls_key_packages, &mut pending_mls_removals,
                                 &mut mls_epoch_hint_cooldown,
                                 &ws_cmd_tx, &ws_room_peers,
-                                &webrtc_peers, &share_registry, &mut pending_webrtc_sends,
+                                &webrtc_peers, &mut pending_webrtc_sends,
                                 &mut channel_sync_sent,
                                 &mut channel_asks,
                                 &mut slow_mode_clock,
@@ -3815,48 +3773,6 @@ async fn run_event_loop(
                             &mut recovery_pool_state,
                             &event_tx, &ws_cmd_tx, &device_peer_id,
                             server_id,
-                        ).await;
-                    }
-
-                    // ── Hollow Share (Phase 7A) ──
-                    NodeCommand::ShareCreate { source_path } => {
-                        super::share_handler::handle_command_share_create(
-                            &mut share_registry, &bundle_keypair, &ws_cmd_tx, &event_tx, source_path, false,
-                        ).await;
-                    }
-                    NodeCommand::ShareCreateHidden { source_path } => {
-                        super::share_handler::handle_command_share_create(
-                            &mut share_registry, &bundle_keypair, &ws_cmd_tx, &event_tx, source_path, true,
-                        ).await;
-                    }
-                    NodeCommand::ShareOpenLink { link, server_id, context_type } => {
-                        super::share_handler::handle_command_share_open_link(
-                            &mut share_registry, &bundle_keypair, &ws_cmd_tx, &event_tx, link, server_id, context_type,
-                        ).await;
-                    }
-                    NodeCommand::ShareStart { root_hash, save_dir, link, sequential } => {
-                        super::share_handler::handle_command_share_start(
-                            &mut share_registry, &bundle_keypair, &ws_cmd_tx, &event_tx, root_hash, save_dir, link, sequential,
-                        ).await;
-                    }
-                    NodeCommand::ShareCancel { root_hash } => {
-                        super::share_handler::handle_command_share_cancel(
-                            &mut share_registry, &bundle_keypair, &ws_cmd_tx, &event_tx, root_hash,
-                        ).await;
-                    }
-                    NodeCommand::ShareSetSeeding { root_hash, seeding } => {
-                        super::share_handler::handle_command_share_set_seeding(
-                            &mut share_registry, &bundle_keypair, &ws_cmd_tx, &event_tx, root_hash, seeding,
-                        ).await;
-                    }
-                    NodeCommand::ShareRemove { root_hash, delete_file } => {
-                        super::share_handler::handle_command_share_remove(
-                            &mut share_registry, &bundle_keypair, &ws_cmd_tx, root_hash, delete_file,
-                        ).await;
-                    }
-                    NodeCommand::ShareList => {
-                        super::share_handler::handle_command_share_list(
-                            &bundle_keypair, &mut share_registry, &event_tx,
                         ).await;
                     }
 
@@ -4431,15 +4347,6 @@ async fn run_event_loop(
                             }
                         }
 
-                        // Hollow Share: when a peer joins, immediately send our Have
-                        // bitmap so they know we have chunks available.
-                        if room.starts_with("share:") && peer_id != local_peer_str && peer_id != device_peer_id {
-                            let root_hash = room.trim_start_matches("share:");
-                            super::share_handler::broadcast_have(
-                                &mut share_registry, &ws_cmd_tx, root_hash,
-                            ).await;
-                        }
-
                         if server_states.contains_key(&room) {
                             rebalance_pending.insert(room.clone());
                         }
@@ -4849,12 +4756,6 @@ async fn run_event_loop(
                         #[cfg(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios"))))]
                         if room == format!("fwd:{device_peer_id}") {
                             embedded_fwd.peer_gone(&peer_id);
-                        }
-
-                        // Hollow Share: drop the peer from peer_have + free
-                        // any in-flight chunk requests so the scheduler retries.
-                        if room.starts_with("share:") {
-                            super::share_handler::forget_peer(&mut share_registry, &peer_id);
                         }
 
                         // Conference waiting room: a knocker who left is no
@@ -5507,7 +5408,7 @@ async fn run_event_loop(
                             &mut pending_ws_transfers, &from, &data,
                             |kind, id| super::ws_stream_transfer::StreamExpect {
                                 ceiling: file_handler::stream_ceiling(
-                                    kind, id, &from, &device_peer_id, &pending_file_streams, &requested_file_receipts,
+                                    kind, id, &from, &device_peer_id, &pending_file_streams,
                                     &pending_file_asks, &pending_public_file_requests, &pending_link_snapshots,
                                 ),
                                 file_id: matches!(kind, super::ws_stream_transfer::StreamKind::File).then(|| file_handler::stream_file_label(
@@ -5549,7 +5450,7 @@ async fn run_event_loop(
                                 Box::pin(vault_ops::handle_vault_repull(
                                     &mut server_states, &mut pending_vault_downloads, &mut vault_shard_asks,
                                     &mut olm, &crypto_store, &mut mls,
-                                    &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair,
+                                    &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair, &device_peer_id,
                                     repull, &db_path, &db_passphrase,
                                 )).await;
                             }
@@ -5748,7 +5649,7 @@ async fn run_event_loop(
                                 &mut pending_mls_key_packages, &mut pending_mls_removals,
                                 &mut mls_epoch_hint_cooldown,
                                 &ws_cmd_tx, &ws_room_peers,
-                                &webrtc_peers, &share_registry, &mut pending_webrtc_sends,
+                                &webrtc_peers, &mut pending_webrtc_sends,
                                 &mut channel_sync_sent,
                                 &mut channel_asks,
                                 &mut slow_mode_clock,
@@ -6161,41 +6062,6 @@ async fn run_event_loop(
                                         continue; // Don't pass to handle_incoming_request.
                                     }
 
-                                    // Share control rides sealed under its link key; a plaintext copy
-                                    // falls to the lane check below.
-                                    if let HavenMessage::ShareSealed { root_hash, nonce, ct } = &msg {
-                                        match super::share_handler::open_control(&share_registry, &room, root_hash, nonce, ct) {
-                                            Some(HavenMessage::ShareManifestRequest { root_hash }) => {
-                                                super::share_handler::handle_envelope_share_manifest_request(
-                                                    &mut share_registry, &ws_cmd_tx, &from, root_hash,
-                                                ).await;
-                                            }
-                                            Some(HavenMessage::ShareManifestResponse { root_hash, manifest_b64 }) => {
-                                                super::share_handler::handle_envelope_share_manifest_response(
-                                                    &mut share_registry, &bundle_keypair, &event_tx, root_hash, manifest_b64,
-                                                ).await;
-                                            }
-                                            Some(HavenMessage::ShareHave { root_hash, bitmap_b64, chunk_count }) => {
-                                                super::share_handler::handle_envelope_share_have(
-                                                    &mut share_registry, &ws_cmd_tx, &from, root_hash, bitmap_b64, chunk_count,
-                                                ).await;
-                                            }
-                                            Some(HavenMessage::ShareChunkRequest { root_hash, indices }) => {
-                                                super::share_handler::handle_envelope_share_chunk_request(
-                                                    &mut share_registry, &mut seed_budget, &bundle_keypair, &ws_cmd_tx,
-                                                    &event_tx, &webrtc_share_peers, &from, root_hash, indices,
-                                                ).await;
-                                            }
-                                            Some(HavenMessage::ShareChunkResponse { root_hash, index, data_b64 }) => {
-                                                super::share_handler::handle_envelope_share_chunk_response(
-                                                    &mut share_registry, &bundle_keypair, &event_tx, root_hash, index, data_b64,
-                                                ).await;
-                                            }
-                                            _ => hollow_log!("[HOLLOW-SECURITY] Dropped a sealed share frame from {from} in {room}: not a share we hold, or the link key does not open it"),
-                                        }
-                                        continue;
-                                    }
-
                                     // The join lane: sealed to the server's door and invite key, or to our
                                     // reply key from its door, in that server's room. What it holds is judged
                                     // as a frame of its own.
@@ -6315,7 +6181,7 @@ async fn run_event_loop(
                                             &mut pending_mls_key_packages, &mut pending_mls_removals,
                                             &mut mls_epoch_hint_cooldown,
                                             &ws_cmd_tx, &ws_room_peers,
-                                            &webrtc_peers, &share_registry, &mut pending_webrtc_sends,
+                                            &webrtc_peers, &mut pending_webrtc_sends,
                                             &mut channel_sync_sent,
                                             &mut channel_asks,
                                             &mut slow_mode_clock,
@@ -7460,7 +7326,7 @@ async fn run_event_loop(
                                         // source_peer may be a MASTER (placements are
                                         // master-keyed) — Olm/sockets are per-device.
                                         if let Some(dev) = crate::node::crypto_handler::preferred_online_device(&ws_room_peers, source_peer) {
-                                            vault_ops::stamp_shard_ask(&mut vault_shard_asks, &item.content_id, *shard_idx, &dev);
+                                            vault_ops::stamp_shard_ask(&mut vault_shard_asks, &item.content_id, *shard_idx, &dev, &device_peer_id, Some(manifest));
                                             send_encrypted_message(
                                                 &mut olm, &crypto_store, &dev, &env_json,
                                                 &event_tx, &ws_cmd_tx, &ws_room_peers,
@@ -7583,7 +7449,7 @@ async fn run_event_loop(
                                                 // source_peer may be a MASTER (placements
                                                 // are master-keyed) — resolve to a device.
                                                 if let Some(dev) = crate::node::crypto_handler::preferred_online_device(&ws_room_peers, source_peer) {
-                                                    vault_ops::stamp_shard_ask(&mut vault_shard_asks, &item.content_id, *shard_idx, &dev);
+                                                    vault_ops::stamp_shard_ask(&mut vault_shard_asks, &item.content_id, *shard_idx, &dev, &device_peer_id, Some(manifest));
                                                     send_encrypted_message(
                                                         &mut olm, &crypto_store, &dev, &env_json,
                                                         &event_tx, &ws_cmd_tx, &ws_room_peers,
@@ -7665,15 +7531,6 @@ async fn run_event_loop(
                 let new_secs = super::gossip::gossip_exchange_interval_secs(max_members);
                 gossip_exchange_timer = tokio::time::interval(Duration::from_secs(new_secs));
                 gossip_exchange_timer.tick().await;
-            }
-
-            // -- Hollow Share scheduler (1 second) --
-            // Drives chunk requests, Have rebroadcast and in-flight retry; chunk requests
-            // pause when messaging or voice traffic is recent so a share never starves it.
-            _ = share_tick_timer.tick() => {
-                arm_started = Some(("timer", "share_tick", std::time::Instant::now()));
-                let messaging_active = last_message_traffic.elapsed() < super::share_handler::COEXIST_PAUSE;
-                super::share_handler::tick(&mut share_registry, &ws_cmd_tx, messaging_active, &webrtc_share_peers, &event_tx, &bundle_keypair).await;
             }
 
             // -- TURN credential refresh (50 min) --
@@ -9516,7 +9373,6 @@ fn handle_incoming_request(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     webrtc_peers: &std::collections::HashSet<String>,
-    share_registry: &super::share_handler::ShareRegistry,
     pending_webrtc_sends: &mut super::file_handler::WebrtcSends,
     channel_sync_sent: &mut HashMap<String, std::time::Instant>,
     channel_asks: &mut super::channel_asks::ChannelAsks,
@@ -9560,7 +9416,7 @@ fn handle_incoming_request(
         crdt_store_actor, mls, mls_bootstrap_requested, mls_welcome_grace,
         relay_catchup_done, pending_file_streams, pending_shard_streams, early_file_streams, pending_ws_transfers,
         pending_link_snapshots, vault_shard_asks, link, decrypt_fail_cooldown, pending_mls_key_packages,
-        pending_mls_removals, mls_epoch_hint_cooldown, ws_cmd_tx, ws_room_peers, webrtc_peers, share_registry,
+        pending_mls_removals, mls_epoch_hint_cooldown, ws_cmd_tx, ws_room_peers, webrtc_peers,
         pending_webrtc_sends, channel_sync_sent, channel_asks, slow_mode_clock, gossip_overlays, voice_channel_participants,
         voice_channel_gossip_mode, call_book, conference_host, vc_signal_rate_tokens, mls_dirty, guest_rooms,
         db_path, db_passphrase, local_peer_str, peer_str, is_invisible,
@@ -10813,7 +10669,6 @@ async fn handle_incoming_request_inner(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     webrtc_peers: &std::collections::HashSet<String>,
-    share_registry: &super::share_handler::ShareRegistry,
     pending_webrtc_sends: &mut super::file_handler::WebrtcSends,
     channel_sync_sent: &mut HashMap<String, std::time::Instant>,
     channel_asks: &mut super::channel_asks::ChannelAsks,
@@ -11692,7 +11547,6 @@ async fn handle_incoming_request_inner(
                                     server_id: String::new(),
                                     channel_id: convo_peer.clone(),
                                     video_thumb: fm.vthumb.clone(),
-                                    share_ref: None,
                                     thumb_b64: file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime),
                                 });
                             }
@@ -11924,7 +11778,6 @@ async fn handle_incoming_request_inner(
                                     server_id: String::new(),
                                     channel_id: convo_peer.clone(),
                                     video_thumb: fm.vthumb.clone(),
-                                    share_ref: None,
                                     thumb_b64: file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime),
                                 });
                             }
@@ -12090,12 +11943,12 @@ async fn handle_incoming_request_inner(
                 }
                 // -- File transfer receive handlers --
                 Ok(MessageEnvelope::FileHeader { inner }) => {
-                    let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, sig, pk, aes_key, aes_nonce, vthumb, share_ref, order_us, album, inline_bytes, thumb, voice, author, sha256, meta_dev, .. } = *inner;
+                    let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, sig, pk, aes_key, aes_nonce, vthumb, order_us, album, inline_bytes, thumb, voice, author, sha256, meta_dev, .. } = *inner;
                     // Envelope-borne thumb: image blur placeholder or video
                     // poster, size-capped — see accept_header_thumb.
                     let thumb = file_handler::accept_header_thumb(thumb, img, &mime);
                     use crate::node::file_transfer;
-                    hollow_log!("[HOLLOW-FILE] FileHeader received: {fid} ({size} bytes, {chunks} chunks, share_ref={})", share_ref.is_some());
+                    hollow_log!("[HOLLOW-FILE] FileHeader received: {fid} ({size} bytes, {chunks} chunks)");
 
                     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
                     // A holder answering for someone else's file: the device an explicit
@@ -12133,8 +11986,9 @@ async fn handle_incoming_request_inner(
                     // The stream this header's bytes ride from its sender to us.
                     let stream_id = file_handler::file_stream_id(&fid, peer_str, device_peer_id);
 
-                    // Explicit pull (manual Download / sweep / guest request)? Bypasses the
-                    // size cap AND the auto-download gate: we asked for exactly this file.
+                    // Explicit pull (manual Download / sweep / guest request)? It skips the
+                    // auto-download gate, and is held to the send limit rather than a server
+                    // limit lowered after the post: we asked for exactly this file.
                     // The receipt and the ask end only once every gate below passed, so a
                     // refused answer leaves the ask in flight for the sweep to move on.
                     let explicitly_requested = requested_file_receipts
@@ -12142,13 +11996,11 @@ async fn handle_incoming_request_inner(
                         .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300));
 
                     // SECURITY: validate file size against the server limit (the send limit for
-                    // DMs). Explicit pulls skip it: their fallback re-serve carries no share_ref.
-                    if !explicitly_requested
-                        && let Some(reason) = file_handler::header_size_refused(
-                            server_states, sid.as_deref(), size, share_ref.is_some(),
-                            inline_bytes.as_ref().map_or(0, String::len),
-                        )
-                    {
+                    // DMs); an explicit pull against the send limit, so a lowered limit strands nothing.
+                    if let Some(reason) = file_handler::header_size_refused(
+                        server_states, sid.as_deref(), size,
+                        inline_bytes.as_ref().map_or(0, String::len), explicitly_requested,
+                    ) {
                         hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {fid} from {peer_str} (size {size}): {reason}");
                         return;
                     }
@@ -12218,9 +12070,8 @@ async fn handle_incoming_request_inner(
                     // Save file metadata to DB. Owner guard (0.8.5): the header
                     // is Olm-authenticated, but that only proves WHO sent it —
                     // not that the `file_id` inside is theirs to relabel.
-                    let mut meta_written = false;
                     if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-                        meta_written = file_handler::file_meta_write_allowed(&store, &fid, peer_str)
+                        let meta_written = file_handler::file_meta_write_allowed(&store, &fid, peer_str)
                             && !file_handler::meta_swap_refused(&store, &fid, meta_proof.is_some());
                         if meta_written {
                             let _ = store.insert_file_metadata(
@@ -12233,12 +12084,6 @@ async fn handle_incoming_request_inner(
                             );
                             if sid.is_some() {
                                 file_handler::keep_meta_proof(&store, &fid, &digest, meta_proof.as_deref());
-                            }
-                            // Persist the share back-reference (issue #41) so a
-                            // manual download can rejoin the share swarm after a
-                            // restart — the key otherwise lives only in Dart RAM.
-                            if let Some(sr) = share_ref.as_ref() {
-                                let _ = store.set_file_share_ref(&fid, sr);
                             }
                         }
                     }
@@ -12292,7 +12137,7 @@ async fn handle_incoming_request_inner(
 
                     // Only a DM header inlines bytes (an offline image).
                     let mut inline_done = false;
-                    if !already_complete && share_ref.is_none() && ctx_type == "dm" {
+                    if !already_complete && ctx_type == "dm" {
                         if let (Some(b64), Some(ak), Some(an)) =
                             (inline_bytes.as_ref(), aes_key.as_ref(), aes_nonce.as_ref())
                         {
@@ -12403,9 +12248,7 @@ async fn handle_incoming_request_inner(
                     // conversation with auto-download off, or over the threshold, is
                     // declined. The metadata row still renders the card with a manual
                     // Download button, and queued bytes are deleted on arrival.
-                    if !already_complete && !inline_done && !auto_ok
-                        && share_ref.is_none() && aes_key.is_some()
-                    {
+                    if !already_complete && !inline_done && !auto_ok && aes_key.is_some() {
                         declined_file_ids.insert(&fid, peer_str);
                         if let Some(early) = early_file_streams.remove(&stream_id) {
                             let _ = tokio::fs::remove_file(&early.temp_path).await;
@@ -12421,9 +12264,8 @@ async fn handle_incoming_request_inner(
                         }).await;
                     }
 
-                    // If aes_key is present and no share_ref, this is a streamed transfer — register for stream receive.
-                    // Share-backed files skip this — Share handles delivery, no P2P binary data.
-                    if !already_complete && !inline_done && auto_ok && share_ref.is_none() && let (Some(ak), Some(an)) = (aes_key, aes_nonce) {
+                    // If aes_key is present, this is a streamed transfer — register for stream receive.
+                    if !already_complete && !inline_done && auto_ok && let (Some(ak), Some(an)) = (aes_key, aes_nonce) {
                         // Preserve the retry counter across a re-registration. A DM file fans out
                         // to several of the recipient's devices, and the decrypt-fail auto-retry
                         // also re-sends a FileHeader. Resetting retry_count on every header made
@@ -12494,8 +12336,6 @@ async fn handle_incoming_request_inner(
                         server_id: sid_str,
                         channel_id: cid_str,
                         video_thumb: vthumb,
-                        // Dart starts a share download from this, so only the card's owner names one.
-                        share_ref: share_ref.filter(|_| meta_written),
                         thumb_b64: thumb,
                     }).await;
                 }
@@ -14243,13 +14083,13 @@ async fn handle_incoming_request_inner(
                                 ).await;
                             }
                             MessageEnvelope::FileHeader { inner } => {
-                                let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, aes_key, aes_nonce, vthumb, share_ref, thumb, voice, author, sha256, meta_dev, .. } = *inner;
+                                let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, aes_key, aes_nonce, vthumb, thumb, voice, author, sha256, meta_dev, .. } = *inner;
                                 file_handler::handle_envelope_file_header(
                                     server_states, pending_file_streams, pending_shard_streams,
                                     early_file_streams, bundle_keypair, event_tx,
                                     &server_id, sender_peer_id,
                                     fid, name, ext, mime, size, chunks, img, w, h,
-                                    mid, sid, cid, ts, aes_key, aes_nonce, vthumb, share_ref,
+                                    mid, sid, cid, ts, aes_key, aes_nonce, vthumb,
                                     thumb, voice, author, sha256, meta_dev, false,
                                     requested_file_receipts, declined_file_ids,
                                     ws_cmd_tx, ws_room_peers, device_peer_id,
@@ -16209,7 +16049,6 @@ async fn handle_incoming_request_inner(
                         server_id,
                         channel_id,
                         video_thumb: None,
-                        share_ref: None,
                         thumb_b64,
                     }).await;
                 }
@@ -16617,7 +16456,7 @@ async fn handle_incoming_request_inner(
                 file_id, name, ext, mime, size, 0, img, w, h,
                 mid, Some(sid.clone()), Some(cid), ts,
                 Some(aes_key), Some(aes_nonce),
-                None, None,
+                None,
                 None, false, author, sha256, None, true,
                 requested_file_receipts, declined_file_ids,
                 ws_cmd_tx, ws_room_peers, device_peer_id,
@@ -16993,6 +16832,33 @@ async fn handle_incoming_request_inner(
                             hollow_log!("[HOLLOW-SECURITY] REJECTED FileRequest from {peer_str} for {file_id}: its post was deleted");
                             return;
                         }
+                        // HONEST NEGATIVE ANSWER. The gates above have passed, so this
+                        // requester is entitled to these bytes and we cannot serve them;
+                        // saying nothing leaves the asker unable to tell "they are offline"
+                        // from "they deleted it". A blocked requester, an unknown file_id and
+                        // a non-entitled requester still get silence, because an answer would
+                        // leak whether we hold a row. Judged before a relay place is taken,
+                        // so a file over the limit never waits as "busy".
+                        let answer_unavailable = |reason: &str| {
+                            hollow_log!("[HOLLOW-FILE] Cannot serve {file_id} to {peer_str} ({reason}): answering file_unavail");
+                            super::olm_lane::carry(
+                                ws_cmd_tx, peer_str, None,
+                                &HavenMessage::FileUnavailable { file_id: file_id.clone(), reason: reason.to_string() },
+                                super::olm_lane::NoSession::Queue,
+                            );
+                        };
+                        let unservable = if file_meta.expired_at.is_some() {
+                            Some("expired")
+                        } else {
+                            match file_meta.disk_path.as_ref() {
+                                Some(p) => file_handler::file_unservable(file_meta.size_bytes, std::path::Path::new(p)),
+                                None => Some("gone"),
+                            }
+                        };
+                        if let Some(reason) = unservable {
+                            answer_unavailable(reason);
+                            return;
+                        }
                         // One relay stream per asker and file at a time, and a bounded
                         // number in all: each ask re-encrypts the file under a fresh key, so
                         // a repeat while its stream runs would only queue the file again.
@@ -17012,34 +16878,14 @@ async fn handle_incoming_request_inner(
                                 return;
                             }
                         }
-                        // HONEST NEGATIVE ANSWER. The gate above has passed, so
-                        // this requester is entitled to these bytes and we simply
-                        // do not have them; saying nothing leaves the asker unable
-                        // to tell "they are offline" from "they deleted it". Note
-                        // what is NOT answered: a blocked requester, an unknown
-                        // file_id and a non-entitled requester still get silence,
-                        // because an answer would leak whether we hold a row.
-                        let served_bytes = if file_meta.expired_at.is_some() {
-                            Err("expired")
-                        } else {
-                            match file_meta.disk_path.as_ref() {
-                                Some(p) => crate::node::at_rest::read_all(std::path::Path::new(p))
-                                    .map_err(|_| "gone"),
-                                None => Err("gone"),
-                            }
-                        };
-                        let file_data = match served_bytes {
+                        // The bytes are judged again as read: the file can change after the check above.
+                        let served = file_meta.disk_path.as_ref().map_or(Err("gone"), |p| {
+                            file_handler::servable_file_bytes(file_meta.size_bytes, std::path::Path::new(p))
+                        });
+                        let file_data = match served {
                             Ok(bytes) => bytes,
                             Err(reason) => {
-                                hollow_log!("[HOLLOW-FILE] Cannot serve {file_id} to {peer_str} ({reason}) — answering file_unavail");
-                                super::olm_lane::carry(
-                                    ws_cmd_tx, peer_str, None,
-                                    &HavenMessage::FileUnavailable {
-                                        file_id: file_id.clone(),
-                                        reason: reason.to_string(),
-                                    },
-                                    super::olm_lane::NoSession::Queue,
-                                );
+                                answer_unavailable(reason);
                                 return;
                             }
                         };
@@ -17095,7 +16941,6 @@ async fn handle_incoming_request_inner(
                                             aes_nonce: Some(hex::encode(enc.nonce)),
                                             target: None,
                                             vthumb: file_meta.video_thumb.clone(),
-                                            share_ref: None,
                                             // Bytes re-serve for an EXISTING message row —
                                             // no sentinel insert happens (no inline_bytes),
                                             // so no ordering stamp to carry.
@@ -17219,61 +17064,6 @@ async fn handle_incoming_request_inner(
             let _ = event_tx.send(NetworkEvent::WebRtcSignal {
                 peer_id: peer_str.to_string(),
                 signal_type: "ice".to_string(),
-                payload,
-                conn_id,
-            }).await;
-        }
-
-        // -- Hollow Share data channel (dedicated, STUN-only — §7A) --
-        HavenMessage::RtcShareOffer { sdp, conn_id } => {
-            if sdp.len() > MAX_SDP_SIZE {
-                hollow_log!("[HOLLOW-SECURITY] BLOCKED RtcShareOffer — size {} exceeds limit from {peer_str}", sdp.len());
-                return;
-            }
-            // BLOCK GUARD: same as RtcOffer — a blocked identity can't open a
-            // data channel to us, Share lane included. Siblings exempt.
-            if !super::resolver::same_identity(peer_str, master_peer_str)
-                && super::blocklist::is_blocked(peer_str)
-            {
-                return;
-            }
-            // The answer comes from a STUN-only connection whatever "Always relay
-            // calls" says, so our addresses go only to a peer of one of our shares.
-            if !super::share_handler::holds_a_link_we_serve(share_registry, peer_str) {
-                hollow_log!("[HOLLOW-SECURITY] Dropped RtcShareOffer from {peer_str}: it proved no link to a share we hold");
-                return;
-            }
-            hollow_log!("[HOLLOW-WEBRTC] RtcShareOffer from {peer_str} conn={conn_id}");
-            let _ = event_tx.send(NetworkEvent::WebRtcSignal {
-                peer_id: peer_str.to_string(),
-                signal_type: "share_offer".to_string(),
-                payload: sdp,
-                conn_id,
-            }).await;
-        }
-        HavenMessage::RtcShareAnswer { sdp, conn_id } => {
-            if sdp.len() > MAX_SDP_SIZE {
-                hollow_log!("[HOLLOW-SECURITY] BLOCKED RtcShareAnswer — size {} exceeds limit from {peer_str}", sdp.len());
-                return;
-            }
-            hollow_log!("[HOLLOW-WEBRTC] RtcShareAnswer from {peer_str} conn={conn_id}");
-            let _ = event_tx.send(NetworkEvent::WebRtcSignal {
-                peer_id: peer_str.to_string(),
-                signal_type: "share_answer".to_string(),
-                payload: sdp,
-                conn_id,
-            }).await;
-        }
-        HavenMessage::RtcShareIceCandidate { candidate, sdp_mid, sdp_mline_index, conn_id } => {
-            hollow_log!("[HOLLOW-WEBRTC] RtcShareIceCandidate from {peer_str} conn={conn_id}");
-            let payload = serde_json::json!({
-                "candidate": candidate,
-                "sdpMid": sdp_mid,
-                "sdpMLineIndex": sdp_mline_index,
-            }).to_string();
-            let _ = event_tx.send(NetworkEvent::WebRtcSignal {
-                peer_id: peer_str.to_string(),
-                signal_type: "share_ice".to_string(),
                 payload,
                 conn_id,
             }).await;

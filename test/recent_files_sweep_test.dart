@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/recent_files_sweep.dart';
+import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/rust/api/storage.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
@@ -66,7 +67,6 @@ StoredFileInfo _file(
   bool seconds = false,
   int? completedAt,
   int? expiredAt,
-  String? share,
 }) {
   final created = _now.subtract(age).millisecondsSinceEpoch;
   return StoredFileInfo(
@@ -85,7 +85,6 @@ StoredFileInfo _file(
     createdAt: seconds ? created ~/ 1000 : created,
     completedAt: completedAt,
     expiredAt: expiredAt,
-    shareRootHash: share,
   );
 }
 
@@ -98,7 +97,7 @@ List<String> _select(
     selectRecentFilesToFetch(
       rows,
       now: _now,
-      effectiveMb: (key) => mb[key] ?? 169,
+      effectiveMb: (key) => mb[key] ?? kAutoDownloadOnMb,
       busy: busy.contains,
       blocked: (_) => false,
       limit: limit,
@@ -130,7 +129,7 @@ void main() {
     final picked = _select([
       _file('small', size: 30 * _mb),
       _file('large', size: 40 * _mb),
-    ], mb: {'dm:friend-master': 34});
+    ], mb: {'dm:friend-master': kAutoDownloadOnMb});
     expect(picked, ['small']);
   });
 
@@ -154,19 +153,18 @@ void main() {
     final asks = selectRecentFilesToFetch(
       [_file('dm', contextId: 'friend-master', sender: 'friend-device')],
       now: _now,
-      effectiveMb: (_) => 169,
+      effectiveMb: (_) => kAutoDownloadOnMb,
       busy: (_) => false,
       blocked: (_) => false,
     );
     expect(asks.single.peerId, 'friend-master');
   });
 
-  test('nothing held, expired, in flight, share-backed or of an unknown kind is asked', () {
+  test('nothing held, expired, in flight or of an unknown kind is asked', () {
     final picked = _select([
       _file('held', completedAt: 1),
       _file('expired', expiredAt: 1),
       _file('in-flight'),
-      _file('shared', share: 'ab' * 32),
       _file('guest', context: 'guest'),
       _file('wanted'),
     ], busy: {'in-flight'});
