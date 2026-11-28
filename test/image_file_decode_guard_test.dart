@@ -17,7 +17,7 @@ final _rawDecode = RegExp(
   r'|\b(?:Image\s*\.\s*(?:memory|network)|FadeInImage\s*\.\s*memory\w*'
   r'|instantiateImageCodec\w*|decodeImageFromList'
   r'|ImmutableBuffer\s*\.\s*from\w+|ImageDescriptor\s*\.\s*\w+'
-  r'|showGameCardDialog|showcaseImageStats)\b'
+  r'|showGameCardDialog|showcaseImageStats|renderOsCallAvatar)\b'
   r'|\bimageBytes\s*:'
   r'|\.\s*(?:setAvatar|seed|applyLocalWrite)\s*\('
   r'|\bguestServer\w*Provider\s*\.\s*notifier\s*\)\s*\.\s*'
@@ -39,7 +39,12 @@ const _allowed = <String, (int, String)>{
   'lib/src/core/providers/background_provider.dart':
       (3, 'own: the chat background the user picked'),
   'lib/src/core/services/os_call_avatar.dart':
-      (1, 'gated: the call notification face via get_avatar (shown)'),
+      (3, 'the draw itself (renderOsCallAvatar): what its callers pass'),
+  'lib/src/core/services/os_call_service.dart': (
+    2,
+    'gated: the call face via get_avatar and the room picture via '
+        'get_server_avatar (both shown), the only reads the file makes'
+  ),
   'lib/src/ui/chat/dm_profile_panel.dart':
       (1, 'gated: banner via get_banner, its animation via rail_blob_shown'),
   'lib/src/ui/chat/emoji_picker.dart':
@@ -124,6 +129,32 @@ const _allowed = <String, (int, String)>{
       (6, 'gated: shop art, its seeded frame and the artist face via fetch_shop_art (image_shown) and our banner'),
 };
 
+/// The FFI reads in [source] other than the log line, as `module.function`;
+/// comment lines are left out.
+Set<String> callPictureReads(String source) => {
+      for (final m in RegExp(r'\b(\w+_api)\s*\.\s*(\w+)\s*\(')
+          .allMatches(_code(source)))
+        if ('${m[1]}.${m[2]}' != 'network_api.logFromDart') '${m[1]}.${m[2]}',
+    };
+
+/// Byte sources in [source] that bypass the FFI getters: a file read or a
+/// decoded setting string.
+List<String> callPictureLeaks(String source) => [
+      for (final m in RegExp(
+              r"\bbase64Decode\b|\bbase64\s*\.\s*decode\b|\breadAsBytes\w*"
+              r"|\bFile\s*\(|import\s+'dart:io'|\bgetServerSetting\b")
+          .allMatches(_code(source)))
+        m[0]!,
+    ];
+
+String _code(String source) => source
+    .replaceAll('\r\n', '\n')
+    .split('\n')
+    .where((l) => !l.trimLeft().startsWith('//'))
+    .join('\n');
+
+String _read(String path) => File(path).readAsStringSync();
+
 /// Raw-decode sites in [source], comment lines left out; a call may span lines.
 int rawDecodeSites(String source) => _sites(_rawDecode, source);
 
@@ -149,7 +180,7 @@ final _osNotificationImage = RegExp(
 /// frame (`notification_icon`), never the bytes the peer sent.
 const _osNotificationImageSites = <String, (int, String)>{
   'lib/src/core/services/push_notification_service.dart':
-      (1, 'ours: the large icon is get_push_profile\'s PNG'),
+      (2, 'ours: the large icon and the iOS attachment are get_push_profile\'s PNG'),
   'lib/src/core/services/desktop_notification_service.dart':
       (2, 'ours: the macOS attachment and Windows logo are get_push_profile\'s PNG'),
 };
@@ -265,6 +296,7 @@ void main() {
     expect(rawDecodeSites('ui.ImageDescriptor.encoded(buf)'), 1);
     expect(rawDecodeSites('AnimatedGifImage(bytes: b)'), 1);
     expect(rawDecodeSites('HollowAvatar(peerId: p, imageBytes: b)'), 1);
+    expect(rawDecodeSites('return renderOsCallAvatar(bytes);'), 1);
     expect(rawDecodeSites('// Image.memory(b)\n  /// AnimatedGifImage(bytes: b)'), 0);
     expect(rawDecodeSites('Image(image: AtRestImageProvider(p))'), 0);
     expect(rawDecodeSites('AttachmentImage(path: p)\r\nChatAssetImage(hash: h)'), 0);
@@ -377,6 +409,37 @@ void main() {
     }
     expect(_sites(_osNotificationImage, '// ByteArrayAndroidBitmap(b)'), 0);
     expect(_sites(_osNotificationImage, 'final images = <WindowsImage>[];'), 0);
+  });
+
+  // The Android call notification draws whatever the OS call service hands
+  // renderOsCallAvatar, so that file may read image bytes only through the two
+  // gated getters (AR-28; HOL-SEC-155 rides on the same pictures).
+  test('the call notification pictures come only from the gated getters', () {
+    expect(callPictureReads(_read('lib/src/core/services/os_call_service.dart')),
+        {'storage_api.getAvatar', 'crdt_api.getServerAvatar'});
+    expect(
+        callPictureLeaks(_read('lib/src/core/services/os_call_service.dart')),
+        isEmpty);
+  });
+
+  test('the call picture scan sees a swapped or extra byte source', () {
+    const gated = '''
+      final b = await storage_api.getAvatar(peerId: m);
+      network_api.logFromDart(message: l);
+      return await crdt_api.getServerAvatar(serverId: s);
+    ''';
+    expect(callPictureReads(gated),
+        {'storage_api.getAvatar', 'crdt_api.getServerAvatar'});
+    expect(callPictureLeaks(gated), isEmpty);
+    const swapped = '''
+      (sid) async => base64Decode(
+          await crdt_api.getServerSetting(serverId: sid, key: 'server_avatar'))
+    ''';
+    expect(callPictureReads(swapped), {'crdt_api.getServerSetting'});
+    expect(callPictureLeaks(swapped), isNotEmpty);
+    expect(callPictureLeaks("import 'dart:io';"), isNotEmpty);
+    expect(callPictureLeaks('await File(p).readAsBytes()'), isNotEmpty);
+    expect(callPictureReads('// storage_api.getBanner(peerId: m)'), isEmpty);
   });
 
   test('every raw-bytes decode site is listed with where its bytes come from',

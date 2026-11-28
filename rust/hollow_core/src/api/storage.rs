@@ -495,17 +495,42 @@ pub fn get_avatar(peer_id: String) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// A peer's avatar as an OS notification may carry it (the iOS push hints the
-/// Notification Service Extension attaches): our PNG of the checked still, never the
-/// stored bytes. `None` when there is none, it is refused, or not judged yet.
+/// Notification Service Extension attaches).
+pub struct NotificationAvatar {
+    /// Our PNG of the checked still, never the stored bytes. `None` when there is none,
+    /// it is refused, not drawn yet, or unchanged.
+    pub icon: Option<Vec<u8>>,
+    /// Not drawn yet (busy, or being checked or drawn): keep the last icon and ask again
+    /// in a few seconds, a draw is under way.
+    pub pending: bool,
+    /// The stored avatar's digest, kept with the icon file and handed back as
+    /// `drawn_from`. `None` when there is no avatar.
+    pub digest: Option<String>,
+    /// The avatar still hashes to `drawn_from` and passes: the caller's icon stands.
+    pub unchanged: bool,
+}
+
+/// The iOS push hints' picture of `peer_id`: our icon, or why there is none now.
+/// `drawn_from` = the digest the caller's own icon file was drawn from, if it has one.
 #[frb]
-pub fn get_notification_avatar(peer_id: String) -> Result<Option<Vec<u8>>, String> {
+pub fn get_notification_avatar(peer_id: String, drawn_from: Option<String>) -> Result<NotificationAvatar, String> {
+    use crate::node::image_gate::{digest, notification_icon_shared, Icon};
     let bytes = {
         let store = get_store();
         let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
         let ms = guard.as_ref().ok_or("Message store is not open")?;
         ms.load_avatar_for_display(&peer_id)?
     };
-    Ok(bytes.and_then(|b| crate::node::image_gate::notification_icon_shared(&b)))
+    let Some(bytes) = bytes else {
+        return Ok(NotificationAvatar { icon: None, pending: false, digest: None, unchanged: false });
+    };
+    let icon = notification_icon_shared(&bytes, drawn_from.as_deref());
+    Ok(NotificationAvatar {
+        pending: icon == Icon::Pending,
+        unchanged: icon == Icon::Unchanged,
+        digest: Some(digest(&bytes)),
+        icon: icon.drawn(),
+    })
 }
 
 /// Get only the banner bytes for a peer (lazy load for profile card/DM header).
@@ -2756,6 +2781,25 @@ pub fn settle_link_throwaway() -> Result<bool, String> {
     }
     std::fs::remove_file(&marker).map_err(|e| format!("Failed to clear the link mark: {e}"))?;
     Ok(false)
+}
+
+/// True when a launch's boot gates have work in this data root: a wipe, a link's
+/// throwaway, a stashed or half-landed link, a relink or a set-aside. Each gate spares an
+/// identity this process holds open, so an Android engine that comes after an earlier one
+/// in the same process (whose node and store are still open) ends the process instead and
+/// the next launch runs them (`EngineExit.kt`).
+#[frb]
+pub fn boot_gates_pending() -> Result<bool, String> {
+    let root = crate::identity::data_dir()?;
+    Ok(boot_gates_pending_at(&root))
+}
+
+fn boot_gates_pending_at(root: &std::path::Path) -> bool {
+    [PENDING_WIPE_MARKER, LINK_THROWAWAY_MARKER, LANDED, LANDING_STAGE, LANDING_ASIDE]
+        .into_iter()
+        .chain(["pending_link.hollow", "pending_link.code"])
+        .any(|name| present(&root.join(name)))
+        || crate::api::recovery::relink_or_set_aside_pending(root)
 }
 
 // ── Pending data-dir wipe: next-boot clean slate ─────────────────────────────
@@ -6308,5 +6352,40 @@ mod w2c_clear_files {
         assert_eq!(after_clear, kept, "the clear forgot a name it could not unlink, or kept one it did");
         assert_eq!(after_failed_start, kept, "a start forgot a name it could not unlink");
         assert!(unlinked && after_start.is_empty(), "the start did not unlink and forget the kept name ({after_start:?})");
+    }
+}
+
+#[cfg(test)]
+mod boot_gate_tests {
+    use super::*;
+
+    // An Android engine replacing an earlier one in the same process may not skip these: each
+    // gate spares the identity still open here, so the process ends and the next launch runs it.
+    #[test]
+    fn every_boot_gate_with_work_is_seen() {
+        for name in [
+            PENDING_WIPE_MARKER,
+            LINK_THROWAWAY_MARKER,
+            LANDED,
+            LANDING_STAGE,
+            LANDING_ASIDE,
+            "pending_link.hollow",
+            "pending_link.code",
+            "relink.json",
+            "set_aside.pending",
+        ] {
+            let dir = crate::test_tmp::tempdir().unwrap();
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+            assert!(boot_gates_pending_at(dir.path()), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_root_with_no_gate_work_has_none() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        for name in ["identity.key", "messages.db", "hollow_debug.log"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        assert!(!boot_gates_pending_at(dir.path()));
     }
 }

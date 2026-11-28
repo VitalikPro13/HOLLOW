@@ -145,7 +145,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 - A thumbnail from a peer (file-card blur, video poster, link-card thumb) reaches Dart
   ONLY via `image_convert::peer_thumb_for_display` (pure-Rust decode + our own re-encode,
   or dropped); never change the stored bytes, they sit inside the author's signature.
-  Since 0.13 every peer image that renders without a tap passes `node/image_gate.rs` (a pure-Rust full decode) before Skia sees it (AR-28 closed); HEIC and AVIF are never drawn as images, they go as plain file cards (convert on send = follow-up). HOL-SEC-151.
+  Since 0.13 every peer image that renders without a tap passes `node/image_gate.rs` (a pure-Rust full decode) before Skia sees it (AR-28 closed; a check the process died in is tried once more, two deaths hold the bytes a day, a third refuses them for good: `image_gate::step`); HEIC and AVIF are never drawn as images, they go as plain file cards (convert on send = follow-up). HOL-SEC-151.
 - Every place lib/ hands bytes to Skia (`Image.memory`, `MemoryImage`, `Image.network`,
   `FadeInImage.memory*`, `instantiateImageCodec*`, `decodeImageFromList`, `ImmutableBuffer.from*`,
   `ImageDescriptor`, the byte-taking widgets `AnimatedGifImage`, `HollowAvatar(imageBytes:)`,
@@ -160,8 +160,12 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 - No OS decoder parses a peer's image (#154): an OS notification gets only bytes or pixels we
   made. Message banners and desktop toasts take `get_push_profile`'s avatar, the iOS
   push hints `get_notification_avatar` (Rust `notification_icon`: our PNG of the checked
-  still, rendered in the check's slots, cached by digest), the Android call face raw
-  RGBA (`renderOsCallAvatar`). A new site is listed in `image_file_decode_guard_test.dart`.
+  still, rendered in the check's slots, cached by digest; the hints file `<master>.png`
+  holds only that PNG and the NSE attaches nothing else, by name and PNG signature), the
+  Android call face and a voice room's server picture raw RGBA (`renderOsCallAvatar` from
+  `get_avatar` / `get_server_avatar`, the only reads `os_call_service.dart` may make, pinned
+  by the guard; a still over 4x the side decodes scaled, aspect kept, `osCallDecodeSize`).
+  A new site is listed in `image_file_decode_guard_test.dart`.
 - Sender-side link-preview fetches go through the `PublicResolver` client: no loopback,
   private, link-local or metadata address on any hop, no proxy. HOL-SEC-148.
 - Vault shard streams ride `vault_ops::shard_stream_id(cid, si, from, to)`, never the

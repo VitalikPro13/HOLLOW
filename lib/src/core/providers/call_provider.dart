@@ -225,6 +225,11 @@ class CallNotifier extends Notifier<CallState> {
   /// read once by [_cleanup]. Unset means the link gave out.
   CallEndCause? _endCause;
 
+  /// The teardown under way, from its first step until the state is idle. Both
+  /// sides hanging up at once deliver their `end` while ours still runs; see
+  /// [_endOnce].
+  Future<void>? _ending;
+
   /// Why the last call ended, kept past the reset for the OS call mirror
   /// (`os_call_service.dart`), which reads it once the state is idle. Set by
   /// the call's FIRST teardown (no cause = the link gave out, as the record
@@ -353,13 +358,17 @@ class CallNotifier extends Notifier<CallState> {
   int _dmShareHwnd = 0;
   ScreenContentProfile _dmShareProfile = ScreenContentProfile.motion;
 
+  /// The call's media service, made once. Overridden in tests, which stand in
+  /// a service that needs no WebRTC.
+  @visibleForOverriding
+  VoiceService createVoiceService() => VoiceService(
+      localPeerId: ref.read(identityProvider).peerId ?? '',
+      iceServers: ref.read(iceConfigProvider),
+      relayDomain: ref.read(relayDomainProvider));
+
   VoiceService get _service {
     if (_voiceService == null) {
-      final localPeerId = ref.read(identityProvider).peerId ?? '';
-      final iceConfig = ref.read(iceConfigProvider);
-      final relayDomain = ref.read(relayDomainProvider);
-      _voiceService = VoiceService(
-          localPeerId: localPeerId, iceServers: iceConfig, relayDomain: relayDomain);
+      _voiceService = createVoiceService();
       _wireCallbacks();
     } else {
       // Keep ICE config up to date (TURN credentials refresh).
@@ -426,12 +435,13 @@ class CallNotifier extends Notifier<CallState> {
     final callId = state.callId!;
     final links = ref.read(deviceLinkProvider);
     if (!elsewhere.isDmCall || elsewhere.peer == links.identityOf(peerId)) {
-      _endCause = CallEndCause.answeredElsewhere;
+      unawaited(_endOnce(CallEndCause.answeredElsewhere, _cleanup));
     } else {
-      _sendSignal(peerId, 'busy', callId);
-      _endCause = CallEndCause.ringTimeout;
+      unawaited(_endOnce(CallEndCause.ringTimeout, () {
+        _sendSignal(peerId, 'busy', callId);
+        return _cleanup();
+      }));
     }
-    unawaited(_cleanup());
   }
 
   bool _isBlocked(String peerId) =>
@@ -925,6 +935,10 @@ class CallNotifier extends Notifier<CallState> {
   int _cameraAutoEnableDelayMs(String peerId) =>
       localPeerId.compareTo(peerId) < 0 ? 300 : 1500;
 
+  /// The watchdog giving up on the link, for tests that have no live link.
+  @visibleForTesting
+  Future<void> debugLinkGaveOut(String reason) => _endCallForLinkLoss(reason);
+
   /// End the call because the link is genuinely gone.
   ///
   /// The ONLY path from a network problem to a hangup; everything short of this
@@ -936,13 +950,12 @@ class CallNotifier extends Notifier<CallState> {
     }
     // An end already under way (our hang-up, theirs) owns the teardown: it
     // closes at once, never lingers, and keeps its own cause.
-    if (_endCause != null) {
+    if (_ending != null) {
       _callLog('[HOLLOW-CALL] Link gave out ($reason) during an end: '
           'leaving it to that end');
       return;
     }
     _callLog('[HOLLOW-CALL] Ending call: $reason');
-    _endCause = CallEndCause.linkLost;
     // A live call's surfaces stay a few seconds to say the link went, set
     // before the teardown so they never blink out first.
     final lostCallId = state.callId;
@@ -968,7 +981,7 @@ class CallNotifier extends Notifier<CallState> {
     // The FULL teardown, not just a state reset: the path this replaced left the
     // peer connection, mic and camera running, and an undisposed PC costs about
     // 200 MB per session (`feedback_webrtc_close_dispose_eventchannel`).
-    await endCall();
+    await _hangUp(CallEndCause.linkLost);
     // AFTER the teardown, or the toast rides an overlay that is about to be
     // rebuilt (`feedback_toast_from_nonwidget_overlaystate`).
     _showToast(ref.read(iceConfigProvider.notifier).hasTurnCredentials
@@ -1137,9 +1150,10 @@ class CallNotifier extends Notifier<CallState> {
           state.direction == CallDirection.outgoing) {
         _callLog('[HOLLOW-CALL] Ring timeout — no response from $peerId '
             '(call=$callId)');
-        _sendSignal(peerId, 'end', callId);
-        _endCause = CallEndCause.ringTimeout;
-        await _cleanup();
+        await _endOnce(CallEndCause.ringTimeout, () {
+          _sendSignal(peerId, 'end', callId);
+          return _cleanup();
+        });
       }
     });
 
@@ -1196,35 +1210,41 @@ class CallNotifier extends Notifier<CallState> {
   }
 
   /// Reject an incoming call.
-  Future<void> rejectCall() async {
+  Future<void> rejectCall() => _decline(CallEndCause.localDecline);
+
+  Future<void> _decline(CallEndCause cause) async {
     if (state.status != CallStatus.ringing ||
         state.direction != CallDirection.incoming) {
       return;
     }
-
-    _sendSignal(state.peerId!, 'reject', state.callId!);
-    _endCause ??= CallEndCause.localDecline;
-    await _cleanup();
+    final peerId = state.peerId!;
+    final callId = state.callId!;
+    await _endOnce(cause, () {
+      _sendSignal(peerId, 'reject', callId);
+      return _cleanup();
+    });
   }
 
   /// End the current call (active or ringing).
-  Future<void> endCall() async {
+  Future<void> endCall() => _hangUp(CallEndCause.localHangup);
+
+  Future<void> _hangUp(CallEndCause cause) async {
     if (state.status == CallStatus.idle) return;
-    _endCause ??= CallEndCause.localHangup;
+    await _endOnce(cause, () async {
+      final peerId = state.peerId;
+      final callId = state.callId;
+      if (peerId != null && callId != null) {
+        _sendSignal(peerId, 'end', callId);
+      }
 
-    final peerId = state.peerId;
-    final callId = state.callId;
-    if (peerId != null && callId != null) {
-      _sendSignal(peerId, 'end', callId);
-    }
+      await _outgoingScreenShare?.close();
+      _outgoingScreenShare = null;
+      await _incomingScreenShare?.close();
+      _incomingScreenShare = null;
 
-    await _outgoingScreenShare?.close();
-    _outgoingScreenShare = null;
-    await _incomingScreenShare?.close();
-    _incomingScreenShare = null;
-
-    await _service.endCall();
-    await _cleanup();
+      await _service.endCall();
+      await _cleanup();
+    });
   }
 
   // Push-to-talk transmit gate (issue #38). PTT flags live OUTSIDE CallState
@@ -1983,8 +2003,10 @@ class CallNotifier extends Notifier<CallState> {
     if (watch == null) {
       debugPrint('[HOLLOW-CALL] Peer $peerId disconnected before connect, '
           'ending call');
-      await _service.endCall();
-      await _cleanup();
+      await _endOnce(CallEndCause.linkLost, () async {
+        await _service.endCall();
+        await _cleanup();
+      });
       return;
     }
     watch.notePeerPresenceLost();
@@ -2182,8 +2204,7 @@ class CallNotifier extends Notifier<CallState> {
           state.direction == CallDirection.incoming &&
           state.callId == callId) {
         debugPrint('[HOLLOW-CALL] Incoming ring timeout, auto-rejecting');
-        _endCause = CallEndCause.ringTimeout;
-        rejectCall();
+        unawaited(_decline(CallEndCause.ringTimeout));
       }
     });
   }
@@ -2205,8 +2226,7 @@ class CallNotifier extends Notifier<CallState> {
   Future<void> _replaceLostCall() async {
     final lost = state.callId;
     try {
-      _endCause = CallEndCause.linkLost;
-      await endCall();
+      await _hangUp(CallEndCause.linkLost);
     } catch (e) {
       _callLog('[HOLLOW-CALL] Ending the lost call failed: $e');
     }
@@ -2294,16 +2314,16 @@ class CallNotifier extends Notifier<CallState> {
       return;
     }
     _callLog('[HOLLOW-CALL] Call $callId was answered on another device');
-    _endCause = CallEndCause.answeredElsewhere;
-    await _service.endCall();
-    await _cleanup();
+    await _endOnce(CallEndCause.answeredElsewhere, () async {
+      await _service.endCall();
+      await _cleanup();
+    });
   }
 
   Future<void> _handleReject(String peerId, String callId) async {
     if (state.callId != callId) return;
     debugPrint('[HOLLOW-CALL] Call rejected by $peerId');
-    _endCause = CallEndCause.remoteReject;
-    await _cleanup();
+    await _endOnce(CallEndCause.remoteReject, _cleanup);
   }
 
   Future<void> _handleEnd(String peerId, String callId) async {
@@ -2314,13 +2334,14 @@ class CallNotifier extends Notifier<CallState> {
     }
     if (state.callId != callId) return;
     debugPrint('[HOLLOW-CALL] Call ended by $peerId');
-    _endCause = CallEndCause.remoteEnd;
-    await _outgoingScreenShare?.close();
-    _outgoingScreenShare = null;
-    await _incomingScreenShare?.close();
-    _incomingScreenShare = null;
-    await _service.endCall();
-    await _cleanup();
+    await _endOnce(CallEndCause.remoteEnd, () async {
+      await _outgoingScreenShare?.close();
+      _outgoingScreenShare = null;
+      await _incomingScreenShare?.close();
+      _incomingScreenShare = null;
+      await _service.endCall();
+      await _cleanup();
+    });
   }
 
   Future<void> _handleBusy(String peerId, String callId) async {
@@ -2329,9 +2350,9 @@ class CallNotifier extends Notifier<CallState> {
     // Tear the call down FIRST: a thrown toast used to abort _handleBusy before
     // cleanup, leaving the "Calling..." sheet stuck on screen.
     final busyPeer = peerId;
-    _endCause = CallEndCause.remoteBusy;
-    await _cleanup();
-    _showBusyToast(busyPeer);
+    if (await _endOnce(CallEndCause.remoteBusy, _cleanup)) {
+      _showBusyToast(busyPeer);
+    }
   }
 
   /// Toast the caller that the peer they dialed is already in another call.
@@ -2716,6 +2737,31 @@ class CallNotifier extends Notifier<CallState> {
         endedAt: DateTime.now(),
       ),
     );
+  }
+
+  /// Runs [teardown] as the call's one end, for [cause]. An end arriving while
+  /// another runs (their `end` crossing our hang-up, a busy, the link giving
+  /// out) waits for it and changes nothing: the first end keeps its cause, so
+  /// the call's line and the lost-call linger read as that end. False then.
+  Future<bool> _endOnce(
+      CallEndCause cause, Future<void> Function() teardown) async {
+    final inFlight = _ending;
+    if (inFlight != null) {
+      _callLog('[HOLLOW-CALL] ${cause.name} during an end: leaving it to '
+          'that end');
+      await inFlight;
+      return false;
+    }
+    final done = Completer<void>();
+    _ending = done.future;
+    _endCause = cause;
+    try {
+      await teardown();
+    } finally {
+      _ending = null;
+      done.complete();
+    }
+    return true;
   }
 
   Future<void> _cleanup() async {

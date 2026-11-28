@@ -47,8 +47,9 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   the app is not on. Saving the running relay takes a switch back and drops the invite it
   parked; the access-key prompt takes back only a switch it made itself. Any new relay-change surface goes through
   `switchRelay` and handles its `false`. Android ENDS the process (`relaunchApp`), never only
-  `SystemNavigator.pop()`: a finished activity keeps the process and a node bound to the old
-  relay, and the reopened app fails with "Node is already running". Guard:
+  `SystemNavigator.pop()`: a finished activity kept the process and a node bound to the old
+  relay, and the reopened app failed with "Node is already running" (since Nov 25 the last
+  activity's destroy ends the process anyway, `EngineExit`; the explicit exit stays). Guard:
   `test/widget/relay_switch_close_test.dart`.
 - A push wake on Android with the node alive goes through `rejoinThroughLiveNode`: a `push`
   nudge brings the suspended session back BEFORE the live node rejoins, or the rejoin waits in
@@ -95,7 +96,8 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
 - An 18+ server a phone hides (age gate, Apple 1.2) is hidden on EVERY surface: every
   widget that opens, names, counts or notifies for a server outside the server list reads
   `serverAgeHiddenProvider`; a push isolate uses `server_age_hidden` (fails closed on a
-  phone); banners name no hidden server. Wiki `security_write_gates` §68, §71.
+  phone); banners name no hidden server, nor does the Android voice room notification (title
+  and server picture, blanked for good if the server is hidden mid-room). Wiki `security_write_gates` §68, §71.
 
 ## Notifications
 
@@ -142,9 +144,22 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
 - A `hollow://` link arriving while locked is buffered and replayed after unlock.
 - A banner's avatar (large icon, push or live) is ONLY `getPushProfile`'s (the iOS push
   hints: `getNotificationAvatar`): a PNG Rust drew from the checked still. A name-only read
-  or a hidden banner passes `withAvatar: false` (no decode). Never hand `getAvatar` or any peer bytes to
+  or a hidden banner passes `withAvatar: false` (no decode). "Not drawn yet"
+  (`avatarPending`/`pending`) is never kept as "no picture": the live cache skips it, the
+  iOS hints keep their last `<master>.png` and rewrite on a backoff; only None removes it. Never hand `getAvatar` or any peer bytes to
   `ByteArrayAndroidBitmap`/a Person icon/BigPicture (BitmapFactory would parse them);
-  guard `test/image_file_decode_guard_test.dart`, wiki `push_notifications`.
+  guard `test/image_file_decode_guard_test.dart`, wiki `push_notifications`. The live app caches
+  that PNG per person (`SystemNotificationNotifier._avatarFor`) until `ProfileUpdated`
+  (`forgetAvatar`); a miss is asked again after 30 s (`notification_avatar_cache_test`).
+  iOS DM banners Dart posts carry it as an attachment: a fresh PNG copy per banner
+  (iOS moves the file), only bytes with the PNG signature, a refused attachment
+  re-posts the banner without it, the identity re-checked after the write and
+  after the post, leftovers past 5 min swept at each write and each launch, the
+  wipe deletes copies still waiting (`ios_banner_picture_test`). Plugin quirk
+  (flutter_local_notifications 19.5.0, `FlutterLocalNotificationsPlugin.m`
+  `buildStandardNotificationContent` + `show`): an attachment it cannot create
+  answers the error AND then still posts nil content, a second reply; so check
+  the file exists right before `show` and never hand it a path that may be gone.
 - A wipe deletes the push token LOCALLY (FCM `deleteToken`, APNs unregister, UnifiedPush
   unregister) and at the relay, fire-and-forget; with no identity the wake handlers and the
   NSE show and write nothing. HOL-SEC-156.

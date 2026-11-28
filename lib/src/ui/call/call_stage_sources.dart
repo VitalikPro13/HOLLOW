@@ -314,6 +314,23 @@ class _DmVolumeRowState extends ConsumerState<_DmVolumeRow> {
   }
 }
 
+/// The other DEVICES in a voice room, as the mesh connects to them: never us,
+/// whether the room lists us by master or by device.
+List<String> vcRemoteParticipants(
+    WidgetRef ref, VoiceChannelState vc, String serverId, String channelId) {
+  final me = ref.watch(identityProvider).peerId ?? '';
+  final self = vc.selfParticipantId(
+    serverId,
+    channelId,
+    master: me,
+    device: ref.watch(localDevicePeerIdProvider).valueOrNull,
+  );
+  return [
+    for (final p in vc.getParticipants(serverId, channelId))
+      if (p != self && p != me) p,
+  ];
+}
+
 /// A server voice room, or a meeting, as stage data.
 class VcCallStageSource extends CallStageSource {
   final String serverId;
@@ -333,12 +350,6 @@ class VcCallStageSource extends CallStageSource {
     final links = ref.watch(deviceLinkProvider);
     final profiles = ref.watch(profileProvider);
     final me = ref.watch(identityProvider).peerId ?? '';
-    final selfEntry = vc.selfParticipantId(
-      serverId,
-      channelId,
-      master: me,
-      device: ref.watch(localDevicePeerIdProvider).valueOrNull,
-    );
 
     void focusOn(CallSourceId? source) {
       if (source == null) {
@@ -366,8 +377,7 @@ class VcCallStageSource extends CallStageSource {
         deafened: vc.isDeafened,
         speaking: vcLocalSpeakingProvider,
       ),
-      for (final p in vc.getParticipants(serverId, channelId))
-        if (p != selfEntry && p != me)
+      for (final p in vcRemoteParticipants(ref, vc, serverId, channelId))
           _remote(ref, vc, notifier, p, links.identityOf(p),
               displayNameFor(profiles, links.identityOf(p)), focusOn),
     ];

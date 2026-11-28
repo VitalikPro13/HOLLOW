@@ -46,8 +46,10 @@ decisions in its section 11. Android: `OsCallBridge.kt`, `HollowCallService.kt` 
 - Title (`osCallTitle`): fixed at `begin`; a name only while a phone notification may show
   content (`notificationContentAllowed(read, mobile: true)`, the HOL-SEC-155 rule, shared with
   `system_notification_provider`); never an id ("Hollow" for anything not known yet); an 18+
-  server the phone hides is never named. App Lock raised mid-call blanks it one way (defence
-  only: the lock cannot rise during a call, `appLockBusyProvider`).
+  server the phone hides is never named, and a room's server the phone STARTS hiding mid-room
+  (the service listens to `ageGateProvider`) blanks it one way like App Lock. App Lock raised
+  mid-call blanks it one way (defence only: the lock cannot rise during a call,
+  `appLockBusyProvider`).
 - Face (Android only, `osCallAvatars`): the friend's avatar rides as `avatar` (raw premultiplied
   RGBA) + `avatarSide` (160), and only beside a name (`osCallShowsAvatar`: Android, a title that is
   not "Hollow"), so whatever hides the name (HOL-SEC-155, a name not known yet) hides the face.
@@ -60,9 +62,19 @@ decisions in its section 11. Android: `OsCallBridge.kt`, `HollowCallService.kt` 
   (cancel, call someone else) is re-sent with its own title and `fresh: true`, so a late face
   never lands beside another friend's name. The one-way blank drops the face for good
   (`mirror.avatar = null`; the ring-out is re-sent `{on: true, title: "Hollow"}`). Bytes: `getAvatar` (image_gate
-  `shown`), then `renderOsCallAvatar` draws the first frame (an animated avatar gives a still),
-  centre-cropped, into pixels of our own: Android never decodes a peer's encoded image. Rooms,
-  meetings and iOS (CallKit has no avatar) get none.
+  `shown`), then `renderOsCallAvatar` draws the first frame (a still whose shorter side passes 4x
+  the side decodes scaled to it, aspect kept: image_gate passes up to 50 MP) (an animated avatar gives a still),
+  centre-cropped, into pixels of our own: Android never decodes a peer's encoded image. Meetings
+  and iOS (CallKit has no avatar) get none.
+- Room picture (Android only, same path): a voice room's CallStyle shows its SERVER's still icon
+  (`OsSession.serverId`, `_pictureOf`): `osCallServerPictureSourceProvider` ->
+  `loadOsCallServerPicture` (never a `conf:` server; Rust's `serverAgeHiddenNow` again, failing
+  closed; then `getServerAvatar` = image_gate `shown`) -> `renderOsCallAvatar`. It follows the DM
+  face's rules: only beside a named title, loaded off the queue after `begin`, sent as an `update`
+  only to the mirror it was loaded for (`identical(_live, mirror)`: a room or channel switch is a
+  new mirror) and only while content is allowed and the server is not age-hidden; dropped for good
+  with the name. No icon = the notification as before. A server icon changed mid-room is not
+  followed (read once per room join).
 - OS actions go through the app's own paths: `osEnd` -> `endCall()` or
   `leaveVoiceForDmCall` (a meeting guest leaves the meeting, a HOST STEPS OUT, never "end for
   everyone"); `osMute` -> the provider's `toggleMute()`, then the OS is told the truth
@@ -94,7 +106,8 @@ decisions in its section 11. Android: `OsCallBridge.kt`, `HollowCallService.kt` 
   a resume during a carrier call may hold the carrier call). A CallKit reset while held gives
   the audio back first.
 - `CallNotifier.lastEndCause` (the `end` reason): set once per call by its FIRST `_cleanup`,
-  no cause = `linkLost` (as the call record reads it), cleared when a new call starts.
+  no cause = `linkLost` (as the call record reads it), cleared when a new call starts. Only one
+  teardown runs per call (`_endOnce`): an end crossing ours waits and keeps our cause.
 - `osFailed` or `begin` answering `ok: false` = unmirrored: never begun again on `osReset`, still
   ended, still sent `connected`/`setMuted`/`update` (Android's fallback CallStyle uses them).
 - Probe keys: `osCall` (`none`, `dm placing` = answered, media coming up, `room live`...),
@@ -255,8 +268,8 @@ decisions in its section 11. Android: `OsCallBridge.kt`, `HollowCallService.kt` 
   action, so the Speaker state lives in its icon only; a chronometer from
   `connected`. Titles are one-way natively too (`TitleLatch`, per Call and per ring; a new ring
   or Dart's `fresh` starts it over): once "Hollow", a later named title stays "Hollow". The face:
-  `OsCallRules.avatarFor` keeps an `avatar` only for a DM, only beside a name that is not
-  "Hollow" (after the latch) and only when it is exactly `side * side * 4` bytes (side 1..256), and
+  `OsCallRules.avatarFor` keeps an `avatar` only for a DM or a room (the server's picture; never a
+  meeting), only beside a name that is not "Hollow" (after the latch) and only when it is exactly `side * side * 4` bytes (side 1..256), and
   `CallNotification` copies those pixels into a bitmap (no decoder) as the CallStyle Person's
   icon, or the ring-out's large icon. Every look carries its face afresh: an `update` without
   one removes it. Swipe-away: Android 14+ lets the person dismiss any `setOngoing` foreground
@@ -271,7 +284,11 @@ decisions in its section 11. Android: `OsCallBridge.kt`, `HollowCallService.kt` 
 - The fork's `CallForegroundService` stands down once the bridge hears `available`
   (`appOwnsCallService`, cleared on detach), so a build without the Dart service keeps it.
 - Engine detach (`MainActivity.onDestroy`) and `onTaskRemoved` (swipe-away) end every call and
-  ring-out, Telecom included: no ghost call on the status bar, a headset or a car.
+  ring-out, Telecom included: no ghost call on the status bar, a headset or a car. Before that,
+  `onDestroy` hangs up the DM call Dart last named from Rust (`EngineGone.kt`, `engine_gone.rs`:
+  the same "end" signal Dart sends), so the peer hears a hang-up; then the process ends
+  (`EngineExit`, `rules_platforms`). A call ringing in is never ended there (it keeps ringing on
+  our other devices); a room or meeting has no such hang-up: its members see the device leave.
 - Forced fallback in debug builds: Dart's `available {forceFallback: true}` (the
   `HOLLOW_OS_CALL_FALLBACK` define), or `adb shell setprop debug.hollow.os_call_fallback 1` (read
   at each `begin`, no rebuild; `0` to undo). Release builds ignore both. Debug builds log one
@@ -312,4 +329,8 @@ decisions in its section 11. Android: `OsCallBridge.kt`, `HollowCallService.kt` 
   Bluetooth and audibility are Pixel proofs (design section 7, R3).
 - What only a phone settles is the design's section 7 (R1-R17).
 - Android: never give the call notification a peer's encoded image (`setLargeIcon` from bytes,
-  `IconCompat.createWithData`): only the pixels Dart drew (`avatarFor`).
+  `IconCompat.createWithData`): only the pixels Dart drew (`avatarFor`). A server icon is a peer's
+  image too (any admin set it).
+- A new picture on the call notification goes through `_pictureOf` and the `_faceThen` apply
+  checks (same mirror, named, content allowed, server not hidden); a new kind that may carry one
+  is added to `OsCallRules.avatarFor` too, or native drops it.

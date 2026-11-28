@@ -9,6 +9,9 @@ object OsCallRules {
     /** The `kind` of the one session that may become a system call. */
     const val DM = "dm"
 
+    /** The `kind` of a server's voice room: no system call, its CallStyle shows the server. */
+    const val ROOM = "room"
+
     /** Every Telecom call stays out of the phone's call history (R-AR-04). */
     const val LOG_EXCLUDED = true
 
@@ -78,12 +81,13 @@ object OsCallRules {
     const val AVATAR_MAX_SIDE = 256
 
     /**
-     * The avatar the notification may show: raw RGBA pixels Dart drew (never peer-encoded bytes,
-     * so no Android decoder sees them), exactly [side] squared, only for a DM call or ring and
-     * only beside a name. A hidden title hides the face too (HOL-SEC-155), whatever Dart sent.
+     * The picture the notification may show: raw RGBA pixels Dart drew (never peer-encoded bytes,
+     * so no Android decoder sees them), exactly [side] squared, only for a DM call or ring (the
+     * friend's face) or a voice room (its server's picture), never a meeting, and only beside a
+     * name. A hidden title hides the picture too (HOL-SEC-155), whatever Dart sent.
      */
     fun avatarFor(kind: String?, title: String, side: Int?, rgba: ByteArray?): CallAvatar? {
-        if (side == null || rgba == null || kind != DM) return null
+        if (side == null || rgba == null || (kind != DM && kind != ROOM)) return null
         if (title.isBlank() || title == HIDDEN_TITLE) return null
         if (side !in 1..AVATAR_MAX_SIDE || rgba.size != side * side * 4) return null
         return CallAvatar(side, rgba)

@@ -8178,7 +8178,9 @@ impl MessageStore {
             )
             .ok()?;
         let now = now_ms_for_verdicts();
-        if row.0 != 3 && now - row.1 > DAY_MS {
+        // Codes 3 and 5 (image_gate's timed-out and died-twice holds) are judged by
+        // their stamp, so the recency touch must never move it.
+        if !matches!(row.0, 3 | 5) && now - row.1 > DAY_MS {
             let _ = self.conn.execute(
                 "UPDATE image_verdicts SET checked_at = ?2 WHERE hash = ?1",
                 params![hash, now],
@@ -8219,6 +8221,11 @@ impl MessageStore {
     }
 
     /// Drop a verdict row: a check that said nothing about the bytes (no slot).
+    #[cfg(test)]
+    pub(crate) fn backdate_image_verdict_for_test(&self, hash: &str, checked_at: i64) {
+        let _ = self.conn.execute("UPDATE image_verdicts SET checked_at = ?2 WHERE hash = ?1", params![hash, checked_at]);
+    }
+
     pub fn forget_image_verdict(&self, hash: &str) {
         let _ = self.conn.execute("DELETE FROM image_verdicts WHERE hash = ?1", params![hash]);
     }

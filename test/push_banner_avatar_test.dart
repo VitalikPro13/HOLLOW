@@ -20,7 +20,8 @@ class _Api implements RustLibApi {
     asks.add(withAvatar);
     return PushProfile(
         displayName: 'Ann',
-        avatarBytes: withAvatar ? Uint8List.fromList([1, 2, 3]) : null);
+        avatarBytes: withAvatar ? Uint8List.fromList([1, 2, 3]) : null,
+        avatarPending: false);
   }
 
   @override

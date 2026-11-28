@@ -48,6 +48,10 @@ class OsSession {
   /// Informational: both platforms report every session as a placed call.
   final bool outgoing;
 
+  /// A room's server (its notification shows the server's picture); null for
+  /// a DM call or a meeting.
+  final String? serverId;
+
   const OsSession({
     required this.key,
     required this.kind,
@@ -56,6 +60,7 @@ class OsSession {
     required this.video,
     required this.outgoing,
     this.speaker = false,
+    this.serverId,
   });
 
   @override
@@ -67,11 +72,12 @@ class OsSession {
       other.muted == muted &&
       other.video == video &&
       other.speaker == speaker &&
-      other.outgoing == outgoing;
+      other.outgoing == outgoing &&
+      other.serverId == serverId;
 
   @override
   int get hashCode =>
-      Object.hash(key, kind, live, muted, video, speaker, outgoing);
+      Object.hash(key, kind, live, muted, video, speaker, outgoing, serverId);
 
   @override
   String toString() => 'OsSession($key, ${kind.name}, live=$live, '
@@ -101,8 +107,8 @@ bool get osCallRingOutService =>
 @visibleForTesting
 bool? debugOsCallAvatars;
 
-/// Only Android's call notification shows the DM friend's face; CallKit has
-/// no place for one.
+/// Only Android's call notification shows a picture (the DM friend's face, a
+/// room's server picture); CallKit has no place for one.
 bool get osCallAvatars => debugOsCallAvatars ?? Platform.isAndroid;
 
 /// Lets host tests stand in for an Android phone's call notification.
@@ -113,9 +119,10 @@ bool? debugOsCallSpeakerAction;
 /// CallKit has its own.
 bool get osCallSpeakerAction => debugOsCallSpeakerAction ?? Platform.isAndroid;
 
-/// Whether a DM call titled [title] may carry the friend's face: on Android,
-/// and only while its title is a name. Whatever hides the name (HOL-SEC-155,
-/// a name not known yet) hides the face.
+/// Whether a DM call or room titled [title] may carry its picture: on
+/// Android, and only while its title is a name. Whatever hides the name
+/// (HOL-SEC-155, an 18+ server this phone hides, a name not known yet) hides
+/// the picture.
 bool osCallShowsAvatar(String title) =>
     osCallAvatars &&
     title.trim().isNotEmpty &&
@@ -191,6 +198,7 @@ OsSession? deriveOsSession({
     speaker: loud,
     video: video,
     outgoing: true,
+    serverId: serverId,
   );
 }
 

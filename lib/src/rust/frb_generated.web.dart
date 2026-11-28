@@ -522,6 +522,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   NetworkEvent dco_decode_network_event(dynamic raw);
 
   @protected
+  NotificationAvatar dco_decode_notification_avatar(dynamic raw);
+
+  @protected
   Map<String, String>? dco_decode_opt_Map_String_String_None(dynamic raw);
 
   @protected
@@ -1470,6 +1473,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   NetworkEvent sse_decode_network_event(SseDeserializer deserializer);
+
+  @protected
+  NotificationAvatar sse_decode_notification_avatar(
+    SseDeserializer deserializer,
+  );
 
   @protected
   Map<String, String>? sse_decode_opt_Map_String_String_None(
@@ -2694,6 +2702,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_network_event(NetworkEvent self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_notification_avatar(
+    NotificationAvatar self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_Map_String_String_None(

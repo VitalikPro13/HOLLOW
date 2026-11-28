@@ -33,6 +33,7 @@ import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/call/call_stage_bar.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/mobile/mobile_call_chrome.dart';
+import 'package:image/image.dart' as img;
 
 // --- fakes -------------------------------------------------------------------
 
@@ -210,6 +211,18 @@ class _Routes extends AudioRouteNotifier {
   }
 }
 
+/// The age gate's hidden set, which a phone can grow mid-room.
+class _Gate extends AgeGateNotifier {
+  final Set<String> seed;
+  _Gate(this.seed);
+  @override
+  AgeGateState build() => AgeGateState(allowedHere: false, hidden: seed);
+  @override
+  Future<void> load() async {}
+  void hide(String serverId) => state =
+      AgeGateState(allowedHere: false, hidden: {...state.hidden, serverId});
+}
+
 class _Lock extends AppLockedNotifier {
   @override
   bool build() => false;
@@ -265,6 +278,9 @@ const _confId = 'c0ffee';
 /// What the avatar source hands the service for Ada: 2 x 2 pixels.
 final _adaFace = OsCallAvatar(2, Uint8List.fromList(List.filled(16, 7)));
 
+/// What the server picture source hands the service for Den: other pixels.
+final _denPicture = OsCallAvatar(2, Uint8List.fromList(List.filled(16, 9)));
+
 CallState _outgoing(String id, {bool video = false}) => CallState(
     status: CallStatus.ringing,
     direction: CallDirection.outgoing,
@@ -282,11 +298,16 @@ CallState _incoming(String id) => CallState(
     peerId: 'ada',
     callId: id);
 
-VoiceChannelState _room({bool muted = false, bool speaker = false}) =>
+VoiceChannelState _room(
+        {bool muted = false,
+        bool speaker = false,
+        String server = 's1',
+        String channel = 'ch1',
+        String name = 'Lounge'}) =>
     VoiceChannelState(
-        currentServerId: 's1',
-        currentChannelId: 'ch1',
-        currentChannelName: 'Lounge',
+        currentServerId: server,
+        currentChannelId: channel,
+        currentChannelName: name,
         isMuted: muted,
         isSpeakerOn: speaker);
 
@@ -309,8 +330,9 @@ class _Rig {
   final _Lock lock;
   final _Profiles profiles;
   final _Routes routes;
+  final _Gate gate;
   _Rig(this.c, this.native, this.call, this.voice, this.conference, this.lock,
-      this.profiles, this.routes);
+      this.profiles, this.routes, this.gate);
 
   OsCallService get service => c.read(osCallServiceProvider)!;
 
@@ -331,6 +353,7 @@ Future<_Rig> _rig({
   Set<String> ageHidden = const {},
   bool startOnSpeaker = true,
   OsCallAvatarSource? faces,
+  OsCallAvatarSource? pictures,
   AudioRouteKind? route,
 }) async {
   final native = _Native();
@@ -340,6 +363,7 @@ Future<_Rig> _rig({
   final lock = _Lock();
   final profiles = _Profiles();
   final routes = _Routes(route);
+  final gate = _Gate(ageHidden);
   final c = ProviderContainer(overrides: [
     audioRouteProvider.overrideWith(() => routes),
     osCallChannelProvider.overrideWithValue(native),
@@ -352,15 +376,19 @@ Future<_Rig> _rig({
     startCallsOnSpeakerProvider.overrideWith(() => _Speaker(startOnSpeaker)),
     osCallAvatarSourceProvider
         .overrideWithValue(faces ?? (_) async => _adaFace),
-    keptServersProvider.overrideWithValue(
-        {'s1': const ServerInfo(serverId: 's1', name: 'Den')}),
-    serverAgeHiddenProvider
-        .overrideWith((ref, serverId) => ageHidden.contains(serverId)),
+    osCallServerPictureSourceProvider
+        .overrideWithValue(pictures ?? (_) async => _denPicture),
+    keptServersProvider.overrideWithValue({
+      's1': const ServerInfo(serverId: 's1', name: 'Den'),
+      's2': const ServerInfo(serverId: 's2', name: 'Hall'),
+    }),
+    ageGateProvider.overrideWith(() => gate),
   ]);
   addTearDown(c.dispose);
   await c.read(identityProtectionProvider.future);
   await c.read(startCallsOnSpeakerProvider.future);
-  final rig = _Rig(c, native, callN, voiceN, confN, lock, profiles, routes);
+  final rig =
+      _Rig(c, native, callN, voiceN, confN, lock, profiles, routes, gate);
   rig.service; // mount
   await rig.settle();
   return rig;
@@ -1473,7 +1501,9 @@ void main() {
       gate.complete(_adaFace);
       await r.settle();
       expect(r.native.lastOf('begin')['kind'], 'room');
-      expect(faced(r.native), isEmpty);
+      expect([for (final c in faced(r.native)) c.$2['avatar']],
+          [_denPicture.rgba],
+          reason: 'only the room\'s own server picture');
     });
 
     test('a room joined while a DM rings in gets no face', () async {
@@ -1483,7 +1513,8 @@ void main() {
           faces: (_) async {
             asked++;
             return _adaFace;
-          });
+          },
+          pictures: (_) async => null);
       r.voice.set(_room());
       await r.settle();
       expect(r.native.lastOf('begin')['kind'], 'room');
@@ -1549,41 +1580,377 @@ void main() {
       expect(ring, isNot(contains('avatar')));
     });
 
-    test('rooms and meetings show no face and load none', () async {
-      var asked = 0;
-      final r = await _rig(faces: (_) async {
-        asked++;
+    test('a room never loads a friend\'s face, a meeting nothing at all',
+        () async {
+      var faces = 0, pictures = 0;
+      Future<OsCallAvatar?> face(String _) async {
+        faces++;
         return _adaFace;
-      });
+      }
+
+      Future<OsCallAvatar?> picture(String _) async {
+        pictures++;
+        return _denPicture;
+      }
+
+      final r = await _rig(faces: face, pictures: picture);
       r.voice.set(_room());
       await r.settle();
-      expect(faced(r.native), isEmpty);
+      expect(faces, 0);
+      expect(pictures, 1);
       final m = await _rig(
           voice: _meetingSeat(),
           conference: const ConferenceState(
               activeConfId: _confId,
               hostName: 'Ada',
               lobbyStatus: ConferenceLobbyStatus.inCall),
-          faces: (_) async {
-            asked++;
-            return _adaFace;
-          });
+          faces: face,
+          pictures: picture);
       expect(faced(m.native), isEmpty);
-      expect(asked, 0);
+      // A meeting's virtual server with no conference state is a meeting too.
+      final bare =
+          await _rig(voice: _meetingSeat(), faces: face, pictures: picture);
+      expect(bare.native.lastOf('begin')['kind'], 'meeting');
+      expect(faced(bare.native), isEmpty);
+      expect(faces, 0);
+      expect(pictures, 1);
+    });
+
+    test('a DM call never loads a server picture', () async {
+      var pictures = 0;
+      final r = await _rig(
+          voice: _room(),
+          pictures: (_) async {
+            pictures++;
+            return _denPicture;
+          });
+      pictures = 0;
+      r.call.set(_incoming('c1').copyWith(status: CallStatus.connecting));
+      r.voice.set(const VoiceChannelState());
+      await r.settle();
+      expect(r.native.lastOf('begin')['kind'], 'dm');
+      expect(r.native.lastOf('update'), containsPair('avatar', _adaFace.rgba));
+      expect(pictures, 0);
     });
 
     test('iPhones never get a face', () async {
       debugOsCallAvatars = false;
       debugOsCallRingOutService = false;
       var asked = 0;
-      final r = await _rig(faces: (_) async {
+      Future<OsCallAvatar?> count(String _) async {
         asked++;
         return _adaFace;
-      });
+      }
+
+      final r = await _rig(faces: count, pictures: count);
       r.call.set(_placed('c1'));
+      await r.settle();
+      r.call.set(const CallState());
+      r.voice.set(_room());
       await r.settle();
       expect(faced(r.native), isEmpty);
       expect(asked, 0);
+    });
+  });
+
+  // The room notification shows its server's picture by the DM face's rules,
+  // plus the age gate: a server this phone hides is never pictured.
+  group('Android room notification picture', () {
+    setUp(() => debugOsCallAvatars = true);
+    tearDown(() {
+      debugOsCallAvatars = null;
+      OsCallService.avatarTimeout = const Duration(seconds: 1);
+    });
+
+    List<(String, Map<String, Object?>)> faced(_Native n) =>
+        [for (final c in n.calls) if (c.$2.containsKey('avatar')) c];
+
+    test('a voice room shows its server\'s picture beside its name', () async {
+      final asked = <String>[];
+      final r = await _rig(pictures: (sid) async {
+        asked.add(sid);
+        return _denPicture;
+      });
+      r.voice.set(_room());
+      await r.settle();
+      final begin = r.native.lastOf('begin');
+      expect(begin['kind'], 'room');
+      expect(begin['title'], 'Lounge · Den');
+      expect(begin, isNot(contains('avatar')), reason: 'the picture follows');
+      final update = r.native.lastOf('update');
+      expect(update['uuid'], begin['uuid']);
+      expect(update['title'], 'Lounge · Den');
+      expect(update, containsPair('avatar', _denPicture.rgba));
+      expect(update, containsPair('avatarSide', 2));
+      expect(asked, ['s1']);
+    });
+
+    test('a room begins before its picture loads', () async {
+      final r =
+          await _rig(pictures: (_) => Completer<OsCallAvatar?>().future);
+      r.voice.set(_room());
+      await r.settle();
+      expect(r.native.methods, ['begin', 'connected']);
+      expect(r.native.lastOf('begin')['title'], 'Lounge · Den');
+    });
+
+    test('a server with no picture: the room notification stays as it was',
+        () async {
+      final r = await _rig(pictures: (_) async => null);
+      r.voice.set(_room());
+      await r.settle();
+      expect(r.native.methods, ['begin', 'connected']);
+      expect(faced(r.native), isEmpty);
+    });
+
+    test('a picture source that throws or hangs never holds the room up',
+        () async {
+      OsCallService.avatarTimeout = const Duration(milliseconds: 20);
+      final hang =
+          await _rig(pictures: (_) => Completer<OsCallAvatar?>().future);
+      hang.voice.set(_room());
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await hang.settle();
+      expect(hang.native.methods, ['begin', 'connected']);
+      final boom =
+          await _rig(pictures: (_) async => throw StateError('no rust'));
+      boom.voice.set(_room());
+      await boom.settle();
+      expect(boom.native.methods, ['begin', 'connected']);
+    });
+
+    test('a launch password hides the picture with the name, and loads none',
+        () async {
+      var asked = 0;
+      final r = await _rig(
+          protection: _withPassword,
+          pictures: (_) async {
+            asked++;
+            return _denPicture;
+          });
+      r.voice.set(_room());
+      await r.settle();
+      expect(r.native.lastOf('begin')['title'], kHiddenNotificationTitle);
+      expect(faced(r.native), isEmpty);
+      expect(asked, 0);
+    });
+
+    test('App Lock blanks the picture with the name, for good', () async {
+      final r = await _rig(voice: _room());
+      expect(
+          r.native.lastOf('update'), containsPair('avatar', _denPicture.rgba));
+      r.native.clear();
+      r.lock.set(true);
+      await r.settle();
+      expect(r.native.methods, ['update']);
+      expect(r.native.lastOf('update')['title'], kHiddenNotificationTitle);
+      expect(r.native.lastOf('update'), isNot(contains('avatar')));
+      r.lock.set(false);
+      r.voice.set(_room().copyWith(isCameraOn: true));
+      await r.settle();
+      expect(r.native.lastOf('update'), isNot(contains('avatar')));
+      expect(r.native.lastOf('update')['title'], kHiddenNotificationTitle);
+    });
+
+    test('a picture that loads after the lock rose never shows', () async {
+      final gate = Completer<OsCallAvatar?>();
+      final r = await _rig(pictures: (_) => gate.future);
+      r.voice.set(_room());
+      await r.settle();
+      r.lock.set(true);
+      await r.settle();
+      r.lock.set(false);
+      await r.settle();
+      gate.complete(_denPicture);
+      await r.settle();
+      expect(faced(r.native), isEmpty);
+      expect(r.native.lastOf('update')['title'], kHiddenNotificationTitle);
+    });
+
+    test('a video update carries the picture again', () async {
+      final r = await _rig(voice: _room());
+      r.native.clear();
+      r.voice.set(_room().copyWith(isCameraOn: true));
+      await r.settle();
+      expect(
+          r.native.lastOf('update'), containsPair('avatar', _denPicture.rgba));
+      expect(r.native.lastOf('update'), containsPair('title', 'Lounge · Den'));
+    });
+
+    test('an 18+ server this phone hides shows no picture and loads none',
+        () async {
+      var asked = 0;
+      final r = await _rig(
+          ageHidden: {'s1'},
+          pictures: (_) async {
+            asked++;
+            return _denPicture;
+          });
+      r.voice.set(_room());
+      await r.settle();
+      expect(r.native.lastOf('begin')['title'], kHiddenNotificationTitle);
+      expect(faced(r.native), isEmpty);
+      expect(asked, 0);
+    });
+
+    test('a server the phone hides mid-room loses its picture and name for '
+        'good', () async {
+      final r = await _rig(voice: _room());
+      expect(r.native.lastOf('update'), contains('avatar'));
+      r.native.clear();
+      r.gate.hide('s1');
+      await r.settle();
+      expect(r.native.methods, ['update']);
+      expect(r.native.lastOf('update')['title'], kHiddenNotificationTitle);
+      expect(r.native.lastOf('update'), isNot(contains('avatar')));
+      r.voice.set(_room().copyWith(isCameraOn: true));
+      await r.settle();
+      expect(r.native.lastOf('update'), isNot(contains('avatar')));
+      expect(r.native.lastOf('update')['title'], kHiddenNotificationTitle);
+    });
+
+    test('a picture that loads after its server was hidden never shows',
+        () async {
+      final gate = Completer<OsCallAvatar?>();
+      final r = await _rig(pictures: (_) => gate.future);
+      r.voice.set(_room());
+      await r.settle();
+      r.gate.hide('s1');
+      await r.settle();
+      gate.complete(_denPicture);
+      await r.settle();
+      expect(faced(r.native), isEmpty);
+    });
+
+    test('a hide that lands while a late picture waits behind a slow native '
+        'call keeps it off', () async {
+      final gate = Completer<OsCallAvatar?>();
+      final r = await _rig(pictures: (_) => gate.future);
+      r.voice.set(_room());
+      await r.settle();
+      r.native
+        ..holdMethod = 'update'
+        ..hold = Completer<void>();
+      r.voice.set(_room().copyWith(isCameraOn: true));
+      await pumpEventQueue();
+      gate.complete(_denPicture);
+      await pumpEventQueue();
+      // The hide's reconcile queues behind the picture's step.
+      r.gate.hide('s1');
+      r.native.hold!.complete();
+      await r.settle();
+      expect(faced(r.native), isEmpty);
+      expect(r.native.lastOf('update')['title'], kHiddenNotificationTitle);
+    });
+
+    test('a room switch never paints the old server\'s picture', () async {
+      final den = Completer<OsCallAvatar?>();
+      final r = await _rig(
+          pictures: (sid) => sid == 's1' ? den.future : Future.value(null));
+      r.voice.set(_room());
+      await r.settle();
+      r.voice.set(_room(server: 's2', channel: 'ch9', name: 'Stage'));
+      await r.settle();
+      den.complete(_denPicture);
+      await r.settle();
+      expect(r.native.lastOf('begin')['title'], 'Stage · Hall');
+      expect(faced(r.native), isEmpty,
+          reason: 'Den\'s picture beside Hall\'s room');
+    });
+
+    test('another channel of the same server gets the picture of its own '
+        'begin only', () async {
+      final first = Completer<OsCallAvatar?>();
+      var loads = 0;
+      final r = await _rig(pictures: (_) {
+        loads++;
+        return loads == 1 ? first.future : Future.value(_denPicture);
+      });
+      r.voice.set(_room());
+      await r.settle();
+      r.voice.set(_room(channel: 'ch2', name: 'Stage'));
+      await r.settle();
+      first.complete(_denPicture);
+      await r.settle();
+      final second = r.native.lastOf('begin')['uuid'];
+      expect([for (final c in faced(r.native)) c.$2['uuid']], [second]);
+    });
+
+    test('a room left while its picture loads never gets it', () async {
+      final gate = Completer<OsCallAvatar?>();
+      var loads = 0;
+      final r = await _rig(
+          pictures: (_) => ++loads == 1 ? gate.future : Future.value(null));
+      r.voice.set(_room());
+      await r.settle();
+      r.voice.set(const VoiceChannelState());
+      await r.settle();
+      r.voice.set(_room());
+      await r.settle();
+      gate.complete(_denPicture);
+      await r.settle();
+      expect(faced(r.native), isEmpty,
+          reason: 'the first seat\'s load never lands on the second');
+    });
+  });
+
+  group('the server picture source', () {
+    setUp(() => TestWidgetsFlutterBinding.ensureInitialized());
+    tearDown(() => debugServerAgeHiddenNow = null);
+
+    final png = Uint8List.fromList(img.encodePng(
+        img.Image(width: 4, height: 4)..clear(img.ColorRgba8(9, 90, 200, 255))));
+
+    test('draws the gated still as pixels of our own', () async {
+      debugServerAgeHiddenNow = (_) async => false;
+      final asked = <String>[];
+      final p = await loadOsCallServerPicture('s1', bytes: (sid) async {
+        asked.add(sid);
+        return png;
+      });
+      expect(p, isNotNull);
+      expect(p!.rgba.length, p.side * p.side * 4);
+      expect(asked, ['s1']);
+    });
+
+    test('a meeting\'s virtual server is never read', () async {
+      debugServerAgeHiddenNow = (_) async => false;
+      var asked = 0;
+      final p = await loadOsCallServerPicture(conferenceServerId(_confId),
+          bytes: (_) async {
+        asked++;
+        return png;
+      });
+      expect(p, isNull);
+      expect(asked, 0);
+    });
+
+    test('a server the Rust gate hides, or cannot judge, is never read',
+        () async {
+      var asked = 0;
+      Future<Uint8List?> read(String _) async {
+        asked++;
+        return png;
+      }
+
+      debugServerAgeHiddenNow = (_) async => true;
+      expect(await loadOsCallServerPicture('s1', bytes: read), isNull);
+      debugServerAgeHiddenNow = (_) async => throw StateError('no rust');
+      expect(await loadOsCallServerPicture('s1', bytes: read), isNull);
+      expect(asked, 0);
+    });
+
+    test('no icon, or bytes that do not decode, give no picture', () async {
+      debugServerAgeHiddenNow = (_) async => false;
+      expect(
+          await loadOsCallServerPicture('s1', bytes: (_) async => null), isNull);
+      expect(
+          await loadOsCallServerPicture('s1', bytes: (_) async => Uint8List(0)),
+          isNull);
+      expect(
+          await loadOsCallServerPicture('s1',
+              bytes: (_) async => Uint8List.fromList([1, 2, 3])),
+          isNull);
     });
   });
 

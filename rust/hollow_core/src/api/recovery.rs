@@ -698,6 +698,11 @@ pub(crate) fn settle_relink_at(root: &Path) {
     let _ = std::fs::remove_file(root.join(RELINK_JOURNAL));
 }
 
+/// A relink cut short or a set-aside asked for waits in `root` for [`settle_relink`].
+pub(crate) fn relink_or_set_aside_pending(root: &Path) -> bool {
+    present(&root.join(RELINK_JOURNAL)) || present(&root.join(SET_ASIDE_MARK))
+}
+
 /// At launch, before anything reads the identity: a relink cut short, then a set-aside
 /// the last run asked for.
 #[frb]

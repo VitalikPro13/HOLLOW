@@ -290,12 +290,38 @@ db_passphrase) -> Vec<FetchedDm>`.
   shrunk before any RGBA8 copy, at most 192 px square, our PNG) in the check's own
   slots and deadline (10 s). The PNG is kept in memory by the avatar's digest (32
   entries), and the render's mark sits in `image_verdicts` under `icon1:<digest>`
-  (rule `ICON_RULE`): a render a wake died in (OOM) leaves `CODE_CHECKING` and is
-  never tried again for those bytes; no free slot = no icon this time. Every OS
-  notification avatar is ours: Android `ByteArrayAndroidBitmap` (push AND the live
-  node's banner via `systemNotificationProvider._avatarFor`), macOS and Windows
-  toasts, and the iOS NSE attachment (`PushHintsCache` writes `<master>.img` from
-  `get_notification_avatar`, the same render against the shared store). The
+  (rule `ICON_RULE`). A check or render the process died in (an OOM, or iOS
+  suspending and killing the app mid-way) walks one ladder (`image_gate::step`):
+  tried once more, a second death holds the bytes off a day, the try after it is
+  the last, a third death is for good. The mark goes down only once a slot is
+  taken (no slot = the row untouched), and never over an icon row already PASS,
+  so a redraw after the memory cache forgot an icon is no new death exposure. Every read answers `image_gate::Icon`: Drawn, None
+  (no avatar, refused, undecodable) or PENDING (no free slot, or the check or the
+  render under way in another thread). `PushProfile.avatar_pending` and
+  `NotificationAvatar.pending` carry PENDING to Dart, which never remembers it as
+  "no picture": `systemNotificationProvider._avatarFor` caches only a final answer.
+  Every OS notification avatar is ours: Android `ByteArrayAndroidBitmap` (push AND
+  the live node's banner via `systemNotificationProvider._avatarFor`), macOS and
+  Windows toasts, the iOS NSE attachment (`PushHintsCache`, below), and the
+  iOS DM banners Dart posts itself (the live node's while backgrounded, and the
+  push isolate's content banner that replaces the NSE one): `_showNotification`
+  writes the same `getPushProfile` PNG to a FRESH file per banner
+  (`<caches>/hollow_banner_pictures/<micros>_<rand>.png`, exclusive create, PNG
+  signature checked first) and attaches it as `DarwinNotificationAttachment`.
+  iOS MOVES an attached file into its own store, so a copy is never shared; an
+  attachment iOS refuses fails the plugin's whole post, so the banner is posted
+  again without it (same flags) and the copy deleted. The push isolate writes
+  the copy BEFORE it cancels the NSE banner (`_prepareBannerPicture`, passed in
+  as `prepared`), so the gap with no banner stays short. The identity is checked
+  again after the write (gone = copy deleted, nothing posts) and after the post
+  (gone = `cancel(id)`), since a wipe in the main isolate can land in between. A
+  copy gone before the post means no picture (the plugin replies twice to an
+  attachment it cannot create). Each write, and every iOS launch
+  (`sweepBannerPicturesAtLaunch`), sweeps copies older than 5 min (younger ones
+  may be another isolate's in flight). `forgetPushRegistration` deletes copies
+  still waiting in the folder; one iOS took lives with its notification and
+  goes with the wipe's `cancelAll`. Channel banners carry no picture on either
+  platform; App Lock's neutral banner never one. The
   Android call face is raw RGBA Dart drew (`renderOsCallAvatar`, wiki
   `rules_media_calls`). Done in Rust, not Flutter, so it works in the push isolate
   and the UnifiedPush background engine without asking them to rasterize. A new OS
@@ -356,7 +382,28 @@ iOS content resolution happens in the NSE.
 2. **Tier A (instant):** read the App Group `push_hints/hints.json` cache (written
    by `lib/src/core/services/push_hints_cache.dart`) → set title=name, attach
    avatar, body="Sent you a message". Writer & reader paths MUST match
-   (`push_hints/`, NO `hollow/` prefix).
+   (`push_hints/`, NO `hollow/` prefix). The avatar is the file the hint's
+   `avatar` path names, `push_hints/<master>.png`, ImageIO decodes it, so it is
+   only ever `get_notification_avatar`'s PNG. The writer (`PushHintsCache.writeNow`,
+   at every friend list load and profile update, 1.5 s debounce) runs ONE pass at a
+   time (a call during a pass queues the newest list), hands Rust the digest the
+   existing file was drawn from (`avatar_of` in hints.json): still that avatar =
+   UNCHANGED, no draw. Otherwise it writes each picture to a
+   `.tmp` and renames it, and on a PENDING answer (or a read that throws) KEEPS the
+   last `<master>.png` and rewrites after 3 s, 10 s, 30 s, 1 min, 3 min (the FFI read
+   has started a background draw meanwhile, at most 4 at once, each waiting the
+   60 s background slot wait); None removes it. Every `.img` (0.14.3 and older,
+   which could hold the peer's own bytes) is removed on every pass. A pass logs
+   `[HOLLOW-PUSHHINTS] wrote N hint(s), P picture(s), Q not drawn yet` to
+   `hollow_debug.log` (counts only). Trap (0.14.3, fixed after): the first version
+   took any "no icon" as final and pruned the file, so a busy slot at the one write
+   after launch (image checks of a sync burst hold both slots) lost the picture
+   until the next profile event. The NSE attaches only `push_hints/<master>.png`
+   (`hintPicture`: that fixed name in its own container, whatever path the hint
+   names, and only with the PNG signature): an update installs the extension before
+   the app's first pass, so the old hints still name the old `.img`. A wipe
+   (`forget`) drops the queued list, waits for the pass under way, which writes
+   nothing more, then deletes; guard `test/nse_hint_picture_guard_test.dart`.
 3. **App-active heartbeat check:** if `<AppGroup>/push_diag/app_active.txt` is
    fresh (<12s), the live node already has the message → skip fetch, deliver Tier A.
 4. **Tier B (force-killed):** call

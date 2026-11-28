@@ -1,5 +1,6 @@
 package com.anonlisten.hollow
 
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -10,13 +11,19 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PersistableBundle
+import android.os.Process
 import android.provider.Settings
 import android.telephony.TelephonyManager
 import android.view.WindowManager
+import androidx.activity.OnBackPressedCallback
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.lang.ref.WeakReference
 
 // FlutterFragmentActivity (not FlutterActivity): required by local_auth's
 // BiometricPrompt integration.
@@ -25,7 +32,82 @@ class MainActivity : FlutterFragmentActivity() {
     private val SECRET_CLIP_LABEL = "hollow-secret"
     private var relayNetworkWatch: RelayNetworkWatch? = null
 
+    companion object {
+        private val engines = EngineExit()
+
+        /** The activity whose engine runs the node; another one only forwards to it. */
+        private var owner: WeakReference<MainActivity>? = null
+
+        /** An arrival that came while [owner] was finishing: started once the owner is gone. */
+        private var waiting: Intent? = null
+
+        // Long enough for the OS call's Telecom disconnect, which detach posts, to go out, and
+        // with a hang-up queued, for Rust to seal and send it.
+        private const val EXIT_DELAY_MS = 300L
+        private const val EXIT_DELAY_HANG_UP_MS = 1_000L
+    }
+
+    /** A second instance that handed its intent to [owner]: no engine work, no exit. */
+    private var forwarded = false
+
+    /** This engine came after an earlier one in this process (EngineExit.created). */
+    private var replacesEarlier = false
+
+    /** The live DM call Dart named, hung up from Rust if this engine dies with it. */
+    private var hangUp: HangUpTarget? = null
+
+    private val rootBack = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() {
+            if (EngineExit.backMovesToBack(isTaskRoot)) {
+                moveTaskToBack(true)
+                return
+            }
+            isEnabled = false
+            onBackPressedDispatcher.onBackPressed()
+            isEnabled = true
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val other = owner?.get()?.takeIf { it !== this && !it.isDestroyed }
+        val arrival = EngineExit.arrival(ownerLive = other != null, ownerFinishing = other?.isFinishing == true)
+        if (arrival != EngineExit.Arrival.RUN) {
+            forwarded = true
+            super.onCreate(savedInstanceState)
+            if (arrival == EngineExit.Arrival.FORWARD) other?.takeForwarded(intent) else waiting = Intent(intent)
+            // From onCreate straight to onDestroy: Flutter never runs Dart in this engine.
+            finish()
+            return
+        }
+        replacesEarlier = engines.created()
+        owner = WeakReference(this)
+        super.onCreate(savedInstanceState)
+        // Added before FlutterFragment's own callback (added on its start), so Flutter pops its
+        // routes first and this runs only once Flutter passes Back on.
+        onBackPressedDispatcher.addCallback(rootBack)
+    }
+
+    private fun takeForwarded(link: Intent) {
+        setIntent(link)
+        onNewIntent(link)
+        val tasks = (getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.appTasks.orEmpty()
+        tasks.firstOrNull {
+            @Suppress("DEPRECATION")
+            val id = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) it.taskInfo.taskId else it.taskInfo.id
+            id == taskId
+        }?.moveToFront()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        // A forwarded instance's engine gets no plugins and takes no channel from the owner. Flutter
+        // may still run its Dart (seen on API 37 with a cleared task): it asks its role and stops.
+        if (forwarded) {
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+                if (call.method == "engineRole") result.success(EngineExit.role(forwarded = true, replacesEarlier = false))
+                else result.notImplemented()
+            }
+            return
+        }
         super.configureFlutterEngine(flutterEngine)
         HollowHwKey.register()
         registerPrivacyChannel(flutterEngine)
@@ -64,6 +146,15 @@ class MainActivity : FlutterFragmentActivity() {
                 when (call.method) {
                     "getSdkInt" -> {
                         result.success(Build.VERSION.SDK_INT)
+                    }
+                    // The node an earlier engine of this process left is stopped before this
+                    // engine starts its own (node_provider.dart).
+                    "engineRole" -> {
+                        result.success(EngineExit.role(forwarded = false, replacesEarlier = replacesEarlier))
+                    }
+                    "setHangUpTarget" -> {
+                        hangUp = HangUpTarget.of(call.argument<String>("peer"), call.argument<String>("callId"))
+                        result.success(null)
                     }
                     // Which store (if any) installed this APK. Google Play
                     // reports com.android.vending; a sideload reports null.
@@ -206,9 +297,38 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onDestroy() {
-        OsCallBridge.detach()
+        if (forwarded) {
+            super.onDestroy()
+            return
+        }
+        // Dart goes with the engine: the call it held is hung up from Rust, then the OS call ends.
+        // Only the node's owner speaks: OsCallBridge is one per process.
+        val current = owner?.get()
+        val target = hangUp
+        hangUp = null
+        if (EngineExit.speaksForTheNode(isOwner = current === this, ownerEmpty = current == null)) {
+            EngineGone.hangUp(target)
+            OsCallBridge.detach()
+        }
         relayNetworkWatch?.stop()
         relayNetworkWatch = null
         super.onDestroy()
+        if (current === this) owner = null
+        val next = waiting
+        waiting = null
+        if (next != null) {
+            try {
+                applicationContext.startActivity(next.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: Exception) {
+                // The person opens Hollow again: the exit below still runs.
+            }
+        }
+        // The engine is gone and the node can serve no other: end the process as Android does for
+        // a task swiped away with no foreground service (EngineExit).
+        if (engines.destroyed(isChangingConfigurations, arrivalWaiting = next != null)) {
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (engines.stillEmpty()) Process.killProcess(Process.myPid())
+            }, if (target != null) EXIT_DELAY_HANG_UP_MS else EXIT_DELAY_MS)
+        }
     }
 }
