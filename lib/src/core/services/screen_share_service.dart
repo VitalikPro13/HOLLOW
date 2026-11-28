@@ -8,6 +8,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../../rust/api/network.dart' as network_api;
 import '../perf_sentinel.dart';
 import 'desktop_capture_support.dart';
+import 'ice_privacy.dart';
 import 'ice_route_probe.dart';
 import 'screen_audio_capturer.dart';
 import 'mac_sck_screen_audio_capturer.dart';
@@ -45,6 +46,9 @@ class ScreenShareService {
   /// route probing cannot tell a forwarder hop from a direct pair, and on an
   /// Always-relay client the old label even read "TURN (relayed)".
   final bool forwarderLeg;
+
+  /// Whether this leg was built relay-only (HOL-SEC-237).
+  bool get relayOnly => isRelayOnlyConfig(iceServers);
 
   RTCPeerConnection? _pc;
   MediaStream? _screenStream; // Local screen capture (outgoing only)
@@ -523,7 +527,7 @@ class ScreenShareService {
     // Poll for track ending (onEnded not wired on native desktop).
     _startTrackPoller();
 
-    return offer.sdp!;
+    return sdpForLeg(offer.sdp!, iceServers);
   }
 
   /// macOS and Android need explicit screen-capture permission before any
@@ -764,7 +768,7 @@ class ScreenShareService {
       _log('[HOLLOW-SCREEN] Offer created, SDP length=${offer.sdp?.length}');
 
       // No track poller: the caller manages one for the shared stream.
-      return offer.sdp!;
+      return sdpForLeg(offer.sdp!, iceServers);
     } catch (e) {
       // Dispose the partially-built PC and renderer, but not the shared
       // stream, before propagating.
@@ -832,7 +836,7 @@ class ScreenShareService {
       }
 
       _log('[HOLLOW-SCREEN] Answer created, SDP length=${answer.sdp?.length}');
-      return answer.sdp!;
+      return sdpForLeg(answer.sdp!, iceServers);
     } catch (e) {
       // A throw here (an unsupported remote SDP codec, say) leaves a live PC
       // and its thread-set stranded. Dispose before propagating.
@@ -1096,7 +1100,14 @@ class ScreenShareService {
     _setupFailure.cancel();
     _pc!.onIceCandidate = (candidate) {
       if (candidate.candidate == null || candidate.candidate!.isEmpty) return;
-      onIceCandidate?.call(candidate);
+      // A relay-only leg (HOL-SEC-237) sends no host or server-reflexive one.
+      final relayOnly = isRelayOnlyConfig(iceServers);
+      final leaving =
+          candidateForLeg(candidate.candidate!, relayOnly: relayOnly);
+      if (leaving == null) return;
+      onIceCandidate?.call(relayOnly
+          ? RTCIceCandidate(leaving, candidate.sdpMid, candidate.sdpMLineIndex)
+          : candidate);
     };
 
     _pc!.onConnectionState = (state) {

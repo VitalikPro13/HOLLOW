@@ -9,11 +9,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/duress_provider.dart';
+import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/verified_peers_provider.dart';
 import 'package:hollow/src/rust/api/identity.dart' as identity_api;
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/settings/pages/security_page.dart';
+import 'package:hollow/src/ui/settings/security_section.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 
 import '../helpers/test_app.dart';
@@ -32,8 +34,11 @@ class _FakeVerified extends VerifiedPeersNotifier {
 }
 
 void main() {
-  Future<void> pumpPage(WidgetTester tester, {bool phone = false}) async {
-    tester.view.physicalSize = Size(phone ? 360 : 900, 3000);
+  Future<void> pumpPage(WidgetTester tester,
+      {bool phone = false,
+      double? width,
+      List<Override> extra = const []}) async {
+    tester.view.physicalSize = Size(width ?? (phone ? 360 : 900), 3000);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(() {
       tester.view.resetPhysicalSize();
@@ -43,6 +48,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: hollowTestOverrides(extra: [
+          ...extra,
           blockedUsersProvider.overrideWith(_FakeBlocked.new),
           verifiedPeersProvider.overrideWith(_FakeVerified.new),
           duressStatusProvider.overrideWith((ref) async =>
@@ -169,4 +175,73 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  // HOL-SEC-237: the opt-in for direct connections with non-friends.
+  testWidgets(
+    'the non-friend toggle sits right after Always relay calls, off',
+    (tester) async {
+      await pumpPage(tester);
+      final always = tester.getTopLeft(find.text('Always relay calls')).dy;
+      final direct = tester
+          .getTopLeft(find.text(kDirectWithNonFriendsTitle))
+          .dy;
+      expect(direct, greaterThan(always));
+      final carry = find.text('Help carry screen shares');
+      if (carry.evaluate().isNotEmpty) {
+        expect(tester.getTopLeft(carry).dy, greaterThan(direct));
+      }
+      final row = tester.widget<SettingsSwitchRow>(
+        find.ancestor(
+          of: find.text(kDirectWithNonFriendsTitle),
+          matching: find.byType(SettingsSwitchRow),
+        ),
+      );
+      expect(row.value, isFalse, reason: 'strangers are relayed by default');
+      expect(row.onChanged, isNotNull);
+      expect(find.text(kDirectWithNonFriendsSubtitle), findsOneWidget);
+      expect(find.text(kAlwaysRelaySubtitle), findsOneWidget);
+    },
+  );
+
+  testWidgets('carrying screen shares is on for friends without the opt-in', (
+    tester,
+  ) async {
+    await pumpPage(tester);
+    final carry = find.text('Help carry screen shares');
+    if (carry.evaluate().isEmpty) return; // desktop only
+    final row = tester.widget<SettingsSwitchRow>(
+      find.ancestor(of: carry, matching: find.byType(SettingsSwitchRow)),
+    );
+    expect(row.onChanged, isNotNull);
+    expect(row.value, isTrue, reason: 'stored default on, friends only');
+    expect(find.text(kPeerForwardingSubtitle), findsOneWidget);
+  });
+
+  testWidgets('carrying screen shares is off under Always relay calls', (
+    tester,
+  ) async {
+    await pumpPage(
+      tester,
+      extra: [alwaysRelayCallsProvider.overrideWith(() => _RelayOn())],
+    );
+    final carry = find.text('Help carry screen shares');
+    if (carry.evaluate().isEmpty) return; // desktop only
+    final row = tester.widget<SettingsSwitchRow>(
+      find.ancestor(of: carry, matching: find.byType(SettingsSwitchRow)),
+    );
+    expect(row.onChanged, isNull);
+    expect(row.value, isFalse);
+    expect(find.text(kPeerForwardingOffUnderRelay), findsOneWidget);
+  });
+
+  testWidgets('the privacy rows fit a 320 px phone', (tester) async {
+    await pumpPage(tester, phone: true, width: 320);
+    expect(find.text(kDirectWithNonFriendsTitle), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _RelayOn extends AlwaysRelayCallsNotifier {
+  @override
+  bool build() => true;
 }

@@ -907,12 +907,16 @@ class MobileWatchingView extends StatelessWidget {
   final String peopleTitle;
   final VoidCallback onFullscreen;
 
+  /// Above the share, scrolling with it (a room's no-TURN line).
+  final Widget? lead;
+
   const MobileWatchingView({
     super.key,
     required this.data,
     required this.share,
     required this.peopleTitle,
     required this.onFullscreen,
+    this.lead,
   });
 
   @override
@@ -929,6 +933,7 @@ class MobileWatchingView extends StatelessWidget {
     return ListView(
       padding: const EdgeInsets.only(bottom: HollowSpacing.lg),
       children: [
+        ?lead,
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: HollowSpacing.md),
           child: MobileLiveShare(

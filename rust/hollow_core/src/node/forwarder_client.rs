@@ -140,6 +140,8 @@ pub(crate) async fn handle_forwarder_send_signal(
     let Some(envelope) = build_fwd_signal_envelope(&signal_type, &payload) else {
         return;
     };
+    // HOL-SEC-237: the relay's forwarder never learns our LAN from a leg's SDP.
+    let envelope = super::ice_privacy::fwd_envelope_for(envelope, &forwarder_peer_id);
     let env_json = serde_json::to_string(&envelope).unwrap_or_default();
     // The fwd lane has a DETERMINISTIC room, so route through it explicitly and
     // never `ws_room_for_peer` (the one-way-loss rule,

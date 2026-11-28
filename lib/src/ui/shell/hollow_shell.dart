@@ -1531,6 +1531,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
     // moments after and IceConfigNotifier composes the ICE map from this flag,
     // so loading it later leaves a window with direct candidates.
     await ref.read(alwaysRelayCallsProvider.notifier).load();
+    await ref.read(directWithNonFriendsProvider.notifier).load();
     // Peer media forwarding, on the same timing and pushed into the node right
     // after it starts.
     await ref.read(peerForwardingProvider.notifier).load();

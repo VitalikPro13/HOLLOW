@@ -4,6 +4,7 @@ import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/forwarder_info_provider.dart';
 import 'package:hollow/src/core/providers/ice_config_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
+import 'package:hollow/src/core/providers/no_turn_provider.dart';
 import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:hollow/src/core/services/webrtc_service.dart';
 import 'package:hollow/src/ui/app.dart' show hollowNavigatorKey;
@@ -37,7 +38,10 @@ class WebRtcNotifier extends Notifier<WebRtcState> {
         // Live device→master resolver for the glare tiebreaker (multi-device).
         // Read on each call so it reflects the latest device-link mirror.
         resolveIdentity: (id) => ref.read(deviceLinkProvider).identityOf(id),
-      );
+      )
+        // Per peer, offer and answer side: relay-only for non-friends.
+        ..iceConfigFor =
+            (peerId) => ref.read(iceConfigProvider.notifier).forPeer(peerId);
       _wireCallbacks();
     } else {
       // Keep ICE config up to date (TURN credentials refresh).
@@ -47,7 +51,13 @@ class WebRtcNotifier extends Notifier<WebRtcState> {
   }
 
   @override
-  WebRtcState build() => const WebRtcState();
+  WebRtcState build() {
+    // Who we trust moved in Rust: a leg built under the old verdict is rebuilt.
+    ref.listen(legTrustRevisionProvider, (_, _) {
+      _service?.rejudgeGeneralLegs().catchError((_) => const <String>[]);
+    });
+    return const WebRtcState();
+  }
 
   void _wireCallbacks() {
     _service!.onSendComplete = (transferId) {

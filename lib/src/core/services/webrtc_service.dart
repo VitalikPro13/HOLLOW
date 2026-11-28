@@ -11,6 +11,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../../rust/api/network.dart' as network_api;
+import 'ice_privacy.dart';
 import 'ice_route_probe.dart';
 import 'rtc_signal_pairing.dart';
 import 'rtc_stream_intake.dart';
@@ -68,8 +69,6 @@ const _kKeepaliveInterval = Duration(seconds: 30);
 Map<String, dynamic> _defaultIceServers({String domain = 'relay.anonlisten.com'}) => {
   'iceServers': [
     {'urls': 'stun:$domain:3478'},
-    {'urls': 'stun:stun.cloudflare.com:3478'},
-    {'urls': 'stun:stun.l.google.com:19302'},
   ],
 };
 
@@ -93,8 +92,17 @@ class WebRtcService {
   final String Function(String peerId) resolveIdentity;
 
   /// ICE configuration (STUN + TURN). Updated by IceConfigProvider.
-  /// GENERAL lane only — the Share lane never reads this.
+  /// GENERAL lane only — the Share lane never reads this. Used only when
+  /// [iceConfigFor] is unset.
   Map<String, dynamic> iceServers;
+
+  /// The general lane's config for one peer, offer and answer side
+  /// (`IceConfigNotifier.forPeer`): relay-only for anyone who is not a friend
+  /// or one of our devices (HOL-SEC-237).
+  Map<String, dynamic> Function(String peerId)? iceConfigFor;
+
+  Map<String, dynamic> _generalConfigFor(String peerId) =>
+      iceConfigFor?.call(peerId) ?? iceServers;
 
   /// Relay domain, for the STUN-only fallback config used when a Share offer
   /// arrives before we've been told this peer's Share config.
@@ -133,6 +141,14 @@ class WebRtcService {
 
   /// Dials that yielded to the peer's offer while still being built.
   final Set<String> _yieldedDials = {};
+
+  /// Moves on every [rejudgeGeneralLegs]: a general leg whose config was read
+  /// before a move is built again from the new verdict before it is used.
+  int _legEpoch = 0;
+
+  /// Rebuilds of one dial or answer across trust moves before it is left to
+  /// the late re-judge; bounds a move that keeps landing mid-build.
+  static const _maxLegRebuilds = 3;
 
   /// Timestamp of last keepalive ping sent per peer (for RTT measurement).
   final Map<String, DateTime> _pingSentAt = {};
@@ -385,7 +401,7 @@ class WebRtcService {
           'dialing master');
       return;
     }
-    await _dial(peerId, _Lane.general, iceServers);
+    await _dial(peerId, _Lane.general, _generalConfigFor(peerId));
   }
 
   /// Initiates the dedicated STUN-only SHARE connection (offerer side).
@@ -404,8 +420,8 @@ class WebRtcService {
   }
 
   /// Create the peer connection + data channel and send the offer, on [lane].
-  Future<void> _dial(
-      String peerId, _Lane lane, Map<String, dynamic> config) async {
+  Future<void> _dial(String peerId, _Lane lane, Map<String, dynamic> config,
+      {int rebuilt = 0}) async {
     final conns = _connsFor(lane);
     // The peer's offer is being answered: that connection is the one to keep.
     if (_answeringFor(lane).contains(peerId)) return;
@@ -413,9 +429,12 @@ class WebRtcService {
 
     final isShare = lane == _Lane.share;
     final connId = _generateConnId();
+    final epoch = _legEpoch;
+    var handedOver = false;
     _dialingFor(lane)[peerId] = connId;
     _log('[HOLLOW-WEBRTC-DART] Connecting to $peerId '
-        '(lane=${_tag(lane)}, conn=$connId, local=$localPeerId)');
+        '(lane=${_tag(lane)}, conn=$connId, local=$localPeerId, '
+        'relayOnly=${isRelayOnlyConfig(config)})');
 
     try {
       final RTCPeerConnection pc;
@@ -433,12 +452,26 @@ class WebRtcService {
             pc: pc, connId: connId, peerId: peerId, isOfferer: true, lane: lane));
         return;
       }
+      // Who we trust moved while it was built: nothing has used it yet, so the
+      // dial starts over from the new verdict.
+      if (!isShare && epoch != _legEpoch && rebuilt < _maxLegRebuilds) {
+        handedOver = true;
+        _connectingFor(lane).remove(peerId);
+        _log('[HOLLOW-WEBRTC-DART] Leg policy for $peerId moved while dialling '
+            '(conn=$connId), building it again');
+        await _closeConn(_PeerConn(
+            pc: pc, connId: connId, peerId: peerId, isOfferer: true, lane: lane));
+        await _dial(peerId, lane, _generalConfigFor(peerId),
+            rebuilt: rebuilt + 1);
+        return;
+      }
       final conn = _PeerConn(
         pc: pc,
         connId: connId,
         peerId: peerId,
         isOfferer: true,
         lane: lane,
+        relayOnly: isRelayOnlyConfig(config),
       );
       conns[peerId] = conn;
       _connectingFor(lane).remove(peerId);
@@ -459,8 +492,11 @@ class WebRtcService {
               'for $peerId (should be unreachable — STUN-only config)');
           return;
         }
+        final leaving =
+            candidateForLeg(candidate.candidate!, relayOnly: conn.relayOnly);
+        if (leaving == null) return;
         final payload = jsonEncode({
-          'candidate': candidate.candidate,
+          'candidate': leaving,
           'sdpMid': candidate.sdpMid,
           'sdpMLineIndex': candidate.sdpMLineIndex,
         });
@@ -486,7 +522,7 @@ class WebRtcService {
       await network_api.webrtcSendSignal(
         peerId: peerId,
         signalType: _sigOffer(lane),
-        payload: _stripRelayCandidates(offer.sdp!, lane),
+        payload: _outgoingSdp(offer.sdp!, conn),
         connId: connId,
       );
 
@@ -513,12 +549,24 @@ class WebRtcService {
       if (partial != null && partial.connId == connId) {
         await _cleanupConnection(peerId, lane);
       }
+    } finally {
+      // A move after it was stored: the re-judge rebuilds it, a throw or not.
+      if (!isShare && !handedOver && epoch != _legEpoch) {
+        unawaited(rejudgeGeneralLegs());
+      }
     }
   }
 
   /// True for an ICE candidate line that routes through a TURN server.
   static bool _isRelayCandidate(String candidate) =>
       candidate.contains(' typ relay');
+
+  /// Our SDP as it may leave on [conn]: Share drops relay lines, a relay-only
+  /// leg drops everything else.
+  static String _outgoingSdp(String sdp, _PeerConn conn) {
+    final shareSafe = _stripRelayCandidates(sdp, conn.lane);
+    return conn.relayOnly ? scrubSdpForRelayOnly(shareSafe) : shareSafe;
+  }
 
   /// Strips any `typ relay` candidate line from an SDP on the Share lane.
   ///
@@ -751,6 +799,31 @@ class WebRtcService {
     await _cleanupConnection(peerId, _Lane.share);
   }
 
+  /// Rebuilds each GENERAL connection whose transport policy no longer fits
+  /// its peer's config (HOL-SEC-237), and returns their peers. Call it when
+  /// who we trust moved in Rust: a peer who became a friend gets a direct leg,
+  /// and one who stopped being trusted loses the direct leg now, not at its
+  /// next reconnect (its checks would keep reaching our host sockets).
+  Future<List<String>> rejudgeGeneralLegs() async {
+    _legEpoch++;
+    final rebuilt = <String>[];
+    for (final conn in _connections.values.toList()) {
+      if (!_isCurrent(conn)) continue;
+      final config = _generalConfigFor(conn.peerId);
+      if (isRelayOnlyConfig(config) == conn.relayOnly) continue;
+      final peerId = conn.peerId;
+      _log('[HOLLOW-WEBRTC-DART] Leg policy for $peerId moved '
+          '(relayOnly ${conn.relayOnly} -> ${isRelayOnlyConfig(config)}), '
+          'rebuilding conn=${conn.connId}');
+      rebuilt.add(peerId);
+      // Ours, not a lost link: what rode the old channel fails and Rust hears.
+      _intentionalClose.add(peerId);
+      await _onDataChannelClosed(peerId, _Lane.general);
+      await _dial(peerId, _Lane.general, _generalConfigFor(peerId));
+    }
+    return rebuilt;
+  }
+
   /// Remove and close a peer connection without marking intentional.
   Future<void> _cleanupConnection(String peerId,
       [_Lane lane = _Lane.general]) async {
@@ -886,7 +959,7 @@ class WebRtcService {
         await network_api.webrtcSendSignal(
           peerId: peerId,
           signalType: _sigAnswer(lane),
-          payload: _stripRelayCandidates(answer.sdp!, lane),
+          payload: _outgoingSdp(answer.sdp!, existing),
           connId: connId,
         );
         _log('[HOLLOW-WEBRTC-DART] Sent renegotiation answer to $peerId');
@@ -947,16 +1020,31 @@ class WebRtcService {
     // A Share offer is ALWAYS answered from the STUN-only Share config: a
     // Share SEEDER mostly answers rather than dials, and the general config
     // would gather TURN and push every uploaded byte through the relay.
-    final answerConfig =
-        lane == _Lane.share ? _shareConfigFor(peerId) : iceServers;
+    var answerConfig =
+        lane == _Lane.share ? _shareConfigFor(peerId) : _generalConfigFor(peerId);
+    var epoch = _legEpoch;
 
-    final pc = await _newPeerConnection(answerConfig);
+    var pc = await _newPeerConnection(answerConfig);
+    // Who we trust moved while it was built: before any remote description or
+    // queued candidate reaches it, answer from the new verdict instead.
+    for (var tries = 0;
+        lane == _Lane.general && epoch != _legEpoch && tries < _maxLegRebuilds;
+        tries++) {
+      _log('[HOLLOW-WEBRTC-DART] Leg policy for $peerId moved while answering '
+          '(conn=$connId), building it again');
+      await _closeConn(_PeerConn(
+          pc: pc, connId: connId, peerId: peerId, isOfferer: false, lane: lane));
+      answerConfig = _generalConfigFor(peerId);
+      epoch = _legEpoch;
+      pc = await _newPeerConnection(answerConfig);
+    }
     final conn = _PeerConn(
       pc: pc,
       connId: connId, // Use THEIR connId — answers must match
       peerId: peerId,
       isOfferer: false,
       lane: lane,
+      relayOnly: isRelayOnlyConfig(answerConfig),
     );
     conns[peerId] = conn;
 
@@ -977,8 +1065,11 @@ class WebRtcService {
             'for $peerId (should be unreachable — STUN-only config)');
         return;
       }
+      final leaving =
+          candidateForLeg(candidate.candidate!, relayOnly: conn.relayOnly);
+      if (leaving == null) return;
       final icePayload = jsonEncode({
-        'candidate': candidate.candidate,
+        'candidate': leaving,
         'sdpMid': candidate.sdpMid,
         'sdpMLineIndex': candidate.sdpMLineIndex,
       });
@@ -994,22 +1085,29 @@ class WebRtcService {
       _handleConnectionState(conn, state);
     };
 
-    await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+    try {
+      await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
 
-    final answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
+      final answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
 
-    await network_api.webrtcSendSignal(
-      peerId: peerId,
-      signalType: _sigAnswer(lane),
-      payload: _stripRelayCandidates(answer.sdp!, lane),
-      connId: connId,
-    );
-    _log('[HOLLOW-WEBRTC-DART] Sent answer to $peerId '
-        '(lane=${_tag(lane)}, conn=$connId)');
+      await network_api.webrtcSendSignal(
+        peerId: peerId,
+        signalType: _sigAnswer(lane),
+        payload: _outgoingSdp(answer.sdp!, conn),
+        connId: connId,
+      );
+      _log('[HOLLOW-WEBRTC-DART] Sent answer to $peerId '
+          '(lane=${_tag(lane)}, conn=$connId, relayOnly=${conn.relayOnly})');
 
-    // Flush any ICE candidates that arrived before the offer was processed.
-    await _flushPendingIce(peerId, connId, lane);
+      // Flush any ICE candidates that arrived before the offer was processed.
+      await _flushPendingIce(peerId, connId, lane);
+    } finally {
+      // A move after it was stored: the re-judge rebuilds it, a throw or not.
+      if (lane == _Lane.general && epoch != _legEpoch) {
+        unawaited(rejudgeGeneralLegs());
+      }
+    }
   }
 
   Future<void> _handleAnswer(
@@ -1639,12 +1737,16 @@ class _PeerConn implements RtcSignalEndpoint {
   bool everConnected = false;
   SetupFailureGrace? setupFailure;
 
+  /// Built relay-only (HOL-SEC-237): nothing but relay candidates may leave.
+  final bool relayOnly;
+
   _PeerConn({
     required this.pc,
     required this.connId,
     required this.peerId,
     required this.isOfferer,
     this.lane = _Lane.general,
+    this.relayOnly = false,
   });
 }
 

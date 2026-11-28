@@ -16,6 +16,7 @@ import 'package:hollow/src/ui/call/call_person_tile.dart';
 import 'package:hollow/src/ui/call/call_stage_bar.dart';
 import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_theme.dart';
+import 'package:hollow/src/ui/call/no_turn_notice.dart';
 import 'package:hollow/src/ui/call/share_tile.dart';
 import 'package:hollow/src/ui/components/edge_scroll_row.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
@@ -32,6 +33,10 @@ abstract class CallStageSource {
 
   /// Null once the call is gone.
   CallStageData? watchData(BuildContext context, WidgetRef ref);
+
+  /// Whether people who are not friends can be here (rooms, meetings), whom a
+  /// relay without TURN can leave unconnected. A DM call only reaches friends.
+  bool get seatsNonFriends => false;
 
   CallBarModel? watchBar(
     BuildContext context,
@@ -219,9 +224,21 @@ class _CallStageState extends ConsumerState<CallStage> {
                 HollowSpacing.lg,
                 bar == null ? HollowSpacing.lg : CallMetrics.barReserve,
               ),
-              child: focus == null
-                  ? StageGrid(tiles: _gridTiles(data))
-                  : _focusLayout(hollow, data, focus),
+              child: Column(
+                children: [
+                  if (widget.source.seatsNonFriends)
+                    NoTurnNotice(
+                      people: data.people,
+                      center: true,
+                      padding: const EdgeInsets.only(bottom: HollowSpacing.md),
+                    ),
+                  Expanded(
+                    child: focus == null
+                        ? StageGrid(tiles: _gridTiles(data))
+                        : _focusLayout(hollow, data, focus),
+                  ),
+                ],
+              ),
             ),
           ),
           if (bar != null)

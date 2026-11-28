@@ -122,6 +122,16 @@ pub(crate) async fn handle_webrtc_send_signal(
         hollow_log!("[HOLLOW-WEBRTC] Not dialling {peer_id}: no friendship or shared server");
         return;
     }
+    // HOL-SEC-237: the general lane to a non-friend is relay-only (Share keeps its
+    // own STUN-only rules).
+    let payload = if matches!(signal_type.as_str(), "offer" | "answer" | "ice") {
+        let Some(p) = super::ice_privacy::outgoing(payload, &peer_id, local_master, db_path, db_passphrase).await else {
+            return;
+        };
+        p
+    } else {
+        payload
+    };
     let msg = match signal_type.as_str() {
         "offer" => HavenMessage::RtcOffer { sdp: payload, conn_id },
         "answer" => HavenMessage::RtcAnswer { sdp: payload, conn_id },
@@ -206,8 +216,37 @@ fn pick_online_device(
 /// rejects any Call* that arrives in the clear.
 ///
 /// No session means no send: a call signal is NEVER worth a plaintext fallback.
+/// Boxed in its own frame: the event loop sits near the bottom of the Windows
+/// debug worker stack, and the per-target scrub made this future larger.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_call_send_signal(
+pub(crate) fn handle_call_send_signal<'a>(
+    peer_id: String,
+    signal_type: String,
+    payload: String,
+    call_book: &'a mut super::call_book::CallBook,
+    olm: &'a mut OlmManager,
+    crypto_store: &'a CryptoStore,
+    event_tx: &'a mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &'a tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &'a HashMap<String, std::collections::HashSet<String>>,
+    key_request_in_flight: &'a mut HashMap<String, std::time::Instant>,
+    // THIS device's identity — signs the KeyRequest.
+    device_keypair: &'a NativeKeypair,
+    device_peer_id: &'a str,
+    // OUR master id — one half of the deterministic DM room code.
+    local_master: &'a str,
+    db_path: &'a str,
+    db_passphrase: &'a str,
+) -> super::swarm::BoxedStep<'a> {
+    Box::pin(call_send_signal(
+        peer_id, signal_type, payload, call_book, olm, crypto_store, event_tx, ws_cmd_tx,
+        ws_room_peers, key_request_in_flight, device_keypair, device_peer_id, local_master,
+        db_path, db_passphrase,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_send_signal(
     peer_id: String,
     signal_type: String,
     payload: String,
@@ -218,22 +257,49 @@ pub(crate) async fn handle_call_send_signal(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     key_request_in_flight: &mut HashMap<String, std::time::Instant>,
-    // THIS device's identity — signs the KeyRequest.
     device_keypair: &NativeKeypair,
     device_peer_id: &str,
-    // OUR master id — one half of the deterministic DM room code.
     local_master: &str,
+    db_path: &str,
+    db_passphrase: &str,
 ) {
-    let Some(msg) = build_call_signal(&signal_type, payload) else { return; };
+    let Some(msg) = build_call_signal(&signal_type, payload.clone()) else { return; };
     let targets = call_targets(call_book, ws_room_peers, &peer_id, &msg);
     if targets.is_empty() {
         hollow_log!("[HOLLOW-CALL] {signal_type} for {peer_id} not sent: nobody has taken the call yet");
     }
     for target in targets {
+        // HOL-SEC-237: a relay-only leg's signals name no direct address of ours.
+        // Dart addresses an outgoing call by the friend's MASTER, which is never
+        // trusted (G1), so the leg is judged as the device the call book sends it
+        // to; a target the book did not place is judged as what Dart addressed.
+        let judged = if target.placed { &target.device } else { &peer_id };
+        let Some(kept) = super::ice_privacy::outgoing(payload.clone(), judged, local_master, db_path, db_passphrase).await else {
+            continue;
+        };
+        let Some(msg) = build_call_signal(&signal_type, kept) else { continue };
         send_call_signal_to(
-            &target, &signal_type, &peer_id, &msg, olm, crypto_store, event_tx, ws_cmd_tx,
+            &target.device, &signal_type, &peer_id, &msg, olm, crypto_store, event_tx, ws_cmd_tx,
             ws_room_peers, key_request_in_flight, device_keypair, device_peer_id, local_master,
         ).await;
+    }
+}
+
+/// One device a call signal of ours goes to.
+struct CallTarget {
+    device: String,
+    /// The call book put it there (it rang, answered, or rang us), so the leg
+    /// is with this device; otherwise it is only a pick for the addressed id.
+    placed: bool,
+}
+
+impl CallTarget {
+    fn placed(device: impl Into<String>) -> Self {
+        Self { device: device.into(), placed: true }
+    }
+
+    fn picked(device: impl Into<String>) -> Self {
+        Self { device: device.into(), placed: false }
     }
 }
 
@@ -247,18 +313,18 @@ fn call_targets(
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     peer_id: &str,
     msg: &HavenMessage,
-) -> Vec<String> {
+) -> Vec<CallTarget> {
     if let HavenMessage::CallInvite { call_id, .. } = msg {
         let mut devices = super::crypto_handler::online_devices_for(ws_room_peers, peer_id);
         if devices.is_empty() {
-            return vec![peer_id.to_string()];
+            return vec![CallTarget::picked(peer_id)];
         }
         devices.sort();
         book.start_ring(call_id, &super::resolver::resolve(peer_id), &devices);
-        return devices;
+        return devices.into_iter().map(CallTarget::placed).collect();
     }
     if ws_room_peers.values().any(|peers| peers.contains(peer_id)) {
-        return vec![peer_id.to_string()];
+        return vec![CallTarget::picked(peer_id)];
     }
     let hangup = matches!(msg, HavenMessage::CallEnd { .. });
     if let Some(call_id) = call_id_of(msg).filter(|c| book.is_ring(c)) {
@@ -270,7 +336,7 @@ fn call_targets(
         if hangup {
             book.forget(call_id);
         }
-        return targets;
+        return targets.into_iter().map(CallTarget::placed).collect();
     }
     if let Some(call_id) = call_id_of(msg)
         && let Some(caller) = book.caller_device(call_id).map(str::to_string)
@@ -278,12 +344,12 @@ fn call_targets(
         if matches!(msg, HavenMessage::CallEnd { .. } | HavenMessage::CallReject { .. } | HavenMessage::CallBusy { .. }) {
             book.forget_incoming(call_id);
         }
-        return vec![caller];
+        return vec![CallTarget::placed(caller)];
     }
     if let Some(device) = book.answered_device_for_master(&super::resolver::resolve(peer_id)) {
-        return vec![device.to_string()];
+        return vec![CallTarget::placed(device)];
     }
-    vec![pick_online_device(ws_room_peers, peer_id)]
+    vec![CallTarget::picked(pick_online_device(ws_room_peers, peer_id))]
 }
 
 /// The call a signal is about, when it names one.
@@ -620,7 +686,10 @@ pub(crate) async fn handle_call_signal_message(
                     return;
                 }
             }
-            call_book.note_incoming(&call_id, peer_str);
+            if !call_book.note_incoming(&call_id, peer_str) {
+                hollow_log!("[HOLLOW-CALL] Dropped CallInvite from {peer_str} call={call_id}: another device holds that call");
+                return;
+            }
             // SECURITY (Phase 6.25): Don't log sframe_key length/presence.
             hollow_log!("[HOLLOW-CALL] CallInvite from {peer_str} call={call_id} video={video} key_len={}", sframe_key.len());
             emit!("invite", serde_json::json!({
@@ -1438,6 +1507,7 @@ pub(crate) async fn unseat_unqualified(
 
 // ── VoiceChannelSendSignal ───────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_voice_channel_send_signal(
     server_id: String,
     channel_id: String,
@@ -1454,6 +1524,8 @@ pub(crate) async fn handle_voice_channel_send_signal(
     local_peer_str: &str,
     device_peer_id: &str,
     event_tx: &mpsc::Sender<NetworkEvent>,
+    db_path: &str,
+    db_passphrase: &str,
 ) {
     // BELT: a targeted VC signal aimed at OURSELVES, in either id form, is always
     // an upstream bug, so drop it loudly instead of flooding MessageSendFailed per
@@ -1463,6 +1535,16 @@ pub(crate) async fn handle_voice_channel_send_signal(
         return;
     }
     hollow_log!("[HOLLOW-VC] Send signal {signal_type} to {peer_id} in vc {channel_id}");
+    // HOL-SEC-237: each leg in the room picks its own policy, a non-friend's is
+    // relay-only. Broadcast state signals name no peer and carry no address.
+    let payload = if peer_id.is_empty() {
+        payload
+    } else {
+        let Some(p) = super::ice_privacy::outgoing(payload, &peer_id, local_peer_str, db_path, db_passphrase).await else {
+            return;
+        };
+        p
+    };
     let Some(envelope) = build_vc_signal_envelope(&signal_type, &server_id, &channel_id, &payload) else {
         return;
     };

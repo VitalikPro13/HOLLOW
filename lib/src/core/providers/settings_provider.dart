@@ -930,10 +930,11 @@ class AlwaysRelayCallsNotifier extends Notifier<bool> {
   @override
   bool build() => false;
 
-  /// The value this process started with, which is the one in force.
+  /// The value this process started with. New legs read [state] at once; a
+  /// call opened before a change keeps its route until a restart.
   bool _applied = false;
 
-  /// Whether the saved value differs from the one in force until a restart.
+  /// Whether the saved value differs from the one this process started with.
   bool get needsRestart => state != _applied;
 
   /// Load persisted value from DB during bootstrap, BEFORE the node starts: a
@@ -956,12 +957,59 @@ class AlwaysRelayCallsNotifier extends Notifier<bool> {
       key: 'always_relay_calls',
       value: value.toString(),
     );
+    ref.read(legSettingLandedProvider.notifier).state++;
   }
 }
 
 final alwaysRelayCallsProvider =
     NotifierProvider<AlwaysRelayCallsNotifier, bool>(
         AlwaysRelayCallsNotifier.new);
+
+/// Bumped once a toggle the leg verdict reads is saved where Rust reads it:
+/// each toggle's own state moves before the write.
+final legSettingLandedProvider = StateProvider<int>((_) => 0);
+
+/// Settings key of [directWithNonFriendsProvider]; the Rust node reads the
+/// same row (`node/ice_privacy.rs`).
+const kDirectWithNonFriendsKey = 'direct_with_non_friends';
+
+/// "Direct connections with non-friends" (HOL-SEC-237): lets a leg with someone
+/// who is not a friend or one of our devices connect directly. Default OFF,
+/// so those legs are relay-only and the far side never learns our address.
+class DirectWithNonFriendsNotifier extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  bool _applied = false;
+
+  /// Whether the saved value differs from the one this process started with.
+  bool get needsRestart => state != _applied;
+
+  /// Loaded during bootstrap BEFORE the node starts, like Always relay.
+  Future<void> load() async {
+    try {
+      final val = await storage_api.loadSetting(key: kDirectWithNonFriendsKey);
+      state = val == 'true';
+    } catch (e) {
+      debugPrint('[HOLLOW] directWithNonFriends.load() failed: $e');
+    }
+    _applied = state;
+  }
+
+  /// Persist the flag; a save failure is rethrown so the toggle can say so.
+  Future<void> setEnabled(bool value) async {
+    state = value;
+    await storage_api.saveSetting(
+      key: kDirectWithNonFriendsKey,
+      value: value.toString(),
+    );
+    ref.read(legSettingLandedProvider.notifier).state++;
+  }
+}
+
+final directWithNonFriendsProvider =
+    NotifierProvider<DirectWithNonFriendsNotifier, bool>(
+        DirectWithNonFriendsNotifier.new);
 
 /// UI sound effects (issue #55). Default ON.
 ///

@@ -2898,12 +2898,23 @@ pub(crate) fn relay_auth_domain(url: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
-/// The TURN/STUN URIs whose host is the relay's own. A relay could otherwise route
-/// every call's media, Always-relay calls included, through a server of its choosing.
+/// TURN URIs a call config carries: the desktop native ICE list holds 8 servers
+/// (`kMaxIceServerSize`), and every trusted leg puts the relay's STUN entry first.
+pub(crate) const MAX_TURN_URIS: usize = 7;
+
+/// The TURN/STUN URIs whose host is the relay's own, at most [`MAX_TURN_URIS`]. A
+/// relay could otherwise route every call's media, Always-relay calls included,
+/// through a server of its choosing; the cap gives every leg and platform one set.
 pub(crate) fn turn_uris_on_relay(uris: Vec<String>, relay_host: &str) -> Vec<String> {
-    uris.into_iter()
+    let mut kept: Vec<String> = uris
+        .into_iter()
         .filter(|uri| !relay_host.is_empty() && turn_uri_host(uri).is_some_and(|h| h == relay_host))
-        .collect()
+        .collect();
+    if kept.len() > MAX_TURN_URIS {
+        hollow_log!("[HOLLOW-WS] Kept {MAX_TURN_URIS} of {} TURN URI(s) on the relay", kept.len());
+        kept.truncate(MAX_TURN_URIS);
+    }
+    kept
 }
 
 /// The lowercase host of a `turn:`, `turns:`, `stun:` or `stuns:` URI.
@@ -3583,7 +3594,7 @@ fn handle_server_message(
             let offered = uris.len();
             let uris = turn_uris_on_relay(uris, relay_host);
             if uris.len() < offered {
-                hollow_log!("[HOLLOW-WS] Dropped {} TURN URI(s) naming a host other than the relay", offered - uris.len());
+                hollow_log!("[HOLLOW-WS] Dropped {} TURN URI(s): another host, or past the cap", offered - uris.len());
             }
             if uris.is_empty() {
                 return;
@@ -4393,6 +4404,18 @@ mod tests {
             turn_uris_on_relay(vec!["turn:[::1]:3478".to_string()], "[::1]"),
             vec!["turn:[::1]:3478".to_string()],
         );
+    }
+
+    #[test]
+    fn a_relay_offering_more_turn_uris_than_a_call_config_holds_is_cut_to_the_cap() {
+        let offered: Vec<String> = (0..12).map(|i| format!("turn:relay.example.com:{}", 3000 + i)).collect();
+        let kept = turn_uris_on_relay(offered.clone(), "relay.example.com");
+        assert_eq!(kept.len(), MAX_TURN_URIS);
+        assert_eq!(kept, offered[..MAX_TURN_URIS].to_vec(), "the relay's first URIs, in order");
+        assert_eq!(MAX_TURN_URIS + 1, 8, "one STUN entry plus the TURN URIs fill the native kMaxIceServerSize");
+        let mut mixed = vec!["turn:evil.example.net:3478".to_string()];
+        mixed.extend(offered[..MAX_TURN_URIS].iter().cloned());
+        assert_eq!(turn_uris_on_relay(mixed, "relay.example.com").len(), MAX_TURN_URIS, "other hosts never count toward the cap");
     }
 
     #[test]

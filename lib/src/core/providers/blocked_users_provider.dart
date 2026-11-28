@@ -14,6 +14,11 @@ import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 /// synchronously toggle Block/Unblock, hide blocked senders' channel messages
 /// and suppress their notifications. Always compare a peer id resolved through
 /// `deviceLinkProvider.identityOf`, never a raw per-device id.
+/// Counts block lists the store holds: bumped once a block or unblock has
+/// landed in Rust, and on every load. [blockedUsersProvider] moves BEFORE the
+/// write (optimistic), so a read of Rust's block list must follow this.
+final blockListLandedProvider = StateProvider<int>((_) => 0);
+
 class BlockedUsersNotifier extends Notifier<Set<String>> {
   @override
   Set<String> build() => const {};
@@ -25,6 +30,7 @@ class BlockedUsersNotifier extends Notifier<Set<String>> {
       final list = await storage_api.loadBlockedPeers();
       final before = state;
       state = list.toSet();
+      ref.read(blockListLandedProvider.notifier).state++;
       _withdrawNotifications(state.difference(before));
     } catch (e) {
       debugPrint('[HOLLOW] Failed to load blocked peers: $e');
@@ -45,6 +51,7 @@ class BlockedUsersNotifier extends Notifier<Set<String>> {
       state = state.where((id) => id != masterId).toSet();
       rethrow;
     }
+    ref.read(blockListLandedProvider.notifier).state++;
     PushHintsCache.rewriteLast();
     _withdrawNotifications({masterId});
     // Tells us someone blocked [masterId]: one anonymous count at the relay,
@@ -64,6 +71,7 @@ class BlockedUsersNotifier extends Notifier<Set<String>> {
       state = {...state, masterId};
       rethrow;
     }
+    ref.read(blockListLandedProvider.notifier).state++;
     PushHintsCache.rewriteLast();
   }
 

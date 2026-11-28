@@ -18,6 +18,13 @@ bool? debugNoTurnPhoneOverride;
 /// The refusal's title; the fleet relay-switch run waits on it.
 const kNoTurnDialogTitle = "This relay can't carry your call";
 
+/// Why a call cannot connect under Always relay on a relay with no TURN; the
+/// call screens' no-TURN line says the same mid-call.
+const kNoTurnAlwaysRelayText =
+    'Always relay calls is on, so every call has to pass through the '
+    "relay, and this relay doesn't offer that. Turn off Always relay "
+    'calls in Security settings to call from here.';
+
 /// True when a call may be dialled. Always-relay routes every call through
 /// TURN, so on a relay that has none the connection can only fail; say so
 /// before the ringing starts rather than after.
@@ -53,11 +60,7 @@ Future<bool> _ensureTurn(
       return HollowDialog(
         title: kNoTurnDialogTitle,
         width: 420,
-        content: const HollowDialogText(
-          'Always relay calls is on, so every call has to pass through the '
-          "relay, and this relay doesn't offer that. Turn off Always relay "
-          'calls in Security settings to call from here.',
-        ),
+        content: const HollowDialogText(kNoTurnAlwaysRelayText),
         actions: [
           HollowButton.ghost(
             onPressed: () => Navigator.of(dialogContext).pop(),

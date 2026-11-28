@@ -117,6 +117,7 @@ const List<SettingsSearchEntry> kSettingsSearchIndex = [
   SettingsSearchEntry('Recovery phrase', SettingsCategory.security, 'mnemonic 24 words seed'),
   SettingsSearchEntry('Backup file', SettingsCategory.security, 'export backup'),
   SettingsSearchEntry('Always relay calls', SettingsCategory.security, 'ip address privacy turn'),
+  SettingsSearchEntry('Direct connections with non-friends', SettingsCategory.security, 'ip address privacy turn relay p2p'),
   SettingsSearchEntry('Help carry screen shares', SettingsCategory.security, 'peer media forwarding upload'),
   SettingsSearchEntry('Verified contacts', SettingsCategory.security, 'safety number verify'),
   SettingsSearchEntry('Blocked users', SettingsCategory.security, 'block unblock'),

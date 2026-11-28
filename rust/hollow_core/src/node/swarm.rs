@@ -3387,6 +3387,7 @@ async fn run_event_loop(
                             &ws_cmd_tx, &ws_room_peers,
                             &mut key_request_in_flight,
                             &device_keypair, &device_peer_id, &local_peer_str,
+                            &db_path, &db_passphrase,
                         ).await;
                     }
 
@@ -3420,6 +3421,7 @@ async fn run_event_loop(
                             &ws_cmd_tx, &ws_room_peers,
                             &server_states, &bundle_keypair,
                             &local_peer_str, &device_peer_id, &event_tx,
+                            &db_path, &db_passphrase,
                         ).await;
                     }
 
@@ -12788,7 +12790,19 @@ async fn handle_incoming_request_inner(
                     #[cfg(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios"))))]
                     {
                         let (embedded_fwd, cmd_tx) = fwd_bridge;
-                        if !embedded_fwd.handle_inbound(peer_str, env, cmd_tx) {
+                        // HOL-SEC-237: a register or attach opens an engine leg to its
+                        // sender, which has no relay; only a peer our policy connects
+                        // to directly is served.
+                        let relay_only = super::ice_privacy::fwd_opens_leg(&env)
+                            && super::ice_privacy::relay_only_with_off_loop(db_path, db_passphrase, master_peer_str, peer_str).await;
+                        if let Some(refusal) = super::ice_privacy::fwd_serve_refusal(&env, relay_only) {
+                            hollow_log!("[HOLLOW-FWD] Not serving {peer_str}: our leg to it is relay-only");
+                            let _ = cmd_tx.try_send(NodeCommand::EmbeddedForwarderOut {
+                                to_peer: peer_str.to_string(),
+                                envelope_json: serde_json::to_string(&refusal).unwrap_or_default(),
+                                via_target_room: false,
+                            });
+                        } else if !embedded_fwd.handle_inbound(peer_str, env, cmd_tx) {
                             hollow_log!("[HOLLOW-SECURITY] Forwarder-bound fwd_* signal received by client from {peer_str} — ignoring");
                         }
                     }

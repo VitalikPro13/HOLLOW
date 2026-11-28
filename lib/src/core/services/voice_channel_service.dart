@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:hollow/src/core/services/frame_cryptor_service.dart';
 import 'package:hollow/src/core/services/gossip_forward.dart';
+import 'package:hollow/src/core/services/ice_privacy.dart';
 import 'package:hollow/src/core/services/ice_repair.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/services/ice_route_probe.dart';
@@ -208,12 +209,32 @@ class VoiceChannelService {
   /// their origin's stream id. The SDP names a sender by its sender id, which
   /// is the track id only for a fresh transceiver: a forwarder without a mic
   /// sends on its leg's audio section, which keeps its own id.
-  String _forPeer(String peerId, String sdp) => markForwardedTracks(sdp, {
-        for (final e in (_fwdOut[peerId] ?? const {}).entries) ...{
-          e.key: e.value.origin,
-          e.value.sender.senderId: e.value.origin,
-        },
-      });
+  /// A relay-only leg (HOL-SEC-237) also sends no host or server-reflexive
+  /// address.
+  String _forPeer(String peerId, String sdp) {
+    final marked = markForwardedTracks(sdp, {
+      for (final e in (_fwdOut[peerId] ?? const {}).entries) ...{
+        e.key: e.value.origin,
+        e.value.sender.senderId: e.value.origin,
+      },
+    });
+    return _relayOnlyLegs.contains(peerId)
+        ? scrubSdpForRelayOnly(marked)
+        : marked;
+  }
+
+  /// Each leg's config for its peer (`IceConfigNotifier.forPeer`), read when
+  /// the leg is built: a mixed room gives every leg its own policy.
+  /// [iceServers] only when unset.
+  Map<String, dynamic> Function(String peerId)? iceConfigFor;
+
+  /// Legs built relay-only: only relay candidates leave, and no ICE repair
+  /// reaches for a direct pair.
+  final Set<String> _relayOnlyLegs = {};
+
+  /// Moves on every [rejudgeLegs]: a leg whose config was read before a move
+  /// is built again from the new verdict before it is stored.
+  int _legEpoch = 0;
 
   FrameCryptorService? frameCryptor;
 
@@ -2188,7 +2209,25 @@ class VoiceChannelService {
   Future<RTCPeerConnection> _createPeerConnection(String peerId) async {
     await closePeer(peerId);
 
-    final pc = await createPeerConnection(iceServers);
+    var epoch = _legEpoch;
+    var config = iceConfigFor?.call(peerId) ?? iceServers;
+    _noteLegPolicy(peerId, config);
+    var pc = await createPeerConnection(config);
+    // Who we trust moved while it was built: nothing has used it yet.
+    for (var tries = 0; epoch != _legEpoch && tries < 3; tries++) {
+      _vcLog('[HOLLOW-VC] $peerId: leg policy moved while building, '
+          'building it again');
+      try {
+        await pc.close();
+      } catch (_) {}
+      try {
+        await pc.dispose();
+      } catch (_) {}
+      epoch = _legEpoch;
+      config = iceConfigFor?.call(peerId) ?? iceServers;
+      _noteLegPolicy(peerId, config);
+      pc = await createPeerConnection(config);
+    }
     _peerConnections[peerId] = pc;
     // Never resets the held candidates: what the peer trickled since closePeer
     // began is this leg's (signals are not awaited one by one), and the flush
@@ -2205,14 +2244,53 @@ class VoiceChannelService {
     return pc;
   }
 
+  void _noteLegPolicy(String peerId, Map<String, dynamic> config) {
+    if (isRelayOnlyConfig(config)) {
+      _relayOnlyLegs.add(peerId);
+    } else {
+      _relayOnlyLegs.remove(peerId);
+    }
+  }
+
+  /// Rebuilds relay-only each leg built direct to a peer the verdict now
+  /// relays (HOL-SEC-237), and returns their peers: its checks would keep
+  /// reaching our host sockets. Never the reverse: a leg the verdict loosened
+  /// stays relayed until its next rebuild. The dialing side redials; the other
+  /// drops its leg now and asks for one.
+  Future<List<String>> rejudgeLegs() async {
+    _legEpoch++;
+    final tightened = <String>[];
+    for (final peerId in _peerConnections.keys.toList()) {
+      if (_relayOnlyLegs.contains(peerId)) continue;
+      if (!isRelayOnlyConfig(iceConfigFor?.call(peerId) ?? iceServers)) {
+        continue;
+      }
+      tightened.add(peerId);
+      _vcLog('[HOLLOW-VC] $peerId: leg policy moved to relay-only, rebuilding');
+      _legRebuiltAt[peerId] = DateTime.now();
+      if (shouldInitiateIceRepair(localPeerId, peerId)) {
+        await _redialLeg(peerId);
+      } else {
+        await closePeer(peerId);
+        onLinkHealth?.call(peerId,
+            const LinkHealthSnapshot(health: LinkHealth.reconnecting));
+        await _sendLegRestart(peerId);
+      }
+    }
+    return tightened;
+  }
+
   /// onIceCandidate handler: relays each locally gathered candidate to the
   /// peer over the MLS-encrypted signal channel.
   void _onLocalIceCandidate(String peerId, RTCIceCandidate candidate) {
     if (candidate.candidate == null || candidate.candidate!.isEmpty) return;
     if (_serverId == null || _channelId == null) return;
+    final leaving = candidateForLeg(candidate.candidate!,
+        relayOnly: _relayOnlyLegs.contains(peerId));
+    if (leaving == null) return;
 
     final payload = jsonEncode({
-      'candidate': candidate.candidate,
+      'candidate': leaving,
       'sdpMid': candidate.sdpMid,
       'sdpMLineIndex': candidate.sdpMLineIndex,
     });
@@ -2550,6 +2628,7 @@ class VoiceChannelService {
   void scheduleIceRepair(String peerId, {int attempt = 0}) {
     if (_iceRepairDone.contains(peerId)) return;
     if (isForcedRelay?.call() ?? false) return;
+    if (_relayOnlyLegs.contains(peerId)) return;
     if (!shouldInitiateIceRepair(localPeerId, peerId)) {
       _iceRepairDone.add(peerId); // the other side owns the attempt
       return;

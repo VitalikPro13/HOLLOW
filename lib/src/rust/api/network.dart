@@ -75,6 +75,28 @@ void setChannelsOnScreen({
   channelIds: channelIds,
 );
 
+/// Whether a WebRTC leg with `peer_id` (a device or a master) must be relay-only on
+/// our side (HOL-SEC-237): the ONE verdict, the same the node scrubs our signals by.
+/// Dart reads it whenever it builds a peer connection, so a block, an unfriend or a
+/// toggle reaches the next leg. `local_master` = our own identity. Fails closed: no
+/// open store means relay-only.
+bool peerLegRelayOnly({required String localMaster, required String peerId}) =>
+    RustLib.instance.api.crateApiNetworkPeerLegRelayOnly(
+      localMaster: localMaster,
+      peerId: peerId,
+    );
+
+/// Whether a leg with `peer_id` (a DEVICE) is trusted (HOL-SEC-237): one of our own
+/// devices or a friend's, not blocked, revoked or a bare master. The half of
+/// [`peer_leg_relay_only`] the toggles do not touch, so the call screens can tell
+/// who a relay without TURN strands whatever either side's toggle says. Fails
+/// closed: no open store means not trusted.
+bool peerLegTrusted({required String localMaster, required String peerId}) =>
+    RustLib.instance.api.crateApiNetworkPeerLegTrusted(
+      localMaster: localMaster,
+      peerId: peerId,
+    );
+
 /// Start the node with the persistent identity from disk. Returns the local peer ID.
 Future<String> startNode() => RustLib.instance.api.crateApiNetworkStartNode();
 
