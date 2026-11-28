@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
@@ -6,6 +8,16 @@ import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/emote_image.dart';
 import 'package:hollow/src/ui/components/hollow_chip.dart';
+
+/// A reaction's glyph box at text scale 1, for a custom emote and a Unicode
+/// emoji alike, so their chips stand one height (32 px, the desktop control
+/// height). Emotes are stored at 64 px: sharp while pixel ratio times text
+/// scale stays under about 2.9, upscaled past it like inline emotes.
+const double kReactionGlyphSize = 22;
+
+/// The emoji's size inside that box: Apple draws a 20 px glyph at 20, Noto
+/// (Linux, Android) a little larger, both as tall as an emote by eye.
+const double _emojiSize = 20;
 
 /// Reactions below a message, one chip each, sorted by count and then by
 /// earliest addition. Yours is the selected chip. A blocked person's
@@ -47,25 +59,42 @@ class ReactionBar extends ConsumerWidget {
     final sorted = shown.entries.toList()
       ..sort((a, b) => b.value.length.compareTo(a.value.length));
 
+    // On a phone each chip's box is a 44 px target around the painted chip; the
+    // spacing gives that margin back, so the painted gaps stay. A row's target
+    // may reach into the gap above it but never over the chip painted there,
+    // which is why that gap is at least the margin.
+    final scaler = MediaQuery.textScalerOf(context);
+    final label = HollowTypography.label;
+    final painted = HollowChip.paintedHeight(math.max(scaler.scale(kReactionGlyphSize),
+        scaler.scale(label.fontSize!) * label.height!));
+    final margin = HollowChip.onTouchPlatform
+        ? math.max(0.0, (HollowChip.touchSize - painted) / 2)
+        : 0.0;
+    final gap = math.max(HollowSpacing.xs, margin);
+    final above = math.max(0.0, HollowSpacing.xs - margin);
+
     return Padding(
-      padding: const EdgeInsets.only(top: HollowSpacing.xs),
+      padding: EdgeInsets.only(top: above),
       child: Wrap(
         spacing: HollowSpacing.xs,
-        runSpacing: HollowSpacing.xs,
+        runSpacing: gap - 2 * margin,
         children: [
           for (final entry in sorted)
-            _reaction(entry.key, entry.value),
+            _reaction(context, entry.key, entry.value),
         ],
       ),
     );
   }
 
-  Widget _reaction(String emoji, List<String> reactors) {
+  Widget _reaction(BuildContext context, String emoji, List<String> reactors) {
     final emote = parseEmoteToken(emoji);
+    // The count beside it grows with the text scale, so the glyph does too.
+    final glyph = MediaQuery.textScalerOf(context).scale(kReactionGlyphSize);
     final toggle = onToggleReaction;
     return HollowChip(
       label: '${reactors.length}',
       selected: reactors.contains(localPeerId),
+      touchTarget: true,
       onTap: toggle == null ? null : () => toggle(emoji),
       semanticLabel:
           'Reaction ${emote != null ? ':${emote.name}:' : emoji}, ${reactors.length}',
@@ -73,10 +102,19 @@ class ReactionBar extends ConsumerWidget {
           ? EmoteImage(
               name: emote.name,
               hash: emote.hash,
-              size: 16,
+              size: glyph,
               fallbackStyle: HollowTypography.caption,
             )
-          : Text(emoji, style: HollowTypography.body),
+          : SizedBox(
+              height: glyph,
+              child: Center(
+                widthFactor: 1,
+                child: Text(
+                  emoji,
+                  style: HollowTypography.body.copyWith(fontSize: _emojiSize), // design-ignore: emoji glyph at its cell size
+                ),
+              ),
+            ),
     );
   }
 }

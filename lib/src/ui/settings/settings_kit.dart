@@ -277,7 +277,8 @@ class SettingsRow extends StatelessWidget {
   final Color? titleColor;
 
   /// Pins [trailing] beside the title instead of centring it, so a control
-  /// whose explanation changes length never moves.
+  /// whose explanation changes length never moves; [leading] stays on the
+  /// title's line too.
   final bool trailingTop;
 
   const SettingsRow({
@@ -377,6 +378,9 @@ class SettingsRow extends StatelessWidget {
                     lead: leading == null
                         ? text
                         : Row(
+                            crossAxisAlignment: trailingTop
+                                ? CrossAxisAlignment.start
+                                : CrossAxisAlignment.center,
                             children: [
                               leading!,
                               const SizedBox(width: HollowSpacing.md),

@@ -379,6 +379,8 @@ Toasts: info on request, error on failure.
 
 **File:** `lib/src/ui/chat/reaction_bar.dart`. One `HollowChip` per reaction (emoji or emote as `leading`, the count as the label), sorted by count then insertion. Yours is the SELECTED chip (accent-muted fill, accent text, weight unchanged). `onToggleReaction == null` renders them inert (read-only surfaces). Since 2026-09-24; before that a hand-built pill with a pill radius and a weight change.
 
+**Glyph size (#82, Nov 26):** an emote and a Unicode emoji share ONE glyph box, `kReactionGlyphSize` (22 px at text scale 1, scaled by the ambient `TextScaler` like the count beside it), so every chip stands 32 px (the desktop control height) whatever it carries. The emote fills the box; the emoji is drawn at 20 (Apple draws a 20 px glyph at font size 20, Noto a little larger) centred in it at the body line height (a `height: 1` line sat the glyph 2.5 px high on Apple, `reaction_emoji_centre_test`). On a phone each chip passes `HollowChip(touchTarget: true)`: a 44 px tap area around the unchanged 32 px painting; the Wrap's spacing gives the margin back, and the gap between wrapped rows is at least the margin (6 px at x1), so a lower row's target never covers the chip painted above it (`reaction_tap_target_test`). The count keeps the chip's `label` type. Before: emote 16 fixed, emoji `body` 14, and the two chips differed in height. `test/widget/emote_size_test.dart`.
+
 ---
 
 ## MessageActionBar
@@ -452,7 +454,7 @@ Processing order (each character is checked against these patterns):
 
 1. **URL detection:** If character is `h` or `H` and `_looksLikeUrlStart()` matches, tries `_inlineUrlRegex.matchAsPrefix()`. Regex: `(?:https?|hollow)://[^\s<>"')\]}]+`. Renders as `WidgetSpan` containing `MouseRegion(cursor: click)` + `GestureDetector(onTap: _openUrl)` + `Text` styled with accent color and underline. **Uses WidgetSpan + GestureDetector (not TextSpan)** to avoid the SelectionArea gesture stealing issue.
 
-2. **Custom emote token:** If character is `[`, tries `emoteTokenRegex.matchAsPrefix()` (`\[e:([a-z0-9_]{2,24}):([0-9a-f]{64})\]` from `emote_image.dart`). Produces `_TokenKind.customEmote` (text = name, `extra` = hash), rendered as a middle-aligned `WidgetSpan` `EmoteImage` sized `fontSize * 1.45` with a `:name:` text fallback while bytes load. Unknown hashes trigger a network pull via the surrounding `EmoteScope` (serverId/peerHint).
+2. **Custom emote token:** If character is `[`, tries `emoteTokenRegex.matchAsPrefix()` (`\[e:([a-z0-9_]{2,24}):([0-9a-f]{64})\]` from `emote_image.dart`). Produces `_TokenKind.customEmote` (text = name, `extra` = hash), rendered as a middle-aligned `WidgetSpan` `EmoteImage` sized `fontSize * 1.45` (scaled) with a `:name:` text fallback while bytes load. 1.45 keeps the emote as tall as the 1.4 text line; a bigger inline emote would open uneven gaps between the lines of a paragraph, so #82 grew only the reaction chips (`emote_size_test` pins both). Unknown hashes trigger a network pull via the surrounding `EmoteScope` (serverId/peerHint).
 
 3. **@mention detection:** If character is `@`, checks for `@everyone` first, then longest-match against `memberNames`. Renders as `WidgetSpan` containing a `Container` with accent at 15% alpha background, 3px radius, 4px horizontal / 1px vertical padding. Text in accent color at w600 weight. **Also uses WidgetSpan + GestureDetector pattern.**
 
