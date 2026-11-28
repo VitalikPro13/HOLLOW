@@ -324,6 +324,9 @@ class VcCallStageSource extends CallStageSource {
   bool get isConference => serverId.startsWith(conferenceServerId(''));
 
   @override
+  bool get seatsNonFriends => true;
+
+  @override
   CallStageData? watchData(BuildContext context, WidgetRef ref) {
     final vc = ref.watch(voiceChannelProvider);
     if (vc.currentServerId != serverId || vc.currentChannelId != channelId) {

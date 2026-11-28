@@ -1617,6 +1617,18 @@ pub fn peer_leg_relay_only(local_master: String, peer_id: String) -> bool {
     crate::node::ice_privacy::relay_only_in(store, &local_master, &peer_id)
 }
 
+/// Whether a leg with `peer_id` (a DEVICE) is trusted (HOL-SEC-237): one of our own
+/// devices or a friend's, not blocked, revoked or a bare master. The half of
+/// [`peer_leg_relay_only`] the toggles do not touch, so the call screens can tell
+/// who a relay without TURN strands whatever either side's toggle says. Fails
+/// closed: no open store means not trusted.
+#[frb(sync)]
+pub fn peer_leg_trusted(local_master: String, peer_id: String) -> bool {
+    let Ok(guard) = super::storage::get_store().lock() else { return false };
+    let Some(store) = guard.as_ref() else { return false };
+    crate::node::ice_privacy::peer_trusted_in(store, &local_master, &peer_id)
+}
+
 /// Start the node with the persistent identity from disk. Returns the local peer ID.
 #[frb]
 pub fn start_node() -> Result<String, String> {
@@ -4742,6 +4754,28 @@ mod tests_t7ip_leg_verdict {
         super::super::storage::set_test_store(store);
         assert!(!super::peer_leg_relay_only(me.into(), friend.into()), "a friend is direct");
         assert!(super::peer_leg_relay_only(me.into(), "12D3KooWFfiStrangerAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()));
+        super::super::storage::get_store().lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    // tmp7 item 16: who a relay without TURN strands, whatever the toggles say.
+    #[test]
+    fn trust_reads_the_open_store_and_no_toggle() {
+        let _lock = super::super::storage::store_test_lock();
+        let friend = "12D3KooWFfiTrustFriendAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let stranger = "12D3KooWFfiTrustStrangerAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let me = "12D3KooWFfiTrustMeAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(!super::peer_leg_trusted(me.into(), friend.into()), "no open store means not trusted");
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("trust.db").to_string_lossy().to_string();
+        let store = crate::storage::MessageStore::open(&db, "pw").unwrap();
+        store.save_friend(friend, "accepted", "", 0).unwrap();
+        store.save_friend(stranger, "pending", "", 0).unwrap();
+        store.save_setting(crate::node::ice_privacy::DIRECT_NON_FRIENDS_KEY, "true").unwrap();
+        store.save_setting(crate::node::ice_privacy::ALWAYS_RELAY_KEY, "true").unwrap();
+        super::super::storage::set_test_store(store);
+        assert!(super::peer_leg_trusted(me.into(), friend.into()), "a friend, under Always relay too");
+        assert!(super::peer_leg_relay_only(me.into(), friend.into()), "while the leg itself is relayed");
+        assert!(!super::peer_leg_trusted(me.into(), stranger.into()), "a pending request is no friend");
         super::super::storage::get_store().lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }

@@ -46,6 +46,13 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   Rust `fwd_envelope_for`); peer-forwarder legs keep LAN hosts (friends on one LAN).
   Rust scrubs our signals again (`node/ice_privacy.rs::outgoing`). The ONLY STUN server
   is the relay's own. `test/nonfriend_relay_only_test.dart`, wiki `providers_social_identity`.
+  "This relay has no TURN" is `relayLacksTurnProvider` (status said no AND no credentials;
+  unknown is never no), read from what `IceConfigNotifier` holds, never a refetch; the call
+  screens' one line is `NoTurnNotice` (wiki `ui_call_surfaces`, "No-TURN line"). It judges
+  TRUST (`peer_leg_trusted` = `ice_privacy::peer_trusted_in`, the toggle-free half of the
+  verdict), never our leg policy: the far side's toggle can relay a leg ours lets go direct.
+  Rooms and meetings only (`CallStageSource.seatsNonFriends`), DEVICE ids only: a master
+  reads as a stranger (G1), so never ask the verdict or the trust read about one.
 - The call route badge (Direct, Relayed, Forwarded, Partly relayed) reads the transport's
   SELECTED pair (`ice_route_probe`) from the link watchdog's existing stats sample; never add
   a separate getStats poll for it, and never show it in the desktop VC dock (4099fdd4).

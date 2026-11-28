@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../rust/api/network.dart' as network_api;
 import 'identity_provider.dart';
 import 'relay_domain_provider.dart';
+import 'relay_status_provider.dart';
 import 'settings_provider.dart';
 
 /// Log to hollow_debug.log (visible in release builds + debug file).
@@ -104,6 +105,12 @@ class IceConfigNotifier extends Notifier<Map<String, dynamic>> {
   /// never sends credentials, and a call there needs a direct route.
   bool get hasTurnCredentials => _turnUris.isNotEmpty;
 
+  /// Whether the relay we are on offers no relayed path: its status said it
+  /// has no TURN server and no credentials ever came. A relay whose status is
+  /// unknown is not one without TURN, and credentials outrank the status.
+  bool get relayLacksTurn =>
+      !hasTurnCredentials && ref.read(relayStatusProvider)?.turn == false;
+
   /// Called by the event dispatcher when relay TURN credentials arrive.
   void setTurnCredentials({
     required String username,
@@ -123,6 +130,14 @@ class IceConfigNotifier extends Notifier<Map<String, dynamic>> {
 final iceConfigProvider =
     NotifierProvider<IceConfigNotifier, Map<String, dynamic>>(
         IceConfigNotifier.new);
+
+/// [IceConfigNotifier.relayLacksTurn], rebuilt when credentials land (they
+/// recompose the config) or the relay's status arrives.
+final relayLacksTurnProvider = Provider<bool>((ref) {
+  ref.watch(iceConfigProvider);
+  ref.watch(relayStatusProvider);
+  return ref.read(iceConfigProvider.notifier).relayLacksTurn;
+});
 
 /// STUN-only ICE config used by Hollow Share data channels.
 ///
@@ -146,6 +161,22 @@ final peerLegRelayOnlyProvider = Provider<bool Function(String peerId)>((ref) {
     } catch (e) {
       _iceLog('[HOLLOW-ICE] Leg verdict unavailable ($e), relay-only');
       return true;
+    }
+  };
+});
+
+/// Whether a leg with a DEVICE is trusted: Rust's `peer_leg_trusted`, the half
+/// of [peerLegRelayOnlyProvider] that no toggle moves (a friend's or our own
+/// device, not blocked, revoked or a bare master). Only the no-TURN line reads
+/// it; legs are built from the verdict. An FFI error means not trusted.
+final peerLegTrustedProvider = Provider<bool Function(String peerId)>((ref) {
+  return (peerId) {
+    try {
+      return network_api.peerLegTrusted(
+          localMaster: ref.read(identityProvider).peerId ?? '', peerId: peerId);
+    } catch (e) {
+      _iceLog('[HOLLOW-ICE] Trust read unavailable ($e), not trusted');
+      return false;
     }
   };
 });

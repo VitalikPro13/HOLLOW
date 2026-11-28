@@ -27,24 +27,27 @@ pub(crate) fn relay_only(always_relay: bool, direct_with_non_friends: bool, trus
     !trusted && !direct_with_non_friends
 }
 
+/// Whether `peer` (a device or a master) is trusted with a direct leg: one of our
+/// own devices or a friend's, judged on the MASTER. A bare master id (G1), a revoked
+/// device and anyone blocked never are; a device nobody places resolves to itself
+/// and counts as a stranger. Reads no setting: the toggles are [`relay_only`]'s.
+pub(crate) fn peer_trusted_in(store: &crate::storage::MessageStore, local_master: &str, peer: &str) -> bool {
+    if super::blocklist::is_blocked(peer) || super::resolver::is_bare_master(peer) || super::resolver::is_revoked(peer) {
+        return false;
+    }
+    if !local_master.is_empty() && super::resolver::same_identity(peer, local_master) {
+        return true;
+    }
+    let master = super::resolver::resolve(peer);
+    store.get_friend_status(&master).ok().flatten().as_deref() == Some("accepted")
+}
+
 /// Whether a leg with `peer` (a device or a master) is relay-only on our side, from
-/// an open store. Trust is judged on the MASTER: a friend's devices count, a bare
-/// master id (G1) or a revoked device never does, a device nobody places resolves to
-/// itself and counts as a stranger.
+/// an open store: [`peer_trusted_in`] under the two toggles.
 pub(crate) fn relay_only_in(store: &crate::storage::MessageStore, local_master: &str, peer: &str) -> bool {
     let on = |key: &str| store.load_setting(key).ok().flatten().as_deref() == Some("true");
     let blocked = super::blocklist::is_blocked(peer);
-    let trusted = || {
-        if super::resolver::is_bare_master(peer) || super::resolver::is_revoked(peer) {
-            return false;
-        }
-        if !local_master.is_empty() && super::resolver::same_identity(peer, local_master) {
-            return true;
-        }
-        let master = super::resolver::resolve(peer);
-        store.get_friend_status(&master).ok().flatten().as_deref() == Some("accepted")
-    };
-    relay_only(on(ALWAYS_RELAY_KEY), on(DIRECT_NON_FRIENDS_KEY), !blocked && trusted(), blocked)
+    relay_only(on(ALWAYS_RELAY_KEY), on(DIRECT_NON_FRIENDS_KEY), peer_trusted_in(store, local_master, peer), blocked)
 }
 
 /// [`relay_only_in`] read per signal from this node's own store, so a toggle reaches
@@ -535,14 +538,20 @@ mod tests {
         assert!(!relay_only_in(&store, me, friend_laptop), "a friend's device, judged on the master");
         super::super::resolver::note_roster(friend);
         assert!(relay_only_in(&store, me, friend), "a bare master id is nobody's device (G1)");
+        assert!(!peer_trusted_in(&store, me, friend), "nor trusted");
+        assert!(peer_trusted_in(&store, me, my_phone) && peer_trusted_in(&store, me, friend_laptop));
         super::super::resolver::mark_revoked(&[friend_old.to_string()]);
         // A revocation drops the link; the mark holds if a link ever comes back.
         super::super::resolver::update(friend_old, friend);
         assert!(relay_only_in(&store, me, friend_old), "a revoked device, even linked");
+        assert!(!peer_trusted_in(&store, me, friend_old), "nor trusted");
         super::super::blocklist::block(friend);
         assert!(relay_only_in(&store, me, friend_laptop), "a blocked friend, whatever the friend row says");
         store.save_setting(DIRECT_NON_FRIENDS_KEY, "true").unwrap();
         assert!(relay_only_in(&store, me, friend_laptop), "and whatever the toggle says");
+        assert!(!peer_trusted_in(&store, me, friend_laptop), "a blocked friend is not trusted");
+        assert!(!relay_only_in(&store, me, "12D3KooWVerdictStrangerAAAAAAAAAAAAAAAAAAAAAAAAAA"), "the toggle lets a stranger go direct");
+        assert!(!peer_trusted_in(&store, me, "12D3KooWVerdictStrangerAAAAAAAAAAAAAAAAAAAAAAAAAA"), "but never makes them trusted");
         super::super::blocklist::unblock(friend);
         super::super::resolver::unmark_revoked(&[friend_old.to_string()]);
         for d in [my_phone, friend_laptop, friend_old] {

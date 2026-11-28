@@ -832,11 +832,14 @@ calls cost its bandwidth. It opens TCP and UDP ports 3478 and 5349, and UDP port
 The apps relay every call, voice channel, meeting and file transfer between
 people who aren't friends, so on a relay without TURN those fail unless both
 people turn on **Direct connections with non-friends** (Settings > Security).
-Friends need a direct route between them, which works most of the time. When a
-call fails for that reason, the app says so, and Settings > Network marks the
-relay with **No TURN server**. Someone who turned on **Always relay calls**
+Friends need a direct route between them, which works most of the time. While
+someone who isn't your friend is in a voice channel or meeting with you, a line
+on the call screen says so; once you have turned the setting on, it says
+the other person needs it too. A call that fails says why. Settings > Network
+marks the relay with **No TURN server**. Someone who turned on **Always relay calls**
 can't call at all on a relay without TURN, and the app tells them before the
-call starts. Hollow Share never used TURN, so it is unaffected.
+call starts, or on the call screen if they turn it on during one. Hollow Share
+never used TURN, so it is unaffected.
 
 The apps find a direct route with STUN on the same coturn, port 3478, and use
 no other STUN server. A relay without TURN runs no coturn, so there the apps

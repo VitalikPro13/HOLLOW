@@ -86,6 +86,17 @@ bool peerLegRelayOnly({required String localMaster, required String peerId}) =>
       peerId: peerId,
     );
 
+/// Whether a leg with `peer_id` (a DEVICE) is trusted (HOL-SEC-237): one of our own
+/// devices or a friend's, not blocked, revoked or a bare master. The half of
+/// [`peer_leg_relay_only`] the toggles do not touch, so the call screens can tell
+/// who a relay without TURN strands whatever either side's toggle says. Fails
+/// closed: no open store means not trusted.
+bool peerLegTrusted({required String localMaster, required String peerId}) =>
+    RustLib.instance.api.crateApiNetworkPeerLegTrusted(
+      localMaster: localMaster,
+      peerId: peerId,
+    );
+
 /// Start the node with the persistent identity from disk. Returns the local peer ID.
 Future<String> startNode() => RustLib.instance.api.crateApiNetworkStartNode();
 

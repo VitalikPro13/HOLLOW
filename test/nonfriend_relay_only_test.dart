@@ -13,6 +13,7 @@
 // forgetting the policy (a stranger's offer then pulls our candidates), a
 // gathered host candidate trickled out anyway, a LAN address sent to the
 // relay's forwarder, or a third-party STUN server back in the list.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -20,9 +21,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/ice_config_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
+import 'package:hollow/src/core/providers/no_turn_provider.dart';
 import 'package:hollow/src/core/providers/relay_domain_provider.dart';
+import 'package:hollow/src/core/providers/relay_status_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/services/frame_cryptor_service.dart';
 import 'package:hollow/src/core/services/ice_privacy.dart';
@@ -111,11 +115,40 @@ class _Api implements RustLibApi {
   final askedAs = <String>[];
   bool verdictThrows = false;
 
+  /// The devices Rust's trust read counts as a friend's or ours, and the
+  /// master it was asked as.
+  final trusted = <String>{};
+  final trustAskedAs = <String>[];
+
   void clear() {
     sent.clear();
     relayed.clear();
     askedAs.clear();
     verdictThrows = false;
+    trusted.clear();
+    trustAskedAs.clear();
+    blockGate = null;
+  }
+
+  /// Holds a block or unblock in Rust until completed.
+  Completer<void>? blockGate;
+
+  @override
+  Future<void> crateApiStorageBlockPeer({required String peerId}) =>
+      blockGate?.future ?? Future<void>.value();
+
+  @override
+  Future<void> crateApiStorageUnblockPeer({required String peerId}) =>
+      blockGate?.future ?? Future<void>.value();
+
+  @override
+  bool crateApiNetworkPeerLegTrusted({
+    required String localMaster,
+    required String peerId,
+  }) {
+    trustAskedAs.add(localMaster);
+    if (verdictThrows) throw StateError('store not open');
+    return trusted.contains(peerId);
   }
 
   @override
@@ -516,6 +549,133 @@ void main() {
         'stun:relay.test:3478',
       ]);
       expect(_urls(c.read(shareIceConfigProvider)), ['stun:relay.test:3478']);
+    });
+  });
+
+  group('a relay with no TURN server (item 16)', () {
+    ProviderContainer bare({RelayStatus? status, bool direct = false}) {
+      final c = ProviderContainer(
+        overrides: [
+          identityProvider.overrideWith(_Identity.new),
+          relayDomainProvider.overrideWith(_Relay.new),
+          alwaysRelayCallsProvider.overrideWith(() => _Flag(false)),
+          directWithNonFriendsProvider.overrideWith(() => _Direct(direct)),
+        ],
+      );
+      if (status != null) c.read(relayStatusProvider.notifier).set(status);
+      return c;
+    }
+
+    void land(ProviderContainer c) => c
+        .read(iceConfigProvider.notifier)
+        .setTurnCredentials(
+          username: 'u',
+          password: 'p',
+          uris: ['turn:relay.test:3478'],
+        );
+
+    test('only a relay that said so lacks TURN; unknown is not "no"', () {
+      for (final (status, lacks) in [
+        (null, false),
+        (const RelayStatus(), false),
+        (const RelayStatus(turn: true), false),
+        (const RelayStatus(turn: false), true),
+      ]) {
+        final c = bare(status: status);
+        addTearDown(c.dispose);
+        expect(c.read(iceConfigProvider.notifier).relayLacksTurn, lacks,
+            reason: '$status turn=${status?.turn}');
+        expect(c.read(relayLacksTurnProvider), lacks);
+      }
+    });
+
+    test('credentials outrank the status, and the read follows them',
+        () async {
+      final c = bare(status: const RelayStatus(turn: false));
+      addTearDown(c.dispose);
+      final seen = <bool>[];
+      c.listen<bool>(relayLacksTurnProvider, (_, next) => seen.add(next),
+          fireImmediately: true);
+      land(c);
+      await Future<void>.delayed(Duration.zero);
+      expect(seen, [true, false], reason: 'listeners hear the flip');
+      expect(c.read(iceConfigProvider.notifier).relayLacksTurn, isFalse);
+    });
+
+    test('a status arriving after start reaches the read', () {
+      final c = bare();
+      addTearDown(c.dispose);
+      expect(c.read(relayLacksTurnProvider), isFalse);
+      c.read(relayStatusProvider.notifier).set(const RelayStatus(turn: false));
+      expect(c.read(relayLacksTurnProvider), isTrue);
+    });
+
+    test('the line asks Rust who is trusted, never the leg policy', () {
+      // Our direct toggle is on, so our verdict lets the stranger go direct;
+      // their own toggle can still keep the leg relayed, and nothing relays it.
+      api.trusted.addAll({_friendLaptop, _myPhone});
+      final c = bare(status: const RelayStatus(turn: false), direct: true);
+      addTearDown(c.dispose);
+      expect(
+        c.read(noTurnLineProvider(noTurnPeersKey([_friendLaptop, _stranger]))),
+        NoTurnLine.nonFriendsTheyAllow,
+      );
+      expect(
+        c.read(noTurnLineProvider(noTurnPeersKey([_friendLaptop, _myPhone]))),
+        isNull,
+      );
+      expect(api.trustAskedAs, isNotEmpty);
+      expect(api.trustAskedAs, everyElement(_me), reason: 'asked as us');
+      expect(api.askedAs, isEmpty, reason: 'the toggled verdict is not read');
+
+      api.verdictThrows = true;
+      expect(
+        c.read(noTurnLineProvider(noTurnPeersKey([_myPhone, 'dev-new']))),
+        NoTurnLine.nonFriendsTheyAllow,
+        reason: 'a failed read is not trusted',
+      );
+
+      final turn = bare(status: const RelayStatus(turn: false));
+      addTearDown(turn.dispose);
+      land(turn);
+      expect(turn.read(noTurnLineProvider(noTurnPeersKey([_stranger]))),
+          isNull, reason: 'credentials came: the leg has a relay');
+    });
+
+    test('one set of people is one key, in any order', () {
+      expect(noTurnPeersKey([_stranger, _friend]),
+          noTurnPeersKey([_friend, _stranger]));
+      expect(noTurnPeersKey(const []), isEmpty);
+    });
+
+    test('a block counts as landed only once Rust holds it', () async {
+      final c = ProviderContainer();
+      addTearDown(c.dispose);
+      api.blockGate = Completer<void>();
+      final pending = c.read(blockedUsersProvider.notifier).block(_friend);
+      await Future<void>.delayed(Duration.zero);
+      expect(c.read(blockedUsersProvider), contains(_friend),
+          reason: 'the list moves first');
+      expect(c.read(blockListLandedProvider), 0,
+          reason: 'a trust read now would still see the friend');
+      api.blockGate!.complete();
+      await pending;
+      expect(c.read(blockListLandedProvider), 1);
+      await c.read(blockedUsersProvider.notifier).unblock(_friend);
+      expect(c.read(blockListLandedProvider), 2);
+    });
+
+    test('reading it keeps the credentials and the Always relay listener',
+        () async {
+      final c = bare(status: const RelayStatus(turn: true));
+      addTearDown(c.dispose);
+      land(c);
+      expect(c.read(relayLacksTurnProvider), isFalse);
+      await c.read(alwaysRelayCallsProvider.notifier).setEnabled(true);
+      final n = c.read(iceConfigProvider.notifier);
+      expect(n.hasTurnCredentials, isTrue,
+          reason: 'a rebuilt notifier would have dropped them');
+      expect(c.read(iceConfigProvider)['iceTransportPolicy'], 'relay');
     });
   });
 

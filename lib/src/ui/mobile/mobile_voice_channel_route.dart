@@ -15,6 +15,7 @@ import 'package:hollow/src/ui/call/call_actions.dart';
 import 'package:hollow/src/ui/call/call_route.dart';
 import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_stage_sources.dart';
+import 'package:hollow/src/ui/call/no_turn_notice.dart';
 import 'package:hollow/src/ui/components/call_duration_text.dart';
 import 'package:hollow/src/ui/components/drop_when_tight.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
@@ -176,6 +177,11 @@ class _MobileVoiceChannelRouteState
             data: data,
             share: watched,
             peopleTitle: 'In the room',
+            lead: NoTurnNotice(
+              people: data.people,
+              padding: const EdgeInsets.fromLTRB(HollowSpacing.lg,
+                  HollowSpacing.sm, HollowSpacing.lg, HollowSpacing.md),
+            ),
             onFullscreen: () =>
                 openMobileShareFullscreen(context, _source, watched.owner),
           )
@@ -296,6 +302,11 @@ class _MobileVoiceChannelRouteState
       padding: const EdgeInsets.fromLTRB(HollowSpacing.lg, HollowSpacing.sm,
           HollowSpacing.lg, HollowSpacing.lg),
       children: [
+        // Scrolls with the room: at large text it runs to many lines.
+        NoTurnNotice(
+          people: data.people,
+          padding: const EdgeInsets.only(bottom: HollowSpacing.md),
+        ),
         for (final s in data.shares)
           if (s.isMine || s.isOffer) ...[
             s.isMine
