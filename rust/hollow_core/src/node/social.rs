@@ -44,32 +44,233 @@ pub(crate) const MAX_STRANGER_FRIEND_REQUESTS: usize = 32;
 /// our decline is a new request; a new one only while its share of the pending incoming
 /// requests has room. A full share refuses the newcomer: every requester weighs one row,
 /// and the relay's mailbox hands the request back on our next inbox join.
-pub(crate) fn incoming_request_has_room(
+pub(crate) fn incoming_request_room(
     store: &crate::storage::MessageStore,
     server_states: &HashMap<String, ServerState>,
     local_master: &str,
     master: &str,
     device: &str,
     requested_at: i64,
-) -> bool {
+) -> RequestRoom {
     for id in [master, device] {
         match store.get_friend_row(id) {
-            Ok(Some((status, _, stored))) if status != "declined" || requested_at <= stored => return true,
+            Ok(Some((status, _, stored))) if status != "declined" || requested_at <= stored => return RequestRoom::Held,
             Ok(_) => {}
-            Err(_) => return false,
+            Err(_) => return RequestRoom::Unread,
         }
     }
-    let Ok(pending) = store.load_friends(Some("pending")) else { return false };
-    let incoming: Vec<&str> = pending
-        .iter()
+    let Ok(pending) = store.load_friends(Some("pending")) else { return RequestRoom::Unread };
+    let incoming: Vec<String> = pending
+        .into_iter()
         .filter(|(_, _, direction, _, _)| direction == "incoming")
-        .map(|(peer, ..)| peer.as_str())
+        .map(|(peer, ..)| peer)
         .collect();
     if incoming.len() >= MAX_INCOMING_FRIEND_REQUESTS {
-        return false;
+        return RequestRoom::Full(RoomRefusal { incoming, strangers: None });
     }
     let shares = |id: &str| shares_a_server(server_states, local_master, id);
-    shares(master) || incoming.iter().filter(|id| !shares(id)).count() < MAX_STRANGER_FRIEND_REQUESTS
+    let stranger = !shares(master);
+    if !stranger {
+        return RequestRoom::Room { stranger };
+    }
+    let mut strangers: Vec<String> = incoming.iter().filter(|id| !shares(id)).cloned().collect();
+    if strangers.len() < MAX_STRANGER_FRIEND_REQUESTS {
+        return RequestRoom::Room { stranger };
+    }
+    // Rows we already hold, never the requester refused: it has none (else `Held`).
+    strangers.retain(|id| id != master && id != device);
+    strangers.truncate(MAX_STRANGER_FRIEND_REQUESTS);
+    RequestRoom::Full(RoomRefusal { incoming, strangers: Some(strangers) })
+}
+
+/// The verdict of [`incoming_request_room`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequestRoom {
+    /// A requester we hold a row for asks again.
+    Held,
+    /// A new request fits its share; `stranger`: the strangers' share.
+    Room { stranger: bool },
+    /// The requester's share is full.
+    Full(RoomRefusal),
+    /// The store could not be read: refused, and not counted as waiting.
+    Unread,
+}
+
+/// What a full share looked like when it refused a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoomRefusal {
+    /// The pending incoming requests held.
+    pub(crate) incoming: Vec<String>,
+    /// When only the strangers' share refused: the strangers among them (at most the share).
+    pub(crate) strangers: Option<Vec<String>>,
+}
+
+/// Requests a full share refused since it last had room. RAM only, and never who: the
+/// Requests list says more are waiting, and nothing a flood sends is kept.
+struct WaitingForRoom {
+    /// Refused by the total; they wait while `pending_at` incoming requests are held.
+    total: u32,
+    pending_at: usize,
+    /// Refused by the strangers' share; they wait while every one of `strangers` (our
+    /// own rows, at most the share) is still a pending incoming request.
+    stranger: u32,
+    strangers: Vec<String>,
+    /// Bumped by every refusal and never reset: a reader judging a store it read before
+    /// a refusal leaves that refusal alone.
+    generation: u64,
+    /// The latest refusal, unix ms: the relay's mailbox copy lasts [`MAILBOX_KEEP_MS`].
+    latest_ms: i64,
+}
+
+impl WaitingForRoom {
+    const NONE: WaitingForRoom =
+        WaitingForRoom { total: 0, pending_at: 0, stranger: 0, strangers: Vec::new(), generation: 0, latest_ms: 0 };
+
+    fn count(&self) -> u32 {
+        self.total.saturating_add(self.stranger).min(MAX_WAITING_COUNT)
+    }
+
+    fn forget(&mut self) {
+        *self = WaitingForRoom { generation: self.generation, ..WaitingForRoom::NONE };
+    }
+
+    fn forget_total(&mut self) {
+        self.total = 0;
+        self.pending_at = 0;
+    }
+
+    fn forget_strangers(&mut self) {
+        self.stranger = 0;
+        self.strangers.clear();
+    }
+
+    /// Forgets what a share that drained since refused, and everything once the relay's
+    /// mailbox copy of the latest refusal has expired: those requests were handed back,
+    /// are still to come or are gone, and count again when refused again.
+    fn settle(&mut self, incoming: &[String], now_ms: i64) {
+        if now_ms.saturating_sub(self.latest_ms) >= MAILBOX_KEEP_MS {
+            self.forget();
+        }
+        if incoming.len() < self.pending_at {
+            self.forget_total();
+        }
+        if self.strangers.iter().any(|id| !incoming.contains(id)) {
+            self.forget_strangers();
+        }
+    }
+}
+
+/// Where the count stops: the list only says whether any wait.
+const MAX_WAITING_COUNT: u32 = 9_999;
+
+/// How long the relay keeps a deposit in an identity's mailbox: mirrors
+/// `OFFLINE_BUFFER_TTL_SECS` (relay-uws/src/state.h), which master-keyed deposits ride.
+const MAILBOX_KEEP_MS: i64 = 86_400_000;
+
+fn waiting_for_room() -> std::sync::MutexGuard<'static, WaitingForRoom> {
+    static WAITING: std::sync::Mutex<WaitingForRoom> = std::sync::Mutex::new(WaitingForRoom::NONE);
+    WAITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Counts a request a full share refused at `now_ms`. True when none waited before, so
+/// the list is told once.
+pub(crate) fn note_refused_for_room(refusal: &RoomRefusal, now_ms: i64) -> bool {
+    let mut w = waiting_for_room();
+    w.settle(&refusal.incoming, now_ms);
+    let before = w.count();
+    w.generation = w.generation.wrapping_add(1);
+    w.latest_ms = now_ms;
+    match &refusal.strangers {
+        Some(strangers) => {
+            w.stranger = w.stranger.saturating_add(1);
+            w.strangers.clone_from(strangers);
+        }
+        None => {
+            w.total = w.total.saturating_add(1);
+            w.pending_at = refusal.incoming.len();
+        }
+    }
+    before == 0
+}
+
+/// A new request landed, so its share had room: what that share refused before was
+/// handed back or counts again when refused again. A co-member's request says nothing
+/// of the strangers' share.
+fn note_admitted_by_room(stranger: bool) {
+    let mut w = waiting_for_room();
+    if stranger {
+        w.forget();
+    } else {
+        w.forget_total();
+    }
+}
+
+/// [`incoming_request_room`] with the waiting count kept to match: a request that lands
+/// shows its share had room, one a full share refuses is counted. The flag: the list
+/// should hear that requests now wait.
+pub(crate) fn judge_incoming_request(
+    store: &crate::storage::MessageStore,
+    server_states: &HashMap<String, ServerState>,
+    local_master: &str,
+    master: &str,
+    device: &str,
+    requested_at: i64,
+    now_ms: i64,
+) -> (RequestRoom, bool) {
+    let room = incoming_request_room(store, server_states, local_master, master, device, requested_at);
+    let tell = match &room {
+        RequestRoom::Room { stranger } => {
+            note_admitted_by_room(*stranger);
+            false
+        }
+        RequestRoom::Full(refusal) => note_refused_for_room(refusal, now_ms),
+        RequestRoom::Held | RequestRoom::Unread => false,
+    };
+    (room, tell)
+}
+
+/// Where the refusals stand, noted before a reader looks at the store.
+pub(crate) fn waiting_generation() -> u64 {
+    waiting_for_room().generation
+}
+
+/// The requests refused for room that still wait, judged against `incoming` (the pending
+/// incoming requests a store read showed) at `now_ms`. A refusal since `generation` was
+/// noted is newer than that read, so the read judges nothing.
+pub(crate) fn waiting_for_room_seen(generation: u64, incoming: &[String], now_ms: i64) -> u32 {
+    let mut w = waiting_for_room();
+    if w.generation == generation {
+        w.settle(incoming, now_ms);
+    }
+    w.count()
+}
+
+/// [`waiting_for_room_seen`] against the pending incoming requests `store` holds now.
+pub(crate) fn waiting_for_room_in(store: &crate::storage::MessageStore) -> Result<u32, String> {
+    let generation = waiting_generation();
+    let incoming: Vec<String> = store
+        .load_friends(Some("pending"))?
+        .into_iter()
+        .filter(|(_, _, direction, _, _)| direction == "incoming")
+        .map(|(peer, ..)| peer)
+        .collect();
+    Ok(waiting_for_room_seen(generation, &incoming, super::types::now_ms()))
+}
+
+/// Serializes the tests that read the process-wide count.
+#[cfg(test)]
+pub(crate) fn waiting_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Forgets the count: a fresh relay session hands the mailbox back from its start, and a
+/// node starting judges its own store. True when it held any, so the list is told.
+pub(crate) fn forget_waiting_for_room() -> bool {
+    let mut w = waiting_for_room();
+    let held = w.count() > 0;
+    w.forget();
+    held
 }
 
 /// Whether `master` is a member of a server we are a member of, unbanned there.
@@ -5066,7 +5267,7 @@ mod tests {
     /// past our decline is a new request.
     #[test]
     fn t14f_incoming_requests_hold_a_total_and_a_stranger_share() {
-        use super::{incoming_request_has_room, MAX_INCOMING_FRIEND_REQUESTS, MAX_STRANGER_FRIEND_REQUESTS};
+        use super::{incoming_request_room, RequestRoom, MAX_INCOMING_FRIEND_REQUESTS, MAX_STRANGER_FRIEND_REQUESTS};
         let tmp = crate::test_tmp::tempdir().unwrap();
         let pass = "ab".repeat(32);
         let db = tmp.path().join("budget.db").to_str().unwrap().to_string();
@@ -5079,7 +5280,9 @@ mod tests {
             server.members.insert(id.clone(), crate::crdt::server_state::MemberInfo { peer_id: id, display_name: String::new() });
         }
         let states = std::collections::HashMap::from([("t14f-server".to_string(), server)]);
-        let room = |id: &str, at: i64| incoming_request_has_room(&store, &states, me, id, "t14f-device", at);
+        let room = |id: &str, at: i64| {
+            matches!(incoming_request_room(&store, &states, me, id, "t14f-device", at), RequestRoom::Room { .. } | RequestRoom::Held)
+        };
         for i in 0..MAX_STRANGER_FRIEND_REQUESTS {
             assert!(room(&format!("t14f-stranger-{i}"), 1), "a stranger within the share");
             store.save_friend(&format!("t14f-stranger-{i}"), "pending", "incoming", 1).unwrap();
@@ -5097,6 +5300,217 @@ mod tests {
         assert!(!room("t14f-declined", 101), "a new request past our decline needs room");
         store.save_friend("t14f-ours", "pending", "outgoing", 5).unwrap();
         assert!(room("t14f-ours", 6), "a request crossing ours");
+    }
+
+    const T7FRQ_ME: &str = "t7frq-me";
+
+    fn t7frq_stranger(i: usize) -> String {
+        format!("t7frq-stranger-{i}")
+    }
+
+    fn t7frq_co(i: usize) -> String {
+        format!("t7frq-co-{i}")
+    }
+
+    /// A store holding `strangers` pending requests from strangers and `co` from members
+    /// of a server we share (it places every `t7frq_co` up to the total), and its dir.
+    fn t7frq_requests(
+        strangers: usize,
+        co: usize,
+    ) -> (crate::storage::MessageStore, std::collections::HashMap<String, crate::crdt::server_state::ServerState>, crate::test_tmp::TestDir) {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let pass = "ab".repeat(32);
+        let db = tmp.path().join("waiting.db").to_str().unwrap().to_string();
+        crate::storage::MessageStore::migrate_auto_vacuum_once(&db, &pass).unwrap();
+        let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
+        let mut server = crate::crdt::server_state::ServerState::new("t7frq-server".into(), "s".into(), T7FRQ_ME.into());
+        for id in std::iter::once(T7FRQ_ME.to_string()).chain((0..=super::MAX_INCOMING_FRIEND_REQUESTS).map(t7frq_co)) {
+            server.members.insert(id.clone(), crate::crdt::server_state::MemberInfo { peer_id: id, display_name: String::new() });
+        }
+        for i in 0..strangers {
+            store.save_friend(&t7frq_stranger(i), "pending", "incoming", 1).unwrap();
+        }
+        for i in 0..co {
+            store.save_friend(&t7frq_co(i), "pending", "incoming", 1).unwrap();
+        }
+        (store, std::collections::HashMap::from([("t7frq-server".to_string(), server)]), tmp)
+    }
+
+    /// The refusal a request from `master` meets, which must be one.
+    fn t7frq_refused(store: &crate::storage::MessageStore, states: &std::collections::HashMap<String, crate::crdt::server_state::ServerState>, master: &str) -> super::RoomRefusal {
+        match super::incoming_request_room(store, states, T7FRQ_ME, master, &format!("{master}-dev"), 1) {
+            super::RequestRoom::Full(refusal) => refusal,
+            other => panic!("{master} was not refused: {other:?}"),
+        }
+    }
+
+    /// The pending incoming requests `store` holds.
+    fn t7frq_incoming(store: &crate::storage::MessageStore) -> Vec<String> {
+        let pending = store.load_friends(Some("pending")).unwrap();
+        pending.into_iter().filter(|(_, _, direction, _, _)| direction == "incoming").map(|(peer, ..)| peer).collect()
+    }
+
+    /// tmp7 item 9: a request a full share refuses is counted, never kept, and the count
+    /// goes once its share has room again or a fresh session hands the mailbox back.
+    #[test]
+    fn t7frq_a_request_refused_for_room_is_counted_until_the_share_shrinks() {
+        use super::{
+            forget_waiting_for_room, note_admitted_by_room, note_refused_for_room, waiting_for_room_in, MAX_STRANGER_FRIEND_REQUESTS,
+        };
+        let _g = crate::node::resolver::test_lock();
+        let _w = super::waiting_test_lock();
+        forget_waiting_for_room();
+        let (store, states, _dir) = t7frq_requests(MAX_STRANGER_FRIEND_REQUESTS, 0);
+        let now = crate::node::types::now_ms();
+        let seen = |store: &crate::storage::MessageStore| {
+            super::waiting_for_room_seen(super::waiting_generation(), &t7frq_incoming(store), now)
+        };
+        assert_eq!(waiting_for_room_in(&store), Ok(0), "nothing refused yet");
+        let refusal = t7frq_refused(&store, &states, "t7frq-new");
+        let held = refusal.strangers.clone().expect("only the strangers' share refused");
+        assert_eq!(held.len(), MAX_STRANGER_FRIEND_REQUESTS, "the strangers' share is full");
+        assert!(!held.iter().any(|id| id.starts_with("t7frq-new")), "the refused requester is never kept");
+        assert!(note_refused_for_room(&refusal, now), "the first refusal tells the list");
+        assert!(!note_refused_for_room(&refusal, now), "a second one does not");
+        assert_eq!(waiting_for_room_in(&store), Ok(2));
+        assert!(store.get_friend_row("t7frq-new").unwrap().is_none(), "a refused request keeps no row");
+        store.save_friend(&t7frq_stranger(0), "declined", "", 1).unwrap();
+        assert_eq!(waiting_for_room_in(&store), Ok(0), "a decline makes room, so nothing waits for it");
+        store.save_friend(&t7frq_stranger(0), "pending", "incoming", 1).unwrap();
+        assert!(note_refused_for_room(&t7frq_refused(&store, &states, "t7frq-new"), now), "a refusal past the drain tells the list again");
+        assert!(forget_waiting_for_room(), "a fresh session forgets the count and says so");
+        assert!(!forget_waiting_for_room(), "nothing left to forget");
+        assert_eq!(waiting_for_room_in(&store), Ok(0));
+
+        note_refused_for_room(&refusal, now);
+        note_admitted_by_room(false);
+        assert_eq!(seen(&store), 1, "a co-member's request says nothing of the strangers' share");
+        note_admitted_by_room(true);
+        assert_eq!(seen(&store), 0, "a stranger's request landing shows their share had room");
+        let (full, full_states, _full_dir) = t7frq_requests(MAX_STRANGER_FRIEND_REQUESTS, MAX_STRANGER_FRIEND_REQUESTS);
+        note_refused_for_room(&refusal, now);
+        let by_total = t7frq_refused(&full, &full_states, "t7frq-new");
+        assert_eq!(by_total.strangers, None, "the total refuses before the strangers' share");
+        note_refused_for_room(&by_total, now);
+        assert_eq!(seen(&full), 2, "the strangers' share and then the total each refused one");
+        note_admitted_by_room(false);
+        assert_eq!(seen(&full), 1, "any request landing shows the total had room, not the strangers' share");
+        for _ in 0..20_000 {
+            note_refused_for_room(&refusal, now);
+        }
+        assert_eq!(seen(&store), super::MAX_WAITING_COUNT, "the count stops at its cap");
+        forget_waiting_for_room();
+    }
+
+    /// tmp7 item 9: a request landing shows its share had room, even when the share is
+    /// as full again as at the refusal by the time anyone reads the count.
+    #[test]
+    fn t7frq_a_request_landing_shows_its_share_had_room() {
+        use super::{forget_waiting_for_room, judge_incoming_request, waiting_for_room_in, RequestRoom, MAX_STRANGER_FRIEND_REQUESTS};
+        let _g = crate::node::resolver::test_lock();
+        let _w = super::waiting_test_lock();
+        forget_waiting_for_room();
+        let now = crate::node::types::now_ms();
+        let (store, states, _dir) = t7frq_requests(MAX_STRANGER_FRIEND_REQUESTS, MAX_STRANGER_FRIEND_REQUESTS);
+        let judge = |master: &str| judge_incoming_request(&store, &states, T7FRQ_ME, master, &format!("{master}-dev"), 1, now);
+        let (room, tell) = judge("t7frq-new");
+        assert!(matches!(room, RequestRoom::Full(super::RoomRefusal { strangers: None, .. })), "the total refuses: {room:?}");
+        assert!(tell, "the list hears requests now wait");
+        assert!(!judge("t7frq-new").1, "and only once");
+        assert_eq!(waiting_for_room_in(&store), Ok(2));
+        // A decline makes room and a co-member's request takes it before the count is read.
+        store.save_friend(&t7frq_co(0), "declined", "", 1).unwrap();
+        let late = t7frq_co(super::MAX_INCOMING_FRIEND_REQUESTS);
+        assert_eq!(judge(&late), (RequestRoom::Room { stranger: false }, false), "the room the decline made");
+        store.save_friend(&late, "pending", "incoming", 1).unwrap();
+        assert_eq!(t7frq_incoming(&store).len(), super::MAX_INCOMING_FRIEND_REQUESTS, "precondition: as full as at the refusals");
+        assert_eq!(waiting_for_room_in(&store), Ok(0), "the landing showed the total had room");
+        assert_eq!(judge(&t7frq_co(1)).0, RequestRoom::Held, "a requester we hold a row for");
+        assert_eq!(waiting_for_room_in(&store), Ok(0));
+        forget_waiting_for_room();
+    }
+
+    /// tmp7 item 9: the strangers' share stays full while a co-member's request is
+    /// answered, so what it refused still waits; answering a stranger's makes room.
+    #[test]
+    fn t7frq_answering_a_co_member_leaves_the_strangers_refused_waiting() {
+        use super::{forget_waiting_for_room, note_refused_for_room, waiting_for_room_in, MAX_STRANGER_FRIEND_REQUESTS};
+        let _g = crate::node::resolver::test_lock();
+        let _w = super::waiting_test_lock();
+        forget_waiting_for_room();
+        let now = crate::node::types::now_ms();
+        let (store, states, _dir) = t7frq_requests(MAX_STRANGER_FRIEND_REQUESTS, 8);
+        assert!(note_refused_for_room(&t7frq_refused(&store, &states, "t7frq-new"), now));
+        store.save_friend(&t7frq_co(0), "declined", "", 1).unwrap();
+        assert_eq!(waiting_for_room_in(&store), Ok(1), "a co-member's decline leaves the strangers' share full");
+        assert!(!note_refused_for_room(&t7frq_refused(&store, &states, "t7frq-new"), now), "the share still refuses");
+        assert_eq!(waiting_for_room_in(&store), Ok(2));
+        store.save_friend(&t7frq_stranger(5), "declined", "", 1).unwrap();
+        assert_eq!(waiting_for_room_in(&store), Ok(0), "a stranger's decline makes room in their share");
+
+        // The total keeps the count comparison: any decline makes room in it.
+        let (full, full_states, _full_dir) = t7frq_requests(MAX_STRANGER_FRIEND_REQUESTS, MAX_STRANGER_FRIEND_REQUESTS);
+        let refusal = t7frq_refused(&full, &full_states, &t7frq_co(super::MAX_INCOMING_FRIEND_REQUESTS));
+        assert_eq!(refusal.strangers, None, "the total refused");
+        assert!(note_refused_for_room(&refusal, now));
+        full.save_friend(&t7frq_co(3), "declined", "", 1).unwrap();
+        assert_eq!(waiting_for_room_in(&full), Ok(0), "a co-member's decline makes room in the total");
+        forget_waiting_for_room();
+    }
+
+    /// tmp7 item 9: a read of the store judges only the refusals made before it: one
+    /// that lands between the read and the judgement keeps its count.
+    #[test]
+    fn t7frq_a_refusal_during_a_read_outlives_the_read() {
+        use super::{
+            forget_waiting_for_room, note_admitted_by_room, note_refused_for_room, waiting_for_room_in, waiting_for_room_seen,
+            waiting_generation, MAX_STRANGER_FRIEND_REQUESTS,
+        };
+        let _g = crate::node::resolver::test_lock();
+        let _w = super::waiting_test_lock();
+        forget_waiting_for_room();
+        let now = crate::node::types::now_ms();
+        let (store, states, _dir) = t7frq_requests(MAX_STRANGER_FRIEND_REQUESTS, 0);
+        assert!(note_refused_for_room(&t7frq_refused(&store, &states, "t7frq-new"), now));
+        store.save_friend(&t7frq_stranger(0), "declined", "", 1).unwrap();
+        // The reader notes where the refusals stand and reads the store...
+        let generation = waiting_generation();
+        let read = t7frq_incoming(&store);
+        // ...a stranger lands in the room the decline made, and the next one is refused...
+        store.save_friend("t7frq-late", "pending", "incoming", 1).unwrap();
+        note_admitted_by_room(true);
+        assert!(note_refused_for_room(&t7frq_refused(&store, &states, "t7frq-new"), now));
+        // ...before the reader judges what it read, which lacks the newcomer.
+        assert_eq!(waiting_for_room_seen(generation, &read, now), 1, "the refusal after the read still waits");
+        assert_eq!(waiting_for_room_in(&store), Ok(1), "and a fresh read agrees");
+        forget_waiting_for_room();
+    }
+
+    /// tmp7 item 9: the count lasts only as long as the relay's mailbox keeps the
+    /// refused requests, from the latest refusal.
+    #[test]
+    fn t7frq_the_count_lasts_as_long_as_the_mailbox_keeps_the_requests() {
+        use super::{forget_waiting_for_room, note_refused_for_room, waiting_for_room_seen, waiting_generation, MAILBOX_KEEP_MS};
+        let _g = crate::node::resolver::test_lock();
+        let _w = super::waiting_test_lock();
+        forget_waiting_for_room();
+        let (store, states, _dir) = t7frq_requests(super::MAX_STRANGER_FRIEND_REQUESTS, 0);
+        let incoming = t7frq_incoming(&store);
+        let at = |now: i64| waiting_for_room_seen(waiting_generation(), &incoming, now);
+        let refusal = t7frq_refused(&store, &states, "t7frq-new");
+        let t0 = 1_800_000_000_000;
+        assert!(note_refused_for_room(&refusal, t0));
+        assert_eq!(at(t0 + MAILBOX_KEEP_MS - 1), 1, "the mailbox still keeps it");
+        let t1 = t0 + MAILBOX_KEEP_MS / 2;
+        assert!(!note_refused_for_room(&refusal, t1), "a later refusal refreshes the count");
+        assert_eq!(at(t0 + MAILBOX_KEEP_MS), 2, "past the first one's expiry, the later one still holds it");
+        assert_eq!(at(t1 + MAILBOX_KEEP_MS - 1), 2);
+        assert_eq!(at(t1 + MAILBOX_KEEP_MS), 0, "the mailbox no longer keeps any of them");
+        assert!(note_refused_for_room(&refusal, t1 + MAILBOX_KEEP_MS), "a refusal after the expiry tells the list again");
+        assert!(!note_refused_for_room(&refusal, t1 + 2 * MAILBOX_KEEP_MS - 1));
+        assert!(note_refused_for_room(&refusal, t1 + 3 * MAILBOX_KEEP_MS), "a refusal long after counts from one");
+        assert_eq!(at(t1 + 3 * MAILBOX_KEEP_MS), 1);
+        forget_waiting_for_room();
     }
 
     /// HOL-SEC-192: an answer from a friend's other device meets the request we filed

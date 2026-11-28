@@ -786,6 +786,16 @@ pub fn load_friends(status: Option<String>) -> Result<Vec<FriendFfi>, String> {
         .collect())
 }
 
+/// How many friend requests were turned away because their share of the pending
+/// incoming requests was full, and still wait for room (0 = none). RAM only.
+#[frb]
+pub fn waiting_friend_requests() -> Result<u32, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    crate::node::social::waiting_for_room_in(ms)
+}
+
 /// Block an identity (MASTER-keyed): persists the row and warms the in-memory set the
 /// Rust ingest guards read, so it takes effect immediately. Purely local, so the
 /// blocked peer learns nothing. Any of their ids works; it is collapsed to the master.

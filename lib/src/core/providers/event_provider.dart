@@ -1214,6 +1214,9 @@ class EventStreamNotifier extends Notifier<bool> {
         debugPrint('[HOLLOW] Friend rejected by $peerId');
         ref.read(friendsProvider.notifier).loadAll();
 
+      case NetworkEvent_FriendRequestsWaitingChanged():
+        ref.read(friendsProvider.notifier).loadAll();
+
       case NetworkEvent_FriendsBackfilled(:final count):
         // Multi-device: a sibling shared our identity's friend list and the node
         // inserted rows. Reload so device-collapse online status can resolve them.

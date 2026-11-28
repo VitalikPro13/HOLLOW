@@ -415,6 +415,8 @@ pub(crate) enum NetworkEvent {
     FriendRemoved { peer_id: String },
     /// A sibling sent our identity's friend list and we inserted `count` new rows.
     FriendsBackfilled { count: u32 },
+    /// Friend requests turned away for a full share started or stopped waiting.
+    FriendRequestsWaitingChanged,
     /// One of our own devices blocked or unblocked someone: the block list changed.
     BlockListChanged,
     /// Which servers this device hides as age-restricted may have changed: the

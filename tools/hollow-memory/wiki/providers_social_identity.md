@@ -27,6 +27,8 @@ Initial state is an empty map `{}`.
 
 Called during bootstrap in `hollow_shell.dart:_bootstrap()` after profiles and local nicknames are loaded. Also called after every friend event — the provider does a full reload rather than incremental updates.
 
+After a successful load it also reads `storage_api.waitingFriendRequests()` into `waitingFriendRequestsProvider` (`StateProvider<int>`): how many requests Rust turned away because the pending incoming requests were at their limit (64, or 32 from people we share no server with). Above 0, the Requests list on both surfaces (desktop Friends manager Requests tab, phone Friends tab Received section) shows `kFriendRequestsWaitingNote` ("More requests are waiting. Accept or decline some to make room for them.") under the received rows, via the shared `FriendRequestsWaitingNote`; on desktop it replaces "No requests waiting" when no rows are left, on the phone it keeps the Received header up on its own. The count is Rust RAM only and clears once the share drains, so an answer's own `loadAll()` takes the line away.
+
 ### Request Handling
 
 All four operations follow the same pattern: call Rust FFI network command, then `loadAll()` to refresh local state from DB.
@@ -40,12 +42,13 @@ All four mutation methods catch, log, and **RETHROW** (2026-07-16 UX sweep) so c
 
 ### Friend Events (event_provider.dart dispatch)
 
-Four `NetworkEvent` variants trigger friend state updates. All four call `friendsProvider.notifier.loadAll()`:
+Five `NetworkEvent` variants trigger friend state updates. All five call `friendsProvider.notifier.loadAll()`:
 
 - `NetworkEvent_FriendRequestReceived` — incoming request from a peer
 - `NetworkEvent_FriendRequestAccepted` — peer accepted our outgoing request
 - `NetworkEvent_FriendRequestRejected` — peer rejected our outgoing request
 - `NetworkEvent_FriendRemoved` — peer removed the friendship
+- `NetworkEvent_FriendRequestsWaitingChanged` — a request was turned away for room after none were waiting, or a fresh relay session forgot the count
 
 On `FriendRemoved`, the event handler also clears the `selectedPeerProvider` if the removed friend was the active chat, and closes the split pane if it was showing the removed friend.
 

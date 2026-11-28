@@ -78534,3 +78534,89 @@ async fn t7rb_a_lost_session_answers_a_waiting_report_at_once() {
     let heard = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
     assert_eq!(heard.ok().and_then(Result::ok), Some(false), "a report the lost session carried is answered no at once");
 }
+
+// tmp7-frq
+/// tmp7 item 9: requests past a full strangers' share store nothing, and the node keeps
+/// only a count, told to the list once, that a decline clears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn t7frq_requests_past_a_full_share_are_counted_and_store_nothing() {
+    let _g = test_guard();
+    let _w = crate::node::social::waiting_test_lock();
+    crate::node::blocklist::clear_for_test();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    // A count an earlier node in this process kept goes when a node starts.
+    let earlier = crate::node::social::RoomRefusal { incoming: Vec::new(), strangers: None };
+    crate::node::social::note_refused_for_room(&earlier, super::frame_auth::now_ms());
+    let mut b = spawn_node_on(&relay, 251, 252).await;
+    assert!(
+        wait_until(10, async || crate::node::social::waiting_for_room_in(&b.store()) == Ok(0)).await,
+        "a starting node forgets an earlier node's count",
+    );
+    drain_events(&mut b);
+    let cap = crate::node::social::MAX_STRANGER_FRIEND_REQUESTS;
+    const PAST: usize = 6;
+    let mut masters = Vec::new();
+    for i in 300..300 + (cap + PAST) as u32 {
+        let (m, d, roster) = t14f_identity(i);
+        t14f_into_inbox(&relay, &b, &d, &t14f_friend_request(super::frame_auth::now_ms(), &roster));
+        masters.push(m.peer_id());
+    }
+    t14f_barrier(&relay, &b, 300).await;
+    assert_eq!(t14f_pending_incoming(&b).len(), cap, "the strangers' share is full");
+    let refused = &masters[cap..];
+    assert!(
+        refused.iter().all(|m| b.store().get_friend_row(m).ok().flatten().is_none() && b.store().roster_updated_at(m) == 0),
+        "a refused request leaves neither a row nor a roster",
+    );
+    assert_eq!(crate::node::social::waiting_for_room_in(&b.store()), Ok(PAST as u32), "each refused request is counted");
+    let mut told = 0;
+    while let Ok(ev) = b.event_rx.try_recv() {
+        told += usize::from(matches!(ev, NetworkEvent::FriendRequestsWaitingChanged));
+    }
+    assert_eq!(told, 1, "the list is told once, not once per refusal");
+
+    // A fresh session's inbox join hands the mailbox back from its start: the count goes.
+    let wait = std::time::Duration::from_secs(20);
+    relay.set_online(&b.device_id, false);
+    assert!(
+        wait_event(&mut b, wait, |ev| matches!(ev, NetworkEvent::FriendRequestsWaitingChanged)).await,
+        "a lost session tells the list",
+    );
+    assert_eq!(crate::node::social::waiting_for_room_in(&b.store()), Ok(0), "a lost session forgets the count");
+    relay.set_online(&b.device_id, true);
+    let (_, d, roster) = t14f_identity(300 + cap as u32);
+    assert!(
+        wait_until(20, async || {
+            t14f_into_inbox(&relay, &b, &d, &t14f_friend_request(super::frame_auth::now_ms(), &roster));
+            crate::node::social::waiting_for_room_in(&b.store()).is_ok_and(|n| n > 0)
+        })
+        .await,
+        "the mailbox's replay past a still full share counts again",
+    );
+    assert!(
+        wait_event(&mut b, wait, |ev| matches!(ev, NetworkEvent::FriendRequestsWaitingChanged)).await,
+        "and tells the list again",
+    );
+    // Every copy injected above has been judged once a later frame has.
+    t14f_barrier(&relay, &b, 301).await;
+
+    // A decline makes room and the waiting request lands before anyone reads the count:
+    // the share is as full as at the refusal, yet nothing waits.
+    b.cmd_tx.send(NodeCommand::RejectFriendRequest { peer_id: masters[0].clone() }).await.unwrap();
+    assert!(
+        wait_until(20, async || !t14f_pending_incoming(&b).contains(&masters[0])).await,
+        "the decline lands",
+    );
+    t14f_into_inbox(&relay, &b, &d, &t14f_friend_request(super::frame_auth::now_ms(), &roster));
+    assert!(
+        wait_until(20, async || t14f_pending_incoming(&b).contains(&masters[cap])).await,
+        "the waiting request lands in the room the decline made",
+    );
+    assert_eq!(t14f_pending_incoming(&b).len(), cap, "precondition: the share is full again");
+    assert_eq!(crate::node::social::waiting_for_room_in(&b.store()), Ok(0), "a request landing shows the share had room");
+    crate::node::social::forget_waiting_for_room();
+    drop(b);
+}

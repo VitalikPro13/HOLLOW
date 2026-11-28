@@ -279,7 +279,7 @@ See "Audio, ringtone and About on the phone" below.
 ### Sections (in order)
 Each section is headed by `_sectionHeaderSliver(title, count)`, a `SliverToBoxAdapter` around `HollowSectionHeader(title, count:, dense: true)`. Requests hide while searching.
 
-1. **Received**: incoming requests, Decline + Accept (`_PendingRow`)
+1. **Received**: incoming requests, Decline + Accept (`_PendingRow`; under larger text or in a row narrower than 360 px (its own constraints, a `LayoutBuilder`, never the screen width) the buttons wrap under the name, they overflowed a 320 px phone by 13 px). While Rust turns requests away for room (`waitingFriendRequestsProvider` above 0) the section ends with `FriendRequestsWaitingNote` and stays up even with no rows; `test/widget/friend_requests_waiting_test.dart`.
 2. **Sent**: outgoing requests, Cancel request
 3. **Favourites**: starred friends in `favouriteFriendsProvider` order
 4. **All friends**: everyone else. Empty: "No friends yet" / "No friends match".
