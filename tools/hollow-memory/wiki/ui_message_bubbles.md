@@ -9,11 +9,11 @@ Covers every message rendering widget, action bar, text parser, link preview car
 **File:** `lib/src/ui/chat/message_row.dart`
 **Class:** `MessageRow extends ConsumerWidget`
 
-The only message row: DMs, channels, meetings, the guest view, the archive viewers and the phone all render through it. `MessageBubble` (`message_bubble.dart`, DM) and `ChannelMessageBubble` (`channel_message_bubble.dart`) are thin adapters that map their model's fields onto it and keep every call site unchanged. Before 2026-09-24 they were two ~90%-identical copies that had already drifted.
+The only message row: DMs, channels, meetings, the archive viewers and the phone all render through it. `MessageBubble` (`message_bubble.dart`, DM) and `ChannelMessageBubble` (`channel_message_bubble.dart`) are thin adapters that map their model's fields onto it and keep every call site unchanged. Before 2026-09-24 they were two ~90%-identical copies that had already drifted.
 
 **Inputs:** `messageId`, `senderId` (raw, device or master), `isMe`, `text`, `timestamp`, `editedAt`, `replyToMid`, `reactions`, `fileAttachment`, `linkPreview`, `showHeader`; `serverId` (non-null makes it a channel row: sender resolved with the server nickname via `serverDisplayNameForPeer`, mentions against `serverMemberNamesProvider`, `ProfileTapTarget` gets the nickname + server); `replyToSenderId/Name/Text/ImagePath`, `isHighlighted`, `isMentioned` (both paint the 8% accent wash), `onReplyTap`, `onToggleReaction`, `tileWithPrev/Next` (sticker tiling), `album`.
 
-**Sender:** always collapsed to the MASTER through `deviceLinkProvider.identityOf` (public channels store raw frame authors; old rows predate the Rust resolve).
+**Sender:** always collapsed to the MASTER through `deviceLinkProvider.identityOf` (old rows predate the Rust resolve).
 
 **Name colour:** `nameColorFor(master, hollow)` (`core/color_utils.dart`): FNV-1a hash of the master id onto the hue circle minus 35 degrees either side of the CURRENT accent, tone raised to 7:1 on every dark surface / 5:1 on every light one. Since #140 (0.14.1) a person may CHOOSE one colour or a 2-3 stop gradient (`name_color` profile field, signed on its own; wiki `security_write_gates` §74): `namePaintFor(master, hollow, field:)` returns a `NamePaint` with the chosen stops moved in lightness to the same floors (saturation kept), else the hashed colour. Someone else's stop within the 35 degree accent band turns its hue to the band's nearest edge, and where the RGB blend between two of their neighbouring stops would pass through the band, the gradient blends each up to its own edge and steps across at the pair's midpoint (`NamePaint.gradientColors`/`gradientPositions`; `stops` stay the chosen ones) (`self: true` only for the viewer's own name; `ref.namePaint` / `chosenNamePaintOf` find it through `ownNameMasterProvider`), so only you wear the accent. `NameText` draws one colour as a text colour and a gradient as the text's own foreground shader, measured once per name and cached, painted at the text's origin (`_PaintAtOrigin`; a paragraph paints its shader in layer space): no layer per name, and an emoji keeps its colours. The paint cache keys on the raw field, so a hit never parses. The viewer's "Show custom name colours" (Appearance, per device, default on) blanks the field (`shownNameColorProvider`). Your own name is your chosen colour if you picked one, else `accentText` (`ref.personNamePaint`). No own-message strip any more (`OwnMessageMarker` and its test were deleted): the accent name is the mark.
 
@@ -295,7 +295,7 @@ Small rounded container with black at 65% alpha background, white text at 11px w
 3. If `_isVideoAttachment()` -- delegates to `VideoMessageBubble`.
 4. If `_isAudioAttachment()` -- delegates to `AudioMessageBubble`.
 
-A manual download (placeholder tap, album chip) goes through the top-level `startManualAttachmentDownload(context, ref, attachment)` in the same file: share-backed files rejoin their swarm via the persisted share ref, a public-channel guest uses `RequestPublicFile`, everything else a FileRequest.
+A manual download (placeholder tap, album chip) goes through the top-level `startManualAttachmentDownload(context, ref, attachment)` in the same file: share-backed files rejoin their swarm via the persisted share ref, everything else a FileRequest.
 5. If `attachment.isImage` -- renders inline image preview.
 6. Otherwise -- renders generic file card.
 
@@ -332,7 +332,6 @@ Watches `fileTransferProvider.select((s) => s[attachment.fileId])` for live down
 
 `_startManualDownload(context, ref)` — the pressable-placeholder twin of the hover-bar Download button. Self-contained: resolves the conversation from the file's own metadata row (`getFileMetadata`), calls `clearDeclined` first, then routes:
 - share-backed (persisted `shareRootHash`/`shareKeyHex` on the attachment / metadata row) → `EventStreamNotifier.startManualShareDownload`;
-- channel where we're NOT a member (guest public channel) → `crdt_api.requestPublicFile(peerHint: senderId)`;
 - otherwise → `requestFileFromPeer` (DM: contextId master; channel: senderId — Rust reroutes to another holder when offline).
 Toasts: info on request, error on failure.
 
@@ -383,7 +382,7 @@ Toasts: info on request, error on failure.
 
 ## MessageActionBar
 
-**File:** `lib/src/ui/chat/message_action_bar.dart`. The hover highlight, the hover bar, the message menu and inline edit, for every surface that wraps rows in `MessageHoverWrapper` (DM, channel, guest, archive viewers).
+**File:** `lib/src/ui/chat/message_action_bar.dart`. The hover highlight, the hover bar, the message menu and inline edit, for every surface that wraps rows in `MessageHoverWrapper` (DM, channel, archive viewers).
 
 ### MessageActionBarController / MessageActionBarScope
 

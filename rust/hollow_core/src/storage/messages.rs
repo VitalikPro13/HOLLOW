@@ -86,7 +86,7 @@ pub(crate) struct StoredProfile {
     pub avatar_frame: String,
     /// Content hash of this person's ANIMATED avatar, `""` for none. The bytes ride the
     /// asset rail; `avatar_bytes` above holds only the STILL companion, which is what
-    /// an old client and the guest thumb read.
+    /// an old client reads.
     pub avatar_anim: String,
     /// Content hash of this person's ANIMATED banner, or `""` for none. See
     /// [`StoredProfile::avatar_anim`].
@@ -1081,12 +1081,6 @@ pub enum ChannelInsert {
     Duplicate,
     /// History this device cleared: nothing about it may show or be stored.
     Cleared,
-}
-
-/// The path of a store that lives in this process's memory only, for as long as one
-/// connection to it stays open; `name` keeps one node's store apart from another's.
-pub fn guest_store_path(name: &str) -> String {
-    format!("file:hollow-guest-{name}?mode=memory&cache=shared")
 }
 
 #[cfg(test)]
@@ -4616,40 +4610,6 @@ impl MessageStore {
             .map_err(|e| format!("Failed to query messages_since: {e}"))?;
 
         collect_rows(rows, "messages_since")
-    }
-
-    /// A page of a public channel for the guest browser, newest first then
-    /// reversed. Deleted rows never leave: their text is evidence for members
-    /// (Rat Files), not for a stranger who was never there.
-    pub fn get_visible_channel_messages_before(
-        &self,
-        server_id: &str,
-        channel_id: &str,
-        before_timestamp: i64,
-        limit: i32,
-    ) -> Result<Vec<StoredChannelMessage>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(&format!(
-                "SELECT {CHANNEL_MSG_COLS}
-                 FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND timestamp < ?3
-                   AND hidden_at IS NULL
-                 ORDER BY timestamp DESC
-                 LIMIT ?4",
-            ))
-            .map_err(|e| format!("Failed to prepare messages_before query: {e}"))?;
-
-        let rows = stmt
-            .query_map(
-                params![server_id, channel_id, before_timestamp, limit],
-                channel_message_from_row,
-            )
-            .map_err(|e| format!("Failed to query messages_before: {e}"))?;
-
-        let mut messages = collect_rows(rows, "messages_before")?;
-        messages.reverse();
-        Ok(messages)
     }
 
     /// Total message count for a channel (for health check comparison).
@@ -10496,34 +10456,6 @@ mod tests {
         assert_eq!(store.load_overlay_blob("h").unwrap(), None);
     }
 
-    /// D6: a guest's store is shared memory: every open sees the same rows while one
-    /// connection holds it, and nothing of it outlives the last one.
-    #[test]
-    fn a_guest_store_lives_in_memory_only_while_held() {
-        let path = guest_store_path("test-held");
-        let key = "ab".repeat(32);
-        let keeper = MessageStore::open(&path, &key).unwrap();
-        MessageStore::open(&path, &key).unwrap()
-            .insert_channel_message("s", "c", "al", "hi", false, 1, None, None, Some("m1"), None, None, None, None)
-            .unwrap();
-        assert!(MessageStore::open(&path, &key).unwrap().channel_message_exists("m1"), "seen by the next open");
-        drop(keeper);
-        assert!(!MessageStore::open(&path, &key).unwrap().channel_message_exists("m1"), "gone with the last connection");
-        assert!(!std::path::Path::new("test-held").exists(), "never a file");
-    }
-
-    /// C9: the guest browser's pages never carry a deleted message.
-    #[test]
-    fn guest_pages_leave_deleted_messages_out() {
-        let store = mem_store();
-        for (mid, ts) in [("kept", 1_000), ("deleted", 2_000)] {
-            store.insert_channel_message("s", "c", "al", mid, false, ts, None, None, Some(mid), None, None, None, None).unwrap();
-        }
-        store.set_channel_message_hidden("deleted", 3_000).unwrap();
-        let page = store.get_visible_channel_messages_before("s", "c", i64::MAX, 50).unwrap();
-        assert_eq!(page.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["kept"]);
-    }
-
     /// Call records come back per conversation, oldest first, and a second write
     /// for the same call never rewrites the first.
     #[test]
@@ -13553,21 +13485,6 @@ mod w3_ar39 {
         let gap = GapDigest { from: T, until: T + 5_000, days: Vec::new() };
         let (env, _) = build_channel_sync_batch(&full, "srv", "ch", 0, &marks(&[("alice", T + 4_000)]), Some(&gap), true, Some(T + 2_000)).unwrap();
         assert_eq!(served(&env).0, vec![T, T + 1_000], "a gap row past until");
-    }
-
-    /// A guest page from a late holder holds nothing below where it vouches, as a
-    /// cleared device's holds nothing below its floor.
-    #[test]
-    fn ar39_a_guest_page_is_cut_where_the_holder_vouches() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let (a, j) = (cleared(tmp.path()), late(tmp.path()));
-        let page = |n: &MessageStore| {
-            let mut rows = n.get_visible_channel_messages_before("srv", "ch", i64::MAX, 50).unwrap();
-            let more = crate::node::sync_handler::guest_page_bounded(n, "srv", "ch", &mut rows, 50);
-            (rows.iter().map(|m| m.timestamp).collect::<Vec<_>>(), more)
-        };
-        assert_eq!(page(&a), page(&j));
-        assert_eq!(page(&j), (vec![T + 5_000, T + 6_000], Some(true)));
     }
 
     /// A full holder's pages of the hole ask fill it from below as they land, so an ask

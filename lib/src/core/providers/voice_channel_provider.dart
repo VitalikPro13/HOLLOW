@@ -497,7 +497,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   int _sframeKeylessTicks = 0;
 
   /// Whether a channel is cryptographically isolated in its own MLS subgroup:
-  /// restricted visibility AND not public. Mirrors Rust `channel_uses_subgroup`;
+  /// restricted visibility. Mirrors Rust `channel_uses_subgroup`;
   /// such a channel's SFrame key comes ONLY from its subgroup.
   bool _channelUsesSubgroup(String channelId) =>
       ref.read(channelListProvider)[channelId]?.usesSubgroup ?? false;

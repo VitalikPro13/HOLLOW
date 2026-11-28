@@ -35,7 +35,7 @@ pub unsafe extern "C" fn hollow_push_string_free(ptr: *mut c_char) {
 /// Inputs (NUL-terminated UTF-8): `data_dir` must hold `messages.db` and the identity
 /// file, `license_key` may be "", `timeout_secs` should be ~15 of the NSE's ~30 s, and
 /// `server_room` is "" for a DM wake or the server_id of a CHANNEL wake, which
-/// decrypts via MLS or signed public plaintext instead of Olm.
+/// decrypts via MLS instead of Olm.
 ///
 /// Returns a heap C string holding a JSON array (possibly `[]`), or NULL on hard
 /// failure. Entries carry `{"text","message_id","timestamp","has_image"}` plus, for

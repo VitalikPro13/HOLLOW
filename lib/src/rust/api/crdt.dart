@@ -460,50 +460,6 @@ Future<void> setChannelPosting({
   posting: posting,
 );
 
-/// Toggle public access for a channel.
-Future<void> setChannelPublic({
-  required String serverId,
-  required String channelId,
-  required bool isPublic,
-}) => RustLib.instance.api.crateApiCrdtSetChannelPublic(
-  serverId: serverId,
-  channelId: channelId,
-  isPublic: isPublic,
-);
-
-/// Request the public channel list from a server (guest mode).
-/// Joins the WS room and broadcasts a list request to online members.
-Future<void> requestPublicChannels({required String serverId}) =>
-    RustLib.instance.api.crateApiCrdtRequestPublicChannels(serverId: serverId);
-
-/// Request message history for a public channel (guest mode).
-Future<void> requestPublicChannelSync({
-  required String serverId,
-  required String channelId,
-  PlatformInt64? beforeTimestamp,
-}) => RustLib.instance.api.crateApiCrdtRequestPublicChannelSync(
-  serverId: serverId,
-  channelId: channelId,
-  beforeTimestamp: beforeTimestamp,
-);
-
-/// Guest download of a PUBLIC-channel file (guest mode): asks one room peer
-/// for the bytes. Progress/completion arrive via the normal FileProgress /
-/// FileCompleted events keyed by `file_id`.
-Future<void> requestPublicFile({
-  required String serverId,
-  required String fileId,
-  String? peerHint,
-}) => RustLib.instance.api.crateApiCrdtRequestPublicFile(
-  serverId: serverId,
-  fileId: fileId,
-  peerHint: peerHint,
-);
-
-/// Leave a guest-mode WS room.
-Future<void> leaveGuestRoom({required String serverId}) =>
-    RustLib.instance.api.crateApiCrdtLeaveGuestRoom(serverId: serverId);
-
 /// Ban a member from the server. Prevents rejoin.
 Future<void> banMember({required String serverId, required String peerId}) =>
     RustLib.instance.api.crateApiCrdtBanMember(
@@ -695,7 +651,6 @@ class ChannelFfi {
   final String channelType;
   final String visibility;
   final String posting;
-  final bool isPublic;
   final int slowMode;
   final bool mediaOnly;
   final List<String> visibilityLabels;
@@ -716,7 +671,6 @@ class ChannelFfi {
     required this.channelType,
     required this.visibility,
     required this.posting,
-    required this.isPublic,
     required this.slowMode,
     required this.mediaOnly,
     required this.visibilityLabels,
@@ -735,7 +689,6 @@ class ChannelFfi {
       channelType.hashCode ^
       visibility.hashCode ^
       posting.hashCode ^
-      isPublic.hashCode ^
       slowMode.hashCode ^
       mediaOnly.hashCode ^
       visibilityLabels.hashCode ^
@@ -756,7 +709,6 @@ class ChannelFfi {
           channelType == other.channelType &&
           visibility == other.visibility &&
           posting == other.posting &&
-          isPublic == other.isPublic &&
           slowMode == other.slowMode &&
           mediaOnly == other.mediaOnly &&
           visibilityLabels == other.visibilityLabels &&

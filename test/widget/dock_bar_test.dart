@@ -253,6 +253,6 @@ void main() {
 
     await _tap(tester, 'Places');
     expect(find.text('Archive'), findsOneWidget);
-    expect(find.text('Public channels'), findsOneWidget);
+    expect(find.text('Conferences'), findsOneWidget);
   });
 }

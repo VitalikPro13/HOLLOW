@@ -1287,155 +1287,6 @@ class FetchedMessage {
           channelId == other.channelId;
 }
 
-/// FFI-facing file metadata for a guest message (metadata only, no bytes).
-class GuestFileMetaFfi {
-  final String fileId;
-  final String fileName;
-  final String fileExt;
-  final String mimeType;
-  final BigInt sizeBytes;
-  final bool isImage;
-  final int? width;
-  final int? height;
-
-  /// Set ONLY when previewing our own server and the file is complete on OUR disk,
-  /// so the card renders without any peer fetch.
-  final String? diskPath;
-
-  const GuestFileMetaFfi({
-    required this.fileId,
-    required this.fileName,
-    required this.fileExt,
-    required this.mimeType,
-    required this.sizeBytes,
-    required this.isImage,
-    this.width,
-    this.height,
-    this.diskPath,
-  });
-
-  @override
-  int get hashCode =>
-      fileId.hashCode ^
-      fileName.hashCode ^
-      fileExt.hashCode ^
-      mimeType.hashCode ^
-      sizeBytes.hashCode ^
-      isImage.hashCode ^
-      width.hashCode ^
-      height.hashCode ^
-      diskPath.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is GuestFileMetaFfi &&
-          runtimeType == other.runtimeType &&
-          fileId == other.fileId &&
-          fileName == other.fileName &&
-          fileExt == other.fileExt &&
-          mimeType == other.mimeType &&
-          sizeBytes == other.sizeBytes &&
-          isImage == other.isImage &&
-          width == other.width &&
-          height == other.height &&
-          diskPath == other.diskPath;
-}
-
-/// FFI-facing guest reaction.
-class GuestReactionFfi {
-  final String emoji;
-  final String peerId;
-  final PlatformInt64 addedAt;
-
-  const GuestReactionFfi({
-    required this.emoji,
-    required this.peerId,
-    required this.addedAt,
-  });
-
-  @override
-  int get hashCode => emoji.hashCode ^ peerId.hashCode ^ addedAt.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is GuestReactionFfi &&
-          runtimeType == other.runtimeType &&
-          emoji == other.emoji &&
-          peerId == other.peerId &&
-          addedAt == other.addedAt;
-}
-
-/// FFI-facing guest sync message.
-class GuestSyncMessageFfi {
-  final String senderId;
-  final String text;
-  final PlatformInt64 timestamp;
-  final String? messageId;
-  final String? signature;
-  final String? publicKey;
-  final PlatformInt64? editedAt;
-  final String? replyTo;
-  final PlatformInt64? hiddenAt;
-  final List<GuestReactionFfi> reactions;
-
-  /// Attachment metadata (never bytes) — Dart builds the file card from it.
-  final GuestFileMetaFfi? fileMeta;
-
-  /// The message's link preview card, signature-covered before it got here, so the
-  /// guest browser renders it like a member would and never fetches the URL.
-  final LinkPreviewRef? linkPreview;
-
-  const GuestSyncMessageFfi({
-    required this.senderId,
-    required this.text,
-    required this.timestamp,
-    this.messageId,
-    this.signature,
-    this.publicKey,
-    this.editedAt,
-    this.replyTo,
-    this.hiddenAt,
-    required this.reactions,
-    this.fileMeta,
-    this.linkPreview,
-  });
-
-  @override
-  int get hashCode =>
-      senderId.hashCode ^
-      text.hashCode ^
-      timestamp.hashCode ^
-      messageId.hashCode ^
-      signature.hashCode ^
-      publicKey.hashCode ^
-      editedAt.hashCode ^
-      replyTo.hashCode ^
-      hiddenAt.hashCode ^
-      reactions.hashCode ^
-      fileMeta.hashCode ^
-      linkPreview.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is GuestSyncMessageFfi &&
-          runtimeType == other.runtimeType &&
-          senderId == other.senderId &&
-          text == other.text &&
-          timestamp == other.timestamp &&
-          messageId == other.messageId &&
-          signature == other.signature &&
-          publicKey == other.publicKey &&
-          editedAt == other.editedAt &&
-          replyTo == other.replyTo &&
-          hiddenAt == other.hiddenAt &&
-          reactions == other.reactions &&
-          fileMeta == other.fileMeta &&
-          linkPreview == other.linkPreview;
-}
-
 /// One file that came out of a `.hollowpack`, with every value RECOMPUTED from the
 /// bytes rather than read out of the pack's manifest.
 class HollowpackFile {
@@ -2544,27 +2395,6 @@ sealed class NetworkEvent with _$NetworkEvent {
   }) = NetworkEvent_RoomBudgetUpdate;
   const factory NetworkEvent.roomCapHit({required String room}) =
       NetworkEvent_RoomCapHit;
-  const factory NetworkEvent.publicChannelListReceived({
-    required String serverId,
-    required String serverName,
-    required List<PublicChannelEntryFfi> channels,
-    Uint8List? serverAvatar,
-    Uint8List? serverBannerThumb,
-  }) = NetworkEvent_PublicChannelListReceived;
-  const factory NetworkEvent.publicChannelSyncReceived({
-    required String serverId,
-    required String channelId,
-    required List<GuestSyncMessageFfi> messages,
-    required bool hasMore,
-    required List<SyncSenderProfileFfi> senderProfiles,
-  }) = NetworkEvent_PublicChannelSyncReceived;
-  const factory NetworkEvent.publicChannelConfigChanged({
-    required String serverId,
-    required String channelId,
-    required bool isPublic,
-    required String channelName,
-    String? category,
-  }) = NetworkEvent_PublicChannelConfigChanged;
 
   /// A look for `master` arrived (theirs, or ours from another of our devices).
   const factory NetworkEvent.overlayLookReceived({required String master}) =
@@ -2679,7 +2509,7 @@ class ProcessedProfileMedia {
 
   /// The STILL companion (frame 0, same ceiling), which the caller must pass as
   /// `avatar_bytes` / `banner_bytes`: it stays inside the pushed profile so old
-  /// clients and the guest thumb still see a face.
+  /// clients still see a face.
   final Uint8List still;
 
   const ProcessedProfileMedia({
@@ -2699,31 +2529,6 @@ class ProcessedProfileMedia {
           hash == other.hash &&
           bytes == other.bytes &&
           still == other.still;
-}
-
-/// FFI-facing public channel entry for guest viewer.
-class PublicChannelEntryFfi {
-  final String channelId;
-  final String name;
-  final String? category;
-
-  const PublicChannelEntryFfi({
-    required this.channelId,
-    required this.name,
-    this.category,
-  });
-
-  @override
-  int get hashCode => channelId.hashCode ^ name.hashCode ^ category.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is PublicChannelEntryFfi &&
-          runtimeType == other.runtimeType &&
-          channelId == other.channelId &&
-          name == other.name &&
-          category == other.category;
 }
 
 /// Display metadata for a channel push notification (Tier 1-style: resolved
@@ -2882,27 +2687,6 @@ class ShareEntry {
           createdAt == other.createdAt &&
           serverId == other.serverId &&
           contextType == other.contextType;
-}
-
-/// FFI-facing sender profile for guest sync.
-class SyncSenderProfileFfi {
-  final String peerId;
-  final String? name;
-  final Uint8List? avatar;
-
-  const SyncSenderProfileFfi({required this.peerId, this.name, this.avatar});
-
-  @override
-  int get hashCode => peerId.hashCode ^ name.hashCode ^ avatar.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is SyncSenderProfileFfi &&
-          runtimeType == other.runtimeType &&
-          peerId == other.peerId &&
-          name == other.name &&
-          avatar == other.avatar;
 }
 
 /// FFI-facing video thumbnail back-reference.

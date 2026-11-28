@@ -251,7 +251,7 @@ void _openPlace(WidgetRef ref, ShellTab tab) {
       _clearSelection(ref);
     case ShellTab.settings:
       openSettings(ref.read);
-    case ShellTab.guest || ShellTab.share:
+    case ShellTab.share:
       _closeSplit(ref);
       setShellTab(ref.read, tab);
       _clearSelection(ref);
@@ -1105,7 +1105,6 @@ class _ReorderGap extends StatelessWidget {
 /// The dock keeps its own order, Conferences first, as before #141.
 const _kDockPlaceOrder = [
   SidebarItem.conferences,
-  SidebarItem.publicChannels,
   SidebarItem.share,
   SidebarItem.archive,
   SidebarItem.shop,

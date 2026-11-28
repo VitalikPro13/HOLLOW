@@ -323,7 +323,6 @@ pub(crate) async fn author_due_checkpoints(
             Vec::new()
         };
         let Some(state) = server_states.get_mut(&server_id) else { continue };
-        let public_before: Vec<String> = state.public_channels().map(|c| c.channel_id.clone()).collect();
         let refolded_before = state.base.as_ref().map(|b| b.state.cp_refolded.clone()).unwrap_or_default();
         let Some((op, ingested)) = state.author_due_checkpoint(local_peer_str, &past_authors, now) else {
             hollow_log!("[HOLLOW-CRDT] Could not checkpoint {server_id}; next try in an hour");
@@ -336,10 +335,6 @@ pub(crate) async fn author_due_checkpoints(
         broadcast_op_mls_first(
             mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, &server_id, &op, crypto_store,
         );
-        // Section 8.3: an Unpublish revert closes channels to guests at once.
-        for channel_id in public_before {
-            tell_guests_if_closed(server_states, event_tx, ws_cmd_tx, &server_id, &channel_id, true).await;
-        }
         if refolded {
             let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
         }
@@ -467,11 +462,7 @@ pub(crate) fn author_home_relays(
 pub(crate) static MISSING_KEY_OFF: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
 
 /// Whether this device sets a server's missing join key now. A second key is an invite
-/// reset, so only a device that knows none exists sets one: the lowest of the owner's
-/// devices the relay shows us in the room, with no join or whole-log fetch under way,
-/// once this connection's catch-up there finished or no other member is there. Never
-/// while we are away: the relay hides us from our siblings too, so an on-screen
-/// higher one also thinks it is the lowest.
+/// reset, so only a device that knows none exists sets one ([`our_caught_up_device`]).
 #[allow(clippy::too_many_arguments)]
 fn sets_missing_join_key(
     server_id: &str,
@@ -483,11 +474,30 @@ fn sets_missing_join_key(
     local_master: &str,
     local_device: &str,
 ) -> bool {
-    if super::ws_client::backgrounded() || pending_server_joins.contains_key(server_id) || crdt_resync.whole_log_due(server_id) {
-        return false;
-    }
     #[cfg(test)]
     if MISSING_KEY_OFF.lock().unwrap_or_else(|e| e.into_inner()).contains(local_master) {
+        return false;
+    }
+    our_caught_up_device(server_id, join_hold, pending_server_joins, crdt_resync, server_states, ws_room_peers, local_master, local_device)
+}
+
+/// Whether this device is the one of ours that writes a once-only fix to a server now:
+/// the lowest of our devices the relay shows us in the room, with no join or whole-log
+/// fetch under way, once this connection's catch-up there finished or no other member is
+/// there. Never while we are away: the relay hides us from our siblings too, so an
+/// on-screen higher one also thinks it is the lowest.
+#[allow(clippy::too_many_arguments)]
+fn our_caught_up_device(
+    server_id: &str,
+    join_hold: &super::join_hold::JoinHold,
+    pending_server_joins: &HashMap<String, PendingJoin>,
+    crdt_resync: &super::crdt_resync::CrdtResync,
+    server_states: &ServerStates,
+    ws_room_peers: &WsRoomPeers,
+    local_master: &str,
+    local_device: &str,
+) -> bool {
+    if super::ws_client::backgrounded() || pending_server_joins.contains_key(server_id) || crdt_resync.whole_log_due(server_id) {
         return false;
     }
     let lower_sibling = ws_room_peers.get(server_id).is_some_and(|peers| {
@@ -503,6 +513,120 @@ fn sets_missing_join_key(
         .filter(|d| d != local_device)
         .collect();
     join_hold.caught_up(server_id, &others)
+}
+
+/// Harness: identities whose devices never close a channel 0.14 members serve as public.
+#[cfg(test)]
+pub(crate) static PUBLIC_CLOSE_OFF: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Public closes our own rules refused, each retried after a delay that doubles, so a
+/// refusal costs a signature and a log line now and then, not every tick.
+#[derive(Default)]
+pub(crate) struct PublicCloseBackoff(HashMap<(String, String), (u64, u64)>);
+
+impl PublicCloseBackoff {
+    const FIRST_MS: u64 = 30_000;
+    const MAX_MS: u64 = 60 * 60 * 1000;
+
+    fn ready(&self, server_id: &str, channel_id: &str, now_ms: u64) -> bool {
+        self.0.get(&(server_id.to_string(), channel_id.to_string())).is_none_or(|(at, _)| now_ms >= *at)
+    }
+
+    fn refused(&mut self, server_id: &str, channel_id: &str, now_ms: u64) {
+        let e = self.0.entry((server_id.to_string(), channel_id.to_string())).or_insert((0, 0));
+        e.1 = if e.1 == 0 { Self::FIRST_MS } else { e.1.saturating_mul(2).min(Self::MAX_MS) };
+        e.0 = now_ms.saturating_add(e.1);
+    }
+
+    fn closed(&mut self, server_id: &str, channel_id: &str) {
+        self.0.remove(&(server_id.to_string(), channel_id.to_string()));
+    }
+
+    /// Run `author` unless a refusal still waits out its delay, and note how it went.
+    fn attempt<T>(&mut self, server_id: &str, channel_id: &str, now_ms: u64, author: impl FnOnce() -> Option<T>) -> Option<T> {
+        if !self.ready(server_id, channel_id, now_ms) {
+            return None;
+        }
+        let out = author();
+        if out.is_some() {
+            self.closed(server_id, channel_id);
+        } else {
+            self.refused(server_id, channel_id, now_ms);
+        }
+        out
+    }
+
+    /// Only channels still named in servers we hold keep an entry.
+    fn keep_named(&mut self, named: &[(String, Vec<String>)]) {
+        self.0.retain(|(s, c), _| named.iter().any(|(id, chs)| id == s && chs.contains(c)));
+    }
+}
+
+/// Public channels are removed, but a 0.14 member keeps serving a channel its fold holds
+/// as public to guests in the clear, new members' posts and files included. Close each
+/// such channel with the op 0.14 replicas apply: every identity that may manage the
+/// server's channels writes it through its one caught-up on-screen device, with no
+/// election, since the first by standing may be on 0.14 and never write it. The close
+/// folded here is the stamp: once per identity per opening it answers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn author_public_closes(
+    server_states: &mut ServerStates,
+    mls: &mut Option<MlsManager>,
+    ws_cmd_tx: &WsCmdTx,
+    ws_room_peers: &WsRoomPeers,
+    gossip_overlays: &mut GossipOverlays,
+    event_tx: &EventTx,
+    local_peer_str: &str,
+    device_peer_id: &str,
+    crypto_store: &CryptoStore,
+    crdt_store: &CrdtStore,
+    caught_up: &super::join_hold::JoinHold,
+    pending_server_joins: &HashMap<String, PendingJoin>,
+    crdt_resync: &super::crdt_resync::CrdtResync,
+    backoff: &mut PublicCloseBackoff,
+) {
+    #[cfg(test)]
+    if PUBLIC_CLOSE_OFF.lock().unwrap_or_else(|e| e.into_inner()).contains(local_peer_str) {
+        return;
+    }
+    let now = crate::crdt::hlc::wall_clock_ms();
+    let our_device = |id: &str| {
+        our_caught_up_device(id, caught_up, pending_server_joins, crdt_resync, server_states, ws_room_peers, local_peer_str, device_peer_id)
+    };
+    let named = public_closes_named(server_states, local_peer_str, our_device);
+    backoff.keep_named(&named);
+    for (server_id, channels) in named {
+        let Some(state) = server_states.get_mut(&server_id) else { continue };
+        for channel_id in channels {
+            let payload = CrdtPayload::ChannelPublicChanged { channel_id: channel_id.clone(), is_public: false };
+            let Some(op) = backoff.attempt(&server_id, &channel_id, now, || author_op(state, crdt_store, &server_id, payload)) else {
+                continue;
+            };
+            hollow_log!("[HOLLOW-CRDT] Closed {server_id}/{channel_id}, which 0.14 members still served as public");
+            broadcast_op_mls_first(
+                mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, &server_id, &op, crypto_store,
+            );
+        }
+    }
+}
+
+/// The servers whose named channels this device closes now: we may manage their channels
+/// and `our_device` says this is our device that writes there. Naming scans the held
+/// log, so it runs only for servers both filters pass.
+fn public_closes_named(
+    server_states: &ServerStates,
+    local_master: &str,
+    our_device: impl Fn(&str) -> bool,
+) -> Vec<(String, Vec<String>)> {
+    server_states
+        .iter()
+        .filter(|(id, s)| {
+            !s.is_deleted() && !super::conference::is_conference_sid(id) && s.has_permission(local_master, Permission::MANAGE_CHANNELS)
+        })
+        .filter(|(id, _)| our_device(id))
+        .map(|(id, s)| (id.clone(), s.channels_old_clients_serve()))
+        .filter(|(_, channels)| !channels.is_empty())
+        .collect()
 }
 
 // ── Shared member-removal plumbing (kick / ban / leave) ───────────────
@@ -1007,35 +1131,6 @@ pub(crate) fn sibling_next_page_request(
         .collect();
     per_convo_since.push((convo.to_string(), since));
     HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps: HashMap::new() }
-}
-
-/// A guest page (the newest `limit` rows, oldest first) cut to where we vouch from, as a
-/// member's page is, so it tells a guest no clear: whether more follows, `None` = send nothing.
-pub(crate) fn guest_page_bounded(
-    store: &crate::storage::MessageStore,
-    server_id: &str,
-    channel_id: &str,
-    rows: &mut Vec<crate::storage::messages::StoredChannelMessage>,
-    limit: usize,
-) -> Option<bool> {
-    let held = store.channel_held_from(server_id, channel_id);
-    rows.retain(|m| held.is_none_or(|from| m.timestamp >= from));
-    // Oldest first, as the query returns them.
-    guest_page_more(held.map(|from| from.saturating_sub(1)), rows.len(), limit, rows.first().map(|m| m.timestamp))
-}
-
-/// A guest page (newest first, at most `limit` rows, the oldest at `oldest`) from a
-/// device holding the channel only past `floor` (a clear, a later start): one reaching it is never the
-/// channel's start, so it says more follows, and with no row it is not sent at all
-/// (`None`); every other member answers the guest too.
-pub(crate) fn guest_page_more(floor: Option<i64>, rows: usize, limit: usize, oldest: Option<i64>) -> Option<bool> {
-    let Some(floor) = floor else { return Some(false) };
-    let reaches = rows < limit || oldest.is_some_and(|ts| ts <= floor);
-    match (reaches, rows) {
-        (false, _) => Some(false),
-        (true, 0) => None,
-        (true, _) => Some(true),
-    }
 }
 
 /// What one channel sync answer serves, after the holder's own history bounds it.
@@ -1847,12 +1942,6 @@ pub(crate) async fn handle_update_server_setting(
     } else {
         "Permission denied: changing server settings needs the Manage Server permission"
     };
-    let adult = key == "is_nsfw" && value == "true";
-    let public_before: Vec<String> = server_states
-        .get(&server_id)
-        .filter(|_| adult)
-        .map(|s| s.public_channels().map(|c| c.channel_id.clone()).collect())
-        .unwrap_or_default();
     if author_broadcast_op(
         server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
         &server_id,
@@ -1865,32 +1954,6 @@ pub(crate) async fn handle_update_server_setting(
         crdt_store,
     ).await {
         return;
-    }
-
-    // An age-restricted server has no public channels: guests lose them at once, and
-    // an actor who may manage channels clears the flags too. The read-time rule keeps
-    // them closed whoever flips it; lifting it reopens any flag left on.
-    if adult {
-        let flagged: Vec<String> = server_states
-            .get(&server_id)
-            .map(|s| s.channels.values().filter(|c| c.is_public).map(|c| c.channel_id.clone()).collect())
-            .unwrap_or_default();
-        for channel_id in flagged {
-            author_broadcast_op(
-                server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
-                &server_id,
-                OpGate::Perm(Permission::MANAGE_CHANNELS),
-                None,
-                CrdtPayload::ChannelPublicChanged { channel_id: channel_id.clone(), is_public: false },
-                &format!("Closing public channel {channel_id} of an age-restricted server"),
-                NetworkEvent::ServerUpdated { server_id: server_id.clone() },
-                OpBroadcast::MlsFirst { mls: &mut *mls, crypto_store },
-                crdt_store,
-            ).await;
-        }
-        for channel_id in public_before {
-            tell_guests_if_closed(server_states, event_tx, ws_cmd_tx, &server_id, &channel_id, true).await;
-        }
     }
 
     // Relay offline catch-up toggle: (de)register the relay-side ring
@@ -3861,7 +3924,6 @@ pub(crate) async fn handle_set_channel_visibility(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) -> bool {
-    let was_public = server_states.get(&server_id).is_some_and(|s| s.is_channel_public(&channel_id));
     if author_broadcast_op(
         server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
         &server_id,
@@ -3898,8 +3960,6 @@ pub(crate) async fn handle_set_channel_visibility(
             return true;
         }
     }
-
-    tell_guests_if_closed(server_states, event_tx, ws_cmd_tx, &server_id, &channel_id, was_public).await;
 
     // Per-channel MLS subgroup: if the channel is no longer restricted, tear its
     // subgroup down locally and messages revert to the server-wide group. Becoming
@@ -3992,7 +4052,6 @@ pub(crate) async fn handle_set_channel_visibility_labels(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) -> bool {
-    let was_public = server_states.get(&server_id).is_some_and(|s| s.is_channel_public(&channel_id));
     let needs_admin_stamp = !labels.is_empty()
         && server_states
             .get(&server_id)
@@ -4027,8 +4086,6 @@ pub(crate) async fn handle_set_channel_visibility_labels(
     ).await {
         return true;
     }
-
-    tell_guests_if_closed(server_states, event_tx, ws_cmd_tx, &server_id, &channel_id, was_public).await;
 
     // Defensive teardown mirror of handle_set_channel_visibility: if the
     // channel ended up fully unrestricted (labels cleared while the tier is
@@ -4165,127 +4222,6 @@ pub(crate) async fn handle_revoke_channel_access(
         OpBroadcast::MlsFirst { mls, crypto_store },
         crdt_store,
     ).await
-}
-
-// ── 10f-2. SetChannelPublic ──────────────────────────────────────
-
-/// Why an age-restricted server's channel cannot be made public.
-pub(crate) const PUBLIC_OFF_FOR_ADULT_SERVERS: &str = "Public channels are off for age-restricted servers";
-
-pub(crate) async fn handle_set_channel_public(
-    server_states: &mut ServerStates,
-    mls: &mut Option<MlsManager>,
-    event_tx: &EventTx,
-    ws_cmd_tx: &WsCmdTx,
-    ws_room_peers: &WsRoomPeers,
-    gossip_overlays: &mut GossipOverlays,
-    bundle_keypair: &crate::identity::native_identity::NativeKeypair,
-    local_peer_str: &str,
-    server_id: String,
-    channel_id: String,
-    is_public: bool,
-    crypto_store: &CryptoStore,
-    crdt_store: &CrdtStore,
-) -> bool {
-    // Voice channels can never be public (#44): the browser's list responders filter
-    // them out and a public voice channel flips its SFrame key domain. The UIs hide
-    // the toggle; this covers stale UIs and any other caller.
-    if server_states
-        .get(&server_id)
-        .and_then(|s| s.channels.get(&channel_id))
-        .is_some_and(|ch| ch.channel_type != crate::crdt::server_state::ChannelType::Text)
-    {
-        hollow_log!("[HOLLOW-CRDT] REFUSED set_channel_public on non-text channel {channel_id}");
-        let _ = event_tx.send(NetworkEvent::Error {
-            message: "Voice channels cannot be made public".to_string(),
-        }).await;
-        return true;
-    }
-    if is_public && server_states.get(&server_id).is_some_and(|s| s.is_nsfw()) {
-        hollow_log!("[HOLLOW-CRDT] REFUSED set_channel_public on age-restricted server {server_id}");
-        let _ = event_tx.send(NetworkEvent::Error {
-            message: PUBLIC_OFF_FOR_ADULT_SERVERS.to_string(),
-        }).await;
-        return true;
-    }
-    if is_public
-        && server_states
-            .get(&server_id)
-            .and_then(|s| s.channels.get(&channel_id))
-            .is_some_and(crate::crdt::server_state::ChannelInfo::restricted)
-    {
-        hollow_log!("[HOLLOW-CRDT] REFUSED set_channel_public on restricted channel {channel_id}");
-        let _ = event_tx.send(NetworkEvent::Error {
-            message: "Only a channel everyone can see can be public".to_string(),
-        }).await;
-        return true;
-    }
-    if author_broadcast_op(
-        server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
-        &server_id,
-        OpGate::Perm(Permission::MANAGE_CHANNELS),
-        Some("Permission denied: cannot manage channels"),
-        CrdtPayload::ChannelPublicChanged { channel_id: channel_id.clone(), is_public },
-        &format!("Setting channel {channel_id} is_public={is_public}"),
-        NetworkEvent::ServerUpdated { server_id: server_id.clone() },
-        OpBroadcast::MlsFirst { mls, crypto_store },
-        crdt_store,
-    ).await {
-        return true;
-    }
-
-    if let Some(ch) = server_states.get(&server_id).and_then(|s| s.channels.get(&channel_id)) {
-        tell_guests(event_tx, ws_cmd_tx, &server_id, ch, is_public).await;
-    }
-    false
-}
-
-/// Tell the room's guests, who hold no server state, that a channel opened or closed,
-/// and our own guest browser too. Only the author does. A closing channel keeps its
-/// name and category out of the clear: a guest needs only its id to drop it.
-async fn tell_guests(
-    event_tx: &EventTx,
-    ws_cmd_tx: &WsCmdTx,
-    server_id: &str,
-    ch: &crate::crdt::server_state::ChannelInfo,
-    is_public: bool,
-) {
-    let notify = HavenMessage::PublicChannelConfigChanged {
-        server_id: server_id.to_string(),
-        channel_id: ch.channel_id.clone(),
-        is_public,
-        channel_name: if is_public { ch.name.clone() } else { String::new() },
-        category: if is_public { ch.category.clone() } else { None },
-    };
-    if let Ok(data) = serde_json::to_vec(&notify) {
-        let _ = ws_cmd_tx.send(super::ws_client::WsCommand::SendPublic { room_code: server_id.to_string(), data });
-    }
-    let _ = event_tx.send(NetworkEvent::PublicChannelConfigChanged {
-        server_id: server_id.to_string(),
-        channel_id: ch.channel_id.clone(),
-        is_public,
-        channel_name: ch.name.clone(),
-        category: ch.category.clone(),
-    }).await;
-}
-
-/// After a visibility change: a channel that was public and is now closed leaves the
-/// guests' lists.
-async fn tell_guests_if_closed(
-    server_states: &ServerStates,
-    event_tx: &EventTx,
-    ws_cmd_tx: &WsCmdTx,
-    server_id: &str,
-    channel_id: &str,
-    was_public: bool,
-) {
-    let closed = server_states
-        .get(server_id)
-        .filter(|s| was_public && !s.is_channel_public(channel_id))
-        .and_then(|s| s.channels.get(channel_id));
-    if let Some(ch) = closed {
-        tell_guests(event_tx, ws_cmd_tx, server_id, ch, false).await;
-    }
 }
 
 // ── 10g. ChangeRolePermissions ──────────────────────────────────────
@@ -4793,7 +4729,6 @@ pub(crate) async fn handle_envelope_crdt_op(
     sid: String,
     op_json: String,
     crdt_store: &CrdtStore,
-    ws_cmd_tx: &WsCmdTx,
     carrier: &str,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     us: &str,
@@ -4816,7 +4751,7 @@ pub(crate) async fn handle_envelope_crdt_op(
         let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: sid.clone() }).await;
     }
     if op_is_new {
-        emit_crdt_apply_event(event_tx, ws_cmd_tx, state, &sid, &op).await;
+        emit_crdt_apply_event(event_tx, &sid, &op).await;
     }
 }
 
@@ -4825,8 +4760,6 @@ pub(crate) async fn handle_envelope_crdt_op(
 /// duties, so it keeps its own richer match).
 async fn emit_crdt_apply_event(
     event_tx: &EventTx,
-    ws_cmd_tx: &WsCmdTx,
-    state: &ServerState,
     sid: &str,
     op: &crate::crdt::operations::CrdtOp,
 ) {
@@ -4866,23 +4799,11 @@ async fn emit_crdt_apply_event(
                     server_id: sid.clone(), peer_id: peer_id.clone(), new_role: role.as_str().to_string(),
                 }).await;
             }
-            CrdtPayload::ChannelPublicChanged { channel_id, is_public } => {
+            // Refused by `op_allowed` since public channels went; never applied.
+            CrdtPayload::ChannelPublicChanged { .. } => {
                 let _ = event_tx.send(NetworkEvent::ServerUpdated {
                     server_id: sid.clone(),
                 }).await;
-                // Text only (#44) — announcing a voice channel put a ghost
-                // entry in browsers that the next list refresh dropped.
-                if let Some(ch) = state.channels.get(channel_id)
-                    .filter(|c| c.channel_type == crate::crdt::server_state::ChannelType::Text)
-                {
-                    let _ = event_tx.send(NetworkEvent::PublicChannelConfigChanged {
-                        server_id: sid.clone(),
-                        channel_id: channel_id.clone(),
-                        is_public: *is_public,
-                        channel_name: ch.name.clone(),
-                        category: ch.category.clone(),
-                    }).await;
-                }
             }
             CrdtPayload::ServerSettingChanged { .. }
             | CrdtPayload::JoinKeySet { .. }
@@ -5618,22 +5539,6 @@ mod g13_twin_tests {
 }
 
 // w2-c round 2
-#[cfg(test)]
-mod w2c_guest_floor {
-    use super::guest_page_more;
-
-    /// A guest page from a device that cleared the channel: served as usual while it
-    /// stays above the floor, says more follows once it reaches it, not sent when empty.
-    #[test]
-    fn w2c_guest_pages_from_a_cleared_device() {
-        assert_eq!(guest_page_more(None, 3, 50, Some(1)), Some(false), "a device that never cleared");
-        assert_eq!(guest_page_more(Some(100), 50, 50, Some(101)), Some(false), "a full page above the floor");
-        assert_eq!(guest_page_more(Some(100), 50, 50, Some(100)), Some(true), "a page reaching the floor");
-        assert_eq!(guest_page_more(Some(100), 3, 50, Some(500)), Some(true), "rows ran out at the floor");
-        assert_eq!(guest_page_more(Some(100), 0, 50, None), None, "an empty page from a cleared device was sent");
-    }
-}
-
 // w3-gp1
 #[cfg(test)]
 mod w3_gp1 {
@@ -5641,15 +5546,17 @@ mod w3_gp1 {
     use crate::node::crypto_handler::{channel_readable_by, sync_partner};
     use crate::node::types::{HavenMessage, MessageEnvelope};
 
-    /// A public channel's sync page goes only to a member who may see the channel; the
-    /// public carve-out of `channel_readable_by` does not reach it (HOL-SEC-194).
+    /// A channel an old client left flagged public serves a stranger nothing: neither
+    /// its sync page nor, through `channel_readable_by`, its files (public channels
+    /// are removed).
     #[test]
-    fn a_public_channels_sync_page_goes_only_to_a_member() {
+    fn t7_a_channel_left_flagged_public_serves_a_stranger_nothing() {
         let _g = crate::node::resolver::test_lock();
         let mut s = crate::crdt::server_state::ServerState::new("srv".into(), "S".into(), "gp1-owner".into());
         let general = s.channels.keys().next().cloned().expect("a founding channel");
         s.channels.get_mut(&general).unwrap().is_public = true;
-        assert!(channel_readable_by(&s, "gp1-stranger", &general), "precondition: a stranger may read a public channel");
+        assert!(!channel_readable_by(&s, "gp1-stranger", &general), "a stranger reads a channel flagged public");
+        assert!(channel_readable_by(&s, "gp1-owner", &general), "control: a member reads it");
         assert!(!sync_partner(Some(&s), "gp1-stranger", Some(&general)), "a stranger is served the member page");
         assert!(sync_partner(Some(&s), "gp1-owner", Some(&general)));
         assert!(!sync_partner(None, "gp1-owner", Some(&general)), "a server we do not hold");
@@ -6071,7 +5978,6 @@ mod roster_ask_tests {
         let mut states: ServerStates = HashMap::from([(sid.clone(), state)]);
         let mut resync = super::super::crdt_resync::CrdtResync::for_test();
         let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
-        let (ws_cmd_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let carrier = "uncounted-carrier-device".to_string();
         let room: HashMap<String, std::collections::HashSet<String>> =
             HashMap::from([(sid.clone(), [carrier.clone(), owner.clone(), "0-stranger-device".into(), "0-uncounted-local-master".into()].into())]);
@@ -6079,7 +5985,7 @@ mod roster_ask_tests {
         for _ in 0..2 {
             handle_envelope_crdt_op(
                 &mut states, &mut resync, &crate::crdt::testkeys::keys(40).0, &event_tx, sid.clone(), json.clone(),
-                &crdt_store, &ws_cmd_tx, &carrier, &room, "0-uncounted-local-master",
+                &crdt_store, &carrier, &room, "0-uncounted-local-master",
             )
             .await;
         }
@@ -6091,5 +5997,95 @@ mod roster_ask_tests {
             assert_eq!(server_id, &sid);
             assert_eq!(x.as_ref().map(|x| x.rosters_wanted.clone()), Some(vec![member.clone()]));
         }
+    }
+}
+
+#[cfg(test)]
+mod t7_public_close_tests {
+    use super::*;
+    use crate::crdt::operations::MemberRole;
+
+    fn add(s: &mut ServerState, id: &str, role: MemberRole) {
+        let op = s.create_op(CrdtPayload::MemberAdded { peer_id: id.to_string(), display_name: "m".into(), follow: None, ask: None });
+        s.apply_op(&op).unwrap();
+        let op = s.create_op(CrdtPayload::RoleChanged { peer_id: id.to_string(), role, priority: 3 });
+        s.apply_op(&op).unwrap();
+    }
+
+    /// One server whose channels a 0.14 replica holds public (the flag a pre-update state kept).
+    fn flagged(sid: &str, seed: u8) -> (ServerStates, String) {
+        let (mut s, owner) = crate::crdt::testkeys::owned_state(sid, "L", seed);
+        for ch in s.channels.values_mut().filter(|c| c.channel_type == crate::crdt::server_state::ChannelType::Text) {
+            ch.is_public = true;
+        }
+        assert!(!s.channels_old_clients_serve().is_empty(), "precondition: a channel is named");
+        (std::iter::once((sid.to_string(), s)).collect(), owner)
+    }
+
+    /// F1: only a member who may manage channels closes, whatever role it holds, and
+    /// one whose role lost the right never does.
+    #[test]
+    fn t7_b_only_a_member_who_may_manage_channels_closes() {
+        let (mut states, owner) = flagged("s-lead", 61);
+        let (admin, moder) = (crate::crdt::testkeys::keys(62).1, crate::crdt::testkeys::keys(63).1);
+        let s = states.get_mut("s-lead").unwrap();
+        add(s, &admin, MemberRole::Admin);
+        add(s, &moder, MemberRole::Moderator);
+        // The owner moved the right from admins to moderators.
+        for (role, permissions) in [
+            ("admin", Permission::READ_MESSAGES | Permission::SEND_MESSAGES),
+            ("moderator", Permission::MANAGE_CHANNELS | Permission::READ_MESSAGES | Permission::SEND_MESSAGES),
+        ] {
+            let op = s.create_op(CrdtPayload::RolePermissionsChanged { role: role.into(), permissions });
+            s.apply_op(&op).unwrap();
+        }
+        let named = |me: &str| !public_closes_named(&states, me, |_| true).is_empty();
+        assert!(named(&moder), "a moderator who may manage channels does not close");
+        assert!(!named(&admin), "an admin whose role lost the right closes");
+        assert!(named(&owner), "the owner does not close");
+        assert!(public_closes_named(&states, &owner, |_| false).is_empty(), "a device that is not ours to write closes");
+    }
+
+    /// F2: no election. An upgraded admin closes while the owner, first by standing, is
+    /// online on 0.14 and never writes the close.
+    #[test]
+    fn review2_an_online_member_that_never_closes_holds_up_the_close() {
+        let (mut states, _owner) = flagged("s-lead2", 71);
+        let admin = crate::crdt::testkeys::keys(72).1;
+        add(states.get_mut("s-lead2").unwrap(), &admin, MemberRole::Admin);
+        assert!(states["s-lead2"].has_permission(&admin, Permission::MANAGE_CHANNELS), "precondition: admins may manage channels");
+        let named = public_closes_named(&states, &admin, |_| true);
+        assert_eq!(named.len(), 1, "REVIEW2-D: an upgraded admin defers to an online owner that never writes the close");
+    }
+
+    /// A close our own rules refuse waits a growing delay, and a success forgets it.
+    #[test]
+    fn t7_b_a_refused_close_backs_off() {
+        let mut b = PublicCloseBackoff::default();
+        assert!(b.ready("s", "c", 0), "a first close waits");
+        b.refused("s", "c", 1_000);
+        assert!(!b.ready("s", "c", 1_000 + PublicCloseBackoff::FIRST_MS - 1), "a refused close is retried on the next tick");
+        assert!(b.ready("s", "c", 1_000 + PublicCloseBackoff::FIRST_MS), "a refused close is never retried");
+        b.refused("s", "c", 100_000);
+        assert!(!b.ready("s", "c", 100_000 + 2 * PublicCloseBackoff::FIRST_MS - 1), "the delay does not grow");
+        for _ in 0..40 {
+            b.refused("s", "c", 0);
+        }
+        assert!(b.ready("s", "c", PublicCloseBackoff::MAX_MS), "the delay has no cap");
+        assert!(b.ready("s", "other", 0), "one channel's refusal holds up another");
+        b.keep_named(&[("s".to_string(), vec!["other".to_string()])]);
+        assert!(b.0.is_empty(), "an entry outlives its channel being named");
+        b.refused("s", "c", 0);
+        b.closed("s", "c");
+        assert!(b.ready("s", "c", 0), "a success keeps the delay");
+
+        // What the closer runs: a refusal is not tried again inside its delay, a success resets it.
+        let mut b = PublicCloseBackoff::default();
+        let mut tries = 0;
+        assert_eq!(b.attempt("s", "c", 0, || { tries += 1; None::<()> }), None);
+        assert_eq!(b.attempt("s", "c", 2_000, || { tries += 1; None::<()> }), None);
+        assert_eq!(tries, 1, "a refused close is signed again on the next tick");
+        assert_eq!(b.attempt("s", "c", PublicCloseBackoff::FIRST_MS, || Some(())), Some(()), "a due close is not tried");
+        assert!(b.0.is_empty(), "a success keeps the delay");
     }
 }

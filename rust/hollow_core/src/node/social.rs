@@ -1716,7 +1716,7 @@ pub(crate) async fn handle_update_profile(
         master_keypair, local_peer_str, now, profile_sig.as_deref(), Some(&stored_name_color),
     );
 
-    // Our card rides along, so a co-member can show a guest who wrote our public posts.
+    // Our card rides along (D6).
     let card = super::profile_card::own_card(master_keypair, db_path, db_passphrase);
     let stream_overlay = crate::storage::MessageStore::lease(db_path, db_passphrase)
         .ok()
@@ -1872,9 +1872,8 @@ pub(crate) fn profile_text_oversized(display_name: &str, status: &str, about_me:
 /// we will not accept must never blank the one already stored. `Some(&[])` is
 /// the owner's explicit CLEAR and is not an image, so it goes straight through.
 ///
-/// SECURITY: these bytes are decoded later, when a guest asks for a public
-/// channel preview, so unchecked they let a peer park arbitrary bytes in our
-/// database and pick the moment we decode a bomb out of them.
+/// SECURITY: these bytes are decoded later, so unchecked they let a peer park
+/// arbitrary bytes in our database and pick the moment we decode a bomb out of them.
 pub(crate) fn gated_profile_image<'a>(
     master: &str,
     what: &str,

@@ -135,8 +135,6 @@ const RELAY_STALL_CHECK: std::time::Duration = std::time::Duration::from_secs(5)
 /// are full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RelayRank {
-    /// A public-channel guest's ask: identities are free, so guests give way first.
-    Guest,
     /// A server member's or DM party's ask.
     Member,
     /// A send we started, or an ask from one of our own devices: outside every cap.
@@ -1024,7 +1022,7 @@ mod tests {
         use super::super::file_transfer::DEFAULT_MAX_FILE_SIZE;
         let ceiling = |kind: &StreamKind, id: &str| StreamExpect {
             ceiling: super::super::file_handler::stream_ceiling(
-                kind, id, "mallory", "us", &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(),
+                kind, id, "mallory", "us", &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(),
             ),
             file_id: None,
         };
@@ -1356,41 +1354,33 @@ mod tests {
         !matches!(start.ended.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
     }
 
-    /// Four throwaway keys asking a big public file cannot fill a device: a newcomer takes
-    /// the newest place of the asker holding the most, and a member always finds room
-    /// among guests, while guests never displace members or one another's equal share.
+    /// Four askers cannot fill a device: a newcomer takes the newest place of the asker
+    /// holding the most, while equal shares never displace one another.
     #[test]
-    fn a_full_device_makes_room_from_the_heaviest_lowest_asker() {
+    fn a_full_device_makes_room_from_the_heaviest_asker() {
         let us = "fair_us";
-        let mut guests = Vec::new();
+        let mut askers = Vec::new();
         for g in 0..4 {
-            let asker = format!("guest{g}");
+            let asker = format!("asker{g}");
             for n in 0..MAX_RELAY_STREAMS / 4 {
-                guests.push(start_relay_stream(us, &asker, &stream_of(us, &asker, n), RelayRank::Guest, 1).expect("a free place"));
+                askers.push(start_relay_stream(us, &asker, &stream_of(us, &asker, n), RelayRank::Member, 1).expect("a free place"));
             }
         }
-        let mut fresh = start_relay_stream(us, "guest4", &stream_of(us, "guest4", 0), RelayRank::Guest, 1).expect("a fifth asker was locked out");
-        let ended: Vec<usize> = guests.iter_mut().enumerate().filter_map(|(i, s)| was_ended(s).then_some(i)).collect();
+        let mut fresh = start_relay_stream(us, "asker4", &stream_of(us, "asker4", 0), RelayRank::Member, 1).expect("a fifth asker was locked out");
+        let ended: Vec<usize> = askers.iter_mut().enumerate().filter_map(|(i, s)| was_ended(s).then_some(i)).collect();
         assert_eq!(ended, vec![MAX_RELAY_STREAMS - 1], "not the newest stream of the asker holding the most gave way");
         assert!(!was_ended(&mut fresh));
-        drop(guests);
+        drop(askers);
         drop(fresh);
 
         let us = "fair_us2";
         let mut held = Vec::new();
         for g in 0..MAX_RELAY_STREAMS {
             let asker = format!("one{g}");
-            held.push(start_relay_stream(us, &asker, &stream_of(us, &asker, 0), RelayRank::Guest, 1).expect("a free place"));
+            held.push(start_relay_stream(us, &asker, &stream_of(us, &asker, 0), RelayRank::Member, 1).expect("a free place"));
         }
-        assert_eq!(relay_stream_admits(us, "late", &stream_of(us, "late", 0), RelayRank::Guest, 1), RelayAdmit::Busy, "equal guests churned");
-        assert_eq!(relay_stream_admits(us, "member", &stream_of(us, "member", 0), RelayRank::Member, 1), RelayAdmit::Start, "a member found no room among guests");
-        let mut members = Vec::new();
-        for m in 0..MAX_RELAY_STREAMS {
-            let asker = format!("member{}", m / MAX_RELAY_STREAMS_PER_ASKER);
-            members.push(start_relay_stream(us, &asker, &stream_of(us, &asker, m), RelayRank::Member, 1).expect("a member was turned away"));
-        }
-        assert!(held.iter_mut().all(was_ended), "a guest outlasted the members that needed its place");
-        assert_eq!(relay_stream_admits(us, "late", &stream_of(us, "late", 0), RelayRank::Guest, 1), RelayAdmit::Busy, "a guest displaced a member");
+        assert_eq!(relay_stream_admits(us, "late", &stream_of(us, "late", 0), RelayRank::Member, 1), RelayAdmit::Busy, "equal askers churned");
+        assert!(!held.iter_mut().any(was_ended), "a refused newcomer displaced a stream");
         assert_eq!(relay_stream_admits(us, "us_sibling", &stream_of(us, "us_sibling", 0), RelayRank::Own, 1), RelayAdmit::Start);
     }
 
@@ -1403,12 +1393,10 @@ mod tests {
         let fits = (RELAY_STAGED_BYTES / BIG) as usize;
         let mut held = Vec::new();
         for g in 0..fits {
-            let asker = format!("guest{g}");
-            held.push(start_relay_stream(us, &asker, &stream_of(us, &asker, 0), RelayRank::Guest, BIG).expect("a free place"));
+            let asker = format!("asker{g}");
+            held.push(start_relay_stream(us, &asker, &stream_of(us, &asker, 0), RelayRank::Member, BIG).expect("a free place"));
         }
-        assert_eq!(relay_stream_admits(us, "late", &stream_of(us, "late", 0), RelayRank::Guest, BIG), RelayAdmit::Busy, "staged bytes past the budget");
-        let _member = start_relay_stream(us, "member", &stream_of(us, "member", 0), RelayRank::Member, BIG).expect("a member found no room among guests");
-        assert_eq!(held.iter_mut().map(was_ended).filter(|e| *e).count(), 1, "a member's file displaced more than it needed");
+        assert_eq!(relay_stream_admits(us, "late", &stream_of(us, "late", 0), RelayRank::Member, BIG), RelayAdmit::Busy, "staged bytes past the budget");
 
         let alone = "disk_alone";
         let _own = start_relay_stream(alone, "us_sibling", &stream_of(alone, "us_sibling", 0), RelayRank::Own, 4 * RELAY_STAGED_BYTES).unwrap();

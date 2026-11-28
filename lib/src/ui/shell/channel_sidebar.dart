@@ -1216,19 +1216,6 @@ class _ChannelTile extends ConsumerWidget {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
-            // Public indicator (#44): otherwise nothing tells a member which
-            // channels the public browser can read.
-            if (channel.isPublic) ...[
-              HollowTooltip(
-                message: 'Public: anyone can read this channel without joining',
-                child: Icon(
-                  LucideIcons.globe,
-                  size: 12,
-                  color: hollow.textTertiary,
-                ),
-              ),
-              const SizedBox(width: HollowSpacing.xs),
-            ],
             if (mentionCount > 0)
               HollowCountBadge(count: mentionCount, mention: true)
             else if (hasUnread)

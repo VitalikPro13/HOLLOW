@@ -259,13 +259,7 @@ Commands sent from the Flutter FFI layer into the Rust swarm event loop via `mps
 
 - **`SetChannelVisibility { server_id, channel_id, visibility }`** — set who can see a channel ("all", or specific role names). Handler: `sync_handler.rs`.
 - **`SetChannelPosting { server_id, channel_id, posting }`** — set who can post in a channel ("all", "moderator+", "admin+"). Handler: `sync_handler.rs`.
-- **`SetChannelPublic { server_id, channel_id, is_public }`** — toggle public (plaintext) vs private (MLS-encrypted) message transport for a channel. Handler: `sync_handler.rs:handle_set_channel_public()`.
-
-### Guest Sync
-
-- **`RequestPublicChannels { server_id }`** — if member, emit from local state; else join WS room as guest + broadcast request.
-- **`RequestPublicChannelSync { server_id, channel_id, before_timestamp }`** — if member, serve from local DB; else broadcast to room.
-- **`LeaveGuestRoom { server_id }`** — remove from `guest_rooms`, leave WS room.
+Public channels were removed in 0.15: `SetChannelPublic`, `RequestPublicChannels`, `RequestPublicChannelSync`, `RequestPublicFile` and `LeaveGuestRoom` are gone, and every channel's traffic rides MLS.
 
 ### Member Metadata
 
@@ -399,26 +393,9 @@ These are the plaintext variants used before MLS is established or as fallback. 
 - **`DmSyncRequest { since_timestamp, both_directions, gap }`** — `"dm_sync_req"` — request missed DMs from a peer since timestamp; `gap: Option<GapDigest>` (#90) covers the rows behind it. `DmSiblingSyncRequest` carries `gaps: HashMap<convo, GapDigest>`.
 - **`GapDigest { from, until, days: Vec<GapDay { d, n, h }> }`** — per UTC day `d`: row count `n` and XOR `h` of the message_id hashes in `[from, until)`; see rust_storage_db "Gap digest".
 
-### Public Channel Messages (Plaintext Transport)
+### Retired public-channel frames
 
-These variants carry channel messages for public channels. They are Ed25519-signed but NOT MLS-encrypted, sent as plaintext `SendToRoom` broadcasts. All room participants receive them. Receive handlers in `swarm.rs` delegate to the same `handle_envelope_*` functions used by the MLS path.
-
-- **`PublicChannelMessage { server_id, channel_id, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album }`** (`album` boxed like the event's) — `"pub_ch_msg"` — plaintext channel message for public channels.
-- **`PublicChannelEdit { server_id, channel_id, mid, text, ts, sig, pk }`** — `"pub_ch_edit"` — plaintext edit for public channels.
-- **`PublicChannelDelete { server_id, channel_id, mid, ts, sig, pk }`** — `"pub_ch_del"` — plaintext delete for public channels.
-- **`PublicChannelAddReaction { server_id, channel_id, mid, emoji, ts, sig, pk }`** — `"pub_ch_react"` — plaintext reaction add for public channels.
-- **`PublicChannelRemoveReaction { server_id, channel_id, mid, emoji, ts, sig, pk }`** — `"pub_ch_unreact"` — plaintext reaction remove for public channels.
-
-### Guest Sync (Public Channels Phase 3)
-
-- **`PublicChannelListRequest { server_id }`** — `"pub_ch_list_req"` — guest asks what public channels a server has.
-- **`PublicChannelListResponse { server_id, server_name, channels: Vec<PublicChannelEntry> }`** — `"pub_ch_list_resp"` — member responds with list of public text channels.
-- **`PublicChannelSyncRequest { server_id, channel_id, before_timestamp: Option<i64> }`** — `"pub_ch_sync_req"` — guest requests paginated message history.
-- **`PublicChannelSyncResponse { server_id, channel_id, messages: Vec<SyncMessageItem>, has_more: bool }`** — `"pub_ch_sync_resp"` — member responds with up to 50 messages.
-
-Helper struct: `PublicChannelEntry { channel_id, name, category }`. FFI structs: `PublicChannelEntryFfi`, `GuestSyncMessageFfi`, `GuestReactionFfi`.
-
-`GuestSyncMessageFfi` carries `link_preview` — guests hold no rows, so the card comes straight off the wire. That is only safe because `message_ops::guest_item_accepted` folds the shipped card into the signature check it already runs (the batch is PLAINTEXT, so without binding the card a relay could paste a phishing one onto the surface strangers see).
+- **`RetiredPublic {}`**: public channels were removed in 0.15. All twelve old tags (`pub_ch_msg`, `pub_ch_edit`, `pub_lp_set`, `pub_ch_del`, `pub_ch_react`, `pub_ch_unreact`, `pub_ch_list_req`, `pub_ch_list_resp`, `pub_ch_sync_req`, `pub_ch_sync_resp`, `pub_ch_config`, `pub_file_hdr`) parse into this one empty variant so an old client's frame is refused by name: `lane()` = `Lane::Retired` (no lane check accepts it, so it never reaches a handler; the swarm arm only logs a drop), `live_only()` true, `server_scope()` None. Nothing sends it.
 
 ### Lifecycle
 
@@ -559,7 +536,7 @@ Many variants include a `target: Option<String>` field — when present, only th
   - `messages: Vec<DmSyncItem>` — the synced DMs
   - `has_more: Option<bool>` — if true, more DMs available
 
-**Sync items carry link previews.** `SyncMessageItem` and `DmSyncItem` both hold `lp: Option<Box<LinkPreviewRef>>` (the card) alongside `lp_digest` (the hash the v2 signature binds). Boxed for the same reason as `LinkPreviewRef::rich` — these types live in the swarm's async frames. Packed by `sync_handler::channel_sync_items`, `swarm::build_dm_sync_items`, and the guest `PublicChannelSyncResponse` builder; applied via `message_ops::apply_synced_link_preview`.
+**Sync items carry link previews.** `SyncMessageItem` and `DmSyncItem` both hold `lp: Option<Box<LinkPreviewRef>>` (the card) alongside `lp_digest` (the hash the v2 signature binds). Boxed for the same reason as `LinkPreviewRef::rich` — these types live in the swarm's async frames. Packed by `sync_handler::channel_sync_items`, `swarm::build_dm_sync_items`; applied via `message_ops::apply_synced_link_preview`.
 
 **Preview budget and the pagination floor.** Cards are up to ~100 KB base64 and a page holds 200 messages, so a packer stops at `sync_handler::SYNC_PREVIEW_BUDGET_BYTES` (2 MB) and returns `SyncPage { items, truncated }`; every responder must fold `truncated` into its `has_more`. Cutting the page (rather than stripping cards) is deliberate — nothing in the protocol re-requests a stripped card. `MIN_ITEMS_BEFORE_TRUNCATION = 50` is a correctness floor, not tuning: the per-sender and DM watermark queries are INCLUSIVE (`timestamp >= …`), so the head of every page after the first is rows the requester already has, and a page short enough to be all-overlap would leave the watermark unmoved and loop forever.
 

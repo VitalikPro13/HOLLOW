@@ -4,13 +4,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/archive_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
-import 'package:hollow/src/core/providers/guest_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/share_tab_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/core/providers/shop_tab_provider.dart';
 
-/// Issue #28: the centre tabs (Browse / Share / Archive / Conferences) are
+/// Issue #28: the centre tabs (Share / Archive / Conferences) are
 /// mutually exclusive, but each one is its own boolean, so every navigation
 /// site had to clear all of them by hand. Conferences shipped last and half the
 /// sites never learned about it — with it open, clicking a server icon left the
@@ -28,7 +27,6 @@ void main() {
       setShellTab(c.read, tab);
       expect(c.read(anyShellTabOpenProvider), isTrue);
       final open = {
-        ShellTab.guest: c.read(guestTabOpenProvider),
         ShellTab.share: c.read(shareTabOpenProvider),
         ShellTab.archive: c.read(archiveTabOpenProvider),
         ShellTab.conference: c.read(conferenceTabOpenProvider),
@@ -48,7 +46,6 @@ void main() {
     final c = container();
     setShellTab(c.read, ShellTab.conference);
     setShellTab(c.read, null);
-    expect(c.read(guestTabOpenProvider), isFalse);
     expect(c.read(shareTabOpenProvider), isFalse);
     expect(c.read(archiveTabOpenProvider), isFalse);
     expect(c.read(conferenceTabOpenProvider), isFalse);
@@ -66,7 +63,6 @@ void main() {
         reason: 'expected to run from the project root (lib missing)');
 
     const flags = [
-      'guestTabOpenProvider',
       'shareTabOpenProvider',
       'archiveTabOpenProvider',
       'conferenceTabOpenProvider',

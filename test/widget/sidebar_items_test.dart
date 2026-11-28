@@ -1,5 +1,5 @@
-/// Issue #141: the optional places beside the servers (Public channels,
-/// Share, Archive, Conferences, the Shop) can each be hidden from the Classic
+/// Issue #141: the optional places beside the servers (Share, Archive,
+/// Conferences, the Shop) can each be hidden from the Classic
 /// rail and the dock, Home never; every hidden place still opens from the Home
 /// menu; the Shop sits at the bottom of the rail beside the guides.
 library;
@@ -199,14 +199,13 @@ Future<void> _tapText(WidgetTester tester, String text) async {
 }
 
 const _placeLabels = {
-  SidebarItem.publicChannels: 'Public channels',
   SidebarItem.share: 'Share',
   SidebarItem.archive: 'Archive',
   SidebarItem.conferences: 'Conferences',
   SidebarItem.shop: 'Hollow Shop',
 };
 
-/// Every subset of the five places, for the exhaustive checks.
+/// Every subset of the four places, for the exhaustive checks.
 Iterable<Set<SidebarItem>> _allSubsets() sync* {
   const all = SidebarItem.values;
   for (var mask = 0; mask < (1 << all.length); mask++) {
@@ -238,7 +237,6 @@ void main() {
 
     test('the saved names never change', () {
       expect([for (final i in SidebarItem.values) i.key], [
-        'public_channels',
         'share',
         'archive',
         'conferences',
@@ -388,7 +386,6 @@ void main() {
       expect(_label('Archive'), findsNothing);
       expect(_label('Conferences'), findsNothing);
       expect(_label('Hollow Shop'), findsNothing);
-      expect(_label('Public channels'), findsWidgets);
       expect(_label('Share'), findsWidgets);
     });
 
@@ -569,7 +566,6 @@ void main() {
       final xs = [
         for (final label in [
           'Conferences',
-          'Public channels',
           'Share',
           'Archive',
           'Hollow Shop',
@@ -648,7 +644,7 @@ void main() {
       await tester.tap(_label('Places').first, warnIfMissed: false);
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('Archive'), findsNothing);
-      expect(find.text('Public channels'), findsOneWidget);
+      expect(find.text('Conferences'), findsOneWidget);
     });
 
     testWidgets('everything hidden: no Places button', (tester) async {
@@ -675,7 +671,7 @@ void main() {
       expect(find.textContaining('Home always shows'), findsOneWidget);
       final toggles =
           tester.widgetList<HollowToggle>(find.byType(HollowToggle)).toList();
-      expect(toggles, hasLength(5));
+      expect(toggles, hasLength(4));
       expect(toggles.every((t) => t.value && t.onChanged != null), isTrue);
       expect(toggles.map((t) => t.semanticLabel), isNot(contains('Home')));
     });
@@ -709,7 +705,7 @@ void main() {
 
     testWidgets('a store build has no Shop switch', (tester) async {
       await pumpSection(tester, shopAvailable: false);
-      expect(find.byType(HollowToggle), findsNWidgets(4));
+      expect(find.byType(HollowToggle), findsNWidgets(3));
       expect(find.text('Hollow Shop'), findsNothing);
     });
   });

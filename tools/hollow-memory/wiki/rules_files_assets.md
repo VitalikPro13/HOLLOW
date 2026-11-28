@@ -141,7 +141,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   `FadeInImage.memory*`, `instantiateImageCodec*`, `decodeImageFromList`, `ImmutableBuffer.from*`,
   `ImageDescriptor`, the byte-taking widgets `AnimatedGifImage`, `HollowAvatar(imageBytes:)`,
   the showcase views, and the caches those widgets paint from: `setAvatar`, frame and profile
-  animation `seed`, the server icon/banner `applyLocalWrite`, the `guestServer*Provider` writes;
+  animation `seed`, the server icon/banner `applyLocalWrite`;
   tear-offs and calls split across lines count too) is counted per file in
   `test/image_file_decode_guard_test.dart`, each file
   with where its bytes come from (gated, own, or a catalog our own search asked). A new site

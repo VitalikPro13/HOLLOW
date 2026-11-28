@@ -28,8 +28,6 @@ pub enum RefoldItemKind {
     RoleChanged,
     RolePermissions,
     Nickname,
-    StoppedPublic,
-    MadePublic,
     AccessRules,
     AccessLost,
     AccessGiven,
@@ -91,18 +89,16 @@ pub struct RefoldItemOutcome {
     pub outcome: RefoldOutcome,
 }
 
-/// `answer_refold_review`'s result: one entry per chosen item and per put-back channel, in
-/// the order given; "Keep all" returns both empty.
+/// `answer_refold_review`'s result: one entry per chosen item, in the order given; "Keep
+/// all" returns none.
 #[derive(Debug, Clone)]
 pub struct RefoldApplied {
     pub items: Vec<RefoldItemOutcome>,
-    pub put_back: Vec<RefoldItemOutcome>,
 }
 
 /// One member's lost device whose changes need the owner (section 8.3). `listed` false =
-/// waiting for a slot (no items yet). `unpublished` = channels already made not public
-/// ("Already undone", each with Put back). `more_items` = items that come up after these
-/// are answered (`below` names this part of the list).
+/// waiting for a slot (no items yet). `more_items` = items that come up after these are
+/// answered (`below` names this part of the list).
 #[derive(Debug, Clone)]
 pub struct RefoldReview {
     pub member: String,
@@ -111,7 +107,6 @@ pub struct RefoldReview {
     pub below: Option<String>,
     pub listed: bool,
     pub opened_ms: Option<i64>,
-    pub unpublished: Vec<String>,
     pub items: Vec<RefoldItem>,
     pub more_items: u32,
     pub answered: Option<RefoldAnswered>,
@@ -139,17 +134,16 @@ pub fn answer_refold_review(
     device: String,
     below: Option<String>,
     chosen: Vec<String>,
-    put_back: Vec<String>,
 ) -> Result<RefoldApplied, String> {
     let below = match below {
         Some(b) => Some(serde_json::from_str(&b).map_err(|_| "This report is no longer open.".to_string())?),
         None => None,
     };
     let (reply, rx) = tokio::sync::oneshot::channel();
-    send_command(crate::node::NodeCommand::AnswerRefold { server_id, member, device, below, chosen, put_back, reply })?;
-    let (items, backs) = super::network::get_runtime().block_on(rx).map_err(|_| "Hollow stopped.".to_string())??;
+    send_command(crate::node::NodeCommand::AnswerRefold { server_id, member, device, below, chosen, reply })?;
+    let items = super::network::get_runtime().block_on(rx).map_err(|_| "Hollow stopped.".to_string())??;
     let outcome = |(key, ok): (String, bool)| RefoldItemOutcome { key, outcome: if ok { RefoldOutcome::Applied } else { RefoldOutcome::ChangedSince } };
-    Ok(RefoldApplied { items: items.into_iter().map(outcome).collect(), put_back: backs.into_iter().map(outcome).collect() })
+    Ok(RefoldApplied { items: items.into_iter().map(outcome).collect() })
 }
 
 fn send_command(cmd: crate::node::NodeCommand) -> Result<(), String> {
@@ -180,7 +174,6 @@ pub(crate) fn reviews_of(state: &crate::crdt::server_state::ServerState, me: &st
             below: e.below.as_ref().and_then(|b| serde_json::to_string(b).ok()),
             listed: e.opened.is_some(),
             opened_ms: e.opened.as_ref().and_then(|o| i64::try_from(o.physical_ms).ok()),
-            unpublished: s.unpublished.clone(),
             items: s.items.iter().map(|i| item_of(state, i)).collect(),
             more_items: 0,
             answered: answer.map(|a| RefoldAnswered { by_device: a.by.clone(), timeout: a.timeout, undone: a.undone.clone(), kept: a.kept.clone() }),
@@ -217,10 +210,6 @@ fn item_of(state: &crate::crdt::server_state::ServerState, i: &crate::crdt::refo
         K::Assigned(_, l) => {
             label_id = Some(l.clone());
             (G::SeeOrPost, if i.opens { T::AccessLost } else { T::AccessGiven })
-        }
-        K::ChannelPublic(c) => {
-            channel_id = Some(c.clone());
-            (G::SeeOrPost, if i.opens { T::StoppedPublic } else { T::MadePublic })
         }
         K::ChannelField(c, F::Visibility | F::VisLabels | F::Posting | F::PostLabels) => {
             channel_id = Some(c.clone());

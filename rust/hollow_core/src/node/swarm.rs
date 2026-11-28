@@ -830,13 +830,6 @@ async fn run_event_loop(
     // Stream overlay looks we are pulling and whom we asked (node/overlay.rs).
     let mut overlay_book = super::overlay::OverlayBook::new();
 
-    // Guest public-file downloads: file_id -> (server_id, asked device, requested-at). The receipt
-    // cap for plaintext `PublicFileHeader`s, mirroring `pending_asset_asks`: an
-    // unsolicited header would register a decrypt key and let a stranger stream
-    // bytes onto our disk.
-    let mut pending_public_file_requests: std::collections::HashMap<String, (String, String, std::time::Instant)> =
-        std::collections::HashMap::new();
-
     // Files WE explicitly asked for: file_id -> requested-at. A FileHeader answering
     // one of these bypasses BOTH the per-context size cap and the auto-download gate
     // (issue #41), because the user asked for exactly these bytes. Consumed on the
@@ -1211,6 +1204,7 @@ async fn run_event_loop(
     // sync-gating state, so it deliberately survives `WsEvent::SessionLost`.
     let mut join_resolutions: HashMap<String, i64> = HashMap::new();
     let mut join_hold = super::join_hold::JoinHold::default();
+    let mut public_close_backoff = sync_handler::PublicCloseBackoff::default();
     join_hold.went_away(&server_states);
     // Servers whose PARKED join completed but whose MLS leaf has not formed yet.
     // Between the two the UI says "waiting for a member to finish setup"; the
@@ -1409,9 +1403,6 @@ async fn run_event_loop(
     // Prevents the same channel from being sync-requested multiple times in quick succession.
     let mut channel_sync_sent: HashMap<String, std::time::Instant> = HashMap::new();
     let mut slow_mode_clock = message_ops::SlowModeClock::default();
-
-    // Guest sync: rooms joined as a non-member for browsing public channels.
-    let mut guest_rooms = super::guest_view::GuestView::new();
 
     // SECURITY: the per-sender inbound bucket against floods; what it drops is asked
     // for again once the sender stops. It also paces our bulk to a device back from away.
@@ -1642,7 +1633,6 @@ async fn run_event_loop(
                     &mut conference_host,
                     &mut vc_signal_rate_tokens,
                     &mut mls_dirty,
-                    &guest_rooms,
                     &db_path, &db_passphrase,
                     &local_peer_str, &from, is_invisible,
                     &mut pending_friend_accepts, &mut pending_friend_requests,
@@ -1651,7 +1641,6 @@ async fn run_event_loop(
                     &mut pending_asset_asks,
                     &mut overlay_book,
                     &mut pending_file_asks,
-                    &mut pending_public_file_requests,
                     &mut requested_file_receipts,
                     &mut declined_file_ids,
                     &mut peer_auto_dl,
@@ -2028,11 +2017,11 @@ async fn run_event_loop(
                         let _ = reply.send(reviews);
                     }
 
-                    NodeCommand::AnswerRefold { server_id, member, device, below, chosen, put_back, reply } => {
+                    NodeCommand::AnswerRefold { server_id, member, device, below, chosen, reply } => {
                         let taken = server_states
                             .get_mut(&server_id)
                             .ok_or_else(|| "This server is not here.".to_string())
-                            .and_then(|s| s.take_refold_answer(&local_peer_str, &member, &device, below, &chosen, &put_back));
+                            .and_then(|s| s.take_refold_answer(&local_peer_str, &member, &device, below, &chosen));
                         if let (true, Some(s)) = (taken.is_ok(), server_states.get(&server_id)) {
                             sync_handler::keep_refold_answers(&crdt_store, s);
                         }
@@ -2140,14 +2129,14 @@ async fn run_event_loop(
                     NodeCommand::RetryRelayDenials => {
                         let _ = ws_cmd_tx.send(super::ws_client::WsCommand::RetryDenied { room: None });
                         denials.forget_unless(|key| {
-                            refusal_still_ours(key, &server_states, &pending_server_joins, &guest_rooms, &leave_book, &conference_host, &mls)
+                            refusal_still_ours(key, &server_states, &pending_server_joins, &leave_book, &conference_host, &mls)
                         });
                         let rooms = denials.probe_all();
                         super::relay_denial::send_probes(&ws_cmd_tx, &rooms, &mut pending_server_joins);
                     }
                     NodeCommand::RetryRelayDenial { room } => {
                         let key = super::relay_denial::room_key(&room);
-                        if refusal_still_ours(&key, &server_states, &pending_server_joins, &guest_rooms, &leave_book, &conference_host, &mls) {
+                        if refusal_still_ours(&key, &server_states, &pending_server_joins, &leave_book, &conference_host, &mls) {
                             if denials.probe_one(&key) {
                                 super::relay_denial::send_probes(&ws_cmd_tx, &[key], &mut pending_server_joins);
                             }
@@ -2414,15 +2403,6 @@ async fn run_event_loop(
                         ).await { continue; }
                     }
 
-                    NodeCommand::SetChannelPublic { server_id, channel_id, is_public } => {
-                        if sync_handler::handle_set_channel_public(
-                            &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
-                            &ws_room_peers, &mut gossip_overlays, &bundle_keypair, &local_peer_str,
-                            server_id, channel_id, is_public,
-                            &crypto_store, &crdt_store,
-                        ).await { continue; }
-                    }
-
                     NodeCommand::GetServerStateSnapshot { server_id, reply } => {
                         // Live read of the ENFORCING copy — see the variant doc.
                         // A dropped receiver (FFI timeout) is fine to ignore.
@@ -2541,150 +2521,6 @@ async fn run_event_loop(
                             server_id, channel_id, mode,
                             &crypto_store, &crdt_store,
                         ).await { continue; }
-                    }
-
-                    // -- Guest sync commands (Public Channels Phase 3) --
-                    NodeCommand::RequestPublicChannels { server_id } => {
-                        hollow_log!("[HOLLOW-GUEST] RequestPublicChannels for {server_id}, is_member={}", server_states.contains_key(&server_id));
-                        if server_states.contains_key(&server_id) {
-                            let state = &server_states[&server_id];
-                            let channels: Vec<PublicChannelEntryFfi> = state.public_channels()
-                                .map(|ch| PublicChannelEntryFfi {
-                                    channel_id: ch.channel_id.clone(),
-                                    name: ch.name.clone(),
-                                    category: ch.category.clone(),
-                                })
-                                .collect();
-                            hollow_log!("[HOLLOW-GUEST] Emitting {} public channels from local state", channels.len());
-                            let local_avatar = state.settings.get("server_avatar")
-                                .map(|reg| reg.read().clone())
-                                .and_then(|b64| if b64.is_empty() { None } else {
-                                    base64::engine::general_purpose::STANDARD.decode(&b64).ok()
-                                });
-                            let banner_thumb = super::assets::public_banner_thumb(state, &db_path, &db_passphrase);
-                            super::image_gate::emit_guest_event(&event_tx, NetworkEvent::PublicChannelListReceived {
-                                server_id: server_id.clone(),
-                                server_name: state.name().to_string(),
-                                channels,
-                                server_avatar: local_avatar,
-                                server_banner_thumb: banner_thumb,
-                            });
-                        } else {
-                            hollow_log!("[HOLLOW-GUEST] Not a member, joining room as guest: {server_id}");
-                            guest_rooms.enter(&server_id, &db_passphrase);
-                            let _ = ws_cmd_tx.send(super::ws_client::WsCommand::JoinRoom { room_code: server_id.clone() });
-                            let msg = HavenMessage::PublicChannelListRequest { server_id: server_id.clone() };
-                            if let Ok(data) = serde_json::to_vec(&msg) {
-                                let _ = ws_cmd_tx.send(super::ws_client::WsCommand::SendToRoom { room_code: server_id, data });
-                            }
-                        }
-                    }
-
-                    NodeCommand::RequestPublicChannelSync { server_id, channel_id, before_timestamp } => {
-                        if server_states.contains_key(&server_id) {
-                            // Already a member — serve from our own DB.
-                            if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
-                                let limit = 50i32;
-                                let messages_result = if let Some(before_ts) = before_timestamp {
-                                    store.get_visible_channel_messages_before(&server_id, &channel_id, before_ts, limit)
-                                } else {
-                                    // Initial request: LATEST messages, mirroring the remote responder.
-                                    // `messages_since(0)` returns the OLDEST 50, which lands an owner cold-starting
-                                    // into their own public channel at the START of history.
-                                    store.get_visible_channel_messages_before(&server_id, &channel_id, i64::MAX, limit)
-                                };
-                                if let Ok(msgs) = messages_result {
-                                    let has_more = msgs.len() as i32 >= limit;
-                                    let msg_ids: Vec<String> = msgs.iter().filter_map(|m| m.message_id.clone()).collect();
-                                    let reactions_map = store.load_reactions_for_sync(&msg_ids).unwrap_or_default();
-                                    // File metadata for the cards — same batch
-                                    // lookup the guest-serving responder does, so
-                                    // the owner's preview equals the guest view.
-                                    let file_ids: Vec<&str> = msgs.iter().filter_map(|m| m.file_id.as_deref()).collect();
-                                    let file_meta_map = store.get_file_metadata_batch(&file_ids).unwrap_or_default();
-                                    let ffi_messages: Vec<GuestSyncMessageFfi> = msgs.iter().map(|m| {
-                                        let reactions = m.message_id.as_ref()
-                                            .and_then(|mid| reactions_map.get(mid))
-                                            .map(|rs| rs.iter().map(|(e, p, ts, _sig, _pk)| GuestReactionFfi {
-                                                emoji: e.clone(), peer_id: p.clone(), added_at: *ts,
-                                            }).collect())
-                                            .unwrap_or_default();
-                                        let file_meta = m.file_id.as_deref()
-                                            .and_then(|fid| file_meta_map.get(fid))
-                                            .map(|f| GuestFileMetaFfi {
-                                                file_id: f.file_id.clone(),
-                                                file_name: f.file_name.clone(),
-                                                file_ext: f.file_ext.clone(),
-                                                mime_type: f.mime_type.clone(),
-                                                size_bytes: f.size_bytes,
-                                                is_image: f.is_image,
-                                                width: f.width,
-                                                height: f.height,
-                                                // Our own disk — the owner preview
-                                                // renders instantly, no peer fetch.
-                                                disk_path: f.disk_path.clone()
-                                                    .filter(|_| f.completed_at.is_some()),
-                                            });
-                                        GuestSyncMessageFfi {
-                                            sender_id: m.sender_id.clone(),
-                                            text: m.text.clone(),
-                                            timestamp: m.timestamp,
-                                            message_id: m.message_id.clone(),
-                                            signature: m.signature.clone(),
-                                            public_key: m.public_key.clone(),
-                                            edited_at: m.edited_at,
-                                            reply_to: m.reply_to_mid.clone(),
-                                            hidden_at: m.hidden_at,
-                                            reactions,
-                                            file_meta,
-                                            // Local branch: straight off our own
-                                            // row, so the owner's preview shows
-                                            // the same cards the guest view does.
-                                            link_preview: m.link_preview.clone(),
-                                        }
-                                    }).collect();
-                                    // Build sender profiles from local state
-                                    // Priority: server nickname > profile display name > nothing
-                                    let unique_senders: std::collections::HashSet<&str> = msgs.iter().map(|m| m.sender_id.as_str()).collect();
-                                    let mut ffi_profiles = Vec::new();
-                                    if let Some(state) = server_states.get(&server_id) {
-                                        for sender in &unique_senders {
-                                            let mut name = None;
-                                            let nickname = state.get_nickname(sender);
-                                            if !nickname.is_empty() {
-                                                name = Some(nickname);
-                                            } else if let Ok(Some(stored)) = store.load_profile_light(sender) {
-                                                if !stored.display_name.is_empty() {
-                                                    name = Some(stored.display_name);
-                                                }
-                                            }
-                                            let avatar = store.load_avatar(sender).ok().flatten().and_then(|bytes| {
-                                                crate::node::image_convert::process_sync_avatar(&bytes).ok()
-                                            });
-                                            ffi_profiles.push(SyncSenderProfileFfi { peer_id: sender.to_string(), name, avatar });
-                                        }
-                                    }
-                                    hollow_log!("[HOLLOW-GUEST] Serving {} messages from local DB for {channel_id}", ffi_messages.len());
-                                    super::image_gate::emit_guest_event(&event_tx, NetworkEvent::PublicChannelSyncReceived {
-                                        server_id, channel_id, messages: ffi_messages, has_more, sender_profiles: ffi_profiles,
-                                    });
-                                }
-                            }
-                        } else {
-                            let msg = HavenMessage::PublicChannelSyncRequest {
-                                server_id: server_id.clone(),
-                                channel_id,
-                                before_timestamp,
-                            };
-                            if let Ok(data) = serde_json::to_vec(&msg) {
-                                let _ = ws_cmd_tx.send(super::ws_client::WsCommand::SendToRoom { room_code: server_id, data });
-                            }
-                        }
-                    }
-
-                    NodeCommand::LeaveGuestRoom { server_id } => {
-                        guest_rooms.leave(&server_id);
-                        let _ = ws_cmd_tx.send(super::ws_client::WsCommand::LeaveRoom { room_code: server_id });
                     }
 
                     NodeCommand::SetNickname { server_id, peer_id, nickname } => {
@@ -3251,51 +3087,6 @@ async fn run_event_loop(
                         );
                     }
 
-                    NodeCommand::RequestPublicFile { server_id, file_id, peer_hint } => {
-                        // Guest download: pick ONE live room peer, the hint first (usually the message
-                        // sender), else any other peer, which may be another guest that will not
-                        // answer. Mirrors the emote-rail peer pick.
-                        let target = ws_room_peers.get(&server_id).and_then(|peers| {
-                            peer_hint
-                                .clone()
-                                .filter(|h| peers.contains(h))
-                                .or_else(|| {
-                                    peers.iter().find(|p| *p != &local_peer_str).cloned()
-                                })
-                        });
-                        // A locked room shows a guest nobody: ask a member we heard there,
-                        // the poster first.
-                        let target = target.or_else(|| {
-                            let heard = super::door_room::heard_in(&server_id);
-                            heard
-                                .iter()
-                                .find(|d| peer_hint.as_deref().is_some_and(|h| *d == h || super::resolver::resolve(d) == h))
-                                .or(heard.first())
-                                .cloned()
-                        });
-                        match target {
-                            Some(t) => {
-                                pending_public_file_requests.insert(
-                                    file_id.clone(),
-                                    (server_id.clone(), t.clone(), std::time::Instant::now()),
-                                );
-                                // The answering PublicFileHeader delegates into the
-                                // shared header path — mark it explicitly requested
-                                // so the auto-download gate lets it through.
-                                requested_file_receipts.insert(file_id.clone(), std::time::Instant::now());
-                                hollow_log!("[HOLLOW-GUEST] Requesting public file {file_id} in {server_id} from {t}");
-                                super::olm_lane::carry(
-                                    &ws_cmd_tx, &t, Some(&server_id),
-                                    &HavenMessage::FileRequest { file_id, chunks: Vec::new(), offset: 0 },
-                                    super::olm_lane::NoSession::Queue,
-                                );
-                            }
-                            None => {
-                                hollow_log!("[HOLLOW-GUEST] No room peer to serve public file {file_id} in {server_id}");
-                            }
-                        }
-                    }
-
                     // -- WebRTC commands --
                     NodeCommand::WebRtcPeerConnected { peer_id } => {
                         voice_handler::handle_webrtc_peer_connected(
@@ -3372,7 +3163,7 @@ async fn run_event_loop(
                     NodeCommand::WebRtcTransferProgress { transfer_id, sender_peer_id, bytes_received, total_bytes } => {
                         let file_id = file_handler::stream_file_label(
                             &transfer_id, &sender_peer_id, &device_peer_id,
-                            &pending_file_streams, &pending_file_asks, &pending_public_file_requests,
+                            &pending_file_streams, &pending_file_asks,
                         );
                         if let Some(file_id) = file_id.filter(|f| !declined_file_ids.contains(f)) {
                             let _ = event_tx.send(NetworkEvent::FileProgress {
@@ -3763,7 +3554,6 @@ async fn run_event_loop(
                                 &mut conference_host,
                                 &mut vc_signal_rate_tokens,
                                 &mut mls_dirty,
-                                &guest_rooms,
                                 &db_path, &db_passphrase,
                                 &local_peer_str, &sender_peer_id, is_invisible,
                                 &mut pending_friend_accepts, &mut pending_friend_requests,
@@ -3772,7 +3562,6 @@ async fn run_event_loop(
                                 &mut pending_asset_asks,
                                 &mut overlay_book,
                                 &mut pending_file_asks,
-                                &mut pending_public_file_requests,
                                 &mut requested_file_receipts,
                                 &mut declined_file_ids,
                                 &mut peer_auto_dl,
@@ -4123,20 +3912,6 @@ async fn run_event_loop(
                                 });
                             }
                         }
-                        for guest_sid in guest_rooms.rooms() {
-                            let _ = ws_cmd_tx.send(super::ws_client::WsCommand::JoinRoom {
-                                room_code: guest_sid.clone(),
-                            });
-                            let msg = HavenMessage::PublicChannelListRequest {
-                                server_id: guest_sid.clone(),
-                            };
-                            if let Ok(data) = serde_json::to_vec(&msg) {
-                                let _ = ws_cmd_tx.send(super::ws_client::WsCommand::SendToRoom {
-                                    room_code: guest_sid.clone(),
-                                    data,
-                                });
-                            }
-                        }
                         // Verify local shard integrity on startup, removing DB records for shards whose
                         // files are missing or corrupt.
                         //
@@ -4244,7 +4019,6 @@ async fn run_event_loop(
                         // the queued Download waits for its holder, and only
                         // what the dead connection told us is dropped.
                         file_asks::reset_on_disconnect(&mut pending_file_asks);
-                        pending_public_file_requests.clear();
                         // Explicit-pull receipts die with the socket, since the pending request cannot
                         // be answered on a new connection. `declined_file_ids` deliberately survives:
                         // it reflects the auto-download setting, not connection state.
@@ -5458,10 +5232,10 @@ async fn run_event_loop(
                             |kind, id| super::ws_stream_transfer::StreamExpect {
                                 ceiling: file_handler::stream_ceiling(
                                     kind, id, &from, &device_peer_id, &pending_file_streams, &requested_file_receipts,
-                                    &pending_file_asks, &pending_public_file_requests, &pending_link_snapshots,
+                                    &pending_file_asks, &pending_link_snapshots,
                                 ),
                                 file_id: matches!(kind, super::ws_stream_transfer::StreamKind::File).then(|| file_handler::stream_file_label(
-                                    id, &from, &device_peer_id, &pending_file_streams, &pending_file_asks, &pending_public_file_requests,
+                                    id, &from, &device_peer_id, &pending_file_streams, &pending_file_asks,
                                 )).flatten(),
                             },
                         ) {
@@ -5708,7 +5482,6 @@ async fn run_event_loop(
                                 &mut conference_host,
                                 &mut vc_signal_rate_tokens,
                                 &mut mls_dirty,
-                                &guest_rooms,
                                 &db_path, &db_passphrase,
                                 &local_peer_str, &from, is_invisible,
                                 &mut pending_friend_accepts, &mut pending_friend_requests,
@@ -5717,7 +5490,6 @@ async fn run_event_loop(
                                 &mut pending_asset_asks,
                                 &mut overlay_book,
                                 &mut pending_file_asks,
-                                &mut pending_public_file_requests,
                                 &mut requested_file_receipts,
                                 &mut declined_file_ids,
                                 &mut peer_auto_dl,
@@ -5733,7 +5505,6 @@ async fn run_event_loop(
                         let ours = |key: &str| {
                             server_states.contains_key(key)
                                 || pending_server_joins.contains_key(key)
-                                || guest_rooms.rooms().any(|g| g == key)
                                 || leave_book.holds_room(key)
                         };
                         let Some(key) = super::relay_denial::ours_to_refuse(&room, ours) else {
@@ -5949,15 +5720,10 @@ async fn run_event_loop(
                                         continue;
                                     }
 
-                                    // A peer the relay hides from us, speaking where strangers are
-                                    // answered (public channels) or to us as a joiner: keep the way
-                                    // back to it.
+                                    // A peer the relay hides from us, speaking to us as a joiner:
+                                    // keep the way back to it.
                                     if !ws_room_peers.get(&room).is_some_and(|peers| peers.contains(&from))
-                                        && (guest_rooms.contains(&room)
-                                            || pending_server_joins.contains_key(&room)
-                                            || server_states
-                                                .get(&room)
-                                                .is_some_and(|s| s.public_channels().next().is_some()))
+                                        && pending_server_joins.contains_key(&room)
                                     {
                                         super::door_room::note_heard(&from, &room);
                                     }
@@ -6271,7 +6037,6 @@ async fn run_event_loop(
                                             &mut conference_host,
                                             &mut vc_signal_rate_tokens,
                                             &mut mls_dirty,
-                                            &guest_rooms,
                                             &db_path, &db_passphrase,
                                             &local_peer_str, &from, is_invisible,
                                             &mut pending_friend_accepts, &mut pending_friend_requests,
@@ -6280,7 +6045,6 @@ async fn run_event_loop(
                                             &mut pending_asset_asks,
                                             &mut overlay_book,
                                             &mut pending_file_asks,
-                                            &mut pending_public_file_requests,
                                             &mut requested_file_receipts,
                                             &mut declined_file_ids,
                                             &mut peer_auto_dl,
@@ -6417,6 +6181,11 @@ async fn run_event_loop(
                     &mut server_states, &mut mls, &ws_cmd_tx, &ws_room_peers,
                     &mut gossip_overlays, &event_tx, &local_peer_str, &device_peer_id, &crypto_store, &crdt_store,
                     &join_hold, &pending_server_joins, &crdt_resync,
+                );
+                sync_handler::author_public_closes(
+                    &mut server_states, &mut mls, &ws_cmd_tx, &ws_room_peers,
+                    &mut gossip_overlays, &event_tx, &local_peer_str, &device_peer_id, &crypto_store, &crdt_store,
+                    &join_hold, &pending_server_joins, &crdt_resync, &mut public_close_backoff,
                 );
                 // The join lock: made, moved, put back, compacted and granted where due.
                 let keys = super::lock_keeper::LockKeys { master: &master_keypair, device: &device_keypair };
@@ -6910,7 +6679,7 @@ async fn run_event_loop(
             _ = rebootstrap_timer.tick() => {
                 arm_started = Some(("timer", "rebootstrap", std::time::Instant::now()));
                 for gone in denials.forget_unless(|key| {
-                    refusal_still_ours(key, &server_states, &pending_server_joins, &guest_rooms, &leave_book, &conference_host, &mls)
+                    refusal_still_ours(key, &server_states, &pending_server_joins, &leave_book, &conference_host, &mls)
                 }) {
                     let _ = ws_cmd_tx.send(super::ws_client::WsCommand::RetryDenied { room: Some(gone) });
                 }
@@ -7694,7 +7463,7 @@ async fn run_event_loop(
                     file_senders_back.remove(&sender);
                     file_handler::reask_dead_file_streams(
                         |s| s.sender == sender && s.last_frame_at < back, Some(&sender), &webrtc_peers,
-                        &mut pending_ws_transfers, &pending_file_streams, &pending_public_file_requests,
+                        &mut pending_ws_transfers, &pending_file_streams,
                         &ws_cmd_tx, &ws_room_peers, &server_states, &event_tx,
                         &mut pending_file_asks, &mut requested_file_receipts, &mut declined_file_ids,
                         &local_peer_str, &device_peer_id, &db_path, &db_passphrase,
@@ -7702,7 +7471,7 @@ async fn run_event_loop(
                 }
                 file_handler::reask_dead_file_streams(
                             |s| s.last_frame_at.elapsed() >= super::ws_stream_transfer::dead_file_stream_idle(), None, &webrtc_peers,
-                            &mut pending_ws_transfers, &pending_file_streams, &pending_public_file_requests,
+                            &mut pending_ws_transfers, &pending_file_streams,
                             &ws_cmd_tx, &ws_room_peers, &server_states, &event_tx,
                             &mut pending_file_asks, &mut requested_file_receipts, &mut declined_file_ids,
                             &local_peer_str, &device_peer_id, &db_path, &db_passphrase,
@@ -8635,13 +8404,11 @@ fn hand_unsent_ops(
 }
 
 /// Whether a refused room is still ours to ask the relay about: a server we hold, join
-/// or still hand a leave of ours to, a guest view, or a meeting we host, knock on or sit
-/// in. Any other was left while refused, and a probe would put this socket back in it.
+/// or still hand a leave of ours to, or a meeting we host, knock on or sit in. Any other was left while refused, and a probe would put this socket back in it.
 fn refusal_still_ours(
     key: &str,
     server_states: &HashMap<String, ServerState>,
     pending_server_joins: &HashMap<String, PendingJoin>,
-    guest_rooms: &super::guest_view::GuestView,
     leave_book: &super::leave_book::LeaveBook,
     conference_host: &HashMap<String, super::conference::ConferenceHostState>,
     mls: &Option<MlsManager>,
@@ -8653,7 +8420,6 @@ fn refusal_still_ours(
     }
     server_states.contains_key(key)
         || pending_server_joins.contains_key(key)
-        || guest_rooms.rooms().any(|g| g == key)
         || leave_book.holds_room(key)
 }
 
@@ -8932,25 +8698,11 @@ async fn apply_remote_crdt_op_inner(
                         message_id: message_id.clone(),
                     }).await;
                 }
-                CrdtPayload::ChannelPublicChanged { channel_id, is_public } => {
+                // Refused by `op_allowed` since public channels went; never applied.
+                CrdtPayload::ChannelPublicChanged { .. } => {
                     let _ = event_tx.send(NetworkEvent::ServerUpdated {
                         server_id: server_id.clone(),
                     }).await;
-                    // Text only (#44): a voice-channel announce put a ghost entry in
-                    // browsers that the next list refresh dropped. The op's author tells
-                    // the room's guests; members only update their own browser.
-                    if let Some(ch) = state.channels.get(channel_id)
-                        .filter(|c| c.channel_type == crate::crdt::server_state::ChannelType::Text)
-                    {
-                        // Also emit locally so in-app guest browser updates for own servers
-                        let _ = event_tx.send(NetworkEvent::PublicChannelConfigChanged {
-                            server_id: server_id.clone(),
-                            channel_id: channel_id.clone(),
-                            is_public: *is_public,
-                            channel_name: ch.name.clone(),
-                            category: ch.category.clone(),
-                        }).await;
-                    }
                 }
                 _ => {
                     // ServerRenamed, ServerSettingChanged, etc.
@@ -9298,7 +9050,6 @@ fn handle_incoming_request(
     conference_host: &mut HashMap<String, super::conference::ConferenceHostState>,
     vc_signal_rate_tokens: &mut HashMap<String, (u32, std::time::Instant)>,
     mls_dirty: &mut bool,
-    guest_rooms: &super::guest_view::GuestView,
     db_path: &str,
     db_passphrase: &str,
     local_peer_str: &str,
@@ -9311,7 +9062,6 @@ fn handle_incoming_request(
     pending_asset_asks: &mut HashMap<String, emotes::PendingAsk>,
     overlay_book: &mut super::overlay::OverlayBook,
     pending_file_asks: &mut HashMap<String, file_asks::PendingFileAsk>,
-    pending_public_file_requests: &mut HashMap<String, (String, String, std::time::Instant)>,
     requested_file_receipts: &mut HashMap<String, std::time::Instant>,
     declined_file_ids: &mut file_handler::DeclinedFiles,
     peer_auto_dl: &mut HashMap<String, u32>,
@@ -9332,11 +9082,11 @@ fn handle_incoming_request(
         pending_link_snapshots, vault_shard_asks, link, decrypt_fail_cooldown, pending_mls_key_packages,
         pending_mls_removals, mls_epoch_hint_cooldown, ws_cmd_tx, ws_room_peers, webrtc_peers, share_registry,
         pending_webrtc_sends, channel_sync_sent, channel_asks, slow_mode_clock, gossip_overlays, voice_channel_participants,
-        voice_channel_gossip_mode, call_book, conference_host, vc_signal_rate_tokens, mls_dirty, guest_rooms,
+        voice_channel_gossip_mode, call_book, conference_host, vc_signal_rate_tokens, mls_dirty,
         db_path, db_passphrase, local_peer_str, peer_str, is_invisible,
         pending_friend_accepts, pending_friend_requests, pending_friend_removals, answer_resent,
         pending_asset_asks, overlay_book, pending_file_asks,
-        pending_public_file_requests, requested_file_receipts, declined_file_ids, peer_auto_dl, fwd_bridge,
+        requested_file_receipts, declined_file_ids, peer_auto_dl, fwd_bridge,
         request, frame_ts_ms, carried_out,
     ))
 }
@@ -10442,7 +10192,6 @@ async fn handle_incoming_request_inner(
     conference_host: &mut HashMap<String, super::conference::ConferenceHostState>,
     vc_signal_rate_tokens: &mut HashMap<String, (u32, std::time::Instant)>,
     mls_dirty: &mut bool,
-    guest_rooms: &super::guest_view::GuestView,
     db_path: &str,
     db_passphrase: &str,
     local_peer_str: &str,
@@ -10455,7 +10204,6 @@ async fn handle_incoming_request_inner(
     pending_asset_asks: &mut HashMap<String, emotes::PendingAsk>,
     overlay_book: &mut super::overlay::OverlayBook,
     pending_file_asks: &mut HashMap<String, file_asks::PendingFileAsk>,
-    pending_public_file_requests: &mut HashMap<String, (String, String, std::time::Instant)>,
     requested_file_receipts: &mut HashMap<String, std::time::Instant>,
     declined_file_ids: &mut file_handler::DeclinedFiles,
     peer_auto_dl: &mut HashMap<String, u32>,
@@ -13756,18 +13504,21 @@ async fn handle_incoming_request_inner(
                         match envelope {
                             MessageEnvelope::ChannelMessage { inner } => {
                                 let ChannelMessagePayload { sid, cid, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev } = *inner;
-                                let mod_state = server_states.get(&sid);
+                                let Some(state) = server_states.get(&sid) else {
+                                    hollow_log!("[HOLLOW-SECURITY] REJECTED MLS ChannelMessage for unknown server {sid}");
+                                    return;
+                                };
                                 message_ops::handle_envelope_channel_message(
-                                    event_tx, bundle_keypair, mod_state, slow_mode_clock, &local_peer,
+                                    event_tx, bundle_keypair, Some(state), slow_mode_clock, &local_peer,
                                     sender_master.clone(), sid, cid, text, ts,
                                     sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev,
                                     db_path, db_passphrase,
                                 ).await;
                             }
                             MessageEnvelope::EditMessage { mid, text: new_text, ts, sig, pk, sid, cid, dev } => {
-                                let mod_state = sid.as_deref().and_then(|s| server_states.get(s));
+                                let Some(state) = message_ops::mls_change_state(server_states, sid.as_deref(), "edit") else { return };
                                 message_ops::handle_envelope_edit_message(
-                                    event_tx, bundle_keypair, mod_state, &sender_master,
+                                    event_tx, bundle_keypair, Some(state), &sender_master,
                                     mid, new_text, ts, sig, pk, sid, cid, dev,
                                     db_path, db_passphrase,
                                 ).await;
@@ -13776,33 +13527,33 @@ async fn handle_incoming_request_inner(
                                 if sid.is_none() {
                                     return; // DM cards ride Olm only.
                                 }
-                                let mod_state = sid.as_deref().and_then(|s| server_states.get(s));
+                                let Some(state) = message_ops::mls_change_state(server_states, sid.as_deref(), "link preview") else { return };
                                 message_ops::handle_envelope_link_preview_set(
-                                    event_tx, mod_state, &sender_master, &local_peer,
+                                    event_tx, Some(state), &sender_master, &local_peer,
                                     mid, lp, ts, sig, pk, sid, cid, dev, frame_ts_ms,
                                     db_path, db_passphrase,
                                 ).await;
                             }
                             MessageEnvelope::DeleteMessage { mid, ts, sig, pk, sid, cid, dev } => {
-                                let mod_state = sid.as_deref().and_then(|s| server_states.get(s));
+                                let Some(state) = message_ops::mls_change_state(server_states, sid.as_deref(), "delete") else { return };
                                 message_ops::handle_envelope_delete_message(
-                                    event_tx, bundle_keypair, mod_state, &sender_master,
+                                    event_tx, bundle_keypair, Some(state), &sender_master,
                                     mid, ts, sig, pk, sid, cid, dev,
                                     db_path, db_passphrase,
                                 ).await;
                             }
                             MessageEnvelope::AddReaction { mid, emoji, ts, sig, pk, sid, cid, dev } => {
-                                let mod_state = sid.as_deref().and_then(|s| server_states.get(s));
+                                let Some(state) = message_ops::mls_change_state(server_states, sid.as_deref(), "reaction") else { return };
                                 message_ops::handle_envelope_add_reaction(
-                                    event_tx, bundle_keypair, mod_state, &sender_master,
+                                    event_tx, bundle_keypair, Some(state), &sender_master,
                                     mid, emoji, ts, sig, pk, sid, cid, dev,
                                     db_path, db_passphrase,
                                 ).await;
                             }
                             MessageEnvelope::RemoveReaction { mid, emoji, ts, sig, pk, sid, cid, dev } => {
-                                let mod_state = sid.as_deref().and_then(|s| server_states.get(s));
+                                let Some(state) = message_ops::mls_change_state(server_states, sid.as_deref(), "reaction removal") else { return };
                                 message_ops::handle_envelope_remove_reaction(
-                                    event_tx, bundle_keypair, mod_state, &sender_master,
+                                    event_tx, bundle_keypair, Some(state), &sender_master,
                                     mid, emoji, ts, sig, pk, sid, cid, dev,
                                     db_path, db_passphrase,
                                 ).await;
@@ -13815,7 +13566,7 @@ async fn handle_incoming_request_inner(
                                     &server_id, sender_peer_id,
                                     fid, name, ext, mime, size, chunks, img, w, h,
                                     mid, sid, cid, ts, aes_key, aes_nonce, vthumb, share_ref,
-                                    thumb, voice, author, sha256, meta_dev, false,
+                                    thumb, voice, author, sha256, meta_dev,
                                     requested_file_receipts, declined_file_ids,
                                     ws_cmd_tx, ws_room_peers, device_peer_id,
                                     db_path, db_passphrase,
@@ -13871,7 +13622,6 @@ async fn handle_incoming_request_inner(
                                     server_states, crdt_resync, bundle_keypair, event_tx,
                                     sid.clone(), op_json,
                                     crdt_store,
-                                    ws_cmd_tx,
                                     &sender_peer_id, ws_room_peers, local_peer_str,
                                 ).await;
 
@@ -15693,469 +15443,9 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::PublicChannelMessage { server_id, channel_id, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, file_meta, dev } => {
-            if peer_str == local_peer_str
-                || !message_ops::public_frame_accepted(
-                    server_states.get(&server_id), guest_rooms.contains(&server_id),
-                    &server_id, &channel_id,
-                )
-            {
-                return;
-            }
-            // Multi-device: the relay frame author (`peer_str`) is the sender's DEVICE
-            // id, but a public channel message is SIGNED by and must be attributed to
-            // their MASTER, so resolve first or the signature cannot verify and the row
-            // is not master-keyed.
-            //
-            // `order_us` is the SENDER's Lamport stamp and the v2 signature binds it, so
-            // a local ts*1000 default would store a row whose signature fails on re-serve.
-            // A guest keeps what it is shown in memory only (D6).
-            let store = guest_rooms.store_for(server_states.contains_key(&server_id), db_path);
-            let sender_master = super::resolver::resolve(peer_str);
-            message_ops::handle_envelope_channel_message(
-                &event_tx, &bundle_keypair, server_states.get(&server_id), slow_mode_clock, &local_peer_str,
-                sender_master.clone(),
-                server_id.clone(), channel_id.clone(), text, ts, sig, pk,
-                Some(mid.clone()), reply_to, file_id.clone(), link_preview, order_us, album.map(|a| *a), dev,
-                store, db_passphrase,
-            ).await;
-            // GUEST live file card: we cannot decrypt the MLS FileHeader that
-            // follows, so the plaintext message carries display metadata. Members
-            // ignore it, and the v2 signature binds `file_id` and not this blob, so
-            // require the blob to describe exactly the signed file_id.
-            if server_states.get(&server_id).is_none() && guest_rooms.contains(&server_id) {
-                if let Some(fm) = file_meta
-                    .filter(|fm| file_id.as_deref() == Some(fm.fid.as_str()))
-                    .filter(|fm| file_handler::synced_card_claim_refused(fm, Some(&mid), &sender_master).is_none())
-                {
-                    let thumb_b64 =
-                        file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime);
-                    let _ = event_tx.send(NetworkEvent::FileHeaderReceived {
-                        file_id: fm.fid,
-                        file_name: fm.name,
-                        size_bytes: fm.size,
-                        is_image: fm.img,
-                        width: fm.w,
-                        height: fm.h,
-                        message_id: mid,
-                        sender_id: sender_master,
-                        server_id,
-                        channel_id,
-                        video_thumb: None,
-                        share_ref: None,
-                        thumb_b64,
-                    }).await;
-                }
-            }
-        }
-
-        HavenMessage::PublicChannelEdit { server_id, channel_id, mid, text, ts, sig, pk, dev } => {
-            if peer_str == local_peer_str
-                || !message_ops::public_frame_accepted(
-                    server_states.get(&server_id), guest_rooms.contains(&server_id),
-                    &server_id, &channel_id,
-                )
-            {
-                return;
-            }
-            // A guest keeps what it is shown in memory only (D6).
-            let store = guest_rooms.store_for(server_states.contains_key(&server_id), db_path);
-            let sender_master = super::resolver::resolve(peer_str);
-            message_ops::handle_envelope_edit_message(
-                &event_tx, &bundle_keypair, server_states.get(&server_id), &sender_master,
-                mid, text, ts, sig, pk,
-                Some(server_id), Some(channel_id), dev,
-                store, db_passphrase,
-            ).await;
-        }
-
-        HavenMessage::PublicLinkPreviewSet { server_id, channel_id, mid, lp, ts, sig, pk, dev } => {
-            if peer_str == local_peer_str
-                || !message_ops::public_frame_accepted(
-                    server_states.get(&server_id), guest_rooms.contains(&server_id),
-                    &server_id, &channel_id,
-                )
-            {
-                return;
-            }
-            // A guest keeps what it is shown in memory only (D6).
-            let store = guest_rooms.store_for(server_states.contains_key(&server_id), db_path);
-            let sender_master = super::resolver::resolve(peer_str);
-            message_ops::handle_envelope_link_preview_set(
-                &event_tx, server_states.get(&server_id), &sender_master, local_peer_str,
-                mid, lp, ts, sig, pk,
-                Some(server_id), Some(channel_id), dev, frame_ts_ms,
-                store, db_passphrase,
-            ).await;
-        }
-
-        HavenMessage::PublicChannelDelete { server_id, channel_id, mid, ts, sig, pk, dev } => {
-            if peer_str == local_peer_str
-                || !message_ops::public_frame_accepted(
-                    server_states.get(&server_id), guest_rooms.contains(&server_id),
-                    &server_id, &channel_id,
-                )
-            {
-                return;
-            }
-            // A guest keeps what it is shown in memory only (D6).
-            let store = guest_rooms.store_for(server_states.contains_key(&server_id), db_path);
-            let sender_master = super::resolver::resolve(peer_str);
-            message_ops::handle_envelope_delete_message(
-                &event_tx, &bundle_keypair, server_states.get(&server_id), &sender_master,
-                mid, ts, sig, pk,
-                Some(server_id), Some(channel_id), dev,
-                store, db_passphrase,
-            ).await;
-        }
-
-        HavenMessage::PublicChannelAddReaction { server_id, channel_id, mid, emoji, ts, sig, pk, dev } => {
-            if peer_str == local_peer_str
-                || !message_ops::public_frame_accepted(
-                    server_states.get(&server_id), guest_rooms.contains(&server_id),
-                    &server_id, &channel_id,
-                )
-            {
-                return;
-            }
-            // A guest keeps what it is shown in memory only (D6).
-            let store = guest_rooms.store_for(server_states.contains_key(&server_id), db_path);
-            let sender_master = super::resolver::resolve(peer_str);
-            message_ops::handle_envelope_add_reaction(
-                &event_tx, &bundle_keypair, server_states.get(&server_id), &sender_master,
-                mid, emoji, ts, sig, pk,
-                Some(server_id), Some(channel_id), dev,
-                store, db_passphrase,
-            ).await;
-        }
-
-        HavenMessage::PublicChannelRemoveReaction { server_id, channel_id, mid, emoji, ts, sig, pk, dev } => {
-            if peer_str == local_peer_str
-                || !message_ops::public_frame_accepted(
-                    server_states.get(&server_id), guest_rooms.contains(&server_id),
-                    &server_id, &channel_id,
-                )
-            {
-                return;
-            }
-            // A guest keeps what it is shown in memory only (D6).
-            let store = guest_rooms.store_for(server_states.contains_key(&server_id), db_path);
-            let sender_master = super::resolver::resolve(peer_str);
-            message_ops::handle_envelope_remove_reaction(
-                &event_tx, &bundle_keypair, server_states.get(&server_id), &sender_master,
-                mid, emoji, ts, sig, pk,
-                Some(server_id), Some(channel_id), dev,
-                store, db_passphrase,
-            ).await;
-        }
-
-        // -- Guest sync handlers (Public Channels Phase 3) --
-
-        HavenMessage::PublicChannelListRequest { server_id } => {
-            if peer_str == local_peer_str { return; }
-            if let Some(state) = server_states.get(&server_id) {
-                let channels: Vec<PublicChannelEntry> = state.public_channels()
-                    .map(|ch| PublicChannelEntry {
-                        channel_id: ch.channel_id.clone(),
-                        name: ch.name.clone(),
-                        category: ch.category.clone(),
-                    })
-                    .collect();
-                if !channels.is_empty() {
-                    let avatar_b64 = state.settings.get("server_avatar")
-                        .map(|reg| reg.read().clone())
-                        .unwrap_or_default();
-                    // THUMBNAIL only — this answers strangers pre-join, so the
-                    // full banner blob never rides this path.
-                    let banner_thumb_b64 = super::assets::public_banner_thumb(state, db_path, db_passphrase)
-                        .map(|t| base64::engine::general_purpose::STANDARD.encode(t))
-                        .unwrap_or_default();
-                    let resp = HavenMessage::PublicChannelListResponse {
-                        server_id: server_id.clone(),
-                        server_name: state.name().to_string(),
-                        channels,
-                        server_avatar_b64: avatar_b64,
-                        server_banner_thumb_b64: banner_thumb_b64,
-                    };
-                    // Send directly using server_id as room — guests may not be in ws_room_peers
-                    if let Ok(data) = serde_json::to_vec(&resp) {
-                        let _ = ws_cmd_tx.send(super::ws_client::WsCommand::SendDirect {
-                            room_code: server_id.clone(),
-                            target_peer: peer_str.to_string(),
-                            data,
-                        });
-                    }
-                }
-            }
-        }
-
-        HavenMessage::PublicChannelSyncRequest { server_id, channel_id, before_timestamp } => {
-            if peer_str == local_peer_str { return; }
-            if let Some(state) = server_states.get(&server_id) {
-                if !state.is_channel_public(&channel_id) { return; }
-
-                let dedup_key = format!("pub_sync:{server_id}:{channel_id}:resp:{peer_str}");
-                if channel_sync_sent.get(&dedup_key).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
-                    return;
-                }
-                channel_sync_sent.insert(dedup_key, std::time::Instant::now());
-
-                if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-                    let limit = 50i32;
-                    let messages_result = if let Some(before_ts) = before_timestamp {
-                        store.get_visible_channel_messages_before(&server_id, &channel_id, before_ts, limit)
-                    } else {
-                        // Initial request: get the latest messages (not oldest).
-                        store.get_visible_channel_messages_before(&server_id, &channel_id, i64::MAX, limit)
-                    };
-                    if let Ok(mut msgs) = messages_result {
-                        let Some(below_floor) = super::sync_handler::guest_page_bounded(&store, &server_id, &channel_id, &mut msgs, limit as usize) else {
-                            return;
-                        };
-                        let msg_ids: Vec<String> = msgs.iter().filter_map(|m| m.message_id.clone()).collect();
-                        let reactions_map = store.load_reactions_for_sync(&msg_ids).unwrap_or_default();
-                        let file_ids: Vec<&str> = msgs.iter().filter_map(|m| m.file_id.as_deref()).collect();
-                        let file_meta_map = store.get_file_metadata_batch(&file_ids).unwrap_or_default();
-                        let mids: Vec<&str> = msg_ids.iter().map(String::as_str).collect();
-                        let proofs = store.channel_post_proofs(&mids);
-
-                        let mut budget = super::sync_handler::PreviewBudget::new();
-                        let mut items: Vec<SyncMessageItem> = Vec::with_capacity(msgs.len());
-                        let mut truncated = false;
-
-                        for m in msgs.iter() {
-                            // Same rule as the member responders: cut the page rather
-                            // than serve a message stripped of the card its signature
-                            // covers. This page walks BACKWARDS, so the tail is the oldest.
-                            if let Some(lp) = &m.link_preview {
-                                if !budget.fits(lp, items.len()) {
-                                    hollow_log!(
-                                        "[HOLLOW-SYNC] Preview budget spent after {} guest item(s) — cutting the page short (has_more)",
-                                        items.len()
-                                    );
-                                    truncated = true;
-                                    break;
-                                }
-                            }
-                            let reactions = m.message_id.as_ref()
-                                .and_then(|mid| reactions_map.get(mid))
-                                .map(|rs| rs.iter().map(|(e, p, ts, sig, pk)| SyncReactionItem {
-                                    e: e.clone(), p: p.clone(), ts: *ts, sig: sig.clone(), pk: pk.clone(), dev: None,
-                                }).collect())
-                                .unwrap_or_default();
-                            let file_meta = m.file_id.as_ref().and_then(|fid| {
-                                file_meta_map.get(fid.as_str()).map(|f| SyncFileMetaItem::from_stored(f, m.sender_id.clone()))
-                            });
-                            // Deletion proof rides with the hidden flag — guests
-                            // verify it item-locally (REJECT-ABSENT, 0.8.4).
-                            let (hidden_at, hidden_sig, hidden_pk) = message_ops::deletion_proof_fields(
-                                &store, m.hidden_at, m.message_id.as_deref(),
-                            );
-                            items.push(SyncMessageItem {
-                                s: m.sender_id.clone(),
-                                t: m.text.clone(),
-                                ts: m.timestamp,
-                                sig: m.signature.clone(),
-                                pk: m.public_key.clone(),
-                                mid: m.message_id.clone(),
-                                edited_at: m.edited_at,
-                                reply_to: m.reply_to_mid.clone(),
-                                file_id: m.file_id.clone(),
-                                file_meta,
-                                hidden_at,
-                                hidden_sig,
-                                hidden_pk,
-                                order_us: m.order_us,
-                                lp_digest: m.link_preview.as_ref().map(crypto_handler::link_preview_digest),
-                                album: m.album_id.clone(),
-                                lp: m.link_preview.clone().map(Box::new),
-                                reactions,
-                                dev: m.message_id.as_ref().and_then(|mid| proofs.get(mid)).cloned().map(Box::new),
-                                hidden_dev: None,
-                                lp_dev: None,
-                            });
-                        }
-                        // A guest cannot judge a post's device: we serve only what our own
-                        // ingest would take (section 13).
-                        super::sync_handler::attach_change_proofs(&store, &mut items);
-                        super::post_proof::filter_page(Some(state), &server_id, &channel_id, &mut items, "served public");
-                        let has_more = truncated || msgs.len() as i32 >= limit || below_floor;
-
-                        let unique_senders: std::collections::HashSet<&str> = items.iter().map(|m| m.s.as_str()).collect();
-                        let own = super::profile_card::own_card(master_keypair, db_path, db_passphrase);
-                        let sender_cards = super::profile_card::cards_for_guest(&store, unique_senders, own.as_ref());
-
-                        let resp = HavenMessage::PublicChannelSyncResponse {
-                            server_id: server_id.clone(),
-                            channel_id: channel_id.clone(),
-                            messages: items,
-                            has_more,
-                            sender_cards,
-                        };
-                        // Send directly using server_id as room — guests may not be in ws_room_peers
-                        if let Ok(data) = serde_json::to_vec(&resp) {
-                            let _ = ws_cmd_tx.send(super::ws_client::WsCommand::SendDirect {
-                                room_code: server_id.clone(),
-                                target_peer: peer_str.to_string(),
-                                data,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        HavenMessage::PublicChannelListResponse { server_id, server_name, channels, server_avatar_b64, server_banner_thumb_b64 } => {
-            if peer_str == local_peer_str { return; }
-            if !guest_rooms.contains(&server_id) { return; }
-            let entries: Vec<PublicChannelEntryFfi> = channels.into_iter()
-                .map(|c| PublicChannelEntryFfi {
-                    channel_id: c.channel_id,
-                    name: c.name,
-                    category: c.category,
-                })
-                .collect();
-            let server_avatar = if server_avatar_b64.is_empty() {
-                None
-            } else {
-                base64::engine::general_purpose::STANDARD.decode(&server_avatar_b64).ok()
-            };
-            // Cap what a stranger's response can hand us: a thumb is ≤40 KB
-            // at authoring, so anything much bigger is hostile padding.
-            let server_banner_thumb = if server_banner_thumb_b64.is_empty() || server_banner_thumb_b64.len() > 80_000 {
-                None
-            } else {
-                base64::engine::general_purpose::STANDARD.decode(&server_banner_thumb_b64).ok()
-            };
-            super::image_gate::emit_guest_event(event_tx, NetworkEvent::PublicChannelListReceived {
-                server_id, server_name, channels: entries, server_avatar, server_banner_thumb,
-            });
-        }
-
-        HavenMessage::PublicChannelSyncResponse { server_id, channel_id, messages, has_more, sender_cards } => {
-            if peer_str == local_peer_str { return; }
-            if !guest_rooms.contains(&server_id) { return; }
-            // Guests hold no rows to check against, so EVERYTHING is verified from
-            // the items' own fields: public-channel sync is plaintext, so the relay
-            // or any responder can rewrite the whole batch.
-            //   * content signature  -> drop the item
-            //   * hidden flag proof  -> strip the flag (REJECT-ABSENT)
-            //   * reaction signature -> drop that reaction
-            // This is the one surface strangers see, so it gets the member-side rule.
-            let mut pk_cache = PkCache::new();
-            let mut ffi_messages: Vec<GuestSyncMessageFfi> = Vec::with_capacity(messages.len());
-            for m in messages {
-                if !message_ops::guest_item_accepted(&m, &server_id, &channel_id, &mut pk_cache) {
-                    continue;
-                }
-                let hidden_at = message_ops::verified_guest_hidden_at(
-                    &m, &server_id, &channel_id, &mut pk_cache,
-                );
-                let reactions = match &m.mid {
-                    Some(mid) => m.reactions.iter()
-                        .filter(|r| message_ops::sync_reaction_accepted(mid, r))
-                        .map(|r| GuestReactionFfi {
-                            emoji: r.e.clone(), peer_id: r.p.clone(), added_at: r.ts,
-                        })
-                        .collect(),
-                    // No mid = nothing a reaction signature could bind to.
-                    None => Vec::new(),
-                };
-                // Attachment metadata to a file card (metadata only, never bytes). The
-                // item's v2 signature binds `file_id` but NOT this blob, so require the
-                // blob to describe exactly the signed file_id: a rewriting responder can
-                // then only change cosmetic fields, never attach someone else's file id.
-                let author = super::resolver::resolve(&m.s);
-                let file_meta = m.file_meta
-                    .filter(|fm| m.file_id.as_deref() == Some(fm.fid.as_str()))
-                    .filter(|fm| file_handler::synced_card_claim_refused(fm, m.mid.as_deref(), &author).is_none())
-                    .map(|fm| GuestFileMetaFfi {
-                        file_id: fm.fid,
-                        file_name: fm.name,
-                        file_ext: fm.ext,
-                        mime_type: fm.mime,
-                        size_bytes: fm.size,
-                        is_image: fm.img,
-                        width: fm.w,
-                        height: fm.h,
-                        // Wire path: never a disk path (a responder's path is
-                        // meaningless here; bytes ride the gated request).
-                        disk_path: None,
-                    });
-                ffi_messages.push(GuestSyncMessageFfi {
-                    sender_id: m.s,
-                    text: m.t,
-                    timestamp: m.ts,
-                    message_id: m.mid,
-                    signature: m.sig,
-                    public_key: m.pk,
-                    edited_at: m.edited_at,
-                    reply_to: m.reply_to,
-                    hidden_at,
-                    reactions,
-                    file_meta,
-                    // Safe to render: `guest_item_accepted` above bound this
-                    // exact card into the signature it checked.
-                    link_preview: m.lp.map(|b| *b),
-                });
-            }
-            // Names and avatars only as each sender's own card signs them (D6).
-            let ffi_profiles: Vec<SyncSenderProfileFfi> = sender_cards.into_iter().filter_map(|(pid, given)| {
-                let (name, avatar) = super::profile_card::guest_sender(&pid, given)?;
-                Some(SyncSenderProfileFfi { peer_id: pid, name: Some(name), avatar })
-            }).collect();
-            super::image_gate::emit_guest_event(event_tx, NetworkEvent::PublicChannelSyncReceived {
-                server_id, channel_id, messages: ffi_messages, has_more, sender_profiles: ffi_profiles,
-            });
-        }
-
-        HavenMessage::PublicChannelConfigChanged { server_id, channel_id, is_public, channel_name, category } => {
-            if peer_str == local_peer_str { return; }
-            if !guest_rooms.contains(&server_id) { return; }
-            let _ = event_tx.send(NetworkEvent::PublicChannelConfigChanged {
-                server_id, channel_id, is_public, channel_name, category,
-            }).await;
-        }
-
-        HavenMessage::PublicFileHeader {
-            file_id, name, ext, mime, size, img, w, h, mid, sid, cid, ts, aes_key, aes_nonce, author, sha256,
-        } => {
-            // SECURITY receipt cap (mirrors `pending_asset_asks`): accept ONLY a
-            // fresh header answering a request WE made, for the server we made it
-            // in, and only while browsing that server as a guest. An unsolicited
-            // plaintext header would register a decrypt key and stream bytes to disk.
-            let Some((req_sid, asked, req_at)) = pending_public_file_requests.get(&file_id) else {
-                hollow_log!("[HOLLOW-SECURITY] REJECTED unsolicited PublicFileHeader for {file_id} from {peer_str}");
-                return;
-            };
-            // Only the peer we asked answers, or anyone in the room could hand the
-            // guest a file of its own under this id.
-            if asked != peer_str {
-                hollow_log!("[HOLLOW-SECURITY] REJECTED PublicFileHeader for {file_id} from {peer_str}: we asked {asked}");
-                return;
-            }
-            let fresh = file_handler::guest_answer_fresh(req_sid, *req_at, &sid);
-            pending_public_file_requests.remove(&file_id);
-            if !fresh || !guest_rooms.contains(&sid) {
-                hollow_log!("[HOLLOW-SECURITY] REJECTED PublicFileHeader for {file_id} from {peer_str} — stale or server mismatch");
-                return;
-            }
-            // The same ingest as an Olm FileHeader: 34 MB default size cap (no
-            // server state as a guest), metadata row, pending-stream key
-            // registration, FileHeaderReceived. The sender recorded is the RESPONDER.
-            file_handler::handle_envelope_file_header(
-                server_states, pending_file_streams, pending_shard_streams,
-                early_file_streams, bundle_keypair, event_tx,
-                &sid, peer_str.to_string(),
-                file_id, name, ext, mime, size, 0, img, w, h,
-                mid, Some(sid.clone()), Some(cid), ts,
-                Some(aes_key), Some(aes_nonce),
-                None, None,
-                None, false, author, sha256, None, true,
-                requested_file_receipts, declined_file_ids,
-                ws_cmd_tx, ws_room_peers, device_peer_id,
-                db_path, db_passphrase,
-            ).await;
+        // Public channels are removed: every lane check refuses this before it gets here.
+        HavenMessage::RetiredPublic {} => {
+            hollow_log!("[HOLLOW-SECURITY] Dropped a removed public-channel frame from {peer_str}");
         }
 
         HavenMessage::ChannelNotificationHint { server_id, channel_id, message_id, has_everyone, mentioned_names, is_reply: _, reply_to_sender } => {
@@ -16466,12 +15756,10 @@ async fn handle_incoming_request_inner(
             if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
                 if let Ok(Some(file_meta)) = store.get_file_metadata(&file_id) {
                         // SECURITY: serving used to be UNGATED, so any peer that
-                        // learned a file_id (guests see them in plaintext public
-                        // messages) could pull ANY file we hold, DM attachments
+                        // learned a file_id could pull ANY file we hold, DM attachments
                         // included. Serve only:
                         //   * DM files      -> the counterparty or our own siblings
-                        //   * channel files -> members; PUBLIC channels -> anyone
-                        // `requester_is_member` also picks the header transport below.
+                        //   * channel files -> members who may read the channel
                         if crate::node::blocklist::is_blocked(peer_str) {
                             hollow_log!("[HOLLOW-SECURITY] REJECTED FileRequest from {peer_str} — blocked");
                             return;
@@ -16484,58 +15772,36 @@ async fn handle_incoming_request_inner(
                             return;
                         }
                         let requester_master = super::resolver::resolve(peer_str);
-                        let (requester_is_member, public_ok) = match file_meta.context_type.as_str() {
-                            "dm" => (
+                        let requester_is_member = match file_meta.context_type.as_str() {
+                            "dm" => {
                                 super::resolver::same_identity(peer_str, local_peer_str)
-                                    || super::resolver::same_identity(peer_str, &file_meta.context_id),
-                                false,
-                            ),
+                                    || super::resolver::same_identity(peer_str, &file_meta.context_id)
+                            }
                             "channel" => {
                                 let mut parts = file_meta.context_id.splitn(2, ':');
                                 match (parts.next(), parts.next()) {
-                                    (Some(sid), Some(cid)) => match server_states.get(sid) {
-                                        Some(s) => (
-                                            // Membership is not enough for a RESTRICTED
-                                            // channel: the header we would send back
-                                            // carries the file's AES key, so serving it to
-                                            // a member who cannot see the channel hands over
-                                            // exactly what the subgroup exists to withhold.
-                                            s.is_member(&requester_master)
-                                                && crate::node::crypto_handler::channel_readable_by(
-                                                    s, &requester_master, cid,
-                                                ),
-                                            s.is_channel_public(cid),
-                                        ),
-                                        // We hold the file but no longer hold the
-                                        // server state — fail closed.
-                                        None => (false, false),
-                                    },
-                                    _ => (false, false),
+                                    // Membership is not enough for a RESTRICTED channel: the
+                                    // header we would send back carries the file's AES key, so
+                                    // serving it to a member who cannot see the channel hands
+                                    // over exactly what the subgroup exists to withhold. We hold
+                                    // the file but no longer the server state: fail closed.
+                                    (Some(sid), Some(cid)) => server_states.get(sid).is_some_and(|s| {
+                                        crate::node::crypto_handler::channel_readable_by(s, &requester_master, cid)
+                                    }),
+                                    _ => false,
                                 }
                             }
-                            _ => (false, false),
+                            _ => false,
                         };
-                        if !requester_is_member && !public_ok {
+                        if !requester_is_member {
                             hollow_log!("[HOLLOW-SECURITY] REJECTED FileRequest from {peer_str} for {file_id} — not entitled ({} file)", file_meta.context_type);
-                            return;
-                        }
-                        // A deleted public post's file stays with members as evidence (HOL-SEC-194).
-                        if !requester_is_member
-                            && file_meta.message_id.as_deref().is_some_and(|mid| store.get_channel_message_hidden_at(mid).is_some())
-                        {
-                            hollow_log!("[HOLLOW-SECURITY] REJECTED FileRequest from {peer_str} for {file_id}: its post was deleted");
                             return;
                         }
                         // One relay stream per asker and file at a time, and a bounded
                         // number in all: each ask re-encrypts the file under a fresh key, so
                         // a repeat while its stream runs would only queue the file again.
-                        // A public-channel guest's ask gives way to a member's.
                         let stream_id = file_handler::file_stream_id(&file_id, device_peer_id, peer_str);
-                        let relay_rank = if requester_is_member {
-                            super::ws_stream_transfer::RelayRank::Member
-                        } else {
-                            super::ws_stream_transfer::RelayRank::Guest
-                        };
+                        let relay_rank = super::ws_stream_transfer::RelayRank::Member;
                         if file_handler::rides_relay(webrtc_peers, pending_webrtc_sends, peer_str, &stream_id) {
                             let admit = super::ws_stream_transfer::relay_stream_admits(
                                 device_peer_id, peer_str, &stream_id, relay_rank, file_meta.size_bytes.saturating_add(16),
@@ -16598,83 +15864,57 @@ async fn handle_incoming_request_inner(
                                 } else {
                                     (None, None)
                                 };
-                                if requester_is_member {
-                                    // A member past the cut takes a channel card only with
-                                    // its author device's proof (section 13): serve the one
-                                    // the card keeps.
-                                    let meta_dev = resp_sid
-                                        .is_some()
-                                        .then(|| store.change_proofs(&[], &[file_id.as_str()]).files.remove(&file_id).map(Box::new))
-                                        .flatten();
-                                    // Members / DM parties: Olm-wrapped header (existing path).
-                                    let header = MessageEnvelope::FileHeader {
-                                        inner: Box::new(FileHeaderPayload { meta_dev,
-                                            fid: file_id.clone(),
-                                            name: file_meta.file_name.clone(),
-                                            ext: file_meta.file_ext.clone(),
-                                            mime: file_meta.mime_type.clone(),
-                                            size: file_meta.size_bytes,
-                                            chunks: 0,
-                                            img: file_meta.is_image,
-                                            w: file_meta.width,
-                                            h: file_meta.height,
-                                            mid: file_meta.message_id.clone(),
-                                            sid: resp_sid,
-                                            cid: resp_cid,
-                                            ts: file_meta.created_at,
-                                            sig: None,
-                                            pk: None,
-                                            aes_key: Some(hex::encode(enc.key)),
-                                            aes_nonce: Some(hex::encode(enc.nonce)),
-                                            target: None,
-                                            vthumb: file_meta.video_thumb.clone(),
-                                            share_ref: None,
-                                            // Bytes re-serve for an EXISTING message row —
-                                            // no sentinel insert happens (no inline_bytes),
-                                            // so no ordering stamp to carry.
-                                            order_us: None,
-                                            album: None,
-                                            inline_bytes: None,
-                                            thumb: file_meta.thumb_b64.clone(),
-                                            // Explicit-pull response — the receiver's
-                                            // receipt bypasses the gate; no voice flag
-                                            // is persisted to rehydrate from.
-                                            voice: false,
-                                            author: served_author.clone(),
-                                            sha256: file_meta.sha256.clone(),
-                                        }),
-                                    };
-                                    let header_json = serde_json::to_string(&header).unwrap_or_default();
-                                    send_encrypted_message(
-                                        olm, crypto_store,
-                                        &peer_str, &header_json, event_tx,
-                                        ws_cmd_tx, ws_room_peers,
-                                    ).await;
-                                } else {
-                                    // Non-member on a PUBLIC channel (guest browser).
-                                    super::olm_lane::carry(
-                                        ws_cmd_tx, peer_str, None,
-                                        &HavenMessage::PublicFileHeader {
-                                            file_id: file_id.clone(),
-                                            name: file_meta.file_name.clone(),
-                                            ext: file_meta.file_ext.clone(),
-                                            mime: file_meta.mime_type.clone(),
-                                            size: file_meta.size_bytes,
-                                            img: file_meta.is_image,
-                                            w: file_meta.width,
-                                            h: file_meta.height,
-                                            mid: file_meta.message_id.clone(),
-                                            sid: resp_sid.clone().unwrap_or_default(),
-                                            cid: resp_cid.clone().unwrap_or_default(),
-                                            ts: file_meta.created_at,
-                                            aes_key: hex::encode(enc.key),
-                                            aes_nonce: hex::encode(enc.nonce),
-                                            author: served_author.clone(),
-                                            sha256: file_meta.sha256.clone(),
-                                        },
-                                        super::olm_lane::NoSession::Queue,
-                                    );
-                                }
+                                // A member past the cut takes a channel card only with
+                                // its author device's proof (section 13): serve the one
+                                // the card keeps.
+                                let meta_dev = resp_sid
+                                    .is_some()
+                                    .then(|| store.change_proofs(&[], &[file_id.as_str()]).files.remove(&file_id).map(Box::new))
+                                    .flatten();
+                                // Members / DM parties: Olm-wrapped header (existing path).
+                                let header = MessageEnvelope::FileHeader {
+                                    inner: Box::new(FileHeaderPayload { meta_dev,
+                                        fid: file_id.clone(),
+                                        name: file_meta.file_name.clone(),
+                                        ext: file_meta.file_ext.clone(),
+                                        mime: file_meta.mime_type.clone(),
+                                        size: file_meta.size_bytes,
+                                        chunks: 0,
+                                        img: file_meta.is_image,
+                                        w: file_meta.width,
+                                        h: file_meta.height,
+                                        mid: file_meta.message_id.clone(),
+                                        sid: resp_sid,
+                                        cid: resp_cid,
+                                        ts: file_meta.created_at,
+                                        sig: None,
+                                        pk: None,
+                                        aes_key: Some(hex::encode(enc.key)),
+                                        aes_nonce: Some(hex::encode(enc.nonce)),
+                                        target: None,
+                                        vthumb: file_meta.video_thumb.clone(),
+                                        share_ref: None,
+                                        // Bytes re-serve for an EXISTING message row —
+                                        // no sentinel insert happens (no inline_bytes),
+                                        // so no ordering stamp to carry.
+                                        order_us: None,
+                                        album: None,
+                                        inline_bytes: None,
+                                        thumb: file_meta.thumb_b64.clone(),
+                                        // Explicit-pull response — the receiver's
+                                        // receipt bypasses the gate; no voice flag
+                                        // is persisted to rehydrate from.
+                                        voice: false,
+                                        author: served_author.clone(),
+                                        sha256: file_meta.sha256.clone(),
+                                    }),
+                                };
+                                let header_json = serde_json::to_string(&header).unwrap_or_default();
+                                send_encrypted_message(
+                                    olm, crypto_store,
+                                    &peer_str, &header_json, event_tx,
+                                    ws_cmd_tx, ws_room_peers,
+                                ).await;
 
                                     // Always the whole file: this ask's key is new, so a
                                     // suffix would decrypt against nothing the asker holds.

@@ -119,9 +119,6 @@ pub enum WsCommand {
     LeaveRoom { room_code: String },
     /// Broadcast an encrypted message to all peers in a room.
     SendToRoom { room_code: String, data: Vec<u8> },
-    /// A room broadcast that also reaches the peers a door-locked room hides: public
-    /// channel traffic, which guests read.
-    SendPublic { room_code: String, data: Vec<u8> },
     /// Send directly to a specific peer in a room (for shard transfers).
     SendDirect { room_code: String, target_peer: String, data: Vec<u8> },
     /// Send directly to a peer, flagged as carrying an inlined image. Identical
@@ -904,7 +901,6 @@ impl Rooms {
             | WsCommand::DiscoverPeers { room_code }
             | WsCommand::RosterCheck { room_code, .. }
             | WsCommand::SendToRoom { room_code, .. }
-            | WsCommand::SendPublic { room_code, .. }
             | WsCommand::SendToRoomTopic { room_code, .. }
             | WsCommand::SendDirect { room_code, .. }
             | WsCommand::SendDirectImage { room_code, .. }
@@ -1477,7 +1473,6 @@ impl Client {
                 Price { room_state: true, ..at(room_code, relay_pace::broadcast_cost(rooms, room_code), None) }
             }
             WsCommand::SendToRoom { room_code, .. }
-            | WsCommand::SendPublic { room_code, .. }
             | WsCommand::SendToRoomTopic { room_code, .. } => at(room_code, relay_pace::broadcast_cost(rooms, room_code), None),
             WsCommand::SendDirect { room_code, target_peer, .. } | WsCommand::SendDirectImage { room_code, target_peer, .. } => {
                 Price { to: Some(target_peer.clone()), ..at(room_code, relay_pace::direct_cost(rooms, room_code), Some(target_peer)) }
@@ -2550,7 +2545,6 @@ impl Queued for WsCommand {
         const OVERHEAD: usize = 128;
         let payload = match self {
             WsCommand::SendToRoom { data, .. }
-            | WsCommand::SendPublic { data, .. }
             | WsCommand::SendDirect { data, .. }
             | WsCommand::SendDirectImage { data, .. }
             | WsCommand::SendBinaryDirect { data, .. }
@@ -2575,7 +2569,6 @@ impl Queued for WsCommand {
             | WsCommand::SetDoor { .. }
             | WsCommand::SetOfflineBuffer { .. } => Class::RoomState,
             WsCommand::SendToRoom { data, .. }
-            | WsCommand::SendPublic { data, .. }
             | WsCommand::SendDirect { data, .. }
             | WsCommand::SendDirectImage { data, .. }
             | WsCommand::SendBinaryDirect { data, .. }
@@ -2617,7 +2610,7 @@ fn sealed_parts(frame: &[u8]) -> Option<(i64, &[u8])> {
 fn binary_payload(frame: &[u8]) -> Option<&[u8]> {
     let (&op, mut rest) = frame.split_first()?;
     let fields = match op {
-        0x03 | 0x0A => 1,
+        0x03 => 1,
         0x02 | 0x04 | 0x07 | 0x08 => 2,
         0x09 => 3,
         _ => return None,
@@ -2650,7 +2643,6 @@ fn command_frame(cmd: &WsCommand) -> Option<Frame> {
     match cmd {
         WsCommand::SendBinaryDirect { room_code, target_peer, data, .. } => Some(binary_frame(0x02, &[room_code, target_peer], data)),
         WsCommand::SendToRoom { room_code, data } => Some(binary_frame(0x03, &[room_code], data)),
-        WsCommand::SendPublic { room_code, data } => Some(binary_frame(0x0A, &[room_code], data)),
         WsCommand::SendDirect { room_code, target_peer, data } => Some(binary_frame(0x04, &[room_code, target_peer], data)),
         // Same layout as 0x04, but 0x08 tells the relay this direct carries an inlined
         // image, so the image cap applies to its offline buffer.
@@ -4619,7 +4611,6 @@ mod tests {
             other => panic!("not text: {other:?}"),
         };
         assert_eq!(bin(WsCommand::SendToRoom { room_code: "r".into(), data: vec![1, 2] }), b"\x03r\x00\x01\x02");
-        assert_eq!(bin(WsCommand::SendPublic { room_code: "r".into(), data: vec![1] }), b"\x0ar\x00\x01");
         assert_eq!(bin(WsCommand::SendDirect { room_code: "r".into(), target_peer: "p".into(), data: vec![1] }), b"\x04r\x00p\x00\x01");
         assert_eq!(bin(WsCommand::SendDirectImage { room_code: "r".into(), target_peer: "p".into(), data: vec![1] }), b"\x08r\x00p\x00\x01");
         assert_eq!(bin(WsCommand::SendBinaryDirect { room_code: "r".into(), target_peer: "p".into(), data: vec![1], credit: Default::default() }), b"\x02r\x00p\x00\x01");

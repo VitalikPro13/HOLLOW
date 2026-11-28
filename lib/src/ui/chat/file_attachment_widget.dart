@@ -11,8 +11,6 @@ import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/event_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
-import 'package:hollow/src/core/providers/server_provider.dart';
-import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/ui/components/hollow_toast.dart';
@@ -659,8 +657,7 @@ class FileAttachmentWidget extends ConsumerWidget {
 ///
 /// A share-backed file rejoins its swarm through the PERSISTED share ref,
 /// because a FileRequest response would hit our own size cap and cannot
-/// resume a share. A guest in a public channel goes through the
-/// receipt-gated RequestPublicFile; everything else is a FileRequest.
+/// resume a share. Everything else is a FileRequest.
 Future<void> startManualAttachmentDownload(
   BuildContext context, WidgetRef ref, FileAttachment attachment) async {
   final transfer = ref.read(fileTransferProvider)[attachment.fileId];
@@ -682,8 +679,8 @@ Future<void> startManualAttachmentDownload(
     final isChannel = contextType == 'channel' && contextId.contains(':');
     final serverId = isChannel ? contextId.split(':').first : '';
 
-    // A FileRequest answers itself on the card; the other two branches have
-    // no such state, so they keep their toast.
+    // A FileRequest answers itself on the card; the share branch has no such
+    // state, so it keeps its toast.
     var announce = true;
 
     if (shareRoot != null && shareKey != null) {
@@ -696,14 +693,6 @@ Future<void> startManualAttachmentDownload(
             serverId: serverId,
             sequential: isVideo,
           );
-    } else if (isChannel &&
-        !ref.read(serverListProvider).containsKey(serverId)) {
-      // A guest viewing a public channel.
-      await crdt_api.requestPublicFile(
-        serverId: serverId,
-        fileId: attachment.fileId,
-        peerHint: info?.senderId,
-      );
     } else {
       final target = contextType == 'dm' ? contextId : info?.senderId;
       if (target == null || target.isEmpty) {

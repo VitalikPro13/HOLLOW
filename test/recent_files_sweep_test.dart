@@ -167,7 +167,7 @@ void main() {
       _file('expired', expiredAt: 1),
       _file('in-flight'),
       _file('shared', share: 'ab' * 32),
-      _file('guest', context: 'guest'),
+      _file('unknown', context: 'unknown'),
       _file('wanted'),
     ], busy: {'in-flight'});
     expect(picked, ['wanted']);

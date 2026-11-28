@@ -140,7 +140,7 @@ Current variants that correctly emit `ServerUpdated`: `ServerSettingChanged`, `S
 
 ### Channel property changes require optimistic UI updates
 
-**Rule:** Channel property changes (visibility, posting, is_public) must apply optimistic updates via `channelListProvider.updateChannel()` BEFORE the FFI call, not after.
+**Rule:** Channel property changes (visibility, posting, access labels) must apply optimistic updates via `channelListProvider.updateChannel()` BEFORE the FFI call, not after.
 
 **Why:** CrdtStore is a fire-and-forget actor that batches writes via mpsc. When the `ServerUpdated` event fires (triggered by the CRDT broadcast), the DB write may not be flushed yet. The `_refreshServerState()` handler in `event_provider.dart` calls `loadForServer()` which reads from the DB -- if the write hasn't landed, it reads stale data and the UI reverts briefly. The 50ms delay on `loadForServer` in `_refreshServerState()` mitigates this but optimistic update is the primary fix.
 
@@ -160,7 +160,7 @@ Current variants that correctly emit `ServerUpdated`: `ServerSettingChanged`, `S
 
 **Correct approach:** Every new field on a persisted struct gets `#[serde(default)]`. Use appropriate default values (empty HashMap, empty Vec, false, 0, None). Test by verifying that a DB created before the change still loads correctly after the change.
 
-Fields that already have `#[serde(default)]` in ServerState: `nicknames`, `twitch_usernames`, `pinned_messages`, `channel_layout`, `storage_pledges`, `settings` (actually required), `role_permissions`, `banned_members`, `labels`, `label_assignments`. Also `ChannelInfo.is_public` has `#[serde(default)]` (defaults to `false` = private/MLS-encrypted).
+Fields that already have `#[serde(default)]` in ServerState: `nicknames`, `twitch_usernames`, `pinned_messages`, `channel_layout`, `storage_pledges`, `settings` (actually required), `role_permissions`, `banned_members`, `labels`, `label_assignments`. Also `ChannelInfo.is_public` has `#[serde(default)]`: public channels were removed in 0.15, but the field stays so old stored states still load; no transport or access decision reads it.
 
 ---
 
@@ -322,7 +322,7 @@ socket and tells nobody, mirroring the field.
 
 ### Explicit file requests carry a receipt that bypasses the size cap
 
-**Rule:** Every explicit pull (`NodeCommand::RequestFile` / `RequestPublicFile`) records `requested_file_receipts[fid]`; the answering FileHeader bypasses the per-context size cap AND the auto-download gate. Never remove this — the >34 MB share-backed fallback re-serve arrives WITHOUT a share_ref and would be rejected by the requester's own 34 MB cap (the pre-#41 "manual download of big files is broken" bug). The persisted `files.share_ref_json` column is the other half of that fix.
+**Rule:** Every explicit pull (`NodeCommand::RequestFile`) records `requested_file_receipts[fid]`; the answering FileHeader bypasses the per-context size cap AND the auto-download gate. Never remove this — the >34 MB share-backed fallback re-serve arrives WITHOUT a share_ref and would be rejected by the requester's own 34 MB cap (the pre-#41 "manual download of big files is broken" bug). The persisted `files.share_ref_json` column is the other half of that fix.
 
 ### Portable mode: the data folder is `hollow_data`, never `data`
 
@@ -401,12 +401,12 @@ Additionally, `handle_send_file()` skips writing ciphertext to temp file and ski
 
 ### Sync `hidden_at` applies ONLY with the author's deletion proof (REJECT-ABSENT, 0.8.4)
 
-**Rule:** A `hidden_at` arriving on a sync item is applied ONLY when its `hidden_sig`/`hidden_pk` verify as the AUTHOR's own `"ch-delete"`/`"dm-delete"` signature, reconstructed from the RECEIVER's row (`message_ops::apply_verified_channel_deletion` / `apply_verified_dm_deletion`; the guest public-channel preview verifies item-locally via `verified_guest_hidden_at`). Absent proof = the flag is DROPPED — there is deliberately NO tolerate-absent fallback (omitting the sig would reopen the hole). Never call the bare `set_*_message_hidden` from a sync path.
+**Rule:** A `hidden_at` arriving on a sync item is applied ONLY when its `hidden_sig`/`hidden_pk` verify as the AUTHOR's own `"ch-delete"`/`"dm-delete"` signature, reconstructed from the RECEIVER's row (`message_ops::apply_verified_channel_deletion` / `apply_verified_dm_deletion`). Absent proof = the flag is DROPPED — there is deliberately NO tolerate-absent fallback (omitting the sig would reopen the hole). Never call the bare `set_*_message_hidden` from a sync path.
 
-**Why:** A bare hidden flag in a sync batch is a forge-a-deletion / censorship primitive: any sync responder (or a relay tampering with a plaintext public-channel batch) could hide arbitrary messages on the victim. Deletes are SELF-ONLY, so verification is a plain author-signature check — but the author MUST be derived from the receiver's row (channel: `get_channel_message_sender` → resolve; DM: `get_dm_message_is_mine` picks signer/ctx), never from item fields the responder controls: trusting the item's `mine` flag would let a friend "delete" YOUR message with THEIR own valid signature.
+**Why:** A bare hidden flag in a sync batch is a forge-a-deletion / censorship primitive: any sync responder could hide arbitrary messages on the victim. Deletes are SELF-ONLY, so verification is a plain author-signature check — but the author MUST be derived from the receiver's row (channel: `get_channel_message_sender` → resolve; DM: `get_dm_message_is_mine` picks signer/ctx), never from item fields the responder controls: trusting the item's `mine` flag would let a friend "delete" YOUR message with THEIR own valid signature.
 
 **Where:**
-- Build (attach proof): `message_ops::deletion_proof_fields()` reads `message_deletions` via `store.load_deletion_proof()`; sites: `sync_handler.rs:channel_sync_items`, `swarm.rs:build_dm_sync_items`, the swarm.rs public-channel sync responder
+- Build (attach proof): `message_ops::deletion_proof_fields()` reads `message_deletions` via `store.load_deletion_proof()`; sites: `sync_handler.rs:channel_sync_items`, `swarm.rs:build_dm_sync_items`
 - Apply (verify + store-forward): `sync_handler.rs:apply_sync_item_extras` and the swarm.rs ChannelSyncBatch / DmSyncBatch / DmSiblingSyncBatch arms — all through `apply_verified_*_deletion`, which also ADOPTS the proof (`set_*_hidden_verified`) so the deletion keeps propagating under reject-absent
 - Accepted cost: pre-signing (unsigned) legacy deletions no longer propagate through sync; since 0.8.5 v1 delete sigs no longer verify either
 
@@ -485,7 +485,7 @@ Related: `FadeTransition` drops its subtree from the SEMANTICS tree at opacity 0
 
 ### Never wrap SelectionArea AROUND a scrolling message list
 
-**Rule:** Scope selection to the ROWS whenever the interface scale is not 100%. `reversedChatList` (and `archive_message_list.dart`, `guest_chat_pane.dart`) branch on `selectionMustBeScopedToRows(context)` and wrap each row in `chatSelectionArea()` instead of the list.
+**Rule:** Scope selection to the ROWS whenever the interface scale is not 100%. `reversedChatList` (and `archive_message_list.dart`) branch on `selectionMustBeScopedToRows(context)` and wrap each row in `chatSelectionArea()` instead of the list.
 
 **Why:** Flutter 3.44's `_ScrollableSelectionContainerDelegate` (`widgets/scrollable.dart`) infers the selection edge by adding the scroll delta in LOCAL space — `box.localToGlobal(local.translate(deltaToOrigin))` — then subtracting the same delta in GLOBAL space. Our root `UiScale` transform sits between the two, leaving an error of `scrollOffset * (scale - 1)`: exactly zero at 100%, growing with how far back the conversation is scrolled. Once that phantom edge lands in the 100px auto-scroll zone, `EdgeDraggingAutoScroller` starts, and NOTHING stops it on pointer-up (only a `pending` child result or `dispose` call `stopAutoScroll`). Issue #35: a plain left-click jumped the chat; a drag toward the top edge never stopped. Scoping selection to the row removes the Scrollable from between the `SelectableRegion` and the selectables, so the delegate never exists.
 
@@ -548,7 +548,7 @@ Related: `FadeTransition` drops its subtree from the SEMANTICS tree at opacity 0
 
 **Why:** the interface scale (`UiScale`, issue #20) puts a `Transform` between the window and the Navigator, so "global" coordinates and the coordinate space an `Overlay` child is positioned in differ by the zoom factor. At 150% a popup anchored with raw global coordinates lands half a screen from its button. The helpers resolve the same `Overlay.of(context)` the popup helpers insert into, so anchor and entry always share one space — and at 100% they return exactly what the old code did, which is why the conversion was safe to do wholesale.
 
-**Where:** 16 sites — tooltip, profile card, server folder, download manager, emoji picker + emote context menu, message action bar, both volume popups, guest context menu, composer emoji anchors. `message_action_bar.dart` and `share_volume_control.dart` already passed `ancestor: overlayBox` and were correct all along.
+**Where:** 15 sites (the guest context menu went with public channels) — tooltip, profile card, server folder, download manager, emoji picker + emote context menu, message action bar, both volume popups, composer emoji anchors. `message_action_bar.dart` and `share_volume_control.dart` already passed `ancestor: overlayBox` and were correct all along.
 
 **Verified NOT affected (do not re-chase):** `DragUpdateDetails.delta` is already child-local under a transform, `CompositedTransformFollower`/`LayerLink` are transform-aware, and `Slider` maps the pointer through `globalToLocal`.
 
@@ -666,7 +666,7 @@ This is the single most dangerous gotcha in the codebase. It has caused data los
 
 ### Channel visibility is cryptographically enforced via per-channel MLS subgroups (Option B, TEXT + VOICE)
 
-**Rule (UPDATED 2026-06-22 — Option B Phase 1 TEXT + Phase 2 VOICE both live):** A RESTRICTED channel (`visibility != Everyone && !is_public`, i.e. `ServerState::channel_uses_subgroup`) is MLS-encrypted under its OWN subgroup keyed `crate::crypto::subgroup_id(server, channel)` = `"{server}#{channel}"`, NOT the server-wide group. Only members whose role satisfies the tier hold the subgroup key, so a non-qualifying member never receives a decryptable copy. `Everyone` channels stay on the server-wide group; public channels stay plaintext.
+**Rule (UPDATED 2026-06-22 — Option B Phase 1 TEXT + Phase 2 VOICE both live):** A RESTRICTED channel (`visibility != Everyone` or any visibility label, i.e. `ServerState::channel_uses_subgroup` = `ChannelInfo::restricted`) is MLS-encrypted under its OWN subgroup keyed `crate::crypto::subgroup_id(server, channel)` = `"{server}#{channel}"`, NOT the server-wide group. Only members whose role satisfies the tier hold the subgroup key, so a non-qualifying member never receives a decryptable copy. `Everyone` channels stay on the server-wide group (every channel is MLS since public channels went in 0.15).
 
 **VOICE (Phase 2):** a restricted voice channel's SFrame media key is derived from the SUBGROUP `export_secret`, not the server group — a non-qualifying member can't derive it (decodes nothing) AND is rejected from joining outright (`handle_voice_channel_join` `can_see_channel` guard). `NetworkEvent::MlsEpochChanged` carries `channel_id: Option<String>` so Dart routes the key to that voice channel's cryptor; `voiceChannelProvider` caches SFrame keyed `(serverId, channelId)`. Mid-call demotion → subgroup remove-commit → MlsEpochChanged(cid) → forward-secrecy re-key for remaining participants + `auto_leave_invisible_voice_channels` hangs up the demoted member (runs on BOTH the plaintext AND MLS CrdtOp apply paths; Dart `_evictVoiceIfInvisible` is the belt-and-suspenders that calls `leaveChannel()`). VC participants key on the ROUTABLE WS sender, never the MLS leaf credential (multi-device: they differ → phantom participant).
 

@@ -11,7 +11,6 @@ import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/core/providers/split_view_provider.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
-import 'package:hollow/src/ui/guest/guest_chat_pane.dart';
 import 'package:hollow/src/ui/mobile/channel_on_screen_route.dart';
 
 const _general = (serverId: 'srv', channelId: 'general');
@@ -223,20 +222,8 @@ void main() {
         [(serverId: 'srv', channelId: 'art')]);
   });
 
-  group('guest view sweep', () {
-    const mb = 1024 * 1024;
-    bool takes({bool shown = true, int limitMb = 34, bool image = true, int size = mb}) =>
-        guestSweepTakes(appOnScreen: shown, limitMb: limitMb, isImage: image, sizeBytes: size);
-
-    test('pulls images in view within the limit', () {
-      expect(takes(), isTrue);
-      expect(takes(image: false), isFalse);
-      expect(takes(limitMb: 0), isFalse);
-      expect(takes(size: 34 * mb + 1), isFalse);
-    });
-
-    test('a hidden, minimized, backgrounded or locked app pulls nothing', () {
-      expect(takes(shown: false), isFalse);
+  group('app on screen', () {
+    test('a hidden, minimized, backgrounded or locked app is off screen', () {
       for (final hidden in [
         appOnScreenOf(windowVisible: false, windowMinimized: false, appBackground: false, appLocked: false),
         appOnScreenOf(windowVisible: true, windowMinimized: true, appBackground: false, appLocked: false),

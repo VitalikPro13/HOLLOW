@@ -2,7 +2,7 @@
 //!
 //! Connects invisibly and joins ONE room: the DM room for the sender (Olm), or
 //! the SERVER room for a channel wake (MLS group ciphertext fanned out per
-//! offline member, or signed public-channel plaintext). No CRDT, no gossip.
+//! offline member). No CRDT, no gossip.
 
 use crate::storage::{ChannelInsert, KeptPool};
 use std::time::Duration;
@@ -44,7 +44,7 @@ pub(crate) struct FetchedDm {
 
 /// Run a one-shot fetch: connect invisibly, join one room, collect messages.
 ///
-/// `server_room` Some = a CHANNEL wake (MLS, or public plaintext), None = a DM
+/// `server_room` Some = a CHANNEL wake (MLS), None = a DM
 /// wake. `peer_id` is the DEVICE the socket AUTHENTICATES as: the relay keyed
 /// this device's push token and offline buffer by it. `local_master` is this
 /// identity's MASTER, and the DM room is derived from it plus the sender's
@@ -418,7 +418,7 @@ pub(crate) fn handle_binary_frame(
     if let Some((from, room, frame, payload, sealed_at)) = payload {
         if let Some(sid) = wake.server.clone() {
             if let Some(entry) = try_process_channel_msg(
-                &from, &payload, mls, posts_stored, db_path, db_passphrase, local_master,
+                &payload, mls, posts_stored, db_path, db_passphrase, local_master,
             ) {
                 messages.push(entry);
             } else if data[0] == 0x06
@@ -600,13 +600,13 @@ fn split_relay_frame(body: &[u8], topic: bool) -> Option<(String, String, &[u8])
     Some((room, sender, &rest[sender_end + 1..]))
 }
 
-/// Process a channel-wake payload: an MLS-encrypted or public channel message.
+/// Process a channel-wake payload: an MLS-encrypted channel message. Any other
+/// frame, a removed public channel's plaintext post included, stores nothing.
 ///
 /// A stale-epoch decrypt failure (a member missed a commit while offline) is
 /// logged and skipped: the banner falls back to a content-free line and the app
-/// self-heals on next open. Public channels are signed plaintext.
+/// self-heals on next open.
 fn try_process_channel_msg(
-    from: &str,
     data: &str,
     mls: &mut Option<MlsManager>,
     posts_stored: &mut Vec<PostRead>,
@@ -719,71 +719,6 @@ fn try_process_channel_msg(
                 // full app's channel sync — not notification-worthy here.
                 _ => None,
             }
-        }
-        HavenMessage::PublicChannelMessage {
-            server_id, channel_id, text, ts, sig, pk, mid, reply_to, file_id,
-            link_preview, order_us, album,
-            // Guest display metadata — irrelevant to the push-fetch path
-            // (members store metadata from the MLS FileHeader instead).
-            file_meta: _,
-            dev,
-        } => {
-            // Plaintext, so anyone in the room can send one: only a channel that is
-            // public in our own state takes it (guests get no pushes). Meeting chat
-            // is never stored.
-            if crate::node::conference::is_conference_sid(&server_id) {
-                return None;
-            }
-            let state = stored_server_state(db_path, db_passphrase, &server_id)?;
-            if !crate::node::message_ops::public_frame_accepted(Some(&state), false, &server_id, &channel_id) {
-                return None;
-            }
-            // Public channels: signed plaintext. The frame author is the sender's
-            // DEVICE id but the message is attributed to their MASTER, so resolve
-            // and the fetched row lands master-keyed like the live handler's.
-            let sender_master = crate::node::resolver::resolve(from);
-            // Public channels are PLAINTEXT, so a hostile relay can tamper in
-            // flight. The push path must reject a present-but-invalid signature
-            // too, or the tampered row is stored and never re-verified.
-            let lp_digest = link_preview.as_ref()
-                .map(crate::node::crypto_handler::link_preview_digest);
-            let extras = crate::node::crypto_handler::SignedExtras {
-                mid: Some(&mid),
-                reply_to: reply_to.as_deref(),
-                file_id: file_id.as_deref(),
-                order_us,
-                lp_digest: lp_digest.as_deref(),
-                album: album.as_deref().map(String::as_str),
-            };
-            if fetch_channel_sig_rejected(
-                &sender_master, &server_id, &channel_id, ts, &text,
-                sig.as_deref(), pk.as_deref(), &extras,
-            ) || fetch_post_refused(
-                &state, &sender_master, &server_id, &channel_id, file_id.is_some(), ts,
-                db_path, db_passphrase,
-            ) {
-                return None;
-            }
-            if insert_channel_row(
-                db_path, db_passphrase, &server_id, &channel_id, &sender_master, &text, ts,
-                sig.as_deref(), pk.as_deref(), Some(&mid), reply_to.as_deref(),
-                file_id.as_deref(), order_us, album.as_deref().map(String::as_str), link_preview.as_ref(), dev.as_deref(),
-            ) == Some(ChannelInsert::Cleared) {
-                return None;
-            }
-            let mentions_me = fetched_post_mentions(
-                &state, local_master, &text, reply_to.as_deref(), db_path, db_passphrase,
-            );
-            banner_worthy(&sender_master).then_some(FetchedDm {
-                from_peer: sender_master,
-                text,
-                timestamp: ts,
-                message_id: mid,
-                image_path: None,
-                server_id: Some(server_id),
-                channel_id: Some(channel_id),
-                mentions_me,
-            })
         }
         _ => None,
     }
@@ -957,7 +892,7 @@ fn stored_server_state(
 /// again from the channel's ring.
 fn channel_wake_keeps(from: &str, payload: &str, wake: &mut Wake, db_path: &str, db_passphrase: &str) -> bool {
     let Ok(msg) = serde_json::from_str::<HavenMessage>(payload) else { return false };
-    if matches!(msg, HavenMessage::MlsChannelMessage { .. } | HavenMessage::PublicChannelMessage { .. })
+    if matches!(msg, HavenMessage::MlsChannelMessage { .. })
         || !crate::node::fetch_keep::durable(&msg)
         || crate::node::blocklist::is_blocked(from)
         || crate::node::resolver::is_revoked(from)
@@ -1005,8 +940,7 @@ fn fetch_post_refused(
 /// signature is accepted, absent included (the 0.8.5 backfill rule).
 ///
 /// Both sync and the app dedup by `message_id`, so an unchecked row would never
-/// be re-verified. A hostile relay can tamper with a plaintext public-channel
-/// frame; for MLS this is defence in depth behind group membership.
+/// be re-verified. For MLS this is defence in depth behind group membership.
 #[allow(clippy::too_many_arguments)]
 fn fetch_channel_sig_rejected(
     sender_master: &str,
@@ -2898,43 +2832,6 @@ mod tests {
         crate::node::resolver::clear_all();
     }
 
-    /// A-T08. Meeting chat is never stored, so a public frame naming a meeting is
-    /// dropped even where a state held for that id would take it.
-    #[test]
-    fn a_public_frame_naming_a_meeting_is_never_stored() {
-        let _g = crate::node::resolver::test_lock();
-        crate::node::resolver::clear_all();
-        crate::node::blocklist::clear_for_test();
-        let (_tmp, path, pass) = temp_store();
-        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
-        let (author, me) = (kp(177), kp(178));
-        let (a, m) = (author.peer_id(), me.peer_id());
-        let meeting = format!("{}{}", crate::node::conference::CONF_SID_PREFIX, "ab".repeat(16));
-        assert!(crate::node::conference::is_conference_sid(&meeting));
-        let posted = |sid: &str, mid: &str| {
-            let mut state = server_with(sid, &[(&a, "Ann"), (&m, "Me")]);
-            let cid = state.channels.keys().next().expect("the founder's channel").clone();
-            state.channels.get_mut(&cid).unwrap().is_public = true;
-            store.save_server_state(sid, &serde_json::to_string(&state).unwrap()).unwrap();
-            let ts = crate::node::frame_auth::now_ms();
-            let extras = SignedExtras { mid: Some(mid), order_us: Some(ts * 1000), ..SignedExtras::default() };
-            let context = format!("{sid}:{cid}");
-            let (sig, pk) = sign_message_versioned(&author, &pk_b64(&author), "ch", &context, &a, ts, &extras, "hello");
-            let frame = serde_json::to_string(&HavenMessage::PublicChannelMessage {
-                server_id: sid.into(), channel_id: cid, text: "hello".into(), ts, sig, pk, mid: mid.into(),
-                reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None,
-                file_meta: None, dev: None,
-            })
-            .unwrap();
-            let mut mls = None;
-            let _ = try_process_channel_msg(&a, &frame, &mut mls, &mut Vec::new(), &path, &pass, &m);
-            store.channel_message_exists(mid)
-        };
-        assert!(posted("srv-a-t08", "a-t08-server"), "the same public post in a server is stored");
-        assert!(!posted(&meeting, "a-t08-meeting"), "a meeting's public frame was stored");
-        crate::node::resolver::clear_all();
-    }
-
     /// Section 13 in the push fetch: a fetched post keeps its device proof only when the
     /// proof is for this post, its words included, so the rows it serves back later never
     /// carry a proof that proves nothing.
@@ -2948,22 +2845,18 @@ mod tests {
         let (author, me, device) = (kp(181), kp(182), kp(183));
         let (a, m) = (author.peer_id(), me.peer_id());
         let sid = "srv-b15-fetch";
-        let mut state = server_with(sid, &[(&a, "Ann"), (&m, "Me")]);
+        let state = server_with(sid, &[(&a, "Ann"), (&m, "Me")]);
         let cid = state.channels.keys().next().expect("the founder's channel").clone();
-        state.channels.get_mut(&cid).unwrap().is_public = true;
-        store.save_server_state(sid, &serde_json::to_string(&state).unwrap()).unwrap();
         let fetched = |mid: &str, proof_text: &str| {
             let ts = crate::node::frame_auth::now_ms();
             let extras = SignedExtras { mid: Some(mid), order_us: Some(ts * 1000), ..SignedExtras::default() };
             let (sig, pk) = sign_message_versioned(&author, &pk_b64(&author), "ch", &format!("{sid}:{cid}"), &a, ts, &extras, "hello");
             let version = crate::node::post_proof::Version { sid, cid: &cid, sender: &a, ts, edited_at: None, text: proof_text, x: &extras };
-            let frame = serde_json::to_string(&HavenMessage::PublicChannelMessage {
-                server_id: sid.into(), channel_id: cid.clone(), text: "hello".into(), ts, sig, pk, mid: mid.into(),
-                reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None,
-                file_meta: None, dev: crate::node::post_proof::sign(&device, &version),
-            })
-            .unwrap();
-            let _ = try_process_channel_msg(&a, &frame, &mut None, &mut Vec::new(), &path, &pass, &m);
+            let dev = crate::node::post_proof::sign(&device, &version);
+            let _ = insert_channel_row(
+                &path, &pass, sid, &cid, &a, "hello", ts, sig.as_deref(), pk.as_deref(), Some(mid), None, None,
+                Some(ts * 1000), None, None, dev.as_deref(),
+            );
             assert!(store.channel_message_exists(mid), "the fetch stores the post");
             store.channel_post_proofs(&[mid]).get(mid).map(|d| d.device.clone())
         };

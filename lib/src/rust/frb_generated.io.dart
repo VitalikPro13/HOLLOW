@@ -124,9 +124,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GameCardDetails dco_decode_box_autoadd_game_card_details(dynamic raw);
 
   @protected
-  GuestFileMetaFfi dco_decode_box_autoadd_guest_file_meta_ffi(dynamic raw);
-
-  @protected
   HollowpackImport dco_decode_box_autoadd_hollowpack_import(dynamic raw);
 
   @protected
@@ -243,15 +240,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GifPage dco_decode_gif_page(dynamic raw);
 
   @protected
-  GuestFileMetaFfi dco_decode_guest_file_meta_ffi(dynamic raw);
-
-  @protected
-  GuestReactionFfi dco_decode_guest_reaction_ffi(dynamic raw);
-
-  @protected
-  GuestSyncMessageFfi dco_decode_guest_sync_message_ffi(dynamic raw);
-
-  @protected
   HollowpackFile dco_decode_hollowpack_file(dynamic raw);
 
   @protected
@@ -346,12 +334,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<GifItem> dco_decode_list_gif_item(dynamic raw);
 
   @protected
-  List<GuestReactionFfi> dco_decode_list_guest_reaction_ffi(dynamic raw);
-
-  @protected
-  List<GuestSyncMessageFfi> dco_decode_list_guest_sync_message_ffi(dynamic raw);
-
-  @protected
   List<HollowpackFile> dco_decode_list_hollowpack_file(dynamic raw);
 
   @protected
@@ -407,11 +389,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
-
-  @protected
-  List<PublicChannelEntryFfi> dco_decode_list_public_channel_entry_ffi(
-    dynamic raw,
-  );
 
   @protected
   List<ReadMarkerEntry> dco_decode_list_read_marker_entry(dynamic raw);
@@ -494,11 +471,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<StoredReaction> dco_decode_list_stored_reaction(dynamic raw);
 
   @protected
-  List<SyncSenderProfileFfi> dco_decode_list_sync_sender_profile_ffi(
-    dynamic raw,
-  );
-
-  @protected
   List<UserProfile> dco_decode_list_user_profile(dynamic raw);
 
   @protected
@@ -530,9 +502,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GameCardDetails? dco_decode_opt_box_autoadd_game_card_details(dynamic raw);
-
-  @protected
-  GuestFileMetaFfi? dco_decode_opt_box_autoadd_guest_file_meta_ffi(dynamic raw);
 
   @protected
   HollowpackImport? dco_decode_opt_box_autoadd_hollowpack_import(dynamic raw);
@@ -641,9 +610,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProtectionStatus dco_decode_protection_status(dynamic raw);
-
-  @protected
-  PublicChannelEntryFfi dco_decode_public_channel_entry_ffi(dynamic raw);
 
   @protected
   PushChannelMeta dco_decode_push_channel_meta(dynamic raw);
@@ -814,9 +780,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   StoredReaction dco_decode_stored_reaction(dynamic raw);
 
   @protected
-  SyncSenderProfileFfi dco_decode_sync_sender_profile_ffi(dynamic raw);
-
-  @protected
   TwitchChannelLookup dco_decode_twitch_channel_lookup(dynamic raw);
 
   @protected
@@ -954,11 +917,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GameCardDetails sse_decode_box_autoadd_game_card_details(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  GuestFileMetaFfi sse_decode_box_autoadd_guest_file_meta_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1107,17 +1065,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GifPage sse_decode_gif_page(SseDeserializer deserializer);
 
   @protected
-  GuestFileMetaFfi sse_decode_guest_file_meta_ffi(SseDeserializer deserializer);
-
-  @protected
-  GuestReactionFfi sse_decode_guest_reaction_ffi(SseDeserializer deserializer);
-
-  @protected
-  GuestSyncMessageFfi sse_decode_guest_sync_message_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   HollowpackFile sse_decode_hollowpack_file(SseDeserializer deserializer);
 
   @protected
@@ -1234,16 +1181,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<GifItem> sse_decode_list_gif_item(SseDeserializer deserializer);
 
   @protected
-  List<GuestReactionFfi> sse_decode_list_guest_reaction_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  List<GuestSyncMessageFfi> sse_decode_list_guest_sync_message_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   List<HollowpackFile> sse_decode_list_hollowpack_file(
     SseDeserializer deserializer,
   );
@@ -1319,11 +1256,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
-
-  @protected
-  List<PublicChannelEntryFfi> sse_decode_list_public_channel_entry_ffi(
-    SseDeserializer deserializer,
-  );
 
   @protected
   List<ReadMarkerEntry> sse_decode_list_read_marker_entry(
@@ -1442,11 +1374,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  List<SyncSenderProfileFfi> sse_decode_list_sync_sender_profile_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   List<UserProfile> sse_decode_list_user_profile(SseDeserializer deserializer);
 
   @protected
@@ -1482,11 +1409,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GameCardDetails? sse_decode_opt_box_autoadd_game_card_details(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  GuestFileMetaFfi? sse_decode_opt_box_autoadd_guest_file_meta_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1629,11 +1551,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProtectionStatus sse_decode_protection_status(SseDeserializer deserializer);
-
-  @protected
-  PublicChannelEntryFfi sse_decode_public_channel_entry_ffi(
-    SseDeserializer deserializer,
-  );
 
   @protected
   PushChannelMeta sse_decode_push_channel_meta(SseDeserializer deserializer);
@@ -1826,11 +1743,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   StoredReaction sse_decode_stored_reaction(SseDeserializer deserializer);
 
   @protected
-  SyncSenderProfileFfi sse_decode_sync_sender_profile_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   TwitchChannelLookup sse_decode_twitch_channel_lookup(
     SseDeserializer deserializer,
   );
@@ -2009,12 +1921,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_game_card_details(
     GameCardDetails self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_guest_file_meta_ffi(
-    GuestFileMetaFfi self,
     SseSerializer serializer,
   );
 
@@ -2211,24 +2117,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_gif_page(GifPage self, SseSerializer serializer);
 
   @protected
-  void sse_encode_guest_file_meta_ffi(
-    GuestFileMetaFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_guest_reaction_ffi(
-    GuestReactionFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_guest_sync_message_ffi(
-    GuestSyncMessageFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_hollowpack_file(
     HollowpackFile self,
     SseSerializer serializer,
@@ -2385,18 +2273,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_list_gif_item(List<GifItem> self, SseSerializer serializer);
 
   @protected
-  void sse_encode_list_guest_reaction_ffi(
-    List<GuestReactionFfi> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_guest_sync_message_ffi(
-    List<GuestSyncMessageFfi> self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_list_hollowpack_file(
     List<HollowpackFile> self,
     SseSerializer serializer,
@@ -2495,12 +2371,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_prim_u_8_strict(
     Uint8List self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_public_channel_entry_ffi(
-    List<PublicChannelEntryFfi> self,
     SseSerializer serializer,
   );
 
@@ -2655,12 +2525,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_list_sync_sender_profile_ffi(
-    List<SyncSenderProfileFfi> self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_list_user_profile(
     List<UserProfile> self,
     SseSerializer serializer,
@@ -2708,12 +2572,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_game_card_details(
     GameCardDetails? self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_opt_box_autoadd_guest_file_meta_ffi(
-    GuestFileMetaFfi? self,
     SseSerializer serializer,
   );
 
@@ -2909,12 +2767,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_protection_status(
     ProtectionStatus self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_public_channel_entry_ffi(
-    PublicChannelEntryFfi self,
     SseSerializer serializer,
   );
 
@@ -3161,12 +3013,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_stored_reaction(
     StoredReaction self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_sync_sender_profile_ffi(
-    SyncSenderProfileFfi self,
     SseSerializer serializer,
   );
 

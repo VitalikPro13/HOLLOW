@@ -77,9 +77,7 @@ import 'package:hollow/src/core/services/desktop_notification_service.dart'
 import 'package:hollow/src/core/services/push_hints_cache.dart';
 import 'package:hollow/src/core/providers/license_key_provider.dart';
 import 'package:hollow/src/core/providers/room_budget_provider.dart';
-import 'package:hollow/src/core/providers/guest_provider.dart';
 import 'package:hollow/src/core/providers/temporary_nickname_provider.dart';
-import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/album_notification_gate.dart';
 import 'package:hollow/src/core/message_preview.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
@@ -209,8 +207,8 @@ void _openOnceListed(ProviderRead read, String serverId) {
 }
 
 void _openJoinedServer(ProviderRead read, String serverId) {
-  // Close any centre tab first: joining out of Browse Public Channels is a
-  // normal flow and the tab would sit on top of the server we just selected (#28).
+  // Close any centre tab first: a join can start while one is open (an invite
+  // link), and the tab would sit on top of the server we just selected (#28).
   setShellTab(read, null);
   read(selectedServerProvider.notifier).state = serverId;
   read(selectedPeerProvider.notifier).state = null;
@@ -1416,10 +1414,9 @@ class EventStreamNotifier extends Notifier<bool> {
       case NetworkEvent_FileHeaderReceived(
             :final fileId, :final fileName, :final sizeBytes,
             :final isImage, :final width, :final height,
-            :final messageId, :final senderId,
-            :final serverId, :final channelId,
+            :final senderId, :final serverId, :final channelId,
             :final videoThumb,
-            :final shareRootHash, :final shareKeyHex, :final thumbB64):
+            :final shareRootHash, :final shareKeyHex):
         debugPrint('[HOLLOW] File header: $fileId ($fileName, $sizeBytes bytes)${shareRootHash != null ? ' [share-backed]' : ''}');
         // In erasure coding mode (6+ members), file data comes via vault shards,
         // not P2P streaming — so don't mark as "downloading".
@@ -1436,29 +1433,6 @@ class EventStreamNotifier extends Notifier<bool> {
               videoThumb: videoThumb,
               shareRootHash: shareRootHash,
             );
-        // Guest live path: the public-channel file message's metadata arrives right
-        // after the row, so attach it (a RAM-only no-op for rows that carry one).
-        if (serverId.isNotEmpty && channelId.isNotEmpty && messageId.isNotEmpty) {
-          final dotExt = fileName.contains('.') ? fileName.split('.').last : '';
-          ref.read(channelChatProvider.notifier).attachFileMeta(
-                serverId, channelId, messageId,
-                FileAttachment(
-                  fileId: fileId,
-                  fileName: fileName,
-                  fileExt: dotExt,
-                  mimeType: '',
-                  sizeBytes: sizeBytes.toInt(),
-                  isImage: isImage,
-                  width: width?.toInt(),
-                  height: height?.toInt(),
-                  totalChunks: 0,
-                  videoThumb: videoThumb,
-                  shareRootHash: shareRootHash,
-                  shareKeyHex: shareKeyHex,
-                  thumbB64: thumbB64,
-                ),
-              );
-        }
         _reloadChatForFile(fileId);
 
         // A hidden server's media is never pulled on its own.
@@ -2104,152 +2078,6 @@ class EventStreamNotifier extends Notifier<bool> {
           final handled = handleTwitchJoinResult(success: false, error: reason);
           if (!handled) {
             showEventToast(reason, kind: 'join_refused', type: HollowToastType.error);
-          }
-        }
-
-      case NetworkEvent_PublicChannelListReceived(
-            :final serverId, :final serverName, :final channels, :final serverAvatar,
-            :final serverBannerThumb):
-        debugPrint('[HOLLOW] Guest: received ${channels.length} public channels for $serverName ($serverId)');
-        ref.read(savedGuestServersProvider.notifier).updateServerName(serverId, serverName);
-        if (serverAvatar != null && serverAvatar.isNotEmpty) {
-          final avatarMap = Map<String, List<int>>.from(ref.read(guestServerAvatarProvider));
-          avatarMap[serverId] = serverAvatar;
-          ref.read(guestServerAvatarProvider.notifier).state = avatarMap;
-        }
-        if (serverBannerThumb != null && serverBannerThumb.isNotEmpty) {
-          final bannerMap = Map<String, List<int>>.from(ref.read(guestServerBannerProvider));
-          bannerMap[serverId] = serverBannerThumb;
-          ref.read(guestServerBannerProvider.notifier).state = bannerMap;
-        }
-        ref.read(guestChannelMapProvider.notifier).setChannels(
-          serverId,
-          channels
-              .map((c) => GuestChannelEntry(
-                    channelId: c.channelId,
-                    name: c.name,
-                    category: c.category,
-                  ))
-              .toList(),
-        );
-        final guestLoading = Set<String>.from(ref.read(guestLoadingProvider));
-        guestLoading.remove(serverId);
-        ref.read(guestLoadingProvider.notifier).state = guestLoading;
-
-      case NetworkEvent_PublicChannelSyncReceived(
-            :final serverId, :final channelId, :final messages, :final hasMore, :final senderProfiles):
-        debugPrint('[HOLLOW] Guest: received ${messages.length} messages for $channelId in $serverId');
-        final guestHasMoreMap = Map<String, bool>.from(ref.read(guestHasMoreProvider));
-        guestHasMoreMap['$serverId:$channelId'] = hasMore;
-        ref.read(guestHasMoreProvider.notifier).state = guestHasMoreMap;
-        final chatMessages = messages.map((m) {
-          final reactions = <String, List<String>>{};
-          for (final r in m.reactions) {
-            reactions.putIfAbsent(r.emoji, () => []).add(r.peerId);
-          }
-          // Metadata attachment: the card renders name/size/type and bytes arrive via
-          // requestPublicFile. `diskPath` is set ONLY when previewing our own server,
-          // so the owner's preview renders instantly with no peer fetch.
-          final fm = m.fileMeta;
-          final attachment = fm == null
-              ? null
-              : FileAttachment(
-                  fileId: fm.fileId,
-                  fileName: fm.fileName,
-                  fileExt: fm.fileExt,
-                  mimeType: fm.mimeType,
-                  sizeBytes: fm.sizeBytes.toInt(),
-                  isImage: fm.isImage,
-                  width: fm.width?.toInt(),
-                  height: fm.height?.toInt(),
-                  totalChunks: 0,
-                  chunksReceived: 0,
-                  isComplete: fm.diskPath != null,
-                  diskPath: fm.diskPath,
-                );
-          return ChannelChatMessage(
-            senderId: m.senderId,
-            text: m.text,
-            isMe: false,
-            timestamp: DateTime.fromMillisecondsSinceEpoch(m.timestamp.toInt()),
-            signature: m.signature,
-            publicKey: m.publicKey,
-            messageId: m.messageId,
-            editedAt: m.editedAt != null
-                ? DateTime.fromMillisecondsSinceEpoch(m.editedAt!.toInt())
-                : null,
-            hiddenAt: m.hiddenAt != null
-                ? DateTime.fromMillisecondsSinceEpoch(m.hiddenAt!.toInt())
-                : null,
-            replyToMid: m.replyTo,
-            reactions: reactions,
-            fileAttachment: attachment,
-            // Signature-covered on the Rust side before it reached us, so this renders
-            // like any member's card and still fetches nothing.
-            linkPreview: m.linkPreview,
-          );
-        }).toList();
-        ref.read(channelChatProvider.notifier).setGuestMessages(
-              serverId, channelId, chatMessages);
-
-        // Inject sender profiles so guest-synced peers get names/avatars.
-        if (senderProfiles.isNotEmpty) {
-          final currentGuest = Map<String, GuestSenderProfile>.from(
-              ref.read(guestSenderProfilesProvider));
-          final currentProfiles = Map<String, storage_api.UserProfile>.from(
-              ref.read(profileProvider));
-          for (final p in senderProfiles) {
-            final avatar = p.avatar != null && p.avatar!.isNotEmpty
-                ? Uint8List.fromList(p.avatar!)
-                : null;
-            currentGuest[p.peerId] = GuestSenderProfile(
-              name: p.name ?? '',
-              avatar: avatar,
-            );
-            if (avatar != null) {
-              ref.read(avatarProvider.notifier).setAvatar(p.peerId, avatar);
-            }
-            final existing = currentProfiles[p.peerId];
-            if (p.name != null && p.name!.isNotEmpty &&
-                (existing == null || existing.displayName.isEmpty)) {
-              currentProfiles[p.peerId] = storage_api.UserProfile(
-                peerId: p.peerId,
-                displayName: p.name!,
-                status: existing?.status ?? '',
-                aboutMe: existing?.aboutMe ?? '',
-                updatedAt: existing?.updatedAt ?? 0,
-                avatarBytes: null,
-                bannerBytes: null,
-                twitchUsername: existing?.twitchUsername ?? '',
-                showcaseBoard: existing?.showcaseBoard ?? '',
-                // Frames stay OFF the guest sync path (it ships a 64px avatar thumb), so
-                // this only carries a frame we already knew. Same for the animated hashes.
-                avatarFrame: existing?.avatarFrame ?? '',
-                avatarAnim: existing?.avatarAnim ?? '',
-                bannerAnim: existing?.bannerAnim ?? '',
-                supportCreds: existing?.supportCreds ?? '',
-                nameColor: existing?.nameColor ?? '',
-              );
-            }
-          }
-          ref.read(guestSenderProfilesProvider.notifier).state = currentGuest;
-          ref.read(profileProvider.notifier).state = currentProfiles;
-        }
-
-      case NetworkEvent_PublicChannelConfigChanged(
-            :final serverId, :final channelId, :final isPublic, :final channelName, :final category):
-        debugPrint('[HOLLOW] Guest: channel config changed: $channelId in $serverId is_public=$isPublic');
-        if (isPublic) {
-          ref.read(guestChannelMapProvider.notifier).addChannel(
-            serverId,
-            GuestChannelEntry(channelId: channelId, name: channelName, category: category),
-          );
-        } else {
-          ref.read(guestChannelMapProvider.notifier).removeChannel(serverId, channelId);
-          ref.read(channelChatProvider.notifier).clearGuestChannel(serverId, channelId);
-          if (ref.read(guestSelectedChannelProvider) == channelId &&
-              ref.read(guestSelectedServerProvider) == serverId) {
-            ref.read(guestSelectedChannelProvider.notifier).state = null;
           }
         }
 

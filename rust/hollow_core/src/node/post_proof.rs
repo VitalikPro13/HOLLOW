@@ -118,11 +118,10 @@ pub(crate) fn item_proof<'a>(sid: &str, cid: &str, item: &'a super::types::SyncM
     item.dev.as_deref()
 }
 
-/// The gate at every ingest of a post or an edit (live, backfill, the public sync we
-/// serve): true = refuse. `state` None (a guest's view) judges nothing; the caller holds
-/// its own rule.
-pub(crate) fn refused(state: Option<&ServerState>, v: &Version, dev: Option<&DevProof>, via: &str) -> bool {
-    state.is_some_and(|s| refused_in(&s.post_gate(), v, dev, via))
+/// The gate at every live ingest of a post or an edit: true = refuse. It takes a
+/// state, never an Option: a server we hold no state for is the caller's drop.
+pub(crate) fn refused(state: &ServerState, v: &Version, dev: Option<&DevProof>, via: &str) -> bool {
+    refused_in(&state.post_gate(), v, dev, via)
 }
 
 fn refused_in(gate: &PostGate, v: &Version, dev: Option<&DevProof>, via: &str) -> bool {
@@ -214,8 +213,8 @@ pub(crate) fn change_proven<'a>(dev: Option<&'a DevProof>, c: &Change) -> Option
 
 /// The post gate for a change, judged at the later of its post's date and its own
 /// (`post_ts` = the held row's when we hold it): true = refuse.
-pub(crate) fn change_refused(state: Option<&ServerState>, c: &Change, post_ts: i64, dev: Option<&DevProof>, via: &str) -> bool {
-    state.is_some_and(|s| change_refused_in(&s.post_gate(), c, post_ts, dev, via))
+pub(crate) fn change_refused(state: &ServerState, c: &Change, post_ts: i64, dev: Option<&DevProof>, via: &str) -> bool {
+    change_refused_in(&state.post_gate(), c, post_ts, dev, via)
 }
 
 fn change_refused_in(gate: &PostGate, c: &Change, post_ts: i64, dev: Option<&DevProof>, via: &str) -> bool {
@@ -290,8 +289,7 @@ pub(crate) fn item_file_proof<'a>(sid: &str, cid: &str, item: &'a super::types::
     Some(dev)
 }
 
-/// Section 13 over one page of channel `cid` (backfill, and the public answer we
-/// serve, since a guest cannot judge): a post or edit stays only if the gate takes
+/// Section 13 over one page of channel `cid` (backfill): a post or edit stays only if the gate takes
 /// it, and what rides it (its deletion, card, reactions, file card) only if the gate
 /// takes that change too; a refused change is stripped, never the post with it.
 /// Item dates stand for the post's: an item naming a post we hold with another date
@@ -564,7 +562,7 @@ mod tests {
         assert_eq!(shown, vec!["ok".to_string(), "later".to_string(), "junk".to_string()]);
         let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
         assert!(!store.channel_message_exists("gone"), "a removed device's post is not stored");
-        let rows = store.get_visible_channel_messages_before("srv", "ch", i64::MAX, 10).unwrap();
+        let rows = store.get_channel_messages_since("srv", "ch", i64::MIN, 10).unwrap();
         let page = super::super::sync_handler::channel_sync_items(&store, &rows);
         let served: Vec<(Option<String>, Option<String>)> = page.items.iter().map(|i| (i.mid.clone(), i.dev.as_ref().map(|d| d.device.clone()))).collect();
         assert!(served.iter().all(|(mid, d)| if mid.as_deref() == Some("junk") { d.is_none() } else { d.as_deref() == Some(keys(21).1.as_str()) }), "the sync answer serves each proof back, and no forged one: {served:?}");
@@ -831,11 +829,12 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let open = || crate::storage::MessageStore::open(&path, &pass).unwrap();
         let proof = |mid: &str| open().channel_post_proofs(&[mid]).get(mid).map(|d| d.device.clone());
+        let state = super::super::message_ops::test_member_state("srv", "ch", &master);
         for mid in ["live", "synced"] {
             let x = SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(1_000_000), lp_digest: None, album: None };
             let (sig, spk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 1_000, &x, "hi");
             super::super::message_ops::handle_envelope_channel_message(
-                &tx, &master_kp, None, &mut super::super::message_ops::SlowModeClock::default(), &keys(30).1, master.clone(), "srv".into(), "ch".into(),
+                &tx, &master_kp, Some(&state), &mut super::super::message_ops::SlowModeClock::default(), &keys(30).1, master.clone(), "srv".into(), "ch".into(),
                 "hi".into(), 1_000, sig, spk, Some(mid.into()), None, None, None, Some(1_000_000), None, None, &path, &pass,
             )
             .await;
@@ -845,7 +844,7 @@ mod tests {
         let (sig, spk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 1_000, &x, "hi");
         let dev = sign(&keys(21).0, &Version { sid: "srv", cid: "ch", sender: &master, ts: 1_000, edited_at: None, text: "hi", x: &x });
         super::super::message_ops::handle_envelope_channel_message(
-            &tx, &master_kp, None, &mut super::super::message_ops::SlowModeClock::default(), &keys(30).1, master.clone(), "srv".into(), "ch".into(),
+            &tx, &master_kp, Some(&state), &mut super::super::message_ops::SlowModeClock::default(), &keys(30).1, master.clone(), "srv".into(), "ch".into(),
             "hi".into(), 1_000, sig, spk, Some("live".into()), None, None, None, Some(1_000_000), None, dev, &path, &pass,
         )
         .await;
@@ -883,7 +882,7 @@ mod tests {
         for (file, sends_here, stores) in [("message_ops.rs", true, 2), ("file_handler.rs", true, 1), ("sync_handler.rs", false, 2), ("fetch.rs", false, 1)] {
             let src = std::fs::read_to_string(node.join(file)).expect("read node source").replace("\r\n", "\n");
             let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").unwrap_or(src.len())];
-            let sends = prod.matches("ChannelMessagePayload {\n").count() + prod.matches("HavenMessage::PublicChannelMessage {\n").count();
+            let sends = prod.matches("ChannelMessagePayload {\n").count();
             assert!(!sends_here || (sends > 0 && prod.matches("dev: dev.clone(),").count() == sends), "{file}: a post leaves without its proof");
             assert_eq!(prod.matches("set_channel_post_proof(").count(), stores, "{file}: a stored post drops its proof");
         }
@@ -891,17 +890,17 @@ mod tests {
         let edit = &ops[ops.find("pub(crate) async fn handle_edit_channel_message(").expect("the edit sender")..];
         let edit = &edit[..edit.find("\n}\n").unwrap_or(edit.len())];
         assert!(edit.contains("post_proof::sign("), "an edit leaves without its device's proof");
-        assert_eq!(edit.matches("dev: edev.clone(),").count(), 2, "an edit envelope leaves without its proof");
+        assert_eq!(edit.matches("dev: edev.clone(),").count(), 1, "an edit envelope leaves without its proof");
         for sender in ["handle_delete_channel_message(", "handle_add_channel_reaction(", "handle_remove_channel_reaction(", "handle_attach_channel_link_preview("] {
             let body = &ops[ops.find(&format!("pub(crate) async fn {sender}")).expect("a change sender")..];
             let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
             assert!(["sign_change(", "sign_card(", "reaction_proof("].iter().any(|s| body.contains(s)), "{sender}: a change leaves without its device's proof");
-            assert_eq!(body.matches("dev: cdev.clone(),").count(), 2, "{sender}: a change envelope leaves without its proof");
+            assert_eq!(body.matches("dev: cdev.clone(),").count(), 1, "{sender}: a change envelope leaves without its proof");
         }
         let fetch = std::fs::read_to_string(node.join("fetch.rs")).expect("read node source").replace("\r\n", "\n");
         let fetch = &fetch[..fetch.find("\n#[cfg(test)]\nmod tests").unwrap_or(fetch.len())];
-        assert_eq!(fetch.matches(") == Some(ChannelInsert::Cleared)").count(), 2, "fetch.rs: a channel insert site the guard does not know");
-        assert_eq!(fetch.matches("link_preview.as_ref(), dev.as_deref(),\n").count(), 2, "fetch.rs: a fetched post drops its proof");
+        assert_eq!(fetch.matches(") == Some(ChannelInsert::Cleared)").count(), 1, "fetch.rs: a channel insert site the guard does not know");
+        assert_eq!(fetch.matches("link_preview.as_ref(), dev.as_deref(),\n").count(), 1, "fetch.rs: a fetched post drops its proof");
     }
 }
 

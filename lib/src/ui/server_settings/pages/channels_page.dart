@@ -69,17 +69,12 @@ String channelSummary(
       if (channel.slowModeSecs > 0)
         'Slow ${slowModeDurationLabel(channel.slowModeSecs)}',
       if (channel.mediaOnly) 'Media only',
-      if (channel.isPublic) 'Public',
     ],
     if (grants > 0)
       '$grants ${grants == 1 ? 'member' : 'members'} with temporary access',
   ];
   return parts.join(' · ');
 }
-
-/// Why the Public switch is off on an age-restricted server (Rust refuses the same).
-const kPublicOffForAdultServers =
-    'Public channels are off for age-restricted servers';
 
 /// The channel list as the sidebar shows it, to reorder and to open a channel
 /// in. Order, categories and dividers are staged for Save layout; everything
@@ -154,7 +149,7 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
       if (item is CategoryItem || item is SeparatorItem) break;
       if (item is ChannelItem) {
         final info = channels[item.channelId];
-        if (info != null && !info.isPublic) ids.add(item.channelId);
+        if (info != null) ids.add(item.channelId);
       }
     }
     await runCategoryBulkAccess(
@@ -504,7 +499,7 @@ class _ChannelEntry extends ConsumerWidget {
             ?.length ??
         0;
     final summary = channelSummary(channel,
-        labels: labels, grants: channel.isPublic ? 0 : grants);
+        labels: labels, grants: grants);
     final name = Text(
       channel.name,
       overflow: TextOverflow.ellipsis,
@@ -646,8 +641,7 @@ class _ChannelPanel extends ConsumerWidget {
       ref,
       // Rust's tier handler clears a label gate too.
       (ch) => see
-          ? _closedIfRestricted(
-              ch.copyWith(visibility: tier, visibilityLabels: const []))
+          ? ch.copyWith(visibility: tier, visibilityLabels: const [])
           : ch.copyWith(posting: tier, postingLabels: const []),
       () => see
           ? crdt_api.setChannelVisibility(
@@ -656,10 +650,6 @@ class _ChannelPanel extends ConsumerWidget {
               serverId: serverId, channelId: _id, posting: tier),
     );
   }
-
-  /// Closing a channel takes it off the public list, as Rust does when it applies.
-  static ChannelInfo _closedIfRestricted(ChannelInfo ch) =>
-      ch.restricted ? ch.copyWith(isPublic: false) : ch;
 
   Future<void> _pickLabels(BuildContext context, WidgetRef ref,
       {required bool see}) async {
@@ -678,9 +668,9 @@ class _ChannelPanel extends ConsumerWidget {
       ref,
       // Mirrors the Rust handler's stamp for old clients.
       (ch) => see
-          ? _closedIfRestricted(ch.copyWith(
+          ? ch.copyWith(
               visibilityLabels: ids,
-              visibility: ids.isEmpty ? ch.visibility : 'admin'))
+              visibility: ids.isEmpty ? ch.visibility : 'admin')
           : ch.copyWith(
               postingLabels: ids,
               posting: ids.isEmpty ? ch.posting : 'admin'),
@@ -720,9 +710,6 @@ class _ChannelPanel extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final hollow = HollowTheme.of(context);
     final voice = channel.channelType == ChannelType.voice;
-    // Guests skip the 18+ consent, so an age-restricted server has no public channel.
-    final adult =
-        ref.watch(serverIsNsfwProvider(serverId)).valueOrNull ?? false;
     return Container(
       margin: const EdgeInsets.only(top: HollowSpacing.xxs, bottom: HollowSpacing.sm),
       padding: const EdgeInsets.fromLTRB(
@@ -765,8 +752,8 @@ class _ChannelPanel extends ConsumerWidget {
                 ),
               ),
             ),
-          // Posting, slow mode, media-only and public are text-only: Rust
-          // never consults them for a voice join, and rejects a public one.
+          // Posting, slow mode and media-only are text-only: Rust never
+          // consults them for a voice join.
           if (!voice) ...[
             SettingsRow(
               title: 'Who can post',
@@ -806,46 +793,26 @@ class _ChannelPanel extends ConsumerWidget {
                     serverId: serverId, channelId: _id, mediaOnly: v),
               ),
             ),
-            SettingsSwitchRow(
-              title: 'Public',
-              subtitle: adult
-                  ? kPublicOffForAdultServers
-                  : channel.restricted
-                      ? 'Only a channel everyone can see can be public'
-                      : 'Anyone can read it without joining the server',
-              value: channel.isPublic && !adult,
-              onChanged: channel.restricted || adult
-                  ? null
-                  : (v) => _commit(
-                        context,
-                        ref,
-                        (ch) => ch.copyWith(isPublic: v),
-                        () => crdt_api.setChannelPublic(
-                            serverId: serverId, channelId: _id, isPublic: v),
-                      ),
-            ),
           ],
-          // A public channel has no gate to open.
-          if (!channel.isPublic)
-            SettingsRow(
-              title: 'Temporary access',
-              subtitle: grants == 0
-                  ? 'Let one member in for a while, without a label'
-                  : grants == 1
-                      ? '1 member has it for now'
-                      : '$grants members have it for now',
-              trailing: HollowButton.ghost(
-                compact: true,
-                semanticLabel: 'Give temporary access to #${channel.name}',
-                onPressed: () => showChannelGrantsDialog(
-                  context,
-                  serverId: serverId,
-                  channelId: _id,
-                  channelName: channel.name,
-                ),
-                child: const Text('Give access'),
+          SettingsRow(
+            title: 'Temporary access',
+            subtitle: grants == 0
+                ? 'Let one member in for a while, without a label'
+                : grants == 1
+                    ? '1 member has it for now'
+                    : '$grants members have it for now',
+            trailing: HollowButton.ghost(
+              compact: true,
+              semanticLabel: 'Give temporary access to #${channel.name}',
+              onPressed: () => showChannelGrantsDialog(
+                context,
+                serverId: serverId,
+                channelId: _id,
+                channelName: channel.name,
               ),
+              child: const Text('Give access'),
             ),
+          ),
           const SizedBox(height: HollowSpacing.sm),
           Row(
             children: [

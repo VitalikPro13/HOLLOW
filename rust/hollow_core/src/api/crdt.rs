@@ -39,7 +39,6 @@ pub struct ChannelFfi {
     pub channel_type: String,
     pub visibility: String,
     pub posting: String,
-    pub is_public: bool,
     pub slow_mode: u32,
     pub media_only: bool,
     pub visibility_labels: Vec<String>,
@@ -379,9 +378,6 @@ fn channels_from_state(state: &crate::crdt::server_state::ServerState) -> Vec<Ch
                     ChannelPosting::ModeratorPlus => "moderator".to_string(),
                     ChannelPosting::AdminPlus => "admin".to_string(),
                 },
-                // EFFECTIVE flag: voice channels, restricted channels and every channel of
-                // an age-restricted server are never public.
-                is_public: state.is_channel_public(&ch.channel_id),
                 slow_mode: ch.slow_mode,
                 media_only: ch.media_only,
                 visibility_labels: ch.visibility_labels.clone(),
@@ -1279,117 +1275,6 @@ pub fn set_channel_posting(server_id: String, channel_id: String, posting: Strin
     Ok(())
 }
 
-/// Toggle public access for a channel.
-#[frb]
-pub fn set_channel_public(server_id: String, channel_id: String, is_public: bool) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-
-    let rt = get_runtime();
-    rt.block_on(
-        cmd_tx.send(node::NodeCommand::SetChannelPublic {
-            server_id,
-            channel_id,
-            is_public,
-        }),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-
-    Ok(())
-}
-
-/// Request the public channel list from a server (guest mode).
-/// Joins the WS room and broadcasts a list request to online members.
-#[frb]
-pub fn request_public_channels(server_id: String) -> Result<(), String> {
-    if !crate::crdt::anchor::valid_server_id(&server_id) {
-        return Err(NOT_A_SERVER_ID.into());
-    }
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-
-    let rt = get_runtime();
-    rt.block_on(
-        cmd_tx.send(node::NodeCommand::RequestPublicChannels { server_id }),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-
-    Ok(())
-}
-
-/// Request message history for a public channel (guest mode).
-#[frb]
-pub fn request_public_channel_sync(
-    server_id: String,
-    channel_id: String,
-    before_timestamp: Option<i64>,
-) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-
-    let rt = get_runtime();
-    rt.block_on(
-        cmd_tx.send(node::NodeCommand::RequestPublicChannelSync {
-            server_id,
-            channel_id,
-            before_timestamp,
-        }),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-
-    Ok(())
-}
-
-/// Guest download of a PUBLIC-channel file (guest mode): asks one room peer
-/// for the bytes. Progress/completion arrive via the normal FileProgress /
-/// FileCompleted events keyed by `file_id`.
-#[frb]
-pub fn request_public_file(
-    server_id: String,
-    file_id: String,
-    peer_hint: Option<String>,
-) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-
-    let rt = get_runtime();
-    rt.block_on(
-        cmd_tx.send(node::NodeCommand::RequestPublicFile {
-            server_id,
-            file_id,
-            peer_hint,
-        }),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-
-    Ok(())
-}
-
-/// Leave a guest-mode WS room.
-#[frb]
-pub fn leave_guest_room(server_id: String) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-
-    let rt = get_runtime();
-    rt.block_on(
-        cmd_tx.send(node::NodeCommand::LeaveGuestRoom { server_id }),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-
-    Ok(())
-}
-
 /// Ban a member from the server. Prevents rejoin.
 #[frb]
 pub fn ban_member(server_id: String, peer_id: String) -> Result<(), String> {
@@ -2016,16 +1901,14 @@ mod tests {
         assert!(ids(Platform::Desktop).contains(&("adult".to_string(), true)));
     }
 
-    /// A join or a guest browse refuses an id no server has before it reaches the node.
+    /// A join refuses an id no server has before it reaches the node.
     #[test]
-    fn a_join_or_browse_needs_a_server_id() {
+    fn a_join_needs_a_server_id() {
         let sid = "ab".repeat(20);
         let refused = Err(NOT_A_SERVER_ID.to_string());
         for bad in [format!("{sid}#c"), format!("conf:{sid}"), sid.to_uppercase()] {
             assert_eq!(join_server(bad.clone(), None, false, None, None), refused, "{bad}");
-            assert_eq!(request_public_channels(bad.clone()), refused, "{bad}");
         }
         assert_ne!(join_server(sid.clone(), None, false, None, None), refused, "a server id gets past it");
-        assert_ne!(request_public_channels(sid), refused);
     }
 }

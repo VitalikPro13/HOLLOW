@@ -108,7 +108,7 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   Settings = `openSettings()`, pages ONLY via `settings_kit.dart`; server settings ONLY
   via `openServerSettings(read, id)`, never the bare flag.
   `feedback_shell_centre_tabs_exclusive`, `feedback_settings_sections_dividers_explanations`.
-- The optional places beside the servers (Public channels, Share, Archive, Conferences, Shop) come
+- The optional places beside the servers (Share, Archive, Conferences, Shop) come
   from ONE list, `sidebarItemsShown(hiddenSidebarItemsProvider, shopAvailable:, open:)`, in both the
   Classic rail and the dock; a new place joins `SidebarItem`. Hiding one never strands it: the
   Home menu lists every hidden place (`sidebarItemsHidden`), Home itself is never hideable, and the

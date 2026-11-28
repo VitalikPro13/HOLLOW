@@ -731,50 +731,6 @@ class ChannelChatNotifier
       }
     }
   }
-
-  /// Attach file metadata to an in-RAM row that has none yet. Guest live path:
-  /// a public-channel file post's metadata arrives right after the message row,
-  /// which was stored without an attachment, so the bubble would render the raw
-  /// `[file:<id>]` token. No-op when the row is absent or already has one.
-  void attachFileMeta(String serverId, String channelId, String messageId,
-      FileAttachment attachment) {
-    final key = '$serverId:$channelId';
-    final list = state[key];
-    if (list == null) return;
-    final idx = list.indexWhere((m) => m.messageId == messageId);
-    if (idx < 0 || list[idx].fileAttachment != null) return;
-    final updated = [...list];
-    updated[idx] = list[idx].copyWith(fileAttachment: attachment);
-    state = {...state, key: updated};
-  }
-
-  void setGuestMessages(String serverId, String channelId,
-      List<ChannelChatMessage> messages) {
-    final key = '$serverId:$channelId';
-    final existing = state[key] ?? [];
-    final existingIds =
-        existing.map((m) => m.messageId).whereType<String>().toSet();
-    final newMsgs = messages
-        .where(
-            (m) => m.messageId == null || !existingIds.contains(m.messageId))
-        .toList();
-    final merged = _stableSortByTimestamp([...existing, ...newMsgs]);
-    state = {...state, key: merged};
-  }
-
-  void clearGuestServer(String serverId) {
-    final updated = Map.of(state);
-    updated.removeWhere((key, _) => key.startsWith('$serverId:'));
-    state = updated;
-  }
-
-  void clearGuestChannel(String serverId, String channelId) {
-    final key = '$serverId:$channelId';
-    if (!state.containsKey(key)) return;
-    final updated = Map.of(state);
-    updated.remove(key);
-    state = updated;
-  }
 }
 
 /// Sort by timestamp with the ORIGINAL index as tie-break — a stable sort.

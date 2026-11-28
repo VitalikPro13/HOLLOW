@@ -377,8 +377,9 @@ pub(crate) fn meta_swap_refused(store: &crate::storage::MessageStore, fid: &str,
 }
 
 /// A channel file card is its author's change (section 13): judged at its post's date
-/// (`place` = ((server, channel), post); `None` judges nothing). `Err` = refused, else
-/// the proof to keep when it verifies.
+/// (`place` = ((server, channel), post); `None` = a DM card, judged by nothing). `Err` =
+/// refused, as is a card for a server we hold no state for; else the proof to keep
+/// when it verifies.
 ///
 /// `pulled` names the file when the header answers a holder we asked: one serving no
 /// proof (a 0.13 member) is judged by the proof we keep for it, which counts only if it
@@ -395,11 +396,15 @@ pub(crate) fn header_meta_judged(
     pulled: Option<&str>,
 ) -> Result<Option<Box<crate::crdt::operations::DevProof>>, ()> {
     let Some(((sid, cid), mid)) = place else { return Ok(None) };
+    let Some(state) = server_states.get(sid) else {
+        hollow_log!("[HOLLOW-SECURITY] REJECTED a file card for {sid}, a server we hold no state for");
+        return Err(());
+    };
     let dev = dev.or_else(|| pulled.and_then(|fid| store.change_proofs(&[], &[fid]).files.remove(fid)).map(Box::new));
     let author = super::resolver::resolve(card_owner);
     let change = super::post_proof::Change { sid, cid, signer: &author, mid, at: ts, kind: super::post_proof::ChangeKind::FileMeta { digest } };
     let post_ts = store.get_channel_message_sig_row(mid).map_or(ts, |r| r.timestamp);
-    if super::post_proof::change_refused(server_states.get(sid), &change, post_ts, dev.as_deref(), "live") {
+    if super::post_proof::change_refused(state, &change, post_ts, dev.as_deref(), "live") {
         return Err(());
     }
     Ok(dev.filter(|d| super::post_proof::change_proven(Some(d), &change).is_some()))
@@ -414,7 +419,7 @@ pub(crate) fn keep_meta_proof(store: &crate::storage::MessageStore, fid: &str, d
     let _ = store.set_file_meta_dev(fid, dev.filter(|_| stored.as_deref() == Some(digest)));
 }
 
-/// Why a card riding a signed item (sync, a public post) may not describe its file.
+/// Why a card riding a signed sync item may not describe its file.
 pub(crate) fn synced_card_claim_refused(
     fm: &super::types::SyncFileMetaItem,
     mid: Option<&str>,
@@ -2039,52 +2044,7 @@ async fn send_channel_file(
     // OFFLINE member and never entered the relay's per-channel offline ring, so
     // catch-up replayed the FileHeader with no message row to hang it on and the
     // chat showed NOTHING. Restricted channels encrypt under the subgroup.
-    //
-    // PUBLIC channels mirror message_ops' text branch: plaintext
-    // `PublicChannelMessage` carrying `file_meta`, so guests can render the file
-    // card live. Members ignore `file_meta` and dedup the row by message_id.
-    let is_public_channel = server_states
-        .get(sid)
-        .is_some_and(|s| s.is_channel_public(cid));
-    if is_public_channel {
-        let msg = HavenMessage::PublicChannelMessage {
-            server_id: sid.to_string(),
-            channel_id: cid.to_string(),
-            text: signing_payload_text.to_string(),
-            ts: timestamp,
-            sig: sig.clone(),
-            pk: pk.clone(),
-            mid: message_id.to_string(),
-            reply_to: None,
-            file_id: Some(file_id.to_string()),
-            link_preview: None,
-            order_us: Some(order_us),
-            album: album.map(|a| Box::new(a.to_owned())),
-            file_meta: Some(super::types::SyncFileMetaItem {
-                fid: file_id.to_string(),
-                name: original_name.to_string(),
-                ext: final_ext.to_string(),
-                mime: final_mime.to_string(),
-                size: file_size,
-                img: is_image,
-                w: width,
-                h: height,
-                mid: Some(message_id.to_string()),
-                ts: timestamp,
-                sender: local_peer.to_string(),
-                vthumb: vthumb.clone(),
-                thumb: thumb.clone(),
-                sha256: Some(sha256.to_string()),
-                dev: meta_dev.clone(),
-            }),
-            dev: dev.clone(),
-        };
-        if let Some(server) = server_states.get(sid) {
-            super::message_ops::send_public_channel_msg(ws_cmd_tx, server, cid, &msg);
-        }
-    } else {
-        broadcast_channel_caption_mls(mls, server_states, ws_cmd_tx, crypto_store, sid, cid, &envelope);
-    }
+    broadcast_channel_caption_mls(mls, server_states, ws_cmd_tx, crypto_store, sid, cid, &envelope);
 
     // Skip full-file streaming in erasure coding mode (6+ members): vault shards
     // are distributed separately via VaultUploadFile.
@@ -2369,7 +2329,6 @@ pub(crate) async fn reask_dead_file_streams(
     webrtc_peers: &std::collections::HashSet<String>,
     pending_ws_transfers: &mut HashMap<String, ws_stream_transfer::WsTransferState>,
     pending_file_streams: &HashMap<String, PendingFileStream>,
-    pending_public_file_requests: &HashMap<String, (String, String, std::time::Instant)>,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     server_states: &HashMap<String, ServerState>,
@@ -2393,7 +2352,7 @@ pub(crate) async fn reask_dead_file_streams(
     }
     for (id, from) in dropped {
         let Some(fid) = stream_file_label(
-            &id, &from, device_peer_id, pending_file_streams, pending_file_asks, pending_public_file_requests,
+            &id, &from, device_peer_id, pending_file_streams, pending_file_asks,
         ) else {
             continue;
         };
@@ -2403,7 +2362,6 @@ pub(crate) async fn reask_dead_file_streams(
     }
     again.retain(|(fid, _)| {
         pending_file_asks.contains_key(fid)
-            || pending_public_file_requests.contains_key(fid)
             || pending_file_streams.get(fid).is_some_and(pushed_stream_may_reask)
     });
     if again.is_empty() {
@@ -2460,7 +2418,7 @@ pub(crate) fn channel_holder_candidates(
 }
 
 /// Handle NodeCommand::RequestFile: the explicit pull (the Download button, the
-/// chat-open sweep, a guest download).
+/// chat-open sweep).
 ///
 /// The request goes through the PENDING ASK TABLE (`node/file_asks.rs`) whenever we
 /// hold a row for the file, which is what lets an unanswerable request be QUEUED
@@ -2545,7 +2503,7 @@ pub(crate) async fn handle_request_file(
         return;
     }
 
-    // No row of our own (a guest pull, a file we only know by id): a single direct
+    // No row of our own (a file we only know by id): a single direct
     // send to whichever device of the named identity is reachable. There is no
     // context to queue against, so there is no ask to keep.
     let target = if ws_room_peers.values().any(|peers| peers.contains(&peer_id_str)) {
@@ -2724,15 +2682,6 @@ const SHARD_HEADER_SLACK: u64 = 4096;
 /// How long an explicit pull keeps its receipt (the header arms consume it).
 const RECEIPT_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// How long a guest's pull of a public file waits for its header.
-const GUEST_PULL_TTL: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// Whether a public file header answers a guest pull made in `asked_sid` at `asked_at`:
-/// it names that server and the pull is still fresh.
-pub(crate) fn guest_answer_fresh(asked_sid: &str, asked_at: std::time::Instant, sid: &str) -> bool {
-    asked_sid == sid && asked_at.elapsed() <= GUEST_PULL_TTL
-}
-
 /// The wire id of the stream carrying file `fid` from device `from` to device `to`.
 /// One file streams to several devices at once and its id fills the 64-byte id field
 /// by itself, so each transfer needs its own; both ends derive it, and the relay cannot
@@ -2782,14 +2731,12 @@ fn expected_file(
     us: &str,
     pending_file_streams: &HashMap<String, PendingFileStream>,
     pending_file_asks: &HashMap<String, super::file_asks::PendingFileAsk>,
-    pending_public_file_requests: &HashMap<String, (String, String, std::time::Instant)>,
 ) -> Option<(String, bool)> {
     if let Some(fid) = file_of_stream(pending_file_streams, id, from, us) {
         return Some((fid, true));
     }
     let asked = pending_file_asks.iter().filter(|(_, ask)| ask.asked.contains(from)).map(|(f, _)| f);
-    let pulled = pending_public_file_requests.iter().filter(|(_, (_, asked, _))| asked == from).map(|(f, _)| f);
-    stream_names(id, from, us, asked.chain(pulled)).map(|fid| (fid.clone(), false))
+    stream_names(id, from, us, asked).map(|fid| (fid.clone(), false))
 }
 
 /// The file a stream carries, for showing its progress.
@@ -2799,9 +2746,8 @@ pub(crate) fn stream_file_label(
     us: &str,
     pending_file_streams: &HashMap<String, PendingFileStream>,
     pending_file_asks: &HashMap<String, super::file_asks::PendingFileAsk>,
-    pending_public_file_requests: &HashMap<String, (String, String, std::time::Instant)>,
 ) -> Option<String> {
-    expected_file(id, from, us, pending_file_streams, pending_file_asks, pending_public_file_requests).map(|(fid, _)| fid)
+    expected_file(id, from, us, pending_file_streams, pending_file_asks).map(|(fid, _)| fid)
 }
 
 /// The most bytes a stream `from` opens for `id` may declare: what we expect of it.
@@ -2817,13 +2763,12 @@ pub(crate) fn stream_ceiling(
     pending_file_streams: &HashMap<String, PendingFileStream>,
     requested_file_receipts: &HashMap<String, std::time::Instant>,
     pending_file_asks: &HashMap<String, super::file_asks::PendingFileAsk>,
-    pending_public_file_requests: &HashMap<String, (String, String, std::time::Instant)>,
     pending_link_snapshots: &HashMap<String, LinkSnapshotState>,
 ) -> u64 {
     use ws_stream_transfer::StreamKind;
     let send_limit = file_transfer::DEFAULT_MAX_FILE_SIZE + AES_GCM_TAG;
     match kind {
-        StreamKind::File => match expected_file(id, from, us, pending_file_streams, pending_file_asks, pending_public_file_requests) {
+        StreamKind::File => match expected_file(id, from, us, pending_file_streams, pending_file_asks) {
             Some((fid, true)) => pending_file_streams.get(&fid).map_or(send_limit, |h| h.size.saturating_add(AES_GCM_TAG)),
             Some((fid, false)) if requested_file_receipts.get(&fid).is_some_and(|at| at.elapsed() < RECEIPT_TTL) => u64::MAX,
             _ => send_limit,
@@ -3668,9 +3613,6 @@ pub(crate) async fn handle_envelope_file_header(
     author: Option<String>,
     sha256: Option<String>,
     meta_dev: Option<Box<crate::crdt::operations::DevProof>>,
-    // The answer to a guest pull, from the peer we asked (the caller checked the
-    // receipt): we hold no membership to judge the channel by.
-    from_guest_pull: bool,
     requested_file_receipts: &mut HashMap<String, std::time::Instant>,
     declined_file_ids: &mut DeclinedFiles,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -3684,12 +3626,11 @@ pub(crate) async fn handle_envelope_file_header(
     let stream_id = file_stream_id(&fid, &sender_peer_id, local_device);
 
     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
-    let judged_sid = if from_guest_pull { None } else { sid.as_deref() };
     if let Some(reason) = file_header_refused(
-        &store, server_states, &fid, judged_sid, cid.as_deref(), &sender_peer_id, from_guest_pull,
+        &store, server_states, &fid, sid.as_deref(), cid.as_deref(), &sender_peer_id, false,
     ).or_else(|| super::file_commit::header_claim_refused(
         &fid, author.as_deref(), mid.as_deref(), size, sha256.as_deref(), &name, &ext,
-        vthumb.as_ref(), &sender_peer_id, from_guest_pull,
+        vthumb.as_ref(), &sender_peer_id, false,
     )) {
         hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {fid} from {sender_peer_id}: {reason}");
         return;
@@ -3733,7 +3674,7 @@ pub(crate) async fn handle_envelope_file_header(
     };
 
     let meta_digest = super::post_proof::file_meta_digest(&fid, &mime, img, w, h, thumb.as_deref());
-    let place = if from_guest_pull { None } else { sid.as_deref().zip(cid.as_deref()).zip(mid.as_deref()) };
+    let place = sid.as_deref().zip(cid.as_deref()).zip(mid.as_deref());
     let Ok(meta_proof) = header_meta_judged(&store, server_states, place, &card_owner, ts, &meta_digest, meta_dev, None) else { return };
     requested_file_receipts.remove(&fid);
     if explicitly_requested {
@@ -4056,7 +3997,7 @@ mod tests {
             "srv", sender.to_string(),
             fid.to_string(), "a.png".into(), "png".into(), "image/png".into(), 10, 0, true, None, None,
             Some("m1".into()), Some("srv".into()), Some("srv-general".into()), 1,
-            Some("11".repeat(32)), Some("22".repeat(12)), None, None, None, false, None, None, None, false,
+            Some("11".repeat(32)), Some("22".repeat(12)), None, None, None, false, None, None, None,
             &mut receipts, &mut DeclinedFiles::default(), &ws_tx, &HashMap::new(),
             "us", path, pass,
         ).await;
@@ -4098,7 +4039,7 @@ mod tests {
                 "srv", owner.clone(),
                 "f1".into(), "a.png".into(), "png".into(), "image/png".into(), 10, 0, true, None, None,
                 Some("m1".into()), Some("srv".into()), Some("srv-general".into()), 1,
-                Some("11".repeat(32)), Some("22".repeat(12)), None, None, None, false, None, None, meta_dev, false,
+                Some("11".repeat(32)), Some("22".repeat(12)), None, None, None, false, None, None, meta_dev,
                 &mut receipts, &mut declined, &ws_tx, &HashMap::new(),
                 "us", &path, &pass,
             ).await;
@@ -4313,7 +4254,7 @@ mod tests {
     }
 
     /// A send whose data channel failed rides the relay at the rank it was admitted
-    /// at: a guest's ask stays below a member's, our own send stays outside the caps.
+    /// at: a member's ask stays inside the caps, our own send stays outside them.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // HOLLOW_DATA_DIR is process-global
     async fn a_data_channel_send_falls_back_to_the_relay_at_its_own_rank() {
@@ -4325,7 +4266,7 @@ mod tests {
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let rooms = HashMap::from([("room".to_string(), std::collections::HashSet::from(["bob".to_string()]))]);
         let us = "fallback_rank_us";
-        for rank in [RelayRank::Guest, RelayRank::Own] {
+        for rank in [RelayRank::Member, RelayRank::Own] {
             let mut webrtc = std::collections::HashSet::from(["bob".to_string()]);
             let mut sends = HashMap::new();
             let id = file_stream_id(&format!("{rank:?}").repeat(16), us, "bob");
@@ -4371,10 +4312,8 @@ mod tests {
             last_asked_at: now.into(),
         };
         let asks = HashMap::from([("asked".to_string(), ask("bob")), ("stale".to_string(), ask("bob"))]);
-        receipts.insert("guest".to_string(), now);
-        let guest = HashMap::from([("guest".to_string(), ("srv".to_string(), "carol".to_string(), now))]);
         let ceiling = |kind: &StreamKind, id: &str, from: &str| {
-            stream_ceiling(kind, id, from, "us", &headers, &receipts, &asks, &guest, &links)
+            stream_ceiling(kind, id, from, "us", &headers, &receipts, &asks, &links)
         };
         // A file stream from `from` carrying `fid`, as `from` derives its id for us.
         let file = |fid: &str, from: &str| ceiling(&StreamKind::File, &file_stream_id(fid, from, "us"), from);
@@ -4398,14 +4337,11 @@ mod tests {
             send_limit,
             "a device we never asked opened an unlimited stream for a file we pull",
         );
-        assert_eq!(file("guest", "carol"), u64::MAX, "the peer a guest pull went to");
-        assert_eq!(file("guest", "mallory"), send_limit, "another peer answered a guest pull");
         assert_eq!(file("stale", "bob"), send_limit, "an expired ask");
         assert_eq!(file("unknown", "mallory"), send_limit);
-        let label = |fid: &str, from: &str| stream_file_label(&file_stream_id(fid, from, "us"), from, "us", &headers, &asks, &guest);
+        let label = |fid: &str, from: &str| stream_file_label(&file_stream_id(fid, from, "us"), from, "us", &headers, &asks);
         assert_eq!(label("hdr", "bob").as_deref(), Some("hdr"));
         assert_eq!(label("asked", "bob").as_deref(), Some("asked"));
-        assert_eq!(label("guest", "carol").as_deref(), Some("guest"));
         assert_eq!(label("hdr", "mallory"), None, "progress shown for a stream nobody expects");
         assert_eq!(ceiling(&StreamKind::LinkSnapshot, "link_ab", "bob"), u64::MAX);
         assert_eq!(ceiling(&StreamKind::LinkSnapshot, "link_ab", "mallory"), 0, "another device's link snapshot");
@@ -4413,18 +4349,6 @@ mod tests {
         assert_eq!(ceiling(&StreamKind::ShareChunk { chunk_index: 0 }, "x", "bob"), 0);
         let shard = ceiling(&StreamKind::Shard { shard_index: 0 }, "x", "bob");
         assert!(shard > send_limit && shard < send_limit + 64 * 1024, "{shard}");
-    }
-
-    /// A-F5: a guest's public file header counts only for the server the pull was made
-    /// in, and only while the pull is fresh.
-    #[test]
-    fn a_guest_pull_is_answered_only_for_its_server_while_fresh() {
-        let now = std::time::Instant::now();
-        assert!(guest_answer_fresh("srv", now, "srv"));
-        assert!(!guest_answer_fresh("srv", now, "other-srv"), "A-F5: a header for another server answered the pull");
-        if let Some(old) = now.checked_sub(GUEST_PULL_TTL + std::time::Duration::from_secs(1)) {
-            assert!(!guest_answer_fresh("srv", old, "srv"), "A-F5: an expired pull was answered");
-        }
     }
 
     /// A-F7, A-T20: a completed stream with no header yet parks, but one sender holds

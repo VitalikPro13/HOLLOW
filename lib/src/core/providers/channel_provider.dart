@@ -34,7 +34,6 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
             : ChannelType.text,
         visibility: ch.visibility,
         posting: ch.posting,
-        isPublic: ch.isPublic,
         slowModeSecs: ch.slowMode,
         mediaOnly: ch.mediaOnly,
         visibilityLabels: ch.visibilityLabels,

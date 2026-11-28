@@ -297,7 +297,6 @@ impl Denials {
             | WsCommand::SendBinaryDirect { room_code, .. } => self.is_denied(room_code),
             WsCommand::LockPut { server, .. } => self.is_denied(server),
             WsCommand::SendToRoom { room_code, data }
-            | WsCommand::SendPublic { room_code, data }
             | WsCommand::SendToRoomTopic { room_code, data, .. }
             | WsCommand::SendDirect { room_code, data, .. }
             | WsCommand::SendDirectImage { room_code, data, .. }

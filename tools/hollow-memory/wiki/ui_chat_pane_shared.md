@@ -54,7 +54,7 @@ The chat feed had no scrollbar and no way to jump. `ScrollablePositionedList` ha
 - `kChatRuleEndInset` (2) -- right-end padding for the date separator on a list that carries the rail, passed as `dateSeparatedChatRow(railGutter: true)` from the two DESKTOP panes only (mobile and the pinned-message list have no rail and stay symmetric). The rule is the only thing in a chat that draws all the way across, so its ends are where an unbalanced gutter shows: symmetric `HollowSpacing.lg` put it 16px from the pane's left edge and 34px from its right. 2 + `kChatRailWidth` lands the right end at 20. Guarded twice in `chat_scroll_rail_test.dart` -- a widget test that `railGutter` reaches the separator, and a pure-arithmetic one that fires if `kChatRailWidth` changes without revisiting this.
 - Why the caps live in the gutter at all: the message hover action bar is an `OverlayEntry` centred on whatever row the pointer is over and right-aligned to it, so it covers anything floating INSIDE the list. The jump controls started as round buttons over the bottom-right of the list and the last message's bar sat on top of them.
 
-The guest pane (`guest_chat_pane.dart`) builds its own list and calls `chatListWithRail` by hand; the DM, channel and mobile surfaces get it through `reversedChatList`.
+The DM, channel and mobile surfaces get it through `reversedChatList`, which calls `chatListWithRail`.
 
 ## The "new messages" line (issue #54, 2026-08-21)
 

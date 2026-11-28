@@ -21,7 +21,7 @@ Fields: `server_id: String`, `name: String`, `member_count: u32`, `channel_count
 A join that has not completed yet, for the pending tile. Fields: `server_id: String`, `requested_at: i64`, `state: String` (`"pending"`, waiting for a member to come back, or `"rejected"`, a member answered no, `reason` says which gate), `reason: String`, `last_deposited_at: i64` (when the request was last written into the server room's join ring; `0` while the join is still live). Returned by `list_pending_joins()`.
 
 ### ChannelFfi
-Fields: `channel_id: String`, `name: String`, `category: Option<String>`, `channel_type: String` ("text" or "voice"), `visibility: String` ("everyone"/"moderator"/"admin"), `posting: String` ("everyone"/"moderator"/"admin"), `is_public: bool` (whether the channel uses plaintext transport), `slow_mode: u32`, `media_only: bool`, and (issue #32) `visibility_labels: Vec<String>`, `posting_labels: Vec<String>`, **`me_can_see: bool`, `me_can_post: bool`** — computed in `get_server_channels()` via `can_see_channel_at`/`can_post_in_channel_at` with the local master + now_ms (fails closed with no identity; mute NOT folded in). Dart consumes these instead of re-implementing the ladder. Returned by `get_server_channels()`.
+Fields: `channel_id: String`, `name: String`, `category: Option<String>`, `channel_type: String` ("text" or "voice"), `visibility: String` ("everyone"/"moderator"/"admin"), `posting: String` ("everyone"/"moderator"/"admin"), `slow_mode: u32`, `media_only: bool`, and (issue #32) `visibility_labels: Vec<String>`, `posting_labels: Vec<String>`, **`me_can_see: bool`, `me_can_post: bool`** — computed in `get_server_channels()` via `can_see_channel_at`/`can_post_in_channel_at` with the local master + now_ms (fails closed with no identity; mute NOT folded in). Dart consumes these instead of re-implementing the ladder. Returned by `get_server_channels()`.
 
 ### MemberFfi
 Fields: `peer_id: String`, `display_name: String`, `role: String`, `nickname: String`, `twitch_username: String`, `labels: Vec<LabelFfi>`. Returned by `get_server_members()`. Role comes from `state.get_role()`, nickname from `state.get_nickname()`, twitch from `state.get_twitch_username()`, labels from `state.get_member_labels()`.
@@ -95,8 +95,8 @@ Signature: `fn set_channel_visibility(server_id: String, channel_id: String, vis
 ### crdt.rs:set_channel_posting()
 Signature: `fn set_channel_posting(server_id: String, channel_id: String, posting: String) -> Result<(), String>`. Sends `NodeCommand::SetChannelPosting`. Posting values: "everyone", "moderator", "admin". Same UI-only enforcement caveat as visibility.
 
-### crdt.rs:set_channel_public()
-Signature: `fn set_channel_public(server_id: String, channel_id: String, is_public: bool) -> Result<(), String>`. Sends `NodeCommand::SetChannelPublic`. When `is_public` is true, channel messages use plaintext `HavenMessage` broadcast (Ed25519-signed, not MLS-encrypted). When false, messages use the standard MLS/Olm encrypted path. Requires MANAGE_CHANNELS permission.
+### crdt.rs:set_channel_public() (removed in 0.15)
+Gone with public channels, along with `request_public_channels`, `request_public_channel_sync`, `request_public_file` and `leave_guest_room`; every channel uses the MLS/Olm path.
 
 ### crdt.rs:update_channel_layout()
 Signature: `fn update_channel_layout(server_id: String, layout_json: String) -> Result<(), String>`. Sends `NodeCommand::UpdateChannelLayout { server_id, layout_json }`. `layout_json` is a JSON array of `ChannelLayoutItem` objects that defines channel ordering and category grouping.

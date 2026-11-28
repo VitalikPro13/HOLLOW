@@ -182,7 +182,8 @@ db_passphrase) -> Vec<FetchedDm>`.
   sender lands in the one shared thread. Single-device → every resolve is identity.
 - Joins exactly one DM room (DM wake) or the server room (`server_room` Some =
   channel wake), parses binary `0x06` (text) + `0x08` (image) frames + `EditMessage`
-  (DM) / MLS + public channel messages (channel).
+  (DM) / MLS channel posts (channel; public channels are gone since 0.15, and an old
+  client's `pub_ch_msg` parses as `RetiredPublic` and is skipped).
 - **Keeps what it does not show (HOL-SEC-244, 0.14.2).** The relay DELETES what it
   buffered for the room as it hands it to the fetch socket (`replay_buffered_msgs`),
   so a frame the fetch reads and drops is gone for the app too. The fetch shows DMs,
@@ -443,8 +444,8 @@ Each target device gets a **0x09 frame**:
 mention is computed once per master and applied to all its device frames).
 Payload = the SAME wire bytes the room broadcast carried — MLS group ciphertext
 is decryptable by every member, so one encryption serves both paths
-(`send_mls_broadcast_topic` now returns the serialized `MlsChannelMessage` bytes;
-public channels reuse the `PublicChannelMessage` JSON). The legacy Olm fan-out
+(`send_mls_broadcast_topic` now returns the serialized `MlsChannelMessage` bytes).
+The legacy Olm fan-out
 path sends an EMPTY payload (push trigger only — pairwise Olm can't pre-encrypt
 for offline peers without burning ratchet slots).
 
@@ -499,8 +500,7 @@ subscribes, so what it meets live are `0x05` room broadcasts (hints, MLS CRDT op
 channel file headers) whose copy waits in an iOS grace session's ring. Harness
 `sec249_the_app_still_reads_its_ring_copies_after_a_channel_wake` feeds it an edit, a
 reaction, a post and a deletion and checks the app opens the ring's copies.
-`PublicChannelMessage` plaintext is verified-by-signature and inserted directly
-(sender = relay-attested frame author). **Stale MLS epoch (missed a commit while
+**Stale MLS epoch (missed a commit while
 offline) = graceful**: decrypt fails → content-free banner → app self-heals via
 channel sync + MLS recovery on next open. `FetchedDm`/`FetchedMessage` carry
 `server_id`/`channel_id` (None for DMs).
