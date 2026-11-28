@@ -1,0 +1,18 @@
+# ffmpeg builds Hollow fetches, pinned by SHA-256: <platform> <sha256> <url>
+# Read by scripts/fetch_ffmpeg.ps1, scripts/fetch_ffmpeg.sh, windows/CMakeLists.txt,
+# scripts/release_provenance.py and test/build_pins_guard_test.dart. A download that
+# hashes to anything else is deleted and the fetch fails; there is no fallback source.
+#
+# win-x64 is the minimal build from .github/workflows/build-ffmpeg.yml, the only ffmpeg
+# Hollow ships (next to hollow.exe). Re-running that workflow replaces the release asset
+# under the same tag, so a new build means a new tag and a new line here.
+win-x64 6d5fdba6a4ef55f8ff10fb47a18d73377662e0fc540513eb6fa230d4847c3ea6 https://github.com/VitalikPro13/HOLLOW/releases/download/ffmpeg-minimal-v1/ffmpeg-win-x64.exe
+#
+# macOS and Linux bundle no ffmpeg: the app runs a system one if present. These three are
+# for local tests only (test/video_poster_ffmpeg_test.dart) and are NEVER bundled: GPL
+# builds by ffmpeg.martin-riedl.de (the Linux one is also --enable-nonfree, so it must not
+# be redistributed), ffmpeg 7.1 like the minimal build, digests taken Nov 27 2026 and
+# matching the host's own .sha256 files.
+macos-arm64 3d57f8032cb6ac8550e3abf41e74f15fd52865523d16c14fe3c55b31a07ecd6f https://ffmpeg.martin-riedl.de/download/macos/arm64/1737140319_7.1/ffmpeg.zip
+macos-x64 07cd4ac895f614730bf2fe4736b2a5ee1b52f381bc216f01d800a99c70ca39d0 https://ffmpeg.martin-riedl.de/download/macos/amd64/1737144116_7.1/ffmpeg.zip
+linux-x64 ffa849f89b305d7947b802370bee98c952f069aa6f0d1575de1dcf53e1a4d546 https://ffmpeg.martin-riedl.de/download/linux/amd64/1737141359_7.1/ffmpeg.zip

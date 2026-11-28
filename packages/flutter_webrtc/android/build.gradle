@@ -18,7 +18,6 @@ rootProject.allprojects {
     repositories {
         google()
         mavenCentral()
-        maven { url 'https://jitpack.io' }
     }
 }
 
@@ -53,8 +52,9 @@ android {
 
 dependencies {
     implementation 'io.github.webrtc-sdk:android:144.7559.01'
-    implementation 'com.github.davidliu:audioswitch:89582c47c9a04c62f90aa5e57251af4800a62c9a'
-    implementation 'androidx.annotation:annotation:1.1.0'
+    // audioswitch (com.twilio.audioswitch) is vendored as source in src/main/java at
+    // davidliu/audioswitch 89582c47 (third_party/audioswitch): no JitPack, no binary.
+    implementation 'androidx.annotation:annotation:1.3.0'
     implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk7:$kotlin_version"
     testImplementation 'junit:junit:4.13.2'
 }

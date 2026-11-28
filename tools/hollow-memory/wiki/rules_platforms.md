@@ -154,6 +154,44 @@ release pipeline is the `release` skill.
   embedded mdk twice; fvp's podspec still says 0.39, ignore it). Never let fvp fall back to
   the SourceForge nightly. `test/mdk_pin_guard_test.dart` fails when the three pins and the
   resolved fvp's `Package.swift` name different mdk versions.
+- Every native binary taken from outside the repo is pinned by SHA-256 and refused on a mismatch
+  (tmp7 item 3, Nov 27): ffmpeg in `third_party/ffmpeg/ffmpeg_pins.txt` (win-x64 = our
+  `build-ffmpeg.yml` release, the only ffmpeg we ship; the macOS/Linux lines are GPL builds
+  for local tests only and are never bundled, the app on those desktops runs a system ffmpeg
+  if one exists); `fetch_ffmpeg.{ps1,sh}` delete a download with another digest and have no
+  fallback; `windows/CMakeLists.txt` stops on a vendor copy off the pin
+  (`third_party/ffmpeg/ffmpeg_pin.cmake`). The Windows libcrypto is the build PC's Win64
+  OpenSSL, pinned (version + DLL digest) in `third_party/openssl/openssl_win64_pin.txt`; an
+  OpenSSL upgrade on the PC = that ONE line (CMake, the guard and the provenance all read it).
+  CMake stops on any other. A Win64 OpenSSL setup run over a NEWER install left the newer DLLs
+  in place (Nov 27: 3.5.9 LTS over 3.6.1 kept 3.6.1's), so uninstall first; check the DLL's
+  version before bumping the pin. libssl is NOT shipped
+  (dumpbin and a byte scan of every PE: nothing imports or names it). The Windows mdk DLLs
+  are pinned one by one in `third_party/mdk/mdk_windows_x64_dlls.txt` (taken from the
+  archive `mdk_pin.cmake` pins; its `archive` line must name that version and digest, so an
+  mdk bump re-extracts it). Builds up to 0.14.3 shipped an unused libssl and the old mdk's
+  `ffmpeg-8.dll`; the installer (`[InstallDelete]`) and the in-app update
+  (`RETIRED_BESIDE_EXE` in `api/updater.rs`: deleted only after the alive check, never on a
+  rollback, each unless the new build carries it as its own entry) remove them. The Android WebRTC AAR is pinned in `android/gradle/verification-metadata.xml`
+  (every other group trusted, so Flutter/AGP/plugin bumps and F-Droid's own Flutter checkout
+  never trip it); a version bump there = new digests. audioswitch is SOURCE in the fork
+  (`packages/flutter_webrtc/android/third_party/audioswitch`, davidliu 89582c47, Apache-2.0):
+  no JitPack, no committed binary (F-Droid's scanner fails any .aar/.jar in the tree).
+  `build_release.ps1` runs `release_pins_guard.ps1` before signing: ffmpeg.exe, libcrypto
+  and every pinned mdk DLL in the Release folder are compared by PE content digest
+  (checksum, certificate directory and trailing signature left out, zero-padded to 8 bytes
+  like signing pads), since `sign_release.ps1` re-signs every exe/dll; a leftover libssl or
+  an mdk/ffmpeg-N DLL no pin names is removed (install never deletes). It names a quick
+  patch's outputs `hollow-X.Y.Z-bN-*` from `APP_BUILD`, so a patch never overwrites the
+  release's files in installer\Output. `release_provenance.py` records all of these (the
+  Windows binaries checked inside the win64 zip; `--build N` = a patch's subset, written to
+  `hollow-X.Y.Z-bN.provenance.json`), and `sign_manifest.ps1 -LocalDir` signs the statement
+  of what the manifest ships (the newest patch of `latest`, else the release) with the
+  manifest key under its own domain (`feed-sign --feed provenance`: exact `hollow-<tag>`
+  artifact names, every subject hashing to the files beside it, no key named twice), checks
+  every `url_*` of that entry is a subject, and uploads it before the manifest.
+  `-SkipProvenance` is refused for a release. `test/build_pins_guard_test.dart`,
+  `scripts/release_pins_guard_selftest.ps1`.
 - `build_release.ps1` refuses to build with any `NATIVEAPI_*` variable set (tray_manager 0.7
   would bundle a WinUI runtime). Linux build deps are the X11 and Xi headers (libx11-dev,
   libxi-dev), not AppIndicator (the flatpak still carries its AppIndicator module).
@@ -328,18 +366,46 @@ release pipeline is the `release` skill.
   the app was started with is never carried (`carried_args`): the relaunch would open the
   invite or share again.
 - `update.bat` waits for the pid that wrote it (`tasklist /FI "PID eq"` plus the image name),
-  never for every `hollow.exe` (another install or profile held updates forever), and a failed
-  `xcopy` relaunches NOTHING (a half-copied app starts on mismatched parts): it tries again 5
-  times 2 s apart, then names the staged folder and tries again on every key press (the
-  copy is idempotent from the kept staging). The delay is `ping`: `timeout` fails at once
-  without console input. Over ssh `tasklist` answers "Access denied", so the pid-wait test
-  returns early there and is run in a desktop session.
+  never for every `hollow.exe` (another install or profile held updates forever). It copies the
+  staged build into `<app>\.hollow-update-new`, then swaps each of the BUILD'S OWN top-level
+  names (listed by Rust, `staged_entries`) by `move`, the old ones into
+  `<app>\.hollow-update-old`; nothing else in the folder moves (uninstaller, `hollow_data`,
+  markers). cmd resolves a name by its 8.3 alias too (`HOLLOW~1` = `hollow_data`, review F1),
+  so a staged name with `~`, a trailing dot or space, or any non-ASCII character refuses the
+  update. A copy or rename that fails puts back what it moved and relaunches NOTHING: it tries
+  again 5 times 2 s apart, then names the staged folder and tries again on every key press, and
+  closing the window leaves the old build whole. The new build must still run 8 s after its
+  start (`bat_alive_check`: PowerShell `Get-Process hollow`; exit 7 = dead ONLY when no
+  `hollow` runs or every one has a readable `Path` elsewhere. Windows PowerShell reports a
+  `$null` Path for another bitness, an elevated process or one security software guards, and
+  that counts as running; a failing probe never rolls back), else its files move back out
+  and the old build starts (HOL-SEC-238 N3). The delay is `ping`: `timeout` fails at once without console input.
+  Over ssh `tasklist` answers "Access denied", so the pid-wait test returns early there and is
+  run in a desktop session; the real-run tests inject `cmd /c exit 0|7` as the alive probe, and
+  `the_alive_probe_counts_a_process_whose_path_it_cannot_read` runs the real line through cmd
+  with a stand-in `Get-Process` function.
+- macOS `update.sh` (`macos_update_script`) mirrors the Linux swap: `ditto` the staged bundle
+  to `<App>.app.update-new` FIRST (a failed copy leaves the installed app and starts it again),
+  rename old to `.update-old` and new into place, `open -n`, and roll back if `pgrep -f` cannot
+  see it after 8 s. The `pgrep` pattern is `^` + `ere_literal`: a path holding `$` or `(`
+  never matched, and an unanchored one matched another install whose path ENDS in ours
+  (`~/Applications/Hollow.app`), keeping a dead build (review F3). A swap folder `rm -rf`
+  cannot clear stops the update before any `mv` (`cleared`): `mv` into an existing folder
+  nests the bundle, and the rollback put back the leftover (F2). The tests' fake bundles are
+  `sleep`/`true` symlinks, so their command line starts with the bundle path like the app's.
+- Every update archive is taken under `applying-<name>` and RE-HASHED on disk against the
+  signed manifest right before ditto/tar/zip/`flatpak install` (`claim_archive`); downloads
+  write their own `.part-<pid>-<n>` and rename onto the destination only once verified, capped
+  at the signed `size_<platform>` (1 GiB without), 60 s stall timeout and a deadline for the
+  whole download of 10 min plus a second per 32 KiB of that cap (`RELEASE_PACE`; a byte every
+  59 s held it open forever, review F5) (HOL-SEC-238).
 - An update never deletes the person's data in the app folder (#155 review). Linux tarball:
   the swap moves the whole folder aside, so `hollow_data` and the portable markers move into
   the new build before it starts and back on a rollback, the update stages beside the folder
   when the data root is inside it, a folder still holding data is never `rm -rf`'d, and a
   data root elsewhere inside the folder refuses the update. macOS: refuses when the data
-  root is inside the `.app` (portable data sits beside it). Windows `xcopy` deletes nothing.
+  root is inside the `.app` (portable data sits beside it). Windows moves only the build's own
+  top-level names, never the data folder or a marker.
 - Windows releases 0.12.1 to 0.14.1 left a stray `<app>\hollow_data` (messages.db 475136
   bytes, SHA-256 `c69bfe50...`, and `hollow.lock`). The installer (`RemoveShippedStray`) and the
   app at start (`removeShippedStrayData`, Windows) delete only those exact bytes, only from a
@@ -365,6 +431,8 @@ release pipeline is the `release` skill.
   platform and install kind (`VersionManifest.updateFor`), never `latest`; the full-platform
   entry stays FIRST (old apps and the website read the first; `hollow-manifest sign` refuses
   otherwise). A malformed `build`/`critical` skips its entry only, never the manifest.
+  `size_<platform>` (HOL-SEC-238, `fill-hashes` writes it beside the hash; `sign` refuses a hash
+  without one) caps the download; older apps ignore it, a malformed one reads as none.
   `status.json` and `news.json` are SIGNED (`fetch_signed_feed`, domain-separated from the
   manifest, size-capped while streaming); an unsigned feed shows nothing in 0.12.2+. Sign
   status ONLY via `scripts/sign_feeds.*` (stamp never below the live copy; over 1 h ahead is

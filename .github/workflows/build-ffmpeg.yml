@@ -30,6 +30,8 @@ jobs:
       - name: Build libopus (static, Windows x64)
         run: |
           git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git /tmp/opus
+          # A tag can be moved; the build takes only the commit it named when pinned.
+          test "$(git -C /tmp/opus rev-parse HEAD)" = ddbe48383984d56acd9e1ab6a090c54ca6b735a6
           cd /tmp/opus
           ./autogen.sh
           ./configure --host=x86_64-w64-mingw32 --prefix=/tmp/ffmpeg-deps \
@@ -40,6 +42,8 @@ jobs:
       - name: Build libwebp (static, Windows x64)
         run: |
           git clone --depth 1 --branch v1.4.0 https://chromium.googlesource.com/webm/libwebp /tmp/libwebp
+          # A tag can be moved; the build takes only the commit it named when pinned.
+          test "$(git -C /tmp/libwebp rev-parse HEAD)" = 845d5476a866141ba35ac133f856fa62f0b7445f
           cd /tmp/libwebp
           autoreconf -fiv
           ./configure --host=x86_64-w64-mingw32 --prefix=/tmp/ffmpeg-deps \
@@ -51,6 +55,8 @@ jobs:
       - name: Build libogg (static, Windows x64)
         run: |
           git clone --depth 1 --branch v1.3.5 https://github.com/xiph/ogg.git /tmp/ogg
+          # A tag can be moved; the build takes only the commit it named when pinned.
+          test "$(git -C /tmp/ogg rev-parse HEAD)" = e1774cd77f471443541596e09078e78fdc342e4f
           cd /tmp/ogg
           ./autogen.sh
           ./configure --host=x86_64-w64-mingw32 --prefix=/tmp/ffmpeg-deps \
@@ -61,6 +67,8 @@ jobs:
       - name: Build FFmpeg (minimal, static, Windows x64)
         run: |
           git clone --depth 1 --branch n7.1 https://github.com/FFmpeg/FFmpeg.git /tmp/ffmpeg
+          # A tag can be moved; the build takes only the commit it named when pinned.
+          test "$(git -C /tmp/ffmpeg rev-parse HEAD)" = b08d7969c550a804a59511c7b83f2dd8cc0499b8
           cd /tmp/ffmpeg
 
           export PKG_CONFIG_PATH=/tmp/ffmpeg-deps/lib/pkgconfig
@@ -185,6 +193,8 @@ jobs:
       - name: Create release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
+          # The app's fetch pins this asset by sha256 (third_party/ffmpeg/ffmpeg_pins.txt):
+          # a rebuild takes a new tag and a new pin line, never a replaced asset.
           tag_name: ffmpeg-minimal-v1
           name: "FFmpeg Minimal Build (Windows x64)"
           body: |

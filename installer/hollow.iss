@@ -78,6 +78,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; The anti-censorship tunnel client, removed in 0.12. [Files] never deletes, so
 ; an upgrade would otherwise leave the old binary next to the app.
 Type: files; Name: "{app}\shoes.exe"
+; Shipped up to 0.14.3 though nothing loaded them: OpenSSL's libssl, and the
+; ffmpeg of an older mdk SDK (mdk 0.40 ships ffmpeg-9.dll). [Files] puts back any
+; the new build still carries.
+Type: files; Name: "{app}\libssl-3-x64.dll"
+Type: files; Name: "{app}\ffmpeg-8.dll"
 
 [Files]
 ; Bundle the signed Release folder (exe, dlls, data/, etc.).

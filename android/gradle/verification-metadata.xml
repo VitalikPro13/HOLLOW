@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Gradle dependency verification for the prebuilt native media code the Android app
+  links: the webrtc-sdk AAR (libjingle_peerconnection_so.so decodes peer audio and
+  video) that packages/flutter_webrtc/android/build.gradle asks for. Gradle refuses the
+  build when the file or its POM hashes to anything else, and when the fork asks for a
+  version not listed here. Every other group stays trusted: pinning the whole graph
+  would break on each Flutter, AGP or plugin bump and on F-Droid's own Flutter checkout
+  (reports/planned/F_DROID_ELIGIBILITY.md). audioswitch is built from vendored source
+  (packages/flutter_webrtc/android/third_party/audioswitch), so it has no entry. A
+  webrtc-sdk bump replaces its component with the new digests (Maven's .sha256 next to
+  each file, checked against a fresh download).
+-->
+<verification-metadata xmlns="https://schema.gradle.org/dependency-verification"
+                       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                       xsi:schemaLocation="https://schema.gradle.org/dependency-verification https://schema.gradle.org/dependency-verification/dependency-verification-1.3.xsd">
+   <configuration>
+      <verify-metadata>true</verify-metadata>
+      <verify-signatures>false</verify-signatures>
+      <trusted-artifacts>
+         <trust group="^(?!io[.]github[.]webrtc-sdk$).*$" regex="true"/>
+      </trusted-artifacts>
+   </configuration>
+   <components>
+      <component group="io.github.webrtc-sdk" name="android" version="144.7559.01">
+         <artifact name="android-144.7559.01.aar">
+            <sha256 value="9e2ba6fd25fd993772d71679183ecd75ea95705962ee506612756d88d93249d8" origin="Maven Central .sha256, matched a fresh download and the Nov 2026 Gradle cache"/>
+         </artifact>
+         <artifact name="android-144.7559.01.pom">
+            <sha256 value="0d74b5417dc3647652340e64ff3d91174a6bb1cad6089f08e7f1286b6b26fba3" origin="Maven Central .sha256, matched a fresh download"/>
+         </artifact>
+      </component>
+   </components>
+</verification-metadata>
