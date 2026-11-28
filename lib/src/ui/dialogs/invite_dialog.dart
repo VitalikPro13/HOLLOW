@@ -11,6 +11,7 @@ import 'package:hollow/src/ui/chat/hollow_link_utils.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_copy_field.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
+import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 
 /// Why the owner's invite links are paused (HOL-SEC-235), on Access and here.
@@ -31,6 +32,21 @@ const String kInvitePausedStartsSoon =
 const String kInvitePausedStill =
     'Your invite links are still paused. Try resetting the link again in a few '
     'minutes.';
+
+/// Said to anyone but the owner while the links are paused: only the owner
+/// can reset them.
+const String kInvitePausedAskOwner =
+    'Invite links for this server are paused, so nobody can join with them. '
+    'Ask the owner to reset the link.';
+
+/// The same, under the "Invite links are paused" row on Access.
+const String kInvitePausedAskOwnerShort =
+    'Nobody can join with them. Ask the owner to reset the link.';
+
+/// Said when Rust could not tell whether the invite link works (the node is
+/// down or slow): no link is shown that might let nobody in.
+const String kInviteLinkUnknown =
+    "Couldn't check the invite link. Close this and try again in a moment.";
 
 /// How long a sent reset waits for the `ServerUpdated` that lifts the pause
 /// (past the time Rust named for a held reset) before saying it did not lift.
@@ -65,11 +81,11 @@ mixin PausedInviteReset<W extends ConsumerStatefulWidget> on ConsumerState<W> {
 
   /// Call from `build`.
   void listenForPausedLift() {
-    ref.listen<AsyncValue<bool?>>(inviteLinksPausedProvider(pausedServerId),
-        (_, next) {
+    ref.listen<AsyncValue<crdt_api.InviteLinkFfi?>>(
+        inviteLinkProvider(pausedServerId), (_, next) {
       if (pausedResetWaiting &&
-          next is AsyncData<bool?> &&
-          next.value == false) {
+          next is AsyncData<crdt_api.InviteLinkFfi?> &&
+          !ownLinksPaused(next.value)) {
         _endPausedReset(null);
       }
     });
@@ -126,8 +142,8 @@ mixin PausedInviteReset<W extends ConsumerStatefulWidget> on ConsumerState<W> {
 /// Shows the invite link for the server [serverId], built from its current key
 /// on every build, so a reset made here or on another device shows at once.
 /// The link already carries the id, so the id itself is not shown. While the
-/// owner's links are paused the dialog offers the reset instead of a link that
-/// lets nobody in.
+/// links are paused the dialog shows no link that lets nobody in: the owner is
+/// offered the reset, anyone else is told to ask the owner.
 void showInviteDialog(BuildContext context, String serverId) {
   showHollowDialog(
     context: context,
@@ -171,12 +187,15 @@ class _InviteDialogState extends ConsumerState<_InviteDialog>
     listenForPausedLift();
     final name = ref.watch(serverListProvider)[serverId]?.name ?? '';
     final full = serverIsFull(ref.watch(serverCapacityProvider(serverId)));
-    final paused =
-        ref.watch(inviteLinksPausedProvider(serverId)).valueOrNull ?? false;
-    // Watched so a reset's `ServerUpdated` rebuilds the link from its key.
-    ref.watch(serverInviteKeyProvider(serverId));
-    final link =
-        serverInviteLinkFor(serverId, relay: ref.watch(relayDomainProvider));
+    final read = ref.watch(inviteLinkProvider(serverId));
+    final paused = ownLinksPaused(read.valueOrNull);
+    final askOwner = othersLinksPaused(read.valueOrNull);
+    // Only a key the live read judged usable becomes a link: unknown shows none.
+    final key = usableInviteKey(read.valueOrNull);
+    final link = key == null
+        ? null
+        : serverInviteLinkFor(serverId,
+            relay: ref.watch(relayDomainProvider), key: key);
     return HollowDialog(
       title: 'Invite link',
       showClose: true,
@@ -198,13 +217,18 @@ class _InviteDialogState extends ConsumerState<_InviteDialog>
           if (paused)
             HollowDialogText(pausedResetNote ??
                 'Your invite links are paused. $kInvitePausedReason')
-          else ...[
+          else if (askOwner)
+            const HollowDialogText(kInvitePausedAskOwner)
+          else if (link != null) ...[
             HollowDialogText(name.isEmpty
                 ? 'Anyone with this link can join your server.'
                 : 'Anyone with this link can join $name.'),
             const SizedBox(height: HollowSpacing.lg),
             HollowCopyField(value: link, name: 'invite link', wrap: false),
-          ],
+          ] else if (read.isLoading)
+            const Center(child: HollowSpinner.medium(delayed: true))
+          else
+            const HollowDialogText(kInviteLinkUnknown),
           if (full) ...[
             const SizedBox(height: HollowSpacing.md),
             const HollowDialogText(

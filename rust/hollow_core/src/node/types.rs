@@ -1614,8 +1614,9 @@ pub(crate) enum NodeCommand {
     /// The person chose how to restore a server after a phrase recovery (section 8.4):
     /// a witnessed point, or `None` for "I don't know".
     ChooseRestore { server_id: String, cp: Option<String>, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
-    /// Whether the owner's invite links are paused (`api::crdt::invite_links_paused`).
-    InviteLinksPaused { server_id: String, reply: tokio::sync::oneshot::Sender<bool> },
+    /// A server's invite link as the live state judges it (`api::crdt::invite_link`);
+    /// `None` for a server we do not hold.
+    InviteLink { server_id: String, reply: tokio::sync::oneshot::Sender<Option<crate::api::crdt::InviteLinkFfi>> },
     /// The owner's re-fold review lists of one server (section 8.3).
     RefoldReviews { server_id: String, reply: tokio::sync::oneshot::Sender<Result<crate::api::device_proof::RefoldReviews, String>> },
     /// The owner answered one re-fold review: per chosen item and put-back channel,
@@ -1817,7 +1818,7 @@ impl NodeCommand {
             Self::OverlaySetOwnLook { .. } => "OverlaySetOwnLook",
             Self::OverlayRefresh => "OverlayRefresh",
             Self::ChooseRestore { .. } => "ChooseRestore",
-            Self::InviteLinksPaused { .. } => "InviteLinksPaused",
+            Self::InviteLink { .. } => "InviteLink",
             Self::RefoldReviews { .. } => "RefoldReviews",
             Self::AnswerRefold { .. } => "AnswerRefold",
         }

@@ -494,27 +494,50 @@ pub fn server_capacity(server_id: String) -> Result<ServerCapacityFfi, String> {
     })
 }
 
-/// Whether the owner's invite links are paused (HOL-SEC-235): the key in force was set
-/// no later than the owner's newest cut-off, or by a device the owner's roster no longer
-/// counts, so it admits nobody until the owner resets the link. Read from the node's live
-/// state; `Some(false)` for anyone but the owner, `None` (unknown) while the node is down
-/// or does not answer within 3 s. Refresh on `ServerUpdated`.
+/// An invite link as the node's live state judges it now (HOL-SEC-235).
 #[frb]
-pub fn invite_links_paused(server_id: String) -> Option<bool> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InviteLinkFfi {
+    /// The server is ours (we are its anchored owner): a pause offers the reset.
+    pub ours: bool,
+    /// No link lets anyone in now (`ServerState::join_key_admits_nobody`): the key in
+    /// force predates the owner's newest cut-off, a device the owner's roster no longer
+    /// counts set it, or none is in force. Only the owner's reset lifts it.
+    pub paused: bool,
+    /// The key a link must carry (`key=`), from the same state as `paused`; `None` while
+    /// paused, so no link is built from a key the read did not judge.
+    pub key: Option<String>,
+}
+
+/// The invite dialog's and Access's read of a server's invite link, from the node's live
+/// state (the stored state lags a commit). `None` (unknown) for a server the node does not
+/// hold, or while the node is down or does not answer within 3 s. Refresh on `ServerUpdated`.
+#[frb]
+pub fn invite_link(server_id: String) -> Option<InviteLinkFfi> {
     let node = get_node();
     let cmd_tx = node.lock().ok().and_then(|g| g.as_ref().map(|n| n.cmd_tx.clone()))?;
     let (reply, rx) = tokio::sync::oneshot::channel();
     get_runtime().block_on(async {
-        cmd_tx.send(node::NodeCommand::InviteLinksPaused { server_id, reply }).await.ok()?;
-        tokio::time::timeout(std::time::Duration::from_secs(3), rx).await.ok()?.ok()
+        cmd_tx.send(node::NodeCommand::InviteLink { server_id, reply }).await.ok()?;
+        tokio::time::timeout(std::time::Duration::from_secs(3), rx).await.ok()?.ok().flatten()
     })
 }
 
-/// [`invite_links_paused`] on one replica, for `me` (our master): the join gate's own
-/// clauses that refuse every newcomer on the key in force (`join_key_waits` in `verdict`,
-/// `join_key_dropped` in `link_refusal`), shown only on a server `me` owns.
+/// [`invite_link`] on one replica, for `me` (our master): the swarm's answer.
+pub(crate) fn invite_link_read(state: &crate::crdt::server_state::ServerState, me: &str) -> InviteLinkFfi {
+    let paused = state.join_key_admits_nobody();
+    InviteLinkFfi {
+        ours: state.anchor_owner().as_deref() == Some(me),
+        paused,
+        key: state.join_public_text().filter(|_| !paused),
+    }
+}
+
+/// Whether `me`'s own invite links are paused: the owner's notice, and what an invite
+/// reset must lift before it says done.
 pub(crate) fn invite_paused_for(state: &crate::crdt::server_state::ServerState, me: &str) -> bool {
-    state.anchor_owner().as_deref() == Some(me) && (state.join_key_waits() || state.join_key_dropped(&state.authority))
+    let read = invite_link_read(state, me);
+    read.ours && read.paused
 }
 
 /// Rename a server.

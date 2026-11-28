@@ -93,7 +93,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.11.1';
 
   @override
-  int get rustContentHash => -793344959;
+  int get rustContentHash => 1672400869;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -865,7 +865,7 @@ abstract class RustLibApi extends BaseApi {
 
   Future<String> crateApiCrdtInitiateRecoveryPool({required String serverId});
 
-  Future<bool?> crateApiCrdtInviteLinksPaused({required String serverId});
+  Future<InviteLinkFfi?> crateApiCrdtInviteLink({required String serverId});
 
   Future<bool> crateApiIdentityIsIdentityUnlocked();
 
@@ -8614,7 +8614,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<bool?> crateApiCrdtInviteLinksPaused({required String serverId}) {
+  Future<InviteLinkFfi?> crateApiCrdtInviteLink({required String serverId}) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
@@ -8628,21 +8628,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_opt_box_autoadd_bool,
+          decodeSuccessData: sse_decode_opt_box_autoadd_invite_link_ffi,
           decodeErrorData: null,
         ),
-        constMeta: kCrateApiCrdtInviteLinksPausedConstMeta,
+        constMeta: kCrateApiCrdtInviteLinkConstMeta,
         argValues: [serverId],
         apiImpl: this,
       ),
     );
   }
 
-  TaskConstMeta get kCrateApiCrdtInviteLinksPausedConstMeta =>
-      const TaskConstMeta(
-        debugName: "invite_links_paused",
-        argNames: ["serverId"],
-      );
+  TaskConstMeta get kCrateApiCrdtInviteLinkConstMeta =>
+      const TaskConstMeta(debugName: "invite_link", argNames: ["serverId"]);
 
   @override
   Future<bool> crateApiIdentityIsIdentityUnlocked() {
@@ -18694,6 +18691,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  InviteLinkFfi dco_decode_box_autoadd_invite_link_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_invite_link_ffi(raw);
+  }
+
+  @protected
   LinkPreviewRef dco_decode_box_autoadd_link_preview_ref(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_link_preview_ref(raw);
@@ -19187,6 +19190,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       peerId: dco_decode_String(arr[0]),
       devicePeerId: dco_decode_String(arr[1]),
       mnemonic: dco_decode_opt_String(arr[2]),
+    );
+  }
+
+  @protected
+  InviteLinkFfi dco_decode_invite_link_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return InviteLinkFfi(
+      ours: dco_decode_bool(arr[0]),
+      paused: dco_decode_bool(arr[1]),
+      key: dco_decode_opt_String(arr[2]),
     );
   }
 
@@ -20722,6 +20738,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_i_64(raw);
+  }
+
+  @protected
+  InviteLinkFfi? dco_decode_opt_box_autoadd_invite_link_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_invite_link_ffi(raw);
   }
 
   @protected
@@ -22496,6 +22518,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  InviteLinkFfi sse_decode_box_autoadd_invite_link_ffi(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_invite_link_ffi(deserializer));
+  }
+
+  @protected
   LinkPreviewRef sse_decode_box_autoadd_link_preview_ref(
     SseDeserializer deserializer,
   ) {
@@ -23074,6 +23104,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       devicePeerId: var_devicePeerId,
       mnemonic: var_mnemonic,
     );
+  }
+
+  @protected
+  InviteLinkFfi sse_decode_invite_link_ffi(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_ours = sse_decode_bool(deserializer);
+    var var_paused = sse_decode_bool(deserializer);
+    var var_key = sse_decode_opt_String(deserializer);
+    return InviteLinkFfi(ours: var_ours, paused: var_paused, key: var_key);
   }
 
   @protected
@@ -25554,6 +25593,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  InviteLinkFfi? sse_decode_opt_box_autoadd_invite_link_ffi(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_invite_link_ffi(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   LinkPreviewRef? sse_decode_opt_box_autoadd_link_preview_ref(
     SseDeserializer deserializer,
   ) {
@@ -27545,6 +27597,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_invite_link_ffi(
+    InviteLinkFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_invite_link_ffi(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_link_preview_ref(
     LinkPreviewRef self,
     SseSerializer serializer,
@@ -28000,6 +28061,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.peerId, serializer);
     sse_encode_String(self.devicePeerId, serializer);
     sse_encode_opt_String(self.mnemonic, serializer);
+  }
+
+  @protected
+  void sse_encode_invite_link_ffi(
+    InviteLinkFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_bool(self.ours, serializer);
+    sse_encode_bool(self.paused, serializer);
+    sse_encode_opt_String(self.key, serializer);
   }
 
   @protected
@@ -30330,6 +30402,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_i_64(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_invite_link_ffi(
+    InviteLinkFfi? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_invite_link_ffi(self, serializer);
     }
   }
 

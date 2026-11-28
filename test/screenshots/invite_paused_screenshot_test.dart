@@ -37,8 +37,10 @@ class _Api implements RustLibApi {
   bool paused = false;
 
   @override
-  Future<bool?> crateApiCrdtInviteLinksPaused({required String serverId}) async =>
-      paused;
+  Future<crdt_api.InviteLinkFfi?> crateApiCrdtInviteLink(
+          {required String serverId}) async =>
+      crdt_api.InviteLinkFfi(
+          ours: true, paused: paused, key: paused ? null : 'K' * 43);
 
   /// A reset held for the clock: nothing lifts, Rust names when it will.
   @override

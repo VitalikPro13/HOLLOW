@@ -74325,6 +74325,20 @@ async fn pr_a_early_checkpoint_restore(tags: [u8; 5], (k_tag, f_tag): (u8, u8), 
     );
     let pick = restore().and_then(|r| r.pick).expect("a pick");
     assert_eq!(pick.cp, hex::encode(cp), "the owner's early checkpoint");
+    if check_key {
+        // t7-admpause (F3): F's state names no key, which `link_refusal` refuses every ask
+        // against, so its read pauses the links and hands no key.
+        assert!(
+            wait_until(20, async || t7_invite_link(&f, &server_id).await.is_some()).await,
+            "precondition: F holds the server",
+        );
+        assert!(f.live_server_state(&server_id).await.is_some_and(|s| s.join_public_text().is_none()), "precondition: F names no key");
+        assert_eq!(
+            t7_invite_link(&f, &server_id).await,
+            Some(crate::api::crdt::InviteLinkFfi { ours: true, paused: true, key: None }),
+            "F's read offers a keyless link",
+        );
+    }
     let (reply, rx) = tokio::sync::oneshot::channel();
     f.cmd_tx.send(NodeCommand::ChooseRestore { server_id: server_id.clone(), cp: Some(pick.cp.clone()), reply }).await.unwrap();
     rx.await.expect("an answer").expect("the choice is taken");
@@ -74346,7 +74360,12 @@ async fn pr_a_early_checkpoint_restore(tags: [u8; 5], (k_tag, f_tag): (u8, u8), 
             "J or K never took F's fresh key",
         );
         let settled_key = j.live_server_state(&server_id).await.and_then(|s| s.base.as_ref().and_then(|b| b.state.join_public_text()));
-        assert_eq!(settled_key, Some(new_key), "the fresh key is not in the settled state itself (a later tick set it)");
+        assert_eq!(settled_key, Some(new_key.clone()), "the fresh key is not in the settled state itself (a later tick set it)");
+        assert_eq!(
+            t7_invite_link(&f, &server_id).await,
+            Some(crate::api::crdt::InviteLinkFfi { ours: true, paused: false, key: Some(new_key) }),
+            "F's read never hands the settling's fresh key",
+        );
         super::sync_handler::MISSING_KEY_OFF.lock().unwrap_or_else(|e| e.into_inner()).remove(&m_id);
     }
     drop(k);
@@ -76224,7 +76243,11 @@ async fn a_key_in_force_at_the_trigger_admits_nobody_during_the_hold() {
     // J, a member whose replica pauses the key too, sees nothing.
     assert!(wait_until(20, async || sec235_invite_paused(&f, sid).await).await, "the owner's device never shows its invite links paused");
     assert!(!sec235_invite_paused(j, sid).await, "a member is shown the owner's paused invite links");
+    assert!(t7_member_invite_paused(j, sid).await, "the member is never told its invite links are paused");
+    assert!(!t7_member_invite_paused(&f, sid).await, "the owner's device is shown a member's notice");
+    assert!(t7_invite_link(j, sid).await.is_some_and(|r| r.key.is_none()), "a paused read hands out the key in force");
     let n = spawn_node_with_friends(&w.relay, n_tag, n_tag, &[&j.master_id]).await;
+    assert_eq!(t7_invite_link(&n, sid).await, None, "a server N does not hold reads as known");
     n.cmd_tx
         .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: Some(key.clone()) })
         .await
@@ -76261,6 +76284,11 @@ async fn a_key_in_force_at_the_trigger_admits_nobody_during_the_hold() {
     };
     assert!(wait_until(60, async || rekeyed(j).await && rekeyed(&f).await).await, "the settling never replaced the key at J and F");
     assert!(!sec235_invite_paused(&f, sid).await, "the notice outlives the settling's fresh key");
+    assert!(!t7_member_invite_paused(j, sid).await, "the member's notice outlives the settling's fresh key");
+    for node in [j, &f] {
+        let fresh = live_join_key(node, sid).await;
+        assert!(fresh.is_some() && t7_invite_link(node, sid).await.and_then(|r| r.key) == fresh, "the read hands a key other than the one in force");
+    }
     w.relay.set_online(&j.device_id, false);
     w.relay.set_online(&j.device_id, true);
     assert!(
@@ -76272,9 +76300,20 @@ async fn a_key_in_force_at_the_trigger_admits_nobody_during_the_hold() {
     drop((w, f, n));
 }
 
-/// The owner's paused-invite notice as `api::crdt::invite_links_paused` reads it.
+/// The owner's paused-invite notice as `api::crdt::invite_link` reads it.
 async fn sec235_invite_paused(node: &TestNode, sid: &str) -> bool {
+    t7_invite_link(node, sid).await.is_some_and(|r| r.ours && r.paused)
+}
+
+// t7-admpause
+/// A server's invite link as `api::crdt::invite_link` reads it from the node's live state.
+async fn t7_invite_link(node: &TestNode, sid: &str) -> Option<crate::api::crdt::InviteLinkFfi> {
     let (reply, rx) = tokio::sync::oneshot::channel();
-    node.cmd_tx.send(NodeCommand::InviteLinksPaused { server_id: sid.to_string(), reply }).await.unwrap();
-    rx.await.unwrap_or(false)
+    node.cmd_tx.send(NodeCommand::InviteLink { server_id: sid.to_string(), reply }).await.unwrap();
+    rx.await.ok().flatten()
+}
+
+/// Everyone else's paused-invite notice as `api::crdt::invite_link` reads it.
+async fn t7_member_invite_paused(node: &TestNode, sid: &str) -> bool {
+    t7_invite_link(node, sid).await.is_some_and(|r| !r.ours && r.paused)
 }

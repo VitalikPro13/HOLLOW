@@ -10,6 +10,7 @@ import 'package:hollow/src/core/providers/relay_status_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
+import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/twitch.dart' as twitch_api;
 import 'package:hollow/src/rust/frb_generated.dart';
@@ -51,6 +52,12 @@ class _Api implements RustLibApi {
   final created = <String>[];
   final joined = <String>[];
   final reports = <String>[];
+
+  /// The invite dialog shows a link only once Rust judges it usable.
+  @override
+  Future<crdt_api.InviteLinkFfi?> crateApiCrdtInviteLink(
+          {required String serverId}) async =>
+      crdt_api.InviteLinkFfi(ours: true, paused: false, key: 'K' * 43);
 
   @override
   Future<network_api.MessageProofV2> crateApiNetworkVerifyMessageProofV2({

@@ -21,7 +21,11 @@ import 'package:hollow/src/ui/components/hollow_text_link.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_toggle.dart';
 import 'package:hollow/src/ui/dialogs/invite_dialog.dart'
-    show PausedInviteReset, kInvitePausedReason, kInvitePausedStartsSoon;
+    show
+        PausedInviteReset,
+        kInvitePausedAskOwnerShort,
+        kInvitePausedReason,
+        kInvitePausedStartsSoon;
 import 'package:hollow/src/ui/server_settings/server_settings_widgets.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:hollow/src/ui/settings/settings_shared.dart';
@@ -213,8 +217,11 @@ class _AccessPageState extends ConsumerState<AccessPage>
     final oldRelay =
         isOwner && relayPredatesDeviceLock(ref.watch(relayStatusProvider));
     listenForPausedLift();
-    final paused = isOwner &&
-        (ref.watch(inviteLinksPausedProvider(_sid)).valueOrNull ?? false);
+    // Unknown shows neither notice: Access offers no link, and the plain reset
+    // below works whatever the pause.
+    final read = ref.watch(inviteLinkProvider(_sid)).valueOrNull;
+    final paused = isOwner && ownLinksPaused(read);
+    final askOwner = !isOwner && othersLinksPaused(read);
     final twitchOn = _flag('twitch_verification_enabled');
     final catchup = _catchupDays;
     final channelName = _values['twitch_channel_name'] ?? '';
@@ -295,6 +302,11 @@ class _AccessPageState extends ConsumerState<AccessPage>
                   onPressed: resetPausedLinks,
                   child: const Text('Reset link'),
                 ),
+              )
+            else if (askOwner)
+              const SettingsRow(
+                title: 'Invite links are paused',
+                subtitle: kInvitePausedAskOwnerShort,
               )
             else if (isOwner)
               SettingsRow(

@@ -260,38 +260,40 @@ final serverCapacityProvider = Provider.autoDispose
   }
 });
 
-/// Whether the owner's invite links are paused (HOL-SEC-235): the key in force
-/// lets nobody in until a reset (it predates the owner's newest cut-off, or a
-/// cut-off device set it). Rust decides, owners only. `null` = not known yet; a
-/// read that cannot answer keeps the last answer, so "unknown" never reads as
-/// "lifted". Refreshed on `ServerUpdated`.
-final inviteLinksPausedProvider = AsyncNotifierProvider.autoDispose
-    .family<InviteLinksPausedNotifier, bool?, String>(
-        InviteLinksPausedNotifier.new);
+/// A server's invite link as Rust judges it from its live state (HOL-SEC-235):
+/// whether it is ours, whether the links let nobody in (until the owner's
+/// reset), and the key in force from that same read, so no link is built from a
+/// key the read did not judge. `null` = not known yet; a read that cannot answer
+/// keeps the last answer, so "unknown" never reads as "lifted" or "usable".
+/// Refreshed on `ServerUpdated`.
+final inviteLinkProvider = AsyncNotifierProvider.autoDispose
+    .family<InviteLinkNotifier, crdt_api.InviteLinkFfi?, String>(
+        InviteLinkNotifier.new);
 
-class InviteLinksPausedNotifier
-    extends AutoDisposeFamilyAsyncNotifier<bool?, String> {
+class InviteLinkNotifier
+    extends AutoDisposeFamilyAsyncNotifier<crdt_api.InviteLinkFfi?, String> {
   @override
-  Future<bool?> build(String serverId) async {
+  Future<crdt_api.InviteLinkFfi?> build(String serverId) async {
     final known = state.valueOrNull;
     try {
-      return await crdt_api.inviteLinksPaused(serverId: serverId) ?? known;
+      return await crdt_api.inviteLink(serverId: serverId) ?? known;
     } catch (_) {
       return known;
     }
   }
 }
 
-/// The server's invite key as stored, so a shown link follows every reset
-/// (another device's too). Refreshed on `ServerUpdated`.
-final serverInviteKeyProvider =
-    Provider.autoDispose.family<String?, String>((ref, serverId) {
-  try {
-    return crdt_api.serverInviteKey(serverId: serverId);
-  } catch (_) {
-    return null;
-  }
-});
+/// The owner's notice with its reset: our own links are paused.
+bool ownLinksPaused(crdt_api.InviteLinkFfi? read) =>
+    read != null && read.ours && read.paused;
+
+/// Anyone else's notice: the links are paused and only the owner can reset them.
+bool othersLinksPaused(crdt_api.InviteLinkFfi? read) =>
+    read != null && !read.ours && read.paused;
+
+/// The key a shown link carries, only once a read judged the links usable.
+String? usableInviteKey(crdt_api.InviteLinkFfi? read) =>
+    read == null || read.paused ? null : read.key;
 
 /// Whether [capacity] says the server takes nobody new.
 bool serverIsFull(crdt_api.ServerCapacityFfi? capacity) =>

@@ -6,7 +6,8 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `channels_from_state`, `invite_paused_for`, `joined_servers_in`, `live_server_state`
+// These functions are ignored because they are not marked as `pub`: `channels_from_state`, `invite_link_read`, `invite_paused_for`, `joined_servers_in`, `live_server_state`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `eq`, `fmt`
 
 /// Create a new server. Returns the server_id.
 Future<String> createServer({required String name}) =>
@@ -98,13 +99,11 @@ int serverMemberHardCap() =>
 ServerCapacityFfi serverCapacity({required String serverId}) =>
     RustLib.instance.api.crateApiCrdtServerCapacity(serverId: serverId);
 
-/// Whether the owner's invite links are paused (HOL-SEC-235): the key in force was set
-/// no later than the owner's newest cut-off, or by a device the owner's roster no longer
-/// counts, so it admits nobody until the owner resets the link. Read from the node's live
-/// state; `Some(false)` for anyone but the owner, `None` (unknown) while the node is down
-/// or does not answer within 3 s. Refresh on `ServerUpdated`.
-Future<bool?> inviteLinksPaused({required String serverId}) =>
-    RustLib.instance.api.crateApiCrdtInviteLinksPaused(serverId: serverId);
+/// The invite dialog's and Access's read of a server's invite link, from the node's live
+/// state (the stored state lags a commit). `None` (unknown) for a server the node does not
+/// hold, or while the node is down or does not answer within 3 s. Refresh on `ServerUpdated`.
+Future<InviteLinkFfi?> inviteLink({required String serverId}) =>
+    RustLib.instance.api.crateApiCrdtInviteLink(serverId: serverId);
 
 /// Rename a server.
 Future<void> renameServer({
@@ -802,6 +801,35 @@ class ChannelGrantFfi {
           peerId == other.peerId &&
           expiresAtMs == other.expiresAtMs &&
           permanent == other.permanent;
+}
+
+/// An invite link as the node's live state judges it now (HOL-SEC-235).
+class InviteLinkFfi {
+  /// The server is ours (we are its anchored owner): a pause offers the reset.
+  final bool ours;
+
+  /// No link lets anyone in now (`ServerState::join_key_admits_nobody`): the key in
+  /// force predates the owner's newest cut-off, a device the owner's roster no longer
+  /// counts set it, or none is in force. Only the owner's reset lifts it.
+  final bool paused;
+
+  /// The key a link must carry (`key=`), from the same state as `paused`; `None` while
+  /// paused, so no link is built from a key the read did not judge.
+  final String? key;
+
+  const InviteLinkFfi({required this.ours, required this.paused, this.key});
+
+  @override
+  int get hashCode => ours.hashCode ^ paused.hashCode ^ key.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is InviteLinkFfi &&
+          runtimeType == other.runtimeType &&
+          ours == other.ours &&
+          paused == other.paused &&
+          key == other.key;
 }
 
 /// What an invite reset did (HOL-SEC-235).

@@ -285,6 +285,14 @@ impl ServerState {
         reg.hlc().physical_ms <= cut && !self.key_from_settling_after_cut()
     }
 
+    /// HOL-SEC-235: whether the join gate turns away every newcomer whatever its link
+    /// names: `link_refusal` matches every ask against `join_public_text`, so none in force
+    /// refuses all, as does `join_key_dropped`; `verdict` holds all on `join_key_waits`. The
+    /// paused invite notices, the owner's and everyone else's, read exactly this.
+    pub(crate) fn join_key_admits_nobody(&self) -> bool {
+        self.join_public_text().is_none() || self.join_key_waits() || self.join_key_dropped(&self.authority)
+    }
+
     /// HOL-SEC-235: when a key we set would no longer wait (`join_key_waits`): `None` =
     /// now, `Some(ms)` = once our clock is past the owner's cut, which a recovery may date
     /// up to 10 min ahead of us. Stamping past our wall instead would break the drift
@@ -2625,5 +2633,78 @@ pub(crate) mod tests {
         assert_eq!(laptop.invite_reset_due_ms(ahead + 1), None, "a wall past the cut is due now");
         let k7 = later.author_checked(join_key(7)).unwrap();
         assert!(k7.hlc.physical_ms > ahead && !later.join_key_waits() && !paused(&later, &owner), "the key set once the clock passed admits");
+    }
+
+    /// HOL-SEC-235, everyone else's notice (`api::crdt::invite_link` on a server we do not
+    /// own, tmp7 item 11): a member's replica reads the pause its own join gate holds a key
+    /// from before the owner's recovery to, never the owner's notice, and the pause goes
+    /// once the owner's reset reaches it.
+    #[test]
+    fn a_member_replica_reads_the_paused_invite_links_until_the_owner_resets() {
+        use crate::api::crdt::invite_paused_for as owner_paused;
+        let (owner, member) = (keys(OWNER).1, keys(MEMBER).1);
+        let (_, mut log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        log.push(k5.clone());
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        assert!(!member_paused(&m, &member), "control: no recovery, no notice");
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        assert!(m.join_key_waits() && !m.join_key_dropped(&m.authority), "precondition: the key from before the owner's recovery waits");
+        assert!(member_paused(&m, &member), "the member is told the links are paused");
+        assert!(!owner_paused(&m, &member), "the owner's notice, with its reset, stays the owner's");
+        let mut cut = laptop.clone();
+        with_owner_cut(&mut cut, Some(k5.hlc.physical_ms as i64));
+        assert!(owner_paused(&cut, &owner) && !member_paused(&cut, &owner), "the owner's own replica shows only the owner's notice");
+        pass(m.recovery.as_ref().and_then(|r| r.owner_at).expect("the owner's cut, as this member learned it"));
+        m.ingest_remote(std::slice::from_ref(&laptop.author_checked(join_key(6)).unwrap()));
+        assert!(!m.join_key_waits() && !member_paused(&m, &member), "the owner's reset key stands: the notice goes");
+    }
+
+    /// HOL-SEC-235, everyone else's notice: the gate's other clause, a key set by an owner
+    /// device the roster no longer counts (`link_refusal`), pauses the links for members too.
+    #[test]
+    fn a_member_replica_reads_a_key_a_cut_off_owner_device_set_as_paused() {
+        let member = keys(MEMBER).1;
+        let (mut phone, mut log) = baseless_world();
+        log.push(phone.author_checked(join_key(9)).unwrap());
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        assert!(!member_paused(&m, &member), "control: the phone still counts");
+        m.authority = view_removed();
+        assert!(m.join_key_dropped(&m.authority) && !m.join_key_waits(), "precondition: dropped, not waiting");
+        assert!(member_paused(&m, &member), "a key the removed phone set lets nobody in: the member is told");
+    }
+
+    /// Everyone else's notice as `api::crdt::invite_link` answers it.
+    fn member_paused(s: &ServerState, me: &str) -> bool {
+        let read = crate::api::crdt::invite_link_read(s, me);
+        !read.ours && read.paused
+    }
+
+    /// HOL-SEC-235 (t7 review, F3 and F2): with no key in force `link_refusal` refuses every
+    /// ask, so the read says paused for the owner and members alike and hands no key; once a
+    /// key stands the read hands exactly that key, from the same state that judged it.
+    #[test]
+    fn no_key_in_force_reads_as_paused_and_a_key_that_admits_is_handed_with_it() {
+        use crate::api::crdt::{invite_link_read as read, InviteLinkFfi};
+        let (owner, member) = (keys(OWNER).1, keys(MEMBER).1);
+        let (_, mut log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        assert!(laptop.join_public_text().is_none(), "precondition: no key in force");
+        let keyless = InviteLinkFfi { ours: true, paused: true, key: None };
+        assert_eq!(read(&laptop, &owner), keyless, "the owner is told, and handed no key");
+        let m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        assert_eq!(read(&m, &member), InviteLinkFfi { ours: false, ..keyless.clone() }, "a member is told, and handed no key");
+        let k5 = laptop.author_checked(join_key(5)).unwrap();
+        let key = laptop.join_public_text();
+        assert!(key.is_some(), "precondition: the key stands");
+        assert_eq!(read(&laptop, &owner), InviteLinkFfi { ours: true, paused: false, key: key.clone() }, "the key in force, with the read that judged it");
+        log.push(k5);
+        let m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        assert_eq!(read(&m, &member), InviteLinkFfi { ours: false, paused: false, key });
+        let set_at = laptop.join_secret.as_ref().unwrap().hlc().physical_ms as i64;
+        with_owner_cut(&mut laptop, Some(set_at));
+        assert_eq!(read(&laptop, &owner), keyless, "a key that waits is never handed out");
     }
 }

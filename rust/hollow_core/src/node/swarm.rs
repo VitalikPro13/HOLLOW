@@ -2030,9 +2030,8 @@ async fn run_event_loop(
                         let _ = reply.send(chosen);
                     }
 
-                    NodeCommand::InviteLinksPaused { server_id, reply } => {
-                        let paused = server_states.get(&server_id).is_some_and(|s| crate::api::crdt::invite_paused_for(s, &local_peer_str));
-                        let _ = reply.send(paused);
+                    NodeCommand::InviteLink { server_id, reply } => {
+                        let _ = reply.send(server_states.get(&server_id).map(|s| crate::api::crdt::invite_link_read(s, &local_peer_str)));
                     }
 
                     NodeCommand::RefoldReviews { server_id, reply } => {
