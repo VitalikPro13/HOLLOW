@@ -200,7 +200,34 @@ server group or subgroup never creates one while another device of its identity 
 `mls_authority::may_found_group` lets the lowest online device of ours found, and only once every
 other online device of ours asked it for a leaf there within 70 s (`MlsManager::sibling_asks`).
 Gated at the `MlsKeyPackage` arm (`founds_on_key_package`), the parked-admission lazy creation and
-`reconcile_subgroups_for_server`; a lone device founds as before. An owner device whose own phrase recovery still owes the server its settling founds no server group at the `MlsKeyPackage` arm, even a lone one or on a sibling's package (`leaf_ask_waits_for_settling`, F5 3.3): the members hold the group. Presence-based by decision: a
+`reconcile_subgroups_for_server`. Ask first (a16, Vitalii Nov 26): the device that would found
+(lone, or the one `may_found_group` names once its siblings asked) founds nothing until THIS relay
+session listed the server room (`LeadBook::list_room` on `RoomMembers` unless a door room hides us,
+`forget_listings` on `SessionLost`, unlisted on `LeftRoom`; an empty view after launch or a lost
+session counted as "nobody to ask" and forked groups). It then asks the online members who could seat
+it with its KeyPackage (`walk_subgroup_ask`: one package to every target frozen at the pass's start,
+32 a tick; the server group's `walk_leaf_ask`, one target at a time, which `request_server_leaf` now
+runs for that device too) and founds only after a pass nobody took it in
+(`crypto_handler::founding_waits_on_members`, `LeadBook::nobody_seats`). Answers count per device: a
+target is answered by any device's seat claim or once every device said Cannot. A silent target holds
+one more pass; claims that came to nothing twice (no Welcome in 120 s) count as silence, and claims
+hold a founding at most three passes in all (`CLAIM_TRIES`, `HOLD_PASSES`). A member leaves the order
+only when every online device of it asked US for a leaf (`note_seatless` per device, `unseatless`);
+its MLS frame, commit or seat claim puts it back (`LeadBook::heard`). A holder refusing a member's
+package acks `KpOutcome::Holds`, never Cannot (`refusal_outcome`); a build before it drops that ack
+as no answer. KeyPackages that reach the device while it asks first are answered Cannot
+but HELD (`LeadBook::hold_package`, bounded, one pass) and queued, judged again, the moment it founds
+(`mls_authority::found_group`, `found_on_held_packages` on the batch tick, the reconcile founding):
+dropped, the asker re-asked only after 60 s (a sibling's `request_subgroup_bootstrap`), past every
+window. A member holding no copy founds nothing on a subgroup KeyPackage whose sender stands first in
+the founding election (the sender is a candidate now): that sender is the would-be founder asking
+first. Trap it closes: a device of the OWNING identity with no copy
+of a subgroup elects itself coordinator (with no copy every qualifier stands, the owner first), so a
+reconcile on it or a member's subgroup KeyPackage founded a second copy beside the members' one
+(harness `a_leafless_owner_device_founds_no_second_subgroup_copy_members_hold`). A channel our own
+command just restricted founds at once (`note_fresh_restriction`); Legacy servers keep the old rule.
+The subgroup's committer also pulls such a device in (`pull_unseated_qualifiers`: every subgroup we
+hold and commit for asks each online qualifier it does not seat for a KeyPackage, once per 60 s each). The pull counts masters with a bound leaf, so a device that lost its MLS state but kept its device id (its old leaf still in the tree) is never pulled: such a member asks itself (`ask_for_lost_subgroups`, batch tick after `tend_own_subgroups`, t7-subleaf Nov 27). A member holding its server group (active) but no copy (`Seat::Missing`, no Welcome grace) of a subgroup it may read (`channel_readable_by`) waits `LOST_COPY_GRACE` (10 s, `LeadBook::lost_copies_at`, a seat under way lands within it) and then sends a fresh package to the subgroup's coordinator via `request_subgroup_bootstrap`, stamped in `mls_bootstrap_requested` (once per 60 s; skipped while a package it handed a committer's pull is under 60 s old). The coordinator's `MlsKeyPackage` arm queues that device's stale leaf for removal beside the add (one commit). Not off the MLS turn (`MlsTurn::live`), not for a device our roster refuses, not where our own identity coordinates (`tend_own_subgroups`' sibling path). A post, edit, deletion or reaction into the channel asks through `request_subgroup_bootstrap_once`, sharing that 60 s stamp (a second package would make the coordinator evict the leaf the first just seated and re-add it), and while the stamp is fresh the `MlsKeyPackageRequest` arm answers a coordinator's pull for that subgroup with nothing new (`own_subgroup_ask_in_flight`). An owner device whose own phrase recovery still owes the server its settling founds neither the server group nor a restricted channel's subgroup at the `MlsKeyPackage` arm or on a held package, even a lone one or on a sibling's package (`leaf_ask_waits_for_settling` in both `judge_founding` branches, F5 3.3): the members hold the group, and a member that lost its subgroup copy asks the owner once a minute with no post needed. Presence-based by decision: a
 backgrounded sibling holding the group is invisible, so a rare fork remains for the heal below. An
 owner device asks its OWN siblings for its leaf first (`send_join_leaf_ask`; the Welcome-grace re-ask
 is `request_server_leaf`), and `MemberAdded` also goes to our own devices.
@@ -290,7 +317,19 @@ through a sibling the others see; the event-driven rebalance waits). Tests
 
 **Committer vs catch-up authority — these are DIFFERENT elections and must stay that way (2026-08-27).**
 `elect_server_coordinator` prefers the OWNER for the server group, because a single authoritative
-committer keeps epochs linear. `group_authority` mirrors that for "who speaks for this group".
+committer keeps epochs linear. An owner our direct probe found silent (`LeadBook::skipped`, carried in
+`Holders.silent`, read by `Rule::silent`) is passed over there and left out of the fallback too, and
+so in `elect_subgroup_coordinator`: an owner holding a copy echoes every probing DEVICE (the echo gap
+is keyed by device, not master: two siblings probing within 5 s left one silent, two committers) and
+every prober holding a bound leaf in its copy, so silence means its leaf in our tree has no copy
+behind it (a Welcome its device holds, or never got); deferring to it stalled the stand-in's sweep
+until the owner asked again (up to 60 s, a16 a-ownseat). Any MLS frame or commit from its leaf ends
+the silence (`MlsManager::decrypt_fresh`, `process_commit_judged_then`). While we pass over it,
+`probe_silent_owners` (batch tick) probes it straight, subgroups too, so its first echo after it
+installs a copy gives it the lead back; its skip has its own slot and ends only by contact. The join
+answerer reads `standing::join_rule` (no silence): the owner answers joins from the CRDT. Residual:
+an owner that installs a held Welcome just as the stand-in commits is one epoch behind and can commit
+there before the catch-up lands (a fork the heal resolves). `group_authority` mirrors that for "who speaks for this group".
 But `epoch_catchup_responder(state, channel_id, local, ws, behind)` — who answers a commit
 catch-up — runs the same election with the peer that is BEHIND excluded, because **the authority
 cannot serve itself.** An owner that went offline across an epoch it did not author comes back

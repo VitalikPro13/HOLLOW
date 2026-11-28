@@ -1864,6 +1864,8 @@ pub(crate) struct DebugSnapshotReply {
     pub mls_lapsed_commits: Vec<String>,
     /// Group keys holding a staged Welcome for a retry.
     pub mls_held_welcomes: Vec<String>,
+    /// group key -> the masters our probes found silent there (`LeadBook::skipped`).
+    pub mls_silent: std::collections::HashMap<String, Vec<String>>,
     /// server_id -> its whole-log resync mark (`crdt_resync`).
     pub resync_marks: std::collections::HashMap<String, super::crdt_resync::Mark>,
     /// server_id -> the device asked for its whole log now.

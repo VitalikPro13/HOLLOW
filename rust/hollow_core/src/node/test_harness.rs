@@ -28261,7 +28261,7 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // F5 settled leaf: two absence proofs, a dropped member reading nothing posted after
     // the settling (1.0 s; scan 1311.6 s).
     // F5 leaf round 2: the gap of F's reconnect before the settling (0.5 s; scan 1312.1 s).
-    const BUDGET_MS: u64 = 1_314_100;
+    const BUDGET_MS: u64 = 1_317_200;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -76412,4 +76412,377 @@ async fn a16_a_joiners_welcome_asks_no_stranger_in_the_room() {
     assert!(j.sees_peer(&s_dev).await, "precondition: J sees the stranger");
     assert!(!super::name_asks::touched_for_test(&me).contains(&s_dev), "J's Welcome asked a stranger in the room for its profile");
     drop((o, j));
+}
+
+// a16-ownseat
+/// A restored owner device holds no copy of a restricted channel's subgroup that only a
+/// member holds, and has no sibling to ask: the member who commits for the subgroup
+/// seats it there, and both read the channel under that one copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16_a_restored_owner_is_seated_in_a_subgroup_only_members_hold() {
+    let _g = test_guard();
+    let w = f5sl_world([141, 142, 143, 144, 145, 146], true).await;
+    let (j, sid) = (&w.j, &w.sid);
+    let secret = w.secret.clone().expect("the restricted channel");
+    let sub = crate::crypto::subgroup_id(sid, &secret);
+    let f = f5sl_restore(&w, (144, 147)).await;
+    expect_mls_leaf(j, sid, &f.device_id, 60).await;
+    expect_mls_leaf(&f, &sub, &j.device_id, 90).await;
+    expect_mls_leaf(j, &sub, &f.device_id, 10).await;
+    assert!(
+        wait_until(20, async || f.mls_epoch_state(&sub).await.is_some() && f.mls_epoch_state(&sub).await == j.mls_epoch_state(&sub).await).await,
+        "F and J hold different copies of the subgroup: {:?} vs {:?}",
+        f.mls_epoch_state(&sub).await,
+        j.mls_epoch_state(&sub).await,
+    );
+    w3c1h_post(j, &[&f], sid, &secret, "a16-sub-from-j", &j.device_id).await;
+    w3c1h_post(&f, &[j], sid, &secret, "a16-sub-from-f", &f.device_id).await;
+    drop((f, w));
+}
+
+/// A leafless owner device is the subgroup's coordinator by its own view (it holds no
+/// copy, so every qualifier stands), yet a member holds the subgroup: a reconcile on
+/// the owner (its own role change) founds no second copy beside the members' one, and
+/// the owner asks the members first, so the holder seats it (ask first).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a_leafless_owner_device_founds_no_second_subgroup_copy_members_hold() {
+    let _g = test_guard();
+    let w = f5sl_world([151, 152, 153, 154, 155, 156], true).await;
+    let (j, sid) = (&w.j, &w.sid);
+    let secret = w.secret.clone().expect("the restricted channel");
+    let sub = crate::crypto::subgroup_id(sid, &secret);
+    let f = f5sl_restore(&w, (154, 157)).await;
+    assert!(f.mls_epoch_state(&sub).await.is_none(), "precondition: F holds no copy of the subgroup yet");
+    // Any role change reconciles every subgroup of the server on the device that made it.
+    f.cmd_tx
+        .send(NodeCommand::ChangeRole { server_id: sid.clone(), peer_id: j.master_id.clone(), new_role: "moderator".into() })
+        .await
+        .unwrap();
+    // ABSENCE (polled, bounded): a copy of F's own making seats only F, never J.
+    let own_copy = async || f.mls_members_checked(&sub).await.is_some_and(|v| !v.is_empty() && !v.contains(&j.device_id));
+    assert!(!wait_until(20, own_copy).await, "F founded a copy of {sub} beside the one J holds: {:?}", f.mls_members(&sub).await);
+    expect_mls_leaf(&f, &sub, &j.device_id, 60).await;
+    assert!(md_mls2_level(&f, j, &sub, 20).await, "F and J hold different copies of the subgroup");
+    drop((f, w));
+}
+
+/// The owner's only device holds the stand-in's Welcome (its view already drops a member
+/// the stand-in still seats), so the stand-in's tree shows an owner leaf no copy stands
+/// behind. Once the stand-in's view drops that member too, the owner stays silent to its
+/// probe and the stand-in takes the member's leaf out itself, while the owner still holds
+/// the Welcome (it asks again only when the hold lapses at 60 s); then the owner is seated
+/// and the two hold one copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16_the_stand_in_sweeps_past_an_owner_leaf_no_copy_stands_behind() {
+    let _g = test_guard();
+    let w = f5sl_world([161, 162, 163, 164, 165, 166], false).await;
+    let (j, k, sid) = (&w.j, &w.k, &w.sid);
+    let j_master = j.master_id.as_str();
+    let f = f5sl_offered(&w, (164, 167)).await;
+    // Nothing of F's reaches J until F's KeyPackage has gone through alone.
+    w.relay.hold_direct(&f.device_id, &j.device_id);
+    w.relay.hold_broadcasts(&f.device_id, &j.device_id);
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    f.cmd_tx.send(NodeCommand::ChooseRestore { server_id: sid.clone(), cp: Some(hex::encode(w.cp)), reply }).await.unwrap();
+    rx.await.expect("an answer").expect("the choice is taken");
+    assert!(wait_until(40, async || pr_f5_settled(&f, sid, &[j_master]).await).await, "F never folded its settling");
+    assert!(md_mls2_held_kind(&w.relay, &f.device_id, &j.device_id, "mls_kp", 40).await, "F never asked J for its leaf");
+    assert!(!pr_f5_settled(j, sid, &[j_master]).await, "precondition: J folded the settling before F's ask");
+    w.relay.release_held_kind(&f.device_id, &j.device_id, "mls_kp");
+    expect_mls_leaf(j, sid, &f.device_id, 30).await;
+    assert!(
+        wait_until(20, async || md_mls2_held_welcomes(&f).await.iter().any(|g| g == sid)).await,
+        "precondition: F holds J's Welcome, which seats K",
+    );
+    let held_at = std::time::Instant::now();
+    w.relay.release_held(&f.device_id, &j.device_id);
+    w.relay.release_broadcasts(&f.device_id, &j.device_id);
+    assert!(wait_until(30, async || pr_f5_settled(j, sid, &[j_master]).await).await, "J never folded the settling");
+    let left = 45u64.saturating_sub(held_at.elapsed().as_secs());
+    expect_no_mls_leaf(j, sid, &k.device_id, left).await;
+    assert!(
+        md_mls2_held_welcomes(&f).await.iter().any(|g| g == sid),
+        "K's leaf left only once F's held Welcome lapsed and F asked again",
+    );
+    let silent = async || j.debug_snapshot().await.and_then(|s| s.mls_silent.get(sid.as_str()).cloned()).unwrap_or_default();
+    assert!(silent().await.contains(&f.master_id), "J swept K without finding the owner silent: {:?}", silent().await);
+    // One copy in the end: F's held Welcome never installs beside J's newer epoch.
+    expect_mls_leaf(&f, sid, &j.device_id, 90).await;
+    assert!(md_mls2_level(&f, j, sid, 30).await, "F and J hold different copies of the group");
+    // F's copy answers J's probes, so J gives the owner its lead back.
+    assert!(wait_until(30, async || silent().await.is_empty()).await, "J still passes over the owner once it holds a copy");
+    let general = general_channel_of(sid);
+    w3c1h_post(j, &[&f], sid, &general, "a16-own-from-j", &j.device_id).await;
+    w3c1h_post(&f, &[j], sid, &general, "a16-own-from-f", &f.device_id).await;
+    drop((f, w));
+}
+
+/// The subgroup twin of the stand-in sweep: the owner's only device holds the stand-in's
+/// Welcome into a restricted channel's subgroup (its view already drops a member the
+/// stand-in still seats there). Once the stand-in's view drops that member too, the owner
+/// stays silent to its subgroup probe and the stand-in takes the member's subgroup leaf
+/// out itself, before the owner's hold lapses; then the owner is seated in that one copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16_the_stand_in_sweeps_a_subgroup_past_an_owner_leaf_no_copy_stands_behind() {
+    let _g = test_guard();
+    let w = f5sl_world([171, 172, 173, 174, 175, 176], true).await;
+    let (j, k, sid) = (&w.j, &w.k, &w.sid);
+    let j_master = j.master_id.as_str();
+    let secret = w.secret.clone().expect("the restricted channel");
+    let sub = crate::crypto::subgroup_id(sid, &secret);
+    let f = f5sl_offered(&w, (174, 177)).await;
+    w.relay.hold_direct(&f.device_id, &j.device_id);
+    w.relay.hold_broadcasts(&f.device_id, &j.device_id);
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    f.cmd_tx.send(NodeCommand::ChooseRestore { server_id: sid.clone(), cp: Some(hex::encode(w.cp)), reply }).await.unwrap();
+    rx.await.expect("an answer").expect("the choice is taken");
+    assert!(wait_until(40, async || pr_f5_settled(&f, sid, &[j_master]).await).await, "F never folded its settling");
+    let kps = || w.relay.held_kinds(&f.device_id, &j.device_id).iter().filter(|k| *k == "mls_kp").count();
+    assert!(wait_until(40, async || kps() >= 2).await, "F never asked J for its server and subgroup leaves: {} held", kps());
+    assert!(!pr_f5_settled(j, sid, &[j_master]).await, "precondition: J folded the settling before F's asks");
+    w.relay.release_held_kind(&f.device_id, &j.device_id, "mls_kp");
+    expect_mls_leaf(j, &sub, &f.device_id, 30).await;
+    assert!(
+        wait_until(20, async || md_mls2_held_welcomes(&f).await.contains(&sub)).await,
+        "precondition: F holds J's subgroup Welcome, which seats K",
+    );
+    let held_at = std::time::Instant::now();
+    w.relay.release_held(&f.device_id, &j.device_id);
+    w.relay.release_broadcasts(&f.device_id, &j.device_id);
+    assert!(wait_until(30, async || pr_f5_settled(j, sid, &[j_master]).await).await, "J never folded the settling");
+    let left = 45u64.saturating_sub(held_at.elapsed().as_secs());
+    expect_no_mls_leaf(j, &sub, &k.device_id, left).await;
+    assert!(
+        md_mls2_held_welcomes(&f).await.contains(&sub),
+        "K's subgroup leaf left only once F's held Welcome lapsed and F asked again",
+    );
+    let silent = async || j.debug_snapshot().await.and_then(|s| s.mls_silent.get(sub.as_str()).cloned()).unwrap_or_default();
+    assert!(silent().await.contains(&f.master_id), "J swept K's subgroup leaf without finding the owner silent: {:?}", silent().await);
+    expect_mls_leaf(&f, &sub, &j.device_id, 90).await;
+    assert!(md_mls2_level(&f, j, &sub, 30).await, "F and J hold different copies of the subgroup");
+    w3c1h_post(j, &[&f], sid, &secret, "a16-subsweep-from-j", &j.device_id).await;
+    w3c1h_post(&f, &[j], sid, &secret, "a16-subsweep-from-f", &f.device_id).await;
+    drop((f, w));
+}
+
+/// A channel the owner's lone device restricts has a subgroup nobody can hold yet: the
+/// owner founds it at once and asks no member first, and the member is seated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16_the_owner_founds_the_subgroup_of_a_channel_it_restricts_without_asking() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, j, sid) = session_server_pair(&relay, 181, 191).await;
+    o.cmd_tx.send(NodeCommand::ChangeRole { server_id: sid.clone(), peer_id: j.master_id.clone(), new_role: "moderator".into() }).await.unwrap();
+    assert!(wait_until(20, async || o.live_role(&sid, &j.master_id).await == crate::crdt::operations::MemberRole::Moderator).await, "precondition: J is a moderator");
+    let cid = crate::node::new_channel_id(&sid);
+    o.cmd_tx
+        .send(NodeCommand::CreateChannel { server_id: sid.clone(), channel_id: cid.clone(), name: "secret".into(), category: None, channel_type: "text".into() })
+        .await
+        .unwrap();
+    assert!(wait_until(20, async || j.live_server_state(&sid).await.is_some_and(|s| s.channels.contains_key(&cid))).await, "precondition: J holds the channel");
+    relay.set_recording(&o.device_id, true);
+    o.cmd_tx.send(NodeCommand::SetChannelVisibility { server_id: sid.clone(), channel_id: cid.clone(), visibility: "moderator".into() }).await.unwrap();
+    let sub = crate::crypto::subgroup_id(&sid, &cid);
+    expect_mls_leaf(&j, &sub, &j.device_id, 30).await;
+    let asked = relay
+        .recorded_frames(&o.device_id)
+        .iter()
+        .filter(|f| matches!(recorded_message(f), Ok(super::types::HavenMessage::MlsKeyPackage { channel_id: Some(c), .. }) if c == cid))
+        .count();
+    relay.set_recording(&o.device_id, false);
+    assert_eq!(asked, 0, "the owner asked a member for a leaf in a subgroup its own restriction made");
+    assert!(md_mls2_level(&o, &j, &sub, 20).await, "the owner and J hold different copies of the subgroup");
+    drop((o, j, global_tmp));
+}
+
+/// The owner's only device and both members hold no copy of the server group. J's first
+/// KeyPackage reaches the owner while its ask first still waits on N (held there), and
+/// no other KeyPackage of either member reaches it: once N says it cannot seat it, the
+/// batch tick founds the group on the held package and seats J, one copy for all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16_the_owner_founds_on_a_key_package_held_while_it_asked_first() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_m, o_d, j_m, j_d, n_m, n_d) = (121u8, 122u8, 123u8, 124u8, 125u8, 126u8);
+    let (o_master, j_master, n_master) = (tag_kp(o_m).peer_id(), tag_kp(j_m).peer_id(), tag_kp(n_m).peer_id());
+    let now = super::roster_book::now_ms();
+    let mut o = spawn_node_seeded(&relay, o_m, o_d, &[&j_master, &n_master], Some(protected_roster(o_m, &[o_d], now - 60_000))).await;
+    let mut j = spawn_node_seeded(&relay, j_m, j_d, &[&o_master, &n_master], Some(protected_roster(j_m, &[j_d], now - 60_000))).await;
+    let mut n = spawn_node_seeded(&relay, n_m, n_d, &[&o_master, &j_master], Some(protected_roster(n_m, &[n_d], now - 60_000))).await;
+    let sid = create_server_and_wait(&mut o, "Held While Asking").await;
+    join_and_wait(&mut j, &sid).await;
+    join_and_wait(&mut n, &sid).await;
+    expect_mls_group(&[&o, &j, &n], &sid, 30).await;
+
+    relay.set_online(&j.device_id, false);
+    relay.set_online(&n.device_id, false);
+    let (od, jd, nd) = (o.device_id.clone(), j.device_id.clone(), n.device_id.clone());
+    relay.hold_direct(&jd, &od);
+    relay.hold_direct(&nd, &od);
+    let o = restart_node_with(&relay, o, o_m, o_d, forget_mls_groups).await;
+    let j = restart_node_with(&relay, j, j_m, j_d, forget_mls_groups).await;
+    let n = restart_node_with(&relay, n, n_m, n_d, forget_mls_groups).await;
+    assert!(md_mls2_held_kind(&relay, &jd, &od, "mls_kp", 40).await, "J never asked the owner for a leaf");
+    relay.release_held_kind(&jd, &od, "mls_kp");
+    // Everything else of J's and N's reaches the owner; no further KeyPackage does.
+    let pass_all_but_packages = || {
+        for from in [&jd, &nd] {
+            let mut kinds = relay.held_kinds(from, &od);
+            kinds.sort();
+            kinds.dedup();
+            for kind in kinds.iter().filter(|k| *k != "mls_kp") {
+                relay.release_held_kind(from, &od, kind);
+            }
+        }
+    };
+    let seated = wait_until(40, async || {
+        pass_all_but_packages();
+        o.mls_members(&sid).await.contains(&jd)
+    })
+    .await;
+    assert!(seated, "the owner never seated J from the KeyPackage it held, got {:?}", o.mls_members(&sid).await);
+    assert!(
+        !relay.held_kinds(&nd, &od).is_empty() || !relay.held_kinds(&jd, &od).is_empty(),
+        "precondition: a member's later KeyPackage was held back",
+    );
+    relay.release_held(&jd, &od);
+    relay.release_held(&nd, &od);
+    expect_mls_leaf(&o, &sid, &nd, 60).await;
+    assert!(quiet_agreed_group(&[&o, &j, &n], &sid, 40).await.is_some(), "one copy for all three");
+    drop((o, j, n, global_tmp));
+}
+
+/// A member comes to qualify for a restricted channel while it is offline, so the
+/// committer's reconcile on that change does not reach it; back online it is no
+/// subgroup coordinator and nothing is posted there, so it never asks: only the
+/// committer's pull of qualifiers it does not seat puts it in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16_the_subgroup_committer_pulls_in_a_member_that_qualified_while_away() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, j, sid) = session_server_pair(&relay, 101, 111).await;
+    let cid = crate::node::new_channel_id(&sid);
+    o.cmd_tx
+        .send(NodeCommand::CreateChannel { server_id: sid.clone(), channel_id: cid.clone(), name: "secret".into(), category: None, channel_type: "text".into() })
+        .await
+        .unwrap();
+    o.cmd_tx.send(NodeCommand::SetChannelVisibility { server_id: sid.clone(), channel_id: cid.clone(), visibility: "moderator".into() }).await.unwrap();
+    let sub = crate::crypto::subgroup_id(&sid, &cid);
+    assert!(
+        wait_until(20, async || j.live_server_state(&sid).await.is_some_and(|s| s.channel_uses_subgroup(&cid))).await,
+        "precondition: J holds the restricted channel",
+    );
+    assert!(wait_until(20, async || o.mls_epoch_state(&sub).await.is_some()).await, "precondition: the owner holds the subgroup");
+    // Away: nothing the owner sends J meanwhile ever arrives (its reconcile's ask included).
+    relay.set_online(&j.device_id, false);
+    relay.hold_direct(&o.device_id, &j.device_id);
+    o.cmd_tx.send(NodeCommand::ChangeRole { server_id: sid.clone(), peer_id: j.master_id.clone(), new_role: "moderator".into() }).await.unwrap();
+    assert!(wait_until(20, async || o.live_role(&sid, &j.master_id).await == crate::crdt::operations::MemberRole::Moderator).await, "precondition: the owner promoted J");
+    sleep_ms(3000).await; // absence: what the owner sends the away J meanwhile, to be lost
+    let mut lost = relay.held_kinds(&o.device_id, &j.device_id);
+    lost.sort();
+    lost.dedup();
+    for kind in &lost {
+        relay.discard_held_kind(&o.device_id, &j.device_id, kind);
+    }
+    relay.release_held(&o.device_id, &j.device_id);
+    relay.set_online(&j.device_id, true);
+    assert!(wait_until(30, async || j.live_role(&sid, &j.master_id).await == crate::crdt::operations::MemberRole::Moderator).await, "precondition: J learns of its promotion");
+    expect_mls_leaf(&o, &sub, &j.device_id, 90).await;
+    assert!(md_mls2_level(&o, &j, &sub, 20).await, "the owner and J hold different copies of the subgroup");
+    drop((o, j, global_tmp));
+}
+
+// a16-ownseat4 ask first: presence that lists nobody yet
+/// F1 in the harness: a member that qualifies for a restricted channel but holds no copy
+/// of its subgroup (the owner's ask for its KeyPackage never arrived) loses its session.
+/// With an empty presence view it sees nobody to ask and founds a copy of its own beside
+/// the owner's, while it cannot reach anyone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn review2_a16_a_member_with_no_presence_founds_no_subgroup_copy() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, j, sid) = session_server_pair(&relay, 61, 71).await;
+    o.cmd_tx.send(NodeCommand::ChangeRole { server_id: sid.clone(), peer_id: j.master_id.clone(), new_role: "moderator".into() }).await.unwrap();
+    assert!(wait_until(20, async || j.live_role(&sid, &j.master_id).await == crate::crdt::operations::MemberRole::Moderator).await, "precondition: J is a moderator");
+    let cid = crate::node::new_channel_id(&sid);
+    o.cmd_tx
+        .send(NodeCommand::CreateChannel { server_id: sid.clone(), channel_id: cid.clone(), name: "secret".into(), category: None, channel_type: "text".into() })
+        .await
+        .unwrap();
+    assert!(wait_until(20, async || j.live_server_state(&sid).await.is_some_and(|s| s.channels.contains_key(&cid))).await, "precondition: J holds the channel");
+    // The owner's direct frames to J (its KeyPackage request, the Olm twin) stay held.
+    relay.hold_direct(&o.device_id, &j.device_id);
+    o.cmd_tx.send(NodeCommand::SetChannelVisibility { server_id: sid.clone(), channel_id: cid.clone(), visibility: "moderator".into() }).await.unwrap();
+    let sub = crate::crypto::subgroup_id(&sid, &cid);
+    assert!(wait_until(20, async || j.live_server_state(&sid).await.is_some_and(|s| s.channel_uses_subgroup(&cid))).await, "precondition: J holds the restriction");
+    assert!(wait_until(20, async || o.mls_epoch_state(&sub).await.is_some()).await, "precondition: the owner founded the subgroup");
+    sleep_ms(2000).await; // absence: a batch tick with the owner in sight founds nothing
+    assert!(j.mls_epoch_state(&sub).await.is_none(), "precondition: with the owner in sight J founds no copy: {:?}", j.mls_members(&sub).await);
+    // J's session is lost and stays down: its presence view is empty.
+    relay.set_online(&j.device_id, false);
+    let founded = wait_until(15, async || j.mls_epoch_state(&sub).await.is_some()).await;
+    let members = j.mls_members(&sub).await;
+    relay.release_held(&o.device_id, &j.device_id);
+    relay.set_online(&j.device_id, true);
+    assert!(!founded, "J founded its own copy of {sub} while it could see nobody, seating {members:?}: a fork of the owner's copy");
+    drop((o, j, global_tmp));
+}
+
+// t7-subleaf
+/// A member device loses its MLS state but keeps its device id, so its old leaf stays in a
+/// restricted channel's subgroup and the committer counts it seated. Once the server group
+/// seats it again it asks the subgroup's coordinator itself, with no post in the channel to
+/// prompt it, and the coordinator swaps that one stale leaf for a fresh one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a16_a_member_that_lost_its_subgroup_copy_is_seated_again_without_a_post() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (j_m, j_d) = (226u8, 227u8);
+    let (o, j, sid) = session_server_pair(&relay, 216, j_m).await;
+    o.cmd_tx.send(NodeCommand::ChangeRole { server_id: sid.clone(), peer_id: j.master_id.clone(), new_role: "moderator".into() }).await.unwrap();
+    assert!(wait_until(20, async || j.live_role(&sid, &j.master_id).await == crate::crdt::operations::MemberRole::Moderator).await, "precondition: J is a moderator");
+    let cid = crate::node::new_channel_id(&sid);
+    o.cmd_tx
+        .send(NodeCommand::CreateChannel { server_id: sid.clone(), channel_id: cid.clone(), name: "secret".into(), category: None, channel_type: "text".into() })
+        .await
+        .unwrap();
+    assert!(wait_until(20, async || j.live_server_state(&sid).await.is_some_and(|s| s.channels.contains_key(&cid))).await, "precondition: J holds the channel");
+    o.cmd_tx.send(NodeCommand::SetChannelVisibility { server_id: sid.clone(), channel_id: cid.clone(), visibility: "moderator".into() }).await.unwrap();
+    let sub = crate::crypto::subgroup_id(&sid, &cid);
+    expect_mls_leaf(&j, &sub, &o.device_id, 30).await;
+    assert!(md_mls2_level(&o, &j, &sub, 20).await, "precondition: the owner and J hold one copy of the subgroup");
+    let j = restart_node_with(&relay, j, j_m, j_d, forget_mls_groups).await;
+    assert!(j.mls_epoch_state(&sub).await.is_none(), "precondition: J came back with no copy of the subgroup");
+    assert!(o.mls_members(&sub).await.contains(&j.device_id), "precondition: the owner still seats J's old leaf");
+    expect_mls_leaf(&j, &sid, &o.device_id, 60).await;
+    expect_mls_leaf(&j, &sub, &o.device_id, 60).await;
+    assert!(md_mls2_level(&o, &j, &sub, 20).await, "the owner and J hold different copies of the subgroup");
+    let mut seated = o.mls_members(&sub).await;
+    seated.sort();
+    let mut want = vec![o.device_id.clone(), j.device_id.clone()];
+    want.sort();
+    assert_eq!(seated, want, "the owner's copy seats J's device once, its stale leaf gone");
+    w3c1h_post(&o, &[&j], &sid, &cid, "t7-subleaf-from-o", &o.device_id).await;
+    w3c1h_post(&j, &[&o], &sid, &cid, "t7-subleaf-from-j", &j.device_id).await;
+    drop((o, j, global_tmp));
 }

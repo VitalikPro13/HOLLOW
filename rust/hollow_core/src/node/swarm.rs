@@ -1070,114 +1070,15 @@ async fn run_event_loop(
     }
 
     // -- MLS state --
-    let mut mls: Option<MlsManager> = {
-        if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
-            match store.load_mls_identity() {
-                Ok(Some(_)) => {
-                    // Every MLS group key to reload: each server's bare id (the server-wide group)
-                    // plus each restricted channel's subgroup id.
-                    let mut server_ids: Vec<String> = Vec::new();
-                    for (sid, state) in server_states.iter() {
-                        server_ids.push(sid.clone());
-                        for cid in state.subgroup_channel_ids() {
-                            server_ids.push(crate::crypto::subgroup_id(sid, &cid));
-                        }
-                    }
-                    let restored = MlsManager::load_from(&store, &server_ids)
-                        .and_then(|mgr| mgr.ok_or_else(|| "the MLS identity vanished".to_string()));
-                    match restored {
-                        Ok(mgr) => {
-                            // Detect an MLS credential that does not belong to THIS device and must be
-                            // regenerated: a linked sibling imported the SOURCE device's whole DB including
-                            // its MLS signer, and two devices sharing one signature key cannot both be
-                            // leaves (`DuplicateSignatureKey` on add, `CannotDecryptOwnMessage` on receive).
-                            // Two cases: the credential is some OTHER device's id, or it is our MASTER while
-                            // we know sibling devices, which is the inherited keystone leaf. A legacy SOLE
-                            // single-device install keeps its master-credentialed leaf, because re-keying it
-                            // would orphan the servers it owns: no peer can re-add it.
-                            let cred_id = mgr.credential_identity();
-                            let siblings = super::resolver::devices_for(&master_peer_str);
-                            let has_sibling = siblings.iter().any(|d| d != &device_peer_id);
-                            // The KEYSTONE device (device_peer_id == master) kept its old
-                            // MASTER-credentialed leaf, but the rest of the multi-device
-                            // system assumes DEVICE-credentialed leaves — so once a sibling
-                            // is linked + groups re-key, a friend's group view advances past
-                            // the keystone's stale leaf and can no longer decrypt its channel
-                            // messages/typing. Regenerate to a device-credentialed leaf ONLY
-                            // when we have a sibling (a legacy SOLE single-device install keeps
-                            // its master leaf untouched — re-keying it would orphan servers it
-                            // owns with no peer to re-add it). After regenerate, the
-                            // sibling-re-adds-sibling path + reactive bootstrap re-join groups.
-                            let stale_keystone = cred_id == master_peer_str
-                                && device_peer_id == master_peer_str
-                                && has_sibling;
-                            let foreign = (cred_id != device_peer_id
-                                && (cred_id != master_peer_str || has_sibling))
-                                || stale_keystone;
-                            if foreign {
-                                hollow_log!("[HOLLOW-MLS] MLS credential {cred_id} not ours / stale keystone (device={device_peer_id}, has_sibling={has_sibling}, stale_keystone={stale_keystone}); discarding inherited identity + groups, will mint fresh");
-                                if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
-                                    let _ = store.clear_mls_identity();
-                                }
-                                None
-                            } else {
-                                // A leaf from before bound leaves waits for a bound member's
-                                // repair, which the batch tick asks for.
-                                let mut mgr = mgr;
-                                mgr.adopt_device_identity(&device_keypair, &master_keypair);
-                                // Meetings never outlive the process: what nothing loaded
-                                // holds secrets of groups we are out of (C-MLS-06).
-                                if server_rows_read {
-                                    let forgotten = mgr.forget_unloaded_groups(&unreadable_servers);
-                                    if !forgotten.is_empty() {
-                                        hollow_log!("[HOLLOW-MLS] Forgot {} stored group(s) nothing loads: {forgotten:?}", forgotten.len());
-                                        persist_mls_state(&mgr, &crypto_store);
-                                    }
-                                }
-                                hollow_log!("[HOLLOW-MLS] Restored MLS identity from DB (credential {cred_id}), {} own leaf/leaves still to repair", mgr.unbound_own_groups().len());
-                                Some(mgr)
-                            }
-                        }
-                        Err(e) => {
-                            hollow_log!("[HOLLOW-MLS] Failed to restore MLS identity: {e}");
-                            None
-                        }
-                    }
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    hollow_log!("[HOLLOW-MLS] Failed to load MLS identity: {e}");
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    };
+    let mut mls = restore_mls_manager(
+        &db_path, &db_passphrase, &server_states, &master_peer_str, &device_peer_id,
+        &device_keypair, &master_keypair, server_rows_read, &unreadable_servers, &crypto_store,
+    );
     if let Some(m) = mls.as_mut() {
         m.set_frozen(denials.rooms());
     }
-    // Create MLS identity if none exists: this device's key signs, and the leaf
-    // credential carries the master's certificate for the device.
     if mls.is_none() {
-        match MlsManager::new(&device_keypair, &master_keypair) {
-            Ok(mgr) => {
-                hollow_log!("[HOLLOW-MLS] Created new MLS identity");
-                if let (Ok(save), Ok(store)) =
-                    (mgr.take_whole_save(), crate::storage::MessageStore::lease(&db_path, &db_passphrase))
-                    && store.begin_transaction().is_ok()
-                {
-                    if store.save_mls_state(&save).and_then(|()| store.commit_transaction()).is_err() {
-                        let _ = store.rollback_transaction();
-                        crypto_store.want_mls_resync();
-                    }
-                }
-                mls = Some(mgr);
-            }
-            Err(e) => {
-                hollow_log!("[HOLLOW-MLS] Failed to create MLS identity: {e}");
-            }
-        }
+        mls = new_mls_manager(&device_keypair, &master_keypair, &db_path, &db_passphrase, &crypto_store);
     }
 
     // Track server_ids we're trying to join (waiting for SyncResponse from existing members).
@@ -1712,7 +1613,7 @@ async fn run_event_loop(
                     NodeCommand::SendChannelMessage { server_id, channel_id, text, message_id, reply_to_mid, link_preview } => {
                         last_message_traffic = super::types::Since::now();
                         message_ops::handle_send_channel_message(
-                            &mut olm, &crypto_store, &mut mls, &server_states,
+                            &mut olm, &crypto_store, &mut mls, &mut mls_bootstrap_requested, &server_states,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
                             &bundle_keypair, &device_keypair, &pub_key_b64, &local_peer_str,
                             server_id, channel_id, text, message_id, reply_to_mid, link_preview,
@@ -2386,6 +2287,7 @@ async fn run_event_loop(
                     NodeCommand::SetChannelVisibility { server_id, channel_id, visibility } => {
                         let sid = server_id.clone();
                         let cid = channel_id.clone();
+                        let was_restricted = server_states.get(&sid).is_some_and(|s| s.channel_uses_subgroup(&cid));
                         let handled = sync_handler::handle_set_channel_visibility(
                             &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
                             &ws_room_peers, &mut gossip_overlays, &bundle_keypair, &local_peer_str,
@@ -2396,6 +2298,7 @@ async fn run_event_loop(
                         // (create + pull qualifying members' KeyPackages). Teardown of
                         // a now-Everyone channel already happened inside the handler.
                         if let (Some(mls_mgr), Some(state)) = (mls.as_mut(), server_states.get(&sid)) {
+                            crate::node::crypto_handler::note_fresh_restriction(mls_mgr, was_restricted, state, &cid);
                             crate::node::crypto_handler::reconcile_subgroups_for_server(
                                 mls_mgr, &ws_cmd_tx, &ws_room_peers,
                                 &mut pending_mls_key_packages, &mut pending_mls_removals,
@@ -2459,6 +2362,7 @@ async fn run_event_loop(
                     NodeCommand::SetChannelVisibilityLabels { server_id, channel_id, labels } => {
                         let sid = server_id.clone();
                         let cid = channel_id.clone();
+                        let was_restricted = server_states.get(&sid).is_some_and(|s| s.channel_uses_subgroup(&cid));
                         let handled = sync_handler::handle_set_channel_visibility_labels(
                             &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
                             &ws_room_peers, &mut gossip_overlays, &local_peer_str,
@@ -2468,6 +2372,7 @@ async fn run_event_loop(
                         // A gated channel needs its subgroup populated with the
                         // label holders (and pruned of everyone else).
                         if let (Some(mls_mgr), Some(state)) = (mls.as_mut(), server_states.get(&sid)) {
+                            crate::node::crypto_handler::note_fresh_restriction(mls_mgr, was_restricted, state, &cid);
                             crate::node::crypto_handler::reconcile_subgroups_for_server(
                                 mls_mgr, &ws_cmd_tx, &ws_room_peers,
                                 &mut pending_mls_key_packages, &mut pending_mls_removals,
@@ -2730,7 +2635,7 @@ async fn run_event_loop(
 
                     NodeCommand::EditChannelMessage { server_id, channel_id, message_id, new_text } => {
                         message_ops::handle_edit_channel_message(
-                            &mut olm, &crypto_store, &mut mls, &server_states,
+                            &mut olm, &crypto_store, &mut mls, &mut mls_bootstrap_requested, &server_states,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
                             &bundle_keypair, &pub_key_b64, &local_peer_str, &device_keypair,
                             server_id, channel_id, message_id, new_text,
@@ -2749,7 +2654,7 @@ async fn run_event_loop(
                     }
                     NodeCommand::AttachChannelLinkPreview { server_id, channel_id, message_id, preview } => {
                         message_ops::handle_attach_channel_link_preview(
-                            &mut olm, &crypto_store, &mut mls, &server_states, &event_tx,
+                            &mut olm, &crypto_store, &mut mls, &mut mls_bootstrap_requested, &server_states, &event_tx,
                             &ws_cmd_tx, &ws_room_peers,
                             &bundle_keypair, &pub_key_b64, &local_peer_str, &device_keypair,
                             server_id, channel_id, message_id, preview,
@@ -2768,7 +2673,7 @@ async fn run_event_loop(
 
                     NodeCommand::DeleteChannelMessage { server_id, channel_id, message_id } => {
                         message_ops::handle_delete_channel_message(
-                            &mut olm, &crypto_store, &mut mls, &server_states,
+                            &mut olm, &crypto_store, &mut mls, &mut mls_bootstrap_requested, &server_states,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
                             &bundle_keypair, &pub_key_b64, &local_peer_str, &device_keypair,
                             server_id, channel_id, message_id,
@@ -2788,7 +2693,7 @@ async fn run_event_loop(
 
                     NodeCommand::AddChannelReaction { server_id, channel_id, message_id, emoji } => {
                         message_ops::handle_add_channel_reaction(
-                            &mut olm, &crypto_store, &mut mls, &server_states,
+                            &mut olm, &crypto_store, &mut mls, &mut mls_bootstrap_requested, &server_states,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
                             &bundle_keypair, &pub_key_b64, &local_peer_str, &device_keypair,
                             server_id, channel_id, message_id, emoji,
@@ -2808,7 +2713,7 @@ async fn run_event_loop(
 
                     NodeCommand::RemoveChannelReaction { server_id, channel_id, message_id, emoji } => {
                         message_ops::handle_remove_channel_reaction(
-                            &mut olm, &crypto_store, &mut mls, &server_states,
+                            &mut olm, &crypto_store, &mut mls, &mut mls_bootstrap_requested, &server_states,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
                             &bundle_keypair, &pub_key_b64, &local_peer_str, &device_keypair,
                             server_id, channel_id, message_id, emoji,
@@ -3938,6 +3843,7 @@ async fn run_event_loop(
                                 if let Some(auth) = mls_mgr.epoch_auth_digest(&sid) {
                                     snap.mls_epoch_auth.insert(sid.clone(), auth);
                                 }
+                                snap.mls_silent.insert(sid.clone(), mls_mgr.lead.skipped(&sid).into_iter().collect());
                             }
                             (snap.mls_held_commits, snap.mls_lapsed_commits, snap.mls_held_welcomes) = mls_mgr.held_and_lapsed();
                         }
@@ -4232,6 +4138,11 @@ async fn run_event_loop(
                         nick_hold.on_disconnected();
                         let _ = event_tx.send(NetworkEvent::RelayDisconnected).await;
                         ws_room_peers.clear();
+                        // Every fresh `Connected` follows this or the app's start: no room is
+                        // listed until the new session lists it.
+                        if let Some(m) = mls.as_ref() {
+                            m.lead.forget_listings();
+                        }
                         super::door_room::forget_heard();
                         synced_peers.clear();
                         // A sibling's call is unknown until it re-announces on reconnect.
@@ -4792,6 +4703,9 @@ async fn run_event_loop(
                         if ws_room_peers.remove(&room).is_some() {
                             hollow_log!("[HOLLOW-WS] Left room {room} — purged its peer snapshot from routing");
                         }
+                        if let Some(m) = mls.as_ref() {
+                            m.lead.list_room(&room, false);
+                        }
                         super::roster_reach::on_room_left(&device_peer_id, &room);
                     }
                     WsEvent::PeerLeft { room, peer_id } => {
@@ -4988,6 +4902,10 @@ async fn run_event_loop(
                             }
                         }
                         ws_room_peers.insert(room.clone(), room_set);
+                        // A hidden member's list shows only itself: it lists no room.
+                        if let Some(m) = mls.as_ref() {
+                            m.lead.list_room(&room, !door_rooms.is_hidden(&room));
+                        }
                         kept_frames.release(&room);
                         carry_unseen_ops(&mut crdt_resync, &server_states, &ws_cmd_tx, &ws_room_peers, &local_peer_str, &room);
                         hand_unsent_ops(
@@ -6534,6 +6452,14 @@ async fn run_event_loop(
                         &mut pending_mls_key_packages, &mut pending_mls_removals,
                         &mls_welcome_grace, &mut mls_bootstrap_requested, &local_peer_str,
                     );
+                    crate::node::crypto_handler::ask_for_lost_subgroups(
+                        mls_mgr, &crypto_store, &ws_cmd_tx, &ws_room_peers, &server_states,
+                        &mls_welcome_grace, &mut mls_bootstrap_requested, &local_peer_str, &device_peer_id,
+                        mls_turn.live(),
+                    );
+                    super::mls_authority::found_on_held_packages(
+                        mls_mgr, &server_states, &local_peer_str, &ws_room_peers, &mut pending_mls_key_packages,
+                    );
 
                     let our_turn = mls_turn.take();
 
@@ -6550,6 +6476,9 @@ async fn run_event_loop(
                     crate::node::crypto_handler::sweep_unseated_leaves(
                         mls_mgr, &ws_cmd_tx, &ws_room_peers, &server_states,
                         &mut pending_mls_removals, &mut mls_epoch_hint_cooldown, &local_peer_str,
+                    );
+                    crate::node::crypto_handler::probe_silent_owners(
+                        mls_mgr, &ws_cmd_tx, &ws_room_peers, &server_states, &mut mls_epoch_hint_cooldown, &local_peer_str,
                     );
                     if mls_mgr.discard_stale_key_packages(crate::crypto::KEY_PACKAGE_MAX_AGE) > 0 {
                         persist_mls_state(mls_mgr, &crypto_store);
@@ -8331,6 +8260,136 @@ fn readmission_ask(server_id: &str, state: &ServerState) -> NodeCommand {
         nsfw_confirmed: false,
         owner_pin: state.anchor_owner(),
         join_key: None,
+    }
+}
+
+/// The stored MLS manager, or None when there is none or it belongs to another device.
+/// Out of `run_event_loop`: every by-value manager in that debug poll frame costs the
+/// Windows worker stack its whole size (0xc00000fd).
+#[allow(clippy::too_many_arguments)]
+fn restore_mls_manager(
+    db_path: &str,
+    db_passphrase: &str,
+    server_states: &HashMap<String, ServerState>,
+    master_peer_str: &str,
+    device_peer_id: &str,
+    device_keypair: &crate::identity::native_identity::NativeKeypair,
+    master_keypair: &crate::identity::native_identity::NativeKeypair,
+    server_rows_read: bool,
+    unreadable_servers: &[String],
+    crypto_store: &CryptoStore,
+) -> Option<MlsManager> {
+    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
+        match store.load_mls_identity() {
+            Ok(Some(_)) => {
+                // Every MLS group key to reload: each server's bare id (the server-wide group)
+                // plus each restricted channel's subgroup id.
+                let mut server_ids: Vec<String> = Vec::new();
+                for (sid, state) in server_states.iter() {
+                    server_ids.push(sid.clone());
+                    for cid in state.subgroup_channel_ids() {
+                        server_ids.push(crate::crypto::subgroup_id(sid, &cid));
+                    }
+                }
+                let restored = MlsManager::load_from(&store, &server_ids)
+                    .and_then(|mgr| mgr.ok_or_else(|| "the MLS identity vanished".to_string()));
+                match restored {
+                    Ok(mgr) => {
+                        // Detect an MLS credential that does not belong to THIS device and must be
+                        // regenerated: a linked sibling imported the SOURCE device's whole DB including
+                        // its MLS signer, and two devices sharing one signature key cannot both be
+                        // leaves (`DuplicateSignatureKey` on add, `CannotDecryptOwnMessage` on receive).
+                        // Two cases: the credential is some OTHER device's id, or it is our MASTER while
+                        // we know sibling devices, which is the inherited keystone leaf. A legacy SOLE
+                        // single-device install keeps its master-credentialed leaf, because re-keying it
+                        // would orphan the servers it owns: no peer can re-add it.
+                        let cred_id = mgr.credential_identity();
+                        let siblings = super::resolver::devices_for(master_peer_str);
+                        let has_sibling = siblings.iter().any(|d| d != device_peer_id);
+                        // The KEYSTONE device (device_peer_id == master) kept its old
+                        // MASTER-credentialed leaf, but the rest of the multi-device
+                        // system assumes DEVICE-credentialed leaves — so once a sibling
+                        // is linked + groups re-key, a friend's group view advances past
+                        // the keystone's stale leaf and can no longer decrypt its channel
+                        // messages/typing. Regenerate to a device-credentialed leaf ONLY
+                        // when we have a sibling (a legacy SOLE single-device install keeps
+                        // its master leaf untouched — re-keying it would orphan servers it
+                        // owns with no peer to re-add it). After regenerate, the
+                        // sibling-re-adds-sibling path + reactive bootstrap re-join groups.
+                        let stale_keystone = cred_id == master_peer_str
+                            && device_peer_id == master_peer_str
+                            && has_sibling;
+                        let foreign = (cred_id != device_peer_id
+                            && (cred_id != master_peer_str || has_sibling))
+                            || stale_keystone;
+                        if foreign {
+                            hollow_log!("[HOLLOW-MLS] MLS credential {cred_id} not ours / stale keystone (device={device_peer_id}, has_sibling={has_sibling}, stale_keystone={stale_keystone}); discarding inherited identity + groups, will mint fresh");
+                            if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
+                                let _ = store.clear_mls_identity();
+                            }
+                            None
+                        } else {
+                            // A leaf from before bound leaves waits for a bound member's
+                            // repair, which the batch tick asks for.
+                            let mut mgr = mgr;
+                            mgr.adopt_device_identity(device_keypair, master_keypair);
+                            // Meetings never outlive the process: what nothing loaded
+                            // holds secrets of groups we are out of (C-MLS-06).
+                            if server_rows_read {
+                                let forgotten = mgr.forget_unloaded_groups(unreadable_servers);
+                                if !forgotten.is_empty() {
+                                    hollow_log!("[HOLLOW-MLS] Forgot {} stored group(s) nothing loads: {forgotten:?}", forgotten.len());
+                                    persist_mls_state(&mgr, crypto_store);
+                                }
+                            }
+                            hollow_log!("[HOLLOW-MLS] Restored MLS identity from DB (credential {cred_id}), {} own leaf/leaves still to repair", mgr.unbound_own_groups().len());
+                            Some(mgr)
+                        }
+                    }
+                    Err(e) => {
+                        hollow_log!("[HOLLOW-MLS] Failed to restore MLS identity: {e}");
+                        None
+                    }
+                }
+            }
+            Ok(None) => None,
+            Err(e) => {
+                hollow_log!("[HOLLOW-MLS] Failed to load MLS identity: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// A fresh MLS identity for this device, saved whole: this device's key signs, and the
+/// leaf credential carries the master's certificate for the device.
+fn new_mls_manager(
+    device_keypair: &crate::identity::native_identity::NativeKeypair,
+    master_keypair: &crate::identity::native_identity::NativeKeypair,
+    db_path: &str,
+    db_passphrase: &str,
+    crypto_store: &CryptoStore,
+) -> Option<MlsManager> {
+    match MlsManager::new(device_keypair, master_keypair) {
+        Ok(mgr) => {
+            hollow_log!("[HOLLOW-MLS] Created new MLS identity");
+            if let (Ok(save), Ok(store)) =
+                (mgr.take_whole_save(), crate::storage::MessageStore::lease(db_path, db_passphrase))
+                && store.begin_transaction().is_ok()
+            {
+                if store.save_mls_state(&save).and_then(|()| store.commit_transaction()).is_err() {
+                    let _ = store.rollback_transaction();
+                    crypto_store.want_mls_resync();
+                }
+            }
+            Some(mgr)
+        }
+        Err(e) => {
+            hollow_log!("[HOLLOW-MLS] Failed to create MLS identity: {e}");
+            None
+        }
     }
 }
 
@@ -12902,9 +12961,8 @@ async fn handle_incoming_request_inner(
                         .filter(|m| !super::resolver::same_identity(&member_master, m))
                         .cloned()
                         .collect();
-                    let rule = mls.as_ref().map(|m| super::standing::rule(m, state, &server_id)).unwrap_or_default();
-                    let coordinator = crate::node::crypto_handler::elect_server_coordinator(
-                        state, &candidates, local_peer_str, election_view, &rule,
+                    let coordinator = crate::node::crypto_handler::join_coordinator(
+                        mls.as_ref().map(|m| -> &crate::crypto::MlsManager { m }), state, &candidates, local_peer_str, election_view,
                     );
                     if coordinator.as_deref()
                         .is_some_and(|c| !super::resolver::same_identity(c, local_peer_str))
@@ -13651,6 +13709,7 @@ async fn handle_incoming_request_inner(
                         return;
                     }
                     hollow_log!("[HOLLOW-MLS] Received MlsChannelMessage for unknown group {group_key}");
+                    mls_mgr.lead.heard(&group_key, &super::resolver::resolve(peer_str));
 
                     // A member of this server without its MLS group lost the Welcome, so
                     // send a KeyPackage to the coordinator for bootstrap. Once per group
@@ -14328,7 +14387,7 @@ async fn handle_incoming_request_inner(
             };
             if let crate::crypto::Verdict::Hold(why) = rules.membership(&sender_leaf.master, "sender") {
                 hollow_log!("[HOLLOW-SECURITY] REJECTED MlsKeyPackage from {peer_str} for {group_key}: {why}");
-                ack(super::standing::KpOutcome::Cannot);
+                ack(super::mls_authority::refusal_outcome(mls.as_ref(), state, &group_key, &sender_leaf));
                 return;
             }
             // The exact package already seated its device: a slow committer and a later
@@ -14403,16 +14462,23 @@ async fn handle_incoming_request_inner(
                                 super::standing::KpOutcome::Forwarded, coordinator.as_deref(),
                             );
                         } else {
-                            ack(super::standing::KpOutcome::Cannot);
+                            // We hold the group: never "no copy here", which an asker founds on.
+                            ack(super::standing::KpOutcome::Holds);
                         }
                         return;
                     }
-                } else if !super::mls_authority::founds_on_key_package(
-                    mls_mgr, state, &group_key, kp_channel_id.as_deref(), &sender_leaf, from_sibling,
-                    local_peer_str, ws_room_peers,
-                ) {
-                    ack(super::standing::KpOutcome::Cannot);
-                    return;
+                } else {
+                    let founding = super::mls_authority::founding_on_key_package(
+                        mls_mgr, state, &group_key, kp_channel_id.as_deref(), &sender_leaf, from_sibling,
+                        local_peer_str, ws_room_peers,
+                    );
+                    if founding != super::mls_authority::FoundOn::Found {
+                        if founding == super::mls_authority::FoundOn::AsksFirst {
+                            super::mls_authority::hold_while_asking(mls_mgr, &group_key, &sender_leaf, &kp_bytes, from_sibling);
+                        }
+                        ack(super::standing::KpOutcome::Cannot);
+                        return;
+                    }
                 }
             } } // close `if let Some(mls_mgr)` + `if !sibling_readd`
 
@@ -14421,7 +14487,8 @@ async fn handle_incoming_request_inner(
                 // for pre-MLS servers; subgroup: first restricted-channel join). Not while
                 // the app is away: nobody else would see the group, and the sender asks again.
                 if !mls_mgr.has_group(&group_key)
-                    && (super::ws_client::backgrounded() || !super::mls_authority::found_group(mls_mgr, &group_key))
+                    && (super::ws_client::backgrounded()
+                        || !super::mls_authority::found_group(mls_mgr, state, &group_key, pending_mls_key_packages))
                 {
                     ack(super::standing::KpOutcome::Cannot);
                     return;
@@ -14558,6 +14625,13 @@ async fn handle_incoming_request_inner(
         HavenMessage::MlsCommit { server_id, commit, channel_id: cm_channel_id, epoch: cm_epoch } => {
             hollow_log!("[HOLLOW-MLS] MlsCommit from {peer_str} for {server_id} (cid={cm_channel_id:?})");
             if let Some(mls_mgr) = mls {
+                let cm_group = match &cm_channel_id {
+                    Some(cid) => crate::crypto::subgroup_id(&server_id, cid),
+                    None => server_id.clone(),
+                };
+                if !mls_mgr.has_group(&cm_group) {
+                    mls_mgr.lead.heard(&cm_group, &super::resolver::resolve(peer_str));
+                }
                 let outcome = crate::node::crypto_handler::handle_mls_commit_frame(
                     mls_mgr, crypto_store, server_states, crdt_resync, ws_cmd_tx, ws_room_peers,
                     mls_bootstrap_requested, mls_epoch_hint_cooldown, event_tx, local_peer_str,
@@ -14750,6 +14824,10 @@ async fn handle_incoming_request_inner(
                 )
             {
                 hollow_log!("[HOLLOW-SECURITY] REJECTED MlsKeyPackageRequest from {peer_str} for {group_key}: {requester_master} is not who we seek a leaf from");
+                return;
+            }
+            if crate::node::crypto_handler::own_subgroup_ask_in_flight(mls_bootstrap_requested, &group_key, kpr_channel_id.as_deref()) {
+                hollow_log!("[HOLLOW-MLS] Our own ask for {group_key} is under way, not minting another KeyPackage for {peer_str}");
                 return;
             }
             if let Some(mls_mgr) = mls {

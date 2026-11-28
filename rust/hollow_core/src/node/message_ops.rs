@@ -818,6 +818,7 @@ pub(crate) async fn handle_send_channel_message(
     olm: &mut OlmManager,
     crypto_store: &CryptoStore,
     mls: &mut Option<MlsManager>,
+    mls_bootstrap_requested: &mut HashMap<String, std::time::Instant>,
     server_states: &HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -928,7 +929,7 @@ pub(crate) async fn handle_send_channel_message(
             }),
         };
         broadcast_channel_envelope(
-            olm, crypto_store, mls, event_tx, ws_cmd_tx, ws_room_peers,
+            olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
             server, local_peer_str, &server_id, &channel_id, &envelope,
             "Encrypt failed, falling back to Olm", /*bootstrap_subgroup*/ true,
         ).await
@@ -1178,6 +1179,7 @@ async fn broadcast_channel_envelope(
     olm: &mut OlmManager,
     crypto_store: &CryptoStore,
     mls: &mut Option<MlsManager>,
+    mls_bootstrap_requested: &mut HashMap<String, std::time::Instant>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, HashSet<String>>,
@@ -1216,9 +1218,9 @@ async fn broadcast_channel_envelope(
     // the subgroup coordinator so future messages can use it.
     if bootstrap_subgroup && use_subgroup {
         if let Some(mls_mgr) = mls.as_mut() {
-            super::crypto_handler::request_subgroup_bootstrap(
+            super::crypto_handler::request_subgroup_bootstrap_once(
                 mls_mgr, crypto_store, ws_cmd_tx, ws_room_peers, server,
-                server_id, channel_id, local_peer_str,
+                server_id, channel_id, local_peer_str, mls_bootstrap_requested,
             );
         }
     }
@@ -1407,6 +1409,7 @@ pub(crate) async fn handle_edit_channel_message(
     olm: &mut OlmManager,
     crypto_store: &CryptoStore,
     mls: &mut Option<MlsManager>,
+    mls_bootstrap_requested: &mut HashMap<String, std::time::Instant>,
     server_states: &HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -1493,7 +1496,7 @@ pub(crate) async fn handle_edit_channel_message(
             dev: edev.clone(),
         };
         broadcast_channel_envelope(
-            olm, crypto_store, mls, event_tx, ws_cmd_tx, ws_room_peers,
+            olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
             server, local_peer_str, &server_id, &channel_id, &envelope,
             "Edit encrypt failed, falling back to Olm", /*bootstrap_subgroup*/ true,
         ).await;
@@ -1908,6 +1911,7 @@ pub(crate) async fn handle_attach_channel_link_preview(
     olm: &mut OlmManager,
     crypto_store: &CryptoStore,
     mls: &mut Option<MlsManager>,
+    mls_bootstrap_requested: &mut HashMap<String, std::time::Instant>,
     server_states: &HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -2002,7 +2006,7 @@ pub(crate) async fn handle_attach_channel_link_preview(
             dev: cdev.clone(),
         };
         broadcast_channel_envelope(
-            olm, crypto_store, mls, event_tx, ws_cmd_tx, ws_room_peers,
+            olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
             server, local_peer_str, &server_id, &channel_id, &envelope,
             "Link preview attach encrypt failed, falling back to Olm",
             /*bootstrap_subgroup*/ true,
@@ -2144,6 +2148,7 @@ pub(crate) async fn handle_delete_channel_message(
     olm: &mut OlmManager,
     crypto_store: &CryptoStore,
     mls: &mut Option<MlsManager>,
+    mls_bootstrap_requested: &mut HashMap<String, std::time::Instant>,
     server_states: &HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -2225,7 +2230,7 @@ pub(crate) async fn handle_delete_channel_message(
             dev: cdev.clone(),
         };
         broadcast_channel_envelope(
-            olm, crypto_store, mls, event_tx, ws_cmd_tx, ws_room_peers,
+            olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
             server, local_peer_str, &server_id, &channel_id, &envelope,
             "Delete encrypt failed, falling back to Olm", /*bootstrap_subgroup*/ true,
         ).await;
@@ -2325,6 +2330,7 @@ pub(crate) async fn handle_add_channel_reaction(
     olm: &mut OlmManager,
     crypto_store: &CryptoStore,
     mls: &mut Option<MlsManager>,
+    mls_bootstrap_requested: &mut HashMap<String, std::time::Instant>,
     server_states: &HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -2397,7 +2403,7 @@ pub(crate) async fn handle_add_channel_reaction(
             dev: cdev.clone(),
         };
         broadcast_channel_envelope(
-            olm, crypto_store, mls, event_tx, ws_cmd_tx, ws_room_peers,
+            olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
             server, local_peer_str, &server_id, &channel_id, &envelope,
             "Reaction encrypt failed, falling back to Olm", /*bootstrap_subgroup*/ true,
         ).await;
@@ -2502,6 +2508,7 @@ pub(crate) async fn handle_remove_channel_reaction(
     olm: &mut OlmManager,
     crypto_store: &CryptoStore,
     mls: &mut Option<MlsManager>,
+    mls_bootstrap_requested: &mut HashMap<String, std::time::Instant>,
     server_states: &HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -2564,7 +2571,7 @@ pub(crate) async fn handle_remove_channel_reaction(
             dev: cdev.clone(),
         };
         broadcast_channel_envelope(
-            olm, crypto_store, mls, event_tx, ws_cmd_tx, ws_room_peers,
+            olm, crypto_store, mls, mls_bootstrap_requested, event_tx, ws_cmd_tx, ws_room_peers,
             server, local_peer_str, &server_id, &channel_id, &envelope,
             "Remove reaction encrypt failed, Olm fallback", /*bootstrap_subgroup*/ true,
         ).await;

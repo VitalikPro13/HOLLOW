@@ -110,6 +110,8 @@ mod kill_vectors;
 #[cfg(test)]
 mod resume_e2e;
 #[cfg(test)]
+mod review2_a16_tests;
+#[cfg(test)]
 mod presence_e2e;
 #[cfg(test)]
 mod store_open_floor;
