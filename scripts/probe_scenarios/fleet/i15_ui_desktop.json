@@ -869,7 +869,7 @@
   {
    "peer": "b",
    "op": "wait_for",
-   "target": "text:You'll leave #lounge and join the meeting.",
+   "target": "text:You'll leave #lounge and join this meeting.",
    "timeout_ms": 2000
   },
   {
