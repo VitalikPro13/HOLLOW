@@ -458,21 +458,21 @@
   {
    "peer": "b",
    "op": "expect_count",
-   "target": "semantics:React 👍",
+   "target": "tooltip:React 👍",
    "value": 1,
    "why": "the wide chat keeps the recent reactions"
   },
   {
    "peer": "b",
    "op": "expect_count",
-   "target": "semantics:Reply",
+   "target": "tooltip:Reply",
    "value": 1,
    "why": "the wide chat keeps Reply on the bar"
   },
   {
    "peer": "b",
    "op": "expect_count",
-   "target": "semantics:Edit message",
+   "target": "tooltip:Edit message",
    "value": 0,
    "why": "no Edit on someone else's message"
   },
@@ -559,7 +559,7 @@
   {
    "peer": "b",
    "op": "expect_count",
-   "target": "semantics:Reply",
+   "target": "tooltip:Reply",
    "value": 1
   },
   {
@@ -684,21 +684,21 @@
   {
    "peer": "b",
    "op": "expect_count",
-   "target": "semantics:React 👍",
+   "target": "tooltip:React 👍",
    "value": 0,
    "why": "the side chat beside a call keeps Add reaction and More only"
   },
   {
    "peer": "b",
    "op": "expect_count",
-   "target": "semantics:Reply",
+   "target": "tooltip:Reply",
    "value": 0,
    "why": "beside a call Reply lives in More"
   },
   {
    "peer": "b",
    "op": "expect_count",
-   "target": "semantics:More message actions",
+   "target": "tooltip:More message actions",
    "value": 1
   },
   {
@@ -752,14 +752,14 @@
   {
    "peer": "b",
    "op": "expect_count",
-   "target": "semantics:Edit message",
+   "target": "tooltip:Edit message",
    "value": 0,
    "why": "beside a call Edit lives in More, even on our own line"
   },
   {
    "peer": "b",
    "op": "expect_count",
-   "target": "semantics:Reply",
+   "target": "tooltip:Reply",
    "value": 0
   },
   {
