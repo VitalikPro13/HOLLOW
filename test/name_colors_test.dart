@@ -21,22 +21,6 @@ double _hueGap(double a, double b) {
   return d > 180 ? 360 - d : d;
 }
 
-/// The gradient's colour at [t], 0..1, blended the way [LinearGradient] does.
-Color _sample(NamePaint p, double t) {
-  final colors = p.gradientColors;
-  final at = p.gradientPositions ??
-      [for (var i = 0; i < colors.length; i++) i / (colors.length - 1)];
-  if (t <= at.first) return colors.first;
-  for (var i = 1; i < colors.length; i++) {
-    if (t <= at[i]) {
-      final span = at[i] - at[i - 1];
-      if (span == 0) return colors[i];
-      return Color.lerp(colors[i - 1], colors[i], (t - at[i - 1]) / span)!;
-    }
-  }
-  return colors.last;
-}
-
 /// The name's gradient as drawn: one row of [width] pixels through its shader.
 Future<List<Color>> _render(NamePaint p, {int width = 240}) async {
   final rect = Rect.fromLTWH(0, 0, width.toDouble(), 1);
@@ -49,24 +33,6 @@ Future<List<Color>> _render(NamePaint p, {int width = 240}) async {
       Color.fromARGB(255, bytes.getUint8(x * 4), bytes.getUint8(x * 4 + 1),
           bytes.getUint8(x * 4 + 2)), // design-ignore: a rendered test pixel
   ];
-}
-
-/// The colours among [samples] whose hue lands in the accent band; colours too
-/// grey to have a hue do not count.
-List<String> _inBand(Iterable<Color> samples, double accentHue,
-    {double slack = 0}) {
-  final hits = <String>[];
-  for (final c in samples) {
-    final r = c.r, g = c.g, b = c.b;
-    final chroma = [r, g, b].reduce((x, y) => x > y ? x : y) -
-        [r, g, b].reduce((x, y) => x < y ? x : y);
-    if (chroma < 0.06) continue;
-    final gap = _hueGap(HSLColor.fromColor(c).hue, accentHue);
-    if (gap < kNameAccentBand - slack) {
-      hits.add('${c.toARGB32().toRadixString(16)} at ${gap.toStringAsFixed(1)}');
-    }
-  }
-  return hits;
 }
 
 void main() {
@@ -154,7 +120,7 @@ void main() {
       final field = nameColorField([red]);
       for (final t in [HollowTheme.dark(), HollowTheme.light()]) {
         expect(namePaintFor('x', t, field: field).color, red);
-        expect(namePaintFor('x', t, field: field, self: true).color, red);
+        expect(namePaintFor('x', t, field: field).color, red);
         expect(callRingColor(t, isSelf: true, master: 'x', field: field), red,
             reason: 'his speaking ring and share border');
         expect(callRingColor(t, isSelf: false, master: 'x', field: field), red);
@@ -226,17 +192,14 @@ void main() {
       test('a chosen name on a selected row clears 4.5:1 on the fill ($label)',
           () {
         for (var h = 0.0; h < 360; h += 5) {
-          for (final self in [false, true]) {
-            final shown = namePaintOnSelected(
-                namePaintFor('x', t,
-                    field: nameColorField([nameColorFromHue(h)]), self: self),
-                t);
-            for (final stop in shown.gradientColors) {
-              for (final bg in selectedNameSurfaces(t)) {
-                expect(Contrast.ratio(stop, bg),
-                    greaterThanOrEqualTo(kChosenNameContrast - 0.01),
-                    reason: 'hue $h self $self: $stop on $bg');
-              }
+          final shown = namePaintOnSelected(
+              namePaintFor('x', t, field: nameColorField([nameColorFromHue(h)])),
+              t);
+          for (final stop in shown.stops) {
+            for (final bg in selectedNameSurfaces(t)) {
+              expect(Contrast.ratio(stop, bg),
+                  greaterThanOrEqualTo(kChosenNameContrast - 0.01),
+                  reason: 'hue $h: $stop on $bg');
             }
           }
         }
@@ -249,7 +212,7 @@ void main() {
         for (final h in kNameColorPresetHues) {
           final pick = nameColorFromHue(h);
           final c = HSLColor.fromColor(
-              namePaintFor('x', t, field: nameColorField([pick]), self: true)
+              namePaintFor('x', t, field: nameColorField([pick]))
                   .color);
           expect(_hueGap(c.hue, h), lessThan(2), reason: 'hue $h');
           expect(c.saturation, greaterThanOrEqualTo(0.85), reason: 'hue $h');
@@ -299,11 +262,11 @@ void main() {
           }
         });
 
-        test('your own chosen colour keeps its hue ($label)', () {
+        test('a chosen colour keeps its hue ($label)', () {
           for (final h in hues) {
             final pick = HSLColor.fromAHSL(1, h, 0.8, 0.55).toColor();
             final shown = namePaintFor('x', t,
-                    field: nameColorField([pick]), self: true)
+                    field: nameColorField([pick]))
                 .color;
             final shownHsl = HSLColor.fromColor(shown);
             // Near white or black the hue is barely defined; skip those.
@@ -314,122 +277,42 @@ void main() {
       }
     }
 
-    // Accent impersonation: only the viewer's own name may wear the accent.
-    for (final dark in [true, false]) {
-      for (final accent in [null, 0.0, 200.0, 350.0]) {
-        final t = accent == null
-            ? (dark ? HollowTheme.dark() : HollowTheme.light())
-            : (dark
-                ? HollowTheme.darkWithHue(accent)
-                : HollowTheme.lightWithHue(accent));
-        final a = HSLColor.fromColor(t.accent).hue;
-        final label = '${dark ? 'dark' : 'light'}, accent ${accent ?? 'default'}';
-
-        test('someone else in the accent band turns to its edge ($label)', () {
-          for (var d = -34.0; d <= 34; d += 2) {
-            final h = (a + d + 360) % 360;
-            final pick = HSLColor.fromAHSL(1, h, 0.8, 0.55).toColor();
-            final field = nameColorField([pick]);
-            final shown = HSLColor.fromColor(namePaintFor('x', t, field: field).color);
-            final gap = _hueGap(shown.hue, a);
-            expect(gap, greaterThanOrEqualTo(kNameAccentBand - 3),
-                reason: 'offset $d landed $gap from the accent');
-            expect(gap, lessThan(kNameAccentBand + 3), reason: 'just outside, offset $d');
-            // The nearest side: the turn never crosses the accent.
-            final side = (shown.hue - a + 540) % 360 - 180;
-            if (d != 0) expect(side.sign, d.sign, reason: 'offset $d');
-            expect((shown.saturation - 0.8).abs(), lessThan(0.08), reason: 'saturation kept');
-            // The same pick is yours to wear.
-            final own = HSLColor.fromColor(
-                namePaintFor('x', t, field: field, self: true).color);
-            expect(_hueGap(own.hue, h), lessThan(3), reason: 'own, offset $d');
-            expect(chosenNamePaint(t, field)!.color, namePaintFor('x', t, field: field).color);
-          }
-        });
+    // #168: three people with orange-ish accents each saw the others' orange
+    // turned to yellow or red, because a pick near the VIEWER's accent was
+    // turned away from it. A chosen colour is the same for everyone.
+    test('a chosen colour is the same for every viewer, whatever their accent',
+        () {
+      const orange = Color(0xffff8c1a); // design-ignore: the reporters' orange
+      const red = Color(0xffe02424); // design-ignore: the reporter's red
+      for (final field in [
+        nameColorField([orange]),
+        nameColorField([red, red, orange]),
+      ]) {
+        for (final theme in [HollowTheme.darkWithHue, HollowTheme.lightWithHue]) {
+          final seen = {
+            for (final h in [0.0, 15.0, 28.0, 40.0, 168.0])
+              namePaintFor('x', theme(h), field: field).stops.join(),
+          };
+          expect(seen, hasLength(1), reason: 'every accent draws $field alike');
+        }
       }
-    }
-
-    test('a gradient turns only the stops in the accent band', () {
-      final t = HollowTheme.dark();
-      final a = HSLColor.fromColor(t.accent).hue;
-      final teal = HSLColor.fromAHSL(1, a, 0.8, 0.55).toColor();
-      final red = HSLColor.fromAHSL(1, (a + 180) % 360, 0.8, 0.55).toColor();
-      final field = nameColorField([red, teal]);
-      final theirs = namePaintFor('x', t, field: field).stops;
-      final mine = namePaintFor('x', t, field: field, self: true).stops;
-      expect(theirs.first, mine.first, reason: 'a stop outside the band is untouched');
-      expect(_hueGap(HSLColor.fromColor(mine.last).hue, a), lessThan(3));
-      expect(_hueGap(HSLColor.fromColor(theirs.last).hue, a),
-          greaterThanOrEqualTo(kNameAccentBand - 3));
     });
 
-    // A gradient blends in RGB: two stops either side of the band can pass
-    // through the accent between them although neither is in it.
-    for (final dark in [true, false]) {
-      for (final accentIn in [0.0, 90.0, 220.0, 330.0]) {
-        final t = dark
-            ? HollowTheme.darkWithHue(accentIn)
-            : HollowTheme.lightWithHue(accentIn);
-        final a = HSLColor.fromColor(t.accent).hue;
-        final label = '${dark ? 'dark' : 'light'}, accent $accentIn';
-        Color at(double offset) =>
-            HSLColor.fromAHSL(1, (a + offset + 360) % 360, 1, 0.5).toColor();
-
-        test('someone else\'s gradient never blends through the accent, as drawn ($label)',
-            () async {
-          for (final picks in [
-            [at(-40), at(40)],
-            [at(40), at(-40)],
-            [at(-80), at(10), at(90)],
-            [at(-120), at(60), at(-60)],
-          ]) {
-            final field = nameColorField(picks);
-            final theirs = namePaintFor('x', t, field: field);
-            expect(_inBand(await _render(theirs), a, slack: 3), isEmpty,
-                reason: '$field shows the accent');
-            expect(theirs.stops, hasLength(picks.length),
-                reason: 'the chosen stops stay as chosen');
-            // Your own keeps the plain blend, accent and all.
-            final mine = namePaintFor('x', t, field: field, self: true);
-            expect(mine.gradientPositions, isNull);
-            expect(mine.gradientColors, mine.stops);
-          }
-        });
-
-        test('no pair of stops blends through the accent ($label)', () {
-          for (var h1 = 0.0; h1 < 360; h1 += 15) {
-            for (var h2 = 0.0; h2 < 360; h2 += 15) {
-              final field = nameColorField([
-                HSLColor.fromAHSL(1, h1, 0.9, 0.5).toColor(),
-                HSLColor.fromAHSL(1, h2, 0.9, 0.5).toColor(),
-              ]);
-              final p = namePaintFor('x', t, field: field);
-              final samples = [for (var i = 0; i <= 200; i++) _sample(p, i / 200)];
-              expect(_inBand(samples, a, slack: 3), isEmpty,
-                  reason: '$field, hues $h1 and $h2');
-            }
-          }
-        });
-      }
-    }
-
-    test('a blend that stays clear of the accent is left alone', () {
-      final t = HollowTheme.darkWithHue(220);
-      final a = HSLColor.fromColor(t.accent).hue;
-      Color at(double offset) =>
-          HSLColor.fromAHSL(1, (a + offset + 360) % 360, 1, 0.5).toColor();
-      // One side of the accent; then either side, but blending the far way round.
-      for (final picks in [
-        [at(60), at(150)],
-        [at(40), at(120)],
-        [at(-120), at(-40)],
-        [at(-100), at(100)],
-        [at(-150), at(-40), at(170)],
-      ]) {
-        final p = namePaintFor('x', t, field: nameColorField(picks));
-        expect(p.gradientPositions, isNull, reason: '$picks');
-        expect(p.gradientColors, p.stops);
-      }
+    test('a gradient is drawn through its stops as picked, end to end',
+        () async {
+      const red = Color(0xffe02424); // design-ignore: the reporter's red
+      const orange = Color(0xffff8c1a); // design-ignore: the reporters' orange
+      final drawn = await _render(namePaintFor('x', HollowTheme.darkWithHue(28),
+          field: nameColorField([red, red, orange])));
+      int gap(Color a, Color b) => [
+            ((a.r - b.r) * 255).abs(),
+            ((a.g - b.g) * 255).abs(),
+            ((a.b - b.b) * 255).abs(),
+          ].reduce((x, y) => x > y ? x : y).round();
+      expect(gap(drawn.first, red), lessThan(3));
+      expect(gap(drawn[drawn.length ~/ 2], red), lessThan(3),
+          reason: 'the first half is the doubled red');
+      expect(gap(drawn.last, orange), lessThan(3));
     });
 
     test('the paint is cached on the raw field, parsed once', () {
@@ -439,8 +322,6 @@ void main() {
       expect(identical(namePaintFor('x', t, field: '2:later'),
           namePaintFor('x', t, field: '2:later')), isTrue);
       expect(namePaintFor('x', t, field: '2:later').stops, [nameColorFor('x', t)]);
-      expect(identical(namePaintFor('x', t, field: '1:ff8800,00aaff', self: true), a),
-          isFalse, reason: 'yours is cached apart');
     });
   });
 
@@ -465,7 +346,7 @@ void main() {
         final red = nameColorFromHue(0);
         final field = nameColorField([red]);
         expect(namePaintFor('x', t, field: field).color, red);
-        expect(namePaintFor('x', t, field: field, self: true).color, red);
+        expect(namePaintFor('x', t, field: field).color, red);
         expect(chosenNamePaint(t, field)!.color, red);
         expect(callRingColor(t, isSelf: true, master: 'x', field: field), red,
             reason: 'your speaking ring and share border');
@@ -482,7 +363,7 @@ void main() {
         for (var h = 0.0; h < 360; h += 5) {
           final pick = nameColorFromHue(h);
           final shown = namePaintFor('x', t,
-                  field: nameColorField([pick]), self: true)
+                  field: nameColorField([pick]))
               .color;
           if (clearsFloor(pick, t)) {
             expect(shown, pick, reason: 'hue $h');
@@ -507,10 +388,10 @@ void main() {
         final picks = [nameColorFromHue(0), nameColorFromHue(250),
           nameColorFromHue(40)];
         final gradient =
-            namePaintFor('x', t, field: nameColorField(picks), self: true);
+            namePaintFor('x', t, field: nameColorField(picks));
         for (var i = 0; i < picks.length; i++) {
           expect(gradient.stops[i],
-              namePaintFor('x', t, field: nameColorField([picks[i]]), self: true)
+              namePaintFor('x', t, field: nameColorField([picks[i]]))
                   .color,
               reason: 'stop $i');
         }
@@ -521,7 +402,7 @@ void main() {
       const blue = Color(0xff0000ff); // design-ignore: worst-case pick
       final dark = HollowTheme.dark();
       final shown =
-          namePaintFor('x', dark, field: nameColorField([blue]), self: true)
+          namePaintFor('x', dark, field: nameColorField([blue]))
               .color;
       expect(shown, isNot(blue));
       final worst = _nameSurfaces(dark)
@@ -534,7 +415,7 @@ void main() {
         Color(0xff141414), // design-ignore: near-black pick
       ]) {
         final drawn =
-            namePaintFor('x', dark, field: nameColorField([pick]), self: true)
+            namePaintFor('x', dark, field: nameColorField([pick]))
                 .color;
         expect(drawn, isNot(pick));
         expect(

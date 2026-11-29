@@ -1,0 +1,1173 @@
+{
+ "_": [
+  "Issues wave i-ui (#167, #173, #174, #175), desktop. a owns a server with a",
+  "voice room, b joins. #167: b hovers a line in #general (the bar inside the",
+  "voice room, b joins. #167: b hovers a's line in #general (the bar inside the",
+  "row's own top-right corner: recent reactions, Add reaction, Reply, More; no Edit),",
+  "turns the wheel over the bar (the chat scrolls), hovers its own line (Edit shows),",
+  "then hovers a line in the voice room's side chat (Add reaction and More only,",
+  "same corner; no Reply, no Edit even on its own line). #173: b opens a's profile",
+  "the room, Switch takes the meeting. #174: a gates #general with an access label,",
+  "deletes the label: the channel menu no longer says 1 label.",
+  "",
+  "run (mini): bash scripts/pc_sync.sh i-ui; pwsh -NoProfile -File scripts/fleet.ps1 -Scenario i15_ui_desktop -Peers a=windows:<x>,b=windows:<y>"
+ ],
+ "peers": [
+  "a",
+  "b"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "setup: a makes a server with a voice room, b joins by invite"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "hint:My Awesome Server",
+   "value": "i15-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "server:i15-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "i15-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create channel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Voice",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > type:TextField",
+   "value": "lounge"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:lounge",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "server:i15-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Invite people"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:HollowCopyField",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "target": "type:HollowCopyField",
+   "as": "INVITE"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:Invite link",
+   "value": "${INVITE}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Join",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "server:i15-${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "b",
+   "op": "open_server",
+   "name": "i15-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "channel:lounge",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "#167 wide: a posts 24 lines, b hovers one: the bar sits inside the row's top-right corner"
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 1 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 2 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 3 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 4 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 5 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 6 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 7 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 8 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 9 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 10 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 11 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 12 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 13 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 14 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 15 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 16 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 17 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 18 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 19 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 20 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 21 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 22 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 23 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "line 24 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:line 24 ${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "hover",
+   "target": "text:line 22 ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Add reaction",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "b",
+   "op": "expect_count",
+   "target": "semantics:React 👍",
+   "value": 1,
+   "why": "the wide chat keeps the recent reactions"
+  },
+  {
+   "peer": "b",
+   "op": "expect_count",
+   "target": "semantics:Reply",
+   "value": 1,
+   "why": "the wide chat keeps Reply on the bar"
+  },
+  {
+   "peer": "b",
+   "op": "expect_count",
+   "target": "semantics:Edit message",
+   "value": 0,
+   "why": "no Edit on someone else's message"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "i167-01-wide-bar"
+  },
+  {
+   "peer": "b",
+   "op": "dump",
+   "name": "i167-01-wide-bar"
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "#167 wheel over the bar scrolls the chat"
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "semantics:Add reaction",
+   "dy": -240
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "i167-02-after-wheel-over-bar"
+  },
+  {
+   "peer": "b",
+   "op": "expect_no_text",
+   "target": "text:line 24 ${RUN}",
+   "why": "the wheel over the bar scrolled the chat up past the newest line"
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "#167 wide, own message: Edit shows"
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "field",
+   "value": "mine ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:mine ${RUN}",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "b",
+   "op": "hover",
+   "target": "text:mine ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Edit message",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "b",
+   "op": "expect_count",
+   "target": "semantics:Reply",
+   "value": 1
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "i167-01b-wide-own-bar"
+  },
+  {
+   "peer": "b",
+   "op": "dump",
+   "name": "i167-01b-wide-own-bar"
+  },
+  {
+   "peer": "all",
+   "op": "log",
+   "message": "#173 + narrow bar: both join the voice room, chat beside it"
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "lounge"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "lounge"
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "lounge"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "lounge"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 6000,
+   "why": "media settles"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "room 1 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "room 2 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "room 3 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "room 4 ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:room 4 ${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "hover",
+   "target": "text:room 3 ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Add reaction",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "b",
+   "op": "expect_count",
+   "target": "semantics:React 👍",
+   "value": 0,
+   "why": "the side chat beside a call keeps Add reaction and More only"
+  },
+  {
+   "peer": "b",
+   "op": "expect_count",
+   "target": "semantics:Reply",
+   "value": 0,
+   "why": "beside a call Reply lives in More"
+  },
+  {
+   "peer": "b",
+   "op": "expect_count",
+   "target": "semantics:More message actions",
+   "value": 1
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "i167-03-voice-pane-bar"
+  },
+  {
+   "peer": "b",
+   "op": "dump",
+   "name": "i167-03-voice-pane-bar"
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "field",
+   "value": "room mine ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:room mine ${RUN}",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "b",
+   "op": "hover",
+   "target": "text:room mine ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Add reaction",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "b",
+   "op": "expect_count",
+   "target": "semantics:Edit message",
+   "value": 0,
+   "why": "beside a call Edit lives in More, even on our own line"
+  },
+  {
+   "peer": "b",
+   "op": "expect_count",
+   "target": "semantics:Reply",
+   "value": 0
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "i167-04-voice-pane-own-bar"
+  },
+  {
+   "peer": "b",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "b",
+   "op": "right_click",
+   "target": "type:_VoiceParticipantRow > text:probe-a",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "menu > text:Profile",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Owner",
+   "timeout_ms": 10000,
+   "why": "#173: the card from a voice row shows the role"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "i173-01-card-from-voice-row"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "#175: b starts its own meeting from the busy voice room: asked, Cancel keeps the room, Switch moves"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Conferences",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Create a room",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Create a room",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "dialog > hint:e.g. Weekly sync",
+   "value": "i15-meet"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "dialog > type:HollowToggle",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:i15-meet",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Start meeting",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Switch voice room?",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:You'll leave #lounge and join the meeting.",
+   "timeout_ms": 2000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "i175-01-asked"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "dialog > text:Cancel",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "text:Switch voice room?",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "provider": "meeting",
+   "equals": "none",
+   "timeout_ms": 2000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "provider": "voiceRoom",
+   "matches": "^(?!conf:).+",
+   "timeout_ms": 2000,
+   "why": "still in the lounge"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Start meeting",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Switch voice room?",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "dialog > text:Switch",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "provider": "meeting",
+   "equals": "host inCall",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "i175-02-switched"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:End meeting",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "#174: an access label gates #general, then is deleted: the count goes"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Server settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Labels",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:New label",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "hint:VIP, Artist, Night owl",
+   "value": "AccessTest"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Access",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:AccessTest",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "channel:general"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Visibility",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Require access labels",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > text:AccessTest",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:AccessTest",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Apply",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2000
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "channel:general"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "i174-01-gated-one-label"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Server settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Labels",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:More for AccessTest",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Delete",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Delete label",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2000
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "channel:general"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "expect_no_text",
+   "target": "text:1 label",
+   "why": "#174: a deleted label no longer counts"
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "i174-02-after-delete"
+  },
+  {
+   "peer": "a",
+   "op": "dump",
+   "name": "i174-02-after-delete"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  }
+ ]
+}

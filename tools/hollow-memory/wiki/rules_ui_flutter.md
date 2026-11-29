@@ -14,8 +14,10 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   ChatComposerRow; names via `namePaintFor(MASTER, hollow, field:)` (or `ref.namePaint` /
   `ref.personNamePaint`, `name_color_provider.dart`) drawn by `NameText` (a gradient = the
   text's own foreground shader, no `ShaderMask`), never a raw `nameColorFor` at a new site:
-  that skips the person's chosen colour (#140), the accent-band turn for everyone but you
-  (`self:`) and the viewer's "Show custom name colours" switch. Moved from CLAUDE.md
+  that skips the person's chosen colour (#140) and the viewer's "Show custom name colours"
+  switch. A chosen colour is the same for every viewer whatever their accent (#168: a turn
+  away from the viewer's accent made three people's oranges three colours); only the
+  hashed colours skip the accent band. Moved from CLAUDE.md
   (0.14 docs pass). A CHOSEN colour shows on every name label (neutral surfaces take
   `ref.chosenNamePaintOf`, `titlePaint` on `HollowListRow`/`ConversationRow`, `paint` on
   `PeerNameText`, `NameLine` for "Ada is sharing"); a paint read down to `.color` drops a
@@ -90,6 +92,13 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   (media viewer, call stage) returns false while `OverlayHosts.keysHeld`; a new one does the
   same. `expression_preview_test` "Escape on a kept preview does not also reach the focused
   widget", `media_viewer_test` "escape stays with a host that holds the keyboard".
+- The message hover bar (`message_action_bar.dart`) sits inside its row's own top-right corner,
+  as tall as the row allows (never over the row above or below; pinned to the list top when the
+  row starts above it), and carries the shipped buttons in wide chats (recent reactions, Add
+  reaction, Reply, Edit on our own messages, More; Vitalik Nov 29: never move Reply or Edit into
+  More there); the side chat beside a call keeps Add reaction and More only. It lives in the Overlay, so it forwards a wheel AND a
+  trackpad pan start to the list under it (#167): a new floating control over a scrolling list
+  does the same, or the scroll stops dead over it. `test/widget/message_hover_test.dart`.
 - The chat scrollbar (`ChatScrollRail`) is sized from MEASURED row heights, never from the
   count of visible rows, and a thumb drag scrolls by pixels (#158: a narrow voice-room chat's
   thumb resized and the list flicked under a still pointer). Wiki `ui_chat_pane_shared`.

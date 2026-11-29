@@ -167,7 +167,7 @@ void main() {
     Widget row(String what, Color pick) {
       final b = before(pick);
       final field = nameColorField([pick]);
-      final a = namePaintFor('x', hollow, field: field, self: true).color;
+      final a = namePaintFor('x', hollow, field: field).color;
       final aRing = callRingColor(hollow, isSelf: true, master: 'x', field: field);
       return Padding(
         padding: const EdgeInsets.only(bottom: HollowSpacing.md),

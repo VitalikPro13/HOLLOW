@@ -5,8 +5,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/showcase_board.dart';
 import 'package:hollow/src/core/providers/banner_provider.dart';
+import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
+import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/components/profile_identity_column.dart';
@@ -59,7 +62,7 @@ class _Friends extends FriendsNotifier {
 }
 
 Future<void> _pump(WidgetTester tester, Widget child,
-    {Uint8List? banner}) async {
+    {Uint8List? banner, List<Override> extra = const []}) async {
   await tester.pumpWidget(
     ProviderScope(
       overrides: hollowTestOverrides(
@@ -68,6 +71,7 @@ Future<void> _pump(WidgetTester tester, Widget child,
           friendsProvider.overrideWith(_Friends.new),
           if (banner != null)
             bannerProvider(_peer).overrideWith((ref) async => banner),
+          ...extra,
         ],
       ),
       child: MaterialApp(
@@ -188,4 +192,85 @@ void main() {
       });
     }
   });
+  // #173: a voice tile, the stream strip and the member list open one card. A
+  // surface that knows the server but not the person's role and labels still
+  // shows them, read from the server's member list.
+  group('the card in a server', () {
+    const label = crdt_api.LabelFfi(
+        labelId: 'l1', name: 'Artists', color: '#ff8800', access: false);
+    final members = serverMembersProvider('s1').overrideWith((ref) async => [
+          const crdt_api.MemberFfi(
+            peerId: _peer,
+            displayName: 'Mira',
+            role: 'moderator',
+            nickname: '',
+            twitchUsername: '',
+            labels: [label],
+          ),
+        ]);
+
+    for (final density in [
+      ProfileCardDensity.compact,
+      ProfileCardDensity.full,
+      ProfileCardDensity.touch,
+    ]) {
+      testWidgets('shows the role and labels with only the server known '
+          '(${density.name})', (tester) async {
+        await _pump(
+          tester,
+          ProfileIdentityColumn(
+            peerId: _peer,
+            density: density,
+            width: kProfileCompactWidth,
+            dismissHost: () {},
+            serverId: 's1',
+          ),
+          extra: [members],
+        );
+        await tester.pump();
+        expect(find.text('Moderator'), findsOneWidget);
+        expect(find.text('Artists'), findsOneWidget);
+      });
+    }
+
+    // A voice tile is keyed by the DEVICE in the room (review F7).
+    testWidgets('opened from a linked device it shows its master\'s role',
+        (tester) async {
+      await _pump(
+        tester,
+        ProfileIdentityColumn(
+          peerId: 'device-of-mira',
+          density: ProfileCardDensity.compact,
+          width: kProfileCompactWidth,
+          dismissHost: () {},
+          serverId: 's1',
+        ),
+        extra: [members, deviceLinkProvider.overrideWith(_Links.new)],
+      );
+      await tester.pump();
+      expect(find.text('Moderator'), findsOneWidget);
+      expect(find.text('Artists'), findsOneWidget);
+    });
+
+    testWidgets('outside a server it shows no role', (tester) async {
+      await _pump(
+        tester,
+        ProfileIdentityColumn(
+          peerId: _peer,
+          density: ProfileCardDensity.compact,
+          width: kProfileCompactWidth,
+          dismissHost: () {},
+        ),
+        extra: [members],
+      );
+      await tester.pump();
+      expect(find.text('Moderator'), findsNothing);
+    });
+  });
+}
+
+class _Links extends DeviceLinkNotifier {
+  @override
+  DeviceLinkState build() =>
+      const DeviceLinkState(links: {'device-of-mira': _peer});
 }

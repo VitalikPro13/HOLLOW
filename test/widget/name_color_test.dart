@@ -122,11 +122,14 @@ void main() {
     );
   });
 
-  testWidgets('only your own name keeps a colour in the accent band',
+  // #168: a pick in the viewer's accent band is drawn as picked, for its
+  // owner and for everyone else alike.
+  testWidgets('a colour in the accent band reads the same to its owner and others',
       (tester) async {
     final t = HollowTheme.dark();
     final a = HSLColor.fromColor(t.accent).hue;
-    final teal = nameColorField([HSLColor.fromAHSL(1, a, 0.7, 0.5).toColor()]);
+    final pick = HSLColor.fromAHSL(1, a, 0.7, 0.5).toColor();
+    final teal = nameColorField([pick]);
     final shown = <String, Color>{};
     Future<void> pump(String own) async {
       final c = ProviderContainer(
@@ -141,6 +144,9 @@ void main() {
         child: Consumer(builder: (context, ref, _) {
           shown[own] = ref.chosenNamePaintOf(friend, t)!.color;
           shown['$own/namePaint'] = ref.namePaint(friend, t).color;
+          shown['$own/person'] = ref
+              .personNamePaint(friend, t, isSelf: own == friend)
+              .color;
           return const SizedBox();
         }),
       ));
@@ -148,17 +154,11 @@ void main() {
 
     await pump(friend);
     await pump('someone else');
-    double gap(Color c) {
-      final d = (HSLColor.fromColor(c).hue - a).abs() % 360;
-      return d > 180 ? 360 - d : d;
+    final drawn = namePaintFor(friend, t, field: teal).color;
+    expect(HSLColor.fromColor(drawn).hue, closeTo(a, 3));
+    for (final key in shown.keys) {
+      expect(shown[key], drawn, reason: key);
     }
-
-    expect(gap(shown[friend]!), lessThan(3), reason: 'your own name');
-    expect(gap(shown['$friend/namePaint']!), lessThan(3));
-    expect(gap(shown['someone else']!), greaterThanOrEqualTo(kNameAccentBand - 3),
-        reason: 'the same colour on someone else turns out of the band');
-    expect(gap(shown['someone else/namePaint']!),
-        greaterThanOrEqualTo(kNameAccentBand - 3));
   });
 
   testWidgets('a gradient paints through a shader, one colour does not',
@@ -294,7 +294,7 @@ void main() {
 
   testWidgets('the preview shows the name as everyone else sees it',
       (tester) async {
-    // A teal pick sits in the default accent band, so others see it turned.
+    // A teal pick sits in the default accent band and still shows as picked.
     for (final field in ['1:00bfa6', '1:c92222']) {
       for (final t in [HollowTheme.dark(), HollowTheme.light()]) {
         await tester.pumpWidget(MaterialApp(
@@ -314,9 +314,6 @@ void main() {
             reason: field);
       }
     }
-    expect(namePaintFor(kLocalPeerId, HollowTheme.light(), field: '1:00bfa6').color,
-        isNot(namePaintFor(kLocalPeerId, HollowTheme.light(), field: '1:00bfa6', self: true).color),
-        reason: 'the case this pins: others see a turned colour');
   });
 
   test('saving the draft sends the field, and only when it changed', () async {

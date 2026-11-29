@@ -141,6 +141,30 @@ void _recordRecentEmoji(String emoji) {
   _saveRecents(recents);
 }
 
+/// Loads the recently used list once, so [recentReactions] can answer at once.
+Future<void> loadRecentReactions() => _loadRecentEmojis();
+
+/// The [count] one-click reactions of the message hover bar: the most recently
+/// used, newest first, then the defaults. Synchronous for a bar built under
+/// the pointer: before the list has loaded it is the defaults alone.
+List<String> recentReactions(int count) {
+  final picks = <String>[];
+  for (final e in [...?_recentsCache, ...kQuickReactionEmojis]) {
+    if (picks.length == count) break;
+    if (!picks.contains(e)) picks.add(e);
+  }
+  return picks;
+}
+
+@visibleForTesting
+void debugSetRecentReactions(List<String>? recents) => _recentsCache = recents;
+
+/// Records a reaction given outside the picker, so it leads the bar next time.
+void noteReactionUsed(String emoji) {
+  // A record before the stored list loads would overwrite it with one entry.
+  _loadRecentEmojis().then((_) => _recordRecentEmoji(emoji)).catchError((_) {});
+}
+
 void _removeRecentEmoji(String emoji) {
   final recents = _recentsCache;
   if (recents == null || !recents.remove(emoji)) return;

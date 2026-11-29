@@ -324,7 +324,7 @@ class _ReadabilityNote extends StatelessWidget {
 }
 
 /// [name] as everyone else on [theme] sees it: the canvas of that theme, the
-/// name in the paint it gets there, a pick in the accent band turned as theirs is.
+/// name in the paint it gets there.
 class NameColorPreview extends StatelessWidget {
   final String name;
   final String peerId;

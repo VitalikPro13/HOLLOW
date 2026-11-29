@@ -5,6 +5,8 @@ import 'package:hollow/src/core/message_limits.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/ui/components/overlay_anchor.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show BoxHitTestResult;
 import 'package:flutter/services.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
@@ -69,6 +71,13 @@ class MessageActionBarScope extends StatefulWidget {
 
 class _MessageActionBarScopeState extends State<MessageActionBarScope> {
   final _controller = MessageActionBarController();
+
+  @override
+  void initState() {
+    super.initState();
+    // The bar is built the moment the pointer arrives and cannot wait for it.
+    loadRecentReactions().catchError((_) {});
+  }
 
   @override
   void dispose() {
@@ -158,6 +167,11 @@ class _MessageHoverWrapperState extends ConsumerState<MessageHoverWrapper> {
   final ValueNotifier<bool> _highlighted = ValueNotifier<bool>(false);
   final LayerLink _link = LayerLink();
   OverlayEntry? _actionBarEntry;
+
+  /// How far the bar drops below its row's top: past zero only while the row
+  /// starts above the list top, so the bar stays whole inside the list.
+  final ValueNotifier<double> _barDrop = ValueNotifier<double>(0);
+  ScrollPosition? _barScroll;
   Timer? _dismissTimer;
   late TextEditingController _editController;
   late FocusNode _editFocusNode;
@@ -242,6 +256,7 @@ class _MessageHoverWrapperState extends ConsumerState<MessageHoverWrapper> {
     _editFocusNode.dispose();
     _rowHovered.dispose();
     _highlighted.dispose();
+    _barDrop.dispose();
     super.dispose();
   }
 
@@ -292,26 +307,89 @@ class _MessageHoverWrapperState extends ConsumerState<MessageHoverWrapper> {
       widget.onInfo != null ||
       widget.onReport != null;
 
-  /// Where the bar may paint, in overlay space: the message list plus half a
-  /// bar above it, so a compact top row's bar is not cut and no bar ever
-  /// floats over the composer.
+  /// Where the bar may paint, in overlay space: the message list, so no bar
+  /// ever floats over the header or the composer.
   Rect _barClip(RenderBox overlayBox) {
     final viewport =
         Scrollable.maybeOf(context)?.context.findRenderObject() as RenderBox?;
     if (viewport == null || !viewport.hasSize) {
       return Offset.zero & overlayBox.size;
     }
-    final r = viewport.localToGlobal(Offset.zero, ancestor: overlayBox) &
+    return viewport.localToGlobal(Offset.zero, ancestor: overlayBox) &
         viewport.size;
-    return Rect.fromLTRB(r.left, r.top - kActionBarHeight / 2, r.right, r.bottom);
+  }
+
+  /// The menu holds more than the reactions the bar already offers.
+  bool get _menuBeyondReactions =>
+      widget.onReply != null ||
+      widget.onCopy != null ||
+      widget.onCopyImage != null ||
+      widget.onDownload != null ||
+      widget.onPin != null ||
+      widget.onEditStart != null ||
+      widget.onInfo != null ||
+      widget.messageId != null ||
+      (widget.onReport != null && !widget.isMe) ||
+      widget.onDelete != null;
+
+  /// A wheel or a trackpad scroll over the bar scrolls the chat under it
+  /// (#167): the bar lives in the Overlay, so the list never hears either.
+  /// A trackpad pan is hit-tested once at its start; the list's drag
+  /// recognizer takes the pointer there and is routed the rest by id.
+  void _forwardToList(PointerEvent event) {
+    final list =
+        Scrollable.maybeOf(context)?.context.findRenderObject() as RenderBox?;
+    if (list == null || !list.attached || !list.hasSize) return;
+    final result = BoxHitTestResult();
+    result.addWithRawTransform(
+      transform: Matrix4.tryInvert(list.getTransformTo(null)),
+      position: event.position,
+      hitTest: (result, position) => list.hitTest(result, position: position),
+    );
+    for (final entry in result.path) {
+      entry.target.handleEvent(event.transformed(entry.transform), entry);
+    }
+  }
+
+  void _forwardScroll(PointerSignalEvent event) {
+    if (event is PointerScrollEvent) _forwardToList(event);
+  }
+
+  /// The bar's top below its row's: the list top when the row starts above it.
+  double _dropFor(RenderBox overlayBox) {
+    final row = context.findRenderObject() as RenderBox?;
+    if (row == null || !row.attached || !row.hasSize) return 0;
+    final rowTop = row.localToGlobal(Offset.zero, ancestor: overlayBox).dy;
+    final drop = _barClip(overlayBox).top - rowTop;
+    return drop > 0 ? drop : 0;
+  }
+
+  /// A scroll under a shown bar re-pins it once the list has laid out.
+  void _onBarScroll() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _actionBarEntry == null) return;
+      final overlayBox =
+          Overlay.of(context).context.findRenderObject() as RenderBox?;
+      if (overlayBox == null || !overlayBox.hasSize) return;
+      _barDrop.value = _dropFor(overlayBox);
+    });
   }
 
   void _showBar() {
     if (_actionBarEntry != null || !_hasAnyAction) return;
     final overlay = Overlay.of(context);
     final overlayBox = overlay.context.findRenderObject() as RenderBox?;
+    final row = context.findRenderObject() as RenderBox?;
     if (overlayBox == null || !overlayBox.hasSize) return;
+    if (row == null || !row.hasSize) return;
     final clip = _barClip(overlayBox);
+    final compact = row.size.width < kActionBarCompactBelow;
+    // Inside the row's own top-right corner, never over the row above or
+    // below: a one-line row shorter than the bar gets a bar its own height.
+    final height = actionBarHeightFor(row.size.height);
+    _barDrop.value = _dropFor(overlayBox);
+    _barScroll = Scrollable.maybeOf(context)?.position;
+    _barScroll?.addListener(_onBarScroll);
 
     _actionBarEntry = OverlayEntry(
       builder: (entryContext) => Positioned.fromRect(
@@ -319,54 +397,69 @@ class _MessageHoverWrapperState extends ConsumerState<MessageHoverWrapper> {
         child: ClipRect(
           child: Stack(
             children: [
-              CompositedTransformFollower(
-                link: _link,
-                showWhenUnlinked: false,
-                // Centred on the row, so the pointer reaches it without
-                // crossing into the row above and losing the hover.
-                targetAnchor: Alignment.centerRight,
-                followerAnchor: Alignment.centerRight,
-                offset: const Offset(-HollowSpacing.lg, 0),
-                child: MouseRegion(
-                  onEnter: (_) => _onBarEnter(),
-                  onExit: (_) => _onBarExit(),
-                  child: _ActionBarContent(
-                    // Read at build, not at hover: a theme switch while the
-                    // bar is up repaints it too.
-                    hollow: HollowTheme.of(entryContext),
-                    onQuickReaction: widget.onReaction != null
-                        ? (emoji) {
-                            _dismissNow();
-                            widget.onReaction?.call(emoji);
-                          }
-                        : null,
-                    onReaction: widget.onReaction != null
-                        ? (anchor) {
-                            _dismissNow();
-                            showEmojiPicker(
-                              context: context,
-                              anchorPosition: anchor,
-                              serverId: EmoteScope.of(context)?.serverId,
-                              onSelect: (emoji) =>
-                                  widget.onReaction?.call(emoji),
-                            );
-                          }
-                        : null,
-                    onReply: widget.onReply != null
-                        ? () {
-                            _dismissNow();
-                            widget.onReply?.call();
-                          }
-                        : null,
-                    onEdit: widget.onEditStart != null
-                        ? () {
-                            _dismissNow();
-                            widget.onEditStart?.call();
-                          }
-                        : null,
-                    // Without this button the rest of the menu is reachable
-                    // only by right-clicking.
-                    onMore: (anchor) => _openMenuAt(anchor, alignEnd: true),
+              ValueListenableBuilder<double>(
+                valueListenable: _barDrop,
+                builder: (_, drop, child) => CompositedTransformFollower(
+                  link: _link,
+                  showWhenUnlinked: false,
+                  targetAnchor: Alignment.topRight,
+                  followerAnchor: Alignment.topRight,
+                  offset: Offset(-HollowSpacing.lg, drop),
+                  child: child,
+                ),
+                child: Listener(
+                  onPointerSignal: _forwardScroll,
+                  onPointerPanZoomStart: _forwardToList,
+                  child: MouseRegion(
+                    onEnter: (_) => _onBarEnter(),
+                    onExit: (_) => _onBarExit(),
+                    child: _ActionBarContent(
+                      // Read at build, not at hover: a theme switch while the
+                      // bar is up repaints it too.
+                      hollow: HollowTheme.of(entryContext),
+                      height: height,
+                      quickReactions: widget.onReaction == null || compact
+                          ? const []
+                          : recentReactions(kActionBarQuickReactions),
+                      onQuickReaction: (emoji) {
+                        _dismissNow();
+                        noteReactionUsed(emoji);
+                        widget.onReaction?.call(emoji);
+                      },
+                      onReaction: widget.onReaction != null
+                          ? (anchor) {
+                              _dismissNow();
+                              showEmojiPicker(
+                                context: context,
+                                anchorPosition: anchor,
+                                serverId: EmoteScope.of(context)?.serverId,
+                                onSelect: (emoji) =>
+                                    widget.onReaction?.call(emoji),
+                              );
+                            }
+                          : null,
+                      // Beside a call the row is too narrow for these; More
+                      // holds both there.
+                      onReply: widget.onReply != null && !compact
+                          ? () {
+                              _dismissNow();
+                              widget.onReply?.call();
+                            }
+                          : null,
+                      onEdit: widget.isMe &&
+                              widget.onEditStart != null &&
+                              !compact
+                          ? () {
+                              _dismissNow();
+                              widget.onEditStart?.call();
+                            }
+                          : null,
+                      // Without this button the rest of the menu is reachable
+                      // only by right-clicking.
+                      onMore: _menuBeyondReactions
+                          ? (anchor) => _openMenuAt(anchor, alignEnd: true)
+                          : null,
+                    ),
                   ),
                 ),
               ),
@@ -382,6 +475,8 @@ class _MessageHoverWrapperState extends ConsumerState<MessageHoverWrapper> {
 
   void _removeOverlays() {
     OverlayHosts.unregister(this);
+    _barScroll?.removeListener(_onBarScroll);
+    _barScroll = null;
     _actionBarEntry?.remove();
     _actionBarEntry?.dispose();
     _actionBarEntry = null;
@@ -655,36 +750,61 @@ class _MessageHoverWrapperState extends ConsumerState<MessageHoverWrapper> {
   }
 }
 
-/// Height of the hover bar, centred on its row.
-const double kActionBarHeight = 32;
+/// Height of the hover bar, which sits in its row's top-right corner: a group
+/// start's name line, so the bar never reaches the message text below it.
+const double kActionBarHeight = 24;
 
-/// How many one-click reactions lead the hover bar.
-const int _kBarQuickReactions = 3;
+/// The smallest the bar shrinks to on a short row; a row shorter still (a
+/// tiny chat text scale) lets the bar reach past its foot.
+const double kActionBarMinHeight = 20;
 
-/// The action bar's buttons. Everything else lives in the More menu, which is
-/// the same menu a right click opens.
+/// The bar's height on a row [rowHeight] tall: whole on a group start, as tall
+/// as the row on a one-line follow-up (23.6 at text scale 1).
+double actionBarHeightFor(double rowHeight) =>
+    rowHeight.clamp(kActionBarMinHeight, kActionBarHeight).toDouble();
+
+/// A row narrower than this (the chat beside a voice room or a meeting) shows
+/// only Add reaction and More; Reply and Edit move into More there.
+const double kActionBarCompactBelow = 600;
+
+/// How many one-click reactions lead the hover bar: the most recently used.
+const int kActionBarQuickReactions = 3;
+
+/// The action bar's buttons, in the shipped order: recent reactions, Add
+/// reaction, Reply, Edit (own messages), More. Everything else lives in the
+/// More menu, the same menu a right click opens. Nothing in it scrolls, so a
+/// wheel over it reaches the chat.
 class _ActionBarContent extends StatelessWidget {
   final HollowTheme hollow;
-  final void Function(String emoji)? onQuickReaction;
+  final double height;
+  final List<String> quickReactions;
+  final void Function(String emoji) onQuickReaction;
   final void Function(Offset anchor)? onReaction;
   final VoidCallback? onReply;
   final VoidCallback? onEdit;
-  final void Function(Offset anchor) onMore;
+  final void Function(Offset anchor)? onMore;
 
   const _ActionBarContent({
     required this.hollow,
-    this.onQuickReaction,
+    required this.height,
+    required this.quickReactions,
+    required this.onQuickReaction,
     this.onReaction,
     this.onReply,
     this.onEdit,
-    required this.onMore,
+    this.onMore,
   });
 
   @override
   Widget build(BuildContext context) {
-    final quick = onQuickReaction;
+    final more = onMore;
+    final react = onReaction;
+    final reply = onReply;
+    final edit = onEdit;
+    // Square buttons inside the padding and the 1 px border.
+    final side = height - 2 * HollowSpacing.xxs - 2;
     return Container(
-      height: kActionBarHeight,
+      height: height,
       padding: const EdgeInsets.all(HollowSpacing.xxs),
       decoration: BoxDecoration(
         color: hollow.overlay,
@@ -695,55 +815,82 @@ class _ActionBarContent extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (quick != null) ...[
-            for (var i = 0; i < _kBarQuickReactions; i++)
-              _BarButton(
-                hollow: hollow,
-                label: 'React ${kQuickReactionEmojis[i]}',
-                onTap: (_) => quick(kQuickReactionEmojis[i]),
-                child: Text(
-                  kQuickReactionEmojis[i],
-                  style: HollowTypography.body,
-                ),
-              ),
+          for (final emoji in quickReactions)
+            _BarButton(
+              hollow: hollow,
+              side: side,
+              label: _reactLabel(emoji),
+              onTap: (_) => onQuickReaction(emoji),
+              child: _ReactionGlyph(emoji),
+            ),
+          if (quickReactions.isNotEmpty)
             Container(
               width: 1,
-              height: HollowSpacing.lg,
+              height: side < HollowSpacing.lg ? side : HollowSpacing.lg,
               margin: const EdgeInsets.symmetric(horizontal: HollowSpacing.xxs),
               color: hollow.border,
             ),
-          ],
-          if (onReaction != null)
+          if (react != null)
             _BarButton(
               hollow: hollow,
+              side: side,
               label: 'Add reaction',
               icon: LucideIcons.smilePlus,
-              onTap: onReaction!,
+              onTap: react,
             ),
-          if (onReply != null)
+          if (reply != null)
             _BarButton(
               hollow: hollow,
+              side: side,
               label: 'Reply',
               icon: LucideIcons.reply,
-              onTap: (_) => onReply!(),
+              onTap: (_) => reply(),
             ),
-          if (onEdit != null)
+          if (edit != null)
             _BarButton(
               hollow: hollow,
+              side: side,
               label: 'Edit message',
               icon: LucideIcons.pencil,
-              onTap: (_) => onEdit!(),
+              onTap: (_) => edit(),
             ),
-          _BarButton(
-            hollow: hollow,
-            label: 'More message actions',
-            icon: LucideIcons.moreHorizontal,
-            // The menu opens under the button, not at the row's far left.
-            anchorBelow: true,
-            onTap: onMore,
-          ),
+          if (more != null)
+            _BarButton(
+              hollow: hollow,
+              side: side,
+              label: 'More message actions',
+              icon: LucideIcons.moreHorizontal,
+              // The menu opens under the button, not at the row's far left.
+              anchorBelow: true,
+              onTap: more,
+            ),
         ],
       ),
+    );
+  }
+}
+
+String _reactLabel(String emoji) {
+  final emote = parseEmoteToken(emoji);
+  return 'React ${emote != null ? ':${emote.name}:' : emoji}';
+}
+
+/// An emoji, or a custom emote from the recents, at the bar's glyph size.
+class _ReactionGlyph extends StatelessWidget {
+  final String emoji;
+  const _ReactionGlyph(this.emoji);
+
+  @override
+  Widget build(BuildContext context) {
+    final emote = parseEmoteToken(emoji);
+    // A combined emoji newer than the system font draws as its pieces
+    // (Windows 10, #104), and a short row's bar has smaller buttons: both
+    // shrink to fit, never wrap or spill.
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      child: emote != null
+          ? EmoteImage(name: emote.name, hash: emote.hash, size: 16)
+          : Text(emoji, style: HollowTypography.body),
     );
   }
 }
@@ -752,6 +899,7 @@ class _ActionBarContent extends StatelessWidget {
 /// anchor in overlay space, for anything it opens.
 class _BarButton extends StatelessWidget {
   final HollowTheme hollow;
+  final double side;
   final String label;
   final IconData? icon;
   final Widget? child;
@@ -760,6 +908,7 @@ class _BarButton extends StatelessWidget {
 
   const _BarButton({
     required this.hollow,
+    required this.side,
     required this.label,
     required this.onTap,
     this.icon,
@@ -769,7 +918,6 @@ class _BarButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final side = kActionBarHeight - 2 * HollowSpacing.xxs - 2;
     return HollowTooltip(
       message: label,
       child: HollowPressable(
@@ -788,7 +936,8 @@ class _BarButton extends StatelessWidget {
           dimension: side,
           child: Center(
             child: child ??
-                Icon(icon, size: 16, color: hollow.textSecondary),
+                Icon(icon,
+                    size: side < 16 ? side : 16, color: hollow.textSecondary),
           ),
         ),
       ),
@@ -816,6 +965,7 @@ class _QuickReactionStrip extends StatelessWidget {
           HollowPressable(
             onTap: () {
               HollowMenuScope.dismiss(context);
+              noteReactionUsed(kQuickReactionEmojis[i]);
               onSelect(kQuickReactionEmojis[i]);
             },
             semanticLabel: 'React ${kQuickReactionEmojis[i]}',

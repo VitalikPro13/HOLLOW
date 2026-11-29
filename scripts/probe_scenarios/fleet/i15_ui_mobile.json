@@ -1,0 +1,374 @@
+{
+ "_": [
+  "Issues wave i-ui on a phone (#173, #175). a (desktop) owns a server with a",
+  "voice room; c (phone) joins and sits in the room with a. #173: c opens a's",
+  "profile from the voice tile: Owner shows. #175: c starts its own meeting from",
+  "the busy room: the switch question, Cancel keeps the room.",
+  "",
+  "run (mini): pwsh -NoProfile -File scripts/fleet.ps1 -Scenario i15_ui_mobile -Peers a=windows:<x>,c=ios:<y>"
+ ],
+ "peers": [
+  "a",
+  "c"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "hint:My Awesome Server",
+   "value": "i15m-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "server:i15m-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "i15m-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create channel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Voice",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > type:TextField",
+   "value": "lounge"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:lounge",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "server:i15m-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Invite people"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:HollowCopyField",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "target": "type:HollowCopyField",
+   "as": "INVITE"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Add a server",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "c",
+   "op": "enter_text",
+   "target": "hint:Invite link",
+   "value": "${INVITE}"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:Join",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "text:i15m-${RUN}",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "lounge"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Chats",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:i15m-${RUN}",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "text:lounge",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:lounge",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "semantics:probe-a",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 5000,
+   "why": "media settles"
+  },
+  {
+   "peer": "c",
+   "op": "log",
+   "message": "#173 on the phone: a's profile from the voice tile shows Owner"
+  },
+  {
+   "peer": "c",
+   "op": "long_press",
+   "target": "text:probe-a",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "i173m-00-tile-sheet"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:Profile",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "text:Owner",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "i173m-01-card-from-voice-tile"
+  },
+  {
+   "peer": "c",
+   "op": "system_back"
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "c",
+   "op": "log",
+   "message": "#175 on the phone: starting a meeting from the busy room asks"
+  },
+  {
+   "peer": "c",
+   "op": "system_back"
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Chats",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Conferences",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "semantics:Create a room",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Create a room",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "enter_text",
+   "target": "dialog > hint:e.g. Weekly sync",
+   "value": "i15m-meet"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "dialog > type:HollowToggle",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "text:i15m-meet",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:Start meeting",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "text:Switch voice room?",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "i175m-01-asked"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "dialog > text:Cancel",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "provider": "meeting",
+   "equals": "none",
+   "timeout_ms": 2000
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "provider": "voiceRoom",
+   "matches": "^(?!conf:).+",
+   "timeout_ms": 2000
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "i175m-02-cancel-kept-room"
+  }
+ ]
+}

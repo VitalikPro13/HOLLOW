@@ -1682,6 +1682,14 @@ impl ServerState {
                         color: color.clone(),
                         access: *access,
                     });
+                    // An assignment held from before the create (one a delete's strip
+                    // could not reach, or a checkpoint carried) is dead: a label made
+                    // again takes only assignments dated after it (HOL-SEC-275).
+                    let members: Vec<String> =
+                        self.label_assignments.iter().filter(|(_, l)| l.contains(label_id)).map(|(m, _)| m.clone()).collect();
+                    for member in members {
+                        self.write_assignment(&member, label_id, at, false);
+                    }
                 }
             }
 
@@ -2531,10 +2539,13 @@ impl ServerState {
             }
             CrdtPayload::LabelCreated { .. } | CrdtPayload::LabelDeleted { .. } => has(Permission::MANAGE_ROLES),
             CrdtPayload::LabelUpdated { label_id, .. } => has(Permission::MANAGE_ROLES) && self.labels.contains_key(label_id),
-            // Self-toggle only for existing COSMETIC labels; access labels and unknown
-            // ids need MANAGE_ROLES. An assignment lands only on a current member.
+            // Self-toggle only for existing COSMETIC labels; access labels need
+            // MANAGE_ROLES. An assignment lands only on a current member and names a
+            // label the state holds at its point: a deleted id still sits in channel
+            // gates, and assigning it there would be access nobody can see (HOL-SEC-275).
             CrdtPayload::LabelAssigned { label_id, peer_id } => {
                 self.is_member(peer_id)
+                    && self.labels.contains_key(label_id)
                     && (self.self_toggles(&op.author, peer_id, label_id) || has(Permission::MANAGE_ROLES))
             }
             CrdtPayload::LabelUnassigned { label_id, peer_id } => {
@@ -2826,13 +2837,15 @@ impl ServerState {
             .unwrap_or_default()
     }
 
-    /// Does the member (already master-collapsed) hold ANY of the listed label ids? A raw
-    /// lookup, so callers must resolve device to master first. `LabelDeleted` strips
-    /// assignments, so a deleted label can never satisfy a gate.
+    /// Does the member (already master-collapsed) hold ANY of the listed label ids the
+    /// server still has? A raw lookup, so callers must resolve device to master first.
+    /// A gate keeps a deleted label's id, and an assignment of it can outlive the delete
+    /// (written after it by an older member's fold, or carried in a checkpoint), so only
+    /// a label that exists counts (HOL-SEC-275).
     fn holds_any_label(&self, master: &str, wanted: &[String]) -> bool {
-        self.label_assignments
-            .get(master)
-            .is_some_and(|held| wanted.iter().any(|w| held.contains(w)))
+        self.label_assignments.get(master).is_some_and(|held| {
+            wanted.iter().any(|w| self.labels.contains_key(w) && held.contains(w))
+        })
     }
 
     /// Shared self-toggle rule for LabelAssigned/Unassigned, used by BOTH the authoring
@@ -4532,6 +4545,210 @@ mod tests {
             "dangling gate id stays until an admin rewrites the list"
         );
         assert!(s.channel_uses_subgroup("ch"));
+    }
+
+    /// HOL-SEC-275 (write layer): after its delete, a label's id is assignable by nobody,
+    /// MANAGE_ROLES included, while the same assign BEFORE the delete was legit at its
+    /// point. A label made again under the id takes assignments again.
+    #[test]
+    fn hs275_a_deleted_label_cannot_be_assigned() {
+        let mut s = label_gate_fixture();
+        let assign = |s: &mut ServerState| {
+            op_by(s, "admin", CrdtPayload::LabelAssigned { label_id: "vip".into(), peer_id: "member".into() })
+        };
+        let before = assign(&mut s);
+        assert!(s.op_allowed(&before), "precondition: the label exists, the admin may assign it");
+        let op = s.create_op(CrdtPayload::LabelDeleted { label_id: "vip".into() });
+        s.apply_op(&op).unwrap();
+        let after = assign(&mut s);
+        assert!(!s.op_allowed(&after), "an assign of a deleted label's id must be refused");
+        let op = s.create_op(CrdtPayload::LabelCreated {
+            label_id: "vip".into(), name: "VIP".into(), color: "#fff".into(), access: true,
+        });
+        s.apply_op(&op).unwrap();
+        let again = assign(&mut s);
+        assert!(s.op_allowed(&again), "a label made again takes assignments again");
+    }
+
+    /// HOL-SEC-275 (read layer): an assignment of a deleted label that reached the state
+    /// anyway (an older member's fold, a checkpoint) opens no gate on either axis, and so
+    /// no restricted channel's subgroup or backfill.
+    #[test]
+    fn hs275_a_dead_label_assignment_opens_no_gate() {
+        let mut s = label_gate_fixture();
+        let op = s.create_op(CrdtPayload::ChannelVisibilityLabelsChanged {
+            channel_id: "ch".into(),
+            labels: vec!["vip".into()],
+        });
+        s.apply_op(&op).unwrap();
+        let op = s.create_op(CrdtPayload::ChannelPostingLabelsChanged {
+            channel_id: "ch".into(),
+            labels: vec!["vip".into()],
+        });
+        s.apply_op(&op).unwrap();
+        let op = s.create_op(CrdtPayload::LabelDeleted { label_id: "vip".into() });
+        s.apply_op(&op).unwrap();
+        // Written past op_allowed, as an older member's fold still does.
+        let op = op_by(&mut s, "admin", CrdtPayload::LabelAssigned { label_id: "vip".into(), peer_id: "member".into() });
+        s.apply_op(&op).unwrap();
+        assert!(
+            s.label_assignments.get("member").is_some_and(|l| l.contains(&"vip".to_string())),
+            "precondition: the dead assignment is held"
+        );
+        assert!(!s.can_see_channel_at("member", "ch", 1_000), "a deleted label must not open the channel");
+        assert!(!s.can_post_in_channel_at("member", "ch", 1_000), "nor let its holder post");
+        let _g = crate::node::resolver::test_lock();
+        assert!(
+            !crate::node::crypto_handler::channel_readable_by(&s, "member", "ch"),
+            "nor serve it the channel's history"
+        );
+        assert!(s.can_see_channel_at("admin", "ch", 1_000), "the gate still admits Admin+");
+    }
+
+    /// An op by `tag`'s identity at an exact clock, signed like any real one.
+    fn hs275_op_at(tag: u8, sid: &str, ms: u64, payload: CrdtPayload) -> CrdtOp {
+        let (kp, id, pk) = keys(tag);
+        let mut op = CrdtOp {
+            server_id: sid.into(),
+            hlc: HlcTimestamp { physical_ms: ms, counter: 0, actor: id.clone() },
+            author: id,
+            payload,
+            auth: None,
+            dev: None,
+        };
+        op.sign(&kp, &pk);
+        op
+    }
+
+    fn hs275_id(tag: u8) -> String {
+        keys(tag).1
+    }
+
+    fn hs275_holds(s: &ServerState, tag: u8) -> bool {
+        s.label_assignments.get(&hs275_id(tag)).is_some_and(|l| l.iter().any(|i| i == "l1"))
+    }
+
+    fn hs275_create(sid: &str, ms: u64) -> CrdtOp {
+        hs275_op_at(2, sid, ms, CrdtPayload::LabelCreated {
+            label_id: "l1".into(), name: "VIP".into(), color: "#fff".into(), access: true,
+        })
+    }
+
+    /// Owner 1, admin 2 (MANAGE_ROLES via Admin), member 4, an access label `l1` gating
+    /// the general channel, on a LEGACY replica (ops apply in arrival order).
+    /// Returns (state, channel, t).
+    fn hs275_gated_legacy() -> (ServerState, String, u64) {
+        let (mut s, _o) = owned_state("s-legacy", "Old", 1);
+        let sid = s.server_id.clone();
+        let ch = format!("{}-general", &sid[..8]);
+        let t = crate::crdt::hlc::wall_clock_ms() + 1_000;
+        let add = |tag: u8| {
+            let ask = crate::crdt::operations::JoinAsk::sign(&sid, 1, &keys(tag).0);
+            CrdtPayload::MemberAdded { peer_id: hs275_id(tag), display_name: "m".into(), follow: None, ask: Some(ask) }
+        };
+        s.ingest_remote(&[
+            hs275_op_at(1, &sid, t + 1, add(2)),
+            hs275_op_at(1, &sid, t + 2, CrdtPayload::RoleChanged { peer_id: hs275_id(2), role: MemberRole::Admin, priority: 3 }),
+            hs275_op_at(1, &sid, t + 3, add(4)),
+            hs275_op_at(1, &sid, t + 4, CrdtPayload::LabelCreated { label_id: "l1".into(), name: "VIP".into(), color: "#fff".into(), access: true }),
+            hs275_op_at(1, &sid, t + 5, CrdtPayload::ChannelVisibilityLabelsChanged { channel_id: ch.clone(), labels: vec!["l1".into()] }),
+        ]);
+        assert_eq!(s.anchor(), Anchor::Legacy, "precondition: a legacy replica (arrival order)");
+        assert!(s.is_member(&hs275_id(4)) && s.labels.contains_key("l1"), "precondition: member and label");
+        assert!(!s.can_see_channel_at(&hs275_id(4), &ch, t), "precondition: the gate closes the channel to the member");
+        (s, ch, t)
+    }
+
+    /// HOL-SEC-275 F1 (second review): two legacy replicas hear the admin's post-delete
+    /// assign in the two arrival orders. One keeps it in `label_assignments` (the delete's
+    /// strip cannot pass the assign's later stamp). Creating the id again must not revive
+    /// it there: a label made again takes only assignments dated after it, so both
+    /// replicas agree nobody new reads the channel.
+    #[test]
+    fn review2_a_dead_assignment_a_re_creation_revives_diverges_legacy_replicas() {
+        let _g = crate::node::resolver::test_lock();
+        let (mut x, ch, t) = hs275_gated_legacy();
+        let mut y = x.clone();
+        y.set_hlc(Hlc::new(hs275_id(9)));
+        let sid = x.server_id.clone();
+        let del = hs275_op_at(1, &sid, t + 10, CrdtPayload::LabelDeleted { label_id: "l1".into() });
+        let dead = hs275_op_at(2, &sid, t + 11, CrdtPayload::LabelAssigned { label_id: "l1".into(), peer_id: hs275_id(4) });
+        x.ingest_remote(std::slice::from_ref(&dead));
+        x.ingest_remote(std::slice::from_ref(&del));
+        y.ingest_remote(std::slice::from_ref(&del));
+        y.ingest_remote(std::slice::from_ref(&dead));
+        for (who, s) in [("x", &x), ("y", &y)] {
+            assert!(!s.can_see_channel_at(&hs275_id(4), &ch, t + 12), "{who}: a dead label opened the channel");
+        }
+        assert!(hs275_holds(&x, 4), "precondition: x holds the dead assignment past the delete");
+
+        // The id made again later; nobody assigns it after this.
+        let again = hs275_create(&sid, t + 20);
+        x.ingest_remote(std::slice::from_ref(&again));
+        y.ingest_remote(std::slice::from_ref(&again));
+        let x_sees = x.can_see_channel_at(&hs275_id(4), &ch, t + 21);
+        let y_sees = y.can_see_channel_at(&hs275_id(4), &ch, t + 21);
+        assert_eq!(x_sees, y_sees, "legacy replicas diverge on who reads the channel after the id is made again");
+        assert!(!x_sees, "a re-created label revived an assignment signed before it was made again");
+        assert!(!hs275_holds(&x, 4) && !hs275_holds(&y, 4), "the re-creation strips the dead assignment");
+    }
+
+    /// HOL-SEC-275 F1 (second review): the same dead assignment rides an UPDATED owner's
+    /// checkpoint into every anchored replica built from it; creating the id again must
+    /// not open the channel there.
+    #[test]
+    fn review2_a_checkpoint_carries_a_dead_assignment_a_re_creation_revives() {
+        let _g = crate::node::resolver::test_lock();
+        let (mut owner, ch, t) = hs275_gated_legacy();
+        let sid = owner.server_id.clone();
+        let o = hs275_id(1);
+        let del = hs275_op_at(1, &sid, t + 10, CrdtPayload::LabelDeleted { label_id: "l1".into() });
+        let dead = hs275_op_at(2, &sid, t + 11, CrdtPayload::LabelAssigned { label_id: "l1".into(), peer_id: hs275_id(4) });
+        owner.ingest_remote(std::slice::from_ref(&dead));
+        owner.ingest_remote(std::slice::from_ref(&del));
+        assert!(hs275_holds(&owner, 4), "precondition: the owner holds the dead assignment");
+        let now = crate::crdt::hlc::wall_clock_ms();
+        let json = owner.checkpoint_json(&o, &[], now).expect("checkpoint json");
+        let covers = owner.checkpoint_covers();
+        let cp = owner.author_checked(CrdtPayload::ServerCheckpoint { state: json, covers }).expect("checkpoint");
+        let (kp, me, pk) = keys(9);
+        let mut m = ServerState::skeleton(sid.clone());
+        m.set_hlc(Hlc::new(me));
+        m.set_signer(kp, pk);
+        m.ingest_remote(std::slice::from_ref(&cp));
+        assert_eq!(m.anchor(), Anchor::Checkpoint, "precondition: the member is anchored on the checkpoint");
+        assert!(hs275_holds(&m, 4), "precondition: the checkpoint carries the dead assignment");
+        assert!(!m.can_see_channel_at(&hs275_id(4), &ch, t + 12), "the read layer: a dead label opens nothing");
+        let again = hs275_create(&sid, cp.hlc.physical_ms + 5);
+        m.ingest_remote(std::slice::from_ref(&again));
+        assert!(m.labels.contains_key("l1"), "precondition: the label is made again");
+        assert!(
+            !m.can_see_channel_at(&hs275_id(4), &ch, cp.hlc.physical_ms + 6),
+            "a re-created label revived an assignment the checkpoint carried from before it was made again"
+        );
+    }
+
+    /// HOL-SEC-275 F1: an assignment dated AFTER a re-creation that is itself dated after
+    /// the delete is live in HLC order, so every legacy arrival order keeps it (the strip
+    /// reaches only assignments dated before the create).
+    #[test]
+    fn hs275_a_create_between_the_delete_and_an_assignment_keeps_it_in_every_order() {
+        let _g = crate::node::resolver::test_lock();
+        let (base, ch, t) = hs275_gated_legacy();
+        let sid = base.server_id.clone();
+        let del = hs275_op_at(1, &sid, t + 10, CrdtPayload::LabelDeleted { label_id: "l1".into() });
+        let again = hs275_create(&sid, t + 11);
+        let assign = hs275_op_at(2, &sid, t + 12, CrdtPayload::LabelAssigned { label_id: "l1".into(), peer_id: hs275_id(4) });
+        let ops = [del, again, assign];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut s = base.clone();
+            for i in order {
+                s.ingest_remote(std::slice::from_ref(&ops[i]));
+            }
+            assert!(s.labels.contains_key("l1"), "{order:?}: the create dated after the delete stands");
+            assert!(hs275_holds(&s, 4), "{order:?}: the assignment dated after the create is kept");
+            assert!(s.can_see_channel_at(&hs275_id(4), &ch, t + 13), "{order:?}: and opens the channel");
+        }
     }
 
     #[test]
