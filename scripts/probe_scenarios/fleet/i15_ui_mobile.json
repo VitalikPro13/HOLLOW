@@ -271,7 +271,10 @@
   },
   {
    "peer": "c",
-   "op": "system_back"
+   "op": "tap",
+   "target": "tooltip:Back to servers",
+   "index": 0,
+   "soft": true
   },
   {
    "peer": "c",
