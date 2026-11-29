@@ -296,7 +296,7 @@
   {
    "peer": "c",
    "op": "tap",
-   "target": "semantics:Servers",
+   "target": "semantics:Chats",
    "index": 0,
    "soft": true
   },
