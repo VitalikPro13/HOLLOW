@@ -271,6 +271,15 @@
   },
   {
    "peer": "c",
+   "op": "system_back"
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "c",
    "op": "tap",
    "target": "semantics:Servers",
    "index": 0,
