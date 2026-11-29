@@ -282,6 +282,7 @@ pub(crate) fn strip_fwd_envelope(envelope: MessageEnvelope) -> MessageEnvelope {
 /// Whether our embedded forwarder must judge its leg to the sender of `envelope`
 /// before serving: a register (the sharer's ingest leg) and an attach (a viewer's
 /// egress leg) are the two that open one, and both hand that sender our address.
+#[cfg_attr(not(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios")))), allow(dead_code))]
 pub(crate) fn fwd_opens_leg(envelope: &MessageEnvelope) -> bool {
     matches!(envelope, MessageEnvelope::FwdStreamRegister { .. } | MessageEnvelope::FwdAttach { .. })
 }
@@ -289,6 +290,7 @@ pub(crate) fn fwd_opens_leg(envelope: &MessageEnvelope) -> bool {
 /// The refusal our embedded forwarder answers `envelope` with when the leg it opens
 /// would be relay-only on our side (`relay_only`): an engine leg has no relay, so we
 /// serve only peers our policy connects to directly. `None` = serve.
+#[cfg_attr(not(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios")))), allow(dead_code))]
 pub(crate) fn fwd_serve_refusal(envelope: &MessageEnvelope, relay_only: bool) -> Option<MessageEnvelope> {
     if !relay_only {
         return None;

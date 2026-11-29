@@ -563,8 +563,6 @@ fn posting_rank(p: &ChannelPosting) -> u8 {
     }
 }
 
-/// The `public` stamp an Unpublish revert left: R's.
-
 /// A REVIEW item the owner chose: put back to R, then the held ops on it folded on top.
 /// Existence restores R's whole entry (R33-10); undoing a channel's deletion brings it back
 /// for admins only with the access sub-stamps left at the base's (R34-7).

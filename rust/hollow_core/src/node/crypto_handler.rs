@@ -8901,7 +8901,7 @@ mod t7_subleaf_tests {
         let (removals, adds) = super::super::mls_authority::plan_membership(
             &owner.group_leaves(&w.group),
             &owner.leaf_minted(&w.group),
-            &[w.jd.clone()],
+            std::slice::from_ref(&w.jd),
             vec![(w.jd.clone(), fresh.clone())],
             |kp| owner.key_package_minted_for(kp, &w.group),
             &ourselves,

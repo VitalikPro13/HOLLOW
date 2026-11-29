@@ -28,7 +28,7 @@ void main() {
     );
     messenger.setMockStreamHandler(
       const EventChannel('FlutterWebRTC/Texture7'),
-      MockStreamHandler.inline(onListen: (_, __) {}),
+      MockStreamHandler.inline(onListen: (_, _) {}),
     );
 
     final renderer = RTCVideoRenderer();

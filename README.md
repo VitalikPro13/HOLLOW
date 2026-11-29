@@ -32,7 +32,7 @@ Your identity is a cryptographic keypair. Zero registrations. One recovery phras
 ### Messages and files
 
 - Messages sent while you're offline are waiting when you come back. The relay holds them as ciphertext, in memory only, for a short time.
-- Files up to 34 MB go straight between devices. Larger ones use Hollow Share, which spreads the transfer across peers the way BitTorrent does.
+- Files up to 34 MB go directly between friends' devices, and through the relay with everyone else.
 - Vault splits encrypted files into erasure-coded shards across server members, so a file survives when some of them go offline.
 - The Archive tab shows every message in your local encrypted database, and you can export all of it.
 
@@ -45,7 +45,6 @@ Your identity is a cryptographic keypair. Zero registrations. One recovery phras
 ### Communities
 
 - Servers with text and voice channels, roles and permissions. Their state syncs between members through signed CRDTs, with no central copy.
-- Public channels that anyone with the server ID or a join link can read without joining, in the app or on the [website](https://hollow.anonlisten.com/).
 - Optional Twitch verification, to limit a server to your followers or subscribers.
 - Avatars, banners and frames from independent artists in the [Hollow Shop](https://shop.anonlisten.com/). You buy on the artist's Ko-fi page, and Hollow takes no cut.
 

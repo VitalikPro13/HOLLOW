@@ -73302,12 +73302,24 @@ async fn f5sl_world(tags: [u8; 6], secret: bool) -> F5sl {
     };
     assert!(wait_until(60, async || base_of(&j).await.is_some()).await, "precondition: D1's first checkpoint lists J");
     let cp = base_of(&j).await.unwrap().0;
+    // K joins with only the owner's devices there to answer: J, a moderator in the secret
+    // world, would race them, and its admission of K outlives the phrase's cut.
+    relay.set_online(&j.device_id, false);
     let k = spawn_node_with_friends(&relay, k_tag, k_tag, &[&m_id]).await;
     k.cmd_tx
         .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
         .await
         .unwrap();
-    assert!(wait_until(30, async || j.live_server_state(&sid).await.is_some_and(|s| s.is_member(&k_master))).await, "precondition: K joined");
+    assert!(wait_until(30, async || k.live_server_state(&sid).await.is_some_and(|s| s.is_member(&k_master))).await, "precondition: K joined");
+    relay.set_online(&j.device_id, true);
+    assert!(wait_until(30, async || j.live_server_state(&sid).await.is_some_and(|s| s.is_member(&k_master))).await, "precondition: J holds K's admission");
+    let k_by = j.live_server_state(&sid).await.and_then(|s| {
+        s.op_log.iter().rev().find(|o| matches!(&o.payload, crate::crdt::operations::CrdtPayload::MemberAdded { peer_id, .. } if *peer_id == k_master)).and_then(|o| o.proven_device().map(str::to_string))
+    });
+    assert!(
+        k_by.as_deref().is_some_and(|d| d == d1.device_id || d == d2.device_id),
+        "precondition: an owner device the phrase cuts off admitted K, not {k_by:?}",
+    );
     expect_mls_leaf(&j, &sid, &k.device_id, 30).await;
     expect_mls_leaf(&k, &sid, &j.device_id, 30).await;
     if let Some(c) = &cid {
@@ -73379,7 +73391,9 @@ async fn f5sl_choose(w: &F5sl, f: &TestNode) {
         "the settling never reached J and F",
     );
     for n in [j, f] {
-        assert!(n.live_server_state(sid).await.is_some_and(|s| !s.is_member(&k.master_id)), "the settling on the checkpoint keeps K (the residual changed)");
+        let st = n.live_server_state(sid).await;
+        let k_adds: Vec<Option<String>> = st.iter().flat_map(|s| s.op_log.iter()).filter(|o| matches!(&o.payload, crate::crdt::operations::CrdtPayload::MemberAdded { peer_id, .. } if *peer_id == k.master_id)).map(|o| o.proven_device().map(str::to_string)).collect();
+        assert!(st.is_some_and(|s| !s.is_member(&k.master_id)), "the settling on the checkpoint keeps K (the residual changed); K's admissions by device {k_adds:?}");
     }
 }
 
@@ -74454,7 +74468,7 @@ async fn a16_a_joiners_welcome_asks_no_stranger_in_the_room() {
     let relay = MockRelay::new();
     let now = super::roster_book::now_ms();
     let mut o = spawn_node_seeded(&relay, 249, 250, &[], Some(protected_roster(249, &[250], now - 60_000))).await;
-    let mut j = spawn_node_seeded(&relay, 251, 252, &[], Some(protected_roster(251, &[252], now - 60_000))).await;
+    let j = spawn_node_seeded(&relay, 251, 252, &[], Some(protected_roster(251, &[252], now - 60_000))).await;
     let server_id = create_server_and_wait(&mut o, "Strangers").await;
     let (s_master, s_dev) = (tag_kp(253).peer_id(), tag_kp(254).peer_id());
     let (s_tx, _s_rx) = relay.attach_raw(&s_dev);

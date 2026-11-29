@@ -12,7 +12,7 @@ Component:   packages/flutter_webrtc/common/cpp/src/flutter_webrtc_base.cc
              (FlutterWebRTCBase::CreateIceServers),
              rust/hollow_core/src/node/ws_client.rs (turn_uris_on_relay)
 Boundary:    TB-1 (client <-> relay)
-Traces to:   R-ME-09, R-ME-08
+Traces to:   R-ME-10, R-ME-08
 Attacker:    P-01 hostile or compromised relay (official operator, any self-hosted operator)
 Found:       2026-11-28 (track t7-dmlane2, while finding why DM calls between friends were relayed)
 Affected:    every Windows and Linux client

@@ -1124,6 +1124,14 @@ looks and shots answered normally. Each instance is launched with `-NSAppSleepDi
 peer's timers. A GUI session must still be logged in at the console (`stat -f %Su /dev/console`
 = jabun); after a reboot nobody is (untested here, treat it like the simulators: ask Vitalik to
 log in).
+**Contradicted 2026-11-25 (deck screenshots):** after ~20 min with no input the mini locked
+(`IOConsoleLocked` true) and all three macOS peers stopped answering steps (even `wait`), CPU ~1%,
+main thread idle; Android emulators kept going and `caffeinate -u` after the lock did not revive
+them. Start `caffeinate -dimsu` (kill by PID after) BEFORE a long macOS run.
+**Shots:** the probe window is not frameless, so the desktop top bar keeps the inset the real app
+reserves for the traffic lights (friend icon and tabs start ~136 px in at ratio 2). For
+presentation shots, shift that left group to mirror the right margin and fill the bar colour
+(`#0B0C10`, flat).
 
 **Measured on the M4 mini (2026-10-09, session 43):**
 

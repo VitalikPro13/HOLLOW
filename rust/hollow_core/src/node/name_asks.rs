@@ -97,7 +97,7 @@ impl Desk {
             && let Some(heavy) = heaviest(self.waiting.iter().map(|w| w.scope.as_str()))
         {
             let share = || self.waiting.iter().enumerate().filter(|(_, w)| w.scope == heavy);
-            if let Some((i, _)) = share().filter(|(_, w)| !w.placed).next_back().or_else(|| share().next_back()) {
+            if let Some((i, _)) = share().rfind(|(_, w)| !w.placed).or_else(|| share().next_back()) {
                 self.waiting.remove(i);
             }
         }
@@ -357,6 +357,7 @@ pub(crate) fn sweep(
 }
 
 /// [`sweep`] off the event loop, on a leased store; does nothing while nobody waits.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sweep_in_background(
     ws_cmd_tx: &WsCmdTx,
     mls: Option<&crate::crypto::MlsManager>,
@@ -597,6 +598,24 @@ mod tests {
         let views = HashMap::from([("s".to_string(), ServerView { room: room.iter().cloned().collect(), members: HashSet::from(["a16-member".to_string()]), seated: room.iter().cloned().collect() })]);
         let swept = sweep(&tx, &store, &views, me, dev);
         assert_eq!(swept, [room[ASKS_NOW + 1].clone()], "the stranger stays unasked");
+    }
+
+    /// HOL-SEC-236: the sweep judges seating again: a waiting device nothing places that
+    /// its group no longer seats leaves the list unasked; one still seated is asked.
+    #[test]
+    fn a_waiting_unplaced_device_its_group_no_longer_seats_is_not_asked() {
+        let (_g, tx, _rx) = fresh();
+        let (_tmp, store) = store("unseated.db");
+        let (me, dev) = ("a16-me", "a16-dev");
+        let room = many("a16-seat", ASKS_NOW + 2);
+        ask(&tx, &store, room.clone(), &server("s", &["a16-member"], &room), me, dev);
+        let (kept, gone) = (&room[ASKS_NOW], &room[ASKS_NOW + 1]);
+        assert!(waiting_for_test(dev).contains(gone), "precondition: the device waits");
+        let still: Vec<String> = room.iter().filter(|d| *d != gone).cloned().collect();
+        let views = HashMap::from([("s".to_string(), ServerView { room: room.iter().cloned().collect(), members: HashSet::from(["a16-member".to_string()]), seated: still.into_iter().collect() })]);
+        let swept = sweep(&tx, &store, &views, me, dev);
+        assert_eq!(swept, std::slice::from_ref(kept), "the unseated device stays unasked");
+        assert!(!waiting_for_test(dev).contains(gone), "the unseated device left the list");
     }
 
     /// A16: a full ask table or waiting list evicts from the heaviest server's share: a

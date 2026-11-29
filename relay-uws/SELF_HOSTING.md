@@ -838,8 +838,7 @@ on the call screen says so; once you have turned the setting on, it says
 the other person needs it too. A call that fails says why. Settings > Network
 marks the relay with **No TURN server**. Someone who turned on **Always relay calls**
 can't call at all on a relay without TURN, and the app tells them before the
-call starts, or on the call screen if they turn it on during one. Hollow Share
-never used TURN, so it is unaffected.
+call starts, or on the call screen if they turn it on during one.
 
 The apps find a direct route with STUN on the same coturn, port 3478, and use
 no other STUN server. A relay without TURN runs no coturn, so there the apps

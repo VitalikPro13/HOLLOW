@@ -571,7 +571,7 @@ pub(crate) fn may_found_here(
 /// when it commits for the subgroup; for anyone else, the lowest online qualifying
 /// member other than the sender. A server group only by its owner. Of our devices only
 /// the one [`may_found_group`] names, or a second copy forks the group.
-#[inline(never)]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn founds_on_key_package(
     mls: &MlsManager,

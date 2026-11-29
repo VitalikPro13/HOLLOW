@@ -648,28 +648,6 @@ impl Writer {
         })
     }
 
-    /// Reopen a partial written by an earlier run, taking its chunk size from
-    /// the header.
-    pub fn open_existing(path: &Path, total_len: u64) -> Result<Writer, String> {
-        let (h, _) = read_header(path)?.ok_or("File is not at-rest encrypted")?;
-        let fk = lookup_key(&h.uid).ok_or("File key missing")?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("Failed to open file: {e}"))?;
-        file.set_len(cipher_len_for(total_len, h.chunk_size))
-            .map_err(|e| format!("Failed to size file: {e}"))?;
-        Ok(Writer {
-            file,
-            uid: h.uid,
-            fk,
-            chunk_size: h.chunk_size,
-            total_len,
-            chunk_count: total_len.div_ceil(h.chunk_size as u64) as u32,
-        })
-    }
-
     pub fn write_chunk(&mut self, index: u32, plaintext: &[u8]) -> Result<(), String> {
         if index >= self.chunk_count {
             return Err("Chunk index is past the end of the file".to_string());

@@ -254,7 +254,9 @@ for a cold build (about 25 GB) before starting one.
    STATUS_DLL_NOT_FOUND 0xc0000135), then `scp pc:D:/dev/wt/<name>/nextest.log` into your `.team`
    dir and report from it. The `pc-build` lease allows two Rust jobs at once at `-j 7` each;
    never start one outside the lease.
-4. Report the summary line and every failure verbatim. Over ssh the 7 real-keystore tests
+4. Report the summary line and every failure verbatim, and grep `ABORT` / `SIGABRT` /
+   `0xc00000fd` as well as `FAIL`: a Windows debug stack overflow shows as an ABORT line, and a
+   FAIL-only grep missed five of them on Nov 28. Over ssh the 7 real-keystore tests
    (`keychain_tests::*`, `wipe::tests::a_wipe_*` / `erasing_another_profile_*`,
    `platform_keystore::tests::the_real_keystore_*`, and `platform_keystore::tests::dpapi_round_trip` when DPAPI lacks the interactive profile) fail with `CredWriteW failed`: Credential
    Manager needs an interactive logon. List them separately as environmental. The lead deletes
