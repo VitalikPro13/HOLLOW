@@ -413,18 +413,20 @@ NSArray<RTCDesktopSource*>* _captureSources;
     _screen = nil;
     _window = nil;
   }
+  // HOLLOW (#172): only a full listing re-captures every thumbnail; a periodic
+  // refresh re-lists, so slow thumbnails never pile up behind each other.
 
   if (captureWindow) {
     if (!_window)
       _window = [[RTCDesktopMediaList alloc] initWithType:RTCDesktopSourceTypeWindow delegate:self];
-    [_window UpdateSourceList:forceReload updateAllThumbnails:YES];
+    [_window UpdateSourceList:forceReload updateAllThumbnails:forceReload];
     NSArray<RTCDesktopSource*>* sources = [_window getSources];
     _captureSources = [_captureSources arrayByAddingObjectsFromArray:sources];
   }
   if (captureScreen) {
     if (!_screen)
       _screen = [[RTCDesktopMediaList alloc] initWithType:RTCDesktopSourceTypeScreen delegate:self];
-    [_screen UpdateSourceList:forceReload updateAllThumbnails:YES];
+    [_screen UpdateSourceList:forceReload updateAllThumbnails:forceReload];
     NSArray<RTCDesktopSource*>* sources = [_screen getSources];
     _captureSources = [_captureSources arrayByAddingObjectsFromArray:sources];
   }

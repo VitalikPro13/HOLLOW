@@ -2,6 +2,7 @@
 /// refuses to offer when the host gave it nothing to act on.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -420,8 +421,56 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
     expect(find.byType(MediaViewerView), findsNothing);
-    // The exit is queued from dispose, which lands after the pop settles.
+    expect(windowIsFullscreen(tester), isFalse);
+  });
+
+  // #170: the window is boxed again while the viewer still covers it, so the
+  // page under it is never revealed at the monitor's size.
+  testWidgets('a viewer that entered fullscreen hands the window back first',
+      (tester) async {
+    final (video, _) = videoItem('v', 1000);
+    final gated = _GatedExitFullscreen();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          appShortcutsProvider.overrideWith(() => _FixedShortcuts()),
+          fullscreenProvider.overrideWith(() => fullscreen = gated),
+        ],
+        child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: HollowThemeData.dark(),
+          home: Builder(
+            builder: (context) => Center(
+              child: GestureDetector(
+                onTap: () => Navigator.of(context).push(mediaViewerRoute(
+                  item: video,
+                  enterFullscreen: true,
+                )),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    expect(windowIsFullscreen(tester), isTrue);
+
+    gated.gate = Completer<void>();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
+    expect(gated.exits, 1);
+    final viewer = find.byType(MediaViewerView);
+    expect(viewer, findsOneWidget);
+    expect(ModalRoute.of(tester.element(viewer))!.animation!.status,
+        AnimationStatus.completed,
+        reason: 'the viewer stays up until the window is boxed');
+
+    gated.gate!.complete();
+    await tester.pumpAndSettle();
+    expect(find.byType(MediaViewerView), findsNothing);
     expect(windowIsFullscreen(tester), isFalse);
   });
 }
@@ -456,6 +505,20 @@ class _FakeFullscreen extends FullscreenNotifier {
     } else {
       await enter();
     }
+  }
+}
+
+/// [_FakeFullscreen] whose exit waits for [gate].
+class _GatedExitFullscreen extends _FakeFullscreen {
+  Completer<void>? gate;
+  int exits = 0;
+
+  @override
+  Future<void> exit() async {
+    exits++;
+    final g = gate;
+    if (g != null) await g.future;
+    await super.exit();
   }
 }
 

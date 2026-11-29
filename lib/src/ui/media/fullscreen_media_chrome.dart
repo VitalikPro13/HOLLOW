@@ -87,6 +87,17 @@ mixin FullscreenMediaChrome<T extends ConsumerStatefulWidget>
     await _fullscreen?.exit();
   }
 
+  /// Gives the window back while this surface still covers it, so what lies
+  /// under it lays out once, at the restored size, before it is revealed
+  /// (#170). A close that popped first faded in the shell at the monitor's
+  /// size and then snapped it into the smaller window.
+  Future<void> handWindowBackFirst() async {
+    if (!_enteredFullscreen) return;
+    await exitWindowFullscreen();
+    if (!mounted) return;
+    await WidgetsBinding.instance.endOfFrame;
+  }
+
   /// Forces landscape for someone with the OS rotation lock on, and back.
   void toggleForcedLandscape() {
     if (!isMobileMediaPlatform) return;

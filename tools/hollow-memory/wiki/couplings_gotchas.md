@@ -177,6 +177,8 @@ Fields that already have `#[serde(default)]` in ServerState: `nicknames`, `twitc
 - `lib/src/core/services/voice_service.dart` -- `toggleVideo()`
 - Any code that adds/removes media tracks on an existing RTCPeerConnection
 
+**The one exception (#172):** a screen share changing source replaces its LIVE video track with another live one on the same sender (`ScreenShareService.replaceCaptureStream`): the receiver keeps its track and simply gets frames of the new source, and SFrame stays bound to the sender. Proven on the Windows fleet (`i15_media_desktop`: the watcher keeps decoding after the switch, SFrame on, on a forwarder ingest leg). The Dart side is tested on the real method (`test/screen_share_replace_test.dart`).
+
 **Correct approach:** To add media: `pc.addTrack(track, stream)` followed by a renegotiation offer. To remove media: find the sender via `pc.getSenders()`, call `pc.removeTrack(sender)`, then renegotiate. This creates fresh transceivers which reliably fires `onTrack` on the remote peer.
 
 ### Data channel buffer overflow kills the connection

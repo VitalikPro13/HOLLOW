@@ -418,6 +418,23 @@ void main() {
       expect(api.screenStates, isNot(contains('{"enabled":true}')));
     });
 
+    test('a capture that cannot open fails the start and a retry runs',
+        () async {
+      final r = inRoom(_RoomWithPeer.new);
+      final starting = r.vc.startScreenShare('window:9', 1920, 1080, 30);
+      picker.completeError(StateError('desktop capture failed to start!'));
+      await expectLater(starting, throwsStateError,
+          reason: 'the caller shows the failure only when the start throws');
+      expect(r.c.read(voiceChannelProvider).isScreenSharing, isFalse);
+      expect(api.screenStates, isNot(contains('{"enabled":true}')));
+
+      ShareCapture.debugOpen = () async => _Capture();
+      await r.vc.startScreenShare('screen:0', 1920, 1080, 30);
+      expect(r.c.read(voiceChannelProvider).isScreenSharing, isTrue,
+          reason: 'a failed start left the share stuck as starting');
+      await r.vc.stopScreenShare();
+    });
+
     test('a second start while the picker is up is refused', () async {
       final r = inRoom(_RoomWithPeer.new);
       final first = r.vc.startScreenShare('screen:0', 1920, 1080, 30);

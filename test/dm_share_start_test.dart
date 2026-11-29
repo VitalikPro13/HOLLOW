@@ -120,6 +120,18 @@ void main() {
     },
   );
 
+  test('a capture that cannot open fails the start so the caller says so',
+      () async {
+    final r = inCall();
+    final starting = share(r.call);
+    picker.completeError(StateError('desktop capture failed to start!'));
+    await expectLater(starting, throwsStateError,
+        reason: 'a silent return leaves the person with no share and no word');
+    expect(r.c.read(callProvider).isScreenSharing, isFalse);
+    expect(previews, 0);
+    expect(api.signals.where((s) => s.contains('"enabled":true')), isEmpty);
+  });
+
   test('a stop during the picker cancels the share', () async {
     final r = inCall();
     final capture = _Capture();
@@ -132,6 +144,62 @@ void main() {
     expect(capture.disposes, 1);
     expect(r.c.read(callProvider).isScreenSharing, isFalse);
     expect(api.signals.where((s) => s.contains('"enabled":true')), isEmpty);
+  });
+
+  // #172: the DM share moves to another source and keeps running.
+  group('changing what we share', () {
+    test('the share runs on the new capture and the old one ends', () async {
+      final r = inCall();
+      final first = _Capture();
+      final starting = share(r.call);
+      picker.complete(first);
+      await starting;
+      expect(r.c.read(callProvider).isScreenSharing, isTrue);
+
+      final next = _Capture();
+      ShareCapture.debugOpen = () async => next;
+      final moved = await r.call.switchScreenShareSource('window:7');
+      expect(moved, isTrue);
+      expect(first.disposes, 1, reason: 'the old capture ends');
+      expect(next.disposes, 0);
+      expect(r.c.read(callProvider).isScreenSharing, isTrue);
+      expect(api.signals.where((s) => s.contains('"enabled":false')), isEmpty,
+          reason: 'the peer is never told the share ended');
+      await r.call.stopScreenShare();
+      expect(next.disposes, 1);
+    });
+
+    test('a cancelled pick keeps the share as it was', () async {
+      final r = inCall();
+      final first = _Capture();
+      final starting = share(r.call);
+      picker.complete(first);
+      await starting;
+
+      ShareCapture.debugOpen = () async => throw StateError('cancelled');
+      expect(await r.call.switchScreenShareSource('window:7'), isFalse);
+      expect(first.disposes, 0);
+      expect(r.c.read(callProvider).isScreenSharing, isTrue);
+      await r.call.stopScreenShare();
+    });
+
+    test('a call ending during the pick leaves no capture running', () async {
+      final r = inCall();
+      final starting = share(r.call);
+      picker.complete(_Capture());
+      await starting;
+
+      final gate = Completer<MediaStream>();
+      ShareCapture.debugOpen = () => gate.future;
+      final switching = r.call.switchScreenShareSource('window:7');
+      await pumpEventQueue();
+      await r.call.handleCallSignal('alice', 'reject', 'c1');
+      await pumpEventQueue(times: 50);
+      final next = _Capture();
+      gate.complete(next);
+      expect(await switching, isFalse);
+      expect(next.disposes, 1);
+    });
   });
 
   test('a second start while the picker is up is refused', () async {

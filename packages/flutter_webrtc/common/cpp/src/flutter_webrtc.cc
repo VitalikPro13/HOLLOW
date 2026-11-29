@@ -1677,9 +1677,20 @@ void FlutterWebRTC::HandleMethodCall(
     // (empty = system default) — see WinScreenRecorder::Start.
     std::string render_dev = findString(params, "renderDeviceId");
     std::string capture_dev = findString(params, "captureDeviceId");
+    // Our share's video track films what we share; none = our own window.
+    scoped_refptr<RTCVideoTrack> video_track;
+    const std::string track_id = findString(params, "videoTrackId");
+    if (!track_id.empty()) {
+      video_track = LocalVideoTrackForId(track_id);
+      if (!video_track) {
+        result->Error("BAD_TRACK", "The shared video track is gone");
+        return;
+      }
+    }
     auto shared = std::shared_ptr<MethodResultProxy>(result.release());
     WinScreenRecorder::GetInstance().Start(
-        path, render_dev, capture_dev, [shared](const std::string& err) {
+        path, render_dev, capture_dev, video_track,
+        [shared](const std::string& err) {
           if (err.empty()) {
             EncodableMap m;
             m[EncodableValue("capturedSystemAudio")] = EncodableValue(
@@ -1689,6 +1700,17 @@ void FlutterWebRTC::HandleMethodCall(
             shared->Error("START_FAILED", err);
           }
         });
+  } else if (method_call.method_name().compare("hollowWinRecordFollowTrack") == 0) {
+    const EncodableMap params =
+        GetValue<EncodableMap>(*method_call.arguments());
+    auto video_track =
+        LocalVideoTrackForId(findString(params, "videoTrackId"));
+    if (!video_track) {
+      result->Error("BAD_TRACK", "The shared video track is gone");
+      return;
+    }
+    WinScreenRecorder::GetInstance().FollowTrack(video_track);
+    result->Success(EncodableValue(true));
   } else if (method_call.method_name().compare("hollowWinStopScreenRecord") == 0) {
     auto shared = std::shared_ptr<MethodResultProxy>(result.release());
     WinScreenRecorder::GetInstance().Stop(

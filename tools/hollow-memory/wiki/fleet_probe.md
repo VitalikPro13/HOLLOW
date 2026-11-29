@@ -1390,6 +1390,14 @@ Linux and the macOS desktop: pause/resume (`kill`) and the proxy route only; bac
   (`FLUTTER_RUNNER_WIN32_WINDOW`, `EnumWindows`). A minimized probe keeps drawing and stays
   `resumed` (no focus change, no engine lifecycle edge), so the probe delivers the edge a
   person's focus would make.
+- **A WINDOW share never starts on the Windows fleet; screens do (2026-11-29).** libwebrtc's
+  window capturer starts only after `FocusOnSelectedSource()` (`BringWindowToTop` +
+  `SetForegroundWindow` on the picked window, `RTCDesktopCapturerImpl::Start`), and a hidden,
+  task-launched peer driven by synthetic input may never set the foreground, so getDisplayMedia
+  fails with `desktop capture failed to start!` (a's log: `[HOLLOW-VC] Share capture did not
+  open`), Share audio on or off. A person's click on Share makes Hollow the foreground process, so
+  the app is unaffected. Fleet scenarios share `Screen 1` (a source switch = a new capture of
+  Screen 1); a test window is never worth it (a raise would also take the PC owner's foreground).
 - **A step's `peer` field is the routing key and never reaches the app** (`Send-FleetStep`
   strips it): the session ops name the other identity `contact`.
 - **The iOS Simulator and the desktops share their host's network stack**, so `net_off` there

@@ -122,6 +122,16 @@ class ScreenShareService {
   MacSckScreenAudioCapturer? _macSckAudioCapturer;
   MobileScreenAudioCapturer? _mobileAudioCapturer;
 
+  /// Bumped by every audio start and stop: a start that resumes to a newer
+  /// number stops what it opened, so a stop or close during a start never
+  /// leaves a capture running that no field holds.
+  int _audioGen = 0;
+
+  /// Test seam: stands in for this leg's platform share-audio capture.
+  @visibleForTesting
+  ShareAudioCaptureStarter? debugAudioStarter;
+  ShareAudioCapture? _debugAudio;
+
 
   ScreenShareService({
     required this.localPeerId,
@@ -779,6 +789,64 @@ class ScreenShareService {
   }
 
   /// Handles the remote peer's SDP answer on our outgoing PC.
+  /// Moves this outgoing leg onto [stream], a share's new source (#172): the
+  /// same sender, transceiver and frame cryptor carry it, so nothing is
+  /// offered again and the viewer keeps the same track. The caller still
+  /// owns [stream] and stops the old capture only after this returns.
+  ///
+  /// False when the leg carries the new source but a connected sender
+  /// refused the viewer's cap for its size: the caller re-offers this leg.
+  /// A leg not connected yet takes the cap again once it connects.
+  Future<bool> replaceCaptureStream(MediaStream stream) async {
+    final pc = _pc;
+    if (pc == null) return true;
+    final videos = stream.getVideoTracks();
+    if (videos.isEmpty) return true;
+    final video = videos.first;
+    final audios = stream.getAudioTracks();
+    _screenStream = stream;
+    for (final sender in await pc.getSenders()) {
+      final kind = sender.track?.kind;
+      if (kind == 'video') {
+        await sender.replaceTrack(video);
+      } else if (kind == 'audio' && audios.isNotEmpty) {
+        await sender.replaceTrack(audios.first);
+      }
+    }
+    final preview = _localRenderer;
+    if (preview != null) preview.srcObject = stream;
+    await _applyContentHint(video);
+    final w = _capWidth, h = _capHeight, fps = _capFps;
+    var capped = true;
+    if (w != null && h != null && fps != null) {
+      // The scale-down was computed from the old capture's size.
+      capped = await _applyResolutionCap(w, h, fps, _contentProfile);
+    }
+    _log('[HOLLOW-SCREEN] Leg moved to a new source (track ${video.id}, '
+        'cap ${capped ? 'applied' : 'refused'})');
+    return capped || !_everConnected;
+  }
+
+  /// Test seam: an outgoing leg already built on [pc] with a cap, so a test
+  /// reaches the real [replaceCaptureStream].
+  @visibleForTesting
+  void debugAdoptOutgoingPc(RTCPeerConnection pc,
+      {required int maxWidth,
+      required int maxHeight,
+      required int fps,
+      bool connected = false}) {
+    _pc = pc;
+    _ownsScreenStream = false;
+    _capWidth = maxWidth;
+    _capHeight = maxHeight;
+    _capFps = fps;
+    _everConnected = connected;
+  }
+
+  /// Ends this leg's share audio capture, so a share that changed source can
+  /// start the capture for the new one.
+  Future<void> stopScreenAudioCapture() => _stopScreenAudioCapture();
+
   Future<void> handleAnswer(String sdp) async {
     if (_pc == null) {
       _log('[HOLLOW-SCREEN] handleAnswer: no PC');
@@ -879,8 +947,20 @@ class ScreenShareService {
     int excludePid = 0,
     required void Function(Uint8List packet) onPacket,
   }) async {
+    final gen = ++_audioGen;
+    final starter = debugAudioStarter;
+    if (starter != null) {
+      if (_debugAudio?.isActive == true) return;
+      final capture = await starter(onPacket);
+      if (gen != _audioGen) {
+        await capture?.stop();
+        return;
+      }
+      _debugAudio = capture;
+      return;
+    }
     if (Platform.isWindows || Platform.isLinux) {
-      await _startDesktopAudioCapturer(
+      await _startDesktopAudioCapturer(gen,
           pid: pid,
           windowHwnd: windowHwnd,
           excludePid: excludePid,
@@ -890,18 +970,19 @@ class ScreenShareService {
 
     // macOS 13.0+: ScreenCaptureKit (the Process Tap is retired).
     if (Platform.isMacOS && MacOsScreenAudioSupport.hasSckAudio) {
-      await _startMacSckAudioCapturer(onPacket);
+      await _startMacSckAudioCapturer(gen, onPacket);
       return;
     }
 
     // Mobile: native capture, PCM to Dart, Rust Opus encode, onPacket.
     if (Platform.isAndroid || Platform.isIOS) {
-      await _startMobileAudioCapturer(onPacket);
+      await _startMobileAudioCapturer(gen, onPacket);
       return;
     }
   }
 
-  Future<void> _startDesktopAudioCapturer({
+  Future<void> _startDesktopAudioCapturer(
+    int gen, {
     required int pid,
     required int windowHwnd,
     required int excludePid,
@@ -910,12 +991,18 @@ class ScreenShareService {
     if (_screenAudioCapturer?.isActive == true) return;
     _log('[HOLLOW-AU-SCREEN] Starting system audio capture '
         '(pid=$pid hwnd=$windowHwnd excludePid=$excludePid)');
-    _screenAudioCapturer = ScreenAudioCapturer();
-    final ok = await _screenAudioCapturer!.start(
+    final capturer = ScreenAudioCapturer();
+    _screenAudioCapturer = capturer;
+    final ok = await capturer.start(
         pid: pid,
         windowHwnd: windowHwnd,
         excludePid: excludePid,
         onPacket: onPacket);
+    if (gen != _audioGen) {
+      if (identical(_screenAudioCapturer, capturer)) _screenAudioCapturer = null;
+      await capturer.stop();
+      return;
+    }
     if (!ok) {
       _log('[HOLLOW-AU-SCREEN] Failed to start system audio capturer');
       _screenAudioCapturer = null;
@@ -923,11 +1010,17 @@ class ScreenShareService {
   }
 
   Future<void> _startMacSckAudioCapturer(
-      void Function(Uint8List packet) onPacket) async {
+      int gen, void Function(Uint8List packet) onPacket) async {
     if (_macSckAudioCapturer?.isActive == true) return;
     _log('[HOLLOW-AU-SCREEN] Starting ScreenCaptureKit audio capture');
-    _macSckAudioCapturer = MacSckScreenAudioCapturer();
-    final ok = await _macSckAudioCapturer!.start(onPacket: onPacket);
+    final capturer = MacSckScreenAudioCapturer();
+    _macSckAudioCapturer = capturer;
+    final ok = await capturer.start(onPacket: onPacket);
+    if (gen != _audioGen) {
+      if (identical(_macSckAudioCapturer, capturer)) _macSckAudioCapturer = null;
+      await capturer.stop();
+      return;
+    }
     if (!ok) {
       _log('[HOLLOW-AU-SCREEN] Failed to start SCK audio capturer');
       _macSckAudioCapturer = null;
@@ -935,11 +1028,17 @@ class ScreenShareService {
   }
 
   Future<void> _startMobileAudioCapturer(
-      void Function(Uint8List packet) onPacket) async {
+      int gen, void Function(Uint8List packet) onPacket) async {
     if (_mobileAudioCapturer?.isActive == true) return;
     _log('[HOLLOW-AU-SCREEN] Starting mobile screen-audio capture');
-    _mobileAudioCapturer = MobileScreenAudioCapturer();
-    final ok = await _mobileAudioCapturer!.start(onPacket: onPacket);
+    final capturer = MobileScreenAudioCapturer();
+    _mobileAudioCapturer = capturer;
+    final ok = await capturer.start(onPacket: onPacket);
+    if (gen != _audioGen) {
+      if (identical(_mobileAudioCapturer, capturer)) _mobileAudioCapturer = null;
+      await capturer.stop();
+      return;
+    }
     if (!ok) {
       _log('[HOLLOW-AU-SCREEN] Failed to start mobile audio capturer');
       _mobileAudioCapturer = null;
@@ -947,6 +1046,10 @@ class ScreenShareService {
   }
 
   Future<void> _stopScreenAudioCapture() async {
+    _audioGen++;
+    final debugAudio = _debugAudio;
+    _debugAudio = null;
+    await debugAudio?.stop();
     if (_screenAudioCapturer != null) {
       await _screenAudioCapturer!.stop();
       _screenAudioCapturer = null;

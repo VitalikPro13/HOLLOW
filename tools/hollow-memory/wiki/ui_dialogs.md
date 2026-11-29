@@ -178,7 +178,7 @@ After Welcome pops `'link_device'` the node starts (the "Connecting" placeholder
 
 **File:** `lib/src/ui/dialogs/screen_share_dialog.dart`
 **Trigger:** Share in the call controls (desktop). The phone has its own `mobile_screen_share_sheet.dart`.
-**Entry point:** `showScreenShareDialog(BuildContext context)` -- returns `Future<ScreenShareSelection?>` (null on Cancel).
+**Entry point:** `showScreenShareDialog(BuildContext context, {bool changeSource = false})` -- returns `Future<ScreenShareSelection?>` (null on Cancel). `changeSource` (#172, "Change what you share" in the call bar): title "Change what you share", primary "Switch", no quality or audio rows (the live share keeps its own; the caller reads only the source, `pid` and `windowHwnd`), and on Wayland always a fresh portal pick (the generation is bumped, the "Same as last time" chips are hidden).
 
 ### Data types
 
@@ -195,7 +195,7 @@ After Welcome pops `'link_device'` the node starts (the "Connecting" placeholder
 
 ### Widget: `_ScreenShareDialogState`
 
-**State fields:** `_sources` (by id), `_selectedSourceId`, `_resolution` (p1080, clamped to `_availableResolutions`: only tiers a connected display can produce), `_fps` (fps60), `_profile` (motion), `_shareAudio` (**false**: "Share audio" starts OFF, desktop and phone), `_load` (`_SourceLoad { loading, ready, denied, failed }`), `_showScreens`, `_refreshTimer` (3 s `updateSources`), `_portalMode` / `_portalFresh`.
+**State fields:** `_sources` (by id), `_selectedSourceId`, `_resolution` (p1080, clamped to `_availableResolutions`: only tiers a connected display can produce), `_fps` (fps60), `_profile` (motion), `_shareAudio` (**false**: "Share audio" starts OFF, desktop and phone), `_load` (`_SourceLoad { loading, ready, denied, failed }`), `_showScreens`, `_refreshTimer` (a one-shot `updateSources` 3 s after the last one ENDED, never a periodic beat: a slow native re-list must not queue more behind it on the Windows platform thread, #172), `_portalMode` / `_portalFresh`.
 
 **initState:** Wayland (`DesktopCaptureSupport.usePortalPicker`) skips enumeration entirely (no `_loadSources()`, no listeners, no timer; each pops an xdg-desktop-portal dialog). Otherwise `_loadSources()` + `onAdded` / `onRemoved` (clears a removed pick) / `onThumbnailChanged`.
 

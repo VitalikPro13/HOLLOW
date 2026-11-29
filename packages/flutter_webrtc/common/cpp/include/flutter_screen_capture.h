@@ -82,7 +82,13 @@ class FlutterScreenCapture : public MediaListObserver,
   void OnError(scoped_refptr<RTCDesktopCapturer> capturer) override;
 
  private:
-  bool BuildDesktopSourcesList(const EncodableList& types, bool force_reload);
+  // HOLLOW: |thumbnails| = capture a fresh thumbnail of every source. Each is
+  // a full-size capture + JPEG on the list's thread, and the next listing's
+  // enumeration waits behind them on the platform thread; a picker refreshing
+  // every few seconds while we share froze the app for minutes (#172). Only
+  // a full listing takes them; a source new to the list always gets one.
+  bool BuildDesktopSourcesList(const EncodableList& types, bool force_reload,
+                               bool thumbnails);
 
  private:
   FlutterWebRTCBase* base_;

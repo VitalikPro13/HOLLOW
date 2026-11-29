@@ -163,6 +163,13 @@ class _CallStageState extends ConsumerState<CallStage> {
   void _close() {
     if (_closing || !mounted) return;
     _closing = true;
+    final host = widget.fullscreen
+        ? context.findAncestorStateOfType<_CallFullscreenRouteState>()
+        : null;
+    if (host != null) {
+      unawaited(host.leave());
+      return;
+    }
     final route = ModalRoute.of(context);
     if (route == null) return;
     if (route.isCurrent) {
@@ -663,6 +670,17 @@ class _CallFullscreenRouteState extends ConsumerState<CallFullscreenRoute>
     } else {
       Navigator.of(context).removeRoute(route);
     }
+  }
+
+  bool _leaving = false;
+
+  /// Closes the stage the way it opened: the window returns to its box under
+  /// the black stage, then the stage fades out (#170).
+  Future<void> leave() async {
+    if (_leaving) return;
+    _leaving = true;
+    await handWindowBackFirst();
+    _dismiss();
   }
 
   @override
