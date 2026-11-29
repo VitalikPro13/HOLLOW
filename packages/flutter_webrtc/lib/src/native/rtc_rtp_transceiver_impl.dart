@@ -23,7 +23,8 @@ class RTCRtpTransceiverInitNative extends RTCRtpTransceiverInit {
 
   factory RTCRtpTransceiverInitNative.fromMap(Map<dynamic, dynamic> map) {
     return RTCRtpTransceiverInitNative(
-        typeStringToRtpTransceiverDirection[map['direction']]!,
+        transceiverDirectionOf(map['direction']) ??
+            TransceiverDirection.Inactive,
         (map['streams'] as List<dynamic>)
             .map((e) => MediaStreamNative.fromMap(map))
             .toList(),
@@ -50,6 +51,12 @@ class RTCRtpTransceiverInitNative extends RTCRtpTransceiverInit {
   }
 }
 
+/// A native direction string; "stoped" is what desktop builds before #176
+/// sent for a stopped section, and an unknown one is null, never a throw.
+TransceiverDirection? transceiverDirectionOf(Object? name) => name == 'stoped'
+    ? TransceiverDirection.Stopped
+    : typeStringToRtpTransceiverDirection[name];
+
 class RTCRtpTransceiverNative extends RTCRtpTransceiver {
   RTCRtpTransceiverNative(
     this._id,
@@ -64,7 +71,8 @@ class RTCRtpTransceiverNative extends RTCRtpTransceiver {
       {required String peerConnectionId}) {
     var transceiver = RTCRtpTransceiverNative(
         map['transceiverId'] ?? '',
-        typeStringToRtpTransceiverDirection[map['direction']]!,
+        transceiverDirectionOf(map['direction']) ??
+            TransceiverDirection.Inactive,
         map['mid'] ?? '',
         RTCRtpSenderNative.fromMap(map['sender'],
             peerConnectionId: peerConnectionId),
@@ -103,8 +111,10 @@ class RTCRtpTransceiverNative extends RTCRtpTransceiver {
   @override
   RTCRtpReceiver get receiver => _receiver;
 
+  /// Also true for a listed transceiver native reports stopped or stopping:
+  /// `_stop` alone is only this Dart object's own [stop].
   @override
-  bool get stoped => _stop;
+  bool get stoped => _stop || _direction == TransceiverDirection.Stopped;
 
   @override
   String get transceiverId => _id;
@@ -131,7 +141,7 @@ class RTCRtpTransceiverNative extends RTCRtpTransceiver {
         'transceiverId': _id
       });
       return response != null
-          ? typeStringToRtpTransceiverDirection[response['result']]
+          ? transceiverDirectionOf(response['result'])
           : null;
     } on PlatformException catch (e) {
       throw 'Unable to RTCRtpTransceiver::getCurrentDirection: ${e.message}';
@@ -147,7 +157,8 @@ class RTCRtpTransceiverNative extends RTCRtpTransceiver {
         'transceiverId': _id
       });
 
-      _direction = typeStringToRtpTransceiverDirection[response['result']]!;
+      _direction = transceiverDirectionOf(response['result']) ??
+          TransceiverDirection.Inactive;
       return _direction;
     } on PlatformException catch (e) {
       throw 'Unable to RTCRtpTransceiver::getDirection: ${e.message}';

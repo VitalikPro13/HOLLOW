@@ -210,9 +210,14 @@ FlutterWebRTCBase::~FlutterWebRTCBase() {
     anchor_peerconnection_ = nullptr;
   }
   LibWebRTC::Terminate();
-  // Deleted after Terminate() so the audio pipeline no longer references it.
+  // Deleted after Terminate() so the audio pipeline no longer references it,
+  // unless a detached engine create still runs: at exit it is left to the OS
+  // rather than freed under that thread (no new create can start, they begin
+  // on this thread).
   if (capture_gain_processor_) {
-    delete capture_gain_processor_;
+    if (!capture_gain_processor_->DfnCreateRunning()) {
+      delete capture_gain_processor_;
+    }
     capture_gain_processor_ = nullptr;
   }
 }

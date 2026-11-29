@@ -1132,28 +1132,27 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       }));
     }
 
-    ref.listen(micGainProvider, (_, next) {
-      final gain = next.valueOrNull ?? kMicGainDefault;
-      _service?.updateMicGain(gain);
-    });
-
-    ref.listen(voiceEnhanceProvider, (_, next) {
-      final enabled = next.valueOrNull ?? true;
-      _service?.updateVoiceEnhance(enabled);
-    });
-    ref.listen(voiceEnhanceStrengthProvider, (_, next) {
-      final pct = next.valueOrNull ?? kEnhanceStrengthDefault;
-      _service?.updateVoiceEnhanceStrength(enhanceStrengthToMakeupDb(pct));
-    });
-    ref.listen(voiceEnhanceDynamicProvider, (_, next) {
-      final enabled = next.valueOrNull ?? true;
-      _service?.updateVoiceEnhanceDynamic(enabled);
-    });
-
     // Registered ONCE: this join path re-runs per join and would stack duplicate
-    // listeners. Guard on prev==next because AsyncNotifier fires on initial load.
+    // listeners (#176: nine joins applied every slider step nine times). Guard
+    // on prev==next because AsyncNotifier fires on initial load.
     if (!_deviceListenersWired) {
       _deviceListenersWired = true;
+      ref.listen(micGainProvider, (_, next) {
+        final gain = next.valueOrNull ?? kMicGainDefault;
+        _service?.updateMicGain(gain);
+      });
+      ref.listen(voiceEnhanceProvider, (_, next) {
+        final enabled = next.valueOrNull ?? true;
+        _service?.updateVoiceEnhance(enabled);
+      });
+      ref.listen(voiceEnhanceStrengthProvider, (_, next) {
+        final pct = next.valueOrNull ?? kEnhanceStrengthDefault;
+        _service?.updateVoiceEnhanceStrength(enhanceStrengthToMakeupDb(pct));
+      });
+      ref.listen(voiceEnhanceDynamicProvider, (_, next) {
+        final enabled = next.valueOrNull ?? true;
+        _service?.updateVoiceEnhanceDynamic(enabled);
+      });
       ref.listen(audioInputDeviceProvider, (prev, next) {
         if (prev?.valueOrNull == next.valueOrNull) return;
         unawaited(_service

@@ -22,6 +22,7 @@ using ProcessExFn =
     int32_t (*)(void*, float*, int32_t, int32_t, int32_t, int32_t);
 using LastVadFn = float (*)(void*);
 using SetF32Fn = void (*)(void*, float);
+using FreeFn = void (*)(void*);
 
 // Published once by Bind(); read with relaxed loads on the audio thread.
 std::atomic<CreateEngineFn> g_create_engine{nullptr};
@@ -29,6 +30,7 @@ std::atomic<ProcessExFn> g_process_ex{nullptr};
 std::atomic<LastVadFn> g_last_vad{nullptr};
 std::atomic<SetF32Fn> g_set_atten{nullptr};
 std::atomic<SetF32Fn> g_set_beta{nullptr};
+std::atomic<FreeFn> g_free{nullptr};
 std::once_flag g_bind_once;
 std::atomic<bool> g_bound{false};
 
@@ -85,6 +87,9 @@ void BindImpl() {
     std::fprintf(stderr, "[hollow_dfn] incomplete symbol set — unavailable\n");
     return;
   }
+  // Optional: without it a replaced engine stays allocated, never broken.
+  g_free.store(reinterpret_cast<FreeFn>(ResolveSym("hollow_dfn_free")),
+               std::memory_order_relaxed);
   g_create_engine.store(create_engine, std::memory_order_relaxed);
   g_last_vad.store(last_vad, std::memory_order_relaxed);
   g_set_atten.store(set_atten, std::memory_order_relaxed);
@@ -107,6 +112,11 @@ bool IsBound() { return g_bound.load(std::memory_order_acquire); }
 void* CreateEngine(int engine) {
   const auto fn = g_create_engine.load(std::memory_order_relaxed);
   return fn ? fn(static_cast<int32_t>(engine)) : nullptr;
+}
+
+void FreeEngine(void* handle) {
+  const auto fn = g_free.load(std::memory_order_relaxed);
+  if (fn && handle) fn(handle);
 }
 
 int ProcessFrameEx(void* handle, float* buf, int len, int num_bands, int rate,

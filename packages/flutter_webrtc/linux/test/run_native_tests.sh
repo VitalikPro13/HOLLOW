@@ -12,6 +12,11 @@
 #   ice-servers  HOL-SEC-273: FlutterWebRTCBase::CreateIceServers never writes
 #                past libwebrtc's kMaxIceServerSize array (the relay supplies
 #                the TURN URIs), and the Rust cap in ws_client.rs fits it.
+#   dfn-swap     #176: an AI noise suppression engine swap frees the old
+#                engine once the audio thread left it (TSan + ASan, the real
+#                capture processor, a fake engine ABI).
+#   dfn-swap-darwin  the same for the darwin port (macOS only, needs the
+#                WebRTC pod in macos/Pods; skipped elsewhere).
 # No argument runs MODES, or every mode. Extra compiler flags (e.g.
 # -DHOLLOW_OLD_CALLER) ride CXXFLAGS_EXTRA; WRAPPER_DIR, COMMON_DIR, LINUX_DIR
 # and LIBWEBRTC_INCLUDE point at another copy of the sources under test. ASan
@@ -28,7 +33,7 @@ libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
-all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers dfn-swap dfn-swap-darwin"
 if [ "$#" -gt 0 ]; then
   modes="$*"
 else
@@ -106,6 +111,38 @@ ice_servers() {
     "$dir/ice_servers_test"
 }
 
+dfn_swap() {
+  local dir san
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  for san in thread address; do
+    # shellcheck disable=SC2086
+    "$cxx" -std=c++17 -g -O1 -fno-omit-frame-pointer "-fsanitize=$san" \
+      -I"$common/include" -I"$libwebrtc" ${CXXFLAGS_EXTRA:-} \
+      "$here/dfn_swap_test.cc" "$common/src/flutter_capture_gain_processor.cc" \
+      -o "$dir/dfn_swap_$san" -lpthread
+    local leaks=1
+    [ "$(uname -s)" = Darwin ] && leaks=0
+    TSAN_OPTIONS="halt_on_error=1" \
+      ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=1:detect_leaks=$leaks}" \
+      "$dir/dfn_swap_$san" || return 1
+  done
+}
+
+dfn_swap_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  local fw classes dir
+  fw="$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
+  if [ -z "$fw" ]; then echo "skipped: no WebRTC pod (pod install in macos/)"; return 0; fi
+  classes="$plugin/common/darwin/Classes"
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  clang -fobjc-arc -g -fsanitize=address -F"$fw" -I"$classes" -framework WebRTC -framework Foundation \
+    -Wl,-rpath,"$fw" -Wl,-export_dynamic \
+    "$plugin/common/darwin/test/dfn_swap_test.m" "$classes/CaptureGainProcessor.m" \
+    -o "$dir/dfn_swap_darwin" && "$dir/dfn_swap_darwin"
+}
+
 built=0
 status=0
 for mode in $modes; do
@@ -113,6 +150,14 @@ for mode in $modes; do
   case "$mode" in
     ice-servers)
       if ! ice_servers; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    dfn-swap)
+      if ! dfn_swap; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    dfn-swap-darwin)
+      if ! dfn_swap_darwin; then echo "FAILED: $mode"; status=1; fi
       continue
       ;;
     lifetime|renderer|firstframe|vector|string) binary=registrar_asan ;;

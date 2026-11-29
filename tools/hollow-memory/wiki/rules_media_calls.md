@@ -32,7 +32,10 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 - Voice gossip forwarding ships OFF (`gossipForwardingEnabled = false`: a re-sent remote
   track races the capture thread and aborts libwebrtc on Windows); a voice channel stays a
   full mesh to 16 (`VOICE_GOSSIP_THRESHOLD_UP/DOWN` = 17, `maxVoicePcs` 15). Never lower the
-  threshold while forwarding is off: members above it hear only their neighbours.
+  threshold while forwarding is off: members above it hear only their neighbours. A forward
+  taken off a leg retires its section like a mic (`_syncForwards`), so forward churn does not
+  grow live sections; before forwarding ships ON, soak a gossip mesh with churn and check the
+  legs stay under the section cap (that path has only a source guard, no fake run).
 - Who may get a direct leg is decided PER PEER (HOL-SEC-237) by ONE Rust function
   (`ice_privacy::relay_only_in`, FFI `peer_leg_relay_only`): a new lane, or a new
   `createPeerConnection` in an old one, builds from `IceConfigNotifier.forPeer(peer)`
@@ -284,6 +287,63 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   NS auto-disabled; its VAD gates upward boost; `frames>0` or the test didn't happen;
   capture buffers ALWAYS fullband mono. `project_dfn3_noise_suppression`,
   `project_voice_enhance_chain`.
+- An engine swap FREES the old engine only through the port's retire path (#176): the audio
+  thread brackets every handle use with its seq counter, the swapper frees after an even read
+  past the swap, under the lock that also guards parameter staging. Never free a handle any
+  other way, never read it outside the bracket. Each leaked DFN3 engine was 12-17 MB.
+  `run_native_tests.sh dfn-swap` (TSan + ASan) and `dfn-swap-darwin`.
+- Mic re-captures (noise suppression flip, device switch, AI-NS fallback) run ONE AT A TIME
+  (`_micSwapLock`, both services): interleaved, each found the old sender and a leg kept two
+  live mic senders, heard twice by the peer. The lock frees after `micSwapBound` (20 s) whatever
+  a native step does, and every re-offer step is bounded (`nativeStepBound`, 10 s): the #176
+  Windows soak froze inside a re-offer and no re-capture, engine change or slider ran again.
+  Never take the lock without that bound, never await a native step in it unbounded.
+- A bound that fires must not leave the leg as it stands (`_offerStep`, both services): a
+  re-offer step past 10 s throws, and when it lands later an unsent local offer is rolled back
+  (as the lower id it would win every glare and neither end would offer again) and the leg
+  offers again (1:1: `onMicResent`); a step still silent after a second bound rebuilds the leg
+  (VC `_forcedRebuild`, 1:1 `onMediaRebuildWanted`). Each re-capture takes a sequence number;
+  one that answers after the lock bound freed the lock checks it after the capture and after
+  every native step of its swap, and gives way (releases its mic, takes its sender back off)
+  once a newer one began. `vc_mic_swap_late_step_test`.
+- A swap retires its old section and STOPS it only at the leg's next offer, on a settled leg
+  (stable, no remote description being applied), with no await between the direction read and
+  the stop, and only while only we send on it (`mic_swap.dart`, `stopRetiredSections`): the
+  PEER's addTrack reuses its mirror of that section (libwebrtc takes the first sender of that
+  kind that never sent), so deciding earlier, or across awaits, kills the peer's new voice. A
+  section the peer still sends on stays retired and is judged again at later offers (the peer
+  has sent on it, so it never reuses it; once both ends retired it, nobody else stops it).
+  Without the stop every re-capture added a transceiver on both ends. The CAMERA follows the
+  same rule (#176 round 3): camera off and a camera device switch retire the video sender
+  (VC `_removeVideoSendersFromPeers`/`_swapVideoSendersToTrack`, 1:1
+  `_disableVideoDesktop`/`_swapVideoSender`); before, every camera on/off added a video
+  section to both ends for good. After every remote description the leg checks our live mic
+  and camera still ride a live section (else re-add + re-offer, `_healLostMic`/
+  `_healLostTrack`; a VC camera waiting in `_pendingCameraReneg` is left to that), and a peer
+  offer that still sends on a section we stopped arms a 4 s watch that rebuilds the leg unless
+  the peer offers again (a 0.14.x peer never heals itself). Heals and those rebuilds are spaced
+  by `RebuildBackoff`, and a forced rebuild that a rebuild under way would refuse waits out its
+  window without spending a slot. The unit fakes model libwebrtc's reuse per media kind and the
+  rollback of a local offer's mids (`test/helpers/fake_jsep.dart`): test any new sender swap on
+  them, two ends at once. Speaking polls iterate a snapshot, are single flight and time out
+  after 3 s. `vc_mic_section_reuse_test`, `voice_mic_section_test`, `vc_camera_section_test`,
+  `vc_mic_swap_*`, `voice_mic_swap_serial_test`, `vc_poll_levels_test`.
+- Desktop native names a stopped transceiver direction "stopped" (it sent "stoped" and every
+  `getTransceivers()` on a leg holding one threw a null check) and stops one with the standard
+  stop (`StopStandard`, the section goes at the next negotiation); the legacy `StopInternal`
+  tore the send channel down at once under the frame cryptor still bound to it. A stopped
+  section is skipped by the codec narrowing: `RTCRtpTransceiverNative.stoped` is true for a
+  listed transceiver native reports stopped (it was only that Dart object's own `stop()`, so
+  every listed one read false). `test/vc_mic_swap_wedge_test.dart`.
+- A peer description over 64 media sections, or 32 not rejected, never reaches a peer
+  connection (HOL-SEC-274). Rejected = port 0 without a bundle-only attribute in libwebrtc's
+  sense (`HasAttribute`: `a=bundle-only` then end of line, `:` or a space), the same matcher in
+  Rust and Dart, pinned by `test/sdp_section_vectors.json` which both read. The node refuses it
+  on every SDP arm (`node/sdp_gate.rs`) and hands
+  a voice leg or DM call `sdp_over_cap`, Dart checks again before every remote description
+  (`sdp_sections.dart`), and the leg is rebuilt, spaced, never dropped silent: a 0.14.x peer
+  grows a section per re-capture. A new lane that applies a peer SDP asks both. Wiki
+  `security_write_gates` section 86.
 - Call audio: the Android mic survives backgrounding ONLY via a foreground service whose
   type includes `microphone` (`phoneCall` alone is silenced, #154 spike), started while the app
   is in front (Android 12+ refuses it from the background). Since #154 that is the app's
@@ -396,8 +456,8 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   newer one joins the queue (`draining`), else it reaches Dart first. Both task runners run a
   task WITHOUT their queue lock (a task that waits on a thread posting a task deadlocked the
   platform thread); on Linux a task posted from inside a task runs after it.
-  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (11 modes: 10 registrar modes under
-  TSan + ASan, any host with GLib, plus `ice-servers`, clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
+  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (13 modes: 10 registrar modes under
+  TSan + ASan, any host with GLib, plus `ice-servers`, `dfn-swap` and `dfn-swap-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
   runner against a fake engine, incl. a Windows-style registrar (`winrenderer`).
 
 ## Screen share

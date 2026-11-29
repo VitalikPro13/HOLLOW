@@ -83,6 +83,7 @@ pub(crate) mod roster_book;
 pub(crate) mod roster_check;
 pub(crate) mod roster_reach;
 pub(crate) mod roster_round;
+pub(crate) mod sdp_gate;
 pub(crate) mod sealed_box;
 pub(crate) mod server_rosters;
 pub(crate) mod phrase_restore;

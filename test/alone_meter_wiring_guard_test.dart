@@ -27,7 +27,8 @@ void main() {
   });
 
   test('a microphone switch moves the loopback before the old track dies', () {
-    final body = _body(src, 'Future<void> _recaptureMic(String? deviceId) async {');
+    final body =
+        _body(src, 'Future<void> _recaptureMicNow(String? deviceId, int seq) async {');
     final moved = body.indexOf('_reconcileAloneMeter()');
     final dispose = body.indexOf('_disposeReplacedMicStream(oldStream)');
     expect(moved, isNonNegative);
