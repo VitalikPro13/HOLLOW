@@ -7,6 +7,25 @@
 
 static NSString * const kDomain = @"MacScreenRecorder";
 
+@class MacScreenRecorder;
+
+/// Hands our share's frames to the recorder off the capture thread.
+@interface MacRecorderTrackSink : NSObject <RTCVideoRenderer>
+@property(nonatomic, weak) MacScreenRecorder *owner;
+@end
+
+@interface MacScreenRecorder ()
+- (void)takeTrackFrame:(RTCVideoFrame *)frame;
+@end
+
+@implementation MacRecorderTrackSink
+- (void)setSize:(CGSize)size {
+}
+- (void)renderFrame:(RTCVideoFrame *)frame {
+  if (frame) [self.owner takeTrackFrame:frame];
+}
+@end
+
 @interface MacScreenRecorder () <SCStreamDelegate, SCStreamOutput,
                                   AVCaptureAudioDataOutputSampleBufferDelegate>
 @property(nonatomic, strong, nullable) SCStream *stream;
@@ -48,6 +67,16 @@ static NSString * const kDomain = @"MacScreenRecorder";
 // carried back to Dart in the stop diag so we can SEE what the AAC encoder is
 // being fed (NSLog is invisible over SSH).
 @property(nonatomic, copy, nullable) NSString *sysAudioAsbd;
+// Picture from our share's track (nil = our own window through SCK).
+@property(atomic, strong, nullable) RTCVideoTrack *filmedTrack;
+// Fixed at start: the SCK stream is there for its audio only, and no picture
+// of it is ever written (filmedTrack goes nil on stop while SCK still runs).
+@property(atomic) BOOL audioOnlyStream;
+@property(nonatomic, strong, nullable) MacRecorderTrackSink *trackSink;
+@property(nonatomic, strong, nullable) dispatch_queue_t trackQueue;
+@property(nonatomic, strong, nullable) dispatch_semaphore_t trackSlot;
+@property(nonatomic, strong, nullable) AVAssetWriterInputPixelBufferAdaptor *trackAdaptor;
+@property(nonatomic) CMTime lastTrackPts;
 @end
 
 @implementation MacScreenRecorder
@@ -62,6 +91,7 @@ static NSString * const kDomain = @"MacScreenRecorder";
 #pragma mark - Public
 
 - (void)startWithOutputPath:(NSString *)outputPath
+                 videoTrack:(nullable RTCVideoTrack *)videoTrack
                  completion:(void (^)(NSError * _Nullable error))completion {
   if (self.recording) {
     completion([self errorWithCode:-100 message:@"Already recording"]);
@@ -86,8 +116,13 @@ static NSString * const kDomain = @"MacScreenRecorder";
   self.firstFailTrack = nil;
   self.sysAudioAsbd = nil;
   self.sessionStartPts = kCMTimeInvalid;
+  self.lastTrackPts = kCMTimeInvalid;
+  self.filmedTrack = videoTrack;
+  self.audioOnlyStream = videoTrack != nil;
+  self.trackAdaptor = nil;
 
   if (@available(macOS 13.0, *)) {
+    pid_t me = getpid();
     [SCShareableContent
         getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *err) {
           if (err || content.displays.firstObject == nil) {
@@ -95,11 +130,40 @@ static NSString * const kDomain = @"MacScreenRecorder";
             dispatch_async(dispatch_get_main_queue(), ^{ completion(e); });
             return;
           }
-          SCDisplay *display = content.displays.firstObject;
-          NSError *startErr = [self startCaptureForDisplay:display];
+          SCWindow *own = nil;
+          if (videoTrack == nil) {
+            // Hollow's own window: the largest on-screen normal window we own.
+            for (SCWindow *w in content.windows) {
+              if (w.owningApplication.processID != me || !w.onScreen ||
+                  w.windowLayer != 0) {
+                continue;
+              }
+              if (own == nil || w.frame.size.width * w.frame.size.height >
+                                    own.frame.size.width * own.frame.size.height) {
+                own = w;
+              }
+            }
+            if (own == nil) {
+              NSError *e = [self errorWithCode:-8 message:@"Hollow's window was not found"];
+              dispatch_async(dispatch_get_main_queue(), ^{ completion(e); });
+              return;
+            }
+          }
+          NSError *startErr = [self startCaptureForDisplay:content.displays.firstObject
+                                                 ownWindow:own
+                                                   content:content];
           dispatch_async(dispatch_get_main_queue(), ^{ completion(startErr); });
         }];
   }
+}
+
+- (void)followTrack:(RTCVideoTrack *)videoTrack {
+  if (!self.recording || self.filmedTrack == nil || videoTrack == nil) return;
+  if (self.filmedTrack == videoTrack) return;
+  [self.filmedTrack removeRenderer:self.trackSink];
+  self.filmedTrack = videoTrack;
+  [self.filmedTrack addRenderer:self.trackSink];
+  NSLog(@"[MacScreenRecorder] following the share's new source");
 }
 
 - (void)stopWithCompletion:(void (^)(NSError * _Nullable))completion {
@@ -108,6 +172,13 @@ static NSString * const kDomain = @"MacScreenRecorder";
     return;
   }
   self.recording = NO;
+  if (self.filmedTrack != nil) {
+    [self.filmedTrack removeRenderer:self.trackSink];
+    self.filmedTrack = nil;
+  }
+  // A track frame still being appended lands before the writer finishes.
+  dispatch_queue_t trackQueue = self.trackQueue;
+  if (trackQueue != nil) dispatch_sync(trackQueue, ^{});
 
   void (^finishWriter)(NSError *) = ^(NSError *streamErr) {
     [self.micSession stopRunning];
@@ -124,6 +195,7 @@ static NSString * const kDomain = @"MacScreenRecorder";
     void (^cleanup)(void) = ^{
       self.writer = nil;
       self.videoInput = nil;
+      self.trackAdaptor = nil;
       self.systemAudioInput = nil;
       self.micAudioInput = nil;
       self.hasSystemAudioInput = NO;
@@ -172,7 +244,7 @@ static NSString * const kDomain = @"MacScreenRecorder";
 
     // AVFoundation requires EVERY input added to the writer to be marked
     // finished before finishWriting (else it stalls). So mark all added inputs.
-    [self.videoInput markAsFinished];
+    if (self.videoInput) [self.videoInput markAsFinished];
     if (self.hasSystemAudioInput) [self.systemAudioInput markAsFinished];
     if (self.hasMicInput) [self.micAudioInput markAsFinished];
 
@@ -203,21 +275,39 @@ static NSString * const kDomain = @"MacScreenRecorder";
 
 #pragma mark - Setup
 
-- (NSError * _Nullable)startCaptureForDisplay:(SCDisplay *)display API_AVAILABLE(macos(13.0)) {
+- (NSError * _Nullable)startCaptureForDisplay:(SCDisplay *)display
+                                    ownWindow:(nullable SCWindow *)ownWindow
+                                      content:(SCShareableContent *)content
+    API_AVAILABLE(macos(13.0)) {
   NSError *err = nil;
 
-  SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display
-                                               excludingApplications:@[]
-                                                    exceptingWindows:@[]];
+  // Filming our share: the stream is kept for the system audio only. Its
+  // filter takes every running app's audio but none of their windows, its
+  // picture is tiny and never written. Filming our window: the window is the
+  // filter, and its app's audio is the call (Hollow plays every voice).
+  BOOL filmsTrack = self.audioOnlyStream;
+  SCContentFilter *filter =
+      ownWindow != nil
+          ? [[SCContentFilter alloc] initWithDesktopIndependentWindow:ownWindow]
+          : [[SCContentFilter alloc] initWithDisplay:display
+                                includingApplications:content.applications
+                                     exceptingWindows:content.windows];
 
   SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
-  config.width = (NSInteger)display.width * 2;
-  config.height = (NSInteger)display.height * 2;
-  config.minimumFrameInterval = CMTimeMake(1, 30);
+  if (filmsTrack) {
+    config.width = 64;
+    config.height = 64;
+    config.minimumFrameInterval = CMTimeMake(1, 1);
+  } else {
+    CGFloat scale = NSScreen.mainScreen.backingScaleFactor ?: 2.0;
+    config.width = ((NSInteger)(ownWindow.frame.size.width * scale)) & ~1;
+    config.height = ((NSInteger)(ownWindow.frame.size.height * scale)) & ~1;
+    config.minimumFrameInterval = CMTimeMake(1, 30);
+  }
   config.pixelFormat = kCVPixelFormatType_32BGRA;
   config.queueDepth = 6;
-  config.showsCursor = YES;
-  config.scalesToFit = NO;
+  config.showsCursor = !filmsTrack;
+  config.scalesToFit = !filmsTrack;
   // Capture system audio (peer voices, music, alerts) and DON'T exclude
   // our own process — WebRTC plays remote peer audio inside Hollow.
   config.capturesAudio = YES;
@@ -243,13 +333,16 @@ static NSString * const kDomain = @"MacScreenRecorder";
       AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
     },
   };
-  self.videoInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
-                                                       outputSettings:videoSettings];
-  self.videoInput.expectsMediaDataInRealTime = YES;
-  if (![self.writer canAddInput:self.videoInput]) {
-    return [self errorWithCode:-4 message:@"Cannot add video input"];
+  // Filming a track, the video input waits for the first frame's size.
+  if (!filmsTrack) {
+    self.videoInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                                         outputSettings:videoSettings];
+    self.videoInput.expectsMediaDataInRealTime = YES;
+    if (![self.writer canAddInput:self.videoInput]) {
+      return [self errorWithCode:-4 message:@"Cannot add video input"];
+    }
+    [self.writer addInput:self.videoInput];
   }
-  [self.writer addInput:self.videoInput];
 
   NSDictionary *systemAudioSettings = @{
     AVFormatIDKey: @(kAudioFormatMPEG4AAC),
@@ -348,7 +441,132 @@ static NSString * const kDomain = @"MacScreenRecorder";
   }
 
   self.recording = YES;
+  if (filmsTrack) {
+    self.trackQueue = dispatch_queue_create("com.anonlisten.hollow.rec.track",
+                                            DISPATCH_QUEUE_SERIAL);
+    self.trackSlot = dispatch_semaphore_create(1);
+    self.trackSink = [[MacRecorderTrackSink alloc] init];
+    self.trackSink.owner = self;
+    [self.filmedTrack addRenderer:self.trackSink];
+  }
   return nil;
+}
+
+#pragma mark - Picture from our share's track
+
+- (void)takeTrackFrame:(RTCVideoFrame *)frame {
+  if (!self.recording) return;
+  dispatch_semaphore_t slot = self.trackSlot;
+  dispatch_queue_t queue = self.trackQueue;
+  if (slot == nil || queue == nil) return;
+  // Never queue behind the encoder: a busy recorder drops the frame, so it
+  // can never slow the share itself.
+  if (dispatch_semaphore_wait(slot, DISPATCH_TIME_NOW) != 0) return;
+  dispatch_async(queue, ^{
+    [self appendTrackFrame:frame];
+    dispatch_semaphore_signal(slot);
+  });
+}
+
+- (void)appendTrackFrame:(RTCVideoFrame *)frame {
+  if (!self.recording || self.writer == nil) return;
+  CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
+  if (CMTIME_IS_VALID(self.lastTrackPts) &&
+      CMTimeCompare(CMTimeSubtract(pts, self.lastTrackPts), CMTimeMake(1, 30)) < 0) {
+    return;
+  }
+  CVPixelBufferRef pb = [self copyPixelBufferOf:frame];
+  if (pb == NULL) return;
+
+  if (!self.writerStarted) {
+    NSInteger w = ((NSInteger)CVPixelBufferGetWidth(pb)) & ~1;
+    NSInteger h = ((NSInteger)CVPixelBufferGetHeight(pb)) & ~1;
+    if (w < 2 || h < 2) {
+      CVPixelBufferRelease(pb);
+      return;
+    }
+    NSDictionary *videoSettings = @{
+      AVVideoCodecKey: AVVideoCodecTypeH264,
+      AVVideoWidthKey: @(w),
+      AVVideoHeightKey: @(h),
+      // A later source of another size is fitted inside, aspect kept.
+      AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,
+      AVVideoCompressionPropertiesKey: @{
+        AVVideoAverageBitRateKey: @(8 * 1000 * 1000),
+        AVVideoMaxKeyFrameIntervalKey: @60,
+        AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+      },
+    };
+    AVAssetWriterInput *input =
+        [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                           outputSettings:videoSettings];
+    input.expectsMediaDataInRealTime = YES;
+    if (![self.writer canAddInput:input]) {
+      CVPixelBufferRelease(pb);
+      return;
+    }
+    [self.writer addInput:input];
+    self.videoInput = input;
+    self.trackAdaptor = [AVAssetWriterInputPixelBufferAdaptor
+        assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input
+                                   sourcePixelBufferAttributes:nil];
+    if (![self.writer startWriting]) {
+      CVPixelBufferRelease(pb);
+      return;
+    }
+    [self.writer startSessionAtSourceTime:pts];
+    @synchronized(self) { self.sessionStartPts = pts; }
+    self.writerStarted = YES;
+  }
+
+  if (self.writer.status == AVAssetWriterStatusWriting &&
+      self.videoInput.readyForMoreMediaData &&
+      [self.trackAdaptor appendPixelBuffer:pb withPresentationTime:pts]) {
+    self.videoSamples++;
+    self.lastTrackPts = pts;
+  }
+  CVPixelBufferRelease(pb);
+}
+
+/// A retained pixel buffer holding [frame]'s picture.
+- (CVPixelBufferRef)copyPixelBufferOf:(RTCVideoFrame *)frame CF_RETURNS_RETAINED {
+  id<RTCVideoFrameBuffer> buffer = frame.buffer;
+  if ([buffer isKindOfClass:[RTCCVPixelBuffer class]]) {
+    RTCCVPixelBuffer *cv = (RTCCVPixelBuffer *)buffer;
+    if (![cv requiresCropping]) return CVPixelBufferRetain(cv.pixelBuffer);
+  }
+  id<RTCI420Buffer> i420 = [buffer toI420];
+  const int w = i420.width;
+  const int h = i420.height;
+  if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return NULL;
+  CVPixelBufferRef out = NULL;
+  NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+  if (CVPixelBufferCreate(kCFAllocatorDefault, w, h,
+                          kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                          (__bridge CFDictionaryRef)attrs, &out) != kCVReturnSuccess) {
+    return NULL;
+  }
+  CVPixelBufferLockBaseAddress(out, 0);
+  uint8_t *dstY = CVPixelBufferGetBaseAddressOfPlane(out, 0);
+  const size_t strideY = CVPixelBufferGetBytesPerRowOfPlane(out, 0);
+  for (int y = 0; y < h; ++y) {
+    memcpy(dstY + y * strideY, i420.dataY + y * i420.strideY, (size_t)w);
+  }
+  uint8_t *dstUV = CVPixelBufferGetBaseAddressOfPlane(out, 1);
+  const size_t strideUV = CVPixelBufferGetBytesPerRowOfPlane(out, 1);
+  const int cw = i420.chromaWidth;
+  const int ch = i420.chromaHeight;
+  for (int y = 0; y < ch; ++y) {
+    uint8_t *row = dstUV + y * strideUV;
+    const uint8_t *u = i420.dataU + y * i420.strideU;
+    const uint8_t *v = i420.dataV + y * i420.strideV;
+    for (int x = 0; x < cw; ++x) {
+      row[2 * x] = u[x];
+      row[2 * x + 1] = v[x];
+    }
+  }
+  CVPixelBufferUnlockBaseAddress(out, 0);
+  return out;
 }
 
 #pragma mark - SCStreamOutput
@@ -361,6 +579,8 @@ static NSString * const kDomain = @"MacScreenRecorder";
   if (!CMSampleBufferDataIsReady(sampleBuffer)) return;
 
   if (type == SCStreamOutputTypeScreen) {
+    // Filming our share's track: this stream is here for its audio.
+    if (self.audioOnlyStream) return;
     // Inspect frame status. Skip only frames we genuinely can't write —
     // suspended (3) or stopped (5). Accept complete (0), idle (1), blank
     // (2), and started (4) so a static desktop still records from frame

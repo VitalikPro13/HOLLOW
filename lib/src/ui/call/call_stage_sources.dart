@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
+import 'package:hollow/src/core/providers/dm_stage.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/providers/local_nickname_provider.dart';
@@ -25,6 +26,8 @@ import 'package:hollow/src/ui/shell/user_context_menu.dart';
 import 'package:hollow/src/ui/shell/voice_quick_controls.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+export 'package:hollow/src/core/providers/dm_stage.dart';
+
 /// The DM call's name for the peer: your nickname for them, else theirs.
 String dmCallPeerName(WidgetRef ref, String master) {
   final nick = ref.watch(localNicknameProvider.select((m) => m[master]));
@@ -40,16 +43,6 @@ bool isDmCallWith(WidgetRef ref, CallState call, String master) =>
     call.peerId != null &&
     ref.watch(deviceLinkProvider).identityOf(call.peerId!) == master;
 
-/// Something in the call needs the stage (D2): a camera on either side, or a
-/// share being watched or sent. An unwatched offer does not.
-bool dmStageForced(CallState call) =>
-    call.isVideoEnabled ||
-    call.remoteVideoEnabled ||
-    call.isScreenSharing ||
-    call.watchingRemoteShare;
-
-/// The call id whose stage the user opened with "Open the call".
-final dmStageOpenedProvider = StateProvider<String?>((_) => null);
 
 /// Whether the DM with [master] shows the stage rather than the chat.
 bool watchDmStageShown(WidgetRef ref, String master) {
@@ -230,6 +223,9 @@ class DmCallStageSource extends CallStageSource {
       sharing: call.isScreenSharing,
       onShare: callCanShareScreen && active
           ? () => toggleDmScreenShare(context, ref)
+          : null,
+      onChangeSource: callCanShareScreen && active
+          ? () => changeDmShareSource(context, ref)
           : null,
       layout: layout,
       onLayout: layout == null
@@ -528,6 +524,9 @@ class VcCallStageSource extends CallStageSource {
       sharing: vc.isScreenSharing,
       onShare: callCanShareScreen
           ? () => toggleVcScreenShare(context, ref)
+          : null,
+      onChangeSource: callCanShareScreen
+          ? () => changeVcShareSource(context, ref)
           : null,
       layout: layout,
       onLayout: layout == null ? null : () => applyStageLayout(data, layout),

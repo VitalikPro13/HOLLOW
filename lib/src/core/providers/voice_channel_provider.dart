@@ -39,6 +39,8 @@ import 'package:hollow/src/core/services/macos_version.dart';
 import 'package:hollow/src/core/services/mac_sck_screen_audio_capturer.dart';
 import 'package:hollow/src/core/services/mobile_screen_audio_capturer.dart';
 import 'package:hollow/src/core/services/screen_audio_capturer.dart';
+export 'package:hollow/src/core/services/screen_audio_capturer.dart'
+    show ShareAudioCapture, ShareAudioCaptureStarter;
 import 'package:hollow/src/core/services/screen_audio_receiver.dart';
 import 'package:hollow/src/core/services/share_audio_level.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
@@ -307,17 +309,6 @@ class VoiceChannelState {
   }
 }
 
-/// A running share-audio capture: the desktop capturer process, or a phone's
-/// native capture feeding the Rust encoder.
-abstract interface class ShareAudioCapture {
-  bool get isActive;
-  Future<void> stop();
-}
-
-/// Starts the platform's share-audio capture; null when it could not start.
-typedef ShareAudioCaptureStarter = Future<ShareAudioCapture?> Function(
-    void Function(Uint8List packet) onPacket);
-
 class _ShareAudioAdapter implements ShareAudioCapture {
   _ShareAudioAdapter(this._isActive, this._stop);
   final bool Function() _isActive;
@@ -516,7 +507,14 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       ref.read(channelListProvider)[channelId]?.usesSubgroup ?? false;
 
   /// Shared screen capture stream (captured once, shared across outgoing PCs).
-  MediaStream? _screenCaptureStream;
+  /// Every write is announced through [ShareCapture.noteOwnShare].
+  MediaStream? _screenCaptureStreamValue;
+  MediaStream? get _screenCaptureStream => _screenCaptureStreamValue;
+  set _screenCaptureStream(MediaStream? capture) {
+    _screenCaptureStreamValue = capture;
+    ShareCapture.noteOwnShare(ShareOwner.room, capture);
+  }
+
   RTCVideoRenderer? _localScreenPreviewRenderer;
   int _screenShareMaxWidth = 1920;
   int _screenShareMaxHeight = 1080;
@@ -1892,6 +1890,124 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// the picker is up meanwhile, and a second start would race it.
   bool _shareStarting = false;
 
+  /// True while [switchScreenShareSource] moves the share to a new capture.
+  bool _shareSwitching = false;
+
+  /// Moves our live share to another screen or window without ending it
+  /// (#172). The session, its origin, every leg, sender and frame cryptor stay,
+  /// so watchers keep watching with no new prompt; only the capture changes,
+  /// and the share audio is captured again for the new source. A cancelled or
+  /// failed capture leaves the share as it was. True once the share runs on
+  /// the new source.
+  Future<bool> switchScreenShareSource(
+    String sourceId, {
+    int pid = 0,
+    int windowHwnd = 0,
+  }) async {
+    final session = _shareSessionId;
+    if (session == null ||
+        !state.isScreenSharing ||
+        _shareSwitching ||
+        _shareSuperseded(session)) {
+      return false;
+    }
+    _shareSwitching = true;
+    MediaStream? capture;
+    try {
+      capture = await ShareCapture.open(
+          sourceId: sourceId,
+          width: _screenShareMaxWidth,
+          height: _screenShareMaxHeight,
+          fps: _screenShareFps,
+          shareAudio: _screenShareAudio);
+      if (_shareSuperseded(session)) return false;
+      final old = _screenCaptureStream;
+      // The fields move first: the track poller, any leg built from here on
+      // and any audio capture started from here on read the new source.
+      _screenCaptureStream = capture;
+      _screenSharePid = pid;
+      _screenShareHwnd = windowHwnd;
+      final next = capture;
+      capture = null;
+      _localScreenPreviewRenderer?.srcObject = next;
+      final direct = {..._outgoingScreenShares};
+      final ingests = {
+        for (final branch in _fwdBranches.values)
+          if (branch.ingest != null) branch: branch.ingest!,
+      };
+      final rebuild = <String>[];
+      final reingest = <_FwdBranch>[];
+      for (final e in direct.entries) {
+        if (!await _moveLeg(e.value, next)) rebuild.add(e.key);
+      }
+      for (final e in ingests.entries) {
+        if (!await _moveLeg(e.value, next)) reingest.add(e.key);
+      }
+      // A leg that cannot carry the new source (or its cap at the new size)
+      // is offered again from it, never left on the capture about to stop.
+      for (final viewer in rebuild) {
+        if (_shareSuperseded(session) ||
+            !identical(_outgoingScreenShares[viewer], direct[viewer])) {
+          continue;
+        }
+        try {
+          await _sendScreenShareToPeer(viewer);
+        } catch (e) {
+          _vcLog('[HOLLOW-VC] Share leg to $viewer not rebuilt: $e');
+        }
+      }
+      for (final branch in reingest) {
+        final svc = ingests[branch];
+        if (_shareSuperseded(session) || !identical(branch.ingest, svc)) {
+          continue;
+        }
+        branch.ingest = null;
+        await svc?.close();
+        await _dropShareCryptors(branch.forwarderId);
+        await _ensureIngestLeg(branch);
+      }
+      if (_screenShareAudio && !_shareSuperseded(session)) {
+        await _restartShareAudioFor(session);
+      }
+      await ShareCapture.close(old, null);
+      _vcLog('[HOLLOW-VC] Share moved to a new source');
+      return true;
+    } catch (e) {
+      _vcLog('[HOLLOW-VC] Share source switch failed, keeping the old one: $e');
+      return false;
+    } finally {
+      _shareSwitching = false;
+      await ShareCapture.close(capture, null);
+    }
+  }
+
+  /// Moves one outgoing leg to [next]; false when it must be offered again.
+  Future<bool> _moveLeg(ScreenShareService leg, MediaStream next) async {
+    try {
+      return await leg.replaceCaptureStream(next);
+    } catch (e) {
+      _vcLog('[HOLLOW-VC] A share leg could not take the new source: $e');
+      return false;
+    }
+  }
+
+  /// The share audio follows a new source: the old capture stops before the
+  /// first await that could let a packet of it through, the entire-screen
+  /// voice redirect is armed or disarmed for the new kind (stop the capture
+  /// first, then disarm), and one new capture starts.
+  Future<void> _restartShareAudioFor(String session) async {
+    await _stopShareAudio();
+    final entire = _screenSharePid == 0 && _screenShareHwnd == 0;
+    final wantRedirect = entire && (debugArmEveryShare || Platform.isWindows);
+    if (!wantRedirect && _voiceRedirectActive) {
+      await _disarmVoiceRedirect();
+    } else if (wantRedirect && !_voiceRedirectActive) {
+      await _armVoiceRedirect(session);
+    }
+    if (_shareSuperseded(session)) return;
+    await _startShareAudio(session);
+  }
+
   /// A stop, a leave, a kick or a newer start took [session] while it opened.
   bool _shareStartLost(String session) =>
       _shareSessionId != session || !state.isInVoiceChannel || _leaving;
@@ -1935,6 +2051,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       if (_shareStartLost(session)) return null;
       kept = true;
       return (capture: capture, preview: preview, origin: origin);
+    } catch (e) {
+      _vcLog('[HOLLOW-VC] Share capture did not open ($sourceId): $e');
+      rethrow;
     } finally {
       _shareStarting = false;
       if (!kept) {
@@ -2360,13 +2479,19 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     try {
       // Clamp to what THIS viewer's display can show.
       final (effMaxW, effMaxH) = _effectiveCapFor(peerId);
+      final offered = _screenCaptureStream!;
       final sdp = await service.createOfferFromStream(
-        _screenCaptureStream!,
+        offered,
         maxWidth: effMaxW,
         maxHeight: effMaxH,
         fps: _screenShareFps,
         profile: _screenShareProfile,
       );
+      // The share changed source while this leg was built.
+      final current = _screenCaptureStream;
+      if (current != null && !identical(current, offered)) {
+        await service.replaceCaptureStream(current);
+      }
 
       if (service.pc != null && _service?.frameCryptor != null) {
         await _enableSframeOnScreenSharePc(
@@ -3439,14 +3564,19 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     };
     try {
       final (capW, capH) = _ingestCap(branch);
+      final offered = _screenCaptureStream!;
       await service.createOfferFromStream(
-        _screenCaptureStream!,
+        offered,
         maxWidth: capW,
         maxHeight: capH,
         fps: _screenShareFps,
         profile: _screenShareProfile,
         simulcast: branch.simulcast,
       );
+      final current = _screenCaptureStream;
+      if (current != null && !identical(current, offered)) {
+        await service.replaceCaptureStream(current);
+      }
       if (service.pc != null && _service?.frameCryptor != null) {
         await _enableSframeOnScreenSharePc(
             service.pc!, _service!.frameCryptor!, branch.forwarderId,

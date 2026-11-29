@@ -889,7 +889,21 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
       result([FlutterError errorWithCode:@"BAD_PATH" message:@"Output path missing" details:nil]);
       return;
     }
-    [[MacScreenRecorder sharedInstance] startWithOutputPath:path completion:^(NSError *err) {
+    // Our share's video track films what we share; none = our own window.
+    RTCVideoTrack *videoTrack = nil;
+    NSString *trackId = call.arguments[@"videoTrackId"];
+    if ([trackId isKindOfClass:NSString.class] && trackId.length > 0) {
+      videoTrack = [self hollowLocalVideoTrack:trackId];
+      if (videoTrack == nil) {
+        result([FlutterError errorWithCode:@"BAD_TRACK"
+                                   message:@"The shared video track is gone"
+                                   details:nil]);
+        return;
+      }
+    }
+    [[MacScreenRecorder sharedInstance] startWithOutputPath:path
+                                                 videoTrack:videoTrack
+                                                 completion:^(NSError *err) {
       if (err) {
         result([FlutterError errorWithCode:@"START_FAILED"
                                    message:err.localizedDescription ?: @"Recording start failed"
@@ -900,6 +914,23 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
         });
       }
     }];
+#else
+    result([FlutterError errorWithCode:@"ERROR" message:@"macOS only" details:nil]);
+#endif
+  } else if ([@"hollowMacRecordFollowTrack" isEqualToString:call.method]) {
+#if TARGET_OS_OSX
+    NSString *trackId = call.arguments[@"videoTrackId"];
+    RTCVideoTrack *videoTrack = [trackId isKindOfClass:NSString.class]
+                                    ? [self hollowLocalVideoTrack:trackId]
+                                    : nil;
+    if (videoTrack == nil) {
+      result([FlutterError errorWithCode:@"BAD_TRACK"
+                                 message:@"The shared video track is gone"
+                                 details:nil]);
+      return;
+    }
+    [[MacScreenRecorder sharedInstance] followTrack:videoTrack];
+    result(@(YES));
 #else
     result([FlutterError errorWithCode:@"ERROR" message:@"macOS only" details:nil]);
 #endif
@@ -3140,6 +3171,14 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     }
   }
   return nil;
+}
+
+/// One of OUR local video tracks by id (a capture we made); nil for a remote
+/// track, an audio track or an unknown id.
+- (RTCVideoTrack*)hollowLocalVideoTrack:(NSString*)trackId {
+  id<LocalTrack> local = self.localTracks[trackId];
+  if (![local isKindOfClass:[LocalVideoTrack class]]) return nil;
+  return ((LocalVideoTrack*)local).videoTrack;
 }
 
 - (RTCRtpSender*)getRtpSenderById:(RTCPeerConnection*)peerConnection Id:(NSString*)Id {

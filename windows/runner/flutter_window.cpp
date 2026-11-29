@@ -130,6 +130,13 @@ bool FlutterWindow::ExitFullscreen() {
   // instead of being sized to a remembered rect. The DWM margins are never
   // touched in either direction, which is what brings the frameless title bar
   // and the resize border back exactly as they were.
+  if (saved_placement_.showCmd == SW_SHOWMAXIMIZED) {
+    // Straight from the monitor rect to the maximized one. Given a window
+    // that is not zoomed, SetWindowPlacement first moves it to its normal
+    // rect and only then maximizes: a frame of the whole window jumping small
+    // and back (#170). Here it only stores the normal rect.
+    ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+  }
   SetWindowPlacement(hwnd, &saved_placement_);
   SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |

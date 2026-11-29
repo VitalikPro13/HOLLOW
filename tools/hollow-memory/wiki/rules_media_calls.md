@@ -190,8 +190,11 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `sendScreenAudio` drops over 256KB buffered. VC mesh glare is the
   OPPOSITE (`feedback_vc_join_double_announce_race`).
 - Share WebRTC reconnection = receiver-initiates, sender-catches. `feedback_webrtc_patterns`.
-- Windows mid-call media: `addTrack`/`removeTrack` + renegotiate, NEVER `replaceTrack`.
-  Live `setParameters` WORKS. `project_webrtc_engine_screenshare_research`.
+- Windows mid-call media: `addTrack`/`removeTrack` + renegotiate, NEVER `replaceTrack` to
+  turn a camera or mic on or off (null -> track never fires the far side's onTrack). ONE
+  exception: a share changing source swaps a LIVE track for a live track on the same sender
+  (`ScreenShareService.replaceCaptureStream`, #172); the receiver's track never changes.
+  Proven on the Windows fleet (`i15_media_desktop`). Live `setParameters` WORKS. `project_webrtc_engine_screenshare_research`.
 - `disconnected` is NOT a hangup, and NEVER restarts ICE: lanes HOLD it
   (`LinkWatchdog`, 45s); recovery REBUILDS the media session (an in-place restart kills
   SFrame), only after `failed`; ONLY `onGiveUp` ends a call. Cameras carry a rung cap.
@@ -407,6 +410,18 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   size and `stride()`, never a window rect, and leaves at the share's ONE output size (first
   real frame), letterboxed (#165, `BUILDING.md` item 5). A change there means a DLL rebuild on
   the PC's warm tree and a `.so` rebuild on the VM; the patch file moves with both.
+- A Windows WINDOW share starts only if that capturer can raise the window
+  (`FocusOnSelectedSource`: `BringWindowToTop` + `SetForegroundWindow`), so it needs Hollow to
+  be the foreground process (a click on Share is); otherwise getDisplayMedia throws `desktop
+  capture failed to start!` (the Windows fleet always: `fleet_probe`). A start that throws is
+  logged (`Share capture did not open`, `Failed to start screen share`) and reaches the caller,
+  which toasts "Couldn't share your screen", voice room AND DM call; never a quiet return.
+- Source listing runs on the PLATFORM thread (= the Flutter UI thread on Windows) and waits
+  behind the media list's queued thumbnails (each a full-size capture + JPEG). Only a full
+  listing (`getDesktopSources`, the picker's first load) captures every thumbnail; the
+  picker's refresh and a share start/switch re-list (`updateDesktopSources`, no thumbnails),
+  and the next refresh starts only after the last one ended. A thumbnail round per 3 s tick
+  while a share captured froze the app for minutes (#172, fleet stacks in `i-media` HANDOFF).
 - That capturer's thread NEVER waits on the signaling thread (#166, `BUILDING.md` item 6): the
   signaling thread destroys a stopped share's capturer and joins the capture thread, so a
   paused/failed/resumed report is POSTED with a reference, and `Stop()` ends the loop and
@@ -422,6 +437,27 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   their first await, `_shareEnding` refuses watches and empties the audience, a token mutes any
   capture its share no longer owns. Never dial a general data channel to the relay's forwarder
   (Rust's J1 refuses it). #135, `test/vc_forwarder_share_audio_test.dart`.
+- A live share changes source without ending (#172, `switchScreenShareSource` in both
+  providers, "Change what you share" beside Stop sharing): a new capture opens with the share's
+  own settings, the share's stream field moves FIRST (track pollers, new legs and
+  `ShareCapture.ownShares` read it), and so do the source's pid/hwnd, so a leg built during the
+  switch (a re-watch) sends the new source and captures ITS audio. Every leg (direct, forwarder
+  ingest, the DM leg) takes it by `replaceCaptureStream` (same sender, transceiver, SFrame
+  cryptor; content hint and cap re-applied for the new size); a leg that throws, or whose
+  connected sender refuses the cap at the new size (false), is offered again from the new
+  capture (an ingest closed and re-ingested), never left on the old one or above its viewer's cap.
+  A leg still being built swaps when its offer returns, and only then does the old capture stop.
+  Session, origin and watchers stay: no offer, no `screen_state`, no new consent. The share audio
+  is captured again for the new source (stop first; to an entire screen the Windows redirect arms
+  before the new capture, away from one the capture stops before the disarm). A cancelled or
+  failed pick leaves the share untouched; on Wayland the change always asks the portal afresh.
+  `test/share_source_switch_test.dart`, `dm_share_start_test`, `dm_share_audio_test`.
+- The DM share's audio (`CallNotifier._startDmShareAudio`) has the VC shape: a token per start,
+  checked after EVERY await (data channel, redirect arm), packets dropped unless that start and its
+  leg are current; a lost start opens nothing more and disarms a redirect armed for nobody. Every
+  path drops the leg with `_takeOutgoingScreenShare()` BEFORE awaiting its close, and the leg's own
+  audio generation (`ScreenShareService.startScreenAudioCapture`) stops a capture still opening when
+  the leg stops or closes. A new await in that start needs its own check (`test/dm_share_audio_test.dart`).
 - Wayland share = PORTAL-FIRST: NEVER enumerate desktop sources there; shares ride the
   `wayland-portal:<gen>` sentinel, same gen = silent re-share.
   `feedback_wayland_window_capture_sigsegv`.

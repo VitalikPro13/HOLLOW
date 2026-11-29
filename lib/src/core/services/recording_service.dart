@@ -29,14 +29,21 @@ class RecordingResult {
   });
 }
 
-/// Spawns a recorder for the full screen plus microphone, and system audio
-/// where the platform allows, into an MP4 the user can upload.
+/// Records a call into an MP4 the user can upload: the picture of what we
+/// share (or Hollow's own window), the whole call's audio and the microphone.
 ///
 /// One recording at a time; the MP4 is the only artifact left behind.
 class RecordingService {
-  RecordingService._();
+  @visibleForTesting
+  RecordingService.internal();
 
-  static final RecordingService instance = RecordingService._();
+  static final RecordingService _instance = RecordingService.internal();
+
+  /// Test seam: stands in for the platform recorder.
+  @visibleForTesting
+  static RecordingService? debugOverride;
+
+  static RecordingService get instance => debugOverride ?? _instance;
 
   static const MethodChannel _channel = MethodChannel('FlutterWebRTC.Method');
 
@@ -86,7 +93,15 @@ class RecordingService {
   /// endpoint ids Hollow is configured to use, so the recorder loopbacks the
   /// device remote voices actually play on and captures the mic actually in
   /// use, not the eConsole defaults (#53).
-  Future<void> start({String? renderDeviceId, String? captureDeviceId}) async {
+  ///
+  /// [videoTrackId] names our share's video track: the picture is exactly
+  /// what we share. Without it the picture is Hollow's own window, never the
+  /// whole screen (#171).
+  Future<void> start({
+    String? renderDeviceId,
+    String? captureDeviceId,
+    String? videoTrackId,
+  }) async {
     if (isRecording) {
       throw StateError('Already recording');
     }
@@ -110,6 +125,7 @@ class RecordingService {
           method,
           {
             'path': outFile,
+            'videoTrackId': ?videoTrackId,
             if (Platform.isWindows && renderDeviceId != null &&
                 renderDeviceId.isNotEmpty)
               'renderDeviceId': renderDeviceId,
@@ -168,6 +184,21 @@ class RecordingService {
     unawaited(process.exitCode.then((code) {
       _exitCompleter?.complete(code);
     }));
+  }
+
+  /// Points the picture at our share's new video track, after the share
+  /// changed source (#172). The file, its audio and its clock carry on.
+  Future<void> followTrack(String videoTrackId) async {
+    if (!_nativeRecording) return;
+    final method = Platform.isMacOS
+        ? 'hollowMacRecordFollowTrack'
+        : 'hollowWinRecordFollowTrack';
+    try {
+      await PerfSentinel.timedChannelCall<bool>(
+          _channel, method, {'videoTrackId': videoTrackId});
+    } on PlatformException catch (e) {
+      _recLog('follow track failed: ${e.code} ${e.message}');
+    }
   }
 
   /// Stop the current recording, finalize the MP4, and return the result.

@@ -4,37 +4,50 @@
 
 File: `lib/src/core/services/recording_service.dart`
 
-Singleton (`RecordingService.instance`). Captures the screen + audio to MP4 file. One recording at a time.
+Singleton (`RecordingService.instance`, `debugOverride` for tests). Records a call to MP4. One recording at a time.
+
+### What the picture is (#171, Nov 28)
+
+Never the whole screen. `start(videoTrackId:)`:
+- **Our share's video track** (`ShareCapture.ownShares`, kept PER OWNER, `ShareOwner.room` / `ShareOwner.dmCall`, each written only by its own provider whenever its capture stream changes; one owner clearing never touches the other's, so a DM ring cleaned up while a room share runs keeps that share's recording): the file shows exactly what we share, at the share's capture size. `followTrack(id)` (`hollowWin/MacRecordFollowTrack`) re-targets it when the share changes source (#172); the file, its audio and its clock carry on.
+- **No track** = Hollow's own window (Windows: WGC `CreateForWindow` on the process's visible `FLUTTER_RUNNER_WIN32_WINDOW`; macOS: an SCK desktop-independent-window filter on our largest on-screen layer-0 window).
+
+The native side looks the id up among OUR local tracks only (`LocalVideoTrackForId` / `hollowLocalVideoTrack:`), never a remote one; a gone track = `BAD_TRACK` and the start fails.
+
+Native traps: Windows window mode does the WGC readback (device, context, staging texture) under `mtx_`, which Cleanup resets them under, so Stop's Finalize waits for a frame in flight and a later frame finds `recording_` off; the destructor joins every thread. macOS track mode keeps an SCK stream for the system audio only: its filter includes every running app but excepts all their windows (no picture, no cursor), and its screen samples drop on `audioOnlyStream`, fixed at start (never on `filmedTrack`, which goes nil at stop while SCK still delivers).
 
 ### Platform Paths
 
-**macOS (native):** Calls `hollowMacStartScreenRecord` / `hollowMacStopScreenRecord` via `FlutterWebRTC.Method` channel. Native ScreenCaptureKit + AVAssetWriter in `packages/flutter_webrtc/macos/Classes/MacScreenRecorder.m`. Produces H.264 + 2 AAC tracks: system audio (from the SCK stream, `excludesCurrentProcessAudio=NO` so call voices are captured) + mic (a separate `AVCaptureSession`, normalized to 48k s16 stereo to match). No gain boost (the old 6x rebuild caused pitch issues — removed). **Corruption fix (2026-06-27):** every `appendSampleBuffer` is guarded on `writer.status==AVAssetWriterStatusWriting` — without it, one rejected audio buffer (the AAC encoder threw OSStatus `-12785` on the SCK system-audio format) flipped the writer to Failed and the OTHER tracks kept appending to a dead writer → `cancelWriting` → MP4 with no moov atom (unplayable). The stop path also surfaces `firstFail`/`asbd` diagnostics to Dart (`_recLog` → `hollow_debug.log`) since native NSLog is invisible over SSH.
+**Windows (native):** `hollowWinStartScreenRecord` / `hollowWinRecordFollowTrack` / `hollowWinStopScreenRecord`, `packages/flutter_webrtc/windows/win_screen_recorder.cc`. A track picture is a renderer on the track (`TrackSink`) feeding a one-slot mailbox a video thread drains (newest frame wins): the capture thread never waits on the encoder, so recording cannot slow the share. The window picture is WGC, its pool remade on a resize. Both go through `SubmitBgra`: the Media Foundation writer is made at the FIRST frame, whose size (rounded down to even) fixes the output; later frames of another size (a new source, a resized window) are fitted inside with black bars. Audio is unchanged: WASAPI loopback of the device Hollow plays on + the mic it uses, mixed into ONE AAC track; the mixer drops audio until the writer exists. `RemoveRenderer` is never called under `mtx_` (a frame being delivered may wait for it). 30 fps cap.
 
-**Windows (native):** Calls `hollowWinStartScreenRecord` / `hollowWinStopScreenRecord`. Native Windows.Graphics.Capture + Media Foundation in `packages/flutter_webrtc/windows/win_screen_recorder.cc`. Produces H.264 + AAC MP4 with system audio (WASAPI loopback) + mic (WASAPI capture). Frame rate limited to 30fps (skips frames from high-refresh monitors).
+**macOS (native):** `hollowMacStartScreenRecord` / `hollowMacRecordFollowTrack` / `hollowMacStopScreenRecord`, `MacScreenRecorder.m`. The SCK stream stays for the system audio (`excludesCurrentProcessAudio=NO`) and the mic is a separate `AVCaptureSession` (two AAC tracks). Filming a track: the stream's own picture is 64x64 at 1 fps and ignored; track frames (a CVPixelBuffer, or I420 copied into NV12) are appended through a pixel buffer adaptor on a serial queue, a busy queue drops the frame, the video input is added at the first frame (its size, `AVVideoScalingModeResizeAspect` for later sizes), timestamps are host time like SCK's. Filming our window: the window is the SCK filter, so its audio is Hollow's own, which is the whole call. **Corruption fix (2026-06-27):** every append is guarded on `writer.status==Writing`; the stop path surfaces `firstFail`/`asbd` to `hollow_debug.log`.
 
-**Linux (ffmpeg):** Spawns `ffmpeg -f x11grab` + PulseAudio. Requires ffmpeg binary.
+**Linux:** no recorder in the call bar (`CallStageBar.recorderAvailable` is Windows and macOS). The old ffmpeg `x11grab` path in `RecordingService.start` is unreachable from the UI.
 
 ### Method Channel API
 
-- `hollowMac/WinStartScreenRecord` — args: `{path: String}`, returns: `{capturedSystemAudio: bool}`
-- `hollowMac/WinStopScreenRecord` — no args, returns: `bool`
-
-### State
-
-- `isRecording` — true when native or ffmpeg active
-- `_nativeRecording` — true for macOS/Windows native path (controls stop method branching)
-- `_capturedSystemAudio` — whether system audio was captured
-- `isAvailable` — true on macOS/Windows always, true on Linux only if ffmpeg found
+- `hollowMac/WinStartScreenRecord`: `{path, videoTrackId?, renderDeviceId?, captureDeviceId?}` (device ids Windows only), returns `{capturedSystemAudio: bool}`
+- `hollowMac/WinRecordFollowTrack`: `{videoTrackId}`
+- `hollowMac/WinStopScreenRecord`: no args, returns `bool`
 
 ### Recording Output
 
-Files saved to `~/Movies/Hollow Recordings` (macOS) or `~/Videos/Hollow Recordings` (Windows/Linux). Filename: `Hollow_YYYY-MM-DD_HH-MM-SS.mp4`.
+`~/Movies/Hollow Recordings` (macOS) or `~/Videos/Hollow Recordings` (Windows/Linux), shared by every profile; each profile lists its own for the wipe. Filename `Hollow_YYYY-MM-DD_HH-MM-SS.mp4`. Under 1 KiB written = failure, the file deleted.
 
 ## RecordingProvider
 
 File: `lib/src/core/providers/recording_provider.dart`
 
-`NotifierProvider<RecordingNotifier, RecordingState>`. Manages recording UI state. Optimistic start (sets `isMyRecording` immediately, rolls back on failure). Tracks `remoteRecording` map for peers who are recording. Toast notifications for remote peer start/stop, recording saved, and errors.
+`NotifierProvider<RecordingNotifier, RecordingState>`. ONE rule (#171): **a recording lasts as long as the stage it was started from.**
+- Started while we share (a share track exists): pins that share's OWNER (the newest live share) and films its track, follows that owner's track to a new source, stops when that owner's goes null (our share ended). Another owner's share never moves or ends it.
+- Started while we only watch: films our window; in a DM it stops when the stage goes (`dmStageUp`: active call AND a camera, a share, or "Open the call" for this call id; `core/providers/dm_stage.dart`, re-exported by `call_stage_sources.dart`), in a room or meeting when we leave or move rooms.
+- Either way the call ending stops it. Auto stops go through `stopRecording`, so the "Saved to" toast and the peers' `recording_stop` follow as for a press.
+- The announce targets (DM peer, or server and channel) are pinned at start, so a stop after the room is gone still reaches the people the start reached.
+- A stop pressed while the native start is in flight waits for it (`_starting`), else the recorder came up after the UI said it stopped. A user Stop and an auto-stop at once are ONE stop (`_stopping`): one `recording_stop`, one native stop.
+- Optimistic start (Stop live at once), rolled back on failure. `remoteRecorders` for peers' REC.
+- Tests: `test/recording_stage_test.dart`.
+
+The desktop call bar shows our own REC timer WITH a Stop button (`Stop recording`, red icon) next to it, in the pane and the fullscreen stage, besides the More menu item (`test/widget/call_bar_share_record_test.dart`).
 
 ## RecordingIndicator
 

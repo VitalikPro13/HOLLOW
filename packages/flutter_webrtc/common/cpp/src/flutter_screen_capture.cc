@@ -117,7 +117,8 @@ FlutterScreenCapture::FlutterScreenCapture(FlutterWebRTCBase* base)
 FlutterScreenCapture::~FlutterScreenCapture() = default;
 
 bool FlutterScreenCapture::BuildDesktopSourcesList(const EncodableList& types,
-                                                   bool force_reload) {
+                                                   bool force_reload,
+                                                   bool thumbnails) {
   size_t size = types.size();
   sources_.clear();
   for (size_t i = 0; i < size; i++) {
@@ -155,7 +156,7 @@ bool FlutterScreenCapture::BuildDesktopSourcesList(const EncodableList& types,
       source_list->RegisterMediaListObserver(this);
       medialist_[desktop_type] = source_list;
     }
-    source_list->UpdateSourceList(force_reload);
+    source_list->UpdateSourceList(force_reload, thumbnails);
     int count = source_list->GetSourceCount();
     for (int j = 0; j < count; j++) {
       sources_.push_back(source_list->GetSource(j));
@@ -167,7 +168,7 @@ bool FlutterScreenCapture::BuildDesktopSourcesList(const EncodableList& types,
 void FlutterScreenCapture::GetDesktopSources(
     const EncodableList& types,
     std::unique_ptr<MethodResultProxy> result) {
-  if (!BuildDesktopSourcesList(types, true)) {
+  if (!BuildDesktopSourcesList(types, true, true)) {
     result->Error("Bad Arguments", "Failed to get desktop sources");
     return;
   }
@@ -207,7 +208,7 @@ void FlutterScreenCapture::GetDesktopSources(
 void FlutterScreenCapture::UpdateDesktopSources(
     const EncodableList& types,
     std::unique_ptr<MethodResultProxy> result) {
-  if (!BuildDesktopSourcesList(types, false)) {
+  if (!BuildDesktopSourcesList(types, false, false)) {
     result->Error("Bad Arguments", "Failed to update desktop sources");
     return;
   }

@@ -346,7 +346,12 @@ class CallNotifier extends Notifier<CallState> {
 
   /// Capture stream + preview owned by the PROVIDER (not the share PC), so
   /// capture/preview live independently of whether the peer watches.
-  MediaStream? _dmScreenStream;
+  MediaStream? _dmScreenStreamValue;
+  MediaStream? get _dmScreenStream => _dmScreenStreamValue;
+  set _dmScreenStream(MediaStream? capture) {
+    _dmScreenStreamValue = capture;
+    ShareCapture.noteOwnShare(ShareOwner.dmCall, capture);
+  }
   RTCVideoRenderer? _dmScreenPreviewRenderer;
   Timer? _dmScreenTrackPoller;
 
@@ -1352,8 +1357,7 @@ class CallNotifier extends Notifier<CallState> {
         _sendSignal(peerId, 'end', callId);
       }
 
-      await _outgoingScreenShare?.close();
-      _outgoingScreenShare = null;
+      await _takeOutgoingScreenShare()?.close();
       await _incomingScreenShare?.close();
       _incomingScreenShare = null;
 
@@ -1729,12 +1733,16 @@ class CallNotifier extends Notifier<CallState> {
         await _sendDmScreenOffer();
       }
     } catch (e) {
-      debugPrint('[HOLLOW-CALL] Failed to start screen share: $e');
+      _callLog('[HOLLOW-CALL] Failed to start screen share: $e');
+      // Read before the teardown, which moves the share generation on.
+      final ended = lost();
       ShareAudioLevel.setSendingShareAudio(false);
       await _disarmVoiceRedirect();
       await _teardownDmShareCapture();
       state = state.copyWith(
           isScreenSharing: false, clearScreenShareLabel: true);
+      // The caller tells the person; a call that already ended has nothing to say.
+      if (!ended) rethrow;
     } finally {
       _dmShareStarting = false;
       await ShareCapture.close(capture, preview);
@@ -1751,14 +1759,18 @@ class CallNotifier extends Notifier<CallState> {
     final iceConfig = legIceConfig(peerId);
 
     // Close any prior outgoing share first, or its PC + thread-set is orphaned.
-    await _outgoingScreenShare?.close();
+    await _takeOutgoingScreenShare()?.close();
 
-    _outgoingScreenShare = ScreenShareService(
-      localPeerId: localPeerId,
-      iceServers: iceConfig,
-    );
+    final leg = debugDmShareLegFactory?.call() ??
+        ScreenShareService(
+          localPeerId: localPeerId,
+          iceServers: iceConfig,
+        );
+    _outgoingScreenShare = leg;
+    // An unwatch, stop, hang-up or newer offer took the share meanwhile.
+    bool lost() => !identical(leg, _outgoingScreenShare);
 
-    _outgoingScreenShare!.onIceCandidate = (candidate) {
+    leg.onIceCandidate = (candidate) {
       _sendSignal(peerId, 'screen_ice', jsonEncode({
         'call_id': callId,
         'candidate': candidate.candidate,
@@ -1771,73 +1783,237 @@ class CallNotifier extends Notifier<CallState> {
     try {
       // Clamp the share quality to what the peer's display can show.
       final (effMaxW, effMaxH) = _dmEffectiveCap();
-      final offerSdp = await _outgoingScreenShare!.createOfferFromStream(
-        _dmScreenStream!,
+      final offered = _dmScreenStream!;
+      final offerSdp = await leg.createOfferFromStream(
+        offered,
         maxWidth: effMaxW,
         maxHeight: effMaxH,
         fps: _dmShareFps,
         profile: _dmShareProfile,
       );
+      if (lost()) {
+        await leg.close();
+        return;
+      }
+      // The share changed source while this leg was built.
+      final current = _dmScreenStream;
+      if (current != null && !identical(current, offered)) {
+        await leg.replaceCaptureStream(current);
+        if (lost()) {
+          await leg.close();
+          return;
+        }
+      }
 
-      if (_outgoingScreenShare!.pc != null) {
-        await _enableSframeOnScreenShare(
-            _outgoingScreenShare!.pc!, peerId, isSender: true);
+      if (leg.pc != null) {
+        await _enableSframeOnScreenShare(leg.pc!, peerId, isSender: true);
+        if (lost()) {
+          await leg.close();
+          return;
+        }
       }
 
       _sendSignal(peerId, 'screen_offer',
           jsonEncode({'call_id': callId, 'sdp': offerSdp}));
 
-      // Share audio rides the data channel on Windows, Linux, macOS 13+, Android
-      // 10+ and iOS; mobile failures degrade gracefully to video-only.
-      final dcAudio = Platform.isWindows ||
-          Platform.isLinux ||
-          Platform.isAndroid ||
-          Platform.isIOS ||
-          (Platform.isMacOS && MacOsScreenAudioSupport.hasSckAudio);
-      if (_dmShareAudio && dcAudio) {
-        final webrtc = ref.read(webRtcProvider.notifier).service;
-        // The data channel is device-keyed: to the device in the call, never
-        // the master (Rust would pick its lowest device and relay the leg).
-        final audioPeer = legPeer(peerId);
-        if (!webrtc.hasPeerChannel(audioPeer)) {
-          _callLog('[HOLLOW-AU-SCREEN] Ensuring WebRtcService DC for $audioPeer');
-          await webrtc.connectToPeer(audioPeer);
-        }
-
-        // ENTIRE-SCREEN anti-echo (Windows): the remote call voice plays from
-        // hollow.exe, so render it out-of-process and exclude THAT pid from the
-        // capture; Hollow's own in-app media is still captured.
-        int excludePid = 0;
-        final isEntireScreen = _dmSharePid == 0 && _dmShareHwnd == 0;
-        if (Platform.isWindows && isEntireScreen) {
-          try {
-            excludePid = await _service.startVoiceRedirect();
-            _voiceRedirectActive = excludePid != 0;
-            _callLog('[HOLLOW-AU-SCREEN] Voice redirect '
-                '${_voiceRedirectActive ? "armed (pid=$excludePid)" : "not armed "
-                    "(voices will be excluded via hollow.exe fallback)"}');
-          } catch (e) {
-            _callLog('[HOLLOW-AU-SCREEN] Voice redirect failed to arm: $e');
-          }
-        }
-
-        final streamId = _outgoingScreenShare!.pc?.getLocalStreams().firstOrNull?.id ?? 'call_$callId';
-        _callLog('[HOLLOW-AU-SCREEN] Starting screen audio capture (stream=$streamId)');
-        await _outgoingScreenShare!.startScreenAudioCapture(
-          streamId,
-          pid: _dmSharePid,
-          windowHwnd: _dmShareHwnd,
-          excludePid: excludePid,
-          onPacket: (packet) {
-            webrtc.sendScreenAudio(audioPeer, packet);
-          },
-        );
-      }
+      await _startDmShareAudio(leg, peerId, callId);
     } catch (e) {
       debugPrint('[HOLLOW-CALL] Failed to send screen share offer: $e');
-      await _disarmVoiceRedirect();
-      await _outgoingScreenShare?.close();
-      _outgoingScreenShare = null;
+      if (identical(leg, _outgoingScreenShare)) {
+        _outgoingScreenShare = null;
+        await _disarmVoiceRedirect();
+      }
+      await leg.close();
+    }
+  }
+
+  /// Takes our outgoing DM share leg for the caller to close. Taken BEFORE
+  /// the close: a share-audio start resuming during it must not find the leg
+  /// current, or its capture would start on a closed leg.
+  ScreenShareService? _takeOutgoingScreenShare() {
+    final leg = _outgoingScreenShare;
+    _outgoingScreenShare = null;
+    return leg;
+  }
+
+  /// Test seams: the DM share leg, and share audio plus the entire-screen
+  /// voice redirect on every platform.
+  @visibleForTesting
+  ScreenShareService Function()? debugDmShareLegFactory;
+  @visibleForTesting
+  bool debugArmEveryShare = false;
+
+  /// The excluded render child's pid while the voice redirect is armed.
+  int _dmExcludePid = 0;
+
+  /// Names the DM share-audio start running now; a start that resumes to
+  /// another one, or a packet of it, is dropped.
+  Object? _dmShareAudioToken;
+
+  /// Whether the live DM share still wants the entire-screen voice redirect.
+  bool _dmShareWantsRedirect() =>
+      _outgoingScreenShare != null &&
+      _dmShareAudio &&
+      _dmSharePid == 0 &&
+      _dmShareHwnd == 0 &&
+      (debugArmEveryShare || Platform.isWindows);
+
+  /// Starts [leg]'s share audio for the current source: over the data channel
+  /// to the device in the call, with the entire-screen voice redirect armed
+  /// once (Windows). Every await may lose the leg (an unwatch, Stop sharing,
+  /// a hang-up, a switch): from then on this start opens nothing more, and
+  /// a redirect it armed for nobody is disarmed.
+  Future<void> _startDmShareAudio(
+      ScreenShareService leg, String peerId, String callId) async {
+    // Share audio rides the data channel on Windows, Linux, macOS 13+, Android
+    // 10+ and iOS; mobile failures degrade gracefully to video-only.
+    final dcAudio = debugArmEveryShare ||
+        Platform.isWindows ||
+        Platform.isLinux ||
+        Platform.isAndroid ||
+        Platform.isIOS ||
+        (Platform.isMacOS && MacOsScreenAudioSupport.hasSckAudio);
+    if (!_dmShareAudio || !dcAudio) return;
+    final token = Object();
+    _dmShareAudioToken = token;
+    bool live() =>
+        identical(_dmShareAudioToken, token) &&
+        identical(leg, _outgoingScreenShare) &&
+        state.callId == callId &&
+        state.status == CallStatus.active &&
+        state.isScreenSharing;
+    Future<void> drop() async {
+      if (identical(_dmShareAudioToken, token)) _dmShareAudioToken = null;
+      if (_voiceRedirectActive && !_dmShareWantsRedirect()) {
+        await _disarmVoiceRedirect();
+      }
+    }
+
+    final webrtc = ref.read(webRtcProvider.notifier).service;
+    // The data channel is device-keyed: to the device in the call, never
+    // the master (Rust would pick its lowest device and relay the leg).
+    final audioPeer = legPeer(peerId);
+    if (!webrtc.hasPeerChannel(audioPeer)) {
+      _callLog('[HOLLOW-AU-SCREEN] Ensuring WebRtcService DC for $audioPeer');
+      await webrtc.connectToPeer(audioPeer);
+      if (!live()) return drop();
+    }
+
+    // ENTIRE-SCREEN anti-echo (Windows): the remote call voice plays from
+    // hollow.exe, so render it out-of-process and exclude THAT pid from the
+    // capture; Hollow's own in-app media is still captured.
+    if (_dmShareWantsRedirect() && !_voiceRedirectActive) {
+      try {
+        _dmExcludePid = await _service.startVoiceRedirect();
+        _voiceRedirectActive = _dmExcludePid != 0;
+        _callLog('[HOLLOW-AU-SCREEN] Voice redirect '
+            '${_voiceRedirectActive ? "armed (pid=$_dmExcludePid)" : "not armed "
+                "(voices will be excluded via hollow.exe fallback)"}');
+      } catch (e) {
+        _callLog('[HOLLOW-AU-SCREEN] Voice redirect failed to arm: $e');
+      }
+      if (!live()) return drop();
+    }
+
+    final streamId =
+        leg.pc?.getLocalStreams().firstOrNull?.id ?? 'call_$callId';
+    _callLog('[HOLLOW-AU-SCREEN] Starting screen audio capture (stream=$streamId)');
+    // A close of the leg during this start stops what it opens (the leg's own
+    // audio generation); a packet leaves only while this start is current.
+    await leg.startScreenAudioCapture(
+      streamId,
+      pid: _dmSharePid,
+      windowHwnd: _dmShareHwnd,
+      excludePid: _voiceRedirectActive ? _dmExcludePid : 0,
+      onPacket: (packet) {
+        if (!live()) return;
+        webrtc.sendScreenAudio(audioPeer, packet);
+      },
+    );
+  }
+
+  bool _dmShareSwitching = false;
+
+  /// Moves our live DM share to another screen or window without ending it
+  /// (#172): the leg, its sender and frame cryptor stay, so the peer keeps
+  /// watching with no new prompt. The share audio is captured again for the
+  /// new source. A cancelled or failed capture leaves the share as it was; a
+  /// leg that cannot carry the new source is offered again from it.
+  Future<bool> switchScreenShareSource(
+    String sourceId, {
+    int pid = 0,
+    int windowHwnd = 0,
+  }) async {
+    final peerId = state.peerId;
+    final callId = state.callId;
+    if (peerId == null ||
+        callId == null ||
+        state.status != CallStatus.active ||
+        !state.isScreenSharing ||
+        _dmShareStarting ||
+        _dmShareSwitching) {
+      return false;
+    }
+    final gen = _dmShareGen;
+    bool lost() =>
+        gen != _dmShareGen ||
+        state.callId != callId ||
+        state.status != CallStatus.active ||
+        !state.isScreenSharing;
+    _dmShareSwitching = true;
+    MediaStream? capture;
+    try {
+      capture = await ShareCapture.open(
+          sourceId: sourceId,
+          width: _dmShareMaxWidth,
+          height: _dmShareMaxHeight,
+          fps: _dmShareFps,
+          shareAudio: _dmShareAudio);
+      if (lost()) return false;
+      final old = _dmScreenStream;
+      // The source moves before the first await: a leg built from here on (a
+      // re-watch) sends this capture and captures this source's audio.
+      _dmScreenStream = capture;
+      _dmSharePid = pid;
+      _dmShareHwnd = windowHwnd;
+      final next = capture;
+      capture = null;
+      _dmScreenPreviewRenderer?.srcObject = next;
+      final leg = _outgoingScreenShare;
+      if (leg != null) {
+        if (_dmShareAudio) {
+          // The old source's audio stops first, then the redirect disarms
+          // when the new source is not a whole screen (the stop order).
+          _dmShareAudioToken = null;
+          await leg.stopScreenAudioCapture();
+          if (_voiceRedirectActive && !_dmShareWantsRedirect()) {
+            await _disarmVoiceRedirect();
+          }
+        }
+        var moved = false;
+        try {
+          moved = await leg.replaceCaptureStream(next);
+        } catch (e) {
+          _callLog('[HOLLOW-CALL] The share leg could not take the new source: $e');
+        }
+        if (!lost() && identical(leg, _outgoingScreenShare)) {
+          if (!moved) {
+            // Never left on the capture about to stop, nor above its cap.
+            await _sendDmScreenOffer();
+          } else if (_dmShareAudio) {
+            await _startDmShareAudio(leg, peerId, callId);
+          }
+        }
+      }
+      await ShareCapture.close(old, null);
+      _callLog('[HOLLOW-CALL] Share moved to a new source');
+      return true;
+    } catch (e) {
+      _callLog('[HOLLOW-CALL] Share source switch failed, keeping the old one: $e');
+      return false;
+    } finally {
+      _dmShareSwitching = false;
+      await ShareCapture.close(capture, null);
     }
   }
 
@@ -1854,6 +2030,7 @@ class CallNotifier extends Notifier<CallState> {
   /// Dispose the provider-owned DM capture stream + preview + poller.
   Future<void> _teardownDmShareCapture() async {
     _dmShareGen++;
+    _dmShareAudioToken = null;
     _dmScreenTrackPoller?.cancel();
     _dmScreenTrackPoller = null;
     if (_dmScreenPreviewRenderer != null) {
@@ -1915,8 +2092,7 @@ class CallNotifier extends Notifier<CallState> {
     _dmViewerHeight = 0;
     // Stop the capturer FIRST, then disarm: otherwise the window where the
     // remote voice's in-process volume is restored gets captured (echo blip).
-    await _outgoingScreenShare?.close();
-    _outgoingScreenShare = null;
+    await _takeOutgoingScreenShare()?.close();
     await _disarmVoiceRedirect();
     await _teardownDmShareCapture();
     state = state.copyWith(
@@ -2494,8 +2670,7 @@ class CallNotifier extends Notifier<CallState> {
     if (state.callId != callId) return;
     debugPrint('[HOLLOW-CALL] Call ended by $peerId');
     await _endOnce(CallEndCause.remoteEnd, () async {
-      await _outgoingScreenShare?.close();
-      _outgoingScreenShare = null;
+      await _takeOutgoingScreenShare()?.close();
       await _incomingScreenShare?.close();
       _incomingScreenShare = null;
       await _service.endCall();
@@ -2980,8 +3155,7 @@ class CallNotifier extends Notifier<CallState> {
       ref.read(webRtcProvider.notifier).service.onScreenAudioReceived = null;
     } catch (_) {}
     // Phase 6.25: Dispose screen share services to prevent GPU/memory leaks.
-    await _outgoingScreenShare?.close();
-    _outgoingScreenShare = null;
+    await _takeOutgoingScreenShare()?.close();
     await _incomingScreenShare?.close();
     _incomingScreenShare = null;
     // Opt-in watching (issue #38): call over = capture + watch state over.

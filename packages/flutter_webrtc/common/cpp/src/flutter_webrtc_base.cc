@@ -300,6 +300,14 @@ scoped_refptr<RTCMediaTrack> FlutterWebRTCBase ::MediaTrackForId(const std::stri
   return nullptr;
 }
 
+scoped_refptr<RTCVideoTrack> FlutterWebRTCBase::LocalVideoTrackForId(
+    const std::string& id) {
+  auto it = local_tracks_.find(id);
+  if (it == local_tracks_.end() || !it->second) return nullptr;
+  if (it->second->kind().std_string() != "video") return nullptr;
+  return static_cast<RTCVideoTrack*>(it->second.get());
+}
+
 void FlutterWebRTCBase::RemoveMediaTrackForId(const std::string& id) {
   auto it = local_tracks_.find(id);
   if (it != local_tracks_.end())
