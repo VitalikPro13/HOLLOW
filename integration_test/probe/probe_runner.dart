@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -19,6 +20,16 @@ import 'package:hollow/src/core/providers/theme_provider.dart'
 import 'package:hollow/src/core/services/attachment_export.dart'
     show exportAttachmentTo;
 import 'package:hollow/src/core/providers/display_scale_provider.dart';
+import 'package:hollow/src/core/providers/voice_channel_provider.dart'
+    show voiceChannelProvider;
+import 'package:hollow/src/core/providers/settings_provider.dart'
+    show
+        micGainProvider,
+        noiseSuppressAiProvider,
+        noiseSuppressEngineProvider,
+        voiceEnhanceDynamicProvider,
+        voiceEnhanceProvider,
+        voiceEnhanceStrengthProvider;
 import 'package:hollow/src/core/providers/overlay_mic_provider.dart';
 import 'package:hollow/src/core/providers/profile_draft_provider.dart';
 import 'package:hollow/src/core/providers/overlay_runtime_provider.dart';
@@ -42,6 +53,8 @@ import 'package:hollow/src/ui/dialogs/mnemonic_dialog.dart' show RecoveryPhraseG
 import 'package:hollow/src/ui/chat/video_message_bubble.dart'
     show InlineVideoPlayer, VideoMessageBubble;
 import 'package:video_player/video_player.dart' show VideoPlayer;
+import 'package:vm_service/vm_service.dart' as vm;
+import 'package:vm_service/vm_service_io.dart' as vm;
 import 'package:hollow/src/ui/shop/hollowpack_import.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
@@ -403,6 +416,8 @@ class ProbeRunner {
         'window_state',
         'expect_window_same',
         'focus_state',
+        'mem',
+        'voice_pref',
         'export_attachment',
         'kill_deposit',
         'expect_text',
@@ -421,6 +436,87 @@ class ProbeRunner {
         light ? ThemeMode.light : ThemeMode.dark;
     await settle(frames: step['frames'] as int? ?? 20);
     return 'theme ${light ? 'light' : 'dark'}';
+  }
+
+  /// Memory census for leak soaks (#176): process RSS plus the Dart heap from
+  /// this isolate's own VM service, so native growth = RSS minus Dart.
+  /// `gc: true` (default) collects first; `classes: N` adds the top N Dart
+  /// classes by retained bytes, the diff that names a Dart-side leak.
+  Future<String> _mem(Map<String, dynamic> step) async {
+    final rss = ProcessInfo.currentRss;
+    final out = <String, Object?>{
+      'rssMb': (rss / 1048576).toStringAsFixed(1),
+      'maxRssMb': (ProcessInfo.maxRss / 1048576).toStringAsFixed(1),
+    };
+    final info = await developer.Service.getInfo();
+    final ws = info.serverWebSocketUri;
+    if (ws == null) {
+      out['dart'] = 'no vm service';
+      return 'mem ${jsonEncode(out)}';
+    }
+    final svc = await vm.vmServiceConnectUri(ws.toString());
+    try {
+      var used = 0, cap = 0, ext = 0;
+      final top = <vm.ClassHeapStats>[];
+      final topN = step['classes'] as int? ?? 0;
+      final theVm = await svc.getVM();
+      for (final iso in theVm.isolates ?? const <vm.IsolateRef>[]) {
+        final prof =
+            await svc.getAllocationProfile(iso.id!, gc: step['gc'] != false);
+        used += prof.memoryUsage?.heapUsage ?? 0;
+        cap += prof.memoryUsage?.heapCapacity ?? 0;
+        ext += prof.memoryUsage?.externalUsage ?? 0;
+        if (topN > 0) top.addAll(prof.members ?? const []);
+      }
+      out['heapUsedMb'] = (used / 1048576).toStringAsFixed(1);
+      out['heapCapMb'] = (cap / 1048576).toStringAsFixed(1);
+      out['externalMb'] = (ext / 1048576).toStringAsFixed(1);
+      if (topN > 0) {
+        top.sort((a, b) => (b.bytesCurrent ?? 0).compareTo(a.bytesCurrent ?? 0));
+        out['classes'] = [
+          for (final m in top.take(topN))
+            '${m.classRef?.name}:${m.instancesCurrent}:${m.bytesCurrent}',
+        ];
+      }
+    } finally {
+      await svc.dispose();
+    }
+    final voice = container?.read(voiceChannelProvider.notifier).service;
+    if (voice != null) out['voice'] = await voice.debugMediaCensus();
+    return 'mem ${jsonEncode(out)}';
+  }
+
+  /// Drives the voice settings a soak cycles, through the same notifiers the
+  /// Settings page writes: `{"op":"voice_pref","key":"noise_ai","value":true}`.
+  /// Keys: noise_ai, noise_engine (rnnoise|dfn3), enhance_strength (percent),
+  /// mic_gain, enhance, enhance_dynamic.
+  Future<String> _voicePref(Map<String, dynamic> step) async {
+    final c = container;
+    if (c == null) throw _ProbeFailure('voice_pref needs the provider container');
+    final key = '${step['key']}';
+    final value = step['value'];
+    switch (key) {
+      case 'noise_ai':
+        await c.read(noiseSuppressAiProvider.notifier).setEnabled(value == true);
+      case 'noise_engine':
+        await c.read(noiseSuppressEngineProvider.notifier).setEngine('$value');
+      case 'enhance_strength':
+        await c
+            .read(voiceEnhanceStrengthProvider.notifier)
+            .setStrength((value as num).toDouble());
+      case 'mic_gain':
+        await c.read(micGainProvider.notifier).setGain((value as num).toDouble());
+      case 'enhance':
+        await c.read(voiceEnhanceProvider.notifier).setEnabled(value == true);
+      case 'enhance_dynamic':
+        await c
+            .read(voiceEnhanceDynamicProvider.notifier)
+            .setEnabled(value == true);
+      default:
+        throw _ProbeFailure('voice_pref: unknown key "$key"');
+    }
+    await settle(frames: step['frames'] as int? ?? 4);
+    return 'voice_pref $key=$value';
   }
 
   /// "Listen to my mic now" without the Settings tab: `on` starts the overlay
@@ -872,6 +968,12 @@ class ProbeRunner {
 
       case 'audio_state':
         return _audioState(step);
+
+      case 'mem':
+        return _mem(step);
+
+      case 'voice_pref':
+        return _voicePref(step);
 
       case 'export_attachment':
         return _exportAttachment(step);

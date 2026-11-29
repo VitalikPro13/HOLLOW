@@ -11,6 +11,7 @@ import 'desktop_capture_support.dart';
 import 'ice_privacy.dart';
 import 'ice_route_probe.dart';
 import 'screen_audio_capturer.dart';
+import 'sdp_sections.dart';
 import 'mac_sck_screen_audio_capturer.dart';
 import 'mobile_screen_audio_capturer.dart';
 import 'macos_version.dart';
@@ -784,6 +785,7 @@ class ScreenShareService {
       _log('[HOLLOW-SCREEN] handleAnswer: no PC');
       return;
     }
+    checkSdpSections(sdp);
 
     await _pc!.setRemoteDescription(RTCSessionDescription(sdp, 'answer'));
     _remoteDescriptionSet = true;
@@ -797,6 +799,8 @@ class ScreenShareService {
   /// screen renderer, and returns the SDP answer.
   Future<String> handleOffer(String sdp) async {
     _log('[HOLLOW-SCREEN] Handling incoming screen offer');
+    // Before the prior connection closes: a refused offer changes nothing.
+    checkSdpSections(sdp);
 
     // Idempotent: a re-fired offer for the same peer must not strand the
     // prior PC on this instance.

@@ -1833,3 +1833,20 @@ friends (`t14_route_badge_dm`) need nothing. `t7_nonfriend_relay_vc` is the proo
 strangers in a room all say Relayed, then a and b befriend, rejoin and say Partly relayed
 while c still says Relayed. It needs the test relay's TURN (`hollowtest.duckdns.org`); a
 relay without TURN leaves strangers with no leg at all.
+
+## Leak soaks: `mem` and `voice_pref` (#176, 2026-11-28)
+
+- **`mem`** answers `mem {json}`: `rssMb`/`maxRssMb` (ProcessInfo), the Dart heap of every
+  isolate from the probe's OWN VM service after a GC (`heapUsedMb`, `heapCapMb`, `externalMb`;
+  `gc: false` skips the collection), `classes: N` = the top N Dart classes by retained bytes
+  (`name:instances:bytes`, the diff that names a Dart-side leak), and in a voice room `voice.legs`
+  = per leg `{transceivers, audioSenders, inAudioBytes}` (`VoiceChannelService.debugMediaCensus`;
+  `inAudioBytes` = inbound audio bytes so far, rising = the peer's voice still arrives). Native growth
+  = RSS minus the Dart heap.
+- **`voice_pref`** sets a voice setting through the same notifier the Settings page writes:
+  `key` = `noise_ai` | `noise_engine` (`rnnoise`/`dfn3`) | `enhance_strength` (percent) |
+  `mic_gain` | `enhance` | `enhance_dynamic`.
+- Several fleets in ONE worktree share its peer registry: letters registered as `windows:a..c`
+  route a bare `a` to the PC even under `FLEET_BACKEND=macos`. Give each concurrent fleet its own
+  letters, or run them one after another.
+

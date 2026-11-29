@@ -312,7 +312,10 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   constantly restarted `AnimationController`; decorative motion = `Timer` +
   `GatedNotifier`. `feedback_ticker_is_a_frame_request`.
 - Perf sentinels: `[SENTINEL]`, `timedChannelCall`, `FrameCensus`, `FrameScheduleProbe`
-  (release too), `scripts/perf_*.ps1`.
+  (release too), `scripts/perf_*.ps1`. `RssWatch` logs resident memory at start and each
+  time it climbs 64 MB past its last mark (`[SENTINEL] rss ...`), so a leak report's log
+  carries its own curve (#176). Leak soaks: the fleet probe's `mem` op (RSS + Dart heap
+  after a GC + top classes + per-leg transceivers) and `voice_pref` (wiki `fleet_probe`).
 - A URL our code did not build (chat text, link cards, news and status feeds, game cards,
   shop, Twitch) opens ONLY via `openUntrustedUrl` (`core/services/untrusted_link.dart`):
   https (http where real links need it), `hollow://` handled in-app by `DeepLinkService`,

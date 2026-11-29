@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io' show ProcessInfo;
+
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' show WebRTC;
@@ -49,6 +52,10 @@ class PerfSentinel {
     _frames = FrameStallAggregator(sink: _emit);
     _census = FrameCensus(sink: _emit);
     _slowCalls = SlowCallLog(sink: _emit, thresholdMs: slowChannelMs);
+    final rss = RssWatch(sink: _emit);
+    rss.sample(ProcessInfo.currentRss);
+    Timer.periodic(
+        const Duration(minutes: 1), (_) => rss.sample(ProcessInfo.currentRss));
 
     SchedulerBinding.instance.addTimingsCallback((List<FrameTiming> timings) {
       final now = _nowMs();
@@ -153,6 +160,33 @@ class FrameStallAggregator {
       }
       _lastFlushMs = nowMs;
     }
+  }
+}
+
+/// Process memory as a staircase (#176): one line at start, then one each time
+/// resident memory climbs [stepMb] past its highest reported mark. Quiet while
+/// memory holds or falls, so a log shows a leak's slope without a line a minute.
+class RssWatch {
+  RssWatch({required this.sink, this.stepMb = 64});
+
+  final void Function(String line) sink;
+  final int stepMb;
+
+  int? _startMb;
+  int _markMb = 0;
+
+  void sample(int rssBytes) {
+    final mb = rssBytes ~/ (1024 * 1024);
+    final start = _startMb;
+    if (start == null) {
+      _startMb = mb;
+      _markMb = mb;
+      sink('[SENTINEL] rss ${mb}MB at start');
+      return;
+    }
+    if (mb < _markMb + stepMb) return;
+    _markMb = mb;
+    sink('[SENTINEL] rss ${mb}MB (+${mb - start}MB since start)');
   }
 }
 

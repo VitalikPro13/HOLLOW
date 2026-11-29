@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -103,10 +104,10 @@ class FlutterCaptureGainProcessor
   // 3-band split) around the engine core; a shape it can't convert flips
   // the format flag for the status getter and passes through. The handle is
   // created on a background thread (DFN3's model load is 100-500 ms;
-  // RNNoise is instant), published here, and lives until an engine SWAP
-  // publishes a replacement (the old handle deliberately leaks — the audio
-  // thread may still be inside it) — the audio thread only ever does one
-  // relaxed pointer load per frame.
+  // RNNoise is instant) and published here. An engine SWAP publishes a
+  // replacement and frees the old handle once the audio thread is provably
+  // out of it (RetireDfnHandle): each leaked DFN3 engine held 12-17 MB
+  // (#176).
   void SetNoiseSuppressAi(bool enabled) {
     noise_suppress_ai_.store(enabled, std::memory_order_relaxed);
   }
@@ -114,18 +115,70 @@ class FlutterCaptureGainProcessor
   // latches and the watchdog counters: a new engine deserves a fresh
   // verdict (a DFN3 realtime bail must not condemn the RNNoise it was
   // swapped for).
-  void PublishDfnHandle(void* handle, int engine) {
+  // Returns the handle it replaced, which the caller hands to
+  // RetireDfnHandle; the create stays in flight until EndDfnCreate.
+  void* PublishDfnHandle(void* handle, int engine) {
     dfn_frames_.store(0, std::memory_order_relaxed);
     dfn_ms_ema_.store(0.0f, std::memory_order_relaxed);
     dfn_bailed_.store(false, std::memory_order_relaxed);
     dfn_format_ok_.store(true, std::memory_order_relaxed);
     dfn_engine_.store(engine, std::memory_order_relaxed);
-    dfn_handle_.store(handle, std::memory_order_release);
-    dfn_create_in_flight_.store(false, std::memory_order_release);
+    return dfn_handle_.exchange(handle, std::memory_order_seq_cst);
+  }
+  // Frees a handle PublishDfnHandle replaced, once no frame can still be
+  // inside it: the audio thread brackets its use with dfn_seq_ (odd while
+  // inside), so an even count read after the swap means every later frame
+  // loads the new handle. A frame stuck for 2 s keeps the old one (leaked,
+  // never freed under it). Background threads only.
+  void RetireDfnHandle(void* old);
+  // The engine Dart asked for last, with its parameters, and whether this
+  // call owns starting the background create (see TryBeginDfnCreate). A
+  // create that finishes for another engine starts the wanted one
+  // (NextDfnCreate): a quick RNNoise/DFN3/RNNoise flip otherwise kept
+  // whichever create was in flight. One lock orders the wanted engine
+  // against the in-flight flag, so neither side can miss the other.
+  struct DfnWant {
+    int engine = -1;
+    float atten_db = 100.0f;
+    float beta = 0.0f;
+  };
+  bool WantDfnEngine(const DfnWant& want) {
+    std::lock_guard<std::mutex> lock(dfn_want_mu_);
+    dfn_want_ = want;
+    return TryBeginDfnCreate(want.engine);
+  }
+  // After a create for `done` (false when it failed): true with the next
+  // engine to create when Dart wants another one meanwhile, the create
+  // staying in flight; false once the create is over. Past false the
+  // creating thread touches this processor no more.
+  bool NextDfnCreate(int done, bool created, DfnWant* next) {
+    std::lock_guard<std::mutex> lock(dfn_want_mu_);
+    if (created && dfn_want_.engine != done && dfn_want_.engine >= 0) {
+      *next = dfn_want_;
+      return true;
+    }
+    dfn_create_in_flight_.store(false, std::memory_order_seq_cst);
+    return false;
+  }
+  // Whether a background create still runs (the plugin's teardown leaves
+  // the processor alive then, rather than free it under that thread).
+  bool DfnCreateRunning() {
+    std::lock_guard<std::mutex> lock(dfn_want_mu_);
+    return dfn_create_in_flight_.load(std::memory_order_seq_cst);
+  }
+  // Live parameter update for the loaded engine; false when the loaded
+  // engine is not `engine` (or none is). Holds the retire lock, so the
+  // handle it stages into cannot be freed under it.
+  bool ApplyDfnParams(int engine, const float* atten_db, const float* beta);
+  // Engines this processor created and freed through RetireDfnHandle:
+  // a test hook proving a swap leaves one engine alive.
+  int RetiredDfnHandles() const {
+    return dfn_retired_.load(std::memory_order_relaxed);
   }
   // First caller wins and owns starting the background create. Returns
   // true when a create for `engine` should start: nothing loaded yet, or a
   // LIVE ENGINE SWAP (a handle exists but for a different engine).
+  // Callers hold dfn_want_mu_ (WantDfnEngine).
   bool TryBeginDfnCreate(int engine) {
     if (dfn_handle_.load(std::memory_order_acquire) != nullptr &&
         dfn_engine_.load(std::memory_order_relaxed) == engine) {
@@ -133,10 +186,6 @@ class FlutterCaptureGainProcessor
     }
     bool expected = false;
     return dfn_create_in_flight_.compare_exchange_strong(expected, true);
-  }
-  // Create failed — allow a later retry (next toggle/reconcile pass).
-  void EndDfnCreate() {
-    dfn_create_in_flight_.store(false, std::memory_order_release);
   }
   bool DfnReady() const {
     return dfn_handle_.load(std::memory_order_acquire) != nullptr;
@@ -205,11 +254,6 @@ class FlutterCaptureGainProcessor
   }
   int WorstGapMs() const {
     return worst_gap_ms_.load(std::memory_order_relaxed);
-  }
-  // For live parameter updates from the plugin (atten limit / post-filter);
-  // the FFI stages values atomically, so calling with a live handle is safe.
-  void* GetDfnHandle() const {
-    return dfn_handle_.load(std::memory_order_acquire);
   }
 
   // ── Mic-test capture recording (issue #40) ──
@@ -299,6 +343,14 @@ class FlutterCaptureGainProcessor
   std::atomic<bool> servo_hold_;
   std::atomic<bool> noise_suppress_ai_;
   std::atomic<void*> dfn_handle_;
+  // Audio-thread use counter around the handle (odd = inside a frame).
+  std::atomic<uint64_t> dfn_seq_{0};
+  std::mutex dfn_want_mu_;
+  DfnWant dfn_want_;
+  std::atomic<int> dfn_retired_{0};
+  // Serializes freeing a retired handle against platform-thread parameter
+  // staging into the loaded one. Never taken on the audio thread.
+  std::mutex dfn_retire_mu_;
   std::atomic<int> dfn_engine_;
   std::atomic<bool> dfn_create_in_flight_;
   std::atomic<bool> dfn_bailed_;

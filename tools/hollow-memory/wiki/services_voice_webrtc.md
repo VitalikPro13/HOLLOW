@@ -172,7 +172,8 @@ Settings picker changes apply mid-session via `setAudioInputDevice(deviceId)` / 
 Two-tier detection: remote peers via WebRTC getStats, local mic via `record` package amplitude.
 
 Remote VAD (`_pollAudioLevels()` every 200ms):
-- Iterates each PC, calls `_checkInboundAudio()` which reads `getStats()` for `inbound-rtp` audio reports
+- Iterates a SNAPSHOT of the legs (each `getStats()` is awaited and a member can leave meanwhile; a leg closed or replaced mid-poll is skipped), calls `_checkAudioLevels()` which reads `getStats()` for `inbound-rtp` audio reports. Iterating the live map threw `Concurrent modification during iteration` when a peer left mid-poll (#176's log).
+- SINGLE FLIGHT (`_pollInFlight`, 1:1 `_vadInFlight`): a beat landing while a poll still awaits stats is skipped, never queued; a mesh whose stats pass outlasts the beat stacked polls and their native calls without bound. A poll gives up after 3 s, so a getStats that never answers cannot freeze speaking state for the session. `test/vc_poll_levels_test.dart`.
 - `_detectSpeech()`: Checks `audioLevel` (0.0-1.0, threshold 0.01) first, falls back to `totalAudioEnergy` delta (threshold 0.0001)
 - Maintains `_prevEnergy` map for delta calculation using `'in-$peerId'` keys
 
@@ -306,7 +307,7 @@ Non-relay remote candidates are still added under the "Always relay" policy: a s
 `setRemoteAudioVolume(volume)`: Sets the volume of every remote audio receiver via `setRemoteReceiverVolume()` (connection + receiver id, HOL-SEC-190) and remembers it for receivers the far side opens later in the same call. Range: 0.0 (silent) to 2.0 (2x).
 
 `toggleVideo()`: SERIALIZED via a chained-future `_videoToggleLock` (each toggle awaits the prior one's full completion) so rapid on/off can't overlap. Delegates to `_toggleVideoInner()`. On **non-Linux** (Windows/macOS) uses the addTrack/removeTrack pattern (NEVER replaceTrack):
-- **Disable**: Gets senders, finds video sender, `pc.removeTrack(sender)`. Stops tracks, disposes `_localVideoStream`. Disposes `_localRenderer`. Sets `_isVideoEnabled = false`.
+- **Disable**: Gets senders, finds video sender, retires it (`_sectionBook`) and `pc.removeTrack(sender)`; the caller's re-offer stops that section if only we sent on it (#176 round 3: a sender that once sent is never reused, so every toggle used to leave one more video section on both ends). Stops tracks, disposes `_localVideoStream`. Disposes `_localRenderer`. Sets `_isVideoEnabled = false`.
 - **Enable**: Cleans up any leaked stream from a previous failed enable. Captures camera (640x480@30fps, `sourceId` for device selection). `pc.addTrack(videoTrack, _localVideoStream!)` (fresh transceiver). Initializes local renderer. Sets `_isVideoEnabled = true`.
 
 On **Linux**, `_toggleVideoInner` returns early into `_toggleVideoLinux()`, which NEVER closes/reopens the V4L2 device (that races libwebrtc's CaptureThread and aborts — `video_capture_v4l2.cc:417`). Instead the camera is opened ONCE on the first enable (`getUserMedia` + `addTrack`) and subsequent toggles flip `track.enabled` (pause/resume frames); the local preview renderer is disposed on pause and recreated on resume so the UI doesn't show a frozen frame. The device is released only in `endCall` (`_teardownMedia`), where nothing reopens after. Tradeoff: the camera LED may stay lit on Linux while video is "off" (frames suppressed, nothing transmitted; the remote gets `video_state:enabled=false` to hide the tile).

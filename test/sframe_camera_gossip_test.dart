@@ -207,6 +207,17 @@ void main() {
           reason: 'a forward renegotiation ran the far camera net');
       expect(RegExp(r"case 'fwd_want':\s*_onForwardWant\(").hasMatch(src), isTrue);
     });
+
+    test('a forward taken off a leg leaves its section to be stopped', () {
+      final sync = _body(
+          _src('lib/src/core/services/voice_channel_service.dart'),
+          'Future<void> _syncForwards(');
+      final retire =
+          sync.indexOf('_sectionBook(pc).retired.add(e.value.sender.senderId)');
+      expect(retire, greaterThanOrEqualTo(0),
+          reason: 'every forward change would leave one more live section');
+      expect(retire, lessThan(sync.indexOf('pc.removeTrack(e.value.sender)')));
+    });
   });
 
   test('every camera sender and receiver of a 1:1 call is bound', () {
@@ -258,7 +269,7 @@ void main() {
     expect("'sdp': _forPeer(".allMatches(src).length, 4,
         reason: 'an SDP leaves without its forwarded tracks marked');
     expect(
-        RegExp(r'_fwdIn\[peerId\] = _forwardsIn\(peerId, sdp\);\n\s*await pc\.setRemoteDescription')
+        RegExp(r'_fwdIn\[peerId\] = _forwardsIn\(peerId, sdp\);\n(?:[^\n]*\n){0,3}?\s*await (?:pc\.setRemoteDescription|_applyRemote\(pc, sdp)')
             .allMatches(src)
             .length,
         4,

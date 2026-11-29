@@ -15,6 +15,7 @@ import 'ice_privacy.dart';
 import 'ice_route_probe.dart';
 import 'rtc_signal_pairing.dart';
 import 'rtc_stream_intake.dart';
+import 'sdp_sections.dart';
 import 'wire_transfer_id.dart';
 import 'setup_failure_grace.dart';
 
@@ -715,6 +716,10 @@ class WebRtcService {
     // payload is the raw SDP string (not JSON).
     final sdp = payload;
     final conns = _connections;
+    if (sdpOverSectionCap(sdp)) {
+      _log('[HOLLOW-SECURITY] Offer from $peerId over the media section cap, dropped');
+      return;
+    }
 
     // Glare tiebreaker: compare MASTER identities, not raw peer ids. The
     // relay reports DEVICE ids and a multi-device peer can surface as
@@ -915,6 +920,10 @@ class WebRtcService {
     }
 
     _log('[HOLLOW-WEBRTC-DART] Handling answer from $peerId (conn=$connId, key=${conn.peerId})');
+    if (sdpOverSectionCap(payload)) {
+      _log('[HOLLOW-SECURITY] Answer from $peerId over the media section cap, dropped');
+      return;
+    }
 
     await conn.pc.setRemoteDescription(
         RTCSessionDescription(payload, 'answer'));

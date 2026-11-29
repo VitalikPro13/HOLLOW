@@ -12392,34 +12392,16 @@ async fn handle_incoming_request_inner(
                 // encrypt failed on the sender side (its epoch may be stale after a
                 // reconnect).
                 Ok(MessageEnvelope::VoiceChannelSdpOffer { sid, cid, sdp, .. }) => {
-                    let vc_key = format!("{sid}:{cid}");
-                    let is_participant = voice_channel_participants.get(&vc_key).map(|p| p.contains(peer_str)).unwrap_or(false);
-                    if !is_participant {
-                        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC SDP offer (Olm) from non-participant {peer_str} in {cid}");
-                    } else if sdp.len() > 64 * 1024 {
-                        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC SDP offer (Olm) — size {} exceeds limit from {peer_str}", sdp.len());
-                    } else {
-                        let payload = serde_json::json!({"sdp": sdp}).to_string();
-                        let _ = event_tx.send(NetworkEvent::VoiceChannelSignal {
-                            server_id: sid, channel_id: cid, peer_id: peer_str.to_string(),
-                            signal_type: "sdp_offer".to_string(), payload,
-                        }).await;
-                    }
+                    voice_handler::handle_envelope_voice_channel_sdp_offer(
+                        voice_channel_participants, event_tx,
+                        peer_str.to_string(), sid, cid, sdp,
+                    ).await;
                 }
                 Ok(MessageEnvelope::VoiceChannelSdpAnswer { sid, cid, sdp, .. }) => {
-                    let vc_key = format!("{sid}:{cid}");
-                    let is_participant = voice_channel_participants.get(&vc_key).map(|p| p.contains(peer_str)).unwrap_or(false);
-                    if !is_participant {
-                        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC SDP answer (Olm) from non-participant {peer_str} in {cid}");
-                    } else if sdp.len() > 64 * 1024 {
-                        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC SDP answer (Olm) — size {} exceeds limit from {peer_str}", sdp.len());
-                    } else {
-                        let payload = serde_json::json!({"sdp": sdp}).to_string();
-                        let _ = event_tx.send(NetworkEvent::VoiceChannelSignal {
-                            server_id: sid, channel_id: cid, peer_id: peer_str.to_string(),
-                            signal_type: "sdp_answer".to_string(), payload,
-                        }).await;
-                    }
+                    voice_handler::handle_envelope_voice_channel_sdp_answer(
+                        voice_channel_participants, event_tx,
+                        peer_str.to_string(), sid, cid, sdp,
+                    ).await;
                 }
                 Ok(MessageEnvelope::VoiceChannelIce { sid, cid, candidate, sdp_mid, sdp_mline_index, .. }) => {
                     let vc_key = format!("{sid}:{cid}");
@@ -12480,34 +12462,16 @@ async fn handle_incoming_request_inner(
                     ).await;
                 }
                 Ok(MessageEnvelope::VoiceChannelRenegOffer { sid, cid, sdp, ice_restart, .. }) => {
-                    let vc_key = format!("{sid}:{cid}");
-                    let is_participant = voice_channel_participants.get(&vc_key).map(|p| p.contains(peer_str)).unwrap_or(false);
-                    if !is_participant {
-                        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC reneg offer (Olm) from non-participant {peer_str} in {cid}");
-                    } else if sdp.len() > 64 * 1024 {
-                        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC reneg offer (Olm) — size {} exceeds limit from {peer_str}", sdp.len());
-                    } else {
-                        let payload = serde_json::json!({"sdp": sdp, "ice_restart": ice_restart}).to_string();
-                        let _ = event_tx.send(NetworkEvent::VoiceChannelSignal {
-                            server_id: sid, channel_id: cid, peer_id: peer_str.to_string(),
-                            signal_type: "reneg_offer".to_string(), payload,
-                        }).await;
-                    }
+                    voice_handler::handle_envelope_voice_channel_reneg_offer(
+                        voice_channel_participants, event_tx,
+                        peer_str.to_string(), sid, cid, sdp, ice_restart,
+                    ).await;
                 }
                 Ok(MessageEnvelope::VoiceChannelRenegAnswer { sid, cid, sdp, .. }) => {
-                    let vc_key = format!("{sid}:{cid}");
-                    let is_participant = voice_channel_participants.get(&vc_key).map(|p| p.contains(peer_str)).unwrap_or(false);
-                    if !is_participant {
-                        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC reneg answer (Olm) from non-participant {peer_str} in {cid}");
-                    } else if sdp.len() > 64 * 1024 {
-                        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC reneg answer (Olm) — size {} exceeds limit from {peer_str}", sdp.len());
-                    } else {
-                        let payload = serde_json::json!({"sdp": sdp}).to_string();
-                        let _ = event_tx.send(NetworkEvent::VoiceChannelSignal {
-                            server_id: sid, channel_id: cid, peer_id: peer_str.to_string(),
-                            signal_type: "reneg_answer".to_string(), payload,
-                        }).await;
-                    }
+                    voice_handler::handle_envelope_voice_channel_reneg_answer(
+                        voice_channel_participants, event_tx,
+                        peer_str.to_string(), sid, cid, sdp,
+                    ).await;
                 }
                 Ok(MessageEnvelope::VoiceChannelLegRestart { sid, cid, .. }) => {
                     voice_handler::handle_envelope_voice_channel_leg_restart(
@@ -12528,8 +12492,8 @@ async fn handle_incoming_request_inner(
                 // watched and assigned origin") lives in Dart, and an arbitrary peer
                 // sending these reaches a provider that ignores unknown senders.
                 Ok(MessageEnvelope::FwdIngestAnswer { origin, sdp }) => {
-                    if sdp.len() > MAX_SDP_SIZE {
-                        hollow_log!("[HOLLOW-SECURITY] BLOCKED fwd_ingest_answer — size {} exceeds limit from {peer_str}", sdp.len());
+                    if let Some(why) = super::sdp_gate::refusal(&sdp) {
+                        hollow_log!("[HOLLOW-SECURITY] BLOCKED fwd_ingest_answer from {peer_str}: {why}");
                     } else {
                         // Feeder election: when WE are feeding this forwarder,
                         // its ingest answer belongs to OUR engine's feed leg
@@ -12573,8 +12537,8 @@ async fn handle_incoming_request_inner(
                     }
                 }
                 Ok(MessageEnvelope::FwdEgressOffer { origin, sdp }) => {
-                    if sdp.len() > MAX_SDP_SIZE {
-                        hollow_log!("[HOLLOW-SECURITY] BLOCKED fwd_egress_offer — size {} exceeds limit from {peer_str}", sdp.len());
+                    if let Some(why) = super::sdp_gate::refusal(&sdp) {
+                        hollow_log!("[HOLLOW-SECURITY] BLOCKED fwd_egress_offer from {peer_str}: {why}");
                     } else {
                         let payload = serde_json::json!({
                             "origin": {"peer": origin.peer, "kind": origin.kind, "stream": origin.stream},
@@ -16260,8 +16224,8 @@ async fn handle_incoming_request_inner(
 
         // -- WebRTC signaling --
         HavenMessage::RtcOffer { sdp, conn_id } => {
-            if sdp.len() > MAX_SDP_SIZE {
-                hollow_log!("[HOLLOW-SECURITY] BLOCKED RtcOffer — size {} exceeds limit from {peer_str}", sdp.len());
+            if let Some(why) = super::sdp_gate::refusal(&sdp) {
+                hollow_log!("[HOLLOW-SECURITY] BLOCKED RtcOffer from {peer_str}: {why}");
                 return;
             }
             // Guarding the OFFER kills the connection at initiation; the other Rtc
@@ -16282,8 +16246,8 @@ async fn handle_incoming_request_inner(
             }).await;
         }
         HavenMessage::RtcAnswer { sdp, conn_id } => {
-            if sdp.len() > MAX_SDP_SIZE {
-                hollow_log!("[HOLLOW-SECURITY] BLOCKED RtcAnswer — size {} exceeds limit from {peer_str}", sdp.len());
+            if let Some(why) = super::sdp_gate::refusal(&sdp) {
+                hollow_log!("[HOLLOW-SECURITY] BLOCKED RtcAnswer from {peer_str}: {why}");
                 return;
             }
             hollow_log!("[HOLLOW-WEBRTC] RtcAnswer from {peer_str} conn={conn_id}");

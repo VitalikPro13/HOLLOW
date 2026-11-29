@@ -709,9 +709,18 @@ pub(crate) async fn handle_call_signal_message(
         }
         HavenMessage::CallSdpOffer { call_id, sdp } => {
             // SECURITY (Phase 6.25): SDP size limit.
-            if sdp.len() > MAX_SDP_SIZE {
-                hollow_log!("[HOLLOW-SECURITY] BLOCKED CallSdpOffer — size {} exceeds limit from {peer_str}", sdp.len());
-                return;
+            match super::sdp_gate::refusal(&sdp) {
+                None => {}
+                Some(super::sdp_gate::SdpRefusal::TooLarge) => {
+                    hollow_log!("[HOLLOW-SECURITY] BLOCKED CallSdpOffer — size {} exceeds limit from {peer_str}", sdp.len());
+                    return;
+                }
+                Some(why) => {
+                    // Dart rebuilds the media session (rate-limited), as for a lost link.
+                    hollow_log!("[HOLLOW-SECURITY] BLOCKED CallSdpOffer from {peer_str} call={call_id}: {why}");
+                    emit!("sdp_over_cap", serde_json::json!({"call_id": call_id, "of": "sdp_offer"}).to_string());
+                    return;
+                }
             }
             hollow_log!("[HOLLOW-CALL] CallSdpOffer from {peer_str} call={call_id}");
             emit!("sdp_offer", serde_json::json!({
@@ -720,9 +729,18 @@ pub(crate) async fn handle_call_signal_message(
             }).to_string());
         }
         HavenMessage::CallSdpAnswer { call_id, sdp } => {
-            if sdp.len() > MAX_SDP_SIZE {
-                hollow_log!("[HOLLOW-SECURITY] BLOCKED CallSdpAnswer — size {} exceeds limit from {peer_str}", sdp.len());
-                return;
+            match super::sdp_gate::refusal(&sdp) {
+                None => {}
+                Some(super::sdp_gate::SdpRefusal::TooLarge) => {
+                    hollow_log!("[HOLLOW-SECURITY] BLOCKED CallSdpAnswer — size {} exceeds limit from {peer_str}", sdp.len());
+                    return;
+                }
+                Some(why) => {
+                    // Dart rebuilds the media session (rate-limited), as for a lost link.
+                    hollow_log!("[HOLLOW-SECURITY] BLOCKED CallSdpAnswer from {peer_str} call={call_id}: {why}");
+                    emit!("sdp_over_cap", serde_json::json!({"call_id": call_id, "of": "sdp_answer"}).to_string());
+                    return;
+                }
             }
             hollow_log!("[HOLLOW-CALL] CallSdpAnswer from {peer_str} call={call_id}");
             emit!("sdp_answer", serde_json::json!({
@@ -766,8 +784,8 @@ pub(crate) async fn handle_call_signal_message(
             emit!("screen_state", json.to_string());
         }
         HavenMessage::CallScreenOffer { call_id, sdp } => {
-            if sdp.len() > MAX_SDP_SIZE {
-                hollow_log!("[HOLLOW-SECURITY] BLOCKED CallScreenOffer — size {} exceeds limit from {peer_str}", sdp.len());
+            if let Some(why) = super::sdp_gate::refusal(&sdp) {
+                hollow_log!("[HOLLOW-SECURITY] BLOCKED CallScreenOffer from {peer_str}: {why}");
                 return;
             }
             hollow_log!("[HOLLOW-CALL] CallScreenOffer from {peer_str} call={call_id}");
@@ -777,8 +795,8 @@ pub(crate) async fn handle_call_signal_message(
             }).to_string());
         }
         HavenMessage::CallScreenAnswer { call_id, sdp } => {
-            if sdp.len() > MAX_SDP_SIZE {
-                hollow_log!("[HOLLOW-SECURITY] BLOCKED CallScreenAnswer — size {} exceeds limit from {peer_str}", sdp.len());
+            if let Some(why) = super::sdp_gate::refusal(&sdp) {
+                hollow_log!("[HOLLOW-SECURITY] BLOCKED CallScreenAnswer from {peer_str}: {why}");
                 return;
             }
             hollow_log!("[HOLLOW-CALL] CallScreenAnswer from {peer_str} call={call_id}");
@@ -2179,9 +2197,23 @@ async fn emit_vc_sdp_signal(
         hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} from non-participant {sender_peer_id} in {cid}");
         return;
     }
-    if sdp.len() > 64 * 1024 {
-        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} — size {} exceeds limit from {sender_peer_id}", sdp.len());
-        return;
+    match super::sdp_gate::refusal(&sdp) {
+        None => {}
+        Some(super::sdp_gate::SdpRefusal::TooLarge) => {
+            hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} — size {} exceeds limit from {sender_peer_id}", sdp.len());
+            return;
+        }
+        Some(why) => {
+            // A 0.14.x peer grows a section per mic re-capture and never stops one:
+            // Dart answers with a fresh leg (rate-limited there), never silence.
+            hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} from {sender_peer_id} in {cid}: {why}");
+            let payload = serde_json::json!({"of": signal_type}).to_string();
+            let _ = event_tx.send(NetworkEvent::VoiceChannelSignal {
+                server_id: sid, channel_id: cid, peer_id: sender_peer_id,
+                signal_type: "sdp_over_cap".to_string(), payload,
+            }).await;
+            return;
+        }
     }
     hollow_log!("[HOLLOW-VC] {log_label} from {sender_peer_id} in vc {cid}{}",
         if ice_restart { " (ice restart)" } else { "" });
@@ -2229,8 +2261,8 @@ async fn emit_vc_screen_sdp_signal(
         hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} from non-participant {sender_peer_id} in {cid}");
         return;
     }
-    if sdp.len() > 64 * 1024 {
-        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} — size {} exceeds limit from {sender_peer_id}", sdp.len());
+    if let Some(why) = super::sdp_gate::refusal(&sdp) {
+        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} from {sender_peer_id} in {cid}: {why}");
         return;
     }
     if !inbound_origin_ok(&origin, &sender_peer_id, local_peer_str) {
@@ -2982,5 +3014,141 @@ mod tests {
             panic!("back at 16 people the channel stayed in gossip");
         };
         assert_eq!(m, "mesh");
+    }
+
+    /// HOL-SEC-274. Every section of an applied offer is a transceiver for the leg's
+    /// life, so an offer past the section cap never reaches a peer connection. A
+    /// voice leg and a DM call hear `sdp_over_cap` instead (the app answers with a
+    /// fresh leg, which is how a 0.14.x peer that grew a section per mic re-capture
+    /// keeps its voice); a share leg hears nothing; a non-participant nothing at all.
+    #[tokio::test]
+    async fn an_sdp_over_the_section_cap_never_reaches_a_peer_connection() {
+        use super::super::sdp_gate::{offer_with_sections, MAX_SDP_LIVE_SECTIONS};
+        let (sid, cid, me) = ("srv", "vc", "me-dev");
+        let participants = HashMap::from([(
+            format!("{sid}:{cid}"),
+            std::collections::HashSet::from(["inside-dev".to_string()]),
+        )]);
+        let (tx, mut rx) = mpsc::channel::<NetworkEvent>(64);
+        let fits = offer_with_sections(MAX_SDP_LIVE_SECTIONS, 0);
+        let over = offer_with_sections(MAX_SDP_LIVE_SECTIONS + 1, 0);
+        let heard = |rx: &mut mpsc::Receiver<NetworkEvent>| -> Vec<(String, serde_json::Value)> {
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    NetworkEvent::VoiceChannelSignal { signal_type, payload, .. }
+                    | NetworkEvent::CallSignal { signal_type, payload, .. } => {
+                        out.push((signal_type, serde_json::from_str(&payload).unwrap()));
+                    }
+                    _ => {}
+                }
+            }
+            out
+        };
+        for (sender, sdp) in [("outside-dev", &over), ("inside-dev", &over), ("inside-dev", &fits)] {
+            let p = &participants;
+            let at = || (sender.to_string(), sid.to_string(), cid.to_string());
+            let (s, i, c) = at();
+            handle_envelope_voice_channel_sdp_offer(p, &tx, s, i, c, sdp.clone()).await;
+            let (s, i, c) = at();
+            handle_envelope_voice_channel_sdp_answer(p, &tx, s, i, c, sdp.clone()).await;
+            let (s, i, c) = at();
+            handle_envelope_voice_channel_reneg_offer(p, &tx, s, i, c, sdp.clone(), false).await;
+            let (s, i, c) = at();
+            handle_envelope_voice_channel_reneg_answer(p, &tx, s, i, c, sdp.clone()).await;
+            let (s, i, c) = at();
+            handle_envelope_voice_channel_screen_offer(p, &tx, s, i, c, sdp.clone(), None, me).await;
+            let (s, i, c) = at();
+            handle_envelope_voice_channel_screen_answer(p, &tx, s, i, c, sdp.clone(), None, me).await;
+            let got = heard(&mut rx);
+            match (sender, sdp == &over) {
+                ("outside-dev", _) => assert!(got.is_empty(), "a non-participant was heard: {got:?}"),
+                (_, true) => {
+                    let kinds: Vec<_> = got.iter().map(|(t, v)| (t.as_str(), v["of"].as_str().unwrap_or(""))).collect();
+                    assert_eq!(kinds, vec![
+                        ("sdp_over_cap", "sdp_offer"), ("sdp_over_cap", "sdp_answer"),
+                        ("sdp_over_cap", "reneg_offer"), ("sdp_over_cap", "reneg_answer"),
+                    ], "an over-cap SDP reached Dart, or a share leg asked for a rebuild");
+                    assert!(got.iter().all(|(_, v)| v.get("sdp").is_none()), "the refused SDP rode along");
+                }
+                (_, false) => {
+                    let kinds: Vec<_> = got.iter().map(|(t, _)| t.as_str()).collect();
+                    assert_eq!(kinds, vec!["sdp_offer", "sdp_answer", "reneg_offer", "reneg_answer", "screen_offer", "screen_answer"]);
+                }
+            }
+        }
+
+        let (ws_cmd_tx, _ws_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut book = super::super::call_book::CallBook::default();
+        for (sdp, want) in [(&over, Some("sdp_over_cap")), (&fits, Some("sdp_offer"))] {
+            for (msg, kind) in [
+                (HavenMessage::CallSdpOffer { call_id: "c1".into(), sdp: sdp.clone() }, "sdp_offer"),
+                (HavenMessage::CallSdpAnswer { call_id: "c1".into(), sdp: sdp.clone() }, "sdp_answer"),
+                (HavenMessage::CallScreenOffer { call_id: "c1".into(), sdp: sdp.clone() }, "screen_offer"),
+                (HavenMessage::CallScreenAnswer { call_id: "c1".into(), sdp: sdp.clone() }, "screen_answer"),
+            ] {
+                handle_call_signal_message("friend-dev", "me", msg, &mut book, &ws_cmd_tx, &HashMap::new(), &tx, "", "").await;
+                let got = heard(&mut rx);
+                let screen = kind.starts_with("screen");
+                match (want, screen) {
+                    (Some("sdp_over_cap"), true) => assert!(got.is_empty(), "an over-cap share SDP reached Dart: {got:?}"),
+                    (Some("sdp_over_cap"), false) => {
+                        assert_eq!(got.len(), 1);
+                        assert_eq!(got[0].0, "sdp_over_cap");
+                        assert_eq!(got[0].1["call_id"], "c1");
+                        assert_eq!(got[0].1["of"], kind);
+                        assert!(got[0].1.get("sdp").is_none());
+                    }
+                    _ => {
+                        assert_eq!(got.len(), 1);
+                        assert_eq!(got[0].0, kind);
+                    }
+                }
+            }
+        }
+    }
+
+    /// HOL-SEC-274: every arm that hands a peer's SDP on judges it through the one gate.
+    #[test]
+    fn every_inbound_sdp_arm_asks_the_section_gate() {
+        let read = |f: &str| {
+            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(f))
+                .expect("read node source")
+                .replace("\r\n", "\n")
+        };
+        let swarm = read("src/node/swarm.rs");
+        for arm in [
+            "HavenMessage::RtcOffer { sdp, conn_id } => {",
+            "HavenMessage::RtcAnswer { sdp, conn_id } => {",
+            "Ok(MessageEnvelope::FwdIngestAnswer { origin, sdp }) => {",
+            "Ok(MessageEnvelope::FwdEgressOffer { origin, sdp }) => {",
+        ] {
+            let at = swarm.find(arm).unwrap_or_else(|| panic!("{arm} moved"));
+            assert!(swarm[at..at + 400].contains("sdp_gate::refusal(&sdp)"), "{arm} skips the gate");
+        }
+        for (variant, handler) in [
+            ("VoiceChannelSdpOffer", "handle_envelope_voice_channel_sdp_offer("),
+            ("VoiceChannelSdpAnswer", "handle_envelope_voice_channel_sdp_answer("),
+            ("VoiceChannelRenegOffer", "handle_envelope_voice_channel_reneg_offer("),
+            ("VoiceChannelRenegAnswer", "handle_envelope_voice_channel_reneg_answer("),
+        ] {
+            let mut from = 0;
+            let mut arms = 0;
+            while let Some(at) = swarm[from..].find(&format!("MessageEnvelope::{variant} {{ sid, cid, sdp")) {
+                let at = from + at;
+                arms += 1;
+                assert!(swarm[at..at + 300].contains(handler), "a {variant} arm skips the shared gate");
+                from = at + 1;
+            }
+            assert!(arms >= 2, "{variant}: expected the MLS and the Olm arm, found {arms}");
+        }
+        let engine = read("src/forwarder/engine.rs");
+        for arm in ["MessageEnvelope::FwdIngestOffer { origin, sdp } => {", "MessageEnvelope::FwdEgressAnswer { origin, sdp } => {"] {
+            let at = engine.find(arm).unwrap_or_else(|| panic!("{arm} moved"));
+            assert!(engine[at..at + 200].contains("sdp_gate::refusal(&sdp)"), "{arm} skips the gate");
+        }
+        let vh = read("src/node/voice_handler.rs");
+        let vh = &vh[..vh.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(!vh.contains("sdp.len() >"), "an SDP arm judges size alone");
     }
 }

@@ -1,0 +1,407 @@
+import 'dart:async';
+
+import 'package:flutter_webrtc/flutter_webrtc.dart';
+
+/// A peer connection that negotiates audio and video sections the way
+/// libwebrtc's Unified Plan does, for the parts the live mic swap and the
+/// camera toggles lean on:
+/// - `addTrack` REUSES the first transceiver of the track's kind whose sender
+///   has no track, never sent and is not stopping
+///   (`FindFirstTransceiverForAddedTrack`), else adds a sendrecv one;
+///   `removeTrack` drops send from the direction;
+/// - a remote offer's new section takes an addTrack transceiver of its kind
+///   that has no mid yet, else a new recvonly one; a port-0 section stops its
+///   transceiver;
+/// - `currentDirection` is what the last completed negotiation settled, and a
+///   stopped transceiver leaves the lists once negotiation completes;
+/// - a rolled-back local offer takes back the mids it gave out, so the
+///   transceiver can take the winning offer's section.
+/// SDP is a minimal text form (`m=<kind>`, `a=mid`, a direction) both ends
+/// parse.
+class FakeJsepPc implements RTCPeerConnection {
+  FakeJsepPc(this.name);
+
+  final String name;
+  static int _mids = 0;
+  static int _senders = 0;
+
+  final List<FakeJsepTransceiver> all = [];
+  RTCSignalingState _state = RTCSignalingState.RTCSignalingStateStable;
+  Map<String, _Section>? _remoteOffer;
+  int remoteApplied = 0;
+  bool closed = false;
+
+  /// While set, createOffer never answers: the #176 Windows soak froze
+  /// inside a re-offer after a stop.
+  bool createOfferHangs = false;
+
+  /// As desktop builds before #176 did: the native side named a stopped
+  /// section "stoped", and listing transceivers threw a null check while
+  /// one was listed.
+  bool listThrowsWhileStopping = false;
+
+  /// Transceivers not stopped, as `getTransceivers` lists them.
+  List<FakeJsepTransceiver> get live => all.where((t) => !t.stopped).toList();
+
+  Future<void> _hop() => Future<void>.delayed(const Duration(milliseconds: 2));
+
+  @override
+  RTCSignalingState? get signalingState => _state;
+
+  @override
+  Future<RTCSignalingState?> getSignalingState() async => _state;
+
+  @override
+  RTCPeerConnectionState? get connectionState =>
+      RTCPeerConnectionState.RTCPeerConnectionStateConnected;
+
+  @override
+  Future<List<RTCRtpTransceiver>> getTransceivers() async {
+    await _hop();
+    if (listThrowsWhileStopping && live.any((t) => t.stopping)) {
+      String? none;
+      none!.length; // the same TypeError the native parse raised
+    }
+    return List.of(live);
+  }
+
+  @override
+  Future<List<RTCRtpSender>> getSenders() async {
+    await _hop();
+    return [for (final t in live) t.sender];
+  }
+
+  @override
+  Future<List<RTCRtpReceiver>> getReceivers() async => [];
+
+  @override
+  Future<List<StatsReport>> getStats([MediaStreamTrack? track]) async => [];
+
+  @override
+  Future<RTCRtpSender> addTrack(MediaStreamTrack track,
+      [MediaStream? stream]) async {
+    await _hop();
+    final kind = track.kind ?? 'audio';
+    for (final t in live) {
+      final s = t.sender;
+      if (t.kind == kind && s.track == null && !s.everSent && !t.stopping) {
+        s.track = track;
+        t.direction = t.direction == TransceiverDirection.RecvOnly
+            ? TransceiverDirection.SendRecv
+            : TransceiverDirection.SendOnly;
+        return s;
+      }
+    }
+    final t = FakeJsepTransceiver(
+        FakeJsepSender('$name-s${_senders++}')..track = track,
+        TransceiverDirection.SendRecv,
+        kind: kind,
+        fromAddTrack: true);
+    all.add(t);
+    return t.sender;
+  }
+
+  @override
+  Future<bool> removeTrack(RTCRtpSender sender) async {
+    await _hop();
+    for (final t in live) {
+      if (!identical(t.sender, sender)) continue;
+      t.sender.track = null;
+      t.direction = switch (t.direction) {
+        TransceiverDirection.SendRecv => TransceiverDirection.RecvOnly,
+        TransceiverDirection.SendOnly => TransceiverDirection.Inactive,
+        final d => d,
+      };
+      return true;
+    }
+    return false;
+  }
+
+  @override
+  Future<RTCSessionDescription> createOffer(
+      [Map<String, dynamic>? constraints]) async {
+    await _hop();
+    if (createOfferHangs) await Completer<void>().future;
+    final out = <String, _Section>{};
+    for (final t in live) {
+      if (t.mid.isEmpty) {
+        if (t.stopping) continue;
+        t.mid = 'm${_mids++}';
+        t.midUnsettled = true;
+      }
+      out[t.mid] = _Section(t.stopping ? null : t.direction, t.kind);
+    }
+    return RTCSessionDescription(_write(out), 'offer');
+  }
+
+  @override
+  Future<RTCSessionDescription> createAnswer(
+      [Map<String, dynamic>? constraints]) async {
+    await _hop();
+    final offer = _remoteOffer!;
+    final out = <String, _Section>{};
+    offer.forEach((mid, remote) {
+      final t = live.where((t) => t.mid == mid).firstOrNull;
+      if (t == null || t.stopping || remote.dir == null) {
+        out[mid] = _Section(null, remote.kind);
+        return;
+      }
+      out[mid] = _Section(_answerDir(t.direction, remote.dir!), remote.kind);
+    });
+    return RTCSessionDescription(_write(out), 'answer');
+  }
+
+  @override
+  Future<void> setLocalDescription(RTCSessionDescription d) async {
+    await _hop();
+    if (d.type == 'rollback') {
+      for (final t in live.where((t) => t.midUnsettled)) {
+        t.mid = '';
+        t.midUnsettled = false;
+      }
+      _state = RTCSignalingState.RTCSignalingStateStable;
+      return;
+    }
+    final parsed = _read(d.sdp!);
+    if (d.type == 'offer') {
+      if (_state != RTCSignalingState.RTCSignalingStateStable) {
+        throw StateError('$name: setLocal(offer) in $_state');
+      }
+      _state = RTCSignalingState.RTCSignalingStateHaveLocalOffer;
+    } else {
+      if (_state != RTCSignalingState.RTCSignalingStateHaveRemoteOffer) {
+        throw StateError('$name: setLocal(answer) in $_state');
+      }
+      _settle(parsed, weAnswered: true);
+      _remoteOffer = null;
+      _state = RTCSignalingState.RTCSignalingStateStable;
+    }
+  }
+
+  @override
+  Future<void> setRemoteDescription(RTCSessionDescription d) async {
+    await _hop();
+    if (d.type == 'rollback') {
+      _remoteOffer = null;
+      _state = RTCSignalingState.RTCSignalingStateStable;
+      return;
+    }
+    remoteApplied++;
+    final parsed = _read(d.sdp!);
+    if (d.type == 'offer') {
+      if (_state != RTCSignalingState.RTCSignalingStateStable) {
+        throw StateError('$name: setRemote(offer) in $_state');
+      }
+      parsed.forEach((mid, s) {
+        var t = live.where((t) => t.mid == mid).firstOrNull;
+        if (t == null && s.dir != null) {
+          t = live
+              .where((t) =>
+                  t.kind == s.kind &&
+                  t.mid.isEmpty &&
+                  t.fromAddTrack &&
+                  !t.stopping)
+              .firstOrNull;
+          if (t != null) {
+            t.mid = mid;
+          } else {
+            t = FakeJsepTransceiver(FakeJsepSender('$name-s${_senders++}'),
+                TransceiverDirection.RecvOnly,
+                kind: s.kind)
+              ..mid = mid;
+            all.add(t);
+          }
+        }
+        if (t != null && s.dir == null) t.stopping = true;
+      });
+      _remoteOffer = parsed;
+      _state = RTCSignalingState.RTCSignalingStateHaveRemoteOffer;
+    } else {
+      if (_state != RTCSignalingState.RTCSignalingStateHaveLocalOffer) {
+        throw StateError('$name: setRemote(answer) in $_state');
+      }
+      _settle(parsed, weAnswered: false);
+      _state = RTCSignalingState.RTCSignalingStateStable;
+    }
+  }
+
+  /// Completes a negotiation from the answer's sections.
+  void _settle(Map<String, _Section> answer, {required bool weAnswered}) {
+    for (final t in live) {
+      t.midUnsettled = false;
+      if (t.mid.isEmpty) continue;
+      final s = answer[t.mid];
+      if (s == null) continue;
+      if (s.dir == null || t.stopping) {
+        t.stopped = true;
+        t.current = TransceiverDirection.Stopped;
+        continue;
+      }
+      t.current = weAnswered ? s.dir! : _reverse(s.dir!);
+      if (_sends(t.current!) && t.sender.track != null) {
+        t.sender.everSent = true;
+      }
+    }
+  }
+
+  /// Whether [trackId], sent by this end, reaches [to] on a live section.
+  bool deliversTo(FakeJsepPc to, String trackId) {
+    for (final t in live) {
+      if (t.sender.track?.id != trackId) continue;
+      if (t.current == null || !_sends(t.current!)) return false;
+      final far = to.live.where((x) => x.mid == t.mid).firstOrNull;
+      return far != null && far.current != null && _receives(far.current!);
+    }
+    return false;
+  }
+
+  @override
+  Future<void> close() async => closed = true;
+
+  @override
+  Future<void> dispose() async {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _Section {
+  _Section(this.dir, this.kind);
+
+  /// Null = rejected (port 0).
+  final TransceiverDirection? dir;
+  final String kind;
+}
+
+bool _sends(TransceiverDirection d) =>
+    d == TransceiverDirection.SendRecv || d == TransceiverDirection.SendOnly;
+bool _receives(TransceiverDirection d) =>
+    d == TransceiverDirection.SendRecv || d == TransceiverDirection.RecvOnly;
+
+TransceiverDirection _reverse(TransceiverDirection d) => switch (d) {
+      TransceiverDirection.SendOnly => TransceiverDirection.RecvOnly,
+      TransceiverDirection.RecvOnly => TransceiverDirection.SendOnly,
+      final other => other,
+    };
+
+TransceiverDirection _answerDir(
+    TransceiverDirection local, TransceiverDirection remote) {
+  final send = _sends(local) && _receives(remote);
+  final recv = _receives(local) && _sends(remote);
+  if (send && recv) return TransceiverDirection.SendRecv;
+  if (send) return TransceiverDirection.SendOnly;
+  if (recv) return TransceiverDirection.RecvOnly;
+  return TransceiverDirection.Inactive;
+}
+
+const _dirNames = {
+  TransceiverDirection.SendRecv: 'sendrecv',
+  TransceiverDirection.SendOnly: 'sendonly',
+  TransceiverDirection.RecvOnly: 'recvonly',
+  TransceiverDirection.Inactive: 'inactive',
+};
+
+String _write(Map<String, _Section> sections) {
+  final b = StringBuffer('v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n');
+  sections.forEach((mid, s) {
+    b.write('m=${s.kind} ${s.dir == null ? 0 : 9} UDP/TLS/RTP/SAVPF 0\r\n');
+    b.write('a=mid:$mid\r\n');
+    b.write('a=${_dirNames[s.dir] ?? 'inactive'}\r\n');
+  });
+  return b.toString();
+}
+
+Map<String, _Section> _read(String sdp) {
+  final out = <String, _Section>{};
+  String? mid;
+  var rejected = false;
+  var kind = 'audio';
+  for (final line in sdp.split('\r\n')) {
+    if (line.startsWith('m=')) {
+      rejected = line.split(' ')[1] == '0';
+      kind = line.split(' ')[0].substring(2);
+    } else if (line.startsWith('a=mid:')) {
+      mid = line.substring(6);
+    } else if (mid != null) {
+      final dir = _dirNames.entries
+          .where((e) => 'a=${e.value}' == line)
+          .map((e) => e.key)
+          .firstOrNull;
+      if (dir != null) {
+        out[mid] = _Section(rejected ? null : dir, kind);
+        mid = null;
+      }
+    }
+  }
+  return out;
+}
+
+class FakeJsepSender implements RTCRtpSender {
+  FakeJsepSender(this.senderId);
+
+  @override
+  final String senderId;
+
+  @override
+  MediaStreamTrack? track;
+
+  bool everSent = false;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class FakeJsepTransceiver implements RTCRtpTransceiver {
+  FakeJsepTransceiver(this.sender, this.direction,
+      {this.kind = 'audio', this.fromAddTrack = false});
+
+  @override
+  final FakeJsepSender sender;
+  final String kind;
+  final bool fromAddTrack;
+  TransceiverDirection direction;
+  TransceiverDirection? current;
+  bool stopping = false;
+  bool stopped = false;
+
+  /// A mid our own offer gave out that no negotiation completed yet.
+  bool midUnsettled = false;
+
+  @override
+  String mid = '';
+
+  /// What native reports for a listed transceiver: its direction reads
+  /// stopped from the stop on, before negotiation removes it.
+  @override
+  bool get stoped => stopping || stopped;
+
+  @override
+  Future<TransceiverDirection?> getCurrentDirection() async =>
+      stopped ? TransceiverDirection.Stopped : current;
+
+  @override
+  Future<TransceiverDirection> getDirection() async =>
+      stopping ? TransceiverDirection.Stopped : direction;
+
+  @override
+  Future<void> stop() async => stopping = true;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class FakeJsepTrack implements MediaStreamTrack {
+  FakeJsepTrack(this.id, {this.kind = 'audio'});
+
+  @override
+  final String id;
+
+  @override
+  final String? kind;
+
+  @override
+  bool enabled = true;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}

@@ -48,6 +48,7 @@ import 'package:hollow/src/core/services/setup_failure_grace.dart';
 import 'package:hollow/src/core/services/screen_audio_receiver.dart';
 import 'package:hollow/src/core/services/share_audio_level.dart';
 import 'package:hollow/src/core/services/screen_share_service.dart';
+import 'package:hollow/src/core/services/sdp_sections.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
 import 'package:hollow/src/core/viewer_display.dart';
@@ -285,12 +286,17 @@ class CallNotifier extends Notifier<CallState> {
 
   /// How long one rebuild owns the recovery. Comfortably longer than a call
   /// setup, which is what a rebuild is.
-  static const _mediaRestartWindow = Duration(seconds: 10);
+  @visibleForTesting
+  static Duration mediaRestartWindow = const Duration(seconds: 10);
 
-  bool get _mediaRestartRecentlyStarted {
+  bool get _mediaRestartRecentlyStarted => _mediaRestartLeft != null;
+
+  /// How long the rebuild under way still owns the recovery, or null.
+  Duration? get _mediaRestartLeft {
     final at = _mediaRestartAt;
-    return at != null &&
-        DateTime.now().difference(at) < _mediaRestartWindow;
+    if (at == null) return null;
+    final left = mediaRestartWindow - DateTime.now().difference(at);
+    return left > Duration.zero ? left : null;
   }
 
   /// A trust move landed while the call's connection was being built: it is
@@ -564,6 +570,9 @@ class CallNotifier extends Notifier<CallState> {
 
   void _wireCallbacks() {
     _voiceService!.isCallLive = () => state.status != CallStatus.idle;
+    _voiceService!.onMicResent =
+        () => unawaited(_sendDeviceSwitchReneg('mic-heal'));
+    _voiceService!.onMediaRebuildWanted = _spacedMediaRebuild;
     // SFrame heal-lite: on sustained cryptor failure the service rebinds its
     // receiver and pings us to re-apply the static call key.
     _voiceService!.onSframeHealNeeded = () {
@@ -998,6 +1007,39 @@ class CallNotifier extends Notifier<CallState> {
     } finally {
       _mediaRestartInFlight = false;
     }
+  }
+
+  /// The peer's description opened more media sections than the cap
+  /// (HOL-SEC-274) and was never applied, refused by the node or the voice
+  /// service. A 0.14.x friend grows a section per mic re-capture, so the media
+  /// session is rebuilt (a fresh connection has a few), spaced out.
+  void _onSdpOverCap() {
+    _callLog('[HOLLOW-SECURITY] A description over the media section cap was '
+        'not applied; rebuilding the media session');
+    _spacedMediaRebuild();
+  }
+
+  /// Media rebuilds the peer's input called for, one per growing interval,
+  /// so a hostile peer cannot loop them; one held back runs once it may.
+  final RebuildBackoff _forcedRebuilds = RebuildBackoff();
+  Timer? _forcedRebuildRetry;
+
+  void _spacedMediaRebuild() {
+    if (state.status != CallStatus.active || _forcedRebuildRetry != null) {
+      return;
+    }
+    // A rebuild under way would refuse this one: wait it out unspent.
+    final wait = _mediaRestartInFlight
+        ? mediaRestartWindow
+        : _mediaRestartLeft ?? _forcedRebuilds.admit('call');
+    if (wait == Duration.zero) {
+      unawaited(_restartMediaSession());
+      return;
+    }
+    _forcedRebuildRetry = Timer(wait, () {
+      _forcedRebuildRetry = null;
+      _spacedMediaRebuild();
+    });
   }
 
   /// The peer is rebuilding the media session. Tear ours down so the offer
@@ -2083,6 +2125,9 @@ class CallNotifier extends Notifier<CallState> {
           await _handleSdpOffer(peerId, payload);
         case 'sdp_answer':
           await _handleSdpAnswer(peerId, payload);
+        case 'sdp_over_cap':
+          final callId = (jsonDecode(payload) as Map)['call_id'];
+          if (callId == state.callId) _onSdpOverCap();
         case 'ice':
           await _handleIce(peerId, payload);
         case 'video_state':
@@ -2570,6 +2615,7 @@ class CallNotifier extends Notifier<CallState> {
       }
       _renegotiationInProgress = true;
       var answered = false;
+      var overCap = false;
       try {
         final answerSdp = await _service.handleRenegotiationOffer(sdp);
         if (answerSdp != null) {
@@ -2578,12 +2624,16 @@ class CallNotifier extends Notifier<CallState> {
           _sendSignal(peerId, 'sdp_answer', answerPayload);
           answered = true;
         }
+      } on SdpSectionCapExceeded {
+        overCap = true;
       } catch (e) {
         _callLog('[HOLLOW-CALL] Renegotiation answer failed: $e');
       } finally {
         _renegotiationInProgress = false;
       }
-      if (answered) {
+      if (overCap) {
+        _onSdpOverCap();
+      } else if (answered) {
         _renegOfferAttempts = 0;
         _drainQueuedRenegOffer();
       } else if (_renegOfferAttempts < 2) {
@@ -2603,12 +2653,18 @@ class CallNotifier extends Notifier<CallState> {
       await _ensureDevicePreferences();
       // Initial call setup: always audio-only, matching createOffer above; the
       // camera is enabled post-connect via the mid-call addTrack path.
-      final answerSdp = await _service.handleOffer(
-        peerId,
-        callId,
-        sdp,
-        withVideo: false,
-      );
+      final String answerSdp;
+      try {
+        answerSdp = await _service.handleOffer(
+          peerId,
+          callId,
+          sdp,
+          withVideo: false,
+        );
+      } on SdpSectionCapExceeded {
+        _onSdpOverCap();
+        return;
+      }
 
       final keyHex = state.sframeKey;
       if (keyHex.isNotEmpty) {
@@ -2635,7 +2691,12 @@ class CallNotifier extends Notifier<CallState> {
 
     // The deadline gathering had to beat: checks can start from here.
     CallSetupTrace.markCurrent(CallSetupTrace.kRemoteSdp);
-    await _service.handleAnswer(sdp);
+    try {
+      await _service.handleAnswer(sdp);
+    } on SdpSectionCapExceeded {
+      _onSdpOverCap();
+      return;
+    }
     _linkWatch?.noteRebuildAnswered();
     // Our renegotiation round-trip settled: process any offer that collided.
     _drainQueuedRenegOffer();
@@ -2954,6 +3015,9 @@ class CallNotifier extends Notifier<CallState> {
     _mediaRestartAt = null;
     _mediaRestartInFlight = false;
     _pendingMediaRestart = null;
+    _forcedRebuildRetry?.cancel();
+    _forcedRebuildRetry = null;
+    _forcedRebuilds.clear();
     _restoreVideoAfterRestart = false;
     RealtimeSessionFlag.release('dm-call');
     CallAudioHold.release('dm-call');
