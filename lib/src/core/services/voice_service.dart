@@ -1117,7 +1117,7 @@ class VoiceService {
     try {
       final pc = _pc!;
       final senders = await pc.getSenders();
-      if (superseded()) return release();
+      if (superseded()) return await release();
       for (final s in senders) {
         if (s.track?.kind == 'audio') {
           // Judged and stopped at the caller's offer (mic_swap.dart).
@@ -1126,12 +1126,12 @@ class VoiceService {
           break;
         }
       }
-      if (superseded()) return release();
+      if (superseded()) return await release();
       final mine = await pc.addTrack(newTrack, newStream);
       if (superseded()) {
         // The newer swap may have read the call before our sender landed.
         await pc.removeTrack(mine);
-        return release();
+        return await release();
       }
       return true;
     } catch (e) {
