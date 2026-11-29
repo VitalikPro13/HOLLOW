@@ -78328,3 +78328,122 @@ async fn t7_b_a_channel_old_members_serve_as_public_is_closed_once() {
     assert!(!carried.channels[&general].is_public, "the owner's checkpoint after the close carries the public flag on");
     drop((o, j));
 }
+
+// i15-ui-hs275
+/// HOL-SEC-275: a deleted access label's id stays in the channel gate, and an admin's
+/// modified client signs an assignment of it to a plain member after the delete. Every
+/// receiver refuses it at its point in the fold, so the member never sees the channel
+/// nor becomes a subgroup leaf, while the same forged assignment of a LIVE label lands
+/// (the forge path itself works). An assignment made BEFORE the delete and carried in
+/// only after it folds before the delete and is stripped by it: nothing resurrects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn hs275_a_deleted_label_assigned_again_opens_nothing() {
+    use crate::crdt::operations::{CrdtPayload, MemberRole};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut v, a, server_id) = setup_epoch_race_trio(&relay, 236, 237, 238).await;
+    o.cmd_tx
+        .send(NodeCommand::ChangeRole { server_id: server_id.clone(), peer_id: a.master_id.clone(), new_role: "admin".into() })
+        .await
+        .unwrap();
+    let cid = crate::node::new_channel_id(&server_id);
+    o.cmd_tx
+        .send(NodeCommand::CreateChannel {
+            server_id: server_id.clone(), channel_id: cid.clone(), name: "vault".into(), category: None, channel_type: "text".into(),
+        })
+        .await
+        .unwrap();
+    for (name, access) in [("VIP", true), ("Crew", true)] {
+        o.cmd_tx
+            .send(NodeCommand::CreateLabel { server_id: server_id.clone(), name: name.into(), color: "#f0f".into(), access })
+            .await
+            .unwrap();
+    }
+    let label_id = |s: &ServerState, name: &str| s.labels.values().find(|l| l.name == name).map(|l| l.label_id.clone());
+    let mut ids = None;
+    assert!(
+        wait_until(20, async || {
+            ids = o.live_server_state(&server_id).await.and_then(|s| Some((label_id(&s, "VIP")?, label_id(&s, "Crew")?)));
+            ids.is_some()
+        })
+        .await,
+        "the owner holds both labels",
+    );
+    let (vip, crew) = ids.unwrap();
+    o.cmd_tx
+        .send(NodeCommand::SetChannelVisibilityLabels { server_id: server_id.clone(), channel_id: cid.clone(), labels: vec![vip.clone()] })
+        .await
+        .unwrap();
+    for node in [&o, &v, &a] {
+        assert!(
+            wait_until(20, async || node.live_server_state(&server_id).await.is_some_and(|s| {
+                s.get_role(&a.master_id) == MemberRole::Admin
+                    && s.labels.contains_key(&crew)
+                    && s.channels.get(&cid).is_some_and(|c| c.visibility_labels == vec![vip.clone()])
+            }))
+            .await,
+            "every node holds A as an admin, both labels and the gate",
+        );
+    }
+    let v_master = v.master_id.clone();
+    // Signed by A's master before the delete; carried in only after it.
+    let assign = |label: &str, ahead: u64| {
+        let payload = CrdtPayload::LabelAssigned { label_id: label.to_string(), peer_id: v_master.clone() };
+        crdt_broadcast(&server_id, &forge_crdt_op(&server_id, &a.master_id, payload, ahead, Some(&a.master_kp)))
+    };
+    let early = assign(&vip, 0);
+
+    o.cmd_tx.send(NodeCommand::DeleteLabel { server_id: server_id.clone(), label_id: vip.clone() }).await.unwrap();
+    for node in [&o, &v] {
+        assert!(
+            wait_until(20, async || node.live_server_state(&server_id).await.is_some_and(|s| !s.labels.contains_key(&vip))).await,
+            "the delete reaches every node",
+        );
+    }
+
+    // Control: the forge path lands an assignment of a label that exists.
+    for to in [&mut o, &mut v] {
+        carry_as(&a, to, assign(&crew, 1_000)).await;
+        carried_barrier(&a, to).await;
+    }
+    let holds = |s: &ServerState, label: &str| s.label_assignments.get(&v_master).is_some_and(|l| l.iter().any(|x| x == label));
+    for node in [&o, &v] {
+        assert!(
+            wait_until(15, async || node.live_server_state(&server_id).await.is_some_and(|s| holds(&s, &crew))).await,
+            "control: A's signed assignment of a live label lands",
+        );
+    }
+
+    // The attack: the dead id, after the delete, and the early one carried late. A
+    // later unassignment of the live label follows them, so once it lands both were judged.
+    let unassign_crew = {
+        let payload = CrdtPayload::LabelUnassigned { label_id: crew.clone(), peer_id: v_master.clone() };
+        crdt_broadcast(&server_id, &forge_crdt_op(&server_id, &a.master_id, payload, 3_000, Some(&a.master_kp)))
+    };
+    for to in [&mut o, &mut v] {
+        carry_as(&a, to, assign(&vip, 2_000)).await;
+        carry_as(&a, to, early.clone()).await;
+        carry_as(&a, to, unassign_crew.clone()).await;
+        carried_barrier(&a, to).await;
+    }
+    for node in [&o, &v] {
+        assert!(
+            wait_until(15, async || node.live_server_state(&server_id).await.is_some_and(|s| !holds(&s, &crew))).await,
+            "the later control lands",
+        );
+    }
+    let subgroup = crate::crypto::subgroup_id(&server_id, &cid);
+    for (node, who) in [(&o, "O"), (&v, "V")] {
+        let s = node.live_server_state(&server_id).await.expect("live state");
+        assert!(!holds(&s, &vip), "{who}: an assignment of a deleted label landed");
+        assert!(!s.can_see_channel(&v_master, &cid), "{who}: a deleted label opened the channel to a plain member");
+    }
+    assert!(
+        !o.mls_members(&subgroup).await.contains(&v.device_id),
+        "a deleted label made V a leaf of the channel's subgroup",
+    );
+    drop((o, v, a));
+}

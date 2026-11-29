@@ -142,6 +142,27 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
   /// control (and the sheet handle on a phone), never a picture's height.
   double get _flatBannerHeight => _compact ? 48 : 72;
 
+  /// This person in [ProfileIdentityColumn.serverId]'s member list: what a
+  /// voice tile or the stream strip opening the card did not pass (#173), so
+  /// every surface shows the same role, labels and server nickname.
+  crdt_api.MemberFfi? _member() {
+    final serverId = widget.serverId;
+    if (serverId == null) return null;
+    final master = ref.watch(deviceLinkProvider).identityOf(widget.peerId);
+    return ref.watch(serverMembersProvider(serverId).select((members) =>
+        members.valueOrNull?.where((m) => m.peerId == master).firstOrNull));
+  }
+
+  String? _role() => _member()?.role ?? widget.role;
+
+  List<crdt_api.LabelFfi> _labels() =>
+      _member()?.labels ?? widget.labels ?? const [];
+
+  String? _serverNickname() {
+    final nick = _member()?.nickname;
+    return nick != null && nick.isNotEmpty ? nick : widget.nickname;
+  }
+
   double get _hPad => widget.density == ProfileCardDensity.full
       ? HollowSpacing.xl
       : HollowSpacing.lg;
@@ -167,7 +188,7 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
         ? displayName
         : shortPeerLabel(peerId);
     // Local nickname, then server nickname, then the profile's own name.
-    final override = localNick ?? widget.nickname;
+    final override = localNick ?? _serverNickname();
     final hasOverride = override != null && override.isNotEmpty;
     final primaryName = hasOverride ? override : shownName;
     final status = isBlocked ? '' : profile?.status ?? '';
@@ -413,14 +434,14 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
   /// Role first, then labels: facts, so badges.
   List<Widget> _badges() {
     final hollow = HollowTheme.of(context);
-    final role = widget.role;
+    final role = _role();
     return [
       if (role != null && role.isNotEmpty)
         HollowBadge(
           roleDisplayName(role),
           leading: _ColorDot(color: profileRoleColor(role, hollow)),
         ),
-      for (final label in widget.labels ?? const <crdt_api.LabelFfi>[])
+      for (final label in _labels())
         LabelBadge(label: label),
     ];
   }
@@ -824,7 +845,7 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
     if (serverId == null) return false;
     final myRole = ref.watch(myRoleProvider(serverId)).valueOrNull ?? 'member';
     final perms = ref.watch(myPermissionsProvider(serverId)).valueOrNull ?? 0;
-    final targetRole = widget.role ?? 'member';
+    final targetRole = _role() ?? 'member';
     return (canManageRole(myRole, targetRole) &&
             assignableRoles(myRole).isNotEmpty) ||
         (perms & Permission.manageRoles) != 0 ||

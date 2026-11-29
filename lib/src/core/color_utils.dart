@@ -13,8 +13,8 @@ Color colorFromId(String id) {
   return _avatarColorCache[id] ??= _compute(id, 0.5, 0.45);
 }
 
-/// Hues this close to the accent are never handed out, so only your own name
-/// reads as the accent.
+/// Hashed name colours skip hues this close to the accent. A colour someone
+/// chose is drawn as chosen, near the accent or not (#168).
 const double kNameAccentBand = 35;
 
 /// A person's name colour, the same on every screen and every platform.
@@ -35,16 +35,8 @@ Color nameColorFor(String identity, HollowTheme hollow) {
 class NamePaint {
   /// The colours the person chose, as shown here. Never empty.
   final List<Color> stops;
-  final List<Color>? _drawn;
-  final List<double>? _at;
 
-  const NamePaint(this.stops)
-      : _drawn = null,
-        _at = null;
-
-  const NamePaint._skipping(this.stops, List<Color> drawn, List<double> at)
-      : _drawn = drawn,
-        _at = at;
+  const NamePaint(this.stops);
 
   /// The one colour for a surface that cannot draw a gradient (a speaking ring,
   /// the stream overlay): the first stop.
@@ -52,30 +44,17 @@ class NamePaint {
 
   bool get isGradient => stops.length > 1;
 
-  /// What the gradient draws: [stops], plus a step past the accent band between
-  /// two stops whose blend would cross it ([gradientPositions] then non-null).
-  List<Color> get gradientColors => _drawn ?? stops;
-
-  /// Where [gradientColors] sit across the name, null = evenly spaced.
-  List<double>? get gradientPositions => _at;
-
-  /// Left to right across [bounds], the name's own box.
+  /// Left to right across [bounds], the name's own box, stops evenly spaced.
   Shader shader(Rect bounds) =>
-      LinearGradient(colors: gradientColors, stops: _at) // design-ignore: the gradient a person chose for their name
+      LinearGradient(colors: stops) // design-ignore: the gradient a person chose for their name
           .createShader(bounds);
 
   @override
   bool operator ==(Object other) =>
-      other is NamePaint &&
-      listEquals(other.stops, stops) &&
-      listEquals(other._drawn, _drawn) &&
-      listEquals(other._at, _at);
+      other is NamePaint && listEquals(other.stops, stops);
 
   @override
-  int get hashCode => Object.hash(
-      Object.hashAll(stops),
-      _drawn == null ? null : Object.hashAll(_drawn),
-      _at == null ? null : Object.hashAll(_at));
+  int get hashCode => Object.hashAll(stops);
 }
 
 /// Most stops a chosen name colour holds.
@@ -118,15 +97,12 @@ final _chosenCache = <String, NamePaint?>{};
 ///
 /// A chosen colour keeps its hue and saturation, and its lightness moves only
 /// until every stop clears [kChosenNameContrast] on [chosenNameSurfaces] (a
-/// selected row takes [namePaintOnSelected] on top). Unless
-/// [self] (the viewer's own name), a stop whose hue sits within
-/// [kNameAccentBand] of the accent turns to the nearest edge of the band
-/// first, and a blend between two stops that would pass through the band
-/// steps across it instead: only your own name may wear the accent.
+/// selected row takes [namePaintOnSelected] on top). It never depends on the
+/// viewer's accent: everyone sees the colour the person picked (#168).
 NamePaint namePaintFor(String identity, HollowTheme hollow,
-    {String field = '', bool self = false}) {
+    {String field = ''}) {
   if (field.isNotEmpty) {
-    final chosen = _chosenPaint(hollow, field, self);
+    final chosen = _chosenPaint(hollow, field);
     if (chosen != null) return chosen;
   }
   final key = '$identity|${hollow.accent.toARGB32()}|'
@@ -137,73 +113,18 @@ NamePaint namePaintFor(String identity, HollowTheme hollow,
 
 /// The chosen paint only, or null when [field] holds no colour: for surfaces
 /// that stay neutral unless the person picked one (member lists, the profile).
-NamePaint? chosenNamePaint(HollowTheme hollow, String field,
-        {bool self = false}) =>
-    field.isEmpty ? null : _chosenPaint(hollow, field, self);
+NamePaint? chosenNamePaint(HollowTheme hollow, String field) =>
+    field.isEmpty ? null : _chosenPaint(hollow, field);
 
-NamePaint? _chosenPaint(HollowTheme hollow, String field, bool self) {
-  final key = '$field|$self|${hollow.accent.toARGB32()}|'
-      '${hollow.background.toARGB32()}|${hollow.surface.toARGB32()}|'
-      '${hollow.elevated.toARGB32()}|${hollow.overlay.toARGB32()}|'
-      '${hollow.hover.toARGB32()}';
+NamePaint? _chosenPaint(HollowTheme hollow, String field) {
+  // Keyed on the surfaces the floor reads, never the accent.
+  final key = '$field|${hollow.background.toARGB32()}|'
+      '${hollow.surface.toARGB32()}|${hollow.elevated.toARGB32()}';
   if (_chosenCache.containsKey(key)) return _chosenCache[key];
   final picked = nameColorStops(field);
   if (picked == null) return _chosenCache[key] = null;
-  final accentHue = HSLColor.fromColor(hollow.accent).hue;
-  final stops = [
-    for (final stop in picked)
-      _readableChosen(self ? stop : _outsideAccentBand(stop, accentHue), hollow),
-  ];
   return _chosenCache[key] =
-      self ? NamePaint(stops) : _skipAccentBand(stops, accentHue, hollow);
-}
-
-/// Hue of [c] relative to the accent, -180..180.
-double _accentGap(Color c, double accentHue) =>
-    (HSLColor.fromColor(c).hue - accentHue + 540) % 360 - 180;
-
-/// [stops] (each already outside the band) as a gradient that never shows the
-/// accent. A gradient blends in RGB, so the hues between two stops follow the
-/// short way round the colour wheel; where that way passes the accent, the pair
-/// blends from each stop up to its own edge of the band and steps across it at
-/// their midpoint. Going the long way round instead would paint hues nobody
-/// picked, and one colour for the pair would drop a stop they did pick.
-NamePaint _skipAccentBand(
-    List<Color> stops, double accentHue, HollowTheme hollow) {
-  if (stops.length < 2) return NamePaint(stops);
-  final drawn = <Color>[];
-  final at = <double>[];
-  var skipped = false;
-  for (var i = 0; i < stops.length; i++) {
-    final pos = i / (stops.length - 1);
-    drawn.add(stops[i]);
-    at.add(pos);
-    if (i + 1 == stops.length) break;
-    final a = _accentGap(stops[i], accentHue);
-    final b = _accentGap(stops[i + 1], accentHue);
-    // Opposite sides, and the short way between them runs through the accent.
-    if (a.sign == b.sign || a.abs() + b.abs() >= 180) continue;
-    final mid = (i + 0.5) / (stops.length - 1);
-    for (final (stop, side) in [(stops[i], a.sign), (stops[i + 1], b.sign)]) {
-      final edge = HSLColor.fromColor(stop)
-          .withHue((accentHue + side * kNameAccentBand + 360) % 360)
-          .toColor();
-      drawn.add(_readableChosen(edge, hollow));
-      at.add(mid);
-    }
-    skipped = true;
-  }
-  return skipped ? NamePaint._skipping(stops, drawn, at) : NamePaint(stops);
-}
-
-/// [c] with its hue turned to the nearest edge of the accent band when it sits
-/// inside it; saturation and lightness kept.
-Color _outsideAccentBand(Color c, double accentHue) {
-  final hsl = HSLColor.fromColor(c);
-  final gap = (hsl.hue - accentHue + 540) % 360 - 180; // signed, -180..180
-  if (gap.abs() >= kNameAccentBand) return c;
-  final side = gap < 0 ? -1 : 1;
-  return hsl.withHue((accentHue + side * kNameAccentBand + 360) % 360).toColor();
+      NamePaint([for (final stop in picked) _readableChosen(stop, hollow)]);
 }
 
 /// The contrast a chosen name colour clears on [chosenNameSurfaces], selected
@@ -231,7 +152,7 @@ List<Color> chosenNameSurfaces(HollowTheme hollow) =>
 /// editor's note can never disagree with the name.
 List<int>? chosenNameShifts(HollowTheme hollow, String field) {
   final picked = nameColorStops(field);
-  final drawn = chosenNamePaint(hollow, field, self: true)?.stops;
+  final drawn = chosenNamePaint(hollow, field)?.stops;
   if (picked == null || drawn == null || drawn.length != picked.length) {
     return null;
   }
@@ -270,11 +191,7 @@ NamePaint namePaintOnSelected(NamePaint paint, HollowTheme hollow) {
   final fills = selectedNameSurfaces(hollow);
   Color lift(Color c) => Contrast.ensureContrastOnAll(c, fills,
       targetRatio: kChosenNameContrast);
-  final stops = [for (final c in paint.stops) lift(c)];
-  final drawn = paint._drawn;
-  final lifted = drawn == null
-      ? NamePaint(stops)
-      : NamePaint._skipping(stops, [for (final c in drawn) lift(c)], paint._at!);
+  final lifted = NamePaint([for (final c in paint.stops) lift(c)]);
   if (_selectedCache.length >= 256) _selectedCache.clear();
   return _selectedCache[key] = lifted;
 }

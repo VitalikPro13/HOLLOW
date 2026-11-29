@@ -417,6 +417,17 @@ fn channels_from_state(state: &crate::crdt::server_state::ServerState) -> Vec<Ch
         .into_iter()
         .map(|ch| {
             use crate::crdt::server_state::{ChannelType, ChannelVisibility, ChannelPosting, VoiceChat};
+            // A deleted label stays in a gate until an admin rewrites it, and
+            // counts for nobody (#174): Dart is shown only labels that exist. A
+            // gate left with none still REPLACES the tier ladder (Admin+ only),
+            // so its tier reads "admin" whatever the stored stamp says.
+            let live = |gate: &[String]| -> Vec<String> {
+                gate.iter().filter(|id| state.labels.contains_key(*id)).cloned().collect()
+            };
+            let visibility_labels = live(&ch.visibility_labels);
+            let posting_labels = live(&ch.posting_labels);
+            let dead_vis_gate = visibility_labels.is_empty() && !ch.visibility_labels.is_empty();
+            let dead_post_gate = posting_labels.is_empty() && !ch.posting_labels.is_empty();
             ChannelFfi {
                 channel_id: ch.channel_id.clone(),
                 name: ch.name.clone(),
@@ -426,19 +437,21 @@ fn channels_from_state(state: &crate::crdt::server_state::ServerState) -> Vec<Ch
                     _ => "text".to_string(),
                 },
                 visibility: match ch.visibility {
+                    _ if dead_vis_gate => "admin".to_string(),
                     ChannelVisibility::Everyone => "everyone".to_string(),
                     ChannelVisibility::ModeratorPlus => "moderator".to_string(),
                     ChannelVisibility::AdminPlus => "admin".to_string(),
                 },
                 posting: match ch.posting {
+                    _ if dead_post_gate => "admin".to_string(),
                     ChannelPosting::Everyone => "everyone".to_string(),
                     ChannelPosting::ModeratorPlus => "moderator".to_string(),
                     ChannelPosting::AdminPlus => "admin".to_string(),
                 },
                 slow_mode: ch.slow_mode,
                 media_only: ch.media_only,
-                visibility_labels: ch.visibility_labels.clone(),
-                posting_labels: ch.posting_labels.clone(),
+                visibility_labels,
+                posting_labels,
                 me_can_see: me.as_deref()
                     .map(|m| state.can_see_channel_at(m, &ch.channel_id, now_ms))
                     .unwrap_or(false),
@@ -1992,6 +2005,56 @@ pub fn vault_download_file(server_id: String, content_id: String) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #174: a deleted access label no longer counts on the channel. The gate
+    /// keeps the dead id (access unchanged: Admin+ only), so Dart is told the
+    /// live labels and, with none left, the Admin+ tier the gate falls back to.
+    #[test]
+    fn i174_a_deleted_label_leaves_the_channels_label_count() {
+        use crate::crdt::server_state::{ChannelPosting, ChannelVisibility, LabelInfo, ServerState};
+        let mut st = ServerState::new("s174".into(), "S".into(), "owner".into());
+        st.labels.insert(
+            "live".into(),
+            LabelInfo { label_id: "live".into(), name: "Live".into(), color: String::new(), access: true },
+        );
+        let ch_id = st.channels.keys().next().expect("the seeded channel").clone();
+        {
+            let ch = st.channels.get_mut(&ch_id).unwrap();
+            ch.visibility = ChannelVisibility::AdminPlus;
+            ch.visibility_labels = vec!["gone".into(), "live".into()];
+            ch.posting = ChannelPosting::Everyone;
+            ch.posting_labels = vec!["gone".into()];
+        }
+        let ffi = channels_from_state(&st);
+        let ch = ffi.iter().find(|c| c.channel_id == ch_id).unwrap();
+        assert_eq!(ch.visibility_labels, vec!["live".to_string()], "only the label that exists counts");
+        assert_eq!(ch.visibility, "admin");
+        assert!(ch.posting_labels.is_empty(), "a gate of deleted labels counts none");
+        assert_eq!(ch.posting, "admin", "and reads as the Admin+ gate it still is, never Everyone");
+        // Access itself is untouched: the stored gate keeps the dead id.
+        assert_eq!(st.channels[&ch_id].posting_labels, vec!["gone".to_string()]);
+    }
+
+    /// #174 (review F7): a gate of deleted labels reads "admin" even when the tier
+    /// stamp under it says Everyone (a concurrent tier op from another admin): the
+    /// gate, not the stamp, is what the predicate enforces.
+    #[test]
+    fn i174_a_dead_gate_over_an_everyone_stamp_reads_admin() {
+        use crate::crdt::server_state::{ChannelPosting, ChannelVisibility, ServerState};
+        let mut st = ServerState::new("s174b".into(), "S".into(), "owner".into());
+        let ch_id = st.channels.keys().next().expect("the seeded channel").clone();
+        {
+            let ch = st.channels.get_mut(&ch_id).unwrap();
+            ch.visibility = ChannelVisibility::Everyone;
+            ch.visibility_labels = vec!["gone".into()];
+            ch.posting = ChannelPosting::Everyone;
+        }
+        let ffi = channels_from_state(&st);
+        let ch = ffi.iter().find(|c| c.channel_id == ch_id).unwrap();
+        assert!(ch.visibility_labels.is_empty());
+        assert_eq!(ch.visibility, "admin", "a dead visibility gate is Admin+ only, never Everyone");
+        assert_eq!(ch.posting, "everyone", "an axis with no gate keeps its stamp");
+    }
 
     /// A phone with the gate closed lists no age-restricted server and none it has not
     /// caught up on; Archive and every other Dart reader see the same list.
