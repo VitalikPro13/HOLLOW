@@ -272,6 +272,18 @@
   {
    "peer": "c",
    "op": "tap",
+   "target": "tooltip:Back to channels",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "c",
+   "op": "tap",
    "target": "tooltip:Back to servers",
    "index": 0,
    "soft": true
