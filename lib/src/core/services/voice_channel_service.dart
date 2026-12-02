@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:hollow/src/core/services/camera_sframe.dart';
 import 'package:hollow/src/core/services/frame_cryptor_service.dart';
 import 'package:hollow/src/core/services/gossip_forward.dart';
 import 'package:hollow/src/core/services/ice_privacy.dart';
@@ -214,7 +215,7 @@ class VoiceChannelService {
   /// A relay-only leg (HOL-SEC-237) also sends no host or server-reflexive
   /// address.
   String _forPeer(String peerId, String sdp) {
-    final marked = markForwardedTracks(sdp, {
+    final marked = markForwardedTracks(markCameraSframe(sdp), {
       for (final e in (_fwdOut[peerId] ?? const {}).entries) ...{
         e.key: e.value.origin,
         e.value.sender.senderId: e.value.origin,
@@ -239,6 +240,14 @@ class VoiceChannelService {
   int _legEpoch = 0;
 
   FrameCryptorService? frameCryptor;
+
+  /// The native cryptor side a session builds on; tests hand in a fake.
+  @visibleForTesting
+  FrameCryptorFactory? debugCryptorFactory;
+
+  /// Fired when our camera could not be sealed toward a peer and was taken
+  /// off that leg: the camera goes off, never out in clear (HOL-SEC-276).
+  void Function()? onCameraUnsealed;
 
   /// SFrame heal hook, fired on every cryptor state transition with the
   /// participant collapsed to the mesh peerId ('screen:X' becomes X). The
@@ -368,6 +377,30 @@ class VoiceChannelService {
   final RebuildBackoff _micHeals = RebuildBackoff(first: const Duration(seconds: 5));
   final Map<String, Timer> _forcedRebuildRetry = {};
 
+  /// Per leg: whether the peer's latest description names [kCameraSframeMark],
+  /// i.e. it moves its own camera cryptors as we move ours.
+  final Map<String, bool> _camMarks = {};
+
+  /// Legs rebuilt because a camera cryptor moved toward a peer that does not
+  /// move its own (HOL-SEC-276); until then its camera decryptor's failures
+  /// are this leg's, not the group key's.
+  final Set<String> _camRebuildDue = {};
+
+  /// The one timer per leg a camera rebuild waits on (the beat, then its
+  /// spacing); only a fresh leg ends it, a peer offer never does.
+  final Map<String, Timer> _camRebuildBeat = {};
+  RebuildBackoff _cameraRebuilds = RebuildBackoff(
+      first: const Duration(seconds: 10), max: const Duration(minutes: 1));
+
+  /// The first camera rebuild spacing, doubling to six times it.
+  @visibleForTesting
+  set cameraRebuildSpacing(Duration first) =>
+      _cameraRebuilds = RebuildBackoff(first: first, max: first * 6);
+
+  /// How long a camera rebuild waits for the negotiation in hand to finish.
+  @visibleForTesting
+  Duration cameraRebuildBeat = const Duration(milliseconds: 800);
+
   /// A peer offer still sent on a section we had stopped (both re-captured
   /// within a round trip): unless the peer offers again (its own heal, which a
   /// 0.14.x peer lacks), the leg is rebuilt when this fires.
@@ -381,6 +414,10 @@ class VoiceChannelService {
   /// Per connection: re-offers begun, so a native step that answers late
   /// knows whether a newer one has taken over.
   final Expando<int> _offerSeq = Expando('offerSeq');
+
+  /// Set once a re-offer of ours left on that connection: a `reneg_answer` for
+  /// a leg since rebuilt must not land on the fresh one's initial offer.
+  final Expando<bool> _renegOut = Expando('renegOut');
 
   /// Re-captures queued, and the newest that began: one that answers after
   /// the lock bound freed the lock must not undo a newer one.
@@ -439,7 +476,7 @@ class VoiceChannelService {
         ? (_localAudioSettled = Completer<void>())
         : _localAudioSettled;
 
-    frameCryptor = FrameCryptorService();
+    frameCryptor = FrameCryptorService(factory: debugCryptorFactory);
     await frameCryptor!.init(sharedKey: true);
     frameCryptor!.onCryptorStateChanged = (participantId, kind, isReceiver, state) {
       // Screen-share cryptors use participant 'screen:$peerId' — collapse to
@@ -447,6 +484,14 @@ class VoiceChannelService {
       final peerId = participantId.startsWith('screen:')
           ? participantId.substring('screen:'.length)
           : participantId;
+      // Black until the fresh leg: no group key is at fault.
+      if (kind == 'video' &&
+          isReceiver &&
+          !participantId.startsWith('screen:') &&
+          _camRebuildDue.contains(peerId) &&
+          FrameCryptorService.isFailureState(state)) {
+        return;
+      }
       onSframeCryptorState?.call(peerId, kind, isReceiver, state);
     };
 
@@ -646,7 +691,7 @@ class VoiceChannelService {
 
       await _enableSframeSender(peerId, pc);
 
-      _fwdIn[peerId] = _forwardsIn(peerId, sdp);
+      _noteRemoteSdp(peerId, sdp);
       await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
       _remoteDescSet[peerId] = true;
       // A fresh leg: nothing a forced rebuild waited for is left to fix.
@@ -672,9 +717,10 @@ class VoiceChannelService {
       _pendingCameraReneg.remove(peerId);
       if (_isCameraOn && _localVideoStream != null) {
         _vcLog('[HOLLOW-VC] Camera on — sending renegotiation to add video for $peerId (answerer)');
-        _addLocalVideoTracks(pc);
-        await _enableSframeSenderVideo(peerId, pc);
-        await _sendRenegotiationOffer(peerId);
+        await _addLocalVideoTracks(pc);
+        if (await _enableSframeSenderVideo(peerId, pc, fresh: true)) {
+          await _sendRenegotiationOffer(peerId);
+        }
       }
     } catch (e) {
       // setRemoteDescription on an unsupported-codec SDP is a classic throw
@@ -706,7 +752,7 @@ class VoiceChannelService {
     }
 
     _vcLog('[HOLLOW-VC] Received SDP answer from $peerId');
-    _fwdIn[peerId] = _forwardsIn(peerId, sdp);
+    _noteRemoteSdp(peerId, sdp);
     await _applyRemote(pc, sdp, 'answer');
     _remoteDescSet[peerId] = true;
     // A fresh leg: nothing a forced rebuild waited for is left to fix.
@@ -719,9 +765,10 @@ class VoiceChannelService {
     _pendingCameraReneg.remove(peerId); // Clear pending flag — we'll handle it now.
     if (_isCameraOn && _localVideoStream != null) {
       _vcLog('[HOLLOW-VC] Camera on — sending renegotiation to add video for $peerId');
-      _addLocalVideoTracks(pc);
-      await _enableSframeSenderVideo(peerId, pc);
-      await _sendRenegotiationOffer(peerId);
+      await _addLocalVideoTracks(pc);
+      if (await _enableSframeSenderVideo(peerId, pc, fresh: true)) {
+        await _sendRenegotiationOffer(peerId);
+      }
     }
   }
 
@@ -817,6 +864,9 @@ class VoiceChannelService {
     _closingPeers.remove(peerId);
     _pendingCameraReneg.remove(peerId);
     _pendingMicReneg.remove(peerId);
+    _camMarks.remove(peerId);
+    _camRebuildDue.remove(peerId);
+    _camRebuildBeat.remove(peerId)?.cancel();
     _peerVoiceWatch.remove(peerId)?.cancel();
 
     final renderer = _remoteVideoRenderers.remove(peerId);
@@ -920,36 +970,135 @@ class VoiceChannelService {
     }
   }
 
-  /// Enable SFrame sender encryption on outgoing video tracks for a peer.
-  Future<void> _enableSframeSenderVideo(String peerId, RTCPeerConnection pc) async {
-    if (frameCryptor == null || !frameCryptor!.isEnabled) return;
+  /// Puts the camera cryptor for [peerId] on the leg's CURRENT video sender:
+  /// every camera enable, device switch and heal adds a new one, and a cryptor
+  /// left on the old sender sends the new one in clear (HOL-SEC-276). [fresh]:
+  /// the caller just added it, whose id can repeat the replaced sender's. False
+  /// when a key exists and no cryptor could be made: the camera is then off
+  /// this leg and must not be offered.
+  Future<bool> _enableSframeSenderVideo(String peerId, RTCPeerConnection pc,
+      {bool fresh = false}) async {
+    final fc = frameCryptor;
+    if (fc == null || !fc.isEnabled) return true;
+    SframeBind bind;
     try {
-      final senders = await pc.getSenders();
-      for (final sender in senders) {
-        if (sender.track?.kind == 'video') {
-          await frameCryptor!.enableForSender(peerId, sender, kind: 'video');
-          break;
-        }
+      RTCRtpSender? live;
+      for (final sender in await pc.getSenders()) {
+        if (sender.track?.kind == 'video') live = sender;
       }
+      if (live == null) return true;
+      bind = await fc.rebindSender(peerId, live, kind: 'video', fresh: fresh);
     } catch (e) {
       _vcLog('[HOLLOW-VC] Failed to enable SFrame video sender: $e');
+      bind = SframeBind.failed;
     }
+    if (bind == SframeBind.moved) _cameraCryptorMoved(peerId, pc);
+    if (bind != SframeBind.failed) return true;
+    await _dropUnsealedCamera(peerId, pc);
+    return false;
   }
 
-  /// Enable SFrame receiver decryption on incoming video tracks from a peer.
-  Future<void> _enableSframeReceiverVideo(String peerId, RTCPeerConnection pc) async {
-    if (frameCryptor == null || !frameCryptor!.isEnabled) return;
+  /// Takes our camera off [pc]: its sender has no cryptor although a key exists.
+  Future<void> _dropUnsealedCamera(String peerId, RTCPeerConnection pc) async {
+    _vcLog('[HOLLOW-SECURITY] $peerId: the camera could not be sealed; '
+        'taking it off the leg and turning it off');
     try {
-      final receivers = await pc.getReceivers();
-      for (final receiver in receivers) {
-        if (receiver.track?.kind == 'video') {
-          await frameCryptor!.enableForReceiver(peerId, receiver, kind: 'video');
-          break;
-        }
+      for (final sender in await pc.getSenders()) {
+        if (sender.track?.kind != 'video') continue;
+        _sectionBook(pc).retired.add(sender.senderId);
+        await pc.removeTrack(sender);
+      }
+    } catch (e) {
+      _vcLog('[HOLLOW-VC] $peerId: taking the unsealed camera off failed: $e');
+    }
+    onCameraUnsealed?.call();
+  }
+
+  /// Puts the camera decryptor for [peerId] on [receiver], else on the video
+  /// receiver the last negotiation settled as receiving (the peer's camera
+  /// comes back on a new section after an off/on or a device switch).
+  Future<void> _enableSframeReceiverVideo(String peerId, RTCPeerConnection pc,
+      {RTCRtpReceiver? receiver}) async {
+    final fc = frameCryptor;
+    if (fc == null || !fc.isEnabled) return;
+    try {
+      final target = receiver ?? await _videoReceiverInUse(pc);
+      if (target == null) return;
+      if (await fc.rebindReceiver(peerId, target, kind: 'video') ==
+          SframeBind.moved) {
+        _cameraCryptorMoved(peerId, pc);
       }
     } catch (e) {
       _vcLog('[HOLLOW-VC] Failed to enable SFrame video receiver: $e');
     }
+  }
+
+  /// The newest video receiver whose section currently receives.
+  Future<RTCRtpReceiver?> _videoReceiverInUse(RTCPeerConnection pc) async {
+    RTCRtpReceiver? found;
+    for (final t in await pc.getTransceivers()) {
+      if (t.receiver.track?.kind != 'video') continue;
+      final dir = await t.getCurrentDirection();
+      if (dir == TransceiverDirection.SendRecv ||
+          dir == TransceiverDirection.RecvOnly) {
+        found = t.receiver;
+      }
+    }
+    return found;
+  }
+
+  /// A camera cryptor of ours left another sender or receiver of [peerId]'s
+  /// leg. A peer that does not name [kCameraSframeMark] (0.14.x) keeps its own
+  /// on the old section for good, so only a fresh leg lets it see us, and us
+  /// it, again; until then the camera stays dark, never in clear.
+  void _cameraCryptorMoved(String peerId, RTCPeerConnection pc) {
+    if (_camMarks[peerId] == true || !identical(_peerConnections[peerId], pc)) {
+      return;
+    }
+    _camRebuildDue.add(peerId);
+    if (_camRebuildBeat.containsKey(peerId)) return;
+    _vcLog('[HOLLOW-VC] $peerId: camera cryptor moved and the peer keeps its '
+        'own on the old section; rebuilding the leg');
+    _armCameraRebuild(peerId, pc);
+  }
+
+  /// Rebuilds once the leg is settled (an answer still owed to the old leg
+  /// would otherwise land on the fresh one) and its spacing allows, then
+  /// checks again until a fresh leg ends the need.
+  void _armCameraRebuild(String peerId, RTCPeerConnection pc, [Duration? after]) {
+    _camRebuildBeat[peerId] = Timer(after ?? cameraRebuildBeat, () {
+      _camRebuildBeat.remove(peerId);
+      if (!isActive ||
+          !identical(_peerConnections[peerId], pc) ||
+          isChannelParticipant?.call(peerId) == false) {
+        return;
+      }
+      if (!_settled(peerId, pc)) {
+        _armCameraRebuild(peerId, pc);
+        return;
+      }
+      // A rebuild under way would refuse this one: wait it out unspent.
+      final wait = _legRebuildLeft(peerId) ?? _cameraRebuilds.admit(peerId);
+      if (wait != Duration.zero) {
+        _vcLog('[HOLLOW-VC] $peerId: next camera leg rebuild in '
+            '${wait.inSeconds}s');
+        _armCameraRebuild(peerId, pc, wait);
+        return;
+      }
+      unawaited(_rebuildLeg(peerId).catchError((_) {}).whenComplete(() {
+        // Asked of the peer (it dials) and not yet answered: ask again.
+        if (identical(_peerConnections[peerId], pc) &&
+            !_camRebuildBeat.containsKey(peerId)) {
+          _armCameraRebuild(peerId, pc);
+        }
+      }));
+    });
+  }
+
+  /// What a remote description says about the leg beyond its media.
+  void _noteRemoteSdp(String peerId, String sdp) {
+    _fwdIn[peerId] = _forwardsIn(peerId, sdp);
+    _camMarks[peerId] = sdpMarksCameraSframe(sdp);
   }
 
   Future<void> _handleRemoteVideoTrack(
@@ -958,6 +1107,8 @@ class VoiceChannelService {
     RTCPeerConnection pc,
   ) async {
     _vcLog('[HOLLOW-VC] Received video track from $peerId');
+    // Before any renderer: the decryptor moves onto the receiver carrying it.
+    await _enableSframeReceiverVideo(peerId, pc, receiver: event.receiver);
 
     MediaStream stream;
     bool isSynthetic;
@@ -1011,8 +1162,6 @@ class VoiceChannelService {
     _remoteVideoRenderers[peerId] = renderer;
     _remoteVideoStreams[peerId] = stream;
     _remoteVideoStreamSynthetic[peerId] = isSynthetic;
-
-    await _enableSframeReceiverVideo(peerId, pc);
 
     // Notify provider after a short delay (renderer needs a frame to display).
     await Future.delayed(const Duration(milliseconds: 100));
@@ -1082,7 +1231,14 @@ class VoiceChannelService {
     }
     _forcedRebuildRetry.clear();
     _peerVoiceWatch.clear();
+    for (final t in _camRebuildBeat.values) {
+      t.cancel();
+    }
+    _camRebuildBeat.clear();
+    _camRebuildDue.clear();
+    _camMarks.clear();
     _forcedRebuilds.clear();
+    _cameraRebuilds.clear();
     _micHeals.clear();
     _peerVolumes.clear();
     _isDeafened = false;
@@ -1469,7 +1625,11 @@ class VoiceChannelService {
     final videoTrack = _localVideoStream?.getVideoTracks().firstOrNull;
     if (videoTrack == null) return null;
 
-    await _addCameraTrackToPeers(videoTrack);
+    if (!await _addCameraTrackToPeers(videoTrack)) {
+      // Never sent in clear: off on every leg, and the toggle stays off.
+      await _stopCameraInner();
+      return null;
+    }
 
     return _localVideoStream;
   }
@@ -1531,8 +1691,9 @@ class VoiceChannelService {
   }
 
   /// Adds the freshly enabled camera track to every mesh PC and renegotiates
-  /// the stable ones; the rest queue via [_pendingCameraReneg].
-  Future<void> _addCameraTrackToPeers(MediaStreamTrack videoTrack) async {
+  /// the stable ones; the rest queue via [_pendingCameraReneg]. False when a
+  /// leg's sender could not be sealed: that leg never offers it.
+  Future<bool> _addCameraTrackToPeers(MediaStreamTrack videoTrack) async {
     for (final entry in _peerConnections.entries.toList()) {
       final peerId = entry.key;
       final pc = entry.value;
@@ -1553,10 +1714,13 @@ class VoiceChannelService {
         await _preferVp8ForVideoTrackOnPc(pc, videoTrack.id!);
       }
 
-      await _enableSframeSenderVideo(peerId, pc);
+      if (!await _enableSframeSenderVideo(peerId, pc, fresh: true)) {
+        return false;
+      }
 
       await _sendRenegotiationOffer(peerId);
     }
+    return true;
   }
 
   /// Stop camera and remove video track from all PCs. Serialized against
@@ -1923,8 +2087,9 @@ class VoiceChannelService {
         if (newTrack.id != null) {
           await _preferVp8ForVideoTrackOnPc(pc, newTrack.id!);
         }
-        await frameCryptor?.disableSender(peerId, kind: 'video');
-        await _enableSframeSenderVideo(peerId, pc);
+        if (!await _enableSframeSenderVideo(peerId, pc, fresh: true)) {
+          continue;
+        }
         if (pc.signalingState ==
             RTCSignalingState.RTCSignalingStateStable) {
           await _sendRenegotiationOffer(peerId);
@@ -1979,6 +2144,7 @@ class VoiceChannelService {
       final mungedSdp = _mungeOpusParams(offer.sdp!);
       await _offerStep(peerId, pc, seq,
           pc.setLocalDescription(RTCSessionDescription(mungedSdp, offer.type)));
+      _renegOut[pc] = true;
 
       // `ice_restart` tells the answerer this re-offer carries no media
       // change, so it must not run its camera-track safety net, which would
@@ -2079,7 +2245,7 @@ class VoiceChannelService {
     }
 
     _vcLog('[HOLLOW-VC] Received renegotiation offer from $peerId');
-    _fwdIn[peerId] = _forwardsIn(peerId, sdp);
+    _noteRemoteSdp(peerId, sdp);
     final String mungedSdp;
     _applyingRemote[pc] = (_applyingRemote[pc] ?? 0) + 1;
     try {
@@ -2166,9 +2332,17 @@ class VoiceChannelService {
       _onSdpOverCap(peerId, 'reneg_answer');
       return;
     }
+    // Only a connection that re-offered takes one: on a rebuilt leg's fresh
+    // connection it would stand in for the initial answer, dropped as stable.
+    if (_renegOut[pc] != true ||
+        pc.signalingState != RTCSignalingState.RTCSignalingStateHaveLocalOffer) {
+      _vcLog('[HOLLOW-VC] Ignoring a renegotiation answer from $peerId: '
+          'no re-offer of ours is waiting on this leg');
+      return;
+    }
 
     _vcLog('[HOLLOW-VC] Received renegotiation answer from $peerId');
-    _fwdIn[peerId] = _forwardsIn(peerId, sdp);
+    _noteRemoteSdp(peerId, sdp);
     await _applyRemote(pc, sdp, 'answer');
 
     await _checkPendingCameraReneg(peerId);
@@ -2192,9 +2366,11 @@ class VoiceChannelService {
       final senders = await pc.getSenders();
       final hasVideo = senders.any((s) => s.track?.kind == 'video');
       if (!hasVideo) {
-        _addLocalVideoTracks(pc);
+        await _addLocalVideoTracks(pc);
       }
-      await _enableSframeSenderVideo(peerId, pc);
+      final sealed =
+          await _enableSframeSenderVideo(peerId, pc, fresh: !hasVideo);
+      if (!sealed && !mic) return;
     } else {
       _vcLog('[HOLLOW-VC] Sending the pending mic renegotiation for $peerId');
     }
@@ -2254,10 +2430,11 @@ class VoiceChannelService {
     });
   }
 
-  /// Whether a forced rebuild of [peerId]'s leg waits out its spacing.
+  /// Whether a forced or camera rebuild of [peerId]'s leg is still to run.
   @visibleForTesting
   bool debugRebuildHeldBack(String peerId) =>
-      _forcedRebuildRetry.containsKey(peerId);
+      _forcedRebuildRetry.containsKey(peerId) ||
+      _camRebuildBeat.containsKey(peerId);
 
   void _watchPeerVoice(String peerId) {
     _peerVoiceWatch.remove(peerId)?.cancel();
@@ -2336,7 +2513,11 @@ class VoiceChannelService {
       if (tracks.first.id != null) {
         await _preferVp8ForVideoTrackOnPc(pc, tracks.first.id!);
       }
-      await _enableSframeSenderVideo(peerId, pc);
+      // The same track again: once its old section left the list, the new
+      // sender carries the old one's id.
+      if (!await _enableSframeSenderVideo(peerId, pc, fresh: true)) {
+        return false;
+      }
     }
     return true;
   }
@@ -3191,7 +3372,7 @@ class VoiceChannelService {
         try {
           sender = await pc.addTrack(track, stream);
           final kind = forwardCryptorKind(origin);
-          await fc!.rebindSender(leg, sender, kind: kind);
+          await fc!.rebindSender(leg, sender, kind: kind, fresh: true);
           if (!fc.encrypts(leg, sender, kind: kind)) {
             throw StateError('no SFrame cryptor bound');
           }
@@ -3407,10 +3588,10 @@ class VoiceChannelService {
     }
   }
 
-  void _addLocalVideoTracks(RTCPeerConnection pc) {
+  Future<void> _addLocalVideoTracks(RTCPeerConnection pc) async {
     if (_localVideoStream == null || !_isCameraOn) return;
     for (final track in _localVideoStream!.getVideoTracks()) {
-      pc.addTrack(track, _localVideoStream!);
+      await pc.addTrack(track, _localVideoStream!);
     }
   }
 
