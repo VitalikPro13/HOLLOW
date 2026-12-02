@@ -265,6 +265,8 @@ File: `lib/src/ui/chat/chat_drop_zone.dart`. `StatefulWidget` wrapping any child
 
 **Events**: `onDragEntered` sets `_dragging = true`, `onDragExited` sets `_dragging = false`, `onDragDone` calls `_handleDrop`.
 
+**Linux drops (#169)**: `desktop_drop` is a VENDORED fork (`packages/desktop_drop`, `dependency_overrides`). Its GTK target list puts `application/vnd.portal.filetransfer` first, and KDE's Dolphin offers that key for every local-file drag (`KUrlMimeData::exportUrlsToPortal`, autostop off) but stops the transfer once the drop finishes. Upstream 0.8.4 let GTK finish the drop and asked the portal from Dart afterwards, so a Dolphin drop always came back empty and nothing happened. The fork asks `RetrieveFiles` asynchronously from the plugin while the drop is still open, finishes it from the reply, and falls back to the source's `text/uri-list` if the portal fails. One drop is open at a time: while it waits (2 s at most), a newer drag is refused in drag-motion, and a superseded drop asks for no fallback and never finishes a context that now belongs to the newer drag (GTK 3 on Wayland keeps one per seat). KWin cancels the first drag's source when a second drag starts on Wayland, so that first drop then stages nothing. GTK4 sources (Nautilus) worked either way, because their transfers end only at the first read. Guard: `test/desktop_drop_linux_guard_test.dart`.
+
 ## ChatInputShortcuts
 
 File: `lib/src/ui/chat/chat_input_shortcuts.dart`. Contains the `handleChatInputKey()` function and supporting utilities.

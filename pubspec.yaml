@@ -141,6 +141,12 @@ dependency_overrides:
   # test/windows_audio_plugin_guard_test.dart.
   audioplayers_windows:
     path: packages/audioplayers_windows
+  # Fork of 0.8.4 whose Linux plugin asks the FileTransfer portal BEFORE the
+  # drop finishes (KDE ends the transfer with the drag; upstream asked from
+  # Dart afterwards, so Dolphin drops did nothing, #169).
+  # test/desktop_drop_linux_guard_test.dart.
+  desktop_drop:
+    path: packages/desktop_drop
 
 # Android launcher icons. Run scripts/make_app_icons.py first (it renders these
 # sources from assets/branding/hollow_mark.svg), then:
