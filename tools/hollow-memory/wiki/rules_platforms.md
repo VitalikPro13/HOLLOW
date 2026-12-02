@@ -108,6 +108,13 @@ release pipeline is the `release` skill.
   WM_CLASS class is `Hollow` (what GNOME shows for a window it cannot match). Renaming any of
   these breaks dock grouping or the notification header silently; `test/linux_notifier_test.dart`
   pins them.
+- `desktop_drop` is VENDORED (`packages/desktop_drop`, 0.8.4): the Linux plugin resolves a
+  FileTransfer portal key BEFORE the drop finishes (async `RetrieveFiles`, finish from the reply,
+  `text/uri-list`/STRING fallback); never `GTK_DEST_DEFAULT_ALL`/`_DROP` and never a Dart-side lookup
+  after the drop: KDE stops its transfer when the drop ends (#169). ONE pending drop: every pending
+  exit goes through `finish_pending`, newer drags are refused while it waits. An upstream bump re-applies it;
+  `test/desktop_drop_linux_guard_test.dart`. Moving the package also moved its Android Kotlin, so
+  `hollowKotlinFullBuild` was bumped (Android build section).
 - Wake inside the flatpak needs `--system-talk-name=org.freedesktop.login1` (logind's
   `PrepareForSleep(false)`), accepted only from the bus owner of `org.freedesktop.login1`.
   Network change = `GNetworkMonitor` (sees a new default route while NetworkManager still
