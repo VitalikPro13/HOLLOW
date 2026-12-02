@@ -29,6 +29,26 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   H.265/AV1 and the iOS answerer fails. A 1:1 camera carries SFrame:
   `_bindSframeVideoSender`/`_bindSframeVideoReceiver` on every camera add, device switch,
   onTrack, key apply, heal and rebuild (0.14, 58c79ce8).
+- A voice channel camera MOVES its cryptors (HOL-SEC-276): every video sender added (on,
+  off and on, device switch, lost-section heal, a camera that waited for a busy leg) goes
+  through `_enableSframeSenderVideo` (`rebindSender`), every receiving video section through
+  `_enableSframeReceiverVideo` (the track event's receiver, else the newest one settled as
+  receiving), before the renderer. A path that just called `addTrack` passes `fresh: true`:
+  libwebrtc names a new sender after its TRACK unless a listed sender holds that id, and Linux
+  keeps its camera track across off and on, so the new sender carries the removed one's id and
+  an id compare kept the cryptor on the removed sender (plaintext camera). `encrypts`/`decrypts`
+  judge the OBJECT the cryptor was made on, never the id. Never `enableForSender`/`enableForReceiver`
+  for `'video'` there and never a `disableSender` before the rebind (it hides the move),
+  source-guarded. A cryptor that cannot be made (key present) takes the camera off that leg
+  unoffered and turns the camera off (`onCameraUnsealed`; the toggle returns null). A 0.14.x
+  peer binds its camera decryptor once per leg: our sent SDPs name `s=hollow-cam-sframe1`
+  (`_forPeer`, never our local description), and a move toward a peer whose SDP lacks it
+  rebuilds the leg once settled on the camera's OWN timer (`_camRebuildBeat`, 10 s doubling to
+  60 s, re-asked while the peer has not rebuilt; a peer offer never cancels it, only a fresh
+  leg), dark meanwhile, its camera failures kept off the MLS heal ladder (`_camRebuildDue`). A
+  `reneg_answer` lands only on a connection that re-offered (`_renegOut`). `test/vc_camera_sframe_test.dart`;
+  the fake models receivers and onTrack only with `FakeJsepPc.modelReceivers`, names senders by
+  libwebrtc's rule, and `FakeFrameCryptorFactory.seals`/`opens` check the object a cryptor sits on.
 - Voice gossip forwarding ships OFF (`gossipForwardingEnabled = false`: a re-sent remote
   track races the capture thread and aborts libwebrtc on Windows); a voice channel stays a
   full mesh to 16 (`VOICE_GOSSIP_THRESHOLD_UP/DOWN` = 17, `maxVoicePcs` 15). Never lower the

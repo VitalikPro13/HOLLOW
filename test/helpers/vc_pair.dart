@@ -56,13 +56,18 @@ Future<void> Function()? beforeCapture;
 final stoppedTracks = <String>[];
 
 /// Mocks the native mic (and camera) capture with fresh track ids per
-/// capture.
-void mockNativeMic() {
+/// capture; [cameraTrackId] hands every camera capture that one id, as a
+/// Linux camera kept open across off and on gives addTrack the same track.
+void mockNativeMic({String? cameraTrackId}) {
   var captures = 0;
   var cameras = 0;
   beforeCapture = null;
   stoppedTracks.clear();
   debugOverlayMic = overlayMicOn(FakeMic([]));
+  // A remote camera's renderer: one texture, its event channel silent.
+  TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .setMockMethodCallHandler(
+          const MethodChannel('FlutterWebRTC/Texture1'), (_) async => null);
   TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
       .setMockMethodCallHandler(webrtcChannel, (call) async {
     switch (call.method) {
@@ -78,7 +83,12 @@ void mockNativeMic() {
             'streamId': 'cam-$n',
             'audioTracks': [],
             'videoTracks': [
-              {'id': 'cam-$n', 'label': 'cam', 'kind': 'video', 'enabled': true},
+              {
+                'id': cameraTrackId ?? 'cam-$n',
+                'label': 'cam',
+                'kind': 'video',
+                'enabled': true,
+              },
             ],
           };
         }
@@ -93,6 +103,8 @@ void mockNativeMic() {
         };
       case 'frameCryptorFactoryCreateKeyProvider':
         return {'keyProviderId': 'kp'};
+      case 'createVideoRenderer':
+        return {'textureId': 1};
       case 'getCaptureLevel':
         return {'levelDb': -100.0};
       case 'getNoiseSuppressAiActive':

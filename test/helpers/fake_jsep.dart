@@ -7,15 +7,21 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 /// camera toggles lean on:
 /// - `addTrack` REUSES the first transceiver of the track's kind whose sender
 ///   has no track, never sent and is not stopping
-///   (`FindFirstTransceiverForAddedTrack`), else adds a sendrecv one;
-///   `removeTrack` drops send from the direction;
+///   (`FindFirstTransceiverForAddedTrack`), else adds a sendrecv one whose
+///   sender is named after the track unless a listed sender has that id
+///   (`AddTrackUnifiedPlan`): a track added again once its old section left
+///   the list gets a NEW sender with the OLD id; `removeTrack` drops send from
+///   the direction;
 /// - a remote offer's new section takes an addTrack transceiver of its kind
 ///   that has no mid yet, else a new recvonly one; a port-0 section stops its
 ///   transceiver;
 /// - `currentDirection` is what the last completed negotiation settled, and a
 ///   stopped transceiver leaves the lists once negotiation completes;
 /// - a rolled-back local offer takes back the mids it gave out, so the
-///   transceiver can take the winning offer's section.
+///   transceiver can take the winning offer's section;
+/// - with [modelReceivers], each transceiver's receiver is listed and
+///   `onTrack` fires when its section starts receiving (again), as
+///   libwebrtc's fired direction does.
 /// SDP is a minimal text form (`m=<kind>`, `a=mid`, a direction) both ends
 /// parse.
 class FakeJsepPc implements RTCPeerConnection {
@@ -24,6 +30,12 @@ class FakeJsepPc implements RTCPeerConnection {
   final String name;
   static int _mids = 0;
   static int _senders = 0;
+
+  /// Lists receivers and fires `onTrack`; off, both stay silent as before.
+  static bool modelReceivers = false;
+
+  @override
+  Function(RTCTrackEvent event)? onTrack;
 
   final List<FakeJsepTransceiver> all = [];
   RTCSignalingState _state = RTCSignalingState.RTCSignalingStateStable;
@@ -72,7 +84,32 @@ class FakeJsepPc implements RTCPeerConnection {
   }
 
   @override
-  Future<List<RTCRtpReceiver>> getReceivers() async => [];
+  Future<List<RTCRtpReceiver>> getReceivers() async {
+    await _hop();
+    return modelReceivers ? [for (final t in live) t.receiver] : [];
+  }
+
+  /// Fires `onTrack` for each live section that receives now and did not.
+  void _fireTracks(TransceiverDirection? Function(FakeJsepTransceiver t) dir) {
+    for (final t in live) {
+      final d = dir(t);
+      final receives = d != null && _receives(d);
+      if (!receives) {
+        t.firedRecv = false;
+        continue;
+      }
+      if (t.firedRecv) continue;
+      t.firedRecv = true;
+      if (modelReceivers && onTrack != null) {
+        onTrack!(RTCTrackEvent(
+          receiver: t.receiver,
+          streams: [FakeJsepStream('rs-${t.receiver.receiverId}')],
+          track: t.receiver.track!,
+          transceiver: t,
+        ));
+      }
+    }
+  }
 
   @override
   Future<List<StatsReport>> getStats([MediaStreamTrack? track]) async => [];
@@ -92,11 +129,15 @@ class FakeJsepPc implements RTCPeerConnection {
         return s;
       }
     }
+    final n = _senders++;
+    final id = track.id;
+    final taken = id == null || live.any((t) => t.sender.senderId == id);
     final t = FakeJsepTransceiver(
-        FakeJsepSender('$name-s${_senders++}')..track = track,
+        FakeJsepSender(taken ? '$name-s$n' : id)..track = track,
         TransceiverDirection.SendRecv,
         kind: kind,
-        fromAddTrack: true);
+        fromAddTrack: true,
+        receiver: FakeJsepReceiver('$name-r$n', kind));
     all.add(t);
     return t.sender;
   }
@@ -205,9 +246,11 @@ class FakeJsepPc implements RTCPeerConnection {
           if (t != null) {
             t.mid = mid;
           } else {
-            t = FakeJsepTransceiver(FakeJsepSender('$name-s${_senders++}'),
+            final n = _senders++;
+            t = FakeJsepTransceiver(FakeJsepSender('$name-s$n'),
                 TransceiverDirection.RecvOnly,
-                kind: s.kind)
+                kind: s.kind,
+                receiver: FakeJsepReceiver('$name-r$n', s.kind))
               ..mid = mid;
             all.add(t);
           }
@@ -216,12 +259,18 @@ class FakeJsepPc implements RTCPeerConnection {
       });
       _remoteOffer = parsed;
       _state = RTCSignalingState.RTCSignalingStateHaveRemoteOffer;
+      _fireTracks((t) {
+        final s = parsed[t.mid];
+        if (s == null || s.dir == null || t.stopping) return t.current;
+        return _answerDir(t.direction, s.dir!);
+      });
     } else {
       if (_state != RTCSignalingState.RTCSignalingStateHaveLocalOffer) {
         throw StateError('$name: setRemote(answer) in $_state');
       }
       _settle(parsed, weAnswered: false);
       _state = RTCSignalingState.RTCSignalingStateStable;
+      _fireTracks((t) => t.current);
     }
   }
 
@@ -353,10 +402,17 @@ class FakeJsepSender implements RTCRtpSender {
 
 class FakeJsepTransceiver implements RTCRtpTransceiver {
   FakeJsepTransceiver(this.sender, this.direction,
-      {this.kind = 'audio', this.fromAddTrack = false});
+      {this.kind = 'audio', this.fromAddTrack = false, FakeJsepReceiver? receiver})
+      : receiver = receiver ?? FakeJsepReceiver('${sender.senderId}-r', kind);
 
   @override
   final FakeJsepSender sender;
+
+  @override
+  final FakeJsepReceiver receiver;
+
+  /// Whether `onTrack` fired since the section last stopped receiving.
+  bool firedRecv = false;
   final String kind;
   final bool fromAddTrack;
   TransceiverDirection direction;
@@ -401,6 +457,33 @@ class FakeJsepTrack implements MediaStreamTrack {
 
   @override
   bool enabled = true;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class FakeJsepReceiver implements RTCRtpReceiver {
+  FakeJsepReceiver(this.receiverId, String kind)
+      : track = FakeJsepTrack('rt-$receiverId', kind: kind);
+
+  @override
+  final String receiverId;
+
+  @override
+  final MediaStreamTrack? track;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class FakeJsepStream implements MediaStream {
+  FakeJsepStream(this.id);
+
+  @override
+  final String id;
+
+  @override
+  String get ownerTag => 'remote';
 
   @override
   dynamic noSuchMethod(Invocation invocation) => null;

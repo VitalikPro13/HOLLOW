@@ -90,7 +90,7 @@ This same pattern applies to renegotiation glare in `_handleRenegOffer()`: if bo
 - `'sdp_answer'` -> `_handleSdpAnswer()`: Sets remote description on existing PC, flushes pending ICE candidates. If camera is on, adds video tracks and sends renegotiation.
 - `'ice'` -> `_handleIce()`: If remote description not set, queues candidate (capped at 100 per peer for security). Otherwise adds directly.
 - `'reneg_offer'` -> `_handleRenegOffer()`: Handles renegotiation with glare prevention. After setting remote description and creating answer, calls `_checkRemoteVideoTrack()` as safety net for renderers.
-- `'reneg_answer'` -> `_handleRenegAnswer()`: Sets remote description, then checks for pending camera renegotiations.
+- `'reneg_answer'` -> `_handleRenegAnswer()`: applied only on a connection that sent a re-offer and waits in have-local-offer (`_renegOut`; an answer for a leg since rebuilt would stand in for the fresh connection's initial answer, which is then dropped as stable), then checks for pending camera renegotiations.
 
 ### addTrack / removeTrack Pattern (CRITICAL)
 
@@ -132,8 +132,8 @@ Four methods manage per-peer, per-kind SFrame encryption:
 
 - `_enableSframeSender(peerId, pc)`: Gets senders, finds audio sender, calls `frameCryptor.enableForSender(peerId, sender)`. Returns early if frameCryptor is null or key not yet set.
 - `_enableSframeReceiver(peerId, pc)`: Same for receivers (decryption).
-- `_enableSframeSenderVideo(peerId, pc)`: Same as sender but for video track kind `'video'`.
-- `_enableSframeReceiverVideo(peerId, pc)`: Same as receiver but for video.
+- `_enableSframeSenderVideo(peerId, pc, {fresh})`: MOVES the `peer:video` cryptor onto the leg's current video sender (`rebindSender`; `fresh` after an `addTrack`, whose sender can carry the removed one's id); a move toward a peer whose SDP lacks `s=hollow-cam-sframe1` (0.14.x) rebuilds the leg on the camera's own timer (`_cameraCryptorMoved`, `_armCameraRebuild`, HOL-SEC-276). False when a key exists and the cryptor cannot be made: the camera is taken off that leg unoffered (`_dropUnsealedCamera`) and `onCameraUnsealed` turns it off.
+- `_enableSframeReceiverVideo(peerId, pc, {receiver})`: moves the decryptor onto the track event's receiver, else the newest video section settled as receiving (`_videoReceiverInUse`); same move rule.
 
 `VoiceChannelService.setSframeKey(epoch, key)`: Called when MLS epoch key arrives. Uses `epoch % 16` as key ring index (keyRingSize=16). Enables encryption/decryption on all existing PCs for both audio and video. Since 0.8.6 this genuinely engages (rotateKey sets `isEnabled`; see FrameCryptorService below) — server-VC voice is actually SFrame-encrypted, and a keyless session (MLS-less server) stays symmetric passthrough on all sides.
 
@@ -163,7 +163,7 @@ Four methods manage per-peer, per-kind SFrame encryption:
 Settings picker changes apply mid-session via `setAudioInputDevice(deviceId)` / `setCameraDevice(deviceId)` / `setAudioOutputDevice(deviceId)` (called from voice_channel_provider's device-provider listeners; see providers_voice_files.md).
 
 - **Mic**: captures the NEW device first (failure keeps the old mic working), preserves mute via `track.enabled = !_isMuted`, re-asserts capture gain/enhance, then for EVERY mesh PC: removeTrack(old audio sender) + addTrack, `frameCryptor.disableSender(peerId)` + `_enableSframeSender` (fresh sender needs a fresh cryptor — enableForSender is idempotent per key), reneg if stable else `_pendingCameraReneg`. Old stream disposed LAST. Restarts the local VAD recorder (`record` package holds its own handle on the old device). Dedup guard `_capturedAudioInputDeviceId` (set at every getUserMedia site) absorbs duplicate listener fires.
-- **Camera**: same swap under `_cameraLock`, per-PC video-sender replacement + `_preferVp8ForVideoTrackOnPc` + `disableSender(kind:'video')` + `_enableSframeSenderVideo` + reneg. Returns the NEW stream so the provider rebinds `_localCameraRenderer.srcObject`. **NO-OP on Linux** (V4L2 open-once rule — applies next camera start).
+- **Camera**: same swap under `_cameraLock`, per-PC video-sender replacement + `_preferVp8ForVideoTrackOnPc` + `_enableSframeSenderVideo` (the rebind moves the cryptor; no `disableSender` first, it would hide the move) + reneg. Returns the NEW stream so the provider rebinds `_localCameraRenderer.srcObject`. **NO-OP on Linux** (V4L2 open-once rule — applies next camera start).
 - **Output**: `Helper.selectAudioOutput` (process-global on desktop, applies immediately); null (system default) applies next session.
 - **Receive side of a remote peer's switch**: the swap lands here as a NEW audio transceiver → onTrack fires → `_rebindSframeReceiver(peerId, pc, event.receiver)` drops the old receiver cryptor (`disableReceiver`) and enables on the event's receiver + `setKeyIndexForPeer`. Without the rebind the fresh track plays raw SFrame ciphertext (gibberish). `_enableSframeReceiver`'s fallback walk picks the NEWEST audio receiver (dead transceivers from prior switches come first).
 

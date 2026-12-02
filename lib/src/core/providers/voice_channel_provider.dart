@@ -1102,6 +1102,12 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
     // Cryptor failure states drive recovery instead of playing garbage.
     svc.onSframeCryptorState = _onSframeCryptorState;
+    // A camera the service could not seal toward someone is off, not in clear.
+    svc.onCameraUnsealed = () {
+      if (state.isCameraOn && !_leaving) {
+        unawaited(toggleCamera().catchError((_) {}));
+      }
+    };
 
     // Before the mic opens: a muted join opens its track off and never
     // records while alone (the meter loopback runs only while unmuted).

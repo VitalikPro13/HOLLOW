@@ -142,6 +142,10 @@ class VoiceService {
   FrameCryptorService? _frameCryptor;
   FrameCryptorService? get frameCryptor => _frameCryptor;
 
+  /// The native cryptor side a call builds on; tests hand in a fake.
+  @visibleForTesting
+  FrameCryptorFactory? debugCryptorFactory;
+
   Timer? _vadTimer;
   final Map<String, double> _prevEnergy = {};
   bool _localSpeaking = false;
@@ -176,10 +180,14 @@ class VoiceService {
   /// as call setup leaves it; null drops it the way a teardown does.
   @visibleForTesting
   void debugAdoptPeerConnection(RTCPeerConnection? pc,
-      {String? callId, MediaStream? localStream}) {
+      {String? callId, MediaStream? localStream, String? peerId}) {
     _pc = pc;
     if (callId != null) _activeCallId = callId;
     if (localStream != null) _localStream = localStream;
+    if (pc != null && peerId != null) {
+      _activePeerId = peerId;
+      pc.onTrack = (event) => _onRemoteTrack(peerId, event);
+    }
   }
 
   /// Audio quality preset; controls Opus bitrate and stereo via SDP munging.
@@ -830,7 +838,7 @@ class VoiceService {
       await _pc!.addTrack(videoTrack, _localVideoStream!);
       _log('[HOLLOW-VOICE] toggleVideo: added new video track via addTrack');
       // Before the renegotiation that lets its first frame out.
-      await _bindSframeVideoSender();
+      await _bindSframeVideoSender(fresh: true);
 
       // Constrain the offer to universal codecs (VP8 first): desktop builds
       // otherwise advertise H.265/AV1 payload types that break the iOS
@@ -911,7 +919,7 @@ class VoiceService {
       final videoTrack = videoTracks.first;
       await _pc!.addTrack(videoTrack, _localVideoStream!);
       _log('[HOLLOW-VOICE] toggleVideo: opened camera + added track (Linux)');
-      await _bindSframeVideoSender();
+      await _bindSframeVideoSender(fresh: true);
       if (videoTrack.id != null) {
         await _constrainCameraCodecs(videoTrack.id!);
       }
@@ -1243,7 +1251,7 @@ class VoiceService {
       if (newTrack.id != null) {
         await _constrainCameraCodecs(newTrack.id!);
       }
-      await _bindSframeVideoSender();
+      await _bindSframeVideoSender(fresh: true);
       return true;
     } catch (e) {
       _log('[HOLLOW-VOICE] Camera switch: sender swap failed: $e');
@@ -1654,7 +1662,7 @@ class VoiceService {
     if (audio) {
       await _rebindSframeSenderTo(tracks.first);
     } else {
-      await _bindSframeVideoSender();
+      await _bindSframeVideoSender(fresh: true);
       if (tracks.first.id != null) await _constrainCameraCodecs(tracks.first.id!);
     }
     return true;
@@ -1679,7 +1687,7 @@ class VoiceService {
   Future<void> setSframeKey(String peerId, Uint8List key) async {
     if (_pc == null) return;
 
-    _frameCryptor ??= FrameCryptorService();
+    _frameCryptor ??= FrameCryptorService(factory: debugCryptorFactory);
     if (!_cryptorInited) {
       _cryptorInited = true;
       await _frameCryptor!.init(sharedKey: true);
@@ -1840,7 +1848,9 @@ class VoiceService {
 
   /// Puts the camera's SFrame cryptor on its CURRENT sender (each enable or
   /// device switch adds a new one), or drops it when the camera is off.
-  Future<void> _bindSframeVideoSender() async {
+  /// [fresh]: the caller just added it, whose id can repeat the replaced
+  /// sender's (libwebrtc names a sender after its track).
+  Future<void> _bindSframeVideoSender({bool fresh = false}) async {
     final peerId = _activePeerId;
     final fc = _frameCryptor;
     final pc = _pc;
@@ -1854,7 +1864,7 @@ class VoiceService {
         await fc.disableSender(peerId, kind: 'video');
         return;
       }
-      await fc.rebindSender(peerId, live, kind: 'video');
+      await fc.rebindSender(peerId, live, kind: 'video', fresh: fresh);
       _log('[HOLLOW-VOICE] SFrame on the camera sender ${live.senderId}');
     } catch (e) {
       _log('[HOLLOW-VOICE] SFrame camera sender bind failed: $e');
@@ -2305,7 +2315,7 @@ class VoiceService {
         await _constrainCameraCodecs(track.id!);
       }
     }
-    await _bindSframeVideoSender();
+    await _bindSframeVideoSender(fresh: true);
     _log('[HOLLOW-VOICE] Added video track via addTrack');
   }
 
