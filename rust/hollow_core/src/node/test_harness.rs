@@ -27636,7 +27636,10 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // event marks (3.0 s).
     // t7-share2 (HOL-SEC-270): the never-served test's spawn stagger, auto-download advert
     // window and absence proof of a stream (4.2 s, less what the Share removal took out).
-    const BUDGET_MS: u64 = 1_321_000;
+    // 2026-12-03: the voice-seat resume tests added six spawn staggers and one absence
+    // proof, no frame for a peer that left during our grace; every other settle there
+    // polls (10.2 s; scan 1330.0 s).
+    const BUDGET_MS: u64 = 1_331_200;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -78464,7 +78467,7 @@ async fn vc_seat_returns_after_a_resumed_session() {
     let relay = MockRelay::new();
     let (o_master, j_master) = (tag_kp(119).peer_id(), tag_kp(129).peer_id());
     let mut o = spawn_node_with_friends(&relay, 119, 122, &[&j_master]).await;
-    sleep_ms(1200).await;
+    sleep_ms(1200).await; // spawn stagger: two nodes keying each other at once glare
     let mut j = spawn_node_with_friends(&relay, 129, 132, &[&o_master]).await;
     assert_ne!(j.device_id, j.master_id, "device differs from master");
     expect_dm_pair_ready(&relay, &o, &j, 15).await;
@@ -78522,7 +78525,7 @@ async fn vc_seat_returns_after_a_resumed_session() {
     // (a twin flushed at the resume would seat J without any resume re-announce).
     assert!(seat_seen(&mut o, &voice_cid, &j_dev, 8).await, "O hears J's carried twin");
     settle_both_ways(&relay, &mut j, "seated").await;
-    sleep_ms(1000).await;
+    settle_both_ways(&relay, &mut o, "seated").await;
 
     relay.suspend(&j.device_id);
     let o_dropped_j = wait_event(&mut o, std::time::Duration::from_secs(6), |ev| {
@@ -78577,9 +78580,21 @@ async fn seat_voice_server(relay: &MockRelay, nodes: &mut [&mut TestNode]) -> (S
     {
         let all: Vec<&TestNode> = std::iter::once(&**owner).chain(rest.iter().map(|n| &**n)).collect();
         expect_mls_group(&all, &server_id, 30).await;
+        voice_channel_known(&all, &server_id, &voice_cid).await;
     }
     let _ = relay;
     (server_id, voice_cid)
+}
+
+/// Every node's LIVE state holds voice channel `cid`, so the seats taken next land.
+async fn voice_channel_known(nodes: &[&TestNode], sid: &str, cid: &str) {
+    for n in nodes {
+        assert!(
+            wait_until(15, async || n.live_server_state(sid).await.is_some_and(|s| s.channels.contains_key(cid))).await,
+            "{} never held the voice channel",
+            n.device_id,
+        );
+    }
 }
 
 async fn seat_seen(node: &mut TestNode, cid: &str, dev: &str, secs: u64) -> bool {
@@ -78613,7 +78628,7 @@ async fn vc_seat_returns_after_a_lost_session() {
         }).await);
         ((), c.unwrap())
     };
-    sleep_ms(1500).await;
+    voice_channel_known(&[&o, &j], &server_id, &cid).await;
     for n in [&o, &j] {
         n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: server_id.clone(), channel_id: cid.clone() }).await.unwrap();
     }
@@ -78622,7 +78637,7 @@ async fn vc_seat_returns_after_a_lost_session() {
     // The join's Olm twin lands too, so nothing of the original join is still in flight.
     assert!(seat_seen(&mut o, &cid, &j_dev, 8).await, "O hears J's carried twin");
     settle_both_ways(&relay, &mut j, "seated").await;
-    sleep_ms(1000).await;
+    settle_both_ways(&relay, &mut o, "seated").await;
     assert_ne!(j.device_id, j.master_id, "device differs from master");
 
     relay.suspend(&j.device_id);
@@ -78647,32 +78662,39 @@ async fn vc_seat_reaches_a_peer_that_arrived_during_our_grace() {
     let relay = MockRelay::new();
     let (o_m, j_m, p_m) = (tag_kp(170).peer_id(), tag_kp(180).peer_id(), tag_kp(190).peer_id());
     let mut o = spawn_node_with_friends(&relay, 170, 171, &[&j_m, &p_m]).await;
-    sleep_ms(1200).await;
+    sleep_ms(1200).await; // spawn stagger: two nodes keying each other at once glare
     let mut j = spawn_node_with_friends(&relay, 180, 181, &[&o_m, &p_m]).await;
-    sleep_ms(1200).await;
+    sleep_ms(1200).await; // spawn stagger, as above
     let mut p = spawn_node_with_friends(&relay, 190, 191, &[&o_m, &j_m]).await;
     expect_dm_pair_ready(&relay, &o, &j, 20).await;
     expect_dm_pair_ready(&relay, &o, &p, 20).await;
     expect_dm_pair_ready(&relay, &j, &p, 20).await;
     let (server_id, cid) = seat_voice_server(&relay, &mut [&mut o, &mut j, &mut p]).await;
-    sleep_ms(1500).await;
     for n in [&o, &j, &p] {
         n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: server_id.clone(), channel_id: cid.clone() }).await.unwrap();
     }
     let j_dev = j.device_id.clone();
+    let p_dev = p.device_id.clone();
     assert!(seat_seen(&mut p, &cid, &j_dev, 10).await, "P sees J seated");
+    // The join's Olm twin lands too: a copy still in flight would reach P's fresh session
+    // from the offline buffer and seat J without any resume re-announce.
+    assert!(seat_seen(&mut p, &cid, &j_dev, 8).await, "P hears J's carried twin");
+    settle_both_ways(&relay, &mut j, "seated").await;
 
     // P drops for good and comes back on a fresh session while J is in grace.
-    relay.suspend(&p.device_id);
-    relay.expire_session(&p.device_id);
-    sleep_ms(500).await;
+    relay.suspend(&p_dev);
+    relay.expire_session(&p_dev);
+    // J must hear P go, so P is NEW to the `members` list J's resume gets.
+    assert!(wait_until(10, async || !j.sees_peer(&p_dev).await).await, "J hears P leave");
     relay.suspend(&j.device_id);
-    sleep_ms(500).await;
     drain_events(&mut p);
-    relay.resume(&p.device_id);
+    relay.resume(&p_dev);
     let (ok, seen) = relay_status_until(&mut p, 15, |ev| matches!(ev, NetworkEvent::RelayConnected)).await;
     assert!(ok, "P back on a fresh session, saw {seen:?}");
-    sleep_ms(1500).await;
+    assert!(
+        wait_until(15, async || relay.room_devices(&server_id).contains(&p_dev)).await,
+        "P's fresh session never rejoined the server room",
+    );
     drain_events(&mut p);
     relay.resume(&j.device_id);
     let (ok, seen) = relay_status_until(&mut j, 15, |ev| matches!(ev, NetworkEvent::RelayConnected)).await;
@@ -78682,8 +78704,8 @@ async fn vc_seat_reaches_a_peer_that_arrived_during_our_grace() {
 }
 
 /// A member device that went offline while J was in grace is still in J's kept peer
-/// list when `Resumed` runs (presence is never ringed): the re-announce is deposited
-/// in the relay's offline buffer for it (on the real relay: a push wake).
+/// list when `Resumed` runs (presence is never ringed); the re-announce must go only to
+/// the fresh `members` list, so nothing is buffered for it (on the real relay: no push wake).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
 async fn vc_seat_resume_never_reaches_a_peer_gone_during_our_grace() {
@@ -78693,35 +78715,40 @@ async fn vc_seat_resume_never_reaches_a_peer_gone_during_our_grace() {
     let relay = MockRelay::new();
     let (o_m, j_m, p_m) = (tag_kp(200).peer_id(), tag_kp(210).peer_id(), tag_kp(220).peer_id());
     let mut o = spawn_node_with_friends(&relay, 200, 201, &[&j_m, &p_m]).await;
-    sleep_ms(1200).await;
+    sleep_ms(1200).await; // spawn stagger: two nodes keying each other at once glare
     let mut j = spawn_node_with_friends(&relay, 210, 211, &[&o_m, &p_m]).await;
-    sleep_ms(1200).await;
+    sleep_ms(1200).await; // spawn stagger, as above
     let mut p = spawn_node_with_friends(&relay, 220, 221, &[&o_m, &j_m]).await;
     expect_dm_pair_ready(&relay, &o, &j, 20).await;
     expect_dm_pair_ready(&relay, &o, &p, 20).await;
     expect_dm_pair_ready(&relay, &j, &p, 20).await;
     let (server_id, cid) = seat_voice_server(&relay, &mut [&mut o, &mut j, &mut p]).await;
-    sleep_ms(1500).await;
     for n in [&o, &j] {
         n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: server_id.clone(), channel_id: cid.clone() }).await.unwrap();
     }
     let j_dev = j.device_id.clone();
     assert!(seat_seen(&mut p, &cid, &j_dev, 10).await, "P sees J seated");
-    sleep_ms(1500).await;
+    // Nothing of the original join may still be on its way to P when the count starts.
+    assert!(seat_seen(&mut p, &cid, &j_dev, 8).await, "P hears J's carried twin");
+    settle_both_ways(&relay, &mut j, "seated").await;
+    settle_both_ways(&relay, &mut o, "seated").await;
 
+    // J drops first, so the peer list it keeps through grace still names P (the relay
+    // never rings presence, and the mock acts on both calls at once).
     relay.suspend(&j.device_id);
-    sleep_ms(300).await;
     relay.set_online(&p.device_id, false);
-    sleep_ms(1500).await;
+    // O handled P's leave and the relay holds all O sent: the count starts from rest.
+    settle_both_ways(&relay, &mut o, "p-gone").await;
     let before = relay.buffered_count(&p.device_id);
     let mark = relay.log_mark();
     relay.resume(&j.device_id);
     let (ok, seen) = relay_status_until(&mut j, 15, |ev| matches!(ev, NetworkEvent::RelayConnected)).await;
     assert!(ok, "J resumed, saw {seen:?}");
-    sleep_ms(3000).await;
+    settle_both_ways(&relay, &mut j, "resumed").await;
+    sleep_ms(3000).await; // absence proof: no frame for P, which left during J's grace
     let after = relay.buffered_count(&p.device_id);
     let to_room = directs_since(&relay, &j.device_id, &server_id, mark);
-        assert_eq!(after, before, "J's resume handed the relay a frame for P, which left during J's grace ({to_room} directs into the room)");
+    assert_eq!(after, before, "J's resume handed the relay a frame for P, which left during J's grace ({to_room} directs into the room)");
     drop((o, j, p));
 }
 
@@ -78736,18 +78763,20 @@ async fn vc_seat_waits_while_our_resumed_session_is_hidden() {
     let relay = MockRelay::new();
     let (o_m, j_m) = (tag_kp(230).peer_id(), tag_kp(240).peer_id());
     let mut o = spawn_node_with_friends(&relay, 230, 231, &[&j_m]).await;
-    sleep_ms(1200).await;
+    sleep_ms(1200).await; // spawn stagger: two nodes keying each other at once glare
     let mut j = spawn_node_with_friends(&relay, 240, 241, &[&o_m]).await;
     expect_dm_pair_ready(&relay, &o, &j, 20).await;
     let (server_id, cid) = seat_voice_server(&relay, &mut [&mut o, &mut j]).await;
-    sleep_ms(1500).await;
     for n in [&o, &j] {
         n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: server_id.clone(), channel_id: cid.clone() }).await.unwrap();
     }
     let j_dev = j.device_id.clone();
     assert_ne!(j.device_id, j.master_id, "device differs from master");
     assert!(seat_seen(&mut o, &cid, &j_dev, 10).await, "O sees J seated");
-    sleep_ms(1500).await;
+    // The join's Olm twin lands too, so a late copy cannot pass for a hidden announce.
+    assert!(seat_seen(&mut o, &cid, &j_dev, 8).await, "O hears J's carried twin");
+    settle_both_ways(&relay, &mut j, "seated").await;
+    settle_both_ways(&relay, &mut o, "seated").await;
 
     relay.suspend(&j.device_id);
     assert!(wait_event(&mut o, std::time::Duration::from_secs(6), |ev| matches!(ev, NetworkEvent::VoiceChannelLeft { peer_id, .. } if *peer_id == j_dev)).await, "O drops J's seat");
@@ -78756,6 +78785,7 @@ async fn vc_seat_waits_while_our_resumed_session_is_hidden() {
     relay.resume(&j.device_id);
     let (ok, seen) = relay_status_until(&mut j, 15, |ev| matches!(ev, NetworkEvent::RelayConnected)).await;
     assert!(ok, "J resumed, saw {seen:?}");
+    // Absence proof (an event wait, so no fixed sleep): nothing while J stays hidden.
     assert!(!seat_seen(&mut o, &cid, &j_dev, 4).await, "a hidden session announced its voice seat");
 
     relay.set_background(&j, false);

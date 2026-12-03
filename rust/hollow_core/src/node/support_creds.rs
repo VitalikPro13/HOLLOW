@@ -1275,7 +1275,8 @@ mod tests {
     #[test]
     fn follow_entry_never_rides_the_profile() {
         let root = root_verifying_key();
-        let now = 229u32;
+        // The real window: `sanitize_incoming_support_creds` below reads the clock.
+        let now = now_period();
         let owner = mint_owner_for("m", "12345", "somestreamer", now);
         let follow = mint_follow_for("m", "67890", 30, "0", now);
         let second_owner = mint_owner_for("m", "54321", "another_one", now);
