@@ -255,7 +255,7 @@ void showDmPeerMenu(BuildContext context, Offset anchor,
     context: context,
     anchor: anchor,
     builder: (_, _) => [
-      const HollowMenuCustom(_DmVolumeRow()),
+      const HollowMenuCustom(_DmVolumeRow(), alignToRows: true),
       if (onFocus != null) ...[
         const HollowMenuDivider(),
         HollowMenuItem(

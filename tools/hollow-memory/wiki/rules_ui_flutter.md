@@ -63,8 +63,11 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   `feedback_dart_patterns`.
 - Context menus = ONE surface, `showHollowMenu`, opened via `ContextMenuTarget`
   (`hollow_menu.dart`, both CI-guarded): a dialog route, NOT an OverlayEntry; anchor via
-  `overlayPositionOf`; the builder's ref = `menuRef`; dismiss by route IDENTITY.
-  `project_issue61_context_menus`.
+  `overlayPositionOf`; the builder's ref = `menuRef`; dismiss by route IDENTITY. A panel of
+  controls between items is `HollowMenuCustom(child, alignToRows: true)`, so it starts and
+  ends on the items' content edges; never pad it by hand (the share audio panel, both volume
+  rows). The default stays off for widgets with their own inner layout (the reaction strip,
+  the game search panel). `project_issue61_context_menus`.
 - `HollowToast` from non-widget code passes `overlayState:`
   (`hollowNavigatorKey.currentState?.overlay`); `Overlay.of(navKey.currentContext)`
   throws; run teardown BEFORE the toast. `feedback_toast_from_nonwidget_overlaystate`.
@@ -142,6 +145,10 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   Navigator: a 32px `WindowTitleBar`, or the Dock's header IS it (`WindowControls` float
   UNSCALED; macOS: `hollow/traffic_lights`). Fullscreen ONLY via `fullscreenProvider`
   (Windows = runner `hollow/window`; `setFullScreen` no-ops frameless; CI-guarded).
+  A surface that fills the window in fullscreen changes at the window's resize (the provider
+  flips there) with no transition, never a fade or a step before or after it (#170). On macOS
+  and Linux the enter waits for that resize: a surface pushed or closed in the wait checks the
+  lock and undoes an enter it no longer owns (`fullscreen_wait_test`).
   Dialogs NEVER enter the 44 px Dock header (`DialogChromeSlot` pads + shrinks
   `MediaQuery.size`). `feedback_annotation_window_management`.
 - The window's outer 8px are pointer-DEAD (frameless resize border): controls hugging an
