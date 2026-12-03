@@ -911,12 +911,38 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
       } else {
         result(@{
           @"capturedSystemAudio": @([MacScreenRecorder sharedInstance].lastRecordingCapturedSystemAudio),
+          @"sharesInProcess": @([MacScreenRecorder sharesInProcess]),
         });
       }
     }];
 #else
     result([FlutterError errorWithCode:@"ERROR" message:@"macOS only" details:nil]);
 #endif
+  } else if ([@"hollowMacRecordSharePacket" isEqualToString:call.method]) {
+#if TARGET_OS_OSX
+    // A peer's share sound: bounded here, decoded only by the recorder.
+    NSString *key = call.arguments[@"key"];
+    FlutterStandardTypedData *packet = call.arguments[@"packet"];
+    NSNumber *gain = call.arguments[@"gain"];
+    if ([key isKindOfClass:NSString.class] && key.length > 0 && key.length <= 64 &&
+        [packet isKindOfClass:FlutterStandardTypedData.class] && packet.data.length > 0 &&
+        packet.data.length <= 4000 && [gain isKindOfClass:NSNumber.class]) {
+      [[MacScreenRecorder sharedInstance] takeSharePacket:packet.data
+                                                      key:key
+                                                     gain:gain.floatValue];
+    }
+    result(nil);
+#else
+    result(nil);
+#endif
+  } else if ([@"hollowMacRecordShareEnded" isEqualToString:call.method]) {
+#if TARGET_OS_OSX
+    NSString *key = call.arguments[@"key"];
+    if ([key isKindOfClass:NSString.class] && key.length > 0 && key.length <= 64) {
+      [[MacScreenRecorder sharedInstance] shareEnded:key];
+    }
+#endif
+    result(nil);
   } else if ([@"hollowMacRecordFollowTrack" isEqualToString:call.method]) {
 #if TARGET_OS_OSX
     NSString *trackId = call.arguments[@"videoTrackId"];
@@ -936,13 +962,13 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
 #endif
   } else if ([@"hollowMacStopScreenRecord" isEqualToString:call.method]) {
 #if TARGET_OS_OSX
-    [[MacScreenRecorder sharedInstance] stopWithCompletion:^(NSError *err) {
+    [[MacScreenRecorder sharedInstance] stopWithCompletion:^(NSError *err, NSString *diag) {
       if (err) {
         result([FlutterError errorWithCode:@"STOP_FAILED"
                                    message:err.localizedDescription ?: @"Recording stop failed"
                                    details:nil]);
       } else {
-        result(@(YES));
+        result(@{@"ok": @YES, @"diag": diag ?: @""});
       }
     }];
 #else

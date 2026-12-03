@@ -17,6 +17,18 @@
 #                capture processor, a fake engine ABI).
 #   dfn-swap-darwin  the same for the darwin port (macOS only, needs the
 #                WebRTC pod in macos/Pods; skipped elsewhere).
+#   rec-audio-darwin  #171: a macOS call recording's sound: the other apps'
+#                filter is the system-wide tap, and the call's playout, a
+#                received share (Opus), the mic and the system sound mix into
+#                ONE audible AAC track (macOS only, ASan, no permission needed).
+#   rec-call-tap-darwin  #171: a 1 kHz tone a remote peer sends over a real
+#                peer connection reaches the recording's call lane through the
+#                plugin's render adapter (AudioManager's processing module):
+#                level and pitch with an offline receiver, level with the app's
+#                CoreAudio receiver (the tone at -60 dBFS, inaudible); and a
+#                tone we send reaches the mic lane from the capture adapter. The
+#                sender renders offline: no microphone, no permission. macOS
+#                only, needs the WebRTC pod.
 # No argument runs MODES, or every mode. Extra compiler flags (e.g.
 # -DHOLLOW_OLD_CALLER) ride CXXFLAGS_EXTRA; WRAPPER_DIR, COMMON_DIR, LINUX_DIR
 # and LIBWEBRTC_INCLUDE point at another copy of the sources under test. ASan
@@ -33,7 +45,7 @@ libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
-all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers dfn-swap dfn-swap-darwin"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers dfn-swap dfn-swap-darwin rec-audio-darwin rec-call-tap-darwin"
 if [ "$#" -gt 0 ]; then
   modes="$*"
 else
@@ -143,6 +155,36 @@ dfn_swap_darwin() {
     -o "$dir/dfn_swap_darwin" && "$dir/dfn_swap_darwin"
 }
 
+rec_audio_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  local classes dir
+  classes="$plugin/macos/Classes"
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  clang -fobjc-arc -g -fsanitize=address -I"$classes" \
+    -framework Foundation -framework AVFoundation -framework CoreMedia \
+    -framework AudioToolbox -framework ScreenCaptureKit -framework CoreGraphics \
+    "$plugin/macos/test/rec_audio_test.m" "$classes/MacRecordingAudio.m" \
+    -o "$dir/rec_audio_darwin" && "$dir/rec_audio_darwin" "$dir"
+}
+
+rec_call_tap_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  local fw classes dir
+  fw="$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
+  if [ -z "$fw" ]; then echo "skipped: no WebRTC pod (pod install in macos/)"; return 0; fi
+  classes="$plugin/common/darwin/Classes"
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  clang -fobjc-arc -g -F"$fw" -I"$classes" -I"$plugin/macos/Classes" -framework WebRTC \
+    -framework Foundation -framework AVFoundation -framework CoreMedia -framework AudioToolbox \
+    -framework ScreenCaptureKit -Wl,-rpath,"$fw" \
+    "$plugin/macos/test/rec_call_tap_test.m" "$classes/AudioManager.m" \
+    "$classes/AudioProcessingAdapter.m" "$plugin/macos/Classes/MacRecordingAudio.m" \
+    -o "$dir/rec_call_tap_darwin" && "$dir/rec_call_tap_darwin" &&
+    "$dir/rec_call_tap_darwin" coreaudio && "$dir/rec_call_tap_darwin" mic
+}
+
 built=0
 status=0
 for mode in $modes; do
@@ -158,6 +200,14 @@ for mode in $modes; do
       ;;
     dfn-swap-darwin)
       if ! dfn_swap_darwin; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    rec-audio-darwin)
+      if ! rec_audio_darwin; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    rec-call-tap-darwin)
+      if ! rec_call_tap_darwin; then echo "FAILED: $mode"; status=1; fi
       continue
       ;;
     lifetime|renderer|firstframe|vector|string) binary=registrar_asan ;;
