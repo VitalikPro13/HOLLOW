@@ -1614,7 +1614,24 @@ FLEET_BACKEND=macos pwsh -NoProfile -File scripts/fleet.ps1 -Stop -Peers e,windo
   Windows PowerShell 5.1 like the whole Windows fleet) starts through a one-shot scheduled task
   (`schtasks /create /it /sc once`, run, deleted at once) that runs `wscript` on a `start.vbs`
   with window style 0: it lands in Vitalik's desktop session 1, hidden, exactly where a fleet the
-  PC started itself runs, and its `FLEET_*` variables come from `env.txt`.
+  PC started itself runs, and its `FLEET_*` variables come from `env.txt`. The server runs under
+  `cmd /c` with its output in the agent log, and each Windows peer `AttachConsole`s to that hidden
+  console (`windows/runner/main.cpp`), so a debug peer's stderr lines go there.
+- **The agent runs at Normal priority (Dec 3, rt-stall).** A schtasks task runs at priority 7
+  (BelowNormal CPU class, Low I/O, memory priority 2), and every peer and build the server started
+  inherited it. The PC's CPU is hybrid (i7-13620H: 6 performance + 4 efficiency cores), and Windows
+  throttled the BelowNormal peers (a flat ceiling near 3.6 cores, the efficiency cores' count; which
+  cores ran them was not measured): a peer sharing Screen 1 used 3.6 cores instead of 0.9, with 10
+  to 15 threads Ready on a host 24% busy, and its tokio runtime and Dart
+  stalled 2 to 76 s (`[SENTINEL] runtime starvation`), failing i15 share steps. Peers set to Normal,
+  or opted out of power throttling, ran the same 6-minute share with no stall, and so did a run
+  with the agent fix and the sharer minimized for 4 of those minutes (share audio's worst arrival
+  gap at the watcher 6.8 s before, 32 ms after). So
+  `fleet_remote_agent.ps1` raises itself to Normal at start and logs it (`serving ... priority
+  Normal`); I/O and memory priority stay low (no effect seen). A stall on a Windows peer: read that
+  agent log line first, then thread states (`Get-Process` `.Threads`, `ThreadState` Ready = waiting
+  for a core) rather than a debugger: `cdb -pvr` on a peer takes 5 to 140 s and its load stretches
+  the stalls it is meant to catch.
 - **Never the foreground on the PC either.** A sampler in session 1 logged
   `GetForegroundWindow` every 150 ms through two full proofs (build, onboarding, friend_dm) and
   a `-Live`/`look`/`-Stop`: it never named a Hollow or fleet process (VS Code, then no foreground
