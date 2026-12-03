@@ -1004,6 +1004,8 @@ async fn run_event_loop(
     let mut seat_watch = super::conference::SeatWatch::default();
     let mut relation_watch = super::keyx_reach::Watch::default();
     let mut voice_seat_sweep = voice_handler::SeatSweep::default();
+    // Rooms whose fresh `members` after our session resumed must hear our voice seats.
+    let mut seats_owed_after_resume: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // -- WS stream transfer reassembly state --
     let mut pending_ws_transfers: HashMap<String, super::ws_stream_transfer::WsTransferState> = HashMap::new();
@@ -3904,6 +3906,17 @@ async fn run_event_loop(
                     // missed. Only a gap (frames that fell out of its ring) runs the catch-ups.
                     WsEvent::Resumed { gap } => {
                         hollow_log!("[HOLLOW-WS] Relay session resumed (gap: {gap})");
+                        // Presence followed our socket: every room heard us leave and dropped
+                        // our voice seat, which gates each signal we send it. We kept everything,
+                        // so the room hears our seat again once its fresh `members` lands (the
+                        // list we kept may name devices gone meanwhile and miss new ones).
+                        for room in ws_room_peers.keys() {
+                            if !is_forwarder_room(room)
+                                && voice_handler::holds_seat_in(&voice_channel_participants, &local_peer_str, &device_peer_id, room)
+                            {
+                                seats_owed_after_resume.insert(room.clone());
+                            }
+                        }
                         // The ring's replay follows: a phone's 18+ hold ends once all of it arrived.
                         if super::age_gate::Platform::current() != super::age_gate::Platform::Desktop {
                             let _ = ws_cmd_tx.send(super::ws_client::WsCommand::Flush);
@@ -4012,6 +4025,8 @@ async fn run_event_loop(
                         for host_state in conference_host.values_mut() {
                             host_state.pending.clear();
                         }
+                        // The fresh session's `members` list everyone as new: each hears our seats.
+                        seats_owed_after_resume.clear();
                         voice_channel_gossip_mode.clear();
                         for overlay in gossip_overlays.values_mut() {
                             overlay.known_peers.clear();
@@ -4140,37 +4155,11 @@ async fn run_event_loop(
                         // One small plaintext frame, idempotent at the receiver, and plaintext because
                         // a reconnecting peer's MLS epoch is very likely stale.
                         if !is_fwd_room && peer_id != local_peer_str && peer_id != device_peer_id {
-                            for (vc_key, vc_peers) in voice_channel_participants.iter() {
-                                if !vc_peers.contains(&device_peer_id)
-                                    && !vc_peers.contains(&local_peer_str)
-                                {
-                                    continue;
-                                }
-                                // vc_key = "server_id:channel_id", and for a server
-                                // voice channel the WS room code IS the server id.
-                                let Some(colon) = vc_key.find(':') else { continue };
-                                let (vc_sid, vc_cid) = (&vc_key[..colon], &vc_key[colon + 1..]);
-                                if vc_sid != room { continue; }
-                                // Anyone with the server id can join its room; only someone
-                                // who could see this voice channel learns we sit in it (J3).
-                                if server_states.get(&room).is_some_and(|s| {
-                                    !s.is_member(&peer_id) || !s.can_see_channel(&peer_id, vc_cid)
-                                }) {
-                                    continue;
-                                }
-                                hollow_log!("[HOLLOW-VC] Re-announcing our presence in {vc_cid} to {peer_id} (rejoined the room)");
-                                // The room is KNOWN here, so send into it directly
-                                // rather than through `ws_room_for_peer` (first-match
-                                // is the silent one-way-loss trap).
-                                super::olm_lane::carry(
-                                    &ws_cmd_tx, &peer_id, Some(&room),
-                                    &HavenMessage::VoiceChannelJoin {
-                                        server_id: vc_sid.to_string(),
-                                        channel_id: vc_cid.to_string(),
-                                    },
-                                    super::olm_lane::NoSession::Queue,
-                                );
-                            }
+                            voice_handler::reannounce_voice_seats(
+                                &voice_channel_participants, &server_states, mls.as_ref(), &ws_cmd_tx,
+                                &local_peer_str, &device_peer_id, &room, &peer_id,
+                                "rejoined the room",
+                            );
                         }
 
                             // Update the gossip overlay: add this peer and maybe connect. Multi-device: the
@@ -4703,6 +4692,28 @@ async fn run_event_loop(
                             }
                         }
                         ws_room_peers.insert(room.clone(), room_set);
+                        // Our voice seats, against this fresh list only: the whole room after our
+                        // own resume (it dropped our seat), and each device new to the list (it is
+                        // behind on us, a fresh session of ours included). A hidden session keeps
+                        // what it owes for the members it gets when it shows again.
+                        if !is_fwd_room {
+                            let fresh = ws_room_peers.get(&room).cloned().unwrap_or_default();
+                            let told = if !super::ws_client::backgrounded() && seats_owed_after_resume.remove(&room) {
+                                voice_handler::announce_seats_to_room(
+                                    &mut mls, &crypto_store, &ws_cmd_tx, &server_states, &ws_room_peers,
+                                    &voice_channel_participants, &local_peer_str, &device_peer_id, &room, &fresh,
+                                )
+                            } else {
+                                std::collections::HashSet::new()
+                            };
+                            for peer in arrived.iter().filter(|p| !told.contains(*p)) {
+                                voice_handler::reannounce_voice_seats(
+                                    &voice_channel_participants, &server_states, mls.as_ref(), &ws_cmd_tx,
+                                    &local_peer_str, &device_peer_id, &room, peer,
+                                    "new in the room's members",
+                                );
+                            }
+                        }
                         // A hidden member's list shows only itself: it lists no room.
                         if let Some(m) = mls.as_ref() {
                             m.lead.list_room(&room, !door_rooms.is_hidden(&room));
