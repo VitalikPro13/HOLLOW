@@ -476,15 +476,34 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   newer one joins the queue (`draining`), else it reaches Dart first. Both task runners run a
   task WITHOUT their queue lock (a task that waits on a thread posting a task deadlocked the
   platform thread); on Linux a task posted from inside a task runs after it.
-  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (13 modes: 10 registrar modes under
-  TSan + ASan, any host with GLib, plus `ice-servers`, `dfn-swap` and `dfn-swap-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
+  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (15 modes: 10 registrar modes under
+  TSan + ASan, any host with GLib, plus `ice-servers`, `dfn-swap`, `dfn-swap-darwin`, `rec-audio-darwin` and `rec-call-tap-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
   runner against a fake engine, incl. a Windows-style registrar (`winrenderer`).
 
 ## Screen share
 
 - Screen capture: native (WGC/SCK); desktop share audio = the out-of-process
   `screen_audio_capturer` over `0x03`; SCK audio-only needs an ignored `.screen` output.
+- SCK SOUND only through the share-audio capturer's filter (`initWithDisplay:excludingApplications:@[]
+  exceptingWindows:@[]`, type 1, the system-wide tap); a filter that EXCEPTS windows
+  (`excludingWindows:`) gets the tap but exact zeros for those windows' apps (Dec 3, NEW3). An
+  app-list (`includingApplications:`, type 2) or window (`initWithDesktopIndependentWindow:`,
+  type 3) filter is tapped per process, which macOS 26 refuses ("Failed to create audio tap").
+  And on macOS 26 NO tap ever hears Hollow or its helpers (`excludedCallingClientAudio`,
+  `excludesCurrentProcessAudio=NO` notwithstanding): a recording takes the call from WebRTC's
+  playout (`AudioManager.renderPreProcessingAdapter`) and, on 26+ only, a watched share by
+  decoding its packets, in-process; before 26 the tap (`excludesCurrentProcessAudio`, per
+  PROCESS) still hears the render helper, so decoding there would record the share twice
+  (wiki `services_recording_annotation`, `run_native_tests.sh rec-audio-darwin
+  rec-call-tap-darwin`). Never call into a mixer lock from WebRTC's render thread without
+  `trylock`. Never wait in an SCK completion for another SCK
+  completion: they share a queue (the recorder's 5 s start).
   `project_screen_capture`.
+- NOTHING that runs during a call opens an audio device of its own on macOS (a recorder, a
+  meter, a test): opening a Bluetooth headset's mic flips it to HFP (24 kHz), and WebRTC's stock
+  `AudioDeviceMac` keeps pulling playout at the old rate, so the live call plays at half speed,
+  an octave down (`[PLAY: ...] rate: 24000, rate diff: 50%`). Take sound from WebRTC's own
+  paths (`AudioManager` capture/render adapters). Dec 3, mac-rec NEW4.
 - Windows/Linux share VIDEO = the wrapper's `RTCDesktopCapturerImpl` (the plugin's WGC
   `NativeScreenCapturer` is gated off, not even compiled): a frame is read ONLY by its own
   size and `stride()`, never a window rect, and leaves at the share's ONE output size (first
