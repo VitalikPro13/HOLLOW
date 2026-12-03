@@ -462,7 +462,7 @@ link-mode key prompt), so nobody uses the throwaway as an account. Tests:
 | Share assignment / feed report | `voice_handler` screen_assign, screen_feed_state | Assignment only from the stream's originator; a feed report must name our own stream. HOL-SEC-037 |
 | Profile row | `social::save_incoming_profile`, `MessageStore::save_profile` | Avatar bytes must hash to the signed hash; a stale profile writes nothing (clears included) and reports unsaved; text over `PROFILE_*_MAX_BYTES` refused whole on every path. HOL-SEC-038 |
 | Message edit; reaction add | `edit_message_in`, `add_reaction` | An edit must be newer than the row's last edit; an add signed no later than a recorded removal is refused (every removal recorded). HOL-SEC-039 |
-| General data channel; gossip overlay; voice re-announce | `voice_handler::data_channel_peer_allowed`, swarm gossip feeds | Dial and answer only own devices, friends, shared-server members; the overlay takes CRDT members only; voice presence only to a member who can see the channel. HOL-SEC-040 |
+| General data channel; gossip overlay; voice re-announce | `voice_handler::data_channel_peer_allowed`, swarm gossip feeds | Dial and answer only own devices, friends, shared-server members; the overlay takes CRDT members only; voice presence only to a member who can see the channel (`voice_handler::may_hear_our_seat`, every seat said again: a meeting seat only to a device seated in its group, no server state = nobody; after our own resume only to devices the relay's fresh `members` lists, nothing while hidden; requirements R-ME-14). HOL-SEC-040 |
 
 
 ## 16. MLS group state: leaves, commits, Welcomes, failures (design D, security audit session 8, 2026-09-27)

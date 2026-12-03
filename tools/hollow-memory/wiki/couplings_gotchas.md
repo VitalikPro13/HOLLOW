@@ -287,6 +287,29 @@ What it cost: the voice mesh's presence re-announce sat inside it.
 could SEND voice signals and never receive one. `BLOCKED VC SDP offer from
 non-participant` on the side that was asking for the rebuild.
 
+### A resumed session must say its voice seat again (Dec 2)
+
+Resumable sessions flip the asymmetry above. The relay's presence follows the SOCKET
+(`enter_grace`: every room hears `peer_left` at the drop, `peer_joined` at the resume) while
+delivery follows the session, so the side that stayed runs `PeerLeft` and drops the peer's voice
+seat, and the side that resumed hears only `Suspended`/`Resumed` and keeps everything. The
+stayer's `PeerJoined` re-announces ITS seat; nothing made the resumer re-announce its own, so the
+stayer refused every VC signal from it for the rest of the call (`BLOCKED VC screen watch /
+SDP offer / ICE from non-participant`).
+
+The hook is the relay's FRESH `members`, never `Resumed` itself: the list we kept through the
+drop names devices that left meanwhile (a carry to one is buffered and wakes its phone) and
+misses devices that came. So `Resumed` only marks the rooms where we hold a seat, the next
+`RoomMembers` for each consumes the mark and announces to that list (MLS + leafless Olm, J3/D4),
+and every `RoomMembers` also tells each `arrived` device, which covers a `SessionLost` (the
+stayer heard `peer_left`, our fresh session hears only `members`) and a device that came during
+our grace. Nothing goes while our session is hidden; the mark waits. Meetings (`conf:{id}`)
+judge by group seating, and a seat key is `{room}:{channel}` with a colon INSIDE the room, so
+strip the room as a prefix, never split at the first colon (it silently skipped every meeting).
+Anything else a peer drops on our `PeerLeft` and needs from us again belongs on the same hook,
+unless the stayer asks for it on `PeerJoined` (the sibling call state does:
+`SiblingCallState { ask: true }`).
+
 ### Reconnect tests must drop the socket SILENTLY
 
 `MockRelay::set_online(peer, false)` broadcasts `PeerLeft` to everyone, which

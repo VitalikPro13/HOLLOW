@@ -198,7 +198,18 @@ forgotten). Orders: a drop with a session gives `Suspended`, then `Resumed` or `
   Emits `NetworkEvent::RelaySuspended` (Dart: Reconnecting, nothing lost).
 - **`Resumed { gap: false }`**: no joins, no reconnect work, `RelayConnected`. The relay's fresh
   `members` per room run through the normal `RoomMembers` arm (vanished peers purge, `is_new`
-  stays false for peers already synced).
+  stays false for peers already synced). ONE exception, both gaps: our voice seats are said again.
+  Presence follows the socket (relay `enter_grace`): the room heard `peer_left` at the drop and
+  dropped our seat, which gates every VC signal we send it; we kept everything, so nothing else
+  tells it again (Dec 2, `i15_media_desktop`: the sharer refused the watcher's every signal as a
+  non-participant). `Resumed` only MARKS each non-forwarder room where we hold a seat
+  (`seats_owed_after_resume`); the next `RoomMembers` for that room consumes the mark and announces
+  against that FRESH list (`voice_handler::announce_seats_to_room`: MLS, a restricted channel's
+  subgroup, plus Olm only to listed leafless viewers), never the list kept through the drop (it
+  names devices gone meanwhile, which would get a buffered frame and a push wake, and misses ones
+  that came). See `RoomMembers` step 8. Harness `vc_seat_returns_after_a_resumed_session`,
+  `vc_seat_reaches_a_peer_that_arrived_during_our_grace`,
+  `vc_seat_resume_never_reaches_a_peer_gone_during_our_grace`.
 - **`Resumed { gap: true }`**: `sync_handler::repair_after_gap` first (re-arms `relay_catchup_done`,
   `join_hold.went_away`, topic + join-ring catch-ups per server room, `SyncRequest` + channel sync
   to each member device the rooms show, `DmSyncRequest` with a gap digest to each DM-room
@@ -267,6 +278,7 @@ Fires when we join a room — provides the full member list. This is the relay's
 6. **Sibling server re-announce (reconnecting side):** mirror of the PeerJoined re-announce. RoomMembers fires on the device that JUST reconnected and lists peers already present, so PeerJoined never fires for them here — without this branch, servers created/joined while WE were offline would never sync back. If a listed peer is in our `inbox:{master}`, re-announce every non-deleted server to it via `SiblingServerAnnounce`.
 6b. **The `~join` ring (pending joins rung 1).** Read once per connection, by BOTH roles that need it: a MEMBER collects parked requests + other members' resolutions it missed, and a JOINER (not in `server_states` at all, so it cannot ride the per-server block above) collects the resolution addressed to it. Gated on `relay_catchup_secs() > 0 || pending_server_joins.contains_key(room)` and deduped through `relay_catchup_done.insert((room, JOIN_TOPIC))`; requests `WsCommand::TopicCatchup { max_age_secs: 0 }` (no watermark; unlike channel frames, an OLD join request is exactly the one to want). Members never SUBSCRIBE to `~join`: live joins stay unicast, the ring is read-by-catch-up only. Immediately after, a STILL-PARKED join of our own re-deposits its copy (`sync_handler::deposit_parked_join` + `upsert_pending_join`) but only once `now - last_deposited_at >= REDEPOSIT_INTERVAL_MS` (12h): the ring is 200 frames shared by every joiner of that server, so a joiner that flaps every minute would own the whole thing.
 7. **OUTSIDE the `is_new` guard (2026-06-23) — REQUIRED twin of the PeerJoined out-of-guard block:** the friend request/removal/accept drains AND the DM-room co-presence Olm re-key (see PeerJoined #7). Both MUST be out of `is_new` because RoomMembers fires for a peer ALREADY present when WE join/reconnect → `is_new=false` for an already-synced peer. Two bugs this fixed: (a) a **re-add while online** never delivered (the queued FriendRequest drain was inside `is_new`, peer already in `synced_peers`); (b) the friend-handshake Olm wedge where the wedged side learns of the peer's DM-room entry via RoomMembers, not PeerJoined.
+8. **Our voice seats, against this fresh list (Dec 3).** If `Resumed` marked the room (above) and we are not hidden, the whole room hears our seats once (`announce_seats_to_room`). Every device NEW to the list (`arrived`, a fresh session of ours after `SessionLost` included, since that clears `ws_room_peers`) gets a per-device Olm carry through `reannounce_voice_seats` unless the room announce already carried to it. Both pass `may_hear_our_seat`: a server room = member AND `can_see_channel` (no state = nobody, J3/D4); a meeting = a device seated in its group (`conference::seated`), never a knocker. While hidden (`ws_client::backgrounded()`) nothing goes and the mark waits for the `members` we get when we show again. `SessionLost` clears the marks (the fresh session lists everyone as `arrived`). Harness `vc_seat_returns_after_a_lost_session`, `vc_seat_waits_while_our_resumed_session_is_hidden`.
 
 ### WsEvent::Message / DirectMessage { room, from, data }
 The main incoming message path:

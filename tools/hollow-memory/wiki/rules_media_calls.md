@@ -573,4 +573,11 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   whose state is gone as one we are out of, and the kick/ban teardown, the delete op (both
   twins) and the sync-reconciled eviction all call it. A teardown that removes the state
   first and skips the call leaves a ghost call redialling the others (session 36).
+- Every room that hears us leave drops our seat, and then refuses each VC signal from us as
+  a non-participant. Presence follows the SOCKET, so a resumed or lost relay session says its
+  seats again, against the relay's FRESH `members` (marked on `Resumed`, consumed by the next
+  `RoomMembers`; `arrived` devices on every `RoomMembers`), never the peer list kept through
+  the drop, and nothing while hidden. Every seat said again passes `may_hear_our_seat` (J3/D4;
+  a meeting = seated in its group). Wiki `couplings_gotchas` "A resumed session must say its
+  voice seat again".
 - Log lines carrying `derived_key`/`raw_key` from libwebrtc are dropped in both sinks.
