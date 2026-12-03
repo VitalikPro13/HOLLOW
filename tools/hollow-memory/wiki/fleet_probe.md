@@ -261,6 +261,15 @@ shoots, then lets go: for what shows only while held (the picker's hold-to-previ
 frame by frame. `drag_at` cannot do it: its `dx`/`dy` are both the start offset and the delta, and it
 shoots only at the end.
 
+**`frame_shots`** (#170, Dec 3): `action` (`tap`, `click`, `double_click` on `target`, or `escape`),
+then `count` frames (default 20) `step_ms` apart (default 8), each painted to `<shot>-NN.png`
+(`ratio` scales them). Every frame is painted first and encoded after the loop, so encoding does not
+widen the gaps; `<shot>.frames.txt` lists each frame's view size, `fullscreenProvider` and the
+fullscreen stage route's animation value (`stage=none`, `1.00`, or a fade in between). For the frames
+a transition draws, which a shot after `settle` never sees. Painted inside the app like every shot,
+so it shows Flutter's frames (a route fade, a step at the wrong size), not the OS window; a video
+texture may paint empty. `fleet/fs170_fullscreen.json` uses it.
+
 **`shot` crops** (#159 proof, 2026-11-22): `ratio` (pixel ratio, default 1) and `crops`, a map of
 region name to a list of targets (or `{targets, pad}`, pad default 12). Each region is the union of
 every on-stage match of its targets, padded and clamped, written in LOGICAL px of the shot to

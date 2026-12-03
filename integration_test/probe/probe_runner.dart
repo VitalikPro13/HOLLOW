@@ -42,6 +42,7 @@ import 'package:hollow/src/core/services/window_fullscreen.dart'
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage;
 import 'package:hollow/src/ui/app.dart' show hollowNavigatorKey;
+import 'package:hollow/src/ui/call/call_stage.dart' show CallFullscreenRoute;
 import 'package:hollow/src/ui/chat/audio_message_bubble.dart'
     show AudioMessageBubble;
 import 'package:hollow/src/ui/chat/chat_drop_zone.dart';
@@ -761,6 +762,9 @@ class ProbeRunner {
         return 'dragged from ${from.dx.round()},${from.dy.round()} in $steps '
             'moves of ${move.dx.round()},${move.dy.round()}';
 
+      case 'frame_shots':
+        return _frameShots(step, extra);
+
       case 'tap_at':
       case 'right_click_at':
         final point = _point(step);
@@ -1308,6 +1312,90 @@ class ProbeRunner {
       if (q[key] == null) return false;
     }
     return _rectOf(q, _windowRectKeys) == _rectOf(q, _monitorRectKeys);
+  }
+
+  /// One action (`action`: tap, click, double_click or escape on `target`),
+  /// then `count` frames `step_ms` apart, each painted to `<shot>-NN.png`:
+  /// the frames a transition draws, which a shot after `settle` never sees
+  /// (#170: a fullscreen enter or leave must draw no in-between frame). Every
+  /// frame is painted first and encoded afterwards, so encoding does not
+  /// stretch the gaps; `<shot>.frames.txt` lists each frame's view size,
+  /// fullscreen flag and the fullscreen stage route's animation value.
+  Future<String> _frameShots(
+      Map<String, dynamic> step, Map<String, dynamic> extra) async {
+    final name = '${step['shot'] ?? 'frame'}';
+    final count = step['count'] as int? ?? 20;
+    final gap = Duration(milliseconds: step['step_ms'] as int? ?? 8);
+    final ratio = _ratio(step);
+    final action = '${step['action'] ?? 'tap'}';
+    switch (action) {
+      case 'tap':
+        final finder = _finder(step);
+        _requireHittable(finder, step);
+        await tester.tap(finder, warnIfMissed: false);
+      case 'click':
+      case 'double_click':
+        final at = tester.getCenter(_finder(step));
+        final first =
+            await tester.startGesture(at, kind: PointerDeviceKind.mouse);
+        await first.up();
+        if (action == 'double_click') {
+          await tester.pump(const Duration(milliseconds: 80));
+          final second =
+              await tester.startGesture(at, kind: PointerDeviceKind.mouse);
+          await second.up();
+        }
+      case 'escape':
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      default:
+        throw _ProbeFailure('frame_shots action "$action": tap, click, '
+            'double_click or escape');
+    }
+    final boundary =
+        shotKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+    if (boundary == null) throw _ProbeFailure('no boundary to paint');
+    final images = <ui.Image>[];
+    final lines = <String>[];
+    final clock = Stopwatch()..start();
+    for (var i = 0; i < count; i++) {
+      await tester.pump(gap);
+      final view = tester.view;
+      final size = view.physicalSize / view.devicePixelRatio;
+      final probeContainer = container;
+      final full =
+          probeContainer != null && probeContainer.exists(fullscreenProvider)
+              ? '${probeContainer.read(fullscreenProvider)}'
+              : '-';
+      final stages = find
+          .byType(CallFullscreenRoute, skipOffstage: false)
+          .evaluate()
+          .map((e) => ModalRoute.of(e)?.animation?.value.toStringAsFixed(2))
+          .join(',');
+      lines.add('${'$i'.padLeft(2, '0')} t=${clock.elapsedMilliseconds}ms '
+          'size=${size.width.round()}x${size.height.round()} '
+          'fullscreen=$full stage=${stages.isEmpty ? 'none' : stages}');
+      await tester.runAsync(() async {
+        images.add(await boundary.toImage(pixelRatio: ratio));
+      });
+    }
+    final shots = <String>[];
+    await tester.runAsync(() async {
+      final dir = Directory(outDir);
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      for (var i = 0; i < images.length; i++) {
+        final data =
+            await images[i].toByteData(format: ui.ImageByteFormat.png);
+        images[i].dispose();
+        if (data == null) continue;
+        final file = File('$outDir/$name-${'$i'.padLeft(2, '0')}.png');
+        file.writeAsBytesSync(data.buffer.asUint8List());
+        shots.add(file.path);
+      }
+      File('$outDir/$name.frames.txt').writeAsStringSync('${lines.join('\n')}\n');
+    });
+    extra['shots'] = shots;
+    extra['frames'] = lines;
+    return '$action then ${shots.length} frames ${gap.inMilliseconds}ms apart';
   }
 
   /// The window's fullscreen state, style and rect, plus what Dart believes.

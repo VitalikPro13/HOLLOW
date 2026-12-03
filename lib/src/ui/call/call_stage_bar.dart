@@ -276,7 +276,7 @@ class CallStageBar extends ConsumerWidget {
             ),
           if (model.watching) ...[
             const HollowMenuDivider(),
-            const HollowMenuCustom(ShareVolumePanel()),
+            const HollowMenuCustom(ShareVolumePanel(), alignToRows: true),
             const HollowMenuDivider(),
           ],
           HollowMenuItem(
