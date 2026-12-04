@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -280,6 +282,9 @@ void main() {
         );
         expect(pb.deliversTo(pa, trackOf(pb, 'audio')!), isTrue);
       },
+      // Linux pauses the camera's track and never removes it, so a here never
+      // stops a section b's camera could ride.
+      skip: Platform.isLinux ? 'the camera keeps its section on Linux' : false,
     );
   });
 }

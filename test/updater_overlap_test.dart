@@ -21,6 +21,10 @@ class _Api implements RustLibApi {
   @override
   int crateApiUpdaterGetCurrentBuild() => 0;
 
+  // A Linux host reads the install kind before naming the download.
+  @override
+  String crateApiUpdaterLinuxInstallKind() => 'tarball';
+
   @override
   Stream<DownloadProgress> crateApiUpdaterDownloadUpdate(
       {required String url,

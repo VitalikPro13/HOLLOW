@@ -192,7 +192,9 @@ void main() {
 
     test('a rebuild under way leaves a forced one unspent, run once it ends',
         () async {
-      VoiceChannelService.legRebuildWindow = const Duration(milliseconds: 300);
+      // Well past one pump of the restart's dial (its own sleeps alone are
+      // about 250 ms), so a slow machine still sends the offer inside it.
+      VoiceChannelService.legRebuildWindow = const Duration(milliseconds: 1500);
       addTearDown(() =>
           VoiceChannelService.legRebuildWindow = const Duration(seconds: 10));
       final z = OldPeer('z', wire, built);
@@ -205,12 +207,12 @@ void main() {
           jsonEncode({'sdp': offerWith(maxSdpLiveSections + 1)}), 'srv', 'vc');
       expect(a.debugRebuildHeldBack('z'), isTrue,
           reason: 'the rebuild under way refused it, and nothing tries again');
-      await Future<void>.delayed(const Duration(milliseconds: 400));
+      await Future<void>.delayed(const Duration(milliseconds: 1600));
       await pump(wire, {'a': a, 'z': z});
       expect(offersFromA(), dials + 1, reason: 'it ran once the window ended');
       await a.handleSignal('z', 'reneg_offer',
           jsonEncode({'sdp': offerWith(maxSdpLiveSections + 1)}), 'srv', 'vc');
-      await Future<void>.delayed(const Duration(milliseconds: 400));
+      await Future<void>.delayed(const Duration(milliseconds: 1600));
       await pump(wire, {'a': a, 'z': z});
       expect(offersFromA(), dials + 1,
           reason: 'the one that ran was the first counted, so the next waits '

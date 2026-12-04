@@ -7,6 +7,7 @@ library;
 
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:hollow/src/core/services/screen_audio_capturer.dart';
@@ -14,7 +15,14 @@ import 'package:hollow/src/core/services/screen_share_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
 void main() {
-  setUpAll(() => RustLib.initMock(api: _Api()));
+  // Windows and Linux push the content hint through the plugin's channel.
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() {
+    RustLib.initMock(api: _Api());
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+            const MethodChannel('FlutterWebRTC.Method'), (_) async => null);
+  });
 
   group('replaceCaptureStream', () {
     ({ScreenShareService leg, _Sender video, _Sender audio}) built(
