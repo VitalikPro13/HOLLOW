@@ -4696,6 +4696,9 @@ pub(crate) fn handle_epoch_hint(
     }
     let Ok(own_epoch) = mls_mgr.epoch(&group_key) else { return };
     let from_master = super::resolver::resolve(from_peer);
+    // Contact first: judged with the sender's silence still on, a silent owner's forked
+    // echo names our own copy as the one that stays, and nothing repairs either fork.
+    mls_mgr.lead.heard(&group_key, &from_master);
     let lead = responder_view(mls_mgr, state, server_id, channel_id);
     // A direct probe always gets one reply, even when we have nothing to serve or our
     // cooldown holds the costly answers back: only a missing reply counts as silence.
@@ -4748,9 +4751,6 @@ pub(crate) fn handle_epoch_hint(
     // it, and a catch-up from our cache could never apply there.
     let ours_then = if their_epoch <= own_epoch { mls_mgr.epoch_auth_digest_at(&group_key, their_epoch) } else { None };
     let forked = their_epoch_auth.is_some_and(|theirs| ours_then.as_deref().is_some_and(|ours| ours != theirs));
-    if direct_probe {
-        mls_mgr.lead.heard(&group_key, &from_master);
-    }
     if their_epoch < own_epoch || forked {
         // ONE responder, no room-wide echo, elected with the peer that is behind
         // excluded so a stale AUTHORITY still gets an answer. A direct probe skips it.
@@ -9009,8 +9009,9 @@ mod a16_owner_seat_tests {
     }
 
     /// An echo showing the fork of an owner we found silent: the owner's copy stays and we
-    /// ask it to repair ours (the heal leader's copy), never ask it for a KeyPackage it
-    /// would refuse as a non-coordinator's ask.
+    /// ask it to repair ours, never ask it for a KeyPackage it would refuse as a
+    /// non-coordinator's ask. 0.15 has no heal leader: only the contact applied before
+    /// `responder_view` makes the owner the fork authority here.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
     async fn a_forked_echo_from_an_owner_we_found_silent_is_judged_with_its_silence_ended() {
@@ -9055,7 +9056,8 @@ mod a16_owner_seat_tests {
             }
         }
         super::super::resolver::clear_all();
-        assert!(!sent.iter().any(|(_, d)| d.contains("keypackagerequest")), "we asked the owner whose copy stays for a KeyPackage: {sent:?}");
+        // The wire tag is `mls_kp_req`, lowercased and stripped of `_` above.
+        assert!(!sent.iter().any(|(_, d)| d.contains("mlskpreq")), "we asked the owner whose copy stays for a KeyPackage: {sent:?}");
         assert!(sent.iter().any(|(t, d)| *t == od && d.contains("epochprobe")), "we never asked the owner to repair our copy: {sent:?}");
     }
 
