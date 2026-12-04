@@ -662,7 +662,7 @@ impl ChannelHole {
 /// plaintext copy, sync serves stale ones) would put back text its author already
 /// replaced (B10). Compared with the last edit only, never the row's own date.
 pub(crate) fn edit_supersedes(last_edit: Option<i64>, edited_at: i64) -> bool {
-    !last_edit.is_some_and(|prev| edited_at <= prev)
+    last_edit.is_none_or(|prev| edited_at > prev)
 }
 
 /// Why this device's history of a channel begins later than the channel's. A new reason

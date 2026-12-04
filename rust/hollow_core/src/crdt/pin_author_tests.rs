@@ -722,3 +722,99 @@ fn a_companion_before_its_pin_is_applied_when_a_batch_brings_the_pin_and_more() 
     assert!(folded(&owner, &c), "a companion before its pin stayed unapplied behind a later op of the batch");
     assert_eq!(owner.pin_post_author(&ch, MID), Some(id(POSTER).as_str()));
 }
+
+/// A 0.14.3 replica (no rules tag on its print, no pinners) saved in the middle of an F5
+/// part A hold, restored as `swarm::load_server_states` does: the state, its
+/// `floor_pending` row, its op rows.
+fn upgraded_mid_hold(saved: &ServerState, row: Option<String>, tag: u8, device: u8) -> (ServerState, bool) {
+    use crate::crdt::hold::tests::view_after;
+    let mut old = saved.lean_snapshot();
+    old.pinned_by.clear();
+    let tagged = saved.current_print();
+    old.retained_print = Some(tagged.split_once('/').map(|(_, rest)| rest.to_string()).expect("a tagged print"));
+    let rows: Vec<(CrdtOp, Option<u64>)> = saved
+        .op_log
+        .iter()
+        .map(|o| (o.clone(), None))
+        .chain(saved.stored.iter().map(|(o, k)| (o.clone(), k.parked_until())))
+        .collect();
+    let mut back: ServerState = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+    let (kp, master, pk) = keys(tag);
+    back.set_hlc(Hlc::for_device(master, &keys(device).1));
+    back.set_signer(kp, pk);
+    back.set_device_signer(keys(device).0);
+    back.authority = view_after(false);
+    back.recovery = row.and_then(|j| crate::crdt::hold::Recovery::from_json(&j)).map(std::sync::Arc::new);
+    let refolded = back.restore_op_log(rows).refolded;
+    (back, refolded)
+}
+
+/// T5b x F5 (session A's open step): a replica saved mid-hold upgrades, refolds once under
+/// `FOLD_RULES` 2, and the refold neither ends nor narrows the hold: the dropped phone's
+/// kept ops (its admissions, role grant, pin and join lock) still fold, the door stays,
+/// and the owner's own replica still owes the settling.
+#[test]
+fn a_replica_saved_mid_f5_hold_refolds_once_and_still_holds() {
+    use crate::crdt::hold::tests::{baseless_replica, baseless_world, view_after, LAPTOP, MEMBER, MEMBER_PHONE, MOD, OWNER as H_OWNER, PHONE, STRANGER};
+    let (mut owner, mut log) = baseless_world();
+    let sid = owner.server_id.clone();
+    let ch = owner.channels.keys().next().cloned().expect("a channel");
+    let nonce = owner.founding_nonce().expect("a self-certifying founding");
+    let lock = crate::node::join_lock::mint_owner_base(&sid, 1, &keys(H_OWNER).0, Some(&nonce), &keys(PHONE).0).expect("a lock");
+    let door = Some(crate::crdt::operations::JoinSecret(hex::encode(lock.door.as_slice())));
+    log.push(owner.author_checked(P::JoinLock { link: lock.link.clone(), door, grants: Default::default() }).expect("the phone makes the lock"));
+    log.push(owner.author_checked(P::MessagePinned { channel_id: ch.clone(), message_id: "m1".into() }).expect("the phone pins"));
+    let door_of = |s: &ServerState| s.join_lock.newest_door_id().map(|(n, d)| (n, d.to_string()));
+
+    let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+    m.authority = view_after(false);
+    let _ = m.rebuild_now();
+    let held = m.recovery.clone().expect("precondition: part A's hold");
+    assert!(held.keeps_fold() && !held.kept.is_empty(), "precondition: a part A hold with kept ops");
+    let door = door_of(&m);
+    assert!(door.is_some() && m.pin_author(&ch, "m1") == Some(keys(H_OWNER).1), "precondition: the kept door and pin");
+
+    // Dated a minute back, so a hold the restart opened anew cannot pass for the saved one.
+    let mut saved = (*held).clone();
+    saved.trigger_ms -= 60_000;
+    let (back, refolded) = upgraded_mid_hold(&m, saved.to_json(), MEMBER, MEMBER_PHONE);
+    assert!(refolded, "the first start under FOLD_RULES 2 folds again");
+    let r = back.recovery.clone().expect("the refold ended the hold");
+    assert!(r.keeps_fold(), "the refold turned part A's hold into another kind");
+    assert_eq!((&r.dropped, &r.kept, r.trigger_ms), (&saved.dropped, &saved.kept, saved.trigger_ms), "the refold replaced the saved hold");
+    let folded: HashSet<(String, u64, u32)> = back.op_log.iter().map(|o| (o.author.clone(), o.hlc.physical_ms, o.hlc.counter)).collect();
+    assert!(held.kept.keys().all(|k| folded.contains(k)), "a kept op of the dropped phone stopped folding");
+    assert_eq!(door_of(&back), door, "the kept door went with the refold");
+    assert_eq!(back.pin_author(&ch, "m1"), Some(keys(H_OWNER).1), "the phone's pin lost its pinner");
+    for who in [MEMBER, MOD] {
+        assert!(back.is_member(&keys(who).1), "the hold no longer seats {who}");
+    }
+    assert!(back.is_banned(&keys(STRANGER).1), "the moderator's ban went with the refold");
+    assert_eq!(back.get_role(&keys(MOD).1), MemberRole::Moderator, "the phone's role grant went with the refold");
+    // The first rebuild after the upgrade (any ingest, the next tick) judges the hold's end:
+    // nothing decided the dropped phone, so the hold and what it keeps stand.
+    let mut next = back.clone();
+    let _ = next.rebuild_now();
+    assert!(next.recovery.as_ref().is_some_and(|r| r.keeps_fold() && r.trigger_ms == saved.trigger_ms), "the first rebuild after the upgrade ended the hold");
+    assert_eq!(door_of(&next), door, "the first rebuild after the upgrade dropped the kept door");
+    assert!(next.is_banned(&keys(STRANGER).1) && next.pin_author(&ch, "m1") == Some(keys(H_OWNER).1));
+    // The next start, saved by this build: the print stands, no second refold.
+    let rows: Vec<(CrdtOp, Option<u64>)> = back.op_log.iter().map(|o| (o.clone(), None)).chain(back.stored.iter().map(|(o, k)| (o.clone(), k.parked_until()))).collect();
+    let mut same: ServerState = serde_json::from_str(&serde_json::to_string(&back.lean_snapshot()).unwrap()).unwrap();
+    same.set_hlc(Hlc::for_device(keys(MEMBER).1, &keys(MEMBER_PHONE).1));
+    same.authority = view_after(false);
+    same.recovery = back.recovery.as_ref().and_then(|r| r.to_json()).and_then(|j| crate::crdt::hold::Recovery::from_json(&j)).map(std::sync::Arc::new);
+    assert!(!same.restore_op_log(rows).refolded, "once: a state saved under rules 2 stands");
+    assert!(same.in_recovery(), "and still holds");
+
+    // The owner's laptop: its own recovery owes the settling, before and after the upgrade.
+    let mut laptop = baseless_replica(&log, H_OWNER, LAPTOP, true);
+    laptop.authority = view_after(false);
+    let _ = laptop.rebuild_now();
+    assert!(laptop.settle_owed(&keys(H_OWNER).1), "precondition: the laptop owes its settling");
+    let (up, refolded) = upgraded_mid_hold(&laptop, None, H_OWNER, LAPTOP);
+    assert!(refolded);
+    assert!(up.settle_owed(&keys(H_OWNER).1), "the refold settled a recovery nobody signed");
+    let now = crate::crdt::hlc::wall_clock_ms();
+    assert!(!up.checkpoint_due(&keys(H_OWNER).1, now + 10 * crate::crdt::fold::CHECKPOINT_MIN_GAP_MS), "the upgraded laptop checkpoints the stepped-back fold");
+}

@@ -15,20 +15,61 @@ pub(crate) const RECORD_BYTES_MAX: usize = 8 << 20;
 const RECORD_TAG: &str = "hollow-witness-rec1\n";
 
 /// Payloads no record carries: the founding op (the id proves it), checkpoints and their
-/// marks, pins, and the join lock and key, so a restore revives no join secret or door
-/// from before the recovery.
+/// marks, pins and a pin's companion (T5b), and the join lock and key, so a restore
+/// revives no join secret or door from before the recovery. Exhaustive: a new payload
+/// does not build until it is classified here.
 fn out_of_record(p: &CrdtPayload) -> bool {
-    matches!(
-        p,
-        CrdtPayload::ServerCreated { .. }
-            | CrdtPayload::ServerCheckpoint { .. }
-            | CrdtPayload::SettleSign { .. }
-            | CrdtPayload::FloorMark { .. }
-            | CrdtPayload::MessagePinned { .. }
-            | CrdtPayload::MessageUnpinned { .. }
-            | CrdtPayload::JoinLock { .. }
-            | CrdtPayload::JoinKeySet { .. }
-    )
+    use CrdtPayload as P;
+    match p {
+        P::ServerCreated { .. }
+        | P::ServerCheckpoint { .. }
+        | P::SettleSign { .. }
+        | P::FloorMark { .. }
+        | P::MessagePinned { .. }
+        | P::MessageUnpinned { .. }
+        | P::PinnedPostAuthor { .. }
+        | P::JoinLock { .. }
+        | P::JoinKeySet { .. } => true,
+        P::ServerRenamed { .. }
+        | P::ServerSettingChanged { .. }
+        | P::ServerDeleted { .. }
+        | P::ChannelAdded { .. }
+        | P::ChannelRemoved { .. }
+        | P::ChannelRenamed { .. }
+        | P::MemberAdded { .. }
+        | P::MemberRemoved { .. }
+        | P::RoleChanged { .. }
+        | P::NicknameChanged { .. }
+        | P::TwitchUsernameChanged { .. }
+        | P::ChannelLayoutUpdated { .. }
+        | P::StoragePledgeChanged { .. }
+        | P::RolePermissionsChanged { .. }
+        | P::LabelCreated { .. }
+        | P::LabelDeleted { .. }
+        | P::LabelUpdated { .. }
+        | P::LabelAssigned { .. }
+        | P::LabelUnassigned { .. }
+        | P::ChannelVisibilityChanged { .. }
+        | P::ChannelPostingChanged { .. }
+        | P::ChannelPublicChanged { .. }
+        | P::ChannelVisibilityLabelsChanged { .. }
+        | P::ChannelPostingLabelsChanged { .. }
+        | P::ChannelGrantSet { .. }
+        | P::ChannelGrantRevoked { .. }
+        | P::MemberBanned { .. }
+        | P::MemberUnbanned { .. }
+        | P::MemberMuted { .. }
+        | P::MemberUnmuted { .. }
+        | P::ChannelSlowModeChanged { .. }
+        | P::ChannelMediaOnlyChanged { .. }
+        | P::ChannelVoiceChatChanged { .. }
+        | P::EmojiAdded { .. }
+        | P::EmojiRemoved { .. }
+        | P::StickerAdded { .. }
+        | P::StickerRemoved { .. }
+        | P::DeviceRetired { .. }
+        | P::JoinWithdrawn { .. } => false,
+    }
 }
 
 /// A record's id: SHA-256 over the server and its ops' content ids, which must be sorted
@@ -290,6 +331,36 @@ pub(crate) mod tests {
         assert!(!narrow(&w.rename), "a device the witness never counted");
         by_phone.server_id = "another".into();
         assert!(!scope(&by_phone.create_op(P::ServerRenamed { new_name: "y".into() })), "another server's op");
+    }
+
+    /// HOL-SEC-260 re-check section 53 (T5b x F5): a pin's companion rides no record. The
+    /// dropped phone's companion, folded before T, stays out of the witness's record with
+    /// its pin, and the one scope refuses a companion outright.
+    #[test]
+    fn records_never_carry_a_pin_companion() {
+        let mut w = recorded_world();
+        let ch = w.owner.channels.keys().next().cloned().expect("a channel");
+        let pin = w.owner.author_checked(P::MessagePinned { channel_id: ch.clone(), message_id: "m".into() }).expect("the phone pins");
+        let companion = w
+            .owner
+            .author_checked(P::PinnedPostAuthor { channel_id: ch.clone(), message_id: "m".into(), pin: pin.hlc.clone(), author: keys(MEMBER).1 })
+            .expect("the phone binds the post's author");
+        w.log.extend([pin.clone(), companion.clone()]);
+        let mut m = baseless_replica(&w.log, MEMBER, MEMBER_PHONE, true);
+        assert_eq!(m.pin_post_author(&ch, "m"), Some(keys(MEMBER).1.as_str()), "precondition: the companion folds");
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        assert!(m.recovery.as_ref().is_some_and(|r| r.keeps_fold()), "precondition: part A holds");
+        let phone = keys(PHONE).1;
+        let was = |d: &str| d == phone;
+        let scope = m.record_scope(&was).expect("an anchored server");
+        assert!(scope(&w.rename), "control: the dropped phone's rename is in scope");
+        assert!(!scope(&companion), "a pin's companion is in a record's scope");
+        let (ids, _) = m.witness_record(T, &seen_of(&m, &w.late)).expect("the record");
+        assert!(ids.contains(&hex::encode(w.rename.content_hash())), "control: the record holds the rename");
+        for (what, op) in [("companion", &companion), ("pin", &pin)] {
+            assert!(!ids.contains(&hex::encode(op.content_hash())), "the record carries the phone's {what}");
+        }
     }
 
     /// The receipt check at the fresh install: every listed op held, verified and in

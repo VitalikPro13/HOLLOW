@@ -5563,22 +5563,24 @@ mod t5b_live_changes {
         let _g = crate::node::resolver::test_lock();
         let (bob, mallory) = (kp(171), kp(172));
         let (_tmp, path, pass) = with_row(&bob, "k1");
+        // HOL-SEC-272: a live change is judged by the server's state, both authors members.
+        let st = test_members_state(SID, &[CID], &[&bob.peer_id(), &mallory.peer_id()]);
         let (tx, mut rx) = mpsc::channel(16);
         let at = crate::node::types::now_ms();
         let live = StampLimit::live(at);
         let (s, p) = sig(&mallory, "ch-delete", "k1", at, "hello");
         let (sid, cid) = place();
-        handle_envelope_delete_message(&tx, &mallory, None, &mallory.peer_id(), "k1".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
+        handle_envelope_delete_message(&tx, &mallory, Some(&st), &mallory.peer_id(), "k1".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
         let (s, p) = sig(&bob, "ch-delete", "k1", at, "other words");
         let (sid, cid) = place();
-        handle_envelope_delete_message(&tx, &bob, None, &bob.peer_id(), "k1".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
+        handle_envelope_delete_message(&tx, &bob, Some(&st), &bob.peer_id(), "k1".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
         let (s, p) = sig(&bob, "ch-delete", "k1", at, "hello");
         let (sid, cid) = place();
-        handle_envelope_delete_message(&tx, &bob, None, &bob.peer_id(), "k1".into(), at, s, p, sid, cid, None, StampLimit::live(at - 3_600_000), None, &path, &pass).await;
+        handle_envelope_delete_message(&tx, &bob, Some(&st), &bob.peer_id(), "k1".into(), at, s, p, sid, cid, None, StampLimit::live(at - 3_600_000), None, &path, &pass).await;
         assert!(!hidden(&path, &pass, "k1") && rx.try_recv().is_err(), "a refused delete hid a kept row");
         let (s, p) = sig(&bob, "ch-delete", "k1", at, "hello");
         let (sid, cid) = place();
-        handle_envelope_delete_message(&tx, &bob, None, &bob.peer_id(), "k1".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
+        handle_envelope_delete_message(&tx, &bob, Some(&st), &bob.peer_id(), "k1".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
         assert!(hidden(&path, &pass, "k1"), "the author's delete of a kept row was refused");
         assert!(matches!(rx.try_recv(), Ok(NetworkEvent::ChannelMessageDeleted { .. })));
     }
@@ -5591,24 +5593,26 @@ mod t5b_live_changes {
         let _g = crate::node::resolver::test_lock();
         let (bob, mallory) = (kp(173), kp(174));
         let (_tmp, path, pass) = with_row(&bob, "k2");
+        // HOL-SEC-272: a live change is judged by the server's state, both authors members.
+        let st = test_members_state(SID, &[CID], &[&bob.peer_id(), &mallory.peer_id()]);
         let (tx, _rx) = mpsc::channel(16);
         let text = || crate::storage::MessageStore::open(&path, &pass).unwrap().get_channel_message_sig_row("k2").unwrap().text;
         let at = crate::node::types::now_ms();
         let live = StampLimit::live(at);
         let (s, p) = sig(&mallory, "ch", "k2", at, "mine now");
         let (sid, cid) = place();
-        handle_envelope_edit_message(&tx, &mallory, None, &mallory.peer_id(), "k2".into(), "mine now".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
+        handle_envelope_edit_message(&tx, &mallory, Some(&st), &mallory.peer_id(), "k2".into(), "mine now".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
         let (s, p) = sig(&bob, "ch", "k2", at, "signed words");
         let (sid, cid) = place();
-        handle_envelope_edit_message(&tx, &bob, None, &bob.peer_id(), "k2".into(), "shown words".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
+        handle_envelope_edit_message(&tx, &bob, Some(&st), &bob.peer_id(), "k2".into(), "shown words".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
         assert_eq!(text(), "hello", "a refused edit changed a kept row");
         let (s, p) = sig(&bob, "ch", "k2", at, "fixed");
         let (sid, cid) = place();
-        handle_envelope_edit_message(&tx, &bob, None, &bob.peer_id(), "k2".into(), "fixed".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
+        handle_envelope_edit_message(&tx, &bob, Some(&st), &bob.peer_id(), "k2".into(), "fixed".into(), at, s, p, sid, cid, None, live, None, &path, &pass).await;
         assert_eq!(text(), "fixed");
         let (s, p) = sig(&bob, "ch", "k2", at - 10, "older");
         let (sid, cid) = place();
-        handle_envelope_edit_message(&tx, &bob, None, &bob.peer_id(), "k2".into(), "older".into(), at - 10, s, p, sid, cid, None, live, None, &path, &pass).await;
+        handle_envelope_edit_message(&tx, &bob, Some(&st), &bob.peer_id(), "k2".into(), "older".into(), at - 10, s, p, sid, cid, None, live, None, &path, &pass).await;
         assert_eq!(text(), "fixed", "an older edit replaced a newer one");
     }
 
