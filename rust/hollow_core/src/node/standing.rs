@@ -177,8 +177,9 @@ pub(crate) struct Holders {
     pub(crate) silent: HashSet<String>,
 }
 
+#[cfg(test)]
 impl From<HashMap<String, String>> for Holders {
-    /// Every leaf declaring the tally.
+    /// Every leaf declaring the tally (tests only: production reads declarations from the tree).
     fn from(leaves: HashMap<String, String>) -> Self {
         let declaring = leaves.keys().cloned().collect();
         Holders { leaves, declaring, ..Default::default() }

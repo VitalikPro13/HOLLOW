@@ -11472,7 +11472,8 @@ async fn handle_incoming_request_inner(
                         &store, server_states, place, &card_owner, ts, &digest, meta_dev, asked.then_some(fid.as_str()),
                     ) else { return };
                     // A DM file over the send limit a newer build put on a storage node: its card
-                    // lands for its author's verified v4 post, as an ordinary pullable card.
+                    // lands for its author's verified v4 post, as a card only; a pull is held to
+                    // the send limit (HOL-SEC-270), so in 0.15 it ends at the update wording.
                     let node_claim = super::node_placeholder::Claim {
                         fid: &fid, mid: mid.as_deref(), sid: sid.as_deref(), size,
                         pin: blob_pin.as_deref().map(String::as_str), author: author.as_deref(), sender: peer_str,
@@ -11482,7 +11483,7 @@ async fn handle_incoming_request_inner(
                     // The stream this header's bytes ride from its sender to us.
                     let stream_id = file_handler::file_stream_id(&fid, peer_str, device_peer_id);
 
-                    // Explicit pull (manual Download / sweep / guest request)? It skips the
+                    // Explicit pull (manual Download or sweep)? It skips the
                     // auto-download gate, and is held to the send limit rather than a server
                     // limit lowered after the post: we asked for exactly this file.
                     // The receipt and the ask end only once every gate below passed, so a
@@ -11501,7 +11502,7 @@ async fn handle_incoming_request_inner(
                         return;
                     }
                     // Unasked, it landed only through the storage node's size exemption: the
-                    // card, never bytes past the send limit (an explicit pull still takes them).
+                    // card, never bytes. A pull of it is held to the send limit (HOL-SEC-270).
                     let card_only = node_backed && !explicitly_requested;
 
                     // Moderation trio (receive-side, channel files only): drop files
