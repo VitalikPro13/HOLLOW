@@ -84666,3 +84666,41 @@ async fn hol277_a_tiff_photo_sent_leaves_without_its_location() {
         got == original
     );
 }
+
+// m044-silent-owner (server group twin of b-sg-subgroup-fork; its helpers live there)
+
+/// The server group: a lost owner echo lets the admin commit beside the owner, and the
+/// fork lasts only until the next answered probe. The fork rule names the owner on both
+/// sides, so X's copy yields and is repaired onto the owner's, and X gives the owner its
+/// lead back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn m044_a_lost_owner_echo_forks_the_server_group_until_the_owner_repairs_it() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[244, 245, 246], "Lost echo", 3, &[], &[(1, "admin")]).await;
+    let (o, x, v) = (&nodes[0], &nodes[1], &nodes[2]);
+    let voice = new_voice_channel(o, &[x, v], &sid).await;
+    let probe = NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice };
+    let kick = NodeCommand::KickMember { server_id: sid.clone(), peer_id: v.master_id.clone() };
+    let forked_at = m044_fork_while_silent(&relay, o, x, &sid, probe, kick).await;
+
+    let healed = quiet_agreed_group(&[o, x], &sid, 60).await;
+    assert!(
+        healed.is_some(),
+        "the fork never converged: o={:?} x={:?}, probes x->o {} o->x {}",
+        o.mls_epoch_state(&sid).await,
+        x.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &x.device_id, &o.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &x.device_id, "mls_epoch_probe"),
+    );
+    assert!(healed.as_ref().is_some_and(|(e, _)| *e > forked_at), "X was repaired by a commit past the fork");
+    assert_eq!(t16_welcomes_to(&relay, &o.device_id), 0, "the owner's copy stays: nobody repairs the owner");
+    assert!(t16_welcomes_to(&relay, &x.device_id) >= 1, "X's copy yields: the owner repairs it");
+    expect_no_mls_leaf(x, &sid, &v.device_id, 5).await;
+    assert!(wait_until(20, async || !m044_passes_over(x, &sid, &o.master_id).await).await, "X still passes over the owner");
+    drop(nodes);
+}
