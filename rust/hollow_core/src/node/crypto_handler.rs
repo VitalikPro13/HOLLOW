@@ -3026,10 +3026,16 @@ pub(crate) fn probe_silent_owners(
             state.roles.get(*m).is_some_and(|r| *r.read() == crate::crdt::operations::MemberRole::Owner)
         });
         let rule = super::standing::rule(mls, state, &group_key);
-        let Some(owner) = owner.filter(|o| *o != local_peer && rule.silent(o) && peer_is_reachable(ws_room_peers, o)) else { continue };
+        let Ok(epoch) = mls.epoch(&group_key) else { continue };
+        // A silence ended by a frame showing the owner's fork of our epoch still needs
+        // the probe: only a probe lets the owner judge the fork and repair one copy.
+        let Some(owner) = owner.filter(|o| {
+            *o != local_peer
+                && (rule.silent(o) || mls.lead.forked_with(&group_key, epoch, o))
+                && peer_is_reachable(ws_room_peers, o)
+        }) else { continue };
         // Straight to the owner: a subgroup's catch-up election passes over it now.
         let cd_key = format!("{group_key}|owner-probe");
-        let Ok(epoch) = mls.epoch(&group_key) else { continue };
         if epoch_hint_cooldown.get(&cd_key).is_some_and(|t| t.elapsed() < EPOCH_HINT_COOLDOWN) {
             continue;
         }
@@ -3725,6 +3731,16 @@ pub(crate) fn welcome_grace_start(welcome_due: bool) -> std::time::Instant {
     if welcome_due { now } else { super::types::earlier_by(now, MLS_WELCOME_GRACE) }
 }
 
+/// A skipped commit into `epoch` that is not the commit we merged there: the sender's
+/// copy forked from ours ([`probe_silent_owners`] keeps probing an owner that sent one
+/// into the epoch we still hold).
+fn note_fork_on_skip(mls: &MlsManager, group_key: &str, epoch: u64, commit_b64: &str, frame_sender: &str) {
+    let ours = mls.cached_commits_after(group_key, epoch.saturating_sub(1), epoch).and_then(|c| c.into_iter().find(|(e, _)| *e == epoch));
+    if ours.is_some_and(|(_, c)| c != commit_b64) {
+        mls.lead.note_fork(group_key, epoch, &super::resolver::resolve(frame_sender));
+    }
+}
+
 /// Apply one MlsCommit frame. Shared by the `MlsCommit` broadcast arm and the
 /// `MlsCommitCatchup` replay loop so both get identical validation and recovery
 /// BY CONSTRUCTION. `frame_sender` is the device the relay says sent the frame.
@@ -3765,6 +3781,7 @@ pub(crate) async fn handle_mls_commit_frame(
     if already_applied {
         let we = wire_epoch.unwrap_or(0);
         hollow_log!("[HOLLOW-MLS] Skipping commit for {group_key} at epoch {we} — already at/past it");
+        note_fork_on_skip(mls_mgr, &group_key, we, commit_b64, frame_sender);
         return CommitApplyOutcome::Skipped;
     }
     let commit_bytes = match base64::engine::general_purpose::STANDARD.decode(commit_b64) {
@@ -8537,6 +8554,109 @@ mod a16_owner_seat_tests {
         let probed = sent_to(&mut rx, "epochprobe");
         super::super::resolver::clear_all();
         assert_eq!(probed, vec![od.clone(), od], "the silent owner was not probed in both groups");
+    }
+
+    /// A silence ended by the owner's late catch-up still leaves a fork at our epoch:
+    /// the owner keeps being probed until it judges the fork, and only its commit at the
+    /// epoch we hold counts as one (0.14.4 subgroup fork, m044 repro).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_owner_whose_commit_forked_our_epoch_is_probed_after_its_silence_ends() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("b5f0a2");
+        let (p_dev, p_master, o_dev, o_master) = (kp(235), kp(236), kp(237), kp(238));
+        let (pd, pm, od, om) = (p_dev.peer_id(), p_master.peer_id(), o_dev.peer_id(), o_master.peer_id());
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        super::super::resolver::update_many(&pm, [pd.as_str()]);
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &pm, Some(MemberRole::Admin));
+        for channel in state.channels.values_mut() {
+            channel.visibility = ChannelVisibility::AdminPlus;
+        }
+        let cid = state.subgroup_channel_ids()[0].clone();
+        let sub = crate::crypto::subgroup_id(&sid, &cid);
+        let mut mls = MlsManager::new(&p_dev, &p_master).unwrap();
+        let owner = MlsManager::new(&o_dev, &o_master).unwrap();
+        mls.create_group(&sub).unwrap();
+        mls.add_member(&sub, &crate::crypto::throwaway_key_package_for_test(&owner, &sub)).unwrap();
+        mls.merge_pending_commit(&sub).unwrap();
+        let epoch = mls.epoch(&sub).unwrap();
+        mls.cache_commit(&sub, epoch, "ours".into());
+        mls.lead.note_owner(&sub, &om);
+        let t0 = Instant::now();
+        mls.lead.note_probe_at(&sub, &om, true, t0);
+        assert!(mls.lead.skipped_at(&sub, t0 + SILENCE_AFTER).contains(&om), "precondition: the owner is silent");
+        mls.lead.heard(&sub, &om);
+        let states = HashMap::from([(sid.clone(), state)]);
+        let online = rooms(&sid, &[&pd, &od]);
+        let probes = |mls: &MlsManager| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            probe_silent_owners(mls, &tx, &online, &states, &mut HashMap::new(), &pm);
+            sent_to(&mut rx, "epochprobe")
+        };
+        assert!(probes(&mls).is_empty(), "precondition: an owner heard and not forked is left alone");
+        note_fork_on_skip(&mls, &sub, epoch, "ours", &od);
+        assert!(probes(&mls).is_empty(), "our own commit again is no fork");
+        note_fork_on_skip(&mls, &sub, epoch + 1, "theirs", &od);
+        assert!(probes(&mls).is_empty(), "a commit past our epoch is no fork of it");
+        note_fork_on_skip(&mls, &sub, epoch, "theirs", &od);
+        let probed = probes(&mls);
+        let left = mls.lead.forked_with(&sub, epoch + 1, &om);
+        super::super::resolver::clear_all();
+        assert_eq!(probed, vec![od], "the owner whose commit forked our epoch was not probed");
+        assert!(!left, "a fork at an epoch we since left still counts");
+    }
+
+    /// An echo showing the fork of an owner we found silent: the owner's copy stays and we
+    /// ask it to repair ours (the heal leader's copy), never ask it for a KeyPackage it
+    /// would refuse as a non-coordinator's ask.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_forked_echo_from_an_owner_we_found_silent_is_judged_with_its_silence_ended() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("b5ec40");
+        let (p_dev, p_master, o_dev, o_master) = (kp(226), kp(227), kp(228), kp(230));
+        let (pd, pm, od, om) = (p_dev.peer_id(), p_master.peer_id(), o_dev.peer_id(), o_master.peer_id());
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        super::super::resolver::update_many(&pm, [pd.as_str()]);
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &pm, Some(MemberRole::Admin));
+        for channel in state.channels.values_mut() {
+            channel.visibility = ChannelVisibility::AdminPlus;
+        }
+        let cid = state.subgroup_channel_ids()[0].clone();
+        let sub = crate::crypto::subgroup_id(&sid, &cid);
+        let mut mls = MlsManager::new(&p_dev, &p_master).unwrap();
+        let owner = MlsManager::new(&o_dev, &o_master).unwrap();
+        for group in [&sid, &sub] {
+            mls.create_group(group).unwrap();
+            mls.add_member(group, &crate::crypto::throwaway_key_package_for_test(&owner, group)).unwrap();
+            mls.merge_pending_commit(group).unwrap();
+        }
+        mls.lead.note_owner(&sub, &om);
+        let t0 = Instant::now();
+        mls.lead.note_probe_at(&sub, &om, true, t0);
+        assert!(mls.lead.skipped_at(&sub, t0 + SILENCE_AFTER).contains(&om), "precondition: the owner is silent");
+        let standing = super::super::standing::rule(&mls, &state, &sub).on();
+        assert!(standing, "precondition: the subgroup leads by standing");
+        let epoch = mls.epoch(&sub).unwrap();
+        let theirs = "00".repeat(16);
+        assert_ne!(mls.epoch_auth_digest(&sub).as_deref(), Some(theirs.as_str()), "precondition: two copies");
+        let states = HashMap::from([(sid.clone(), state)]);
+        let online = rooms(&sid, &[&pd, &od]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        handle_epoch_hint(&mut mls, &tx, &online, &states, &mut HashMap::new(), &sid, Some(&cid), epoch, Some(&theirs), &od, &pm, false, standing);
+        let mut sent = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let WsCommand::SendDirect { target_peer, data, .. } = cmd {
+                sent.push((target_peer, String::from_utf8_lossy(&data).to_lowercase().replace('_', "")));
+            }
+        }
+        super::super::resolver::clear_all();
+        assert!(!sent.iter().any(|(_, d)| d.contains("keypackagerequest")), "we asked the owner whose copy stays for a KeyPackage: {sent:?}");
+        assert!(sent.iter().any(|(t, d)| *t == od && d.contains("epochprobe")), "we never asked the owner to repair our copy: {sent:?}");
     }
 
     /// Ask first with online siblings: once they all asked us (none holds a copy) and we

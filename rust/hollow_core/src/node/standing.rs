@@ -494,6 +494,8 @@ struct Inner {
     delegates: HashMap<String, (String, String, Instant)>,
     /// group -> (the master we last asked to lead the heal of its fork, when).
     heal_asks: HashMap<String, (String, Instant)>,
+    /// group -> (our epoch, the master that sent another commit into it, when).
+    forks: HashMap<String, (u64, String, Instant)>,
     /// (subgroup, member master) -> when we last asked it for a KeyPackage to seat it.
     pulls: HashMap<(String, String), Instant>,
     /// subgroup -> when our own command made its channel restricted: nobody holds it yet.
@@ -825,6 +827,22 @@ impl LeadBook {
 
     /// Whether we asked `master` to lead the heal of `group_key` within the window a
     /// repair's Welcome gets (`mls_authority::ASKED_WINDOW`).
+    /// `master` sent a commit into `epoch`, ours, other than the one we merged.
+    pub(crate) fn note_fork(&self, group_key: &str, epoch: u64, master: &str) {
+        self.with(|i| {
+            i.forks.insert(group_key.to_string(), (epoch, master.to_string(), Instant::now()));
+        })
+    }
+
+    /// Whether `master` lately showed us a fork of `group_key` at `epoch`, still ours.
+    pub(crate) fn forked_with(&self, group_key: &str, epoch: u64, master: &str) -> bool {
+        self.with(|i| {
+            i.forks.get(group_key).is_some_and(|(e, m, at)| {
+                *e == epoch && at.elapsed() < SKIP_FOR && super::resolver::same_identity(m, master)
+            })
+        })
+    }
+
     pub(crate) fn heal_asked(&self, group_key: &str, master: &str) -> bool {
         self.with(|i| {
             i.heal_asks.get(group_key).is_some_and(|(m, at)| {

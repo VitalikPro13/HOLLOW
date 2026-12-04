@@ -78792,3 +78792,121 @@ async fn vc_seat_waits_while_our_resumed_session_is_hidden() {
     assert!(seat_seen(&mut o, &cid, &j_dev, 12).await, "J back on screen never said the seat it owed");
     drop((o, j));
 }
+
+// b-sg-subgroup-fork (a lost owner echo forks a restricted channel's subgroup)
+
+impl MockRelay {
+    /// Undo [`Self::swallow_kind`].
+    pub(crate) fn unswallow_kind(&self, from: &str, kind: &str) {
+        self.inner.lock().unwrap().swallowed_kinds.remove(&(from.to_string(), kind.to_string()));
+    }
+}
+
+/// What an owner device answers a probe with.
+const M044_ANSWERS: [&str; 2] = ["mls_epoch_probe", "mls_commit_catchup"];
+
+/// Whether `node` passes over `owner` in `group_key` now: its probes found it silent.
+async fn m044_passes_over(node: &TestNode, group_key: &str, owner: &str) -> bool {
+    node.debug_snapshot()
+        .await
+        .and_then(|s| s.mls_silent.get(group_key).cloned())
+        .unwrap_or_default()
+        .iter()
+        .any(|m| m == owner)
+}
+
+/// Owner O and admin X fork `group_key` at one epoch: O's answers to X's probes (echoes
+/// and catch-ups) are lost until X passes over O, then `cause` (X's own command) makes
+/// both commit, each on its own copy. Returns the epoch both forks sit at, the wiretap
+/// running from there.
+async fn m044_fork_while_silent(relay: &MockRelay, o: &TestNode, x: &TestNode, group_key: &str, probe: NodeCommand, cause: NodeCommand) -> u64 {
+    let (start, _) = quiet_agreed_group(&[o, x], group_key, 30).await.expect("one group before");
+    for kind in M044_ANSWERS {
+        relay.swallow_kind(&o.device_id, kind);
+    }
+    for (from, to) in [(o, x), (x, o)] {
+        relay.hold_broadcasts(&from.device_id, &to.device_id);
+    }
+    x.cmd_tx.send(probe).await.unwrap();
+    assert!(
+        wait_until(40, async || m044_passes_over(x, group_key, &o.master_id).await).await,
+        "precondition: X never found the owner silent in {group_key}",
+    );
+    x.cmd_tx.send(cause).await.unwrap();
+    assert!(
+        wait_until(30, async || o.mls_epoch(group_key).await == Some(start + 1) && x.mls_epoch(group_key).await == Some(start + 1)).await,
+        "precondition: O and X each commit at {start}: o={:?} x={:?}",
+        o.mls_epoch_state(group_key).await,
+        x.mls_epoch_state(group_key).await,
+    );
+    assert_ne!(o.mls_epoch_state(group_key).await, x.mls_epoch_state(group_key).await, "precondition: two forks at one epoch");
+    relay.start_wiretap();
+    // The next echo gets through, and so does what each side committed.
+    for kind in M044_ANSWERS {
+        relay.unswallow_kind(&o.device_id, kind);
+    }
+    for (from, to) in [(o, x), (x, o)] {
+        relay.release_broadcasts(&from.device_id, &to.device_id);
+    }
+    start + 1
+}
+
+
+/// A restricted channel's subgroup: there X's election honours the owner's silence, so
+/// both commit at one epoch. The owner's late answer ends the silence, but its commit
+/// into X's epoch keeps X probing it until the owner repairs X's copy onto its own.
+/// 0.14.4 left it forked in 2 of 10 runs (Mac), healed only by the owner's next VC join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn m044_a_lost_owner_echo_forks_a_subgroup_until_the_next_echo_is_heard() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) =
+        g13w3_server(&relay, &mut knobs, &[227, 228, 229], "Lost subgroup echo", 3, &[], &[(1, "admin"), (2, "moderator")]).await;
+    let (o, x, v) = (&nodes[0], &nodes[1], &nodes[2]);
+    let voice = new_voice_channel(o, &[x, v], &sid).await;
+    o.cmd_tx
+        .send(NodeCommand::SetChannelVisibility { server_id: sid.clone(), channel_id: voice.clone(), visibility: "moderator".into() })
+        .await
+        .unwrap();
+    let sub = crate::crypto::subgroup_id(&sid, &voice);
+    for n in [o, x, v] {
+        for leaf in [o, x, v] {
+            expect_mls_leaf(n, &sub, &leaf.device_id, 60).await;
+        }
+    }
+    let probe = NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() };
+    let demote = NodeCommand::ChangeRole { server_id: sid.clone(), peer_id: v.master_id.clone(), new_role: "member".into() };
+    let forked_at = m044_fork_while_silent(&relay, o, x, &sub, probe, demote).await;
+
+    let t0 = std::time::Instant::now();
+    let healed = quiet_agreed_group(&[o, x], &sub, 60).await;
+    hollow_log!("BSG-HEAL subgroup agreed={} after {} ms", healed.is_some(), t0.elapsed().as_millis());
+    if healed.is_none() {
+        let still_silent = m044_passes_over(x, &sub, &o.master_id).await;
+        let (px, po) = (g13w3_sent(&relay, &x.device_id, &o.device_id, "mls_epoch_probe"), g13w3_sent(&relay, &o.device_id, &x.device_id, "mls_epoch_probe"));
+        let kp = (g13w3_sent(&relay, &x.device_id, &o.device_id, "mls_kp_req"), g13w3_sent(&relay, &o.device_id, &x.device_id, "mls_kp_req"));
+        o.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() }).await.unwrap();
+        let later = quiet_agreed_group(&[o, x], &sub, 40).await;
+        panic!("M044-STALL no convergence in 60 s: x still passes over o {still_silent}, probes x->o {px} o->x {po}, kp_req x->o/o->x {kp:?}; after the owner's own VC join: {later:?}");
+    }
+    assert!(
+        healed.is_some(),
+        "the subgroup fork never converged: o={:?} x={:?}, probes x->o {} o->x {}",
+        o.mls_epoch_state(&sub).await,
+        x.mls_epoch_state(&sub).await,
+        g13w3_sent(&relay, &x.device_id, &o.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &x.device_id, "mls_epoch_probe"),
+    );
+    assert!(healed.as_ref().is_some_and(|(e, _)| *e > forked_at), "X was repaired by a commit past the fork");
+    assert_eq!(t16_welcomes_to(&relay, &o.device_id), 0, "the owner's copy stays: nobody repairs the owner");
+    assert!(t16_welcomes_to(&relay, &x.device_id) >= 1, "X's copy yields: the owner repairs it");
+    assert!(g13w3_required_probes(&relay, &x.device_id, &o.device_id) >= 1, "X kept probing the owner");
+    assert!(!m044_passes_over(x, &sub, &o.master_id).await, "X still passes over the owner once the subgroup is one copy");
+    expect_no_mls_leaf(x, &sub, &v.device_id, 5).await;
+    assert!(quiet_agreed_group(&[o, x], &sid, 15).await.is_some(), "O and X hold one server group");
+    drop(nodes);
+}

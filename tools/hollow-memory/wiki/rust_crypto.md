@@ -326,7 +326,7 @@ behind it (a Welcome its device holds, or never got); deferring to it stalled th
 until the owner asked again (up to 60 s, a16 a-ownseat). Any MLS frame or commit from its leaf ends
 the silence (`MlsManager::decrypt_fresh`, `process_commit_judged_then`). While we pass over it,
 `probe_silent_owners` (batch tick) probes it straight, subgroups too, so its first echo after it
-installs a copy gives it the lead back; its skip has its own slot and ends only by contact. The join
+installs a copy gives it the lead back; its skip has its own slot and ends only by contact. Contact can come after both sides committed at one epoch (a late catch-up we skip): an owner commit into our epoch other than ours (`note_fork_on_skip`) keeps `probe_silent_owners` probing that owner while our epoch stays there, else the subgroup stayed forked until the owner's next VC join. The join
 answerer reads `standing::join_rule` (no silence): the owner answers joins from the CRDT. Residual:
 an owner that installs a held Welcome just as the stand-in commits is one epoch behind and can commit
 there before the catch-up lands (a fork the heal resolves). `group_authority` mirrors that for "who speaks for this group".
