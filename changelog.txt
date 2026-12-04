@@ -1,6 +1,6 @@
 v0.14.4 - IP Privacy, Share Switching & macOS Audio Devices
 
-No breaking changes, so 0.14.3 and 0.14.4 work together. Self-hosters who update their relay get reports saved within seconds, with a backup kept through a damaged save.
+No breaking changes, so 0.14.3 and 0.14.4 work together, except for Hollow Share, which was removed in this release. Self-hosters who update their relay get reports saved within seconds, with a backup kept through a damaged save.
 
 SECURITY
 
@@ -11,12 +11,12 @@ PRIVACY & PROTECTION
 
 - Calls, voice rooms and screen shares with people who aren't your friends now go through the relay only, so they can't see your IP address
 - A new setting, Direct connections with non-friends, lets you connect directly when both of you turn it on
-- Hollow looks up your public address only through your relay, no longer through Google or Cloudflare
+- Hollow looks up your public address only through your relay, no longer through Google or Cloudflare STUN servers
 
 REMOVED
 
 - Public channels and their web viewer are removed, and every channel is for members only
-- Hollow Share is removed, so files over 34 MB can't be sent for now
+- Hollow Share is removed
 - Files you downloaded from a share to your own folders stay readable
 - Automatic downloads are now a plain on/off switch
 
@@ -66,7 +66,7 @@ MACOS
 
 - A microphone or speaker chosen in Settings now applies on macOS, at call start and mid-call, as it already did on Windows
 - Calls no longer play at half speed and a lower pitch while AirPods or another Bluetooth headset are your microphone
-- The Change what you share list no longer shows a small helper window named Window
+- The 'Change what you share' list no longer shows a small helper window named Window
 - A call recording now captures the whole call, not only your microphone
 
 LINUX
