@@ -57,7 +57,7 @@ impl Default for WebpQuality {
 pub fn should_convert_to_webp(ext: &str) -> bool {
     matches!(
         ext.to_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "bmp" | "tiff" | "tif"
+        "png" | "jpg" | "jpeg" | "bmp"
     )
 }
 

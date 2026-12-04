@@ -91,7 +91,11 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   motion photo's clip after EOI never leaves (WebP decode, or `strip_jpeg` ends the file at the
   first EOI) (HOL-SEC-308); Samsung's `sefd` box (capture time, country code, path hash, embedded media) becomes `free` at a video's, a clip's or a HEIF's top level and inside `moov`, unread (HOL-SEC-309); `camm` tracks, `gps ` boxes and
   Matroska attached files that are not fonts go too, fonts and Chapters STAY (Vitalik,
-  HOL-SEC-306). Residuals: subtitle tracks, dashcam GPS blocks inside `mdat`, chapter
+  HOL-SEC-306). TIFF/DNG are cleaned in place by an ALLOWLIST (`TIFF_KEEP`; a new tag stays
+  out unless it only lays out or colours a picture), JPEG XL keeps its codestream boxes, PSD its
+  picture resources (smart objects and PSB refused), 3GP/3G2 ride the MP4 strip (HOL-SEC-277); a
+  file type is covered only when its extension is in `IMAGE_EXTS`/`VIDEO_EXTS` (`mime_from_ext`
+  maps none of these, so the image path never sees them). Residuals: subtitle tracks, dashcam GPS blocks inside `mdat`, chapter
   titles. Media that does not parse is REFUSED
   (`media_strip::REFUSED`), never sent raw; other files keep their bytes. Harness
   `dm_video_send_strips_location_before_it_leaves`. The strip parses a stranger's

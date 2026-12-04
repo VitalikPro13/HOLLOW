@@ -4,7 +4,8 @@
 //! Containers are edited, never decoded. A video keeps every byte position: a
 //! metadata box or element becomes padding of the same length, so chunk
 //! offsets and the size committed in the file id stay valid. A still image loses its metadata segments and keeps only its
-//! orientation, which changes how it displays. Media that does not parse is
+//! orientation, which changes how it displays; a TIFF or DNG keeps every byte
+//! position too, its removed tags' bytes zeroed. Media that does not parse is
 //! refused, never sent with whatever it carries; any other file keeps its bytes.
 
 use std::ops::Range;
@@ -14,10 +15,12 @@ use std::path::Path;
 pub(crate) const REFUSED: &str =
     "Could not remove the location and camera details from this file, so it was not sent";
 
-const VIDEO_EXTS: &[&str] = &["mp4", "m4v", "mov", "webm", "mkv", "avi"];
-/// Photos, including the HEIF family Hollow shows as a file card.
-const IMAGE_EXTS: &[&str] =
-    &["jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "heif", "hif", "avif"];
+const VIDEO_EXTS: &[&str] = &["mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp", "3g2"];
+/// Photos, including the ones Hollow shows as a file card: the HEIF family,
+/// TIFF, DNG, JPEG XL and Photoshop.
+const IMAGE_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "heif", "hif", "avif", "tif", "tiff", "dng", "jxl", "psd",
+];
 
 /// True for an extension that goes out as a photo or a video.
 pub(crate) fn strips_on_send(ext: &str) -> bool {
@@ -77,6 +80,17 @@ pub(crate) fn strip_image(data: Vec<u8>) -> Result<Vec<u8>, String> {
         let mut data = data;
         strip_heif(&mut data)?;
         Ok(data)
+    } else if [b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"].iter().any(|m| data.starts_with(*m)) {
+        let mut data = data;
+        strip_tiff(&mut data)?;
+        Ok(data)
+    } else if data.starts_with(JXL_SIGNATURE) {
+        strip_jxl(&data)
+    } else if data.starts_with(&[0xFF, 0x0A]) {
+        // A bare JPEG XL codestream has nowhere to keep metadata.
+        Ok(data)
+    } else if data.starts_with(b"8BPS") {
+        strip_psd(&data)
     } else {
         Err("not an image format this can clean".into())
     }
@@ -1301,6 +1315,393 @@ fn strip_webp(d: &[u8]) -> Result<Vec<u8>, String> {
     let size = (out.len() - 8) as u32;
     out[4..8].copy_from_slice(&size.to_le_bytes());
     Ok(out)
+}
+
+// ── TIFF and DNG ────────────────────────────────────────────────────────────
+
+/// Tags a TIFF or DNG keeps: what lays out, decodes and colours its pictures.
+/// Every other tag goes (Exif, GPS, XMP, IPTC, Photoshop and maker data,
+/// GeoTIFF, names, times, serial numbers), as a JPEG's Exif does. Sorted.
+const TIFF_KEEP: &[u16] = &[
+    // Baseline and extension TIFF.
+    0x00FE, 0x00FF, 0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x0107, 0x0108, 0x0109, 0x010A,
+    0x0111, 0x0112, 0x0115, 0x0116, 0x0117, 0x0118, 0x0119, 0x011A, 0x011B, 0x011C, 0x0122,
+    0x0123, 0x0124, 0x0125, 0x0128, 0x0129, 0x012D, 0x013D, 0x013E, 0x013F, 0x0140, 0x0141,
+    0x0142, 0x0143, 0x0144, 0x0145, 0x014A, 0x014C, 0x014D, 0x014E, 0x0150, 0x0152, 0x0153,
+    0x0154, 0x0155, 0x0156, 0x015A, 0x015B, 0x0200, 0x0201, 0x0202, 0x0203, 0x0205, 0x0206,
+    0x0211, 0x0212, 0x0213, 0x0214,
+    // TIFF/EP's colour filter array, the ICC profile.
+    0x828D, 0x828E, 0x8773,
+    // DNG, without the camera's serial number, lens, private data, original
+    // file, unique ids, preview software and times, or extra profile IFDs.
+    0xC612, 0xC613, 0xC614, 0xC616, 0xC617, 0xC618, 0xC619, 0xC61A, 0xC61B, 0xC61C, 0xC61D,
+    0xC61E, 0xC61F, 0xC620, 0xC621, 0xC622, 0xC623, 0xC624, 0xC625, 0xC626, 0xC627, 0xC628,
+    0xC629, 0xC62A, 0xC62B, 0xC62C, 0xC62D, 0xC62E, 0xC631, 0xC632, 0xC633, 0xC65A, 0xC65B,
+    0xC65C, 0xC68D, 0xC68E, 0xC68F, 0xC690, 0xC691, 0xC692, 0xC6BF, 0xC6F3, 0xC6F4, 0xC6F6,
+    0xC6F7, 0xC6F8, 0xC6F9, 0xC6FA, 0xC6FB, 0xC6FC, 0xC6FD, 0xC6FE, 0xC714, 0xC715, 0xC71A,
+    0xC71C, 0xC71E, 0xC71F, 0xC725, 0xC726, 0xC740, 0xC741, 0xC74E, 0xC761, 0xC791, 0xC792,
+    0xC793, 0xC7A3, 0xC7A4, 0xC7A5, 0xC7A6, 0xC7A7, 0xC7A8, 0xC7B5, 0xC7E9, 0xC7EA, 0xC7EB,
+    0xC7EC, 0xC7ED, 0xC7EE, 0xCD2D, 0xCD2E, 0xCD30, 0xCD31, 0xCD32, 0xCD33, 0xCD34, 0xCD35,
+    0xCD36, 0xCD37, 0xCD38, 0xCD39, 0xCD3A, 0xCD3F, 0xCD40, 0xCD43, 0xCD46, 0xCD47, 0xCD48,
+    0xCD49, 0xCD4A, 0xCD4B,
+];
+
+/// Old-style JPEG tables point into the file with no length, so a picture
+/// that needs them cannot be kept whole.
+const TIFF_REFUSE: &[u16] = &[0x0207, 0x0208, 0x0209];
+const SUB_IFDS: u16 = 0x014A;
+/// IFDs only a removed tag reaches: Exif, GPS, interoperability.
+const TIFF_REMOVED_IFDS: &[u16] = &[0x8769, 0x8825, 0xA005];
+/// Picture data as (offsets, lengths) tags: strips, tiles, a JPEG thumbnail.
+const TIFF_DATA: [(u16, u16); 3] = [(0x0111, 0x0117), (0x0144, 0x0145), (0x0201, 0x0202)];
+/// Pages, sub-images and metadata IFDs one file may hold.
+const MAX_IFDS: usize = 4096;
+
+fn tiff_keeps(tag: u16) -> bool {
+    TIFF_KEEP.binary_search(&tag).is_ok()
+}
+
+#[derive(Clone, Copy)]
+struct Tiff<'a> {
+    d: &'a [u8],
+    le: bool,
+}
+
+struct Entry {
+    tag: u16,
+    kind: u16,
+    count: u32,
+    at: usize,
+}
+
+/// Where an entry's value sits.
+enum Value {
+    /// In the entry itself.
+    Inline,
+    At(Range<usize>),
+    /// A type TIFF does not define, so its size is unknown.
+    Unknown,
+}
+
+impl Tiff<'_> {
+    fn u16(self, i: usize) -> Result<u16, String> {
+        let b = self.d.get(i..i.checked_add(2).ok_or("truncated")?).ok_or("truncated")?;
+        Ok(if self.le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    }
+
+    fn u32(self, i: usize) -> Result<u32, String> {
+        let b = self.d.get(i..i.checked_add(4).ok_or("truncated")?).ok_or("truncated")?;
+        let a = [b[0], b[1], b[2], b[3]];
+        Ok(if self.le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) })
+    }
+
+    fn entries(self, ifd: usize) -> Result<usize, String> {
+        Ok(self.u16(ifd)? as usize)
+    }
+
+    fn entry(self, ifd: usize, k: usize) -> Result<Entry, String> {
+        let at = ifd + 2 + 12 * k;
+        Ok(Entry { tag: self.u16(at)?, kind: self.u16(at + 2)?, count: self.u32(at + 4)?, at })
+    }
+
+    fn value(self, e: &Entry) -> Result<Value, String> {
+        let size: u64 = match e.kind {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 | 13 => 4,
+            5 | 10 | 12 | 16..=18 => 8,
+            _ => return Ok(Value::Unknown),
+        };
+        let len = size * e.count as u64;
+        if len <= 4 {
+            return Ok(Value::Inline);
+        }
+        let from = self.u32(e.at + 8)? as u64;
+        if from + len > self.d.len() as u64 {
+            return Err("a value past the end".into());
+        }
+        Ok(Value::At(from as usize..(from + len) as usize))
+    }
+
+    /// Number `k` of an entry holding offsets or lengths.
+    fn number(self, e: &Entry, k: usize) -> Result<u64, String> {
+        let base = match self.value(e)? {
+            Value::Inline => e.at + 8,
+            Value::At(r) => r.start,
+            Value::Unknown => return Err("offsets of an unknown type".into()),
+        };
+        match e.kind {
+            3 => self.u16(base + 2 * k).map(u64::from),
+            4 | 13 => self.u32(base + 4 * k).map(u64::from),
+            _ => Err("offsets of an unexpected type".into()),
+        }
+    }
+}
+
+/// One bit for each byte of a file.
+struct ByteSet(Vec<u64>);
+
+impl ByteSet {
+    fn new(len: usize) -> Self {
+        ByteSet(vec![0; len.div_ceil(64)])
+    }
+
+    fn has(&self, i: usize) -> bool {
+        self.0[i / 64] >> (i % 64) & 1 == 1
+    }
+
+    fn add(&mut self, r: Range<usize>) {
+        for i in r {
+            self.0[i / 64] |= 1 << (i % 64);
+        }
+    }
+
+    fn touches(&self, r: Range<usize>) -> bool {
+        r.into_iter().any(|i| self.has(i))
+    }
+}
+
+/// Every IFD a TIFF reaches, start to (end, kept), walked without recursion.
+/// IFDs may not overlap, which also ends a chain that loops.
+fn tiff_ifds(t: Tiff) -> Result<std::collections::BTreeMap<usize, (usize, bool)>, String> {
+    let mut ifds = std::collections::BTreeMap::new();
+    let mut todo = vec![(t.u32(4)? as usize, true)];
+    let push = |todo: &mut Vec<(usize, bool)>, found: usize, at: u64, kept: bool| {
+        if found + todo.len() >= MAX_IFDS {
+            return Err::<(), String>("too many IFDs".into());
+        }
+        todo.push((at as usize, kept));
+        Ok(())
+    };
+    while let Some((ifd, kept)) = todo.pop() {
+        let n = t.entries(ifd)?;
+        let end = ifd.checked_add(2 + 12 * n + 4).filter(|e| *e <= t.d.len()).ok_or("an IFD past the end")?;
+        if ifds.range(..end).next_back().is_some_and(|(_, &(to, _))| to > ifd) {
+            return Err("IFDs overlap".into());
+        }
+        ifds.insert(ifd, (end, kept));
+        for k in 0..n {
+            let e = t.entry(ifd, k)?;
+            let child = if TIFF_REMOVED_IFDS.contains(&e.tag) {
+                false
+            } else if kept && e.tag == SUB_IFDS {
+                true
+            } else {
+                continue;
+            };
+            for j in 0..e.count as usize {
+                let at = t.number(&e, j)?;
+                if at != 0 {
+                    push(&mut todo, ifds.len(), at, child)?;
+                }
+            }
+        }
+        let next = t.u32(end - 4)?;
+        if next != 0 {
+            push(&mut todo, ifds.len(), next as u64, kept)?;
+        }
+    }
+    Ok(ifds)
+}
+
+/// Removes a TIFF's metadata in place: each kept IFD keeps only its
+/// [`TIFF_KEEP`] entries, moved up its own table, and every byte that no kept
+/// entry, table or picture names becomes zero. Nothing moves, so every offset
+/// stays valid and nothing is re-encoded. A file this cannot clean with
+/// certainty is refused.
+fn strip_tiff(d: &mut [u8]) -> Result<(), String> {
+    let le = d.starts_with(b"II");
+    let t = Tiff { d: &*d, le };
+    match t.u16(2)? {
+        42 => {}
+        43 => return Err("a BigTIFF".into()),
+        _ => return Err("not a TIFF".into()),
+    }
+    let ifds = tiff_ifds(t)?;
+    let mut tables = ByteSet::new(d.len());
+    for (&from, &(to, _)) in &ifds {
+        tables.add(from..to);
+    }
+    let mut keep = ByteSet::new(d.len());
+    let mut budget = Budget::for_file(d.len());
+    // What a kept picture reads may not lie in any IFD, which is about to change.
+    let mut place = |keep: &mut ByteSet, r: Range<usize>| -> Result<(), String> {
+        budget.charge(&r)?;
+        if tables.touches(r.clone()) {
+            return Err("picture data inside an IFD".into());
+        }
+        keep.add(r);
+        Ok(())
+    };
+    place(&mut keep, 0..8)?;
+    for (&ifd, _) in ifds.iter().filter(|(_, (_, kept))| *kept) {
+        let n = t.entries(ifd)?;
+        let mut held = 0;
+        let mut data: [Option<Entry>; 6] = Default::default();
+        for k in 0..n {
+            let e = t.entry(ifd, k)?;
+            if TIFF_REFUSE.contains(&e.tag) {
+                return Err("old-style JPEG tables".into());
+            }
+            if !tiff_keeps(e.tag) {
+                continue;
+            }
+            held += 1;
+            match t.value(&e)? {
+                Value::Inline => {}
+                Value::At(r) => place(&mut keep, r)?,
+                Value::Unknown => return Err("a kept tag of an unknown type".into()),
+            }
+            if let Some(slot) = TIFF_DATA.iter().flat_map(|(o, l)| [*o, *l]).position(|tag| tag == e.tag) {
+                data[slot] = Some(e);
+            }
+        }
+        keep.add(ifd..ifd + 2 + 12 * held + 4);
+        for pair in data.chunks_exact(2) {
+            let (Some(offsets), lengths) = (&pair[0], &pair[1]) else { continue };
+            let lengths = lengths.as_ref().ok_or("picture data without its lengths")?;
+            if offsets.count != lengths.count {
+                return Err("picture offsets and lengths differ in number".into());
+            }
+            for k in 0..offsets.count as usize {
+                let (at, len) = (t.number(offsets, k)?, t.number(lengths, k)?);
+                if at + len > d.len() as u64 {
+                    return Err("picture data past the end".into());
+                }
+                place(&mut keep, at as usize..(at + len) as usize)?;
+            }
+        }
+    }
+    // What a removed tag names may not be anything kept, or it would stay.
+    for (&ifd, &(_, kept)) in &ifds {
+        for k in 0..t.entries(ifd)? {
+            let e = t.entry(ifd, k)?;
+            if kept && tiff_keeps(e.tag) {
+                continue;
+            }
+            if let Value::At(r) = t.value(&e)? {
+                budget.charge(&r)?;
+                if keep.touches(r) {
+                    return Err("removed metadata shares bytes with the picture".into());
+                }
+            }
+        }
+    }
+    for (&ifd, _) in ifds.iter().filter(|(_, (_, kept))| *kept) {
+        let n = Tiff { d: &*d, le }.entries(ifd)?;
+        let next = Tiff { d: &*d, le }.u32(ifd + 2 + 12 * n)?;
+        let mut w = ifd + 2;
+        for k in 0..n {
+            let at = ifd + 2 + 12 * k;
+            if tiff_keeps(Tiff { d: &*d, le }.u16(at)?) {
+                d.copy_within(at..at + 12, w);
+                w += 12;
+            }
+        }
+        let held = ((w - ifd - 2) / 12) as u16;
+        let held = if le { held.to_le_bytes() } else { held.to_be_bytes() };
+        d[ifd..ifd + 2].copy_from_slice(&held);
+        let next = if le { next.to_le_bytes() } else { next.to_be_bytes() };
+        d[w..w + 4].copy_from_slice(&next);
+    }
+    for (i, b) in d.iter_mut().enumerate() {
+        if !keep.has(i) {
+            *b = 0;
+        }
+    }
+    Ok(())
+}
+
+// ── JPEG XL ─────────────────────────────────────────────────────────────────
+
+const JXL_SIGNATURE: &[u8] = b"\0\0\0\x0CJXL \r\n\x87\n";
+/// Boxes a JPEG XL keeps: the codestream, its index, level and gain map. Exif,
+/// XMP, JUMBF, compressed boxes and JPEG reconstruction data go.
+const JXL_KEEP: &[&[u8; 4]] = &[b"JXL ", b"ftyp", b"jxll", b"jxlc", b"jxlp", b"jxli", b"jhgm"];
+
+fn strip_jxl(d: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(d.len());
+    let mut i = 0;
+    while i < d.len() {
+        let size = be32(d, i)? as u64;
+        let kind = d.get(i + 4..i + 8).ok_or("truncated box")?;
+        let (head, len) = match size {
+            0 => (8, (d.len() - i) as u64),
+            1 => (16, be_sized(d, i + 8, 8)?),
+            n => (8, n),
+        };
+        if len < head {
+            return Err("a box shorter than its header".into());
+        }
+        let end = (i as u64).checked_add(len).filter(|e| *e <= d.len() as u64).ok_or("JPEG XL box overruns the file")?;
+        if JXL_KEEP.iter().any(|k| k.as_slice() == kind) {
+            out.extend_from_slice(&d[i..end as usize]);
+        }
+        i = end as usize;
+    }
+    Ok(out)
+}
+
+// ── Photoshop ───────────────────────────────────────────────────────────────
+
+/// Image resources a PSD keeps: resolution, channels, colour, guides, paths and
+/// layer groups. File info, Exif, XMP, IPTC, thumbnails, URLs, print and
+/// plug-in data and the save path go.
+fn psd_keeps(id: u16) -> bool {
+    matches!(
+        id,
+        0x03ED..=0x03EF
+            | 0x03F2
+            | 0x0400
+            | 0x0402
+            | 0x0408
+            | 0x040D
+            | 0x040F
+            | 0x0411
+            | 0x0412
+            | 0x0414..=0x0417
+            | 0x0419
+            | 0x041D
+            | 0x0428
+            | 0x0429
+            | 0x042D
+            | 0x0430
+            | 0x0435
+            | 0x07D0..=0x0BB5
+            | 0x0BB7
+    )
+}
+
+/// Layer blocks that embed or link another file, which keeps its own metadata.
+const PSD_LINKED: &[&[u8; 4]] = &[b"lnk2", b"lnk3", b"lnkD", b"lnkE", b"SoLd", b"SoLE", b"PlLd", b"plLd"];
+
+fn strip_psd(d: &[u8]) -> Result<Vec<u8>, String> {
+    if be16(d, 4)? != 1 {
+        return Err("a PSB or an unknown Photoshop version".into());
+    }
+    let res_at = 30usize.checked_add(be32(d, 26)? as usize).ok_or("truncated")?;
+    let res_end = (res_at + 4).checked_add(be32(d, res_at)? as usize).filter(|e| *e <= d.len()).ok_or("resources overrun the file")?;
+    let mut kept = Vec::new();
+    let mut i = res_at + 4;
+    while i < res_end {
+        let id = be16(d, i + 4)?;
+        let name = 1 + *d.get(i + 6).ok_or("truncated resource")? as usize;
+        let size_at = i + 6 + name + (name & 1);
+        let size = be32(d, size_at)? as usize;
+        let end = (size_at + 4).checked_add(size).filter(|e| *e <= res_end).ok_or("resource overruns the file")?;
+        let end = (end + (size & 1)).min(res_end);
+        if psd_keeps(id) {
+            kept.extend_from_slice(&d[i..end]);
+        }
+        i = end;
+    }
+    let layers = (res_end + 4).checked_add(be32(d, res_end)? as usize).and_then(|e| d.get(res_end + 4..e)).ok_or("layers overrun the file")?;
+    let linked = layers.windows(8).any(|w| matches!(&w[..4], b"8BIM" | b"8B64") && PSD_LINKED.iter().any(|k| &w[4..] == k.as_slice()));
+    if linked {
+        return Err("a layer embeds or links another file".into());
+    }
+    let len = u32::try_from(kept.len()).map_err(|_| "resources too large")?;
+    Ok([&d[..res_at], &len.to_be_bytes(), &kept, &d[res_end..]].concat())
 }
 
 #[cfg(test)]
@@ -2973,5 +3374,649 @@ mod rev3_mkv {
         let has = |n: &[u8]| out.windows(n.len()).any(|w| w == n);
         assert!(has(b"TRUETYPE-FONT-BYTES"), "the subtitle font was voided");
         assert!(has(b"Opening"), "the chapter was voided");
+    }
+}
+
+// x2-tiff-vault
+#[cfg(test)]
+pub(crate) mod hol277 {
+    use super::fixtures::{jpeg_with_gps, mp4_with_location, png_with_gps, LOCATION};
+    use super::*;
+
+    /// A TIFF written for tests: IFDs and picture data appended one after
+    /// another, so a parent IFD is written after what it points to.
+    pub(crate) struct TiffW {
+        pub(crate) le: bool,
+        pub(crate) b: Vec<u8>,
+    }
+
+    /// An entry's type, count and encoded value.
+    pub(crate) type Val = (u16, u32, Vec<u8>);
+
+    impl TiffW {
+        pub(crate) fn new(le: bool) -> Self {
+            let mut b = if le { b"II\x2A\0".to_vec() } else { b"MM\0\x2A".to_vec() };
+            b.extend_from_slice(&[0; 4]);
+            TiffW { le, b }
+        }
+
+        pub(crate) fn n16(&self, v: u16) -> [u8; 2] {
+            if self.le { v.to_le_bytes() } else { v.to_be_bytes() }
+        }
+
+        pub(crate) fn n32(&self, v: u32) -> [u8; 4] {
+            if self.le { v.to_le_bytes() } else { v.to_be_bytes() }
+        }
+
+        pub(crate) fn short(&self, v: &[u16]) -> Val {
+            (3, v.len() as u32, v.iter().flat_map(|x| self.n16(*x)).collect())
+        }
+
+        pub(crate) fn long(&self, v: &[u32]) -> Val {
+            (4, v.len() as u32, v.iter().flat_map(|x| self.n32(*x)).collect())
+        }
+
+        pub(crate) fn ascii(s: &[u8]) -> Val {
+            (2, s.len() as u32 + 1, [s, b"\0"].concat())
+        }
+
+        pub(crate) fn undef(s: &[u8]) -> Val {
+            (7, s.len() as u32, s.to_vec())
+        }
+
+        fn align(&mut self) {
+            if self.b.len() % 2 == 1 {
+                self.b.push(0);
+            }
+        }
+
+        /// Appends picture data; returns where it starts.
+        pub(crate) fn data(&mut self, bytes: &[u8]) -> u32 {
+            self.align();
+            let at = self.b.len() as u32;
+            self.b.extend_from_slice(bytes);
+            at
+        }
+
+        /// Appends an IFD, sorted by tag, and the values its entries cannot
+        /// hold; returns its offset and where its next-IFD field is.
+        pub(crate) fn ifd(&mut self, mut entries: Vec<(u16, Val)>) -> (u32, usize) {
+            entries.sort_by_key(|e| e.0);
+            self.align();
+            let at = self.b.len();
+            let next = at + 2 + 12 * entries.len();
+            let mut values = Vec::new();
+            let mut table = self.n16(entries.len() as u16).to_vec();
+            for (tag, (kind, count, data)) in entries {
+                table.extend_from_slice(&self.n16(tag));
+                table.extend_from_slice(&self.n16(kind));
+                table.extend_from_slice(&self.n32(count));
+                if data.len() <= 4 {
+                    table.extend_from_slice(&[data.as_slice(), &[0; 4][..4 - data.len()]].concat());
+                } else {
+                    table.extend_from_slice(&self.n32((next + 4 + values.len()) as u32));
+                    values.extend_from_slice(&data);
+                    if values.len() % 2 == 1 {
+                        values.push(0);
+                    }
+                }
+            }
+            table.extend_from_slice(&[0; 4]);
+            self.b.extend_from_slice(&table);
+            self.b.extend_from_slice(&values);
+            (at as u32, next)
+        }
+
+        pub(crate) fn set32(&mut self, pos: usize, v: u32) {
+            let n = self.n32(v);
+            self.b[pos..pos + 4].copy_from_slice(&n);
+        }
+
+        pub(crate) fn first(mut self, ifd: u32) -> Vec<u8> {
+            self.set32(4, ifd);
+            self.b
+        }
+
+        /// The entries of a one-strip RGB picture of `w` by 1 pixels at `at`.
+        pub(crate) fn picture(&self, w: u16, at: u32) -> Vec<(u16, Val)> {
+            vec![
+                (0x0100, self.short(&[w])),
+                (0x0101, self.short(&[1])),
+                (0x0102, self.short(&[8, 8, 8])),
+                (0x0103, self.short(&[1])),
+                (0x0106, self.short(&[2])),
+                (0x0111, self.long(&[at])),
+                (0x0115, self.short(&[3])),
+                (0x0116, self.short(&[1])),
+                (0x0117, self.long(&[3 * w as u32])),
+            ]
+        }
+    }
+
+    /// Everything a camera, an editor or a map tool writes beside a picture.
+    pub(crate) const SECRETS: &[&[u8]] = &[LOCATION, b"MAKER", b"MODEL", b"SOFTWARE", b"ARTIST", b"SERIAL123", b"2026:12:04", b"IMG_0001"];
+
+    /// Pixels that must come out unchanged.
+    const PIXELS: &[&[u8]] = &[b"PIXEL1", b"PIXEL2", b"RAWRAW", b"ICCPROFILE"];
+
+    /// A two-page TIFF: page one with Exif (and its interoperability IFD),
+    /// GPS, XMP, IPTC, Photoshop and GeoTIFF data and a sub-image that points
+    /// to its own GPS IFD; page two with a description and a GPS IFD.
+    pub(crate) fn tiff_with_everything(le: bool) -> Vec<u8> {
+        let mut w = TiffW::new(le);
+        let p1 = w.data(b"PIXEL1");
+        let p2 = w.data(b"PIXEL2");
+        let raw = w.data(b"RAWRAW");
+        let gps_entries = || vec![(0x0001, TiffW::ascii(b"N")), (0x001B, TiffW::undef(LOCATION)), (0x0000, (1, 4, vec![2, 3, 0, 0]))];
+        let gps = w.ifd(gps_entries()).0;
+        let gps2 = w.ifd(gps_entries()).0;
+        let gps3 = w.ifd(gps_entries()).0;
+        let interop = w.ifd(vec![(0x0001, TiffW::ascii(b"R98"))]).0;
+        let exif = w
+            .ifd(vec![
+                (0x9003, TiffW::ascii(b"2026:12:04 10:00:00")),
+                (0xA431, TiffW::ascii(b"SERIAL123")),
+                (0xA005, w.long(&[interop])),
+                (0x927C, TiffW::undef(&[b"MAKERNOTE".as_slice(), LOCATION].concat())),
+            ])
+            .0;
+        let mut sub = w.picture(2, raw);
+        sub.extend([
+            (0x00FE, w.long(&[0])),
+            (0x828D, w.short(&[2, 2])),
+            (0x828E, (1, 4, vec![0, 1, 1, 2])),
+            (0x8825, w.long(&[gps3])),
+            (0x9C9C, (1, LOCATION.len() as u32, LOCATION.to_vec())),
+        ]);
+        let sub = w.ifd(sub).0;
+        let mut page2 = w.picture(2, p2);
+        page2.extend([(0x010E, TiffW::ascii(&[b"Taken at ".as_slice(), LOCATION].concat())), (0x8825, w.long(&[gps2]))]);
+        let page2 = w.ifd(page2).0;
+        let mut page1 = w.picture(2, p1);
+        page1.extend([
+            (0x010F, TiffW::ascii(b"MAKER")),
+            (0x0110, TiffW::ascii(b"MODEL")),
+            (0x0112, w.short(&[6])),
+            (0x0131, TiffW::ascii(b"SOFTWARE")),
+            (0x0132, TiffW::ascii(b"2026:12:04 10:00:00")),
+            (0x013B, TiffW::ascii(b"ARTIST")),
+            (0x014A, w.long(&[sub])),
+            (0x02BC, TiffW::undef(&[b"<x:xmpmeta>".as_slice(), LOCATION].concat())),
+            (0x83BB, TiffW::undef(&[b"\x1c\x02\x5a".as_slice(), LOCATION].concat())),
+            (0x8482, (12, 6, [LOCATION, &[0; 31]].concat())),
+            (0x8649, TiffW::undef(&[b"8BIM\x04\x04".as_slice(), LOCATION].concat())),
+            (0x8769, w.long(&[exif])),
+            (0x8773, TiffW::undef(b"ICCPROFILE")),
+            (0x8825, w.long(&[gps])),
+            (0xC68B, TiffW::ascii(b"IMG_0001.CR2")),
+        ]);
+        let (page1, next) = w.ifd(page1);
+        w.set32(next, page2);
+        w.first(page1)
+    }
+
+    /// A DNG as a phone or a converter writes it: a preview in IFD0 with the
+    /// colour tags, the raw picture in a sub-IFD.
+    pub(crate) fn dng_with_gps() -> Vec<u8> {
+        let mut w = TiffW::new(true);
+        let preview = w.data(b"PIXEL1");
+        let raw = w.data(b"RAWRAW");
+        let gps = w.ifd(vec![(0x001B, TiffW::undef(LOCATION))]).0;
+        let mut raw_ifd = w.picture(2, raw);
+        raw_ifd.extend([
+            (0x00FE, w.long(&[0])),
+            (0x828D, w.short(&[2, 2])),
+            (0x828E, (1, 4, vec![0, 1, 1, 2])),
+            (0xC61A, w.long(&[64])),
+            (0xC61D, w.long(&[1023])),
+            (0xC68D, w.long(&[0, 0, 1, 2])),
+            (0xC741, TiffW::undef(b"OPCODES-WARP")),
+        ]);
+        let raw_ifd = w.ifd(raw_ifd).0;
+        let mut ifd0 = w.picture(2, preview);
+        ifd0.extend([
+            (0x00FE, w.long(&[1])),
+            (0x010F, TiffW::ascii(b"MAKER")),
+            (0x0110, TiffW::ascii(b"MODEL")),
+            (0x014A, w.long(&[raw_ifd])),
+            (0x8825, w.long(&[gps])),
+            (0xC612, (1, 4, vec![1, 6, 0, 0])),
+            (0xC614, TiffW::ascii(b"Phone Camera")),
+            (0xC621, (10, 9, vec![7; 72])),
+            (0xC628, (5, 3, vec![9; 24])),
+            (0xC62F, TiffW::ascii(b"SERIAL123")),
+            (0xC634, TiffW::undef(&[b"Adobe\0MakN".as_slice(), LOCATION].concat())),
+            (0xC65A, w.short(&[21])),
+            (0xC68B, TiffW::ascii(b"IMG_0001.DNG")),
+            (0xC71B, TiffW::ascii(b"2026:12:04T10:00:00")),
+        ]);
+        let ifd0 = w.ifd(ifd0).0;
+        w.first(ifd0)
+    }
+
+    pub(crate) fn holds(d: &[u8], needle: &[u8]) -> bool {
+        d.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let _ = tx.send(f());
+            })
+            .expect("spawn");
+        rx.recv_timeout(std::time::Duration::from_secs(secs)).ok()
+    }
+
+    /// The tags of every IFD a cleaned TIFF reaches, in walk order.
+    fn tags(d: &[u8]) -> Vec<Vec<u16>> {
+        let t = Tiff { d, le: d.starts_with(b"II") };
+        let ifds = tiff_ifds(t).expect("a cleaned TIFF walks");
+        ifds.keys().map(|&ifd| (0..t.entries(ifd).unwrap()).map(|k| t.entry(ifd, k).unwrap().tag).collect()).collect()
+    }
+
+    /// The bytes `vault_upload_file` encrypts for a picked file named `name`:
+    /// the user's own file, outside the data root, read through `read_for_send`.
+    fn vault_bytes_for(name: &str, picked: &[u8]) -> Result<Vec<u8>, String> {
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let path = dir.path().join(name);
+        std::fs::write(&path, picked).expect("write picked file");
+        read_for_send(&path)
+    }
+
+    /// A 2x1 uncompressed RGB TIFF as a camera or a photo export writes it, with
+    /// a GPS IFD naming [`LOCATION`].
+    pub(crate) fn tiff_photo_with_gps() -> Vec<u8> {
+        let mut w = TiffW::new(true);
+        let pix = w.data(&[200, 40, 40, 40, 200, 40]);
+        let gps = w.ifd(vec![(0x0001, (2, 2, b"N\0".to_vec())), (0x001B, TiffW::undef(LOCATION))]).0;
+        let mut ifd0 = w.picture(2, pix);
+        ifd0.push((0x8825, w.long(&[gps])));
+        let ifd0 = w.ifd(ifd0).0;
+        w.first(ifd0)
+    }
+
+    /// HOL-SEC-277: a TIFF photo posted to a server channel big enough for the
+    /// vault reaches every vault-key holder through `vault_upload_file`.
+    #[test]
+    fn a_tiff_photo_reaches_the_vault_without_its_location() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/crdt.rs");
+        let crdt = std::fs::read_to_string(src).expect("read crdt.rs").replace("\r\n", "\n");
+        let start = crdt.find("pub fn vault_upload_file(").expect("vault_upload_file");
+        let body = &crdt[start..start + crdt[start..].find("\n}\n").unwrap()];
+        assert!(
+            body.contains("media_strip::read_for_send(std::path::Path::new(&file_path))"),
+            "precondition: the vault encrypts what read_for_send returns for the picked path"
+        );
+        let tiff = tiff_photo_with_gps();
+        assert!(holds(&tiff, LOCATION), "precondition: the photo names where it was taken");
+        for name in ["photo.tif", "photo.tiff", "PHOTO.TIF"] {
+            let out = vault_bytes_for(name, &tiff).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!holds(&out, LOCATION), "{name}: the vault copy keeps the photo's GPS location");
+            assert_eq!(out.len(), tiff.len(), "{name}: nothing moves");
+            assert!(holds(&out, &[200, 40, 40, 40, 200, 40]), "{name}: the pixels stay");
+        }
+    }
+
+    /// The types the post converts to WebP reach the vault as the stripped
+    /// original, and a bitmap, which has nowhere to keep a location, unchanged.
+    #[test]
+    fn converted_photo_types_reach_the_vault_without_their_location() {
+        for (name, picked) in [("photo.png", png_with_gps()), ("photo.jpg", jpeg_with_gps(6)), ("photo.jpeg", jpeg_with_gps(1))] {
+            assert!(holds(&picked, LOCATION), "precondition: {name} names a location");
+            let out = vault_bytes_for(name, &picked).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!holds(&out, LOCATION), "{name}: the vault copy keeps the location");
+        }
+        let img = image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]));
+        let mut bmp = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp).expect("bmp");
+        assert_eq!(vault_bytes_for("photo.bmp", &bmp).expect("bmp passes"), bmp, "a plain bitmap passes unchanged");
+    }
+
+    /// Every page and sub-image keeps its picture, its layout tags, its
+    /// orientation and its colour profile, and loses every other tag and the
+    /// bytes they named, in either byte order.
+    #[test]
+    fn a_tiff_keeps_its_pictures_and_loses_every_other_tag() {
+        for le in [true, false] {
+            let tiff = tiff_with_everything(le);
+            for s in SECRETS.iter().chain(PIXELS) {
+                assert!(holds(&tiff, s), "precondition: {}", String::from_utf8_lossy(s));
+            }
+            let out = strip_for_send("tif", tiff.clone()).expect("a TIFF strips");
+            assert_eq!(out.len(), tiff.len(), "nothing moves");
+            for s in SECRETS {
+                assert!(!holds(&out, s), "le={le}: {} stays", String::from_utf8_lossy(s));
+            }
+            for s in PIXELS {
+                let at = tiff.windows(s.len()).position(|w| w == *s).unwrap();
+                assert_eq!(&out[at..at + s.len()], *s, "le={le}: {} moved", String::from_utf8_lossy(s));
+            }
+            let layout = [0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x0111, 0x0115, 0x0116, 0x0117];
+            let with = |extra: &[u16]| {
+                let mut v = [&layout[..], extra].concat();
+                v.sort();
+                v
+            };
+            assert_eq!(
+                tags(&out),
+                vec![with(&[0x00FE, 0x828D, 0x828E]), with(&[]), with(&[0x0112, 0x014A, 0x8773])],
+                "le={le}: the sub-image, page two and page one keep their pictures' tags"
+            );
+            let t = Tiff { d: &out, le };
+            let ifd0 = t.u32(4).unwrap() as usize;
+            let orientation = (0..t.entries(ifd0).unwrap()).map(|k| t.entry(ifd0, k).unwrap()).find(|e| e.tag == 0x0112).unwrap();
+            assert_eq!(t.u16(orientation.at + 8).unwrap(), 6, "le={le}: the orientation stays");
+            assert_eq!(strip_for_send("tiff", out.clone()).unwrap(), out, "le={le}: a cleaned TIFF is clean");
+        }
+    }
+
+    /// A DNG keeps its raw picture and what colours it, and loses its GPS IFD,
+    /// the camera's serial number, maker data, original name and times.
+    #[test]
+    fn a_dng_keeps_its_raw_picture_and_loses_its_location() {
+        let dng = dng_with_gps();
+        let out = strip_for_send("DNG", dng.clone()).expect("a DNG strips");
+        assert_eq!(out.len(), dng.len());
+        for s in SECRETS {
+            assert!(!holds(&out, s), "{} stays", String::from_utf8_lossy(s));
+        }
+        for s in [b"PIXEL1".as_slice(), b"RAWRAW", b"OPCODES-WARP", b"Phone Camera", &[7; 72], &[9; 24]] {
+            assert!(holds(&out, s), "{} goes", String::from_utf8_lossy(s));
+        }
+        let layout = [0x00FE, 0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x0111, 0x0115, 0x0116, 0x0117];
+        assert_eq!(
+            tags(&out),
+            vec![
+                [&layout[..], &[0x828D, 0x828E, 0xC61A, 0xC61D, 0xC68D, 0xC741]].concat(),
+                [&layout[..], &[0x014A, 0xC612, 0xC614, 0xC621, 0xC628, 0xC65A]].concat(),
+            ]
+        );
+    }
+
+    #[test]
+    fn tiff_keep_list_is_sorted_and_names_no_metadata() {
+        assert!(TIFF_KEEP.windows(2).all(|w| w[0] < w[1]), "binary search needs a sorted list");
+        for tag in [0x010E, 0x010F, 0x0110, 0x0131, 0x0132, 0x013B, 0x013C, 0x02BC, 0x8298, 0x83BB, 0x8649, 0x8769, 0x8825, 0xA005, 0x9C9B, 0x9C9C, 0x935C, 0x8482, 0x87AF, 0xC615, 0xC62F, 0xC630, 0xC634, 0xC65D, 0xC68B, 0xC68C, 0xC6F5, 0xC71B, 0xC71D, 0xCD44] {
+            assert!(!tiff_keeps(tag), "{tag:#06X} carries metadata");
+        }
+    }
+
+    /// One small honest TIFF to damage.
+    fn small_tiff(extra: impl FnOnce(&mut TiffW) -> Vec<(u16, Val)>) -> Vec<u8> {
+        let mut w = TiffW::new(true);
+        let pix = w.data(b"PIXEL1");
+        let mut ifd0 = w.picture(2, pix);
+        let more = extra(&mut w);
+        ifd0.extend(more);
+        let ifd0 = w.ifd(ifd0).0;
+        w.first(ifd0)
+    }
+
+    fn ifd0_of(d: &[u8]) -> usize {
+        u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize
+    }
+
+    /// Where entry `tag` of the first IFD sits.
+    fn entry_at(d: &[u8], tag: u16) -> usize {
+        let ifd = ifd0_of(d);
+        let n = u16::from_le_bytes([d[ifd], d[ifd + 1]]) as usize;
+        (0..n).map(|k| ifd + 2 + 12 * k).find(|&e| u16::from_le_bytes([d[e], d[e + 1]]) == tag).expect("tag")
+    }
+
+    fn set(d: &mut [u8], at: usize, v: &[u8]) {
+        d[at..at + v.len()].copy_from_slice(v);
+    }
+
+    /// Damaged, looping and crafted TIFFs are refused in time, never sent and
+    /// never walked without a bound.
+    #[test]
+    fn a_damaged_or_crafted_tiff_is_refused_in_time() {
+        let base = small_tiff(|_| vec![]);
+        let ifd = ifd0_of(&base);
+        let n = u16::from_le_bytes([base[ifd], base[ifd + 1]]) as usize;
+        let next = ifd + 2 + 12 * n;
+        let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+        cases.push(("truncated IFD", base[..next].to_vec()));
+        let mut c = base.clone();
+        set(&mut c, ifd, &200u16.to_le_bytes());
+        cases.push(("an IFD count past the end", c));
+        let mut c = base.clone();
+        set(&mut c, ifd, &u16::MAX.to_le_bytes());
+        cases.push(("65535 entries", c));
+        let mut c = base.clone();
+        set(&mut c, next, &(ifd as u32).to_le_bytes());
+        cases.push(("an IFD that names itself next", c));
+        let mut c = base.clone();
+        set(&mut c, next, &(ifd as u32 + 2).to_le_bytes());
+        cases.push(("an IFD inside another", c));
+        let mut c = base.clone();
+        set(&mut c, 4, &1u32.to_le_bytes());
+        cases.push(("an IFD over the header", c));
+        let mut c = base.clone();
+        set(&mut c, entry_at(&base, 0x0111) + 8, &(base.len() as u32).to_le_bytes());
+        cases.push(("a strip past the end", c));
+        let mut c = base.clone();
+        set(&mut c, entry_at(&base, 0x0117) + 8, &u32::MAX.to_le_bytes());
+        cases.push(("a strip length past the end", c));
+        let mut c = base.clone();
+        set(&mut c, entry_at(&base, 0x0111) + 8, &(ifd as u32).to_le_bytes());
+        cases.push(("a strip inside the IFD", c));
+        let mut c = base.clone();
+        set(&mut c, entry_at(&base, 0x0100) + 2, &99u16.to_le_bytes());
+        cases.push(("a kept tag of an unknown type", c));
+        let mut c = base.clone();
+        set(&mut c, entry_at(&base, 0x0117), &0x0118u16.to_le_bytes());
+        cases.push(("strips without lengths", c));
+        let mut c = base.clone();
+        set(&mut c, 2, &43u16.to_le_bytes());
+        cases.push(("a BigTIFF", c));
+        let gps_past_end = small_tiff(|w| vec![(0x8825, w.long(&[1 << 30]))]);
+        cases.push(("a GPS IFD past the end", gps_past_end));
+        // Picture bytes that also read as a GPS IFD.
+        let mut w = TiffW::new(true);
+        let gps_ifd = [&1u16.to_le_bytes()[..], &[1, 0, 2, 0, 2, 0, 0, 0, b'N', 0, 0, 0], &[0; 4]].concat();
+        let pix = w.data(&gps_ifd);
+        let mut ifd0 = w.picture(6, pix);
+        ifd0.push((0x8825, w.long(&[pix])));
+        let ifd0 = w.ifd(ifd0).0;
+        cases.push(("a GPS IFD inside the picture", w.first(ifd0)));
+        let mut c = small_tiff(|_| vec![(0x02BC, TiffW::undef(b"<x:xmp"))]);
+        let xmp = entry_at(&c, 0x02BC);
+        set(&mut c, xmp + 8, &8u32.to_le_bytes());
+        cases.push(("XMP inside the picture", c));
+        cases.push(("old-style JPEG tables", small_tiff(|w| vec![(0x0207, w.long(&[8]))])));
+        let mut c = small_tiff(|w| vec![(0x8825, w.long(&[0]))]);
+        let gps_entry = entry_at(&c, 0x8825);
+        let own = ifd0_of(&c) as u32;
+        set(&mut c, gps_entry + 8, &own.to_le_bytes());
+        cases.push(("a GPS IFD that is the IFD naming it", c));
+        // A chain of more IFDs than any file holds.
+        let mut w = TiffW::new(true);
+        let mut prev = None;
+        for _ in 0..MAX_IFDS + 1 {
+            let (at, next) = w.ifd(vec![]);
+            if let Some(p) = prev {
+                w.set32(p, at);
+            } else {
+                w.set32(4, at);
+            }
+            prev = Some(next);
+        }
+        cases.push(("too many IFDs", w.b));
+        // A million sub-IFDs, all the same empty one.
+        let mut w = TiffW::new(true);
+        let (empty, _) = w.ifd(vec![]);
+        let ifd0 = w.ifd(vec![(0x014A, w.long(&vec![empty; 1 << 20]))]).0;
+        cases.push(("a million sub-IFDs", w.first(ifd0)));
+        // 65536 strips laid over one 256 KiB picture.
+        let mut w = TiffW::new(true);
+        let pix = w.data(&vec![7; 1 << 18]);
+        let mut ifd0 = w.picture(1, pix);
+        ifd0.retain(|(tag, _)| *tag != 0x0111 && *tag != 0x0117);
+        ifd0.push((0x0111, w.long(&vec![pix; 1 << 16])));
+        ifd0.push((0x0117, w.long(&vec![1 << 18; 1 << 16])));
+        let ifd0 = w.ifd(ifd0).0;
+        cases.push(("strips over each other", w.first(ifd0)));
+        // 60,000 removed tags naming one 256 KiB block.
+        let mut w = TiffW::new(true);
+        let blob = w.data(&vec![7; 1 << 18]);
+        let pix = w.data(b"PIXEL1");
+        let mut ifd0 = w.picture(2, pix);
+        let at = w.n32(blob);
+        ifd0.extend((0..60_000).map(|_| (0xFFFF, (7, 1 << 18, at.to_vec()))));
+        let ifd0 = w.ifd(ifd0).0;
+        cases.push(("removed tags over each other", w.first(ifd0)));
+        // The Exif and GPS IFDs at one place.
+        let mut w = TiffW::new(true);
+        let pix = w.data(b"PIXEL1");
+        let shared = w.ifd(vec![(0x0001, TiffW::ascii(b"N"))]).0;
+        let mut ifd0 = w.picture(2, pix);
+        ifd0.extend([(0x8769, w.long(&[shared])), (0x8825, w.long(&[shared]))]);
+        let ifd0 = w.ifd(ifd0).0;
+        cases.push(("two IFDs at one place", w.first(ifd0)));
+        let mut c = base.clone();
+        let bps = entry_at(&base, 0x0102);
+        set(&mut c, bps + 8, &(base.len() as u32 - 2).to_le_bytes());
+        cases.push(("a kept value past the end", c));
+        let mut w = TiffW::new(true);
+        let pix = w.data(b"PIXEL1");
+        let mut ifd0 = w.picture(2, pix);
+        ifd0.retain(|(tag, _)| *tag != 0x0117);
+        ifd0.push((0x0117, w.long(&[6, 6])));
+        let ifd0 = w.ifd(ifd0).0;
+        cases.push(("more strip lengths than offsets", w.first(ifd0)));
+        for (what, bytes) in cases {
+            let answer = within(20, move || strip_for_send("tif", bytes).map(|_| ()));
+            assert!(matches!(answer, Some(Err(_))), "{what}: {answer:?}");
+        }
+    }
+
+    /// The bounds refuse only what an honest file never holds: an IFD of
+    /// 60,000 tags and a page of 65,536 strips clean in time.
+    #[test]
+    fn a_tiff_of_many_tags_and_strips_cleans_in_time() {
+        let mut w = TiffW::new(true);
+        let pix = w.data(&vec![7; 1 << 16]);
+        let mut ifd0 = w.picture(1, pix);
+        ifd0.retain(|(tag, _)| *tag != 0x0111 && *tag != 0x0117);
+        ifd0.push((0x0111, w.long(&(0..1 << 16).map(|k| pix + k).collect::<Vec<_>>())));
+        ifd0.push((0x0117, w.long(&vec![1; 1 << 16])));
+        ifd0.extend((0..60_000).map(|_| (0xFFFF, TiffW::undef(LOCATION))));
+        let ifd0 = w.ifd(ifd0).0;
+        let tiff = w.first(ifd0);
+        let out = within(20, move || strip_for_send("tif", tiff)).expect("in time").expect("cleans");
+        assert!(!holds(&out, LOCATION));
+        assert!(holds(&out, &vec![7; 1 << 16]), "the picture stays");
+    }
+
+    /// A file named as a TIFF that is none is refused, as every covered type is.
+    #[test]
+    fn a_file_named_as_a_covered_type_that_does_not_parse_is_refused() {
+        for name in ["x.tif", "x.TIFF", "x.dng", "x.jxl", "x.psd", "x.3gp", "x.3g2"] {
+            assert!(strips_on_send(Path::new(name).extension().unwrap().to_str().unwrap()), "{name}");
+            assert_eq!(vault_bytes_for(name, b"not a picture at all"), Err(REFUSED.to_string()), "{name}");
+        }
+    }
+
+    pub(crate) fn jxl_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        [&((8 + body.len()) as u32).to_be_bytes()[..], kind, body].concat()
+    }
+
+    /// A JPEG XL in its container keeps its codestream and loses its Exif,
+    /// XMP, JUMBF, compressed and JPEG reconstruction boxes.
+    #[test]
+    fn a_jpeg_xl_loses_its_metadata_boxes() {
+        let sig = JXL_SIGNATURE.to_vec();
+        let ftyp = jxl_box(b"ftyp", b"jxl \0\0\0\0jxl ");
+        let code = jxl_box(b"jxlc", &[0xFF, 0x0A, 1, 2, 3]);
+        let exif = jxl_box(b"Exif", &[&[0, 0, 0, 0][..], &super::fixtures::exif_with_gps(1)].concat());
+        let xml = jxl_box(b"xml ", LOCATION);
+        let brob = jxl_box(b"brob", &[b"Exif".as_slice(), LOCATION].concat());
+        let jumb = jxl_box(b"jumb", LOCATION);
+        let jbrd = jxl_box(b"jbrd", LOCATION);
+        let big = [&1u32.to_be_bytes()[..], b"xml ", &(16 + LOCATION.len() as u64).to_be_bytes(), LOCATION].concat();
+        let file = [sig.clone(), ftyp.clone(), exif, xml, code.clone(), brob, jumb, jbrd, big].concat();
+        assert_eq!(strip_for_send("jxl", file).unwrap(), [sig.clone(), ftyp.clone(), code.clone()].concat());
+        let last = [sig.clone(), ftyp.clone(), [&0u32.to_be_bytes()[..], b"jxlc", &[0xFF, 0x0A]].concat()].concat();
+        assert_eq!(strip_for_send("jxl", last.clone()).unwrap(), last, "a last box to the end of the file stays");
+        let bare = [0xFF, 0x0A, 9, 9, 9].to_vec();
+        assert_eq!(strip_for_send("jxl", bare.clone()).unwrap(), bare, "a bare codestream has nowhere to keep metadata");
+        let whole = [sig.clone(), ftyp.clone(), jxl_box(b"xml ", LOCATION)].concat();
+        for cut in [whole.len() - 1, sig.len() + 3] {
+            assert!(strip_for_send("jxl", whole[..cut].to_vec()).is_err(), "a box cut at {cut}");
+        }
+        let short = [sig.clone(), ftyp.clone(), [&4u32.to_be_bytes()[..], b"xml "].concat()].concat();
+        assert!(strip_for_send("jxl", short).is_err(), "a box shorter than its header");
+        let empty = [sig, ftyp, [&1u32.to_be_bytes()[..], b"xml ", &0u64.to_be_bytes()].concat()].concat();
+        let answer = within(20, move || strip_for_send("jxl", empty).is_err());
+        assert_eq!(answer, Some(true), "a box whose 64-bit size is zero");
+    }
+
+    pub(crate) fn psd_resource(id: u16, data: &[u8]) -> Vec<u8> {
+        let pad: &[u8] = if data.len() % 2 == 1 { &[0] } else { &[] };
+        [b"8BIM".as_slice(), &id.to_be_bytes(), &[0, 0], &(data.len() as u32).to_be_bytes(), data, pad].concat()
+    }
+
+    /// A PSD with resolution, Exif, XMP, IPTC and a thumbnail resource, then a
+    /// layer section holding `layers`.
+    pub(crate) fn psd_with(version: u16, layers: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let header = [b"8BPS".as_slice(), &version.to_be_bytes(), &[0; 6], &3u16.to_be_bytes(), &1u32.to_be_bytes(), &2u32.to_be_bytes(), &8u16.to_be_bytes(), &3u16.to_be_bytes()].concat();
+        let modes = 0u32.to_be_bytes();
+        let resolution = psd_resource(0x03ED, &[0, 72, 0, 0, 0, 1, 0, 1, 0, 72, 0, 0, 0, 1, 0, 1]);
+        let named = [b"8BIM".as_slice(), &0x040Fu16.to_be_bytes(), &[3, b'i', b'c', b'c'], &3u32.to_be_bytes(), b"ICC", &[0]].concat();
+        let metadata = [
+            psd_resource(0x0422, &super::fixtures::exif_with_gps(1)),
+            psd_resource(0x0424, &[b"<x:xmpmeta>".as_slice(), LOCATION].concat()),
+            psd_resource(0x0404, &[b"\x1c\x02\x5a".as_slice(), LOCATION].concat()),
+            psd_resource(0x040C, b"THUMBNAIL"),
+            psd_resource(0x043E, b"/Users/someone/Desktop/IMG_0001.psd"),
+        ]
+        .concat();
+        let resources = [resolution.clone(), metadata, named.clone()].concat();
+        let tail = [&(layers.len() as u32).to_be_bytes()[..], layers, &[0, 0], b"PIXEL1"].concat();
+        let file = [&header[..], &modes, &(resources.len() as u32).to_be_bytes(), &resources, &tail].concat();
+        let kept = [resolution, named].concat();
+        let want = [&header[..], &modes, &(kept.len() as u32).to_be_bytes(), &kept, &tail].concat();
+        (file, want)
+    }
+
+    /// A PSD loses its file info resources and keeps the rest byte for byte; one
+    /// whose layers embed or link another file (a smart object), or a PSB, is
+    /// refused.
+    #[test]
+    fn a_photoshop_file_loses_its_file_info() {
+        let layers = [&0u32.to_be_bytes()[..], &0u32.to_be_bytes(), b"8BIMluni", &4u32.to_be_bytes(), b"name"].concat();
+        let (psd, want) = psd_with(1, &layers);
+        assert!(holds(&psd, LOCATION) && holds(&psd, b"IMG_0001"));
+        let out = strip_for_send("psd", psd).unwrap();
+        assert_eq!(out, want);
+        for key in [b"lnk2", b"lnk3", b"lnkD", b"lnkE", b"SoLd", b"SoLE", b"PlLd", b"plLd"] {
+            for sig in [b"8BIM", b"8B64"] {
+                let linked = [&layers[..], sig, key, &4u32.to_be_bytes(), b"liFD"].concat();
+                let (psd, _) = psd_with(1, &linked);
+                assert!(strip_for_send("psd", psd).is_err(), "{}", String::from_utf8_lossy(key));
+            }
+        }
+        assert!(strip_for_send("psd", psd_with(2, &layers).0).is_err(), "a PSB");
+        let (psd, _) = psd_with(1, &layers);
+        for cut in [20, 40, psd.len() - 12] {
+            assert!(strip_for_send("psd", psd[..cut].to_vec()).is_err(), "cut at {cut}");
+        }
+    }
+
+    /// A 3GP or 3G2 video is an ISO base media file: its `udta` (where the
+    /// 3GPP `loci` location box lives) and timed metadata go as an MP4's do.
+    #[test]
+    fn a_3gp_video_loses_its_location() {
+        let mp4 = mp4_with_location();
+        assert!(holds(&mp4, LOCATION));
+        let want = strip_for_send("mp4", mp4.clone()).unwrap();
+        for ext in ["3gp", "3G2"] {
+            let out = strip_for_send(ext, mp4.clone()).unwrap();
+            assert!(!holds(&out, LOCATION), "{ext}");
+            assert_eq!(out, want, "{ext}");
+        }
     }
 }
