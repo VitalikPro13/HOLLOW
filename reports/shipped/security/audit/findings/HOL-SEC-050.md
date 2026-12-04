@@ -13,6 +13,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-15; candidates E6, E9 (evidence crdt:S7, crdt:S10)
 Attacker:    P-03 stranger, P-06 kicked or banned member, P-08 revoked device
 Found:       2026-09-26, phase B CRDT pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

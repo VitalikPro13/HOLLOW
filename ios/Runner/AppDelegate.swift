@@ -5,6 +5,7 @@ import Security
 import UIKit
 import UniformTypeIdentifiers
 import UserNotifications
+import flutter_webrtc
 
 /// The bundled UI sound pack (issue #55) on iOS.
 ///
@@ -22,6 +23,14 @@ import UserNotifications
 /// The single `setActive(true)` is opt-in from Dart and only sent when no call
 /// owns the session (activating an already-active session would be a no-op
 /// anyway, but there is no reason to poke it).
+///
+/// Under CallKit (#154) the OS activates the call session, and an AVAudioPlayer
+/// started on an INACTIVE session would activate it ahead of CallKit (and cut
+/// another app's music): a call cue, and ANY sound while a CallKit call exists
+/// without an active session (starting or held), waits up to 1 s for the
+/// call's activation and is dropped after that. The ringback has no CallKit
+/// call (ringing out is no OS call) and plays at once, except just after a
+/// call ended, while CallKit still holds that call's session.
 final class HollowSfxPlayer {
   static let shared = HollowSfxPlayer()
 
@@ -42,12 +51,71 @@ final class HollowSfxPlayer {
     return URL(fileURLWithPath: path)
   }
 
+  /// How long a call cue waits for the call's audio session (N4).
+  private static let cueWait: TimeInterval = 1
+  /// A loop under a CallKit call outlasts a start that falls back after 3 s.
+  private static let loopWait: TimeInterval = 6
+  /// CallKit takes an ended call's session down within about a second; past
+  /// this the ringback plays anyway.
+  private static let endedCallWait: TimeInterval = 1.5
+  private var cancelPendingLoop: (() -> Void)?
+
   private func activateIfAsked(_ activate: Bool) {
-    guard activate else { return }
+    guard activate, HollowCallAudio.callKitCalls() == 0 else { return }
     try? AVAudioSession.sharedInstance().setActive(true)
   }
 
+  /// Runs [run] once the call audio owner holds the session, or drops it after
+  /// [seconds]. Returns a cancel.
+  @discardableResult
+  private func whenCallAudioActive(
+    within seconds: TimeInterval, _ run: @escaping () -> Void
+  ) -> () -> Void {
+    if HollowCallAudio.ownerActive() {
+      run()
+      return {}
+    }
+    return whenPosted(.HollowCallAudioActivated, within: seconds, runLate: false, run)
+  }
+
+  /// Runs [run] once [name] is posted; after [seconds] it runs only if
+  /// [runLate]. Returns a cancel.
+  private func whenPosted(
+    _ name: Notification.Name, within seconds: TimeInterval, runLate: Bool,
+    _ run: @escaping () -> Void
+  ) -> () -> Void {
+    var token: NSObjectProtocol?
+    var done = false
+    let finish: (Bool) -> Void = { fire in
+      guard !done else { return }
+      done = true
+      if let token { NotificationCenter.default.removeObserver(token) }
+      if fire { run() }
+    }
+    token = NotificationCenter.default.addObserver(
+      forName: name, object: nil, queue: .main
+    ) { _ in finish(true) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { finish(runLate) }
+    return { finish(false) }
+  }
+
   func play(asset: String, volume: Float, activateSession: Bool) {
+    // A call cue, or any sound while a CallKit call is starting or held: never
+    // the thing that activates the session (AVAudioPlayer.play() would).
+    let waits =
+      HollowCallAudio.callKitMode()
+      && (!activateSession
+        || (HollowCallAudio.callKitCalls() > 0 && !HollowCallAudio.ownerActive()))
+    if waits {
+      whenCallAudioActive(within: Self.cueWait) { [weak self] in
+        self?.playNow(asset: asset, volume: volume, activateSession: false)
+      }
+      return
+    }
+    playNow(asset: asset, volume: volume, activateSession: activateSession)
+  }
+
+  private func playNow(asset: String, volume: Float, activateSession: Bool) {
     guard let url = assetURL(asset) else { return }
     activateIfAsked(activateSession)
     do {
@@ -70,6 +138,32 @@ final class HollowSfxPlayer {
 
   func startLoop(asset: String, volume: Float, activateSession: Bool) {
     stopLoop()
+    if HollowCallAudio.callKitCalls() > 0 {
+      // A loop under a CallKit call plays once the call's session is up, never
+      // activating it itself. The ringback has none: a call ringing out is not
+      // an OS call, so it plays at once, like any app sound.
+      cancelPendingLoop = whenCallAudioActive(within: Self.loopWait) { [weak self] in
+        self?.cancelPendingLoop = nil
+        self?.startLoopNow(asset: asset, volume: volume, activateSession: false)
+      }
+      return
+    }
+    if HollowCallAudio.callKitAudioActive() {
+      // A redial right after a hang-up: a loop started now plays in the ended
+      // call's playAndRecord (the earpiece) and dies when CallKit deactivates.
+      cancelPendingLoop = whenPosted(
+        .HollowCallKitAudioDeactivated, within: Self.endedCallWait, runLate: true
+      ) { [weak self] in
+        self?.cancelPendingLoop = nil
+        HollowCallAudio.restoreSoundsCategoryIfIdle()
+        self?.startLoopNow(asset: asset, volume: volume, activateSession: activateSession)
+      }
+      return
+    }
+    startLoopNow(asset: asset, volume: volume, activateSession: activateSession)
+  }
+
+  private func startLoopNow(asset: String, volume: Float, activateSession: Bool) {
     guard let url = assetURL(asset) else { return }
     activateIfAsked(activateSession)
     do {
@@ -84,6 +178,8 @@ final class HollowSfxPlayer {
 
   /// Stops the loop WITHOUT deactivating the session — see the class comment.
   func stopLoop() {
+    cancelPendingLoop?()
+    cancelPendingLoop = nil
     loopPlayer?.stop()
     loopPlayer = nil
   }
@@ -236,6 +332,7 @@ struct TaskHolds {
   private let foregroundBanners = ForegroundBannerPresenter()
 
   private var relayTriggers: RelayTriggers?
+  private var osCalls: OsCallController?
   private var relayBackgroundTask: RelayBackgroundTask?
   private var storageBackgroundTask: RelayBackgroundTask?
 
@@ -251,7 +348,12 @@ struct TaskHolds {
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
     UNUserNotificationCenter.current().delegate = foregroundBanners
+    // Calls run through CallKit (#154): WebRTC on manual audio for the whole
+    // process, set before the WebRTC plugin registers and Dart runs.
+    HollowCallAudio.enableCallKitMode()
     GeneratedPluginRegistrant.register(with: self)
+    // App sounds play from the loudspeaker (or a headset) until a call starts.
+    HollowCallAudio.restoreSoundsCategoryIfIdle()
     excludeDataFromBackup()
     observeSwitcher()
 
@@ -336,6 +438,19 @@ struct TaskHolds {
         result(["keys": keys, "appId": appId])
       }
 
+      // hollow/audio_hardware → whether calls can start on an earpiece (#154):
+      // an iPad has none, so Settings hides the speaker switch there.
+      FlutterMethodChannel(
+        name: "hollow/audio_hardware",
+        binaryMessenger: controller.binaryMessenger
+      ).setMethodCallHandler { call, result in
+        if call.method == "hasEarpiece" {
+          result(UIDevice.current.userInterfaceIdiom == .phone)
+        } else {
+          result(FlutterMethodNotImplemented)
+        }
+      }
+
       // hollow/privacy → phrase screens, App Lock and secrets on the clipboard
       // (privacy_screen.dart, secret_clipboard.dart).
       let privacy = FlutterMethodChannel(
@@ -382,6 +497,9 @@ struct TaskHolds {
           }
         }
       }
+
+      // hollow/os_call -> the call the app is in, mirrored to CallKit (#154).
+      osCalls = OsCallController(messenger: controller.binaryMessenger)
 
       // hollow/relay_triggers -> network changes for relay_triggers.dart.
       let relayChannel = FlutterMethodChannel(

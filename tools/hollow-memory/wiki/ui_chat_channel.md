@@ -301,13 +301,13 @@ The `onDownload` callback in `MessageHoverWrapper` handles three scenarios:
 
 ## File Dropping and Clipboard Paste
 
-**ChatDropZone**: Wraps the entire pane. `onFilesDropped: _stageFiles` receives every dropped file. `_stageFiles` runs `admitStagedAttachments(context, current: _staged, incoming:, mediaOnly: _channelMediaOnly)` (media-only channel filter with a toast, 10-item cap, ONE `confirmLargeFilesShare` for the batch) then `appendStaged`. The picker (`_pickAndStageFile`) uses `allowMultiple: true`, restricted to media extensions in a media-only channel.
+**ChatDropZone**: Wraps the entire pane. `onFilesDropped: _stageFiles` receives every dropped file. `_stageFiles` runs `admitStagedAttachments(context, current: _staged, incoming:, mediaOnly: _channelMediaOnly)` (media-only channel filter with a toast, the 34 MB send limit with one notice for what it leaves out, 10-item cap) then `appendStaged`. The picker (`_pickAndStageFile`) uses `allowMultiple: true`, restricted to media extensions in a media-only channel.
 
 **Clipboard image paste**: `_stageClipboardImage(path, name)` called from `handleChatInputKey()` when Ctrl+V contains an image. Stages it via `_stageFiles` and focuses input.
 
 ## Voice Messages
 
-`_stageVoiceMessage(VoiceRecordingResult)`: Called by `VoiceRecorderBar.onFinished`. Validates the file exists; over the large-file threshold it asks `confirmLargeFileShare` (declined = delete the file). Then sends it at once via `_sendFiles([...])` as "Voice message.ogg".
+`_stageVoiceMessage(VoiceRecordingResult)`: Called by `VoiceRecorderBar.onFinished`. Validates the file exists; over the 34 MB send limit it deletes the file and shows `kVoiceMessageTooLargeNotice`. Then sends it at once via `_sendFiles([...])` as "Voice message.ogg".
 
 ## Providers Read by This Widget
 
@@ -380,7 +380,7 @@ Same reversed-list model as ui_chat_dm (reverse:true, newest = index 0, `_frozen
 
 ## Scrollbar rail (issue #54, 2026-08-21)
 
-The list is built by `reversedChatList`, which since 2026-08-21 hangs `ChatScrollRail` in a column beside it on desktop (index scrollbar + a jump cap at each end). The pane's only job is to pass `onJumpToNewest: _scrollToBottom` — "jump to present" MUST go through the pane, because the display list is frozen while reading (`_frozenLen`) and index 0 is not the newest message until that freeze is released. Mechanics and the traps (reversed index maths, the window-edge dead strip, why it is a column and not an overlay) live in `wiki/ui_chat_pane_shared.md`.
+The list is built by `reversedChatList`, which since 2026-08-21 hangs `ChatScrollRail` in a column beside it on desktop (a scrollbar sized from measured row heights, #158, + a jump cap at each end). The pane's only job is to pass `onJumpToNewest: _scrollToBottom` — "jump to present" MUST go through the pane, because the display list is frozen while reading (`_frozenLen`) and index 0 is not the newest message until that freeze is released. Mechanics and the traps (reversed index maths, the window-edge dead strip, why it is a column and not an overlay) live in `wiki/ui_chat_pane_shared.md`.
 
 ## The unread line (issue #54, 2026-08-21)
 

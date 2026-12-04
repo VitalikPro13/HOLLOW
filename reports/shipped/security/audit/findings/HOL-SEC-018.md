@@ -13,6 +13,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-17; candidate C7 (evidence channel:S8); decision 2b
 Attacker:    P-05 member, P-04 friend, each with a modified client
 Found:       2026-09-26, phase B channel pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

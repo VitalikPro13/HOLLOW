@@ -17,6 +17,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-24, C-25; candidates I5, A25, I6 (control half); relay inventory C.1..C.4
 Attacker:    P-06 anyone with a server id; P-05 a removed member
 Found:       2026-09-26 (phase B: I5, I6), 2026-09-27 (design A inventory C.4: A25)
+Affected:    the official relay and every relay build through 0.11.1
 ```
 
 ## Description

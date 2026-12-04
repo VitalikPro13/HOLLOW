@@ -16,6 +16,9 @@ pub(crate) const HOLD_WAIT: Duration = Duration::from_secs(10);
 /// Longest an ask waits while the relay's lock is past every door we hold: the relay's
 /// grace for a moved lock, after which it hides us or a member's sync brought the move.
 const DOOR_WAIT: Duration = Duration::from_secs(60);
+/// Longest a parked ask waits for its ring's replay to end, the withdrawal its joiner
+/// sent later in that ring included: a relay from before the end mark never sends one.
+pub(crate) const RING_WAIT: Duration = DOOR_WAIT;
 /// Asks held per server: the relay keeps 200 frames per ring.
 const MAX_HELD: usize = 200;
 
@@ -153,7 +156,9 @@ impl JoinHold {
     }
 
     /// `msg` back when it may be judged now; `None` when it waits or is dropped.
-    /// `visible` names the member devices the relay shows us in a server's room.
+    /// `visible` names the member devices the relay shows us in a server's room. A
+    /// withdrawal always comes straight back: noting one writes nothing, so it is read
+    /// before any ask it spends leaves the hold, and never takes an ask's place in it.
     pub(crate) fn hold(
         &mut self,
         from: &str,
@@ -188,11 +193,11 @@ impl JoinHold {
             hollow_log!("[HOLLOW-SECURITY] Dropped a join ask from {from} for {server}: the relay's join lock is past every door we hold");
             return None;
         }
+        let age = fresh.since.elapsed();
         let waits = door == Some(false)
-            || (fresh.since.elapsed() < HOLD_WAIT
-                && ((parked && fresh.ring.is_some())
-                    || door.is_none()
-                    || (fresh.stale && !informed(&asker, self.synced.get(&server), &visible(&server)))));
+            || (parked && fresh.ring.is_some() && age < RING_WAIT)
+            || (age < HOLD_WAIT
+                && (door.is_none() || (fresh.stale && !informed(&asker, self.synced.get(&server), &visible(&server)))));
         if !waits {
             return Some(msg);
         }
@@ -225,14 +230,16 @@ impl JoinHold {
                 }
                 continue;
             }
-            let expired = fresh.since.elapsed() >= HOLD_WAIT;
+            let age = fresh.since.elapsed();
             let room = visible(server);
             let synced = self.synced.get(server);
             let mut forced = 0usize;
             let (ready, wait): (Vec<HeldAsk>, Vec<HeldAsk>) = std::mem::take(&mut fresh.held).into_iter().partition(|ask| {
-                let known = (!ask.parked || fresh.ring.is_none())
-                    && door.is_some()
-                    && (!fresh.stale || informed(&ask.asker, synced, &room));
+                // A parked ask is older in the ring than its withdrawal: it waits for the
+                // ring's end past HOLD_WAIT.
+                let ring_open = ask.parked && fresh.ring.is_some();
+                let known = !ring_open && door.is_some() && (!fresh.stale || informed(&ask.asker, synced, &room));
+                let expired = age >= if ring_open { RING_WAIT } else { HOLD_WAIT };
                 forced += usize::from(expired && !known);
                 expired || known
             });
@@ -339,6 +346,38 @@ mod tests {
         let due = hold.due(&nobody, &states(&[]));
         assert_eq!(due.iter().map(|a| (a.from.as_str(), a.frame_ts)).collect::<Vec<_>>(), [("j", 5)]);
         assert!(hold.hold("j", 6, ask("srv", true), false, &nobody, &states(&[])).is_some(), "after the end, judged at once");
+    }
+
+    /// tmp7-8: a withdrawal is never held, so it is read before the parked asks it may
+    /// spend leave the hold at the ring's end (HOL-SEC-271).
+    #[test]
+    fn a_parked_withdrawal_is_judged_before_the_asks_it_may_spend() {
+        let nobody = |_: &str| Vec::new();
+        let mut hold = back(false);
+        let key = super::super::sealed_box::key_to_text(&[9; 32]);
+        let kp = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[60; 32]);
+        let other = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[63; 32]);
+        let withdrawn = |kp: &crate::identity::native_identity::NativeKeypair, parked: bool| HavenMessage::ServerJoinWithdrawn {
+            server_id: "srv".into(),
+            joiner_master: kp.peer_id(),
+            withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign("srv", 1, &key, kp).unwrap()),
+            parked,
+        };
+        let mut asked = ask("srv", true);
+        if let HavenMessage::ServerJoinRequest { device_list, .. } = &mut asked {
+            *device_list = Some(crate::identity::roster::Roster::new(&kp.peer_id()));
+        }
+        assert!(hold.hold("j", 5, asked, false, &nobody, &states(&[])).is_none());
+        assert!(hold.hold("j", 6, withdrawn(&kp, true), false, &nobody, &states(&[])).is_some(), "a parked withdrawal read during the replay is noted at once");
+        assert!(hold.hold("j", 7, ask("srv", true), false, &nobody, &states(&[])).is_none());
+        assert!(hold.hold("k", 8, withdrawn(&other, false), false, &nobody, &states(&[])).is_some(), "a live one too");
+        assert_eq!(hold.fresh["srv"].held.len(), 2, "only the asks wait");
+        hold.ring_ended("srv", "~join");
+        let due = hold.due(&nobody, &states(&[]));
+        assert_eq!(due.iter().map(|a| a.frame_ts).collect::<Vec<_>>(), [5, 7], "the asks in ring order");
+        let mut stale = back(true);
+        stale.hidden("srv");
+        assert!(stale.hold("j", 9, withdrawn(&kp, true), false, &nobody, &states(&[])).is_some(), "noted where we answer no ask");
     }
 
     #[test]
@@ -459,8 +498,14 @@ mod tests {
         let mut hold = back(true);
         assert!(hold.hold("j", 5, ask("srv", true), false, &x_here, &states(&[])).is_none());
         assert!(hold.due(&x_here, &states(&[])).is_empty());
+        assert!(hold.hold("k", 5, ask("srv", false), false, &x_here, &states(&[])).is_none());
         hold.age("srv", HOLD_WAIT);
-        assert_eq!(hold.due(&x_here, &states(&[])).len(), 1, "neither the ring's end nor a sync came");
+        let due = hold.due(&x_here, &states(&[]));
+        assert_eq!(due.iter().map(|a| a.from.as_str()).collect::<Vec<_>>(), ["k"], "a live ask: no sync came (HOL-SEC-121)");
+        assert!(hold.hold("k", 6, ask("srv", false), false, &x_here, &states(&[])).is_some());
+        assert!(hold.hold("j", 6, ask("srv", true), false, &x_here, &states(&[])).is_none(), "a parked ask waits on for the ring");
+        hold.age("srv", RING_WAIT - HOLD_WAIT);
+        assert_eq!(hold.due(&x_here, &states(&[])).len(), 2, "the ring's end never came");
         assert!(hold.hold("j", 5, ask("srv", true), false, &x_here, &states(&[])).is_some());
     }
 
@@ -545,5 +590,71 @@ mod tests {
         assert_eq!(hold.sync_mark(&refused(needed), "x", &states), None, "a roster_needed refusal counted as caught up");
         assert_eq!(hold.sync_mark(&refused(unknown), "x", &states), None, "a base_unknown refusal counted as caught up");
         assert!(hold.sync_mark(&refused(Default::default()), "x", &states).is_some());
+    }
+
+    /// REVIEW2 (HOL-SEC-271): the hold's per-server cap must never cost a withdrawal. A
+    /// ring at its 200 frames (J's ask, a stranger's boxes, J's withdrawal) plus a live box
+    /// the stranger marks `parked`: J's withdrawal still comes straight out, before J's ask
+    /// leaves the hold, and the stranger's withdrawals take no ask's place.
+    #[test]
+    fn rev2_a_full_hold_drops_the_withdrawal_and_keeps_the_ask_it_spends() {
+        use crate::identity::native_identity::NativeKeypair;
+        let nobody = |_: &str| Vec::new();
+        let mut hold = back(false);
+        let key = super::super::sealed_box::key_to_text(&[9; 32]);
+        let j = NativeKeypair::from_secret_bytes(&[60; 32]);
+        let stranger = NativeKeypair::from_secret_bytes(&[64; 32]);
+        let withdrawn = |kp: &NativeKeypair, parked: bool| HavenMessage::ServerJoinWithdrawn {
+            server_id: "srv".into(),
+            joiner_master: kp.peer_id(),
+            withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign("srv", 1, &key, kp).unwrap()),
+            parked,
+        };
+        let mut asked = ask("srv", true);
+        if let HavenMessage::ServerJoinRequest { device_list, .. } = &mut asked {
+            *device_list = Some(crate::identity::roster::Roster::new(&j.peer_id()));
+        }
+        // Ring replay, oldest first: J's ask, the stranger's boxes (withdrawals, then asks).
+        assert!(hold.hold("j", 1, asked, false, &nobody, &states(&[])).is_none());
+        for i in 0..(MAX_HELD - 2) {
+            assert!(hold.hold("x", 2 + i as i64, withdrawn(&stranger, true), false, &nobody, &states(&[])).is_some());
+        }
+        for i in 0..(MAX_HELD - 1) {
+            assert!(hold.hold("x", 300 + i as i64, ask("srv", true), false, &nobody, &states(&[])).is_none());
+        }
+        assert_eq!(hold.fresh["srv"].held.len(), MAX_HELD, "J's ask and the stranger's asks fill the hold");
+        // One live box from the stranger, marked parked (its own field), mid-replay.
+        assert!(hold.hold("x", 800, withdrawn(&stranger, true), false, &nobody, &states(&[])).is_some());
+        // J's withdrawal, last of the ring.
+        let withdrawal_out = hold.hold("j", 900, withdrawn(&j, true), false, &nobody, &states(&[]));
+        assert!(
+            matches!(&withdrawal_out, Some(HavenMessage::ServerJoinWithdrawn { joiner_master, .. }) if *joiner_master == j.peer_id()),
+            "J's withdrawal comes straight out, however full the hold",
+        );
+        hold.ring_ended("srv", "~join");
+        let due = hold.due(&nobody, &states(&[]));
+        let ask_due = due.iter().any(|a| a.from == "j" && matches!(&a.msg, HavenMessage::ServerJoinRequest { .. }));
+        assert!(ask_due, "precondition: J's ask comes out of the hold, after its withdrawal");
+        assert!(!due.iter().any(|a| matches!(&a.msg, HavenMessage::ServerJoinWithdrawn { .. })), "no withdrawal was held");
+    }
+
+    /// REVIEW2 (HOL-SEC-271): a ring replay that outlasts HOLD_WAIT must not release a
+    /// parked ask before the ring's end, ahead of its withdrawal (newer in the ring).
+    #[test]
+    fn rev2_a_slow_ring_replay_releases_a_parked_ask_before_its_withdrawal() {
+        use crate::identity::native_identity::NativeKeypair;
+        let nobody = |_: &str| Vec::new();
+        let mut hold = back(false);
+        let j = NativeKeypair::from_secret_bytes(&[60; 32]);
+        let mut asked = ask("srv", true);
+        if let HavenMessage::ServerJoinRequest { device_list, .. } = &mut asked {
+            *device_list = Some(crate::identity::roster::Roster::new(&j.peer_id()));
+        }
+        assert!(hold.hold("j", 1, asked, false, &nobody, &states(&[])).is_none());
+        hold.age("srv", HOLD_WAIT);
+        // The ring has not ended: J's withdrawal is still on the wire.
+        let due = hold.due(&nobody, &states(&[]));
+        assert!(due.is_empty(), "a parked ask was released before the ring's end, ahead of the withdrawal still in it");
+        assert!(hold.hold("j", 2, ask("srv", true), false, &nobody, &states(&[])).is_none(), "a new parked ask waits too");
     }
 }

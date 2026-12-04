@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/services/macos_version.dart';
+import 'package:hollow/src/core/services/os_call_service.dart';
 import 'package:hollow/src/theme/hollow_shadows.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -39,6 +40,9 @@ class CallBarModel {
 
   /// Null hides Share (a platform with no capture).
   final VoidCallback? onShare;
+
+  /// Picks a new source for our live share; shown only while [sharing].
+  final VoidCallback? onChangeSource;
   final CallLayoutAction? layout;
   final VoidCallback? onLayout;
   final bool fullscreen;
@@ -64,6 +68,7 @@ class CallBarModel {
     required this.onCamera,
     required this.sharing,
     required this.onShare,
+    this.onChangeSource,
     required this.layout,
     required this.onLayout,
     required this.fullscreen,
@@ -134,9 +139,17 @@ class CallStageBar extends ConsumerWidget {
             padding: const EdgeInsets.only(right: HollowSpacing.xs),
             child: CallRouteIndicator(m.route!),
           ),
-        if (rec.isMyRecording)
-          RecordingIndicator(startedAt: rec.myStartedAt)
-        else if (rec.remoteRecorders.isNotEmpty)
+        if (rec.isMyRecording) ...[
+          RecordingIndicator(startedAt: rec.myStartedAt),
+          // Stop stays one press away whatever the stage does (#171).
+          button(
+            icon: LucideIcons.circleStop,
+            label: 'Stop recording',
+            color: hollow.error,
+            onPressed: () =>
+                ref.read(recordingProvider.notifier).stopRecording(),
+          ),
+        ] else if (rec.remoteRecorders.isNotEmpty)
           const RecordingIndicator(),
       ],
       [
@@ -161,6 +174,12 @@ class CallStageBar extends ConsumerWidget {
             label: m.sharing ? 'Stop sharing' : 'Share your screen',
             on: m.sharing,
             onPressed: m.onShare,
+          ),
+        if (m.sharing && m.onChangeSource != null)
+          button(
+            icon: LucideIcons.arrowLeftRight,
+            label: 'Change what you share',
+            onPressed: m.onChangeSource,
           ),
       ],
       [
@@ -257,7 +276,7 @@ class CallStageBar extends ConsumerWidget {
             ),
           if (model.watching) ...[
             const HollowMenuDivider(),
-            const HollowMenuCustom(ShareVolumePanel()),
+            const HollowMenuCustom(ShareVolumePanel(), alignToRows: true),
             const HollowMenuDivider(),
           ],
           HollowMenuItem(
@@ -338,7 +357,7 @@ class CallMuteButton extends ConsumerWidget {
       color: muted ? null : mic.color,
       alarm: muted,
       size: size,
-      onPressed: onPressed,
+      onPressed: unlessOsHeld(ref.read, onPressed),
     );
   }
 }

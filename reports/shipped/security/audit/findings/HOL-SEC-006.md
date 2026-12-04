@@ -13,6 +13,7 @@ Boundary:    TB-2
 Traces to:   C-01, C-12, C-15; plan section 2.2 class 1 and class 5 (identifier confusion); candidates F1, F2
 Attacker:    P-03 stranger (friend request), P-05 member (profile sync in a server room), P-01 with its own keys
 Found:       2026-09-26, phase B identity pass (the variant analysis HOL-SEC-001 asked for), confirmed by reading and test
+Affected:    every release through 0.11.1
 ```
 
 ## Description

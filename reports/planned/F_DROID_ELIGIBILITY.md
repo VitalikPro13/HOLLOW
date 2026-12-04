@@ -1,0 +1,423 @@
+# F-Droid eligibility for the Hollow Android app (issue #56)
+
+Researched Nov 25, 2026 against main at `6ab4b8e29` (0.14.3, versionCode 64). Scope: the Android APK only. Decisions already taken and not revisited here: one codebase (no long-lived F-Droid branch), and UnifiedPush as the only push in the F-Droid build.
+
+Items marked UNVERIFIED could not be confirmed from a primary source.
+
+---
+
+## 1. Verdict
+
+**Eligible, after four code changes and some hygiene. WebRTC is not a blocker.**
+
+- **WebRTC is acceptable as it is.** F-Droid builds and signs FluffyChat 2.11.6 (added Nov 23, 2026). That build uses `flutter_webrtc` 1.6.3, which pulls the same prebuilt artifact family we use (`io.github.webrtc-sdk:android:150.7871.04` from Maven Central), and the recipe does nothing special about it. Conversations ships a prebuilt WebRTC AAR from Maven Central too, and Jitsi Meet's recipe says WebRTC binaries are "currently deemed acceptable". What F-Droid rejects is a WebRTC AAR committed to the repo or downloaded from an arbitrary URL at build time.
+- **What actually blocks today:**
+  1. **Firebase** in `pubspec.yaml`, in the app Gradle file (google-services plugin, firebase-bom, firebase-messaging) and in Dart (`main.dart`, `push_notification_service.dart`). The scanner treats it as a hard error.
+  2. **fvp / MDK**, newly found in this research. `fvp` 0.40.0 is a direct dependency. Its Android Gradle build downloads the prebuilt **mdk-sdk** (`libmdk.so`, `libffmpeg.so`, `libass.so`, `libdav1d.so`) from GitHub at build time. MDK is a closed-source SDK that is free of charge for open source, but it is not open source itself. These libraries are inside every Android APK we ship today (about 30 MB across ABIs in the 0.14.3 APK), even though `registerVideoBackend()` only uses fvp on desktop.
+  3. **Prebuilt OpenSSL.** The Android SQLCipher build links four committed static libraries, `rust/hollow_core/.cargo/android-openssl-headers/lib/*/libcrypto.a`. The scanner fails `.a` files, and a recipe that deletes them breaks our build.
+  4. **Other committed binaries** (desktop `libwebrtc.so` and `.dll`, relay fuzz corpus `.tar.gz`, test fixtures). These are trivial to handle with `rm:` in the recipe.
+- **Anti-features we would get without changes:** NonFreeNet (the shop, Klipy GIF search, IGDB, FFZ), possibly NonFreeAdd (the shop), possibly Tracking (Android fetches the update manifest at startup without asking), and possibly NonFreeAssets (sounds with no written license, and branding the README excludes from the open-source license). Each one can be avoided with a `HOLLOW_FDROID` compile-time gate, most of which mirror gates we already have for store builds.
+- **Recommended path:** an `fdroid` build variant driven by one script in our repo (`scripts/fdroid/prepare.sh`), a `--dart-define=HOLLOW_FDROID=true` gate and a Gradle property, built per ABI, **signed by F-Droid** at first. Submit as a merge request to fdroiddata, modelled on FluffyChat (Flutter + Rust through cargokit + flutter_webrtc + UnifiedPush) and Obtainium (Flutter `fdroid` flavor + per-ABI splits).
+
+---
+
+## 2. Blockers, options and a recommendation for each
+
+### 2.1 WebRTC (`io.github.webrtc-sdk:android:144.7559.01`)
+
+**What we ship.** `packages/flutter_webrtc/android/build.gradle` declares `implementation 'io.github.webrtc-sdk:android:144.7559.01'` (Maven Central); audioswitch (davidliu 89582c47, Apache-2.0) is vendored as Kotlin source in `packages/flutter_webrtc/android/src/main/java/com/twilio/audioswitch`, so the build uses no JitPack. The AAR carries the prebuilt `libjingle_peerconnection_so.so`, which is 11.8 MB for arm64 in the 0.14.3 APK. Its POM declares the BSD 3-Clause license, with SCM at github.com/webrtc-sdk/android. Our fork also calls webrtc-sdk-only APIs: `org.webrtc.FrameCryptor*` (SFrame E2EE) and `ExternalAudioProcessingFactory` (`FlutterRTCFrameCryptor.java`, `FlutterDataPacketCryptor.java`, `MethodCallHandlerImpl.java`). Plain Google WebRTC builds do not have these.
+
+**What F-Droid's rules and practice say.**
+- Inclusion Policy: binary dependencies must be built from source or come from Debian, except artifacts from trusted Maven repositories (Maven Central, Google Maven, OSS Sonatype, OSS JFrog, JitPack.io, Clojars), which "must still be freely licensed".
+- `fdroidserver/scanner.py` allows `repo1.maven.org/maven2` and `jitpack.io` among others. It fails on `.a`, `.aar`, `.so`, `.jar`, `.class`, `.dex`, `.gz`, `.zip` and binary files found in the **source tree**, and on Gradle dependencies that match the SUSS "usual suspects" (Firebase, GMS, ML Kit, billing, and so on). The SUSS list (fdroid-suss `suss.json`, 104 signatures) has **no WebRTC entry**. Hollow no longer uses JitPack (Nov 27).
+- FluffyChat, the precedent closest to us. In `metadata/chat.fluffy.fluffychat.yml`, builds 2.11.5 and 2.11.6 use `srclibs: flutter@stable`, `rustup`, `flutter pub get --enforce-lockfile` with `PUB_CACHE` inside the build dir, and `scandelete: .pub-cache`. There is no WebRTC handling. FluffyChat's lock at commit `6bad490e` pins `flutter_webrtc 1.6.3`, whose Android Gradle file pulls `io.github.webrtc-sdk:android:150.7871.04` and JitPack `audioswitch`. The f-droid.org page says 2.11.6 is "built and signed by F-Droid" and lists no anti-features.
+- Conversations (`metadata/eu.siacs.conversations.yml`, current 2.21.4) builds against `im.conversations.webrtc:webrtc-android:149.0.0`, a prebuilt AAR on Maven Central built by its developer from public scripts (codeberg.org/iNPUTmice/webrtc-android). Older builds swapped in `org.webrtc:google-webrtc:1.0.32006`.
+- Jitsi Meet (`metadata/org.jitsi.meet.yml`) MaintainerNotes: "3 directories are currently (scan)ignored as they contain binaries which are currently deemed acceptable for inclusion ... WebRTC".
+- Forum thread "How to use WebRTC with a patch?" (July 2024): a committed WebRTC `.aar` was rejected by the build bot. One reply said "The currently utilized WebRTC prebuilt used by F-Droid is exempted". linsui answered "This is OK" about publishing a patched build to Maven. Licaon_Kter said there is no other way "if you NEED to use a modified webrtc lib" and pointed at Conversations (unmodified build), Threema (patched build) and Jitsi (react-native-webrtc).
+- Nextcloud Talk issue #2972 (Apr 2023), opened by F-Droid's licaon-kter, "webrtc should be either built from source or pulled from maven". Talk downloaded WebRTC from its own server during the build, and F-Droid disabled those builds until Talk changed.
+
+**Options and cost.**
+
+| Option | What | Cost | Verdict |
+|---|---|---|---|
+| (a) As is | Keep `io.github.webrtc-sdk:android` from Maven Central | Zero | **Accepted in practice today** (FluffyChat). Risk: F-Droid's 2022 Maven Central post says they "may scan the dependency map" in future, and the "Freed By F-Droid" effort (fdroid/admin #364) wants F-Droid-built WebRTC. Low to medium long-term risk; we would get warning before builds were disabled. |
+| (b) Build libwebrtc in the recipe | depot_tools + `gclient sync` + `build_aar.py` in `prebuild` | Per fdroid/admin #364: "takes 1h to build, downloads >20Gb from Google during the first 30 mins", build folder "grows up to 30GB". fdroiddata #2064 estimated the checkout at 21 GB per app. Default build timeout is 7200 s (`timeout:` can raise it). Repeated for every ABI block on every release. `gclient sync` is known to hang on non-interactive prompts (webrtc issue 42230602). | Not recommended. No fdroiddata recipe builds WebRTC from source today (UNVERIFIED as an exhaustive claim; none found). |
+| (c) Other FOSS artifact | `im.conversations.webrtc:webrtc-android`, Threema's or Snikket's Maven builds | Swap one Gradle line, but they are plain Google WebRTC. Our SFrame path needs `org.webrtc.FrameCryptor` and `ExternalAudioProcessingFactory`, which only webrtc-sdk has. | **Not a drop-in.** Would break E2EE media. |
+| (d) Our own reproducible build on Maven Central | Build webrtc-sdk m144 (plus any Hollow patches) from public scripts on the OVH VM, publish to Maven Central under a namespace we verify through anonlisten.com DNS, GPG-signed | Maven Central account, GPG key, about 1 h and 30 GB per build on a big VM, re-run on every WebRTC bump. F-Droid accepts this pattern (linsui, Licaon_Kter above; Conversations does it). | Only needed if Android ever needs Hollow-patched WebRTC, as desktop already does. |
+
+**Recommendation: (a).** Change nothing for F-Droid. Keep the Android WebRTC unpatched and on Maven Central. If Android ever needs our patches, do (d), never a committed AAR or a build-time download. Bumping to a newer webrtc-sdk (150.x, as FluffyChat uses) is a separate media-stack decision and is not required by F-Droid.
+
+### 2.2 Firebase (FCM)
+
+Where it lives:
+- `pubspec.yaml`: `firebase_core: ^3.15.2`, `firebase_messaging: ^15.2.10`. Their Android plugin modules depend on `com.google.firebase:firebase-common` and `firebase-messaging`. SUSS matches both the Gradle form (`com(\.google)?\.firebase[.:]`) and the compiled code (`com/google/firebase`), so even unused classes in the APK fail.
+- `android/app/build.gradle.kts`: `id("com.google.gms.google-services")`, `implementation(platform("com.google.firebase:firebase-bom:33.7.0"))`, `implementation("com.google.firebase:firebase-messaging")`. `android/settings.gradle.kts` declares the plugin `version "4.4.2" apply false`.
+- Dart: `lib/main.dart` (`Firebase.initializeApp()`), `lib/src/core/services/push_notification_service.dart` (`FirebaseMessaging.*`, `RemoteMessage`, background handler), `integration_test/ui_probe_test.dart`. Firebase UI copy and fallback logic sit in `notification_settings_section.dart` and `unified_push_service.dart` (`kFirebaseFallbackSetting`, `useFirebase()`, `onFallBackToFirebase`).
+
+A Gradle flavor alone cannot fix this. Flutter has no per-flavor dependencies, and every plugin in `pubspec.yaml` with Android code becomes a Gradle subproject and lands in the APK. The F-Droid build has to **drop the two packages from `pubspec.yaml`** and compile Dart that **never imports them**.
+
+Fix (one codebase):
+1. Move every Firebase call into one file, for example `lib/src/core/push/fcm_link.dart`, behind a small API (`init`, `token`, `deleteToken`, `onMessage`, `onOpened`, `initialMessage`, `registerBackgroundHandler`). Add a sibling `fcm_link_fdroid.dart` with the same API that does nothing. `openFirebaseWake` stays where it is, since it is pure Dart over a map. `main.dart` calls `FcmLink.init()` instead of `Firebase.initializeApp()`.
+2. `scripts/fdroid/prepare.sh` removes the `firebase_core`/`firebase_messaging` lines (and `fvp`, see 2.3) from `pubspec.yaml` and copies the `_fdroid` files over their real counterparts.
+3. Move the Play-only Gradle lines into `android/app/play-services.gradle.kts` (the plugin apply plus the two Firebase dependencies), applied only when the Gradle property `hollow.fdroid` is absent. The recipe also `rm`s that file, so a reviewer can see Firebase is gone. The scanner reads every `implementation(...)` line in any `.gradle.kts` regardless of `if`s, so the lines must physically leave the tree.
+4. Under `HOLLOW_FDROID`, hide the "Use Google" / "Fall back to Google" settings and have the UnifiedPush failure path fall back to "no push" instead of Firebase. Without a distributor the app only receives while open, the same as a Play phone today with Firebase turned off.
+
+### 2.3 fvp / MDK (proprietary native SDK fetched at build time)
+
+- `pubspec.yaml`: `fvp: ^0.40.0`. `android/build.gradle.kts` pins `-DFVP_DEPS_URL=https://github.com/wang-bin/mdk-sdk/releases/download/v0.40.1` with a sha256.
+- The 0.14.3 release APK, read from its zip central directory, contains `lib/*/libmdk.so`, `libffmpeg.so`, `libass.so` and `libfvp.so` for every ABI.
+- MDK's terms: free for open source, non-commercial and Flutter users with an embedded key, commercial licence otherwise, with source not published. That makes it non-free, and downloading binaries during the build is a policy breach on its own.
+- At runtime Android never uses it: `lib/src/core/services/video_backend.dart` returns early unless the platform is Windows, Linux or macOS. Android video already plays through `video_player_android` (androidx.media3 ExoPlayer, Apache-2.0).
+
+Fix: `prepare.sh` removes `fvp` from `pubspec.yaml` and swaps `video_backend.dart` for a no-op stub (the only file that imports `package:fvp`). The `subprojects { if (name == "fvp") ... }` block in `android/build.gradle.kts` is harmless once fvp is gone, but `prepare.sh` can delete it for clarity. No functional loss on Android.
+
+Worth considering for the Play/website APK too: dropping MDK from Android saves about 10 MB per ABI and removes a closed-source library from every Android install. Flutter cannot exclude a plugin per platform, so this would need the same swap in the regular release build.
+
+### 2.4 Prebuilt OpenSSL `libcrypto.a` for SQLCipher
+
+`rusqlite = { features = ["bundled-sqlcipher"] }` compiles SQLCipher's OpenSSL provider on Android. The patched cargokit (`rust_builder/cargokit/build_tool/lib/src/android_environment.dart`) points the build at committed headers and **four committed static libraries** through `HOLLOW_ANDROID_OPENSSL_INCLUDE`/`_LIB`. The README there says they were built from `openssl-3.5.8.tar.gz` with NDK r27c. The scanner fails `.a` files ("static library"), and deleting them breaks the build.
+
+| Option | Change | Cost |
+|---|---|---|
+| A. Vendored OpenSSL (recommended) | In `rust/hollow_core/Cargo.toml` add `[target.'cfg(target_os = "android")'.dependencies] rusqlite = { version = "0.42.0", features = ["bundled-sqlcipher-vendored-openssl"] }`. This adds `openssl-src`, which compiles OpenSSL from source inside the crate and supports the Android triples by mapping them to `linux-aarch64`, `linux-armv4`, `linux-x86_64`. Then delete `android-openssl-headers/lib` and the env plumbing. | Needs `perl` and `make` on the APK build host. Fine on the Mac, the VM, CI and F-Droid. On the Windows PC it needs an MSYS2 perl/make (UNVERIFIED that `openssl-src` cross-builds Android from a Windows host cleanly), which is another reason to move APK builds to CI. Adds a few minutes per ABI. One code path for every Android build. |
+| B. Recipe builds OpenSSL | The recipe uses the fdroiddata `OpenSSL` srclib (github.com/openssl/openssl), checks out `openssl-3.5.8`, runs the exact `./Configure android-arm64 -D__ANDROID_API__=21 no-shared no-module no-tests no-apps no-docs` from our README with the NDK on `PATH`, and exports `HOLLOW_ANDROID_OPENSSL_INCLUDE`/`_LIB` to the output. | No app change, but about 10 recipe lines per ABI. F-Droid then builds differently from us, which rules out reproducible builds later. |
+
+Recommendation: **A**, landing well before submission so a full release cycle proves it.
+
+### 2.5 Committed binaries elsewhere in the tree
+
+A dry run of the scanner's rules over `git ls-files` flags only these:
+
+| Path | Why flagged | Handling |
+|---|---|---|
+| `packages/flutter_webrtc/third_party/libwebrtc/lib/libwebrtc.so` (+ `.dll`, `.dll.lib`) | shared library (desktop patched m144) | `rm:` (Android never uses it) |
+| `rust/hollow_core/.cargo/android-openssl-headers/lib/*/libcrypto.a` | static library | gone with 2.4 A, else `rm:` + option B |
+| `relay-uws/test/release_feed/corpus/*.tar.gz`, `relay-uws/fuzz/regressions/*` | gzip, binary | `rm: relay-uws` |
+| `rust/hollow_core/fuzz/regressions/*` | binary | `rm: rust/hollow_core/fuzz` |
+| `rust/hollow_core/src/crypto/fixtures/mls_persisted_0_8_1/storage.bin` | binary (read by a test at runtime, not `include_bytes!`) | `rm:` |
+| `scripts/macos_dmg/layout/DS_Store` | binary | `rm: scripts/macos_dmg` |
+
+Also checked: every `Cargo.toml`, `pubspec.yaml` and `package.json` has a lock file at or above it, which the scanner requires. There are no git submodules the Android build needs (the two in `relay-uws/` are skipped unless a recipe sets `submodules: true`). The Gradle wrapper jar is not tracked, and Flutter supplies it. FRB and freezed outputs are committed, so no codegen runs at build time. The packed repo is 1.7 GiB, which F-Droid clones in full: heavy but not a blocker.
+
+### 2.6 Licensing of assets and branding (likely reviewer questions)
+
+- `assets/sounds/*.wav` (ringtone and UI pack, about 5 MB) came from GitHub user Rong-Yao as "free to use" (issues #39, #55). There is no license file. The Inclusion Policy requires non-functional assets to carry a valid license, so a reviewer may apply **NonFreeAssets** or ask. Fix: ask Rong-Yao to state CC0 or CC-BY-4.0 in the issue, and add `assets/sounds/LICENSE`.
+- The README says "The Hollow name, logo, and branding are trademarks of AnonListen and are not covered by the open-source license." Trademark reservation is normal, but "not covered by the open-source license" can read as a non-free logo file. Fix: license the artwork files (icon, mark) under CC-BY-SA-4.0 or the AGPL for copyright, keep the trademark reserved, and say that unmodified builds from the official F-Droid recipe may use the name. The recipe's source edits come from our own `prepare.sh`, so the F-Droid build is an official variant, not a third-party modification (compare the Firefox/Fennec history).
+- License field: the README says AGPL v3. Confirm whether that means `AGPL-3.0-only` or `AGPL-3.0-or-later`, since fdroiddata needs the SPDX id. No SPDX headers exist in `lib/` or `rust/hollow_core/src/`.
+- Fonts (Onest, Geist Mono, Noto Color Emoji under OFL; Simple Icons under CC0) and icons (Lucide, ISC) are fine.
+- DeepFilterNet3 weights: `hollow_dfn` uses `deep_filter` (git tag v0.5.6) with `default-model`, which `include_bytes!`s `models/DeepFilterNet3_onnx.tar.gz` (MIT/Apache-2.0) from the git checkout cargo fetches. The scanner never sees it, because it lives in `~/.cargo`, outside the build dir. F-Droid's policy says nothing about pre-trained model weights (UNVERIFIED). Disclose it in MaintainerNotes. If a reviewer objects, the fallback is to drop `deep_filter` in the F-Droid build and keep RNNoise (`nnnoiseless`, the default engine).
+
+### 2.7 Build plumbing that has to exist (not policy, but the build fails without it)
+
+- **Pin Flutter in the repo.** Add `.flutter-version` (or `.fvmrc`) containing `3.47.9`. FluffyChat's recipe reads `.fvmrc` and checks out that tag in the `flutter` srclib. Today the version lives only in `release-apple.yml`.
+- **Pin Rust.** Our cargokit already honours `HOLLOW_RUST_TOOLCHAIN` (`builder.dart`). Put `1.99.1` in a repo file (for example `rust/rust-version`) that the recipe exports. The third-party cargokit copies in `super_native_extensions` and `irondash_engine_context` use `'stable'`. FluffyChat seds the same string in `flutter_vodozemac`, and we should do the same for these two.
+- **Stop cargokit from downloading prebuilt `.so` files.** `super_native_extensions` 0.9.1 and `irondash_engine_context` 0.5.5 ship `precompiled_binaries` (GitHub release URLs plus a signing key). Cargokit uses them whenever `rustup` is missing (`defaultUsePrecompiledBinaries() => Rustup.executablePath() == null`). Install rustup in the recipe and write `cargokit_options.yaml` with `use_precompiled_binaries: false` at the repo root, so a missing toolchain fails loudly instead of fetching binaries.
+- **Per-ABI version codes.** F-Droid wants one build block per ABI, each with its own versionCode, the ABI digit lowest, ordered armeabi-v7a < arm64-v8a < x86 < x86_64 (Quick Start Guide). Flutter's `--split-per-abi` default (ABI×1000 + code) does not fit that rule. Copy Obtainium's `versionCodeOverride = versionCode * 10 + abi` in `android/app/build.gradle.kts`, active only under `hollow.fdroid`.
+- **APK size.** The 0.14.3 universal APK is 370 MB. Native libraries are stored uncompressed. `libhollow_core.so` alone is 60 MB for arm64 and carries `debug = "line-tables-only"` symbols. MDK adds about 10 MB per ABI. `NotoColorEmoji.ttf` (10 MB) is only used on Windows and Linux. Splits bring one ABI to roughly 100 MB. Stripping Rust symbols for Android (`strip = "debuginfo"` in an Android-only profile or cargokit flags) and compressing native libraries (`packaging.jniLibs.useLegacyPackaging = true` for the F-Droid build) should cut that a lot. F-Droid has no hard size limit, but reviewers and users notice; IzzyOnDroid's rule of thumb is 30 MB.
+- **Gradle heap.** `android/gradle.properties` asks for `-Xmx8G`. The F-Droid build VM's RAM is UNVERIFIED. If the first CI build runs out of memory, the recipe can lower it with sed.
+- **Signing config.** `release { signingConfig = signingConfigs.getByName("debug") }` signs release builds with whatever debug keystore exists. Under `hollow.fdroid`, set no signing config so Gradle writes an unsigned APK (Obtainium's recipe deletes the `buildTypes` block for the same reason).
+
+---
+
+## 3. Dependency table (everything that reaches the Android APK)
+
+| Component | What it is | F-Droid status | Fix |
+|---|---|---|---|
+| `flutter_webrtc` (fork of 1.5.2, `packages/flutter_webrtc`) | WebRTC plugin, our Java/Kotlin + `DfnBridge` JNI into hollow_core | Source in repo: OK | none |
+| `io.github.webrtc-sdk:android:144.7559.01` | Prebuilt libwebrtc AAR, Maven Central, BSD-3 | Accepted in practice (FluffyChat, Conversations, Jitsi) | none (see 2.1) |
+| audioswitch (davidliu 89582c47) | Audio routing, vendored Kotlin source, Apache-2.0 | Built from source, no JitPack, no binary | none |
+| `firebase_core` 3.15.2, `firebase_messaging` 15.2.10 | FCM | **Non-free, scanner error** | Remove in F-Droid variant (2.2) |
+| `com.google.gms.google-services` 4.4.2, `firebase-bom` 33.7.0, `firebase-messaging` | Gradle plugin + deps in `android/app` | **Non-free** | Move to `play-services.gradle.kts`, `rm` in recipe |
+| `android/app/google-services.json` | Firebase config | Gitignored, not in repo | none |
+| `fvp` 0.40.0 → mdk-sdk v0.40.1 (`libmdk`, `libffmpeg`, `libass`, `libdav1d`) | Desktop video backend; Android build downloads closed MDK | **Non-free + build-time download** | Remove in F-Droid variant (2.3) |
+| `video_player` / `video_player_android` | ExoPlayer (androidx.media3), Apache-2.0 | OK (media3-cast and -ima are SUSS-flagged; we use neither) | none |
+| `unifiedpush` 6.2.0 / `unifiedpush_android` 3.5.0 → `org.unifiedpush.android:connector:3.3.5` + tink | UnifiedPush | OK | none |
+| `webcrypto` 0.6.1 (via `unifiedpush_linux` → `webpush_encryption`) | Builds BoringSSL from bundled source in a Dart build hook (CMake) | OK (source), 1.5 to 2.6 MB of dead weight per ABI | Optional: nothing |
+| `super_clipboard` / `super_native_extensions` 0.9.1, `irondash_engine_context` 0.5.5 | Rust via their own cargokit, with `precompiled_binaries` configured | OK **only if built from source** | rustup in recipe, `cargokit_options.yaml`, pin toolchain (2.7) |
+| `tray_manager` → `cnativeapi` 0.3.0 | Desktop tray; Android builds its C++ from source | OK (1.6 MB dead weight per ABI) | none |
+| `flutter_secure_storage` 10.3.1 → `tink-android` (forced 1.23.0) | Keystore storage | OK | none |
+| `local_auth_android` → `androidx.biometric` | App lock | OK | none |
+| `file_picker` → `org.apache.tika:tika-core` | Picker | OK | none |
+| `flutter_local_notifications` → gson, androidx | Notifications | OK | none |
+| `url_launcher_android` → `androidx.browser` | Links | OK | none |
+| `audioplayers_android`, `record_android`, `path_provider_android`, `package_info_plus`, `device_info_plus`, `proximity_sensor`, `wakelock_plus`, `app_links`, `flutter_plugin_android_lifecycle` | AndroidX/Kotlin only | OK | none |
+| `window_manager`, `desktop_drop`, `local_notifier`, `win32audio`, `super_clipboard` desktop parts | Desktop | No Android code or harmless | none |
+| `androidx.core:core-telecom` 1.1.0, `desugar_jdk_libs` 2.1.4 | OS calls (#154), desugaring | OK | none |
+| Flutter engine artifacts (storage.googleapis.com) | Flutter SDK | Allowed by policy ("Android SDK, Flutter SDK") | `srclibs: flutter@<tag>` |
+| hollow_core via `rust_builder/cargokit` | Our Rust core, built from source by cargokit | OK; precedent: FluffyChat's `flutter_vodozemac` | Pin toolchain (2.7) |
+| `rusqlite` `bundled-sqlcipher` + committed `libcrypto.a` | SQLCipher crypto | **Prebuilt static lib, scanner error** | 2.4 option A |
+| `deep_filter` (git, DeepFilterNet v0.5.6) + `default-model` weights | AI noise suppression | Source; weights MIT/Apache; policy silent (UNVERIFIED) | Disclose; fallback drop |
+| `libwebp-sys2`, `ring`, `unsafe-libopus`, `tract-*`, `symphonia`, `openmls`, `vodozemac`, `reqwest`/`rustls`/`webpki-roots`, `jni`, `socket2` | Rust crates from crates.io | OK (compiled from source; `ring` ships pregenerated asm, accepted widely) | none |
+| `str0m`, `aws-lc-sys`, `toml` (forwarder) | Desktop only, target-scoped | Not built for Android | none |
+| Fonts, Lucide icons | OFL, CC0, ISC | OK | none |
+| `assets/sounds/*.wav` | "Free to use", no license file | **Risk: NonFreeAssets** | Get CC0/CC-BY in writing (2.6) |
+| Logo and branding | README excludes them from the open-source license | **Risk: reviewer question** | Clarify license (2.6) |
+| Proprietary SDKs: Play Core, in-app review, install referrer, ML Kit, analytics, crash reporting, ads, Google Fonts runtime fetching | none found (no SUSS match in plugin Gradle files; fonts are bundled; no telemetry package in `pubspec.lock`) | OK | none |
+
+---
+
+## 4. Anti-features
+
+The current fdroiddata `config/antiFeatures.yml` defines exactly ten: Ads, DisabledAlgorithm, KnownVuln, NoSourceSince, NonFreeAdd, NonFreeAssets, NonFreeDep, NonFreeNet, Tracking, TetheredNet. UpstreamNonFree and NSFW are not in it.
+
+| Anti-feature | Applies? | Why | How to avoid |
+|---|---|---|---|
+| Ads | No | None in the app | none |
+| Tracking | **Possibly** | `newsProvider` calls `checkForUpdates()` at startup on every platform, so Android fetches `anonlisten.com/hollow/releases/manifest.json` even though only desktop can install updates. F-Droid's own example of Tracking is "checking for updates without your knowledge or permission". The signed `news.json`/`status.json` fetches carry no identifiers and are a lower risk. | Under `HOLLOW_FDROID`, skip the manifest check entirely. Mention the news/status feeds in the description. Optionally put them behind the existing Network settings. |
+| NonFreeNet | **Yes, unless gated** | `shop.anonlisten.com` (the shop site lives in a private repo); Klipy GIF search through `hollow.anonlisten.com/gifs/` (Klipy's API is proprietary); IGDB game search and covers (`/igdb`, Twitch-owned and proprietary); FFZ emote search (`/ffz`, server code UNVERIFIED as open). Element got NonFreeNet for just a button linking a proprietary integration manager. | Under `HOLLOW_FDROID`, hide shop surfaces, the GIF search tab, IGDB search in the showcase editor and FFZ import. Content received from other people still renders, because it arrives as peer WebP through the asset rail. Or keep the features and accept NonFreeNet with reasons. |
+| NonFreeAdd | **Possibly** | The shop sells artist art packs (`.hollowpack`) through a closed site | Same shop gate |
+| NonFreeDep | No (after Firebase removal) | ntfy and other distributors are FOSS | none |
+| NonFreeAssets | **Possibly** | Sounds without a license; branding wording | 2.6 |
+| TetheredNet | No | The relay URL is a setting (`relayDomainProvider`, Network settings), the relay is MIT in `relay-uws/`, and `SELF_HOSTING.md` exists. The definition exempts apps with "a simple configuration option" pointing at a self-hostable server. | Say this in the description |
+| KnownVuln | No | `fdroid update`'s check only reads `libcrypto*.so` and `libssl*.so` for an OpenSSL version string; our OpenSSL is static inside `libhollow_core.so` | Keep OpenSSL current anyway |
+| DisabledAlgorithm | No | F-Droid signs with v2/v3 | none |
+| NoSourceSince | No | none | none |
+
+The existing gates do not fit F-Droid as they are. `ShopAvailability.prime()` treats any installer that is not a known store as a sideload (F-Droid's installer is `org.fdroid.fdroid`), so an F-Droid install would show the shop. And `AgeGate.prime()` derives its Android mode from the shop verdict. Under `HOLLOW_FDROID` the shop must be off while the age gate stays `phoneLocal`: F-Droid has no Apple 1.2 / Play-style rule, and this matches today's sideload behaviour. Both need an explicit `kFdroidBuild` branch rather than reusing `HOLLOW_STORE_BUILD`.
+
+---
+
+## 5. Build recipe sketch
+
+### 5.1 Draft `metadata/com.anonlisten.hollow.yml` (fdroiddata)
+
+Assumes changes 2.2 to 2.4 and 2.7 have landed and are tagged (the commit below is a placeholder). Untested; validate with `fdroid lint`, `rewritemeta`, `checkupdates` and `fdroid build` (section 8).
+
+```yaml
+Categories:
+  - Messaging
+  - Voice & Video Chat
+  - Internet
+License: AGPL-3.0-only   # confirm -only vs -or-later
+AuthorName: AnonListen
+WebSite: https://hollow.anonlisten.com
+SourceCode: https://github.com/VitalikPro13/HOLLOW
+IssueTracker: https://github.com/VitalikPro13/HOLLOW/issues
+Changelog: https://github.com/VitalikPro13/HOLLOW/blob/HEAD/changelog.txt
+Donate:
+  - https://ko-fi.com/anonlisten
+  - https://patreon.com/anonlisten
+
+AutoName: Hollow
+
+RepoType: git
+Repo: https://github.com/VitalikPro13/HOLLOW.git
+
+Builds:
+  - versionName: 0.15.0
+    versionCode: 651              # 10 * 65 + 1, armeabi-v7a
+    commit: v0.15.0-beta
+    sudo:
+      - apt-get update
+      - apt-get install -y ninja-build rustup perl make
+    output: build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+    srclibs:
+      - flutter@stable
+    rm:
+      - ios
+      - macos
+      - linux
+      - windows
+      - web
+      - test
+      - test_driver
+      - integration_test
+      - relay-uws
+      - push-sidecar
+      - flatpak
+      - installer
+      - scripts/macos_dmg
+      - packages/flutter_webrtc/third_party/libwebrtc/lib
+      - rust/hollow_core/fuzz
+      - rust/hollow_core/src/crypto/fixtures
+      - android/app/play-services.gradle.kts
+    prebuild:
+      - git -C $$flutter$$ checkout -f $(cat .flutter-version)
+      - sdkmanager 'cmake;3.22.1'            # version: match what Gradle/hooks ask for
+      - export PUB_CACHE=$(pwd)/.pub-cache
+      - $$flutter$$/bin/flutter config --no-analytics
+      - bash scripts/fdroid/prepare.sh       # pubspec minus firebase/fvp, Dart stubs, gradle.properties
+      - $$flutter$$/bin/flutter pub get
+      - export RV=$(cat rust/rust-version)
+      - sed -i -e "s/'stable'/'$RV'/" .pub-cache/hosted/pub.dev/super_native_extensions-*/cargokit/build_tool/lib/src/builder.dart
+      - sed -i -e "s/'stable'/'$RV'/" .pub-cache/hosted/pub.dev/irondash_engine_context-*/cargokit/build_tool/lib/src/builder.dart
+      - printf 'use_precompiled_binaries: false\n' > cargokit_options.yaml
+    scandelete:
+      - .pub-cache
+    build:
+      - export HOLLOW_RUST_TOOLCHAIN=$(cat rust/rust-version)
+      - rustup default $HOLLOW_RUST_TOOLCHAIN
+      - rustup target add armv7-linux-androideabi
+      - export PUB_CACHE=$(pwd)/.pub-cache
+      - $$flutter$$/bin/flutter build apk --release --split-per-abi --target-platform android-arm
+        --dart-define=HOLLOW_FDROID=true -Phollow.fdroid=true
+    ndk: r28c                     # = 28.2.13676358, what Flutter 3.47 asks for
+
+  # Same block twice more:
+  #   versionCode 652, output app-arm64-v8a-release.apk, target aarch64-linux-android,
+  #     --target-platform android-arm64
+  #   versionCode 654, output app-x86_64-release.apk, target x86_64-linux-android,
+  #     --target-platform android-x64   (optional; drop if size or build time hurts)
+
+MaintainerNotes: |-
+  F-Droid variant = scripts/fdroid/prepare.sh in the app repo: removes firebase_core,
+  firebase_messaging and fvp (closed MDK SDK) from pubspec.yaml and swaps two Dart files
+  for stubs; HOLLOW_FDROID hides the shop, Klipy/IGDB/FFZ search and the update check.
+  WebRTC comes from io.github.webrtc-sdk:android on Maven Central (BSD-3), as in FluffyChat.
+  hollow_dfn embeds DeepFilterNet3 weights (MIT/Apache-2.0) from the DeepFilterNet git tag.
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags ^v\d+\.\d+\.\d+(\+\d+)?(-beta)?$
+VercodeOperation:
+  - 10 * %c + 1
+  - 10 * %c + 2
+  - 10 * %c + 4
+UpdateCheckData: pubspec.yaml|version:\s.+\+(\d+)|.|version:\s(.+)\+
+CurrentVersion: 0.15.0
+CurrentVersionCode: 654
+```
+
+Notes on the sketch:
+- **Tags.** Our tags (`v0.14.3-beta`, `v0.12.2+1-beta`) match the regex, and it keeps working once `-beta` is dropped. `UpdateCheckData` is copied from FluffyChat and Obtainium: it reads versionCode and versionName from `pubspec.yaml` (`0.14.3+64` gives name 0.14.3, code 64). Quick patches like 0.12.2+1 reuse the versionName with a higher code. That is allowed but confusing, so consider putting the patch number in versionName.
+- **`-P` flag.** `-Phollow.fdroid=true` is Flutter's `--android-project-arg`. If it proves awkward, `prepare.sh` can append `hollow.fdroid=true` to `android/gradle.properties` instead. UNVERIFIED until the first local build.
+- **Changelogs.** F-Droid reads `changelogs/<versionCode>.txt` "literally". Conversations names each file after its highest ABI code (for example `4218704.txt`). For us that is `10 * c + 4`, or `+ 2` if x86_64 is dropped.
+
+### 5.2 What the F-Droid variant changes in our repo
+
+| File | Change |
+|---|---|
+| `scripts/fdroid/prepare.sh` (new) | Removes the `firebase_core`, `firebase_messaging`, `fvp` lines (and their comment blocks) from `pubspec.yaml`. Copies `lib/src/core/push/fcm_link_fdroid.dart` over `fcm_link.dart` and `video_backend_fdroid.dart` over `video_backend.dart`. Optionally drops the fvp block from `android/build.gradle.kts`. Idempotent; exits non-zero if any target line is missing, so a pubspec edit cannot silently ship Firebase. |
+| `lib/src/core/push/fcm_link.dart` + `fcm_link_fdroid.dart` (new) | Every Firebase API call lives here (2.2) |
+| `lib/main.dart`, `push_notification_service.dart`, `unified_push_service.dart`, `notification_settings_section.dart` | Call `FcmLink`; under `HOLLOW_FDROID` hide Google choices; fallback = no push |
+| `lib/src/core/services/video_backend_fdroid.dart` (new) | `void registerVideoBackend() {}` |
+| `lib/src/core/build_variant.dart` (new) | `const bool kFdroidBuild = bool.fromEnvironment('HOLLOW_FDROID');` |
+| `shop_availability.dart`, `age_gate.dart` | `kFdroidBuild` gives shop off and age gate `phoneLocal` |
+| `news_provider.dart` / `updater_provider.dart` | No manifest fetch when `kFdroidBuild` (and ideally on all of Android, since nothing there uses it) |
+| GIF picker, showcase IGDB search, FFZ import | Hidden when `kFdroidBuild` (if avoiding NonFreeNet) |
+| `android/app/build.gradle.kts` | Remove the google-services plugin and Firebase deps from this file. `if (!project.hasProperty("hollow.fdroid")) apply(from = "play-services.gradle.kts")`. Under `hollow.fdroid`: ABI `versionCodeOverride = versionCode * 10 + abi`, no signing config, optional `useLegacyPackaging`. |
+| `android/app/play-services.gradle.kts` (new) | `apply(plugin = "com.google.gms.google-services")` + `firebase-bom` + `firebase-messaging` |
+| `android/settings.gradle.kts` | Keep `id("com.google.gms.google-services") version "4.4.2" apply false`. It matches no SUSS pattern, but `prepare.sh` can delete it for tidiness. |
+| `rust/hollow_core/Cargo.toml` | Android-only `bundled-sqlcipher-vendored-openssl` (2.4 A). Optionally strip debuginfo for Android. |
+| `rust/hollow_core/.cargo/android-openssl-headers/` | Delete `lib/` (and the env plumbing in cargokit and BUILDING.md) once A ships |
+| `.flutter-version`, `rust/rust-version` (new) | Pins the recipe reads; release-apple.yml should read the same files |
+| CI (`ci.yml`) | A job that runs `prepare.sh` in a scratch checkout, then `flutter analyze`, `flutter build apk --debug --split-per-abi --target-platform android-arm64 --dart-define=HOLLOW_FDROID=true -Phollow.fdroid=true`, then `fdroid scanner` on the tree (fdroidserver image), and fails on any SUSS hit. This keeps main buildable as the F-Droid source every week. |
+
+A Gradle `productFlavors { play; fdroid }` setup (Obtainium style, with Flutter's `default-flavor` in pubspec) would also work. It forces a flavor on every `flutter run` and changes output paths, while the Gradle property is invisible to normal builds. Prefer the property.
+
+---
+
+## 6. Metadata to add to our repo
+
+F-Droid reads fastlane metadata from the app repo at the tagged commit, and only from the latest release:
+
+```
+fastlane/metadata/android/en-US/
+  title.txt                   "Hollow" (max 50 chars)
+  short_description.txt       max 80 chars, no trailing dot, mandatory
+  full_description.txt        max 4000 chars, mandatory; HTML subset only
+                              (b, i, em, strong, ul, ol, li, br, a ...); no img/script
+  video.txt                   optional, one URL
+  changelogs/<versionCode>.txt   max 500 chars, named after the highest ABI code (5.1)
+  images/icon.png             512x512 PNG (render from assets/branding/hollow_mark.svg)
+  images/featureGraphic.png   1024x500 PNG or JPG
+  images/phoneScreenshots/1.png, 2.png, ...   from throwaway fleet phones/emulators,
+                              never a real identity (feedback_probe_throwaway_identities_only)
+```
+
+What each file needs:
+- **full_description.txt** should say plainly: no central servers, end-to-end encryption, members host it; push needs a UnifiedPush distributor such as ntfy and nothing arrives in the background without one; the default relay is relay.anonlisten.com and any self-hosted relay can replace it (Settings, Network), which keeps TetheredNet off; the app fetches a signed news and status feed from anonlisten.com; beta status; and the feature differences from our website APK (no shop, no GIF/IGDB/FFZ search).
+- **Changelogs:** one plain sentence per change, as our changelog rule says. Generate them from `changelog.txt` at release time (a step for the `release` skill). Keep the 500-char limit in mind; ours run long, so the F-Droid file is a short digest that links to the full changelog.
+- **All of this text is user-facing.** It goes through the `sepia` skill, uses no em dashes, uses plain words, and puts no colon where a dash would have gone.
+- Optional later: other locales (`fastlane/metadata/android/<locale>/`), `sevenInchScreenshots/`. A `Liberapay:` or `OpenCollective:` handle only if we open one; Ko-fi and Patreon go in `Donate:`.
+- Repo housekeeping that reviewers look at: `assets/sounds/LICENSE`, a short branding/trademark note (2.6), the SPDX id in README.
+
+---
+
+## 7. Signing and reproducible builds
+
+**Where we stand.** Every website APK is signed with a machine-local Android **debug** keystore (cert SHA-256 `b18fce37...`, see `reference_android_debug_keystore_signing`; audit finding C-DIST-03). It is a universal 370 MB APK with versionCode equal to the pubspec build number (64).
+
+**Two F-Droid modes:**
+
+| | F-Droid-signed (default) | Developer-signed reproducible |
+|---|---|---|
+| How | F-Droid builds, signs with its own per-app key | F-Droid builds, compares with our APK (`Binaries:`/`binary:`), publishes **ours** if identical apart from the signature; `AllowedAPKSigningKeys: <our cert sha256>` |
+| Our work | None beyond the recipe | Per-ABI F-Droid-variant APKs built in an environment that matches F-Droid byte for byte: same Flutter commit, NDK r28c, Rust 1.99.1 with `--remap-path-prefix`, same `CARGO_HOME` and build path, `codegen-units = 1`, `--build-id=none`, apksigner from build-tools 34, zipalign page-size 16 (Obtainium uses `reproducible-apk-tools`). Everything Rust and C in a 100 MB native payload has to be deterministic. |
+| On a mismatch | n/a | "F-Droid will skip publishing this version" |
+| Switching source | Our APK and F-Droid's have different signers. Moving between them means uninstall + reinstall, which on Hollow wipes the device identity and local DB (recovery: device link from another device, phrase restore, or `.hollow` backup). | Same key everywhere, so users can move freely between GitHub, website and F-Droid |
+| Google developer verification (enforcement began Sep 30, 2026 in BR/ID/SG/TH; wider in 2027) | F-Droid's open letter names its own signing of apps as a key problem; how F-Droid-signed apps fare is unresolved (UNVERIFIED for late 2026) | Our registered key covers the F-Droid copy too |
+| versionCodes | Independent of ours | Our website APKs must adopt the same `10 * c + abi` per-ABI scheme, or users bounce between codes (a website 66 after an F-Droid 652 is a downgrade) |
+
+**Recommendation.** Launch **F-Droid-signed**. This is FluffyChat's exact path and needs no change to our release pipeline. Reproducible Flutter + Rust + cargokit with a 60 MB Rust library is a long tail. A single non-deterministic byte silently skips a release, which hurts at our weekly cadence, especially across protocol breaks.
+
+Revisit developer-signed builds as a later, deliberate step, bundled with the release-key migration C-DIST-03 already calls for. That migration is itself a breaking change for sideload users ("treat any key change as a breaking migration"), so doing both at once costs users one reinstall instead of two. F-Droid's docs warn that switching an app to developer signatures later forces its F-Droid users to reinstall. Accept that, or decide now to do the key migration first and go reproducible from day one. This is the one real fork in the plan, and it is Vitalik's call.
+
+Either way, move Android release signing off the debug keystore before any second channel (IzzyOnDroid outright requires a release key) and back the new key up the way `reference_signing_backup_mini` describes.
+
+---
+
+## 8. Step-by-step plan, now to listed
+
+1. **Decide** the two open choices: (a) gate the shop, Klipy, IGDB and FFZ out of the F-Droid build (recommended) or accept NonFreeNet; (b) F-Droid-signed (recommended) or release key + reproducible first.
+2. **Licensing hygiene:** written CC0/CC-BY for the sounds from Rong-Yao plus `assets/sounds/LICENSE`; branding license wording; SPDX id for the app.
+3. **OpenSSL from source** (2.4 A) and deletion of the committed `libcrypto.a`. Prove it in a normal Android release first.
+4. **Firebase isolation:** `FcmLink` + stub, Gradle split into `play-services.gradle.kts`, UI and fallback gates. Prove the Play/website APK still gets FCM pushes on a phone and the stub build still gets UnifiedPush pushes (ntfy) on a phone, both ways (smoke both directions after a fresh join).
+5. **fvp removal** for the F-Droid build (stub), and decide whether the website APK drops MDK too.
+6. **`HOLLOW_FDROID` gates:** shop off, age gate `phoneLocal`, no manifest fetch, NonFreeNet features off (per step 1).
+7. **Build plumbing:** `.flutter-version`, `rust/rust-version`, `scripts/fdroid/prepare.sh`, the ABI `versionCodeOverride`, unsigned output under `hollow.fdroid`, optional Rust strip and native-lib compression.
+8. **CI job** for the F-Droid variant plus `fdroid scanner` (5.2), green on main.
+9. **Fastlane metadata** (section 6), screenshots from throwaway fleet phones, all copy through `sepia`.
+10. **Tag a release** containing all of the above (for example v0.15.x-beta).
+11. **Local recipe run** in the fdroidserver buildserver container: `fdroid readmeta`, `fdroid rewritemeta com.anonlisten.hollow`, `fdroid checkupdates --allow-dirty com.anonlisten.hollow`, `fdroid lint com.anonlisten.hollow`, `fdroid build -v -l com.anonlisten.hollow`. Measure build time per ABI against the 7200 s default (raise with `timeout:` if needed) and watch Gradle heap.
+12. **Merge request** to gitlab.com/fdroid/fdroiddata from a branch named `com.anonlisten.hollow`, commit "New App: com.anonlisten.hollow", with MaintainerNotes as in 5.1. Developers are expected to open the MR themselves. An RFP issue on gitlab.com/fdroid/rfp waits for a volunteer packager and is slower. Answer reviewer questions quickly. Review typically takes weeks (UNVERIFIED: no published SLA).
+13. **After merge:** "about 24 to 48 hours" to publish (Quick Start Guide). From then on every matching tag auto-updates. Watch the F-Droid build monitor after each release, and give F-Droid users the same "update" message the status feed gives others.
+14. **Operations:** F-Droid users get each release days after our tag (UNVERIFIED lag: build cycle plus signing). Relay deploys that break the wire format (like 0.14) need a compatibility window at least that long, or F-Droid users get cut off. Note this in the `release` skill.
+15. **Optional, in parallel:**
+    - Our own F-Droid repo on anonlisten.com (`fdroid update` with our key), carrying the same F-Droid-variant APKs. Listed in a day, no review, users add the repo URL. This mirrors what we already do for Flatpak.
+    - **IzzyOnDroid** as an interim. It needs per-ABI APKs on GitHub releases, a release key (debug keys are refused), "no proprietary components" (so the F-Droid variant, not today's APK), and fits under its 30 MB-per-app rule of thumb only with an exception (we are at about 100 MB per ABI). It scans for trackers and runs its own reproducible-build checks. Not easier than F-Droid for us until size and signing are fixed.
+
+---
+
+## 9. Sources
+
+F-Droid documentation:
+- Inclusion Policy: https://f-droid.org/en/docs/Inclusion_Policy/
+- Submitting to F-Droid Quick Start Guide: https://f-droid.org/en/docs/Submitting_to_F-Droid_Quick_Start_Guide/
+- Build Metadata Reference: https://f-droid.org/en/docs/Build_Metadata_Reference/
+- Anti-Features: https://f-droid.org/en/docs/Anti-Features/
+- Reproducible Builds: https://f-droid.org/en/docs/Reproducible_Builds/
+- All About Descriptions, Graphics, and Screenshots: https://f-droid.org/en/docs/All_About_Descriptions_Graphics_and_Screenshots/
+- "Maven Central is not as free as it looks" (Jul 22, 2022): https://f-droid.org/en/2022/07/22/maven-central.html
+- "Reproducible builds, signing keys, and binary repos" (Sep 3, 2023): https://f-droid.org/en/2023/09/03/reproducible-builds-signing-keys-and-binary-repos.html
+- Open letter opposing Android developer verification (Feb 24, 2026): https://f-droid.org/2026/02/24/open-letter-opposing-developer-verification.html
+
+fdroidserver and fdroiddata:
+- Scanner (allowed repos, binary rules, lockfile rule): https://gitlab.com/fdroid/fdroidserver/-/raw/master/fdroidserver/scanner.py
+- Build timeout default 7200 s: https://gitlab.com/fdroid/fdroidserver/-/raw/master/fdroidserver/build.py
+- KnownVuln check: https://gitlab.com/fdroid/fdroidserver/-/raw/master/fdroidserver/update.py
+- SUSS signatures: https://fdroid.gitlab.io/fdroid-suss/suss.json
+- Anti-features config: https://gitlab.com/fdroid/fdroiddata/-/raw/master/config/antiFeatures.yml
+- Categories config: https://gitlab.com/fdroid/fdroiddata/-/raw/master/config/categories.yml
+- FluffyChat recipe: https://gitlab.com/fdroid/fdroiddata/-/raw/master/metadata/chat.fluffy.fluffychat.yml ; its lock at the built commit: https://raw.githubusercontent.com/krille-chan/fluffychat/6bad490e63759f45a9ca0c08f4689d519abe72a9/pubspec.lock ; flutter_webrtc 1.6.3 Android Gradle (pub.dev archive) ; F-Droid page: https://f-droid.org/en/packages/chat.fluffy.fluffychat/
+- Obtainium recipe (Flutter `fdroid` flavor, per-ABI, reproducible): https://gitlab.com/fdroid/fdroiddata/-/raw/master/metadata/dev.imranr.obtainium.fdroid.yml ; its Gradle: https://raw.githubusercontent.com/ImranR98/Obtainium/main/android/app/build.gradle.kts
+- Conversations recipe: https://gitlab.com/fdroid/fdroiddata/-/raw/master/metadata/eu.siacs.conversations.yml ; its WebRTC dep: https://codeberg.org/iNPUTmice/Conversations/raw/branch/master/build.gradle ; changelog naming: https://codeberg.org/iNPUTmice/Conversations/src/branch/master/fastlane/metadata/android/en-US/changelogs
+- Jitsi Meet recipe (MaintainerNotes on WebRTC): https://gitlab.com/fdroid/fdroiddata/-/raw/master/metadata/org.jitsi.meet.yml
+- Element (NonFreeNet precedent): https://gitlab.com/fdroid/fdroiddata/-/raw/master/metadata/im.vector.app.yml ; Threema Libre (NonFreeNet + TetheredNet): https://gitlab.com/fdroid/fdroiddata/-/raw/master/metadata/ch.threema.app.libre.yml
+- srclibs used: https://gitlab.com/fdroid/fdroiddata/-/raw/master/srclibs/flutter.yml , https://gitlab.com/fdroid/fdroiddata/-/raw/master/srclibs/OpenSSL.yml , https://gitlab.com/fdroid/fdroiddata/-/raw/master/srclibs/rustup.yml
+- fdroiddata issue #2064 "webrtc - how to proceed?": https://gitlab.com/fdroid/fdroiddata/-/issues/2064
+- fdroid/admin #364 "Freed By F-Droid - upload artefacts to maven": https://gitlab.com/fdroid/admin/-/issues/364
+
+Forum and other projects:
+- "How to use WebRTC with a patch?" (Jul 2024): https://forum.f-droid.org/t/how-to-use-webrtc-with-a-patch/26752
+- Nextcloud Talk #2972: https://github.com/nextcloud/talk-android/issues/2972
+- Threnody #86 (prebuilt LiveKit jar not usable, calls dropped for F-Droid): https://github.com/larrydewey/threnody/pull/86
+- Flutter per-ABI builds on F-Droid: https://forum.f-droid.org/t/does-f-droid-allow-building-architecture-specific-apks/16734
+- webrtc-sdk Android POM (BSD-3): https://repo1.maven.org/maven2/io/github/webrtc-sdk/android/144.7559.01/android-144.7559.01.pom
+- gclient sync hang: https://issues.webrtc.org/issues/42230602
+- MDK SDK licensing: https://github.com/wang-bin/mdk-sdk (wiki, licensing section)
+- openssl-src Android target mapping: https://github.com/alexcrichton/openssl-src-rs/blob/main/src/lib.rs
+- IzzyOnDroid inclusion policy: https://izzyondroid.org/docs/general/AppInclusionPolicy/
+- F-Droid search for name clashes (no app named Hollow): https://search.f-droid.org/?q=hollow
+- Android developer verification coverage: https://android.gadgethacks.com/news/how-android-sideloading-verification-rules-affect-f-droid-and-privacy-tools/
+
+Repo evidence (this checkout): `pubspec.yaml`, `pubspec.lock`, `android/app/build.gradle.kts`, `android/build.gradle.kts`, `android/settings.gradle.kts`, `android/gradle.properties`, `packages/flutter_webrtc/android/build.gradle`, `rust/hollow_core/Cargo.toml`, `rust/hollow_core/cargokit.yaml`, `rust/hollow_dfn/Cargo.toml`, `rust/hollow_core/.cargo/android-openssl-headers/README.md`, `rust_builder/cargokit/build_tool/lib/src/{android_environment,builder}.dart`, `lib/main.dart`, `lib/src/core/services/{push_notification_service,unified_push_service,video_backend}.dart`, `lib/src/core/{shop_availability,age_gate,android_platform}.dart`, `lib/src/core/providers/{updater_provider,news_provider,status_provider}.dart`, `BUILDING.md`, `README.md`; the central directory of the v0.14.3-beta release APK (read by HTTP range request); GitHub issue #56.

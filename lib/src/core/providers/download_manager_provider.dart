@@ -1,5 +1,4 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:hollow/src/core/providers/share_tab_provider.dart';
 
 enum DownloadEntryType { savedFile, rebalance }
 
@@ -230,12 +229,9 @@ final downloadManagerEntriesProvider =
   return entries;
 });
 
-/// Badge count — active rebalances + share downloads show a dot on the icon.
-/// Saved files don't pulse the badge (they're passive history).
+/// Badge count: active rebalances show a dot on the icon. Saved files don't
+/// pulse the badge (they're passive history).
 final activeTransferCountProvider = Provider<int>((ref) {
   final owned = ref.watch(downloadManagerStateProvider);
-  final shares = ref.watch(shareTabProvider);
-  final activeRebalances = owned.rebalances.values.where((r) => !r.completed).length;
-  final activeShares = shares.where((s) => s.state == 'downloading' && s.contextType == null).length;
-  return activeRebalances + activeShares;
+  return owned.rebalances.values.where((r) => !r.completed).length;
 });

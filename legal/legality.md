@@ -1,6 +1,6 @@
 # Hollow: Legal Research
 
-*Last updated: Jul 10, 2026*
+*Last updated: Dec 4, 2026*
 
 Research into age verification laws, illegal-content/CSAM, encryption regulations, and legal liability for encrypted messaging infrastructure providers. Covers the US, UK, and EU.
 
@@ -232,7 +232,7 @@ In force since February 2024. Creates a tiered regulatory framework [44][45]:
 - Currently designated: Google, Meta, Amazon, Apple, TikTok, X, Wikipedia, Booking.com [43].
 - WhatsApp is designated a VLOP only for its "Channels" feature; private messaging is excluded [43].
 
-**Note on public channels:** If Hollow's public channels disseminate content to unlimited recipients, those specific features could partially fall under "online platform" scope. The private messaging portion remains excluded regardless.
+**Note on public channels:** Hollow removed its public channels, and the website that showed them, in 0.14.4. Every channel is now end-to-end encrypted for the server's members, so no Hollow feature shows content to people outside a server. The private messaging portion remains excluded regardless.
 
 ### GDPR for Zero-Data Services
 
@@ -546,7 +546,7 @@ The way to make the no-capability position unambiguous, and to demonstrate good 
 
 4. **Legal harassment.** Even with perfect legal standing, a provider can be dragged through proceedings (Windscribe: 2 years before acquittal [28]). This is the realistic risk: not liability, but cost of defense.
 
-5. **Public channels feature.** Public channels are readable by any number of recipients, but only by recipients who **already hold the server identifier or invite link**. There is no directory, no search, no enumeration endpoint, and no algorithmic surfacing: a client must send `pub_ch_list_req` to a server it already knows, and the relay routes that request without knowing which servers have public channels at all. The DSA's "online platform" test (Art. 3(i), Recital 13) turns on a service that *stores* content and *disseminates it to the public* — Hollow's relay does neither, and any dissemination happens at the initiative of the user hosting the server, not the relay. The residual exposure sits with the **server operator**, as it does for a self-hosted Matrix homeserver or Mastodon instance, not with the relay or the project. The nearest-to-us surface is the web public channel viewer on hollow.anonlisten.com: it is still pull-by-identifier and stores nothing, but it is a service the project operates under its own domain and is therefore the most likely return address for any content complaint. The private messaging portion is excluded from the DSA definition outright [44].
+5. **Public channels, removed in 0.14.4.** Hollow used to let a server open single channels to anyone holding its identifier, and the project's website showed them under hollow.anonlisten.com. Both are gone. Every channel is now end-to-end encrypted for the server's members, and current clients drop any public post an older client still sends. A client older than 0.14.4 that still holds a channel as public can keep serving it to visitors until the close reaches it or it updates; one device of an admin running a current version writes that close once for each such channel. A server can still hand out an open invite link, and anyone holding it can join; that is the server operator's choice, as it is for a self-hosted Matrix homeserver or Mastodon instance. Joining makes a person a member, and the relay still carries only ciphertext it cannot read. The private messaging portion is excluded from the DSA definition outright [44].
 
 6. **Future legislation.** The law could change. Maintaining zero-knowledge architecture is the best hedge.
 

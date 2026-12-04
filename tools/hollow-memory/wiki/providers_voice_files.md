@@ -136,9 +136,8 @@ Called by event_provider on the `VoiceChannelLeft` event for the local peer. Two
 
 ### Methods: Audio Controls
 
-**`toggleMute()`** -- flips `isMuted`, calls `_service.setMuted()`, broadcasts audio state to all peers.
+**`toggleMute()`** / **`toggleDeafen()`** -- one model (`MuteDeafen`, #154 Nov 24): deafen mutes the mic, Unmute while deafened also undeafens, undeafen gives back the mic from before the deafen (`_mutedBeforeDeafen`). Both go through `_setMic`: state, the tx gate (`_service.setMuted`), `_service.setDeafened` + `ShareAudioLevel.setDeafened` only when deafen changed (fire-and-forget, own `.catchError`), then the audio state broadcast.
 
-**`toggleDeafen()`** -- flips `isDeafened` (which also forces mute), calls `_service.setMuted()` and `_service.setDeafened()` (fire-and-forget, so it carries its own `.catchError`), broadcasts audio state.
 
 **`setPeerVolume(peerId, volume)`** -- stores in `peerVolumes` map, calls `_service.setRemoteVolume()` (receiver-keyed, HOL-SEC-190; only recorded while deafened).
 
@@ -169,7 +168,7 @@ Called by event_provider on the `VoiceChannelLeft` event for the local peer. Two
 5. Sets state: `isScreenSharing: true`, `screenShareLabel`, auto-focuses self.
 6. Iterates all channel participants, calls `_sendScreenShareToPeer(peerId)` for each.
 7. Broadcasts `screen_state(enabled: true)` to all peers.
-8. Starts track poller (2s interval, detects window close via `track.muted`).
+8. Starts track poller (2s interval, detects window close via `track.muted`; on Windows/Linux the plugin's `desktopCaptureEnded` event sets it when the shared window closes, #165).
 
 **`stopScreenShare()`**
 Guarded by `_stoppingScreenShare` flag:
@@ -373,6 +372,8 @@ The `_service` getter lazily creates `VoiceService` with `localPeerId` and `iceC
 2. Closes both screen share services.
 3. Calls `_service.endCall()` and `_cleanup()`.
 
+**One teardown per call (`_endOnce(cause, teardown)`).** Every end path (our hang-up and decline, both ring timeouts, the peer's end, reject, busy, answered elsewhere, a sibling's call, link loss, the peer leaving before connect, a lost call being replaced) runs inside it. The first sets `_endCause` and `_ending`; one arriving while `_ending` is set (both sides hanging up at once) only awaits it, so `endCall`/`_cleanup` run once and the first cause stays (our hang-up keeps `localHangup`: the call line says cancelled, no lost-call linger, no busy toast). `_ending` clears in a `finally` once the state is idle. An `end` naming `_pendingLostInvite` is checked BEFORE the guard, so it still cancels the waiting invite. `test/call_end_cause_test.dart` group "an end crossing a teardown already under way".
+
 **`toggleMute()`** -- calls `_service.toggleMute()`, syncs `isMuted` from service.
 
 **`toggleVideo()`**
@@ -528,8 +529,6 @@ State is a `Map<String, FileTransferState>` keyed by file ID (which is the messa
 | `width` | `int?` | `null` | Image/video pixel width. |
 | `height` | `int?` | `null` | Image/video pixel height. |
 | `videoThumb` | `VideoThumbRef?` | `null` | Video thumbnail reference. When non-null, this file is a thumbnail for a vault-stored video. UI renders play button overlay. |
-| `shareRootHash` | `String?` | `null` | Share root hash for share-backed files (>34 MB channel files). |
-| `seeders` | `int?` | `null` | Active seeder count (updated from ShareProgress events). |
 | `declined` | `bool` | `false` | Auto-download gate pin (issue #41). Set by `markDeclined()` on the `FileFailed("auto_download_off")` sentinel; while true, `onFileProgress` IGNORES progress from ANY source (Rust WS poll AND the Dart WebRTC data-channel receive) so the bubble keeps its Download button while the unwanted push is discarded. Cleared by `clearDeclined()` (called from every manual-download entry point) and on completion. |
 | `availability` | `FileAvailabilityState?` | `null` | Why the bytes are not here yet, from Rust's `FileAvailability` event (`requesting` / `waiting` / `gone` / `expired` + the MASTER peer the state is about). Set by `onFileAvailability()` (creates a minimal entry when none exists, clears a stale `declined` pin on `requesting`), cleared by `clearAvailability()`, `onFileProgress`, `onFileCompleted` and a header for the same file. `stopWaitingForFile()` = `cancelFileRequest` FFI then the clear. Read through `fileCardStatus()` / `fileBarAction()` (`lib/src/ui/chat/file_card_status.dart`). Memory `project_file_card_honest_states`. |
 
@@ -537,21 +536,16 @@ State is a `Map<String, FileTransferState>` keyed by file ID (which is the messa
 
 ### Internal State
 
-- `_pendingShareSends` (`Map<String, _PendingShareSend>`) -- context for pending share-backed file sends. Keyed by file path. Stored until `ShareCreated` fires, then the `FileHeader` is sent with `share_ref`.
 - `_videoExtensions` -- static const set: `{mp4, webm, mov, mkv, avi, m4v}`.
-
-### Helper Class: _PendingShareSend
-
-Stores context for a large file (>34 MB) that is being turned into a hidden Share:
-- `serverId`, `channelId`, `messageText`, `fileName`, `messageId`, `filePath`, `isVideo`, `videoThumb`.
 
 ### Methods: Sending
 
 **`sendFile({peerId, serverId, channelId, filePath, messageId, messageText, memberCount, isVoice, album})`**
 
-`album` (the id every item of one album shares, null for a lone file) is threaded through every branch below: the default `network_api.sendFile(album:)`, `_sendVaultVideo`, and the pending Share context (`_pendingShareSends` entry) that `onShareCreatedForFile` sends later.
+`album` (the id every item of one album shares, null for a lone file) is threaded through every branch below: the default `network_api.sendFile(album:)` and `_sendVaultVideo`.
 Complex routing logic for different file types and server sizes:
 
+0. **Size refusal (Nov 2026, Hollow Share removed):** before anything else, a file over `kMaxFileSendBytes` (34 MB, `lib/src/core/file_send_limit.dart`, the same value as Rust's `DEFAULT_MAX_FILE_SIZE` via `kRtcSendLimit`) THROWS `FriendlyException(fileTooLargeNotice(name))`: no state row, no FFI call. It is the backstop for a caller that skipped the composer's `admitStagedAttachments` (which leaves such a file out with an info toast) and `sendStagedAttachments` (which counts it as failed before its optimistic row lands, so the failure toast names it). Voice notes refuse at `_stageVoiceMessage` (desktop DM, channel, phone) with `kVoiceMessageTooLargeNotice` and delete the temp file. `test/file_send_limit_test.dart`, `test/widget/staged_large_file_test.dart`. Files over 34 MB wait for Storage Nodes (0.16).
 1. Creates optimistic `FileTransferState` entry with `isSending: true`.
 2. Detects video files by extension.
 3. Determines vault mode: `serverId != null && channelId != null && memberCount >= 6`.
@@ -559,9 +553,7 @@ Complex routing logic for different file types and server sizes:
 
 **Send path routing:**
 
-- **Large channel file (>34 MB, has serverId/channelId):** Creates a hidden Share via `share_api.shareCreateFromFile()`. Stores context in `_pendingShareSends`. Returns immediately; the `FileHeader` is sent later when `ShareCreated` fires.
 - **Video + vault mode (6+ members):** Delegates to `_sendVaultVideo()`.
-- **Large DM file (>34 MB, no serverId):** Rejected (no Share system for DMs yet). Removes the optimistic state entry.
 - **Default path:** Calls `network_api.sendFile()` for P2P streaming. If vault mode, also triggers `crdt_api.vaultUploadFile()` for erasure-coded shard distribution (P2P delivers to online peers; vault ensures offline peers can reconstruct).
 
 **`_sendVaultVideo({serverId, channelId, filePath, fileName, ext, messageId, messageText, preExtractedThumb})`**
@@ -575,12 +567,9 @@ Vault video pipeline (Phase 6.75):
 6. Updates local `FileTransferState` with `contentId` and `videoThumb` so sender's UI renders the play button immediately.
 7. Cleans up temp dir.
 
-**`onShareCreatedForFile(link, fileName, rootHash)`**
-Called when `ShareCreated` event fires. Matches against `_pendingShareSends` by filename suffix. Decodes the share link to extract `rootHash` and `keyHex`, then calls `network_api.sendFile()` with `shareRootHash` and `shareKeyHex` so receivers can download via Share.
-
 ### Methods: Receiving Events
 
-**`onFileHeaderReceived({fileId, fileName, sizeBytes, isImage, width, height, isVaultMode, videoThumb, shareRootHash})`**
+**`onFileHeaderReceived({fileId, fileName, sizeBytes, isImage, width, height, isVaultMode, videoThumb})`**
 Creates a new `FileTransferState` entry. Skips if entry already exists (prevents overwriting completed or in-progress entries from sync). Does NOT set `isDownloading: true` on header alone -- waits for actual progress.
 
 **`onFileProgress(fileId, chunksReceived, totalChunks)`**
@@ -591,8 +580,6 @@ Three cases:
 
 **`onFileCompleted(fileId, diskPath)`**
 Sets `isComplete: true`, `isDownloading: false`, `diskPath`. If no prior entry existed, creates one.
-
-**`onSeedersUpdate(fileId, seeders)`** -- updates seeder count from ShareProgress events.
 
 **`onFileFailed(fileId, error)`** -- sets error string on the transfer state.
 
@@ -627,15 +614,14 @@ The `service` getter lazily creates `WebRtcService` with `localPeerId` and `iceC
 - `onSendComplete(transferId)` -- logs completion.
 - `onReceiveComplete(transferId, tempPath, senderPeerId, kind, shardIndex)` -- logs completion. Rust handles the rest via `webrtcTransferComplete` FFI (called by `WebRtcService`).
 - `onReconnectNeeded(peerId)` -- re-establishes connection after 2s delay (e.g., after buffer overflow crash).
-- `onShareConnectionFailed(peerId)` -- shows error toast for STUN-only connections that failed (strict NAT scenario).
 
 ### Methods
 
 **`handleSignal(peerId, signalType, payload, connId)`** -- incoming signaling from Rust events. Updates peer status to `connecting` if not already tracked, then delegates to `service.handleSignal()`.
 
-**`handleSendFile(peerId, transferId, filePath, totalSize, kind, shardIndex, {chunkIndex})`** -- handles `WebRtcSendFile` event from Rust. Delegates to `service.sendFile()`.
+**`handleSendFile(peerId, transferId, filePath, totalSize, kind, shardIndex)`** -- handles `WebRtcSendFile` event from Rust. Delegates to `service.sendFile()`.
 
-**`ensureConnection(peerId, {iceConfigOverride})`** -- proactively establishes a data channel connection. No-op if `service.hasPeerChannel(peerId)` is already true. Sets peer status to `connecting`, calls `service.connectToPeer()`. Optional `iceConfigOverride` for STUN-only connections (Share system).
+**`ensureConnection(peerId, {iceConfigOverride})`** -- proactively establishes a data channel connection. No-op if `service.hasPeerChannel(peerId)` is already true. Sets peer status to `connecting`, calls `service.connectToPeer()`.
 
 **`onPeerConnected(peerId)`** -- marks peer as `connected` in state (called when data channel opens).
 
@@ -644,85 +630,6 @@ The `service` getter lazily creates `WebRtcService` with `localPeerId` and `iceC
 **`relayBroadcast({broadcastId, ttl, originPeerId, filePath, totalSize, kind, shardIndex, excludePeerId})`** -- relays a broadcast file to all connected peers except `excludePeerId`. Used for gossip overlay file distribution. Iterates `state.peers`, sends to each `connected` peer.
 
 **`disposeAll()`** -- disposes service, resets state.
-
----
-
-## ShareTabProvider
-
-**File:** `lib/src/core/providers/share_tab_provider.dart`
-**Provider:** `shareTabProvider` -- `NotifierProvider<ShareTabNotifier, List<ShareItemState>>`
-
-Manages the Share tab UI state. Shares are Hollow's BitTorrent-like P2P file distribution system for large files. The provider tracks all active shares (downloading and seeding).
-
-### Companion Providers
-
-- `shareTabOpenProvider` -- `StateProvider<bool>`, default `false`. Whether the Share tab panel is open.
-- `shareDownloadPathProvider` -- `AsyncNotifierProvider<ShareDownloadPathNotifier, String>`. Persists the user's preferred download directory via `storage_api.saveSetting(key: 'share_download_path')`.
-
-### State Shape: ShareItemState
-
-| Field | Type | Default | Purpose |
-|---|---|---|---|
-| `rootHash` | `String` | required | Unique identifier (Merkle root hash). |
-| `fileName` | `String` | required | Display name. |
-| `totalSize` | `int` | required | Total file size in bytes. |
-| `chunksHave` | `int` | `0` | Chunks downloaded. |
-| `chunksTotal` | `int` | `0` | Total chunks in manifest. |
-| `seeders` | `int` | `0` | Connected seeders. |
-| `leechers` | `int` | `0` | Connected leechers. |
-| `bytesPerSec` | `int` | `0` | Current download speed. |
-| `seeding` | `bool` | `false` | Whether this node is seeding. |
-| `bytesUploaded` | `int` | `0` | Total bytes uploaded to peers. |
-| `state` | `String` | `'downloading'` | Lifecycle state: `'downloading'`, `'completed'`, `'failed'`. |
-| `shareLink` | `String` | `''` | The `hollow://share/...` link. |
-| `diskPath` | `String?` | `null` | Path to completed file on disk. |
-| `error` | `String?` | `null` | Error message if failed. |
-| `createdAt` | `int` | `0` | Epoch ms timestamp. |
-| `serverId` | `String?` | `null` | Associated server (for context). |
-| `contextType` | `String?` | `null` | Context type label. |
-
-### Internal State
-
-- `pendingManifests` (`Map<String, (String, int, int)>`) -- manifests that have been received but not yet accepted by the user. Keyed by `rootHash`, value is `(fileName, totalSize, chunkCount)`.
-
-### Methods: Data Loading
-
-**`loadAll()`** -- calls `share_api.shareList()`. The response arrives as a `ShareList` event which triggers `handleShareList()`.
-
-**`handleShareList(entries)`** -- replaces state with mapped `ShareEntry` list from Rust. Preserves live progress fields (`chunksHave`, `seeding`, `seeders`, `leechers`, `bytesPerSec`, `bytesUploaded`) from existing state entries to prevent momentary regression when the list is refreshed.
-
-### Methods: Event Handlers
-
-**`handleShareProgress(rootHash, chunksHave, chunksTotal, seeders, leechers, bytesPerSec)`** -- updates progress fields for a specific share.
-
-**`handleShareCompleted(rootHash, diskPath)`** -- transitions share to `state: 'completed'`, sets `diskPath`, enables `seeding: true`.
-
-**`handleShareFailed(rootHash, error)`**
-- If error is `'Cancelled'` or `'No seeders found'`: removes the share from the list entirely (unless it was previously completed).
-- Otherwise: sets `state: 'failed'` and stores the error.
-
-**`handleShareCreated(rootHash, link, fileName, totalSize)`** -- either updates an existing entry to `'completed'` + seeding, or prepends a new entry to the list. Used when the local user creates a share from a file.
-
-**`handleShareManifestReady(rootHash, fileName, totalSize, chunkCount)`** -- stores in `pendingManifests` map, notifies listeners. This represents a manifest that arrived from a peer but hasn't been accepted yet (two-step download: manifest ready -> user accepts -> download starts).
-
-**`clearPendingManifest(rootHash)`** -- removes from `pendingManifests`.
-
-**`startDownload(rootHash, shareLink)`** -- consumes a pending manifest, creates a new `ShareItemState` with `state: 'downloading'`, prepends to list.
-
-**`handleShareSeedingChanged(rootHash, seeding, seeders, leechers, bytesUploaded)`** -- updates seeding status and peer counts.
-
-**`setShareLink(rootHash, link)`** -- updates the share link for an existing entry.
-
-**`removeShare(rootHash)`** -- removes a share from the list entirely.
-
-### Helper Functions (top-level)
-
-- `downloadingShares(shares)` -- filters to `state == 'downloading'` or `state == 'failed'`.
-- `seedingShares(shares)` -- filters to `state == 'completed'`.
-
-### ShareDownloadPathNotifier
-
-Persists download path via SQLCipher settings (`storage_api.loadSetting` / `storage_api.saveSetting`). Key: `'share_download_path'`. Returns empty string if unset.
 
 ---
 
@@ -766,18 +673,12 @@ gates live at provider chokepoints, so new UI entry points inherit them:
   `handleCallSignal`.
 - `VoiceChannelNotifier.startScreenShare()` checks `callProvider.isScreenSharing` and blocks if already sharing in a DM call.
 
-### FileTransferProvider <-> ShareTabProvider
-- `FileTransferNotifier.sendFile()` creates hidden shares for >34 MB files via `share_api.shareCreateFromFile()`.
-- `FileTransferNotifier.onShareCreatedForFile()` is called from `event_provider` when a `ShareCreated` event fires, linking the share back to the pending file send.
-- `FileTransferNotifier.onSeedersUpdate()` receives seeder counts from `ShareProgress` events bridged via `event_provider`.
-- `FileTransferState.shareRootHash` links a file transfer entry to its backing share.
-
 ### WebRtcProvider <-> FileTransferProvider
 - `WebRtcNotifier._wireCallbacks()` bridges `onProgress` events directly to `fileTransferProvider.notifier.onFileProgress()`.
 - Progress uses raw byte counts as chunk values (the ratio `chunksReceived/totalChunks` drives the progress bar).
 
 ### All Providers <-> event_provider
-All five providers are driven by events from `event_provider.dart`, which watches the Rust `StreamSink` and dispatches `NetworkEvent` variants to the appropriate provider methods.
+All of these providers are driven by events from `event_provider.dart`, which watches the Rust `StreamSink` and dispatches `NetworkEvent` variants to the appropriate provider methods.
 
 ## Live Device Switching (2026-07-10)
 
@@ -794,8 +695,8 @@ Denoise at the HEAD of the native capture post-processor (post-AEC, the Krisp sl
 
 - **CRITICAL — the capture buffer is ALWAYS live FULLBAND MONO** (`audio->channels()[0]`); the wrapper's `num_bands` is the APM's internal split count, NOT the buffer layout (both desktop libwebrtc and the Android AAR are the same LiveKit adapter code). Ports call the Rust adapter with `bands=1, channels=1` ALWAYS — passing the metadata through ran filterbank synthesis on raw PCM = the Pixel "pixelated mic" bug.
 - **The ENHANCE CHAIN treats the buffer as fullband too (2026-07-18):** C++ + Java ports recognize `buffer_size == rate/100` and run the FULL chain on it (`eff_bands=1, eff_chans=1`) — before this, 48 kHz devices (Pixel, Linux; `num_bands=3` metadata) always rode the linear-gains-only split branch and NEVER got the EQ/de-esser/limiter (nor the legacy soft limiter in C++). Split-band + multi-channel branches remain as dormant insurance for unknown wrapper shapes; darwin was already fullband. Harness-verified (bands=3 output bit-identical to bands=1; EQ demonstrably engaged). Remote-peer listen test pending. See memory `project_voice_enhance_chain` (Fullband-layout fix).
-- **Settings:** `noiseSuppressAiProvider` (key `noise_suppress_ai`, DEFAULT true since 2026-10-08 via `kNoiseSuppressAiDefault`; a stored choice wins) + `noiseSuppressEngineProvider` (key `noise_suppress_engine`, 'rnnoise' default | 'dfn3'; `noiseSuppressEngineToNative` → 0/1). Toggles: desktop `audio_section._buildNoiseSuppressAiToggle` + a pair of `HollowChip`s with a `hint` (shown while ON); mobile toggle only (RNNoise). Engine switch mid-call = LIVE native handle swap (old handle deliberately leaks, latches reset) — no re-capture, no reneg; `updateNoiseSuppressEngine` on both services.
-- **Services** (`voice_service` + `voice_channel_service`, kept behavior-identical): `noiseSuppressAi`/`noiseSuppressEngine` prefs + `_dfnFallbackNsOn` + `_wantWebrtcNs` drive the `noiseSuppression`/`googNoiseSuppression` getUserMedia constraints (legacy NS off while AI-NS owns suppression). `updateNoiseSuppressAi` = native toggle + SAME-DEVICE mic re-capture via shared `_recaptureMic` (DM returns bool → caller renegs, VC renegs internally). `reconcileNoiseSuppressAi` (+4 s after toggle-on, engine switch AND call/session start) re-arms WebRTC NS + re-captures when the engine can't run — a call must never sit with NO suppression.
+- **Settings:** `noiseSuppressAiProvider` (key `noise_suppress_ai`, DEFAULT true since 2026-10-08 via `kNoiseSuppressAiDefault`; a stored choice wins) + `noiseSuppressEngineProvider` (key `noise_suppress_engine`, 'rnnoise' default | 'dfn3'; `noiseSuppressEngineToNative` → 0/1). Toggles: desktop `audio_section._buildNoiseSuppressAiToggle` + a pair of `HollowChip`s with a `hint` (shown while ON); mobile toggle only (RNNoise). Engine switch mid-call = LIVE native handle swap (latches reset) — no re-capture, no reneg; `updateNoiseSuppressEngine` on both services. **The old engine is FREED (#176, Nov 28):** every swap used to leak it (each DFN3 engine 12-17 MB after the first, measured standalone). The audio thread brackets its handle use with a seq_cst counter (`dfn_seq_` C++, `_dfnSeq` darwin; odd = inside a frame); `RetireDfnHandle`/`retireDfnHandle` frees a swapped-out handle only after reading an even count (or seeing it move) AFTER the swap, after passing the retire lock that also guards platform-thread parameter staging (`ApplyDfnParams`; a barrier, not held across the free, so a slider step never waits on a DFN3 model drop); a frame stuck 2 s keeps the old engine (leak, never a free under it). A create that lands for an engine Dart no longer wants starts the wanted one with the parameters asked with it (`WantDfnEngine`/`NextDfnCreate` C++, `_dfnWantLock` darwin: one lock orders the wanted engine against the in-flight flag). The plugin's teardown leaves the processor alive while a detached create still runs (`DfnCreateRunning`); the darwin processor's `-dealloc` frees its engine. The mic test's offline engine is freed on an engine change. `hollow_dfn_free` is bound OPTIONALLY (missing = the old leak, never broken audio). Android has no engine selector (mobile = RNNoise only), so its port still never swaps. Rust logs `[dfn] engine X ready ... (live engines N)` / `engine freed (live engines N)`. Tests: `packages/flutter_webrtc/linux/test/run_native_tests.sh dfn-swap` (real C++ processor, fake ABI, TSan + ASan, an audio thread running flat out) and `dfn-swap-darwin` (macOS).
+- **Services** (`voice_service` + `voice_channel_service`, kept behavior-identical): `noiseSuppressAi`/`noiseSuppressEngine` prefs + `_dfnFallbackNsOn` + `_wantWebrtcNs` drive the `noiseSuppression`/`googNoiseSuppression` getUserMedia constraints (legacy NS off while AI-NS owns suppression). `updateNoiseSuppressAi` = native toggle + SAME-DEVICE mic re-capture via shared `_recaptureMic` (DM returns bool → caller renegs, VC renegs internally). **Re-captures run ONE AT A TIME** (`_micSwapLock`, #176): two interleaved swaps (a quick NS off/on) each found the old sender and the leg kept TWO live mic senders, which the peer heard as two overlapping copies of the voice (`test/vc_mic_swap_serial_test.dart`, `test/voice_mic_swap_serial_test.dart`). A re-capture is removeTrack + addTrack, and a transceiver that once sent is never reused by its own side, so the retired section is STOPPED, but only at the leg's next offer, on a settled leg, judged then (`mic_swap.dart`): the peer's own addTrack reuses its mirror of that section (libwebrtc takes the first sender that never sent), and a section the peer sends on is kept. Both re-capturing within a round trip can still stop a voice: our mic on a section the peer stopped goes back on a fresh one (heal), and a peer whose voice rode a section we stopped is given a rebuilt leg 4 s later unless it offers again (a 0.14.x peer never heals itself). The swap lock frees after 20 s whatever a native step does, and each re-offer step is bounded at 10 s (the #176 Windows soak froze in one); a step that lands late has its unsent offer rolled back and the leg offers again, one that never lands rebuilds the leg, and a re-capture overtaken by a newer one (sequence number) gives way instead of undoing it. Camera off and camera device switches retire and stop the video section the same way. Desktop native names a stopped section "stopped" (it sent "stoped", and every transceiver list on such a leg threw) and stops it with the standard stop. `reconcileNoiseSuppressAi` (+4 s after toggle-on, engine switch AND call/session start) re-arms WebRTC NS + re-captures when the engine can't run — a call must never sit with NO suppression.
 - **Native (ABI v3):** `rust/hollow_dfn` — `EngineKind` (0=RNNoise, 1=DFN3, never renumber), `Adapter` (direct 48k, 16k polyphase resample pair in `resample.rs`, dormant 3-band merge/split in `split_band.rs` — a line-by-line WebRTC ThreeBandFilterBank port, C++-oracle-verified, ~12 dB round-trip SNR is the bank's own ceiling) + `hollow_core/src/dfn_ffi.rs` (`hollow_dfn_create_engine`/`process_ex`/`last_vad`; rc 4 = unsupported shape → formatOk latch, NOT bail). Per-port runtime binding unchanged (GetModuleHandleW / own dlopen / RTLD_DEFAULT / DfnBridge JNI). Realtime watchdog (EMA >6 ms → latched session bypass). DSP porting trap: usize index arithmetic from C++ needs `wrapping_sub` — a trailing negative intermediate panics in DEBUG builds only (phones under `flutter run`).
 - **RNNoise VAD → chain speech gate:** the engine's free per-frame voice probability (via `hollow_dfn_last_vad`, `vad_presence_` in each port) REPLACES the upward-compression stage's SNR+modulation presence while actively denoising — smoothstep kVadZeroProb 0.40 .. kVadFullProb 0.75 (3 ports, keep in sync) — breath (~0.1–0.4) no longer gets boosted. Fallback to the legacy gates on -1 (AI-NS off / DFN3 / bailed); legacy gate STATE stays warm for converged mid-call fallback. Downward gate untouched.
 - **Diagnostics (iron rule: frames>0 or the field test didn't happen):** `Helper.getNoiseSuppressAiActive()` → `available/enabled/ready/bailed/formatOk/active` + `frames/emaMs/engine/vad` + raw shape `rate/channels/bands/bufferSize` + performance sentinels `chainEmaMs/captureGaps/worstGapMs` (2026-07-18: smoothed WHOLE-chain cost per 10 ms frame, and >30 ms inter-Process() gap count/worst — the release-reliable surface for the native audio sentinels); services log the map at every capture and reconcile into hollow_debug.log. `vad: -1` = the chain gate is running on fallback gating. Reference 48k-fullband chain cost ≈3.1 ms EMA (Pixel), 16k Windows ≈0.09 ms.
@@ -813,7 +714,7 @@ Received screen-share audio (the 0x03 pure-Opus stream) used to play RAW at unit
 - **`ShareAudioLevel`** (`lib/src/core/services/share_audio_level.dart`, static bus): target gain = `deafened ? 0 : (sliderPercent/200) × (duckEnabled && speaking ? 0.316 : 1)`. Slider 0–200% (100% = −6 dB calibration, 200% = source loudness — never above unity, can't clip); duck = −10 dB while ANYONE speaks (self included), 400 ms hold. Providers `attach/detach` the active `ScreenAudioReceiver`; the existing `onSpeakingChanged` callbacks feed `setSpeaking` (1:1: local||remote; VC: set nonempty); `toggleDeafen` feeds `setDeafened` (deafen previously did NOT silence share audio — voice tracks only). Settings: `shareAudioVolumeProvider` + `shareAudioDuckProvider` (settings_provider.dart, persisted), seeded + `ref.listen`-updated in both call providers like micGain.
 - **Sinks ramp, Dart sets targets** — envelope τ≈30 ms down / τ≈300 ms up, DUPLICATED in both sinks (keep in sync): mobile = Rust `decode_screen_audio` (`api/screen_audio.rs`, `set_screen_audio_gain` FFI); desktop = render exe control frame on stdin (`[u16 len=9][seq=0xFFFFFFFF][cmd 0x01][f32 LE]`, `ScreenAudioRenderer.setGain` re-sends on respawn).
 - **Capture-servo freezes** (`Helper.setCaptureMuted` / `Helper.setCaptureServoHold` → all 3 CaptureGainProcessor ports): the Voice Enhancement dynamic servo adapts only when `!muted && !hold`. Muted set by 1:1 `toggleMute` / VC `setMuted`, cleared on teardown. Hold = share audio ACTIVE on the device: SENDING with audio (both providers' start/stop/error/teardown paths) OR PLAYING a received share (`ShareAudioLevel.attach/detach`). Without these, room bleed passing the servo's −55 dBFS speech floor re-calibrates the trim to the music (9 dB/s down) and buries the voice. ANY future adaptive capture stage must respect both flags.
-- **Android call FGS**: `CallForegroundService` (fork, `foregroundServiceType="microphone"`) started/stopped from `AudioSwitchManager.start()/stop()` — the mic is OS-silenced in backgrounded apps without it. `ScreenCaptureForegroundService` (mediaProjection) does NOT cover the mic.
+- **Android call FGS**: `CallForegroundService` (fork, `foregroundServiceType="microphone"`) started by `AudioSwitchManager.hold()` (a gUM mic track, a peer connection receiving audio, or a Dart `CallAudioHold` key: `dm-call` from startCall/acceptCall to `_cleanup()`, `voice-channel` for a room's life) and stopped 4 s after the last `release()`, never by the peer-connection count (#154); every hold re-asks for the FGS, since one refused in the background is never retried otherwise — the mic is OS-silenced in backgrounded apps without it. `ScreenCaptureForegroundService` (mediaProjection) does NOT cover the mic.
 - **Android stop-share ANR fix**: `OrientationAwareScreenCapturer.stopCapture` is no longer synchronized (volatile `stopping` flag; `onFrame` bails monitor-free) — the old monitor-held wait for the texture thread deadlocked against per-frame `changeCaptureFormat`.
 - Memories: `project_share_audio_loudness_ducking`, `feedback_capture_servo_mute_freeze`, `project_android_background_mic_fgs`, `feedback_android_stopcapture_deadlock`, `feedback_same_room_dual_device_audio_testing`.
 
@@ -823,7 +724,7 @@ Received screen-share audio (the 0x03 pure-Opus stream) used to play RAW at unit
 `isSpeakerOn` (mobile audio route), `isDeafened` (local), `remoteMuted` + `remoteDeafened` (synced from the peer). All reset by `_cleanup()` (state → `CallState()`).
 
 ### toggleDeafen() / toggleSpeaker() (CallNotifier)
-- `toggleDeafen`: silences the remote via `_service.setRemoteAudioVolume(0.0)` AND forces mic mute; un-deafen restores `_lastRemoteVolume` (tracked in `setRemoteVolume`, which becomes store-only while deafened) and KEEPS the mic muted (mirrors voice channels).
+- `toggleDeafen` / `toggleMute`: the same `MuteDeafen` model as voice channels (`_setMic`): a deafen silences the remote via `_service.setRemoteAudioVolume(0.0)` AND mutes the mic; undeafen (or Unmute while deafened, which undeafens too) restores `_lastRemoteVolume` (tracked in `setRemoteVolume`, which becomes store-only while deafened) and gives back the mic from before the deafen. Proven through both real notifiers in `test/mute_deafen_test.dart` (button = tx gate = what the peer is told).
 - `toggleSpeaker` / `_setSpeakerRoute`: `Helper.setSpeakerphoneOn` (Android/iOS only). Defaults applied in `onConnected` (video call → speaker, voice → earpiece); camera-on mid-call in `toggleVideo` auto-switches to speaker; `_cleanup()` resets the OS route to earpiece.
 
 ### audio_state signal (1:1 mute/deafen badge sync)

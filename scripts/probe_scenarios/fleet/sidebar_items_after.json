@@ -232,27 +232,6 @@
   },
   {
    "peer": "a",
-   "op": "right_click",
-   "target": "semantics:Public channels",
-   "index": 0
-  },
-  {
-   "peer": "a",
-   "op": "wait",
-   "ms": 600
-  },
-  {
-   "peer": "a",
-   "op": "tap",
-   "target": "menu > text:Hide from dock"
-  },
-  {
-   "peer": "a",
-   "op": "wait",
-   "ms": 800
-  },
-  {
-   "peer": "a",
    "op": "shot",
    "name": "141-after-dock-hidden"
   },

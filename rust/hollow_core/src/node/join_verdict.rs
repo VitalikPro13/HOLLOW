@@ -17,6 +17,10 @@ pub(crate) enum Verdict {
     Refuse { reason: String, settles: bool },
     /// Only the owner admits on this server, and it is online to.
     OwnersCall,
+    /// HOL-SEC-235: the ask names a key set no later than the owner's newest cut, which a
+    /// device cut off then may hold (`ServerState::join_key_waits`). Nothing is answered
+    /// and nothing records it as answered: the ask is judged again once a new key is set.
+    Later,
 }
 
 /// The refusal an ask made with a link the owner reset gets.
@@ -34,9 +38,10 @@ pub(crate) fn old_link() -> bool {
 
 /// Why a newcomer's ask was not made with the server's current invite link, if it was
 /// not: a retired key opened its box or its signed key names one, or it names no key
-/// (an older client).
+/// (an older client). During an owner's recovery a key set by the device it cut off
+/// counts as reset already (F5): that device would admit whom it likes until the settling.
 pub(crate) fn link_refusal(state: &ServerState, ask: Option<&JoinAsk>, old_link: bool) -> Option<&'static str> {
-    if old_link {
+    if old_link || state.join_key_dropped(&state.authority) {
         return Some(INVITE_RESET);
     }
     match ask.and_then(|a| a.key.as_ref()) {
@@ -71,8 +76,16 @@ pub(crate) fn verdict(
     if !already_member && let Some(reason) = link_refusal(state, ask, old_link) {
         return refuse(reason.into(), true);
     }
+    // Read only once the link is the current one (HOL-SEC-235).
+    if !already_member && state.join_key_waits() {
+        return Verdict::Later;
+    }
     if state.is_banned(member_master) {
         return refuse("banned".into(), true);
+    }
+    // The joiner gave this ask up: whatever the ring still holds of it admits nobody.
+    if !already_member && ask.is_some_and(|a| state.ask_withdrawn(member_master, a.at)) {
+        return refuse(super::sync_handler::JOIN_WITHDRAWN.into(), true);
     }
     if !already_member && state.is_private() {
         return refuse(format!("server_private:{}", state.name()), true);
@@ -127,7 +140,7 @@ pub(crate) fn may_keep(
     ask: Option<&JoinAsk>,
 ) -> bool {
     let signed = ask.is_some_and(|a| a.verifies(server_id, member_master));
-    (!matches!(verdict, Verdict::Refuse { .. }) && (already_member || signed)) || (banned && signed)
+    (matches!(verdict, Verdict::Admit | Verdict::OwnersCall) && (already_member || signed)) || (banned && signed)
 }
 
 #[cfg(test)]
@@ -171,6 +184,69 @@ mod tests {
         );
     }
 
+    /// F5: while part A's hold keeps the cut-off device's `JoinKeySet` counting, an ask
+    /// naming that key is refused as reset (that device would admit whom it likes until the
+    /// settling); a returning member is still no newcomer, and before the recovery the same
+    /// ask meets the gates.
+    #[test]
+    fn a_key_the_cut_off_device_set_admits_nobody_new_during_the_hold() {
+        use crate::crdt::hold::tests::{baseless_replica, baseless_world, view_after, MEMBER, MEMBER_PHONE};
+        let (mut owner, mut log) = baseless_world();
+        let secret = [5u8; 32];
+        log.push(owner.author_checked(crate::crdt::operations::CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode(secret)) }).unwrap());
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        let joiner = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[52; 32]);
+        let key = super::super::sealed_box::key_to_text(&super::super::sealed_box::public_of(&secret));
+        let ask = JoinAsk::sign_for_invite(&m.server_id, 1, &key, &joiner).unwrap();
+        let judge = |s: &ServerState, member: bool| verdict(s, &joiner.peer_id(), false, member, Some(&ask), false, None, false, "member", |_| false);
+        assert_eq!(m.join_public_text(), Some(key.clone()), "precondition: the owner's phone set the key in force");
+        assert!(!m.join_key_dropped(&m.authority));
+        assert_eq!(judge(&m, false), Verdict::Admit, "control: before the recovery the link admits");
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        assert!(m.in_recovery() && m.join_public_text() == Some(key.clone()), "precondition: part A keeps the phone's key");
+        assert!(m.join_key_dropped(&m.authority));
+        assert_eq!(judge(&m, false), Verdict::Refuse { reason: INVITE_RESET.into(), settles: true }, "the cut-off device's key admitted a newcomer");
+        assert_eq!(judge(&m, true), Verdict::Admit, "a returning member was refused");
+    }
+
+    /// HOL-SEC-235: a newcomer naming a key set no later than the owner's newest cut is
+    /// left unanswered, with nothing recorded and nothing of the ask kept; an old link is
+    /// still refused as reset first, a returning member is no newcomer, and a key set
+    /// after the cut admits.
+    #[test]
+    fn a_key_from_before_the_owners_cut_leaves_a_newcomer_unanswered() {
+        let (mut s, owner) = crate::crdt::testkeys::owned_state("s1", "Open", 1);
+        let set = |s: &mut ServerState, b: u8| {
+            let op = s.create_op(crate::crdt::operations::CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([b; 32])) });
+            let _ = s.apply_op(&op);
+            op.hlc.physical_ms
+        };
+        set(&mut s, 1);
+        let cut = set(&mut s, 2);
+        s.cut = true;
+        let mut view = crate::crdt::authority::AuthorityView::judging();
+        let auth = crate::identity::roster::Authority { cut_ms: Some(cut as i64), ..Default::default() };
+        view.insert(owner, crate::crdt::authority::ViewEntry { key: Some("k".into()), auth: Some(auth) });
+        s.authority = std::sync::Arc::new(view);
+        let joiner = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[53; 32]);
+        let key = |b: u8| super::super::sealed_box::key_to_text(&super::super::sealed_box::public_of(&[b; 32]));
+        let current = JoinAsk::sign_for_invite("s1", 1, &key(2), &joiner).unwrap();
+        let old = JoinAsk::sign_for_invite("s1", 1, &key(1), &joiner).unwrap();
+        let judge = |s: &ServerState, ask: &JoinAsk, member: bool| verdict(s, &joiner.peer_id(), false, member, Some(ask), false, None, false, "owner", |_| false);
+        assert_eq!(judge(&s, &current, false), Verdict::Later, "a key set at the owner's cut admitted a newcomer");
+        assert_eq!(judge(&s, &old, false), Verdict::Refuse { reason: INVITE_RESET.into(), settles: true }, "an old link is refused first");
+        assert_eq!(judge(&s, &current, true), Verdict::Admit, "a returning member is no newcomer");
+        let keeps = |v: &Verdict| may_keep(v, "s1", &joiner.peer_id(), false, false, Some(&current));
+        assert!(keeps(&Verdict::Admit) && !keeps(&Verdict::Later), "an ask left unanswered keeps nothing");
+        while crate::crdt::hlc::wall_clock_ms() <= cut {
+            std::thread::yield_now();
+        }
+        set(&mut s, 3);
+        let fresh = JoinAsk::sign_for_invite("s1", 1, &key(3), &joiner).unwrap();
+        assert_eq!(judge(&s, &fresh, false), Verdict::Admit, "a key set after the cut admits");
+    }
+
     /// A member whose device lost the server (a reset, a fresh install) is asked the
     /// 18+ question again: the consent belongs to the device that joins, and only our
     /// own devices skip it.
@@ -187,5 +263,30 @@ mod tests {
         assert_eq!(judge(false, true, false), ask, "a returning member");
         assert_eq!(judge(false, true, true), Verdict::Admit, "a returning member who confirmed");
         assert_eq!(judge(true, true, false), Verdict::Admit, "our own device");
+    }
+
+    /// tmp7-8: a newcomer's ask its joiner withdrew is refused for good, before any gate
+    /// naming the server; a newer ask of the same joiner and a member asking again are not.
+    #[test]
+    fn a_withdrawn_ask_is_refused_and_settles() {
+        use crate::crdt::operations::{CrdtPayload, JoinWithdrawal};
+        let (mut s, _) = crate::crdt::testkeys::owned_state("s1", "S", 1);
+        let op = s.create_op(CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([5u8; 32])) });
+        let _ = s.apply_op(&op);
+        let key = super::super::sealed_box::key_to_text(&super::super::sealed_box::public_of(&[5; 32]));
+        let joiner = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[53; 32]);
+        let ask = |at: i64| JoinAsk::sign_for_invite("s1", at, &key, &joiner).unwrap();
+        let judge = |s: &ServerState, at: i64, member: bool| verdict(s, &joiner.peer_id(), false, member, Some(&ask(at)), false, None, false, "owner", |_| false);
+        assert_eq!(judge(&s, 10, false), Verdict::Admit, "precondition: the ask admits");
+        let op = s.create_op(CrdtPayload::JoinWithdrawn {
+            joiner: joiner.peer_id(),
+            withdrawal: Box::new(JoinWithdrawal::sign("s1", 10, &key, &joiner).unwrap()),
+        });
+        let _ = s.apply_op(&op);
+        let refused = Verdict::Refuse { reason: super::super::sync_handler::JOIN_WITHDRAWN.into(), settles: true };
+        assert_eq!(judge(&s, 10, false), refused, "the withdrawn ask");
+        assert_eq!(judge(&s, 9, false), refused, "an older ask the withdrawal covers");
+        assert_eq!(judge(&s, 11, false), Verdict::Admit, "a newer ask of the same joiner");
+        assert_eq!(judge(&s, 10, true), Verdict::Admit, "a member asking again");
     }
 }

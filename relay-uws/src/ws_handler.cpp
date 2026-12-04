@@ -521,6 +521,35 @@ static void resume_session(RelayState& state, SSLWebSocket* ws, PerSocketData* d
                            uint64_t in_h, const std::string& challenge);
 static void send_kill_signals(RelayState& state, SSLWebSocket* ws, const std::string& peer);
 
+// The key a socket's license seat is held under (license_pool.h).
+static SeatToken seat_token(SSLWebSocket* ws) { return reinterpret_cast<SeatToken>(ws); }
+
+// The operator's lines about refused logins (operator_note.h): counts only, at most once
+// a minute per kind, never a peer id, key or address.
+enum class Refusal { SeatsFull, Cooldown, IpLimit };
+
+static void note_refusal(RelayState& state, Refusal kind) {
+    MinuteNote& note = kind == Refusal::SeatsFull  ? state.notes.seats_full
+                       : kind == Refusal::Cooldown ? state.notes.cooldown
+                                                   : state.notes.ip_limit;
+    const unsigned long long n = note.count(steady_ms());
+    if (n == 0) return;
+    switch (kind) {
+        case Refusal::SeatsFull:
+            fprintf(stderr, "[license] %llu login(s) refused since the last line like this: "
+                            "every device seat of an access key was taken\n", n);
+            break;
+        case Refusal::Cooldown:
+            fprintf(stderr, "[breaker] %llu login(s) refused since the last line like this: "
+                            "the device was paused (cooldown)\n", n);
+            break;
+        case Refusal::IpLimit:
+            fprintf(stderr, "[limits] %llu connection(s) refused since the last line like this: "
+                            "an address had no connection slot left (ip_limit)\n", n);
+            break;
+    }
+}
+
 // The one frame an unauthenticated socket may send besides `auth`. The nonce is
 // minted once per socket; asking again gets the same one. `door_key` is what this
 // socket's door proofs are made for; `session` says a v3 login may ask for one;
@@ -641,7 +670,9 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
     // trade a user who can fix their own problem for an attacker who learns one
     // bit slower. Keys are high-entropy and every guess costs a full TLS
     // handshake plus a signed auth frame. Do not "fix" this by merging them.
-    LicenseResult lr = state.license.validate_key(license_key_ptr, peer_id);
+    // A seat taken here is this socket's until its close, whichever refusal below or
+    // later close ends it (.close gives it back).
+    LicenseResult lr = state.license.validate_key(license_key_ptr, peer_id, seat_token(ws));
     switch (lr) {
         case LicenseResult::Ok:
         case LicenseResult::NotRequired:
@@ -651,12 +682,18 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
             ws->end(1008, "bad_license");
             return false;
         case LicenseResult::KeyInUse:
+            note_refusal(state, Refusal::SeatsFull);
             send_json(ws, {{"type", "auth_failed"}, {"error", "license_key_in_use"}});
             ws->end(1008, "bad_license");
             return false;
         case LicenseResult::KeyRequired:
             send_json(ws, {{"type", "auth_failed"}, {"error", "license_key_required"}});
             ws->end(1008, "bad_license");
+            return false;
+        case LicenseResult::Unreadable:
+            // The operator's file broke, not the key: a code no client takes as final.
+            close_once(ws, 1013, "keys_unreadable",
+                       json{{"type", "auth_failed"}, {"error", "keys_unreadable"}}.dump());
             return false;
     }
 
@@ -667,6 +704,7 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
     if (!guest && !fetch) {
         const int64_t wait = breaker_login_wait(state, peer_id, frame->version == 3 ? frame->session : std::string());
         if (wait > 0 && breaker::enforced()) {
+            note_refusal(state, Refusal::Cooldown);
             close_once(ws, 1013, "cooldown",
                        json{{"type", "auth_failed"}, {"error", "cooldown"}, {"after_ms", wait}}.dump());
             return false;
@@ -691,6 +729,7 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
                                                        std::chrono::steady_clock::now(),
                                                        state.limits.family(data->ip_key).cap);
         if (!slot.admit) {
+            note_refusal(state, Refusal::IpLimit);
             ws->end(1008, "ip_limit");
             return false;
         }
@@ -700,7 +739,8 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
     // Auth succeeded
     data->peer_id = peer_id;
     data->authenticated = true;
-    data->license_key = license_key_val;
+    // The key this socket holds a seat of; "" when the gate let it in without one.
+    data->license_key = lr == LicenseResult::Ok ? license_key_val : std::string();
 
     if (guest) {
         data->is_guest = true;
@@ -2278,7 +2318,8 @@ static void handle_set_offline_buffer(PerSocketData* data, const json& j, RelayS
 // keyed by a relay secret that never touches a disk, so the file cannot
 // confirm who reported whom; only per-target category totals are
 // readable (e.g. for restricting relay access).
-// Ack is sent even on dedup: from the client's view the report "is filed".
+// Ack is sent even on dedup: from the client's view the report "is filed". It names the
+// report back, so the app tells which of its reports the relay has and says so only then.
 static void handle_report(SSLWebSocket* ws, PerSocketData* data, const json& j,
                           RelayState& state) {
     if (data->is_guest) return;
@@ -2289,7 +2330,7 @@ static void handle_report(SSLWebSocket* ws, PerSocketData* data, const json& j,
     if (!is_peer_id_shape(target) || target == data->peer_id) return;
     if (!ReportsState::is_category(category)) return;
     state.reports.add(data->peer_id, target, category, socket_share(state, data));
-    send_json(ws, {{"type", "report_ack"}});
+    send_json(ws, {{"type", "report_ack"}, {"target", target}, {"category", category}});
     // No logging — reporter/target peer ids are user-identifying.
 }
 
@@ -3654,7 +3695,7 @@ static void go_offline(RelayState& state, const std::string& peer_id) {
     state.last_push_sent.erase(peer_id);
     state.push_budget.erase(peer_id);
 
-    state.license.release_key(peer_id);
+    // Its license seat is not touched here: a seat is a socket's, given back by .close.
     state.peer_sockets.erase(peer_id);
 }
 
@@ -3669,7 +3710,7 @@ static void cleanup_peer(RelayState& state, const std::string& peer_id,
                          bool suppress_peer_left) {
     // If a DIFFERENT socket now owns this peer_id, the closing socket is a stale
     // duplicate that was already replaced — skip the shared cleanup (nickname,
-    // push, license, peer_sockets) so we don't tear down the live successor's
+    // push, peer_sockets) so we don't tear down the live successor's
     // state. The per-room leave below is always safe to run because leave_room
     // is itself gated on expected_ws.
     // (In the supersede path cleanup_peer is called while peer_sockets still
@@ -3779,6 +3820,7 @@ static void enter_grace(RelayState& state, SSLWebSocket* ws, PerSocketData* data
     }
     note_clean(state, s);
     s.mailbox_mark = data->mailbox_mark;
+    s.license_key = data->license_key;
     s.state = session::State::Grace;
     s.unacked_in = 0;
     if (s.breaker_until_ms > steady_ms()) {
@@ -3796,6 +3838,16 @@ static void enter_grace(RelayState& state, SSLWebSocket* ws, PerSocketData* data
     session_bounds::hold_ip_slot(state, s, data->ip_key);
     s.grace_until = std::chrono::steady_clock::now() + std::chrono::seconds(g_grace_secs);
     state.grace_ends.emplace_back(s.grace_until, peer);
+}
+
+void end_unlicensed_grace(RelayState& state) {
+    std::vector<std::string> ended;
+    for (const auto& [peer, s] : state.sessions) {
+        if (s.state == session::State::Grace && s.license_key && !state.license.admits(*s.license_key)) {
+            ended.push_back(peer);
+        }
+    }
+    for (const auto& peer : ended) end_session(state, peer);
 }
 
 // Whether the relay's fold of the identity's rosters still counts `peer` an owner of
@@ -5185,8 +5237,10 @@ void setup_ws_handler(uWS::SSLApp& app, RelayState& state, const Config& config)
     g_state = &state;
     g_forwarder_peer_id = config.forwarder_peer_id;
 #ifdef HOLLOW_RELAY_TEST_GRACE_SECS
-    // The live tests (test/run_live.sh) watch graces run out in seconds.
-    g_grace_secs = HOLLOW_RELAY_TEST_GRACE_SECS;
+    // The live tests (test/run_live.sh) watch graces run out in seconds; a variant whose
+    // graces must outlast a keys.json reload asks for longer ones.
+    const char* test_grace = getenv("HOLLOW_RELAY_TEST_GRACE");
+    g_grace_secs = test_grace && *test_grace ? std::atoll(test_grace) : HOLLOW_RELAY_TEST_GRACE_SECS;
 #else
     g_grace_secs = std::clamp(config.session_grace_secs, session::MIN_GRACE_SECS, session::MAX_GRACE_SECS);
 #endif
@@ -5259,6 +5313,7 @@ void setup_ws_handler(uWS::SSLApp& app, RelayState& state, const Config& config)
                     ws->end(1008, "rate_limit");
                     return;
                 case session_bounds::Admission::IpLimit:
+                    note_refusal(state, Refusal::IpLimit);
                     ws->end(1008, "ip_limit");
                     return;
                 case session_bounds::Admission::In:
@@ -5496,6 +5551,9 @@ void setup_ws_handler(uWS::SSLApp& app, RelayState& state, const Config& config)
             // The socket's send buffer is freed with it: drop its charge (never negative).
             state.send_ledger.forget(ws);
             state.open_sockets.erase(ws);
+            // Whatever ended the socket, authenticated or refused after its key was judged,
+            // the license seat it took goes back with it (#153).
+            state.license.release_seat(seat_token(ws));
             state.login_window.leave(reinterpret_cast<login_window::Key>(ws));
             state.conns.close(reinterpret_cast<conn_book::Key>(ws));
 
@@ -5521,13 +5579,9 @@ void setup_ws_handler(uWS::SSLApp& app, RelayState& state, const Config& config)
                 data->auth_timer = nullptr;
             }
             if (data->authenticated && data->is_fetch) {
-                // A fetch socket leaves only the slots it still holds, and frees the
-                // peer's license seat only when no full socket of it is connected.
+                // A fetch socket leaves only the slots it still holds.
                 for (const auto& room : data->fetch_rooms) {
                     leave_room(state, data->peer_id, room, ws);
-                }
-                if (!state.peer_sockets.count(data->peer_id)) {
-                    state.license.release_key(data->peer_id);
                 }
             } else if (s) {
                 enter_grace(state, ws, data, *s);

@@ -6,7 +6,8 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `channels_from_state`, `joined_servers_in`, `live_server_state`
+// These functions are ignored because they are not marked as `pub`: `channels_from_state`, `invite_link_read`, `invite_paused_for`, `joined_servers_in`, `live_own_listings`, `live_server_state`, `stored_own_listing`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `eq`, `fmt`
 
 /// Create a new server. Returns the server_id.
 Future<String> createServer({required String name}) =>
@@ -98,6 +99,12 @@ int serverMemberHardCap() =>
 ServerCapacityFfi serverCapacity({required String serverId}) =>
     RustLib.instance.api.crateApiCrdtServerCapacity(serverId: serverId);
 
+/// The invite dialog's and Access's read of a server's invite link, from the node's live
+/// state (the stored state lags a commit). `None` (unknown) for a server the node does not
+/// hold, or while the node is down or does not answer within 3 s. Refresh on `ServerUpdated`.
+Future<InviteLinkFfi?> inviteLink({required String serverId}) =>
+    RustLib.instance.api.crateApiCrdtInviteLink(serverId: serverId);
+
 /// Rename a server.
 Future<void> renameServer({
   required String serverId,
@@ -108,8 +115,9 @@ Future<void> renameServer({
 );
 
 /// Reset a server's invite link (owner only): every invite link made before stops
-/// working, and asks made with one are refused.
-Future<void> resetServerInviteLink({required String serverId}) =>
+/// working, and asks made with one are refused. Answers once the node has set the new
+/// key (or held the reset, see [`InviteResetFfi`]); an error says why nothing changed.
+Future<InviteResetFfi> resetServerInviteLink({required String serverId}) =>
     RustLib.instance.api.crateApiCrdtResetServerInviteLink(serverId: serverId);
 
 /// Rename a channel in a server.
@@ -460,50 +468,6 @@ Future<void> setChannelPosting({
   posting: posting,
 );
 
-/// Toggle public access for a channel.
-Future<void> setChannelPublic({
-  required String serverId,
-  required String channelId,
-  required bool isPublic,
-}) => RustLib.instance.api.crateApiCrdtSetChannelPublic(
-  serverId: serverId,
-  channelId: channelId,
-  isPublic: isPublic,
-);
-
-/// Request the public channel list from a server (guest mode).
-/// Joins the WS room and broadcasts a list request to online members.
-Future<void> requestPublicChannels({required String serverId}) =>
-    RustLib.instance.api.crateApiCrdtRequestPublicChannels(serverId: serverId);
-
-/// Request message history for a public channel (guest mode).
-Future<void> requestPublicChannelSync({
-  required String serverId,
-  required String channelId,
-  PlatformInt64? beforeTimestamp,
-}) => RustLib.instance.api.crateApiCrdtRequestPublicChannelSync(
-  serverId: serverId,
-  channelId: channelId,
-  beforeTimestamp: beforeTimestamp,
-);
-
-/// Guest download of a PUBLIC-channel file (guest mode): asks one room peer
-/// for the bytes. Progress/completion arrive via the normal FileProgress /
-/// FileCompleted events keyed by `file_id`.
-Future<void> requestPublicFile({
-  required String serverId,
-  required String fileId,
-  String? peerHint,
-}) => RustLib.instance.api.crateApiCrdtRequestPublicFile(
-  serverId: serverId,
-  fileId: fileId,
-  peerHint: peerHint,
-);
-
-/// Leave a guest-mode WS room.
-Future<void> leaveGuestRoom({required String serverId}) =>
-    RustLib.instance.api.crateApiCrdtLeaveGuestRoom(serverId: serverId);
-
 /// Ban a member from the server. Prevents rejoin.
 Future<void> banMember({required String serverId, required String peerId}) =>
     RustLib.instance.api.crateApiCrdtBanMember(
@@ -695,7 +659,6 @@ class ChannelFfi {
   final String channelType;
   final String visibility;
   final String posting;
-  final bool isPublic;
   final int slowMode;
   final bool mediaOnly;
   final List<String> visibilityLabels;
@@ -716,7 +679,6 @@ class ChannelFfi {
     required this.channelType,
     required this.visibility,
     required this.posting,
-    required this.isPublic,
     required this.slowMode,
     required this.mediaOnly,
     required this.visibilityLabels,
@@ -735,7 +697,6 @@ class ChannelFfi {
       channelType.hashCode ^
       visibility.hashCode ^
       posting.hashCode ^
-      isPublic.hashCode ^
       slowMode.hashCode ^
       mediaOnly.hashCode ^
       visibilityLabels.hashCode ^
@@ -756,7 +717,6 @@ class ChannelFfi {
           channelType == other.channelType &&
           visibility == other.visibility &&
           posting == other.posting &&
-          isPublic == other.isPublic &&
           slowMode == other.slowMode &&
           mediaOnly == other.mediaOnly &&
           visibilityLabels == other.visibilityLabels &&
@@ -793,6 +753,55 @@ class ChannelGrantFfi {
           peerId == other.peerId &&
           expiresAtMs == other.expiresAtMs &&
           permanent == other.permanent;
+}
+
+/// An invite link as the node's live state judges it now (HOL-SEC-235).
+class InviteLinkFfi {
+  /// The server is ours (we are its anchored owner): a pause offers the reset.
+  final bool ours;
+
+  /// No link lets anyone in now (`ServerState::join_key_admits_nobody`): the key in
+  /// force predates the owner's newest cut-off, a device the owner's roster no longer
+  /// counts set it, or none is in force. Only the owner's reset lifts it.
+  final bool paused;
+
+  /// The key a link must carry (`key=`), from the same state as `paused`; `None` while
+  /// paused, so no link is built from a key the read did not judge.
+  final String? key;
+
+  const InviteLinkFfi({required this.ours, required this.paused, this.key});
+
+  @override
+  int get hashCode => ours.hashCode ^ paused.hashCode ^ key.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is InviteLinkFfi &&
+          runtimeType == other.runtimeType &&
+          ours == other.ours &&
+          paused == other.paused &&
+          key == other.key;
+}
+
+/// What an invite reset did (HOL-SEC-235).
+class InviteResetFfi {
+  /// `None`: the new link stands. Otherwise when it starts working (ms since the epoch):
+  /// the owner's cut-off is dated ahead of this device's clock, so the reset waits for
+  /// the clock to pass it, in RAM only (a restart before then drops it).
+  final PlatformInt64? startsAtMs;
+
+  const InviteResetFfi({this.startsAtMs});
+
+  @override
+  int get hashCode => startsAtMs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is InviteResetFfi &&
+          runtimeType == other.runtimeType &&
+          startsAtMs == other.startsAtMs;
 }
 
 /// Label info for FFI (Dart-visible). `access` labels gate channels and are
@@ -1023,12 +1032,17 @@ class ServerFfi {
   /// Flagged for adults by its owner (the 18+ consent server).
   final bool isNsfw;
 
+  /// Our own fold no longer counts us here and nothing still holds us (a recovery's
+  /// settling dropped us): the app says we may no longer be a member and offers Leave.
+  final bool heldOut;
+
   const ServerFfi({
     required this.serverId,
     required this.name,
     required this.memberCount,
     required this.channelCount,
     required this.isNsfw,
+    required this.heldOut,
   });
 
   @override
@@ -1037,7 +1051,8 @@ class ServerFfi {
       name.hashCode ^
       memberCount.hashCode ^
       channelCount.hashCode ^
-      isNsfw.hashCode;
+      isNsfw.hashCode ^
+      heldOut.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1048,7 +1063,8 @@ class ServerFfi {
           name == other.name &&
           memberCount == other.memberCount &&
           channelCount == other.channelCount &&
-          isNsfw == other.isNsfw;
+          isNsfw == other.isNsfw &&
+          heldOut == other.heldOut;
 }
 
 /// Storage stats for a server, returned to Dart via FFI.

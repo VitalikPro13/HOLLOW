@@ -96,6 +96,9 @@ class RTCVideoRenderer extends ValueNotifier<RTCVideoValue>
   @override
   Future<void> dispose() async {
     if (_disposed) return;
+    // Set before the first await: an overlapping second dispose would
+    // otherwise reach the native side for an already-released texture.
+    _disposed = true;
     await _eventSubscription?.cancel();
     _eventSubscription = null;
     if (_textureId != null) {
@@ -104,7 +107,6 @@ class RTCVideoRenderer extends ValueNotifier<RTCVideoValue>
           'textureId': _textureId,
         });
         _textureId = null;
-        _disposed = true;
       } on PlatformException catch (e) {
         throw 'Failed to RTCVideoRenderer::dispose: ${e.message}';
       }

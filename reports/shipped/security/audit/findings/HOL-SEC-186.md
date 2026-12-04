@@ -12,6 +12,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-25; HOL-SEC-028, HOL-SEC-128 (client JSON enters only through client_json::parse)
 Attacker:    any client
 Found:       2026-10-22 (wave g13, relay fuzzing track)
+Affected:    the official relay and every relay build through 0.12.2
 ```
 
 ## Description

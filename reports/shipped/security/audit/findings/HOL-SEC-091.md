@@ -17,6 +17,7 @@ Traces to:   no claim yet (decision D1); design
              reports/shipped/security/audit/design_D1_door_rooms.md
 Attacker:    anyone who learned a server id, with a throwaway identity
 Found:       2026-10-02 (phase B re-check, decision D1)
+Affected:    every release and relay build through 0.11.1
 ```
 
 ## Description

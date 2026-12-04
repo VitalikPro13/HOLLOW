@@ -14,6 +14,7 @@ Boundary:    TB-1 (relay), TB-3 (server members)
 Traces to:   phase B matrix server_mls A-10 (session 32); the HOL-SEC-089 class
 Attacker:    any device that re-seals a genuine MLS commit or Welcome to us
 Found:       2026-10-03 (matrix rebuild)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

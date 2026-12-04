@@ -479,16 +479,21 @@ impl CrdtResync {
 
     /// A member's digest answered from our log and kept ops: the ops JSON and the reply.
     /// `None` for an ask no honest member sends.
+    /// `peer` (the asking device) is handed only what `ServerState::may_hand` lets it
+    /// take (HOL-SEC-234); the fingerprints stay whole, so a range that differs only by a
+    /// withheld op is answered without it.
     pub(crate) fn answer_digest(
         &self,
         state: &ServerState,
         ask: &crate::crdt::digest::OpDigest,
         given: Option<&crate::crdt::fold::Base>,
+        peer: &str,
     ) -> Option<(String, crate::crdt::digest::DigestReply)> {
         let kept = Self::kept_refs(&self.kept, &state.server_id);
         let asker = crate::crdt::digest::Asker { given, ..crate::crdt::digest::Asker::of(ask) };
         let entries = crate::crdt::digest::entries(state, &kept, Some(asker));
-        let (items, reply) = crate::crdt::digest::answer(&entries, ask)?;
+        let (mut items, reply) = crate::crdt::digest::answer(&entries, ask)?;
+        items.retain(|item| !matches!(item, crate::crdt::digest::Item::Op(op) if !state.may_hand(op, peer)));
         Some((crate::crdt::digest::items_json(&items), reply))
     }
 
@@ -537,7 +542,8 @@ impl CrdtResync {
         if !self.serving.take(asker, now) {
             return ("[]".to_string(), FullPage { busy: true, ..FullPage::default() });
         }
-        let (ops_json, next) = page(&state.served_log(), ask.after.as_ref());
+        let log: Vec<&CrdtOp> = state.served_log().into_iter().filter(|op| state.may_hand(op, asker)).collect();
+        let (ops_json, next) = page(&log, ask.after.as_ref());
         let partial = self.marks.get(&state.server_id).is_some_and(Mark::partial);
         (ops_json, FullPage { next, partial, ..FullPage::default() })
     }
@@ -1833,5 +1839,44 @@ mod tests {
             !upgraded.serve(&state, &FullAsk::default(), "asker", Instant::now()).1.declined,
             "one member's junk op left every replica that heard it refusing to serve, across an upgrade",
         );
+    }
+
+    // a16-sec234b
+    /// HOL-SEC-234: a member answering during a recovery hold hands the join key to no
+    /// asker whose admission the new view does not count, by digest or by full page,
+    /// while that asker still gets every other op it lacks; a member the view admitted
+    /// gets the key. Its fingerprints stay whole.
+    #[test]
+    fn a_sync_answer_during_a_hold_hands_the_key_only_to_a_member_the_view_admitted() {
+        use crate::crdt::hold::tests::{hold_with_a_reset, MOD, NEWCOMER};
+        let (m, moderator, key, rename) = hold_with_a_reset();
+        let (withheld, admitted) = (crate::crdt::testkeys::keys(MOD).1, crate::crdt::testkeys::keys(NEWCOMER).1);
+        let resync = book(&[]);
+        let ask = crate::crdt::digest::first_ask(&crate::crdt::digest::entries(&moderator, &[], None), 1, crate::crdt::digest::new_salt(), None, None);
+        let ops_of = |json: &str| crate::crdt::operations::parse_ops_tolerant(json).ops;
+        let has = |ops: &[CrdtOp], op: &CrdtOp| ops.iter().any(|o| o.hlc == op.hlc && o.author == op.author);
+        let (to_mod, reply) = resync.answer_digest(&m, &ask, None, &withheld).expect("an answer");
+        let to_mod = ops_of(&to_mod);
+        assert!(has(&to_mod, &rename) && !has(&to_mod, &key), "the digest answer handed the key to a member only the hold counts");
+        let (to_new, reply_new) = resync.answer_digest(&m, &ask, None, &admitted).expect("an answer");
+        assert!(has(&ops_of(&to_new), &key), "control: the newcomer the laptop admitted gets the key");
+        assert_eq!(reply.groups, reply_new.groups, "the fingerprints do not depend on the asker");
+        // Every page of the whole log, PAGE_OPS at a time, the budget refilled between asks.
+        let whole = |asker: &str| {
+            let (mut resync, mut ask, mut all, t0) = (book(&[]), FullAsk::default(), Vec::new(), Instant::now());
+            for i in 0..64u64 {
+                let (json, page) = resync.serve(&m, &ask, asker, t0 + Duration::from_secs(i));
+                assert!(!page.busy && !page.declined, "a page is served");
+                all.extend(ops_of(&json));
+                match page.next {
+                    Some(c) => ask.after = Some(c),
+                    None => return all,
+                }
+            }
+            panic!("the pages never ended");
+        };
+        let pages = whole(&withheld);
+        assert!(has(&pages, &rename) && !has(&pages, &key), "the full pages handed the key to a member only the hold counts");
+        assert!(has(&whole(&admitted), &key), "control: the full pages to the newcomer");
     }
 }

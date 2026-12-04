@@ -32,7 +32,7 @@ Your identity is a cryptographic keypair. Zero registrations. One recovery phras
 ### Messages and files
 
 - Messages sent while you're offline are waiting when you come back. The relay holds them as ciphertext, in memory only, for a short time.
-- Files up to 34 MB go straight between devices. Larger ones use Hollow Share, which spreads the transfer across peers the way BitTorrent does.
+- Files up to 34 MB go directly between friends' devices, and through the relay with everyone else.
 - Vault splits encrypted files into erasure-coded shards across server members, so a file survives when some of them go offline.
 - The Archive tab shows every message in your local encrypted database, and you can export all of it.
 
@@ -45,7 +45,6 @@ Your identity is a cryptographic keypair. Zero registrations. One recovery phras
 ### Communities
 
 - Servers with text and voice channels, roles and permissions. Their state syncs between members through signed CRDTs, with no central copy.
-- Public channels that anyone with the server ID or a join link can read without joining, in the app or on the [website](https://hollow.anonlisten.com/).
 - Optional Twitch verification, to limit a server to your followers or subscribers.
 - Avatars, banners and frames from independent artists in the [Hollow Shop](https://shop.anonlisten.com/). You buy on the artist's Ko-fi page, and Hollow takes no cut.
 
@@ -59,10 +58,10 @@ If you find a vulnerability, please report it privately as described in [SECURIT
 
 | Platform | Links |
 |----------|------|
-| Windows (10+) | [.exe](https://anonlisten.com/hollow/releases/hollow-0.14.2-win64-setup.exe) / [.zip](https://anonlisten.com/hollow/releases/hollow-0.14.2-win64.zip) |
-| macOS (12+) | [.dmg](https://anonlisten.com/hollow/releases/hollow-0.14.2.dmg) |
-| Linux | [Flatpak](https://anonlisten.com/hollow/releases/hollow-0.14.2-linux-x86_64.flatpak) / [.tar.gz](https://anonlisten.com/hollow/releases/hollow-0.14.2-linux.tar.gz) |
-| Android (7+) | [.apk](https://anonlisten.com/hollow/releases/hollow-0.14.2-android.apk) |
+| Windows (10+) | [.exe](https://anonlisten.com/hollow/releases/hollow-0.14.4-win64-setup.exe) / [.zip](https://anonlisten.com/hollow/releases/hollow-0.14.4-win64.zip) |
+| macOS (12+) | [.dmg](https://anonlisten.com/hollow/releases/hollow-0.14.4.dmg) |
+| Linux | [Flatpak](https://anonlisten.com/hollow/releases/hollow-0.14.4-linux-x86_64.flatpak) / [.tar.gz](https://anonlisten.com/hollow/releases/hollow-0.14.4-linux.tar.gz) |
+| Android (7+) | [.apk](https://anonlisten.com/hollow/releases/hollow-0.14.4-android.apk) |
 | iOS (15+) | [App Store](https://apps.apple.com/app/id6777748033) |
 
 What changed in each version is on the [releases page](https://github.com/VitalikPro13/HOLLOW/releases).
@@ -89,7 +88,7 @@ The relay is written in C++ on uWebSockets. It handles TLS 1.3 itself, with no r
 - [Privacy Policy](legal/PRIVACY_POLICY.md): what data exists, where, and what we can access (nothing)
 - [Terms of Use](legal/TERMS_OF_USE.md): plain-language terms
 - [Relay Documentation](relay-uws/README.md): relay architecture, benchmarks, deployment
-- [Internal Security Review](reports/shipped/security/SECURITY_AUDIT_2026_10.pdf): report as of 0.14, revised Nov 15, 2026 (PDF)
+- [Internal Security Review](reports/shipped/security/SECURITY_AUDIT_2026_10.pdf): advisories for released versions and a record of what the reviews caught before release, as of 0.14.4, revised Dec 4, 2026 (PDF)
 - [Legality Research](legal/legality.md): age verification, illegal-content/CSAM liability, encryption regulations, legal precedents (US/UK/EU)
 - [Transparency Report](legal/transparency_report.md): legal requests received and data disclosure
 

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use super::super::authority::{AuthorityView, ViewEntry};
 use super::super::fold::RowKind;
 use super::super::operations::{CrdtOp, CrdtPayload as P, MemberRole};
-use super::super::refold::{ChannelField, ElementKey, Unpublished};
+use super::super::refold::{ChannelField, ElementKey};
 use super::super::server_state::{Founder, ServerState};
 use super::super::testkeys::keys;
 use super::*;
@@ -161,7 +161,7 @@ fn laptop_counted() -> Vec<String> {
     vec![keys(MOD_LAPTOP).1]
 }
 
-fn answer_of(e: &Refolded, chosen: &[ElementKey], put_back: &[Unpublished]) -> LocalAnswer {
+fn answer_of(e: &Refolded, chosen: &[ElementKey]) -> LocalAnswer {
     LocalAnswer {
         member: e.member.clone(),
         device: e.device.clone(),
@@ -169,45 +169,41 @@ fn answer_of(e: &Refolded, chosen: &[ElementKey], put_back: &[Unpublished]) -> L
         below: e.below.clone(),
         shown: e.review.clone(),
         chosen: chosen.iter().map(ElementKey::to_key).collect(),
-        put_back: put_back.to_vec(),
     }
 }
 
 /// The core case (decisions 20, 21): a stolen admin's post-T writes an owner checkpoint
-/// folded; AUTO and Unpublish revert at once, the ban waits for the owner's answer.
+/// folded; AUTO reverts at once, the ban waits for the owner's answer.
 #[test]
 fn a_stolen_mods_post_t_ban_inside_an_owner_checkpoint_is_refolded() {
     let mut w = World::new();
     let member = keys(MEMBER).1;
     w.write(false, P::ServerSettingChanged { key: "description".into(), value: "thief".into() });
     w.write(false, P::MemberBanned { peer_id: member.clone(), seen: None });
-    w.write(false, P::ChannelPublicChanged { channel_id: w.general.clone(), is_public: true });
     let dr = w.steal(Some(w.r_hex()), &laptop_counted());
-    assert!(w.owner.is_banned(&member) && w.owner.channels[&w.general].effective_public(), "precondition: the base folded the thief's writes");
+    assert!(w.owner.is_banned(&member), "precondition: the base folded the thief's writes");
     assert_eq!(w.owner.refold_triggers().len(), 1, "the DR triggers a re-fold");
 
     let entries = w.refold();
     assert!(!w.owner.settings.contains_key("description"), "AUTO: the description R lacked is gone");
-    assert!(!w.owner.channels[&w.general].effective_public(), "UNPUBLISH: the channel made public after T is closed");
     assert!(w.owner.is_banned(&member), "REVIEW: the ban stands until the owner answers");
     let [e] = entries.as_slice() else { panic!("one entry: {entries:?}") };
     assert_eq!(e.pair(), (keys(MOD).1.as_str(), keys(MOD_PHONE).1.as_str()));
     assert_eq!((e.by.clone(), e.dr.clone(), e.r.clone()), (keys(PHONE).1, hex::encode(dr.content_hash()), w.r_hex()));
     assert!(e.sig_verifies(&w.owner.server_id) && e.opened.is_some() && e.answered.is_none(), "listed, signed by the writing owner device: sig {} opened {:?} answered {:?}", e.sig_verifies(&w.owner.server_id), e.opened, e.answered);
     assert_eq!(e.review.iter().map(|i| i.key.clone()).collect::<Vec<_>>(), vec![ElementKey::Ban(member.clone()).to_key()]);
-    assert_eq!(e.unpublished.len(), 1);
+    assert!(e.unpublished.is_empty(), "public channels are removed: nothing to unpublish");
     assert!(w.owner.refold_triggers().is_empty(), "the base's entry suppresses the pair");
     assert!(!w.owner.checkpoint_due(&keys(OWNER).1, super::super::hlc::wall_clock_ms()), "nothing more is due");
     assert!(w.pinned(&w.r_hex()) && w.pinned(&e.dr), "R and the DR are pinned while the entry is unanswered");
 
-    let a = answer_of(e, &[ElementKey::Ban(member.clone())], &e.unpublished);
+    let a = answer_of(e, &[ElementKey::Ban(member.clone())]);
     assert!(w.owner.refold_entry_valid(e), "the entry checks out before it is answered");
     w.owner.refold_answers.push(a);
     let entries = w.refold();
     assert!(!w.owner.is_banned(&member) && w.owner.is_member(&member), "the confirmed ban is undone with its removal");
-    assert!(w.owner.channels[&w.general].effective_public(), "Put back opens the channel again");
     let answered = entries[0].valid_answer(&w.owner.server_id).expect("answered, signed by the answering device");
-    assert!(!answered.timeout && answered.undone.contains(&ElementKey::Ban(member.clone()).to_key()) && answered.put_back == vec![w.general.clone()]);
+    assert!(!answered.timeout && answered.undone.contains(&ElementKey::Ban(member.clone()).to_key()) && answered.put_back.is_empty());
     assert!(entries[0].review.is_empty() && entries[0].unpublished.is_empty());
     assert!(!w.pinned(&w.r_hex()), "R goes once no unanswered entry needs it");
     assert!(w.pinned(&entries[0].dr), "the DR stays 30 days after the entry");
@@ -335,7 +331,7 @@ fn a_reverted_existence_resets_its_sub_stamps_and_refolds_held_ops() {
     let e = &entries[0];
     let key = ElementKey::ChannelExist(two.clone());
     assert!(e.review.iter().any(|i| i.key == key.to_key() && i.stamp == gone.hlc), "the deletion is listed: {:?}", e.review);
-    w.owner.refold_answers.push(answer_of(e, &[key], &[]));
+    w.owner.refold_answers.push(answer_of(e, &[key]));
     w.refold();
     let ch = w.owner.channels.get(&two).expect("the channel is back");
     assert_eq!(ch.name, "two", "R's entry, its sub-stamps reset to R's");
@@ -350,15 +346,14 @@ fn a_reverted_existence_resets_its_sub_stamps_and_refolds_held_ops() {
 fn undoing_a_deletion_brings_access_back_at_its_most_restrictive() {
     let mut w = World::new();
     let general = w.general.clone();
-    w.write(true, P::ChannelPublicChanged { channel_id: general.clone(), is_public: true });
     w.write(false, P::ChannelRemoved { channel_id: general.clone() });
     let restore = Some(w.r_hex());
     w.steal(restore, &laptop_counted());
     let entries = w.refold();
-    w.owner.refold_answers.push(answer_of(&entries[0], &[ElementKey::ChannelExist(general.clone())], &[]));
+    w.owner.refold_answers.push(answer_of(&entries[0], &[ElementKey::ChannelExist(general.clone())]));
     w.refold();
     let ch = w.owner.channels.get(&general).expect("the channel is back");
-    assert!(ch.restricted() && !ch.effective_public(), "an honest public flag from before the deletion never comes back with it");
+    assert!(ch.restricted() && !ch.is_public, "the channel comes back restricted");
 }
 
 /// The first re-fold per pair wins: a sibling owner device whose base carries the entry
@@ -437,19 +432,6 @@ fn a_refold_that_loses_a_tie_runs_again() {
     assert!(!w.owner.settings.contains_key("description"));
 }
 
-/// T is read only on the member's clock: a public write at or before T waits for the owner.
-#[test]
-fn a_refold_reads_t_only_on_the_members_clock() {
-    let mut w = World::new();
-    w.write(false, P::ChannelPublicChanged { channel_id: w.general.clone(), is_public: true });
-    w.t_ms = i64::try_from(super::super::hlc::wall_clock_ms()).unwrap() + 60_000;
-    let restore = Some(w.r_hex());
-    w.steal(restore, &laptop_counted());
-    let entries = w.refold();
-    assert!(w.owner.channels[&w.general].effective_public(), "stamped before the member's T: not undone without the owner");
-    assert!(entries[0].unpublished.is_empty() && entries[0].review.iter().any(|i| i.key == ElementKey::ChannelPublic(w.general.clone()).to_key()));
-}
-
 /// A listed entry closes as kept 30 days after it opened (owner clocks); a person's
 /// answer stored meanwhile replaces the timeout once.
 #[test]
@@ -470,7 +452,7 @@ fn a_listed_entry_times_out_and_a_stored_answer_still_applies() {
     let entries = w.refold();
     assert!(entries[0].valid_answer(&sid).is_some_and(|a| a.timeout), "closed after 30 days");
     assert!(w.owner.is_banned(&member), "a timeout keeps everything");
-    w.owner.refold_answers.push(answer_of(&shown, &[ElementKey::Ban(member.clone())], &[]));
+    w.owner.refold_answers.push(answer_of(&shown, &[ElementKey::Ban(member.clone())]));
     let entries = w.refold();
     assert!(entries[0].valid_answer(&sid).is_some_and(|a| !a.timeout), "the person's answer replaces the timeout");
     assert!(!w.owner.is_banned(&member));
@@ -487,7 +469,7 @@ fn a_settling_reruns_a_post_r_refold_and_reopens_its_answer() {
     let restore = Some(w.r_hex());
     w.steal(restore, &laptop_counted());
     let entries = w.refold();
-    w.owner.refold_answers.push(answer_of(&entries[0], &[], &[]));
+    w.owner.refold_answers.push(answer_of(&entries[0], &[]));
     let entries = w.refold();
     assert!(entries[0].answered.is_some(), "precondition: answered after R");
     w.owner.refold_answers.clear();
@@ -753,7 +735,7 @@ fn an_owner_answer_survives_a_restart_until_a_checkpoint_carries_it() {
     let entries = w.refold();
     let e = &entries[0];
     w.owner
-        .take_refold_answer(&keys(OWNER).1, &e.member, &e.device, e.below.clone(), &[ElementKey::Ban(member.clone()).to_key()], &[])
+        .take_refold_answer(&keys(OWNER).1, &e.member, &e.device, e.below.clone(), &[ElementKey::Ban(member.clone()).to_key()])
         .expect("the owner confirms the ban's undo");
     let stored = w.owner.refold_answers_json().expect("an answer to keep");
     let rows: Vec<(CrdtOp, Option<u64>)> =
@@ -790,7 +772,7 @@ fn review258_undoing_a_deletion_brings_the_channels_pins_back() {
     let restore = Some(w.r_hex());
     w.steal(restore, &laptop_counted());
     let entries = w.refold();
-    w.owner.refold_answers.push(answer_of(&entries[0], &[ElementKey::ChannelExist(two.clone())], &[]));
+    w.owner.refold_answers.push(answer_of(&entries[0], &[ElementKey::ChannelExist(two.clone())]));
     w.refold();
     assert!(w.owner.channels.contains_key(&two), "the channel is back");
     assert_eq!(w.owner.get_pinned_messages(&two), vec!["m-r".to_string()], "R's pin comes back with its channel");
@@ -848,10 +830,37 @@ fn undoing_a_channel_the_lane_made_takes_its_pin_state() {
     w.steal(restore, &laptop_counted());
     let entries = w.refold();
     if !entries.is_empty() {
-        w.owner.refold_answers.push(answer_of(&entries[0], &[ElementKey::ChannelExist(three.clone())], &[]));
+        w.owner.refold_answers.push(answer_of(&entries[0], &[ElementKey::ChannelExist(three.clone())]));
         w.refold();
     }
     let base = &w.owner.base.as_ref().unwrap().state;
     assert!(!base.channels.contains_key(&three), "the lane's channel is undone");
     assert!(!base.pinned_by.contains_key(&three) && !base.stamps.pins.contains_key(&three), "and its pin state, in the checkpoint itself");
+}
+
+// t7-pubch5
+/// Public channels are removed: an undo that puts a channel back from R never carries
+/// R's 0.14 public flag into our checkpoint once our fold has closed the channel.
+#[test]
+fn t7_b_our_checkpoint_never_carries_a_flag_a_refold_put_back() {
+    let mut w = World::new();
+    let general = w.general.clone();
+    w.owner.channels.get_mut(&general).unwrap().is_public = true;
+    w.cp_r = checkpoint(&mut w.owner);
+    assert!(w.owner.base.as_ref().unwrap().state.channels[&general].is_public, "precondition: R carries the flag no close answered");
+    w.owner.author_checked(P::ChannelPublicChanged { channel_id: general.clone(), is_public: false }).expect("the owner closes it");
+    assert!(!w.owner.channels[&general].is_public, "precondition: our fold closed it");
+    w.phone.ingest_remote(&log_of(&w.owner));
+    w.laptop.ingest_remote(&log_of(&w.owner));
+    w.t_ms = i64::try_from(super::super::hlc::wall_clock_ms()).unwrap() - 1;
+    w.write(false, P::ChannelAdded { channel_id: general.clone(), name: "general".into(), category: None, channel_type: "text".into() });
+    w.steal(Some(w.r_hex()), &laptop_counted());
+    let entries = w.refold();
+    let key = ElementKey::ChannelExist(general.clone());
+    assert!(entries[0].review.iter().any(|i| i.key == key.to_key()), "the thief's write is listed: {:?}", entries[0].review);
+    w.owner.refold_answers.push(answer_of(&entries[0], &[key]));
+    w.refold();
+    let written = &w.owner.base.as_ref().expect("the re-fold checkpoint").state;
+    assert!(written.channels.contains_key(&general), "precondition: the channel is put back from R");
+    assert!(!written.channels[&general].is_public, "the checkpoint carries R's public flag on");
 }

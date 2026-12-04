@@ -122,6 +122,16 @@ pub(crate) async fn handle_webrtc_send_signal(
         hollow_log!("[HOLLOW-WEBRTC] Not dialling {peer_id}: no friendship or shared server");
         return;
     }
+    // HOL-SEC-237: the general lane to a non-friend is relay-only (Share keeps its
+    // own STUN-only rules).
+    let payload = if matches!(signal_type.as_str(), "offer" | "answer" | "ice") {
+        let Some(p) = super::ice_privacy::outgoing(payload, &peer_id, local_master, db_path, db_passphrase).await else {
+            return;
+        };
+        p
+    } else {
+        payload
+    };
     let msg = match signal_type.as_str() {
         "offer" => HavenMessage::RtcOffer { sdp: payload, conn_id },
         "answer" => HavenMessage::RtcAnswer { sdp: payload, conn_id },
@@ -136,24 +146,6 @@ pub(crate) async fn handle_webrtc_send_signal(
                 }
             } else {
                 hollow_log!("[HOLLOW-WEBRTC] Failed to parse ICE payload");
-                return;
-            }
-        }
-        // Hollow Share's dedicated STUN-only data channel — own variants so a
-        // pre-Share-lane client drops them instead of mistaking a Share offer
-        // for a general one (see HavenMessage::RtcShareOffer).
-        "share_offer" => HavenMessage::RtcShareOffer { sdp: payload, conn_id },
-        "share_answer" => HavenMessage::RtcShareAnswer { sdp: payload, conn_id },
-        "share_ice" => {
-            if let Ok(ice) = serde_json::from_str::<serde_json::Value>(&payload) {
-                HavenMessage::RtcShareIceCandidate {
-                    candidate: ice["candidate"].as_str().unwrap_or("").to_string(),
-                    sdp_mid: ice["sdpMid"].as_str().unwrap_or("").to_string(),
-                    sdp_mline_index: ice["sdpMLineIndex"].as_u64().unwrap_or(0) as u32,
-                    conn_id,
-                }
-            } else {
-                hollow_log!("[HOLLOW-WEBRTC] Failed to parse Share ICE payload");
                 return;
             }
         }
@@ -206,8 +198,37 @@ fn pick_online_device(
 /// rejects any Call* that arrives in the clear.
 ///
 /// No session means no send: a call signal is NEVER worth a plaintext fallback.
+/// Boxed in its own frame: the event loop sits near the bottom of the Windows
+/// debug worker stack, and the per-target scrub made this future larger.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_call_send_signal(
+pub(crate) fn handle_call_send_signal<'a>(
+    peer_id: String,
+    signal_type: String,
+    payload: String,
+    call_book: &'a mut super::call_book::CallBook,
+    olm: &'a mut OlmManager,
+    crypto_store: &'a CryptoStore,
+    event_tx: &'a mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &'a tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &'a HashMap<String, std::collections::HashSet<String>>,
+    key_request_in_flight: &'a mut HashMap<String, std::time::Instant>,
+    // THIS device's identity — signs the KeyRequest.
+    device_keypair: &'a NativeKeypair,
+    device_peer_id: &'a str,
+    // OUR master id — one half of the deterministic DM room code.
+    local_master: &'a str,
+    db_path: &'a str,
+    db_passphrase: &'a str,
+) -> super::swarm::BoxedStep<'a> {
+    Box::pin(call_send_signal(
+        peer_id, signal_type, payload, call_book, olm, crypto_store, event_tx, ws_cmd_tx,
+        ws_room_peers, key_request_in_flight, device_keypair, device_peer_id, local_master,
+        db_path, db_passphrase,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_send_signal(
     peer_id: String,
     signal_type: String,
     payload: String,
@@ -218,22 +239,49 @@ pub(crate) async fn handle_call_send_signal(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     key_request_in_flight: &mut HashMap<String, std::time::Instant>,
-    // THIS device's identity — signs the KeyRequest.
     device_keypair: &NativeKeypair,
     device_peer_id: &str,
-    // OUR master id — one half of the deterministic DM room code.
     local_master: &str,
+    db_path: &str,
+    db_passphrase: &str,
 ) {
-    let Some(msg) = build_call_signal(&signal_type, payload) else { return; };
+    let Some(msg) = build_call_signal(&signal_type, payload.clone()) else { return; };
     let targets = call_targets(call_book, ws_room_peers, &peer_id, &msg);
     if targets.is_empty() {
         hollow_log!("[HOLLOW-CALL] {signal_type} for {peer_id} not sent: nobody has taken the call yet");
     }
     for target in targets {
+        // HOL-SEC-237: a relay-only leg's signals name no direct address of ours.
+        // Dart addresses an outgoing call by the friend's MASTER, which is never
+        // trusted (G1), so the leg is judged as the device the call book sends it
+        // to; a target the book did not place is judged as what Dart addressed.
+        let judged = if target.placed { &target.device } else { &peer_id };
+        let Some(kept) = super::ice_privacy::outgoing(payload.clone(), judged, local_master, db_path, db_passphrase).await else {
+            continue;
+        };
+        let Some(msg) = build_call_signal(&signal_type, kept) else { continue };
         send_call_signal_to(
-            &target, &signal_type, &peer_id, &msg, olm, crypto_store, event_tx, ws_cmd_tx,
+            &target.device, &signal_type, &peer_id, &msg, olm, crypto_store, event_tx, ws_cmd_tx,
             ws_room_peers, key_request_in_flight, device_keypair, device_peer_id, local_master,
         ).await;
+    }
+}
+
+/// One device a call signal of ours goes to.
+struct CallTarget {
+    device: String,
+    /// The call book put it there (it rang, answered, or rang us), so the leg
+    /// is with this device; otherwise it is only a pick for the addressed id.
+    placed: bool,
+}
+
+impl CallTarget {
+    fn placed(device: impl Into<String>) -> Self {
+        Self { device: device.into(), placed: true }
+    }
+
+    fn picked(device: impl Into<String>) -> Self {
+        Self { device: device.into(), placed: false }
     }
 }
 
@@ -247,18 +295,18 @@ fn call_targets(
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     peer_id: &str,
     msg: &HavenMessage,
-) -> Vec<String> {
+) -> Vec<CallTarget> {
     if let HavenMessage::CallInvite { call_id, .. } = msg {
         let mut devices = super::crypto_handler::online_devices_for(ws_room_peers, peer_id);
         if devices.is_empty() {
-            return vec![peer_id.to_string()];
+            return vec![CallTarget::picked(peer_id)];
         }
         devices.sort();
         book.start_ring(call_id, &super::resolver::resolve(peer_id), &devices);
-        return devices;
+        return devices.into_iter().map(CallTarget::placed).collect();
     }
     if ws_room_peers.values().any(|peers| peers.contains(peer_id)) {
-        return vec![peer_id.to_string()];
+        return vec![CallTarget::picked(peer_id)];
     }
     let hangup = matches!(msg, HavenMessage::CallEnd { .. });
     if let Some(call_id) = call_id_of(msg).filter(|c| book.is_ring(c)) {
@@ -270,7 +318,7 @@ fn call_targets(
         if hangup {
             book.forget(call_id);
         }
-        return targets;
+        return targets.into_iter().map(CallTarget::placed).collect();
     }
     if let Some(call_id) = call_id_of(msg)
         && let Some(caller) = book.caller_device(call_id).map(str::to_string)
@@ -278,12 +326,12 @@ fn call_targets(
         if matches!(msg, HavenMessage::CallEnd { .. } | HavenMessage::CallReject { .. } | HavenMessage::CallBusy { .. }) {
             book.forget_incoming(call_id);
         }
-        return vec![caller];
+        return vec![CallTarget::placed(caller)];
     }
     if let Some(device) = book.answered_device_for_master(&super::resolver::resolve(peer_id)) {
-        return vec![device.to_string()];
+        return vec![CallTarget::placed(device)];
     }
-    vec![pick_online_device(ws_room_peers, peer_id)]
+    vec![CallTarget::picked(pick_online_device(ws_room_peers, peer_id))]
 }
 
 /// The call a signal is about, when it names one.
@@ -620,7 +668,10 @@ pub(crate) async fn handle_call_signal_message(
                     return;
                 }
             }
-            call_book.note_incoming(&call_id, peer_str);
+            if !call_book.note_incoming(&call_id, peer_str) {
+                hollow_log!("[HOLLOW-CALL] Dropped CallInvite from {peer_str} call={call_id}: another device holds that call");
+                return;
+            }
             // SECURITY (Phase 6.25): Don't log sframe_key length/presence.
             hollow_log!("[HOLLOW-CALL] CallInvite from {peer_str} call={call_id} video={video} key_len={}", sframe_key.len());
             emit!("invite", serde_json::json!({
@@ -658,9 +709,18 @@ pub(crate) async fn handle_call_signal_message(
         }
         HavenMessage::CallSdpOffer { call_id, sdp } => {
             // SECURITY (Phase 6.25): SDP size limit.
-            if sdp.len() > MAX_SDP_SIZE {
-                hollow_log!("[HOLLOW-SECURITY] BLOCKED CallSdpOffer — size {} exceeds limit from {peer_str}", sdp.len());
-                return;
+            match super::sdp_gate::refusal(&sdp) {
+                None => {}
+                Some(super::sdp_gate::SdpRefusal::TooLarge) => {
+                    hollow_log!("[HOLLOW-SECURITY] BLOCKED CallSdpOffer — size {} exceeds limit from {peer_str}", sdp.len());
+                    return;
+                }
+                Some(why) => {
+                    // Dart rebuilds the media session (rate-limited), as for a lost link.
+                    hollow_log!("[HOLLOW-SECURITY] BLOCKED CallSdpOffer from {peer_str} call={call_id}: {why}");
+                    emit!("sdp_over_cap", serde_json::json!({"call_id": call_id, "of": "sdp_offer"}).to_string());
+                    return;
+                }
             }
             hollow_log!("[HOLLOW-CALL] CallSdpOffer from {peer_str} call={call_id}");
             emit!("sdp_offer", serde_json::json!({
@@ -669,9 +729,18 @@ pub(crate) async fn handle_call_signal_message(
             }).to_string());
         }
         HavenMessage::CallSdpAnswer { call_id, sdp } => {
-            if sdp.len() > MAX_SDP_SIZE {
-                hollow_log!("[HOLLOW-SECURITY] BLOCKED CallSdpAnswer — size {} exceeds limit from {peer_str}", sdp.len());
-                return;
+            match super::sdp_gate::refusal(&sdp) {
+                None => {}
+                Some(super::sdp_gate::SdpRefusal::TooLarge) => {
+                    hollow_log!("[HOLLOW-SECURITY] BLOCKED CallSdpAnswer — size {} exceeds limit from {peer_str}", sdp.len());
+                    return;
+                }
+                Some(why) => {
+                    // Dart rebuilds the media session (rate-limited), as for a lost link.
+                    hollow_log!("[HOLLOW-SECURITY] BLOCKED CallSdpAnswer from {peer_str} call={call_id}: {why}");
+                    emit!("sdp_over_cap", serde_json::json!({"call_id": call_id, "of": "sdp_answer"}).to_string());
+                    return;
+                }
             }
             hollow_log!("[HOLLOW-CALL] CallSdpAnswer from {peer_str} call={call_id}");
             emit!("sdp_answer", serde_json::json!({
@@ -715,8 +784,8 @@ pub(crate) async fn handle_call_signal_message(
             emit!("screen_state", json.to_string());
         }
         HavenMessage::CallScreenOffer { call_id, sdp } => {
-            if sdp.len() > MAX_SDP_SIZE {
-                hollow_log!("[HOLLOW-SECURITY] BLOCKED CallScreenOffer — size {} exceeds limit from {peer_str}", sdp.len());
+            if let Some(why) = super::sdp_gate::refusal(&sdp) {
+                hollow_log!("[HOLLOW-SECURITY] BLOCKED CallScreenOffer from {peer_str}: {why}");
                 return;
             }
             hollow_log!("[HOLLOW-CALL] CallScreenOffer from {peer_str} call={call_id}");
@@ -726,8 +795,8 @@ pub(crate) async fn handle_call_signal_message(
             }).to_string());
         }
         HavenMessage::CallScreenAnswer { call_id, sdp } => {
-            if sdp.len() > MAX_SDP_SIZE {
-                hollow_log!("[HOLLOW-SECURITY] BLOCKED CallScreenAnswer — size {} exceeds limit from {peer_str}", sdp.len());
+            if let Some(why) = super::sdp_gate::refusal(&sdp) {
+                hollow_log!("[HOLLOW-SECURITY] BLOCKED CallScreenAnswer from {peer_str}: {why}");
                 return;
             }
             hollow_log!("[HOLLOW-CALL] CallScreenAnswer from {peer_str} call={call_id}");
@@ -1436,6 +1505,7 @@ pub(crate) async fn unseat_unqualified(
 
 // ── VoiceChannelSendSignal ───────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_voice_channel_send_signal(
     server_id: String,
     channel_id: String,
@@ -1452,6 +1522,8 @@ pub(crate) async fn handle_voice_channel_send_signal(
     local_peer_str: &str,
     device_peer_id: &str,
     event_tx: &mpsc::Sender<NetworkEvent>,
+    db_path: &str,
+    db_passphrase: &str,
 ) {
     // BELT: a targeted VC signal aimed at OURSELVES, in either id form, is always
     // an upstream bug, so drop it loudly instead of flooding MessageSendFailed per
@@ -1461,6 +1533,16 @@ pub(crate) async fn handle_voice_channel_send_signal(
         return;
     }
     hollow_log!("[HOLLOW-VC] Send signal {signal_type} to {peer_id} in vc {channel_id}");
+    // HOL-SEC-237: each leg in the room picks its own policy, a non-friend's is
+    // relay-only. Broadcast state signals name no peer and carry no address.
+    let payload = if peer_id.is_empty() {
+        payload
+    } else {
+        let Some(p) = super::ice_privacy::outgoing(payload, &peer_id, local_peer_str, db_path, db_passphrase).await else {
+            return;
+        };
+        p
+    };
     let Some(envelope) = build_vc_signal_envelope(&signal_type, &server_id, &channel_id, &payload) else {
         return;
     };
@@ -1477,11 +1559,17 @@ pub(crate) async fn handle_voice_channel_send_signal(
             &server_id, &channel_id, local_peer_str,
         );
     } else {
-        // Targeted SDP/ICE: Olm encrypted + SendDirect.
+        // Targeted SDP/ICE: Olm encrypted + SendDirect. A seat met moments ago may not
+        // be keyed yet: its signals wait for the session in order and start the exchange,
+        // so a call's first offer is not lost.
         let env_json = serde_json::to_string(&envelope).unwrap_or_default();
-        super::crypto_handler::send_encrypted_message_in_room(
-            olm, crypto_store, &peer_id, &server_id, &env_json, event_tx, ws_cmd_tx,
-        ).await;
+        if olm.has_session(&peer_id) {
+            super::crypto_handler::send_encrypted_message_in_room(
+                olm, crypto_store, &peer_id, &server_id, &env_json, event_tx, ws_cmd_tx,
+            ).await;
+        } else {
+            super::olm_lane::carry_json(ws_cmd_tx, &peer_id, Some(&server_id), env_json, super::olm_lane::NoSession::Queue);
+        }
     }
 }
 
@@ -1945,6 +2033,143 @@ pub(crate) fn vc_rate_check(
     }
 }
 
+/// Whether `peer_id` may learn that we sit in `cid` of `room`. A server room: a member
+/// who can see the channel (J3; no state = nobody). A meeting: a device seated in its
+/// group, never a knocker in the waiting room (the group is the membership).
+fn may_hear_our_seat(
+    server_states: &HashMap<String, ServerState>,
+    mls: Option<&MlsManager>,
+    room: &str,
+    cid: &str,
+    peer_id: &str,
+) -> bool {
+    if super::conference::is_conference_sid(room) {
+        return mls.is_some_and(|m| super::conference::seated(&m.group_leaves(room), peer_id));
+    }
+    server_states
+        .get(room)
+        .is_some_and(|s| s.is_member(peer_id) && s.can_see_channel(peer_id, cid))
+}
+
+/// The voice channels of `room` we sit in. A key is `"{room}:{channel}"`; a meeting's
+/// room itself holds a colon (`conf:{id}`), so the room is stripped as a prefix.
+fn our_seats_in<'a>(
+    voice_channel_participants: &'a HashMap<String, std::collections::HashSet<String>>,
+    local_peer_str: &'a str,
+    device_peer_id: &'a str,
+    room: &'a str,
+) -> impl Iterator<Item = &'a str> + 'a {
+    voice_channel_participants.iter().filter_map(move |(vc_key, vc_peers)| {
+        if !vc_peers.contains(device_peer_id) && !vc_peers.contains(local_peer_str) {
+            return None;
+        }
+        vc_key.strip_prefix(room)?.strip_prefix(':')
+    })
+}
+
+/// Tells `peer_id`, a device that is behind on us (it just came into `room`, or the
+/// relay's fresh `members` lists it as new), which voice channels of `room` we sit in.
+/// Until it hears this it refuses every VC signal from us. One plaintext join carried
+/// in Olm, idempotent at the receiver: a device just back likely holds a stale MLS
+/// epoch. Nothing while our session is hidden (frozen view).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reannounce_voice_seats(
+    voice_channel_participants: &HashMap<String, std::collections::HashSet<String>>,
+    server_states: &HashMap<String, ServerState>,
+    mls: Option<&MlsManager>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    local_peer_str: &str,
+    device_peer_id: &str,
+    room: &str,
+    peer_id: &str,
+    why: &str,
+) {
+    if super::ws_client::backgrounded() {
+        return;
+    }
+    for vc_cid in our_seats_in(voice_channel_participants, local_peer_str, device_peer_id, room) {
+        if !may_hear_our_seat(server_states, mls, room, vc_cid, peer_id) {
+            continue;
+        }
+        hollow_log!("[HOLLOW-VC] Re-announcing our presence in {vc_cid} to {peer_id} ({why})");
+        // The room is KNOWN here, so send into it directly rather than through
+        // `ws_room_for_peer` (first-match is the silent one-way-loss trap).
+        super::olm_lane::carry(
+            ws_cmd_tx, peer_id, Some(room),
+            &HavenMessage::VoiceChannelJoin {
+                server_id: room.to_string(),
+                channel_id: vc_cid.to_string(),
+            },
+            super::olm_lane::NoSession::Queue,
+        );
+    }
+}
+
+/// Says our voice seats in `room` again to the whole room after OUR session resumed:
+/// the relay told the room we left when our socket went, and every device there
+/// dropped our seat. Called with the relay's fresh `members` (`room_set`), never the
+/// list we kept through the drop, so a device that left meanwhile is not handed a
+/// buffered frame and a push wake. The stayers are current, so it is the original
+/// join's shape: MLS (a restricted channel's subgroup, D4), and an Olm copy only to
+/// listed viewer devices that hold no leaf (one listed in another room only is not
+/// here). A meeting: its group alone. The caller keeps the debt while our session is
+/// hidden. Returns the devices sent an Olm copy.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn announce_seats_to_room(
+    mls: &mut Option<MlsManager>,
+    crypto_store: &CryptoStore,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    server_states: &HashMap<String, ServerState>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    voice_channel_participants: &HashMap<String, std::collections::HashSet<String>>,
+    local_peer_str: &str,
+    device_peer_id: &str,
+    room: &str,
+    room_set: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    let mut carried = std::collections::HashSet::new();
+    let seats: Vec<String> = our_seats_in(voice_channel_participants, local_peer_str, device_peer_id, room)
+        .map(str::to_string)
+        .collect();
+    for cid in seats {
+        let envelope = MessageEnvelope::VoiceChannelJoin { sid: room.to_string(), cid: cid.clone() };
+        if super::conference::is_conference_sid(room) {
+            if let Some(m) = mls.as_mut().filter(|m| m.has_group(room)) {
+                let _ = super::crypto_handler::send_mls_broadcast(m, ws_cmd_tx, room, &envelope, crypto_store, None);
+            }
+            hollow_log!("[HOLLOW-VC] Re-announcing our presence in {cid} to the meeting (our session resumed)");
+            continue;
+        }
+        let Some(state) = server_states.get(room) else { continue };
+        send_vc_mls(mls, ws_cmd_tx, server_states, crypto_store, room, &cid, &envelope);
+        let group = if state.channel_uses_subgroup(&cid) {
+            crate::crypto::subgroup_id(room, &cid)
+        } else {
+            room.to_string()
+        };
+        let leafless = super::crypto_handler::leafless_member_devices_where(
+            mls, &group, state, ws_room_peers, local_peer_str, |m| state.can_see_channel(m, &cid),
+        );
+        let plain = HavenMessage::VoiceChannelJoin { server_id: room.to_string(), channel_id: cid.clone() };
+        for dev in leafless.into_iter().filter(|d| room_set.contains(d)) {
+            super::olm_lane::carry(ws_cmd_tx, &dev, Some(room), &plain, super::olm_lane::NoSession::Queue);
+            carried.insert(dev);
+        }
+        hollow_log!("[HOLLOW-VC] Re-announcing our presence in {cid} to the room (our session resumed)");
+    }
+    carried
+}
+
+/// Whether we sit in a voice channel of `room` (a resume then owes the room our seat).
+pub(crate) fn holds_seat_in(
+    voice_channel_participants: &HashMap<String, std::collections::HashSet<String>>,
+    local_peer_str: &str,
+    device_peer_id: &str,
+    room: &str,
+) -> bool {
+    our_seats_in(voice_channel_participants, local_peer_str, device_peer_id, room).next().is_some()
+}
+
 /// Helper: check VC participant membership.
 fn is_vc_participant(
     voice_channel_participants: &HashMap<String, std::collections::HashSet<String>>,
@@ -2107,9 +2332,23 @@ async fn emit_vc_sdp_signal(
         hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} from non-participant {sender_peer_id} in {cid}");
         return;
     }
-    if sdp.len() > 64 * 1024 {
-        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} — size {} exceeds limit from {sender_peer_id}", sdp.len());
-        return;
+    match super::sdp_gate::refusal(&sdp) {
+        None => {}
+        Some(super::sdp_gate::SdpRefusal::TooLarge) => {
+            hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} — size {} exceeds limit from {sender_peer_id}", sdp.len());
+            return;
+        }
+        Some(why) => {
+            // A 0.14.x peer grows a section per mic re-capture and never stops one:
+            // Dart answers with a fresh leg (rate-limited there), never silence.
+            hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} from {sender_peer_id} in {cid}: {why}");
+            let payload = serde_json::json!({"of": signal_type}).to_string();
+            let _ = event_tx.send(NetworkEvent::VoiceChannelSignal {
+                server_id: sid, channel_id: cid, peer_id: sender_peer_id,
+                signal_type: "sdp_over_cap".to_string(), payload,
+            }).await;
+            return;
+        }
     }
     hollow_log!("[HOLLOW-VC] {log_label} from {sender_peer_id} in vc {cid}{}",
         if ice_restart { " (ice restart)" } else { "" });
@@ -2157,8 +2396,8 @@ async fn emit_vc_screen_sdp_signal(
         hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} from non-participant {sender_peer_id} in {cid}");
         return;
     }
-    if sdp.len() > 64 * 1024 {
-        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} — size {} exceeds limit from {sender_peer_id}", sdp.len());
+    if let Some(why) = super::sdp_gate::refusal(&sdp) {
+        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC {log_label} from {sender_peer_id} in {cid}: {why}");
         return;
     }
     if !inbound_origin_ok(&origin, &sender_peer_id, local_peer_str) {
@@ -2644,14 +2883,101 @@ mod tests {
         assert!(swarm[joined - 500..joined].contains("is_member(&peer_id)"), "J2: a room joiner becomes a neighbour");
         let listed = swarm.find("overlay.add_known_peer(pid);").unwrap();
         assert!(swarm[listed - 200..listed].contains("state.is_member(pid)"), "J2: a listed room peer becomes a neighbour");
-        let reannounce = swarm.find("Re-announcing our presence in {vc_cid}").unwrap();
-        assert!(swarm[reannounce - 700..reannounce].contains("can_see_channel(&peer_id, vc_cid)"), "J3");
         let send = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/voice_handler.rs"))
             .unwrap()
             .replace("\r\n", "\n");
+        let reannounce = send.find("Re-announcing our presence in {vc_cid}").unwrap();
+        assert!(send[reannounce - 400..reannounce].contains("may_hear_our_seat("), "J3: a seat announce skips its gate");
+        let gate = send.find("fn may_hear_our_seat(").unwrap();
+        assert!(send[gate..gate + 700].contains("s.is_member(peer_id) && s.can_see_channel(peer_id, cid)"), "J3");
+        assert!(send[gate..gate + 700].contains("conference::seated("), "a meeting seat reaches only seated devices");
+        assert_eq!(swarm.matches("Re-announcing our presence").count(), 0, "a seat announce skips the J3 helper");
         let dial = send.find("pub(crate) async fn handle_webrtc_send_signal(").unwrap();
         assert!(send[dial..dial + 1200].contains("data_channel_peer_allowed_off_loop("), "an outbound dial skips the gate");
         super::super::blocklist::clear_for_test();
+        super::super::resolver::clear_all();
+    }
+
+    /// A meeting seat is said again to a device seated in the meeting's group, never to
+    /// one that only knocks (no server state to judge it: the group is the membership).
+    #[test]
+    fn a_meeting_seat_is_reannounced_only_to_a_seated_device() {
+        let _g = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let room = "conf:abcdef0123456789";
+        let seated = HashMap::from([(
+            format!("{room}:{}", super::super::conference::CONF_CHANNEL),
+            std::collections::HashSet::from(["me".to_string()]),
+        )]);
+        let states: HashMap<String, ServerState> = HashMap::new();
+        let (dev, master) = (NativeKeypair::from_secret_bytes(&[0x51; 32]), NativeKeypair::from_secret_bytes(&[0x52; 32]));
+        let mut mgr = MlsManager::new(&dev, &master).unwrap();
+        mgr.create_group(room).unwrap();
+        let member = dev.peer_id();
+        assert!(super::super::conference::seated(&mgr.group_leaves(room), &member), "fixture: our device holds the group's leaf");
+        let sent = |mls: Option<&MlsManager>, to: &str| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            reannounce_voice_seats(&seated, &states, mls, &tx, "me", "me", room, to, "test");
+            let mut n = 0;
+            while let Ok(cmd) = rx.try_recv() {
+                if let super::super::ws_client::WsCommand::Carry { json, room: r, .. } = cmd {
+                    assert_eq!(r.as_deref(), Some(room), "sent into the meeting's room");
+                    assert!(json.contains(room), "names the meeting, not a key split at its first colon");
+                    n += 1;
+                }
+            }
+            n
+        };
+        assert_eq!(sent(Some(&mgr), &member), 1, "a seated meeting device hears our seat");
+        assert_eq!(sent(Some(&mgr), "knocker"), 0, "a knocker in the waiting room learns nothing");
+        assert_eq!(sent(None, &member), 0, "no group held: nobody is judged seated");
+        super::super::resolver::clear_all();
+    }
+
+    /// A seat re-announce (a peer back in the room, our own session resumed) names only
+    /// a channel we sit in, of that room, to a member who may see it (J3).
+    #[test]
+    fn a_seat_reannounce_names_only_our_seats_to_who_may_see_them() {
+        use crate::crdt::admin_lww::AdminLwwReg;
+        use crate::crdt::hlc::HlcTimestamp;
+        use crate::crdt::operations::MemberRole;
+        let _g = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let (me, admin, member) = ("me", "admin", "member");
+        let mut state = ServerState::new("srv".into(), "s".into(), me.into());
+        let cid = state.channels.keys().next().unwrap().clone();
+        state.channels.get_mut(&cid).unwrap().visibility = crate::crdt::server_state::ChannelVisibility::AdminPlus;
+        for id in [admin, member] {
+            state.members.insert(id.into(), crate::crdt::server_state::MemberInfo { peer_id: id.into(), display_name: id.into() });
+        }
+        state.roles.insert(admin.into(), AdminLwwReg::new(MemberRole::Admin, HlcTimestamp::zero(me), 3));
+        let states = HashMap::from([("srv".to_string(), state)]);
+        let seated = HashMap::from([(format!("srv:{cid}"), std::collections::HashSet::from([me.to_string()]))]);
+        let elsewhere = HashMap::from([(format!("srv:{cid}"), std::collections::HashSet::from([admin.to_string()]))]);
+        let announced = |seats: &HashMap<String, std::collections::HashSet<String>>, room: &str, to: &str| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            reannounce_voice_seats(seats, &states, None, &tx, me, me, room, to, "test");
+            let mut n = 0;
+            while let Ok(cmd) = rx.try_recv() {
+                if let super::super::ws_client::WsCommand::Carry { device, room: r, .. } = cmd {
+                    assert_eq!((device.as_str(), r.as_deref()), (to, Some(room)), "sent into the room it was heard in");
+                    n += 1;
+                }
+            }
+            n
+        };
+        assert_eq!(announced(&seated, "srv", admin), 1, "a member who sees the channel hears our seat");
+        assert_eq!(announced(&seated, "srv", member), 0, "J3: a member who cannot see the channel learns nothing");
+        assert_eq!(announced(&seated, "other", admin), 0, "another room's peer hears nothing of this server");
+        assert_eq!(announced(&elsewhere, "srv", admin), 0, "a channel we do not sit in is never announced");
+        let stateless = HashMap::from([(format!("gone:{cid}"), std::collections::HashSet::from([me.to_string()]))]);
+        assert_eq!(announced(&stateless, "gone", admin), 0, "a room with no server state judges nobody a member");
+        let hidden = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(
+            super::super::ws_client::with_test_away(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)), async {
+                announced(&seated, "srv", admin)
+            }),
+        );
+        assert_eq!(hidden, 0, "a hidden session says no seat (frozen view)");
         super::super::resolver::clear_all();
     }
 
@@ -2714,6 +3040,70 @@ mod tests {
         carried.sort();
         assert_eq!(carried, vec![admin.to_string(), admin.to_string()], "a member who cannot see the channel was told");
         assert_eq!(groups, vec![Some(cid.clone()), Some(cid.clone())], "the server-wide group carried a restricted channel's presence");
+        super::super::resolver::clear_all();
+    }
+
+    /// After our session resumed, our seat goes to the room the relay lists NOW: MLS in a
+    /// restricted channel's own subgroup, Olm only to listed leafless viewers (D4), never to
+    /// a viewer the fresh list no longer holds though a stale list elsewhere still does.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn a_resumed_seat_reaches_only_listed_viewers_in_their_subgroup() {
+        use crate::crdt::admin_lww::AdminLwwReg;
+        use crate::crdt::hlc::HlcTimestamp;
+        use crate::crdt::operations::MemberRole;
+        let _g = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let (me, admin, gone, member) = ("me", "admin", "gone", "member");
+        let mut state = ServerState::new("srv".into(), "s".into(), me.into());
+        let cid = state.channels.keys().next().unwrap().clone();
+        state.channels.get_mut(&cid).unwrap().visibility = crate::crdt::server_state::ChannelVisibility::AdminPlus;
+        for id in [admin, gone, member] {
+            state.members.insert(id.into(), crate::crdt::server_state::MemberInfo { peer_id: id.into(), display_name: id.into() });
+        }
+        for id in [admin, gone] {
+            state.roles.insert(id.into(), AdminLwwReg::new(MemberRole::Admin, HlcTimestamp::zero(me), 3));
+        }
+        let states = HashMap::from([("srv".to_string(), state)]);
+        let fresh = std::collections::HashSet::from([admin.to_string(), member.to_string()]);
+        let rooms = HashMap::from([
+            ("srv".to_string(), fresh.clone()),
+            ("dm".to_string(), std::collections::HashSet::from([gone.to_string()])),
+        ]);
+        let seats = HashMap::from([(format!("srv:{cid}"), std::collections::HashSet::from([me.to_string()]))]);
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("resume.db").to_str().unwrap().to_string();
+        let pass = "cd".repeat(32);
+        crate::storage::MessageStore::migrate_auto_vacuum_once(&db, &pass).unwrap();
+        let crypto_store = CryptoStore::open(db, pass).unwrap();
+        let (dev, master) = (NativeKeypair::from_secret_bytes(&[0x61; 32]), NativeKeypair::from_secret_bytes(&[0x62; 32]));
+        let mut mgr = MlsManager::new(&dev, &master).unwrap();
+        mgr.create_group("srv").unwrap();
+        mgr.create_group(&crate::crypto::subgroup_id("srv", &cid)).unwrap();
+        let mut mls = Some(mgr);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let told = announce_seats_to_room(&mut mls, &crypto_store, &tx, &states, &rooms, &seats, me, me, "srv", &fresh);
+        let (mut carried, mut groups) = (Vec::new(), Vec::new());
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                super::super::ws_client::WsCommand::Carry { device, room, .. } => {
+                    assert_eq!(room.as_deref(), Some("srv"), "carried into the server's room");
+                    carried.push(device);
+                }
+                super::super::ws_client::WsCommand::AfterMlsSave { frame, .. } => {
+                    if let super::super::ws_client::WsCommand::SendToRoom { data, .. } = *frame
+                        && let Ok(HavenMessage::MlsChannelMessage { channel_id, .. }) = serde_json::from_slice(&data)
+                    {
+                        groups.push(channel_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(carried, vec![admin.to_string()], "a device the fresh list lacks, or one who cannot see the channel, was told");
+        assert_eq!(told, std::collections::HashSet::from([admin.to_string()]), "reports whom it carried to");
+        assert_eq!(groups, vec![Some(cid.clone())], "the seat rode the server-wide group, not the channel's subgroup");
         super::super::resolver::clear_all();
     }
 
@@ -2910,5 +3300,141 @@ mod tests {
             panic!("back at 16 people the channel stayed in gossip");
         };
         assert_eq!(m, "mesh");
+    }
+
+    /// HOL-SEC-274. Every section of an applied offer is a transceiver for the leg's
+    /// life, so an offer past the section cap never reaches a peer connection. A
+    /// voice leg and a DM call hear `sdp_over_cap` instead (the app answers with a
+    /// fresh leg, which is how a 0.14.x peer that grew a section per mic re-capture
+    /// keeps its voice); a share leg hears nothing; a non-participant nothing at all.
+    #[tokio::test]
+    async fn an_sdp_over_the_section_cap_never_reaches_a_peer_connection() {
+        use super::super::sdp_gate::{offer_with_sections, MAX_SDP_LIVE_SECTIONS};
+        let (sid, cid, me) = ("srv", "vc", "me-dev");
+        let participants = HashMap::from([(
+            format!("{sid}:{cid}"),
+            std::collections::HashSet::from(["inside-dev".to_string()]),
+        )]);
+        let (tx, mut rx) = mpsc::channel::<NetworkEvent>(64);
+        let fits = offer_with_sections(MAX_SDP_LIVE_SECTIONS, 0);
+        let over = offer_with_sections(MAX_SDP_LIVE_SECTIONS + 1, 0);
+        let heard = |rx: &mut mpsc::Receiver<NetworkEvent>| -> Vec<(String, serde_json::Value)> {
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    NetworkEvent::VoiceChannelSignal { signal_type, payload, .. }
+                    | NetworkEvent::CallSignal { signal_type, payload, .. } => {
+                        out.push((signal_type, serde_json::from_str(&payload).unwrap()));
+                    }
+                    _ => {}
+                }
+            }
+            out
+        };
+        for (sender, sdp) in [("outside-dev", &over), ("inside-dev", &over), ("inside-dev", &fits)] {
+            let p = &participants;
+            let at = || (sender.to_string(), sid.to_string(), cid.to_string());
+            let (s, i, c) = at();
+            handle_envelope_voice_channel_sdp_offer(p, &tx, s, i, c, sdp.clone()).await;
+            let (s, i, c) = at();
+            handle_envelope_voice_channel_sdp_answer(p, &tx, s, i, c, sdp.clone()).await;
+            let (s, i, c) = at();
+            handle_envelope_voice_channel_reneg_offer(p, &tx, s, i, c, sdp.clone(), false).await;
+            let (s, i, c) = at();
+            handle_envelope_voice_channel_reneg_answer(p, &tx, s, i, c, sdp.clone()).await;
+            let (s, i, c) = at();
+            handle_envelope_voice_channel_screen_offer(p, &tx, s, i, c, sdp.clone(), None, me).await;
+            let (s, i, c) = at();
+            handle_envelope_voice_channel_screen_answer(p, &tx, s, i, c, sdp.clone(), None, me).await;
+            let got = heard(&mut rx);
+            match (sender, sdp == &over) {
+                ("outside-dev", _) => assert!(got.is_empty(), "a non-participant was heard: {got:?}"),
+                (_, true) => {
+                    let kinds: Vec<_> = got.iter().map(|(t, v)| (t.as_str(), v["of"].as_str().unwrap_or(""))).collect();
+                    assert_eq!(kinds, vec![
+                        ("sdp_over_cap", "sdp_offer"), ("sdp_over_cap", "sdp_answer"),
+                        ("sdp_over_cap", "reneg_offer"), ("sdp_over_cap", "reneg_answer"),
+                    ], "an over-cap SDP reached Dart, or a share leg asked for a rebuild");
+                    assert!(got.iter().all(|(_, v)| v.get("sdp").is_none()), "the refused SDP rode along");
+                }
+                (_, false) => {
+                    let kinds: Vec<_> = got.iter().map(|(t, _)| t.as_str()).collect();
+                    assert_eq!(kinds, vec!["sdp_offer", "sdp_answer", "reneg_offer", "reneg_answer", "screen_offer", "screen_answer"]);
+                }
+            }
+        }
+
+        let (ws_cmd_tx, _ws_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut book = super::super::call_book::CallBook::default();
+        for (sdp, want) in [(&over, Some("sdp_over_cap")), (&fits, Some("sdp_offer"))] {
+            for (msg, kind) in [
+                (HavenMessage::CallSdpOffer { call_id: "c1".into(), sdp: sdp.clone() }, "sdp_offer"),
+                (HavenMessage::CallSdpAnswer { call_id: "c1".into(), sdp: sdp.clone() }, "sdp_answer"),
+                (HavenMessage::CallScreenOffer { call_id: "c1".into(), sdp: sdp.clone() }, "screen_offer"),
+                (HavenMessage::CallScreenAnswer { call_id: "c1".into(), sdp: sdp.clone() }, "screen_answer"),
+            ] {
+                handle_call_signal_message("friend-dev", "me", msg, &mut book, &ws_cmd_tx, &HashMap::new(), &tx, "", "").await;
+                let got = heard(&mut rx);
+                let screen = kind.starts_with("screen");
+                match (want, screen) {
+                    (Some("sdp_over_cap"), true) => assert!(got.is_empty(), "an over-cap share SDP reached Dart: {got:?}"),
+                    (Some("sdp_over_cap"), false) => {
+                        assert_eq!(got.len(), 1);
+                        assert_eq!(got[0].0, "sdp_over_cap");
+                        assert_eq!(got[0].1["call_id"], "c1");
+                        assert_eq!(got[0].1["of"], kind);
+                        assert!(got[0].1.get("sdp").is_none());
+                    }
+                    _ => {
+                        assert_eq!(got.len(), 1);
+                        assert_eq!(got[0].0, kind);
+                    }
+                }
+            }
+        }
+    }
+
+    /// HOL-SEC-274: every arm that hands a peer's SDP on judges it through the one gate.
+    #[test]
+    fn every_inbound_sdp_arm_asks_the_section_gate() {
+        let read = |f: &str| {
+            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(f))
+                .expect("read node source")
+                .replace("\r\n", "\n")
+        };
+        let swarm = read("src/node/swarm.rs");
+        for arm in [
+            "HavenMessage::RtcOffer { sdp, conn_id } => {",
+            "HavenMessage::RtcAnswer { sdp, conn_id } => {",
+            "Ok(MessageEnvelope::FwdIngestAnswer { origin, sdp }) => {",
+            "Ok(MessageEnvelope::FwdEgressOffer { origin, sdp }) => {",
+        ] {
+            let at = swarm.find(arm).unwrap_or_else(|| panic!("{arm} moved"));
+            assert!(swarm[at..at + 400].contains("sdp_gate::refusal(&sdp)"), "{arm} skips the gate");
+        }
+        for (variant, handler) in [
+            ("VoiceChannelSdpOffer", "handle_envelope_voice_channel_sdp_offer("),
+            ("VoiceChannelSdpAnswer", "handle_envelope_voice_channel_sdp_answer("),
+            ("VoiceChannelRenegOffer", "handle_envelope_voice_channel_reneg_offer("),
+            ("VoiceChannelRenegAnswer", "handle_envelope_voice_channel_reneg_answer("),
+        ] {
+            let mut from = 0;
+            let mut arms = 0;
+            while let Some(at) = swarm[from..].find(&format!("MessageEnvelope::{variant} {{ sid, cid, sdp")) {
+                let at = from + at;
+                arms += 1;
+                assert!(swarm[at..at + 300].contains(handler), "a {variant} arm skips the shared gate");
+                from = at + 1;
+            }
+            assert!(arms >= 2, "{variant}: expected the MLS and the Olm arm, found {arms}");
+        }
+        let engine = read("src/forwarder/engine.rs");
+        for arm in ["MessageEnvelope::FwdIngestOffer { origin, sdp } => {", "MessageEnvelope::FwdEgressAnswer { origin, sdp } => {"] {
+            let at = engine.find(arm).unwrap_or_else(|| panic!("{arm} moved"));
+            assert!(engine[at..at + 200].contains("sdp_gate::refusal(&sdp)"), "{arm} skips the gate");
+        }
+        let vh = read("src/node/voice_handler.rs");
+        let vh = &vh[..vh.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(!vh.contains("sdp.len() >"), "an SDP arm judges size alone");
     }
 }

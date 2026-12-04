@@ -390,6 +390,16 @@ Tests: `mailbox_requires_a_roster_that_counts_the_device`,
 gate, and KeyPackage requests that state no copy). Clearing `Rule014` mid-test models the update.
 It covers the leader rules only, not every 0.14 difference (the deleted 0.14.1 heal order is not
 modelled). Tests `a15_leader_mixed_*`.
+## Flakes closed in track a16 rejoin-spare-ask (2026-11-26)
+
+- **The owner's admission is not the joiner's `ServerJoined`** (the mirror of the b14 rule).
+  `t15_a_member_readmits_no_leaver_on_a_spare_ask` (3 in 38 on the loaded VM, every retry
+  of some full PC suites) waited only for the owner's fold to count J's rejoin, then sent J's second leave. J
+  can still hold the owner's answer then ("Holding an answer to our join ... until the relay
+  shows its lock"): J has no state, so `handle_leave_server` only drops the room
+  (`drop_left_server`, the "Left room" right after the admission), hands no leave, and the
+  join completes after it. A test whose joiner acts on the server waits for the joiner's own
+  `expect_joined` first.
 
 ## Waits that a duplicate or an earlier frame can satisfy (session 22, 2026-10-01)
 

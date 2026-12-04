@@ -7,6 +7,7 @@ import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
+import 'package:hollow/src/core/services/os_call_service.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
@@ -14,6 +15,7 @@ import 'package:hollow/src/ui/call/call_actions.dart';
 import 'package:hollow/src/ui/call/call_route.dart';
 import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_stage_sources.dart';
+import 'package:hollow/src/ui/call/no_turn_notice.dart';
 import 'package:hollow/src/ui/components/call_duration_text.dart';
 import 'package:hollow/src/ui/components/drop_when_tight.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
@@ -175,6 +177,11 @@ class _MobileVoiceChannelRouteState
             data: data,
             share: watched,
             peopleTitle: 'In the room',
+            lead: NoTurnNotice(
+              people: data.people,
+              padding: const EdgeInsets.fromLTRB(HollowSpacing.lg,
+                  HollowSpacing.sm, HollowSpacing.lg, HollowSpacing.md),
+            ),
             onFullscreen: () =>
                 openMobileShareFullscreen(context, _source, watched.owner),
           )
@@ -295,6 +302,11 @@ class _MobileVoiceChannelRouteState
       padding: const EdgeInsets.fromLTRB(HollowSpacing.lg, HollowSpacing.sm,
           HollowSpacing.lg, HollowSpacing.lg),
       children: [
+        // Scrolls with the room: at large text it runs to many lines.
+        NoTurnNotice(
+          people: data.people,
+          padding: const EdgeInsets.only(bottom: HollowSpacing.md),
+        ),
         for (final s in data.shares)
           if (s.isMine || s.isOffer) ...[
             s.isMine
@@ -318,8 +330,11 @@ class _MobileVoiceChannelRouteState
   List<MobileCallControl> _controls(VoiceChannelState vc, bool conference) {
     final notifier = ref.read(voiceChannelProvider.notifier);
     return [
-      muteControl(muted: vc.isMuted, onTap: notifier.toggleMute),
-      deafenControl(deafened: vc.isDeafened, onTap: notifier.toggleDeafen),
+      muteControl(
+          muted: vc.isMuted, onTap: unlessOsHeld(ref.read, notifier.toggleMute)),
+      deafenControl(
+          deafened: vc.isDeafened,
+          onTap: unlessOsHeld(ref.read, notifier.toggleDeafen)),
       if (isPhoneCallPlatform)
         speakerControl(
           context,

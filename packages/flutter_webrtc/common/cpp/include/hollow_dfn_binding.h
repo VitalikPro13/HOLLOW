@@ -34,6 +34,11 @@ bool IsBound();
 // Blocking engine create — NEVER on the audio thread. nullptr on failure.
 void* CreateEngine(int engine);
 
+// Frees an engine no thread can enter any more (a retired swap, a replaced
+// offline engine). A no-op when the core lacks the symbol (the engine leaks,
+// as every swap did before #176).
+void FreeEngine(void* handle);
+
 // Denoise one 10 ms capture frame in place, whatever shape the APM
 // delivered: `buf`/`len` cover the ENTIRE buffer (all bands and channels,
 // planar, int16-scale floats). Returns 0 = processed; 4 = unsupported

@@ -14,6 +14,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-18, C-21; candidate C12 (evidence media:S-04)
 Attacker:    P-05 member without access to the channel
 Found:       2026-09-26, phase B media pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

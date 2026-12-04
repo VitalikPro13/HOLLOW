@@ -1,0 +1,364 @@
+{
+ "_": [
+  "#170: entering and leaving a watched share's full screen frame by frame.",
+  "a and b befriend, a calls, b accepts, a shares Screen 1, b watches, then b",
+  "enters full screen (click on the share) and leaves it (double click), then",
+  "enters again and leaves with Escape. Each transition is painted every 8 ms",
+  "(frame_shots): fs-enter-NN, fs-exit-NN, fs-enter2-NN, fs-exit-esc-NN plus",
+  "<shot>.frames.txt (view size, fullscreen flag, stage route animation value).",
+  "PASS = no frame where the stage route's animation sits between 0 and 1 and no",
+  "frame blends the shell with the black stage. The share films Screen 1 (the",
+  "PC desktop): delete the shots once judged.",
+  "",
+  "Needs FRESH peers. run: powershell -File scripts\\fleet.ps1 -Scenario fs170_fullscreen -Peers a,b"
+ ],
+ "peers": [
+  "a",
+  "b"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_A"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > text:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:Paste an ID, or type a nickname",
+   "value": "${PEER_A}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Send request",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Needs Attention",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:probe-a",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "type:_FriendsManager",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:probe-a"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "field",
+   "value": "got a minute to go over the mix? ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:probe-b",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:probe-b"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:got a minute to go over the mix? ${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Home",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Start voice call",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Accept",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "target": "semantics:Leave the call",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "active",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "all",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "c-04-call-row"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Open the call",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Back to the chat",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Share your screen",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Screen 1",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Screen 1",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Share",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Watch",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Watch",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 8000,
+   "why": "Video frames before the transition shots."
+  },
+  {
+   "peer": "b",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "b",
+   "op": "window_state",
+   "name": "boxed"
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "fs-00-watching"
+  },
+  {
+   "peer": "b",
+   "op": "frame_shots",
+   "action": "tap",
+   "target": "type:ShareTile",
+   "index": 0,
+   "shot": "fs-enter",
+   "count": 24,
+   "step_ms": 8,
+   "ratio": 0.5
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "b",
+   "op": "window_state"
+  },
+  {
+   "peer": "b",
+   "op": "frame_shots",
+   "action": "double_click",
+   "target": "type:CallFullscreenRoute",
+   "shot": "fs-exit",
+   "count": 24,
+   "step_ms": 8,
+   "ratio": 0.5
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "expect_window_same",
+   "name": "boxed"
+  },
+  {
+   "peer": "b",
+   "op": "frame_shots",
+   "action": "tap",
+   "target": "type:ShareTile",
+   "index": 0,
+   "shot": "fs-enter2",
+   "count": 24,
+   "step_ms": 8,
+   "ratio": 0.5
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "b",
+   "op": "frame_shots",
+   "action": "escape",
+   "shot": "fs-exit-esc",
+   "count": 24,
+   "step_ms": 8,
+   "ratio": 0.5
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "expect_window_same",
+   "name": "boxed"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "idle",
+   "timeout_ms": 30000
+  }
+ ],
+ "cleanup": [
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0,
+   "allowMiss": true
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Cancel",
+   "index": 0,
+   "allowMiss": true
+  }
+ ]
+}

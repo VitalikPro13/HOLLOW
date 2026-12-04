@@ -76,5 +76,11 @@ String pendingJoinReasonText(String reason) {
     return 'This invite link was reset. Ask for a new one.';
   }
 
+  // An ask of ours covered by a withdrawal we sent earlier, from this device or
+  // another of ours.
+  if (reason == 'join_withdrawn') {
+    return 'This request was withdrawn. Request again to join.';
+  }
+
   return reason.trim().isEmpty ? 'The request was declined' : reason;
 }

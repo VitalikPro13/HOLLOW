@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import 'package:hollow/src/core/album_grouping.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/moderation_format.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart' show generateMessageId;
@@ -13,7 +14,6 @@ import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/chat_pane_shared.dart' show gifAwareImage;
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
-import 'package:hollow/src/ui/components/large_file_share_dialog.dart';
 import 'package:hollow/src/ui/media/media_item.dart';
 
 const _imageExtensions = {'png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp'};
@@ -51,9 +51,9 @@ class StagedAttachment {
 }
 
 /// The part of [incoming] that may join [current]: the media-only filter, the
-/// album cap, and ONE large-file question for the whole batch. Toasts what it
-/// leaves out. Append with [appendStaged], which re-applies the cap against
-/// whatever the list became while the question was open.
+/// send size limit and the album cap. Toasts what it leaves out. Append with
+/// [appendStaged], which re-applies the cap against whatever the list became
+/// meanwhile.
 Future<List<StagedAttachment>> admitStagedAttachments(
   BuildContext context, {
   required List<StagedAttachment> current,
@@ -75,6 +75,26 @@ Future<List<StagedAttachment>> admitStagedAttachments(
     }
   }
 
+  final tooLarge = [
+    for (final a in accepted)
+      if (fileTooLargeToSend(a.sizeBytes)) a,
+  ];
+  if (tooLarge.isNotEmpty) {
+    accepted = [
+      for (final a in accepted)
+        if (!fileTooLargeToSend(a.sizeBytes)) a,
+    ];
+    if (context.mounted) {
+      HollowToast.show(
+        context,
+        tooLarge.length == 1
+            ? fileTooLargeNotice(tooLarge.single.name)
+            : filesTooLargeNotice(tooLarge.length),
+        type: HollowToastType.info,
+      );
+    }
+  }
+
   final room = kMaxAlbumItems - current.length;
   if (accepted.length > room) {
     HollowToast.show(
@@ -83,17 +103,6 @@ Future<List<StagedAttachment>> admitStagedAttachments(
       type: HollowToastType.info,
     );
     accepted = accepted.take(room < 0 ? 0 : room).toList();
-  }
-
-  final large = [
-    for (final a in accepted)
-      if (a.sizeBytes > kLargeFileThresholdBytes) a,
-  ];
-  if (large.isNotEmpty && context.mounted) {
-    final ok = await confirmLargeFilesShare(context, files: [
-      for (final a in large) (name: a.name, sizeBytes: a.sizeBytes),
-    ]);
-    if (!ok) accepted = [for (final a in accepted) if (!large.contains(a)) a];
   }
   return accepted;
 }
@@ -118,7 +127,8 @@ List<StagedAttachment> reorderStaged(
 /// then run ONE AT A TIME: the send stamp and relay arrival follow the strip's
 /// order only if each file waits for the one before it. The caption rides the
 /// first item. Returns how many items failed, with the first failure's cause;
-/// the rest still went out.
+/// the rest still went out. An item over the send limit (a pack shared
+/// straight to the chat skips the admit step) fails before its row lands.
 Future<({int failed, Object? firstError})> sendStagedAttachments({
   required List<StagedAttachment> items,
   required String caption,
@@ -129,6 +139,24 @@ Future<({int failed, Object? firstError})> sendStagedAttachments({
           StagedAttachment item, String messageId, String text, String? albumId)
       send,
 }) async {
+  final tooLarge = [
+    for (final i in items)
+      if (fileTooLargeToSend(i.sizeBytes)) i,
+  ];
+  if (tooLarge.isNotEmpty) {
+    final rest = [
+      for (final i in items)
+        if (!fileTooLargeToSend(i.sizeBytes)) i,
+    ];
+    final sent = await sendStagedAttachments(
+        items: rest, caption: caption, addOptimistic: addOptimistic, send: send);
+    return (
+      failed: sent.failed + tooLarge.length,
+      firstError: FriendlyException(tooLarge.length == 1
+          ? fileTooLargeNotice(tooLarge.single.name)
+          : filesTooLargeNotice(tooLarge.length)),
+    );
+  }
   if (items.isEmpty) return (failed: 0, firstError: null);
   final albumId = items.length >= 2 ? generateAlbumId() : null;
   final ids = [for (final _ in items) generateMessageId()];

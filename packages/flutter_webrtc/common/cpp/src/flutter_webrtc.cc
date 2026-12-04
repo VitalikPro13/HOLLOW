@@ -525,6 +525,7 @@ void FlutterWebRTC::HandleMethodCall(
     const EncodableMap params =
         GetValue<EncodableMap>(*method_call.arguments());
     const std::string track_id = findString(params, "trackId");
+    ForgetDesktopCaptureTrack(track_id);
     MediaStreamTrackDispose(track_id, std::move(result));
   } else if (method_call.method_name().compare("restartIce") == 0) {
     if (!method_call.arguments()) {
@@ -726,9 +727,9 @@ void FlutterWebRTC::HandleMethodCall(
     auto shared = std::shared_ptr<MethodResultProxy>(result.release());
     std::thread([in_path, out_path, rv_gain, rv_enhance, rv_makeup,
                  rv_dynamic, rv_ai_ns, rv_engine, shared]() {
-      // ONE cached offline engine per process — the DFN ABI has no destroy,
-      // so per-render creation would leak a model each run. Renders are
-      // UI-serialized; the mutex is hygiene for that assumption.
+      // ONE cached offline engine per process (a DFN3 model load per render
+      // would cost seconds); an engine change frees the old one, which only
+      // these serialized renders ever touch.
       static std::mutex offline_mtx;
       static void* offline_dfn = nullptr;
       static int offline_engine = -1;
@@ -736,6 +737,7 @@ void FlutterWebRTC::HandleMethodCall(
       void* handle = nullptr;
       if (rv_ai_ns && hollow_dfn::Bind()) {
         if (offline_dfn == nullptr || offline_engine != rv_engine) {
+          hollow_dfn::FreeEngine(offline_dfn);
           offline_dfn = hollow_dfn::CreateEngine(rv_engine);
           offline_engine = rv_engine;
         }
@@ -788,8 +790,8 @@ void FlutterWebRTC::HandleMethodCall(
     // create (RNNoise is instant; DFN3's tract model load takes 100-500 ms);
     // frames pass through untouched until the handle is published. A later
     // call with a DIFFERENT engine performs a LIVE SWAP: the new handle is
-    // created in the background and published over the old one (which
-    // deliberately leaks — the audio thread may still be inside it).
+    // created in the background, published over the old one, and the old
+    // one is freed once the audio thread has left it (RetireDfnHandle).
     // Enable/disable itself is a live atomic flip.
     auto args = method_call.arguments();
     if (!args) {
@@ -808,27 +810,31 @@ void FlutterWebRTC::HandleMethodCall(
     if (proc) {
       proc->SetNoiseSuppressAi(enabled);
       if (enabled && hollow_dfn::Bind()) {
-        void* h = proc->GetDfnHandle();
-        if (h != nullptr && proc->DfnEngine() == engine) {
-          // Right engine already loaded: apply parameter updates live.
-          if (atten.has_value())
-            hollow_dfn::SetAttenLim(h, static_cast<float>(atten.value()));
-          if (beta.has_value())
-            hollow_dfn::SetPostFilterBeta(h, static_cast<float>(beta.value()));
-        } else if (proc->TryBeginDfnCreate(engine)) {
-          const float atten_v =
-              static_cast<float>(atten.value_or(100.0));
-          const float beta_v = static_cast<float>(beta.value_or(0.0));
-          // proc is the process-global capture processor (never destroyed
-          // while the plugin lives) — safe to capture across the load.
-          std::thread([proc, engine, atten_v, beta_v]() {
-            void* h2 = hollow_dfn::CreateEngine(engine);
-            if (h2 != nullptr) {
-              hollow_dfn::SetAttenLim(h2, atten_v);
-              hollow_dfn::SetPostFilterBeta(h2, beta_v);
-              proc->PublishDfnHandle(h2, engine);
-            } else {
-              proc->EndDfnCreate();
+        FlutterCaptureGainProcessor::DfnWant want;
+        want.engine = engine;
+        want.atten_db = static_cast<float>(atten.value_or(100.0));
+        want.beta = static_cast<float>(beta.value_or(0.0));
+        // Right engine already loaded: apply parameter updates live.
+        const bool loaded = proc->ApplyDfnParams(
+            engine, atten.has_value() ? &want.atten_db : nullptr,
+            beta.has_value() ? &want.beta : nullptr);
+        (void)loaded;
+        // A true answer owns the in-flight create: it must start the thread.
+        if (proc->WantDfnEngine(want)) {
+          // proc outlives this thread: the plugin's teardown leaves it alive
+          // while DfnCreateRunning(), and NextDfnCreate returning false is
+          // this thread's last touch of it.
+          std::thread([proc, want]() {
+            FlutterCaptureGainProcessor::DfnWant now = want;
+            for (;;) {
+              void* h2 = hollow_dfn::CreateEngine(now.engine);
+              if (h2 != nullptr) {
+                // Each engine starts with the parameters asked with it.
+                hollow_dfn::SetAttenLim(h2, now.atten_db);
+                hollow_dfn::SetPostFilterBeta(h2, now.beta);
+                proc->RetireDfnHandle(proc->PublishDfnHandle(h2, now.engine));
+              }
+              if (!proc->NextDfnCreate(now.engine, h2 != nullptr, &now)) return;
             }
           }).detach();
         }
@@ -1676,9 +1682,20 @@ void FlutterWebRTC::HandleMethodCall(
     // (empty = system default) — see WinScreenRecorder::Start.
     std::string render_dev = findString(params, "renderDeviceId");
     std::string capture_dev = findString(params, "captureDeviceId");
+    // Our share's video track films what we share; none = our own window.
+    scoped_refptr<RTCVideoTrack> video_track;
+    const std::string track_id = findString(params, "videoTrackId");
+    if (!track_id.empty()) {
+      video_track = LocalVideoTrackForId(track_id);
+      if (!video_track) {
+        result->Error("BAD_TRACK", "The shared video track is gone");
+        return;
+      }
+    }
     auto shared = std::shared_ptr<MethodResultProxy>(result.release());
     WinScreenRecorder::GetInstance().Start(
-        path, render_dev, capture_dev, [shared](const std::string& err) {
+        path, render_dev, capture_dev, video_track,
+        [shared](const std::string& err) {
           if (err.empty()) {
             EncodableMap m;
             m[EncodableValue("capturedSystemAudio")] = EncodableValue(
@@ -1688,6 +1705,17 @@ void FlutterWebRTC::HandleMethodCall(
             shared->Error("START_FAILED", err);
           }
         });
+  } else if (method_call.method_name().compare("hollowWinRecordFollowTrack") == 0) {
+    const EncodableMap params =
+        GetValue<EncodableMap>(*method_call.arguments());
+    auto video_track =
+        LocalVideoTrackForId(findString(params, "videoTrackId"));
+    if (!video_track) {
+      result->Error("BAD_TRACK", "The shared video track is gone");
+      return;
+    }
+    WinScreenRecorder::GetInstance().FollowTrack(video_track);
+    result->Success(EncodableValue(true));
   } else if (method_call.method_name().compare("hollowWinStopScreenRecord") == 0) {
     auto shared = std::shared_ptr<MethodResultProxy>(result.release());
     WinScreenRecorder::GetInstance().Stop(

@@ -14,8 +14,10 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   ChatComposerRow; names via `namePaintFor(MASTER, hollow, field:)` (or `ref.namePaint` /
   `ref.personNamePaint`, `name_color_provider.dart`) drawn by `NameText` (a gradient = the
   text's own foreground shader, no `ShaderMask`), never a raw `nameColorFor` at a new site:
-  that skips the person's chosen colour (#140), the accent-band turn for everyone but you
-  (`self:`) and the viewer's "Show custom name colours" switch. Moved from CLAUDE.md
+  that skips the person's chosen colour (#140) and the viewer's "Show custom name colours"
+  switch. A chosen colour is the same for every viewer whatever their accent (#168: a turn
+  away from the viewer's accent made three people's oranges three colours); only the
+  hashed colours skip the accent band. Moved from CLAUDE.md
   (0.14 docs pass). A CHOSEN colour shows on every name label (neutral surfaces take
   `ref.chosenNamePaintOf`, `titlePaint` on `HollowListRow`/`ConversationRow`, `paint` on
   `PeerNameText`, `NameLine` for "Ada is sharing"); a paint read down to `.color` drops a
@@ -61,12 +63,15 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   `feedback_dart_patterns`.
 - Context menus = ONE surface, `showHollowMenu`, opened via `ContextMenuTarget`
   (`hollow_menu.dart`, both CI-guarded): a dialog route, NOT an OverlayEntry; anchor via
-  `overlayPositionOf`; the builder's ref = `menuRef`; dismiss by route IDENTITY.
-  `project_issue61_context_menus`.
+  `overlayPositionOf`; the builder's ref = `menuRef`; dismiss by route IDENTITY. A panel of
+  controls between items is `HollowMenuCustom(child, alignToRows: true)`, so it starts and
+  ends on the items' content edges; never pad it by hand (the share audio panel, both volume
+  rows). The default stays off for widgets with their own inner layout (the reaction strip,
+  the game search panel). `project_issue61_context_menus`.
 - `HollowToast` from non-widget code passes `overlayState:`
   (`hollowNavigatorKey.currentState?.overlay`); `Overlay.of(navKey.currentContext)`
   throws; run teardown BEFORE the toast. `feedback_toast_from_nonwidget_overlaystate`.
-- A toast never covers a `ToastKeepClear` box (the call bar wraps itself in one): it rises
+- A toast never covers a `ToastKeepClear` box (the desktop call bar and the phone `MobileMinimisedCall` wrap themselves in one): it rises
   above any marked box it would overlap, once laid out, and stays put when nothing is in the way;
   a box under an opaque route (tickers off) does not count. Wrap any new floating control a toast
   could hide. Test `test/widget/toast_keep_clear_test.dart`.
@@ -78,6 +83,28 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
 - Never construct `TextSelectionControls` in `build()` (identity churn = an app-wide
   selection-overlay crash); a raw-OverlayEntry teardown needs a `removed` guard.
   `feedback_textfield_overlay_selectioncontrols`.
+- A picker cell (sticker, GIF, emote, emoji) previews on HOLD through `ExpressionPreviewTarget`
+  (#159): a released hold never sends (the long press wins the arena and cancels the tap), the
+  cell's actions sit under a KEPT preview on a phone and in the right-click menu on desktop, and
+  the preview media go through the cell's own image paths. A new picker cell joins it, never a
+  local long-press menu. Wiki `ui_message_bubbles` "Hold to preview".
+- A raw host that takes keys (a kept preview) takes FOCUS and handles them in its own
+  `Focus`, never through a `HardwareKeyboard` handler (Flutter runs every handler beside
+  focus, so the edit box under it got the Escape too), and registers with
+  `OverlayHosts.register(..., holdsKeys: true)`. A screen-level `HardwareKeyboard` handler
+  (media viewer, call stage) returns false while `OverlayHosts.keysHeld`; a new one does the
+  same. `expression_preview_test` "Escape on a kept preview does not also reach the focused
+  widget", `media_viewer_test` "escape stays with a host that holds the keyboard".
+- The message hover bar (`message_action_bar.dart`) sits inside its row's own top-right corner,
+  as tall as the row allows (never over the row above or below; pinned to the list top when the
+  row starts above it), and carries the shipped buttons in wide chats (recent reactions, Add
+  reaction, Reply, Edit on our own messages, More; Vitalik Nov 29: never move Reply or Edit into
+  More there); the side chat beside a call keeps Add reaction and More only. It lives in the Overlay, so it forwards a wheel AND a
+  trackpad pan start to the list under it (#167): a new floating control over a scrolling list
+  does the same, or the scroll stops dead over it. `test/widget/message_hover_test.dart`.
+- The chat scrollbar (`ChatScrollRail`) is sized from MEASURED row heights, never from the
+  count of visible rows, and a thumb drag scrolls by pixels (#158: a narrow voice-room chat's
+  thumb resized and the list flicked under a still pointer). Wiki `ui_chat_pane_shared`.
 - No long-press tooltips on touch: a control must be understandable from its icon/label; tooltips are hover-only (Vitalik 11-18; `HollowTooltip` is hover-only, the theme's Material `TooltipThemeData` is `triggerMode: manual`; `ui_polish_0141_test` "no long-press tooltips on touch").
 - Per-item opacity: `AnimatedOpacity` (GPU-composited), never the `Opacity` widget.
 - A card that returns `SizedBox.shrink()` once `!controller.isAnimating` must rebuild when its
@@ -93,12 +120,14 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   Settings = `openSettings()`, pages ONLY via `settings_kit.dart`; server settings ONLY
   via `openServerSettings(read, id)`, never the bare flag.
   `feedback_shell_centre_tabs_exclusive`, `feedback_settings_sections_dividers_explanations`.
-- The optional places beside the servers (Public channels, Share, Archive, Conferences, Shop) come
+- The optional places beside the servers (Archive, Conferences, Shop) come
   from ONE list, `sidebarItemsShown(hiddenSidebarItemsProvider, shopAvailable:, open:)`, in both the
   Classic rail and the dock; a new place joins `SidebarItem`. Hiding one never strands it: the
   Home menu lists every hidden place (`sidebarItemsHidden`), Home itself is never hideable, and the
   setting (Appearance > Places) is local to the device; a hidden place that is the open tab
-  shows (with its mark) until you leave it (#141, `sidebar_items_test`).
+  shows (with its mark) until you leave it (#141, `sidebar_items_test`). A removed place's saved
+  key (`share`, Nov 2026) is dropped on load, never kept and written back as a newer build's
+  name (`_kRetiredKeys`).
 - First run: `HollowShell` builds NO shell until a real identity is on disk (`_shellOpen`: opened
   when `hasIdentity` says yes, or once Welcome's identity has loaded; NEVER for the first-run
   "Link a device" throwaway, whose every exit relaunches), so a fresh install meets Welcome on a
@@ -116,6 +145,10 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   Navigator: a 32px `WindowTitleBar`, or the Dock's header IS it (`WindowControls` float
   UNSCALED; macOS: `hollow/traffic_lights`). Fullscreen ONLY via `fullscreenProvider`
   (Windows = runner `hollow/window`; `setFullScreen` no-ops frameless; CI-guarded).
+  A surface that fills the window in fullscreen changes at the window's resize (the provider
+  flips there) with no transition, never a fade or a step before or after it (#170). On macOS
+  and Linux the enter waits for that resize: a surface pushed or closed in the wait checks the
+  lock and undoes an enter it no longer owns (`fullscreen_wait_test`).
   Dialogs NEVER enter the 44 px Dock header (`DialogChromeSlot` pads + shrinks
   `MediaQuery.size`). `feedback_annotation_window_management`.
 - The window's outer 8px are pointer-DEAD (frameless resize border): controls hugging an
@@ -305,7 +338,10 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   constantly restarted `AnimationController`; decorative motion = `Timer` +
   `GatedNotifier`. `feedback_ticker_is_a_frame_request`.
 - Perf sentinels: `[SENTINEL]`, `timedChannelCall`, `FrameCensus`, `FrameScheduleProbe`
-  (release too), `scripts/perf_*.ps1`.
+  (release too), `scripts/perf_*.ps1`. `RssWatch` logs resident memory at start and each
+  time it climbs 64 MB past its last mark (`[SENTINEL] rss ...`), so a leak report's log
+  carries its own curve (#176). Leak soaks: the fleet probe's `mem` op (RSS + Dart heap
+  after a GC + top classes + per-leg transceivers) and `voice_pref` (wiki `fleet_probe`).
 - A URL our code did not build (chat text, link cards, news and status feeds, game cards,
   shop, Twitch) opens ONLY via `openUntrustedUrl` (`core/services/untrusted_link.dart`):
   https (http where real links need it), `hollow://` handled in-app by `DeepLinkService`,

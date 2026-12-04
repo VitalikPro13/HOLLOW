@@ -27,11 +27,17 @@
 //   namespace hollow_dfn {
 //   int ProcessFrameEx(void*, float*, int, int, int, int) { return 1; }
 //   float LastVad(void*) { return -1.0f; }
+//   void FreeEngine(void*) {}
+//   void SetAttenLim(void*, float) {}
+//   void SetPostFilterBeta(void*, float) {}
 //   }
 namespace hollow_dfn {
 int ProcessFrameEx(void* handle, float* buf, int len, int num_bands, int rate,
                    int channels);
 float LastVad(void* handle);
+void FreeEngine(void* handle);
+void SetAttenLim(void* handle, float db);
+void SetPostFilterBeta(void* handle, float beta);
 }
 
 namespace flutter_webrtc_plugin {
@@ -586,7 +592,15 @@ void FlutterCaptureGainProcessor::ProcessDfn(int num_bands, int buffer_size,
       dfn_bailed_.load(std::memory_order_relaxed)) {
     return;
   }
-  void* handle = dfn_handle_.load(std::memory_order_acquire);
+  // Odd while this frame may hold the handle: RetireDfnHandle frees a
+  // replaced handle only once it reads an even count after the swap. Both
+  // sides are seq_cst, so an even read means this load sees the new handle.
+  dfn_seq_.fetch_add(1, std::memory_order_seq_cst);
+  struct SeqExit {
+    std::atomic<uint64_t>& seq;
+    ~SeqExit() { seq.fetch_add(1, std::memory_order_release); }
+  } seq_exit{dfn_seq_};
+  void* handle = dfn_handle_.load(std::memory_order_seq_cst);
   if (handle == nullptr) {
     return;  // engine still loading (or unavailable) — pass through
   }
@@ -650,6 +664,46 @@ void FlutterCaptureGainProcessor::ProcessDfn(int num_bands, int buffer_size,
                  "bypassed for session\n",
                  ema);
   }
+}
+
+void FlutterCaptureGainProcessor::RetireDfnHandle(void* old) {
+  if (old == nullptr) return;
+  const uint64_t seen = dfn_seq_.load(std::memory_order_seq_cst);
+  if (seen & 1u) {
+    // A frame is inside, and may hold the old handle: wait for it to leave.
+    bool left = false;
+    for (int i = 0; i < 200; ++i) {
+      if (dfn_seq_.load(std::memory_order_acquire) != seen) {
+        left = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!left) {
+      std::fprintf(stderr,
+                   "[hollow_dfn] audio frame stuck for 2 s; old engine kept\n");
+      return;
+    }
+  }
+  // A barrier, not held across the free (a DFN3 model takes a while to
+  // drop and a slider step waits on this lock): a parameter update still
+  // staging into `old` ends first, and every later one loads the new handle.
+  { std::lock_guard<std::mutex> lock(dfn_retire_mu_); }
+  hollow_dfn::FreeEngine(old);
+  dfn_retired_.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool FlutterCaptureGainProcessor::ApplyDfnParams(int engine,
+                                                 const float* atten_db,
+                                                 const float* beta) {
+  std::lock_guard<std::mutex> lock(dfn_retire_mu_);
+  void* h = dfn_handle_.load(std::memory_order_seq_cst);
+  if (h == nullptr || dfn_engine_.load(std::memory_order_relaxed) != engine) {
+    return false;
+  }
+  if (atten_db != nullptr) hollow_dfn::SetAttenLim(h, *atten_db);
+  if (beta != nullptr) hollow_dfn::SetPostFilterBeta(h, *beta);
+  return true;
 }
 
 void FlutterCaptureGainProcessor::Process(int num_bands, int /*num_frames*/,
@@ -985,7 +1039,8 @@ bool RenderVoiceWavOffline(const std::string& in_path,
   proc->SetEnhanceDynamic(dynamic_mode);
   if (dfn_handle != nullptr) {
     proc->SetNoiseSuppressAi(true);
-    proc->PublishDfnHandle(dfn_handle, dfn_engine);
+    // The caller owns the cached offline handle; nothing is replaced here.
+    (void)proc->PublishDfnHandle(dfn_handle, dfn_engine);
   }
   proc->Initialize(rate, 1);
 

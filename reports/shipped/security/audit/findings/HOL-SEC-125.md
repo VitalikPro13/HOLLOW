@@ -12,6 +12,7 @@ Boundary:    TB-6 (device keys vs the identity)
 Traces to:   phase B matrix relay B-12 (session 32), HOL-SEC-083
 Attacker:    a holder of an identity's master key logged in as the bare master id
 Found:       2026-10-03 (matrix rebuild)
+Affected:    none (caught before release)
 ```
 
 ## Description

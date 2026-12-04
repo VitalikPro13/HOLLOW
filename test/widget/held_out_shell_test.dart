@@ -1,0 +1,206 @@
+/// The whole desktop shell for a server our own app no longer counts us in
+/// (R-CR-19), Classic and Dock: the centre says so with Leave, and nothing
+/// else of the server shows (channels, voice rooms, invite, member panel).
+/// The real HollowShell boots with an identity on disk, its unlock left
+/// pending as tablet_first_run_test does.
+library;
+
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_local_notifications_platform_interface/flutter_local_notifications_platform_interface.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/models/server_info.dart';
+import 'package:hollow/src/core/models/strip_item.dart';
+import 'package:hollow/src/core/providers/channel_provider.dart';
+import 'package:hollow/src/core/providers/connection_status_provider.dart';
+import 'package:hollow/src/core/providers/layout_provider.dart';
+import 'package:hollow/src/core/providers/server_banner_provider.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
+import 'package:hollow/src/core/providers/server_strip_layout_provider.dart';
+import 'package:hollow/src/core/shop_availability.dart';
+import 'package:hollow/src/rust/api/identity.dart';
+import 'package:hollow/src/rust/api/recovery.dart';
+import 'package:hollow/src/rust/frb_generated.dart';
+import 'package:hollow/src/theme/hollow_theme_data.dart';
+import 'package:hollow/src/ui/chat/held_out_server.dart';
+import 'package:hollow/src/ui/shell/member_panel.dart';
+import 'package:hollow/src/ui/shell/hollow_shell.dart';
+
+import '../helpers/test_app.dart';
+import '../helpers/test_data.dart';
+
+class _BootApi implements RustLibApi {
+  @override
+  Future<bool> crateApiStorageHasIdentity() async => true;
+  @override
+  Future<void> crateApiStorageMarkLinkThrowaway() async {}
+  // The shell stands behind an unlock that never ends.
+  @override
+  Future<IdentityInfo> crateApiIdentityUnlockIdentity({String? password}) =>
+      Completer<IdentityInfo>().future;
+  @override
+  Future<bool> crateApiStorageSettleLinkThrowaway() async => false;
+  @override
+  Future<bool> crateApiStorageHasPendingWipe() async => false;
+  @override
+  Future<void> crateApiRecoverySettleRelink() async {}
+  @override
+  Future<void> crateApiIdentitySettleKeychainMove() async {}
+  @override
+  Future<bool> crateApiStorageHasPendingLink() async => false;
+  @override
+  Future<String?> crateApiRecoveryRelinkWelcome() async => null;
+  @override
+  Future<SetAsideWelcome?> crateApiRecoverySetAsideWelcome() async => null;
+  @override
+  dynamic noSuchMethod(Invocation invocation) {
+    if (invocation.memberName.toString().contains('crateApi')) {
+      return Completer<Never>().future;
+    }
+    return super.noSuchMethod(invocation);
+  }
+}
+
+final class _NoProfiles extends IOOverrides {
+  @override
+  File createFile(String path) => path.endsWith('profiles.json') ||
+          path.endsWith('identity.key') ||
+          path.endsWith('custom_background.img')
+      ? _Missing(path)
+      : super.createFile(path);
+}
+
+class _Missing implements File {
+  _Missing(this.path);
+  @override
+  final String path;
+  @override
+  bool existsSync() => false;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _QuietTray extends FlutterLocalNotificationsPlatform {}
+
+const _ghost = 'Ghost town';
+
+var _heldOut = true;
+
+class _Servers extends ServerListNotifier {
+  @override
+  Map<String, ServerInfo> build() => {
+        kServerId1: ServerInfo(
+            serverId: kServerId1,
+            name: _ghost,
+            memberCount: 4,
+            channelCount: 3,
+            heldOut: _heldOut),
+        kServerId2: const ServerInfo(
+            serverId: kServerId2, name: 'Book club', memberCount: 6),
+      };
+  @override
+  Future<void> loadFromDb() async {}
+}
+
+class _Strip extends ServerStripLayoutNotifier {
+  @override
+  List<StripItem> build() => const [
+        ServerStripItem(serverId: kServerId2),
+        ServerStripItem(serverId: kServerId1),
+      ];
+}
+
+class _Banners extends ServerBannerNotifier {
+  @override
+  Map<String, ServerBannerEntry> build() => const {};
+  @override
+  Future<void> loadBanner(String serverId) async {}
+}
+
+class _Layout extends LayoutModeNotifier {
+  final LayoutMode mode;
+  _Layout(this.mode);
+  @override
+  LayoutMode build() => mode;
+  @override
+  Future<void> load() async {}
+}
+
+void main() {
+  setUpAll(() {
+    RustLib.initMock(api: _BootApi());
+    FlutterLocalNotificationsPlatform.instance = _QuietTray();
+  });
+
+  Future<void> pumpShell(WidgetTester tester, LayoutMode mode) async {
+    IOOverrides.global = _NoProfiles();
+    addTearDown(() => IOOverrides.global = null);
+    const size = Size(2500, 900);
+    tester.view.physicalSize = size;
+    tester.view.devicePixelRatio = 1;
+    tester.view.display.size = size;
+    tester.view.display.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    addTearDown(tester.view.display.reset);
+    await tester.pumpWidget(ProviderScope(
+      overrides: hollowTestOverrides(extra: [
+        serverListProvider.overrideWith(_Servers.new),
+        serverStripLayoutProvider.overrideWith(_Strip.new),
+        serverBannerProvider.overrideWith(_Banners.new),
+        layoutModeProvider.overrideWith(() => _Layout(mode)),
+        shopAvailableProvider.overrideWithValue(true),
+        overallConnectionProvider
+            .overrideWithValue(OverallConnection.connected),
+        connectionStatusProvider.overrideWith(TestRelayStatus.new),
+        myPermissionsProvider.overrideWith((ref, serverId) async => 0),
+        myRoleProvider.overrideWith((ref, serverId) async => 'member'),
+        selectedServerProvider.overrideWith((_) => kServerId1),
+        selectedChannelProvider.overrideWith((_) => kChannelId1),
+      ]),
+      child: MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: HollowThemeData.dark(),
+        home: const HollowShell(),
+      ),
+    ));
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+  }
+
+  /// The Dock's chrome claim clears itself after the scope is gone; Classic
+  /// first lets it clear while the scope lives.
+  Future<void> leaveDock(WidgetTester tester) async {
+    final container =
+        ProviderScope.containerOf(tester.element(find.byType(HollowShell)));
+    container.read(layoutModeProvider.notifier).state = LayoutMode.classic;
+    await tester.pump();
+    await tester.pump();
+  }
+
+  for (final mode in [LayoutMode.classic, LayoutMode.dock]) {
+    for (final heldOut in [true, false]) {
+      testWidgets(
+          '${mode.name}: ${heldOut ? 'a held-out server shows only its Leave' : 'a member server shows its channels and members'}',
+          (tester) async {
+        _heldOut = heldOut;
+        await pumpShell(tester, mode);
+        expect(find.byType(HeldOutServerPane),
+            heldOut ? findsOneWidget : findsNothing);
+        expect(find.byType(MemberPanel), heldOut ? findsNothing : findsOneWidget,
+            reason: 'the member panel');
+        expect(find.text('random'), heldOut ? findsNothing : findsOneWidget,
+            reason: 'the channel list');
+        expect(find.text('Voice'), heldOut ? findsNothing : findsOneWidget,
+            reason: 'a voice room to join');
+        expect(find.bySemanticsLabel('Invite people'),
+            heldOut ? findsNothing : findsOneWidget);
+        expect(find.text(_ghost), findsWidgets, reason: 'its name stays');
+        if (mode == LayoutMode.dock) await leaveDock(tester);
+      });
+    }
+  }
+}

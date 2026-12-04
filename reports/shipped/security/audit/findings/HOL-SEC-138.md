@@ -9,6 +9,7 @@ Boundary:    TB-2
 Traces to:   phase E+F media C-MEDIA-01; claims C-14, C-17; server twin of HOL-SEC-123
 Attacker:    P-06 removed member
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release with voice channels through 0.11.1
 ```
 
 ## Description

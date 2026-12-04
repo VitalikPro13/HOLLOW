@@ -18,11 +18,6 @@ class FileAttachment {
   /// for the vault-stored video at [videoThumb.cid], so the UI draws a play button.
   final network_api.VideoThumbRef? videoThumb;
   final int? expiredAt;
-  /// Persisted share swarm reference for share-backed (>34 MB) files —
-  /// a manual download rejoins the share instead of a direct FileRequest
-  /// (whose response our own size cap would reject). Issue #41.
-  final String? shareRootHash;
-  final String? shareKeyHex;
   /// Tiny base64 WebP placeholder thumbnail riding the FileHeader (issue #41
   /// carry-over) — rendered blurred under the Download button while the real
   /// image bytes are gated/undownloaded.
@@ -48,8 +43,6 @@ class FileAttachment {
     this.diskPath,
     this.videoThumb,
     this.expiredAt,
-    this.shareRootHash,
-    this.shareKeyHex,
     this.thumbB64,
     this.nodePinned = false,
   });
@@ -73,8 +66,6 @@ class FileAttachment {
     String? diskPath,
     network_api.VideoThumbRef? videoThumb,
     int? expiredAt,
-    String? shareRootHash,
-    String? shareKeyHex,
     String? thumbB64,
   }) {
     return FileAttachment(
@@ -92,8 +83,6 @@ class FileAttachment {
       diskPath: diskPath ?? this.diskPath,
       videoThumb: videoThumb ?? this.videoThumb,
       expiredAt: expiredAt ?? this.expiredAt,
-      shareRootHash: shareRootHash ?? this.shareRootHash,
-      shareKeyHex: shareKeyHex ?? this.shareKeyHex,
       thumbB64: thumbB64 ?? this.thumbB64,
       nodePinned: nodePinned,
     );

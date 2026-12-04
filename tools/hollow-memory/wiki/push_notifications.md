@@ -182,7 +182,8 @@ db_passphrase) -> Vec<FetchedDm>`.
   sender lands in the one shared thread. Single-device → every resolve is identity.
 - Joins exactly one DM room (DM wake) or the server room (`server_room` Some =
   channel wake), parses binary `0x06` (text) + `0x08` (image) frames + `EditMessage`
-  (DM) / MLS + public channel messages (channel).
+  (DM) / MLS channel posts (channel; public channels are gone since 0.14.4, and an old
+  client's `pub_ch_msg` parses as `RetiredPublic` and is skipped).
 - **Keeps what it does not show (HOL-SEC-244, 0.14.2).** The relay DELETES what it
   buffered for the room as it hands it to the fetch socket (`replay_buffered_msgs`),
   so a frame the fetch reads and drops is gone for the app too. The fetch shows DMs,
@@ -250,7 +251,10 @@ db_passphrase) -> Vec<FetchedDm>`.
   process) never heard Dart's `set_relay_url`, so callers pass "" and
   `fetch::fetch_relay_domain` dials the relay given, else this install's saved
   `relay_domain`; only a database that reads and holds no choice means the official
-  relay, and any read error refuses the fetch. Before this, a self-hosted install's
+  relay, and any read error refuses the fetch. A relay switch writes
+  `relay_domain_next`, never `relay_domain`: the app's next launch moves it over
+  (`RelayDomainNotifier.loadCached`, before `setRelayUrl`), so a wake between the
+  switch and that launch still fetches from the relay holding the push token. Before this, a self-hosted install's
   UnifiedPush wake with the app killed dialled the official relay with its device key.
 - **Age-restricted servers on a phone (0.14):** a wake for a server the phone hides
   fetches nothing (`wake_age_hidden`); `push_channel_meta_in` treats a hidden server as
@@ -280,6 +284,51 @@ db_passphrase) -> Vec<FetchedDm>`.
   counting and with an evicted roster record.
 - `get_push_profile(peer_id) -> PushProfile` — opens its OWN SQLCipher connection,
   reads `load_profile_light` + `load_avatar`. Tier 1 (name + avatar, no node).
+  `with_avatar` false (a channel wake's sender name; any DM banner while App Lock
+  hides banners) reads and decodes no image. With it, the avatar is never the
+  stored bytes: `image_gate::notification_icon_in` runs the check, then renders
+  `image_convert::notification_icon` (first frame, centre-cropped through a view,
+  shrunk before any RGBA8 copy, at most 192 px square, our PNG) in the check's own
+  slots and deadline (10 s). The PNG is kept in memory by the avatar's digest (32
+  entries), and the render's mark sits in `image_verdicts` under `icon1:<digest>`
+  (rule `ICON_RULE`). A check or render the process died in (an OOM, or iOS
+  suspending and killing the app mid-way) walks one ladder (`image_gate::step`):
+  tried once more, a second death holds the bytes off a day, the try after it is
+  the last, a third death is for good. The mark goes down only once a slot is
+  taken (no slot = the row untouched), and never over an icon row already PASS,
+  so a redraw after the memory cache forgot an icon is no new death exposure. Every read answers `image_gate::Icon`: Drawn, None
+  (no avatar, refused, undecodable) or PENDING (no free slot, or the check or the
+  render under way in another thread). `PushProfile.avatar_pending` and
+  `NotificationAvatar.pending` carry PENDING to Dart, which never remembers it as
+  "no picture": `systemNotificationProvider._avatarFor` caches only a final answer.
+  Every OS notification avatar is ours: Android `ByteArrayAndroidBitmap` (push AND
+  the live node's banner via `systemNotificationProvider._avatarFor`), macOS and
+  Windows toasts, the iOS NSE attachment (`PushHintsCache`, below), and the
+  iOS DM banners Dart posts itself (the live node's while backgrounded, and the
+  push isolate's content banner that replaces the NSE one): `_showNotification`
+  writes the same `getPushProfile` PNG to a FRESH file per banner
+  (`<caches>/hollow_banner_pictures/<micros>_<rand>.png`, exclusive create, PNG
+  signature checked first) and attaches it as `DarwinNotificationAttachment`.
+  iOS MOVES an attached file into its own store, so a copy is never shared; an
+  attachment iOS refuses fails the plugin's whole post, so the banner is posted
+  again without it (same flags) and the copy deleted. The push isolate writes
+  the copy BEFORE it cancels the NSE banner (`_prepareBannerPicture`, passed in
+  as `prepared`), so the gap with no banner stays short. The identity is checked
+  again after the write (gone = copy deleted, nothing posts) and after the post
+  (gone = `cancel(id)`), since a wipe in the main isolate can land in between. A
+  copy gone before the post means no picture (the plugin replies twice to an
+  attachment it cannot create). Each write, and every iOS launch
+  (`sweepBannerPicturesAtLaunch`), sweeps copies older than 5 min (younger ones
+  may be another isolate's in flight). `forgetPushRegistration` deletes copies
+  still waiting in the folder; one iOS took lives with its notification and
+  goes with the wipe's `cancelAll`. Channel banners carry no picture on either
+  platform; App Lock's neutral banner never one. The
+  Android call face is raw RGBA Dart drew (`renderOsCallAvatar`, wiki
+  `rules_media_calls`). Done in Rust, not Flutter, so it works in the push isolate
+  and the UnifiedPush background engine without asking them to rasterize. A new OS
+  image site is listed in `test/image_file_decode_guard_test.dart`, whose
+  allow-list keeps the notification files to `getPushProfile` results and
+  `getNotificationAvatar`.
 - `get_push_channel_meta(server_id, channel_id) -> PushChannelMeta` — server +
   channel names and the effective LOCAL notification level, straight from
   SQLCipher (no node). Used by the Android channel-wake handler.
@@ -334,7 +383,28 @@ iOS content resolution happens in the NSE.
 2. **Tier A (instant):** read the App Group `push_hints/hints.json` cache (written
    by `lib/src/core/services/push_hints_cache.dart`) → set title=name, attach
    avatar, body="Sent you a message". Writer & reader paths MUST match
-   (`push_hints/`, NO `hollow/` prefix).
+   (`push_hints/`, NO `hollow/` prefix). The avatar is the file the hint's
+   `avatar` path names, `push_hints/<master>.png`, ImageIO decodes it, so it is
+   only ever `get_notification_avatar`'s PNG. The writer (`PushHintsCache.writeNow`,
+   at every friend list load and profile update, 1.5 s debounce) runs ONE pass at a
+   time (a call during a pass queues the newest list), hands Rust the digest the
+   existing file was drawn from (`avatar_of` in hints.json): still that avatar =
+   UNCHANGED, no draw. Otherwise it writes each picture to a
+   `.tmp` and renames it, and on a PENDING answer (or a read that throws) KEEPS the
+   last `<master>.png` and rewrites after 3 s, 10 s, 30 s, 1 min, 3 min (the FFI read
+   has started a background draw meanwhile, at most 4 at once, each waiting the
+   60 s background slot wait); None removes it. Every `.img` (0.14.3 and older,
+   which could hold the peer's own bytes) is removed on every pass. A pass logs
+   `[HOLLOW-PUSHHINTS] wrote N hint(s), P picture(s), Q not drawn yet` to
+   `hollow_debug.log` (counts only). Trap (0.14.3, fixed after): the first version
+   took any "no icon" as final and pruned the file, so a busy slot at the one write
+   after launch (image checks of a sync burst hold both slots) lost the picture
+   until the next profile event. The NSE attaches only `push_hints/<master>.png`
+   (`hintPicture`: that fixed name in its own container, whatever path the hint
+   names, and only with the PNG signature): an update installs the extension before
+   the app's first pass, so the old hints still name the old `.img`. A wipe
+   (`forget`) drops the queued list, waits for the pass under way, which writes
+   nothing more, then deletes; guard `test/nse_hint_picture_guard_test.dart`.
 3. **App-active heartbeat check:** if `<AppGroup>/push_diag/app_active.txt` is
    fresh (<12s), the live node already has the message → skip fetch, deliver Tier A.
 4. **Tier B (force-killed):** call
@@ -421,8 +491,8 @@ Each target device gets a **0x09 frame**:
 mention is computed once per master and applied to all its device frames).
 Payload = the SAME wire bytes the room broadcast carried — MLS group ciphertext
 is decryptable by every member, so one encryption serves both paths
-(`send_mls_broadcast_topic` now returns the serialized `MlsChannelMessage` bytes;
-public channels reuse the `PublicChannelMessage` JSON). The legacy Olm fan-out
+(`send_mls_broadcast_topic` now returns the serialized `MlsChannelMessage` bytes).
+The legacy Olm fan-out
 path sends an EMPTY payload (push trigger only — pairwise Olm can't pre-encrypt
 for offline peers without burning ratchet slots).
 
@@ -477,8 +547,7 @@ subscribes, so what it meets live are `0x05` room broadcasts (hints, MLS CRDT op
 channel file headers) whose copy waits in an iOS grace session's ring. Harness
 `sec249_the_app_still_reads_its_ring_copies_after_a_channel_wake` feeds it an edit, a
 reaction, a post and a deletion and checks the app opens the ring's copies.
-`PublicChannelMessage` plaintext is verified-by-signature and inserted directly
-(sender = relay-attested frame author). **Stale MLS epoch (missed a commit while
+**Stale MLS epoch (missed a commit while
 offline) = graceful**: decrypt fails → content-free banner → app self-heals via
 channel sync + MLS recovery on next open. `FetchedDm`/`FetchedMessage` carry
 `server_id`/`channel_id` (None for DMs).

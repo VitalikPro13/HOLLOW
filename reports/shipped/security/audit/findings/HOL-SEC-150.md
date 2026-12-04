@@ -9,6 +9,7 @@ Boundary:    TB-2
 Traces to:   phase E+F files C-FILES-03
 Attacker:    any recipient
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release through 0.11.1
 ```
 
 ## Description
@@ -24,8 +25,10 @@ cannot be parsed is refused with a message.
 
 ## Residual risk
 
-Timed GPS tracks in fragmented MP4, subtitle tracks, and TIFF/RAW sent as files keep their
-metadata.
+Subtitle tracks, the GPS blocks some dashcams write inside `mdat`, Matroska chapter titles,
+and TIFF/RAW sent as files keep their metadata. Timed GPS tracks in fragmented MP4 kept
+theirs until HOL-SEC-305; `camm` tracks, `gps ` boxes and Matroska attached files other than
+fonts until HOL-SEC-306.
 
 ## Test
 

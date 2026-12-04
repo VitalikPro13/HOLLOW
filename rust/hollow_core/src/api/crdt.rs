@@ -1,7 +1,10 @@
 use flutter_rust_bridge::frb;
 
 use super::network::{get_node, get_runtime};
+use std::collections::HashMap;
+
 use crate::node;
+use crate::node::sync_handler::OwnListing;
 
 /// Server info for FFI (Dart-visible).
 pub struct ServerFfi {
@@ -11,6 +14,9 @@ pub struct ServerFfi {
     pub channel_count: u32,
     /// Flagged for adults by its owner (the 18+ consent server).
     pub is_nsfw: bool,
+    /// Our own fold no longer counts us here and nothing still holds us (a recovery's
+    /// settling dropped us): the app says we may no longer be a member and offers Leave.
+    pub held_out: bool,
 }
 
 /// A join that has not completed yet, for the pending tile.
@@ -39,7 +45,6 @@ pub struct ChannelFfi {
     pub channel_type: String,
     pub visibility: String,
     pub posting: String,
-    pub is_public: bool,
     pub slow_mode: u32,
     pub media_only: bool,
     pub visibility_labels: Vec<String>,
@@ -193,26 +198,71 @@ pub fn remove_channel(server_id: String, channel_id: String) -> Result<(), Strin
 /// Get all servers the user has joined. Reads from the local DB.
 #[frb]
 pub fn get_joined_servers() -> Result<Vec<ServerFfi>, String> {
-    let store_guard = super::storage::get_store().lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let store = store_guard.as_ref().ok_or("Message store is not open")?;
     // Our MASTER id, since memberships are master-keyed. If the identity cannot load
     // (locked), skip the membership filter rather than hiding everything.
     let local_master = crate::identity::load_existing_identity()
         .ok()
         .flatten()
         .map(|id| id.keypair.peer_id());
-    joined_servers_in(store, local_master)
+    // Asked before the store lock is taken, so the event loop never waits on it.
+    let live = local_master.as_ref().and_then(|_| live_own_listings());
+    let store_guard = super::storage::get_store().lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let store = store_guard.as_ref().ok_or("Message store is not open")?;
+    joined_servers_in(store, local_master, live)
+}
+
+/// The event loop's [`OwnListing`] of every server it holds, or `None` when the node is
+/// down or does not take and answer the ask within 3 s (the stored rows then decide).
+fn live_own_listings() -> Option<HashMap<String, OwnListing>> {
+    let node = get_node();
+    let cmd_tx = {
+        let guard = node.lock().ok()?;
+        guard.as_ref()?.cmd_tx.clone()
+    };
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    get_runtime().block_on(async {
+        // A full command queue counts against the same bound as a slow answer.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            cmd_tx.send(node::NodeCommand::GetOwnServerListings { reply: reply_tx }).await.ok()?;
+            reply_rx.await.ok()
+        })
+        .await
+        .ok()
+        .flatten()
+        .map(|listings| listings.into_iter().collect())
+    })
+}
+
+/// [`OwnListing`] from the stored rows alone: the recovery (its shell) comes from its
+/// `floor_pending` row and a join of ours from its pending row.
+fn stored_own_listing(
+    store: &crate::storage::MessageStore,
+    server_id: &str,
+    state: &mut crate::crdt::server_state::ServerState,
+    local_master: &str,
+    pending: &std::collections::HashSet<String>,
+) -> OwnListing {
+    state.recovery = store
+        .floor_pending(server_id)
+        .and_then(|j| crate::crdt::hold::Recovery::from_json(&j))
+        .map(std::sync::Arc::new);
+    crate::node::sync_handler::own_listing(server_id, state, local_master, pending.contains(server_id))
 }
 
 fn joined_servers_in(
     store: &crate::storage::MessageStore,
     local_master: Option<String>,
+    live: Option<HashMap<String, OwnListing>>,
 ) -> Result<Vec<ServerFfi>, String> {
     let servers = store.load_all_servers()?;
+    let pending: std::collections::HashSet<String> = match &local_master {
+        Some(_) => store.load_pending_joins()?.into_iter().map(|r| r.server_id).collect(),
+        None => Default::default(),
+    };
     let gate_open = crate::node::age_gate::allowed_here(store, crate::node::age_gate::Platform::current());
     let mut result = Vec::new();
     for (server_id, state_json) in servers {
-        if let Ok(state) =
+        if let Ok(mut state) =
             serde_json::from_str::<crate::crdt::server_state::ServerState>(&state_json)
         {
             // A phone keeps an age-restricted server (or one not caught up yet) off
@@ -221,17 +271,22 @@ fn joined_servers_in(
             // Hide tombstoned servers — the node retains the shell to serve the
             // deletion op to reconnecting peers, but the UI must not list it.
             if state.is_deleted() { continue; }
-            // Hide servers we LEFT or were kicked from whose shell survived. Never hide a
-            // server with no members at all: that is a fresh state mid-bootstrap.
-            if let Some(ref me) = local_master {
-                if !state.members.is_empty() && !state.is_member(me) { continue; }
-            }
+            // Without our identity (locked) nothing is judged rather than everything hidden.
+            // A row the running loop no longer holds is a leave, kick or delete whose
+            // row deletion has not committed yet.
+            let listing = match (&local_master, &live) {
+                (Some(_), Some(live)) => live.get(&server_id).copied().unwrap_or(OwnListing::Hidden),
+                (Some(me), None) => stored_own_listing(store, &server_id, &mut state, me, &pending),
+                (None, _) => OwnListing::Member,
+            };
+            if listing == OwnListing::Hidden { continue; }
             result.push(ServerFfi {
                 server_id,
                 name: state.name().to_string(),
                 member_count: state.members.len() as u32,
                 channel_count: state.channels.len() as u32,
                 is_nsfw: state.is_nsfw(),
+                held_out: listing == OwnListing::HeldOut,
             });
         }
     }
@@ -250,6 +305,7 @@ pub fn list_pending_joins() -> Result<Vec<PendingJoinFfi>, String> {
     Ok(store
         .load_pending_joins()?
         .into_iter()
+        .filter(|r| r.shows_tile())
         .map(|r| PendingJoinFfi {
             server_id: r.server_id,
             requested_at: r.requested_at,
@@ -361,6 +417,17 @@ fn channels_from_state(state: &crate::crdt::server_state::ServerState) -> Vec<Ch
         .into_iter()
         .map(|ch| {
             use crate::crdt::server_state::{ChannelType, ChannelVisibility, ChannelPosting, VoiceChat};
+            // A deleted label stays in a gate until an admin rewrites it, and
+            // counts for nobody (#174): Dart is shown only labels that exist. A
+            // gate left with none still REPLACES the tier ladder (Admin+ only),
+            // so its tier reads "admin" whatever the stored stamp says.
+            let live = |gate: &[String]| -> Vec<String> {
+                gate.iter().filter(|id| state.labels.contains_key(*id)).cloned().collect()
+            };
+            let visibility_labels = live(&ch.visibility_labels);
+            let posting_labels = live(&ch.posting_labels);
+            let dead_vis_gate = visibility_labels.is_empty() && !ch.visibility_labels.is_empty();
+            let dead_post_gate = posting_labels.is_empty() && !ch.posting_labels.is_empty();
             ChannelFfi {
                 channel_id: ch.channel_id.clone(),
                 name: ch.name.clone(),
@@ -370,22 +437,21 @@ fn channels_from_state(state: &crate::crdt::server_state::ServerState) -> Vec<Ch
                     _ => "text".to_string(),
                 },
                 visibility: match ch.visibility {
+                    _ if dead_vis_gate => "admin".to_string(),
                     ChannelVisibility::Everyone => "everyone".to_string(),
                     ChannelVisibility::ModeratorPlus => "moderator".to_string(),
                     ChannelVisibility::AdminPlus => "admin".to_string(),
                 },
                 posting: match ch.posting {
+                    _ if dead_post_gate => "admin".to_string(),
                     ChannelPosting::Everyone => "everyone".to_string(),
                     ChannelPosting::ModeratorPlus => "moderator".to_string(),
                     ChannelPosting::AdminPlus => "admin".to_string(),
                 },
-                // EFFECTIVE flag: voice channels, restricted channels and every channel of
-                // an age-restricted server are never public.
-                is_public: state.is_channel_public(&ch.channel_id),
                 slow_mode: ch.slow_mode,
                 media_only: ch.media_only,
-                visibility_labels: ch.visibility_labels.clone(),
-                posting_labels: ch.posting_labels.clone(),
+                visibility_labels,
+                posting_labels,
                 me_can_see: me.as_deref()
                     .map(|m| state.can_see_channel_at(m, &ch.channel_id, now_ms))
                     .unwrap_or(false),
@@ -494,6 +560,52 @@ pub fn server_capacity(server_id: String) -> Result<ServerCapacityFfi, String> {
     })
 }
 
+/// An invite link as the node's live state judges it now (HOL-SEC-235).
+#[frb]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InviteLinkFfi {
+    /// The server is ours (we are its anchored owner): a pause offers the reset.
+    pub ours: bool,
+    /// No link lets anyone in now (`ServerState::join_key_admits_nobody`): the key in
+    /// force predates the owner's newest cut-off, a device the owner's roster no longer
+    /// counts set it, or none is in force. Only the owner's reset lifts it.
+    pub paused: bool,
+    /// The key a link must carry (`key=`), from the same state as `paused`; `None` while
+    /// paused, so no link is built from a key the read did not judge.
+    pub key: Option<String>,
+}
+
+/// The invite dialog's and Access's read of a server's invite link, from the node's live
+/// state (the stored state lags a commit). `None` (unknown) for a server the node does not
+/// hold, or while the node is down or does not answer within 3 s. Refresh on `ServerUpdated`.
+#[frb]
+pub fn invite_link(server_id: String) -> Option<InviteLinkFfi> {
+    let node = get_node();
+    let cmd_tx = node.lock().ok().and_then(|g| g.as_ref().map(|n| n.cmd_tx.clone()))?;
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    get_runtime().block_on(async {
+        cmd_tx.send(node::NodeCommand::InviteLink { server_id, reply }).await.ok()?;
+        tokio::time::timeout(std::time::Duration::from_secs(3), rx).await.ok()?.ok().flatten()
+    })
+}
+
+/// [`invite_link`] on one replica, for `me` (our master): the swarm's answer.
+pub(crate) fn invite_link_read(state: &crate::crdt::server_state::ServerState, me: &str) -> InviteLinkFfi {
+    let paused = state.join_key_admits_nobody();
+    InviteLinkFfi {
+        ours: state.anchor_owner().as_deref() == Some(me),
+        paused,
+        key: state.join_public_text().filter(|_| !paused),
+    }
+}
+
+/// Whether `me`'s own invite links are paused: the owner's notice, and what an invite
+/// reset must lift before it says done.
+pub(crate) fn invite_paused_for(state: &crate::crdt::server_state::ServerState, me: &str) -> bool {
+    let read = invite_link_read(state, me);
+    read.ours && read.paused
+}
+
 /// Rename a server.
 #[frb]
 pub fn rename_server(server_id: String, new_name: String) -> Result<(), String> {
@@ -514,19 +626,35 @@ pub fn rename_server(server_id: String, new_name: String) -> Result<(), String> 
     Ok(())
 }
 
-/// Reset a server's invite link (owner only): every invite link made before stops
-/// working, and asks made with one are refused.
+/// What an invite reset did (HOL-SEC-235).
 #[frb]
-pub fn reset_server_invite_link(server_id: String) -> Result<(), String> {
+pub struct InviteResetFfi {
+    /// `None`: the new link stands. Otherwise when it starts working (ms since the epoch):
+    /// the owner's cut-off is dated ahead of this device's clock, so the reset waits for
+    /// the clock to pass it, in RAM only (a restart before then drops it).
+    pub starts_at_ms: Option<i64>,
+}
+
+/// Reset a server's invite link (owner only): every invite link made before stops
+/// working, and asks made with one are refused. Answers once the node has set the new
+/// key (or held the reset, see [`InviteResetFfi`]); an error says why nothing changed.
+#[frb]
+pub fn reset_server_invite_link(server_id: String) -> Result<InviteResetFfi, String> {
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
     drop(guard);
 
-    get_runtime()
-        .block_on(cmd_tx.send(node::NodeCommand::ResetInviteLink { server_id }))
-        .map_err(|e| format!("Failed to send command: {e}"))?;
-    Ok(())
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    let out = get_runtime().block_on(async {
+        cmd_tx.send(node::NodeCommand::ResetInviteLink { server_id, reply: Some(reply) }).await.ok()?;
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx).await.ok()?.ok()
+    });
+    match out.ok_or("Couldn't reset the invite link. Try again.")? {
+        Ok(node::sync_handler::InviteReset::Done) => Ok(InviteResetFfi { starts_at_ms: None }),
+        Ok(node::sync_handler::InviteReset::Pending(at)) => Ok(InviteResetFfi { starts_at_ms: Some(i64::try_from(at).unwrap_or(i64::MAX)) }),
+        Err(why) => Err(why.to_string()),
+    }
 }
 
 /// Rename a channel in a server.
@@ -1285,117 +1413,6 @@ pub fn set_channel_posting(server_id: String, channel_id: String, posting: Strin
     Ok(())
 }
 
-/// Toggle public access for a channel.
-#[frb]
-pub fn set_channel_public(server_id: String, channel_id: String, is_public: bool) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-
-    let rt = get_runtime();
-    rt.block_on(
-        cmd_tx.send(node::NodeCommand::SetChannelPublic {
-            server_id,
-            channel_id,
-            is_public,
-        }),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-
-    Ok(())
-}
-
-/// Request the public channel list from a server (guest mode).
-/// Joins the WS room and broadcasts a list request to online members.
-#[frb]
-pub fn request_public_channels(server_id: String) -> Result<(), String> {
-    if !crate::crdt::anchor::valid_server_id(&server_id) {
-        return Err(NOT_A_SERVER_ID.into());
-    }
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-
-    let rt = get_runtime();
-    rt.block_on(
-        cmd_tx.send(node::NodeCommand::RequestPublicChannels { server_id }),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-
-    Ok(())
-}
-
-/// Request message history for a public channel (guest mode).
-#[frb]
-pub fn request_public_channel_sync(
-    server_id: String,
-    channel_id: String,
-    before_timestamp: Option<i64>,
-) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-
-    let rt = get_runtime();
-    rt.block_on(
-        cmd_tx.send(node::NodeCommand::RequestPublicChannelSync {
-            server_id,
-            channel_id,
-            before_timestamp,
-        }),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-
-    Ok(())
-}
-
-/// Guest download of a PUBLIC-channel file (guest mode): asks one room peer
-/// for the bytes. Progress/completion arrive via the normal FileProgress /
-/// FileCompleted events keyed by `file_id`.
-#[frb]
-pub fn request_public_file(
-    server_id: String,
-    file_id: String,
-    peer_hint: Option<String>,
-) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-
-    let rt = get_runtime();
-    rt.block_on(
-        cmd_tx.send(node::NodeCommand::RequestPublicFile {
-            server_id,
-            file_id,
-            peer_hint,
-        }),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-
-    Ok(())
-}
-
-/// Leave a guest-mode WS room.
-#[frb]
-pub fn leave_guest_room(server_id: String) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-
-    let rt = get_runtime();
-    rt.block_on(
-        cmd_tx.send(node::NodeCommand::LeaveGuestRoom { server_id }),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-
-    Ok(())
-}
-
 /// Ban a member from the server. Prevents rejoin.
 #[frb]
 pub fn ban_member(server_id: String, peer_id: String) -> Result<(), String> {
@@ -1896,10 +1913,18 @@ pub fn vault_upload_file(
     file_path: String,
     message_id: String,
 ) -> Result<String, String> {
+    // Nothing carries a file past the send limit, so one is never read (HOL-SEC-270).
+    let limit = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE;
+    if let Some(len) = crate::node::file_handler::file_over_limit(std::path::Path::new(&file_path), limit) {
+        return Err(format!("File too large ({len} bytes, {}MB limit)", limit / 1024 / 1024));
+    }
     // The vault keeps the ORIGINAL photo, not the converted one, so it is
     // cleaned of its metadata here (C-FILES-03).
     let file_data = crate::node::media_strip::read_for_send(std::path::Path::new(&file_path))?;
     let original_size = file_data.len() as u64;
+    if original_size > limit {
+        return Err(format!("File too large ({}MB limit)", limit / 1024 / 1024));
+    }
 
     let path = std::path::Path::new(&file_path);
     let file_name = path
@@ -1987,6 +2012,56 @@ pub fn vault_download_file(server_id: String, content_id: String) -> Result<Stri
 mod tests {
     use super::*;
 
+    /// #174: a deleted access label no longer counts on the channel. The gate
+    /// keeps the dead id (access unchanged: Admin+ only), so Dart is told the
+    /// live labels and, with none left, the Admin+ tier the gate falls back to.
+    #[test]
+    fn i174_a_deleted_label_leaves_the_channels_label_count() {
+        use crate::crdt::server_state::{ChannelPosting, ChannelVisibility, LabelInfo, ServerState};
+        let mut st = ServerState::new("s174".into(), "S".into(), "owner".into());
+        st.labels.insert(
+            "live".into(),
+            LabelInfo { label_id: "live".into(), name: "Live".into(), color: String::new(), access: true },
+        );
+        let ch_id = st.channels.keys().next().expect("the seeded channel").clone();
+        {
+            let ch = st.channels.get_mut(&ch_id).unwrap();
+            ch.visibility = ChannelVisibility::AdminPlus;
+            ch.visibility_labels = vec!["gone".into(), "live".into()];
+            ch.posting = ChannelPosting::Everyone;
+            ch.posting_labels = vec!["gone".into()];
+        }
+        let ffi = channels_from_state(&st);
+        let ch = ffi.iter().find(|c| c.channel_id == ch_id).unwrap();
+        assert_eq!(ch.visibility_labels, vec!["live".to_string()], "only the label that exists counts");
+        assert_eq!(ch.visibility, "admin");
+        assert!(ch.posting_labels.is_empty(), "a gate of deleted labels counts none");
+        assert_eq!(ch.posting, "admin", "and reads as the Admin+ gate it still is, never Everyone");
+        // Access itself is untouched: the stored gate keeps the dead id.
+        assert_eq!(st.channels[&ch_id].posting_labels, vec!["gone".to_string()]);
+    }
+
+    /// #174 (review F7): a gate of deleted labels reads "admin" even when the tier
+    /// stamp under it says Everyone (a concurrent tier op from another admin): the
+    /// gate, not the stamp, is what the predicate enforces.
+    #[test]
+    fn i174_a_dead_gate_over_an_everyone_stamp_reads_admin() {
+        use crate::crdt::server_state::{ChannelPosting, ChannelVisibility, ServerState};
+        let mut st = ServerState::new("s174b".into(), "S".into(), "owner".into());
+        let ch_id = st.channels.keys().next().expect("the seeded channel").clone();
+        {
+            let ch = st.channels.get_mut(&ch_id).unwrap();
+            ch.visibility = ChannelVisibility::Everyone;
+            ch.visibility_labels = vec!["gone".into()];
+            ch.posting = ChannelPosting::Everyone;
+        }
+        let ffi = channels_from_state(&st);
+        let ch = ffi.iter().find(|c| c.channel_id == ch_id).unwrap();
+        assert!(ch.visibility_labels.is_empty());
+        assert_eq!(ch.visibility, "admin", "a dead visibility gate is Admin+ only, never Everyone");
+        assert_eq!(ch.posting, "everyone", "an axis with no gate keeps its stamp");
+    }
+
     /// A phone with the gate closed lists no age-restricted server and none it has not
     /// caught up on; Archive and every other Dart reader see the same list.
     #[test]
@@ -2011,7 +2086,7 @@ mod tests {
         let ids = |p: Platform| {
             set_test_platform(Some(p));
             let mut v: Vec<(String, bool)> =
-                joined_servers_in(&store, None).unwrap().into_iter().map(|s| (s.server_id, s.is_nsfw)).collect();
+                joined_servers_in(&store, None, None).unwrap().into_iter().map(|s| (s.server_id, s.is_nsfw)).collect();
             set_test_platform(None);
             v.sort();
             v
@@ -2022,16 +2097,82 @@ mod tests {
         assert!(ids(Platform::Desktop).contains(&("adult".to_string(), true)));
     }
 
-    /// A join or a guest browse refuses an id no server has before it reaches the node.
+    /// R-CR-19 residual, the stored read (startup, node down): a member the settling
+    /// dropped is listed held out while its stored hold shows it held a seat; a pending join of ours hides it as before, a removal
+    /// the recovery may undo keeps it an ordinary member, and the node's live verdict wins.
     #[test]
-    fn a_join_or_browse_needs_a_server_id() {
+    fn the_stored_list_marks_only_a_settled_drop_held_out() {
+        use crate::crdt::hold::tests::{hears_of_recovery, member_of, world, MEMBER, MEMBER_PHONE};
+        use crate::crdt::testkeys::keys;
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("held.db").to_string_lossy().into_owned();
+        let store = crate::storage::MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        let mut holding = member_of(&world(), MEMBER, MEMBER_PHONE, false);
+        hears_of_recovery(&mut holding);
+        let mut shell = (**holding.recovery.as_ref().expect("the hold")).clone();
+        shell.shell = Some(keys(crate::crdt::hold::tests::OWNER).1);
+        let row = shell.to_json().expect("the floor_pending row");
+        let hold_row = holding.recovery.as_ref().and_then(|r| r.to_json()).expect("the open hold's row");
+        let sid = holding.server_id.clone();
+        store.save_server_state(&sid, &serde_json::to_string(&holding).unwrap()).unwrap();
+        let me = Some(keys(MEMBER).1);
+        let listed = |live: Option<HashMap<String, OwnListing>>| -> Vec<(String, bool)> {
+            joined_servers_in(&store, me.clone(), live).unwrap().into_iter().map(|s| (s.server_id, s.held_out)).collect()
+        };
+        assert_eq!(listed(None), Vec::new(), "no stored row says we held a seat here");
+        let delta = |recovery| crate::crdt::fold::OpDelta {
+            server_id: sid.clone(), rows: Vec::new(), dropped: Vec::new(), base: None,
+            seen_keep: None, own_since: Vec::new(), recovery,
+        };
+        store.persist_op_delta(&delta(Some(Some(hold_row.clone())))).unwrap();
+        assert_eq!(listed(None), vec![(sid.clone(), true)], "the settled drop, its hold open: named, held out");
+        store.persist_op_delta(&delta(Some(Some(row)))).unwrap();
+        assert_eq!(listed(None), vec![(sid.clone(), false)], "a removal the recovery may undo keeps its own banner");
+        store.persist_op_delta(&delta(Some(None))).unwrap();
+        let live = |l| Some([(sid.clone(), l)].into_iter().collect());
+        assert_eq!(listed(live(OwnListing::Member)), vec![(sid.clone(), false)], "the live fold decides");
+        assert_eq!(listed(live(OwnListing::Hidden)), Vec::new());
+        assert_eq!(listed(live(OwnListing::HeldOut)), vec![(sid.clone(), true)]);
+        assert_eq!(listed(Some(HashMap::new())), Vec::new(), "a row the running loop dropped (its delete not committed yet)");
+        store.persist_op_delta(&delta(Some(Some(hold_row)))).unwrap();
+        store.upsert_pending_join(&crate::storage::messages::PendingJoinRow {
+            server_id: sid.clone(), requested_at: 1, nsfw_confirmed: false, twitch_proof_json: None,
+            state: "pending".into(), reason: String::new(), last_deposited_at: 0, created_at: 1,
+            key_package: None, owner_pin: None, join_key: None, reply_secret: None, left_at: 0,
+        }).unwrap();
+        assert_eq!(listed(None), Vec::new(), "a join of ours pending: its tile stands in");
+        assert_eq!(joined_servers_in(&store, None, None).unwrap().len(), 1, "a locked identity judges nothing");
+    }
+
+    /// A join refuses an id no server has before it reaches the node.
+    #[test]
+    fn a_join_needs_a_server_id() {
         let sid = "ab".repeat(20);
         let refused = Err(NOT_A_SERVER_ID.to_string());
         for bad in [format!("{sid}#c"), format!("conf:{sid}"), sid.to_uppercase()] {
             assert_eq!(join_server(bad.clone(), None, false, None, None), refused, "{bad}");
-            assert_eq!(request_public_channels(bad.clone()), refused, "{bad}");
         }
         assert_ne!(join_server(sid.clone(), None, false, None, None), refused, "a server id gets past it");
-        assert_ne!(request_public_channels(sid), refused);
+    }
+
+    /// HOL-SEC-270: the vault takes nothing over the send limit, judged before the file
+    /// is read (an unreadable file over it says "too large", never a read error).
+    #[test]
+    fn vault_upload_refuses_a_file_over_the_send_limit() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let limit = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE;
+        let big = tmp.path().join("big.bin");
+        std::fs::File::create(&big).unwrap().set_len(limit + 1).unwrap();
+        let upload = |p: &std::path::Path| vault_upload_file("srv".into(), "ch".into(), p.to_string_lossy().into_owned(), "mid".into());
+        let refused = upload(&big).expect_err("a file over the limit was taken");
+        assert!(refused.contains("too large"), "{refused}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let refused = upload(&big).expect_err("an unreadable file over the limit was taken");
+            std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(refused.contains("too large"), "the file was read before its size was judged: {refused}");
+        }
     }
 }

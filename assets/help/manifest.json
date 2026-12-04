@@ -125,7 +125,7 @@
               "text": "Here's a quick map of the app so the rest of these guides make sense."
             },
 			{
-              "text": "Let's start with what you always see on the screen. The top bar is the Friends strip, which also holds this Help panel. It lists all your friends or the ones you add as favourites (see 2.2). The bottom Server strip lists your little profile preview and the Home button on the left, server icons you're part of in the center that you can group into a folder if needed, and the \"+\" button to create/join server with additional panels such as Public Channels Viewer, Share, Archive, Downloads, and Settings."
+              "text": "Let's start with what you always see on the screen. The top bar is the Friends strip, which also holds this Help panel. It lists all your friends or the ones you add as favourites (see 2.2). The bottom Server strip lists your little profile preview and the Home button on the left, server icons you're part of in the center that you can group into a folder if needed, and the \"+\" button to create/join server with additional panels such as Share, Archive, Downloads, and Settings."
             },
             {
               "text": "The Home tab consists of three columns: your full profile preview on the left, recent conversations in the center, and Network status on the right with additional information such as friends count, relay server stats, news, and the total online count of all connected peers."
@@ -191,7 +191,7 @@
               "text": "Profile tab allows you to edit your appearance: avatar, banner, display name, status, about me, or securely connect your Twitch account that will allow an access to some servers that have a Twitch-gate enabled (useful for streamers to hold real communities that are actually following them)."
             },
             {
-              "text": "System tab is where you can customize the client itself: switch between light/dark modes, change the main color or set a background, disable animations, appear invisible or have the app minimized to tray on close, auto-download for file threshold, cache size limit, image quality, voice & video settings, custom ringtone and keyboard shortcuts."
+              "text": "System tab is where you can customize the client itself: switch between light/dark modes, change the main color or set a background, disable animations, appear invisible or have the app minimized to tray on close, turn automatic downloads on or off, set the cache size limit, image quality, voice & video settings, custom ringtone and keyboard shortcuts."
             },
             {
               "text": "Security tab lets you set an App Lock to protect your identity or enable the device protection (same but against someone copying your identity), security phrase, identity backup and a signature verification tool."
@@ -258,22 +258,7 @@
               "text": "Drag a file into the chat, or use the attach button, to send it. Images show inline. Other files arrive as attachments the other person can download."
             },
             {
-              "text": "Files transfer peer-to-peer and encrypted, the same as your messages. The file size limit is 34 MB. Anything beyond that goes through Hollow Share and doesn't have the fallback support from the relay (see 3.4)."
-            }
-          ]
-        },
-        {
-          "id": "3.4",
-          "title": "Sharing big files with Hollow Share",
-          "sections": [
-            {
-              "text": "Files that are larger than 34 MB go through a feature called Hollow Share."
-            },
-            {
-              "text": "It works on the same principle as torrents but utilizes WebRTC protocol to protect your IP address and metadata leakages (nobody sees what and to whom you're transferring). It supports multiple connections, so more seeders can hold the file and peers can have a faster download speed."
-            },
-            {
-              "text": "Note: Share supports only direct peer-to-peer connections (STUN-only) without the relay fallback. Some users are behind strict networks (VPNs, NATs, corporate etc.) that block direct connections. That's why the relay exists in the first place because it's a public IP address that everybody can use to connect with each other. The limit is applied to not waste bandwidth and disrupt the main service. Hollow is a chat app, not a torrent."
+              "text": "Files transfer peer-to-peer and encrypted, the same as your messages. Hollow sends files up to 34 MB."
             }
           ]
         }
@@ -304,7 +289,7 @@
         },
         {
           "id": "4.2",
-          "title": "Channels, categories and public channels",
+          "title": "Channels and categories",
           "sections": [
             {
               "text": "Channels are the rooms inside your server, and categories are the groups you sort them into. Select the Channels tab from Server Settings."
@@ -313,10 +298,7 @@
               "text": "Break allows you to add a simple divider between the categories and channels. Category is like a folder that can hold your channels (useful for organizing). Channel itself (either text or voice) is the heart of your server. You can create multiple channels, sort them however you like and easily change their name or delete them."
             },
             {
-              "text": "Public Channels is a feature that allows you to make a specific channel public. Toggle the globe icon of a channel. It automatically becomes public, and anyone can read it from just the server ID or a join link, without even creating an identity. Public channels skip the group encryption since they're meant to be public, but messages in them are still signed, so authorship is still provable."
-            },
-            {
-              "text": "If you want to change who can view or write in the channel (permissions for such), check the dropdown list when you click on either buttons on the left side from the globe public channel icon. Choose who you want to have access to viewing or writing in specific channel, and you're done."
+              "text": "If you want to change who can view or write in the channel (permissions for such), click the channel to open its settings and use the Who can see it and Who can post dropdown lists. Choose who you want to have access to viewing or writing in specific channel, and you're done."
             }
           ]
         },

@@ -16,6 +16,7 @@ import 'package:hollow/src/ui/components/hollow_text_field.dart';
 import 'package:hollow/src/ui/dialogs/new_message_dialog.dart';
 import 'package:hollow/src/ui/shell/home_inbox.dart';
 import 'package:hollow/src/ui/shell/home_rail.dart';
+import 'package:hollow/src/ui/shell/home_restore_card.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 /// Home in Dock mode: an inbox, and one side panel for what is happening now.
@@ -166,6 +167,7 @@ class _HomeMainState extends ConsumerState<_HomeMain> {
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             const HomeAttention(),
+                            const HomeRestoreCard(),
                             if (showSetup) const HomeSetupChecklist(),
                             const SizedBox(height: HollowSpacing.xl),
                           ],
@@ -231,7 +233,12 @@ const kHomeFirstRunLine =
 /// welcome on a first run.
 class HomeGreeting extends ConsumerStatefulWidget {
   final bool firstRun;
-  const HomeGreeting({super.key, required this.firstRun});
+
+  /// A phone header beside its actions: the name goes first when the line
+  /// would not fit, so the greeting itself is never cut.
+  final bool shedName;
+
+  const HomeGreeting({super.key, required this.firstRun, this.shedName = false});
 
   @override
   ConsumerState<HomeGreeting> createState() => _HomeGreetingState();
@@ -248,7 +255,7 @@ class _HomeGreetingState extends ConsumerState<HomeGreeting> {
 
   /// One wake-up at the next block boundary, never a periodic clock.
   void _schedule() {
-    final now = DateTime.now();
+    final now = greetingNow();
     _timer = Timer(nextGreetingChange(now).difference(now), () {
       if (!mounted) return;
       setState(() {});
@@ -271,17 +278,32 @@ class _HomeGreetingState extends ConsumerState<HomeGreeting> {
             : ref.watch(profileProvider
                 .select((p) => chosenNameForPeer(p[localId], localId)))) ??
         kNamelessGreeting;
-    return Semantics(
-      header: true,
-      child: Text(
-        widget.firstRun
-            ? 'Welcome to Hollow, $name'
-            : '${greetingFor(DateTime.now())}, $name',
+    final opening =
+        widget.firstRun ? 'Welcome to Hollow' : greetingFor(greetingNow());
+    final full = '$opening, $name';
+    final style = HollowTypography.heading.copyWith(color: hollow.textPrimary);
+    Widget line(String text) => Semantics(
+          header: true,
+          child: Text(
+            text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: style,
+          ),
+        );
+    if (!widget.shedName) return line(full);
+    return LayoutBuilder(builder: (context, constraints) {
+      final painter = TextPainter(
+        text: TextSpan(text: full, style: style),
         maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: HollowTypography.heading.copyWith(color: hollow.textPrimary),
-      ),
-    );
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+      )..layout();
+      final fits = !painter.didExceedMaxLines &&
+          painter.width <= constraints.maxWidth;
+      painter.dispose();
+      return line(fits ? full : opening);
+    });
   }
 }
 

@@ -23,7 +23,6 @@ import 'api/push.dart';
 import 'api/recovery.dart';
 import 'api/roster.dart';
 import 'api/screen_audio.dart';
-import 'api/share.dart';
 import 'api/shop.dart';
 import 'api/showcase.dart';
 import 'api/simple.dart';
@@ -134,9 +133,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GameCardDetails dco_decode_box_autoadd_game_card_details(dynamic raw);
 
   @protected
-  GuestFileMetaFfi dco_decode_box_autoadd_guest_file_meta_ffi(dynamic raw);
-
-  @protected
   HistoryCheck dco_decode_box_autoadd_history_check(dynamic raw);
 
   @protected
@@ -144,6 +140,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
+
+  @protected
+  InviteLinkFfi dco_decode_box_autoadd_invite_link_ffi(dynamic raw);
 
   @protected
   LinkPreviewRef dco_decode_box_autoadd_link_preview_ref(dynamic raw);
@@ -175,6 +174,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ServerBannerData dco_decode_box_autoadd_server_banner_data(dynamic raw);
 
   @protected
+  SetAsideWelcome dco_decode_box_autoadd_set_aside_welcome(dynamic raw);
+
+  @protected
   StoredFileInfo dco_decode_box_autoadd_stored_file_info(dynamic raw);
 
   @protected
@@ -188,6 +190,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   VideoThumbRef dco_decode_box_autoadd_video_thumb_ref(dynamic raw);
+
+  @protected
+  WelcomeRestoreMode dco_decode_box_autoadd_welcome_restore_mode(dynamic raw);
+
+  @protected
+  WelcomeRestoreState dco_decode_box_autoadd_welcome_restore_state(dynamic raw);
 
   @protected
   CallRecord dco_decode_call_record(dynamic raw);
@@ -253,15 +261,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GifPage dco_decode_gif_page(dynamic raw);
 
   @protected
-  GuestFileMetaFfi dco_decode_guest_file_meta_ffi(dynamic raw);
-
-  @protected
-  GuestReactionFfi dco_decode_guest_reaction_ffi(dynamic raw);
-
-  @protected
-  GuestSyncMessageFfi dco_decode_guest_sync_message_ffi(dynamic raw);
-
-  @protected
   HistoryCheck dco_decode_history_check(dynamic raw);
 
   @protected
@@ -281,6 +280,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   IdentityInfo dco_decode_identity_info(dynamic raw);
+
+  @protected
+  InviteLinkFfi dco_decode_invite_link_ffi(dynamic raw);
+
+  @protected
+  InviteResetFfi dco_decode_invite_reset_ffi(dynamic raw);
 
   @protected
   KeptRedeemCode dco_decode_kept_redeem_code(dynamic raw);
@@ -362,12 +367,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<GifItem> dco_decode_list_gif_item(dynamic raw);
 
   @protected
-  List<GuestReactionFfi> dco_decode_list_guest_reaction_ffi(dynamic raw);
-
-  @protected
-  List<GuestSyncMessageFfi> dco_decode_list_guest_sync_message_ffi(dynamic raw);
-
-  @protected
   List<HollowpackFile> dco_decode_list_hollowpack_file(dynamic raw);
 
   @protected
@@ -401,6 +400,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<OwnedArt> dco_decode_list_owned_art(dynamic raw);
 
   @protected
+  List<PeekReactionFfi> dco_decode_list_peek_reaction_ffi(dynamic raw);
+
+  @protected
   List<PeekRowFfi> dco_decode_list_peek_row_ffi(dynamic raw);
 
   @protected
@@ -426,11 +428,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
-
-  @protected
-  List<PublicChannelEntryFfi> dco_decode_list_public_channel_entry_ffi(
-    dynamic raw,
-  );
 
   @protected
   List<ReadMarkerEntry> dco_decode_list_read_marker_entry(dynamic raw);
@@ -478,9 +475,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<SettingEntry> dco_decode_list_setting_entry(dynamic raw);
 
   @protected
-  List<ShareEntry> dco_decode_list_share_entry(dynamic raw);
-
-  @protected
   List<ShopFile> dco_decode_list_shop_file(dynamic raw);
 
   @protected
@@ -513,11 +507,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<StoredReaction> dco_decode_list_stored_reaction(dynamic raw);
 
   @protected
-  List<SyncSenderProfileFfi> dco_decode_list_sync_sender_profile_ffi(
-    dynamic raw,
-  );
-
-  @protected
   List<UserProfile> dco_decode_list_user_profile(dynamic raw);
 
   @protected
@@ -539,6 +528,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   NetworkEvent dco_decode_network_event(dynamic raw);
 
   @protected
+  NotificationAvatar dco_decode_notification_avatar(dynamic raw);
+
+  @protected
   Map<String, String>? dco_decode_opt_Map_String_String_None(dynamic raw);
 
   @protected
@@ -556,9 +548,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GameCardDetails? dco_decode_opt_box_autoadd_game_card_details(dynamic raw);
 
   @protected
-  GuestFileMetaFfi? dco_decode_opt_box_autoadd_guest_file_meta_ffi(dynamic raw);
-
-  @protected
   HistoryCheck? dco_decode_opt_box_autoadd_history_check(dynamic raw);
 
   @protected
@@ -566,6 +555,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
+
+  @protected
+  InviteLinkFfi? dco_decode_opt_box_autoadd_invite_link_ffi(dynamic raw);
 
   @protected
   LinkPreviewRef? dco_decode_opt_box_autoadd_link_preview_ref(dynamic raw);
@@ -597,6 +589,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ServerBannerData? dco_decode_opt_box_autoadd_server_banner_data(dynamic raw);
 
   @protected
+  SetAsideWelcome? dco_decode_opt_box_autoadd_set_aside_welcome(dynamic raw);
+
+  @protected
   StoredFileInfo? dco_decode_opt_box_autoadd_stored_file_info(dynamic raw);
 
   @protected
@@ -612,6 +607,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   VideoThumbRef? dco_decode_opt_box_autoadd_video_thumb_ref(dynamic raw);
+
+  @protected
+  WelcomeRestoreState? dco_decode_opt_box_autoadd_welcome_restore_state(
+    dynamic raw,
+  );
 
   @protected
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
@@ -647,6 +647,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PeekFileFfi dco_decode_peek_file_ffi(dynamic raw);
 
   @protected
+  PeekReactionFfi dco_decode_peek_reaction_ffi(dynamic raw);
+
+  @protected
   PeekRowFfi dco_decode_peek_row_ffi(dynamic raw);
 
   @protected
@@ -672,9 +675,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProtectionStatus dco_decode_protection_status(dynamic raw);
-
-  @protected
-  PublicChannelEntryFfi dco_decode_public_channel_entry_ffi(dynamic raw);
 
   @protected
   PushChannelMeta dco_decode_push_channel_meta(dynamic raw);
@@ -734,6 +734,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RestoreChoices dco_decode_restore_choices(dynamic raw);
 
   @protected
+  RestoreOutcome dco_decode_restore_outcome(dynamic raw);
+
+  @protected
   RestorePoint dco_decode_restore_point(dynamic raw);
 
   @protected
@@ -773,16 +776,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ServerSticker dco_decode_server_sticker(dynamic raw);
 
   @protected
+  SetAsideWelcome dco_decode_set_aside_welcome(dynamic raw);
+
+  @protected
   SettingEntry dco_decode_setting_entry(dynamic raw);
 
   @protected
   ShardImportResultFfi dco_decode_shard_import_result_ffi(dynamic raw);
-
-  @protected
-  ShareEntry dco_decode_share_entry(dynamic raw);
-
-  @protected
-  ShareLinkInfo dco_decode_share_link_info(dynamic raw);
 
   @protected
   ShopArtist dco_decode_shop_artist(dynamic raw);
@@ -839,9 +839,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   StoredReaction dco_decode_stored_reaction(dynamic raw);
 
   @protected
-  SyncSenderProfileFfi dco_decode_sync_sender_profile_ffi(dynamic raw);
-
-  @protected
   TwitchChannelLookup dco_decode_twitch_channel_lookup(dynamic raw);
 
   @protected
@@ -879,6 +876,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   VideoThumbRef dco_decode_video_thumb_ref(dynamic raw);
+
+  @protected
+  WelcomeRestoreMode dco_decode_welcome_restore_mode(dynamic raw);
+
+  @protected
+  WelcomeRestoreState dco_decode_welcome_restore_state(dynamic raw);
 
   @protected
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
@@ -982,11 +985,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  GuestFileMetaFfi sse_decode_box_autoadd_guest_file_meta_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   HistoryCheck sse_decode_box_autoadd_history_check(
     SseDeserializer deserializer,
   );
@@ -998,6 +996,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
+  InviteLinkFfi sse_decode_box_autoadd_invite_link_ffi(
+    SseDeserializer deserializer,
+  );
 
   @protected
   LinkPreviewRef sse_decode_box_autoadd_link_preview_ref(
@@ -1043,6 +1046,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SetAsideWelcome sse_decode_box_autoadd_set_aside_welcome(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   StoredFileInfo sse_decode_box_autoadd_stored_file_info(
     SseDeserializer deserializer,
   );
@@ -1060,6 +1068,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   VideoThumbRef sse_decode_box_autoadd_video_thumb_ref(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  WelcomeRestoreMode sse_decode_box_autoadd_welcome_restore_mode(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  WelcomeRestoreState sse_decode_box_autoadd_welcome_restore_state(
     SseDeserializer deserializer,
   );
 
@@ -1131,17 +1149,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GifPage sse_decode_gif_page(SseDeserializer deserializer);
 
   @protected
-  GuestFileMetaFfi sse_decode_guest_file_meta_ffi(SseDeserializer deserializer);
-
-  @protected
-  GuestReactionFfi sse_decode_guest_reaction_ffi(SseDeserializer deserializer);
-
-  @protected
-  GuestSyncMessageFfi sse_decode_guest_sync_message_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   HistoryCheck sse_decode_history_check(SseDeserializer deserializer);
 
   @protected
@@ -1163,6 +1170,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   IdentityInfo sse_decode_identity_info(SseDeserializer deserializer);
+
+  @protected
+  InviteLinkFfi sse_decode_invite_link_ffi(SseDeserializer deserializer);
+
+  @protected
+  InviteResetFfi sse_decode_invite_reset_ffi(SseDeserializer deserializer);
 
   @protected
   KeptRedeemCode sse_decode_kept_redeem_code(SseDeserializer deserializer);
@@ -1266,16 +1279,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<GifItem> sse_decode_list_gif_item(SseDeserializer deserializer);
 
   @protected
-  List<GuestReactionFfi> sse_decode_list_guest_reaction_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  List<GuestSyncMessageFfi> sse_decode_list_guest_sync_message_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   List<HollowpackFile> sse_decode_list_hollowpack_file(
     SseDeserializer deserializer,
   );
@@ -1323,6 +1326,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<OwnedArt> sse_decode_list_owned_art(SseDeserializer deserializer);
 
   @protected
+  List<PeekReactionFfi> sse_decode_list_peek_reaction_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<PeekRowFfi> sse_decode_list_peek_row_ffi(SseDeserializer deserializer);
 
   @protected
@@ -1354,11 +1362,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
-
-  @protected
-  List<PublicChannelEntryFfi> sse_decode_list_public_channel_entry_ffi(
-    SseDeserializer deserializer,
-  );
 
   @protected
   List<ReadMarkerEntry> sse_decode_list_read_marker_entry(
@@ -1430,9 +1433,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  List<ShareEntry> sse_decode_list_share_entry(SseDeserializer deserializer);
-
-  @protected
   List<ShopFile> sse_decode_list_shop_file(SseDeserializer deserializer);
 
   @protected
@@ -1477,11 +1477,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  List<SyncSenderProfileFfi> sse_decode_list_sync_sender_profile_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   List<UserProfile> sse_decode_list_user_profile(SseDeserializer deserializer);
 
   @protected
@@ -1505,6 +1500,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   NetworkEvent sse_decode_network_event(SseDeserializer deserializer);
 
   @protected
+  NotificationAvatar sse_decode_notification_avatar(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   Map<String, String>? sse_decode_opt_Map_String_String_None(
     SseDeserializer deserializer,
   );
@@ -1526,11 +1526,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  GuestFileMetaFfi? sse_decode_opt_box_autoadd_guest_file_meta_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   HistoryCheck? sse_decode_opt_box_autoadd_history_check(
     SseDeserializer deserializer,
   );
@@ -1542,6 +1537,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
+  InviteLinkFfi? sse_decode_opt_box_autoadd_invite_link_ffi(
+    SseDeserializer deserializer,
+  );
 
   @protected
   LinkPreviewRef? sse_decode_opt_box_autoadd_link_preview_ref(
@@ -1589,6 +1589,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SetAsideWelcome? sse_decode_opt_box_autoadd_set_aside_welcome(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   StoredFileInfo? sse_decode_opt_box_autoadd_stored_file_info(
     SseDeserializer deserializer,
   );
@@ -1608,6 +1613,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   VideoThumbRef? sse_decode_opt_box_autoadd_video_thumb_ref(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  WelcomeRestoreState? sse_decode_opt_box_autoadd_welcome_restore_state(
     SseDeserializer deserializer,
   );
 
@@ -1651,6 +1661,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PeekFileFfi sse_decode_peek_file_ffi(SseDeserializer deserializer);
 
   @protected
+  PeekReactionFfi sse_decode_peek_reaction_ffi(SseDeserializer deserializer);
+
+  @protected
   PeekRowFfi sse_decode_peek_row_ffi(SseDeserializer deserializer);
 
   @protected
@@ -1678,11 +1691,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProtectionStatus sse_decode_protection_status(SseDeserializer deserializer);
-
-  @protected
-  PublicChannelEntryFfi sse_decode_public_channel_entry_ffi(
-    SseDeserializer deserializer,
-  );
 
   @protected
   PushChannelMeta sse_decode_push_channel_meta(SseDeserializer deserializer);
@@ -1748,6 +1756,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RestoreChoices sse_decode_restore_choices(SseDeserializer deserializer);
 
   @protected
+  RestoreOutcome sse_decode_restore_outcome(SseDeserializer deserializer);
+
+  @protected
   RestorePoint sse_decode_restore_point(SseDeserializer deserializer);
 
   @protected
@@ -1791,18 +1802,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ServerSticker sse_decode_server_sticker(SseDeserializer deserializer);
 
   @protected
+  SetAsideWelcome sse_decode_set_aside_welcome(SseDeserializer deserializer);
+
+  @protected
   SettingEntry sse_decode_setting_entry(SseDeserializer deserializer);
 
   @protected
   ShardImportResultFfi sse_decode_shard_import_result_ffi(
     SseDeserializer deserializer,
   );
-
-  @protected
-  ShareEntry sse_decode_share_entry(SseDeserializer deserializer);
-
-  @protected
-  ShareLinkInfo sse_decode_share_link_info(SseDeserializer deserializer);
 
   @protected
   ShopArtist sse_decode_shop_artist(SseDeserializer deserializer);
@@ -1869,11 +1877,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   StoredReaction sse_decode_stored_reaction(SseDeserializer deserializer);
 
   @protected
-  SyncSenderProfileFfi sse_decode_sync_sender_profile_ffi(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   TwitchChannelLookup sse_decode_twitch_channel_lookup(
     SseDeserializer deserializer,
   );
@@ -1921,6 +1924,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   VideoThumbRef sse_decode_video_thumb_ref(SseDeserializer deserializer);
+
+  @protected
+  WelcomeRestoreMode sse_decode_welcome_restore_mode(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  WelcomeRestoreState sse_decode_welcome_restore_state(
+    SseDeserializer deserializer,
+  );
 
   @protected
   void sse_encode_AnyhowException(
@@ -2052,12 +2065,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_box_autoadd_guest_file_meta_ffi(
-    GuestFileMetaFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_box_autoadd_history_check(
     HistoryCheck self,
     SseSerializer serializer,
@@ -2072,6 +2079,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_i_64(
     PlatformInt64 self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_invite_link_ffi(
+    InviteLinkFfi self,
     SseSerializer serializer,
   );
 
@@ -2130,6 +2143,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_set_aside_welcome(
+    SetAsideWelcome self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_stored_file_info(
     StoredFileInfo self,
     SseSerializer serializer,
@@ -2153,6 +2172,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_video_thumb_ref(
     VideoThumbRef self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_welcome_restore_mode(
+    WelcomeRestoreMode self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_welcome_restore_state(
+    WelcomeRestoreState self,
     SseSerializer serializer,
   );
 
@@ -2250,24 +2281,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_gif_page(GifPage self, SseSerializer serializer);
 
   @protected
-  void sse_encode_guest_file_meta_ffi(
-    GuestFileMetaFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_guest_reaction_ffi(
-    GuestReactionFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_guest_sync_message_ffi(
-    GuestSyncMessageFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_history_check(HistoryCheck self, SseSerializer serializer);
 
   @protected
@@ -2296,6 +2309,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_identity_info(IdentityInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_invite_link_ffi(InviteLinkFfi self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_invite_reset_ffi(
+    InviteResetFfi self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_kept_redeem_code(
@@ -2433,18 +2455,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_list_gif_item(List<GifItem> self, SseSerializer serializer);
 
   @protected
-  void sse_encode_list_guest_reaction_ffi(
-    List<GuestReactionFfi> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_guest_sync_message_ffi(
-    List<GuestSyncMessageFfi> self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_list_hollowpack_file(
     List<HollowpackFile> self,
     SseSerializer serializer,
@@ -2502,6 +2512,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_list_owned_art(List<OwnedArt> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_peek_reaction_ffi(
+    List<PeekReactionFfi> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_peek_row_ffi(
     List<PeekRowFfi> self,
     SseSerializer serializer,
@@ -2549,12 +2565,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_prim_u_8_strict(
     Uint8List self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_public_channel_entry_ffi(
-    List<PublicChannelEntryFfi> self,
     SseSerializer serializer,
   );
 
@@ -2649,12 +2659,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_list_share_entry(
-    List<ShareEntry> self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_list_shop_file(List<ShopFile> self, SseSerializer serializer);
 
   @protected
@@ -2709,12 +2713,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_list_sync_sender_profile_ffi(
-    List<SyncSenderProfileFfi> self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_list_user_profile(
     List<UserProfile> self,
     SseSerializer serializer,
@@ -2748,6 +2746,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_network_event(NetworkEvent self, SseSerializer serializer);
 
   @protected
+  void sse_encode_notification_avatar(
+    NotificationAvatar self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_Map_String_String_None(
     Map<String, String>? self,
     SseSerializer serializer,
@@ -2772,12 +2776,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_opt_box_autoadd_guest_file_meta_ffi(
-    GuestFileMetaFfi? self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_opt_box_autoadd_history_check(
     HistoryCheck? self,
     SseSerializer serializer,
@@ -2792,6 +2790,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_i_64(
     PlatformInt64? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_invite_link_ffi(
+    InviteLinkFfi? self,
     SseSerializer serializer,
   );
 
@@ -2850,6 +2854,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_set_aside_welcome(
+    SetAsideWelcome? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_stored_file_info(
     StoredFileInfo? self,
     SseSerializer serializer,
@@ -2873,6 +2883,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_video_thumb_ref(
     VideoThumbRef? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_welcome_restore_state(
+    WelcomeRestoreState? self,
     SseSerializer serializer,
   );
 
@@ -2934,6 +2950,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_peek_file_ffi(PeekFileFfi self, SseSerializer serializer);
 
   @protected
+  void sse_encode_peek_reaction_ffi(
+    PeekReactionFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_peek_row_ffi(PeekRowFfi self, SseSerializer serializer);
 
   @protected
@@ -2978,12 +3000,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_protection_status(
     ProtectionStatus self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_public_channel_entry_ffi(
-    PublicChannelEntryFfi self,
     SseSerializer serializer,
   );
 
@@ -3072,6 +3088,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_restore_outcome(
+    RestoreOutcome self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_restore_point(RestorePoint self, SseSerializer serializer);
 
   @protected
@@ -3126,6 +3148,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_server_sticker(ServerSticker self, SseSerializer serializer);
 
   @protected
+  void sse_encode_set_aside_welcome(
+    SetAsideWelcome self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_setting_entry(SettingEntry self, SseSerializer serializer);
 
   @protected
@@ -3133,12 +3161,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     ShardImportResultFfi self,
     SseSerializer serializer,
   );
-
-  @protected
-  void sse_encode_share_entry(ShareEntry self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_share_link_info(ShareLinkInfo self, SseSerializer serializer);
 
   @protected
   void sse_encode_shop_artist(ShopArtist self, SseSerializer serializer);
@@ -3222,12 +3244,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_sync_sender_profile_ffi(
-    SyncSenderProfileFfi self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_twitch_channel_lookup(
     TwitchChannelLookup self,
     SseSerializer serializer,
@@ -3280,6 +3296,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_video_thumb_ref(VideoThumbRef self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_welcome_restore_mode(
+    WelcomeRestoreMode self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_welcome_restore_state(
+    WelcomeRestoreState self,
+    SseSerializer serializer,
+  );
 }
 
 // Section: wire_class

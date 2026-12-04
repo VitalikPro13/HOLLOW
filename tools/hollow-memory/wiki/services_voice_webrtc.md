@@ -90,7 +90,7 @@ This same pattern applies to renegotiation glare in `_handleRenegOffer()`: if bo
 - `'sdp_answer'` -> `_handleSdpAnswer()`: Sets remote description on existing PC, flushes pending ICE candidates. If camera is on, adds video tracks and sends renegotiation.
 - `'ice'` -> `_handleIce()`: If remote description not set, queues candidate (capped at 100 per peer for security). Otherwise adds directly.
 - `'reneg_offer'` -> `_handleRenegOffer()`: Handles renegotiation with glare prevention. After setting remote description and creating answer, calls `_checkRemoteVideoTrack()` as safety net for renderers.
-- `'reneg_answer'` -> `_handleRenegAnswer()`: Sets remote description, then checks for pending camera renegotiations.
+- `'reneg_answer'` -> `_handleRenegAnswer()`: applied only on a connection that sent a re-offer and waits in have-local-offer (`_renegOut`; an answer for a leg since rebuilt would stand in for the fresh connection's initial answer, which is then dropped as stable), then checks for pending camera renegotiations.
 
 ### addTrack / removeTrack Pattern (CRITICAL)
 
@@ -132,8 +132,8 @@ Four methods manage per-peer, per-kind SFrame encryption:
 
 - `_enableSframeSender(peerId, pc)`: Gets senders, finds audio sender, calls `frameCryptor.enableForSender(peerId, sender)`. Returns early if frameCryptor is null or key not yet set.
 - `_enableSframeReceiver(peerId, pc)`: Same for receivers (decryption).
-- `_enableSframeSenderVideo(peerId, pc)`: Same as sender but for video track kind `'video'`.
-- `_enableSframeReceiverVideo(peerId, pc)`: Same as receiver but for video.
+- `_enableSframeSenderVideo(peerId, pc, {fresh})`: MOVES the `peer:video` cryptor onto the leg's current video sender (`rebindSender`; `fresh` after an `addTrack`, whose sender can carry the removed one's id); a move toward a peer whose SDP lacks `s=hollow-cam-sframe1` (0.14.x) rebuilds the leg on the camera's own timer (`_cameraCryptorMoved`, `_armCameraRebuild`, HOL-SEC-276). False when a key exists and the cryptor cannot be made: the camera is taken off that leg unoffered (`_dropUnsealedCamera`) and `onCameraUnsealed` turns it off.
+- `_enableSframeReceiverVideo(peerId, pc, {receiver})`: moves the decryptor onto the track event's receiver, else the newest video section settled as receiving (`_videoReceiverInUse`); same move rule.
 
 `VoiceChannelService.setSframeKey(epoch, key)`: Called when MLS epoch key arrives. Uses `epoch % 16` as key ring index (keyRingSize=16). Enables encryption/decryption on all existing PCs for both audio and video. Since 0.8.6 this genuinely engages (rotateKey sets `isEnabled`; see FrameCryptorService below) — server-VC voice is actually SFrame-encrypted, and a keyless session (MLS-less server) stays symmetric passthrough on all sides.
 
@@ -163,7 +163,7 @@ Four methods manage per-peer, per-kind SFrame encryption:
 Settings picker changes apply mid-session via `setAudioInputDevice(deviceId)` / `setCameraDevice(deviceId)` / `setAudioOutputDevice(deviceId)` (called from voice_channel_provider's device-provider listeners; see providers_voice_files.md).
 
 - **Mic**: captures the NEW device first (failure keeps the old mic working), preserves mute via `track.enabled = !_isMuted`, re-asserts capture gain/enhance, then for EVERY mesh PC: removeTrack(old audio sender) + addTrack, `frameCryptor.disableSender(peerId)` + `_enableSframeSender` (fresh sender needs a fresh cryptor — enableForSender is idempotent per key), reneg if stable else `_pendingCameraReneg`. Old stream disposed LAST. Restarts the local VAD recorder (`record` package holds its own handle on the old device). Dedup guard `_capturedAudioInputDeviceId` (set at every getUserMedia site) absorbs duplicate listener fires.
-- **Camera**: same swap under `_cameraLock`, per-PC video-sender replacement + `_preferVp8ForVideoTrackOnPc` + `disableSender(kind:'video')` + `_enableSframeSenderVideo` + reneg. Returns the NEW stream so the provider rebinds `_localCameraRenderer.srcObject`. **NO-OP on Linux** (V4L2 open-once rule — applies next camera start).
+- **Camera**: same swap under `_cameraLock`, per-PC video-sender replacement + `_preferVp8ForVideoTrackOnPc` + `_enableSframeSenderVideo` (the rebind moves the cryptor; no `disableSender` first, it would hide the move) + reneg. Returns the NEW stream so the provider rebinds `_localCameraRenderer.srcObject`. **NO-OP on Linux** (V4L2 open-once rule — applies next camera start).
 - **Output**: `Helper.selectAudioOutput` (process-global on desktop, applies immediately); null (system default) applies next session.
 - **Receive side of a remote peer's switch**: the swap lands here as a NEW audio transceiver → onTrack fires → `_rebindSframeReceiver(peerId, pc, event.receiver)` drops the old receiver cryptor (`disableReceiver`) and enables on the event's receiver + `setKeyIndexForPeer`. Without the rebind the fresh track plays raw SFrame ciphertext (gibberish). `_enableSframeReceiver`'s fallback walk picks the NEWEST audio receiver (dead transceivers from prior switches come first).
 
@@ -172,7 +172,8 @@ Settings picker changes apply mid-session via `setAudioInputDevice(deviceId)` / 
 Two-tier detection: remote peers via WebRTC getStats, local mic via `record` package amplitude.
 
 Remote VAD (`_pollAudioLevels()` every 200ms):
-- Iterates each PC, calls `_checkInboundAudio()` which reads `getStats()` for `inbound-rtp` audio reports
+- Iterates a SNAPSHOT of the legs (each `getStats()` is awaited and a member can leave meanwhile; a leg closed or replaced mid-poll is skipped), calls `_checkAudioLevels()` which reads `getStats()` for `inbound-rtp` audio reports. Iterating the live map threw `Concurrent modification during iteration` when a peer left mid-poll (#176's log).
+- SINGLE FLIGHT (`_pollInFlight`, 1:1 `_vadInFlight`): a beat landing while a poll still awaits stats is skipped, never queued; a mesh whose stats pass outlasts the beat stacked polls and their native calls without bound. A poll gives up after 3 s, so a getStats that never answers cannot freeze speaking state for the session. `test/vc_poll_levels_test.dart`.
 - `_detectSpeech()`: Checks `audioLevel` (0.0-1.0, threshold 0.01) first, falls back to `totalAudioEnergy` delta (threshold 0.0001)
 - Maintains `_prevEnergy` map for delta calculation using `'in-$peerId'` keys
 
@@ -222,7 +223,7 @@ Manages a single `RTCPeerConnection` for 1:1 DM voice/video calls. Separate from
 
 ### Constructor and State
 
-Takes `localPeerId` and optional `iceServers` (defaults to STUN-only: relay.anonlisten.com:3478, stun.cloudflare.com:3478, stun.l.google.com:19302).
+Takes `localPeerId` and optional `iceServers` (defaults to STUN-only: the relay's own `stun:<relay>:3478`, no third-party STUN since HOL-SEC-237). The provider sets `iceConfigFor` (`IceConfigNotifier.forPeer`), read when the call leg is built; a relay-only leg sends only cleaned relay candidates and scrubbed SDPs (`ice_privacy.dart`).
 
 Key state:
 - `_pc`: single RTCPeerConnection
@@ -306,7 +307,7 @@ Non-relay remote candidates are still added under the "Always relay" policy: a s
 `setRemoteAudioVolume(volume)`: Sets the volume of every remote audio receiver via `setRemoteReceiverVolume()` (connection + receiver id, HOL-SEC-190) and remembers it for receivers the far side opens later in the same call. Range: 0.0 (silent) to 2.0 (2x).
 
 `toggleVideo()`: SERIALIZED via a chained-future `_videoToggleLock` (each toggle awaits the prior one's full completion) so rapid on/off can't overlap. Delegates to `_toggleVideoInner()`. On **non-Linux** (Windows/macOS) uses the addTrack/removeTrack pattern (NEVER replaceTrack):
-- **Disable**: Gets senders, finds video sender, `pc.removeTrack(sender)`. Stops tracks, disposes `_localVideoStream`. Disposes `_localRenderer`. Sets `_isVideoEnabled = false`.
+- **Disable**: Gets senders, finds video sender, retires it (`_sectionBook`) and `pc.removeTrack(sender)`; the caller's re-offer stops that section if only we sent on it (#176 round 3: a sender that once sent is never reused, so every toggle used to leave one more video section on both ends). Stops tracks, disposes `_localVideoStream`. Disposes `_localRenderer`. Sets `_isVideoEnabled = false`.
 - **Enable**: Cleans up any leaked stream from a previous failed enable. Captures camera (640x480@30fps, `sourceId` for device selection). `pc.addTrack(videoTrack, _localVideoStream!)` (fresh transceiver). Initializes local renderer. Sets `_isVideoEnabled = true`.
 
 On **Linux**, `_toggleVideoInner` returns early into `_toggleVideoLinux()`, which NEVER closes/reopens the V4L2 device (that races libwebrtc's CaptureThread and aborts — `video_capture_v4l2.cc:417`). Instead the camera is opened ONCE on the first enable (`getUserMedia` + `addTrack`) and subsequent toggles flip `track.enabled` (pause/resume frames); the local preview renderer is disposed on pause and recreated on resume so the UI doesn't show a frozen frame. The device is released only in `endCall` (`_teardownMedia`), where nothing reopens after. Tradeoff: the camera LED may stay lit on Linux while video is "off" (frames suppressed, nothing transmitted; the remote gets `video_state:enabled=false` to hide the tile).
@@ -431,7 +432,8 @@ and ring theirs. A sibling device never can (only the call's device may end it,
 as `call_book` holds), and a healthy call still answers `busy`. During the
 teardown the newest such invite waits (one it supersedes is told busy, an `end`
 naming it cancels it). And our own app hangs up before it ends itself: every
-self-exit goes through `app_relaunch.dart` (`relaunchApp`, `exitForRelaySwitch`,
+self-exit goes through `app_relaunch.dart` (`relaunchApp`, `exitForRelaySwitch`
+(an iOS relay switch never exits, so it hangs up nothing),
 `exitApp`) or the tray quit paths, which run `runBeforeAppExit()` first;
 `HollowShell._bootstrap` points that hook at `hangUpBeforeExit` (not `main()`:
 the fleet probe never runs it) (bounded at 3 s, a meeting host steps
@@ -515,7 +517,7 @@ Manages WebRTC peer connections with data channels for binary file transfers (va
 - `_kIdleTimeout`: 90s (3x keepalive interval)
 - `_kKeepaliveInterval`: 30s
 
-Default ICE servers: STUN only (relay.anonlisten.com:3478, stun.cloudflare.com:3478, stun.l.google.com:19302).
+Default ICE servers: STUN only (the relay's own `stun:<relay>:3478`). The general lane builds each connection, offer and answer side, from `iceConfigFor(peerId)` (relay-only for non-friends, HOL-SEC-237); a relay-only `_PeerConn` sends only relay candidates and scrubbed SDPs. The Share lane keeps its own STUN-only config.
 
 ### Constructor and State
 
@@ -687,7 +689,11 @@ libwebrtc's desktop capturer ignores all resolution constraints (`scaleResolutio
 
 **Linux:** Falls back to libwebrtc's desktop capturer.
 
-**Cleanup:** `CleanupNativeCapturersForStream(stream_id)` called from `streamDispose` in `flutter_webrtc.cc`. Stops `NativeScreenCapturer` (gated) and `WasapiLoopbackCapturer`.
+**The shipping Windows/Linux path (#165, Nov 25):** shares run on the wrapper's `RTCDesktopCapturerImpl` (`hollow-screencast.patch` item 5, `third_party/libwebrtc/BUILDING.md`), on Windows over webrtc's GDI window capturer (`WindowCapturerWinGdi`, not WGC) for windows. Each frame is read with its OWN size and `stride()`: upstream used the window's current `GetWindowRect`, which stopped matching the frame once the window was resized (the diagonal skew of #165, plus reads past the frame). The first real frame fixes the share's output size for the whole share; any later size (resize, maximize, minimize = the GDI capturer's 1x1 black frame) is fitted inside it with the aspect kept and black bars, so the encoder never reconfigures and `_applyResolutionCap`'s scale factor stays right. Trade-off: a window shared small and then maximized stays at the small output size (sharper only on a fresh share). Output buffers are pooled (8), never rewritten while in use; when every pooled one is held (each watcher's encoder queue holds frames, one stalled encoder can pin them all) the frame gets a one-off buffer, never a drop, else one slow watcher would freeze the preview and every other watcher. The Windows DLL carries this since Nov 25; the Linux `.so` still has the old conversion until rebuilt.
+
+**A shared window closing ends the share (#165):** the GDI capturer returns `ERROR_PERMANENT` once `!IsWindow`, the wrapper calls the observer's `OnError` and stops capturing. `FlutterScreenCapture` maps each desktop capturer to its track id (`capture_tracks_`, cleared on `trackDispose` via `ForgetDesktopCaptureTrack` and in `CleanupNativeCapturersForStream`) and sends the global event `desktopCaptureEnded {trackId}`; `MediaDeviceNative.handleEvent` marks the id (`markCaptureTrackEnded`) and that track's `muted` reads true from then until it is stopped; an event still in flight when the track stopped is ignored (the last 64 stopped ids are remembered). The existing 2 s share pollers (`_startScreenTrackPoller` in the voice channel provider, `_startDmScreenTrackPoller` in the call provider) see `muted` and call `stopScreenShare()`, the same path as the Stop sharing button, so watchers see the share end. This is plugin code (common/cpp), so it covers Linux X11 window shares too. macOS: `FlutterScreenCaptureKitCapturer` creates its `SCStream` with `delegate:nil`, so nothing reports a closed window there; not fixed or checked on a Mac.
+
+**Cleanup:** `CleanupNativeCapturersForStream(stream_id)` called from `streamDispose` in `flutter_webrtc.cc`. Stops `NativeScreenCapturer` (gated) and `WasapiLoopbackCapturer`, and forgets the stream's desktop capturer mapping.
 
 **NOTE — the `screen_audio_capturer.exe` is AUDIO-ONLY.** A common misconception is that a native capturer streams VIDEO over the data channel; it does not. `screen_audio_test.exe` (`test_apps/screen_audio_test/`) handles ONLY screen-share system audio (WASAPI loopback → Opus → data channel `0x03` → playback). All screen-share VIDEO goes through a WebRTC video track (native capturer when enabled, else libwebrtc's). A native-video-over-data-channel path does not exist (it's a candidate future architecture).
 
@@ -728,8 +734,10 @@ Gate lives in ONE place, `flutter_screen_capture.cc::BuildDesktopSourcesList`: i
 
 ### Outgoing Screen Share
 
+**Changing source live (#172):** `replaceCaptureStream(stream)` moves a built leg onto a new capture: `replaceTrack` on the video sender (and the audio sender when the new stream carries audio), the preview re-pointed, the content hint applied to the new track and `_applyResolutionCap` re-run with the leg's own cap so the scale-down is computed from the NEW capture size. No offer, same transceiver and frame cryptor. It returns FALSE when a connected sender refused that cap (the caller re-offers the leg); a leg not connected yet takes the cap at connect. A leg with no peer connection yet ignores it (its builder swaps when the offer returns). `stopScreenAudioCapture()` lets the DM provider restart a leg's share audio for the new source. The leg's share audio carries a generation bumped by every start and stop: a start that resumes to a newer one stops what it opened (a close during a start never leaves a capturer process no field holds). Seams: `debugAudioStarter`, `debugAdoptOutgoingPc` (`test/screen_share_replace_test.dart`). Orchestration: `rules_media_calls` "A live share changes source".
+
 `ScreenShareService.createOffer(sourceId, width, height, fps, {shareAudio})`:
-1. Calls `desktopCapturer.getSources(types: DesktopCaptureSupport.sourceTypes)` to refresh the source list — SKIPPED for `wayland-portal:*` sentinel ids (re-enumerating would pop an extra portal dialog; see Linux session gating below)
+1. Calls `desktopCapturer.updateSources(types: DesktopCaptureSupport.sourceTypes)` to refresh the source list (a re-list, never `getSources`: a full listing captures a full-size thumbnail of every source, and on Windows the platform thread waits behind those; while a share ran, the picker's refreshes stacked them and froze the app for minutes, #172. Natively only `getDesktopSources` captures every thumbnail; `updateDesktopSources` re-lists and thumbnails only sources new to the list) — SKIPPED for `wayland-portal:*` sentinel ids (re-enumerating would pop an extra portal dialog; see Linux session gating below)
 2. Calls `navigator.mediaDevices.getDisplayMedia()` with source ID, frame rate, width, height, and audio flag — width/height in mandatory constraints trigger native capture on Windows/macOS
 3. Validates video tracks exist (security check)
 4. Creates local self-preview renderer

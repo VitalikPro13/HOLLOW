@@ -11,9 +11,11 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../../rust/api/network.dart' as network_api;
+import 'ice_privacy.dart';
 import 'ice_route_probe.dart';
 import 'rtc_signal_pairing.dart';
 import 'rtc_stream_intake.dart';
+import 'sdp_sections.dart';
 import 'wire_transfer_id.dart';
 import 'setup_failure_grace.dart';
 
@@ -27,36 +29,16 @@ const _kChunkSize = 64 * 1024;
 const _kMaxBufferedAmount = 256 * 1024;
 const _kTypeFile = 0x00;
 const _kTypeShard = 0x01;
-const _kTypeShareChunk = 0x02;
 const _kTypeContinuation = 0xFF;
 const _kTypeScreenAudio = 0x03; // screen share audio (Opus packets)
 const _kTypeGossipOp = 0x04; // small gossip frame (CRDT op JSON, Tier 2 scaling)
 const _kTypePing = 0xFE; // keepalive ping byte
 const _kTypePong = 0xFC; // keepalive pong response byte
 
-/// Which transport a peer connection belongs to.
-///
-/// [general] is the multiplexed `hollow-data` channel (DM and channel file
-/// transfers, vault shards, screen-share audio, gossip) and carries TURN,
-/// TURN-ONLY while "Always relay calls" is on. [share] is a SECOND, dedicated
-/// connection built from the STUN-only Share config, so Share bytes can never
-/// ride the relay (HOLLOW_PLAN §7A). Before the split, Share reused the
-/// general connection for anyone you already chat with and silently inherited
-/// its TURN candidates.
-enum _Lane { general, share }
-
-/// Signal types on the wire. The Share lane has its OWN types instead of a
-/// flag on the general ones, so a client that predates the lane fails to parse
-/// them and drops them at the envelope layer. Reusing `offer` would make such
-/// a client treat a Share offer as a general one and tear down its live
-/// `hollow-data` connection over the glare tiebreaker, costing DMs, files and
-/// screen audio for a feature it does not have.
+/// Signal types on the wire.
 const _kSigOffer = 'offer';
 const _kSigAnswer = 'answer';
 const _kSigIce = 'ice';
-const _kSigShareOffer = 'share_offer';
-const _kSigShareAnswer = 'share_answer';
-const _kSigShareIce = 'share_ice';
 
 /// Idle timeout before closing a peer connection (3x keepalive interval).
 const _kIdleTimeout = Duration(seconds: 90);
@@ -68,8 +50,6 @@ const _kKeepaliveInterval = Duration(seconds: 30);
 Map<String, dynamic> _defaultIceServers({String domain = 'relay.anonlisten.com'}) => {
   'iceServers': [
     {'urls': 'stun:$domain:3478'},
-    {'urls': 'stun:stun.cloudflare.com:3478'},
-    {'urls': 'stun:stun.l.google.com:19302'},
   ],
 };
 
@@ -92,19 +72,23 @@ class WebRtcService {
   /// those.
   final String Function(String peerId) resolveIdentity;
 
-  /// ICE configuration (STUN + TURN). Updated by IceConfigProvider.
-  /// GENERAL lane only — the Share lane never reads this.
+  /// ICE configuration (STUN + TURN). Updated by IceConfigProvider. Used only
+  /// when [iceConfigFor] is unset.
   Map<String, dynamic> iceServers;
 
-  /// Relay domain, for the STUN-only fallback config used when a Share offer
-  /// arrives before we've been told this peer's Share config.
+  /// A connection's config for one peer, offer and answer side
+  /// (`IceConfigNotifier.forPeer`): relay-only for anyone who is not a friend
+  /// or one of our devices (HOL-SEC-237).
+  Map<String, dynamic> Function(String peerId)? iceConfigFor;
+
+  Map<String, dynamic> _configFor(String peerId) =>
+      iceConfigFor?.call(peerId) ?? iceServers;
+
+  /// Relay domain, for the STUN-only fallback config used until
+  /// IceConfigProvider hands us one.
   final String relayDomain;
 
   final Map<String, _PeerConn> _connections = {};
-
-  /// Active SHARE peer connections: peer_id -> _PeerConn. Deliberately a second
-  /// connection to the same peer — see [_Lane].
-  final Map<String, _PeerConn> _shareConnections = {};
 
   final Map<String, _IncomingTransfer> _transfers = {};
 
@@ -117,22 +101,26 @@ class WebRtcService {
   /// Peers we're intentionally closing (idle timeout or manual).
   /// Prevents triggering reconnect for intentional disconnects.
   final Set<String> _intentionalClose = {};
-  final Set<String> _shareIntentionalClose = {};
 
   /// Guards against concurrent connectToPeer calls for the same peer.
   final Set<String> _connecting = {};
-  final Set<String> _shareConnecting = {};
 
   /// The conn id of each dial still building its connection, per peer.
   final Map<String, String> _dialing = {};
-  final Map<String, String> _shareDialing = {};
 
   /// Peers whose offer we are answering; no dial of ours starts meanwhile.
   final Set<String> _answering = {};
-  final Set<String> _shareAnswering = {};
 
   /// Dials that yielded to the peer's offer while still being built.
   final Set<String> _yieldedDials = {};
+
+  /// Moves on every [rejudgeGeneralLegs]: a connection whose config was read before a
+  /// move is built again from the new verdict before it is used.
+  int _legEpoch = 0;
+
+  /// Rebuilds of one dial or answer across trust moves before it is left to
+  /// the late re-judge; bounds a move that keeps landing mid-build.
+  static const _maxLegRebuilds = 3;
 
   /// Timestamp of last keepalive ping sent per peer (for RTT measurement).
   final Map<String, DateTime> _pingSentAt = {};
@@ -166,17 +154,6 @@ class WebRtcService {
   int _screenAudioSendTick = 0;
   static const int _kBufferPollEveryNSends = 12;
 
-  /// Called when a STUN-only (Share) connection fails — peer unreachable without TURN.
-  void Function(String peerId)? onShareConnectionFailed;
-
-  /// STUN-only ICE config remembered per Share peer, so an offer we ANSWER is
-  /// built from the Share config too.
-  ///
-  /// Entries deliberately OUTLIVE the connection: a dropped link is re-offered
-  /// by the remote within a tick, and forgetting on cleanup would leave the
-  /// answer path guessing.
-  final Map<String, Map<String, dynamic>> _shareIceConfig = {};
-
   /// Builds a peer connection from an ICE config; tests stand in for libwebrtc.
   final Future<RTCPeerConnection> Function(Map<String, dynamic> config)
       _newPeerConnection;
@@ -197,21 +174,6 @@ class WebRtcService {
         resolveIdentity = resolveIdentity ?? ((p) => p),
         _newPeerConnection = newPeerConnection ?? createPeerConnection;
 
-  Map<String, _PeerConn> _connsFor(_Lane lane) =>
-      lane == _Lane.share ? _shareConnections : _connections;
-
-  Set<String> _connectingFor(_Lane lane) =>
-      lane == _Lane.share ? _shareConnecting : _connecting;
-
-  Set<String> _intentionalFor(_Lane lane) =>
-      lane == _Lane.share ? _shareIntentionalClose : _intentionalClose;
-
-  Map<String, String> _dialingFor(_Lane lane) =>
-      lane == _Lane.share ? _shareDialing : _dialing;
-
-  Set<String> _answeringFor(_Lane lane) =>
-      lane == _Lane.share ? _shareAnswering : _answering;
-
   /// Whether we give way when our dial and [peerId]'s offer cross. The lower
   /// MASTER identity yields: the two ends must reach opposite answers, and a
   /// multi-device peer shows each side a different device id.
@@ -220,21 +182,7 @@ class WebRtcService {
 
   /// Whether [conn] is still the connection stored for its peer: events from a
   /// superseded one must not touch the live one under the same key.
-  bool _isCurrent(_PeerConn conn) => _connsFor(conn.lane)[conn.peerId] == conn;
-
-  String _sigOffer(_Lane lane) =>
-      lane == _Lane.share ? _kSigShareOffer : _kSigOffer;
-  String _sigAnswer(_Lane lane) =>
-      lane == _Lane.share ? _kSigShareAnswer : _kSigAnswer;
-  String _sigIce(_Lane lane) => lane == _Lane.share ? _kSigShareIce : _kSigIce;
-
-  String _tag(_Lane lane) => lane == _Lane.share ? 'share' : 'general';
-
-  /// ICE config for a Share connection to [peerId]. Never the general config;
-  /// falls back to plain STUN-only when the Share tick has not handed us one
-  /// yet, since an offer can land before our own tick fires.
-  Map<String, dynamic> _shareConfigFor(String peerId) =>
-      _shareIceConfig[peerId] ?? _defaultIceServers(domain: relayDomain);
+  bool _isCurrent(_PeerConn conn) => _connections[conn.peerId] == conn;
 
   /// Finds the live, OPEN connection to [peerId], resolving device to master.
   /// `_connections` is DEVICE-keyed (the routable socket) while callers from
@@ -242,8 +190,8 @@ class WebRtcService {
   /// misses the call's real channel: sends to the master are silently dropped
   /// and a doomed second connect to the bare master times out. See
   /// feedback_webrtc_datachannel_multidevice.
-  _PeerConn? _openConnForIdentity(String peerId, [_Lane lane = _Lane.general]) {
-    final map = _connsFor(lane);
+  _PeerConn? _openConnForIdentity(String peerId) {
+    final map = _connections;
     final direct = map[peerId];
     if (direct?.dataChannel?.state == RTCDataChannelState.RTCDataChannelOpen) {
       return direct;
@@ -259,8 +207,8 @@ class WebRtcService {
   }
 
   /// The open channel to exactly the device [peerId], never a sibling's.
-  _PeerConn? _openConnForDevice(String peerId, [_Lane lane = _Lane.general]) {
-    final conn = _connsFor(lane)[peerId];
+  _PeerConn? _openConnForDevice(String peerId) {
+    final conn = _connections[peerId];
     return conn?.dataChannel?.state == RTCDataChannelState.RTCDataChannelOpen
         ? conn
         : null;
@@ -269,11 +217,6 @@ class WebRtcService {
   /// Check if a peer has an active GENERAL data channel (device<->master aware).
   bool hasPeerChannel(String peerId) {
     return _openConnForIdentity(peerId) != null;
-  }
-
-  /// Check if a peer has an active SHARE data channel.
-  bool hasShareChannel(String peerId) {
-    return _openConnForIdentity(peerId, _Lane.share) != null;
   }
 
   /// Send a screen audio packet to a peer over the existing data channel.
@@ -355,13 +298,7 @@ class WebRtcService {
     });
   }
 
-  /// Remember that [peerId] is a Share peer and which STUN-only config it uses,
-  /// so the answer path can reuse it. Safe to call repeatedly.
-  void noteShareIceConfig(String peerId, Map<String, dynamic> config) {
-    _shareIceConfig[peerId] = config;
-  }
-
-  /// Initiate the GENERAL WebRTC connection to a peer (offerer side).
+  /// Initiate the WebRTC connection to a peer (offerer side).
   Future<void> connectToPeer(String peerId) async {
     if (_connections.containsKey(peerId)) return;
     // Already an OPEN channel to this person under a device id: do not open a
@@ -385,52 +322,51 @@ class WebRtcService {
           'dialing master');
       return;
     }
-    await _dial(peerId, _Lane.general, iceServers);
+    await _dial(peerId, _configFor(peerId));
   }
 
-  /// Initiates the dedicated STUN-only SHARE connection (offerer side).
-  ///
-  /// NEVER reuses the general connection, however healthy: that reuse is
-  /// exactly the hole this lane closes, pushing multi-GB payloads through the
-  /// relay for anyone you already chat with (HOLLOW_PLAN §7A forbids it).
-  Future<void> connectShareToPeer(
-      String peerId, Map<String, dynamic> config) async {
-    // Record the Share config BEFORE any early return: we may not end up
-    // dialling, but the answer path still needs this peer's STUN-only config.
-    noteShareIceConfig(peerId, config);
-    if (_shareConnections.containsKey(peerId)) return;
-    if (_openConnForIdentity(peerId, _Lane.share) != null) return;
-    await _dial(peerId, _Lane.share, config);
-  }
-
-  /// Create the peer connection + data channel and send the offer, on [lane].
-  Future<void> _dial(
-      String peerId, _Lane lane, Map<String, dynamic> config) async {
-    final conns = _connsFor(lane);
+  /// Create the peer connection + data channel and send the offer.
+  Future<void> _dial(String peerId, Map<String, dynamic> config,
+      {int rebuilt = 0}) async {
+    final conns = _connections;
     // The peer's offer is being answered: that connection is the one to keep.
-    if (_answeringFor(lane).contains(peerId)) return;
-    if (!_connectingFor(lane).add(peerId)) return;
+    if (_answering.contains(peerId)) return;
+    if (!_connecting.add(peerId)) return;
 
-    final isShare = lane == _Lane.share;
     final connId = _generateConnId();
-    _dialingFor(lane)[peerId] = connId;
+    final epoch = _legEpoch;
+    var handedOver = false;
+    _dialing[peerId] = connId;
     _log('[HOLLOW-WEBRTC-DART] Connecting to $peerId '
-        '(lane=${_tag(lane)}, conn=$connId, local=$localPeerId)');
+        '(conn=$connId, local=$localPeerId, '
+        'relayOnly=${isRelayOnlyConfig(config)})');
 
     try {
       final RTCPeerConnection pc;
       try {
         pc = await _newPeerConnection(config);
       } finally {
-        if (_dialingFor(lane)[peerId] == connId) _dialingFor(lane).remove(peerId);
+        if (_dialing[peerId] == connId) _dialing.remove(peerId);
       }
       // We gave way to the peer's offer while this was being built.
       if (_yieldedDials.remove(connId)) {
-        _connectingFor(lane).remove(peerId);
+        _connecting.remove(peerId);
         _log('[HOLLOW-WEBRTC-DART] Dropping our dial to $peerId '
-            '(lane=${_tag(lane)}, conn=$connId): the peer\'s offer is answered');
+            '(conn=$connId): the peer\'s offer is answered');
         await _closeConn(_PeerConn(
-            pc: pc, connId: connId, peerId: peerId, isOfferer: true, lane: lane));
+            pc: pc, connId: connId, peerId: peerId, isOfferer: true));
+        return;
+      }
+      // Who we trust moved while it was built: nothing has used it yet, so the
+      // dial starts over from the new verdict.
+      if (epoch != _legEpoch && rebuilt < _maxLegRebuilds) {
+        handedOver = true;
+        _connecting.remove(peerId);
+        _log('[HOLLOW-WEBRTC-DART] Leg policy for $peerId moved while dialling '
+            '(conn=$connId), building it again');
+        await _closeConn(_PeerConn(
+            pc: pc, connId: connId, peerId: peerId, isOfferer: true));
+        await _dial(peerId, _configFor(peerId), rebuilt: rebuilt + 1);
         return;
       }
       final conn = _PeerConn(
@@ -438,35 +374,30 @@ class WebRtcService {
         connId: connId,
         peerId: peerId,
         isOfferer: true,
-        lane: lane,
+        relayOnly: isRelayOnlyConfig(config),
       );
       conns[peerId] = conn;
-      _connectingFor(lane).remove(peerId);
+      _connecting.remove(peerId);
 
       final dcInit = RTCDataChannelInit()
         ..ordered = true;
-      final dc = await pc.createDataChannel(
-          isShare ? 'hollow-share' : 'hollow-data', dcInit);
+      final dc = await pc.createDataChannel('hollow-data', dcInit);
       conn.dataChannel = dc;
       _setupDataChannel(dc, conn);
 
       pc.onIceCandidate = (candidate) {
         if (candidate.candidate == null || candidate.candidate!.isEmpty) return;
-        // Belt and braces on the Share lane: we configure no TURN server, so a
-        // relay candidate should be impossible — never ship one if it is.
-        if (isShare && _isRelayCandidate(candidate.candidate!)) {
-          _log('[HOLLOW-WEBRTC-DART] Share: dropping our own relay candidate '
-              'for $peerId (should be unreachable — STUN-only config)');
-          return;
-        }
+        final leaving =
+            candidateForLeg(candidate.candidate!, relayOnly: conn.relayOnly);
+        if (leaving == null) return;
         final payload = jsonEncode({
-          'candidate': candidate.candidate,
+          'candidate': leaving,
           'sdpMid': candidate.sdpMid,
           'sdpMLineIndex': candidate.sdpMLineIndex,
         });
         network_api.webrtcSendSignal(
           peerId: peerId,
-          signalType: _sigIce(lane),
+          signalType: _kSigIce,
           payload: payload,
           connId: conn.connId, // Use current connId (may change on glare)
         );
@@ -482,11 +413,11 @@ class WebRtcService {
       if (!_isCurrent(conn)) return;
 
       // Raw SDP string, not JSON-wrapped: Rust puts it directly in
-      // HavenMessage::RtcOffer.sdp / RtcShareOffer.sdp.
+      // HavenMessage::RtcOffer.sdp.
       await network_api.webrtcSendSignal(
         peerId: peerId,
-        signalType: _sigOffer(lane),
-        payload: _stripRelayCandidates(offer.sdp!, lane),
+        signalType: _kSigOffer,
+        payload: _outgoingSdp(offer.sdp!, conn),
         connId: connId,
       );
 
@@ -494,48 +425,37 @@ class WebRtcService {
       // connection so incoming offers or fresh attempts aren't blocked.
       Future.delayed(const Duration(seconds: 10), () {
         final current = conns[peerId];
-        final opened = isShare ? hasShareChannel(peerId) : hasPeerChannel(peerId);
+        final opened = hasPeerChannel(peerId);
         if (current != null && current.connId == connId && !opened) {
           _log('[HOLLOW-WEBRTC-DART] Connection timeout for $peerId '
-              '(lane=${_tag(lane)}, conn=$connId) — no data channel opened');
-          _cleanupConnection(peerId, lane);
-          _notifyDisconnected(peerId, lane);
+              '(conn=$connId) — no data channel opened');
+          _cleanupConnection(peerId);
+          _notifyDisconnected(peerId);
         }
       });
     } catch (e) {
-      _connectingFor(lane).remove(peerId);
+      _connecting.remove(peerId);
       _log('[HOLLOW-WEBRTC-DART] connectToPeer failed for $peerId '
-          '(lane=${_tag(lane)}): $e');
+          ': $e');
       // A throw after the PC was created and stored leaves a live PC and its
       // thread-set in the map. Dispose it, but only if it is still OUR
       // connId: a glare supersede may already have replaced the entry.
       final partial = conns[peerId];
       if (partial != null && partial.connId == connId) {
-        await _cleanupConnection(peerId, lane);
+        await _cleanupConnection(peerId);
+      }
+    } finally {
+      // A move after it was stored: the re-judge rebuilds it, a throw or not.
+      if (!handedOver && epoch != _legEpoch) {
+        unawaited(rejudgeGeneralLegs());
       }
     }
   }
 
-  /// True for an ICE candidate line that routes through a TURN server.
-  static bool _isRelayCandidate(String candidate) =>
-      candidate.contains(' typ relay');
-
-  /// Strips any `typ relay` candidate line from an SDP on the Share lane.
-  ///
-  /// Ours cannot contain them, but a modified or future client's could, and
-  /// libwebrtc would happily use a REMOTE relay candidate even though we
-  /// gathered none. Stripping makes "Share never touches the relay" something
-  /// we enforce rather than trust the peer for.
-  static String _stripRelayCandidates(String sdp, _Lane lane) {
-    if (lane != _Lane.share || !sdp.contains(' typ relay')) return sdp;
-    final kept = sdp
-        .split('\n')
-        .where((line) => !(line.startsWith('a=candidate:') &&
-            _isRelayCandidate(line)))
-        .toList();
-    _log('[HOLLOW-WEBRTC-DART] Share: stripped relay candidates from SDP');
-    return kept.join('\n');
-  }
+  /// Our SDP as it may leave on [conn]: a relay-only leg keeps only relay
+  /// candidates.
+  static String _outgoingSdp(String sdp, _PeerConn conn) =>
+      conn.relayOnly ? scrubSdpForRelayOnly(sdp) : sdp;
 
   /// Handle an incoming signaling message from Rust.
   Future<void> handleSignal(
@@ -547,17 +467,11 @@ class WebRtcService {
     try {
       switch (signalType) {
         case _kSigOffer:
-          await _handleOffer(peerId, payload, connId, _Lane.general);
+          await _handleOffer(peerId, payload, connId);
         case _kSigAnswer:
-          await _handleAnswer(peerId, payload, connId, _Lane.general);
+          await _handleAnswer(peerId, payload, connId);
         case _kSigIce:
-          await _handleIce(peerId, payload, connId, _Lane.general);
-        case _kSigShareOffer:
-          await _handleOffer(peerId, payload, connId, _Lane.share);
-        case _kSigShareAnswer:
-          await _handleAnswer(peerId, payload, connId, _Lane.share);
-        case _kSigShareIce:
-          await _handleIce(peerId, payload, connId, _Lane.share);
+          await _handleIce(peerId, payload, connId);
       }
     } catch (e) {
       _log('[HOLLOW-WEBRTC-DART] Signal error ($signalType from $peerId): $e');
@@ -571,24 +485,17 @@ class WebRtcService {
     String filePath,
     int totalSize,
     String kind,
-    int shardIndex, {
-    int chunkIndex = 0,
-  }) async {
-    // Share chunks ride the dedicated STUN-only lane and NEVER fall back to the
-    // general (TURN-capable) channel — falling back is the whole bug.
-    final lane = kind == 'share_chunk' ? _Lane.share : _Lane.general;
-    final conn = rtcSendMayUseSibling(kind)
-        ? _openConnForIdentity(peerId, lane)
-        : _openConnForDevice(peerId, lane);
+    int shardIndex,
+  ) async {
+    final conn = _openConnForDevice(peerId);
     if (conn == null) {
-      _log('[HOLLOW-WEBRTC-DART] No ${_tag(lane)} data channel for $peerId, '
+      _log('[HOLLOW-WEBRTC-DART] No data channel for $peerId, '
           'failing transfer $transferId');
-      await _reportTransferFailed(
-          transferId, peerId, lane, 'No active data channel');
+      await _reportTransferFailed(transferId, peerId, 'No active data channel');
       return;
     }
 
-    _armIdleTimer(conn, lane);
+    _armIdleTimer(conn);
 
     await conn.sendSlots.acquire();
     try {
@@ -598,21 +505,12 @@ class WebRtcService {
       final fileData = await AtRest.read(filePath);
       final dc = conn.dataChannel!;
 
-      final typeFlag = switch (kind) {
-        'shard' => _kTypeShard,
-        'share_chunk' => _kTypeShareChunk,
-        _ => _kTypeFile,
-      };
+      final typeFlag = kind == 'shard' ? _kTypeShard : _kTypeFile;
       final idPadded = _padId(transferId);
 
       // Header layout: [type:1][id:64][size:8][extra...][data], where extra
-      // is a u16 LE shard index, a u32 LE share-chunk index, or nothing for
-      // a plain file.
-      final extraLen = switch (kind) {
-        'shard' => 2,
-        'share_chunk' => 4,
-        _ => 0,
-      };
+      // is a u16 LE shard index, or nothing for a plain file.
+      final extraLen = kind == 'shard' ? 2 : 0;
       final headerLen = 1 + 64 + 8 + extraLen;
       final firstDataLen = min(_kChunkSize - headerLen, fileData.length);
 
@@ -626,11 +524,6 @@ class WebRtcService {
       if (kind == 'shard') {
         firstChunk.add(
             (ByteData(2)..setUint16(0, shardIndex, Endian.little))
-                .buffer
-                .asUint8List());
-      } else if (kind == 'share_chunk') {
-        firstChunk.add(
-            (ByteData(4)..setUint32(0, chunkIndex, Endian.little))
                 .buffer
                 .asUint8List());
       }
@@ -664,39 +557,26 @@ class WebRtcService {
       // bytes, so verify the channel is still open.
       if (dc.state != RTCDataChannelState.RTCDataChannelOpen) {
         _log('[HOLLOW-WEBRTC-DART] Data channel died during send of $transferId — triggering WSS fallback');
-        await _reportTransferFailed(
-            transferId, peerId, lane, 'Data channel closed during send');
+        await _reportTransferFailed(transferId, peerId, 'Data channel closed during send');
         return;
       }
 
-      _armIdleTimer(conn, lane);
+      _armIdleTimer(conn);
       _log('[HOLLOW-WEBRTC-DART] Send complete: $transferId ($offset bytes)');
       onSendComplete?.call(transferId);
       await network_api.webrtcSendComplete(transferId: transferId);
     } catch (e) {
       _log('[HOLLOW-WEBRTC-DART] Send failed: $transferId — $e');
-      await _reportTransferFailed(transferId, peerId, lane, e.toString());
+      await _reportTransferFailed(transferId, peerId, e.toString());
     } finally {
       conn.sendSlots.release();
     }
   }
 
-  /// Reports a failed transfer to Rust on the right lane.
-  ///
-  /// The general lane's report also evicts the peer from Rust's `webrtc_peers`
-  /// and drives the WSS relay retry; the Share lane has its OWN set and no
-  /// relay retry, so crossing them takes one lane out of service over the
-  /// other's hiccup.
+  /// Reports a failed transfer to Rust, which also evicts the peer from its
+  /// `webrtc_peers` and drives the WSS relay retry.
   Future<void> _reportTransferFailed(
-      String transferId, String peerId, _Lane lane, String error) async {
-    if (lane == _Lane.share) {
-      await network_api.webrtcShareTransferFailed(
-        transferId: transferId,
-        peerId: peerId,
-        error: error,
-      );
-      return;
-    }
+      String transferId, String peerId, String error) async {
     await network_api.webrtcTransferFailed(
       transferId: transferId,
       peerId: peerId,
@@ -705,7 +585,7 @@ class WebRtcService {
   }
 
   /// Sends a broadcast file to a peer via data channel (gossip relay tree),
-  /// using type byte 0x02 with extra broadcast metadata in the header.
+  /// over the plain file frame.
   Future<void> sendBroadcast(
     String peerId,
     String broadcastId,
@@ -716,8 +596,8 @@ class WebRtcService {
     String kind,
     int shardIndex,
   ) async {
-    // The broadcast metadata (broadcastId, ttl, originPeerId) does not ride a
-    // 0x02 header yet; the relay still works end-to-end because Rust already
+    // The broadcast metadata (broadcastId, ttl, originPeerId) does not ride the
+    // header yet; the relay still works end-to-end because Rust already
     // knows the broadcast_id from the BroadcastMeta MLS envelope.
     final transferId = '${broadcastId}_$peerId';
     await sendFile(peerId, transferId, filePath, totalSize, kind, shardIndex);
@@ -739,35 +619,47 @@ class WebRtcService {
     return true;
   }
 
-  /// Close the GENERAL connection to a peer (intentional — no reconnect).
+  /// Close the connection to a peer (intentional — no reconnect).
   Future<void> disconnectPeer(String peerId) async {
     _intentionalClose.add(peerId);
-    await _cleanupConnection(peerId, _Lane.general);
+    await _cleanupConnection(peerId);
   }
 
-  /// Close the SHARE connection to a peer (intentional — no reconnect).
-  Future<void> disconnectSharePeer(String peerId) async {
-    _shareIntentionalClose.add(peerId);
-    await _cleanupConnection(peerId, _Lane.share);
+  /// Rebuilds each connection whose transport policy no longer fits its peer's
+  /// config (HOL-SEC-237), and returns their peers. Call it when who we trust
+  /// moved in Rust: a peer who became a friend gets a direct leg, and one who
+  /// stopped being trusted loses the direct leg now, not at its next reconnect
+  /// (its checks would keep reaching our host sockets).
+  Future<List<String>> rejudgeGeneralLegs() async {
+    _legEpoch++;
+    final rebuilt = <String>[];
+    for (final conn in _connections.values.toList()) {
+      if (!_isCurrent(conn)) continue;
+      final config = _configFor(conn.peerId);
+      if (isRelayOnlyConfig(config) == conn.relayOnly) continue;
+      final peerId = conn.peerId;
+      _log('[HOLLOW-WEBRTC-DART] Leg policy for $peerId moved '
+          '(relayOnly ${conn.relayOnly} -> ${isRelayOnlyConfig(config)}), '
+          'rebuilding conn=${conn.connId}');
+      rebuilt.add(peerId);
+      // Ours, not a lost link: what rode the old channel fails and Rust hears.
+      _intentionalClose.add(peerId);
+      await _onDataChannelClosed(peerId);
+      await _dial(peerId, _configFor(peerId));
+    }
+    return rebuilt;
   }
 
   /// Remove and close a peer connection without marking intentional.
-  Future<void> _cleanupConnection(String peerId,
-      [_Lane lane = _Lane.general]) async {
-    _connectingFor(lane).remove(peerId);
-    final conn = _connsFor(lane).remove(peerId);
+  Future<void> _cleanupConnection(String peerId) async {
+    _connecting.remove(peerId);
+    final conn = _connections.remove(peerId);
     if (conn != null) await _closeConn(conn);
   }
 
-  /// Tells Rust a lane's data channel is gone. The two sets are separate: the
-  /// general one gates file, shard and gossip routing, the Share one gates
-  /// chunk scheduling and serving.
-  void _notifyDisconnected(String peerId, _Lane lane) {
-    if (lane == _Lane.share) {
-      network_api.webrtcSharePeerDisconnected(peerId: peerId)
-          .catchError((_) {});
-      return;
-    }
+  /// Tells Rust the data channel is gone: it gates file, shard and gossip
+  /// routing.
+  void _notifyDisconnected(String peerId) {
     network_api.webrtcPeerDisconnected(peerId: peerId).catchError((_) {});
   }
 
@@ -797,10 +689,6 @@ class WebRtcService {
     for (final peerId in peers) {
       await disconnectPeer(peerId);
     }
-    final sharePeers = _shareConnections.keys.toList();
-    for (final peerId in sharePeers) {
-      await disconnectSharePeer(peerId);
-    }
     // Close any in-flight incoming transfers' IOSinks + delete their temp files
     // before dropping them — clearing the map alone leaks open file handles.
     for (final transfer in _transfers.values) {
@@ -814,26 +702,24 @@ class WebRtcService {
     _transfers.clear();
     _pendingIceCandidates.clear(); // Phase 6.25 leak fix
     _connecting.clear();
-    _shareConnecting.clear();
     _dialing.clear();
-    _shareDialing.clear();
     _answering.clear();
-    _shareAnswering.clear();
     _yieldedDials.clear();
     _intentionalClose.clear();
-    _shareIntentionalClose.clear();
-    _shareIceConfig.clear();
     _pingSentAt.clear();
     _screenAudioBufferedCache.clear();
     _screenAudioBufferPolling.clear();
   }
 
   Future<void> _handleOffer(
-      String peerId, String payload, String connId, _Lane lane) async {
-    // payload is the raw SDP string (not JSON). On the Share lane, drop any
-    // relay candidates the remote inlined before libwebrtc ever sees them.
-    final sdp = _stripRelayCandidates(payload, lane);
-    final conns = _connsFor(lane);
+      String peerId, String payload, String connId) async {
+    // payload is the raw SDP string (not JSON).
+    final sdp = payload;
+    final conns = _connections;
+    if (sdpOverSectionCap(sdp)) {
+      _log('[HOLLOW-SECURITY] Offer from $peerId over the media section cap, dropped');
+      return;
+    }
 
     // Glare tiebreaker: compare MASTER identities, not raw peer ids. The
     // relay reports DEVICE ids and a multi-device peer can surface as
@@ -844,14 +730,14 @@ class WebRtcService {
 
     // Our own dial to this peer is still building its connection: the same
     // rule as a stored one, or both connections end up under one key.
-    final dialing = _dialingFor(lane)[peerId];
+    final dialing = _dialing[peerId];
     if (dialing != null) {
       if (!politeSelf) {
-        _log('[HOLLOW-WEBRTC-DART] Glare (${_tag(lane)}): we are impolite, '
+        _log('[HOLLOW-WEBRTC-DART] Glare: we are impolite, '
             'ignoring offer from $peerId while our dial is built');
         return;
       }
-      _log('[HOLLOW-WEBRTC-DART] Glare (${_tag(lane)}): we are polite, '
+      _log('[HOLLOW-WEBRTC-DART] Glare: we are polite, '
           'giving up our dial to $peerId while it is built');
       _yieldedDials.add(dialing);
     }
@@ -861,7 +747,7 @@ class WebRtcService {
       // Same connId = renegotiation on existing connection (media track change).
       if (existing.connId == connId) {
         _log('[HOLLOW-WEBRTC-DART] Renegotiation offer from $peerId '
-            '(lane=${_tag(lane)}, conn=$connId)');
+            '(conn=$connId)');
 
         // Renegotiation glare: if we also sent an offer, the polite peer
         // rolls back.
@@ -885,19 +771,17 @@ class WebRtcService {
 
         await network_api.webrtcSendSignal(
           peerId: peerId,
-          signalType: _sigAnswer(lane),
-          payload: _stripRelayCandidates(answer.sdp!, lane),
+          signalType: _kSigAnswer,
+          payload: _outgoingSdp(answer.sdp!, existing),
           connId: connId,
         );
         _log('[HOLLOW-WEBRTC-DART] Sent renegotiation answer to $peerId');
         return;
       }
 
-      // Different connId = glare on the initial connection. Resolved WITHIN
-      // the lane: a Share offer must never tear down the general connection,
-      // and they are independent transports.
+      // Different connId = glare on the initial connection.
       if (!politeSelf) {
-        _log('[HOLLOW-WEBRTC-DART] Glare (${_tag(lane)}): we are impolite, '
+        _log('[HOLLOW-WEBRTC-DART] Glare: we are impolite, '
             'ignoring offer from $peerId');
         return;
       }
@@ -905,38 +789,38 @@ class WebRtcService {
 
     // From here this offer's connection is the one we keep; a dial of ours
     // that starts meanwhile stands down.
-    _answeringFor(lane).add(peerId);
+    _answering.add(peerId);
     try {
-      await _answerOffer(peerId, sdp, connId, lane, existing);
+      await _answerOffer(peerId, sdp, connId, existing);
     } finally {
-      _answeringFor(lane).remove(peerId);
+      _answering.remove(peerId);
     }
   }
 
   Future<void> _answerOffer(String peerId, String sdp, String connId,
-      _Lane lane, _PeerConn? existing) async {
-    final conns = _connsFor(lane);
+      _PeerConn? existing) async {
+    final conns = _connections;
     if (existing != null) {
-      _log('[HOLLOW-WEBRTC-DART] Glare (${_tag(lane)}): we are polite, '
+      _log('[HOLLOW-WEBRTC-DART] Glare: we are polite, '
           'dropping our connection to $peerId');
       // Its close event will be ignored as superseded, so an open channel is
       // closed out here: its unfinished transfers fail and Rust hears of it.
       if (existing.dataChannel?.state == RTCDataChannelState.RTCDataChannelOpen) {
-        await _onDataChannelClosed(peerId, lane);
+        await _onDataChannelClosed(peerId);
       } else {
-        await _cleanupConnection(peerId, lane);
+        await _cleanupConnection(peerId);
       }
     }
 
     _log('[HOLLOW-WEBRTC-DART] Handling offer from $peerId '
-        '(lane=${_tag(lane)}, conn=$connId)');
+        '(conn=$connId)');
 
     // Close any prior connection for this peer before replacing it in the
     // map, or the old PC's data channel stays open and orphaned, still
     // delivering packets: duplicate audio and a leaked channel.
     final prior = conns.remove(peerId);
     if (prior != null) {
-      _log('[HOLLOW-WEBRTC-DART] Replacing prior ${_tag(lane)} connection to '
+      _log('[HOLLOW-WEBRTC-DART] Replacing prior connection to '
           '$peerId (closing orphan)');
       // AWAIT, or the orphan's close()/dispose() races the new PC's
       // construction, leaking the old thread-set and risking heap corruption
@@ -944,19 +828,26 @@ class WebRtcService {
       await _closeConn(prior);
     }
 
-    // A Share offer is ALWAYS answered from the STUN-only Share config: a
-    // Share SEEDER mostly answers rather than dials, and the general config
-    // would gather TURN and push every uploaded byte through the relay.
-    final answerConfig =
-        lane == _Lane.share ? _shareConfigFor(peerId) : iceServers;
-
-    final pc = await _newPeerConnection(answerConfig);
+    var answerConfig = _configFor(peerId);
+    var epoch = _legEpoch;
+    var pc = await _newPeerConnection(answerConfig);
+    // Who we trust moved while it was built: before any remote description or
+    // queued candidate reaches it, answer from the new verdict instead.
+    for (var tries = 0; epoch != _legEpoch && tries < _maxLegRebuilds; tries++) {
+      _log('[HOLLOW-WEBRTC-DART] Leg policy for $peerId moved while answering '
+          '(conn=$connId), building it again');
+      await _closeConn(_PeerConn(
+          pc: pc, connId: connId, peerId: peerId, isOfferer: false));
+      answerConfig = _configFor(peerId);
+      epoch = _legEpoch;
+      pc = await _newPeerConnection(answerConfig);
+    }
     final conn = _PeerConn(
       pc: pc,
       connId: connId, // Use THEIR connId — answers must match
       peerId: peerId,
       isOfferer: false,
-      lane: lane,
+      relayOnly: isRelayOnlyConfig(answerConfig),
     );
     conns[peerId] = conn;
 
@@ -965,26 +856,24 @@ class WebRtcService {
     // both would double-fire webrtcPeerConnected and start two keepalives.
     pc.onDataChannel = (dc) {
       _log('[HOLLOW-WEBRTC-DART] onDataChannel fired for $peerId '
-          '(lane=${_tag(lane)}, label=${dc.label})');
+          '(label=${dc.label})');
       conn.dataChannel = dc;
       _setupDataChannel(dc, conn);
     };
 
     pc.onIceCandidate = (candidate) {
       if (candidate.candidate == null || candidate.candidate!.isEmpty) return;
-      if (lane == _Lane.share && _isRelayCandidate(candidate.candidate!)) {
-        _log('[HOLLOW-WEBRTC-DART] Share: dropping our own relay candidate '
-            'for $peerId (should be unreachable — STUN-only config)');
-        return;
-      }
+      final leaving =
+          candidateForLeg(candidate.candidate!, relayOnly: conn.relayOnly);
+      if (leaving == null) return;
       final icePayload = jsonEncode({
-        'candidate': candidate.candidate,
+        'candidate': leaving,
         'sdpMid': candidate.sdpMid,
         'sdpMLineIndex': candidate.sdpMLineIndex,
       });
       network_api.webrtcSendSignal(
         peerId: peerId,
-        signalType: _sigIce(lane),
+        signalType: _kSigIce,
         payload: icePayload,
         connId: connId,
       );
@@ -994,64 +883,66 @@ class WebRtcService {
       _handleConnectionState(conn, state);
     };
 
-    await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+    try {
+      await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
 
-    final answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
+      final answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
 
-    await network_api.webrtcSendSignal(
-      peerId: peerId,
-      signalType: _sigAnswer(lane),
-      payload: _stripRelayCandidates(answer.sdp!, lane),
-      connId: connId,
-    );
-    _log('[HOLLOW-WEBRTC-DART] Sent answer to $peerId '
-        '(lane=${_tag(lane)}, conn=$connId)');
+      await network_api.webrtcSendSignal(
+        peerId: peerId,
+        signalType: _kSigAnswer,
+        payload: _outgoingSdp(answer.sdp!, conn),
+        connId: connId,
+      );
+      _log('[HOLLOW-WEBRTC-DART] Sent answer to $peerId '
+          '(conn=$connId, relayOnly=${conn.relayOnly})');
 
-    // Flush any ICE candidates that arrived before the offer was processed.
-    await _flushPendingIce(peerId, connId, lane);
+      // Flush any ICE candidates that arrived before the offer was processed.
+      await _flushPendingIce(peerId, connId);
+    } finally {
+      // A move after it was stored: the re-judge rebuilds it, a throw or not.
+      if (epoch != _legEpoch) {
+        unawaited(rejudgeGeneralLegs());
+      }
+    }
   }
 
   Future<void> _handleAnswer(
-      String peerId, String payload, String connId, _Lane lane) async {
+      String peerId, String payload, String connId) async {
     // A DM call dials a MASTER and the device that answers is another id, so
     // pairing falls back from the peer_id to conn_id within that identity.
-    // Searched within the LANE, since each lane holds a connection per peer.
-    final conn = _pairSignal(peerId, connId, lane);
+    final conn = _pairSignal(peerId, connId);
     if (conn == null) {
       _log('[HOLLOW-WEBRTC-DART] Answer from $peerId matches no '
-          '${_tag(lane)} offer of ours (conn=$connId)');
+          'offer of ours (conn=$connId)');
       return;
     }
 
-    _log('[HOLLOW-WEBRTC-DART] Handling answer from $peerId (lane=${_tag(lane)}, conn=$connId, key=${conn.peerId})');
+    _log('[HOLLOW-WEBRTC-DART] Handling answer from $peerId (conn=$connId, key=${conn.peerId})');
+    if (sdpOverSectionCap(payload)) {
+      _log('[HOLLOW-SECURITY] Answer from $peerId over the media section cap, dropped');
+      return;
+    }
 
     await conn.pc.setRemoteDescription(
-        RTCSessionDescription(_stripRelayCandidates(payload, lane), 'answer'));
+        RTCSessionDescription(payload, 'answer'));
   }
 
-  _PeerConn? _pairSignal(String peerId, String connId, _Lane lane) =>
-      pairRtcSignal(_connsFor(lane), peerId, connId, resolveIdentity);
+  _PeerConn? _pairSignal(String peerId, String connId) =>
+      pairRtcSignal(_connections, peerId, connId, resolveIdentity);
 
   Future<void> _handleIce(
-      String peerId, String payload, String connId, _Lane lane) async {
+      String peerId, String payload, String connId) async {
     final json = jsonDecode(payload);
     final candidateStr = json['candidate'] as String;
-    // The Share lane is STUN-only on OUR side, but a relay candidate from the
-    // REMOTE is still usable by libwebrtc, which would put Share bytes back
-    // on the relay. Refuse them: enforcement beats trusting the peer.
-    if (lane == _Lane.share && _isRelayCandidate(candidateStr)) {
-      _log('[HOLLOW-WEBRTC-DART] Share: refused a relay ICE candidate from '
-          '$peerId (conn=$connId) — Share stays STUN-only');
-      return;
-    }
     final candidate = RTCIceCandidate(
       candidateStr,
       json['sdpMid'] as String?,
       json['sdpMLineIndex'] as int?,
     );
 
-    final conn = _pairSignal(peerId, connId, lane);
+    final conn = _pairSignal(peerId, connId);
     if (conn == null) {
       _pendingIceCandidates.add(resolveIdentity(peerId), connId, candidate);
       _log('[HOLLOW-WEBRTC-DART] Queued ICE candidate for $peerId (conn=$connId, no connection yet)');
@@ -1064,10 +955,10 @@ class WebRtcService {
   /// Flushes the ICE candidates [offerer]'s identity queued for [connId]
   /// before our answering connection existed.
   Future<void> _flushPendingIce(
-      String offerer, String connId, _Lane lane) async {
+      String offerer, String connId) async {
     final queued = _pendingIceCandidates.take(resolveIdentity(offerer), connId);
     if (queued.isEmpty) return;
-    final conn = _pairSignal(offerer, connId, lane);
+    final conn = _pairSignal(offerer, connId);
     if (conn == null) return;
     _log('[HOLLOW-WEBRTC-DART] Flushing ${queued.length} queued ICE candidates for conn=$connId');
     for (final candidate in queued) {
@@ -1077,93 +968,73 @@ class WebRtcService {
 
   void _setupDataChannel(RTCDataChannel dc, _PeerConn conn) {
     final peerId = conn.peerId;
-    final lane = conn.lane;
     dc.onDataChannelState = (state) {
-      _log('[HOLLOW-WEBRTC-DART] Data channel state: $peerId '
-          '(${_tag(lane)}) -> $state');
+      _log('[HOLLOW-WEBRTC-DART] Data channel state: $peerId -> $state');
       if (!_isCurrent(conn)) {
-        _log('[HOLLOW-WEBRTC-DART] Ignoring a superseded ${_tag(lane)} '
+        _log('[HOLLOW-WEBRTC-DART] Ignoring a superseded '
             'connection to $peerId (conn=${conn.connId})');
         return;
       }
       if (state == RTCDataChannelState.RTCDataChannelOpen) {
-        _onDataChannelReady(peerId, lane);
+        _onDataChannelReady(peerId);
       } else if (state == RTCDataChannelState.RTCDataChannelClosed) {
         // Only react to final Closed state, not Closing (prevents double-fire).
-        _onDataChannelClosed(peerId, lane);
+        _onDataChannelClosed(peerId);
       }
     };
 
     dc.onMessage = (msg) {
-      _onDataChannelMessage(peerId, msg.binary, lane);
-      _resetIdleTimer(peerId, lane);
+      _onDataChannelMessage(peerId, msg.binary);
+      _resetIdleTimer(peerId);
     };
   }
 
-  void _onDataChannelReady(String peerId, _Lane lane) {
-    final conn = _connsFor(lane)[peerId];
+  void _onDataChannelReady(String peerId) {
+    final conn = _connections[peerId];
     // Idempotency guard: _onDataChannelReady can fire more than once for the
     // same live channel (the answerer's onDataChannel plus onDataChannelState,
     // and reconnect churn), which would double-start the keepalive and
     // re-notify Rust.
     if (conn != null && conn.keepaliveTimer != null) return;
 
-    _log('[HOLLOW-WEBRTC-DART] Data channel OPEN with $peerId '
-        '(lane=${_tag(lane)})');
-    _resetIdleTimer(peerId, lane);
+    _log('[HOLLOW-WEBRTC-DART] Data channel OPEN with $peerId');
+    _resetIdleTimer(peerId);
 
-    // Keepalive ping to prevent the idle timeout. The Share lane keeps it
-    // too: while a share is in the registry the tick would re-dial an
-    // idled-out link within seconds, so lapsing buys only signalling churn.
+    // Keepalive ping to prevent the idle timeout.
     if (conn != null) {
       conn.keepaliveTimer?.cancel();
       conn.keepaliveTimer = Timer.periodic(_kKeepaliveInterval, (_) {
         if (conn.dataChannel?.state == RTCDataChannelState.RTCDataChannelOpen) {
-          _pingSentAt[_pingKey(peerId, lane)] = DateTime.now();
+          _pingSentAt[peerId] = DateTime.now();
           conn.dataChannel!.send(
               RTCDataChannelMessage.fromBinary(Uint8List.fromList([_kTypePing])));
         }
       });
     }
 
-    if (lane == _Lane.share) {
-      network_api.webrtcSharePeerConnected(peerId: peerId).catchError((_) {});
-      return;
-    }
     network_api.webrtcPeerConnected(peerId: peerId);
   }
 
-  /// RTT bookkeeping key — lane-scoped, or a Share pong would pop the general
-  /// lane's timestamp and feed the gossip scorer a bogus round trip.
-  String _pingKey(String peerId, _Lane lane) =>
-      lane == _Lane.share ? '$peerId#share' : peerId;
-
-  Future<void> _onDataChannelClosed(String peerId, _Lane lane) async {
-    _log('[HOLLOW-WEBRTC-DART] Data channel CLOSED with $peerId '
-        '(lane=${_tag(lane)})');
-    final wasIntentional = _intentionalFor(lane).remove(peerId);
-    _pingSentAt.remove(_pingKey(peerId, lane));
-    _connectingFor(lane).remove(peerId);
-    if (lane == _Lane.general) {
-      _screenAudioBufferedCache.remove(peerId);
-      _screenAudioBufferPolling.remove(peerId);
-    }
+  Future<void> _onDataChannelClosed(String peerId) async {
+    _log('[HOLLOW-WEBRTC-DART] Data channel CLOSED with $peerId');
+    final wasIntentional = _intentionalClose.remove(peerId);
+    _pingSentAt.remove(peerId);
+    _connecting.remove(peerId);
+    _screenAudioBufferedCache.remove(peerId);
+    _screenAudioBufferPolling.remove(peerId);
     // Route through _closeConn so the PC is actually close()+dispose()'d and
     // BOTH timers are cancelled. Cancelling only idleTimer orphaned the PC
     // and left the keepalive Timer firing forever, on the highest-frequency
     // path there is. The map entry goes first, so a re-entrant callback from
     // dataChannel.close() finds no entry and short-circuits.
-    final conn = _connsFor(lane).remove(peerId);
+    final conn = _connections.remove(peerId);
     if (conn != null) {
       await _closeConn(conn);
     }
 
-    // Fail in-progress incoming transfers from this peer ON THIS LANE: Share
-    // chunks ride the Share channel and everything else the general one, so
-    // a close on one lane must not cancel the other's transfers.
+    // Fail in-progress incoming transfers from this peer.
     final incompleteIds = _transfers.entries
-        .where((e) =>
-            e.value.senderPeerId == peerId && _laneForKind(e.value.kind) == lane)
+        .where((e) => e.value.senderPeerId == peerId)
         .map((e) => e.key)
         .toList();
     for (final id in incompleteIds) {
@@ -1172,40 +1043,24 @@ class WebRtcService {
         _log('[HOLLOW-WEBRTC-DART] Incomplete transfer $id from $peerId (${transfer.bytesReceived}/${transfer.totalSize}) — notifying Rust');
         transfer.sink.close();
         try { File(transfer.tempPath).deleteSync(); } catch (_) {}
-        _reportTransferFailed(
-            id, peerId, lane, 'Data channel closed mid-transfer');
+        _reportTransferFailed(id, peerId, 'Data channel closed mid-transfer');
       }
     }
 
-    _notifyDisconnected(peerId, lane);
+    _notifyDisconnected(peerId);
 
     if (!wasIntentional) {
       _log('[HOLLOW-WEBRTC-DART] Unexpected close with $peerId — Rust will drive reconnect if needed');
     }
   }
 
-  /// Which lane a transfer of [kind] belongs to.
-  static _Lane _laneForKind(String kind) =>
-      kind == 'share_chunk' ? _Lane.share : _Lane.general;
-
-  /// Whether a frame type may arrive on [lane]. Continuation frames (0xFF)
-  /// carry no type of their own and are matched against their transfer's
-  /// kind at dispatch instead.
-  static bool _frameAllowedOnLane(int typeByte, _Lane lane) {
-    if (lane == _Lane.share) {
-      return typeByte == _kTypeShareChunk || typeByte == _kTypeContinuation;
-    }
-    return typeByte != _kTypeShareChunk;
-  }
-
   void _handleConnectionState(_PeerConn conn, RTCPeerConnectionState state) {
     final peerId = conn.peerId;
-    final lane = conn.lane;
-    _log('[HOLLOW-WEBRTC-DART] PC state: $peerId (${_tag(lane)}) -> $state');
+    _log('[HOLLOW-WEBRTC-DART] PC state: $peerId -> $state');
     if (!_isCurrent(conn)) return;
     if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
       conn.everConnected = true;
-      _logIceRoute(peerId, lane);
+      _logIceRoute(peerId);
     }
     if (!conn.everConnected) {
       if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
@@ -1215,7 +1070,7 @@ class WebRtcService {
         );
         if (!grace.isHolding) {
           _log('[HOLLOW-WEBRTC-DART] Connection failed before connect with '
-              '$peerId (lane=${_tag(lane)}) — holding '
+              '$peerId — holding '
               '${grace.grace.inSeconds}s for a late candidate');
         }
         grace.note(state);
@@ -1231,40 +1086,22 @@ class WebRtcService {
 
   void _failConnection(_PeerConn conn) {
     final peerId = conn.peerId;
-    final lane = conn.lane;
-    _log('[HOLLOW-WEBRTC-DART] Connection FAILED with $peerId '
-        '(lane=${_tag(lane)}) — closing');
-    _cleanupConnection(peerId, lane);
-    _notifyDisconnected(peerId, lane);
-    if (lane == _Lane.share) {
-      // STUN-only and unreachable: no TURN fallback by design (§7A).
-      onShareConnectionFailed?.call(peerId);
-    }
-    // Let _onDataChannelClosed or the share tick drive reconnection when
-    // it is actually needed.
+    _log('[HOLLOW-WEBRTC-DART] Connection FAILED with $peerId — closing');
+    _cleanupConnection(peerId);
+    _notifyDisconnected(peerId);
+    // Let _onDataChannelClosed drive reconnection when it is actually needed.
   }
 
-  Future<void> _logIceRoute(String peerId, _Lane lane) async {
+  Future<void> _logIceRoute(String peerId) async {
     // Resolve the connection per attempt: glare or a reconnect can swap it
     // out mid-probe, and reporting a route for a superseded PC would feed
     // the gossip scorer a stale verdict.
-    final route = await probeIceRoute(() => _connsFor(lane)[peerId]?.pc);
+    final route = await probeIceRoute(() => _connections[peerId]?.pc);
     if (route == null) {
-      _log('[HOLLOW-WEBRTC-DART] ICE route to $peerId (${_tag(lane)}): no succeeded candidate pair found');
+      _log('[HOLLOW-WEBRTC-DART] ICE route to $peerId: no succeeded candidate pair found');
       return;
     }
-    _log('[HOLLOW-WEBRTC-DART] ICE route to $peerId (${_tag(lane)}): $route');
-    if (lane == _Lane.share) {
-      // A relayed Share route means the §7A guarantee broke upstream of
-      // here; say so loudly rather than quietly burning relay bandwidth.
-      if (!route.isDirect) {
-        _log('[HOLLOW-WEBRTC-DART] [SENTINEL] Share route to $peerId is NOT '
-            'direct ($route) — Share must be STUN-only (HOLLOW_PLAN §7A)');
-      }
-      // Share routes stay out of the gossip peer scorer, which is built on
-      // the general lane.
-      return;
-    }
+    _log('[HOLLOW-WEBRTC-DART] ICE route to $peerId: $route');
     // Feed the route class into the gossip peer scorer so rotation drifts
     // toward direct peers.
     network_api
@@ -1272,13 +1109,13 @@ class WebRtcService {
         .catchError((_) {});
   }
 
-  void _onDataChannelMessage(String peerId, Uint8List data, _Lane lane) {
+  void _onDataChannelMessage(String peerId, Uint8List data) {
     if (data.isEmpty) return;
 
     final typeByte = data[0];
 
     if (data.length == 1 && typeByte == _kTypePing) {
-      final conn = _connsFor(lane)[peerId];
+      final conn = _connections[peerId];
       if (conn?.dataChannel?.state == RTCDataChannelState.RTCDataChannelOpen) {
         conn!.dataChannel!.send(
             RTCDataChannelMessage.fromBinary(Uint8List.fromList([_kTypePong])));
@@ -1286,25 +1123,13 @@ class WebRtcService {
       return;
     }
 
-    // Pong: compute the RTT and report it for peer scoring, on the general
-    // lane only, since the scorer models the gossip overlay.
+    // Pong: compute the RTT and report it for peer scoring.
     if (data.length == 1 && typeByte == _kTypePong) {
-      final sentAt = _pingSentAt.remove(_pingKey(peerId, lane));
-      if (sentAt != null && lane == _Lane.general) {
+      final sentAt = _pingSentAt.remove(peerId);
+      if (sentAt != null) {
         final rttMs = DateTime.now().difference(sentAt).inMilliseconds;
         network_api.webrtcPingReport(peerId: peerId, rttMs: rttMs);
       }
-      return;
-    }
-
-    // Lane discipline: the Share channel carries share chunks and nothing
-    // else. It is reachable by anyone holding a share link, including people
-    // you have no relationship with, so it must not be a way into the file,
-    // shard, screen-audio or gossip paths. Symmetrically, share chunks never
-    // ride the general channel.
-    if (!_frameAllowedOnLane(typeByte, lane)) {
-      _log('[HOLLOW-WEBRTC-DART] Dropped frame type 0x'
-          '${typeByte.toRadixString(16)} on the ${_tag(lane)} lane from $peerId');
       return;
     }
 
@@ -1335,7 +1160,7 @@ class WebRtcService {
       return;
     }
 
-    final sender = _streamSender(peerId, lane);
+    final sender = peerId;
     if (typeByte == _kTypeContinuation) {
       // Continuation chunk: [0xFF][id:64][payload...]
       if (data.length < 65) return;
@@ -1346,7 +1171,7 @@ class WebRtcService {
       final verdict = rtcChunkVerdict(transfer, sender, data.length - 65);
       if (verdict == RtcChunk.drop) {
         _log('[HOLLOW-SECURITY] Dropped a continuation of $id from $peerId '
-            '(${_tag(lane)}): another connection\'s stream');
+            ': another connection\'s stream');
         return;
       }
       if (verdict == RtcChunk.overflow) {
@@ -1369,10 +1194,9 @@ class WebRtcService {
       if (transfer.bytesReceived >= transfer.totalSize) {
         _completeIncomingTransfer(id);
       }
-    } else if (typeByte == _kTypeFile || typeByte == _kTypeShard || typeByte == _kTypeShareChunk) {
+    } else if (typeByte == _kTypeFile || typeByte == _kTypeShard) {
       // First chunk: [type:1][id:64][total_size:8][extra...][payload], where
-      // extra is a u16 LE shard index, a u32 LE share-chunk index, or
-      // nothing for a plain file.
+      // extra is a u16 LE shard index, or nothing for a plain file.
       if (data.length < 73) return;
       final id = _extractId(data, 1);
       if (id == null) {
@@ -1385,7 +1209,6 @@ class WebRtcService {
 
       int payloadStart = 73;
       int shardIndex = 0;
-      int chunkIndex = 0;
       String kind;
       if (typeByte == _kTypeShard) {
         if (data.length < 75) return;
@@ -1393,12 +1216,6 @@ class WebRtcService {
             ByteData.sublistView(data, 73, 75).getUint16(0, Endian.little);
         payloadStart = 75;
         kind = 'shard';
-      } else if (typeByte == _kTypeShareChunk) {
-        if (data.length < 77) return;
-        chunkIndex =
-            ByteData.sublistView(data, 73, 77).getUint32(0, Endian.little);
-        payloadStart = 77;
-        kind = 'share_chunk';
       } else {
         kind = 'file';
       }
@@ -1415,10 +1232,11 @@ class WebRtcService {
           kind: kind,
           totalSize: totalSize,
           firstPayload: data.length - payloadStart,
-          now: now);
+          now: now,
+          ceiling: kind == 'shard' ? _shardStreamCeiling(id, sender) : null);
       if (open.refusal != null) {
         _log('[HOLLOW-SECURITY] Dropped stream $id from $peerId '
-            '(${_tag(lane)}): ${open.refusal}');
+            ': ${open.refusal}');
         return;
       }
       // A stale copy of this id (re-sent with a new AES key, or idle past its
@@ -1428,9 +1246,6 @@ class WebRtcService {
       }
 
       final filesDir = _getFilesDir();
-      // For share_chunk the sender packs chunk_index INTO the id, so
-      // continuation messages route correctly with many parallel share
-      // chunks in flight.
       final tempPath = '$filesDir/.webrtc_recv_$id.tmp';
 
       _log('[HOLLOW-WEBRTC-DART] Receiving $kind $id ($totalSize bytes) from $peerId');
@@ -1446,7 +1261,6 @@ class WebRtcService {
         totalSize: totalSize,
         kind: kind,
         shardIndex: shardIndex,
-        chunkIndex: chunkIndex,
         tempPath: tempPath,
         sink: sink,
       );
@@ -1464,6 +1278,18 @@ class WebRtcService {
     }
   }
 
+  /// The size of the shard our pull of stream [id] from [sender] expects (HOL-SEC-270);
+  /// null when Rust cannot say, leaving the shard send limit.
+  int? _shardStreamCeiling(String id, String sender) {
+    try {
+      final most = network_api.webrtcShardStreamCeiling(
+          transferId: id, senderPeerId: sender);
+      return most.isValidInt ? most.toInt() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// A file stream's progress goes to Rust, which knows which file its stream id
   /// names; the id alone names no card.
   void _reportProgress(_IncomingTransfer transfer) {
@@ -1478,11 +1304,6 @@ class WebRtcService {
         )
         .catchError((_) {});
   }
-
-  /// The connection a stream frame arrived on, lane included: a peer's Share
-  /// and general channels are two senders.
-  static String _streamSender(String peerId, _Lane lane) =>
-      lane == _Lane.share ? '$peerId#share' : peerId;
 
   /// Drops an incoming transfer with its temp file, telling Rust nothing.
   void _discardTransfer(String id) {
@@ -1513,7 +1334,6 @@ class WebRtcService {
         await _reportTransferFailed(
           transfer.transferId,
           transfer.senderPeerId,
-          _laneForKind(transfer.kind),
           'Incomplete on disk (flush verify failed)',
         );
         return;
@@ -1526,23 +1346,13 @@ class WebRtcService {
         transfer.kind,
         transfer.shardIndex,
       );
-      if (transfer.kind == 'share_chunk') {
-        // Hollow Share routes through a dedicated FFI that carries u32 chunk_index.
-        network_api.webrtcShareChunkComplete(
-          transferId: transfer.transferId,
-          tempPath: transfer.tempPath,
-          senderPeerId: transfer.senderPeerId,
-          chunkIndex: transfer.chunkIndex,
-        );
-      } else {
-        network_api.webrtcTransferComplete(
-          transferId: transfer.transferId,
-          tempPath: transfer.tempPath,
-          senderPeerId: transfer.senderPeerId,
-          kind: transfer.kind,
-          shardIndex: transfer.shardIndex,
-        );
-      }
+      network_api.webrtcTransferComplete(
+        transferId: transfer.transferId,
+        tempPath: transfer.tempPath,
+        senderPeerId: transfer.senderPeerId,
+        kind: transfer.kind,
+        shardIndex: transfer.shardIndex,
+      );
     });
   }
 
@@ -1566,27 +1376,23 @@ class WebRtcService {
     return false;
   }
 
-  void _resetIdleTimer(String peerId, [_Lane lane = _Lane.general]) {
-    final conn = _connsFor(lane)[peerId];
+  void _resetIdleTimer(String peerId) {
+    final conn = _connections[peerId];
     if (conn == null) return;
-    _armIdleTimer(conn, lane);
+    _armIdleTimer(conn);
   }
 
   /// Arms the idle timer on a specific connection rather than a peer id: a
   /// send can resolve to a channel keyed under a SIBLING device id, and
   /// keying the timer by the caller's id would leave that channel's timer
   /// un-reset.
-  void _armIdleTimer(_PeerConn conn, _Lane lane) {
+  void _armIdleTimer(_PeerConn conn) {
     final key = conn.peerId;
     conn.idleTimer?.cancel();
     conn.idleTimer = Timer(_kIdleTimeout, () {
-      _log('[HOLLOW-WEBRTC-DART] Idle timeout for $key (${_tag(lane)})');
-      if (lane == _Lane.share) {
-        disconnectSharePeer(key);
-      } else {
-        disconnectPeer(key);
-      }
-      _notifyDisconnected(key, lane);
+      _log('[HOLLOW-WEBRTC-DART] Idle timeout for $key');
+      disconnectPeer(key);
+      _notifyDisconnected(key);
     });
   }
 
@@ -1632,19 +1438,21 @@ class _PeerConn implements RtcSignalEndpoint {
   @override
   final String peerId;
   final bool isOfferer;
-  final _Lane lane;
   Timer? idleTimer;
   Timer? keepaliveTimer;
   final RtcSendSlots sendSlots = RtcSendSlots();
   bool everConnected = false;
   SetupFailureGrace? setupFailure;
 
+  /// Built relay-only (HOL-SEC-237): nothing but relay candidates may leave.
+  final bool relayOnly;
+
   _PeerConn({
     required this.pc,
     required this.connId,
     required this.peerId,
     required this.isOfferer,
-    this.lane = _Lane.general,
+    this.relayOnly = false,
   });
 }
 
@@ -1657,7 +1465,6 @@ class _IncomingTransfer implements RtcIncomingStream {
   final int totalSize;
   final String kind;
   final int shardIndex;
-  final int chunkIndex;
   final String tempPath;
   final IOSink sink;
   @override
@@ -1674,7 +1481,6 @@ class _IncomingTransfer implements RtcIncomingStream {
     required this.totalSize,
     required this.kind,
     required this.shardIndex,
-    this.chunkIndex = 0,
     required this.tempPath,
     required this.sink,
   });

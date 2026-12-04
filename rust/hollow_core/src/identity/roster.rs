@@ -23,7 +23,7 @@ pub(crate) const PENDING_MATURITY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// A removed device erases itself this long after it learns of the removal.
 pub(crate) const REMOVAL_GRACE_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 /// How far past our clock a phrase statement may be dated.
-const MAX_FUTURE_SKEW_MS: i64 = 10 * 60 * 1000;
+pub(crate) const MAX_FUTURE_SKEW_MS: i64 = 10 * 60 * 1000;
 /// When the recovery an identity from before 0.12 signs at its first 0.12 start is
 /// dated (2020-01-01): fixed, so each of its devices signs the very same statement,
 /// and older than any phrase typed on 0.12, so a typed recovery supersedes it.
@@ -207,6 +207,10 @@ pub(crate) struct Authority {
     /// Every removal the walk counted, sorted.
     pub counted_removals: Vec<Removal>,
     pub digest: String,
+    /// When the current base's recovery was signed ([`Roster::base_at`]); a view built
+    /// from this device's store raises it to the newest cut its own record holds. A join
+    /// key set no later than it waits (HOL-SEC-235).
+    pub cut_ms: Option<i64>,
 }
 
 impl Authority {
@@ -839,6 +843,20 @@ impl Roster {
         }
     }
 
+    /// When the current base's recovery was signed, `None` in a legacy base.
+    pub(crate) fn base_at(&self) -> Option<i64> {
+        self.current_recovery().map(|c| c.at)
+    }
+
+    /// Whether the phrase roots `device` in the current base: a recovery keeping it or an
+    /// admission dated after the base (any admission in a legacy base).
+    pub(crate) fn phrase_rooted(&self, device: &str) -> bool {
+        match self.current_recovery() {
+            Some(c) => c.keep.contains(device) || self.phrase_admits.iter().any(|p| p.device == device && p.at_ms > c.at),
+            None => self.phrase_admits.iter().any(|p| p.device == device),
+        }
+    }
+
     /// The base every new device statement must name.
     pub(crate) fn base(&self) -> String {
         self.current_recovery()
@@ -912,6 +930,7 @@ impl Roster {
     fn authority_parts(&self) -> AuthorityParts<'_> {
         let consented: BTreeSet<&str> = self.consents.iter().map(|c| c.device.as_str()).collect();
         let (current, roots) = self.base_roots();
+        let cut_ms = current.as_ref().map(|c| c.at);
         let base = current.map_or_else(|| LEGACY_BASE.to_string(), |c| c.base);
         let roots: BTreeSet<String> = roots.into_iter().filter(|d| consented.contains(d.as_str())).collect();
         let asked: BTreeSet<&str> = self
@@ -936,7 +955,7 @@ impl Roster {
         let voids = Voids::of(walk.counted);
         let paths = valid_closure(&roots, &vouches, &voids);
         let counted = paths.keys().filter(|d| !removed.contains_key(*d)).cloned().collect();
-        let auth = Authority { key: self.r_pub.clone(), base, counted, removed, counted_removals, digest: self.digest() };
+        let auth = Authority { key: self.r_pub.clone(), base, counted, removed, counted_removals, digest: self.digest(), cut_ms };
         AuthorityParts { auth, paths, roots, vouches, voids }
     }
 
@@ -1426,6 +1445,24 @@ impl Roster {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// HOL-SEC-218 (reviewer probe, its rule pinned): an admission dated before the
+    /// current base roots nothing; that is what lets a recovery cut off older
+    /// admissions. The restore dates its own past every held statement instead.
+    #[test]
+    fn an_admission_dated_before_the_current_base_never_roots() {
+        let master = NativeKeypair::from_secret_bytes(&[0x41; 32]);
+        let recovery = NativeKeypair::from_secret_bytes(&[0x42; 32]);
+        let old = NativeKeypair::from_secret_bytes(&[0x43; 32]);
+        let fresh = NativeKeypair::from_secret_bytes(&[0x44; 32]);
+        let now = 1_700_000_000_000;
+        let mut r = Roster::genesis(&master, &recovery, &old, now + 5 * 60 * 1000);
+        r.add_consent(sign_consent(&fresh, &master.peer_id()));
+        r.add_phrase_statement(&r_pub_of(&recovery), None, Some(sign_phrase_admit(&master, &recovery, now, &fresh.peer_id())))
+            .expect("the phrase admits the fresh install");
+        let state = r.verified(now).fold(|_| None, now);
+        assert!(!state.is_member(&fresh.peer_id()));
+    }
 
     fn kp(tag: u8) -> NativeKeypair {
         NativeKeypair::from_secret_bytes(&[tag; 32])

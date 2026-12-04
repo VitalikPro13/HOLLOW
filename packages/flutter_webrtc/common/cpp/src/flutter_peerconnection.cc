@@ -33,7 +33,9 @@ std::string transceiverDirectionString(RTCRtpTransceiverDirection direction) {
     case RTCRtpTransceiverDirection::kInactive:
       return "inactive";
     case RTCRtpTransceiverDirection::kStopped:
-      return "stoped";
+      // Dart parses "stopped"; the upstream "stoped" made every
+      // getTransceivers() on a leg holding a stopped section throw (#176).
+      return "stopped";
   }
   return "";
 }
@@ -381,6 +383,11 @@ void FlutterPeerConnection::CreateRTCPeerConnection(
     std::unique_ptr<MethodResultProxy> result) {
   // std::cout << " configuration = " << configurationMap.StringValue() <<
   // std::endl;
+  // HOLLOW: every connection starts from defaults. The parser writes only the
+  // keys a map names, so a reused config kept the last connection's ICE policy
+  // and servers: one relay-only leg made every later connection in the process
+  // relay-only, and a zero-server forwarder leg kept old TURN entries.
+  base_->configuration_ = RTCConfiguration();
   base_->ParseRTCConfiguration(configurationMap, base_->configuration_);
   // std::cout << " constraints = " << constraintsMap.StringValue() <<
   // std::endl;
@@ -583,7 +590,8 @@ RTCRtpTransceiverDirection FlutterPeerConnection::stringToTransceiverDirection(
     return RTCRtpTransceiverDirection::kSendOnly;
   } else if (0 == direction.compare("recvonly")) {
     return RTCRtpTransceiverDirection::kRecvOnly;
-  } else if (0 == direction.compare("stoped")) {
+  } else if (0 == direction.compare("stopped") ||
+             0 == direction.compare("stoped")) {
     return RTCRtpTransceiverDirection::kStopped;
   } else if (0 == direction.compare("inactive")) {
     return RTCRtpTransceiverDirection::kInactive;
@@ -907,7 +915,14 @@ void FlutterPeerConnection::RtpTransceiverStop(
     result_ptr->Error("rtpTransceiverStop", "transceiver is null");
     return;
   }
-  transceiver->StopInternal();
+  // The standard stop: the section goes at the next negotiation, like a
+  // section the peer rejects. StopInternal tore the send channel down at
+  // once, under a frame cryptor still attached to it (#176).
+  const std::string error = transceiver->StopStandard().std_string();
+  if (!error.empty()) {
+    result_ptr->Error("rtpTransceiverStop", error);
+    return;
+  }
   result_ptr->Success();
 }
 

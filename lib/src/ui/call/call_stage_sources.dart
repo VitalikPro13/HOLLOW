@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
+import 'package:hollow/src/core/providers/dm_stage.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/providers/local_nickname_provider.dart';
@@ -25,6 +26,8 @@ import 'package:hollow/src/ui/shell/user_context_menu.dart';
 import 'package:hollow/src/ui/shell/voice_quick_controls.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+export 'package:hollow/src/core/providers/dm_stage.dart';
+
 /// The DM call's name for the peer: your nickname for them, else theirs.
 String dmCallPeerName(WidgetRef ref, String master) {
   final nick = ref.watch(localNicknameProvider.select((m) => m[master]));
@@ -40,16 +43,6 @@ bool isDmCallWith(WidgetRef ref, CallState call, String master) =>
     call.peerId != null &&
     ref.watch(deviceLinkProvider).identityOf(call.peerId!) == master;
 
-/// Something in the call needs the stage (D2): a camera on either side, or a
-/// share being watched or sent. An unwatched offer does not.
-bool dmStageForced(CallState call) =>
-    call.isVideoEnabled ||
-    call.remoteVideoEnabled ||
-    call.isScreenSharing ||
-    call.watchingRemoteShare;
-
-/// The call id whose stage the user opened with "Open the call".
-final dmStageOpenedProvider = StateProvider<String?>((_) => null);
 
 /// Whether the DM with [master] shows the stage rather than the chat.
 bool watchDmStageShown(WidgetRef ref, String master) {
@@ -231,6 +224,9 @@ class DmCallStageSource extends CallStageSource {
       onShare: callCanShareScreen && active
           ? () => toggleDmScreenShare(context, ref)
           : null,
+      onChangeSource: callCanShareScreen && active
+          ? () => changeDmShareSource(context, ref)
+          : null,
       layout: layout,
       onLayout: layout == null
           ? null
@@ -259,7 +255,7 @@ void showDmPeerMenu(BuildContext context, Offset anchor,
     context: context,
     anchor: anchor,
     builder: (_, _) => [
-      const HollowMenuCustom(_DmVolumeRow()),
+      const HollowMenuCustom(_DmVolumeRow(), alignToRows: true),
       if (onFocus != null) ...[
         const HollowMenuDivider(),
         HollowMenuItem(
@@ -314,6 +310,23 @@ class _DmVolumeRowState extends ConsumerState<_DmVolumeRow> {
   }
 }
 
+/// The other DEVICES in a voice room, as the mesh connects to them: never us,
+/// whether the room lists us by master or by device.
+List<String> vcRemoteParticipants(
+    WidgetRef ref, VoiceChannelState vc, String serverId, String channelId) {
+  final me = ref.watch(identityProvider).peerId ?? '';
+  final self = vc.selfParticipantId(
+    serverId,
+    channelId,
+    master: me,
+    device: ref.watch(localDevicePeerIdProvider).valueOrNull,
+  );
+  return [
+    for (final p in vc.getParticipants(serverId, channelId))
+      if (p != self && p != me) p,
+  ];
+}
+
 /// A server voice room, or a meeting, as stage data.
 class VcCallStageSource extends CallStageSource {
   final String serverId;
@@ -322,6 +335,9 @@ class VcCallStageSource extends CallStageSource {
   const VcCallStageSource({required this.serverId, required this.channelId});
 
   bool get isConference => serverId.startsWith(conferenceServerId(''));
+
+  @override
+  bool get seatsNonFriends => true;
 
   @override
   CallStageData? watchData(BuildContext context, WidgetRef ref) {
@@ -333,12 +349,6 @@ class VcCallStageSource extends CallStageSource {
     final links = ref.watch(deviceLinkProvider);
     final profiles = ref.watch(profileProvider);
     final me = ref.watch(identityProvider).peerId ?? '';
-    final selfEntry = vc.selfParticipantId(
-      serverId,
-      channelId,
-      master: me,
-      device: ref.watch(localDevicePeerIdProvider).valueOrNull,
-    );
 
     void focusOn(CallSourceId? source) {
       if (source == null) {
@@ -366,8 +376,7 @@ class VcCallStageSource extends CallStageSource {
         deafened: vc.isDeafened,
         speaking: vcLocalSpeakingProvider,
       ),
-      for (final p in vc.getParticipants(serverId, channelId))
-        if (p != selfEntry && p != me)
+      for (final p in vcRemoteParticipants(ref, vc, serverId, channelId))
           _remote(ref, vc, notifier, p, links.identityOf(p),
               displayNameFor(profiles, links.identityOf(p)), focusOn),
     ];
@@ -515,6 +524,9 @@ class VcCallStageSource extends CallStageSource {
       sharing: vc.isScreenSharing,
       onShare: callCanShareScreen
           ? () => toggleVcScreenShare(context, ref)
+          : null,
+      onChangeSource: callCanShareScreen
+          ? () => changeVcShareSource(context, ref)
           : null,
       layout: layout,
       onLayout: layout == null ? null : () => applyStageLayout(data, layout),

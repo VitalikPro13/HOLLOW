@@ -8,11 +8,8 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
-import 'package:hollow/src/core/providers/event_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
-import 'package:hollow/src/core/providers/server_provider.dart';
-import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/ui/components/hollow_toast.dart';
@@ -113,10 +110,6 @@ class FileAttachmentWidget extends ConsumerWidget {
     // The same flow as the hover-bar Download button (issue #41).
     void onDownload() => startManualAttachmentDownload(context, ref, attachment);
 
-    if (status.control == FileCardControl.retry) {
-      return _buildUnavailableCard(hollow, status, onDownload);
-    }
-
     // The video bubble owns EVERY state, poster through download and progress
     // to play, so a video keeps one face instead of hopping between a
     // placeholder and the bubble.
@@ -214,55 +207,6 @@ class FileAttachmentWidget extends ConsumerWidget {
               ),
             ),
           ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildUnavailableCard(
-      HollowTheme hollow, FileCardStatus status, VoidCallback onDownload) {
-    return HollowPressable(
-      onTap: onDownload,
-      semanticLabel: 'Retry download of ${attachment.fileName}',
-      borderRadius: BorderRadius.circular(HollowSpacing.sm),
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 280),
-        clipBehavior: Clip.antiAlias,
-        decoration: BoxDecoration(
-          color: hollow.elevated,
-          borderRadius: BorderRadius.circular(HollowSpacing.sm),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(HollowSpacing.md),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(LucideIcons.cloudOff, size: 24, color: hollow.textSecondary),
-              const SizedBox(width: HollowSpacing.md),
-              Flexible(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      attachment.fileName,
-                      style: HollowTypography.label.copyWith(color: hollow.textSecondary),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: HollowSpacing.xxs),
-                    Text(
-                      status.caption ?? kFileCardWaitingCaption,
-                      style: HollowTypography.caption.copyWith(
-                        color: hollow.textSecondary,
-                        fontStyle: FontStyle.italic,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
         ),
       ),
     );
@@ -657,10 +601,7 @@ class FileAttachmentWidget extends ConsumerWidget {
 /// Starts a manual download, the placeholder twin of the hover-bar Download
 /// button (issue #41).
 ///
-/// A share-backed file rejoins its swarm through the PERSISTED share ref,
-/// because a FileRequest response would hit our own size cap and cannot
-/// resume a share. A guest in a public channel goes through the
-/// receipt-gated RequestPublicFile; everything else is a FileRequest.
+/// A FileRequest to the file's holder: the DM peer, or a channel file's sender.
 Future<void> startManualAttachmentDownload(
   BuildContext context, WidgetRef ref, FileAttachment attachment) async {
   final transfer = ref.read(fileTransferProvider)[attachment.fileId];
@@ -673,50 +614,14 @@ Future<void> startManualAttachmentDownload(
   try {
     final info =
         await storage_api.getFileMetadata(fileId: attachment.fileId);
-    final shareRoot = attachment.shareRootHash ??
-        info?.shareRootHash ??
-        transfer?.shareRootHash;
-    final shareKey = attachment.shareKeyHex ?? info?.shareKeyHex;
     final contextType = info?.contextType ?? '';
     final contextId = info?.contextId ?? '';
-    final isChannel = contextType == 'channel' && contextId.contains(':');
-    final serverId = isChannel ? contextId.split(':').first : '';
-
-    // A FileRequest answers itself on the card; the other two branches have
-    // no such state, so they keep their toast.
-    var announce = true;
-
-    if (shareRoot != null && shareKey != null) {
-      final isVideo =
-          _videoExtensions.contains(attachment.fileExt.toLowerCase());
-      await ref.read(eventStreamProvider.notifier).startManualShareDownload(
-            fileId: attachment.fileId,
-            rootHash: shareRoot,
-            keyHex: shareKey,
-            serverId: serverId,
-            sequential: isVideo,
-          );
-    } else if (isChannel &&
-        !ref.read(serverListProvider).containsKey(serverId)) {
-      // A guest viewing a public channel.
-      await crdt_api.requestPublicFile(
-        serverId: serverId,
-        fileId: attachment.fileId,
-        peerHint: info?.senderId,
-      );
-    } else {
-      final target = contextType == 'dm' ? contextId : info?.senderId;
-      if (target == null || target.isEmpty) {
-        throw Exception('no known holder for this file');
-      }
-      await network_api.requestFileFromPeer(
-          fileId: attachment.fileId, peerId: target, chunks: []);
-      announce = false;
+    final target = contextType == 'dm' ? contextId : info?.senderId;
+    if (target == null || target.isEmpty) {
+      throw Exception('no known holder for this file');
     }
-    if (announce && context.mounted) {
-      HollowToast.show(context, 'Requesting file...',
-          type: HollowToastType.info);
-    }
+    await network_api.requestFileFromPeer(
+        fileId: attachment.fileId, peerId: target, chunks: []);
   } catch (e) {
     if (context.mounted) {
       HollowToast.show(context, friendlyError(e, fallback: "Couldn't download the file. Try again."),

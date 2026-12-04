@@ -14,6 +14,7 @@ Boundary:    TB-4 (server members), TB-1 (relay)
 Traces to:   C-14, C-18, C-24; HOL-SEC-044 (stale frames never drop a group)
 Attacker:    a stranger in the server's room, or the relay
 Found:       2026-10-02 (phase B re-check, server_mls A-15)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

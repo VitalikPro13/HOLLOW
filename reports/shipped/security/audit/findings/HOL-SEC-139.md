@@ -9,6 +9,7 @@ Boundary:    TB-2
 Traces to:   phase E+F media C-MEDIA-02
 Attacker:    P-05 call participant, the forwarder
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release with call encryption through 0.11.1
 ```
 
 ## Description

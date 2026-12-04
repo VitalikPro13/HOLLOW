@@ -40,8 +40,6 @@ void main() {
 
   FileTransferState transfer({
     FileAvailabilityState? availability,
-    String? shareRootHash,
-    int? seeders,
     bool isComplete = false,
   }) =>
       FileTransferState(
@@ -50,8 +48,6 @@ void main() {
         sizeBytes: 620000,
         totalChunks: 0,
         isComplete: isComplete,
-        shareRootHash: shareRootHash,
-        seeders: seeders,
         availability: availability,
       );
 
@@ -157,19 +153,6 @@ void main() {
       expect(s.caption, "Removed by this server's retention policy");
     });
 
-    test('a share with no seeders borrows the channel wording, keeps retry',
-        () {
-      final s = statusFor(transfer(shareRootHash: 'deadbeef', seeders: 0));
-      expect(s.control, FileCardControl.retry);
-      expect(s.caption, 'Waiting for a peer who has this file');
-    });
-
-    test('a share with seeders is an ordinary Download', () {
-      final s = statusFor(transfer(shareRootHash: 'deadbeef', seeders: 2));
-      expect(s.control, FileCardControl.download);
-      expect(s.caption, isNull);
-    });
-
     test('an unknown state from a newer Rust reads as nothing known', () {
       final s = statusFor(transfer(
         availability:
@@ -258,15 +241,6 @@ void main() {
       }
     });
 
-    test('expired beats a share with no seeders', () {
-      final s = statusFor(
-        transfer(shareRootHash: 'deadbeef', seeders: 0),
-        expiredAt: 1757000000,
-      );
-      expect(s.control, FileCardControl.none);
-      expect(s.caption, "Removed by this server's retention policy");
-    });
-
     test('expired beats an availability state', () {
       final s = statusFor(
         transfer(
@@ -277,23 +251,6 @@ void main() {
       );
       expect(s.control, FileCardControl.none);
       expect(s.caption, "Removed by this server's retention policy");
-    });
-
-    test('a share with no seeders beats an availability state', () {
-      final s = statusFor(transfer(
-        shareRootHash: 'deadbeef',
-        seeders: 0,
-        availability: const FileAvailabilityState(
-            state: FileAvailabilityState.gone, peerId: holder),
-      ));
-      expect(s.control, FileCardControl.retry);
-      expect(s.caption, 'Waiting for a peer who has this file');
-    });
-
-    test('a completed share is never the no-seeders card', () {
-      final s = statusFor(
-          transfer(shareRootHash: 'deadbeef', seeders: 0, isComplete: true));
-      expect(s.control, FileCardControl.download);
     });
   });
 
@@ -374,10 +331,6 @@ void main() {
       expect(fileBarActionLabel(FileBarAction.download), 'Download');
     });
 
-    test('a share with no seeders still offers Download', () {
-      expect(actionFor(transfer(shareRootHash: 'deadbeef', seeders: 0)),
-          FileBarAction.download);
-    });
 
     test('requesting offers the stop control', () {
       expect(
@@ -690,19 +643,6 @@ void main() {
       handle.dispose();
     });
 
-    testWidgets('a share with no seeders keeps its tap-to-retry',
-        (tester) async {
-      final handle = tester.ensureSemantics();
-      await pumpCard(
-        tester,
-        row: transfer(shareRootHash: 'deadbeef', seeders: 0),
-      );
-
-      expect(find.text('Waiting for a peer who has this file'), findsOneWidget);
-      expect(find.bySemanticsLabel('Retry download of report.pdf'),
-          findsWidgets);
-      handle.dispose();
-    });
   });
 }
 

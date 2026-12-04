@@ -9,6 +9,7 @@ Boundary:    TB-2
 Traces to:   phase E+F media C-MEDIA-04; variant of HOL-SEC-040
 Attacker:    P-03 stranger
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release with the share lane through 0.11.1
 ```
 
 ## Description

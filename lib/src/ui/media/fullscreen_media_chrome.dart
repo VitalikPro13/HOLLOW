@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io' show Platform;
 
 import 'package:flutter/gestures.dart' show kDoubleTapTimeout;
@@ -63,6 +64,7 @@ mixin FullscreenMediaChrome<T extends ConsumerStatefulWidget>
 
   /// Call from `dispose`.
   void endFullscreenMedia() {
+    _dropPendingEnter();
     if (_enteredFullscreen) {
       _enteredFullscreen = false;
       _fullscreen?.exit();
@@ -73,18 +75,54 @@ mixin FullscreenMediaChrome<T extends ConsumerStatefulWidget>
   /// True while THIS surface is the one holding the window fullscreen.
   bool get enteredFullscreen => _enteredFullscreen;
 
+  /// The window went fullscreen for this surface before it opened (the call
+  /// stage goes up at the window's resize), so it is this surface's to undo.
+  void adoptWindowFullscreen() => _enteredFullscreen = true;
+
+  /// An enter still waiting on the platform (macOS and Linux wait for the
+  /// window's resize), and whether this surface gave it up meanwhile.
+  Future<bool>? _pendingEnter;
+  bool _pendingEnterDropped = false;
+
   Future<void> enterWindowFullscreen() async {
     final notifier = _fullscreen;
     if (notifier == null) return;
-    _enteredFullscreen = await notifier.enter();
+    final pending = notifier.enter();
+    _pendingEnter = pending;
+    _pendingEnterDropped = false;
+    final ok = await pending;
+    if (!identical(_pendingEnter, pending)) return;
+    _pendingEnter = null;
+    if (_pendingEnterDropped) {
+      // Closed or left before the window grew: nothing else will undo it.
+      if (ok) unawaited(notifier.exit());
+      return;
+    }
+    _enteredFullscreen = ok;
+  }
+
+  void _dropPendingEnter() {
+    if (_pendingEnter != null) _pendingEnterDropped = true;
   }
 
   /// Leaves the fullscreen and hands the window back: whatever happens to it
   /// afterwards, including the user's own F11, is no longer this surface's to
   /// undo.
   Future<void> exitWindowFullscreen() async {
+    _dropPendingEnter();
     _enteredFullscreen = false;
     await _fullscreen?.exit();
+  }
+
+  /// Gives the window back while this surface still covers it, so what lies
+  /// under it lays out once, at the restored size, before it is revealed
+  /// (#170). A close that popped first faded in the shell at the monitor's
+  /// size and then snapped it into the smaller window.
+  Future<void> handWindowBackFirst() async {
+    if (!_enteredFullscreen) return;
+    await exitWindowFullscreen();
+    if (!mounted) return;
+    await WidgetsBinding.instance.endOfFrame;
   }
 
   /// Forces landscape for someone with the OS rotation lock on, and back.

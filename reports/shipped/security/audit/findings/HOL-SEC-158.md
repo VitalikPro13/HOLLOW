@@ -9,6 +9,7 @@ Boundary:    TB-4, TB-6
 Traces to:   phase E+F relay_push C-RP-03; local C-LOCAL-09, -10, -17
 Attacker:    P-11 backup provider, P-09 device holder
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every iOS release through 0.11.1
 ```
 
 ## Description

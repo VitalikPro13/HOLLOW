@@ -15,6 +15,7 @@ Boundary:    TB-4 (server members to a non-member)
 Traces to:   C-16; decision D6 (2026-10-02); phase B re-check channel A-CH10, A-CH15 (S17)
 Attacker:    P-05 member, or a device in a legacy server's room
 Found:       2026-09-26 (phase B), confirmed 2026-10-02
+Affected:    every release with public channels through 0.11.1
 ```
 
 ## Description

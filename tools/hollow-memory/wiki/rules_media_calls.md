@@ -29,23 +29,111 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   H.265/AV1 and the iOS answerer fails. A 1:1 camera carries SFrame:
   `_bindSframeVideoSender`/`_bindSframeVideoReceiver` on every camera add, device switch,
   onTrack, key apply, heal and rebuild (0.14, 58c79ce8).
+- A voice channel camera MOVES its cryptors (HOL-SEC-276): every video sender added (on,
+  off and on, device switch, lost-section heal, a camera that waited for a busy leg) goes
+  through `_enableSframeSenderVideo` (`rebindSender`), every receiving video section through
+  `_enableSframeReceiverVideo` (the track event's receiver, else the newest one settled as
+  receiving), before the renderer. A path that just called `addTrack` passes `fresh: true`:
+  libwebrtc names a new sender after its TRACK unless a listed sender holds that id, and Linux
+  keeps its camera track across off and on, so the new sender carries the removed one's id and
+  an id compare kept the cryptor on the removed sender (plaintext camera). `encrypts`/`decrypts`
+  judge the OBJECT the cryptor was made on, never the id. Never `enableForSender`/`enableForReceiver`
+  for `'video'` there and never a `disableSender` before the rebind (it hides the move),
+  source-guarded. A cryptor that cannot be made (key present) takes the camera off that leg
+  unoffered and turns the camera off (`onCameraUnsealed`; the toggle returns null). A 0.14.x
+  peer binds its camera decryptor once per leg: our sent SDPs name `s=hollow-cam-sframe1`
+  (`_forPeer`, never our local description), and a move toward a peer whose SDP lacks it
+  rebuilds the leg once settled on the camera's OWN timer (`_camRebuildBeat`, 10 s doubling to
+  60 s, re-asked while the peer has not rebuilt; a peer offer never cancels it, only a fresh
+  leg), dark meanwhile, its camera failures kept off the MLS heal ladder (`_camRebuildDue`). A
+  `reneg_answer` lands only on a connection that re-offered (`_renegOut`). `test/vc_camera_sframe_test.dart`;
+  the fake models receivers and onTrack only with `FakeJsepPc.modelReceivers`, names senders by
+  libwebrtc's rule, and `FakeFrameCryptorFactory.seals`/`opens` check the object a cryptor sits on.
 - Voice gossip forwarding ships OFF (`gossipForwardingEnabled = false`: a re-sent remote
   track races the capture thread and aborts libwebrtc on Windows); a voice channel stays a
   full mesh to 16 (`VOICE_GOSSIP_THRESHOLD_UP/DOWN` = 17, `maxVoicePcs` 15). Never lower the
-  threshold while forwarding is off: members above it hear only their neighbours.
+  threshold while forwarding is off: members above it hear only their neighbours. A forward
+  taken off a leg retires its section like a mic (`_syncForwards`), so forward churn does not
+  grow live sections; before forwarding ships ON, soak a gossip mesh with churn and check the
+  legs stay under the section cap (that path has only a source guard, no fake run).
+- Who may get a direct leg is decided PER PEER (HOL-SEC-237) by ONE Rust function
+  (`ice_privacy::relay_only_in`, FFI `peer_leg_relay_only`): a new lane, or a new
+  `createPeerConnection` in an old one, builds from `IceConfigNotifier.forPeer(peer)`
+  (offer AND answer side); that transport policy IS the gate (a PC built `all` leaks
+  through its checks), never re-decide in Dart. SDPs go through `sdpForLeg` and
+  candidates through `candidateForLeg`; never build from `ref.read(iceConfigProvider)`
+  (the trusted-peer config). A peer forwarder leg hands its far end our address (no ICE
+  servers): both ends judge it (`relay_with` hint, `_peerForwarderAllowed(f, viewer:)`,
+  the `screen_assign` gate, the node's `fwd_serve_refusal`); friends forward without the
+  toggle. Legs to the RELAY's forwarder strip non-public candidates (`sdpForForwarder`,
+  Rust `fwd_envelope_for`); peer-forwarder legs keep LAN hosts (friends on one LAN).
+  Rust scrubs our signals again (`node/ice_privacy.rs::outgoing`). The ONLY STUN server
+  is the relay's own. `test/nonfriend_relay_only_test.dart`, wiki `providers_social_identity`.
+  "This relay has no TURN" is `relayLacksTurnProvider` (status said no AND no credentials;
+  unknown is never no), read from what `IceConfigNotifier` holds, never a refetch; the call
+  screens' one line is `NoTurnNotice` (wiki `ui_call_surfaces`, "No-TURN line"). It judges
+  TRUST (`peer_leg_trusted` = `ice_privacy::peer_trusted_in`, the toggle-free half of the
+  verdict), never our leg policy: the far side's toggle can relay a leg ours lets go direct.
+  Rooms and meetings only (`CallStageSource.seatsNonFriends`), DEVICE ids only: a master
+  reads as a stranger (G1), so never ask the verdict or the trust read about one.
+- A DM call keeps addressing the friend's MASTER (call_book routes it), but every leg of it
+  asks the verdict through `CallNotifier.legIceConfig`/`legRelayOnly` (`legPeer` = `_legDevice`,
+  the raw device the invite or accept came from: `event_provider` hands it over as
+  `fromDevice`), never `forPeer(state.peerId)` or `answeredBy` (both are the collapsed
+  master): asked about the master, every DM call leg went relay-only between friends (TURN
+  always, no call at all on a relay without TURN). The share-audio data channel dials the
+  device. The node's scrub judges a master-addressed call signal by the device the call
+  book sends it to, and by the master (relay-only) when the book holds no device for it.
+  Harness `t7dm_*`, `test/nonfriend_relay_only_test.dart` "a DM call addressed by master".
+  The lost-call replace (`lapsingCallWithThisDevice`) compares the RAW devices
+  (`_isCallDevice`: `fromDevice` with `_legDevice`), never `peerId` with the call's ids: both
+  are the master, so any sibling's invite ended the call (`call_lost_by_peer_test`, "as
+  production hands signals over"). Harness tests of a DM or call lane pair devices that are
+  not their masters (`call_trio`, `t7ip_device_pair`): `friend_pair` has device == master
+  and hid this lane's bug.
+- Open legs follow a trust move (`legTrustRevisionProvider`: friend list from the store, a
+  landed block, a device link, Always relay as Dart holds it, and `legSettingLandedProvider`
+  once a toggle is saved; never watch "Direct connections with non-friends" itself, it moves
+  before Rust holds it). Data channels: `WebRtcService.rejudgeGeneralLegs` closes and redials
+  every connection whose built policy no longer fits, BOTH ways (they are dialled on
+  `SessionEstablished`, which a friend request already reaches, so the first one is often
+  built before the friend row lands). A DM call with a device no longer trusted (unfriended,
+  revoked; `peer_leg_trusted`) ENDS: both nodes leave the DM room and drop its call signals, so
+  no leg can be rebuilt (fleet: every rebuild signal "UNREACHABLE", the call died 90 s later).
+  Otherwise calls and rooms only TIGHTEN: a leg built direct to someone now relayed is rebuilt
+  relay-only (`CallNotifier._rejudgeCallLegs`: `_restartMediaSession` by the rebuild owner at once, the other side after
+  `trustRebuildDelay` unless the owner's rebuild reached it, a move during setup or a
+  rebuild judged at `onConnected`; our DM share re-offered, a watched one unwatched and
+  watched; `VoiceChannelService.rejudgeLegs`: the dialing side redials, the other drops the
+  leg and sends `leg_restart`; `VoiceChannelNotifier._rejudgeLegs` re-offers or re-watches
+  direct share legs). A loosening waits for the leg's next natural rebuild. A dial, answer or
+  VC leg whose verdict moved while its PC was built is built again BEFORE any description or
+  queued candidate reaches it (`_legEpoch`), with a late re-judge in a `finally`.
+- Every ICE config NAMES its `iceTransportPolicy` (`all` too), and the desktop fork resets
+  `base_->configuration_` before parsing each `createPeerConnection` (Windows and Linux share
+  ONE native `RTCConfiguration`, and its parser writes only the keys a map names): before the
+  reset, one relay-only leg made every later connection in the process relay-only (a DM call
+  gathered no host candidate, "Relayed" between friends on one LAN), and a zero-server
+  forwarder or STUN-only share leg kept the previous call's TURN entries. `CreateIceServers`
+  stops at `kMaxIceServerSize` (8) and the node keeps at most `MAX_TURN_URIS` (7) of the
+  relay's TURN URIs (`turn_uris_on_relay`): the relay picks them (HOL-SEC-273). Native test
+  `packages/flutter_webrtc/linux/test/run_native_tests.sh ice-servers` (ASan, the shipped
+  body); source guards in `test/nonfriend_relay_only_test.dart` "wiring".
 - The call route badge (Direct, Relayed, Forwarded, Partly relayed) reads the transport's
   SELECTED pair (`ice_route_probe`) from the link watchdog's existing stats sample; never add
   a separate getStats poll for it, and never show it in the desktop VC dock (4099fdd4).
 
 ## Call surfaces
 
-- Calls = ONE stage (`ui/call/`): focus moves only on a click; an INCOMING DM call's
-  `peerId` is a DEVICE, outgoing a MASTER: compare via `isDmCallWith`. A call change
+- Calls = ONE stage (`ui/call/`): focus moves only on a click; a DM call's `peerId` is the
+  MASTER both ways once the device is placed (`event_provider` collapses every call signal's
+  sender; an unplaced device stays itself): compare via `isDmCallWith`. A call change
   reaches all 3 CallStage hosts (DM, voice channel, meeting). Wiki `ui_call_surfaces`,
   `feedback_call_stage_three_hosts`.
 - 1:1 calls across devices = `node/call_book.rs`: ring EVERY online device, first accept wins,
   everything after routes by call_id to the device that answered (caller side) or rang (callee
-  side). Dart keeps addressing the MASTER; never re-add a lowest-device pick for call signals.
+  side); an invite for a call id another device already rang us with is dropped
+  (`note_incoming`). Dart keeps addressing the MASTER; never re-add a lowest-device pick for call signals.
   A device in a DM call, voice channel or meeting blocks the others from starting or joining
   one (buttons say why). An incoming call is BUSY only while a device is in a DM call; while one
   is in a voice channel or meeting, that device alone rings ("Answering will leave #channel")
@@ -56,15 +144,68 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   and a block (here or from a sibling) ends a ringing or live call with them. A new call entry
   point hides itself for a blocked person (`peerBlockedProvider`). Harness
   `a_blocked_friends_call_never_rings`, `test/widget/block_reach_test.dart`.
+- A DM call ends through ONE teardown (`CallNotifier._endOnce`): the first end path sets the
+  cause and `_ending`; any end arriving meanwhile (the peer's `end` crossing our hang-up, busy,
+  reject, link loss, ring timeout, answered elsewhere) awaits it and changes nothing. A new end
+  path goes through `_endOnce`, never a bare `_endCause =` + `_cleanup()`, or media closes twice
+  and the call line, `lastEndCause` and the lost-call linger read the second cause.
+  `test/call_end_cause_test.dart`.
 - VAD/speaking state lives in `speaking_provider.dart`, NEVER in CallState/
   VoiceChannelState. REMOTE peers membership-select; OURSELVES = a bool
   (`vcLocalSpeakingProvider`, the set is DEVICE-keyed). LOCAL mic level =
   `Helper.getCaptureLevel()`, NEVER getStats. `feedback_getstats_no_local_audio_level`.
 
+## OS call state (#154, 0.14.3)
+
+- Only a DM call becomes a system call, and only once ANSWERED (placed or accepted; never a
+  ring, ours or theirs): a call ringing out under CallKit plays the ringback as call audio at
+  the ear. Rooms and meetings still `begin` (it gives them iOS audio) but native routes every
+  non-DM kind to the fallback, never CallKit or Telecom (Vitalik, Nov 22). `OsCallService` keeps ONE queue;
+  OS hang-up and mute run the app's own paths (`endCall`), and the OS is told the mute truth
+  after every OS mute. Wiki `os_calls`.
+- When no call holds the iOS session, `HollowCallAudio restoreSoundsCategoryIfIdle` puts it
+  back to `ambient`, else every app sound plays from the earpiece (a call leaves
+  playAndRecord). A new place where call audio ends calls it, and so does any fork method that
+  can write the call category after a call ends (today both speaker methods: Dart's route reset
+  lands after a system hang-up's restore); never per sound (a voice note holds the session unseen).
+- iOS audio belongs to CallKit or the fork's `HollowCallAudio` (manual audio for the whole
+  process from `AppDelegate`, set before the plugins register): the fork NEVER calls
+  `setActive`, every session calls `begin` (else only the 3 s native safety net gives it
+  audio), MixWithOthers only via `+[HollowCallAudio categoryOptions:]`, and no sound activates
+  the session ahead of CallKit (`HollowSfxPlayer` waits or drops).
+- A new in-call unmute, undeafen, speaker or route control asks the hold guard first
+  (`unlessOsHeld`): a held call resumes only through the OS, and a route change then would move
+  the carrier call's audio (the bridge's `RouteGate` parks it below Dart too). Opening a call screen while held only shows it.
+- Mute and deafen are ONE model, `MuteDeafen` (Nov 24, DM calls and rooms): deafen mutes the
+  mic, Unmute while deafened undeafens too, undeafen gives back the mic from before the deafen.
+  A new path that changes mute or deafen goes through the notifier's `_setMic`, never a bare
+  `copyWith(isMuted:)`, or the button, the tx gate and the peers' badge drift apart. An OS
+  unmute while held asks the OS to resume, like the app's Unmute (`test/mute_deafen_test.dart`,
+  `os_call_service_test` hold group).
+- The OS title follows the phone notification rule (HOL-SEC-155) and is fixed at begin;
+  the OS call uuid is random, never an id. Android's notification picture (the DM friend's face,
+  a voice room's server icon; never a meeting) rides only beside that name, as raw RGBA Dart drew
+  from an `image_gate` getter (`getAvatar`, `getServerAvatar`), only to the mirror it was loaded
+  for, and goes for good with the name; a room's server the phone hides (18+) is never named or
+  pictured, at begin or mid-room. Wiki `os_calls`.
+- Android audio belongs to Telecom while a core-telecom call lives (it is the mode owner): the
+  fork's `AudioSwitchManager` does not activate and its route calls go to `OsCallBridge`
+  (`requestEndpointChange`, headset-wins `AudioEndpointMapping`; held = parked, `RouteGate`);
+  the notification's Speaker shows and judges the ACTIVE route, never hands-free; a fallback (not added in 2 s,
+  addCall failed, no telecom) gives the audio back to audioswitch as before. Rooms and meetings
+  never reach Telecom (`OsCallRules.offersTelecom`). The global mic mute IS Telecom's mute:
+  written with the app's mute, never while held (it would mute the carrier call). Wiki
+  `os_calls`.
+
 ## WebRTC plumbing
 
 - flutter_webrtc native input selection (audio+video) uses `sourceId`:
-  `{'optional': [{'sourceId': deviceId}]}`; `{'deviceId': ...}` is silently ignored.
+  `{'optional': [{'sourceId': deviceId}]}`; `{'deviceId': ...}` is silently ignored. macOS
+  applies it in `getUserAudio` under `#if TARGET_OS_OSX` (TargetConditionals DEFINES
+  `TARGET_OS_IPHONE` as 0 there, so a `!defined(TARGET_OS_IPHONE)` guard compiles the
+  block out: until Dec 4 no picked mic was ever used on a Mac); Windows and Linux apply it in
+  `flutter_media_stream.cc` (`SetRecordingDevice`). No sourceId leaves the module's mic as it
+  is (Settings probes with plain `audio: true` mid-call).
 - TURN ICE config: each TURN URI = its OWN `IceServer` entry (native has one `uri` per
   struct). Credentials arrive via the authed WS (`NetworkEvent::TurnCredentials` ->
   `iceConfigProvider`); never re-add a Dart HTTP fetch; WS `discover_peers` is discovery.
@@ -77,8 +218,11 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `sendScreenAudio` drops over 256KB buffered. VC mesh glare is the
   OPPOSITE (`feedback_vc_join_double_announce_race`).
 - Share WebRTC reconnection = receiver-initiates, sender-catches. `feedback_webrtc_patterns`.
-- Windows mid-call media: `addTrack`/`removeTrack` + renegotiate, NEVER `replaceTrack`.
-  Live `setParameters` WORKS. `project_webrtc_engine_screenshare_research`.
+- Windows mid-call media: `addTrack`/`removeTrack` + renegotiate, NEVER `replaceTrack` to
+  turn a camera or mic on or off (null -> track never fires the far side's onTrack). ONE
+  exception: a share changing source swaps a LIVE track for a live track on the same sender
+  (`ScreenShareService.replaceCaptureStream`, #172); the receiver's track never changes.
+  Proven on the Windows fleet (`i15_media_desktop`). Live `setParameters` WORKS. `project_webrtc_engine_screenshare_research`.
 - `disconnected` is NOT a hangup, and NEVER restarts ICE: lanes HOLD it
   (`LinkWatchdog`, 45s); recovery REBUILDS the media session (an in-place restart kills
   SFrame), only after `failed`; ONLY `onGiveUp` ends a call. Cameras carry a rung cap.
@@ -127,6 +271,23 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   (BUILDING.md). Shares ride `ScreenContentProfile`, NEVER hint 'motion'; encoding caps
   ride `addTransceiver` init `sendEncodings` (a pre-negotiation setParameters is DROPPED).
   `project_webrtc_engine_screenshare_research`.
+- The wrapper's `portable::vector`/`string` cross the plugin/libwebrtc boundary, and the two
+  sides never share a CRT on Windows (libwebrtc = static release CRT, a debug plugin = the
+  debug one): a vector frees its array through the `m_free` pointer the ALLOCATING side
+  stored (`BUILDING.md` item 7; upstream leaked every array instead), strings through the
+  DLL's exported `destroy`. Never `delete[]`/`free` memory the other side made, and never
+  pair a changed `include/base/` header with an older binary (the vector's layout is in the
+  ABI). A fresh array sits in `new_array_guard` until it is filled (a throwing element frees
+  it); a string assignment skips self-assignment. `third_party/libwebrtc/vector_probe` measures
+  it against the vendored binary; the native tests' `vector` and `string` modes and
+  LeakSanitizer (no suppressions) guard the header. ANY `portable.h` change re-runs
+  vector_probe under `/MDd` on the PC against the rebuilt DLL: a caller-side `delete[]` of a
+  DLL array survives every other check (Linux has one glibc heap, `/MD` a shared UCRT heap)
+  and only the debug CRT aborts on it (`_CrtIsValidHeapPointer`).
+- A wrapper `RTCMediaStream` lists each track ONCE, as the object the caller added
+  (`BUILDING.md` item 8): the native `AddTrack` runs `OnChanged` before it returns, and
+  `OnChanged` keeps the wrapper already listed for a native track. Plugin code may compare
+  listed track objects and keep sinks on them; never rebuild the lists from new wrappers.
 
 ## Audio
 
@@ -135,6 +296,14 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   plaintext copy); a second audioplayers player created mid-setup froze the Windows UI
   (platform and UI threads are merged), while Rust kept logging. No fixed player ids.
   regress_voice3 3/18 -> 0/34 (s42, `test/sound_service_player_test.dart`).
+- Phones play cues ONLY through the native `hollow/sfx` player (iOS `HollowSfxPlayer`, Android
+  `HollowSfx.kt`), never audioplayers: setting an audioplayers context on Android writes the
+  GLOBAL mode (MODE_NORMAL) and `isSpeakerphoneOn = false`, which took live calls out of
+  MODE_IN_COMMUNICATION and off the speaker (#154, 0.14.3). The native players never touch
+  AudioManager or audio focus; Android only READS the mode to play an in-call cue as call
+  signalling (follows the call's route), media otherwise. A new audioplayers player on Android that calls
+  `setAudioContext` (or `AudioPlayer.global.setAudioContext`) brings the bug back.
+  `test/sound_service_native_test.dart`, wiki `services_media_storage` (SoundService).
 - Mic gain/loudness: WebRTC APM AGC is DISABLED, NEVER re-enable it. Voice Enhancement
   owns loudness (`setCaptureGain`/`setVoiceEnhance`; `setVolume()` = NO-OP); NEVER a
   per-sample leveler or a bypass of iOS VPIO. Chain/servo/3 ports + g++ harness:
@@ -143,10 +312,127 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   NS auto-disabled; its VAD gates upward boost; `frames>0` or the test didn't happen;
   capture buffers ALWAYS fullband mono. `project_dfn3_noise_suppression`,
   `project_voice_enhance_chain`.
-- Call audio: the Android mic survives backgrounding ONLY via `CallForegroundService`
-  (mic FGS in `AudioSwitchManager.start/stop`; never remove it); adaptive capture respects
+- An engine swap FREES the old engine only through the port's retire path (#176): the audio
+  thread brackets every handle use with its seq counter, the swapper frees after an even read
+  past the swap, under the lock that also guards parameter staging. Never free a handle any
+  other way, never read it outside the bracket. Each leaked DFN3 engine was 12-17 MB.
+  `run_native_tests.sh dfn-swap` (TSan + ASan) and `dfn-swap-darwin`.
+- Mic re-captures (noise suppression flip, device switch, AI-NS fallback) run ONE AT A TIME
+  (`_micSwapLock`, both services): interleaved, each found the old sender and a leg kept two
+  live mic senders, heard twice by the peer. The lock frees after `micSwapBound` (20 s) whatever
+  a native step does, and every re-offer step is bounded (`nativeStepBound`, 10 s): the #176
+  Windows soak froze inside a re-offer and no re-capture, engine change or slider ran again.
+  Never take the lock without that bound, never await a native step in it unbounded.
+- A bound that fires must not leave the leg as it stands (`_offerStep`, both services): a
+  re-offer step past 10 s throws, and when it lands later an unsent local offer is rolled back
+  (as the lower id it would win every glare and neither end would offer again) and the leg
+  offers again (1:1: `onMicResent`); a step still silent after a second bound rebuilds the leg
+  (VC `_forcedRebuild`, 1:1 `onMediaRebuildWanted`). Each re-capture takes a sequence number;
+  one that answers after the lock bound freed the lock checks it after the capture and after
+  every native step of its swap, and gives way (releases its mic, takes its sender back off)
+  once a newer one began. `vc_mic_swap_late_step_test`.
+- A swap retires its old section and STOPS it only at the leg's next offer, on a settled leg
+  (stable, no remote description being applied), with no await between the direction read and
+  the stop, and only while only we send on it (`mic_swap.dart`, `stopRetiredSections`): the
+  PEER's addTrack reuses its mirror of that section (libwebrtc takes the first sender of that
+  kind that never sent), so deciding earlier, or across awaits, kills the peer's new voice. A
+  section the peer still sends on stays retired and is judged again at later offers (the peer
+  has sent on it, so it never reuses it; once both ends retired it, nobody else stops it).
+  Without the stop every re-capture added a transceiver on both ends. The CAMERA follows the
+  same rule (#176 round 3): camera off and a camera device switch retire the video sender
+  (VC `_removeVideoSendersFromPeers`/`_swapVideoSendersToTrack`, 1:1
+  `_disableVideoDesktop`/`_swapVideoSender`); before, every camera on/off added a video
+  section to both ends for good. After every remote description the leg checks our live mic
+  and camera still ride a live section (else re-add + re-offer, `_healLostMic`/
+  `_healLostTrack`; a VC camera waiting in `_pendingCameraReneg` is left to that), and a peer
+  offer that still sends on a section we stopped arms a 4 s watch that rebuilds the leg unless
+  the peer offers again (a 0.14.x peer never heals itself). Heals and those rebuilds are spaced
+  by `RebuildBackoff`, and a forced rebuild that a rebuild under way would refuse waits out its
+  window without spending a slot. The unit fakes model libwebrtc's reuse per media kind and the
+  rollback of a local offer's mids (`test/helpers/fake_jsep.dart`): test any new sender swap on
+  them, two ends at once. Speaking polls iterate a snapshot, are single flight and time out
+  after 3 s. `vc_mic_section_reuse_test`, `voice_mic_section_test`, `vc_camera_section_test`,
+  `vc_mic_swap_*`, `voice_mic_swap_serial_test`, `vc_poll_levels_test`.
+- Desktop native names a stopped transceiver direction "stopped" (it sent "stoped" and every
+  `getTransceivers()` on a leg holding one threw a null check) and stops one with the standard
+  stop (`StopStandard`, the section goes at the next negotiation); the legacy `StopInternal`
+  tore the send channel down at once under the frame cryptor still bound to it. A stopped
+  section is skipped by the codec narrowing: `RTCRtpTransceiverNative.stoped` is true for a
+  listed transceiver native reports stopped (it was only that Dart object's own `stop()`, so
+  every listed one read false). `test/vc_mic_swap_wedge_test.dart`.
+- A peer description over 64 media sections, or 32 not rejected, never reaches a peer
+  connection (HOL-SEC-274). Rejected = port 0 without a bundle-only attribute in libwebrtc's
+  sense (`HasAttribute`: `a=bundle-only` then end of line, `:` or a space), the same matcher in
+  Rust and Dart, pinned by `test/sdp_section_vectors.json` which both read. The node refuses it
+  on every SDP arm (`node/sdp_gate.rs`) and hands
+  a voice leg or DM call `sdp_over_cap`, Dart checks again before every remote description
+  (`sdp_sections.dart`), and the leg is rebuilt, spaced, never dropped silent: a 0.14.x peer
+  grows a section per re-capture. A new lane that applies a peer SDP asks both. Wiki
+  `security_write_gates` section 86.
+- Call audio: the Android mic survives backgrounding ONLY via a foreground service whose
+  type includes `microphone` (`phoneCall` alone is silenced, #154 spike), started while the app
+  is in front (Android 12+ refuses it from the background). Since #154 that is the app's
+  `HollowCallService`, held from a call's ring-out or the OS call session's `begin` to its
+  `end` (Telecom or not; the mic type at start when RECORD_AUDIO is granted, else added on the
+  next `onResume`, never from the background); the fork's `CallForegroundService` stands down
+  while `appOwnsCallService` is set (by the bridge's `available`) and is the only one without
+  the Dart OS call service. Never remove either. AudioSwitch (MODE_IN_COMMUNICATION, focus) and
+  the fork's FGS live while `CallAudioHolders` holds anything, released 4 s after the last
+  holder goes: each gUM mic track, each peer connection that received an audio track, and
+  Dart's `CallAudioHold` keys, which carry the gaps tracks leave (a media restart drops every
+  track until the peer's new offer; a call answered inside a room has none between the room's
+  leave and the offer). `dm-call` is held from `startCall`/`acceptCall` (before the room's
+  leave) to `_cleanup()`; `voice-channel` sits on every `RealtimeSessionFlag` edge of a room;
+  every hold asks for the fork's FGS again. Call mode follows REAL audio only: a mic track or an
+  audio connection activates it (`CallAudioHolders.activates`), and 4 s after the last one goes it
+  ends even while an app key still holds the service (`endCallModeOnly`), so a ringing call stays
+  out of call mode. Telecom is the only owner of an answered DM call: `takeAudioForTelecom` steps
+  a live AudioSwitch down, an activating hold under Telecom only remembers the start
+  (`wantsActive`), a fallback starts AudioSwitch only for real audio, and the idle release
+  forgets it. `start()`/`stop()` cancel only each other, never every handler message (that deleted
+  the idle checks and left call mode on). NEVER tie call audio to "no peer
+  connections left": data-channel lanes outlive every call, and the shipped rule kept a lying
+  "Ongoing call" FGS and call mode up after every call, so `HollowSfx` played cues as call
+  signalling (#154). ONE audio manager per process; an engine's detach gives back only its own
+  holds (an FCM wake's engine attaches mid-call). A new path that captures or receives call
+  audio holds; one that ends it releases. `call_audio_hold_test`, the fork's
+  `CallAudioHoldersTest`/`CallAudioWiringTest`. Adaptive capture respects
   `setCaptureMuted` + `setCaptureServoHold`; voice-QUALITY bugs only count from a REMOTE
-  peer. `feedback_capture_servo_mute_freeze`.
+  peer. `feedback_capture_servo_mute_freeze`, wiki `os_calls`.
+- macOS call audio runs on WebRTC-SDK's STOCK CoreAudio module (`AudioDeviceMac`, pod
+  binary, no patch possible), and two of its rules bite. (1) It refuses a device's stream
+  format change whenever the channel count differs from its recording channels (1), so for
+  every stereo output it keeps converting for the old rate: AirPods whose mic opens flip to
+  HFP (24 kHz) and the call plays at half speed, an octave down (`Changing channels not
+  supported (mChannelsPerFrame = 2)`, `[PLAY: ...] rate: 24000, rate diff: 50%`).
+  `MacAdmFormatWatch` (`macos/Classes/MacAdmDevices.m`, started with the factory) listens to
+  the device the module plays on (its pick, else the system default) for rate and output
+  format changes, waits 300 ms for the burst to settle, and restarts playout
+  (stop, init, start) when the format moved. The baseline is re-read ONLY when the watched
+  device changes (a same-device re-pick, which Dart and `applyPicksOn:` make at every call
+  start and connection, swallowed the pending restart); a restart counts only once playout runs
+  again, else it is retried (4 tries, 1 s apart, then at the next change) and logged at Error.
+  CoreAudio's listener blocks only forward; every module call (restarts, picks,
+  `applyPicksLaterOn:`) runs on ONE serial queue (`MacAdmDevices.queue`), never the Flutter
+  platform thread (a stop waits up to 2 s for the device). A mono INPUT the module follows itself; a stereo
+  mic changing rate (C920) is not covered yet. (2) It names devices "default" or by decimal
+  AudioDeviceID (Dart sends the CoreAudio UID from `MacAudioDevices`), refuses
+  `SetRecordingDevice`/`SetPlayoutDevice` while that side is initialized, lists nothing and
+  takes no device until a peer connection exists, and goes back to "default" when the last
+  one closes. So every pick goes through `MacAdmDevices pickInput/pickOutput` (UID mapping,
+  stop/set/init/start of a running side, the pick remembered) and the plugin re-applies it
+  after each `createPeerConnection` (`applyPicksLaterOn:`); never the raw `setInputDevice:`. A
+  device that will not run moves the side BACK to the previous device and answers NO (Dart
+  keeps the old mic). Hollow's mute is a track flag, but the voice engine stops the module's
+  recording when every send stream is muted (`MuteStream: ADM:1`, `StopRecording`), so a
+  `[REC ...]` window that spans a mute reads short in `hollow_debug.log`; that is no rate bug.
+  The refusal needs the module in MONO recording (a one-channel mic initialized, as AirPods in
+  HFP are; with a stereo mic such as the C920 it follows the change itself), so
+  `run_native_tests.sh adm-rate-darwin` initializes recording on a one-channel mic (never
+  started: nothing is captured, no permission), plays on the "Odyssey G40B" monitor output and
+  moves it 48000 -> 32000 -> 48000 Hz (playout pull per second: 0.664 without the restart,
+  1.0 with it; skips without that monitor, puts it back at 48000 Hz on every exit),
+  `adm-device-darwin`, `gum-source-darwin`; `test/mac_adm_device_guard_test.dart`.
 - Audio-track ops (`setEnabled`/`setVolume`/dispose) are blocking signaling-thread hops:
   ONLY via `runAudioTrackOp`/`HollowRunAudioTrackOp`/`HollowAudioOpQueue`; the FRB TRACE
   loggers are capped at Warn, NEVER remove the cap. `feedback_android_audio_track_proxy_ui_freeze`,
@@ -215,12 +501,84 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 - Linux call stability: every WebRTC teardown fully awaited with ownership flags (no
   shared-stream double-free); open V4L2 ONCE per call, toggle via `track.enabled` (never
   stop/dispose mid-call). `feedback_linux_thread_leak_heap_corruption`.
+- Desktop video textures (#166, HOL-SEC-239): the engine copies a texture's pixels on the
+  RASTER thread holding no reference, frames arrive on WebRTC threads, Dart disposes on the
+  platform thread. So `VideoRendererDispose` takes the renderer out of `renderers_` AT ONCE on
+  the platform thread (a second dispose finds nothing), drops its frame (`ReleaseFrame`), and
+  hands its last reference to `UnregisterTexture(id, callback)`, whose callback POSTS the
+  release to the platform task runner: Windows runs that callback on the raster thread, the
+  Linux wrapper (`linux/flutter/`, the only TextureRegistrar Linux has, its table
+  mutex-guarded) from the main loop 2 s after unregistering. 2 s is a margin over a copy of
+  milliseconds, not a guarantee (a stalled GPU). Never free a renderer's pixels, touch
+  `renderers_` or drop the last reference anywhere else, never replace `pixel_buffer_`
+  (made once). `EventChannelState` is locked; while listen hands over the queued events a
+  newer one joins the queue (`draining`), else it reaches Dart first. Both task runners run a
+  task WITHOUT their queue lock (a task that waits on a thread posting a task deadlocked the
+  platform thread); on Linux a task posted from inside a task runs after it.
+  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (18 modes: 10 registrar modes under
+  TSan + ASan, any host with GLib, plus `ice-servers`, `dfn-swap`, `dfn-swap-darwin`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin` and `gum-source-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
+  runner against a fake engine, incl. a Windows-style registrar (`winrenderer`).
 
 ## Screen share
 
 - Screen capture: native (WGC/SCK); desktop share audio = the out-of-process
   `screen_audio_capturer` over `0x03`; SCK audio-only needs an ignored `.screen` output.
+- SCK SOUND only through the share-audio capturer's filter (`initWithDisplay:excludingApplications:@[]
+  exceptingWindows:@[]`, type 1, the system-wide tap); a filter that EXCEPTS windows
+  (`excludingWindows:`) gets the tap but exact zeros for those windows' apps (Dec 3, NEW3). An
+  app-list (`includingApplications:`, type 2) or window (`initWithDesktopIndependentWindow:`,
+  type 3) filter is tapped per process, which macOS 26 refuses ("Failed to create audio tap").
+  And on macOS 26 NO tap ever hears Hollow or its helpers (`excludedCallingClientAudio`,
+  `excludesCurrentProcessAudio=NO` notwithstanding): a recording takes the call from WebRTC's
+  playout (`AudioManager.renderPreProcessingAdapter`) and, on 26+ only, a watched share by
+  decoding its packets, in-process; before 26 the tap (`excludesCurrentProcessAudio`, per
+  PROCESS) still hears the render helper, so decoding there would record the share twice
+  (wiki `services_recording_annotation`, `run_native_tests.sh rec-audio-darwin
+  rec-call-tap-darwin`). Never call into a mixer lock from WebRTC's render thread without
+  `trylock`. Never wait in an SCK completion for another SCK
+  completion: they share a queue (the recorder's 5 s start).
   `project_screen_capture`.
+- NOTHING that runs during a call opens an audio device of its own on macOS (a recorder, a
+  meter, a test): opening a Bluetooth headset's mic flips it to HFP (24 kHz); WebRTC's stock
+  `AudioDeviceMac` kept pulling playout at the old rate (half speed, an octave down), and even
+  with `MacAdmFormatWatch` restarting playout (Audio) the flip cuts the call's sound for a
+  moment and drops headset playback to call quality. Take sound from WebRTC's own paths
+  (`AudioManager` capture/render adapters). Dec 3, mac-rec NEW4.
+- Windows/Linux share VIDEO = the wrapper's `RTCDesktopCapturerImpl` (the plugin's WGC
+  `NativeScreenCapturer` is gated off, not even compiled): a frame is read ONLY by its own
+  size and `stride()`, never a window rect, and leaves at the share's ONE output size (first
+  real frame), letterboxed (#165, `BUILDING.md` item 5). A change there means a DLL rebuild on
+  the PC's warm tree and a `.so` rebuild on the VM; the patch file moves with both.
+- A Windows WINDOW share starts only if that capturer can raise the window
+  (`FocusOnSelectedSource`: `BringWindowToTop` + `SetForegroundWindow`), so it needs Hollow to
+  be the foreground process (a click on Share is); otherwise getDisplayMedia throws `desktop
+  capture failed to start!` (the Windows fleet always: `fleet_probe`). A start that throws is
+  logged (`Share capture did not open`, `Failed to start screen share`) and reaches the caller,
+  which toasts "Couldn't share your screen", voice room AND DM call; never a quiet return.
+- Source listing runs on the PLATFORM thread (= the Flutter UI thread on Windows) and waits
+  behind the media list's queued thumbnails (each a full-size capture + JPEG). Only a full
+  listing (`getDesktopSources`, the picker's first load) captures every thumbnail; the
+  picker's refresh and a share start/switch re-list (`updateDesktopSources`, no thumbnails),
+  and the next refresh starts only after the last one ended. A thumbnail round per 3 s tick
+  while a share captured froze the app for minutes (#172, fleet stacks in `i-media` HANDOFF).
+- The macOS picker offers only real windows: WebRTC keeps any on-screen layer-0 window, so an
+  untitled 66x20 helper window Brave put up when a share started listed as a purple "Window"
+  that vanished and could not be shared (Dec 4; Electron apps keep one up for good).
+  `MacShareableWindows` (macos/Classes) drops a window that is gone, not at layer 0, under
+  100x50 points, owned by no app (WindowServer) or by an Apple background agent (Control
+  Center, WindowManager, screencaptureui), on BOTH the listing and the `desktopSourceAdded`
+  event; third-party menu bar apps keep theirs. Each refusal logs `Share picker leaves out
+  window` at WARNING: Hollow's native log sink (`webrtc_native_log.dart`) forwards warnings and
+  up only, so an `RTCLogInfo` line never reaches hollow_debug.log.
+  `run_native_tests.sh share-windows-darwin`.
+- That capturer's thread NEVER waits on the signaling thread (#166, `BUILDING.md` item 6): the
+  signaling thread destroys a stopped share's capturer and joins the capture thread, so a
+  paused/failed/resumed report is POSTED with a reference, and `Stop()` ends the loop and
+  waits out a capture in flight before it returns (every owner calls it first). Proven by
+  `third_party/libwebrtc/capture_probe` (`freeze`, `inflight`, `canvas`, RED on the old code).
+- A capture that fails for good (shared window closed) ends the share through the ONE existing
+  path: wrapper `OnError` -> plugin `desktopCaptureEnded` -> track `muted` -> the 2 s share
+  pollers -> `stopScreenShare()`. Never a second stop path. Wiki `services_voice_webrtc`.
 - A voice channel share runs ONE audio capture (`_shareAudioCapture`), every platform; each
   packet goes from the SHARER over its own data channel to `shareAudioTargets` (current watchers
   it serves, direct or forwarder-routed), read per packet; a forwarder carries video only and is
@@ -228,6 +586,27 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   their first await, `_shareEnding` refuses watches and empties the audience, a token mutes any
   capture its share no longer owns. Never dial a general data channel to the relay's forwarder
   (Rust's J1 refuses it). #135, `test/vc_forwarder_share_audio_test.dart`.
+- A live share changes source without ending (#172, `switchScreenShareSource` in both
+  providers, "Change what you share" beside Stop sharing): a new capture opens with the share's
+  own settings, the share's stream field moves FIRST (track pollers, new legs and
+  `ShareCapture.ownShares` read it), and so do the source's pid/hwnd, so a leg built during the
+  switch (a re-watch) sends the new source and captures ITS audio. Every leg (direct, forwarder
+  ingest, the DM leg) takes it by `replaceCaptureStream` (same sender, transceiver, SFrame
+  cryptor; content hint and cap re-applied for the new size); a leg that throws, or whose
+  connected sender refuses the cap at the new size (false), is offered again from the new
+  capture (an ingest closed and re-ingested), never left on the old one or above its viewer's cap.
+  A leg still being built swaps when its offer returns, and only then does the old capture stop.
+  Session, origin and watchers stay: no offer, no `screen_state`, no new consent. The share audio
+  is captured again for the new source (stop first; to an entire screen the Windows redirect arms
+  before the new capture, away from one the capture stops before the disarm). A cancelled or
+  failed pick leaves the share untouched; on Wayland the change always asks the portal afresh.
+  `test/share_source_switch_test.dart`, `dm_share_start_test`, `dm_share_audio_test`.
+- The DM share's audio (`CallNotifier._startDmShareAudio`) has the VC shape: a token per start,
+  checked after EVERY await (data channel, redirect arm), packets dropped unless that start and its
+  leg are current; a lost start opens nothing more and disarms a redirect armed for nobody. Every
+  path drops the leg with `_takeOutgoingScreenShare()` BEFORE awaiting its close, and the leg's own
+  audio generation (`ScreenShareService.startScreenAudioCapture`) stops a capture still opening when
+  the leg stops or closes. A new await in that start needs its own check (`test/dm_share_audio_test.dart`).
 - Wayland share = PORTAL-FIRST: NEVER enumerate desktop sources there; shares ride the
   `wayland-portal:<gen>` sentinel, same gen = silent re-share.
   `feedback_wayland_window_capture_sigsegv`.
@@ -263,7 +642,11 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   whose state is gone as one we are out of, and the kick/ban teardown, the delete op (both
   twins) and the sync-reconciled eviction all call it. A teardown that removes the state
   first and skips the call leaves a ghost call redialling the others (session 36).
-- The Share lane answers only a peer that proved one of our share links
-  (`holds_a_link_we_serve`); Always relay does not cover files over 34 MB (Settings says
-  so). HOL-SEC-141.
+- Every room that hears us leave drops our seat, and then refuses each VC signal from us as
+  a non-participant. Presence follows the SOCKET, so a resumed or lost relay session says its
+  seats again, against the relay's FRESH `members` (marked on `Resumed`, consumed by the next
+  `RoomMembers`; `arrived` devices on every `RoomMembers`), never the peer list kept through
+  the drop, and nothing while hidden. Every seat said again passes `may_hear_our_seat` (J3/D4;
+  a meeting = seated in its group). Wiki `couplings_gotchas` "A resumed session must say its
+  voice seat again".
 - Log lines carrying `derived_key`/`raw_key` from libwebrtc are dropped in both sinks.

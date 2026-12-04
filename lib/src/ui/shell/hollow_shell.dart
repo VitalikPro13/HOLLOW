@@ -5,13 +5,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' show Helper;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/services/engine_gone_hang_up.dart';
 import 'package:hollow/src/core/services/android_version.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/services/destroy_flow.dart';
 import 'package:hollow/src/core/services/overlay_publisher.dart';
 import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
-import 'package:hollow/src/core/app_relaunch.dart' show beforeAppExit;
+import 'package:hollow/src/core/app_relaunch.dart'
+    show beforeAppExit, relaunchApp;
+import 'package:hollow/src/core/earlier_engine.dart';
 import 'package:hollow/src/core/providers/call_provider.dart'
     show hangUpBeforeExit;
 import 'package:hollow/src/ui/dialogs/relay_denied_dialog.dart';
@@ -72,6 +75,7 @@ import 'package:hollow/src/core/providers/server_avatar_anim_provider.dart';
 import 'package:hollow/src/core/providers/server_avatar_provider.dart';
 import 'package:hollow/src/core/providers/server_banner_provider.dart';
 import 'package:hollow/src/core/providers/device_proof_provider.dart';
+import 'package:hollow/src/core/services/phrase_restore.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/sticker_provider.dart';
 import 'package:hollow/src/core/providers/server_strip_layout_provider.dart';
@@ -87,6 +91,7 @@ import 'package:hollow/src/ui/animations/ambient_background.dart';
 import 'package:hollow/src/core/services/desktop_notification_service.dart';
 import 'package:hollow/src/ui/chat/channel_chat_pane.dart';
 import 'package:hollow/src/ui/chat/chat_pane.dart';
+import 'package:hollow/src/ui/chat/held_out_server.dart';
 import 'package:hollow/src/ui/chat/voice_channel_pane.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
@@ -113,7 +118,6 @@ import 'package:hollow/src/core/providers/link_preview_settings_provider.dart';
 import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:hollow/src/core/providers/relay_status_provider.dart';
 import 'package:hollow/src/ui/chat/hollow_link_utils.dart';
-import 'package:hollow/src/ui/dialogs/relay_switch_dialog.dart';
 import 'package:hollow/src/core/providers/app_shortcuts_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/services/hotkeys/hotkey_binding.dart';
@@ -142,7 +146,6 @@ import 'package:hollow/src/ui/shell/system_status_banner.dart';
 import 'package:hollow/src/core/providers/app_lifecycle_provider.dart';
 import 'package:hollow/src/core/providers/archive_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
-import 'package:hollow/src/core/providers/share_tab_provider.dart';
 import 'package:hollow/src/core/providers/shop_tab_provider.dart';
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
@@ -150,7 +153,6 @@ import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/ui/shell/archive_dashboard.dart';
 import 'package:hollow/src/ui/shell/conference_dashboard.dart';
 import 'package:hollow/src/ui/shop/shop_dashboard.dart';
-import 'package:hollow/src/ui/share/share_dashboard.dart';
 import 'package:hollow/src/ui/shell/home_dashboard.dart';
 import 'package:hollow/src/core/providers/layout_prefs_provider.dart';
 import 'package:hollow/src/ui/components/panel_resize_handle.dart';
@@ -160,10 +162,9 @@ import 'package:hollow/src/ui/mobile/mobile_shell.dart';
 import 'package:hollow/src/core/providers/roster_provider.dart';
 import 'package:hollow/src/rust/api/roster.dart' as roster_api;
 import 'package:hollow/src/ui/dialogs/restore_chooser.dart';
+import 'package:hollow/src/ui/shell/restore_pick_banner.dart';
 import 'package:hollow/src/ui/shell/roster_lock.dart';
 import 'package:hollow/src/ui/shell/server_strip.dart';
-import 'package:hollow/src/core/providers/guest_provider.dart';
-import 'package:hollow/src/ui/guest/public_channel_browser.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
@@ -400,7 +401,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
       if (!mounted) return;
       HollowToast.show(
         context,
-        'Your access key is in use on another device. Hollow keeps retrying.',
+        kAccessKeyFullToast,
         type: HollowToastType.info,
         duration: const Duration(seconds: 6),
       );
@@ -593,6 +594,9 @@ class _HollowShellState extends ConsumerState<HollowShell>
     ref.listenManual<List<String>>(pendingDeviceAsksProvider, (_, asks) {
       if (asks.isNotEmpty) _askAboutPendingDevices();
     });
+    ref.listenManual<AsyncValue<roster_api.RosterStatus>>(rosterStatusProvider, (_, next) {
+      if (next.hasValue && ref.read(pendingDeviceAsksProvider).isNotEmpty) _askAboutPendingDevices();
+    });
     ref.listenManual<RestoreChooserAsk?>(restoreChooserAskProvider, (_, ask) {
       if (ask != null) unawaited(_restoreOffers.afterRecovery(fresh: ask.fresh));
     });
@@ -647,7 +651,8 @@ class _HollowShellState extends ConsumerState<HollowShell>
         final asks = ref.read(pendingDeviceAsksProvider);
         // Only a device that belongs can answer for another.
         if (asks.isEmpty || ref.read(rosterGateProvider).kind != RosterGateKind.none) break;
-        await showPendingDeviceDialog(context, ref, asks.first);
+        // An unreadable roster leaves the ask queued until the roster is read again.
+        if (!await showPendingDeviceDialog(context, ref, asks.first)) break;
       }
     } finally {
       _pendingDeviceDialogOpen = false;
@@ -1156,10 +1161,18 @@ class _HollowShellState extends ConsumerState<HollowShell>
     if (_initialized) return;
     _initialized = true;
 
+    // Before every boot gate: an earlier Android engine's node and store are
+    // still open in this process, and the gates spare an open identity.
+    final earlier = await settleEarlierEngine();
+    if (earlier == EarlierEngine.endProcess) await relaunchApp();
+    if (earlier == EarlierEngine.forwarded || !mounted) return;
+
     // Every way the app ends itself hangs up first (#146). Here rather than in
     // main(), so the fleet probe, which never runs main(), does it too.
     final container = ProviderScope.containerOf(context, listen: false);
     beforeAppExit = () => hangUpBeforeExit(container.read);
+    // The exit no Dart runs: Android's activity destroyed with a call up.
+    if (Platform.isAndroid) mirrorHangUpTarget(container);
 
     // Backing out of "Link a device" leaves a throwaway identity, and a wipe the
     // last session could not finish leaves its marker. Wipe the data dir HERE,
@@ -1167,8 +1180,9 @@ class _HollowShellState extends ConsumerState<HollowShell>
     // handles open, Windows keeps messages.db and the next identity loads
     // forever.
     await _finishPendingWipe();
-    // A relink a restart cut short is finished or undone before the link import
-    // and anything else reads the identity.
+    // A relink a restart cut short is finished or undone, and an identity the
+    // person set aside moves out, before the link import and anything else
+    // reads the identity.
     try {
       await recovery_api.settleRelink();
     } catch (_) {}
@@ -1214,15 +1228,22 @@ class _HollowShellState extends ConsumerState<HollowShell>
     WelcomeResult? welcomeResult;
     if (!hasExisting && mounted) {
       final relinked = await keptOldDataForWelcome();
+      final setAside = await readSetAsideNote().catchError((_) => null);
       if (!mounted) return;
       _setPreparing(false);
       welcomeResult = await showWelcomeDialog(context,
-          relinkedTo: relinked?.profile, relinkedFolder: relinked?.folder);
+          relinkedTo: relinked?.profile,
+          relinkedFolder: relinked?.folder,
+          afterSetAside: setAside != null,
+          relayDomain: setAside?.relayDomain);
       if (!mounted) return;
       _setPreparing(true);
       unawaited(recovery_api.clearRelinkWelcome().catchError((_) {}));
+      if (setAside != null) {
+        unawaited(recovery_api.clearSetAsideWelcome().catchError((_) {}));
+      }
 
-      // 'restored_mnemonic' and 'restored_backup' leave an identity on disk;
+      // 'restored_phrase' and 'restored_backup' leave an identity on disk;
       // 'create_new' and null fall through to a normal load, which generates.
     }
 
@@ -1260,8 +1281,29 @@ class _HollowShellState extends ConsumerState<HollowShell>
       if (_unlocking && mounted) setState(() => _unlocking = false);
       return;
     }
+    final followUps = phraseRestoreFollowUps(welcomeResult);
+    if (followUps.phraseSaved) {
+      // Before Home reads its flags in _afterIdentity.
+      await storage_api
+          .saveSetting(key: kRecoveryPhraseSavedKey, value: '1')
+          .catchError((_) {});
+    }
+    if (followUps.offerLock) {
+      await _offerLockAfterPhraseRestore();
+    }
     await _afterIdentity(
         welcomeResult: welcomeResult, linkedThisLaunch: linkedThisLaunch);
+  }
+
+  /// A phrase restore lands its keys unlocked unless the keychain default took
+  /// them, so the first start offers a lock (C-IDENTITY-15), as after a link.
+  Future<void> _offerLockAfterPhraseRestore() async {
+    try {
+      if ((await identity_api.getIdentityProtectionStatus()).isEncrypted) return;
+      await storage_api.saveSetting(key: kProtectionOfferDueKey, value: '1');
+    } catch (e) {
+      debugPrint('[HOLLOW] Lock offer after restore skipped: $e');
+    }
   }
 
   /// A repair put a database that opens in place of one that did not: load
@@ -1366,14 +1408,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
 
     // Pushed explicitly, like the relay URL: the Rust-side gate defaults
     // permissive until this lands (issue #41).
-    await pushAutoDownloadConfig(
-      thresholdMb: await ref
-          .read(autoDownloadThresholdProvider.future)
-          .catchError((_) => 169),
-      overrides: await ref
-          .read(autoDownloadOverridesProvider.future)
-          .catchError((_) => const <String, bool>{}),
-    );
+    await ref.read(autoDownloadOnProvider.notifier).pushToNode();
 
     // GIF source settings, pushed explicitly for the same reason: proxy
     // override, the user's own key, its allowlist and the content rating.
@@ -1485,6 +1520,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
     // moments after and IceConfigNotifier composes the ICE map from this flag,
     // so loading it later leaves a window with direct candidates.
     await ref.read(alwaysRelayCallsProvider.notifier).load();
+    await ref.read(directWithNonFriendsProvider.notifier).load();
     // Peer media forwarding, on the same timing and pushed into the node right
     // after it starts.
     await ref.read(peerForwardingProvider.notifier).load();
@@ -1550,6 +1586,11 @@ class _HollowShellState extends ConsumerState<HollowShell>
     // questions, so the keychain offer waits for a later one.
     final setUpThisLaunch = welcomeResult != null || linkedThisLaunch;
     unawaited(_offerAfterStart(setUpThisLaunch: setUpThisLaunch));
+    // Behind the start's offers: the restore chooser for the servers it owned.
+    if (phraseRestoreFollowUps(welcomeResult).askChooser && mounted) {
+      askForRestoreChooser(ProviderScope.containerOf(context, listen: false),
+          fresh: true);
+    }
 
     await _resumeInviteAfterRelaySwitch();
 
@@ -1601,9 +1642,6 @@ class _HollowShellState extends ConsumerState<HollowShell>
     ref.read(serverAvatarProvider.notifier).loadAll(serverIds);
     ref.read(serverAvatarAnimProvider.notifier).loadAll(serverIds);
     ref.read(serverBannerProvider.notifier).loadAll(serverIds);
-
-    // So hollow://share cards in chat show the right state.
-    ref.read(shareTabProvider.notifier).loadAll();
 
     await ref.read(favouriteFriendsProvider.notifier).load();
 
@@ -1830,7 +1868,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
         ref.read(selectedPeerProvider.notifier).state = peerId;
         final lastMsg = ref.read(lastDmMessageProvider)[peerId];
         ref.read(unreadProvider.notifier).markDmSeen(peerId, lastMsg?.messageId);
-        ref.read(mobileTabProvider.notifier).state = 1;
+        ref.read(mobileTabProvider.notifier).state = MobileTab.chats;
         requestComposerFocus(ref.read, ComposerInsert.dmScope(peerId));
       },
       lastMessage: (peerId) => _lastMessage(peerId, lastMessages),
@@ -1855,7 +1893,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
           requestComposerFocus(
               ref.read, ComposerInsert.channelScope(serverId, channelId));
         }
-        ref.read(mobileTabProvider.notifier).state = 1;
+        ref.read(mobileTabProvider.notifier).state = MobileTab.servers;
       },
       onCreateChannel: () {
         if (selectedServer != null) {
@@ -1940,16 +1978,6 @@ class _HollowShellState extends ConsumerState<HollowShell>
     required String? selectedChannelId,
     required Map<String, ChannelInfo> channels,
   }) {
-    final guestOpen = ref.watch(guestTabOpenProvider);
-    if (guestOpen) {
-      return const PublicChannelBrowser();
-    }
-
-    final shareOpen = ref.watch(shareTabOpenProvider);
-    if (shareOpen) {
-      return const ShareDashboard();
-    }
-
     final archiveOpen = ref.watch(archiveTabOpenProvider);
     if (archiveOpen) {
       return const ArchiveDashboard();
@@ -1963,6 +1991,9 @@ class _HollowShellState extends ConsumerState<HollowShell>
     if (ref.watch(shopTabOpenProvider)) {
       return const ShopDashboard();
     }
+
+    final heldOut = heldOutPaneForOpenServer(ref);
+    if (heldOut != null) return heldOut;
 
     if (selectedChannelId != null) {
       final channel = channels[selectedChannelId];
@@ -2243,6 +2274,8 @@ class _HollowShellState extends ConsumerState<HollowShell>
         // to announce.
         const SystemStatusBanner(),
         const ClockSkewBanner(),
+        // Dock and the phone carry this on Home, which Classic does not have.
+        const RestorePickBanner(),
         Expanded(
           child: Row(
             children: [
@@ -2292,7 +2325,10 @@ class _HollowShellState extends ConsumerState<HollowShell>
               // Docked at every width: re-opening it has to PUSH the chat
               // over, because an overlay would cover the header's own toggle.
               _MemberPanelSlot(
-                visible: selectedServerId != null && memberPanelOpen && !voiceRoomSelected,
+                visible: selectedServerId != null &&
+                    memberPanelOpen &&
+                    !voiceRoomSelected &&
+                    !(selectedServer?.heldOut ?? false),
               ),
               HelpPanelSlider(visible: helpPanelOpen),
               ],
@@ -2308,8 +2344,6 @@ class _HollowShellState extends ConsumerState<HollowShell>
     required String? selectedChannelId,
     required String? selectedPeerId,
   }) {
-    if (ref.watch(guestTabOpenProvider)) return 'guest';
-    if (ref.watch(shareTabOpenProvider)) return 'share';
     if (ref.watch(archiveTabOpenProvider)) return 'archive';
     if (ref.watch(conferenceTabOpenProvider)) return 'conference';
     if (ref.watch(shopTabOpenProvider)) return 'shop';
@@ -2464,7 +2498,8 @@ class _HollowShellState extends ConsumerState<HollowShell>
                 _MemberPanelSlot(
                   visible: effectiveServerId != null &&
                       memberPanelOpen &&
-                      !voiceRoomSelected,
+                      !voiceRoomSelected &&
+                      !(selectedServer?.heldOut ?? false),
                 ),
               HelpPanelSlider(visible: helpPanelOpen),
             ],
@@ -3025,4 +3060,21 @@ class _ShellScaffold extends StatelessWidget {
       ),
     );
   }
+}
+
+/// What a launch owes a Welcome phrase restore: a lock offer after either
+/// branch, on a recovery the chooser for the servers it owned
+/// (PHRASE_RESTORE_DESIGN 1.1 step 4), and the phrase counted as saved, since
+/// the person just typed it and Rust checked it.
+@visibleForTesting
+({bool offerLock, bool askChooser, bool phraseSaved}) phraseRestoreFollowUps(
+    WelcomeResult? result) {
+  if (result?.action != 'restored_phrase') {
+    return (offerLock: false, askChooser: false, phraseSaved: false);
+  }
+  return (
+    offerLock: true,
+    askChooser: result!.branch == PhraseRestoreBranch.recover,
+    phraseSaved: true,
+  );
 }

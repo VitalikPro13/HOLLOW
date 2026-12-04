@@ -517,13 +517,12 @@ pub(crate) fn start(
     state: Option<&ServerState>,
     room: &Room,
     hidden_here: bool,
-    guest_room: bool,
     cmd: Command,
     now: Instant,
 ) -> Out {
     let now_ms = super::types::now_ms();
     let Some(state) = state.filter(|s| {
-        !super::conference::is_conference_sid(&cmd.sid) && !guest_room && !hidden_here && super::sync_handler::fill_visible(s, &cmd.sid, room.local_master, &cmd.cid)
+        !super::conference::is_conference_sid(&cmd.sid) && !hidden_here && super::sync_handler::fill_visible(s, &cmd.sid, room.local_master, &cmd.cid)
     }) else {
         return verdict(&cmd, PeekEnd::Unavailable);
     };
@@ -800,7 +799,7 @@ fn judge(
                 .flatten();
             match meta {
                 Some(fm) => PeekFile::Named {
-                    name: super::share_handler::safe_file_name(&fm.name),
+                    name: super::file_name::safe_file_name(&fm.name),
                     ext: fm.ext.clone(),
                     mime: fm.mime.clone(),
                     size: fm.size,

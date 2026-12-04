@@ -15,7 +15,7 @@ Component:   rust/hollow_core/src/crdt/server_state.rs (op_allowed, write_pin, t
              enables_others, accept_join_snapshot), crdt/refold.rs and
              refold_write.rs (the pin revert), api/crdt.rs (pin_message)
 Boundary:    TB-2 (peer to device)
-Traces to:   R-CR-01, R-CR-03, R-CR-06, R-CR-19
+Traces to:   R-CR-01, R-CR-03, R-CR-06, R-CR-21
 Attacker:    a member whose role holds MANAGE_CHANNELS
 Found:       2026-11-23 (session A's CRDT review, built by session B)
 Affected:    every release with pins, through 0.14.3

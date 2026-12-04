@@ -4,7 +4,6 @@ import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/ui/components/hollow_count_badge.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
-import 'package:hollow/src/ui/chat/hollow_link_utils.dart';
 
 import 'package:flutter/material.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
@@ -63,7 +62,6 @@ import 'package:hollow/src/ui/shell/user_context_menu.dart';
 import 'package:hollow/src/ui/shell/voice_channel_panel.dart';
 import 'package:hollow/src/ui/sidebar/peer_card.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 
 /// Full height of the server banner header (issue #25) when the sidebar has
@@ -203,7 +201,11 @@ class ChannelSidebar extends StatelessWidget {
 
                 // Switching between Home and a server is instant.
                 Expanded(
-                  child: selectedServer != null
+                  // A server that no longer counts us shows no channels; the
+                  // centre pane says why (HeldOutServerPane).
+                  child: selectedServer?.heldOut ?? false
+                      ? const SizedBox.shrink()
+                      : selectedServer != null
                         ? _ServerContent(
                             key: ValueKey('server-${selectedServer!.serverId}'),
                             hollow: hollow,
@@ -371,6 +373,9 @@ class ChannelSidebar extends StatelessWidget {
             ),
           ),
           if (selectedServer != null) ...[
+            // A server that no longer counts us invites nobody: its key may be
+            // retired.
+            if (!selectedServer!.heldOut)
             HollowTooltip(
               message: 'Invite people',
               child: Consumer(
@@ -379,10 +384,7 @@ class ChannelSidebar extends StatelessWidget {
                   onTap: () {
                     // Web form: clickable anywhere, since the browser bounces
                     // into the app, and new clients still render a Join card.
-                    final link = serverInviteLinkFor(selectedServer!.serverId,
-                        relay: ref.read(relayDomainProvider));
-                    showInviteDialog(
-                        context, link, selectedServer!.serverId);
+                    showInviteDialog(context, selectedServer!.serverId);
                   },
                   borderRadius: BorderRadius.circular(hollow.radiusMd),
                   padding: const EdgeInsets.all(HollowSpacing.xs),
@@ -487,12 +489,12 @@ class _ServerContentState extends State<_ServerContent> {
     final widgets = <Widget>[];
     final layout = effectiveLayoutFrom(_getParsedLayout(), w.channels);
 
-    String? currentCategory;
+    int? currentCategory;
     for (var index = 0; index < layout.length; index++) {
       final item = layout[index];
       switch (item) {
         case CategoryItem(:final name):
-          currentCategory = name;
+          currentCategory = index;
           widgets.add(_CategoryHeader(
             hollow: w.hollow,
             name: name,
@@ -519,7 +521,9 @@ class _ServerContentState extends State<_ServerContent> {
           final channel = w.channels[channelId];
           if (channel == null) break;
           final collapsed = currentCategory != null &&
-              (_categoryCollapsedState[currentCategory] ?? false);
+              (_categoryCollapsedState[
+                      _categoryKey(w.serverId, currentCategory)] ??
+                  false);
           final Widget tile;
           if (channel.channelType == ChannelType.voice) {
             tile = _VoiceChannelTile(
@@ -601,9 +605,7 @@ class _ServerContentState extends State<_ServerContent> {
                 onOpenSettings: w.onOpenSettings,
                 onInvite: () {
                   // The same web-form link the header's invite button copies.
-                  final link = serverInviteLinkFor(w.serverId,
-                      relay: ref.read(relayDomainProvider));
-                  showInviteDialog(context, link, w.serverId);
+                  showInviteDialog(context, w.serverId);
                 },
                 anchor: anchor,
               ),
@@ -663,8 +665,12 @@ class _AnimatedChannelTile extends StatelessWidget {
   }
 }
 
-/// Top-level so a collapsed category survives a sidebar rebuild.
+/// Top-level so a collapsed category survives a sidebar rebuild. Keyed by
+/// server and layout index: two categories may share a name.
 final Map<String, bool> _categoryCollapsedState = {};
+
+String _categoryKey(String serverId, int layoutIndex) =>
+    '$serverId#$layoutIndex';
 
 /// Collapsible category header in the sidebar.
 class _CategoryHeader extends StatefulWidget {
@@ -694,10 +700,12 @@ class _CategoryHeader extends StatefulWidget {
 }
 
 class _CategoryHeaderState extends State<_CategoryHeader> {
-  bool get _collapsed => _categoryCollapsedState[widget.name] ?? false;
+  String get _key => _categoryKey(widget.serverId, widget.layoutIndex);
+
+  bool get _collapsed => _categoryCollapsedState[_key] ?? false;
 
   void _toggle() {
-    setState(() => _categoryCollapsedState[widget.name] = !_collapsed);
+    setState(() => _categoryCollapsedState[_key] = !_collapsed);
     widget.onToggle?.call();
   }
 
@@ -1208,19 +1216,6 @@ class _ChannelTile extends ConsumerWidget {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
-            // Public indicator (#44): otherwise nothing tells a member which
-            // channels the public browser can read.
-            if (channel.isPublic) ...[
-              HollowTooltip(
-                message: 'Public: anyone can read this channel without joining',
-                child: Icon(
-                  LucideIcons.globe,
-                  size: 12,
-                  color: hollow.textTertiary,
-                ),
-              ),
-              const SizedBox(width: HollowSpacing.xs),
-            ],
             if (mentionCount > 0)
               HollowCountBadge(count: mentionCount, mention: true)
             else if (hasUnread)

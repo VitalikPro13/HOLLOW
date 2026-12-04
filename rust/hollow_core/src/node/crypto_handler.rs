@@ -1807,16 +1807,16 @@ pub(crate) fn leafless_member_devices_where(
 ///
 /// MEMBERSHIP IS THE FIRST RUNG. `can_see_channel` alone is not a gate: an
 /// unknown peer's role resolves to plain `Member`, so a stranger in the server's
-/// WS room would pass the ladder for every `Everyone` channel. PUBLIC channels
-/// are the one exception, which is what public means.
+/// WS room would pass the ladder for every `Everyone` channel. There is no
+/// exception: the public channels that once let strangers read are removed, and a
+/// flag an old client left set opens nothing.
 pub(crate) fn channel_readable_by(
     state: &crate::crdt::server_state::ServerState,
     requester_peer_id: &str,
     channel_id: &str,
 ) -> bool {
     let master = super::resolver::resolve(requester_peer_id);
-    (state.is_member(&master) || state.is_channel_public(channel_id))
-        && state.can_see_channel(&master, channel_id)
+    state.is_member(&master) && state.can_see_channel(&master, channel_id)
 }
 
 /// Whether `peer` may be asked to sync what we hold of a server, one channel of it or
@@ -1934,7 +1934,9 @@ pub(crate) fn elect_coordinator(
 /// holds a leaf and is not the excluded sender, it is the sole committer for
 /// server-group adds. This keeps epochs LINEAR: a non-owner committer can add a
 /// member and then fail to fan the Commit to another leaf, which then diverges
-/// permanently with no retry. Falls back to [`elect_coordinator`].
+/// permanently with no retry. Falls back to [`elect_coordinator`]. An owner our probes
+/// found silent ([`Rule::silent`]) holds no copy to commit from, so it stands nowhere
+/// in the election: deferring to it left the group's changes waiting on its next ask.
 pub(crate) fn elect_server_coordinator(
     server: &crate::crdt::server_state::ServerState,
     mls_members: &[String],
@@ -1947,6 +1949,10 @@ pub(crate) fn elect_server_coordinator(
             .map(|r| *r.read() == crate::crdt::operations::MemberRole::Owner)
             .unwrap_or(false)
     });
+    if let Some(owner) = owner.filter(|o| o.as_str() != local_peer && rule.silent(o)) {
+        let rest: Vec<String> = mls_members.iter().filter(|p| !super::resolver::same_identity(p, owner)).cloned().collect();
+        return elect_by_rule(server, rule, &rest, local_peer, ws_room_peers);
+    }
     if let Some(owner) = owner {
         let owner_online = owner.as_str() == local_peer || peer_is_reachable(ws_room_peers, owner);
         // The owner must be a candidate of THIS election: it holds a leaf and is not
@@ -1957,6 +1963,19 @@ pub(crate) fn elect_server_coordinator(
         }
     }
     elect_by_rule(server, rule, mls_members, local_peer, ws_room_peers)
+}
+
+/// Who answers a join ask: the server election under [`super::standing::join_rule`], so
+/// an owner our probes found silent (it holds no MLS copy) still answers joins itself.
+pub(crate) fn join_coordinator(
+    mls: Option<&MlsManager>,
+    server: &crate::crdt::server_state::ServerState,
+    candidates: &[String],
+    local_peer: &str,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+) -> Option<String> {
+    let rule = mls.map(|m| super::standing::join_rule(m, server, &server.server_id)).unwrap_or_default();
+    elect_server_coordinator(server, candidates, local_peer, ws_room_peers, &rule)
 }
 
 /// [`elect_coordinator`] under the old rule; under standing the first online candidate
@@ -2183,13 +2202,16 @@ pub(crate) fn elect_subgroup_coordinator(
             .map(|r| *r.read() == crate::crdt::operations::MemberRole::Owner)
             .unwrap_or(false)
     });
-    if let Some(owner) = owner {
-        if (owner.as_str() == local_peer || peer_is_reachable(ws_room_peers, owner)) && rule.admits(owner, local_peer, ws_room_peers) {
-            return Some(owner.clone());
-        }
+    // An owner our probes found silent holds no copy of the subgroup to commit from.
+    let silent_owner = owner.filter(|o| o.as_str() != local_peer && rule.silent(o));
+    if let Some(owner) = owner.filter(|_| silent_owner.is_none())
+        && (owner.as_str() == local_peer || peer_is_reachable(ws_room_peers, owner))
+        && rule.admits(owner, local_peer, ws_room_peers)
+    {
+        return Some(owner.clone());
     }
     if rule.on() {
-        let qualifying = server.members.keys().filter(|m| server.can_see_channel(m, channel_id)).cloned();
+        let qualifying = server.members.keys().filter(|m| server.can_see_channel(m, channel_id) && Some(*m) != silent_owner).cloned();
         return first_online_candidate(server, rule, qualifying, local_peer, ws_room_peers);
     }
     let mut masters: Vec<String> = server.members.keys()
@@ -2253,9 +2275,47 @@ pub(crate) fn request_subgroup_bootstrap(
     sent > 0
 }
 
+/// [`request_subgroup_bootstrap`] for a send into a restricted channel we hold no copy
+/// of, at most once per `MLS_BOOTSTRAP_TIMEOUT` with every other ask for that subgroup:
+/// a second package to the coordinator would swap the leaf the first one just seated.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_subgroup_bootstrap_once(
+    mls: &mut MlsManager,
+    crypto_store: &CryptoStore,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    server: &crate::crdt::server_state::ServerState,
+    server_id: &str,
+    channel_id: &str,
+    local_peer: &str,
+    bootstrap_requested: &mut HashMap<String, std::time::Instant>,
+) -> bool {
+    let group_key = crate::crypto::subgroup_id(server_id, channel_id);
+    if bootstrap_requested.get(&group_key).is_some_and(|t| t.elapsed() < super::swarm::MLS_BOOTSTRAP_TIMEOUT) {
+        return false;
+    }
+    let asked = request_subgroup_bootstrap(mls, crypto_store, ws_cmd_tx, ws_room_peers, server, server_id, channel_id, local_peer);
+    if asked {
+        bootstrap_requested.insert(group_key, std::time::Instant::now());
+    }
+    asked
+}
+
+/// A coordinator's pull for a subgroup while our own ask for it is under
+/// `MLS_BOOTSTRAP_TIMEOUT` old gets nothing new: the package we sent seats us, and a
+/// second would cost the coordinator an eviction and a re-add.
+pub(crate) fn own_subgroup_ask_in_flight(
+    bootstrap_requested: &HashMap<String, std::time::Instant>,
+    group_key: &str,
+    channel_id: Option<&str>,
+) -> bool {
+    channel_id.is_some() && bootstrap_requested.get(group_key).is_some_and(|t| t.elapsed() < super::swarm::MLS_BOOTSTRAP_TIMEOUT)
+}
+
 /// The batch tick's subgroup chores. A subgroup founded on a KeyPackage pulls in
 /// everyone else who qualifies, as [`reconcile_subgroups_for_server`] does when it
-/// founds one. And each restricted channel's subgroup we can see, hold no copy of, and
+/// founds one, and every subgroup we commit for keeps pulling in qualifiers it does not
+/// seat ([`pull_unseated_qualifiers`]). And each restricted channel's subgroup we can see, hold no copy of, and
 /// our identity coordinates asks our other devices for a leaf once per
 /// `MLS_BOOTSTRAP_TIMEOUT`: only one of them can seat us, and with no post to prompt an
 /// ask they would never learn that none of them holds it.
@@ -2280,6 +2340,7 @@ pub(crate) fn tend_own_subgroups(
             state, &server_id, local_peer, Some(&cid),
         );
     }
+    pull_unseated_qualifiers(mls, ws_cmd_tx, ws_room_peers, server_states, pending_mls_key_packages, local_peer);
     for (server_id, state) in server_states {
         if state.is_deleted() || super::conference::is_conference_sid(server_id) || !state.members.contains_key(local_peer) {
             continue;
@@ -2290,15 +2351,278 @@ pub(crate) fn tend_own_subgroups(
                 .get(&group_key)
                 .is_some_and(|t| t.elapsed() < super::swarm::MLS_BOOTSTRAP_TIMEOUT);
             if mls.has_group(&group_key)
-                || asked_lately
                 || welcome_grace.contains_key(&group_key)
                 || !state.can_see_channel(local_peer, &cid)
                 || elect_subgroup_coordinator(state, &cid, local_peer, ws_room_peers, &super::standing::rule(mls, state, &group_key)).as_deref() != Some(local_peer)
             {
                 continue;
             }
-            if request_subgroup_bootstrap(mls, crypto_store, ws_cmd_tx, ws_room_peers, state, server_id, &cid, local_peer) {
-                bootstrap_requested.insert(group_key, std::time::Instant::now());
+            // Another device of ours may hold it: our asks settle which of us founds it.
+            if !super::mls_authority::may_found_group(mls, &group_key, local_peer, ws_room_peers) {
+                if !asked_lately && request_subgroup_bootstrap(mls, crypto_store, ws_cmd_tx, ws_room_peers, state, server_id, &cid, local_peer) {
+                    bootstrap_requested.insert(group_key, std::time::Instant::now());
+                }
+                continue;
+            }
+            // We would found it, so the members first: one of them may hold it (ask first).
+            if founding_waits_on_members(mls, state, &group_key, local_peer, ws_room_peers) {
+                // A sibling ask stamps `asked_lately` too: a walk not begun starts at once.
+                let walk_due = !asked_lately || mls.lead.walk_asked(&group_key).is_empty() || mls.lead.walk_step_due(&group_key);
+                if walk_due
+                    && walk_subgroup_ask(mls, crypto_store, ws_cmd_tx, ws_room_peers, state, server_id, &cid, local_peer)
+                {
+                    bootstrap_requested.insert(group_key, std::time::Instant::now());
+                }
+                continue;
+            }
+            reconcile_subgroups_for_server(
+                mls, ws_cmd_tx, ws_room_peers, pending_mls_key_packages, pending_mls_removals,
+                state, server_id, local_peer, Some(&cid),
+            );
+        }
+    }
+}
+
+/// A member holding its server group but no copy of a restricted channel's subgroup it
+/// may read asks that subgroup's coordinator for a leaf itself, once the copy has been
+/// missing for [`super::standing::LOST_COPY_GRACE`] and then once per
+/// `MLS_BOOTSTRAP_TIMEOUT`. A device that lost its MLS state but kept its id still has a
+/// leaf there, so the committer counts it seated and never pulls it, and in a quiet
+/// channel no post would prompt the ask. Not off our MLS turn (`live`), nor for a device
+/// our roster refuses. A subgroup our identity coordinates is [`tend_own_subgroups`]';
+/// an owner device founds a copy on our package only once its settling is done (F5 3.3).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ask_for_lost_subgroups(
+    mls: &mut MlsManager,
+    crypto_store: &CryptoStore,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    server_states: &HashMap<String, crate::crdt::server_state::ServerState>,
+    welcome_grace: &HashMap<String, std::time::Instant>,
+    bootstrap_requested: &mut HashMap<String, std::time::Instant>,
+    local_master: &str,
+    local_device: &str,
+    live: bool,
+) {
+    let ourselves = crate::crypto::LeafIdentity { device: local_device.to_string(), master: local_master.to_string() };
+    let mut lost: Vec<(String, String)> = Vec::new();
+    if live && !super::mls_authority::refused(&ourselves) {
+        for (server_id, state) in server_states {
+            if state.is_deleted()
+                || super::conference::is_conference_sid(server_id)
+                || state.is_banned(local_master)
+                || !mls.is_active(server_id)
+            {
+                continue;
+            }
+            for cid in state.subgroup_channel_ids() {
+                let group_key = crate::crypto::subgroup_id(server_id, &cid);
+                if mls.seat(&group_key) == crate::crypto::Seat::Missing
+                    && !welcome_grace.contains_key(&group_key)
+                    && channel_readable_by(state, local_master, &cid)
+                {
+                    lost.push((server_id.clone(), cid));
+                }
+            }
+        }
+    }
+    let groups: Vec<String> = lost.iter().map(|(sid, cid)| crate::crypto::subgroup_id(sid, cid)).collect();
+    let due = mls.lead.lost_copies_at(&groups, std::time::Instant::now());
+    for (server_id, cid) in lost {
+        let group_key = crate::crypto::subgroup_id(&server_id, &cid);
+        let recent = |t: &std::time::Instant| t.elapsed() < super::swarm::MLS_BOOTSTRAP_TIMEOUT;
+        // A package we handed out for it lately (a committer's pull) is a seat under way.
+        if !due.contains(&group_key)
+            || bootstrap_requested.get(&group_key).is_some_and(recent)
+            || mls.key_request_answered(&group_key).is_some_and(|(_, t)| recent(&t))
+        {
+            continue;
+        }
+        let Some(state) = server_states.get(&server_id) else { continue };
+        let rule = super::standing::rule(mls, state, &group_key);
+        let Some(coordinator) = elect_subgroup_coordinator(state, &cid, local_master, ws_room_peers, &rule) else { continue };
+        if super::resolver::same_identity(&coordinator, local_master) {
+            continue;
+        }
+        if request_subgroup_bootstrap(mls, crypto_store, ws_cmd_tx, ws_room_peers, state, &server_id, &cid, local_master) {
+            hollow_log!("[HOLLOW-MLS] No copy of {group_key}, which we may read: asked its coordinator {coordinator} for a leaf");
+            bootstrap_requested.insert(group_key, std::time::Instant::now());
+        }
+    }
+}
+
+/// Our own command just made `channel_id` restricted (`was_restricted` read before it):
+/// nobody holds its subgroup yet, so its founding needs no ask first.
+pub(crate) fn note_fresh_restriction(
+    mls: &MlsManager,
+    was_restricted: bool,
+    state: &crate::crdt::server_state::ServerState,
+    channel_id: &str,
+) {
+    if !was_restricted && state.channel_uses_subgroup(channel_id) {
+        mls.lead.note_fresh_subgroup(&crate::crypto::subgroup_id(&state.server_id, channel_id));
+    }
+}
+
+/// The online members who could seat us in `group_key` (a subgroup: those who may see
+/// its channel), by standing, each with its online devices: whom a device holding no
+/// copy asks before it founds one.
+fn founding_targets(
+    state: &crate::crdt::server_state::ServerState,
+    group_key: &str,
+    local_master: &str,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+) -> Vec<(String, Vec<String>)> {
+    let (_, channel) = crate::crypto::split_group_key(group_key);
+    let view = match &channel {
+        Some(_) => super::standing::WalkView::default(),
+        None => walk_view(state, ws_room_peers),
+    };
+    view.order(state, local_master, ws_room_peers)
+        .into_iter()
+        .filter(|m| !state.is_banned(m) && channel.as_deref().is_none_or(|cid| state.can_see_channel(m, cid)))
+        .map(|m| {
+            let devices: Vec<String> = view
+                .devices(&m, ws_room_peers)
+                .into_iter()
+                .filter(|d| super::resolver::is_device_of(d, &m) || channel.is_none())
+                .filter(|d| !super::resolver::is_revoked(d))
+                .collect();
+            (m, devices)
+        })
+        // A member online on no device we count cannot seat us.
+        .filter(|(_, devices)| !devices.is_empty())
+        .collect()
+}
+
+/// Whether a device holding no copy of `group_key` must still ask the members before it
+/// founds one (ask first, Vitalii Nov 26): a member may hold it, and a second copy forks
+/// the group. Always until this relay session listed the server room: an empty view
+/// then says nothing about who is online. Off in a Legacy server (no walk there) and for
+/// a subgroup our own fresh restriction made (nobody can hold it yet).
+pub(crate) fn founding_waits_on_members(
+    mls: &MlsManager,
+    state: &crate::crdt::server_state::ServerState,
+    group_key: &str,
+    local_master: &str,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+) -> bool {
+    if !mls.lead.room_listed(&state.server_id) {
+        return true;
+    }
+    if state.anchor() == crate::crdt::server_state::Anchor::Legacy || mls.lead.fresh_subgroup(group_key) {
+        return false;
+    }
+    let order = mls.lead.unseatless(group_key, &founding_targets(state, group_key, local_master, ws_room_peers));
+    !mls.lead.nobody_seats(group_key, &order)
+}
+
+/// Send our KeyPackage for a restricted channel's subgroup to the members of our walk
+/// ([`founding_targets`]): a device that would found the subgroup asks first. One pass
+/// sends one package to every target, [`super::standing::WALK_FANOUT`] per tick, and
+/// waits on their answers before the next pass mints a fresh one. True when a
+/// KeyPackage reached a device.
+#[allow(clippy::too_many_arguments)]
+fn walk_subgroup_ask(
+    mls: &MlsManager,
+    crypto_store: &CryptoStore,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    state: &crate::crdt::server_state::ServerState,
+    server_id: &str,
+    channel_id: &str,
+    local_master: &str,
+) -> bool {
+    let group_key = crate::crypto::subgroup_id(server_id, channel_id);
+    // A Welcome before our settling seats members our view drops, as in the server group.
+    if leaf_ask_waits_for_settling(state, local_master) {
+        return false;
+    }
+    let span = super::standing::membership_span(state, local_master);
+    mls.lead.settle_walk(&group_key, span);
+    let targets = founding_targets(state, &group_key, local_master, ws_room_peers);
+    if !mls.lead.walk_pending(&group_key) {
+        // A new pass only once the last one heard from every target, or waited on it.
+        let restart = !mls.lead.walk_asked(&group_key).is_empty();
+        if targets.is_empty() || (restart && !mls.lead.walk_may_begin_pass(&group_key)) {
+            return false;
+        }
+        let kept = if restart { None } else { mls.lead.walk_package(&group_key) };
+        let kp_bytes = match kept {
+            Some(kp) => kp,
+            None => match mint_group_key_package(mls, crypto_store, &group_key, false) {
+                Ok(kp) => kp,
+                Err(e) => { hollow_log!("[HOLLOW-MLS] subgroup KP gen failed: {e}"); return false; }
+            },
+        };
+        mls.lead.begin_walk_pass(&group_key, targets.iter().map(|(m, _)| m.clone()).collect(), kp_bytes, span);
+    }
+    let Some((chunk, kp_bytes)) = mls.lead.next_walk_targets(&group_key, super::standing::WALK_FANOUT) else { return false };
+    let msg = HavenMessage::MlsKeyPackage {
+        server_id: server_id.to_string(),
+        key_package: base64::engine::general_purpose::STANDARD.encode(&kp_bytes),
+        channel_id: Some(channel_id.to_string()),
+    };
+    let mut any = false;
+    for target in chunk {
+        let devices = targets.iter().find(|(m, _)| *m == target).map(|(_, d)| d.clone()).unwrap_or_default();
+        let reached: Vec<String> = devices.into_iter().filter(|dev| carry_key_package(ws_cmd_tx, ws_room_peers, dev, &msg)).collect();
+        any |= !reached.is_empty();
+        if !reached.is_empty() {
+            hollow_log!("[HOLLOW-MLS] Asked {target} for a leaf in {group_key} before founding it");
+        }
+        mls.lead.note_walk_reach(&group_key, &target, reached);
+    }
+    any
+}
+
+/// Each subgroup we hold and commit for asks every online member that may see its
+/// channel and holds no leaf there for a KeyPackage, once per `MLS_BOOTSTRAP_TIMEOUT`
+/// each. A member's device that came after the change making it qualify (a restored or
+/// newly linked owner device) asks only its siblings, and no op prompts our
+/// [`reconcile_subgroups_for_server`], so nothing else would ever seat it.
+fn pull_unseated_qualifiers(
+    mls: &MlsManager,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    server_states: &HashMap<String, crate::crdt::server_state::ServerState>,
+    pending_mls_key_packages: &HashMap<String, Vec<(String, Vec<u8>)>>,
+    local_peer: &str,
+) {
+    if super::ws_client::backgrounded() {
+        return;
+    }
+    for group_key in mls.group_ids() {
+        let (server_id, Some(cid)) = crate::crypto::split_group_key(&group_key) else { continue };
+        let Some(state) = server_states.get(&server_id) else { continue };
+        if state.is_deleted()
+            || super::conference::is_conference_sid(&server_id)
+            || !mls.is_active(&group_key)
+            || !state.channel_uses_subgroup(&cid)
+            || subgroup_committer(mls, state, &cid, local_peer, ws_room_peers).as_deref() != Some(local_peer)
+        {
+            continue;
+        }
+        let seated: std::collections::HashSet<String> = mls.group_leaves(&group_key).iter().filter_map(|l| l.bound().map(|b| b.master.clone())).collect();
+        let queued: std::collections::HashSet<String> = pending_mls_key_packages
+            .get(&group_key)
+            .map(|v| v.iter().map(|(p, _)| super::resolver::resolve(p)).collect())
+            .unwrap_or_default();
+        for member in state.members.keys() {
+            if super::resolver::same_identity(member, local_peer)
+                || seated.contains(member)
+                || queued.contains(member)
+                || state.is_banned(member)
+                || !state.can_see_channel(member, &cid)
+                || !peer_is_reachable(ws_room_peers, member)
+                || !mls.lead.pull_due(&group_key, member)
+            {
+                continue;
+            }
+            let data = serde_json::to_vec(&key_package_request(mls, state, &server_id, Some(&cid))).unwrap_or_default();
+            let sent = send_raw_to_identity(ws_cmd_tx, ws_room_peers, member, data);
+            if sent > 0 {
+                hollow_log!("[HOLLOW-MLS] {group_key} seats no leaf of {member}, who may see it: asked for a KeyPackage ({sent} device(s))");
             }
         }
     }
@@ -2384,6 +2708,18 @@ fn leaf_ask_target_in(
     super::standing::next_walk_target(&order, &mls.lead.walk_asked(server_id))
 }
 
+/// Whether our identity owns `server` and our own recovery still owes it its settling
+/// (PHRASE_RESTORE_F5 3.3): members keep seats our view drops until then (8.8), so a
+/// leaf they seat us in names a member we would refuse to join beside, and each re-ask
+/// would cost an epoch. A leafless device of ours asks no member until it settles.
+/// It also holds our answers to KeyPackage requests and our founding of the group on
+/// any KeyPackage, a sibling's too. Never a meeting: no fold settles there.
+pub(crate) fn leaf_ask_waits_for_settling(server: &crate::crdt::server_state::ServerState, local_master: &str) -> bool {
+    !super::conference::is_conference_sid(&server.server_id)
+        && server.current_owner().as_deref() == Some(local_master)
+        && server.settle_owed(local_master)
+}
+
 /// Send our server-group KeyPackage to the next member of the walk. Outside a Legacy
 /// server every target of one pass gets the same package, so two of them can never seat
 /// us twice; a new pass mints a fresh one. True when a KeyPackage reached a device.
@@ -2409,6 +2745,10 @@ pub(crate) fn walk_leaf_ask(
             mls.lead.keep_walk_package(server_id, kp, span);
         }
     };
+    if leaf_ask_waits_for_settling(server, local_master) {
+        park(&mut minted);
+        return false;
+    }
     // A target the relay's copy does not confirm counts as asked and the next one is
     // tried, within one pass.
     for _ in 0..=server.members.len() {
@@ -2490,7 +2830,10 @@ pub(crate) fn request_server_leaf(
         return walk_leaf_ask(mls, crypto_store, ws_cmd_tx, ws_room_peers, server, server_id, local_master, None);
     }
     let targets: Vec<String> = online_devices_for(ws_room_peers, local_master).into_iter().filter(|d| d != local_device).collect();
-    if targets.is_empty() {
+    // Our online siblings all asked us, so none holds it, and we are the one that would
+    // found it: the members first (ask first).
+    let we_would_found = !targets.is_empty() && super::mls_authority::may_found_group(mls, server_id, local_master, ws_room_peers);
+    if targets.is_empty() || (we_would_found && server.anchor() != crate::crdt::server_state::Anchor::Legacy) {
         // An owner device with no sibling online walks the members like anyone else: the
         // room-join paths no longer hand its package to whoever joined. A Legacy server
         // keeps that room-join send instead.
@@ -2615,11 +2958,17 @@ pub(crate) fn reconcile_subgroups_for_server(
                 hollow_log!("[HOLLOW-MLS] reconcile: no copy of {group_key} here and a device of ours may hold it, not founding one");
                 continue;
             }
+            if founding_waits_on_members(mls, server, &group_key, local_peer, ws_room_peers) {
+                hollow_log!("[HOLLOW-MLS] reconcile: no copy of {group_key} here, asking the members before founding one");
+                continue;
+            }
+            mls.lead.take_fresh_subgroup(&group_key);
             if let Err(e) = mls.create_group(&group_key) {
                 hollow_log!("[HOLLOW-MLS] reconcile: failed to create subgroup {group_key}: {e}");
                 continue;
             }
             hollow_log!("[HOLLOW-MLS] reconcile: created subgroup {group_key}");
+            super::mls_authority::queue_held_packages(mls, server, &group_key, pending_mls_key_packages);
         }
 
         // REMOVALS: leaves whose certified master is gone or no longer qualifies, and
@@ -2758,6 +3107,54 @@ pub(crate) fn sweep_unseated_leaves(
     }
 }
 
+/// While our elections pass over an owner our probes found silent, keep probing it
+/// (throttled like every probe): once a device of it installs a copy it echoes, and the
+/// lead goes back to it before it and we commit at one epoch.
+pub(crate) fn probe_silent_owners(
+    mls: &MlsManager,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    server_states: &HashMap<String, crate::crdt::server_state::ServerState>,
+    epoch_hint_cooldown: &mut HashMap<String, std::time::Instant>,
+    local_peer: &str,
+) {
+    for group_key in mls.group_ids() {
+        let (server_id, channel) = crate::crypto::split_group_key(&group_key);
+        let Some(state) = server_states.get(&server_id) else { continue };
+        if super::conference::is_conference_sid(&server_id) || !mls.is_active(&group_key) {
+            continue;
+        }
+        let owner = crdt_owner(state);
+        let rule = super::standing::rule(mls, state, &group_key);
+        let Ok(epoch) = mls.epoch(&group_key) else { continue };
+        // A silence ended by a frame showing the owner's fork of our epoch still needs
+        // the probe: only a probe lets the owner judge the fork and repair one copy.
+        let Some(owner) = owner.filter(|o| {
+            *o != local_peer
+                && (rule.silent(o) || mls.lead.forked_with(&group_key, epoch, o))
+                && peer_is_reachable(ws_room_peers, o)
+        }) else { continue };
+        // Straight to the owner: a subgroup's catch-up election passes over it now.
+        let cd_key = format!("{group_key}|owner-probe");
+        if epoch_hint_cooldown.get(&cd_key).is_some_and(|t| t.elapsed() < EPOCH_HINT_COOLDOWN) {
+            continue;
+        }
+        let data = serde_json::to_vec(&HavenMessage::MlsEpochProbe {
+            server_id: server_id.clone(),
+            channel_id: channel.clone(),
+            epoch,
+            epoch_auth: mls.epoch_auth_digest(&group_key),
+            answer: false,
+            standing: rule.on(),
+        }).unwrap_or_default();
+        if send_raw_to_identity(ws_cmd_tx, ws_room_peers, owner, data) > 0 {
+            epoch_hint_cooldown.insert(cd_key, std::time::Instant::now());
+            mls.lead.note_owner(&group_key, owner);
+            mls.lead.note_probe(&group_key, owner, rule.on());
+        }
+    }
+}
+
 /// Remove every leaf of `target_master`'s identity from ALL of a server's
 /// per-channel MLS subgroups, one commit per subgroup. Used by kick/ban/leave so
 /// a removed human loses access to restricted channels, not just the server-wide
@@ -2840,7 +3237,7 @@ pub(crate) fn ws_room_for_peer(
 }
 
 /// Where a frame for `peer_str` goes: a room that shows it to us, else the room a peer
-/// the relay hides from us last spoke from (a guest reading public channels). Never
+/// the relay hides from us last spoke from (a joiner a locked room hides). Never
 /// a sign that the peer is online: only sends use it.
 pub(crate) fn send_room_for_peer(
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
@@ -3434,6 +3831,37 @@ pub(crate) fn welcome_grace_start(welcome_due: bool) -> std::time::Instant {
     if welcome_due { now } else { super::types::earlier_by(now, MLS_WELCOME_GRACE) }
 }
 
+/// The server's owner master, by its role in our CRDT.
+fn crdt_owner(state: &crate::crdt::server_state::ServerState) -> Option<&String> {
+    state.members.keys().find(|m| {
+        state.roles.get(*m).is_some_and(|r| *r.read() == crate::crdt::operations::MemberRole::Owner)
+    })
+}
+
+/// A skipped commit frame (broadcast or catch-up) into `epoch` that is not the commit we
+/// merged there: the owner's copy forked from ours ([`probe_silent_owners`] keeps probing
+/// an owner that sent one into the epoch we still hold).
+/// Only a device our copy certifies as the owner's may set the one fork slot: any room
+/// device can send a skipped frame, and the owner is the only master ever probed for it.
+pub(crate) fn note_fork_on_skip(
+    mls: &MlsManager,
+    state: Option<&crate::crdt::server_state::ServerState>,
+    group_key: &str,
+    epoch: u64,
+    commit_b64: &str,
+    frame_sender: &str,
+) {
+    let Some(owner) = state.and_then(crdt_owner) else { return };
+    let owners_leaf = mls.group_leaves(group_key).iter().any(|l| l.bound().is_some_and(|b| b.device == frame_sender && b.master == *owner));
+    if !owners_leaf {
+        return;
+    }
+    let ours = mls.cached_commits_after(group_key, epoch.saturating_sub(1), epoch).and_then(|c| c.into_iter().find(|(e, _)| *e == epoch));
+    if ours.is_some_and(|(_, c)| c != commit_b64) {
+        mls.lead.note_fork(group_key, epoch, owner);
+    }
+}
+
 /// Apply one MlsCommit frame. Shared by the `MlsCommit` broadcast arm and the
 /// `MlsCommitCatchup` replay loop so both get identical validation and recovery
 /// BY CONSTRUCTION. `frame_sender` is the device the relay says sent the frame.
@@ -3474,6 +3902,7 @@ pub(crate) async fn handle_mls_commit_frame(
     if already_applied {
         let we = wire_epoch.unwrap_or(0);
         hollow_log!("[HOLLOW-MLS] Skipping commit for {group_key} at epoch {we} — already at/past it");
+        note_fork_on_skip(mls_mgr, server_states.get(server_id), &group_key, we, commit_b64, frame_sender);
         return CommitApplyOutcome::Skipped;
     }
     let commit_bytes = match base64::engine::general_purpose::STANDARD.decode(commit_b64) {
@@ -3965,6 +4394,10 @@ pub(crate) fn leafless_may_answer_request(
     }
     match channel_id {
         None => {
+            // A member's Welcome before our settling would seat a leaf our view drops.
+            if leaf_ask_waits_for_settling(state, local_peer) {
+                return false;
+            }
             mls.lead.settle_walk(server_id, super::standing::membership_span(state, local_peer));
             let target = mls
                 .lead
@@ -3972,6 +4405,8 @@ pub(crate) fn leafless_may_answer_request(
                 .or_else(|| leaf_ask_target(mls, state, server_id, local_peer, ws_room_peers).map(|(t, _)| t));
             super::standing::leafless_may_answer(state, requester, target.as_deref())
         }
+        // A subgroup's Welcome before our settling seats members our view drops just the same.
+        Some(_) if leaf_ask_waits_for_settling(state, local_peer) => false,
         Some(cid) => {
             let lead = responder_view(mls, state, server_id, Some(cid));
             may_repair_our_leaf(state, Some(cid), local_peer, ws_room_peers, requester, &lead)
@@ -4268,7 +4703,9 @@ pub(crate) fn handle_epoch_hint(
         if !direct_probe {
             return;
         }
-        let key = format!("{group_key}|{from_master}|echo");
+        // Per prober DEVICE: each device of an identity runs its own silence clock, so a
+        // sibling's echo leaves its own probe unanswered.
+        let key = format!("{group_key}|{from_peer}|echo");
         if epoch_hint_cooldown.get(&key).is_some_and(|t| t.elapsed() < EPOCH_ECHO_GAP) {
             return;
         }
@@ -4290,6 +4727,11 @@ pub(crate) fn handle_epoch_hint(
     // recovery, KEEP too: 8.8 class 3, R34-11).
     if !(state.members.keys().any(|m| super::resolver::same_identity(m, from_peer)) || state.keeps_peer(from_peer)) {
         hollow_log!("[HOLLOW-MLS] No epoch service for non-member {from_peer} for {group_key}");
+        // A prober holding a bound leaf in our copy hears our echo all the same: it holds
+        // this epoch's secrets already, and its silence clock must not count our copy out.
+        if mls_mgr.group_leaves(&group_key).iter().any(|l| l.bound().is_some_and(|b| b.device == from_peer)) {
+            echo(mls_mgr, epoch_hint_cooldown);
+        }
         // ...but their hint may be the only evidence that WE are behind, and acting on
         // it costs one throttled probe to a peer we ALREADY trust. This is the
         // reconnect race: dropping it discarded the only heal trigger.
@@ -4478,8 +4920,12 @@ pub(crate) fn send_epoch_probe(
     let sent = send_raw_to_identity(ws_cmd_tx, ws_room_peers, &authority, data);
     if sent > 0 {
         // Under standing every leaf holder echoes a probe, so only there does silence count.
-        mls_mgr.lead.note_probe(&group_key, &super::resolver::resolve(&authority), lead.rule.on());
-        mls_mgr.lead.note_repair_invite(&group_key, &super::resolver::resolve(&authority));
+        let probed = super::resolver::resolve(&authority);
+        if state.current_owner().as_deref() == Some(probed.as_str()) {
+            mls_mgr.lead.note_owner(&group_key, &probed);
+        }
+        mls_mgr.lead.note_probe(&group_key, &probed, lead.rule.on());
+        mls_mgr.lead.note_repair_invite(&group_key, &probed);
         hollow_log!("[HOLLOW-MLS] Sent epoch probe (epoch {own_epoch}) to authority {authority} for {group_key}");
     }
     sent > 0
@@ -4727,6 +5173,31 @@ mod tests {
         super::super::resolver::clear_all();
     }
 
+    /// HOL-SEC-209: every KeyPackage request we send states our copy of the group, so a
+    /// holder judges a repair of its leaf by that copy and not by the window alone. No
+    /// send site builds one by hand, the subgroup pulls of a coordinator included.
+    #[test]
+    fn every_key_package_request_states_our_copy() {
+        for (name, src) in [
+            ("crypto_handler.rs", include_str!("crypto_handler.rs")),
+            ("swarm.rs", include_str!("swarm.rs")),
+            ("mls_authority.rs", include_str!("mls_authority.rs")),
+            ("standing.rs", include_str!("standing.rs")),
+        ] {
+            let src = src.replace("\r\n", "\n");
+            let live = src.split("\nmod tests {").next().unwrap();
+            let mut built = 0;
+            for (at, _) in live.match_indices("MlsKeyPackageRequest {") {
+                let body = &live[at..at + live[at..].find('}').expect("the literal ends")];
+                if body.contains("server_id:") {
+                    built += 1;
+                    assert!(body.contains("view: our_epoch_view("), "{name}: a KeyPackage request states no copy: {body}");
+                }
+            }
+            assert_eq!(built, usize::from(name == "crypto_handler.rs"), "{name}: requests built outside key_package_request");
+        }
+    }
+
     #[test]
     fn coordinator_election_lowest_wins() {
         let members = vec!["peer_c".into(), "peer_a".into(), "peer_b".into()];
@@ -4867,6 +5338,7 @@ mod tests {
         }
         let group = crate::crypto::subgroup_id("sg_srv", &state.subgroup_channel_ids()[0]);
         let mut mls = MlsManager::new(&kp, &kp).unwrap();
+        mls.lead.list_room("sg_srv", true);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let rooms = HashMap::new();
         let (mut key_packages, mut removals) = (HashMap::new(), HashMap::new());
@@ -5920,7 +6392,7 @@ mod tests {
     }
 
     /// Each rich field is bound: flipping one changes the digest, so a relay
-    /// cannot repaint a public-channel card's author line or point its play
+    /// cannot repaint a card's author line or point its play
     /// button somewhere else while the signature still verifies.
     #[test]
     fn rich_fields_are_bound_by_the_digest() {
@@ -6740,9 +7212,9 @@ mod tests {
 
     /// The channel ingest gates are only as good as their callers: a unit test on a
     /// rule cannot see a receive path that stopped asking. Every MLS receiver binds
-    /// the envelope to its group before acting, every plaintext public arm asks
-    /// `public_frame_accepted`, the Olm fallback runs the shared ingest, and the push
-    /// path applies the live post gate.
+    /// the envelope to its group before acting, no plaintext channel arm is left (the
+    /// removed public channels' frames are refused by name), the Olm fallback runs the
+    /// shared ingest, and the push path applies the live post gate.
     #[test]
     fn channel_ingest_gates_stay_wired() {
         let node = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("node");
@@ -6757,14 +7229,13 @@ mod tests {
             let arm = between(src, "HavenMessage::MlsChannelMessage {", "match envelope {");
             assert!(arm.contains("mls_envelope_fits_group("), "{name}: MLS envelope not bound to its group");
         }
-        for kind in [
-            "PublicChannelMessage", "PublicChannelEdit", "PublicLinkPreviewSet",
-            "PublicChannelDelete", "PublicChannelAddReaction", "PublicChannelRemoveReaction",
-        ] {
-            let arm = between(&swarm, &format!("        HavenMessage::{kind} {{"), "=> {");
-            let body = between(&swarm, &arm, "message_ops::handle_envelope_");
-            assert!(body.contains("public_frame_accepted("), "swarm.rs: {kind} skips the public check");
+        for (name, src) in [("swarm.rs", &swarm), ("fetch.rs", &fetch)] {
+            assert!(!src.contains("HavenMessage::Public"), "{name}: a public-channel arm is back");
         }
+        assert!(
+            between(&swarm, "HavenMessage::RetiredPublic {} => {", "\n        }").contains("Dropped a removed public-channel frame"),
+            "swarm.rs: a removed public-channel frame reaches a handler",
+        );
         for arm in ["HavenMessage::ChannelNotificationHint { server_id", "MessageEnvelope::ChannelHint { sid"] {
             assert!(between(&swarm, arm, ").await;").contains("message_ops::deliver_channel_hint("), "swarm.rs: {arm} skips the shared hint gate");
         }
@@ -6790,8 +7261,14 @@ mod tests {
         );
         let olm = between(&swarm, "Ok(MessageEnvelope::ChannelMessage { inner }) => {", "Ok(MessageEnvelope::ChannelSyncBatch");
         assert!(olm.contains("message_ops::handle_envelope_channel_message("), "swarm.rs: the Olm arm has its own ingest again");
-        let public = between(&fetch, "HavenMessage::PublicChannelMessage {", "insert_channel_row(");
-        assert!(public.contains("public_frame_accepted(") && public.contains("fetch_post_refused("));
+        // HOL-SEC-272: both live arms drop a post for a server we hold no state for.
+        for arm in ["Ok(MessageEnvelope::ChannelMessage { inner }) => {", "                            MessageEnvelope::ChannelMessage { inner } => {"] {
+            let body = between(&swarm, arm, ").await;");
+            assert!(
+                body.contains("let Some(state) = server_states.get(&sid) else {") && body.contains("Some(state), slow_mode_clock"),
+                "swarm.rs: {arm} ingests a post for a server it holds no state for",
+            );
+        }
         let mls = between(&fetch, "MessageEnvelope::ChannelMessage { inner } => {", "insert_channel_row(");
         assert!(mls.contains("fetch_post_refused("), "fetch.rs: MLS posts skip the live post gate");
         // ID-1: a leaf the master certified but its roster does not admit is nobody.
@@ -6815,13 +7292,7 @@ mod tests {
             assert!(receive.contains(gate), "sync_handler.rs: receive_channel_page skips {gate}");
         }
         assert!(between(&read("sync_handler.rs"), "pub(crate) fn page_sender_allowed(", "\n}").contains("sync_partner("), "sync_handler.rs: pages land from a revoked key");
-        // Section 13: a guest cannot judge a post's device, so the public answer serves
-        // only what our own gate takes, and every live arm hands the proof to the ingest.
-        let arm = between(&swarm, "HavenMessage::PublicChannelSyncRequest { server_id, channel_id, before_timestamp } => {", "HavenMessage::PublicChannelSyncResponse {");
-        assert!(arm.contains("sync_handler::guest_page_items("), "swarm.rs: the public sync answer packs its own page");
-        let served = between(&read("sync_handler.rs"), "pub(crate) fn guest_page_items(", "\n}\n");
-        assert!(served.contains("post_proof::filter_page("), "sync_handler.rs: the public sync answer serves posts or changes no device proves");
-        assert!(served.contains("attach_change_proofs("), "sync_handler.rs: the public sync answer serves changes without their proofs");
+        // Section 13: every live arm hands the proof to the ingest.
         for handler in ["handle_envelope_delete_message(", "handle_envelope_add_reaction(", "handle_envelope_remove_reaction(", "handle_envelope_link_preview_set("] {
             assert!(between(&ops, &format!("pub(crate) async fn {handler}"), "\n}\n").contains("post_proof::change_refused("), "message_ops.rs: {handler} is not judged by its device");
         }
@@ -6829,16 +7300,15 @@ mod tests {
             "Ok(MessageEnvelope::DeleteMessage {", "Ok(MessageEnvelope::AddReaction {", "Ok(MessageEnvelope::RemoveReaction {", "Ok(MessageEnvelope::LinkPreviewSet {",
             "MessageEnvelope::DeleteMessage { mid, ts, sig, pk, sid, cid, dev } => {", "MessageEnvelope::AddReaction { mid, emoji, ts, sig, pk, sid, cid, dev } => {",
             "MessageEnvelope::RemoveReaction { mid, emoji, ts, sig, pk, sid, cid, dev } => {", "MessageEnvelope::LinkPreviewSet { mid, lp, ts, sig, pk, sid, cid, dev } => {",
-            "HavenMessage::PublicChannelDelete {", "HavenMessage::PublicChannelAddReaction {", "HavenMessage::PublicChannelRemoveReaction {", "HavenMessage::PublicLinkPreviewSet {",
         ] {
             assert!(between(&swarm, arm, ").await;").contains(" dev,"), "swarm.rs: {arm} drops the change's proof");
         }
         assert!(between(&ops, "pub(crate) async fn handle_envelope_channel_message(", "persist_incoming_channel_message(").contains("post_proof::refused("));
-        for arm in ["Ok(MessageEnvelope::ChannelMessage { inner }) => {", "MessageEnvelope::ChannelMessage { inner } => {", "HavenMessage::PublicChannelMessage { server_id,"] {
+        for arm in ["Ok(MessageEnvelope::ChannelMessage { inner }) => {", "MessageEnvelope::ChannelMessage { inner } => {"] {
             assert!(between(&swarm, arm, ").await;").contains(", dev,"), "swarm.rs: {arm} drops the post's proof");
         }
         assert!(between(&ops, "pub(crate) async fn handle_envelope_edit_message(", "edit_channel_message(").contains("post_proof::refused("), "message_ops.rs: a live edit is not judged by its device");
-        for arm in ["Ok(MessageEnvelope::EditMessage {", "MessageEnvelope::EditMessage { mid, text: new_text, ts, sig, pk, sid, cid, dev } => {", "HavenMessage::PublicChannelEdit {"] {
+        for arm in ["Ok(MessageEnvelope::EditMessage {", "MessageEnvelope::EditMessage { mid, text: new_text, ts, sig, pk, sid, cid, dev } => {"] {
             assert!(between(&swarm, arm, ").await;").contains(" dev,"), "swarm.rs: {arm} drops the edit's proof");
         }
         let dm_sync = include_str!("dm_sync.rs").replace("\r\n", "\n");
@@ -7567,7 +8037,7 @@ mod standing_golden_tests {
         }
         state.roles.insert("p1".into(), AdminLwwReg::new(MemberRole::Admin, crate::crdt::hlc::HlcTimestamp::zero("a"), 3));
         let leaves: HashMap<String, String> = ["own", "p0", "p1", "unfit"].iter().map(|m| (m.to_string(), m.to_string())).collect();
-        let on = Rule::Standing(Some(super::super::standing::Holders { leaves, us: String::new(), declaring: Default::default() }));
+        let on = Rule::Standing(Some(super::super::standing::Holders { leaves, ..Default::default() }));
         let members: Vec<String> = ["p0", "p1", "unfit"].iter().map(|m| m.to_string()).collect();
         let peers: Peers = [("room".to_string(), members.iter().cloned().collect())].into();
         let unfit: HashSet<String> = ["unfit".to_string()].into();
@@ -7575,6 +8045,31 @@ mod standing_golden_tests {
         assert_eq!(fit_coordinator(Some("unfit".into()), &members, "zz", &peers, &unfit, &state, &Rule::Old).as_deref(), Some("p0"));
         assert_eq!(elect_server_coordinator(&state, &members, "zz", &peers, &on).as_deref(), Some("p1"));
         assert_eq!(elect_server_coordinator(&state, &members, "zz", &peers, &Rule::Old).as_deref(), Some("p0"));
+    }
+
+    /// An owner our probes found silent holds no copy to commit from: it neither leads
+    /// the server election nor stands in its fallback, while heard it leads as before,
+    /// and the owner's own device never passes over itself.
+    #[test]
+    fn a_silent_owner_neither_leads_nor_stands_in_the_server_election() {
+        use crate::crdt::admin_lww::AdminLwwReg;
+        use crate::crdt::operations::MemberRole;
+        let mut state = ServerState::new("0123456789abcdef0123456789abcdef01234567".into(), "s".into(), "own".into());
+        for m in ["own", "p0", "p1"] {
+            state.members.insert(m.into(), MemberInfo { peer_id: m.into(), display_name: m.into() });
+        }
+        state.roles.insert("p1".into(), AdminLwwReg::new(MemberRole::Admin, crate::crdt::hlc::HlcTimestamp::zero("a"), 3));
+        let leaves: HashMap<String, String> = ["own", "p0", "p1"].iter().map(|m| (m.to_string(), m.to_string())).collect();
+        use super::super::standing::Holders;
+        let heard = Holders::from(leaves);
+        let silent = Holders { silent: ["own".to_string()].into(), ..heard.clone() };
+        let (heard, silent) = (Rule::Standing(Some(heard)), Rule::Standing(Some(silent)));
+        let members: Vec<String> = ["own", "p0", "p1"].iter().map(|m| m.to_string()).collect();
+        let peers: Peers = [("room".to_string(), members.iter().cloned().collect())].into();
+        assert!(silent.silent("own") && !heard.silent("own"));
+        assert_eq!(elect_server_coordinator(&state, &members, "p0", &peers, &heard).as_deref(), Some("own"));
+        assert_eq!(elect_server_coordinator(&state, &members, "p0", &peers, &silent).as_deref(), Some("p1"), "the silent owner still leads");
+        assert_eq!(elect_server_coordinator(&state, &members, "own", &peers, &silent).as_deref(), Some("own"), "the owner passed over itself");
     }
 
     #[test]
@@ -7962,5 +8457,1055 @@ mod w1_msg4_tests {
         let payload = message_signing_payload_v2("dm", "rcpt", &a_id, 3, &x, &over);
         let (sig, pk) = sign_message(&a, &a_pk, &payload);
         assert!(!verify_message_signature_v2(&a_id, sig.as_deref(), pk.as_deref(), "dm", "rcpt", 3, &x, &over, &mut PkCache::new()));
+    }
+}
+
+#[cfg(test)]
+mod a16_owner_seat_tests {
+    use super::*;
+    use crate::crdt::admin_lww::AdminLwwReg;
+    use crate::crdt::hlc::HlcTimestamp;
+    use crate::crdt::operations::MemberRole;
+    use crate::crdt::server_state::{ChannelVisibility, MemberInfo, ServerState};
+    use crate::identity::native_identity::NativeKeypair;
+    use super::super::standing::{Holders, LeadBook, SILENCE_AFTER};
+    use super::super::ws_client::WsCommand;
+    use std::collections::{HashMap, HashSet};
+    use std::time::Instant;
+
+    type Peers = HashMap<String, HashSet<String>>;
+
+    fn kp(b: u8) -> NativeKeypair {
+        NativeKeypair::from_secret_bytes(&[b; 32])
+    }
+
+    async fn as_node<T>(away: bool, f: impl FnOnce() -> T) -> T {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(away));
+        super::super::ws_client::with_test_away(flag, async move { f() }).await
+    }
+
+    fn sid(tag: &str) -> String {
+        format!("{tag:0>40}")
+    }
+
+    fn rooms(room: &str, peers: &[&str]) -> Peers {
+        [(room.to_string(), peers.iter().map(|p| p.to_string()).collect())].into()
+    }
+
+    fn member(state: &mut ServerState, m: &str, role: Option<MemberRole>) {
+        state.members.insert(m.to_string(), MemberInfo { peer_id: m.to_string(), display_name: m.to_string() });
+        if let Some(role) = role {
+            state.roles.insert(m.to_string(), AdminLwwReg::new(role, HlcTimestamp::zero("a"), 3));
+        }
+    }
+
+    /// Every direct frame of `kind` (a lowercase fragment of its JSON) sent, by target.
+    fn sent_to(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsCommand>, kind: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let WsCommand::SendDirect { target_peer, data, .. } = cmd
+                && String::from_utf8_lossy(&data).to_lowercase().replace('_', "").contains(kind)
+            {
+                out.push(target_peer);
+            }
+        }
+        out
+    }
+
+    /// Review R1: each prober DEVICE runs its own silence clock, so the owner's echo gap is
+    /// per device. Two sibling devices probing within 5 s both hear the owner holding a
+    /// copy, and neither elects itself beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn each_sibling_prober_hears_the_owners_echo() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("a16a1");
+        let (o_dev, o_master, p1_dev, p2_dev, p_master) = (kp(211), kp(212), kp(213), kp(214), kp(215));
+        let (od, om, p1, p2, pm) = (o_dev.peer_id(), o_master.peer_id(), p1_dev.peer_id(), p2_dev.peer_id(), p_master.peer_id());
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        super::super::resolver::update_many(&pm, [p1.as_str(), p2.as_str()]);
+        let mut mls = MlsManager::new(&o_dev, &o_master).unwrap();
+        mls.create_group(&sid).unwrap();
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &om, None);
+        member(&mut state, &pm, None);
+        let states = HashMap::from([(sid.clone(), state)]);
+        let online = rooms(&sid, &[&od, &p1, &p2]);
+        let epoch = mls.epoch(&sid).unwrap();
+        let digest = mls.epoch_auth_digest(&sid);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cooldown = HashMap::new();
+        handle_epoch_hint(&mut mls, &tx, &online, &states, &mut cooldown, &sid, None, epoch, digest.as_deref(), &p1, &om, true, true);
+        assert_eq!(sent_to(&mut rx, "epochprobe"), vec![p1.clone()], "precondition: the first sibling hears the echo");
+        handle_epoch_hint(&mut mls, &tx, &online, &states, &mut cooldown, &sid, None, epoch, digest.as_deref(), &p2, &om, true, true);
+        let p2_heard = sent_to(&mut rx, "epochprobe").iter().filter(|t| **t == p2).count();
+        // What the second sibling then concludes on its own clock, and whom it elects.
+        let book = LeadBook::default();
+        let t0 = Instant::now();
+        book.note_owner(&sid, &om);
+        book.note_probe_at(&sid, &om, true, t0);
+        if p2_heard > 0 {
+            book.heard(&sid, &om);
+        }
+        let silent = book.skipped_at(&sid, t0 + SILENCE_AFTER);
+        let leaves: HashMap<String, String> = [(od.clone(), om.clone()), (p1.clone(), pm.clone()), (p2.clone(), pm.clone())].into();
+        let p2_rule = Rule::Standing(Some(Holders { us: p2.clone(), silent: silent.clone(), ..Holders::from(leaves.clone()) }));
+        let o_rule = Rule::Standing(Some(Holders { us: od.clone(), ..Holders::from(leaves) }));
+        let tree = vec![od.clone(), p1.clone(), p2.clone()];
+        let st = &states[&sid];
+        let p2_elects = elect_server_coordinator(st, &tree, &pm, &online, &p2_rule);
+        let owner_elects = elect_server_coordinator(st, &tree, &om, &online, &o_rule);
+        super::super::resolver::clear_all();
+        assert!(
+            p2_heard == 1 && p2_elects == owner_elects,
+            "the second sibling heard {p2_heard} echo(es), found {silent:?} silent and elects {p2_elects:?} while the owner, \
+             holding a copy, elects {owner_elects:?}: two committers",
+        );
+    }
+
+    /// Review R2: an owner whose CRDT does not list the prober yet still echoes a prober
+    /// holding a bound leaf in its copy, while a stranger outside the copy hears nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_owner_holding_a_copy_echoes_a_member_its_crdt_lacks() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("a16a2");
+        let (o_dev, o_master, p_dev, p_master, x_dev) = (kp(221), kp(222), kp(223), kp(224), kp(225));
+        let (od, om, pd, pm, xd) = (o_dev.peer_id(), o_master.peer_id(), p_dev.peer_id(), p_master.peer_id(), x_dev.peer_id());
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        super::super::resolver::update_many(&pm, [pd.as_str()]);
+        let mut mls = MlsManager::new(&o_dev, &o_master).unwrap();
+        mls.create_group(&sid).unwrap();
+        let prober = MlsManager::new(&p_dev, &p_master).unwrap();
+        let p_kp = crate::crypto::throwaway_key_package_for_test(&prober, &sid);
+        mls.add_member(&sid, &p_kp).unwrap();
+        mls.merge_pending_commit(&sid).unwrap();
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &om, None);
+        let states = HashMap::from([(sid.clone(), state)]);
+        let online = rooms(&sid, &[&od, &pd, &xd]);
+        let epoch = mls.epoch(&sid).unwrap();
+        let digest = mls.epoch_auth_digest(&sid);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cooldown = HashMap::new();
+        for from in [&pd, &xd] {
+            handle_epoch_hint(&mut mls, &tx, &online, &states, &mut cooldown, &sid, None, epoch, digest.as_deref(), from, &om, true, true);
+        }
+        let heard = sent_to(&mut rx, "epochprobe");
+        super::super::resolver::clear_all();
+        assert_eq!(heard, vec![pd], "an owner holding a copy sent no echo to a leaf of it, or echoed a stranger");
+    }
+
+    /// Review R4: who answers a join ask passes over no owner our probes found silent: it
+    /// holds no MLS copy, yet answers joins from the CRDT, and the committer election that
+    /// does pass over it must not make a second answerer.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_join_ask_stays_with_the_owner_our_probes_found_silent() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("a16a4");
+        let (p_dev, p_master, o_dev, o_master) = (kp(241), kp(242), kp(243), kp(244));
+        let (pd, pm, od, om) = (p_dev.peer_id(), p_master.peer_id(), o_dev.peer_id(), o_master.peer_id());
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        super::super::resolver::update_many(&pm, [pd.as_str()]);
+        let mut mls = MlsManager::new(&p_dev, &p_master).unwrap();
+        mls.create_group(&sid).unwrap();
+        let owner = MlsManager::new(&o_dev, &o_master).unwrap();
+        mls.add_member(&sid, &crate::crypto::throwaway_key_package_for_test(&owner, &sid)).unwrap();
+        mls.merge_pending_commit(&sid).unwrap();
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &om, None);
+        member(&mut state, &pm, None);
+        let online = rooms(&sid, &[&pd, &od]);
+        let t0 = Instant::now();
+        mls.lead.note_owner(&sid, &om);
+        mls.lead.note_probe_at(&sid, &om, true, t0);
+        assert!(mls.lead.skipped_at(&sid, t0 + SILENCE_AFTER).contains(&om), "precondition: the owner is silent to us");
+        let candidates = vec![om.clone(), pm.clone()];
+        let committer = elect_server_coordinator(&state, &candidates, &pm, &online, &super::super::standing::rule(&mls, &state, &sid));
+        let answerer = join_coordinator(Some(&mls), &state, &candidates, &pm, &online);
+        super::super::resolver::clear_all();
+        assert_eq!(committer.as_deref(), Some(pm.as_str()), "precondition: the committer passes over the silent owner");
+        assert_eq!(answerer.as_deref(), Some(om.as_str()), "a member answers the join beside the owner");
+    }
+
+    /// The subgroup twin of the server election: an owner our probes found silent there
+    /// neither leads nor stands in the fallback; heard, it leads; it never passes over itself.
+    #[test]
+    fn a_silent_owner_neither_leads_nor_stands_in_a_subgroup_election() {
+        let mut state = ServerState::new(sid("a16a5"), "s".into(), "own".into());
+        for m in ["own", "p0"] {
+            member(&mut state, m, None);
+        }
+        member(&mut state, "p1", Some(MemberRole::Admin));
+        let cid = state.channels.keys().next().unwrap().clone();
+        let leaves: HashMap<String, String> = ["own", "p0", "p1"].iter().map(|m| (m.to_string(), m.to_string())).collect();
+        let heard = Holders::from(leaves);
+        let silent = Holders { silent: ["own".to_string()].into(), ..heard.clone() };
+        let (heard, silent) = (Rule::Standing(Some(heard)), Rule::Standing(Some(silent)));
+        let peers = rooms("room", &["own", "p0", "p1"]);
+        assert_eq!(elect_subgroup_coordinator(&state, &cid, "p0", &peers, &heard).as_deref(), Some("own"));
+        assert_eq!(elect_subgroup_coordinator(&state, &cid, "p0", &peers, &silent).as_deref(), Some("p1"), "the silent owner still leads");
+        let only_owner_and_us = Rule::Standing(Some(Holders {
+            silent: ["own".to_string()].into(),
+            ..Holders::from(HashMap::from([("own".to_string(), "own".to_string()), ("p0".to_string(), "p0".to_string())]))
+        }));
+        assert_eq!(elect_subgroup_coordinator(&state, &cid, "p0", &peers, &only_owner_and_us).as_deref(), Some("p0"), "the silent owner stands in the fallback");
+        assert_eq!(elect_subgroup_coordinator(&state, &cid, "own", &peers, &silent).as_deref(), Some("own"), "the owner passed over itself");
+    }
+
+    /// The pull's own filters, without the member's gate or the committer's: no request
+    /// to a banned member or to one that may not see the channel, one to a qualifier.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_pull_asks_no_banned_or_channel_blind_member() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("a16a6");
+        let (o_dev, o_master) = (kp(231), kp(232));
+        let (od, om) = (o_dev.peer_id(), o_master.peer_id());
+        let devs: Vec<(String, String)> = [(233u8, 234u8), (235, 236), (237, 238)].iter().map(|(d, m)| (kp(*d).peer_id(), kp(*m).peer_id())).collect();
+        let [(ed, em), (cd, cm), (bd, bm)] = [devs[0].clone(), devs[1].clone(), devs[2].clone()];
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        for (d, m) in &devs {
+            super::super::resolver::update_many(m, [d.as_str()]);
+        }
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &om, None);
+        member(&mut state, &em, Some(MemberRole::Admin));
+        member(&mut state, &cm, None);
+        member(&mut state, &bm, Some(MemberRole::Admin));
+        state.banned_members.insert(bm.clone(), AdminLwwReg::new(true, HlcTimestamp::zero("a"), 3));
+        for channel in state.channels.values_mut() {
+            channel.visibility = ChannelVisibility::AdminPlus;
+        }
+        let cid = state.subgroup_channel_ids()[0].clone();
+        let mut mls = MlsManager::new(&o_dev, &o_master).unwrap();
+        mls.create_group(&crate::crypto::subgroup_id(&sid, &cid)).unwrap();
+        let states = HashMap::from([(sid.clone(), state)]);
+        let online = rooms(&sid, &[&od, &ed, &cd, &bd]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let group = crate::crypto::subgroup_id(&sid, &cid);
+        assert!(mls.is_active(&group) && states[&sid].channel_uses_subgroup(&cid), "precondition: an active subgroup");
+        assert_eq!(subgroup_committer(&mls, &states[&sid], &cid, &om, &online).as_deref(), Some(om.as_str()), "precondition: we commit for it");
+        assert!(states[&sid].can_see_channel(&em, &cid) && peer_is_reachable(&online, &em), "precondition: the qualifier may see it and is online");
+        as_node(false, || pull_unseated_qualifiers(&mls, &tx, &online, &states, &HashMap::new(), &om)).await;
+        let asked = sent_to(&mut rx, "mlskpreq");
+        super::super::resolver::clear_all();
+        assert!(!asked.contains(&bd), "the pull asked a banned member");
+        assert!(!asked.contains(&cd), "the pull asked a member who may not see the channel");
+        assert_eq!(asked, vec![ed], "the pull missed the qualifier");
+    }
+
+    /// Ask first: a device with no copy of a subgroup it would found waits on its walk of
+    /// the members, except for a restriction its own command just made; Legacy never waits.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_device_with_no_copy_founds_a_subgroup_only_once_the_members_seat_nobody() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("a16a7");
+        let (o_dev, o_master, j_dev, j_master) = (kp(251), kp(252), kp(253), kp(254));
+        let (od, om, jd, jm) = (o_dev.peer_id(), o_master.peer_id(), j_dev.peer_id(), j_master.peer_id());
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        super::super::resolver::update_many(&jm, [jd.as_str()]);
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &om, None);
+        member(&mut state, &jm, Some(MemberRole::Admin));
+        for channel in state.channels.values_mut() {
+            channel.visibility = ChannelVisibility::AdminPlus;
+        }
+        let cid = state.subgroup_channel_ids()[0].clone();
+        let group = crate::crypto::subgroup_id(&sid, &cid);
+        let mut mls = MlsManager::new(&o_dev, &o_master).unwrap();
+        mls.lead.list_room(&sid, true);
+        let online = rooms(&sid, &[&od, &jd]);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut key_packages, mut removals) = (HashMap::new(), HashMap::new());
+        let mut reconcile = |mls: &mut MlsManager, state: &ServerState| {
+            reconcile_subgroups_for_server(mls, &tx, &online, &mut key_packages, &mut removals, state, &sid, &om, Some(&cid))
+        };
+        as_node(false, || reconcile(&mut mls, &state)).await;
+        assert!(!mls.has_group(&group), "the owner founded a copy beside the one a member may hold");
+        // J said it cannot seat us: the pass is over and nobody took our package.
+        let span = super::super::standing::membership_span(&state, &om);
+        mls.lead.note_walk_ask(&group, &jm, vec![jd.clone()], b"pkg".to_vec(), false, span);
+        assert!(founding_waits_on_members(&mls, &state, &group, &om, &online), "a target that has not answered yet");
+        // An asker the walk never reached: its own package says only that it holds no copy.
+        let asker = crate::crypto::LeafIdentity { device: kp(239).peer_id(), master: kp(240).peer_id() };
+        let founds = |mls: &MlsManager| super::super::mls_authority::founds_on_key_package(mls, &state, &group, Some(&cid), &asker, false, &om, &online);
+        assert!(!founds(&mls), "a member's subgroup KeyPackage made us found before the members answered");
+        mls.lead.note_ack(&group, &jd, &super::super::standing::package_tag(b"pkg"), super::super::standing::KpOutcome::Cannot);
+        assert!(!founding_waits_on_members(&mls, &state, &group, &om, &online), "every member said it cannot seat us");
+        assert!(founds(&mls), "the members seat nobody, yet a member's KeyPackage founds nothing");
+        // The batch tick founds it then.
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("a16.db").to_str().unwrap().to_string();
+        let pass = "cd".repeat(32);
+        crate::storage::MessageStore::open(&db, &pass).unwrap();
+        let store = crate::crypto::CryptoStore::open(db, pass).unwrap();
+        let states = HashMap::from([(sid.clone(), state.clone())]);
+        let (mut kps, mut rms, mut asked) = (HashMap::new(), HashMap::new(), HashMap::new());
+        as_node(false, || tend_own_subgroups(&mut mls, &store, &tx, &online, &states, &mut kps, &mut rms, &HashMap::new(), &mut asked, &om)).await;
+        assert!(mls.has_group(&group), "once the members seat nobody the batch tick founds it");
+        // A restriction our own command makes founds at once.
+        let mut fresh = MlsManager::new(&o_dev, &o_master).unwrap();
+        fresh.lead.list_room(&sid, true);
+        note_fresh_restriction(&fresh, true, &state, &cid);
+        assert!(founding_waits_on_members(&fresh, &state, &group, &om, &online), "a channel restricted before our command is no fresh one");
+        note_fresh_restriction(&fresh, false, &state, &cid);
+        as_node(false, || reconcile(&mut fresh, &state)).await;
+        assert!(fresh.has_group(&group), "the owner's own restriction waits on members who cannot hold it yet");
+        let mut legacy = state.clone();
+        legacy.server_id = "legacy_srv".into();
+        let old = MlsManager::new(&o_dev, &o_master).unwrap();
+        old.lead.list_room("legacy_srv", true);
+        assert!(!founding_waits_on_members(&old, &legacy, &crate::crypto::subgroup_id("legacy_srv", &cid), &om, &online), "a Legacy server has no walk to wait on");
+        super::super::resolver::clear_all();
+    }
+
+    /// The server-group twin of ask first: a lone owner device holding no copy founds none
+    /// on a member's KeyPackage while its walk is short of a pass, while a member took its
+    /// package, and after one pass a target only stayed silent in; it founds once a pass
+    /// seated nobody (every target said it cannot, or a second quiet pass).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_lone_owner_device_with_no_copy_founds_only_after_a_pass_nobody_took_its_package() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("a16a8");
+        let (o_dev, o_master, j_dev, j_master) = (kp(245), kp(246), kp(247), kp(248));
+        let (od, om, jd, jm) = (o_dev.peer_id(), o_master.peer_id(), j_dev.peer_id(), j_master.peer_id());
+        let (nd, nm) = (kp(249).peer_id(), kp(250).peer_id());
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        super::super::resolver::update_many(&jm, [jd.as_str()]);
+        super::super::resolver::update_many(&nm, [nd.as_str()]);
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &om, None);
+        member(&mut state, &jm, Some(MemberRole::Admin));
+        member(&mut state, &nm, None);
+        let mls = MlsManager::new(&o_dev, &o_master).unwrap();
+        mls.lead.list_room(&sid, true);
+        let online = rooms(&sid, &[&od, &jd, &nd]);
+        // N asks us for a leaf: N holds no copy, J may.
+        let joiner = crate::crypto::LeafIdentity { device: nd.clone(), master: nm.clone() };
+        let founds = |mls: &MlsManager| super::super::mls_authority::founds_on_key_package(mls, &state, &sid, None, &joiner, false, &om, &online);
+        assert!(!founds(&mls), "an owner device with no copy founds before asking the members");
+        let alone = rooms(&sid, &[&od, &nd]);
+        let lone = MlsManager::new(&o_dev, &o_master).unwrap();
+        lone.lead.list_room(&sid, true);
+        assert!(
+            super::super::mls_authority::founds_on_key_package(&lone, &state, &sid, None, &joiner, false, &om, &alone),
+            "the only member online asked us for a leaf, so it holds no copy, yet we wait on it",
+        );
+        let span = super::super::standing::membership_span(&state, &om);
+        let tag = super::super::standing::package_tag(b"pkg");
+        mls.lead.note_walk_ask(&sid, &jm, vec![jd.clone()], b"pkg".to_vec(), false, span);
+        mls.lead.note_ack(&sid, &jd, &tag, super::super::standing::KpOutcome::Commit);
+        assert!(!founds(&mls), "a member took our package, yet we found a copy beside its own");
+        // Next pass: J never answers. One quiet pass is not enough, a second one is.
+        let quiet = MlsManager::new(&o_dev, &o_master).unwrap();
+        quiet.lead.note_walk_ask(&sid, &jm, vec![jd.clone()], b"pkg".to_vec(), false, span);
+        let later = Instant::now() + super::super::standing::WALK_STEP;
+        let order = vec![jm.clone()];
+        assert!(!quiet.lead.nobody_seats_at(&sid, &order, later), "one lost frame founds a second copy");
+        quiet.lead.note_walk_ask(&sid, &jm, vec![jd.clone()], b"pkg2".to_vec(), true, span);
+        assert!(!quiet.lead.nobody_seats_at(&sid, &order, Instant::now()), "the second pass has not stepped past its target yet");
+        let stepped = Instant::now() + super::super::standing::WALK_STEP;
+        assert!(quiet.lead.nobody_seats_at(&sid, &order, stepped), "two passes nobody answered in never let us found");
+        // Every target said it cannot: one pass is enough.
+        let cannot = MlsManager::new(&o_dev, &o_master).unwrap();
+        cannot.lead.list_room(&sid, true);
+        cannot.lead.note_walk_ask(&sid, &jm, vec![jd.clone()], b"pkg".to_vec(), false, span);
+        cannot.lead.note_ack(&sid, &jd, &tag, super::super::standing::KpOutcome::Cannot);
+        assert!(founds(&cannot), "the members seat nobody, yet the owner device founds no copy");
+        super::super::resolver::clear_all();
+    }
+
+    /// Review R3 at the probe: a probe to the server's owner notes it as the owner, so its
+    /// silence takes the owner's slot even while another responder's skip holds.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_probe_to_the_owner_takes_the_owners_own_slot() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("a16a9");
+        let (p_dev, p_master, o_dev, o_master) = (kp(201), kp(202), kp(203), kp(204));
+        let (pd, pm, od, om) = (p_dev.peer_id(), p_master.peer_id(), o_dev.peer_id(), o_master.peer_id());
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        super::super::resolver::update_many(&pm, [pd.as_str()]);
+        let mut mls = MlsManager::new(&p_dev, &p_master).unwrap();
+        mls.create_group(&sid).unwrap();
+        let owner = MlsManager::new(&o_dev, &o_master).unwrap();
+        mls.add_member(&sid, &crate::crypto::throwaway_key_package_for_test(&owner, &sid)).unwrap();
+        mls.merge_pending_commit(&sid).unwrap();
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &pm, None);
+        let online = rooms(&sid, &[&pd, &od]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        mls.lead.note_probe_at(&sid, "admin", true, Instant::now());
+        assert!(send_epoch_probe(&mls, &tx, &online, &state, &sid, None, &pm, &mut HashMap::new()), "precondition: a probe went out");
+        assert_eq!(sent_to(&mut rx, "epochprobe"), vec![od], "precondition: to the owner");
+        let skipped = mls.lead.skipped_at(&sid, Instant::now() + SILENCE_AFTER);
+        super::super::resolver::clear_all();
+        assert_eq!(skipped, HashSet::from(["admin".to_string(), om]), "the owner's silence fell into the slot another responder holds");
+    }
+
+    /// While an owner is passed over as silent we probe it straight, in the server group
+    /// and in a subgroup alike, though a subgroup's catch-up election passes over it too.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_silent_owner_is_probed_straight_in_every_group_we_hold() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("a16b1");
+        let (p_dev, p_master, o_dev, o_master) = (kp(205), kp(206), kp(207), kp(208));
+        let (pd, pm, od, om) = (p_dev.peer_id(), p_master.peer_id(), o_dev.peer_id(), o_master.peer_id());
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        super::super::resolver::update_many(&pm, [pd.as_str()]);
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &pm, Some(MemberRole::Admin));
+        for channel in state.channels.values_mut() {
+            channel.visibility = ChannelVisibility::AdminPlus;
+        }
+        let cid = state.subgroup_channel_ids()[0].clone();
+        let sub = crate::crypto::subgroup_id(&sid, &cid);
+        let mut mls = MlsManager::new(&p_dev, &p_master).unwrap();
+        let owner = MlsManager::new(&o_dev, &o_master).unwrap();
+        let t0 = Instant::now();
+        for group in [&sid, &sub] {
+            mls.create_group(group).unwrap();
+            mls.add_member(group, &crate::crypto::throwaway_key_package_for_test(&owner, group)).unwrap();
+            mls.merge_pending_commit(group).unwrap();
+            mls.lead.note_owner(group, &om);
+            mls.lead.note_probe_at(group, &om, true, t0);
+            assert!(mls.lead.skipped_at(group, t0 + SILENCE_AFTER).contains(&om), "precondition: the owner is silent in {group}");
+        }
+        let states = HashMap::from([(sid.clone(), state)]);
+        let online = rooms(&sid, &[&pd, &od]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        probe_silent_owners(&mls, &tx, &online, &states, &mut HashMap::new(), &pm);
+        let probed = sent_to(&mut rx, "epochprobe");
+        super::super::resolver::clear_all();
+        assert_eq!(probed, vec![od.clone(), od], "the silent owner was not probed in both groups");
+    }
+
+    /// A silence ended by the owner's late catch-up still leaves a fork at our epoch:
+    /// the owner keeps being probed until it judges the fork, and only its commit at the
+    /// epoch we hold counts as one (0.14.4 subgroup fork, m044 repro).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_owner_whose_commit_forked_our_epoch_is_probed_after_its_silence_ends() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("b5f0a2");
+        let (p_dev, p_master, o_dev, o_master) = (kp(235), kp(236), kp(237), kp(238));
+        let (pd, pm, od, om) = (p_dev.peer_id(), p_master.peer_id(), o_dev.peer_id(), o_master.peer_id());
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        super::super::resolver::update_many(&pm, [pd.as_str()]);
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &pm, Some(MemberRole::Admin));
+        for channel in state.channels.values_mut() {
+            channel.visibility = ChannelVisibility::AdminPlus;
+        }
+        let cid = state.subgroup_channel_ids()[0].clone();
+        let sub = crate::crypto::subgroup_id(&sid, &cid);
+        let mut mls = MlsManager::new(&p_dev, &p_master).unwrap();
+        let owner = MlsManager::new(&o_dev, &o_master).unwrap();
+        mls.create_group(&sub).unwrap();
+        mls.add_member(&sub, &crate::crypto::throwaway_key_package_for_test(&owner, &sub)).unwrap();
+        mls.merge_pending_commit(&sub).unwrap();
+        let epoch = mls.epoch(&sub).unwrap();
+        mls.cache_commit(&sub, epoch, "ours".into());
+        mls.lead.note_owner(&sub, &om);
+        let t0 = Instant::now();
+        mls.lead.note_probe_at(&sub, &om, true, t0);
+        assert!(mls.lead.skipped_at(&sub, t0 + SILENCE_AFTER).contains(&om), "precondition: the owner is silent");
+        mls.lead.heard(&sub, &om);
+        let states = HashMap::from([(sid.clone(), state)]);
+        let online = rooms(&sid, &[&pd, &od]);
+        let probes = |mls: &MlsManager| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            probe_silent_owners(mls, &tx, &online, &states, &mut HashMap::new(), &pm);
+            sent_to(&mut rx, "epochprobe")
+        };
+        assert!(probes(&mls).is_empty(), "precondition: an owner heard and not forked is left alone");
+        let skip = |epoch: u64, commit: &str| note_fork_on_skip(&mls, states.get(&sid), &sub, epoch, commit, &od);
+        skip(epoch, "ours");
+        assert!(probes(&mls).is_empty(), "our own commit again is no fork");
+        skip(epoch + 1, "theirs");
+        assert!(probes(&mls).is_empty(), "a commit past our epoch is no fork of it");
+        skip(epoch, "theirs");
+        let probed = probes(&mls);
+        let left = mls.lead.forked_with(&sub, epoch + 1, &om);
+        super::super::resolver::clear_all();
+        assert_eq!(probed, vec![od], "the owner whose commit forked our epoch was not probed");
+        assert!(!left, "a fork at an epoch we since left still counts");
+    }
+
+    /// Only a device our copy certifies as the owner's notes the owner's fork: another
+    /// member's skipped frame, the owner's bare master id or an owner device holding no leaf
+    /// here neither sets the one fork slot nor clears the owner's note.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_non_owners_skipped_commit_neither_sets_nor_clears_the_owners_fork_note() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("b5f0a3");
+        let (p_dev, p_master, o_dev, o_master, n_dev, n_master) = (kp(215), kp(216), kp(217), kp(218), kp(219), kp(220));
+        let (pd, pm, od, om, nd, nm) = (p_dev.peer_id(), p_master.peer_id(), o_dev.peer_id(), o_master.peer_id(), n_dev.peer_id(), n_master.peer_id());
+        let od2 = kp(221).peer_id();
+        super::super::resolver::update_many(&om, [od.as_str(), od2.as_str()]);
+        super::super::resolver::update_many(&pm, [pd.as_str()]);
+        super::super::resolver::update_many(&nm, [nd.as_str()]);
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &pm, Some(MemberRole::Admin));
+        member(&mut state, &nm, Some(MemberRole::Admin));
+        for channel in state.channels.values_mut() {
+            channel.visibility = ChannelVisibility::AdminPlus;
+        }
+        let cid = state.subgroup_channel_ids()[0].clone();
+        let sub = crate::crypto::subgroup_id(&sid, &cid);
+        let mut mls = MlsManager::new(&p_dev, &p_master).unwrap();
+        let owner = MlsManager::new(&o_dev, &o_master).unwrap();
+        let other = MlsManager::new(&n_dev, &n_master).unwrap();
+        mls.create_group(&sub).unwrap();
+        for leaf in [&owner, &other] {
+            mls.add_member(&sub, &crate::crypto::throwaway_key_package_for_test(leaf, &sub)).unwrap();
+            mls.merge_pending_commit(&sub).unwrap();
+        }
+        let epoch = mls.epoch(&sub).unwrap();
+        mls.cache_commit(&sub, epoch, "ours".into());
+        mls.lead.note_owner(&sub, &om);
+        let states = HashMap::from([(sid.clone(), state)]);
+        let online = rooms(&sid, &[&pd, &od, &nd]);
+        let probes = |mls: &MlsManager| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            probe_silent_owners(mls, &tx, &online, &states, &mut HashMap::new(), &pm);
+            sent_to(&mut rx, "epochprobe")
+        };
+        let skip = |sender: &str, commit: &str| note_fork_on_skip(&mls, states.get(&sid), &sub, epoch, commit, sender);
+        skip(&nd, "theirs");
+        let by_member = mls.lead.forked_with(&sub, epoch, &om) || mls.lead.forked_with(&sub, epoch, &nm);
+        skip(&om, "theirs");
+        let by_bare_master = mls.lead.forked_with(&sub, epoch, &om);
+        skip(&od2, "theirs");
+        let by_leafless_device = mls.lead.forked_with(&sub, epoch, &om);
+        let before = probes(&mls);
+        skip(&od, "theirs");
+        skip(&nd, "another");
+        let kept = mls.lead.forked_with(&sub, epoch, &om);
+        let after = probes(&mls);
+        super::super::resolver::clear_all();
+        assert!(!by_member, "another member's skipped commit noted a fork");
+        assert!(!by_bare_master, "the owner's bare master id noted a fork");
+        assert!(!by_leafless_device, "an owner device holding no leaf in our copy noted a fork");
+        assert!(before.is_empty(), "the owner was probed with no fork of its own: {before:?}");
+        assert!(kept, "another member's skipped commit cleared the owner's fork note");
+        assert_eq!(after, vec![od], "the owner whose commit forked our epoch was not probed");
+    }
+
+    /// An echo showing the fork of an owner we found silent: the owner's copy stays and we
+    /// ask it to repair ours (the heal leader's copy), never ask it for a KeyPackage it
+    /// would refuse as a non-coordinator's ask.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_forked_echo_from_an_owner_we_found_silent_is_judged_with_its_silence_ended() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("b5ec40");
+        let (p_dev, p_master, o_dev, o_master) = (kp(226), kp(227), kp(228), kp(230));
+        let (pd, pm, od, om) = (p_dev.peer_id(), p_master.peer_id(), o_dev.peer_id(), o_master.peer_id());
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        super::super::resolver::update_many(&pm, [pd.as_str()]);
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &pm, Some(MemberRole::Admin));
+        for channel in state.channels.values_mut() {
+            channel.visibility = ChannelVisibility::AdminPlus;
+        }
+        let cid = state.subgroup_channel_ids()[0].clone();
+        let sub = crate::crypto::subgroup_id(&sid, &cid);
+        let mut mls = MlsManager::new(&p_dev, &p_master).unwrap();
+        let owner = MlsManager::new(&o_dev, &o_master).unwrap();
+        for group in [&sid, &sub] {
+            mls.create_group(group).unwrap();
+            mls.add_member(group, &crate::crypto::throwaway_key_package_for_test(&owner, group)).unwrap();
+            mls.merge_pending_commit(group).unwrap();
+        }
+        mls.lead.note_owner(&sub, &om);
+        let t0 = Instant::now();
+        mls.lead.note_probe_at(&sub, &om, true, t0);
+        assert!(mls.lead.skipped_at(&sub, t0 + SILENCE_AFTER).contains(&om), "precondition: the owner is silent");
+        let standing = super::super::standing::rule(&mls, &state, &sub).on();
+        assert!(standing, "precondition: the subgroup leads by standing");
+        let epoch = mls.epoch(&sub).unwrap();
+        let theirs = "00".repeat(16);
+        assert_ne!(mls.epoch_auth_digest(&sub).as_deref(), Some(theirs.as_str()), "precondition: two copies");
+        let states = HashMap::from([(sid.clone(), state)]);
+        let online = rooms(&sid, &[&pd, &od]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        handle_epoch_hint(&mut mls, &tx, &online, &states, &mut HashMap::new(), &sid, Some(&cid), epoch, Some(&theirs), &od, &pm, false, standing);
+        let mut sent = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let WsCommand::SendDirect { target_peer, data, .. } = cmd {
+                sent.push((target_peer, String::from_utf8_lossy(&data).to_lowercase().replace('_', "")));
+            }
+        }
+        super::super::resolver::clear_all();
+        assert!(!sent.iter().any(|(_, d)| d.contains("keypackagerequest")), "we asked the owner whose copy stays for a KeyPackage: {sent:?}");
+        assert!(sent.iter().any(|(t, d)| *t == od && d.contains("epochprobe")), "we never asked the owner to repair our copy: {sent:?}");
+    }
+
+    /// Ask first with online siblings: once they all asked us (none holds a copy) and we
+    /// would found the server group, we walk the members rather than our siblings.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_owner_device_that_would_found_walks_the_members_first() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("a16b2");
+        let (a, b, o_master, j_dev, j_master) = (kp(209), kp(210), kp(216), kp(217), kp(218));
+        let (low, high) = if a.peer_id() < b.peer_id() { (a, b) } else { (b, a) };
+        let (ld, hd, om, jd, jm) = (low.peer_id(), high.peer_id(), o_master.peer_id(), j_dev.peer_id(), j_master.peer_id());
+        super::super::resolver::update_many(&om, [ld.as_str(), hd.as_str()]);
+        super::super::resolver::update_many(&jm, [jd.as_str()]);
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &jm, None);
+        let online = rooms(&sid, &[&ld, &hd, &jd]);
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("a16b2.db").to_str().unwrap().to_string();
+        let pass = "cd".repeat(32);
+        crate::storage::MessageStore::open(&db, &pass).unwrap();
+        let store = crate::crypto::CryptoStore::open(db, pass).unwrap();
+        let mut mls = MlsManager::new(&low, &o_master).unwrap();
+        mls.lead.list_room(&sid, true);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(request_server_leaf(&mls, &store, &tx, &online, &state, &sid, &om, &ld), "precondition: we asked somebody");
+        assert_eq!(mls.lead.walk_target(&sid), None, "a sibling that may hold the group was passed by for the members");
+        mls.note_sibling_ask(&sid, &hd);
+        assert!(request_server_leaf(&mls, &store, &tx, &online, &state, &sid, &om, &ld));
+        super::super::resolver::clear_all();
+        assert_eq!(mls.lead.walk_target(&sid).as_deref(), Some(jm.as_str()), "the device that would found asked its siblings, never the members");
+    }
+
+    /// The would-be founder's ask first reaches a member holding no copy either: that
+    /// member answers it and founds nothing, since the sender stands first in the founding
+    /// election; with the owner away, a lower asker's KeyPackage has it found here.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_member_with_no_copy_founds_nothing_on_the_founders_ask_first() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("a16b4");
+        let (j_dev, j_master) = (kp(196), kp(197));
+        let (jd, jm) = (j_dev.peer_id(), j_master.peer_id());
+        let ids: Vec<(String, String)> = [(192u8, 193u8), (194, 195)].iter().map(|(d, m)| (kp(*d).peer_id(), kp(*m).peer_id())).collect();
+        let [(od, om), (nd, nm)] = [ids[0].clone(), ids[1].clone()];
+        super::super::resolver::update_many(&jm, [jd.as_str()]);
+        for (d, m) in &ids {
+            super::super::resolver::update_many(m, [d.as_str()]);
+        }
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &om, None);
+        member(&mut state, &jm, Some(MemberRole::Admin));
+        member(&mut state, &nm, Some(MemberRole::Moderator));
+        for channel in state.channels.values_mut() {
+            channel.visibility = ChannelVisibility::ModeratorPlus;
+        }
+        let cid = state.subgroup_channel_ids()[0].clone();
+        let group = crate::crypto::subgroup_id(&sid, &cid);
+        let mls = MlsManager::new(&j_dev, &j_master).unwrap();
+        mls.lead.list_room(&sid, true);
+        let judge = |device: &str, master: &str, online: &Peers| {
+            let leaf = crate::crypto::LeafIdentity { device: device.to_string(), master: master.to_string() };
+            super::super::mls_authority::founding_on_key_package(&mls, &state, &group, Some(&cid), &leaf, false, &jm, online)
+        };
+        let from_owner = judge(&od, &om, &rooms(&sid, &[&od, &jd, &nd]));
+        // The owner away, we stand first: the lower member's ask founds here.
+        let from_lower = judge(&nd, &nm, &rooms(&sid, &[&jd, &nd]));
+        super::super::resolver::clear_all();
+        assert_eq!(from_owner, super::super::mls_authority::FoundOn::NotHere, "a member founded a copy on the owner's ask first");
+        assert_eq!(from_lower, super::super::mls_authority::FoundOn::Found, "precondition: a lower member's KeyPackage, both askers seatless, founds here");
+    }
+
+    /// Ask first holds what it is asked meanwhile: a KeyPackage that reaches a lone owner
+    /// device whose founding waits is kept, founds nothing while the walk is short of a
+    /// pass, and once the members seat nobody the batch tick founds the group and queues
+    /// it; a held member banned or a device revoked since is judged again and left out.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_key_package_held_while_asking_first_is_seated_at_the_founding() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("a16b3");
+        let (o_dev, o_master) = (kp(219), kp(220));
+        let (od, om) = (o_dev.peer_id(), o_master.peer_id());
+        let ids: Vec<(String, String)> = [(226u8, 227u8), (228, 229), (230, 199), (188, 189)].iter().map(|(d, m)| (kp(*d).peer_id(), kp(*m).peer_id())).collect();
+        let [(jd, jm), (nd, nm), (bd, bm), (rd, rm)] = [ids[0].clone(), ids[1].clone(), ids[2].clone(), ids[3].clone()];
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        for (d, m) in &ids {
+            super::super::resolver::update_many(m, [d.as_str()]);
+        }
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &om, None);
+        member(&mut state, &jm, Some(MemberRole::Admin));
+        member(&mut state, &nm, None);
+        member(&mut state, &bm, None);
+        member(&mut state, &rm, None);
+        let online = rooms(&sid, &[&od, &jd, &nd, &bd, &rd]);
+        let mut mls = MlsManager::new(&o_dev, &o_master).unwrap();
+        mls.lead.list_room(&sid, true);
+        let ask = |mls: &MlsManager, state: &ServerState, device: &str, master: &str, pkg: &[u8]| {
+            let leaf = crate::crypto::LeafIdentity { device: device.to_string(), master: master.to_string() };
+            let verdict = super::super::mls_authority::founding_on_key_package(mls, state, &sid, None, &leaf, false, &om, &online);
+            if verdict == super::super::mls_authority::FoundOn::AsksFirst {
+                super::super::mls_authority::hold_while_asking(mls, &sid, &leaf, pkg, false);
+            }
+            verdict
+        };
+        assert_eq!(ask(&mls, &state, &nd, &nm, b"n-pkg"), super::super::mls_authority::FoundOn::AsksFirst, "precondition: J may hold the group");
+        assert_eq!(ask(&mls, &state, &bd, &bm, b"b-pkg"), super::super::mls_authority::FoundOn::AsksFirst);
+        assert_eq!(ask(&mls, &state, &rd, &rm, b"r-pkg"), super::super::mls_authority::FoundOn::AsksFirst);
+        let mut pending: HashMap<String, Vec<(String, Vec<u8>)>> = HashMap::new();
+        let mut states = HashMap::from([(sid.clone(), state.clone())]);
+        as_node(false, || super::super::mls_authority::found_on_held_packages(&mut mls, &states, &om, &online, &mut pending)).await;
+        assert!(!mls.has_group(&sid) && pending.is_empty(), "a held KeyPackage founded a copy before J answered");
+        // J says it cannot seat us; B is banned and R's device revoked meanwhile.
+        let span = super::super::standing::membership_span(&state, &om);
+        mls.lead.note_walk_ask(&sid, &jm, vec![jd.clone()], b"pkg".to_vec(), false, span);
+        mls.lead.note_ack(&sid, &jd, &super::super::standing::package_tag(b"pkg"), super::super::standing::KpOutcome::Cannot);
+        state.banned_members.insert(bm.clone(), AdminLwwReg::new(true, HlcTimestamp::zero("a"), 3));
+        states.insert(sid.clone(), state.clone());
+        super::super::resolver::mark_revoked(std::slice::from_ref(&rd));
+        as_node(false, || super::super::mls_authority::found_on_held_packages(&mut mls, &states, &om, &online, &mut pending)).await;
+        let queued: Vec<String> = pending.get(&sid).map(|v| v.iter().map(|(d, _)| d.clone()).collect()).unwrap_or_default();
+        super::super::resolver::clear_all();
+        assert!(mls.has_group(&sid), "the members seat nobody, yet the held KeyPackage founded nothing");
+        assert_eq!(queued, vec![nd], "the founding seats the held asker, and no member banned or device revoked since");
+        assert!(mls.lead.held_packages(&sid).is_empty(), "the founding left its packages held");
+    }
+}
+
+#[cfg(test)]
+mod t7_subleaf_tests {
+    use super::*;
+    use crate::crdt::admin_lww::AdminLwwReg;
+    use crate::crdt::hlc::HlcTimestamp;
+    use crate::crdt::operations::MemberRole;
+    use crate::crdt::server_state::{ChannelVisibility, MemberInfo, ServerState};
+    use crate::identity::native_identity::NativeKeypair;
+    use super::super::standing::LOST_COPY_GRACE;
+    use super::super::ws_client::WsCommand;
+    use std::collections::{HashMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    type Peers = HashMap<String, HashSet<String>>;
+    type Rx = tokio::sync::mpsc::UnboundedReceiver<WsCommand>;
+
+    fn kp(b: u8) -> NativeKeypair {
+        NativeKeypair::from_secret_bytes(&[b; 32])
+    }
+
+    fn member(state: &mut ServerState, m: &str, role: Option<MemberRole>) {
+        state.members.insert(m.to_string(), MemberInfo { peer_id: m.to_string(), display_name: m.to_string() });
+        if let Some(role) = role {
+            state.roles.insert(m.to_string(), AdminLwwReg::new(role, HlcTimestamp::zero("a"), 3));
+        }
+    }
+
+    /// The devices a subgroup KeyPackage was carried to.
+    fn packages_to(rx: &mut Rx) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let WsCommand::Carry { device, json, .. } = cmd
+                && json.contains("\"mls_kp\"")
+            {
+                out.push(device);
+            }
+        }
+        out
+    }
+
+    /// The copy has been missing past the grace already.
+    fn missing_long(mls: &MlsManager, group: &str) {
+        mls.lead.lost_copies_at(&[], Instant::now());
+        mls.lead.lost_copies_at(&[group.to_string()], Instant::now() - LOST_COPY_GRACE - Duration::from_secs(1));
+    }
+
+    struct World {
+        sid: String,
+        cid: String,
+        group: String,
+        state: ServerState,
+        om: String,
+        od: String,
+        jm: String,
+        jd: String,
+        mls: MlsManager,
+        store: crate::crypto::CryptoStore,
+        _tmp: crate::test_tmp::TestDir,
+    }
+
+    /// Owner O and admin J, each one device online; an admins-only channel; J holds the
+    /// server group and no copy of the channel's subgroup.
+    fn world(tag: &str, seed: u8) -> World {
+        world_in(format!("{tag:0>40}"), seed)
+    }
+
+    fn world_in(sid: String, seed: u8) -> World {
+        let (o_dev, o_master, j_dev, j_master) = (kp(seed), kp(seed + 1), kp(seed + 2), kp(seed + 3));
+        let (od, om, jd, jm) = (o_dev.peer_id(), o_master.peer_id(), j_dev.peer_id(), j_master.peer_id());
+        super::super::resolver::update_many(&om, [od.as_str()]);
+        super::super::resolver::update_many(&jm, [jd.as_str()]);
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &om, None);
+        member(&mut state, &jm, Some(MemberRole::Admin));
+        for channel in state.channels.values_mut() {
+            channel.visibility = ChannelVisibility::AdminPlus;
+        }
+        let cid = state.subgroup_channel_ids()[0].clone();
+        let group = crate::crypto::subgroup_id(&sid, &cid);
+        let mut mls = MlsManager::new(&j_dev, &j_master).unwrap();
+        mls.create_group(&sid).unwrap();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("t7sl.db").to_str().unwrap().to_string();
+        let pass = "cd".repeat(32);
+        crate::storage::MessageStore::open(&db, &pass).unwrap();
+        let store = crate::crypto::CryptoStore::open(db, pass).unwrap();
+        World { sid, cid, group, state, om, od, jm, jd, mls, store, _tmp: tmp }
+    }
+
+    impl World {
+        fn ask(&mut self, state: &ServerState, online: &Peers, asked: &mut HashMap<String, Instant>, live: bool) -> Vec<String> {
+            self.ask_in_grace(state, online, asked, live, &HashMap::new())
+        }
+
+        fn ask_in_grace(
+            &mut self,
+            state: &ServerState,
+            online: &Peers,
+            asked: &mut HashMap<String, Instant>,
+            live: bool,
+            welcome_grace: &HashMap<String, Instant>,
+        ) -> Vec<String> {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let states = HashMap::from([(self.sid.clone(), state.clone())]);
+            ask_for_lost_subgroups(&mut self.mls, &self.store, &tx, online, &states, welcome_grace, asked, &self.jm, &self.jd, live);
+            packages_to(&mut rx)
+        }
+    }
+
+    fn rooms(room: &str, peers: &[&str]) -> Peers {
+        [(room.to_string(), peers.iter().map(|p| p.to_string()).collect())].into()
+    }
+
+    /// A member holding its server group and no copy of a subgroup it may read asks that
+    /// subgroup's coordinator only once the copy stayed missing past the grace, then at
+    /// most once per pass.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_member_missing_a_subgroup_it_reads_asks_its_coordinator_once_a_pass() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let mut w = world("t7sl1", 201);
+        let (state, online) = (w.state.clone(), rooms(&w.sid, &[&w.od, &w.jd]));
+        let mut asked = HashMap::new();
+        assert!(w.ask(&state, &online, &mut asked, true).is_empty(), "asked the moment the copy went missing");
+        assert!(asked.is_empty());
+        missing_long(&w.mls, &w.group);
+        assert_eq!(w.ask(&state, &online, &mut asked, true), vec![w.od.clone()], "never asked the coordinator's device");
+        assert!(asked.contains_key(&w.group), "the ask is not stamped, so its Welcome counts as unasked");
+        assert!(w.ask(&state, &online, &mut asked, true).is_empty(), "asked again within a pass");
+        asked.insert(w.group.clone(), Instant::now() - super::super::swarm::MLS_BOOTSTRAP_TIMEOUT - Duration::from_secs(1));
+        assert_eq!(w.ask(&state, &online, &mut asked, true), vec![w.od.clone()], "no new ask once the pass lapsed");
+        // A group off the last pass starts its grace over, so the table keeps only that pass.
+        let t0 = Instant::now();
+        w.mls.lead.lost_copies_at(&[], t0);
+        assert!(w.mls.lead.lost_copies_at(&[w.group.clone()], t0 - LOST_COPY_GRACE).is_empty(), "a fresh entry is due at once");
+        assert_eq!(w.mls.lead.lost_copies_at(&[w.group.clone()], t0), vec![w.group.clone()]);
+        w.mls.lead.lost_copies_at(&[], t0);
+        assert!(w.mls.lead.lost_copies_at(&[w.group.clone()], t0).is_empty(), "a group gone from a pass kept its old grace");
+        super::super::resolver::clear_all();
+    }
+
+    /// Each gate alone keeps a member from asking: off our turn, a channel it may not
+    /// read, no restriction, no server group, a ban, a device our roster refuses, a
+    /// package handed out lately, a subgroup our own identity coordinates.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn nothing_asks_for_a_subgroup_without_a_member_that_qualifies() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let mut w = world("t7sl2", 211);
+        let (state, online) = (w.state.clone(), rooms(&w.sid, &[&w.od, &w.jd]));
+        let probe = |w: &mut World, state: &ServerState, online: &Peers, live: bool| {
+            missing_long(&w.mls, &w.group);
+            w.ask(state, online, &mut HashMap::new(), live)
+        };
+        assert_eq!(probe(&mut w, &state, &online, true), vec![w.od.clone()], "precondition: the member asks");
+        assert!(probe(&mut w, &state, &online, false).is_empty(), "asked off its MLS turn");
+        let mut blind = state.clone();
+        member(&mut blind, &w.jm, Some(MemberRole::Member));
+        assert!(probe(&mut w, &blind, &online, true).is_empty(), "asked for a channel it may not read");
+        let mut open = state.clone();
+        for channel in open.channels.values_mut() {
+            channel.visibility = ChannelVisibility::Everyone;
+        }
+        assert!(probe(&mut w, &open, &online, true).is_empty(), "asked for a channel with no subgroup");
+        let mut banned = state.clone();
+        banned.banned_members.insert(w.jm.clone(), AdminLwwReg::new(true, HlcTimestamp::zero("a"), 3));
+        assert!(probe(&mut w, &banned, &online, true).is_empty(), "a banned member asked");
+        let mut deleted = state.clone();
+        deleted.deleted = true;
+        assert!(probe(&mut w, &deleted, &online, true).is_empty(), "asked for a deleted server");
+        let grace = HashMap::from([(w.group.clone(), Instant::now())]);
+        missing_long(&w.mls, &w.group);
+        assert!(w.ask_in_grace(&state, &online, &mut HashMap::new(), true, &grace).is_empty(), "asked while a Welcome is due");
+        let mut gone = state.clone();
+        gone.members.remove(&w.jm);
+        assert!(probe(&mut w, &gone, &online, true).is_empty(), "a former member asked (channel_readable_by's first rung)");
+        // Our own identity coordinates with the owner away: the sibling path, not this one.
+        let sibling = kp(219).peer_id();
+        super::super::resolver::update_many(&w.jm, [w.jd.as_str(), sibling.as_str()]);
+        let ours_only = rooms(&w.sid, &[&w.jd, &sibling]);
+        assert!(probe(&mut w, &state, &ours_only, true).is_empty(), "asked our own identity's devices");
+        w.mls.note_key_request_answered(&w.group, &w.om);
+        assert!(probe(&mut w, &state, &online, true).is_empty(), "asked while the package it handed out may seat it");
+        let mut no_server = world("t7sl2b", 211);
+        no_server.mls = MlsManager::new(&kp(213), &kp(214)).unwrap();
+        assert!(probe(&mut no_server, &state, &online, true).is_empty(), "asked without holding its server group");
+        let mut holder = world("t7sl2d", 211);
+        holder.mls.create_group(&holder.group).unwrap();
+        assert!(probe(&mut holder, &state, &online, true).is_empty(), "asked for a subgroup it holds");
+        let mut meeting = world_in(super::super::conference::conf_server_id("t7sl"), 211);
+        let mut conf_state = state.clone();
+        conf_state.server_id = meeting.sid.clone();
+        let conf_cid = conf_state.subgroup_channel_ids()[0].clone();
+        meeting.group = crate::crypto::subgroup_id(&meeting.sid, &conf_cid);
+        let conf_online = rooms(&meeting.sid, &[&meeting.od, &meeting.jd]);
+        assert!(probe(&mut meeting, &conf_state, &conf_online, true).is_empty(), "asked in a meeting");
+        let mut revoked = world("t7sl2c", 211);
+        super::super::resolver::mark_revoked(std::slice::from_ref(&revoked.jd));
+        assert!(probe(&mut revoked, &state, &online, true).is_empty(), "a device our roster removed asked");
+        super::super::resolver::clear_all();
+    }
+
+    /// The coordinator's half: a KeyPackage from a device that still has a stale leaf
+    /// swaps that one leaf for a fresh one in one commit, and never a sibling's.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_coordinator_swaps_only_the_asking_devices_stale_leaf() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let w = world("t7sl3", 221);
+        let (o_dev, o_master, j_dev, j_master, j2_dev) = (kp(221), kp(222), kp(223), kp(224), kp(229));
+        let j2d = j2_dev.peer_id();
+        super::super::resolver::update_many(&w.jm, [w.jd.as_str(), j2d.as_str()]);
+        let mut owner = MlsManager::new(&o_dev, &o_master).unwrap();
+        owner.create_group(&w.group).unwrap();
+        let stale = MlsManager::new(&j_dev, &j_master).unwrap();
+        let sibling = MlsManager::new(&j2_dev, &j_master).unwrap();
+        for m in [&stale, &sibling] {
+            owner.add_member(&w.group, &crate::crypto::throwaway_key_package_for_test(m, &w.group)).unwrap();
+            owner.merge_pending_commit(&w.group).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        // The device came back with no MLS state: a new leaf key under the same device id.
+        let lost = MlsManager::new(&j_dev, &j_master).unwrap();
+        let fresh = crate::crypto::throwaway_key_package_for_test(&lost, &w.group);
+        let rules = super::super::mls_authority::GroupRules::Server { state: &w.state, channel: Some(&w.cid) };
+        let ourselves = crate::crypto::LeafIdentity { device: w.od.clone(), master: w.om.clone() };
+        let (removals, adds) = super::super::mls_authority::plan_membership(
+            &owner.group_leaves(&w.group),
+            &owner.leaf_minted(&w.group),
+            std::slice::from_ref(&w.jd),
+            vec![(w.jd.clone(), fresh.clone())],
+            |kp| owner.key_package_minted_for(kp, &w.group),
+            &ourselves,
+            &rules,
+            None,
+        );
+        assert_eq!(removals, vec![w.jd.clone()], "the stale leaf leaves alongside its re-add, and only it");
+        assert_eq!(adds.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>(), vec![w.jd.clone()]);
+        owner.commit_membership_as(&w.group, &removals, &adds, false).unwrap();
+        owner.merge_pending_commit(&w.group).unwrap();
+        let mut seated = owner.group_members(&w.group);
+        seated.sort();
+        let mut want = vec![w.od.clone(), w.jd.clone(), j2d.clone()];
+        want.sort();
+        assert_eq!(seated, want, "one leaf per device, the sibling's kept");
+        assert!(owner.key_package_seated(&w.group, &fresh), "the device's seat is not its fresh leaf");
+        super::super::resolver::clear_all();
+    }
+
+    /// A post into a channel we hold no copy of asks the coordinator at most once a pass,
+    /// sharing the pass with every other ask for that subgroup, and stamps the ask.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_post_asks_for_a_missing_subgroup_once_a_pass() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let mut w = world("t7sl4", 231);
+        let (state, online) = (w.state.clone(), rooms(&w.sid, &[&w.od, &w.jd]));
+        let (sid, cid, jm) = (w.sid.clone(), w.cid.clone(), w.jm.clone());
+        let post = |w: &mut World, asked: &mut HashMap<String, Instant>| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            request_subgroup_bootstrap_once(&mut w.mls, &w.store, &tx, &online, &state, &sid, &cid, &jm, asked);
+            packages_to(&mut rx)
+        };
+        let mut asked = HashMap::new();
+        assert_eq!(post(&mut w, &mut asked), vec![w.od.clone()], "precondition: the post asks the coordinator");
+        assert!(asked.contains_key(&w.group), "the post's ask is not stamped");
+        assert!(post(&mut w, &mut asked).is_empty(), "a second post within the pass sent a second KeyPackage");
+        let mut lost_ask = HashMap::from([(w.group.clone(), Instant::now())]);
+        assert!(post(&mut w, &mut lost_ask).is_empty(), "a post right after the lost-copy ask sent a second KeyPackage");
+        asked.insert(w.group.clone(), Instant::now() - super::super::swarm::MLS_BOOTSTRAP_TIMEOUT - Duration::from_secs(1));
+        assert_eq!(post(&mut w, &mut asked), vec![w.od.clone()], "no ask once the pass lapsed");
+        super::super::resolver::clear_all();
+    }
+
+    /// Every channel send driver asks through the once-a-pass gate.
+    #[test]
+    fn channel_sends_ask_for_a_missing_subgroup_through_the_pass_gate() {
+        let src = include_str!("message_ops.rs").replace("\r\n", "\n");
+        let prod = &src[..src.find("\n#[cfg(test)]").unwrap_or(src.len())];
+        assert!(!prod.contains("request_subgroup_bootstrap("), "a channel send asks for a subgroup past the once-a-pass gate");
+        assert_eq!(prod.matches("request_subgroup_bootstrap_once(").count(), 1, "the send driver lost its subgroup ask");
+    }
+
+    /// A coordinator's pull for a subgroup gets nothing new while our own ask for it is
+    /// under a pass old; the server group's pulls and a lapsed ask are answered.
+    #[test]
+    fn a_pull_for_a_subgroup_we_asked_for_lately_gets_nothing_new() {
+        let group = "s#c";
+        let fresh = HashMap::from([(group.to_string(), Instant::now())]);
+        let lapsed = HashMap::from([(group.to_string(), Instant::now() - super::super::swarm::MLS_BOOTSTRAP_TIMEOUT - Duration::from_secs(1))]);
+        assert!(own_subgroup_ask_in_flight(&fresh, group, Some("c")), "a pull answered while our ask is in flight");
+        assert!(!own_subgroup_ask_in_flight(&fresh, group, None), "a server-group pull waited on a subgroup rule");
+        assert!(!own_subgroup_ask_in_flight(&lapsed, group, Some("c")), "a pull refused after our ask lapsed");
+        assert!(!own_subgroup_ask_in_flight(&HashMap::new(), group, Some("c")), "a pull refused with no ask of ours");
+        let other = HashMap::from([("s#d".to_string(), Instant::now())]);
+        assert!(!own_subgroup_ask_in_flight(&other, group, Some("c")), "another subgroup's ask held this pull");
+        // The KeyPackageRequest arm asks before it mints an answer.
+        let src = include_str!("swarm.rs").replace("\r\n", "\n");
+        let arm = &src[src.find("HavenMessage::MlsKeyPackageRequest { server_id, channel_id: kpr_channel_id, view } =>").expect("the arm")..];
+        let gate = arm.find("own_subgroup_ask_in_flight(mls_bootstrap_requested, &group_key, kpr_channel_id.as_deref())").expect("the arm answers a pull past our own ask");
+        let mint = arm.find("mint_group_key_package(").expect("the arm mints");
+        assert!(gate < mint, "the arm mints before it checks our own ask");
+        let block = &arm[gate..gate + arm[gate..].find("\n            }\n").expect("the gate's block ends")];
+        assert!(block.contains("return;"), "the arm logs our own ask and answers anyway");
+    }
+
+    /// The batch tick takes the ask only on our MLS turn: a backgrounded or socket-down
+    /// device takes none.
+    #[test]
+    fn the_batch_tick_asks_for_lost_subgroups_only_on_our_turn() {
+        let src = include_str!("swarm.rs").replace("\r\n", "\n");
+        let at = src.find("crypto_handler::ask_for_lost_subgroups(").expect("the batch tick asks for lost subgroups");
+        let call = &src[at..at + src[at..].find(");").expect("the call ends")];
+        assert!(call.trim_end().ends_with("mls_turn.live(),") || call.trim_end().ends_with("mls_turn.live()"), "the ask ignores the MLS turn: {call}");
     }
 }

@@ -12,6 +12,7 @@ Boundary:    TB-1 (client <-> relay), TB-2
 Traces to:   AS-11 (availability)
 Attacker:    none needed
 Found:       2026-10-23 (wave g13, fleet proof of the sync-cost track)
+Affected:    0.12.1 to 0.12.2
 ```
 
 ## Description

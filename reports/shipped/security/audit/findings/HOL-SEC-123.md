@@ -17,6 +17,7 @@ Traces to:   phase B matrix server_mls A-17..A-22 (session 32)
 Attacker:    a holder of an identity's master key whose device that identity's roster does
              not count (a removed device, a restored backup never admitted)
 Found:       2026-10-03 (matrix rebuild)
+Affected:    none (caught before release)
 ```
 
 ## Description

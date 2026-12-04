@@ -26,6 +26,7 @@ import androidx.annotation.RequiresApi;
 import com.cloudwebrtc.webrtc.audio.AudioDeviceKind;
 import com.cloudwebrtc.webrtc.audio.AudioProcessingController;
 import com.cloudwebrtc.webrtc.audio.AudioSwitchManager;
+import com.cloudwebrtc.webrtc.audio.CallAudioHolders;
 import com.cloudwebrtc.webrtc.audio.AudioUtils;
 import com.cloudwebrtc.webrtc.audio.LocalAudioTrack;
 import com.cloudwebrtc.webrtc.audio.PlaybackSamplesReadyCallbackAdapter;
@@ -89,9 +90,11 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -114,6 +117,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
   private PeerConnectionFactory mFactory;
   private final Map<String, MediaStream> localStreams = new HashMap<>();
   private final Map<String, LocalTrack> localTracks = new HashMap<>();
+  private final Set<String> appCallAudioKeys = new HashSet<>();
   private final LongSparseArray<FlutterRTCVideoRenderer> renders = new LongSparseArray<>();
 
   public RecordSamplesReadyCallbackAdapter recordSamplesReadyCallbackAdapter;
@@ -244,7 +248,25 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     Log.d(TAG, errorMsg);
   }
 
+  /**
+   * Hollow fork (#154): gives back every call-audio hold this engine took, so an engine that goes
+   * away (an FCM wake's) never ends another engine's call and never leaves its own holds behind.
+   */
+  void releaseCallAudio() {
+    AudioSwitchManager manager = AudioSwitchManager.instance;
+    if (manager == null) return;
+    synchronized (localTracks) {
+      for (String trackId : localTracks.keySet()) {
+        manager.release(CallAudioHolders.mic(trackId));
+      }
+    }
+    for (String id : mPeerConnectionObservers.keySet()) {
+      manager.release(CallAudioHolders.peerConnection(id));
+    }
+  }
+
   void dispose() {
+    releaseCallAudio();
     for (final MediaStream mediaStream : localStreams.values()) {
       try {
         streamDispose(mediaStream);
@@ -279,7 +301,19 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
       }
     }
     mPeerConnectionObservers.clear();
+    releaseAppCallAudioKeys();
   }
+
+  // The keys Dart holds for its calls and voice rooms, given back with the engine.
+  private void releaseAppCallAudioKeys() {
+    AudioSwitchManager manager = AudioSwitchManager.instance;
+    if (manager == null) return;
+    for (String key : appCallAudioKeys) {
+      manager.release(CallAudioHolders.app(key));
+    }
+    appCallAudioKeys.clear();
+  }
+
   private void initialize(boolean bypassVoiceProcessing, int networkIgnoreMask, boolean forceSWCodec, List<String> forceSWCodecList,
   @Nullable ConstraintsMap androidAudioConfiguration, Severity logSeverity, @Nullable Integer audioSampleRate, @Nullable Integer audioOutputSampleRate) {
     if (mFactory != null) {
@@ -737,6 +771,25 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         String trackId = call.argument("trackId");
         mediaStreamRemoveTrack(streamId, trackId, result);
         removeStreamForRendererById(streamId);
+        break;
+      }
+      case "holdCallAudioKey": {
+        // Hollow fork (#154): Dart holds call audio for a call or voice room from
+        // its start to its end, across media rebuilds that drop every track.
+        String key = call.argument("key");
+        if (key != null) {
+          appCallAudioKeys.add(key);
+          AudioSwitchManager.instance.hold(CallAudioHolders.app(key));
+        }
+        result.success(null);
+        break;
+      }
+      case "releaseCallAudioKey": {
+        String key = call.argument("key");
+        if (key != null && appCallAudioKeys.remove(key)) {
+          AudioSwitchManager.instance.release(CallAudioHolders.app(key));
+        }
+        result.success(null);
         break;
       }
       case "trackDispose": {
@@ -1816,8 +1869,8 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     if (screenAudioPlayer == null) return;
     boolean speakerOn = false;
     try {
-      speakerOn = AudioSwitchManager.instance
-          .selectedAudioDevice() instanceof AudioDevice.Speakerphone;
+      // The live route by name: while Telecom owns the call (#154) audioswitch's own pick is stale.
+      speakerOn = "speaker".equals(AudioSwitchManager.instance.selectedAudioOutputTypeName());
     } catch (Exception e) {
       // audioSwitch not started yet — default to non-speaker (default routing).
     }
@@ -2020,6 +2073,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     synchronized (localTracks) {
       localTracks.remove(trackId);
     }
+    AudioSwitchManager.instance.release(CallAudioHolders.mic(trackId));
   }
 
   public void mediaStreamTrackSetEnabled(final String id, final boolean enabled, String peerConnectionId) {
@@ -2165,6 +2219,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     synchronized (localTracks) {
       localTracks.remove(_trackId);
     }
+    AudioSwitchManager.instance.release(CallAudioHolders.mic(_trackId));
     if (track.kind().equals("audio")) {
       stream.removeTrack((AudioTrack) track.track);
     } else if (track.kind().equals("video")) {
@@ -2425,6 +2480,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     } else {
       pco.close();
     }
+    AudioSwitchManager.instance.release(CallAudioHolders.peerConnection(id));
   }
 
   public void peerConnectionDispose(final String id) {
@@ -2437,9 +2493,11 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     } else {
       Log.d(TAG, "peerConnectionDispose() peerConnectionObserver is null");
     }
-    if (mPeerConnectionObservers.size() == 0) {
-      AudioSwitchManager.instance.stop();
-    }
+    // Call audio ends with the last call, never with the last connection:
+    // data-channel lanes outlive every call.
+    AudioSwitchManager.instance.release(CallAudioHolders.peerConnection(id));
+    Log.i(TAG, "peerConnectionDispose(): " + mPeerConnectionObservers.size()
+        + " peer connection(s) stay open");
   }
 
   public boolean peerConnectionDispose(final PeerConnectionObserver pco) {
@@ -2484,6 +2542,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         synchronized (localTracks) {
           localTracks.remove(trackId);
         }
+        AudioSwitchManager.instance.release(CallAudioHolders.mic(trackId));
         stream.removeTrack(track);
       } catch (IllegalStateException e) {
         Log.d(TAG, "streamDispose(): audio track already disposed, skipping");

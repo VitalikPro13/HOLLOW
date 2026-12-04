@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/app_lock_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/reduce_motion.dart';
 import 'package:hollow/src/core/services/window_fullscreen.dart';
@@ -16,6 +17,7 @@ import 'package:hollow/src/ui/call/call_person_tile.dart';
 import 'package:hollow/src/ui/call/call_stage_bar.dart';
 import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_theme.dart';
+import 'package:hollow/src/ui/call/no_turn_notice.dart';
 import 'package:hollow/src/ui/call/share_tile.dart';
 import 'package:hollow/src/ui/components/edge_scroll_row.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
@@ -32,6 +34,10 @@ abstract class CallStageSource {
 
   /// Null once the call is gone.
   CallStageData? watchData(BuildContext context, WidgetRef ref);
+
+  /// Whether people who are not friends can be here (rooms, meetings), whom a
+  /// relay without TURN can leave unconnected. A DM call only reaches friends.
+  bool get seatsNonFriends => false;
 
   CallBarModel? watchBar(
     BuildContext context,
@@ -144,6 +150,8 @@ class _CallStageState extends ConsumerState<CallStage> {
     if (event is! KeyDownEvent) return false;
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return false;
     if (ref.read(keybindCaptureActiveProvider)) return false;
+    // A raw host that owns the keyboard (a kept preview) takes Escape first.
+    if (OverlayHosts.keysHeld) return false;
     if (event.logicalKey == LogicalKeyboardKey.escape &&
         !keyBelongsToFocusedIme(event)) {
       _close();
@@ -156,6 +164,13 @@ class _CallStageState extends ConsumerState<CallStage> {
   void _close() {
     if (_closing || !mounted) return;
     _closing = true;
+    final host = widget.fullscreen
+        ? context.findAncestorStateOfType<_CallFullscreenRouteState>()
+        : null;
+    if (host != null) {
+      unawaited(host.leave());
+      return;
+    }
     final route = ModalRoute.of(context);
     if (route == null) return;
     if (route.isCurrent) {
@@ -217,9 +232,21 @@ class _CallStageState extends ConsumerState<CallStage> {
                 HollowSpacing.lg,
                 bar == null ? HollowSpacing.lg : CallMetrics.barReserve,
               ),
-              child: focus == null
-                  ? StageGrid(tiles: _gridTiles(data))
-                  : _focusLayout(hollow, data, focus),
+              child: Column(
+                children: [
+                  if (widget.source.seatsNonFriends)
+                    NoTurnNotice(
+                      people: data.people,
+                      center: true,
+                      padding: const EdgeInsets.only(bottom: HollowSpacing.md),
+                    ),
+                  Expanded(
+                    child: focus == null
+                        ? StageGrid(tiles: _gridTiles(data))
+                        : _focusLayout(hollow, data, focus),
+                  ),
+                ],
+              ),
             ),
           ),
           if (bar != null)
@@ -594,24 +621,70 @@ class _SpeakingLine extends ConsumerWidget {
 
 /// Opens [source]'s stage fullscreen (D11): the window goes fullscreen through
 /// [fullscreenProvider] and comes back exactly as it was found.
-Future<void> openCallFullscreen(BuildContext context, CallStageSource source) {
-  final reduce = ReduceMotionController.instance.isReduced;
-  const fade = Duration(milliseconds: 150);
-  return Navigator.of(context, rootNavigator: true).push(PageRouteBuilder<void>(
-    opaque: true,
-    fullscreenDialog: true,
-    transitionDuration: reduce ? Duration.zero : fade,
-    reverseTransitionDuration: reduce ? Duration.zero : fade,
-    pageBuilder: (_, _, _) => CallFullscreenRoute(source: source),
-    transitionsBuilder: (_, anim, _, child) =>
-        reduce ? child : FadeTransition(opacity: anim, child: child),
-  ));
+///
+/// The stage has no transition either way and goes up at the window's resize
+/// (when the provider flips), so the first frame at the monitor's size is the
+/// stage and every earlier one the shell (#170). A fade, or a stage pushed
+/// before the window grew, drew in-between frames on the way in and out.
+Future<void> openCallFullscreen(
+    BuildContext context, CallStageSource source) async {
+  if (_openingCallFullscreen) return;
+  final navigator = Navigator.of(context, rootNavigator: true);
+  final container = ProviderScope.containerOf(context, listen: false);
+  bool locked() => container.read(appLockedProvider);
+  if (locked()) return;
+  Future<void>? shown;
+  void show({required bool enteredWindow}) {
+    // Nothing goes above the lock cover. A lock that lands while the window
+    // grows leaves the stage unshown, and the notifier's own lock listener
+    // hands the window back.
+    if (shown != null || locked()) return;
+    shown = navigator.push(PageRouteBuilder<void>(
+      opaque: true,
+      fullscreenDialog: true,
+      transitionDuration: Duration.zero,
+      reverseTransitionDuration: Duration.zero,
+      pageBuilder: (_, _, _) =>
+          CallFullscreenRoute(source: source, enteredWindow: enteredWindow),
+    ));
+  }
+
+  // Already fullscreen (F11) or no window to fill: the stage just covers it.
+  if (container.read(fullscreenProvider) || !FullscreenNotifier.supported) {
+    show(enteredWindow: false);
+    return shown;
+  }
+  _openingCallFullscreen = true;
+  final sub = container.listen<bool>(fullscreenProvider, (_, next) {
+    if (next) show(enteredWindow: true);
+  });
+  try {
+    final entered = await container.read(fullscreenProvider.notifier).enter();
+    show(enteredWindow: entered);
+  } finally {
+    sub.close();
+    _openingCallFullscreen = false;
+  }
+  return shown;
 }
+
+/// One open at a time: a second click while the window is still growing
+/// would stack a second stage.
+bool _openingCallFullscreen = false;
 
 /// The fullscreen stage's route: holds the window fullscreen while it is up.
 class CallFullscreenRoute extends ConsumerStatefulWidget {
   final CallStageSource source;
-  const CallFullscreenRoute({super.key, required this.source});
+
+  /// The window went fullscreen for this stage, so leaving it hands the
+  /// window back.
+  final bool enteredWindow;
+
+  const CallFullscreenRoute({
+    super.key,
+    required this.source,
+    this.enteredWindow = false,
+  });
 
   @override
   ConsumerState<CallFullscreenRoute> createState() =>
@@ -624,8 +697,15 @@ class _CallFullscreenRouteState extends ConsumerState<CallFullscreenRoute>
   void initState() {
     super.initState();
     beginFullscreenMedia(null);
-    unawaited(enterWindowFullscreen());
-    OverlayHosts.register(this, _dismiss);
+    if (widget.enteredWindow) adoptWindowFullscreen();
+    OverlayHosts.register(this, () => unawaited(leave()));
+    // Pushed under a lock some other way (the lock's dismissAll ran before
+    // this stage registered), or the window fell back before the stage built
+    // its listener: it leaves on its own.
+    if (ref.read(appLockedProvider) ||
+        (widget.enteredWindow && !ref.read(fullscreenProvider))) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(leave()));
+    }
   }
 
   @override
@@ -635,10 +715,13 @@ class _CallFullscreenRouteState extends ConsumerState<CallFullscreenRoute>
     super.dispose();
   }
 
+  bool _dismissed = false;
+
   void _dismiss() {
-    if (!mounted) return;
+    if (_dismissed || !mounted) return;
     final route = ModalRoute.of(context);
     if (route == null) return;
+    _dismissed = true;
     if (route.isCurrent) {
       Navigator.of(context).pop();
     } else {
@@ -646,13 +729,31 @@ class _CallFullscreenRouteState extends ConsumerState<CallFullscreenRoute>
     }
   }
 
+  bool _leaving = false;
+
+  /// Closes the stage the way it opened: the window gives up the monitor and
+  /// the stage leaves in the frame drawn at the window's own size (the
+  /// provider flip below), else once the window has answered (#170).
+  Future<void> leave() async {
+    if (_leaving) return;
+    _leaving = true;
+    if (enteredFullscreen) await exitWindowFullscreen();
+    _dismiss();
+  }
+
   @override
   Widget build(BuildContext context) {
     // Leaving the window's fullscreen some other way (the OS, F11) leaves
     // this surface too, so nothing is left filling a boxed window.
     ref.listen<bool>(fullscreenProvider, (prev, next) {
-      if (prev == true && !next && enteredFullscreen) _dismiss();
+      if (prev == true && !next && (enteredFullscreen || _leaving)) {
+        _dismiss();
+      }
     });
+    // Never call content while locked, even for the frame before it leaves.
+    if (ref.watch(appLockedProvider)) {
+      return const ColoredBox(color: HollowColors.mediaBlack);
+    }
     return CallStage(source: widget.source, fullscreen: true);
   }
 }

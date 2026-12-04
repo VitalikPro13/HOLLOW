@@ -55,7 +55,7 @@ dp.RefoldItem _item(String key, dp.RefoldGroup g, dp.RefoldItemKind k,
       opens: opens,
     );
 
-/// Mira's lost phone: one change in every group, one channel already closed.
+/// Mira's lost phone: one change in every group.
 final fixtureOpenReview = dp.RefoldReview(
   member: kMira,
   device: 'device_mira_phone_000000000001',
@@ -63,7 +63,6 @@ final fixtureOpenReview = dp.RefoldReview(
   below: null,
   listed: true,
   openedMs: 1762300000000,
-  unpublished: const [kChannelId1],
   items: [
     _item('k-ban', dp.RefoldGroup.removed, dp.RefoldItemKind.banned,
         target: kTomas, role: 'moderator', opens: true),
@@ -73,7 +72,7 @@ final fixtureOpenReview = dp.RefoldReview(
         target: kIlse, role: 'member', oldRole: 'admin'),
     _item('k-mute', dp.RefoldGroup.mutes, dp.RefoldItemKind.muted,
         target: kIlse),
-    _item('k-public', dp.RefoldGroup.seeOrPost, dp.RefoldItemKind.stoppedPublic,
+    _item('k-access', dp.RefoldGroup.seeOrPost, dp.RefoldItemKind.accessRules,
         channel: kChannelId2, opens: true),
     _item('k-joinrules', dp.RefoldGroup.joining, dp.RefoldItemKind.joinRules,
         opens: true),
@@ -89,7 +88,6 @@ const fixtureAnsweredReview = dp.RefoldReview(
   device: 'device_tomas_desk_000000000001',
   dr: 'dr02',
   listed: true,
-  unpublished: [],
   items: [],
   moreItems: 0,
   answered: dp.RefoldAnswered(
@@ -104,7 +102,6 @@ const fixtureTimedOutReview = dp.RefoldReview(
   device: 'device_ilse_phone_000000000001',
   dr: 'dr03',
   listed: true,
-  unpublished: [],
   items: [],
   moreItems: 0,
   answered: dp.RefoldAnswered(
@@ -165,18 +162,16 @@ class _Kinds extends DeviceKindNotifier {
   Map<String, String> build() => const {kOwnDesktop: 'desktop'};
 }
 
-/// `answer_refold_review`'s result for [chosen] and [putBack], in order: each
-/// one in [changedSince] stays, the rest apply.
-dp.RefoldApplied refoldAppliedFor(List<String> chosen, List<String> putBack,
+/// `answer_refold_review`'s result for [chosen], in order: each one in
+/// [changedSince] stays, the rest apply.
+dp.RefoldApplied refoldAppliedFor(List<String> chosen,
     {Set<String> changedSince = const {}}) {
   dp.RefoldItemOutcome o(String key) => dp.RefoldItemOutcome(
       key: key,
       outcome: changedSince.contains(key)
           ? dp.RefoldOutcome.changedSince
           : dp.RefoldOutcome.applied);
-  return dp.RefoldApplied(
-      items: [for (final k in chosen) o(k)],
-      putBack: [for (final c in putBack) o(c)]);
+  return dp.RefoldApplied(items: [for (final k in chosen) o(k)]);
 }
 
 /// The overrides every device-proof screen reads, with [reviews],

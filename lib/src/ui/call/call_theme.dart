@@ -19,7 +19,7 @@ HollowTheme callMediaTheme(HollowTheme hollow) =>
 NamePaint callNamePaint(HollowTheme hollow,
         {required bool isSelf, required String master, String field = ''}) =>
     isSelf
-        ? chosenNamePaint(hollow, field, self: true) ??
+        ? chosenNamePaint(hollow, field) ??
             NamePaint([hollow.accentText])
         : namePaintFor(master, hollow, field: field);
 
@@ -30,7 +30,7 @@ NamePaint callNamePaint(HollowTheme hollow,
 Color callRingColor(HollowTheme hollow,
         {required bool isSelf, required String master, String field = ''}) =>
     isSelf
-        ? chosenNamePaint(hollow, field, self: true)?.color ?? hollow.accent
+        ? chosenNamePaint(hollow, field)?.color ?? hollow.accent
         : namePaintFor(master, hollow, field: field).color;
 
 /// Stage metrics shared by the tiles and the layout.

@@ -84,6 +84,7 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
           memberCount: s.memberCount,
           channelCount: s.channelCount,
           isNsfw: s.isNsfw,
+          heldOut: s.heldOut,
         );
         (_shown(s.serverId, isNsfw: s.isNsfw) ? map : unlisted)[s.serverId] = info;
       }
@@ -119,6 +120,7 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
       memberCount: existing?.memberCount ?? 1,
       channelCount: existing?.channelCount ?? 1, // #general
       isNsfw: existing?.isNsfw ?? false,
+      heldOut: existing?.heldOut ?? false,
     );
     state = updated;
     // Correct the counts (and name) from the DB without blocking the insert.
@@ -139,6 +141,7 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
         memberCount: match.memberCount,
         channelCount: match.channelCount,
         isNsfw: match.isNsfw,
+        heldOut: match.heldOut,
       );
       state = updated;
     } catch (_) {
@@ -146,30 +149,59 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
     }
   }
 
-  /// Called when a ServerUpdated event arrives — full reload from DB.
-  Future<void> onServerUpdated(String serverId) async {
+  /// Servers a ServerUpdated named that the next list read refreshes.
+  final Set<String> _dirty = {};
+  Future<void>? _refreshing;
+
+  /// Called when a ServerUpdated event arrives — reload from DB. A burst of
+  /// updates shares one list read (each read waits on the node's event loop),
+  /// and the returned future ends once [serverId] is refreshed.
+  Future<void> onServerUpdated(String serverId) {
+    _dirty.add(serverId);
+    return _refreshing ??= _drainUpdates();
+  }
+
+  Future<void> _drainUpdates() async {
     try {
-      final servers = await crdt_api.getJoinedServers();
-      final match = servers.where((s) => s.serverId == serverId).firstOrNull;
-      final listed = Map.of(state)..remove(serverId);
-      final unlisted = Map.of(_unlisted)..remove(serverId);
-      // A server gone from Rust's list was left, kicked or deleted while offline.
-      if (match != null) {
-        final info = ServerInfo(
-          serverId: match.serverId,
-          name: match.name,
-          memberCount: match.memberCount,
-          channelCount: match.channelCount,
-          isNsfw: match.isNsfw,
-        );
-        (_shown(serverId, isNsfw: match.isNsfw) ? listed : unlisted)[serverId] =
-            info;
+      // The rest of a synchronous burst joins this read.
+      await Future<void>.value();
+      while (_dirty.isNotEmpty) {
+        final ids = Set.of(_dirty);
+        _dirty.clear();
+        try {
+          final servers = await crdt_api.getJoinedServers();
+          _applyUpdates(ids, servers);
+        } catch (e) {
+          debugPrint('[HOLLOW] Failed to refresh servers $ids: $e');
+        }
       }
-      _unlisted = unlisted;
-      state = listed;
-    } catch (e) {
-      debugPrint('[HOLLOW] Failed to refresh server $serverId: $e');
+    } finally {
+      _refreshing = null;
     }
+  }
+
+  void _applyUpdates(Set<String> ids, List<crdt_api.ServerFfi> servers) {
+    final listed = Map.of(state);
+    final unlisted = Map.of(_unlisted);
+    for (final serverId in ids) {
+      listed.remove(serverId);
+      unlisted.remove(serverId);
+      final match = servers.where((s) => s.serverId == serverId).firstOrNull;
+      // A server gone from Rust's list was left, kicked or deleted while offline.
+      if (match == null) continue;
+      final info = ServerInfo(
+        serverId: match.serverId,
+        name: match.name,
+        memberCount: match.memberCount,
+        channelCount: match.channelCount,
+        isNsfw: match.isNsfw,
+        heldOut: match.heldOut,
+      );
+      (_shown(serverId, isNsfw: match.isNsfw) ? listed : unlisted)[serverId] =
+          info;
+    }
+    _unlisted = unlisted;
+    state = listed;
   }
 
   /// Called when a ServerDeleted event arrives.
@@ -201,6 +233,11 @@ final keptServersProvider = Provider<Map<String, ServerInfo>>((ref) {
   final listed = ref.watch(serverListProvider);
   return held.isEmpty ? listed : {...listed, ...held};
 });
+
+/// Whether our own app no longer counts us in [serverId] (Rust decides, never
+/// Dart): the server then says we may no longer be a member and offers Leave.
+final serverHeldOutProvider = Provider.family<bool, String>((ref, serverId) =>
+    ref.watch(keptServersProvider.select((m) => m[serverId]?.heldOut ?? false)));
 
 /// The phone is holding back a flagged server it would otherwise list.
 final ageHoldHidesServersProvider = Provider<bool>((ref) =>
@@ -259,6 +296,41 @@ final serverCapacityProvider = Provider.autoDispose
     return null;
   }
 });
+
+/// A server's invite link as Rust judges it from its live state (HOL-SEC-235):
+/// whether it is ours, whether the links let nobody in (until the owner's
+/// reset), and the key in force from that same read, so no link is built from a
+/// key the read did not judge. `null` = not known yet; a read that cannot answer
+/// keeps the last answer, so "unknown" never reads as "lifted" or "usable".
+/// Refreshed on `ServerUpdated`.
+final inviteLinkProvider = AsyncNotifierProvider.autoDispose
+    .family<InviteLinkNotifier, crdt_api.InviteLinkFfi?, String>(
+        InviteLinkNotifier.new);
+
+class InviteLinkNotifier
+    extends AutoDisposeFamilyAsyncNotifier<crdt_api.InviteLinkFfi?, String> {
+  @override
+  Future<crdt_api.InviteLinkFfi?> build(String serverId) async {
+    final known = state.valueOrNull;
+    try {
+      return await crdt_api.inviteLink(serverId: serverId) ?? known;
+    } catch (_) {
+      return known;
+    }
+  }
+}
+
+/// The owner's notice with its reset: our own links are paused.
+bool ownLinksPaused(crdt_api.InviteLinkFfi? read) =>
+    read != null && read.ours && read.paused;
+
+/// Anyone else's notice: the links are paused and only the owner can reset them.
+bool othersLinksPaused(crdt_api.InviteLinkFfi? read) =>
+    read != null && !read.ours && read.paused;
+
+/// The key a shown link carries, only once a read judged the links usable.
+String? usableInviteKey(crdt_api.InviteLinkFfi? read) =>
+    read == null || read.paused ? null : read.key;
 
 /// Whether [capacity] says the server takes nobody new.
 bool serverIsFull(crdt_api.ServerCapacityFfi? capacity) =>

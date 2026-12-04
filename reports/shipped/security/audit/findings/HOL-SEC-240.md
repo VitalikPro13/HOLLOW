@@ -18,7 +18,7 @@ Component:   rust/hollow_core/src/node/sync_handler.rs (fit_page, channel_page_i
              dm_sync_items, guest_page_items, fit_guest_page),
              rust/hollow_core/src/storage/messages.rs (channel_page_before)
 Boundary:    TB-2 (other members of a server, friends)
-Traces to:   R-RB-03; HOL-SEC-185 (the same page mechanics, its tie-break residual)
+Traces to:   R-RB-06; HOL-SEC-185 (the same page mechanics, its tie-break residual)
 Attacker:    a member of a server, or a friend for DM pages
 Found:       2026-11-20 (hostile code review of history sync track T1, proven by
              t1rev_a_closed_millisecond_page_fits_one_relay_frame and

@@ -9,6 +9,7 @@ Boundary:    TB-2, TB-4
 Traces to:   phase E+F identity C-IDENTITY-01, local C-LOCAL-01, C-LOCAL-06; claim C-29; AT-5
 Attacker:    P-03 stranger running a modified client as the link presenter, or anyone who can hand a new user a file
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

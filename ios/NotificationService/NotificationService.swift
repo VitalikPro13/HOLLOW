@@ -109,8 +109,8 @@ class NotificationService: UNNotificationServiceExtension {
     // Tier A baseline body — replaced by real text below if the fetch succeeds.
     content.body = "Sent you a message"
 
-    if let avatarPath = entry["avatar"] as? String,
-       let attachment = makeAvatarAttachment(avatarPath, id: sender) {
+    if let bytes = Self.hintPicture(entry, in: container),
+       let attachment = makeAvatarAttachment(bytes) {
       content.attachments = [attachment]
     }
 
@@ -495,16 +495,35 @@ class NotificationService: UNNotificationServiceExtension {
     }
   }
 
-  // UNNotificationAttachment needs a file URL whose extension maps to a known UTI.
-  // Copy the cached avatar into the extension's tmp dir with a .png name so iOS
-  // accepts it. (Avatars are small PNG/JPEG from the DB.)
-  private func makeAvatarAttachment(_ path: String, id: String) -> UNNotificationAttachment? {
-    let src = URL(fileURLWithPath: path)
-    guard let bytes = try? Data(contentsOf: src) else { return nil }
+  /// The PNG signature: only a file that starts with it is ever attached.
+  static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+  /// The hint's picture as ImageIO may decode it: only `push_hints/<master>.png`
+  /// in this group's container, starting with the PNG signature (the app's own
+  /// render). Whatever path a hint names, nothing else is read: an older build's
+  /// hints named `<master>.img`, the peer's own bytes, and a hint written before
+  /// the app's first pass after an update still does. Fails closed.
+  static func hintPicture(_ entry: [String: Any], in container: URL) -> Data? {
+    guard let master = entry["master"] as? String, !master.isEmpty,
+          master.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) && $0.isASCII }),
+          let named = entry["avatar"] as? String
+    else { return nil }
+    let name = "\(master).png"
+    guard named.hasSuffix(".png"), (named as NSString).lastPathComponent == name else { return nil }
+    let file = container.appendingPathComponent("push_hints", isDirectory: true)
+      .appendingPathComponent(name, isDirectory: false)
+    guard let bytes = try? Data(contentsOf: file),
+          bytes.starts(with: pngSignature)
+    else { return nil }
+    return bytes
+  }
+
+  // UNNotificationAttachment needs a file URL whose extension maps to a known UTI,
+  // and it moves the file: the picture goes through a copy in the extension's tmp dir.
+  private func makeAvatarAttachment(_ bytes: Data) -> UNNotificationAttachment? {
     let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
-      .appendingPathComponent("hollow_avatar_\(id).png")
+      .appendingPathComponent("hollow_avatar_\(UUID().uuidString).png")
     do {
-      try? FileManager.default.removeItem(at: tmp)
       try bytes.write(to: tmp)
       return try UNNotificationAttachment(identifier: "avatar", url: tmp, options: nil)
     } catch {

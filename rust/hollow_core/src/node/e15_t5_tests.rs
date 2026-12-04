@@ -148,7 +148,7 @@ fn start_fn(f: &mut Fx, request: u32, dir: PeekDir, from: Option<(i64, String)>,
     let peers = f.peers.clone();
     let master = us();
     let room = Room { ws_room_peers: &peers, local_master: &master, own_device: "our-own-device" };
-    history_peek::start(&mut f.asks, &f.s, Some(&state), &room, false, false, c, now)
+    history_peek::start(&mut f.asks, &f.s, Some(&state), &room, false, c, now)
 }
 
 fn asked(out: &Out) -> (String, u64, HavenMessage) {
@@ -1201,13 +1201,10 @@ fn every_peek_command_ends_with_exactly_one_event() {
     let peers = f.peers.clone();
     let room = Room { ws_room_peers: &peers, local_master: &master, own_device: "d" };
     let c = cmd(&f, 1, PeekDir::Older, None);
-    let hidden = history_peek::start(&mut f.asks, &f.s, Some(&state), &room, true, false, c, t0);
+    let hidden = history_peek::start(&mut f.asks, &f.s, Some(&state), &room, true, c, t0);
     assert_eq!(told(&hidden), PeekEnd::Unavailable, "an age-gated server peeked");
-    let c = cmd(&f, 1, PeekDir::Older, None);
-    let guest = history_peek::start(&mut f.asks, &f.s, Some(&state), &room, false, true, c, t0);
-    assert_eq!(told(&guest), PeekEnd::Unavailable, "a guest room peeked");
     let meeting = Command { sid: "conf:abc".into(), ..cmd(&f, 1, PeekDir::Older, None) };
-    assert_eq!(told(&history_peek::start(&mut f.asks, &f.s, Some(&state), &room, false, false, meeting, t0)), PeekEnd::Unavailable);
+    assert_eq!(told(&history_peek::start(&mut f.asks, &f.s, Some(&state), &room, false, meeting, t0)), PeekEnd::Unavailable);
     f.peers.clear();
     assert_eq!(told(&start!(f, 2, PeekDir::Older, None, t0)), PeekEnd::Nobody);
     assert!(!f.asks.peeks.is_open(&f.sid, &f.cid), "a peek ended Nobody stays open");

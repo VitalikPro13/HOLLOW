@@ -12,6 +12,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-18, C-24; candidate A10 (authorization half)
 Attacker:    P-06 stranger or former member
 Found:       2026-09-26, phase B; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

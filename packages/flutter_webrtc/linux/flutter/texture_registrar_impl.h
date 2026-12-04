@@ -7,6 +7,10 @@
 
 #include "include/flutter/texture_registrar.h"
 
+#include <functional>
+#include <map>
+#include <mutex>
+
 struct FlTextureProxy;
 
 namespace flutter {
@@ -31,9 +35,18 @@ class TextureRegistrarImpl : public TextureRegistrar {
   // |flutter::TextureRegistrar|
   bool UnregisterTexture(int64_t texture_id) override;
 
+  // |flutter::TextureRegistrar|
+  void UnregisterTexture(int64_t texture_id,
+                         std::function<void()> callback) override;
+
  private:
+  bool Unregister(int64_t texture_id, std::function<void()> callback);
+
   // Handle for interacting with the C API.
   FlTextureRegistrar* texture_registrar_ref_;
+  // HOLLOW (#166): MarkTextureFrameAvailable runs on WebRTC capture and
+  // decoder threads while the platform thread registers and unregisters.
+  std::mutex textures_mutex_;
   std::map<int64_t, FlTextureProxy*> textures_;
 };
 

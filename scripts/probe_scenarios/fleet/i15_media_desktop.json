@@ -1,0 +1,664 @@
+{
+ "_": [
+  "Issues #171 and #172 (i-media). Both peers Windows. a shares Screen 1 with audio, b watches, a records;",
+  "'Change what you share' moves the live share to a NEW capture of Screen 1 (new track, replaceTrack on the",
+  "same senders): b keeps watching with no new Watch offer, the recording follows. a stops sharing: the",
+  "recording stops by itself ('Recording saved to'). Then b shares, a watches and records (Hollow's own",
+  "window), a leaves: the recording stops.",
+  "No WINDOW share here: libwebrtc's window capturer starts only after BringWindowToTop + SetForegroundWindow",
+  "on the picked window (RTCDesktopCapturerImpl::Start -> FocusOnSelectedSource), and a fleet peer is a",
+  "hidden, task-launched process driven by synthetic input, which Windows never lets set the foreground: the",
+  "start fails with 'desktop capture failed to start!'. A person's click on Share makes Hollow the foreground",
+  "process, so the app is not affected; raising a test window would also take the PC owner's foreground.",
+  "Proof in a's hollow_debug.log: '[HOLLOW-VC] Share moved to a new source', 'Leg moved to a new",
+  "source', '[WinRec] recording started picture=share track', 'following the share's new source',",
+  "'picture=own window'. Recordings land in %USERPROFILE%\\Videos\\Hollow Recordings: copy them",
+  "off and DELETE them (that folder is the PC owner's). Needs a 0.14 test relay, never production.",
+  "run (mini): pwsh -NoProfile -File scripts/fleet.ps1 -Scenario i15_media_desktop -Peers a=windows:m,b=windows:n -Relay hollowtest.duckdns.org"
+ ],
+ "peers": [
+  "a",
+  "b"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "b",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_B"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "hint:My Awesome Server",
+   "value": "i15m-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "server:i15m-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "i15m-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create channel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > text:Create channel",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Voice",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > type:TextField",
+   "value": "stage-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:stage-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "server:i15m-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Invite people"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:HollowCopyField",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "target": "type:HollowCopyField",
+   "as": "INVITE"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:Invite link",
+   "value": "${INVITE}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Join",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "server:i15m-${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "b",
+   "op": "open_server",
+   "name": "i15m-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "channel:stage-${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "stage-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "stage-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "stage-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "stage-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:_VoiceParticipantRow",
+   "count": 2,
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:_VoiceParticipantRow",
+   "timeout_ms": 60000,
+   "count": 2
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 6000,
+   "why": "Legs connect."
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "PROOF #171/#172: a shares Screen 1 with audio, records, b watches"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Share your screen",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:ScreenShareDialog > text:Screen 1",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > text:Screen 1",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > semantics:Share audio",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > text:Share",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:ScreenShareDialog",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Stop sharing",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Watch probe-a's screen",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Watch probe-a's screen",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:RTCVideoView",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:More",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Record the call",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Stop recording",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 5000,
+   "why": "Record the share for a while."
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "i15m-01-share-recording"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "PROOF #172: switch to a new capture of Screen 1 while live"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Change what you share",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:ScreenShareDialog > text:Change what you share",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "i15m-02-change-dialog"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > text:Screens",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:ScreenShareDialog > text:Screen 1",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > text:Screen 1",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > text:Switch",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:ScreenShareDialog",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 6000,
+   "why": "The new source reaches b; no new watch prompt."
+  },
+  {
+   "peer": "b",
+   "op": "expect_no_text",
+   "target": "semantics:Watch probe-a's screen"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:RTCVideoView",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Stop recording",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "i15m-03-after-switch"
+  },
+  {
+   "peer": "all",
+   "op": "dump",
+   "name": "i15m-03-after-switch"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "PROOF #171: stopping the share stops the recording by itself"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Stop sharing",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "semantics:Stop recording",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:Recording saved to",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "i15m-04-share-ended-recording-saved"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "text:REC",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "i15m-05-b-rec-cleared"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "PROOF #171: a watch-only recording films our window and ends with the room"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Share your screen",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:ScreenShareDialog > text:Screen 1",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > text:Screen 1",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > text:Share",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Stop sharing",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Watch probe-b's screen",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Watch probe-b's screen",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:RTCVideoView",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "PROOF #170: full screen of b's share, then Escape: the window comes back exactly"
+  },
+  {
+   "peer": "a",
+   "op": "window_state",
+   "name": "before-fs"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Full screen",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:CallFullscreenRoute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "window_state",
+   "expect": {
+    "fullscreen": true,
+    "matchesMonitor": true,
+    "thickFrame": false
+   }
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:CallFullscreenRoute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "window_state",
+   "expect": {
+    "fullscreen": false
+   }
+  },
+  {
+   "peer": "a",
+   "op": "expect_window_same",
+   "name": "before-fs"
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "i15m-06a-after-fullscreen"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:More",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Record the call",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Stop recording",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 5000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "i15m-06-watch-recording"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the room",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "semantics:Stop recording",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:Recording saved to",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "i15m-07-left-room-recording-saved"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Stop sharing",
+   "index": 0
+  }
+ ],
+ "cleanup": [
+  {
+   "peer": "all",
+   "op": "tap",
+   "target": "semantics:Stop sharing",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "tap",
+   "target": "semantics:Leave the room",
+   "index": 0
+  }
+ ]
+}

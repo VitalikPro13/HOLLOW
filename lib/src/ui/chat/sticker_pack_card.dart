@@ -289,8 +289,7 @@ class _StickerPackCardState extends ConsumerState<StickerPackCard> {
             ),
             if (_needsDownload &&
                 widget.onDownload != null &&
-                (widget.status.control == FileCardControl.download ||
-                    widget.status.control == FileCardControl.retry)) ...[
+                widget.status.control == FileCardControl.download) ...[
               const SizedBox(height: HollowSpacing.sm),
               SizedBox(
                 width: double.infinity,

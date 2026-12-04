@@ -121,8 +121,9 @@ rows were read, not redone.
   - Videos are sent byte-for-byte: `file_handler.rs:451` `let final_data = std::mem::take(&mut file_data);`
     then `finish_send_file(...)` with the original bytes — no `-map_metadata -1`, so mp4
     `moov`/`udta` GPS and creation-time tags travel to every recipient.
-  - Only png/jpg/jpeg/bmp/tiff are re-encoded to WebP (`image_convert.rs:57`
-    `should_convert_to_webp`), which strips EXIF; WebP and GIF go through
+  - Only png/jpg/jpeg/bmp are re-encoded to WebP (`image_convert.rs:57`
+    `should_convert_to_webp`), which strips EXIF (a tif/tiff never reached it: no image
+    MIME, so it was sent raw until HOL-SEC-277); WebP and GIF go through
     `strip_webp_metadata` / `strip_gif_metadata`. Any other image extension (e.g. heic/
     heif, picked through `FileType.any` on mobile, `lib/src/ui/mobile/mobile_chat_route.dart:1072`)
     is `mime_from_ext` = `application/octet-stream` -> `is_image == false` -> sent raw
@@ -417,7 +418,7 @@ cited, not redone.
   the file. Evidence: GAP — runs in `initState`/eager-probe below the 169 MB auto-download
   threshold (C-FILES-02). Test: none.
 - R-FILES-03: A file a user sends does not carry EXIF/GPS or container location metadata.
-  Evidence: PARTIAL — stripped for png/jpg/bmp/tiff/webp/gif (`convert_image_data`,
+  Evidence: PARTIAL — stripped for png/jpg/bmp/webp/gif (tiff NOT, see HOL-SEC-277) (`convert_image_data`,
   `strip_webp_metadata`, `strip_gif_metadata`); NOT for video or unconverted image formats
   (C-FILES-03). Test: none.
 - R-FILES-04: A peer's `thumb`/preview WebP is bounded in decoded dimensions before it is

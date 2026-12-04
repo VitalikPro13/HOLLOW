@@ -812,7 +812,7 @@ pub(crate) fn land_dm_items(store: &MessageStore, items: &[DmSyncItem], convo: &
                 file_id: fm.fid.clone(), file_name: fm.name.clone(), size_bytes: fm.size, is_image: fm.img,
                 width: fm.w, height: fm.h, message_id: mid.to_string(), sender_id: sender_m.to_string(),
                 server_id: String::new(), channel_id: convo.to_string(), video_thumb: fm.vthumb.clone(),
-                share_ref: None, thumb_b64: thumb,
+                thumb_b64: thumb,
             });
         }
         landed.events.extend(message_ops::land_synced_dm_reactions(store, convo, mid, &msg.reactions, &msg.unreacts, local_peer, limit));

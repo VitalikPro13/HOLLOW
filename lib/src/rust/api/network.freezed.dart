@@ -56,7 +56,7 @@ extension NetworkEventPatterns on NetworkEvent {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( NetworkEvent_PeerDiscovered value)?  peerDiscovered,TResult Function( NetworkEvent_PeerExpired value)?  peerExpired,TResult Function( NetworkEvent_PeerDisconnected value)?  peerDisconnected,TResult Function( NetworkEvent_RoomCleared value)?  roomCleared,TResult Function( NetworkEvent_Listening value)?  listening,TResult Function( NetworkEvent_MessageReceived value)?  messageReceived,TResult Function( NetworkEvent_ChannelMessageReceived value)?  channelMessageReceived,TResult Function( NetworkEvent_MessageSent value)?  messageSent,TResult Function( NetworkEvent_ChannelMessageSent value)?  channelMessageSent,TResult Function( NetworkEvent_MessageSendFailed value)?  messageSendFailed,TResult Function( NetworkEvent_SessionEstablished value)?  sessionEstablished,TResult Function( NetworkEvent_Error value)?  error,TResult Function( NetworkEvent_ServerCreated value)?  serverCreated,TResult Function( NetworkEvent_ServerUpdated value)?  serverUpdated,TResult Function( NetworkEvent_EmoteAssetsReceived value)?  emoteAssetsReceived,TResult Function( NetworkEvent_PersonalEmotesUpdated value)?  personalEmotesUpdated,TResult Function( NetworkEvent_ChannelAdded value)?  channelAdded,TResult Function( NetworkEvent_ChannelRemoved value)?  channelRemoved,TResult Function( NetworkEvent_ChannelRenamed value)?  channelRenamed,TResult Function( NetworkEvent_ServerDeleted value)?  serverDeleted,TResult Function( NetworkEvent_MemberJoined value)?  memberJoined,TResult Function( NetworkEvent_MemberLeft value)?  memberLeft,TResult Function( NetworkEvent_SyncCompleted value)?  syncCompleted,TResult Function( NetworkEvent_ServerJoined value)?  serverJoined,TResult Function( NetworkEvent_ServerJoinFailed value)?  serverJoinFailed,TResult Function( NetworkEvent_ServerJoinParked value)?  serverJoinParked,TResult Function( NetworkEvent_PendingJoinUpdated value)?  pendingJoinUpdated,TResult Function( NetworkEvent_MessageSyncStarted value)?  messageSyncStarted,TResult Function( NetworkEvent_MessageSyncCompleted value)?  messageSyncCompleted,TResult Function( NetworkEvent_MessageSyncFailed value)?  messageSyncFailed,TResult Function( NetworkEvent_MessageSyncProgress value)?  messageSyncProgress,TResult Function( NetworkEvent_RoleChanged value)?  roleChanged,TResult Function( NetworkEvent_DmSyncCompleted value)?  dmSyncCompleted,TResult Function( NetworkEvent_ProfileUpdated value)?  profileUpdated,TResult Function( NetworkEvent_DeviceListUpdated value)?  deviceListUpdated,TResult Function( NetworkEvent_ReadMarkersReceived value)?  readMarkersReceived,TResult Function( NetworkEvent_SecurityAlert value)?  securityAlert,TResult Function( NetworkEvent_DeviceRemoved value)?  deviceRemoved,TResult Function( NetworkEvent_DeviceRestored value)?  deviceRestored,TResult Function( NetworkEvent_PendingDeviceAsking value)?  pendingDeviceAsking,TResult Function( NetworkEvent_DestroyReceived value)?  destroyReceived,TResult Function( NetworkEvent_IdentityDestroyedByFriend value)?  identityDestroyedByFriend,TResult Function( NetworkEvent_ChannelMessageEdited value)?  channelMessageEdited,TResult Function( NetworkEvent_DmMessageEdited value)?  dmMessageEdited,TResult Function( NetworkEvent_ChannelLinkPreviewUpdated value)?  channelLinkPreviewUpdated,TResult Function( NetworkEvent_DmLinkPreviewUpdated value)?  dmLinkPreviewUpdated,TResult Function( NetworkEvent_ChannelMessageDeleted value)?  channelMessageDeleted,TResult Function( NetworkEvent_DmMessageDeleted value)?  dmMessageDeleted,TResult Function( NetworkEvent_ChannelReactionAdded value)?  channelReactionAdded,TResult Function( NetworkEvent_DmReactionAdded value)?  dmReactionAdded,TResult Function( NetworkEvent_ChannelReactionRemoved value)?  channelReactionRemoved,TResult Function( NetworkEvent_DmReactionRemoved value)?  dmReactionRemoved,TResult Function( NetworkEvent_FriendRequestReceived value)?  friendRequestReceived,TResult Function( NetworkEvent_FriendRequestAccepted value)?  friendRequestAccepted,TResult Function( NetworkEvent_FriendRequestRejected value)?  friendRequestRejected,TResult Function( NetworkEvent_FriendRemoved value)?  friendRemoved,TResult Function( NetworkEvent_FriendsBackfilled value)?  friendsBackfilled,TResult Function( NetworkEvent_BlockListChanged value)?  blockListChanged,TResult Function( NetworkEvent_AgeGateChanged value)?  ageGateChanged,TResult Function( NetworkEvent_NicknameClaimed value)?  nicknameClaimed,TResult Function( NetworkEvent_NicknameReleased value)?  nicknameReleased,TResult Function( NetworkEvent_NicknameClaimFailed value)?  nicknameClaimFailed,TResult Function( NetworkEvent_NicknameResolveFailed value)?  nicknameResolveFailed,TResult Function( NetworkEvent_NicknameResolved value)?  nicknameResolved,TResult Function( NetworkEvent_RelayDisconnected value)?  relayDisconnected,TResult Function( NetworkEvent_RelayConnected value)?  relayConnected,TResult Function( NetworkEvent_RelayConnecting value)?  relayConnecting,TResult Function( NetworkEvent_RelaySuspended value)?  relaySuspended,TResult Function( NetworkEvent_RelayClockOffset value)?  relayClockOffset,TResult Function( NetworkEvent_ChannelNotificationHint value)?  channelNotificationHint,TResult Function( NetworkEvent_TypingStarted value)?  typingStarted,TResult Function( NetworkEvent_PeerStatusChanged value)?  peerStatusChanged,TResult Function( NetworkEvent_MessagePinned value)?  messagePinned,TResult Function( NetworkEvent_MessageUnpinned value)?  messageUnpinned,TResult Function( NetworkEvent_FileHeaderReceived value)?  fileHeaderReceived,TResult Function( NetworkEvent_FileProgress value)?  fileProgress,TResult Function( NetworkEvent_FileCompleted value)?  fileCompleted,TResult Function( NetworkEvent_FileFailed value)?  fileFailed,TResult Function( NetworkEvent_FileAvailability value)?  fileAvailability,TResult Function( NetworkEvent_TurnCredentials value)?  turnCredentials,TResult Function( NetworkEvent_LinkCodeClaimed value)?  linkCodeClaimed,TResult Function( NetworkEvent_LinkCodeError value)?  linkCodeError,TResult Function( NetworkEvent_SiblingLinkAvailable value)?  siblingLinkAvailable,TResult Function( NetworkEvent_LinkProgress value)?  linkProgress,TResult Function( NetworkEvent_LinkComplete value)?  linkComplete,TResult Function( NetworkEvent_LinkFailed value)?  linkFailed,TResult Function( NetworkEvent_LinkPushComplete value)?  linkPushComplete,TResult Function( NetworkEvent_ShardStored value)?  shardStored,TResult Function( NetworkEvent_ShardStoreAckReceived value)?  shardStoreAckReceived,TResult Function( NetworkEvent_ShardStoreFailed value)?  shardStoreFailed,TResult Function( NetworkEvent_ShardDeleted value)?  shardDeleted,TResult Function( NetworkEvent_ShardReceived value)?  shardReceived,TResult Function( NetworkEvent_ShardRequestFailed value)?  shardRequestFailed,TResult Function( NetworkEvent_VaultUploadProgress value)?  vaultUploadProgress,TResult Function( NetworkEvent_VaultUploadComplete value)?  vaultUploadComplete,TResult Function( NetworkEvent_VaultUploadFailed value)?  vaultUploadFailed,TResult Function( NetworkEvent_VaultDownloadProgress value)?  vaultDownloadProgress,TResult Function( NetworkEvent_VaultDownloadComplete value)?  vaultDownloadComplete,TResult Function( NetworkEvent_VaultDownloadFailed value)?  vaultDownloadFailed,TResult Function( NetworkEvent_RebalanceStarted value)?  rebalanceStarted,TResult Function( NetworkEvent_RebalanceProgress value)?  rebalanceProgress,TResult Function( NetworkEvent_RebalanceCompleted value)?  rebalanceCompleted,TResult Function( NetworkEvent_VaultUploadReplicationFallback value)?  vaultUploadReplicationFallback,TResult Function( NetworkEvent_KeyExchangeStarted value)?  keyExchangeStarted,TResult Function( NetworkEvent_KeyExchangeProgress value)?  keyExchangeProgress,TResult Function( NetworkEvent_WebRtcSignal value)?  webRtcSignal,TResult Function( NetworkEvent_WebRtcSendFile value)?  webRtcSendFile,TResult Function( NetworkEvent_CallSignal value)?  callSignal,TResult Function( NetworkEvent_SiblingCallState value)?  siblingCallState,TResult Function( NetworkEvent_DeviceKindsChanged value)?  deviceKindsChanged,TResult Function( NetworkEvent_VoiceChannelJoined value)?  voiceChannelJoined,TResult Function( NetworkEvent_VoiceChannelLeft value)?  voiceChannelLeft,TResult Function( NetworkEvent_VoiceChannelSignal value)?  voiceChannelSignal,TResult Function( NetworkEvent_ForwarderSignal value)?  forwarderSignal,TResult Function( NetworkEvent_MediaForwarderInfo value)?  mediaForwarderInfo,TResult Function( NetworkEvent_GossipConnect value)?  gossipConnect,TResult Function( NetworkEvent_GossipDisconnect value)?  gossipDisconnect,TResult Function( NetworkEvent_GossipRelayFile value)?  gossipRelayFile,TResult Function( NetworkEvent_GossipRelayOp value)?  gossipRelayOp,TResult Function( NetworkEvent_VoiceChannelModeChanged value)?  voiceChannelModeChanged,TResult Function( NetworkEvent_MlsEpochChanged value)?  mlsEpochChanged,TResult Function( NetworkEvent_ConferenceJoinRequestReceived value)?  conferenceJoinRequestReceived,TResult Function( NetworkEvent_ConferenceJoinDenied value)?  conferenceJoinDenied,TResult Function( NetworkEvent_ConferenceLobbyInfo value)?  conferenceLobbyInfo,TResult Function( NetworkEvent_ConferenceAdmitted value)?  conferenceAdmitted,TResult Function( NetworkEvent_ConferenceChatMessage value)?  conferenceChatMessage,TResult Function( NetworkEvent_ConferenceEnded value)?  conferenceEnded,TResult Function( NetworkEvent_ConferenceKicked value)?  conferenceKicked,TResult Function( NetworkEvent_RecoveryPoolCreated value)?  recoveryPoolCreated,TResult Function( NetworkEvent_RecoveryPoolJoined value)?  recoveryPoolJoined,TResult Function( NetworkEvent_RecoveryPoolJoinFailed value)?  recoveryPoolJoinFailed,TResult Function( NetworkEvent_RecoveryPoolMemberJoined value)?  recoveryPoolMemberJoined,TResult Function( NetworkEvent_RecoveryPoolMemberLeft value)?  recoveryPoolMemberLeft,TResult Function( NetworkEvent_RecoveryPoolStatus value)?  recoveryPoolStatus,TResult Function( NetworkEvent_RecoveryPoolShardTransferred value)?  recoveryPoolShardTransferred,TResult Function( NetworkEvent_RecoveryPoolFileRecovered value)?  recoveryPoolFileRecovered,TResult Function( NetworkEvent_RecoveryPoolStopped value)?  recoveryPoolStopped,TResult Function( NetworkEvent_ShareManifestReady value)?  shareManifestReady,TResult Function( NetworkEvent_ShareProgress value)?  shareProgress,TResult Function( NetworkEvent_ShareCompleted value)?  shareCompleted,TResult Function( NetworkEvent_ShareFailed value)?  shareFailed,TResult Function( NetworkEvent_ShareSeedingChanged value)?  shareSeedingChanged,TResult Function( NetworkEvent_ShareCreated value)?  shareCreated,TResult Function( NetworkEvent_ShareCreatedHidden value)?  shareCreatedHidden,TResult Function( NetworkEvent_ShareList value)?  shareList,TResult Function( NetworkEvent_ShareNeedWebRtc value)?  shareNeedWebRtc,TResult Function( NetworkEvent_LicenseError value)?  licenseError,TResult Function( NetworkEvent_ServerUnavailable value)?  serverUnavailable,TResult Function( NetworkEvent_ServerAvailable value)?  serverAvailable,TResult Function( NetworkEvent_ServerElsewhere value)?  serverElsewhere,TResult Function( NetworkEvent_RelayDenied value)?  relayDenied,TResult Function( NetworkEvent_TwitchJoinRejected value)?  twitchJoinRejected,TResult Function( NetworkEvent_RoomBudgetUpdate value)?  roomBudgetUpdate,TResult Function( NetworkEvent_RoomCapHit value)?  roomCapHit,TResult Function( NetworkEvent_PublicChannelListReceived value)?  publicChannelListReceived,TResult Function( NetworkEvent_PublicChannelSyncReceived value)?  publicChannelSyncReceived,TResult Function( NetworkEvent_PublicChannelConfigChanged value)?  publicChannelConfigChanged,TResult Function( NetworkEvent_OverlayLookReceived value)?  overlayLookReceived,TResult Function( NetworkEvent_OverlayPersonRemoved value)?  overlayPersonRemoved,TResult Function( NetworkEvent_OverlayFieldChanged value)?  overlayFieldChanged,TResult Function( NetworkEvent_OverlayPortChanged value)?  overlayPortChanged,TResult Function( NetworkEvent_OverlayStreamsChanged value)?  overlayStreamsChanged,TResult Function( NetworkEvent_ChannelOlderPage value)?  channelOlderPage,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( NetworkEvent_PeerDiscovered value)?  peerDiscovered,TResult Function( NetworkEvent_PeerExpired value)?  peerExpired,TResult Function( NetworkEvent_PeerDisconnected value)?  peerDisconnected,TResult Function( NetworkEvent_RoomCleared value)?  roomCleared,TResult Function( NetworkEvent_Listening value)?  listening,TResult Function( NetworkEvent_MessageReceived value)?  messageReceived,TResult Function( NetworkEvent_ChannelMessageReceived value)?  channelMessageReceived,TResult Function( NetworkEvent_MessageSent value)?  messageSent,TResult Function( NetworkEvent_ChannelMessageSent value)?  channelMessageSent,TResult Function( NetworkEvent_MessageSendFailed value)?  messageSendFailed,TResult Function( NetworkEvent_SessionEstablished value)?  sessionEstablished,TResult Function( NetworkEvent_Error value)?  error,TResult Function( NetworkEvent_ServerCreated value)?  serverCreated,TResult Function( NetworkEvent_ServerUpdated value)?  serverUpdated,TResult Function( NetworkEvent_EmoteAssetsReceived value)?  emoteAssetsReceived,TResult Function( NetworkEvent_PersonalEmotesUpdated value)?  personalEmotesUpdated,TResult Function( NetworkEvent_ChannelAdded value)?  channelAdded,TResult Function( NetworkEvent_ChannelRemoved value)?  channelRemoved,TResult Function( NetworkEvent_ChannelRenamed value)?  channelRenamed,TResult Function( NetworkEvent_ServerDeleted value)?  serverDeleted,TResult Function( NetworkEvent_MemberJoined value)?  memberJoined,TResult Function( NetworkEvent_MemberLeft value)?  memberLeft,TResult Function( NetworkEvent_SyncCompleted value)?  syncCompleted,TResult Function( NetworkEvent_ServerJoined value)?  serverJoined,TResult Function( NetworkEvent_ServerJoinFailed value)?  serverJoinFailed,TResult Function( NetworkEvent_ServerJoinParked value)?  serverJoinParked,TResult Function( NetworkEvent_PendingJoinUpdated value)?  pendingJoinUpdated,TResult Function( NetworkEvent_MessageSyncStarted value)?  messageSyncStarted,TResult Function( NetworkEvent_MessageSyncCompleted value)?  messageSyncCompleted,TResult Function( NetworkEvent_MessageSyncFailed value)?  messageSyncFailed,TResult Function( NetworkEvent_MessageSyncProgress value)?  messageSyncProgress,TResult Function( NetworkEvent_RoleChanged value)?  roleChanged,TResult Function( NetworkEvent_DmSyncCompleted value)?  dmSyncCompleted,TResult Function( NetworkEvent_ProfileUpdated value)?  profileUpdated,TResult Function( NetworkEvent_DeviceListUpdated value)?  deviceListUpdated,TResult Function( NetworkEvent_ReadMarkersReceived value)?  readMarkersReceived,TResult Function( NetworkEvent_SecurityAlert value)?  securityAlert,TResult Function( NetworkEvent_DeviceRemoved value)?  deviceRemoved,TResult Function( NetworkEvent_DeviceRestored value)?  deviceRestored,TResult Function( NetworkEvent_PendingDeviceAsking value)?  pendingDeviceAsking,TResult Function( NetworkEvent_DestroyReceived value)?  destroyReceived,TResult Function( NetworkEvent_IdentityDestroyedByFriend value)?  identityDestroyedByFriend,TResult Function( NetworkEvent_ChannelMessageEdited value)?  channelMessageEdited,TResult Function( NetworkEvent_DmMessageEdited value)?  dmMessageEdited,TResult Function( NetworkEvent_ChannelLinkPreviewUpdated value)?  channelLinkPreviewUpdated,TResult Function( NetworkEvent_DmLinkPreviewUpdated value)?  dmLinkPreviewUpdated,TResult Function( NetworkEvent_ChannelMessageDeleted value)?  channelMessageDeleted,TResult Function( NetworkEvent_DmMessageDeleted value)?  dmMessageDeleted,TResult Function( NetworkEvent_ChannelReactionAdded value)?  channelReactionAdded,TResult Function( NetworkEvent_DmReactionAdded value)?  dmReactionAdded,TResult Function( NetworkEvent_ChannelReactionRemoved value)?  channelReactionRemoved,TResult Function( NetworkEvent_DmReactionRemoved value)?  dmReactionRemoved,TResult Function( NetworkEvent_FriendRequestReceived value)?  friendRequestReceived,TResult Function( NetworkEvent_FriendRequestAccepted value)?  friendRequestAccepted,TResult Function( NetworkEvent_FriendRequestRejected value)?  friendRequestRejected,TResult Function( NetworkEvent_FriendRemoved value)?  friendRemoved,TResult Function( NetworkEvent_FriendsBackfilled value)?  friendsBackfilled,TResult Function( NetworkEvent_FriendRequestsWaitingChanged value)?  friendRequestsWaitingChanged,TResult Function( NetworkEvent_BlockListChanged value)?  blockListChanged,TResult Function( NetworkEvent_AgeGateChanged value)?  ageGateChanged,TResult Function( NetworkEvent_NicknameClaimed value)?  nicknameClaimed,TResult Function( NetworkEvent_NicknameReleased value)?  nicknameReleased,TResult Function( NetworkEvent_NicknameClaimFailed value)?  nicknameClaimFailed,TResult Function( NetworkEvent_NicknameResolveFailed value)?  nicknameResolveFailed,TResult Function( NetworkEvent_NicknameResolved value)?  nicknameResolved,TResult Function( NetworkEvent_RelayDisconnected value)?  relayDisconnected,TResult Function( NetworkEvent_RelayConnected value)?  relayConnected,TResult Function( NetworkEvent_RelayConnecting value)?  relayConnecting,TResult Function( NetworkEvent_RelaySuspended value)?  relaySuspended,TResult Function( NetworkEvent_RelayClockOffset value)?  relayClockOffset,TResult Function( NetworkEvent_ChannelNotificationHint value)?  channelNotificationHint,TResult Function( NetworkEvent_TypingStarted value)?  typingStarted,TResult Function( NetworkEvent_PeerStatusChanged value)?  peerStatusChanged,TResult Function( NetworkEvent_MessagePinned value)?  messagePinned,TResult Function( NetworkEvent_MessageUnpinned value)?  messageUnpinned,TResult Function( NetworkEvent_FileHeaderReceived value)?  fileHeaderReceived,TResult Function( NetworkEvent_FileProgress value)?  fileProgress,TResult Function( NetworkEvent_FileCompleted value)?  fileCompleted,TResult Function( NetworkEvent_FileFailed value)?  fileFailed,TResult Function( NetworkEvent_FileAvailability value)?  fileAvailability,TResult Function( NetworkEvent_TurnCredentials value)?  turnCredentials,TResult Function( NetworkEvent_LinkCodeClaimed value)?  linkCodeClaimed,TResult Function( NetworkEvent_LinkCodeError value)?  linkCodeError,TResult Function( NetworkEvent_SiblingLinkAvailable value)?  siblingLinkAvailable,TResult Function( NetworkEvent_LinkProgress value)?  linkProgress,TResult Function( NetworkEvent_LinkComplete value)?  linkComplete,TResult Function( NetworkEvent_LinkFailed value)?  linkFailed,TResult Function( NetworkEvent_LinkPushComplete value)?  linkPushComplete,TResult Function( NetworkEvent_ShardStored value)?  shardStored,TResult Function( NetworkEvent_ShardStoreAckReceived value)?  shardStoreAckReceived,TResult Function( NetworkEvent_ShardStoreFailed value)?  shardStoreFailed,TResult Function( NetworkEvent_ShardDeleted value)?  shardDeleted,TResult Function( NetworkEvent_ShardReceived value)?  shardReceived,TResult Function( NetworkEvent_ShardRequestFailed value)?  shardRequestFailed,TResult Function( NetworkEvent_VaultUploadProgress value)?  vaultUploadProgress,TResult Function( NetworkEvent_VaultUploadComplete value)?  vaultUploadComplete,TResult Function( NetworkEvent_VaultUploadFailed value)?  vaultUploadFailed,TResult Function( NetworkEvent_VaultDownloadProgress value)?  vaultDownloadProgress,TResult Function( NetworkEvent_VaultDownloadComplete value)?  vaultDownloadComplete,TResult Function( NetworkEvent_VaultDownloadFailed value)?  vaultDownloadFailed,TResult Function( NetworkEvent_RebalanceStarted value)?  rebalanceStarted,TResult Function( NetworkEvent_RebalanceProgress value)?  rebalanceProgress,TResult Function( NetworkEvent_RebalanceCompleted value)?  rebalanceCompleted,TResult Function( NetworkEvent_VaultUploadReplicationFallback value)?  vaultUploadReplicationFallback,TResult Function( NetworkEvent_KeyExchangeStarted value)?  keyExchangeStarted,TResult Function( NetworkEvent_KeyExchangeProgress value)?  keyExchangeProgress,TResult Function( NetworkEvent_WebRtcSignal value)?  webRtcSignal,TResult Function( NetworkEvent_WebRtcSendFile value)?  webRtcSendFile,TResult Function( NetworkEvent_CallSignal value)?  callSignal,TResult Function( NetworkEvent_SiblingCallState value)?  siblingCallState,TResult Function( NetworkEvent_DeviceKindsChanged value)?  deviceKindsChanged,TResult Function( NetworkEvent_VoiceChannelJoined value)?  voiceChannelJoined,TResult Function( NetworkEvent_VoiceChannelLeft value)?  voiceChannelLeft,TResult Function( NetworkEvent_VoiceChannelSignal value)?  voiceChannelSignal,TResult Function( NetworkEvent_ForwarderSignal value)?  forwarderSignal,TResult Function( NetworkEvent_MediaForwarderInfo value)?  mediaForwarderInfo,TResult Function( NetworkEvent_GossipConnect value)?  gossipConnect,TResult Function( NetworkEvent_GossipDisconnect value)?  gossipDisconnect,TResult Function( NetworkEvent_GossipRelayFile value)?  gossipRelayFile,TResult Function( NetworkEvent_GossipRelayOp value)?  gossipRelayOp,TResult Function( NetworkEvent_VoiceChannelModeChanged value)?  voiceChannelModeChanged,TResult Function( NetworkEvent_MlsEpochChanged value)?  mlsEpochChanged,TResult Function( NetworkEvent_ConferenceJoinRequestReceived value)?  conferenceJoinRequestReceived,TResult Function( NetworkEvent_ConferenceJoinDenied value)?  conferenceJoinDenied,TResult Function( NetworkEvent_ConferenceLobbyInfo value)?  conferenceLobbyInfo,TResult Function( NetworkEvent_ConferenceAdmitted value)?  conferenceAdmitted,TResult Function( NetworkEvent_ConferenceChatMessage value)?  conferenceChatMessage,TResult Function( NetworkEvent_ConferenceEnded value)?  conferenceEnded,TResult Function( NetworkEvent_ConferenceKicked value)?  conferenceKicked,TResult Function( NetworkEvent_RecoveryPoolCreated value)?  recoveryPoolCreated,TResult Function( NetworkEvent_RecoveryPoolJoined value)?  recoveryPoolJoined,TResult Function( NetworkEvent_RecoveryPoolJoinFailed value)?  recoveryPoolJoinFailed,TResult Function( NetworkEvent_RecoveryPoolMemberJoined value)?  recoveryPoolMemberJoined,TResult Function( NetworkEvent_RecoveryPoolMemberLeft value)?  recoveryPoolMemberLeft,TResult Function( NetworkEvent_RecoveryPoolStatus value)?  recoveryPoolStatus,TResult Function( NetworkEvent_RecoveryPoolShardTransferred value)?  recoveryPoolShardTransferred,TResult Function( NetworkEvent_RecoveryPoolFileRecovered value)?  recoveryPoolFileRecovered,TResult Function( NetworkEvent_RecoveryPoolStopped value)?  recoveryPoolStopped,TResult Function( NetworkEvent_LicenseError value)?  licenseError,TResult Function( NetworkEvent_ServerUnavailable value)?  serverUnavailable,TResult Function( NetworkEvent_ServerAvailable value)?  serverAvailable,TResult Function( NetworkEvent_ServerElsewhere value)?  serverElsewhere,TResult Function( NetworkEvent_RelayDenied value)?  relayDenied,TResult Function( NetworkEvent_TwitchJoinRejected value)?  twitchJoinRejected,TResult Function( NetworkEvent_RoomBudgetUpdate value)?  roomBudgetUpdate,TResult Function( NetworkEvent_RoomCapHit value)?  roomCapHit,TResult Function( NetworkEvent_OverlayLookReceived value)?  overlayLookReceived,TResult Function( NetworkEvent_OverlayPersonRemoved value)?  overlayPersonRemoved,TResult Function( NetworkEvent_OverlayFieldChanged value)?  overlayFieldChanged,TResult Function( NetworkEvent_OverlayPortChanged value)?  overlayPortChanged,TResult Function( NetworkEvent_OverlayStreamsChanged value)?  overlayStreamsChanged,TResult Function( NetworkEvent_ChannelOlderPage value)?  channelOlderPage,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case NetworkEvent_PeerDiscovered() when peerDiscovered != null:
@@ -116,7 +116,8 @@ return friendRequestReceived(_that);case NetworkEvent_FriendRequestAccepted() wh
 return friendRequestAccepted(_that);case NetworkEvent_FriendRequestRejected() when friendRequestRejected != null:
 return friendRequestRejected(_that);case NetworkEvent_FriendRemoved() when friendRemoved != null:
 return friendRemoved(_that);case NetworkEvent_FriendsBackfilled() when friendsBackfilled != null:
-return friendsBackfilled(_that);case NetworkEvent_BlockListChanged() when blockListChanged != null:
+return friendsBackfilled(_that);case NetworkEvent_FriendRequestsWaitingChanged() when friendRequestsWaitingChanged != null:
+return friendRequestsWaitingChanged(_that);case NetworkEvent_BlockListChanged() when blockListChanged != null:
 return blockListChanged(_that);case NetworkEvent_AgeGateChanged() when ageGateChanged != null:
 return ageGateChanged(_that);case NetworkEvent_NicknameClaimed() when nicknameClaimed != null:
 return nicknameClaimed(_that);case NetworkEvent_NicknameReleased() when nicknameReleased != null:
@@ -196,16 +197,7 @@ return recoveryPoolMemberLeft(_that);case NetworkEvent_RecoveryPoolStatus() when
 return recoveryPoolStatus(_that);case NetworkEvent_RecoveryPoolShardTransferred() when recoveryPoolShardTransferred != null:
 return recoveryPoolShardTransferred(_that);case NetworkEvent_RecoveryPoolFileRecovered() when recoveryPoolFileRecovered != null:
 return recoveryPoolFileRecovered(_that);case NetworkEvent_RecoveryPoolStopped() when recoveryPoolStopped != null:
-return recoveryPoolStopped(_that);case NetworkEvent_ShareManifestReady() when shareManifestReady != null:
-return shareManifestReady(_that);case NetworkEvent_ShareProgress() when shareProgress != null:
-return shareProgress(_that);case NetworkEvent_ShareCompleted() when shareCompleted != null:
-return shareCompleted(_that);case NetworkEvent_ShareFailed() when shareFailed != null:
-return shareFailed(_that);case NetworkEvent_ShareSeedingChanged() when shareSeedingChanged != null:
-return shareSeedingChanged(_that);case NetworkEvent_ShareCreated() when shareCreated != null:
-return shareCreated(_that);case NetworkEvent_ShareCreatedHidden() when shareCreatedHidden != null:
-return shareCreatedHidden(_that);case NetworkEvent_ShareList() when shareList != null:
-return shareList(_that);case NetworkEvent_ShareNeedWebRtc() when shareNeedWebRtc != null:
-return shareNeedWebRtc(_that);case NetworkEvent_LicenseError() when licenseError != null:
+return recoveryPoolStopped(_that);case NetworkEvent_LicenseError() when licenseError != null:
 return licenseError(_that);case NetworkEvent_ServerUnavailable() when serverUnavailable != null:
 return serverUnavailable(_that);case NetworkEvent_ServerAvailable() when serverAvailable != null:
 return serverAvailable(_that);case NetworkEvent_ServerElsewhere() when serverElsewhere != null:
@@ -213,10 +205,7 @@ return serverElsewhere(_that);case NetworkEvent_RelayDenied() when relayDenied !
 return relayDenied(_that);case NetworkEvent_TwitchJoinRejected() when twitchJoinRejected != null:
 return twitchJoinRejected(_that);case NetworkEvent_RoomBudgetUpdate() when roomBudgetUpdate != null:
 return roomBudgetUpdate(_that);case NetworkEvent_RoomCapHit() when roomCapHit != null:
-return roomCapHit(_that);case NetworkEvent_PublicChannelListReceived() when publicChannelListReceived != null:
-return publicChannelListReceived(_that);case NetworkEvent_PublicChannelSyncReceived() when publicChannelSyncReceived != null:
-return publicChannelSyncReceived(_that);case NetworkEvent_PublicChannelConfigChanged() when publicChannelConfigChanged != null:
-return publicChannelConfigChanged(_that);case NetworkEvent_OverlayLookReceived() when overlayLookReceived != null:
+return roomCapHit(_that);case NetworkEvent_OverlayLookReceived() when overlayLookReceived != null:
 return overlayLookReceived(_that);case NetworkEvent_OverlayPersonRemoved() when overlayPersonRemoved != null:
 return overlayPersonRemoved(_that);case NetworkEvent_OverlayFieldChanged() when overlayFieldChanged != null:
 return overlayFieldChanged(_that);case NetworkEvent_OverlayPortChanged() when overlayPortChanged != null:
@@ -240,7 +229,7 @@ return channelOlderPage(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( NetworkEvent_PeerDiscovered value)  peerDiscovered,required TResult Function( NetworkEvent_PeerExpired value)  peerExpired,required TResult Function( NetworkEvent_PeerDisconnected value)  peerDisconnected,required TResult Function( NetworkEvent_RoomCleared value)  roomCleared,required TResult Function( NetworkEvent_Listening value)  listening,required TResult Function( NetworkEvent_MessageReceived value)  messageReceived,required TResult Function( NetworkEvent_ChannelMessageReceived value)  channelMessageReceived,required TResult Function( NetworkEvent_MessageSent value)  messageSent,required TResult Function( NetworkEvent_ChannelMessageSent value)  channelMessageSent,required TResult Function( NetworkEvent_MessageSendFailed value)  messageSendFailed,required TResult Function( NetworkEvent_SessionEstablished value)  sessionEstablished,required TResult Function( NetworkEvent_Error value)  error,required TResult Function( NetworkEvent_ServerCreated value)  serverCreated,required TResult Function( NetworkEvent_ServerUpdated value)  serverUpdated,required TResult Function( NetworkEvent_EmoteAssetsReceived value)  emoteAssetsReceived,required TResult Function( NetworkEvent_PersonalEmotesUpdated value)  personalEmotesUpdated,required TResult Function( NetworkEvent_ChannelAdded value)  channelAdded,required TResult Function( NetworkEvent_ChannelRemoved value)  channelRemoved,required TResult Function( NetworkEvent_ChannelRenamed value)  channelRenamed,required TResult Function( NetworkEvent_ServerDeleted value)  serverDeleted,required TResult Function( NetworkEvent_MemberJoined value)  memberJoined,required TResult Function( NetworkEvent_MemberLeft value)  memberLeft,required TResult Function( NetworkEvent_SyncCompleted value)  syncCompleted,required TResult Function( NetworkEvent_ServerJoined value)  serverJoined,required TResult Function( NetworkEvent_ServerJoinFailed value)  serverJoinFailed,required TResult Function( NetworkEvent_ServerJoinParked value)  serverJoinParked,required TResult Function( NetworkEvent_PendingJoinUpdated value)  pendingJoinUpdated,required TResult Function( NetworkEvent_MessageSyncStarted value)  messageSyncStarted,required TResult Function( NetworkEvent_MessageSyncCompleted value)  messageSyncCompleted,required TResult Function( NetworkEvent_MessageSyncFailed value)  messageSyncFailed,required TResult Function( NetworkEvent_MessageSyncProgress value)  messageSyncProgress,required TResult Function( NetworkEvent_RoleChanged value)  roleChanged,required TResult Function( NetworkEvent_DmSyncCompleted value)  dmSyncCompleted,required TResult Function( NetworkEvent_ProfileUpdated value)  profileUpdated,required TResult Function( NetworkEvent_DeviceListUpdated value)  deviceListUpdated,required TResult Function( NetworkEvent_ReadMarkersReceived value)  readMarkersReceived,required TResult Function( NetworkEvent_SecurityAlert value)  securityAlert,required TResult Function( NetworkEvent_DeviceRemoved value)  deviceRemoved,required TResult Function( NetworkEvent_DeviceRestored value)  deviceRestored,required TResult Function( NetworkEvent_PendingDeviceAsking value)  pendingDeviceAsking,required TResult Function( NetworkEvent_DestroyReceived value)  destroyReceived,required TResult Function( NetworkEvent_IdentityDestroyedByFriend value)  identityDestroyedByFriend,required TResult Function( NetworkEvent_ChannelMessageEdited value)  channelMessageEdited,required TResult Function( NetworkEvent_DmMessageEdited value)  dmMessageEdited,required TResult Function( NetworkEvent_ChannelLinkPreviewUpdated value)  channelLinkPreviewUpdated,required TResult Function( NetworkEvent_DmLinkPreviewUpdated value)  dmLinkPreviewUpdated,required TResult Function( NetworkEvent_ChannelMessageDeleted value)  channelMessageDeleted,required TResult Function( NetworkEvent_DmMessageDeleted value)  dmMessageDeleted,required TResult Function( NetworkEvent_ChannelReactionAdded value)  channelReactionAdded,required TResult Function( NetworkEvent_DmReactionAdded value)  dmReactionAdded,required TResult Function( NetworkEvent_ChannelReactionRemoved value)  channelReactionRemoved,required TResult Function( NetworkEvent_DmReactionRemoved value)  dmReactionRemoved,required TResult Function( NetworkEvent_FriendRequestReceived value)  friendRequestReceived,required TResult Function( NetworkEvent_FriendRequestAccepted value)  friendRequestAccepted,required TResult Function( NetworkEvent_FriendRequestRejected value)  friendRequestRejected,required TResult Function( NetworkEvent_FriendRemoved value)  friendRemoved,required TResult Function( NetworkEvent_FriendsBackfilled value)  friendsBackfilled,required TResult Function( NetworkEvent_BlockListChanged value)  blockListChanged,required TResult Function( NetworkEvent_AgeGateChanged value)  ageGateChanged,required TResult Function( NetworkEvent_NicknameClaimed value)  nicknameClaimed,required TResult Function( NetworkEvent_NicknameReleased value)  nicknameReleased,required TResult Function( NetworkEvent_NicknameClaimFailed value)  nicknameClaimFailed,required TResult Function( NetworkEvent_NicknameResolveFailed value)  nicknameResolveFailed,required TResult Function( NetworkEvent_NicknameResolved value)  nicknameResolved,required TResult Function( NetworkEvent_RelayDisconnected value)  relayDisconnected,required TResult Function( NetworkEvent_RelayConnected value)  relayConnected,required TResult Function( NetworkEvent_RelayConnecting value)  relayConnecting,required TResult Function( NetworkEvent_RelaySuspended value)  relaySuspended,required TResult Function( NetworkEvent_RelayClockOffset value)  relayClockOffset,required TResult Function( NetworkEvent_ChannelNotificationHint value)  channelNotificationHint,required TResult Function( NetworkEvent_TypingStarted value)  typingStarted,required TResult Function( NetworkEvent_PeerStatusChanged value)  peerStatusChanged,required TResult Function( NetworkEvent_MessagePinned value)  messagePinned,required TResult Function( NetworkEvent_MessageUnpinned value)  messageUnpinned,required TResult Function( NetworkEvent_FileHeaderReceived value)  fileHeaderReceived,required TResult Function( NetworkEvent_FileProgress value)  fileProgress,required TResult Function( NetworkEvent_FileCompleted value)  fileCompleted,required TResult Function( NetworkEvent_FileFailed value)  fileFailed,required TResult Function( NetworkEvent_FileAvailability value)  fileAvailability,required TResult Function( NetworkEvent_TurnCredentials value)  turnCredentials,required TResult Function( NetworkEvent_LinkCodeClaimed value)  linkCodeClaimed,required TResult Function( NetworkEvent_LinkCodeError value)  linkCodeError,required TResult Function( NetworkEvent_SiblingLinkAvailable value)  siblingLinkAvailable,required TResult Function( NetworkEvent_LinkProgress value)  linkProgress,required TResult Function( NetworkEvent_LinkComplete value)  linkComplete,required TResult Function( NetworkEvent_LinkFailed value)  linkFailed,required TResult Function( NetworkEvent_LinkPushComplete value)  linkPushComplete,required TResult Function( NetworkEvent_ShardStored value)  shardStored,required TResult Function( NetworkEvent_ShardStoreAckReceived value)  shardStoreAckReceived,required TResult Function( NetworkEvent_ShardStoreFailed value)  shardStoreFailed,required TResult Function( NetworkEvent_ShardDeleted value)  shardDeleted,required TResult Function( NetworkEvent_ShardReceived value)  shardReceived,required TResult Function( NetworkEvent_ShardRequestFailed value)  shardRequestFailed,required TResult Function( NetworkEvent_VaultUploadProgress value)  vaultUploadProgress,required TResult Function( NetworkEvent_VaultUploadComplete value)  vaultUploadComplete,required TResult Function( NetworkEvent_VaultUploadFailed value)  vaultUploadFailed,required TResult Function( NetworkEvent_VaultDownloadProgress value)  vaultDownloadProgress,required TResult Function( NetworkEvent_VaultDownloadComplete value)  vaultDownloadComplete,required TResult Function( NetworkEvent_VaultDownloadFailed value)  vaultDownloadFailed,required TResult Function( NetworkEvent_RebalanceStarted value)  rebalanceStarted,required TResult Function( NetworkEvent_RebalanceProgress value)  rebalanceProgress,required TResult Function( NetworkEvent_RebalanceCompleted value)  rebalanceCompleted,required TResult Function( NetworkEvent_VaultUploadReplicationFallback value)  vaultUploadReplicationFallback,required TResult Function( NetworkEvent_KeyExchangeStarted value)  keyExchangeStarted,required TResult Function( NetworkEvent_KeyExchangeProgress value)  keyExchangeProgress,required TResult Function( NetworkEvent_WebRtcSignal value)  webRtcSignal,required TResult Function( NetworkEvent_WebRtcSendFile value)  webRtcSendFile,required TResult Function( NetworkEvent_CallSignal value)  callSignal,required TResult Function( NetworkEvent_SiblingCallState value)  siblingCallState,required TResult Function( NetworkEvent_DeviceKindsChanged value)  deviceKindsChanged,required TResult Function( NetworkEvent_VoiceChannelJoined value)  voiceChannelJoined,required TResult Function( NetworkEvent_VoiceChannelLeft value)  voiceChannelLeft,required TResult Function( NetworkEvent_VoiceChannelSignal value)  voiceChannelSignal,required TResult Function( NetworkEvent_ForwarderSignal value)  forwarderSignal,required TResult Function( NetworkEvent_MediaForwarderInfo value)  mediaForwarderInfo,required TResult Function( NetworkEvent_GossipConnect value)  gossipConnect,required TResult Function( NetworkEvent_GossipDisconnect value)  gossipDisconnect,required TResult Function( NetworkEvent_GossipRelayFile value)  gossipRelayFile,required TResult Function( NetworkEvent_GossipRelayOp value)  gossipRelayOp,required TResult Function( NetworkEvent_VoiceChannelModeChanged value)  voiceChannelModeChanged,required TResult Function( NetworkEvent_MlsEpochChanged value)  mlsEpochChanged,required TResult Function( NetworkEvent_ConferenceJoinRequestReceived value)  conferenceJoinRequestReceived,required TResult Function( NetworkEvent_ConferenceJoinDenied value)  conferenceJoinDenied,required TResult Function( NetworkEvent_ConferenceLobbyInfo value)  conferenceLobbyInfo,required TResult Function( NetworkEvent_ConferenceAdmitted value)  conferenceAdmitted,required TResult Function( NetworkEvent_ConferenceChatMessage value)  conferenceChatMessage,required TResult Function( NetworkEvent_ConferenceEnded value)  conferenceEnded,required TResult Function( NetworkEvent_ConferenceKicked value)  conferenceKicked,required TResult Function( NetworkEvent_RecoveryPoolCreated value)  recoveryPoolCreated,required TResult Function( NetworkEvent_RecoveryPoolJoined value)  recoveryPoolJoined,required TResult Function( NetworkEvent_RecoveryPoolJoinFailed value)  recoveryPoolJoinFailed,required TResult Function( NetworkEvent_RecoveryPoolMemberJoined value)  recoveryPoolMemberJoined,required TResult Function( NetworkEvent_RecoveryPoolMemberLeft value)  recoveryPoolMemberLeft,required TResult Function( NetworkEvent_RecoveryPoolStatus value)  recoveryPoolStatus,required TResult Function( NetworkEvent_RecoveryPoolShardTransferred value)  recoveryPoolShardTransferred,required TResult Function( NetworkEvent_RecoveryPoolFileRecovered value)  recoveryPoolFileRecovered,required TResult Function( NetworkEvent_RecoveryPoolStopped value)  recoveryPoolStopped,required TResult Function( NetworkEvent_ShareManifestReady value)  shareManifestReady,required TResult Function( NetworkEvent_ShareProgress value)  shareProgress,required TResult Function( NetworkEvent_ShareCompleted value)  shareCompleted,required TResult Function( NetworkEvent_ShareFailed value)  shareFailed,required TResult Function( NetworkEvent_ShareSeedingChanged value)  shareSeedingChanged,required TResult Function( NetworkEvent_ShareCreated value)  shareCreated,required TResult Function( NetworkEvent_ShareCreatedHidden value)  shareCreatedHidden,required TResult Function( NetworkEvent_ShareList value)  shareList,required TResult Function( NetworkEvent_ShareNeedWebRtc value)  shareNeedWebRtc,required TResult Function( NetworkEvent_LicenseError value)  licenseError,required TResult Function( NetworkEvent_ServerUnavailable value)  serverUnavailable,required TResult Function( NetworkEvent_ServerAvailable value)  serverAvailable,required TResult Function( NetworkEvent_ServerElsewhere value)  serverElsewhere,required TResult Function( NetworkEvent_RelayDenied value)  relayDenied,required TResult Function( NetworkEvent_TwitchJoinRejected value)  twitchJoinRejected,required TResult Function( NetworkEvent_RoomBudgetUpdate value)  roomBudgetUpdate,required TResult Function( NetworkEvent_RoomCapHit value)  roomCapHit,required TResult Function( NetworkEvent_PublicChannelListReceived value)  publicChannelListReceived,required TResult Function( NetworkEvent_PublicChannelSyncReceived value)  publicChannelSyncReceived,required TResult Function( NetworkEvent_PublicChannelConfigChanged value)  publicChannelConfigChanged,required TResult Function( NetworkEvent_OverlayLookReceived value)  overlayLookReceived,required TResult Function( NetworkEvent_OverlayPersonRemoved value)  overlayPersonRemoved,required TResult Function( NetworkEvent_OverlayFieldChanged value)  overlayFieldChanged,required TResult Function( NetworkEvent_OverlayPortChanged value)  overlayPortChanged,required TResult Function( NetworkEvent_OverlayStreamsChanged value)  overlayStreamsChanged,required TResult Function( NetworkEvent_ChannelOlderPage value)  channelOlderPage,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( NetworkEvent_PeerDiscovered value)  peerDiscovered,required TResult Function( NetworkEvent_PeerExpired value)  peerExpired,required TResult Function( NetworkEvent_PeerDisconnected value)  peerDisconnected,required TResult Function( NetworkEvent_RoomCleared value)  roomCleared,required TResult Function( NetworkEvent_Listening value)  listening,required TResult Function( NetworkEvent_MessageReceived value)  messageReceived,required TResult Function( NetworkEvent_ChannelMessageReceived value)  channelMessageReceived,required TResult Function( NetworkEvent_MessageSent value)  messageSent,required TResult Function( NetworkEvent_ChannelMessageSent value)  channelMessageSent,required TResult Function( NetworkEvent_MessageSendFailed value)  messageSendFailed,required TResult Function( NetworkEvent_SessionEstablished value)  sessionEstablished,required TResult Function( NetworkEvent_Error value)  error,required TResult Function( NetworkEvent_ServerCreated value)  serverCreated,required TResult Function( NetworkEvent_ServerUpdated value)  serverUpdated,required TResult Function( NetworkEvent_EmoteAssetsReceived value)  emoteAssetsReceived,required TResult Function( NetworkEvent_PersonalEmotesUpdated value)  personalEmotesUpdated,required TResult Function( NetworkEvent_ChannelAdded value)  channelAdded,required TResult Function( NetworkEvent_ChannelRemoved value)  channelRemoved,required TResult Function( NetworkEvent_ChannelRenamed value)  channelRenamed,required TResult Function( NetworkEvent_ServerDeleted value)  serverDeleted,required TResult Function( NetworkEvent_MemberJoined value)  memberJoined,required TResult Function( NetworkEvent_MemberLeft value)  memberLeft,required TResult Function( NetworkEvent_SyncCompleted value)  syncCompleted,required TResult Function( NetworkEvent_ServerJoined value)  serverJoined,required TResult Function( NetworkEvent_ServerJoinFailed value)  serverJoinFailed,required TResult Function( NetworkEvent_ServerJoinParked value)  serverJoinParked,required TResult Function( NetworkEvent_PendingJoinUpdated value)  pendingJoinUpdated,required TResult Function( NetworkEvent_MessageSyncStarted value)  messageSyncStarted,required TResult Function( NetworkEvent_MessageSyncCompleted value)  messageSyncCompleted,required TResult Function( NetworkEvent_MessageSyncFailed value)  messageSyncFailed,required TResult Function( NetworkEvent_MessageSyncProgress value)  messageSyncProgress,required TResult Function( NetworkEvent_RoleChanged value)  roleChanged,required TResult Function( NetworkEvent_DmSyncCompleted value)  dmSyncCompleted,required TResult Function( NetworkEvent_ProfileUpdated value)  profileUpdated,required TResult Function( NetworkEvent_DeviceListUpdated value)  deviceListUpdated,required TResult Function( NetworkEvent_ReadMarkersReceived value)  readMarkersReceived,required TResult Function( NetworkEvent_SecurityAlert value)  securityAlert,required TResult Function( NetworkEvent_DeviceRemoved value)  deviceRemoved,required TResult Function( NetworkEvent_DeviceRestored value)  deviceRestored,required TResult Function( NetworkEvent_PendingDeviceAsking value)  pendingDeviceAsking,required TResult Function( NetworkEvent_DestroyReceived value)  destroyReceived,required TResult Function( NetworkEvent_IdentityDestroyedByFriend value)  identityDestroyedByFriend,required TResult Function( NetworkEvent_ChannelMessageEdited value)  channelMessageEdited,required TResult Function( NetworkEvent_DmMessageEdited value)  dmMessageEdited,required TResult Function( NetworkEvent_ChannelLinkPreviewUpdated value)  channelLinkPreviewUpdated,required TResult Function( NetworkEvent_DmLinkPreviewUpdated value)  dmLinkPreviewUpdated,required TResult Function( NetworkEvent_ChannelMessageDeleted value)  channelMessageDeleted,required TResult Function( NetworkEvent_DmMessageDeleted value)  dmMessageDeleted,required TResult Function( NetworkEvent_ChannelReactionAdded value)  channelReactionAdded,required TResult Function( NetworkEvent_DmReactionAdded value)  dmReactionAdded,required TResult Function( NetworkEvent_ChannelReactionRemoved value)  channelReactionRemoved,required TResult Function( NetworkEvent_DmReactionRemoved value)  dmReactionRemoved,required TResult Function( NetworkEvent_FriendRequestReceived value)  friendRequestReceived,required TResult Function( NetworkEvent_FriendRequestAccepted value)  friendRequestAccepted,required TResult Function( NetworkEvent_FriendRequestRejected value)  friendRequestRejected,required TResult Function( NetworkEvent_FriendRemoved value)  friendRemoved,required TResult Function( NetworkEvent_FriendsBackfilled value)  friendsBackfilled,required TResult Function( NetworkEvent_FriendRequestsWaitingChanged value)  friendRequestsWaitingChanged,required TResult Function( NetworkEvent_BlockListChanged value)  blockListChanged,required TResult Function( NetworkEvent_AgeGateChanged value)  ageGateChanged,required TResult Function( NetworkEvent_NicknameClaimed value)  nicknameClaimed,required TResult Function( NetworkEvent_NicknameReleased value)  nicknameReleased,required TResult Function( NetworkEvent_NicknameClaimFailed value)  nicknameClaimFailed,required TResult Function( NetworkEvent_NicknameResolveFailed value)  nicknameResolveFailed,required TResult Function( NetworkEvent_NicknameResolved value)  nicknameResolved,required TResult Function( NetworkEvent_RelayDisconnected value)  relayDisconnected,required TResult Function( NetworkEvent_RelayConnected value)  relayConnected,required TResult Function( NetworkEvent_RelayConnecting value)  relayConnecting,required TResult Function( NetworkEvent_RelaySuspended value)  relaySuspended,required TResult Function( NetworkEvent_RelayClockOffset value)  relayClockOffset,required TResult Function( NetworkEvent_ChannelNotificationHint value)  channelNotificationHint,required TResult Function( NetworkEvent_TypingStarted value)  typingStarted,required TResult Function( NetworkEvent_PeerStatusChanged value)  peerStatusChanged,required TResult Function( NetworkEvent_MessagePinned value)  messagePinned,required TResult Function( NetworkEvent_MessageUnpinned value)  messageUnpinned,required TResult Function( NetworkEvent_FileHeaderReceived value)  fileHeaderReceived,required TResult Function( NetworkEvent_FileProgress value)  fileProgress,required TResult Function( NetworkEvent_FileCompleted value)  fileCompleted,required TResult Function( NetworkEvent_FileFailed value)  fileFailed,required TResult Function( NetworkEvent_FileAvailability value)  fileAvailability,required TResult Function( NetworkEvent_TurnCredentials value)  turnCredentials,required TResult Function( NetworkEvent_LinkCodeClaimed value)  linkCodeClaimed,required TResult Function( NetworkEvent_LinkCodeError value)  linkCodeError,required TResult Function( NetworkEvent_SiblingLinkAvailable value)  siblingLinkAvailable,required TResult Function( NetworkEvent_LinkProgress value)  linkProgress,required TResult Function( NetworkEvent_LinkComplete value)  linkComplete,required TResult Function( NetworkEvent_LinkFailed value)  linkFailed,required TResult Function( NetworkEvent_LinkPushComplete value)  linkPushComplete,required TResult Function( NetworkEvent_ShardStored value)  shardStored,required TResult Function( NetworkEvent_ShardStoreAckReceived value)  shardStoreAckReceived,required TResult Function( NetworkEvent_ShardStoreFailed value)  shardStoreFailed,required TResult Function( NetworkEvent_ShardDeleted value)  shardDeleted,required TResult Function( NetworkEvent_ShardReceived value)  shardReceived,required TResult Function( NetworkEvent_ShardRequestFailed value)  shardRequestFailed,required TResult Function( NetworkEvent_VaultUploadProgress value)  vaultUploadProgress,required TResult Function( NetworkEvent_VaultUploadComplete value)  vaultUploadComplete,required TResult Function( NetworkEvent_VaultUploadFailed value)  vaultUploadFailed,required TResult Function( NetworkEvent_VaultDownloadProgress value)  vaultDownloadProgress,required TResult Function( NetworkEvent_VaultDownloadComplete value)  vaultDownloadComplete,required TResult Function( NetworkEvent_VaultDownloadFailed value)  vaultDownloadFailed,required TResult Function( NetworkEvent_RebalanceStarted value)  rebalanceStarted,required TResult Function( NetworkEvent_RebalanceProgress value)  rebalanceProgress,required TResult Function( NetworkEvent_RebalanceCompleted value)  rebalanceCompleted,required TResult Function( NetworkEvent_VaultUploadReplicationFallback value)  vaultUploadReplicationFallback,required TResult Function( NetworkEvent_KeyExchangeStarted value)  keyExchangeStarted,required TResult Function( NetworkEvent_KeyExchangeProgress value)  keyExchangeProgress,required TResult Function( NetworkEvent_WebRtcSignal value)  webRtcSignal,required TResult Function( NetworkEvent_WebRtcSendFile value)  webRtcSendFile,required TResult Function( NetworkEvent_CallSignal value)  callSignal,required TResult Function( NetworkEvent_SiblingCallState value)  siblingCallState,required TResult Function( NetworkEvent_DeviceKindsChanged value)  deviceKindsChanged,required TResult Function( NetworkEvent_VoiceChannelJoined value)  voiceChannelJoined,required TResult Function( NetworkEvent_VoiceChannelLeft value)  voiceChannelLeft,required TResult Function( NetworkEvent_VoiceChannelSignal value)  voiceChannelSignal,required TResult Function( NetworkEvent_ForwarderSignal value)  forwarderSignal,required TResult Function( NetworkEvent_MediaForwarderInfo value)  mediaForwarderInfo,required TResult Function( NetworkEvent_GossipConnect value)  gossipConnect,required TResult Function( NetworkEvent_GossipDisconnect value)  gossipDisconnect,required TResult Function( NetworkEvent_GossipRelayFile value)  gossipRelayFile,required TResult Function( NetworkEvent_GossipRelayOp value)  gossipRelayOp,required TResult Function( NetworkEvent_VoiceChannelModeChanged value)  voiceChannelModeChanged,required TResult Function( NetworkEvent_MlsEpochChanged value)  mlsEpochChanged,required TResult Function( NetworkEvent_ConferenceJoinRequestReceived value)  conferenceJoinRequestReceived,required TResult Function( NetworkEvent_ConferenceJoinDenied value)  conferenceJoinDenied,required TResult Function( NetworkEvent_ConferenceLobbyInfo value)  conferenceLobbyInfo,required TResult Function( NetworkEvent_ConferenceAdmitted value)  conferenceAdmitted,required TResult Function( NetworkEvent_ConferenceChatMessage value)  conferenceChatMessage,required TResult Function( NetworkEvent_ConferenceEnded value)  conferenceEnded,required TResult Function( NetworkEvent_ConferenceKicked value)  conferenceKicked,required TResult Function( NetworkEvent_RecoveryPoolCreated value)  recoveryPoolCreated,required TResult Function( NetworkEvent_RecoveryPoolJoined value)  recoveryPoolJoined,required TResult Function( NetworkEvent_RecoveryPoolJoinFailed value)  recoveryPoolJoinFailed,required TResult Function( NetworkEvent_RecoveryPoolMemberJoined value)  recoveryPoolMemberJoined,required TResult Function( NetworkEvent_RecoveryPoolMemberLeft value)  recoveryPoolMemberLeft,required TResult Function( NetworkEvent_RecoveryPoolStatus value)  recoveryPoolStatus,required TResult Function( NetworkEvent_RecoveryPoolShardTransferred value)  recoveryPoolShardTransferred,required TResult Function( NetworkEvent_RecoveryPoolFileRecovered value)  recoveryPoolFileRecovered,required TResult Function( NetworkEvent_RecoveryPoolStopped value)  recoveryPoolStopped,required TResult Function( NetworkEvent_LicenseError value)  licenseError,required TResult Function( NetworkEvent_ServerUnavailable value)  serverUnavailable,required TResult Function( NetworkEvent_ServerAvailable value)  serverAvailable,required TResult Function( NetworkEvent_ServerElsewhere value)  serverElsewhere,required TResult Function( NetworkEvent_RelayDenied value)  relayDenied,required TResult Function( NetworkEvent_TwitchJoinRejected value)  twitchJoinRejected,required TResult Function( NetworkEvent_RoomBudgetUpdate value)  roomBudgetUpdate,required TResult Function( NetworkEvent_RoomCapHit value)  roomCapHit,required TResult Function( NetworkEvent_OverlayLookReceived value)  overlayLookReceived,required TResult Function( NetworkEvent_OverlayPersonRemoved value)  overlayPersonRemoved,required TResult Function( NetworkEvent_OverlayFieldChanged value)  overlayFieldChanged,required TResult Function( NetworkEvent_OverlayPortChanged value)  overlayPortChanged,required TResult Function( NetworkEvent_OverlayStreamsChanged value)  overlayStreamsChanged,required TResult Function( NetworkEvent_ChannelOlderPage value)  channelOlderPage,}){
 final _that = this;
 switch (_that) {
 case NetworkEvent_PeerDiscovered():
@@ -300,7 +289,8 @@ return friendRequestReceived(_that);case NetworkEvent_FriendRequestAccepted():
 return friendRequestAccepted(_that);case NetworkEvent_FriendRequestRejected():
 return friendRequestRejected(_that);case NetworkEvent_FriendRemoved():
 return friendRemoved(_that);case NetworkEvent_FriendsBackfilled():
-return friendsBackfilled(_that);case NetworkEvent_BlockListChanged():
+return friendsBackfilled(_that);case NetworkEvent_FriendRequestsWaitingChanged():
+return friendRequestsWaitingChanged(_that);case NetworkEvent_BlockListChanged():
 return blockListChanged(_that);case NetworkEvent_AgeGateChanged():
 return ageGateChanged(_that);case NetworkEvent_NicknameClaimed():
 return nicknameClaimed(_that);case NetworkEvent_NicknameReleased():
@@ -380,16 +370,7 @@ return recoveryPoolMemberLeft(_that);case NetworkEvent_RecoveryPoolStatus():
 return recoveryPoolStatus(_that);case NetworkEvent_RecoveryPoolShardTransferred():
 return recoveryPoolShardTransferred(_that);case NetworkEvent_RecoveryPoolFileRecovered():
 return recoveryPoolFileRecovered(_that);case NetworkEvent_RecoveryPoolStopped():
-return recoveryPoolStopped(_that);case NetworkEvent_ShareManifestReady():
-return shareManifestReady(_that);case NetworkEvent_ShareProgress():
-return shareProgress(_that);case NetworkEvent_ShareCompleted():
-return shareCompleted(_that);case NetworkEvent_ShareFailed():
-return shareFailed(_that);case NetworkEvent_ShareSeedingChanged():
-return shareSeedingChanged(_that);case NetworkEvent_ShareCreated():
-return shareCreated(_that);case NetworkEvent_ShareCreatedHidden():
-return shareCreatedHidden(_that);case NetworkEvent_ShareList():
-return shareList(_that);case NetworkEvent_ShareNeedWebRtc():
-return shareNeedWebRtc(_that);case NetworkEvent_LicenseError():
+return recoveryPoolStopped(_that);case NetworkEvent_LicenseError():
 return licenseError(_that);case NetworkEvent_ServerUnavailable():
 return serverUnavailable(_that);case NetworkEvent_ServerAvailable():
 return serverAvailable(_that);case NetworkEvent_ServerElsewhere():
@@ -397,10 +378,7 @@ return serverElsewhere(_that);case NetworkEvent_RelayDenied():
 return relayDenied(_that);case NetworkEvent_TwitchJoinRejected():
 return twitchJoinRejected(_that);case NetworkEvent_RoomBudgetUpdate():
 return roomBudgetUpdate(_that);case NetworkEvent_RoomCapHit():
-return roomCapHit(_that);case NetworkEvent_PublicChannelListReceived():
-return publicChannelListReceived(_that);case NetworkEvent_PublicChannelSyncReceived():
-return publicChannelSyncReceived(_that);case NetworkEvent_PublicChannelConfigChanged():
-return publicChannelConfigChanged(_that);case NetworkEvent_OverlayLookReceived():
+return roomCapHit(_that);case NetworkEvent_OverlayLookReceived():
 return overlayLookReceived(_that);case NetworkEvent_OverlayPersonRemoved():
 return overlayPersonRemoved(_that);case NetworkEvent_OverlayFieldChanged():
 return overlayFieldChanged(_that);case NetworkEvent_OverlayPortChanged():
@@ -420,7 +398,7 @@ return channelOlderPage(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( NetworkEvent_PeerDiscovered value)?  peerDiscovered,TResult? Function( NetworkEvent_PeerExpired value)?  peerExpired,TResult? Function( NetworkEvent_PeerDisconnected value)?  peerDisconnected,TResult? Function( NetworkEvent_RoomCleared value)?  roomCleared,TResult? Function( NetworkEvent_Listening value)?  listening,TResult? Function( NetworkEvent_MessageReceived value)?  messageReceived,TResult? Function( NetworkEvent_ChannelMessageReceived value)?  channelMessageReceived,TResult? Function( NetworkEvent_MessageSent value)?  messageSent,TResult? Function( NetworkEvent_ChannelMessageSent value)?  channelMessageSent,TResult? Function( NetworkEvent_MessageSendFailed value)?  messageSendFailed,TResult? Function( NetworkEvent_SessionEstablished value)?  sessionEstablished,TResult? Function( NetworkEvent_Error value)?  error,TResult? Function( NetworkEvent_ServerCreated value)?  serverCreated,TResult? Function( NetworkEvent_ServerUpdated value)?  serverUpdated,TResult? Function( NetworkEvent_EmoteAssetsReceived value)?  emoteAssetsReceived,TResult? Function( NetworkEvent_PersonalEmotesUpdated value)?  personalEmotesUpdated,TResult? Function( NetworkEvent_ChannelAdded value)?  channelAdded,TResult? Function( NetworkEvent_ChannelRemoved value)?  channelRemoved,TResult? Function( NetworkEvent_ChannelRenamed value)?  channelRenamed,TResult? Function( NetworkEvent_ServerDeleted value)?  serverDeleted,TResult? Function( NetworkEvent_MemberJoined value)?  memberJoined,TResult? Function( NetworkEvent_MemberLeft value)?  memberLeft,TResult? Function( NetworkEvent_SyncCompleted value)?  syncCompleted,TResult? Function( NetworkEvent_ServerJoined value)?  serverJoined,TResult? Function( NetworkEvent_ServerJoinFailed value)?  serverJoinFailed,TResult? Function( NetworkEvent_ServerJoinParked value)?  serverJoinParked,TResult? Function( NetworkEvent_PendingJoinUpdated value)?  pendingJoinUpdated,TResult? Function( NetworkEvent_MessageSyncStarted value)?  messageSyncStarted,TResult? Function( NetworkEvent_MessageSyncCompleted value)?  messageSyncCompleted,TResult? Function( NetworkEvent_MessageSyncFailed value)?  messageSyncFailed,TResult? Function( NetworkEvent_MessageSyncProgress value)?  messageSyncProgress,TResult? Function( NetworkEvent_RoleChanged value)?  roleChanged,TResult? Function( NetworkEvent_DmSyncCompleted value)?  dmSyncCompleted,TResult? Function( NetworkEvent_ProfileUpdated value)?  profileUpdated,TResult? Function( NetworkEvent_DeviceListUpdated value)?  deviceListUpdated,TResult? Function( NetworkEvent_ReadMarkersReceived value)?  readMarkersReceived,TResult? Function( NetworkEvent_SecurityAlert value)?  securityAlert,TResult? Function( NetworkEvent_DeviceRemoved value)?  deviceRemoved,TResult? Function( NetworkEvent_DeviceRestored value)?  deviceRestored,TResult? Function( NetworkEvent_PendingDeviceAsking value)?  pendingDeviceAsking,TResult? Function( NetworkEvent_DestroyReceived value)?  destroyReceived,TResult? Function( NetworkEvent_IdentityDestroyedByFriend value)?  identityDestroyedByFriend,TResult? Function( NetworkEvent_ChannelMessageEdited value)?  channelMessageEdited,TResult? Function( NetworkEvent_DmMessageEdited value)?  dmMessageEdited,TResult? Function( NetworkEvent_ChannelLinkPreviewUpdated value)?  channelLinkPreviewUpdated,TResult? Function( NetworkEvent_DmLinkPreviewUpdated value)?  dmLinkPreviewUpdated,TResult? Function( NetworkEvent_ChannelMessageDeleted value)?  channelMessageDeleted,TResult? Function( NetworkEvent_DmMessageDeleted value)?  dmMessageDeleted,TResult? Function( NetworkEvent_ChannelReactionAdded value)?  channelReactionAdded,TResult? Function( NetworkEvent_DmReactionAdded value)?  dmReactionAdded,TResult? Function( NetworkEvent_ChannelReactionRemoved value)?  channelReactionRemoved,TResult? Function( NetworkEvent_DmReactionRemoved value)?  dmReactionRemoved,TResult? Function( NetworkEvent_FriendRequestReceived value)?  friendRequestReceived,TResult? Function( NetworkEvent_FriendRequestAccepted value)?  friendRequestAccepted,TResult? Function( NetworkEvent_FriendRequestRejected value)?  friendRequestRejected,TResult? Function( NetworkEvent_FriendRemoved value)?  friendRemoved,TResult? Function( NetworkEvent_FriendsBackfilled value)?  friendsBackfilled,TResult? Function( NetworkEvent_BlockListChanged value)?  blockListChanged,TResult? Function( NetworkEvent_AgeGateChanged value)?  ageGateChanged,TResult? Function( NetworkEvent_NicknameClaimed value)?  nicknameClaimed,TResult? Function( NetworkEvent_NicknameReleased value)?  nicknameReleased,TResult? Function( NetworkEvent_NicknameClaimFailed value)?  nicknameClaimFailed,TResult? Function( NetworkEvent_NicknameResolveFailed value)?  nicknameResolveFailed,TResult? Function( NetworkEvent_NicknameResolved value)?  nicknameResolved,TResult? Function( NetworkEvent_RelayDisconnected value)?  relayDisconnected,TResult? Function( NetworkEvent_RelayConnected value)?  relayConnected,TResult? Function( NetworkEvent_RelayConnecting value)?  relayConnecting,TResult? Function( NetworkEvent_RelaySuspended value)?  relaySuspended,TResult? Function( NetworkEvent_RelayClockOffset value)?  relayClockOffset,TResult? Function( NetworkEvent_ChannelNotificationHint value)?  channelNotificationHint,TResult? Function( NetworkEvent_TypingStarted value)?  typingStarted,TResult? Function( NetworkEvent_PeerStatusChanged value)?  peerStatusChanged,TResult? Function( NetworkEvent_MessagePinned value)?  messagePinned,TResult? Function( NetworkEvent_MessageUnpinned value)?  messageUnpinned,TResult? Function( NetworkEvent_FileHeaderReceived value)?  fileHeaderReceived,TResult? Function( NetworkEvent_FileProgress value)?  fileProgress,TResult? Function( NetworkEvent_FileCompleted value)?  fileCompleted,TResult? Function( NetworkEvent_FileFailed value)?  fileFailed,TResult? Function( NetworkEvent_FileAvailability value)?  fileAvailability,TResult? Function( NetworkEvent_TurnCredentials value)?  turnCredentials,TResult? Function( NetworkEvent_LinkCodeClaimed value)?  linkCodeClaimed,TResult? Function( NetworkEvent_LinkCodeError value)?  linkCodeError,TResult? Function( NetworkEvent_SiblingLinkAvailable value)?  siblingLinkAvailable,TResult? Function( NetworkEvent_LinkProgress value)?  linkProgress,TResult? Function( NetworkEvent_LinkComplete value)?  linkComplete,TResult? Function( NetworkEvent_LinkFailed value)?  linkFailed,TResult? Function( NetworkEvent_LinkPushComplete value)?  linkPushComplete,TResult? Function( NetworkEvent_ShardStored value)?  shardStored,TResult? Function( NetworkEvent_ShardStoreAckReceived value)?  shardStoreAckReceived,TResult? Function( NetworkEvent_ShardStoreFailed value)?  shardStoreFailed,TResult? Function( NetworkEvent_ShardDeleted value)?  shardDeleted,TResult? Function( NetworkEvent_ShardReceived value)?  shardReceived,TResult? Function( NetworkEvent_ShardRequestFailed value)?  shardRequestFailed,TResult? Function( NetworkEvent_VaultUploadProgress value)?  vaultUploadProgress,TResult? Function( NetworkEvent_VaultUploadComplete value)?  vaultUploadComplete,TResult? Function( NetworkEvent_VaultUploadFailed value)?  vaultUploadFailed,TResult? Function( NetworkEvent_VaultDownloadProgress value)?  vaultDownloadProgress,TResult? Function( NetworkEvent_VaultDownloadComplete value)?  vaultDownloadComplete,TResult? Function( NetworkEvent_VaultDownloadFailed value)?  vaultDownloadFailed,TResult? Function( NetworkEvent_RebalanceStarted value)?  rebalanceStarted,TResult? Function( NetworkEvent_RebalanceProgress value)?  rebalanceProgress,TResult? Function( NetworkEvent_RebalanceCompleted value)?  rebalanceCompleted,TResult? Function( NetworkEvent_VaultUploadReplicationFallback value)?  vaultUploadReplicationFallback,TResult? Function( NetworkEvent_KeyExchangeStarted value)?  keyExchangeStarted,TResult? Function( NetworkEvent_KeyExchangeProgress value)?  keyExchangeProgress,TResult? Function( NetworkEvent_WebRtcSignal value)?  webRtcSignal,TResult? Function( NetworkEvent_WebRtcSendFile value)?  webRtcSendFile,TResult? Function( NetworkEvent_CallSignal value)?  callSignal,TResult? Function( NetworkEvent_SiblingCallState value)?  siblingCallState,TResult? Function( NetworkEvent_DeviceKindsChanged value)?  deviceKindsChanged,TResult? Function( NetworkEvent_VoiceChannelJoined value)?  voiceChannelJoined,TResult? Function( NetworkEvent_VoiceChannelLeft value)?  voiceChannelLeft,TResult? Function( NetworkEvent_VoiceChannelSignal value)?  voiceChannelSignal,TResult? Function( NetworkEvent_ForwarderSignal value)?  forwarderSignal,TResult? Function( NetworkEvent_MediaForwarderInfo value)?  mediaForwarderInfo,TResult? Function( NetworkEvent_GossipConnect value)?  gossipConnect,TResult? Function( NetworkEvent_GossipDisconnect value)?  gossipDisconnect,TResult? Function( NetworkEvent_GossipRelayFile value)?  gossipRelayFile,TResult? Function( NetworkEvent_GossipRelayOp value)?  gossipRelayOp,TResult? Function( NetworkEvent_VoiceChannelModeChanged value)?  voiceChannelModeChanged,TResult? Function( NetworkEvent_MlsEpochChanged value)?  mlsEpochChanged,TResult? Function( NetworkEvent_ConferenceJoinRequestReceived value)?  conferenceJoinRequestReceived,TResult? Function( NetworkEvent_ConferenceJoinDenied value)?  conferenceJoinDenied,TResult? Function( NetworkEvent_ConferenceLobbyInfo value)?  conferenceLobbyInfo,TResult? Function( NetworkEvent_ConferenceAdmitted value)?  conferenceAdmitted,TResult? Function( NetworkEvent_ConferenceChatMessage value)?  conferenceChatMessage,TResult? Function( NetworkEvent_ConferenceEnded value)?  conferenceEnded,TResult? Function( NetworkEvent_ConferenceKicked value)?  conferenceKicked,TResult? Function( NetworkEvent_RecoveryPoolCreated value)?  recoveryPoolCreated,TResult? Function( NetworkEvent_RecoveryPoolJoined value)?  recoveryPoolJoined,TResult? Function( NetworkEvent_RecoveryPoolJoinFailed value)?  recoveryPoolJoinFailed,TResult? Function( NetworkEvent_RecoveryPoolMemberJoined value)?  recoveryPoolMemberJoined,TResult? Function( NetworkEvent_RecoveryPoolMemberLeft value)?  recoveryPoolMemberLeft,TResult? Function( NetworkEvent_RecoveryPoolStatus value)?  recoveryPoolStatus,TResult? Function( NetworkEvent_RecoveryPoolShardTransferred value)?  recoveryPoolShardTransferred,TResult? Function( NetworkEvent_RecoveryPoolFileRecovered value)?  recoveryPoolFileRecovered,TResult? Function( NetworkEvent_RecoveryPoolStopped value)?  recoveryPoolStopped,TResult? Function( NetworkEvent_ShareManifestReady value)?  shareManifestReady,TResult? Function( NetworkEvent_ShareProgress value)?  shareProgress,TResult? Function( NetworkEvent_ShareCompleted value)?  shareCompleted,TResult? Function( NetworkEvent_ShareFailed value)?  shareFailed,TResult? Function( NetworkEvent_ShareSeedingChanged value)?  shareSeedingChanged,TResult? Function( NetworkEvent_ShareCreated value)?  shareCreated,TResult? Function( NetworkEvent_ShareCreatedHidden value)?  shareCreatedHidden,TResult? Function( NetworkEvent_ShareList value)?  shareList,TResult? Function( NetworkEvent_ShareNeedWebRtc value)?  shareNeedWebRtc,TResult? Function( NetworkEvent_LicenseError value)?  licenseError,TResult? Function( NetworkEvent_ServerUnavailable value)?  serverUnavailable,TResult? Function( NetworkEvent_ServerAvailable value)?  serverAvailable,TResult? Function( NetworkEvent_ServerElsewhere value)?  serverElsewhere,TResult? Function( NetworkEvent_RelayDenied value)?  relayDenied,TResult? Function( NetworkEvent_TwitchJoinRejected value)?  twitchJoinRejected,TResult? Function( NetworkEvent_RoomBudgetUpdate value)?  roomBudgetUpdate,TResult? Function( NetworkEvent_RoomCapHit value)?  roomCapHit,TResult? Function( NetworkEvent_PublicChannelListReceived value)?  publicChannelListReceived,TResult? Function( NetworkEvent_PublicChannelSyncReceived value)?  publicChannelSyncReceived,TResult? Function( NetworkEvent_PublicChannelConfigChanged value)?  publicChannelConfigChanged,TResult? Function( NetworkEvent_OverlayLookReceived value)?  overlayLookReceived,TResult? Function( NetworkEvent_OverlayPersonRemoved value)?  overlayPersonRemoved,TResult? Function( NetworkEvent_OverlayFieldChanged value)?  overlayFieldChanged,TResult? Function( NetworkEvent_OverlayPortChanged value)?  overlayPortChanged,TResult? Function( NetworkEvent_OverlayStreamsChanged value)?  overlayStreamsChanged,TResult? Function( NetworkEvent_ChannelOlderPage value)?  channelOlderPage,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( NetworkEvent_PeerDiscovered value)?  peerDiscovered,TResult? Function( NetworkEvent_PeerExpired value)?  peerExpired,TResult? Function( NetworkEvent_PeerDisconnected value)?  peerDisconnected,TResult? Function( NetworkEvent_RoomCleared value)?  roomCleared,TResult? Function( NetworkEvent_Listening value)?  listening,TResult? Function( NetworkEvent_MessageReceived value)?  messageReceived,TResult? Function( NetworkEvent_ChannelMessageReceived value)?  channelMessageReceived,TResult? Function( NetworkEvent_MessageSent value)?  messageSent,TResult? Function( NetworkEvent_ChannelMessageSent value)?  channelMessageSent,TResult? Function( NetworkEvent_MessageSendFailed value)?  messageSendFailed,TResult? Function( NetworkEvent_SessionEstablished value)?  sessionEstablished,TResult? Function( NetworkEvent_Error value)?  error,TResult? Function( NetworkEvent_ServerCreated value)?  serverCreated,TResult? Function( NetworkEvent_ServerUpdated value)?  serverUpdated,TResult? Function( NetworkEvent_EmoteAssetsReceived value)?  emoteAssetsReceived,TResult? Function( NetworkEvent_PersonalEmotesUpdated value)?  personalEmotesUpdated,TResult? Function( NetworkEvent_ChannelAdded value)?  channelAdded,TResult? Function( NetworkEvent_ChannelRemoved value)?  channelRemoved,TResult? Function( NetworkEvent_ChannelRenamed value)?  channelRenamed,TResult? Function( NetworkEvent_ServerDeleted value)?  serverDeleted,TResult? Function( NetworkEvent_MemberJoined value)?  memberJoined,TResult? Function( NetworkEvent_MemberLeft value)?  memberLeft,TResult? Function( NetworkEvent_SyncCompleted value)?  syncCompleted,TResult? Function( NetworkEvent_ServerJoined value)?  serverJoined,TResult? Function( NetworkEvent_ServerJoinFailed value)?  serverJoinFailed,TResult? Function( NetworkEvent_ServerJoinParked value)?  serverJoinParked,TResult? Function( NetworkEvent_PendingJoinUpdated value)?  pendingJoinUpdated,TResult? Function( NetworkEvent_MessageSyncStarted value)?  messageSyncStarted,TResult? Function( NetworkEvent_MessageSyncCompleted value)?  messageSyncCompleted,TResult? Function( NetworkEvent_MessageSyncFailed value)?  messageSyncFailed,TResult? Function( NetworkEvent_MessageSyncProgress value)?  messageSyncProgress,TResult? Function( NetworkEvent_RoleChanged value)?  roleChanged,TResult? Function( NetworkEvent_DmSyncCompleted value)?  dmSyncCompleted,TResult? Function( NetworkEvent_ProfileUpdated value)?  profileUpdated,TResult? Function( NetworkEvent_DeviceListUpdated value)?  deviceListUpdated,TResult? Function( NetworkEvent_ReadMarkersReceived value)?  readMarkersReceived,TResult? Function( NetworkEvent_SecurityAlert value)?  securityAlert,TResult? Function( NetworkEvent_DeviceRemoved value)?  deviceRemoved,TResult? Function( NetworkEvent_DeviceRestored value)?  deviceRestored,TResult? Function( NetworkEvent_PendingDeviceAsking value)?  pendingDeviceAsking,TResult? Function( NetworkEvent_DestroyReceived value)?  destroyReceived,TResult? Function( NetworkEvent_IdentityDestroyedByFriend value)?  identityDestroyedByFriend,TResult? Function( NetworkEvent_ChannelMessageEdited value)?  channelMessageEdited,TResult? Function( NetworkEvent_DmMessageEdited value)?  dmMessageEdited,TResult? Function( NetworkEvent_ChannelLinkPreviewUpdated value)?  channelLinkPreviewUpdated,TResult? Function( NetworkEvent_DmLinkPreviewUpdated value)?  dmLinkPreviewUpdated,TResult? Function( NetworkEvent_ChannelMessageDeleted value)?  channelMessageDeleted,TResult? Function( NetworkEvent_DmMessageDeleted value)?  dmMessageDeleted,TResult? Function( NetworkEvent_ChannelReactionAdded value)?  channelReactionAdded,TResult? Function( NetworkEvent_DmReactionAdded value)?  dmReactionAdded,TResult? Function( NetworkEvent_ChannelReactionRemoved value)?  channelReactionRemoved,TResult? Function( NetworkEvent_DmReactionRemoved value)?  dmReactionRemoved,TResult? Function( NetworkEvent_FriendRequestReceived value)?  friendRequestReceived,TResult? Function( NetworkEvent_FriendRequestAccepted value)?  friendRequestAccepted,TResult? Function( NetworkEvent_FriendRequestRejected value)?  friendRequestRejected,TResult? Function( NetworkEvent_FriendRemoved value)?  friendRemoved,TResult? Function( NetworkEvent_FriendsBackfilled value)?  friendsBackfilled,TResult? Function( NetworkEvent_FriendRequestsWaitingChanged value)?  friendRequestsWaitingChanged,TResult? Function( NetworkEvent_BlockListChanged value)?  blockListChanged,TResult? Function( NetworkEvent_AgeGateChanged value)?  ageGateChanged,TResult? Function( NetworkEvent_NicknameClaimed value)?  nicknameClaimed,TResult? Function( NetworkEvent_NicknameReleased value)?  nicknameReleased,TResult? Function( NetworkEvent_NicknameClaimFailed value)?  nicknameClaimFailed,TResult? Function( NetworkEvent_NicknameResolveFailed value)?  nicknameResolveFailed,TResult? Function( NetworkEvent_NicknameResolved value)?  nicknameResolved,TResult? Function( NetworkEvent_RelayDisconnected value)?  relayDisconnected,TResult? Function( NetworkEvent_RelayConnected value)?  relayConnected,TResult? Function( NetworkEvent_RelayConnecting value)?  relayConnecting,TResult? Function( NetworkEvent_RelaySuspended value)?  relaySuspended,TResult? Function( NetworkEvent_RelayClockOffset value)?  relayClockOffset,TResult? Function( NetworkEvent_ChannelNotificationHint value)?  channelNotificationHint,TResult? Function( NetworkEvent_TypingStarted value)?  typingStarted,TResult? Function( NetworkEvent_PeerStatusChanged value)?  peerStatusChanged,TResult? Function( NetworkEvent_MessagePinned value)?  messagePinned,TResult? Function( NetworkEvent_MessageUnpinned value)?  messageUnpinned,TResult? Function( NetworkEvent_FileHeaderReceived value)?  fileHeaderReceived,TResult? Function( NetworkEvent_FileProgress value)?  fileProgress,TResult? Function( NetworkEvent_FileCompleted value)?  fileCompleted,TResult? Function( NetworkEvent_FileFailed value)?  fileFailed,TResult? Function( NetworkEvent_FileAvailability value)?  fileAvailability,TResult? Function( NetworkEvent_TurnCredentials value)?  turnCredentials,TResult? Function( NetworkEvent_LinkCodeClaimed value)?  linkCodeClaimed,TResult? Function( NetworkEvent_LinkCodeError value)?  linkCodeError,TResult? Function( NetworkEvent_SiblingLinkAvailable value)?  siblingLinkAvailable,TResult? Function( NetworkEvent_LinkProgress value)?  linkProgress,TResult? Function( NetworkEvent_LinkComplete value)?  linkComplete,TResult? Function( NetworkEvent_LinkFailed value)?  linkFailed,TResult? Function( NetworkEvent_LinkPushComplete value)?  linkPushComplete,TResult? Function( NetworkEvent_ShardStored value)?  shardStored,TResult? Function( NetworkEvent_ShardStoreAckReceived value)?  shardStoreAckReceived,TResult? Function( NetworkEvent_ShardStoreFailed value)?  shardStoreFailed,TResult? Function( NetworkEvent_ShardDeleted value)?  shardDeleted,TResult? Function( NetworkEvent_ShardReceived value)?  shardReceived,TResult? Function( NetworkEvent_ShardRequestFailed value)?  shardRequestFailed,TResult? Function( NetworkEvent_VaultUploadProgress value)?  vaultUploadProgress,TResult? Function( NetworkEvent_VaultUploadComplete value)?  vaultUploadComplete,TResult? Function( NetworkEvent_VaultUploadFailed value)?  vaultUploadFailed,TResult? Function( NetworkEvent_VaultDownloadProgress value)?  vaultDownloadProgress,TResult? Function( NetworkEvent_VaultDownloadComplete value)?  vaultDownloadComplete,TResult? Function( NetworkEvent_VaultDownloadFailed value)?  vaultDownloadFailed,TResult? Function( NetworkEvent_RebalanceStarted value)?  rebalanceStarted,TResult? Function( NetworkEvent_RebalanceProgress value)?  rebalanceProgress,TResult? Function( NetworkEvent_RebalanceCompleted value)?  rebalanceCompleted,TResult? Function( NetworkEvent_VaultUploadReplicationFallback value)?  vaultUploadReplicationFallback,TResult? Function( NetworkEvent_KeyExchangeStarted value)?  keyExchangeStarted,TResult? Function( NetworkEvent_KeyExchangeProgress value)?  keyExchangeProgress,TResult? Function( NetworkEvent_WebRtcSignal value)?  webRtcSignal,TResult? Function( NetworkEvent_WebRtcSendFile value)?  webRtcSendFile,TResult? Function( NetworkEvent_CallSignal value)?  callSignal,TResult? Function( NetworkEvent_SiblingCallState value)?  siblingCallState,TResult? Function( NetworkEvent_DeviceKindsChanged value)?  deviceKindsChanged,TResult? Function( NetworkEvent_VoiceChannelJoined value)?  voiceChannelJoined,TResult? Function( NetworkEvent_VoiceChannelLeft value)?  voiceChannelLeft,TResult? Function( NetworkEvent_VoiceChannelSignal value)?  voiceChannelSignal,TResult? Function( NetworkEvent_ForwarderSignal value)?  forwarderSignal,TResult? Function( NetworkEvent_MediaForwarderInfo value)?  mediaForwarderInfo,TResult? Function( NetworkEvent_GossipConnect value)?  gossipConnect,TResult? Function( NetworkEvent_GossipDisconnect value)?  gossipDisconnect,TResult? Function( NetworkEvent_GossipRelayFile value)?  gossipRelayFile,TResult? Function( NetworkEvent_GossipRelayOp value)?  gossipRelayOp,TResult? Function( NetworkEvent_VoiceChannelModeChanged value)?  voiceChannelModeChanged,TResult? Function( NetworkEvent_MlsEpochChanged value)?  mlsEpochChanged,TResult? Function( NetworkEvent_ConferenceJoinRequestReceived value)?  conferenceJoinRequestReceived,TResult? Function( NetworkEvent_ConferenceJoinDenied value)?  conferenceJoinDenied,TResult? Function( NetworkEvent_ConferenceLobbyInfo value)?  conferenceLobbyInfo,TResult? Function( NetworkEvent_ConferenceAdmitted value)?  conferenceAdmitted,TResult? Function( NetworkEvent_ConferenceChatMessage value)?  conferenceChatMessage,TResult? Function( NetworkEvent_ConferenceEnded value)?  conferenceEnded,TResult? Function( NetworkEvent_ConferenceKicked value)?  conferenceKicked,TResult? Function( NetworkEvent_RecoveryPoolCreated value)?  recoveryPoolCreated,TResult? Function( NetworkEvent_RecoveryPoolJoined value)?  recoveryPoolJoined,TResult? Function( NetworkEvent_RecoveryPoolJoinFailed value)?  recoveryPoolJoinFailed,TResult? Function( NetworkEvent_RecoveryPoolMemberJoined value)?  recoveryPoolMemberJoined,TResult? Function( NetworkEvent_RecoveryPoolMemberLeft value)?  recoveryPoolMemberLeft,TResult? Function( NetworkEvent_RecoveryPoolStatus value)?  recoveryPoolStatus,TResult? Function( NetworkEvent_RecoveryPoolShardTransferred value)?  recoveryPoolShardTransferred,TResult? Function( NetworkEvent_RecoveryPoolFileRecovered value)?  recoveryPoolFileRecovered,TResult? Function( NetworkEvent_RecoveryPoolStopped value)?  recoveryPoolStopped,TResult? Function( NetworkEvent_LicenseError value)?  licenseError,TResult? Function( NetworkEvent_ServerUnavailable value)?  serverUnavailable,TResult? Function( NetworkEvent_ServerAvailable value)?  serverAvailable,TResult? Function( NetworkEvent_ServerElsewhere value)?  serverElsewhere,TResult? Function( NetworkEvent_RelayDenied value)?  relayDenied,TResult? Function( NetworkEvent_TwitchJoinRejected value)?  twitchJoinRejected,TResult? Function( NetworkEvent_RoomBudgetUpdate value)?  roomBudgetUpdate,TResult? Function( NetworkEvent_RoomCapHit value)?  roomCapHit,TResult? Function( NetworkEvent_OverlayLookReceived value)?  overlayLookReceived,TResult? Function( NetworkEvent_OverlayPersonRemoved value)?  overlayPersonRemoved,TResult? Function( NetworkEvent_OverlayFieldChanged value)?  overlayFieldChanged,TResult? Function( NetworkEvent_OverlayPortChanged value)?  overlayPortChanged,TResult? Function( NetworkEvent_OverlayStreamsChanged value)?  overlayStreamsChanged,TResult? Function( NetworkEvent_ChannelOlderPage value)?  channelOlderPage,}){
 final _that = this;
 switch (_that) {
 case NetworkEvent_PeerDiscovered() when peerDiscovered != null:
@@ -480,7 +458,8 @@ return friendRequestReceived(_that);case NetworkEvent_FriendRequestAccepted() wh
 return friendRequestAccepted(_that);case NetworkEvent_FriendRequestRejected() when friendRequestRejected != null:
 return friendRequestRejected(_that);case NetworkEvent_FriendRemoved() when friendRemoved != null:
 return friendRemoved(_that);case NetworkEvent_FriendsBackfilled() when friendsBackfilled != null:
-return friendsBackfilled(_that);case NetworkEvent_BlockListChanged() when blockListChanged != null:
+return friendsBackfilled(_that);case NetworkEvent_FriendRequestsWaitingChanged() when friendRequestsWaitingChanged != null:
+return friendRequestsWaitingChanged(_that);case NetworkEvent_BlockListChanged() when blockListChanged != null:
 return blockListChanged(_that);case NetworkEvent_AgeGateChanged() when ageGateChanged != null:
 return ageGateChanged(_that);case NetworkEvent_NicknameClaimed() when nicknameClaimed != null:
 return nicknameClaimed(_that);case NetworkEvent_NicknameReleased() when nicknameReleased != null:
@@ -560,16 +539,7 @@ return recoveryPoolMemberLeft(_that);case NetworkEvent_RecoveryPoolStatus() when
 return recoveryPoolStatus(_that);case NetworkEvent_RecoveryPoolShardTransferred() when recoveryPoolShardTransferred != null:
 return recoveryPoolShardTransferred(_that);case NetworkEvent_RecoveryPoolFileRecovered() when recoveryPoolFileRecovered != null:
 return recoveryPoolFileRecovered(_that);case NetworkEvent_RecoveryPoolStopped() when recoveryPoolStopped != null:
-return recoveryPoolStopped(_that);case NetworkEvent_ShareManifestReady() when shareManifestReady != null:
-return shareManifestReady(_that);case NetworkEvent_ShareProgress() when shareProgress != null:
-return shareProgress(_that);case NetworkEvent_ShareCompleted() when shareCompleted != null:
-return shareCompleted(_that);case NetworkEvent_ShareFailed() when shareFailed != null:
-return shareFailed(_that);case NetworkEvent_ShareSeedingChanged() when shareSeedingChanged != null:
-return shareSeedingChanged(_that);case NetworkEvent_ShareCreated() when shareCreated != null:
-return shareCreated(_that);case NetworkEvent_ShareCreatedHidden() when shareCreatedHidden != null:
-return shareCreatedHidden(_that);case NetworkEvent_ShareList() when shareList != null:
-return shareList(_that);case NetworkEvent_ShareNeedWebRtc() when shareNeedWebRtc != null:
-return shareNeedWebRtc(_that);case NetworkEvent_LicenseError() when licenseError != null:
+return recoveryPoolStopped(_that);case NetworkEvent_LicenseError() when licenseError != null:
 return licenseError(_that);case NetworkEvent_ServerUnavailable() when serverUnavailable != null:
 return serverUnavailable(_that);case NetworkEvent_ServerAvailable() when serverAvailable != null:
 return serverAvailable(_that);case NetworkEvent_ServerElsewhere() when serverElsewhere != null:
@@ -577,10 +547,7 @@ return serverElsewhere(_that);case NetworkEvent_RelayDenied() when relayDenied !
 return relayDenied(_that);case NetworkEvent_TwitchJoinRejected() when twitchJoinRejected != null:
 return twitchJoinRejected(_that);case NetworkEvent_RoomBudgetUpdate() when roomBudgetUpdate != null:
 return roomBudgetUpdate(_that);case NetworkEvent_RoomCapHit() when roomCapHit != null:
-return roomCapHit(_that);case NetworkEvent_PublicChannelListReceived() when publicChannelListReceived != null:
-return publicChannelListReceived(_that);case NetworkEvent_PublicChannelSyncReceived() when publicChannelSyncReceived != null:
-return publicChannelSyncReceived(_that);case NetworkEvent_PublicChannelConfigChanged() when publicChannelConfigChanged != null:
-return publicChannelConfigChanged(_that);case NetworkEvent_OverlayLookReceived() when overlayLookReceived != null:
+return roomCapHit(_that);case NetworkEvent_OverlayLookReceived() when overlayLookReceived != null:
 return overlayLookReceived(_that);case NetworkEvent_OverlayPersonRemoved() when overlayPersonRemoved != null:
 return overlayPersonRemoved(_that);case NetworkEvent_OverlayFieldChanged() when overlayFieldChanged != null:
 return overlayFieldChanged(_that);case NetworkEvent_OverlayPortChanged() when overlayPortChanged != null:
@@ -603,7 +570,7 @@ return channelOlderPage(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( DiscoveredPeer peer)?  peerDiscovered,TResult Function( String peerId)?  peerExpired,TResult Function( String peerId)?  peerDisconnected,TResult Function()?  roomCleared,TResult Function( String address)?  listening,TResult Function( String fromPeer,  String text,  PlatformInt64 timestamp,  String messageId,  String replyToMid,  LinkPreviewRef? linkPreview,  String? signature,  String? publicKey,  String? albumId,  bool isOwn,  bool duplicate)?  messageReceived,TResult Function( String serverId,  String channelId,  String fromPeer,  String text,  PlatformInt64 timestamp,  String messageId,  String replyToMid,  LinkPreviewRef? linkPreview,  String? signature,  String? publicKey,  String? albumId,  bool replyToOwn,  bool duplicate,  bool isOwn)?  channelMessageReceived,TResult Function( String toPeer,  String messageId,  PlatformInt64 timestamp,  String? signature,  String? publicKey)?  messageSent,TResult Function( String serverId,  String channelId,  String messageId,  PlatformInt64 timestamp,  String? signature,  String? publicKey)?  channelMessageSent,TResult Function( String toPeer,  String error)?  messageSendFailed,TResult Function( String peerId)?  sessionEstablished,TResult Function( String message)?  error,TResult Function( String serverId,  String name)?  serverCreated,TResult Function( String serverId)?  serverUpdated,TResult Function( List<String> hashes)?  emoteAssetsReceived,TResult Function()?  personalEmotesUpdated,TResult Function( String serverId,  String channelId,  String name,  String channelType)?  channelAdded,TResult Function( String serverId,  String channelId)?  channelRemoved,TResult Function( String serverId,  String channelId,  String newName)?  channelRenamed,TResult Function( String serverId)?  serverDeleted,TResult Function( String serverId,  String peerId)?  memberJoined,TResult Function( String serverId,  String peerId)?  memberLeft,TResult Function( String serverId,  int opsApplied)?  syncCompleted,TResult Function( String serverId,  String name,  bool quiet,  bool fromSibling)?  serverJoined,TResult Function( String serverId,  String reason)?  serverJoinFailed,TResult Function( String serverId)?  serverJoinParked,TResult Function( String serverId,  String state,  String reason)?  pendingJoinUpdated,TResult Function( String serverId,  String peerId)?  messageSyncStarted,TResult Function( String serverId,  int newMessageCount)?  messageSyncCompleted,TResult Function( String serverId,  String error)?  messageSyncFailed,TResult Function( String serverId,  String channelId,  int receivedCount,  int totalCount,  bool older)?  messageSyncProgress,TResult Function( String serverId,  String peerId,  String newRole)?  roleChanged,TResult Function( String peerId,  int newMessageCount)?  dmSyncCompleted,TResult Function( String peerId)?  profileUpdated,TResult Function( String masterPeerId)?  deviceListUpdated,TResult Function( List<ReadMarkerEntry> markers)?  readMarkersReceived,TResult Function( String peerId,  String kind,  String detail,  PlatformInt64 createdAt)?  securityAlert,TResult Function( String by,  PlatformInt64 wipeAtMs)?  deviceRemoved,TResult Function()?  deviceRestored,TResult Function( String devicePeerId)?  pendingDeviceAsking,TResult Function( String scope)?  destroyReceived,TResult Function( String masterPeerId,  PlatformInt64 issuedAtMs)?  identityDestroyedByFriend,TResult Function( String serverId,  String channelId,  String messageId,  String newText,  PlatformInt64 editedAt,  String? signature,  String? publicKey)?  channelMessageEdited,TResult Function( String peerId,  String messageId,  String newText,  PlatformInt64 editedAt,  String? signature,  String? publicKey)?  dmMessageEdited,TResult Function( String serverId,  String channelId,  String messageId,  LinkPreviewRef? preview)?  channelLinkPreviewUpdated,TResult Function( String peerId,  String messageId,  LinkPreviewRef? preview)?  dmLinkPreviewUpdated,TResult Function( String serverId,  String channelId,  String messageId,  PlatformInt64 deletedAt)?  channelMessageDeleted,TResult Function( String peerId,  String messageId,  PlatformInt64 deletedAt)?  dmMessageDeleted,TResult Function( String serverId,  String channelId,  String messageId,  String emoji,  String reactor,  PlatformInt64 addedAt)?  channelReactionAdded,TResult Function( String peerId,  String messageId,  String emoji,  String reactor,  PlatformInt64 addedAt)?  dmReactionAdded,TResult Function( String serverId,  String channelId,  String messageId,  String emoji,  String reactor,  PlatformInt64 removedAt)?  channelReactionRemoved,TResult Function( String peerId,  String messageId,  String emoji,  String reactor,  PlatformInt64 removedAt)?  dmReactionRemoved,TResult Function( String peerId)?  friendRequestReceived,TResult Function( String peerId)?  friendRequestAccepted,TResult Function( String peerId)?  friendRequestRejected,TResult Function( String peerId)?  friendRemoved,TResult Function( int count)?  friendsBackfilled,TResult Function()?  blockListChanged,TResult Function( bool allowed)?  ageGateChanged,TResult Function( String nickname)?  nicknameClaimed,TResult Function()?  nicknameReleased,TResult Function( String error)?  nicknameClaimFailed,TResult Function( String nickname,  String error)?  nicknameResolveFailed,TResult Function( String nickname,  String masterId)?  nicknameResolved,TResult Function()?  relayDisconnected,TResult Function()?  relayConnected,TResult Function( bool reconnecting)?  relayConnecting,TResult Function()?  relaySuspended,TResult Function( PlatformInt64? offsetSecs)?  relayClockOffset,TResult Function( String serverId,  String channelId,  String fromPeer,  String messageId,  bool hasEveryone,  List<String> mentionedNames,  bool isReplyToOwn)?  channelNotificationHint,TResult Function( String peerId,  String serverId,  String channelId)?  typingStarted,TResult Function( String peerId,  String status)?  peerStatusChanged,TResult Function( String serverId,  String channelId,  String messageId)?  messagePinned,TResult Function( String serverId,  String channelId,  String messageId)?  messageUnpinned,TResult Function( String fileId,  String fileName,  BigInt sizeBytes,  bool isImage,  int? width,  int? height,  String messageId,  String senderId,  String serverId,  String channelId,  VideoThumbRef? videoThumb,  String? shareRootHash,  String? shareKeyHex,  String? thumbB64)?  fileHeaderReceived,TResult Function( String fileId,  int chunksReceived,  int totalChunks)?  fileProgress,TResult Function( String fileId,  String diskPath)?  fileCompleted,TResult Function( String fileId,  String error)?  fileFailed,TResult Function( String fileId,  String state,  String peerId)?  fileAvailability,TResult Function( String username,  String password,  BigInt ttl,  List<String> uris)?  turnCredentials,TResult Function( String code)?  linkCodeClaimed,TResult Function( String error,  String code)?  linkCodeError,TResult Function( String peerId,  int theirMsgCount,  int theirFriendCount,  bool theirHasProfile,  String kind)?  siblingLinkAvailable,TResult Function( String linkId,  BigInt bytesReceived,  BigInt totalBytes)?  linkProgress,TResult Function( String linkId,  int msgCount,  int friendCount,  int serverCount)?  linkComplete,TResult Function( String linkId,  String error)?  linkFailed,TResult Function( BigInt bytes)?  linkPushComplete,TResult Function( String serverId,  String contentId,  int shardIndex,  String fromPeer)?  shardStored,TResult Function( String serverId,  String contentId,  int shardIndex,  bool success,  String error)?  shardStoreAckReceived,TResult Function( String serverId,  String contentId,  int shardIndex,  String targetPeer,  String error)?  shardStoreFailed,TResult Function( String serverId,  String contentId)?  shardDeleted,TResult Function( String serverId,  String contentId,  int shardIndex,  String fromPeer)?  shardReceived,TResult Function( String serverId,  String contentId,  int shardIndex,  String error)?  shardRequestFailed,TResult Function( String serverId,  String contentId,  String phase,  double progress)?  vaultUploadProgress,TResult Function( String serverId,  String contentId,  String channelId)?  vaultUploadComplete,TResult Function( String serverId,  String contentId,  String error)?  vaultUploadFailed,TResult Function( String serverId,  String contentId,  String phase,  double progress)?  vaultDownloadProgress,TResult Function( String serverId,  String contentId,  String diskPath)?  vaultDownloadComplete,TResult Function( String serverId,  String contentId,  String error)?  vaultDownloadFailed,TResult Function( String serverId,  int shardsToMove)?  rebalanceStarted,TResult Function( String serverId,  int moved,  int total)?  rebalanceProgress,TResult Function( String serverId)?  rebalanceCompleted,TResult Function( String serverId,  String contentId,  BigInt online,  BigInt needed)?  vaultUploadReplicationFallback,TResult Function( String peerId)?  keyExchangeStarted,TResult Function( String peerId,  String stage)?  keyExchangeProgress,TResult Function( String peerId,  String signalType,  String payload,  String connId)?  webRtcSignal,TResult Function( String peerId,  String transferId,  String filePath,  BigInt totalSize,  String kind,  int shardIndex,  int chunkIndex)?  webRtcSendFile,TResult Function( String peerId,  String signalType,  String payload)?  callSignal,TResult Function( String device,  bool active,  String kind,  String with_,  String channel,  PlatformInt64 startedMs)?  siblingCallState,TResult Function()?  deviceKindsChanged,TResult Function( String serverId,  String channelId,  String peerId,  bool isSelf)?  voiceChannelJoined,TResult Function( String serverId,  String channelId,  String peerId,  bool isSelf)?  voiceChannelLeft,TResult Function( String serverId,  String channelId,  String peerId,  String signalType,  String payload)?  voiceChannelSignal,TResult Function( String fromPeer,  String signalType,  String payload)?  forwarderSignal,TResult Function( String peerId,  bool online)?  mediaForwarderInfo,TResult Function( String peerId)?  gossipConnect,TResult Function( String peerId)?  gossipDisconnect,TResult Function( String broadcastId,  int ttl,  String originPeerId,  String filePath,  BigInt totalSize,  String kind,  int shardIndex,  String excludePeerId,  String serverId,  String channelId)?  gossipRelayFile,TResult Function( List<String> targets,  Uint8List payload)?  gossipRelayOp,TResult Function( String serverId,  String channelId,  String mode,  List<String> gossipNeighbors)?  voiceChannelModeChanged,TResult Function( String serverId,  BigInt epoch,  Uint8List sframeKey,  String? channelId)?  mlsEpochChanged,TResult Function( String confId,  String peerId,  String displayName,  String avatarHash)?  conferenceJoinRequestReceived,TResult Function( String confId,  String reason)?  conferenceJoinDenied,TResult Function( String confId,  String hostPeerId,  String hostName,  String hostAvatarHash)?  conferenceLobbyInfo,TResult Function( String confId)?  conferenceAdmitted,TResult Function( String confId,  String senderPeerId,  String text,  PlatformInt64 timestamp)?  conferenceChatMessage,TResult Function( String confId,  String byPeerId)?  conferenceEnded,TResult Function( String confId,  String byPeerId)?  conferenceKicked,TResult Function( String serverId,  String inviteLink)?  recoveryPoolCreated,TResult Function( String serverId)?  recoveryPoolJoined,TResult Function( String serverId,  String reason)?  recoveryPoolJoinFailed,TResult Function( String serverId,  String peerId)?  recoveryPoolMemberJoined,TResult Function( String serverId,  String peerId)?  recoveryPoolMemberLeft,TResult Function( String serverId,  int totalFiles,  int reconstructable,  int partial,  int noShards,  double progressPct)?  recoveryPoolStatus,TResult Function( String serverId,  String contentId,  int shardIndex)?  recoveryPoolShardTransferred,TResult Function( String serverId,  String contentId,  String diskPath)?  recoveryPoolFileRecovered,TResult Function( String serverId)?  recoveryPoolStopped,TResult Function( String rootHash,  String fileName,  BigInt totalSize,  int chunkCount)?  shareManifestReady,TResult Function( String rootHash,  int chunksHave,  int chunksTotal,  int seeders,  int leechers,  BigInt bytesPerSec)?  shareProgress,TResult Function( String rootHash,  String diskPath)?  shareCompleted,TResult Function( String rootHash,  String error)?  shareFailed,TResult Function( String rootHash,  bool seeding,  int seeders,  int leechers,  BigInt bytesUploaded)?  shareSeedingChanged,TResult Function( String rootHash,  String link,  String fileName,  BigInt totalSize)?  shareCreated,TResult Function( String rootHash,  String keyHex,  String fileName,  BigInt totalSize)?  shareCreatedHidden,TResult Function( List<ShareEntry> entries)?  shareList,TResult Function( String peerId,  bool hidden)?  shareNeedWebRtc,TResult Function( String reason)?  licenseError,TResult Function( String serverId)?  serverUnavailable,TResult Function( String serverId)?  serverAvailable,TResult Function( String serverId,  String? relay,  bool owned)?  serverElsewhere,TResult Function( String kind)?  relayDenied,TResult Function( String serverId,  String reason)?  twitchJoinRejected,TResult Function( int joined,  int limit)?  roomBudgetUpdate,TResult Function( String room)?  roomCapHit,TResult Function( String serverId,  String serverName,  List<PublicChannelEntryFfi> channels,  Uint8List? serverAvatar,  Uint8List? serverBannerThumb)?  publicChannelListReceived,TResult Function( String serverId,  String channelId,  List<GuestSyncMessageFfi> messages,  bool hasMore,  List<SyncSenderProfileFfi> senderProfiles)?  publicChannelSyncReceived,TResult Function( String serverId,  String channelId,  bool isPublic,  String channelName,  String? category)?  publicChannelConfigChanged,TResult Function( String master)?  overlayLookReceived,TResult Function( String master)?  overlayPersonRemoved,TResult Function( String master)?  overlayFieldChanged,TResult Function( int port)?  overlayPortChanged,TResult Function( int open)?  overlayStreamsChanged,TResult Function( String serverId,  String channelId,  int request,  bool newer,  List<PeekRowFfi> rows,  PlatformInt64? nextTs,  String? nextMid,  PeekEndFfi end,  int retryMs)?  channelOlderPage,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( DiscoveredPeer peer)?  peerDiscovered,TResult Function( String peerId)?  peerExpired,TResult Function( String peerId)?  peerDisconnected,TResult Function()?  roomCleared,TResult Function( String address)?  listening,TResult Function( String fromPeer,  String text,  PlatformInt64 timestamp,  String messageId,  String replyToMid,  LinkPreviewRef? linkPreview,  String? signature,  String? publicKey,  String? albumId,  bool isOwn,  bool duplicate)?  messageReceived,TResult Function( String serverId,  String channelId,  String fromPeer,  String text,  PlatformInt64 timestamp,  String messageId,  String replyToMid,  LinkPreviewRef? linkPreview,  String? signature,  String? publicKey,  String? albumId,  bool replyToOwn,  bool duplicate,  bool isOwn)?  channelMessageReceived,TResult Function( String toPeer,  String messageId,  PlatformInt64 timestamp,  String? signature,  String? publicKey)?  messageSent,TResult Function( String serverId,  String channelId,  String messageId,  PlatformInt64 timestamp,  String? signature,  String? publicKey)?  channelMessageSent,TResult Function( String toPeer,  String error)?  messageSendFailed,TResult Function( String peerId)?  sessionEstablished,TResult Function( String message)?  error,TResult Function( String serverId,  String name)?  serverCreated,TResult Function( String serverId)?  serverUpdated,TResult Function( List<String> hashes)?  emoteAssetsReceived,TResult Function()?  personalEmotesUpdated,TResult Function( String serverId,  String channelId,  String name,  String channelType)?  channelAdded,TResult Function( String serverId,  String channelId)?  channelRemoved,TResult Function( String serverId,  String channelId,  String newName)?  channelRenamed,TResult Function( String serverId)?  serverDeleted,TResult Function( String serverId,  String peerId)?  memberJoined,TResult Function( String serverId,  String peerId)?  memberLeft,TResult Function( String serverId,  int opsApplied)?  syncCompleted,TResult Function( String serverId,  String name,  bool quiet,  bool fromSibling)?  serverJoined,TResult Function( String serverId,  String reason)?  serverJoinFailed,TResult Function( String serverId)?  serverJoinParked,TResult Function( String serverId,  String state,  String reason)?  pendingJoinUpdated,TResult Function( String serverId,  String peerId)?  messageSyncStarted,TResult Function( String serverId,  int newMessageCount)?  messageSyncCompleted,TResult Function( String serverId,  String error)?  messageSyncFailed,TResult Function( String serverId,  String channelId,  int receivedCount,  int totalCount,  bool older)?  messageSyncProgress,TResult Function( String serverId,  String peerId,  String newRole)?  roleChanged,TResult Function( String peerId,  int newMessageCount)?  dmSyncCompleted,TResult Function( String peerId)?  profileUpdated,TResult Function( String masterPeerId)?  deviceListUpdated,TResult Function( List<ReadMarkerEntry> markers)?  readMarkersReceived,TResult Function( String peerId,  String kind,  String detail,  PlatformInt64 createdAt)?  securityAlert,TResult Function( String by,  PlatformInt64 wipeAtMs)?  deviceRemoved,TResult Function()?  deviceRestored,TResult Function( String devicePeerId)?  pendingDeviceAsking,TResult Function( String scope)?  destroyReceived,TResult Function( String masterPeerId,  PlatformInt64 issuedAtMs)?  identityDestroyedByFriend,TResult Function( String serverId,  String channelId,  String messageId,  String newText,  PlatformInt64 editedAt,  String? signature,  String? publicKey)?  channelMessageEdited,TResult Function( String peerId,  String messageId,  String newText,  PlatformInt64 editedAt,  String? signature,  String? publicKey)?  dmMessageEdited,TResult Function( String serverId,  String channelId,  String messageId,  LinkPreviewRef? preview)?  channelLinkPreviewUpdated,TResult Function( String peerId,  String messageId,  LinkPreviewRef? preview)?  dmLinkPreviewUpdated,TResult Function( String serverId,  String channelId,  String messageId,  PlatformInt64 deletedAt)?  channelMessageDeleted,TResult Function( String peerId,  String messageId,  PlatformInt64 deletedAt)?  dmMessageDeleted,TResult Function( String serverId,  String channelId,  String messageId,  String emoji,  String reactor,  PlatformInt64 addedAt)?  channelReactionAdded,TResult Function( String peerId,  String messageId,  String emoji,  String reactor,  PlatformInt64 addedAt)?  dmReactionAdded,TResult Function( String serverId,  String channelId,  String messageId,  String emoji,  String reactor,  PlatformInt64 removedAt)?  channelReactionRemoved,TResult Function( String peerId,  String messageId,  String emoji,  String reactor,  PlatformInt64 removedAt)?  dmReactionRemoved,TResult Function( String peerId)?  friendRequestReceived,TResult Function( String peerId)?  friendRequestAccepted,TResult Function( String peerId)?  friendRequestRejected,TResult Function( String peerId)?  friendRemoved,TResult Function( int count)?  friendsBackfilled,TResult Function()?  friendRequestsWaitingChanged,TResult Function()?  blockListChanged,TResult Function( bool allowed)?  ageGateChanged,TResult Function( String nickname)?  nicknameClaimed,TResult Function()?  nicknameReleased,TResult Function( String error)?  nicknameClaimFailed,TResult Function( String nickname,  String error)?  nicknameResolveFailed,TResult Function( String nickname,  String masterId)?  nicknameResolved,TResult Function()?  relayDisconnected,TResult Function()?  relayConnected,TResult Function( bool reconnecting)?  relayConnecting,TResult Function()?  relaySuspended,TResult Function( PlatformInt64? offsetSecs)?  relayClockOffset,TResult Function( String serverId,  String channelId,  String fromPeer,  String messageId,  bool hasEveryone,  List<String> mentionedNames,  bool isReplyToOwn)?  channelNotificationHint,TResult Function( String peerId,  String serverId,  String channelId)?  typingStarted,TResult Function( String peerId,  String status)?  peerStatusChanged,TResult Function( String serverId,  String channelId,  String messageId)?  messagePinned,TResult Function( String serverId,  String channelId,  String messageId)?  messageUnpinned,TResult Function( String fileId,  String fileName,  BigInt sizeBytes,  bool isImage,  int? width,  int? height,  String messageId,  String senderId,  String serverId,  String channelId,  VideoThumbRef? videoThumb,  String? thumbB64)?  fileHeaderReceived,TResult Function( String fileId,  int chunksReceived,  int totalChunks)?  fileProgress,TResult Function( String fileId,  String diskPath)?  fileCompleted,TResult Function( String fileId,  String error)?  fileFailed,TResult Function( String fileId,  String state,  String peerId)?  fileAvailability,TResult Function( String username,  String password,  BigInt ttl,  List<String> uris)?  turnCredentials,TResult Function( String code)?  linkCodeClaimed,TResult Function( String error,  String code)?  linkCodeError,TResult Function( String peerId,  int theirMsgCount,  int theirFriendCount,  bool theirHasProfile,  String kind)?  siblingLinkAvailable,TResult Function( String linkId,  BigInt bytesReceived,  BigInt totalBytes)?  linkProgress,TResult Function( String linkId,  int msgCount,  int friendCount,  int serverCount)?  linkComplete,TResult Function( String linkId,  String error)?  linkFailed,TResult Function( BigInt bytes)?  linkPushComplete,TResult Function( String serverId,  String contentId,  int shardIndex,  String fromPeer)?  shardStored,TResult Function( String serverId,  String contentId,  int shardIndex,  bool success,  String error)?  shardStoreAckReceived,TResult Function( String serverId,  String contentId,  int shardIndex,  String targetPeer,  String error)?  shardStoreFailed,TResult Function( String serverId,  String contentId)?  shardDeleted,TResult Function( String serverId,  String contentId,  int shardIndex,  String fromPeer)?  shardReceived,TResult Function( String serverId,  String contentId,  int shardIndex,  String error)?  shardRequestFailed,TResult Function( String serverId,  String contentId,  String phase,  double progress)?  vaultUploadProgress,TResult Function( String serverId,  String contentId,  String channelId)?  vaultUploadComplete,TResult Function( String serverId,  String contentId,  String error)?  vaultUploadFailed,TResult Function( String serverId,  String contentId,  String phase,  double progress)?  vaultDownloadProgress,TResult Function( String serverId,  String contentId,  String diskPath)?  vaultDownloadComplete,TResult Function( String serverId,  String contentId,  String error)?  vaultDownloadFailed,TResult Function( String serverId,  int shardsToMove)?  rebalanceStarted,TResult Function( String serverId,  int moved,  int total)?  rebalanceProgress,TResult Function( String serverId)?  rebalanceCompleted,TResult Function( String serverId,  String contentId,  BigInt online,  BigInt needed)?  vaultUploadReplicationFallback,TResult Function( String peerId)?  keyExchangeStarted,TResult Function( String peerId,  String stage)?  keyExchangeProgress,TResult Function( String peerId,  String signalType,  String payload,  String connId)?  webRtcSignal,TResult Function( String peerId,  String transferId,  String filePath,  BigInt totalSize,  String kind,  int shardIndex)?  webRtcSendFile,TResult Function( String peerId,  String signalType,  String payload)?  callSignal,TResult Function( String device,  bool active,  String kind,  String with_,  String channel,  PlatformInt64 startedMs)?  siblingCallState,TResult Function()?  deviceKindsChanged,TResult Function( String serverId,  String channelId,  String peerId,  bool isSelf)?  voiceChannelJoined,TResult Function( String serverId,  String channelId,  String peerId,  bool isSelf)?  voiceChannelLeft,TResult Function( String serverId,  String channelId,  String peerId,  String signalType,  String payload)?  voiceChannelSignal,TResult Function( String fromPeer,  String signalType,  String payload)?  forwarderSignal,TResult Function( String peerId,  bool online)?  mediaForwarderInfo,TResult Function( String peerId)?  gossipConnect,TResult Function( String peerId)?  gossipDisconnect,TResult Function( String broadcastId,  int ttl,  String originPeerId,  String filePath,  BigInt totalSize,  String kind,  int shardIndex,  String excludePeerId,  String serverId,  String channelId)?  gossipRelayFile,TResult Function( List<String> targets,  Uint8List payload)?  gossipRelayOp,TResult Function( String serverId,  String channelId,  String mode,  List<String> gossipNeighbors)?  voiceChannelModeChanged,TResult Function( String serverId,  BigInt epoch,  Uint8List sframeKey,  String? channelId)?  mlsEpochChanged,TResult Function( String confId,  String peerId,  String displayName,  String avatarHash)?  conferenceJoinRequestReceived,TResult Function( String confId,  String reason)?  conferenceJoinDenied,TResult Function( String confId,  String hostPeerId,  String hostName,  String hostAvatarHash)?  conferenceLobbyInfo,TResult Function( String confId)?  conferenceAdmitted,TResult Function( String confId,  String senderPeerId,  String text,  PlatformInt64 timestamp)?  conferenceChatMessage,TResult Function( String confId,  String byPeerId)?  conferenceEnded,TResult Function( String confId,  String byPeerId)?  conferenceKicked,TResult Function( String serverId,  String inviteLink)?  recoveryPoolCreated,TResult Function( String serverId)?  recoveryPoolJoined,TResult Function( String serverId,  String reason)?  recoveryPoolJoinFailed,TResult Function( String serverId,  String peerId)?  recoveryPoolMemberJoined,TResult Function( String serverId,  String peerId)?  recoveryPoolMemberLeft,TResult Function( String serverId,  int totalFiles,  int reconstructable,  int partial,  int noShards,  double progressPct)?  recoveryPoolStatus,TResult Function( String serverId,  String contentId,  int shardIndex)?  recoveryPoolShardTransferred,TResult Function( String serverId,  String contentId,  String diskPath)?  recoveryPoolFileRecovered,TResult Function( String serverId)?  recoveryPoolStopped,TResult Function( String reason)?  licenseError,TResult Function( String serverId)?  serverUnavailable,TResult Function( String serverId)?  serverAvailable,TResult Function( String serverId,  String? relay,  bool owned)?  serverElsewhere,TResult Function( String kind)?  relayDenied,TResult Function( String serverId,  String reason)?  twitchJoinRejected,TResult Function( int joined,  int limit)?  roomBudgetUpdate,TResult Function( String room)?  roomCapHit,TResult Function( String master)?  overlayLookReceived,TResult Function( String master)?  overlayPersonRemoved,TResult Function( String master)?  overlayFieldChanged,TResult Function( int port)?  overlayPortChanged,TResult Function( int open)?  overlayStreamsChanged,TResult Function( String serverId,  String channelId,  int request,  bool newer,  List<PeekRowFfi> rows,  PlatformInt64? nextTs,  String? nextMid,  PeekEndFfi end,  int retryMs)?  channelOlderPage,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case NetworkEvent_PeerDiscovered() when peerDiscovered != null:
 return peerDiscovered(_that.peer);case NetworkEvent_PeerExpired() when peerExpired != null:
@@ -662,7 +629,8 @@ return friendRequestReceived(_that.peerId);case NetworkEvent_FriendRequestAccept
 return friendRequestAccepted(_that.peerId);case NetworkEvent_FriendRequestRejected() when friendRequestRejected != null:
 return friendRequestRejected(_that.peerId);case NetworkEvent_FriendRemoved() when friendRemoved != null:
 return friendRemoved(_that.peerId);case NetworkEvent_FriendsBackfilled() when friendsBackfilled != null:
-return friendsBackfilled(_that.count);case NetworkEvent_BlockListChanged() when blockListChanged != null:
+return friendsBackfilled(_that.count);case NetworkEvent_FriendRequestsWaitingChanged() when friendRequestsWaitingChanged != null:
+return friendRequestsWaitingChanged();case NetworkEvent_BlockListChanged() when blockListChanged != null:
 return blockListChanged();case NetworkEvent_AgeGateChanged() when ageGateChanged != null:
 return ageGateChanged(_that.allowed);case NetworkEvent_NicknameClaimed() when nicknameClaimed != null:
 return nicknameClaimed(_that.nickname);case NetworkEvent_NicknameReleased() when nicknameReleased != null:
@@ -680,7 +648,7 @@ return typingStarted(_that.peerId,_that.serverId,_that.channelId);case NetworkEv
 return peerStatusChanged(_that.peerId,_that.status);case NetworkEvent_MessagePinned() when messagePinned != null:
 return messagePinned(_that.serverId,_that.channelId,_that.messageId);case NetworkEvent_MessageUnpinned() when messageUnpinned != null:
 return messageUnpinned(_that.serverId,_that.channelId,_that.messageId);case NetworkEvent_FileHeaderReceived() when fileHeaderReceived != null:
-return fileHeaderReceived(_that.fileId,_that.fileName,_that.sizeBytes,_that.isImage,_that.width,_that.height,_that.messageId,_that.senderId,_that.serverId,_that.channelId,_that.videoThumb,_that.shareRootHash,_that.shareKeyHex,_that.thumbB64);case NetworkEvent_FileProgress() when fileProgress != null:
+return fileHeaderReceived(_that.fileId,_that.fileName,_that.sizeBytes,_that.isImage,_that.width,_that.height,_that.messageId,_that.senderId,_that.serverId,_that.channelId,_that.videoThumb,_that.thumbB64);case NetworkEvent_FileProgress() when fileProgress != null:
 return fileProgress(_that.fileId,_that.chunksReceived,_that.totalChunks);case NetworkEvent_FileCompleted() when fileCompleted != null:
 return fileCompleted(_that.fileId,_that.diskPath);case NetworkEvent_FileFailed() when fileFailed != null:
 return fileFailed(_that.fileId,_that.error);case NetworkEvent_FileAvailability() when fileAvailability != null:
@@ -712,7 +680,7 @@ return vaultUploadReplicationFallback(_that.serverId,_that.contentId,_that.onlin
 return keyExchangeStarted(_that.peerId);case NetworkEvent_KeyExchangeProgress() when keyExchangeProgress != null:
 return keyExchangeProgress(_that.peerId,_that.stage);case NetworkEvent_WebRtcSignal() when webRtcSignal != null:
 return webRtcSignal(_that.peerId,_that.signalType,_that.payload,_that.connId);case NetworkEvent_WebRtcSendFile() when webRtcSendFile != null:
-return webRtcSendFile(_that.peerId,_that.transferId,_that.filePath,_that.totalSize,_that.kind,_that.shardIndex,_that.chunkIndex);case NetworkEvent_CallSignal() when callSignal != null:
+return webRtcSendFile(_that.peerId,_that.transferId,_that.filePath,_that.totalSize,_that.kind,_that.shardIndex);case NetworkEvent_CallSignal() when callSignal != null:
 return callSignal(_that.peerId,_that.signalType,_that.payload);case NetworkEvent_SiblingCallState() when siblingCallState != null:
 return siblingCallState(_that.device,_that.active,_that.kind,_that.with_,_that.channel,_that.startedMs);case NetworkEvent_DeviceKindsChanged() when deviceKindsChanged != null:
 return deviceKindsChanged();case NetworkEvent_VoiceChannelJoined() when voiceChannelJoined != null:
@@ -742,16 +710,7 @@ return recoveryPoolMemberLeft(_that.serverId,_that.peerId);case NetworkEvent_Rec
 return recoveryPoolStatus(_that.serverId,_that.totalFiles,_that.reconstructable,_that.partial,_that.noShards,_that.progressPct);case NetworkEvent_RecoveryPoolShardTransferred() when recoveryPoolShardTransferred != null:
 return recoveryPoolShardTransferred(_that.serverId,_that.contentId,_that.shardIndex);case NetworkEvent_RecoveryPoolFileRecovered() when recoveryPoolFileRecovered != null:
 return recoveryPoolFileRecovered(_that.serverId,_that.contentId,_that.diskPath);case NetworkEvent_RecoveryPoolStopped() when recoveryPoolStopped != null:
-return recoveryPoolStopped(_that.serverId);case NetworkEvent_ShareManifestReady() when shareManifestReady != null:
-return shareManifestReady(_that.rootHash,_that.fileName,_that.totalSize,_that.chunkCount);case NetworkEvent_ShareProgress() when shareProgress != null:
-return shareProgress(_that.rootHash,_that.chunksHave,_that.chunksTotal,_that.seeders,_that.leechers,_that.bytesPerSec);case NetworkEvent_ShareCompleted() when shareCompleted != null:
-return shareCompleted(_that.rootHash,_that.diskPath);case NetworkEvent_ShareFailed() when shareFailed != null:
-return shareFailed(_that.rootHash,_that.error);case NetworkEvent_ShareSeedingChanged() when shareSeedingChanged != null:
-return shareSeedingChanged(_that.rootHash,_that.seeding,_that.seeders,_that.leechers,_that.bytesUploaded);case NetworkEvent_ShareCreated() when shareCreated != null:
-return shareCreated(_that.rootHash,_that.link,_that.fileName,_that.totalSize);case NetworkEvent_ShareCreatedHidden() when shareCreatedHidden != null:
-return shareCreatedHidden(_that.rootHash,_that.keyHex,_that.fileName,_that.totalSize);case NetworkEvent_ShareList() when shareList != null:
-return shareList(_that.entries);case NetworkEvent_ShareNeedWebRtc() when shareNeedWebRtc != null:
-return shareNeedWebRtc(_that.peerId,_that.hidden);case NetworkEvent_LicenseError() when licenseError != null:
+return recoveryPoolStopped(_that.serverId);case NetworkEvent_LicenseError() when licenseError != null:
 return licenseError(_that.reason);case NetworkEvent_ServerUnavailable() when serverUnavailable != null:
 return serverUnavailable(_that.serverId);case NetworkEvent_ServerAvailable() when serverAvailable != null:
 return serverAvailable(_that.serverId);case NetworkEvent_ServerElsewhere() when serverElsewhere != null:
@@ -759,10 +718,7 @@ return serverElsewhere(_that.serverId,_that.relay,_that.owned);case NetworkEvent
 return relayDenied(_that.kind);case NetworkEvent_TwitchJoinRejected() when twitchJoinRejected != null:
 return twitchJoinRejected(_that.serverId,_that.reason);case NetworkEvent_RoomBudgetUpdate() when roomBudgetUpdate != null:
 return roomBudgetUpdate(_that.joined,_that.limit);case NetworkEvent_RoomCapHit() when roomCapHit != null:
-return roomCapHit(_that.room);case NetworkEvent_PublicChannelListReceived() when publicChannelListReceived != null:
-return publicChannelListReceived(_that.serverId,_that.serverName,_that.channels,_that.serverAvatar,_that.serverBannerThumb);case NetworkEvent_PublicChannelSyncReceived() when publicChannelSyncReceived != null:
-return publicChannelSyncReceived(_that.serverId,_that.channelId,_that.messages,_that.hasMore,_that.senderProfiles);case NetworkEvent_PublicChannelConfigChanged() when publicChannelConfigChanged != null:
-return publicChannelConfigChanged(_that.serverId,_that.channelId,_that.isPublic,_that.channelName,_that.category);case NetworkEvent_OverlayLookReceived() when overlayLookReceived != null:
+return roomCapHit(_that.room);case NetworkEvent_OverlayLookReceived() when overlayLookReceived != null:
 return overlayLookReceived(_that.master);case NetworkEvent_OverlayPersonRemoved() when overlayPersonRemoved != null:
 return overlayPersonRemoved(_that.master);case NetworkEvent_OverlayFieldChanged() when overlayFieldChanged != null:
 return overlayFieldChanged(_that.master);case NetworkEvent_OverlayPortChanged() when overlayPortChanged != null:
@@ -786,7 +742,7 @@ return channelOlderPage(_that.serverId,_that.channelId,_that.request,_that.newer
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( DiscoveredPeer peer)  peerDiscovered,required TResult Function( String peerId)  peerExpired,required TResult Function( String peerId)  peerDisconnected,required TResult Function()  roomCleared,required TResult Function( String address)  listening,required TResult Function( String fromPeer,  String text,  PlatformInt64 timestamp,  String messageId,  String replyToMid,  LinkPreviewRef? linkPreview,  String? signature,  String? publicKey,  String? albumId,  bool isOwn,  bool duplicate)  messageReceived,required TResult Function( String serverId,  String channelId,  String fromPeer,  String text,  PlatformInt64 timestamp,  String messageId,  String replyToMid,  LinkPreviewRef? linkPreview,  String? signature,  String? publicKey,  String? albumId,  bool replyToOwn,  bool duplicate,  bool isOwn)  channelMessageReceived,required TResult Function( String toPeer,  String messageId,  PlatformInt64 timestamp,  String? signature,  String? publicKey)  messageSent,required TResult Function( String serverId,  String channelId,  String messageId,  PlatformInt64 timestamp,  String? signature,  String? publicKey)  channelMessageSent,required TResult Function( String toPeer,  String error)  messageSendFailed,required TResult Function( String peerId)  sessionEstablished,required TResult Function( String message)  error,required TResult Function( String serverId,  String name)  serverCreated,required TResult Function( String serverId)  serverUpdated,required TResult Function( List<String> hashes)  emoteAssetsReceived,required TResult Function()  personalEmotesUpdated,required TResult Function( String serverId,  String channelId,  String name,  String channelType)  channelAdded,required TResult Function( String serverId,  String channelId)  channelRemoved,required TResult Function( String serverId,  String channelId,  String newName)  channelRenamed,required TResult Function( String serverId)  serverDeleted,required TResult Function( String serverId,  String peerId)  memberJoined,required TResult Function( String serverId,  String peerId)  memberLeft,required TResult Function( String serverId,  int opsApplied)  syncCompleted,required TResult Function( String serverId,  String name,  bool quiet,  bool fromSibling)  serverJoined,required TResult Function( String serverId,  String reason)  serverJoinFailed,required TResult Function( String serverId)  serverJoinParked,required TResult Function( String serverId,  String state,  String reason)  pendingJoinUpdated,required TResult Function( String serverId,  String peerId)  messageSyncStarted,required TResult Function( String serverId,  int newMessageCount)  messageSyncCompleted,required TResult Function( String serverId,  String error)  messageSyncFailed,required TResult Function( String serverId,  String channelId,  int receivedCount,  int totalCount,  bool older)  messageSyncProgress,required TResult Function( String serverId,  String peerId,  String newRole)  roleChanged,required TResult Function( String peerId,  int newMessageCount)  dmSyncCompleted,required TResult Function( String peerId)  profileUpdated,required TResult Function( String masterPeerId)  deviceListUpdated,required TResult Function( List<ReadMarkerEntry> markers)  readMarkersReceived,required TResult Function( String peerId,  String kind,  String detail,  PlatformInt64 createdAt)  securityAlert,required TResult Function( String by,  PlatformInt64 wipeAtMs)  deviceRemoved,required TResult Function()  deviceRestored,required TResult Function( String devicePeerId)  pendingDeviceAsking,required TResult Function( String scope)  destroyReceived,required TResult Function( String masterPeerId,  PlatformInt64 issuedAtMs)  identityDestroyedByFriend,required TResult Function( String serverId,  String channelId,  String messageId,  String newText,  PlatformInt64 editedAt,  String? signature,  String? publicKey)  channelMessageEdited,required TResult Function( String peerId,  String messageId,  String newText,  PlatformInt64 editedAt,  String? signature,  String? publicKey)  dmMessageEdited,required TResult Function( String serverId,  String channelId,  String messageId,  LinkPreviewRef? preview)  channelLinkPreviewUpdated,required TResult Function( String peerId,  String messageId,  LinkPreviewRef? preview)  dmLinkPreviewUpdated,required TResult Function( String serverId,  String channelId,  String messageId,  PlatformInt64 deletedAt)  channelMessageDeleted,required TResult Function( String peerId,  String messageId,  PlatformInt64 deletedAt)  dmMessageDeleted,required TResult Function( String serverId,  String channelId,  String messageId,  String emoji,  String reactor,  PlatformInt64 addedAt)  channelReactionAdded,required TResult Function( String peerId,  String messageId,  String emoji,  String reactor,  PlatformInt64 addedAt)  dmReactionAdded,required TResult Function( String serverId,  String channelId,  String messageId,  String emoji,  String reactor,  PlatformInt64 removedAt)  channelReactionRemoved,required TResult Function( String peerId,  String messageId,  String emoji,  String reactor,  PlatformInt64 removedAt)  dmReactionRemoved,required TResult Function( String peerId)  friendRequestReceived,required TResult Function( String peerId)  friendRequestAccepted,required TResult Function( String peerId)  friendRequestRejected,required TResult Function( String peerId)  friendRemoved,required TResult Function( int count)  friendsBackfilled,required TResult Function()  blockListChanged,required TResult Function( bool allowed)  ageGateChanged,required TResult Function( String nickname)  nicknameClaimed,required TResult Function()  nicknameReleased,required TResult Function( String error)  nicknameClaimFailed,required TResult Function( String nickname,  String error)  nicknameResolveFailed,required TResult Function( String nickname,  String masterId)  nicknameResolved,required TResult Function()  relayDisconnected,required TResult Function()  relayConnected,required TResult Function( bool reconnecting)  relayConnecting,required TResult Function()  relaySuspended,required TResult Function( PlatformInt64? offsetSecs)  relayClockOffset,required TResult Function( String serverId,  String channelId,  String fromPeer,  String messageId,  bool hasEveryone,  List<String> mentionedNames,  bool isReplyToOwn)  channelNotificationHint,required TResult Function( String peerId,  String serverId,  String channelId)  typingStarted,required TResult Function( String peerId,  String status)  peerStatusChanged,required TResult Function( String serverId,  String channelId,  String messageId)  messagePinned,required TResult Function( String serverId,  String channelId,  String messageId)  messageUnpinned,required TResult Function( String fileId,  String fileName,  BigInt sizeBytes,  bool isImage,  int? width,  int? height,  String messageId,  String senderId,  String serverId,  String channelId,  VideoThumbRef? videoThumb,  String? shareRootHash,  String? shareKeyHex,  String? thumbB64)  fileHeaderReceived,required TResult Function( String fileId,  int chunksReceived,  int totalChunks)  fileProgress,required TResult Function( String fileId,  String diskPath)  fileCompleted,required TResult Function( String fileId,  String error)  fileFailed,required TResult Function( String fileId,  String state,  String peerId)  fileAvailability,required TResult Function( String username,  String password,  BigInt ttl,  List<String> uris)  turnCredentials,required TResult Function( String code)  linkCodeClaimed,required TResult Function( String error,  String code)  linkCodeError,required TResult Function( String peerId,  int theirMsgCount,  int theirFriendCount,  bool theirHasProfile,  String kind)  siblingLinkAvailable,required TResult Function( String linkId,  BigInt bytesReceived,  BigInt totalBytes)  linkProgress,required TResult Function( String linkId,  int msgCount,  int friendCount,  int serverCount)  linkComplete,required TResult Function( String linkId,  String error)  linkFailed,required TResult Function( BigInt bytes)  linkPushComplete,required TResult Function( String serverId,  String contentId,  int shardIndex,  String fromPeer)  shardStored,required TResult Function( String serverId,  String contentId,  int shardIndex,  bool success,  String error)  shardStoreAckReceived,required TResult Function( String serverId,  String contentId,  int shardIndex,  String targetPeer,  String error)  shardStoreFailed,required TResult Function( String serverId,  String contentId)  shardDeleted,required TResult Function( String serverId,  String contentId,  int shardIndex,  String fromPeer)  shardReceived,required TResult Function( String serverId,  String contentId,  int shardIndex,  String error)  shardRequestFailed,required TResult Function( String serverId,  String contentId,  String phase,  double progress)  vaultUploadProgress,required TResult Function( String serverId,  String contentId,  String channelId)  vaultUploadComplete,required TResult Function( String serverId,  String contentId,  String error)  vaultUploadFailed,required TResult Function( String serverId,  String contentId,  String phase,  double progress)  vaultDownloadProgress,required TResult Function( String serverId,  String contentId,  String diskPath)  vaultDownloadComplete,required TResult Function( String serverId,  String contentId,  String error)  vaultDownloadFailed,required TResult Function( String serverId,  int shardsToMove)  rebalanceStarted,required TResult Function( String serverId,  int moved,  int total)  rebalanceProgress,required TResult Function( String serverId)  rebalanceCompleted,required TResult Function( String serverId,  String contentId,  BigInt online,  BigInt needed)  vaultUploadReplicationFallback,required TResult Function( String peerId)  keyExchangeStarted,required TResult Function( String peerId,  String stage)  keyExchangeProgress,required TResult Function( String peerId,  String signalType,  String payload,  String connId)  webRtcSignal,required TResult Function( String peerId,  String transferId,  String filePath,  BigInt totalSize,  String kind,  int shardIndex,  int chunkIndex)  webRtcSendFile,required TResult Function( String peerId,  String signalType,  String payload)  callSignal,required TResult Function( String device,  bool active,  String kind,  String with_,  String channel,  PlatformInt64 startedMs)  siblingCallState,required TResult Function()  deviceKindsChanged,required TResult Function( String serverId,  String channelId,  String peerId,  bool isSelf)  voiceChannelJoined,required TResult Function( String serverId,  String channelId,  String peerId,  bool isSelf)  voiceChannelLeft,required TResult Function( String serverId,  String channelId,  String peerId,  String signalType,  String payload)  voiceChannelSignal,required TResult Function( String fromPeer,  String signalType,  String payload)  forwarderSignal,required TResult Function( String peerId,  bool online)  mediaForwarderInfo,required TResult Function( String peerId)  gossipConnect,required TResult Function( String peerId)  gossipDisconnect,required TResult Function( String broadcastId,  int ttl,  String originPeerId,  String filePath,  BigInt totalSize,  String kind,  int shardIndex,  String excludePeerId,  String serverId,  String channelId)  gossipRelayFile,required TResult Function( List<String> targets,  Uint8List payload)  gossipRelayOp,required TResult Function( String serverId,  String channelId,  String mode,  List<String> gossipNeighbors)  voiceChannelModeChanged,required TResult Function( String serverId,  BigInt epoch,  Uint8List sframeKey,  String? channelId)  mlsEpochChanged,required TResult Function( String confId,  String peerId,  String displayName,  String avatarHash)  conferenceJoinRequestReceived,required TResult Function( String confId,  String reason)  conferenceJoinDenied,required TResult Function( String confId,  String hostPeerId,  String hostName,  String hostAvatarHash)  conferenceLobbyInfo,required TResult Function( String confId)  conferenceAdmitted,required TResult Function( String confId,  String senderPeerId,  String text,  PlatformInt64 timestamp)  conferenceChatMessage,required TResult Function( String confId,  String byPeerId)  conferenceEnded,required TResult Function( String confId,  String byPeerId)  conferenceKicked,required TResult Function( String serverId,  String inviteLink)  recoveryPoolCreated,required TResult Function( String serverId)  recoveryPoolJoined,required TResult Function( String serverId,  String reason)  recoveryPoolJoinFailed,required TResult Function( String serverId,  String peerId)  recoveryPoolMemberJoined,required TResult Function( String serverId,  String peerId)  recoveryPoolMemberLeft,required TResult Function( String serverId,  int totalFiles,  int reconstructable,  int partial,  int noShards,  double progressPct)  recoveryPoolStatus,required TResult Function( String serverId,  String contentId,  int shardIndex)  recoveryPoolShardTransferred,required TResult Function( String serverId,  String contentId,  String diskPath)  recoveryPoolFileRecovered,required TResult Function( String serverId)  recoveryPoolStopped,required TResult Function( String rootHash,  String fileName,  BigInt totalSize,  int chunkCount)  shareManifestReady,required TResult Function( String rootHash,  int chunksHave,  int chunksTotal,  int seeders,  int leechers,  BigInt bytesPerSec)  shareProgress,required TResult Function( String rootHash,  String diskPath)  shareCompleted,required TResult Function( String rootHash,  String error)  shareFailed,required TResult Function( String rootHash,  bool seeding,  int seeders,  int leechers,  BigInt bytesUploaded)  shareSeedingChanged,required TResult Function( String rootHash,  String link,  String fileName,  BigInt totalSize)  shareCreated,required TResult Function( String rootHash,  String keyHex,  String fileName,  BigInt totalSize)  shareCreatedHidden,required TResult Function( List<ShareEntry> entries)  shareList,required TResult Function( String peerId,  bool hidden)  shareNeedWebRtc,required TResult Function( String reason)  licenseError,required TResult Function( String serverId)  serverUnavailable,required TResult Function( String serverId)  serverAvailable,required TResult Function( String serverId,  String? relay,  bool owned)  serverElsewhere,required TResult Function( String kind)  relayDenied,required TResult Function( String serverId,  String reason)  twitchJoinRejected,required TResult Function( int joined,  int limit)  roomBudgetUpdate,required TResult Function( String room)  roomCapHit,required TResult Function( String serverId,  String serverName,  List<PublicChannelEntryFfi> channels,  Uint8List? serverAvatar,  Uint8List? serverBannerThumb)  publicChannelListReceived,required TResult Function( String serverId,  String channelId,  List<GuestSyncMessageFfi> messages,  bool hasMore,  List<SyncSenderProfileFfi> senderProfiles)  publicChannelSyncReceived,required TResult Function( String serverId,  String channelId,  bool isPublic,  String channelName,  String? category)  publicChannelConfigChanged,required TResult Function( String master)  overlayLookReceived,required TResult Function( String master)  overlayPersonRemoved,required TResult Function( String master)  overlayFieldChanged,required TResult Function( int port)  overlayPortChanged,required TResult Function( int open)  overlayStreamsChanged,required TResult Function( String serverId,  String channelId,  int request,  bool newer,  List<PeekRowFfi> rows,  PlatformInt64? nextTs,  String? nextMid,  PeekEndFfi end,  int retryMs)  channelOlderPage,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( DiscoveredPeer peer)  peerDiscovered,required TResult Function( String peerId)  peerExpired,required TResult Function( String peerId)  peerDisconnected,required TResult Function()  roomCleared,required TResult Function( String address)  listening,required TResult Function( String fromPeer,  String text,  PlatformInt64 timestamp,  String messageId,  String replyToMid,  LinkPreviewRef? linkPreview,  String? signature,  String? publicKey,  String? albumId,  bool isOwn,  bool duplicate)  messageReceived,required TResult Function( String serverId,  String channelId,  String fromPeer,  String text,  PlatformInt64 timestamp,  String messageId,  String replyToMid,  LinkPreviewRef? linkPreview,  String? signature,  String? publicKey,  String? albumId,  bool replyToOwn,  bool duplicate,  bool isOwn)  channelMessageReceived,required TResult Function( String toPeer,  String messageId,  PlatformInt64 timestamp,  String? signature,  String? publicKey)  messageSent,required TResult Function( String serverId,  String channelId,  String messageId,  PlatformInt64 timestamp,  String? signature,  String? publicKey)  channelMessageSent,required TResult Function( String toPeer,  String error)  messageSendFailed,required TResult Function( String peerId)  sessionEstablished,required TResult Function( String message)  error,required TResult Function( String serverId,  String name)  serverCreated,required TResult Function( String serverId)  serverUpdated,required TResult Function( List<String> hashes)  emoteAssetsReceived,required TResult Function()  personalEmotesUpdated,required TResult Function( String serverId,  String channelId,  String name,  String channelType)  channelAdded,required TResult Function( String serverId,  String channelId)  channelRemoved,required TResult Function( String serverId,  String channelId,  String newName)  channelRenamed,required TResult Function( String serverId)  serverDeleted,required TResult Function( String serverId,  String peerId)  memberJoined,required TResult Function( String serverId,  String peerId)  memberLeft,required TResult Function( String serverId,  int opsApplied)  syncCompleted,required TResult Function( String serverId,  String name,  bool quiet,  bool fromSibling)  serverJoined,required TResult Function( String serverId,  String reason)  serverJoinFailed,required TResult Function( String serverId)  serverJoinParked,required TResult Function( String serverId,  String state,  String reason)  pendingJoinUpdated,required TResult Function( String serverId,  String peerId)  messageSyncStarted,required TResult Function( String serverId,  int newMessageCount)  messageSyncCompleted,required TResult Function( String serverId,  String error)  messageSyncFailed,required TResult Function( String serverId,  String channelId,  int receivedCount,  int totalCount,  bool older)  messageSyncProgress,required TResult Function( String serverId,  String peerId,  String newRole)  roleChanged,required TResult Function( String peerId,  int newMessageCount)  dmSyncCompleted,required TResult Function( String peerId)  profileUpdated,required TResult Function( String masterPeerId)  deviceListUpdated,required TResult Function( List<ReadMarkerEntry> markers)  readMarkersReceived,required TResult Function( String peerId,  String kind,  String detail,  PlatformInt64 createdAt)  securityAlert,required TResult Function( String by,  PlatformInt64 wipeAtMs)  deviceRemoved,required TResult Function()  deviceRestored,required TResult Function( String devicePeerId)  pendingDeviceAsking,required TResult Function( String scope)  destroyReceived,required TResult Function( String masterPeerId,  PlatformInt64 issuedAtMs)  identityDestroyedByFriend,required TResult Function( String serverId,  String channelId,  String messageId,  String newText,  PlatformInt64 editedAt,  String? signature,  String? publicKey)  channelMessageEdited,required TResult Function( String peerId,  String messageId,  String newText,  PlatformInt64 editedAt,  String? signature,  String? publicKey)  dmMessageEdited,required TResult Function( String serverId,  String channelId,  String messageId,  LinkPreviewRef? preview)  channelLinkPreviewUpdated,required TResult Function( String peerId,  String messageId,  LinkPreviewRef? preview)  dmLinkPreviewUpdated,required TResult Function( String serverId,  String channelId,  String messageId,  PlatformInt64 deletedAt)  channelMessageDeleted,required TResult Function( String peerId,  String messageId,  PlatformInt64 deletedAt)  dmMessageDeleted,required TResult Function( String serverId,  String channelId,  String messageId,  String emoji,  String reactor,  PlatformInt64 addedAt)  channelReactionAdded,required TResult Function( String peerId,  String messageId,  String emoji,  String reactor,  PlatformInt64 addedAt)  dmReactionAdded,required TResult Function( String serverId,  String channelId,  String messageId,  String emoji,  String reactor,  PlatformInt64 removedAt)  channelReactionRemoved,required TResult Function( String peerId,  String messageId,  String emoji,  String reactor,  PlatformInt64 removedAt)  dmReactionRemoved,required TResult Function( String peerId)  friendRequestReceived,required TResult Function( String peerId)  friendRequestAccepted,required TResult Function( String peerId)  friendRequestRejected,required TResult Function( String peerId)  friendRemoved,required TResult Function( int count)  friendsBackfilled,required TResult Function()  friendRequestsWaitingChanged,required TResult Function()  blockListChanged,required TResult Function( bool allowed)  ageGateChanged,required TResult Function( String nickname)  nicknameClaimed,required TResult Function()  nicknameReleased,required TResult Function( String error)  nicknameClaimFailed,required TResult Function( String nickname,  String error)  nicknameResolveFailed,required TResult Function( String nickname,  String masterId)  nicknameResolved,required TResult Function()  relayDisconnected,required TResult Function()  relayConnected,required TResult Function( bool reconnecting)  relayConnecting,required TResult Function()  relaySuspended,required TResult Function( PlatformInt64? offsetSecs)  relayClockOffset,required TResult Function( String serverId,  String channelId,  String fromPeer,  String messageId,  bool hasEveryone,  List<String> mentionedNames,  bool isReplyToOwn)  channelNotificationHint,required TResult Function( String peerId,  String serverId,  String channelId)  typingStarted,required TResult Function( String peerId,  String status)  peerStatusChanged,required TResult Function( String serverId,  String channelId,  String messageId)  messagePinned,required TResult Function( String serverId,  String channelId,  String messageId)  messageUnpinned,required TResult Function( String fileId,  String fileName,  BigInt sizeBytes,  bool isImage,  int? width,  int? height,  String messageId,  String senderId,  String serverId,  String channelId,  VideoThumbRef? videoThumb,  String? thumbB64)  fileHeaderReceived,required TResult Function( String fileId,  int chunksReceived,  int totalChunks)  fileProgress,required TResult Function( String fileId,  String diskPath)  fileCompleted,required TResult Function( String fileId,  String error)  fileFailed,required TResult Function( String fileId,  String state,  String peerId)  fileAvailability,required TResult Function( String username,  String password,  BigInt ttl,  List<String> uris)  turnCredentials,required TResult Function( String code)  linkCodeClaimed,required TResult Function( String error,  String code)  linkCodeError,required TResult Function( String peerId,  int theirMsgCount,  int theirFriendCount,  bool theirHasProfile,  String kind)  siblingLinkAvailable,required TResult Function( String linkId,  BigInt bytesReceived,  BigInt totalBytes)  linkProgress,required TResult Function( String linkId,  int msgCount,  int friendCount,  int serverCount)  linkComplete,required TResult Function( String linkId,  String error)  linkFailed,required TResult Function( BigInt bytes)  linkPushComplete,required TResult Function( String serverId,  String contentId,  int shardIndex,  String fromPeer)  shardStored,required TResult Function( String serverId,  String contentId,  int shardIndex,  bool success,  String error)  shardStoreAckReceived,required TResult Function( String serverId,  String contentId,  int shardIndex,  String targetPeer,  String error)  shardStoreFailed,required TResult Function( String serverId,  String contentId)  shardDeleted,required TResult Function( String serverId,  String contentId,  int shardIndex,  String fromPeer)  shardReceived,required TResult Function( String serverId,  String contentId,  int shardIndex,  String error)  shardRequestFailed,required TResult Function( String serverId,  String contentId,  String phase,  double progress)  vaultUploadProgress,required TResult Function( String serverId,  String contentId,  String channelId)  vaultUploadComplete,required TResult Function( String serverId,  String contentId,  String error)  vaultUploadFailed,required TResult Function( String serverId,  String contentId,  String phase,  double progress)  vaultDownloadProgress,required TResult Function( String serverId,  String contentId,  String diskPath)  vaultDownloadComplete,required TResult Function( String serverId,  String contentId,  String error)  vaultDownloadFailed,required TResult Function( String serverId,  int shardsToMove)  rebalanceStarted,required TResult Function( String serverId,  int moved,  int total)  rebalanceProgress,required TResult Function( String serverId)  rebalanceCompleted,required TResult Function( String serverId,  String contentId,  BigInt online,  BigInt needed)  vaultUploadReplicationFallback,required TResult Function( String peerId)  keyExchangeStarted,required TResult Function( String peerId,  String stage)  keyExchangeProgress,required TResult Function( String peerId,  String signalType,  String payload,  String connId)  webRtcSignal,required TResult Function( String peerId,  String transferId,  String filePath,  BigInt totalSize,  String kind,  int shardIndex)  webRtcSendFile,required TResult Function( String peerId,  String signalType,  String payload)  callSignal,required TResult Function( String device,  bool active,  String kind,  String with_,  String channel,  PlatformInt64 startedMs)  siblingCallState,required TResult Function()  deviceKindsChanged,required TResult Function( String serverId,  String channelId,  String peerId,  bool isSelf)  voiceChannelJoined,required TResult Function( String serverId,  String channelId,  String peerId,  bool isSelf)  voiceChannelLeft,required TResult Function( String serverId,  String channelId,  String peerId,  String signalType,  String payload)  voiceChannelSignal,required TResult Function( String fromPeer,  String signalType,  String payload)  forwarderSignal,required TResult Function( String peerId,  bool online)  mediaForwarderInfo,required TResult Function( String peerId)  gossipConnect,required TResult Function( String peerId)  gossipDisconnect,required TResult Function( String broadcastId,  int ttl,  String originPeerId,  String filePath,  BigInt totalSize,  String kind,  int shardIndex,  String excludePeerId,  String serverId,  String channelId)  gossipRelayFile,required TResult Function( List<String> targets,  Uint8List payload)  gossipRelayOp,required TResult Function( String serverId,  String channelId,  String mode,  List<String> gossipNeighbors)  voiceChannelModeChanged,required TResult Function( String serverId,  BigInt epoch,  Uint8List sframeKey,  String? channelId)  mlsEpochChanged,required TResult Function( String confId,  String peerId,  String displayName,  String avatarHash)  conferenceJoinRequestReceived,required TResult Function( String confId,  String reason)  conferenceJoinDenied,required TResult Function( String confId,  String hostPeerId,  String hostName,  String hostAvatarHash)  conferenceLobbyInfo,required TResult Function( String confId)  conferenceAdmitted,required TResult Function( String confId,  String senderPeerId,  String text,  PlatformInt64 timestamp)  conferenceChatMessage,required TResult Function( String confId,  String byPeerId)  conferenceEnded,required TResult Function( String confId,  String byPeerId)  conferenceKicked,required TResult Function( String serverId,  String inviteLink)  recoveryPoolCreated,required TResult Function( String serverId)  recoveryPoolJoined,required TResult Function( String serverId,  String reason)  recoveryPoolJoinFailed,required TResult Function( String serverId,  String peerId)  recoveryPoolMemberJoined,required TResult Function( String serverId,  String peerId)  recoveryPoolMemberLeft,required TResult Function( String serverId,  int totalFiles,  int reconstructable,  int partial,  int noShards,  double progressPct)  recoveryPoolStatus,required TResult Function( String serverId,  String contentId,  int shardIndex)  recoveryPoolShardTransferred,required TResult Function( String serverId,  String contentId,  String diskPath)  recoveryPoolFileRecovered,required TResult Function( String serverId)  recoveryPoolStopped,required TResult Function( String reason)  licenseError,required TResult Function( String serverId)  serverUnavailable,required TResult Function( String serverId)  serverAvailable,required TResult Function( String serverId,  String? relay,  bool owned)  serverElsewhere,required TResult Function( String kind)  relayDenied,required TResult Function( String serverId,  String reason)  twitchJoinRejected,required TResult Function( int joined,  int limit)  roomBudgetUpdate,required TResult Function( String room)  roomCapHit,required TResult Function( String master)  overlayLookReceived,required TResult Function( String master)  overlayPersonRemoved,required TResult Function( String master)  overlayFieldChanged,required TResult Function( int port)  overlayPortChanged,required TResult Function( int open)  overlayStreamsChanged,required TResult Function( String serverId,  String channelId,  int request,  bool newer,  List<PeekRowFfi> rows,  PlatformInt64? nextTs,  String? nextMid,  PeekEndFfi end,  int retryMs)  channelOlderPage,}) {final _that = this;
 switch (_that) {
 case NetworkEvent_PeerDiscovered():
 return peerDiscovered(_that.peer);case NetworkEvent_PeerExpired():
@@ -845,7 +801,8 @@ return friendRequestReceived(_that.peerId);case NetworkEvent_FriendRequestAccept
 return friendRequestAccepted(_that.peerId);case NetworkEvent_FriendRequestRejected():
 return friendRequestRejected(_that.peerId);case NetworkEvent_FriendRemoved():
 return friendRemoved(_that.peerId);case NetworkEvent_FriendsBackfilled():
-return friendsBackfilled(_that.count);case NetworkEvent_BlockListChanged():
+return friendsBackfilled(_that.count);case NetworkEvent_FriendRequestsWaitingChanged():
+return friendRequestsWaitingChanged();case NetworkEvent_BlockListChanged():
 return blockListChanged();case NetworkEvent_AgeGateChanged():
 return ageGateChanged(_that.allowed);case NetworkEvent_NicknameClaimed():
 return nicknameClaimed(_that.nickname);case NetworkEvent_NicknameReleased():
@@ -863,7 +820,7 @@ return typingStarted(_that.peerId,_that.serverId,_that.channelId);case NetworkEv
 return peerStatusChanged(_that.peerId,_that.status);case NetworkEvent_MessagePinned():
 return messagePinned(_that.serverId,_that.channelId,_that.messageId);case NetworkEvent_MessageUnpinned():
 return messageUnpinned(_that.serverId,_that.channelId,_that.messageId);case NetworkEvent_FileHeaderReceived():
-return fileHeaderReceived(_that.fileId,_that.fileName,_that.sizeBytes,_that.isImage,_that.width,_that.height,_that.messageId,_that.senderId,_that.serverId,_that.channelId,_that.videoThumb,_that.shareRootHash,_that.shareKeyHex,_that.thumbB64);case NetworkEvent_FileProgress():
+return fileHeaderReceived(_that.fileId,_that.fileName,_that.sizeBytes,_that.isImage,_that.width,_that.height,_that.messageId,_that.senderId,_that.serverId,_that.channelId,_that.videoThumb,_that.thumbB64);case NetworkEvent_FileProgress():
 return fileProgress(_that.fileId,_that.chunksReceived,_that.totalChunks);case NetworkEvent_FileCompleted():
 return fileCompleted(_that.fileId,_that.diskPath);case NetworkEvent_FileFailed():
 return fileFailed(_that.fileId,_that.error);case NetworkEvent_FileAvailability():
@@ -895,7 +852,7 @@ return vaultUploadReplicationFallback(_that.serverId,_that.contentId,_that.onlin
 return keyExchangeStarted(_that.peerId);case NetworkEvent_KeyExchangeProgress():
 return keyExchangeProgress(_that.peerId,_that.stage);case NetworkEvent_WebRtcSignal():
 return webRtcSignal(_that.peerId,_that.signalType,_that.payload,_that.connId);case NetworkEvent_WebRtcSendFile():
-return webRtcSendFile(_that.peerId,_that.transferId,_that.filePath,_that.totalSize,_that.kind,_that.shardIndex,_that.chunkIndex);case NetworkEvent_CallSignal():
+return webRtcSendFile(_that.peerId,_that.transferId,_that.filePath,_that.totalSize,_that.kind,_that.shardIndex);case NetworkEvent_CallSignal():
 return callSignal(_that.peerId,_that.signalType,_that.payload);case NetworkEvent_SiblingCallState():
 return siblingCallState(_that.device,_that.active,_that.kind,_that.with_,_that.channel,_that.startedMs);case NetworkEvent_DeviceKindsChanged():
 return deviceKindsChanged();case NetworkEvent_VoiceChannelJoined():
@@ -925,16 +882,7 @@ return recoveryPoolMemberLeft(_that.serverId,_that.peerId);case NetworkEvent_Rec
 return recoveryPoolStatus(_that.serverId,_that.totalFiles,_that.reconstructable,_that.partial,_that.noShards,_that.progressPct);case NetworkEvent_RecoveryPoolShardTransferred():
 return recoveryPoolShardTransferred(_that.serverId,_that.contentId,_that.shardIndex);case NetworkEvent_RecoveryPoolFileRecovered():
 return recoveryPoolFileRecovered(_that.serverId,_that.contentId,_that.diskPath);case NetworkEvent_RecoveryPoolStopped():
-return recoveryPoolStopped(_that.serverId);case NetworkEvent_ShareManifestReady():
-return shareManifestReady(_that.rootHash,_that.fileName,_that.totalSize,_that.chunkCount);case NetworkEvent_ShareProgress():
-return shareProgress(_that.rootHash,_that.chunksHave,_that.chunksTotal,_that.seeders,_that.leechers,_that.bytesPerSec);case NetworkEvent_ShareCompleted():
-return shareCompleted(_that.rootHash,_that.diskPath);case NetworkEvent_ShareFailed():
-return shareFailed(_that.rootHash,_that.error);case NetworkEvent_ShareSeedingChanged():
-return shareSeedingChanged(_that.rootHash,_that.seeding,_that.seeders,_that.leechers,_that.bytesUploaded);case NetworkEvent_ShareCreated():
-return shareCreated(_that.rootHash,_that.link,_that.fileName,_that.totalSize);case NetworkEvent_ShareCreatedHidden():
-return shareCreatedHidden(_that.rootHash,_that.keyHex,_that.fileName,_that.totalSize);case NetworkEvent_ShareList():
-return shareList(_that.entries);case NetworkEvent_ShareNeedWebRtc():
-return shareNeedWebRtc(_that.peerId,_that.hidden);case NetworkEvent_LicenseError():
+return recoveryPoolStopped(_that.serverId);case NetworkEvent_LicenseError():
 return licenseError(_that.reason);case NetworkEvent_ServerUnavailable():
 return serverUnavailable(_that.serverId);case NetworkEvent_ServerAvailable():
 return serverAvailable(_that.serverId);case NetworkEvent_ServerElsewhere():
@@ -942,10 +890,7 @@ return serverElsewhere(_that.serverId,_that.relay,_that.owned);case NetworkEvent
 return relayDenied(_that.kind);case NetworkEvent_TwitchJoinRejected():
 return twitchJoinRejected(_that.serverId,_that.reason);case NetworkEvent_RoomBudgetUpdate():
 return roomBudgetUpdate(_that.joined,_that.limit);case NetworkEvent_RoomCapHit():
-return roomCapHit(_that.room);case NetworkEvent_PublicChannelListReceived():
-return publicChannelListReceived(_that.serverId,_that.serverName,_that.channels,_that.serverAvatar,_that.serverBannerThumb);case NetworkEvent_PublicChannelSyncReceived():
-return publicChannelSyncReceived(_that.serverId,_that.channelId,_that.messages,_that.hasMore,_that.senderProfiles);case NetworkEvent_PublicChannelConfigChanged():
-return publicChannelConfigChanged(_that.serverId,_that.channelId,_that.isPublic,_that.channelName,_that.category);case NetworkEvent_OverlayLookReceived():
+return roomCapHit(_that.room);case NetworkEvent_OverlayLookReceived():
 return overlayLookReceived(_that.master);case NetworkEvent_OverlayPersonRemoved():
 return overlayPersonRemoved(_that.master);case NetworkEvent_OverlayFieldChanged():
 return overlayFieldChanged(_that.master);case NetworkEvent_OverlayPortChanged():
@@ -965,7 +910,7 @@ return channelOlderPage(_that.serverId,_that.channelId,_that.request,_that.newer
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( DiscoveredPeer peer)?  peerDiscovered,TResult? Function( String peerId)?  peerExpired,TResult? Function( String peerId)?  peerDisconnected,TResult? Function()?  roomCleared,TResult? Function( String address)?  listening,TResult? Function( String fromPeer,  String text,  PlatformInt64 timestamp,  String messageId,  String replyToMid,  LinkPreviewRef? linkPreview,  String? signature,  String? publicKey,  String? albumId,  bool isOwn,  bool duplicate)?  messageReceived,TResult? Function( String serverId,  String channelId,  String fromPeer,  String text,  PlatformInt64 timestamp,  String messageId,  String replyToMid,  LinkPreviewRef? linkPreview,  String? signature,  String? publicKey,  String? albumId,  bool replyToOwn,  bool duplicate,  bool isOwn)?  channelMessageReceived,TResult? Function( String toPeer,  String messageId,  PlatformInt64 timestamp,  String? signature,  String? publicKey)?  messageSent,TResult? Function( String serverId,  String channelId,  String messageId,  PlatformInt64 timestamp,  String? signature,  String? publicKey)?  channelMessageSent,TResult? Function( String toPeer,  String error)?  messageSendFailed,TResult? Function( String peerId)?  sessionEstablished,TResult? Function( String message)?  error,TResult? Function( String serverId,  String name)?  serverCreated,TResult? Function( String serverId)?  serverUpdated,TResult? Function( List<String> hashes)?  emoteAssetsReceived,TResult? Function()?  personalEmotesUpdated,TResult? Function( String serverId,  String channelId,  String name,  String channelType)?  channelAdded,TResult? Function( String serverId,  String channelId)?  channelRemoved,TResult? Function( String serverId,  String channelId,  String newName)?  channelRenamed,TResult? Function( String serverId)?  serverDeleted,TResult? Function( String serverId,  String peerId)?  memberJoined,TResult? Function( String serverId,  String peerId)?  memberLeft,TResult? Function( String serverId,  int opsApplied)?  syncCompleted,TResult? Function( String serverId,  String name,  bool quiet,  bool fromSibling)?  serverJoined,TResult? Function( String serverId,  String reason)?  serverJoinFailed,TResult? Function( String serverId)?  serverJoinParked,TResult? Function( String serverId,  String state,  String reason)?  pendingJoinUpdated,TResult? Function( String serverId,  String peerId)?  messageSyncStarted,TResult? Function( String serverId,  int newMessageCount)?  messageSyncCompleted,TResult? Function( String serverId,  String error)?  messageSyncFailed,TResult? Function( String serverId,  String channelId,  int receivedCount,  int totalCount,  bool older)?  messageSyncProgress,TResult? Function( String serverId,  String peerId,  String newRole)?  roleChanged,TResult? Function( String peerId,  int newMessageCount)?  dmSyncCompleted,TResult? Function( String peerId)?  profileUpdated,TResult? Function( String masterPeerId)?  deviceListUpdated,TResult? Function( List<ReadMarkerEntry> markers)?  readMarkersReceived,TResult? Function( String peerId,  String kind,  String detail,  PlatformInt64 createdAt)?  securityAlert,TResult? Function( String by,  PlatformInt64 wipeAtMs)?  deviceRemoved,TResult? Function()?  deviceRestored,TResult? Function( String devicePeerId)?  pendingDeviceAsking,TResult? Function( String scope)?  destroyReceived,TResult? Function( String masterPeerId,  PlatformInt64 issuedAtMs)?  identityDestroyedByFriend,TResult? Function( String serverId,  String channelId,  String messageId,  String newText,  PlatformInt64 editedAt,  String? signature,  String? publicKey)?  channelMessageEdited,TResult? Function( String peerId,  String messageId,  String newText,  PlatformInt64 editedAt,  String? signature,  String? publicKey)?  dmMessageEdited,TResult? Function( String serverId,  String channelId,  String messageId,  LinkPreviewRef? preview)?  channelLinkPreviewUpdated,TResult? Function( String peerId,  String messageId,  LinkPreviewRef? preview)?  dmLinkPreviewUpdated,TResult? Function( String serverId,  String channelId,  String messageId,  PlatformInt64 deletedAt)?  channelMessageDeleted,TResult? Function( String peerId,  String messageId,  PlatformInt64 deletedAt)?  dmMessageDeleted,TResult? Function( String serverId,  String channelId,  String messageId,  String emoji,  String reactor,  PlatformInt64 addedAt)?  channelReactionAdded,TResult? Function( String peerId,  String messageId,  String emoji,  String reactor,  PlatformInt64 addedAt)?  dmReactionAdded,TResult? Function( String serverId,  String channelId,  String messageId,  String emoji,  String reactor,  PlatformInt64 removedAt)?  channelReactionRemoved,TResult? Function( String peerId,  String messageId,  String emoji,  String reactor,  PlatformInt64 removedAt)?  dmReactionRemoved,TResult? Function( String peerId)?  friendRequestReceived,TResult? Function( String peerId)?  friendRequestAccepted,TResult? Function( String peerId)?  friendRequestRejected,TResult? Function( String peerId)?  friendRemoved,TResult? Function( int count)?  friendsBackfilled,TResult? Function()?  blockListChanged,TResult? Function( bool allowed)?  ageGateChanged,TResult? Function( String nickname)?  nicknameClaimed,TResult? Function()?  nicknameReleased,TResult? Function( String error)?  nicknameClaimFailed,TResult? Function( String nickname,  String error)?  nicknameResolveFailed,TResult? Function( String nickname,  String masterId)?  nicknameResolved,TResult? Function()?  relayDisconnected,TResult? Function()?  relayConnected,TResult? Function( bool reconnecting)?  relayConnecting,TResult? Function()?  relaySuspended,TResult? Function( PlatformInt64? offsetSecs)?  relayClockOffset,TResult? Function( String serverId,  String channelId,  String fromPeer,  String messageId,  bool hasEveryone,  List<String> mentionedNames,  bool isReplyToOwn)?  channelNotificationHint,TResult? Function( String peerId,  String serverId,  String channelId)?  typingStarted,TResult? Function( String peerId,  String status)?  peerStatusChanged,TResult? Function( String serverId,  String channelId,  String messageId)?  messagePinned,TResult? Function( String serverId,  String channelId,  String messageId)?  messageUnpinned,TResult? Function( String fileId,  String fileName,  BigInt sizeBytes,  bool isImage,  int? width,  int? height,  String messageId,  String senderId,  String serverId,  String channelId,  VideoThumbRef? videoThumb,  String? shareRootHash,  String? shareKeyHex,  String? thumbB64)?  fileHeaderReceived,TResult? Function( String fileId,  int chunksReceived,  int totalChunks)?  fileProgress,TResult? Function( String fileId,  String diskPath)?  fileCompleted,TResult? Function( String fileId,  String error)?  fileFailed,TResult? Function( String fileId,  String state,  String peerId)?  fileAvailability,TResult? Function( String username,  String password,  BigInt ttl,  List<String> uris)?  turnCredentials,TResult? Function( String code)?  linkCodeClaimed,TResult? Function( String error,  String code)?  linkCodeError,TResult? Function( String peerId,  int theirMsgCount,  int theirFriendCount,  bool theirHasProfile,  String kind)?  siblingLinkAvailable,TResult? Function( String linkId,  BigInt bytesReceived,  BigInt totalBytes)?  linkProgress,TResult? Function( String linkId,  int msgCount,  int friendCount,  int serverCount)?  linkComplete,TResult? Function( String linkId,  String error)?  linkFailed,TResult? Function( BigInt bytes)?  linkPushComplete,TResult? Function( String serverId,  String contentId,  int shardIndex,  String fromPeer)?  shardStored,TResult? Function( String serverId,  String contentId,  int shardIndex,  bool success,  String error)?  shardStoreAckReceived,TResult? Function( String serverId,  String contentId,  int shardIndex,  String targetPeer,  String error)?  shardStoreFailed,TResult? Function( String serverId,  String contentId)?  shardDeleted,TResult? Function( String serverId,  String contentId,  int shardIndex,  String fromPeer)?  shardReceived,TResult? Function( String serverId,  String contentId,  int shardIndex,  String error)?  shardRequestFailed,TResult? Function( String serverId,  String contentId,  String phase,  double progress)?  vaultUploadProgress,TResult? Function( String serverId,  String contentId,  String channelId)?  vaultUploadComplete,TResult? Function( String serverId,  String contentId,  String error)?  vaultUploadFailed,TResult? Function( String serverId,  String contentId,  String phase,  double progress)?  vaultDownloadProgress,TResult? Function( String serverId,  String contentId,  String diskPath)?  vaultDownloadComplete,TResult? Function( String serverId,  String contentId,  String error)?  vaultDownloadFailed,TResult? Function( String serverId,  int shardsToMove)?  rebalanceStarted,TResult? Function( String serverId,  int moved,  int total)?  rebalanceProgress,TResult? Function( String serverId)?  rebalanceCompleted,TResult? Function( String serverId,  String contentId,  BigInt online,  BigInt needed)?  vaultUploadReplicationFallback,TResult? Function( String peerId)?  keyExchangeStarted,TResult? Function( String peerId,  String stage)?  keyExchangeProgress,TResult? Function( String peerId,  String signalType,  String payload,  String connId)?  webRtcSignal,TResult? Function( String peerId,  String transferId,  String filePath,  BigInt totalSize,  String kind,  int shardIndex,  int chunkIndex)?  webRtcSendFile,TResult? Function( String peerId,  String signalType,  String payload)?  callSignal,TResult? Function( String device,  bool active,  String kind,  String with_,  String channel,  PlatformInt64 startedMs)?  siblingCallState,TResult? Function()?  deviceKindsChanged,TResult? Function( String serverId,  String channelId,  String peerId,  bool isSelf)?  voiceChannelJoined,TResult? Function( String serverId,  String channelId,  String peerId,  bool isSelf)?  voiceChannelLeft,TResult? Function( String serverId,  String channelId,  String peerId,  String signalType,  String payload)?  voiceChannelSignal,TResult? Function( String fromPeer,  String signalType,  String payload)?  forwarderSignal,TResult? Function( String peerId,  bool online)?  mediaForwarderInfo,TResult? Function( String peerId)?  gossipConnect,TResult? Function( String peerId)?  gossipDisconnect,TResult? Function( String broadcastId,  int ttl,  String originPeerId,  String filePath,  BigInt totalSize,  String kind,  int shardIndex,  String excludePeerId,  String serverId,  String channelId)?  gossipRelayFile,TResult? Function( List<String> targets,  Uint8List payload)?  gossipRelayOp,TResult? Function( String serverId,  String channelId,  String mode,  List<String> gossipNeighbors)?  voiceChannelModeChanged,TResult? Function( String serverId,  BigInt epoch,  Uint8List sframeKey,  String? channelId)?  mlsEpochChanged,TResult? Function( String confId,  String peerId,  String displayName,  String avatarHash)?  conferenceJoinRequestReceived,TResult? Function( String confId,  String reason)?  conferenceJoinDenied,TResult? Function( String confId,  String hostPeerId,  String hostName,  String hostAvatarHash)?  conferenceLobbyInfo,TResult? Function( String confId)?  conferenceAdmitted,TResult? Function( String confId,  String senderPeerId,  String text,  PlatformInt64 timestamp)?  conferenceChatMessage,TResult? Function( String confId,  String byPeerId)?  conferenceEnded,TResult? Function( String confId,  String byPeerId)?  conferenceKicked,TResult? Function( String serverId,  String inviteLink)?  recoveryPoolCreated,TResult? Function( String serverId)?  recoveryPoolJoined,TResult? Function( String serverId,  String reason)?  recoveryPoolJoinFailed,TResult? Function( String serverId,  String peerId)?  recoveryPoolMemberJoined,TResult? Function( String serverId,  String peerId)?  recoveryPoolMemberLeft,TResult? Function( String serverId,  int totalFiles,  int reconstructable,  int partial,  int noShards,  double progressPct)?  recoveryPoolStatus,TResult? Function( String serverId,  String contentId,  int shardIndex)?  recoveryPoolShardTransferred,TResult? Function( String serverId,  String contentId,  String diskPath)?  recoveryPoolFileRecovered,TResult? Function( String serverId)?  recoveryPoolStopped,TResult? Function( String rootHash,  String fileName,  BigInt totalSize,  int chunkCount)?  shareManifestReady,TResult? Function( String rootHash,  int chunksHave,  int chunksTotal,  int seeders,  int leechers,  BigInt bytesPerSec)?  shareProgress,TResult? Function( String rootHash,  String diskPath)?  shareCompleted,TResult? Function( String rootHash,  String error)?  shareFailed,TResult? Function( String rootHash,  bool seeding,  int seeders,  int leechers,  BigInt bytesUploaded)?  shareSeedingChanged,TResult? Function( String rootHash,  String link,  String fileName,  BigInt totalSize)?  shareCreated,TResult? Function( String rootHash,  String keyHex,  String fileName,  BigInt totalSize)?  shareCreatedHidden,TResult? Function( List<ShareEntry> entries)?  shareList,TResult? Function( String peerId,  bool hidden)?  shareNeedWebRtc,TResult? Function( String reason)?  licenseError,TResult? Function( String serverId)?  serverUnavailable,TResult? Function( String serverId)?  serverAvailable,TResult? Function( String serverId,  String? relay,  bool owned)?  serverElsewhere,TResult? Function( String kind)?  relayDenied,TResult? Function( String serverId,  String reason)?  twitchJoinRejected,TResult? Function( int joined,  int limit)?  roomBudgetUpdate,TResult? Function( String room)?  roomCapHit,TResult? Function( String serverId,  String serverName,  List<PublicChannelEntryFfi> channels,  Uint8List? serverAvatar,  Uint8List? serverBannerThumb)?  publicChannelListReceived,TResult? Function( String serverId,  String channelId,  List<GuestSyncMessageFfi> messages,  bool hasMore,  List<SyncSenderProfileFfi> senderProfiles)?  publicChannelSyncReceived,TResult? Function( String serverId,  String channelId,  bool isPublic,  String channelName,  String? category)?  publicChannelConfigChanged,TResult? Function( String master)?  overlayLookReceived,TResult? Function( String master)?  overlayPersonRemoved,TResult? Function( String master)?  overlayFieldChanged,TResult? Function( int port)?  overlayPortChanged,TResult? Function( int open)?  overlayStreamsChanged,TResult? Function( String serverId,  String channelId,  int request,  bool newer,  List<PeekRowFfi> rows,  PlatformInt64? nextTs,  String? nextMid,  PeekEndFfi end,  int retryMs)?  channelOlderPage,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( DiscoveredPeer peer)?  peerDiscovered,TResult? Function( String peerId)?  peerExpired,TResult? Function( String peerId)?  peerDisconnected,TResult? Function()?  roomCleared,TResult? Function( String address)?  listening,TResult? Function( String fromPeer,  String text,  PlatformInt64 timestamp,  String messageId,  String replyToMid,  LinkPreviewRef? linkPreview,  String? signature,  String? publicKey,  String? albumId,  bool isOwn,  bool duplicate)?  messageReceived,TResult? Function( String serverId,  String channelId,  String fromPeer,  String text,  PlatformInt64 timestamp,  String messageId,  String replyToMid,  LinkPreviewRef? linkPreview,  String? signature,  String? publicKey,  String? albumId,  bool replyToOwn,  bool duplicate,  bool isOwn)?  channelMessageReceived,TResult? Function( String toPeer,  String messageId,  PlatformInt64 timestamp,  String? signature,  String? publicKey)?  messageSent,TResult? Function( String serverId,  String channelId,  String messageId,  PlatformInt64 timestamp,  String? signature,  String? publicKey)?  channelMessageSent,TResult? Function( String toPeer,  String error)?  messageSendFailed,TResult? Function( String peerId)?  sessionEstablished,TResult? Function( String message)?  error,TResult? Function( String serverId,  String name)?  serverCreated,TResult? Function( String serverId)?  serverUpdated,TResult? Function( List<String> hashes)?  emoteAssetsReceived,TResult? Function()?  personalEmotesUpdated,TResult? Function( String serverId,  String channelId,  String name,  String channelType)?  channelAdded,TResult? Function( String serverId,  String channelId)?  channelRemoved,TResult? Function( String serverId,  String channelId,  String newName)?  channelRenamed,TResult? Function( String serverId)?  serverDeleted,TResult? Function( String serverId,  String peerId)?  memberJoined,TResult? Function( String serverId,  String peerId)?  memberLeft,TResult? Function( String serverId,  int opsApplied)?  syncCompleted,TResult? Function( String serverId,  String name,  bool quiet,  bool fromSibling)?  serverJoined,TResult? Function( String serverId,  String reason)?  serverJoinFailed,TResult? Function( String serverId)?  serverJoinParked,TResult? Function( String serverId,  String state,  String reason)?  pendingJoinUpdated,TResult? Function( String serverId,  String peerId)?  messageSyncStarted,TResult? Function( String serverId,  int newMessageCount)?  messageSyncCompleted,TResult? Function( String serverId,  String error)?  messageSyncFailed,TResult? Function( String serverId,  String channelId,  int receivedCount,  int totalCount,  bool older)?  messageSyncProgress,TResult? Function( String serverId,  String peerId,  String newRole)?  roleChanged,TResult? Function( String peerId,  int newMessageCount)?  dmSyncCompleted,TResult? Function( String peerId)?  profileUpdated,TResult? Function( String masterPeerId)?  deviceListUpdated,TResult? Function( List<ReadMarkerEntry> markers)?  readMarkersReceived,TResult? Function( String peerId,  String kind,  String detail,  PlatformInt64 createdAt)?  securityAlert,TResult? Function( String by,  PlatformInt64 wipeAtMs)?  deviceRemoved,TResult? Function()?  deviceRestored,TResult? Function( String devicePeerId)?  pendingDeviceAsking,TResult? Function( String scope)?  destroyReceived,TResult? Function( String masterPeerId,  PlatformInt64 issuedAtMs)?  identityDestroyedByFriend,TResult? Function( String serverId,  String channelId,  String messageId,  String newText,  PlatformInt64 editedAt,  String? signature,  String? publicKey)?  channelMessageEdited,TResult? Function( String peerId,  String messageId,  String newText,  PlatformInt64 editedAt,  String? signature,  String? publicKey)?  dmMessageEdited,TResult? Function( String serverId,  String channelId,  String messageId,  LinkPreviewRef? preview)?  channelLinkPreviewUpdated,TResult? Function( String peerId,  String messageId,  LinkPreviewRef? preview)?  dmLinkPreviewUpdated,TResult? Function( String serverId,  String channelId,  String messageId,  PlatformInt64 deletedAt)?  channelMessageDeleted,TResult? Function( String peerId,  String messageId,  PlatformInt64 deletedAt)?  dmMessageDeleted,TResult? Function( String serverId,  String channelId,  String messageId,  String emoji,  String reactor,  PlatformInt64 addedAt)?  channelReactionAdded,TResult? Function( String peerId,  String messageId,  String emoji,  String reactor,  PlatformInt64 addedAt)?  dmReactionAdded,TResult? Function( String serverId,  String channelId,  String messageId,  String emoji,  String reactor,  PlatformInt64 removedAt)?  channelReactionRemoved,TResult? Function( String peerId,  String messageId,  String emoji,  String reactor,  PlatformInt64 removedAt)?  dmReactionRemoved,TResult? Function( String peerId)?  friendRequestReceived,TResult? Function( String peerId)?  friendRequestAccepted,TResult? Function( String peerId)?  friendRequestRejected,TResult? Function( String peerId)?  friendRemoved,TResult? Function( int count)?  friendsBackfilled,TResult? Function()?  friendRequestsWaitingChanged,TResult? Function()?  blockListChanged,TResult? Function( bool allowed)?  ageGateChanged,TResult? Function( String nickname)?  nicknameClaimed,TResult? Function()?  nicknameReleased,TResult? Function( String error)?  nicknameClaimFailed,TResult? Function( String nickname,  String error)?  nicknameResolveFailed,TResult? Function( String nickname,  String masterId)?  nicknameResolved,TResult? Function()?  relayDisconnected,TResult? Function()?  relayConnected,TResult? Function( bool reconnecting)?  relayConnecting,TResult? Function()?  relaySuspended,TResult? Function( PlatformInt64? offsetSecs)?  relayClockOffset,TResult? Function( String serverId,  String channelId,  String fromPeer,  String messageId,  bool hasEveryone,  List<String> mentionedNames,  bool isReplyToOwn)?  channelNotificationHint,TResult? Function( String peerId,  String serverId,  String channelId)?  typingStarted,TResult? Function( String peerId,  String status)?  peerStatusChanged,TResult? Function( String serverId,  String channelId,  String messageId)?  messagePinned,TResult? Function( String serverId,  String channelId,  String messageId)?  messageUnpinned,TResult? Function( String fileId,  String fileName,  BigInt sizeBytes,  bool isImage,  int? width,  int? height,  String messageId,  String senderId,  String serverId,  String channelId,  VideoThumbRef? videoThumb,  String? thumbB64)?  fileHeaderReceived,TResult? Function( String fileId,  int chunksReceived,  int totalChunks)?  fileProgress,TResult? Function( String fileId,  String diskPath)?  fileCompleted,TResult? Function( String fileId,  String error)?  fileFailed,TResult? Function( String fileId,  String state,  String peerId)?  fileAvailability,TResult? Function( String username,  String password,  BigInt ttl,  List<String> uris)?  turnCredentials,TResult? Function( String code)?  linkCodeClaimed,TResult? Function( String error,  String code)?  linkCodeError,TResult? Function( String peerId,  int theirMsgCount,  int theirFriendCount,  bool theirHasProfile,  String kind)?  siblingLinkAvailable,TResult? Function( String linkId,  BigInt bytesReceived,  BigInt totalBytes)?  linkProgress,TResult? Function( String linkId,  int msgCount,  int friendCount,  int serverCount)?  linkComplete,TResult? Function( String linkId,  String error)?  linkFailed,TResult? Function( BigInt bytes)?  linkPushComplete,TResult? Function( String serverId,  String contentId,  int shardIndex,  String fromPeer)?  shardStored,TResult? Function( String serverId,  String contentId,  int shardIndex,  bool success,  String error)?  shardStoreAckReceived,TResult? Function( String serverId,  String contentId,  int shardIndex,  String targetPeer,  String error)?  shardStoreFailed,TResult? Function( String serverId,  String contentId)?  shardDeleted,TResult? Function( String serverId,  String contentId,  int shardIndex,  String fromPeer)?  shardReceived,TResult? Function( String serverId,  String contentId,  int shardIndex,  String error)?  shardRequestFailed,TResult? Function( String serverId,  String contentId,  String phase,  double progress)?  vaultUploadProgress,TResult? Function( String serverId,  String contentId,  String channelId)?  vaultUploadComplete,TResult? Function( String serverId,  String contentId,  String error)?  vaultUploadFailed,TResult? Function( String serverId,  String contentId,  String phase,  double progress)?  vaultDownloadProgress,TResult? Function( String serverId,  String contentId,  String diskPath)?  vaultDownloadComplete,TResult? Function( String serverId,  String contentId,  String error)?  vaultDownloadFailed,TResult? Function( String serverId,  int shardsToMove)?  rebalanceStarted,TResult? Function( String serverId,  int moved,  int total)?  rebalanceProgress,TResult? Function( String serverId)?  rebalanceCompleted,TResult? Function( String serverId,  String contentId,  BigInt online,  BigInt needed)?  vaultUploadReplicationFallback,TResult? Function( String peerId)?  keyExchangeStarted,TResult? Function( String peerId,  String stage)?  keyExchangeProgress,TResult? Function( String peerId,  String signalType,  String payload,  String connId)?  webRtcSignal,TResult? Function( String peerId,  String transferId,  String filePath,  BigInt totalSize,  String kind,  int shardIndex)?  webRtcSendFile,TResult? Function( String peerId,  String signalType,  String payload)?  callSignal,TResult? Function( String device,  bool active,  String kind,  String with_,  String channel,  PlatformInt64 startedMs)?  siblingCallState,TResult? Function()?  deviceKindsChanged,TResult? Function( String serverId,  String channelId,  String peerId,  bool isSelf)?  voiceChannelJoined,TResult? Function( String serverId,  String channelId,  String peerId,  bool isSelf)?  voiceChannelLeft,TResult? Function( String serverId,  String channelId,  String peerId,  String signalType,  String payload)?  voiceChannelSignal,TResult? Function( String fromPeer,  String signalType,  String payload)?  forwarderSignal,TResult? Function( String peerId,  bool online)?  mediaForwarderInfo,TResult? Function( String peerId)?  gossipConnect,TResult? Function( String peerId)?  gossipDisconnect,TResult? Function( String broadcastId,  int ttl,  String originPeerId,  String filePath,  BigInt totalSize,  String kind,  int shardIndex,  String excludePeerId,  String serverId,  String channelId)?  gossipRelayFile,TResult? Function( List<String> targets,  Uint8List payload)?  gossipRelayOp,TResult? Function( String serverId,  String channelId,  String mode,  List<String> gossipNeighbors)?  voiceChannelModeChanged,TResult? Function( String serverId,  BigInt epoch,  Uint8List sframeKey,  String? channelId)?  mlsEpochChanged,TResult? Function( String confId,  String peerId,  String displayName,  String avatarHash)?  conferenceJoinRequestReceived,TResult? Function( String confId,  String reason)?  conferenceJoinDenied,TResult? Function( String confId,  String hostPeerId,  String hostName,  String hostAvatarHash)?  conferenceLobbyInfo,TResult? Function( String confId)?  conferenceAdmitted,TResult? Function( String confId,  String senderPeerId,  String text,  PlatformInt64 timestamp)?  conferenceChatMessage,TResult? Function( String confId,  String byPeerId)?  conferenceEnded,TResult? Function( String confId,  String byPeerId)?  conferenceKicked,TResult? Function( String serverId,  String inviteLink)?  recoveryPoolCreated,TResult? Function( String serverId)?  recoveryPoolJoined,TResult? Function( String serverId,  String reason)?  recoveryPoolJoinFailed,TResult? Function( String serverId,  String peerId)?  recoveryPoolMemberJoined,TResult? Function( String serverId,  String peerId)?  recoveryPoolMemberLeft,TResult? Function( String serverId,  int totalFiles,  int reconstructable,  int partial,  int noShards,  double progressPct)?  recoveryPoolStatus,TResult? Function( String serverId,  String contentId,  int shardIndex)?  recoveryPoolShardTransferred,TResult? Function( String serverId,  String contentId,  String diskPath)?  recoveryPoolFileRecovered,TResult? Function( String serverId)?  recoveryPoolStopped,TResult? Function( String reason)?  licenseError,TResult? Function( String serverId)?  serverUnavailable,TResult? Function( String serverId)?  serverAvailable,TResult? Function( String serverId,  String? relay,  bool owned)?  serverElsewhere,TResult? Function( String kind)?  relayDenied,TResult? Function( String serverId,  String reason)?  twitchJoinRejected,TResult? Function( int joined,  int limit)?  roomBudgetUpdate,TResult? Function( String room)?  roomCapHit,TResult? Function( String master)?  overlayLookReceived,TResult? Function( String master)?  overlayPersonRemoved,TResult? Function( String master)?  overlayFieldChanged,TResult? Function( int port)?  overlayPortChanged,TResult? Function( int open)?  overlayStreamsChanged,TResult? Function( String serverId,  String channelId,  int request,  bool newer,  List<PeekRowFfi> rows,  PlatformInt64? nextTs,  String? nextMid,  PeekEndFfi end,  int retryMs)?  channelOlderPage,}) {final _that = this;
 switch (_that) {
 case NetworkEvent_PeerDiscovered() when peerDiscovered != null:
 return peerDiscovered(_that.peer);case NetworkEvent_PeerExpired() when peerExpired != null:
@@ -1024,7 +969,8 @@ return friendRequestReceived(_that.peerId);case NetworkEvent_FriendRequestAccept
 return friendRequestAccepted(_that.peerId);case NetworkEvent_FriendRequestRejected() when friendRequestRejected != null:
 return friendRequestRejected(_that.peerId);case NetworkEvent_FriendRemoved() when friendRemoved != null:
 return friendRemoved(_that.peerId);case NetworkEvent_FriendsBackfilled() when friendsBackfilled != null:
-return friendsBackfilled(_that.count);case NetworkEvent_BlockListChanged() when blockListChanged != null:
+return friendsBackfilled(_that.count);case NetworkEvent_FriendRequestsWaitingChanged() when friendRequestsWaitingChanged != null:
+return friendRequestsWaitingChanged();case NetworkEvent_BlockListChanged() when blockListChanged != null:
 return blockListChanged();case NetworkEvent_AgeGateChanged() when ageGateChanged != null:
 return ageGateChanged(_that.allowed);case NetworkEvent_NicknameClaimed() when nicknameClaimed != null:
 return nicknameClaimed(_that.nickname);case NetworkEvent_NicknameReleased() when nicknameReleased != null:
@@ -1042,7 +988,7 @@ return typingStarted(_that.peerId,_that.serverId,_that.channelId);case NetworkEv
 return peerStatusChanged(_that.peerId,_that.status);case NetworkEvent_MessagePinned() when messagePinned != null:
 return messagePinned(_that.serverId,_that.channelId,_that.messageId);case NetworkEvent_MessageUnpinned() when messageUnpinned != null:
 return messageUnpinned(_that.serverId,_that.channelId,_that.messageId);case NetworkEvent_FileHeaderReceived() when fileHeaderReceived != null:
-return fileHeaderReceived(_that.fileId,_that.fileName,_that.sizeBytes,_that.isImage,_that.width,_that.height,_that.messageId,_that.senderId,_that.serverId,_that.channelId,_that.videoThumb,_that.shareRootHash,_that.shareKeyHex,_that.thumbB64);case NetworkEvent_FileProgress() when fileProgress != null:
+return fileHeaderReceived(_that.fileId,_that.fileName,_that.sizeBytes,_that.isImage,_that.width,_that.height,_that.messageId,_that.senderId,_that.serverId,_that.channelId,_that.videoThumb,_that.thumbB64);case NetworkEvent_FileProgress() when fileProgress != null:
 return fileProgress(_that.fileId,_that.chunksReceived,_that.totalChunks);case NetworkEvent_FileCompleted() when fileCompleted != null:
 return fileCompleted(_that.fileId,_that.diskPath);case NetworkEvent_FileFailed() when fileFailed != null:
 return fileFailed(_that.fileId,_that.error);case NetworkEvent_FileAvailability() when fileAvailability != null:
@@ -1074,7 +1020,7 @@ return vaultUploadReplicationFallback(_that.serverId,_that.contentId,_that.onlin
 return keyExchangeStarted(_that.peerId);case NetworkEvent_KeyExchangeProgress() when keyExchangeProgress != null:
 return keyExchangeProgress(_that.peerId,_that.stage);case NetworkEvent_WebRtcSignal() when webRtcSignal != null:
 return webRtcSignal(_that.peerId,_that.signalType,_that.payload,_that.connId);case NetworkEvent_WebRtcSendFile() when webRtcSendFile != null:
-return webRtcSendFile(_that.peerId,_that.transferId,_that.filePath,_that.totalSize,_that.kind,_that.shardIndex,_that.chunkIndex);case NetworkEvent_CallSignal() when callSignal != null:
+return webRtcSendFile(_that.peerId,_that.transferId,_that.filePath,_that.totalSize,_that.kind,_that.shardIndex);case NetworkEvent_CallSignal() when callSignal != null:
 return callSignal(_that.peerId,_that.signalType,_that.payload);case NetworkEvent_SiblingCallState() when siblingCallState != null:
 return siblingCallState(_that.device,_that.active,_that.kind,_that.with_,_that.channel,_that.startedMs);case NetworkEvent_DeviceKindsChanged() when deviceKindsChanged != null:
 return deviceKindsChanged();case NetworkEvent_VoiceChannelJoined() when voiceChannelJoined != null:
@@ -1104,16 +1050,7 @@ return recoveryPoolMemberLeft(_that.serverId,_that.peerId);case NetworkEvent_Rec
 return recoveryPoolStatus(_that.serverId,_that.totalFiles,_that.reconstructable,_that.partial,_that.noShards,_that.progressPct);case NetworkEvent_RecoveryPoolShardTransferred() when recoveryPoolShardTransferred != null:
 return recoveryPoolShardTransferred(_that.serverId,_that.contentId,_that.shardIndex);case NetworkEvent_RecoveryPoolFileRecovered() when recoveryPoolFileRecovered != null:
 return recoveryPoolFileRecovered(_that.serverId,_that.contentId,_that.diskPath);case NetworkEvent_RecoveryPoolStopped() when recoveryPoolStopped != null:
-return recoveryPoolStopped(_that.serverId);case NetworkEvent_ShareManifestReady() when shareManifestReady != null:
-return shareManifestReady(_that.rootHash,_that.fileName,_that.totalSize,_that.chunkCount);case NetworkEvent_ShareProgress() when shareProgress != null:
-return shareProgress(_that.rootHash,_that.chunksHave,_that.chunksTotal,_that.seeders,_that.leechers,_that.bytesPerSec);case NetworkEvent_ShareCompleted() when shareCompleted != null:
-return shareCompleted(_that.rootHash,_that.diskPath);case NetworkEvent_ShareFailed() when shareFailed != null:
-return shareFailed(_that.rootHash,_that.error);case NetworkEvent_ShareSeedingChanged() when shareSeedingChanged != null:
-return shareSeedingChanged(_that.rootHash,_that.seeding,_that.seeders,_that.leechers,_that.bytesUploaded);case NetworkEvent_ShareCreated() when shareCreated != null:
-return shareCreated(_that.rootHash,_that.link,_that.fileName,_that.totalSize);case NetworkEvent_ShareCreatedHidden() when shareCreatedHidden != null:
-return shareCreatedHidden(_that.rootHash,_that.keyHex,_that.fileName,_that.totalSize);case NetworkEvent_ShareList() when shareList != null:
-return shareList(_that.entries);case NetworkEvent_ShareNeedWebRtc() when shareNeedWebRtc != null:
-return shareNeedWebRtc(_that.peerId,_that.hidden);case NetworkEvent_LicenseError() when licenseError != null:
+return recoveryPoolStopped(_that.serverId);case NetworkEvent_LicenseError() when licenseError != null:
 return licenseError(_that.reason);case NetworkEvent_ServerUnavailable() when serverUnavailable != null:
 return serverUnavailable(_that.serverId);case NetworkEvent_ServerAvailable() when serverAvailable != null:
 return serverAvailable(_that.serverId);case NetworkEvent_ServerElsewhere() when serverElsewhere != null:
@@ -1121,10 +1058,7 @@ return serverElsewhere(_that.serverId,_that.relay,_that.owned);case NetworkEvent
 return relayDenied(_that.kind);case NetworkEvent_TwitchJoinRejected() when twitchJoinRejected != null:
 return twitchJoinRejected(_that.serverId,_that.reason);case NetworkEvent_RoomBudgetUpdate() when roomBudgetUpdate != null:
 return roomBudgetUpdate(_that.joined,_that.limit);case NetworkEvent_RoomCapHit() when roomCapHit != null:
-return roomCapHit(_that.room);case NetworkEvent_PublicChannelListReceived() when publicChannelListReceived != null:
-return publicChannelListReceived(_that.serverId,_that.serverName,_that.channels,_that.serverAvatar,_that.serverBannerThumb);case NetworkEvent_PublicChannelSyncReceived() when publicChannelSyncReceived != null:
-return publicChannelSyncReceived(_that.serverId,_that.channelId,_that.messages,_that.hasMore,_that.senderProfiles);case NetworkEvent_PublicChannelConfigChanged() when publicChannelConfigChanged != null:
-return publicChannelConfigChanged(_that.serverId,_that.channelId,_that.isPublic,_that.channelName,_that.category);case NetworkEvent_OverlayLookReceived() when overlayLookReceived != null:
+return roomCapHit(_that.room);case NetworkEvent_OverlayLookReceived() when overlayLookReceived != null:
 return overlayLookReceived(_that.master);case NetworkEvent_OverlayPersonRemoved() when overlayPersonRemoved != null:
 return overlayPersonRemoved(_that.master);case NetworkEvent_OverlayFieldChanged() when overlayFieldChanged != null:
 return overlayFieldChanged(_that.master);case NetworkEvent_OverlayPortChanged() when overlayPortChanged != null:
@@ -5127,6 +5061,38 @@ as int,
 /// @nodoc
 
 
+class NetworkEvent_FriendRequestsWaitingChanged extends NetworkEvent {
+  const NetworkEvent_FriendRequestsWaitingChanged(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_FriendRequestsWaitingChanged);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+    return 'NetworkEvent.friendRequestsWaitingChanged()';
+}
+
+
+}
+
+
+
+
+/// @nodoc
+
+
 class NetworkEvent_BlockListChanged extends NetworkEvent {
   const NetworkEvent_BlockListChanged(): super._();
   
@@ -6142,7 +6108,7 @@ as String,
 
 
 class NetworkEvent_FileHeaderReceived extends NetworkEvent {
-  const NetworkEvent_FileHeaderReceived({required this.fileId, required this.fileName, required this.sizeBytes, required this.isImage, this.width, this.height, required this.messageId, required this.senderId, required this.serverId, required this.channelId, this.videoThumb, this.shareRootHash, this.shareKeyHex, this.thumbB64}): super._();
+  const NetworkEvent_FileHeaderReceived({required this.fileId, required this.fileName, required this.sizeBytes, required this.isImage, this.width, this.height, required this.messageId, required this.senderId, required this.serverId, required this.channelId, this.videoThumb, this.thumbB64}): super._();
   
 
  final  String fileId;
@@ -6158,9 +6124,6 @@ class NetworkEvent_FileHeaderReceived extends NetworkEvent {
 /// Video thumbnail back-reference, present when the FileHeader is a thumbnail
 /// for a vault video.
  final  VideoThumbRef? videoThumb;
-/// Hidden Share back-reference for large files / progressive video streaming.
- final  String? shareRootHash;
- final  String? shareKeyHex;
 /// Tiny base64 WebP placeholder thumbnail — rendered blurred under the
 /// Download button for gated/undownloaded images (issue #41 carry-over).
  final  String? thumbB64;
@@ -6175,18 +6138,18 @@ $NetworkEvent_FileHeaderReceivedCopyWith<NetworkEvent_FileHeaderReceived> get co
 
 @override
 bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_FileHeaderReceived&&(identical(other.fileId, fileId) || other.fileId == fileId)&&(identical(other.fileName, fileName) || other.fileName == fileName)&&(identical(other.sizeBytes, sizeBytes) || other.sizeBytes == sizeBytes)&&(identical(other.isImage, isImage) || other.isImage == isImage)&&(identical(other.width, width) || other.width == width)&&(identical(other.height, height) || other.height == height)&&(identical(other.messageId, messageId) || other.messageId == messageId)&&(identical(other.senderId, senderId) || other.senderId == senderId)&&(identical(other.serverId, serverId) || other.serverId == serverId)&&(identical(other.channelId, channelId) || other.channelId == channelId)&&(identical(other.videoThumb, videoThumb) || other.videoThumb == videoThumb)&&(identical(other.shareRootHash, shareRootHash) || other.shareRootHash == shareRootHash)&&(identical(other.shareKeyHex, shareKeyHex) || other.shareKeyHex == shareKeyHex)&&(identical(other.thumbB64, thumbB64) || other.thumbB64 == thumbB64));
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_FileHeaderReceived&&(identical(other.fileId, fileId) || other.fileId == fileId)&&(identical(other.fileName, fileName) || other.fileName == fileName)&&(identical(other.sizeBytes, sizeBytes) || other.sizeBytes == sizeBytes)&&(identical(other.isImage, isImage) || other.isImage == isImage)&&(identical(other.width, width) || other.width == width)&&(identical(other.height, height) || other.height == height)&&(identical(other.messageId, messageId) || other.messageId == messageId)&&(identical(other.senderId, senderId) || other.senderId == senderId)&&(identical(other.serverId, serverId) || other.serverId == serverId)&&(identical(other.channelId, channelId) || other.channelId == channelId)&&(identical(other.videoThumb, videoThumb) || other.videoThumb == videoThumb)&&(identical(other.thumbB64, thumbB64) || other.thumbB64 == thumbB64));
 }
 
 
 @override
 int get hashCode {
-    return Object.hash(runtimeType,fileId,fileName,sizeBytes,isImage,width,height,messageId,senderId,serverId,channelId,videoThumb,shareRootHash,shareKeyHex,thumbB64);
+    return Object.hash(runtimeType,fileId,fileName,sizeBytes,isImage,width,height,messageId,senderId,serverId,channelId,videoThumb,thumbB64);
 }
 
 @override
 String toString() {
-    return 'NetworkEvent.fileHeaderReceived(fileId: $fileId, fileName: $fileName, sizeBytes: $sizeBytes, isImage: $isImage, width: $width, height: $height, messageId: $messageId, senderId: $senderId, serverId: $serverId, channelId: $channelId, videoThumb: $videoThumb, shareRootHash: $shareRootHash, shareKeyHex: $shareKeyHex, thumbB64: $thumbB64)';
+    return 'NetworkEvent.fileHeaderReceived(fileId: $fileId, fileName: $fileName, sizeBytes: $sizeBytes, isImage: $isImage, width: $width, height: $height, messageId: $messageId, senderId: $senderId, serverId: $serverId, channelId: $channelId, videoThumb: $videoThumb, thumbB64: $thumbB64)';
 }
 
 
@@ -6197,7 +6160,7 @@ abstract mixin class $NetworkEvent_FileHeaderReceivedCopyWith<$Res> implements $
   factory $NetworkEvent_FileHeaderReceivedCopyWith(NetworkEvent_FileHeaderReceived value, $Res Function(NetworkEvent_FileHeaderReceived) _then) = _$NetworkEvent_FileHeaderReceivedCopyWithImpl;
 @useResult
 $Res call({
- String fileId, String fileName, BigInt sizeBytes, bool isImage, int? width, int? height, String messageId, String senderId, String serverId, String channelId, VideoThumbRef? videoThumb, String? shareRootHash, String? shareKeyHex, String? thumbB64
+ String fileId, String fileName, BigInt sizeBytes, bool isImage, int? width, int? height, String messageId, String senderId, String serverId, String channelId, VideoThumbRef? videoThumb, String? thumbB64
 });
 
 
@@ -6214,7 +6177,7 @@ class _$NetworkEvent_FileHeaderReceivedCopyWithImpl<$Res>
 
 /// Create a copy of NetworkEvent
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? fileId = null,Object? fileName = null,Object? sizeBytes = null,Object? isImage = null,Object? width = freezed,Object? height = freezed,Object? messageId = null,Object? senderId = null,Object? serverId = null,Object? channelId = null,Object? videoThumb = freezed,Object? shareRootHash = freezed,Object? shareKeyHex = freezed,Object? thumbB64 = freezed,}) {
+@pragma('vm:prefer-inline') $Res call({Object? fileId = null,Object? fileName = null,Object? sizeBytes = null,Object? isImage = null,Object? width = freezed,Object? height = freezed,Object? messageId = null,Object? senderId = null,Object? serverId = null,Object? channelId = null,Object? videoThumb = freezed,Object? thumbB64 = freezed,}) {
   return _then(NetworkEvent_FileHeaderReceived(
 fileId: null == fileId ? _self.fileId : fileId // ignore: cast_nullable_to_non_nullable
 as String,fileName: null == fileName ? _self.fileName : fileName // ignore: cast_nullable_to_non_nullable
@@ -6227,9 +6190,7 @@ as String,senderId: null == senderId ? _self.senderId : senderId // ignore: cast
 as String,serverId: null == serverId ? _self.serverId : serverId // ignore: cast_nullable_to_non_nullable
 as String,channelId: null == channelId ? _self.channelId : channelId // ignore: cast_nullable_to_non_nullable
 as String,videoThumb: freezed == videoThumb ? _self.videoThumb : videoThumb // ignore: cast_nullable_to_non_nullable
-as VideoThumbRef?,shareRootHash: freezed == shareRootHash ? _self.shareRootHash : shareRootHash // ignore: cast_nullable_to_non_nullable
-as String?,shareKeyHex: freezed == shareKeyHex ? _self.shareKeyHex : shareKeyHex // ignore: cast_nullable_to_non_nullable
-as String?,thumbB64: freezed == thumbB64 ? _self.thumbB64 : thumbB64 // ignore: cast_nullable_to_non_nullable
+as VideoThumbRef?,thumbB64: freezed == thumbB64 ? _self.thumbB64 : thumbB64 // ignore: cast_nullable_to_non_nullable
 as String?,
   ));
 }
@@ -8480,7 +8441,7 @@ as String,
 
 
 class NetworkEvent_WebRtcSendFile extends NetworkEvent {
-  const NetworkEvent_WebRtcSendFile({required this.peerId, required this.transferId, required this.filePath, required this.totalSize, required this.kind, required this.shardIndex, required this.chunkIndex}): super._();
+  const NetworkEvent_WebRtcSendFile({required this.peerId, required this.transferId, required this.filePath, required this.totalSize, required this.kind, required this.shardIndex}): super._();
   
 
  final  String peerId;
@@ -8489,7 +8450,6 @@ class NetworkEvent_WebRtcSendFile extends NetworkEvent {
  final  BigInt totalSize;
  final  String kind;
  final  int shardIndex;
- final  int chunkIndex;
 
 /// Create a copy of NetworkEvent
 /// with the given fields replaced by the non-null parameter values.
@@ -8501,18 +8461,18 @@ $NetworkEvent_WebRtcSendFileCopyWith<NetworkEvent_WebRtcSendFile> get copyWith =
 
 @override
 bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_WebRtcSendFile&&(identical(other.peerId, peerId) || other.peerId == peerId)&&(identical(other.transferId, transferId) || other.transferId == transferId)&&(identical(other.filePath, filePath) || other.filePath == filePath)&&(identical(other.totalSize, totalSize) || other.totalSize == totalSize)&&(identical(other.kind, kind) || other.kind == kind)&&(identical(other.shardIndex, shardIndex) || other.shardIndex == shardIndex)&&(identical(other.chunkIndex, chunkIndex) || other.chunkIndex == chunkIndex));
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_WebRtcSendFile&&(identical(other.peerId, peerId) || other.peerId == peerId)&&(identical(other.transferId, transferId) || other.transferId == transferId)&&(identical(other.filePath, filePath) || other.filePath == filePath)&&(identical(other.totalSize, totalSize) || other.totalSize == totalSize)&&(identical(other.kind, kind) || other.kind == kind)&&(identical(other.shardIndex, shardIndex) || other.shardIndex == shardIndex));
 }
 
 
 @override
 int get hashCode {
-    return Object.hash(runtimeType,peerId,transferId,filePath,totalSize,kind,shardIndex,chunkIndex);
+    return Object.hash(runtimeType,peerId,transferId,filePath,totalSize,kind,shardIndex);
 }
 
 @override
 String toString() {
-    return 'NetworkEvent.webRtcSendFile(peerId: $peerId, transferId: $transferId, filePath: $filePath, totalSize: $totalSize, kind: $kind, shardIndex: $shardIndex, chunkIndex: $chunkIndex)';
+    return 'NetworkEvent.webRtcSendFile(peerId: $peerId, transferId: $transferId, filePath: $filePath, totalSize: $totalSize, kind: $kind, shardIndex: $shardIndex)';
 }
 
 
@@ -8523,7 +8483,7 @@ abstract mixin class $NetworkEvent_WebRtcSendFileCopyWith<$Res> implements $Netw
   factory $NetworkEvent_WebRtcSendFileCopyWith(NetworkEvent_WebRtcSendFile value, $Res Function(NetworkEvent_WebRtcSendFile) _then) = _$NetworkEvent_WebRtcSendFileCopyWithImpl;
 @useResult
 $Res call({
- String peerId, String transferId, String filePath, BigInt totalSize, String kind, int shardIndex, int chunkIndex
+ String peerId, String transferId, String filePath, BigInt totalSize, String kind, int shardIndex
 });
 
 
@@ -8540,7 +8500,7 @@ class _$NetworkEvent_WebRtcSendFileCopyWithImpl<$Res>
 
 /// Create a copy of NetworkEvent
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? peerId = null,Object? transferId = null,Object? filePath = null,Object? totalSize = null,Object? kind = null,Object? shardIndex = null,Object? chunkIndex = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? peerId = null,Object? transferId = null,Object? filePath = null,Object? totalSize = null,Object? kind = null,Object? shardIndex = null,}) {
   return _then(NetworkEvent_WebRtcSendFile(
 peerId: null == peerId ? _self.peerId : peerId // ignore: cast_nullable_to_non_nullable
 as String,transferId: null == transferId ? _self.transferId : transferId // ignore: cast_nullable_to_non_nullable
@@ -8548,7 +8508,6 @@ as String,filePath: null == filePath ? _self.filePath : filePath // ignore: cast
 as String,totalSize: null == totalSize ? _self.totalSize : totalSize // ignore: cast_nullable_to_non_nullable
 as BigInt,kind: null == kind ? _self.kind : kind // ignore: cast_nullable_to_non_nullable
 as String,shardIndex: null == shardIndex ? _self.shardIndex : shardIndex // ignore: cast_nullable_to_non_nullable
-as int,chunkIndex: null == chunkIndex ? _self.chunkIndex : chunkIndex // ignore: cast_nullable_to_non_nullable
 as int,
   ));
 }
@@ -10697,666 +10656,6 @@ as String,
 /// @nodoc
 
 
-class NetworkEvent_ShareManifestReady extends NetworkEvent {
-  const NetworkEvent_ShareManifestReady({required this.rootHash, required this.fileName, required this.totalSize, required this.chunkCount}): super._();
-  
-
- final  String rootHash;
- final  String fileName;
- final  BigInt totalSize;
- final  int chunkCount;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$NetworkEvent_ShareManifestReadyCopyWith<NetworkEvent_ShareManifestReady> get copyWith => _$NetworkEvent_ShareManifestReadyCopyWithImpl<NetworkEvent_ShareManifestReady>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_ShareManifestReady&&(identical(other.rootHash, rootHash) || other.rootHash == rootHash)&&(identical(other.fileName, fileName) || other.fileName == fileName)&&(identical(other.totalSize, totalSize) || other.totalSize == totalSize)&&(identical(other.chunkCount, chunkCount) || other.chunkCount == chunkCount));
-}
-
-
-@override
-int get hashCode {
-    return Object.hash(runtimeType,rootHash,fileName,totalSize,chunkCount);
-}
-
-@override
-String toString() {
-    return 'NetworkEvent.shareManifestReady(rootHash: $rootHash, fileName: $fileName, totalSize: $totalSize, chunkCount: $chunkCount)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $NetworkEvent_ShareManifestReadyCopyWith<$Res> implements $NetworkEventCopyWith<$Res> {
-  factory $NetworkEvent_ShareManifestReadyCopyWith(NetworkEvent_ShareManifestReady value, $Res Function(NetworkEvent_ShareManifestReady) _then) = _$NetworkEvent_ShareManifestReadyCopyWithImpl;
-@useResult
-$Res call({
- String rootHash, String fileName, BigInt totalSize, int chunkCount
-});
-
-
-
-
-}
-/// @nodoc
-class _$NetworkEvent_ShareManifestReadyCopyWithImpl<$Res>
-    implements $NetworkEvent_ShareManifestReadyCopyWith<$Res> {
-  _$NetworkEvent_ShareManifestReadyCopyWithImpl(this._self, this._then);
-
-  final NetworkEvent_ShareManifestReady _self;
-  final $Res Function(NetworkEvent_ShareManifestReady) _then;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? rootHash = null,Object? fileName = null,Object? totalSize = null,Object? chunkCount = null,}) {
-  return _then(NetworkEvent_ShareManifestReady(
-rootHash: null == rootHash ? _self.rootHash : rootHash // ignore: cast_nullable_to_non_nullable
-as String,fileName: null == fileName ? _self.fileName : fileName // ignore: cast_nullable_to_non_nullable
-as String,totalSize: null == totalSize ? _self.totalSize : totalSize // ignore: cast_nullable_to_non_nullable
-as BigInt,chunkCount: null == chunkCount ? _self.chunkCount : chunkCount // ignore: cast_nullable_to_non_nullable
-as int,
-  ));
-}
-
-
-}
-
-/// @nodoc
-
-
-class NetworkEvent_ShareProgress extends NetworkEvent {
-  const NetworkEvent_ShareProgress({required this.rootHash, required this.chunksHave, required this.chunksTotal, required this.seeders, required this.leechers, required this.bytesPerSec}): super._();
-  
-
- final  String rootHash;
- final  int chunksHave;
- final  int chunksTotal;
- final  int seeders;
- final  int leechers;
- final  BigInt bytesPerSec;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$NetworkEvent_ShareProgressCopyWith<NetworkEvent_ShareProgress> get copyWith => _$NetworkEvent_ShareProgressCopyWithImpl<NetworkEvent_ShareProgress>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_ShareProgress&&(identical(other.rootHash, rootHash) || other.rootHash == rootHash)&&(identical(other.chunksHave, chunksHave) || other.chunksHave == chunksHave)&&(identical(other.chunksTotal, chunksTotal) || other.chunksTotal == chunksTotal)&&(identical(other.seeders, seeders) || other.seeders == seeders)&&(identical(other.leechers, leechers) || other.leechers == leechers)&&(identical(other.bytesPerSec, bytesPerSec) || other.bytesPerSec == bytesPerSec));
-}
-
-
-@override
-int get hashCode {
-    return Object.hash(runtimeType,rootHash,chunksHave,chunksTotal,seeders,leechers,bytesPerSec);
-}
-
-@override
-String toString() {
-    return 'NetworkEvent.shareProgress(rootHash: $rootHash, chunksHave: $chunksHave, chunksTotal: $chunksTotal, seeders: $seeders, leechers: $leechers, bytesPerSec: $bytesPerSec)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $NetworkEvent_ShareProgressCopyWith<$Res> implements $NetworkEventCopyWith<$Res> {
-  factory $NetworkEvent_ShareProgressCopyWith(NetworkEvent_ShareProgress value, $Res Function(NetworkEvent_ShareProgress) _then) = _$NetworkEvent_ShareProgressCopyWithImpl;
-@useResult
-$Res call({
- String rootHash, int chunksHave, int chunksTotal, int seeders, int leechers, BigInt bytesPerSec
-});
-
-
-
-
-}
-/// @nodoc
-class _$NetworkEvent_ShareProgressCopyWithImpl<$Res>
-    implements $NetworkEvent_ShareProgressCopyWith<$Res> {
-  _$NetworkEvent_ShareProgressCopyWithImpl(this._self, this._then);
-
-  final NetworkEvent_ShareProgress _self;
-  final $Res Function(NetworkEvent_ShareProgress) _then;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? rootHash = null,Object? chunksHave = null,Object? chunksTotal = null,Object? seeders = null,Object? leechers = null,Object? bytesPerSec = null,}) {
-  return _then(NetworkEvent_ShareProgress(
-rootHash: null == rootHash ? _self.rootHash : rootHash // ignore: cast_nullable_to_non_nullable
-as String,chunksHave: null == chunksHave ? _self.chunksHave : chunksHave // ignore: cast_nullable_to_non_nullable
-as int,chunksTotal: null == chunksTotal ? _self.chunksTotal : chunksTotal // ignore: cast_nullable_to_non_nullable
-as int,seeders: null == seeders ? _self.seeders : seeders // ignore: cast_nullable_to_non_nullable
-as int,leechers: null == leechers ? _self.leechers : leechers // ignore: cast_nullable_to_non_nullable
-as int,bytesPerSec: null == bytesPerSec ? _self.bytesPerSec : bytesPerSec // ignore: cast_nullable_to_non_nullable
-as BigInt,
-  ));
-}
-
-
-}
-
-/// @nodoc
-
-
-class NetworkEvent_ShareCompleted extends NetworkEvent {
-  const NetworkEvent_ShareCompleted({required this.rootHash, required this.diskPath}): super._();
-  
-
- final  String rootHash;
- final  String diskPath;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$NetworkEvent_ShareCompletedCopyWith<NetworkEvent_ShareCompleted> get copyWith => _$NetworkEvent_ShareCompletedCopyWithImpl<NetworkEvent_ShareCompleted>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_ShareCompleted&&(identical(other.rootHash, rootHash) || other.rootHash == rootHash)&&(identical(other.diskPath, diskPath) || other.diskPath == diskPath));
-}
-
-
-@override
-int get hashCode {
-    return Object.hash(runtimeType,rootHash,diskPath);
-}
-
-@override
-String toString() {
-    return 'NetworkEvent.shareCompleted(rootHash: $rootHash, diskPath: $diskPath)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $NetworkEvent_ShareCompletedCopyWith<$Res> implements $NetworkEventCopyWith<$Res> {
-  factory $NetworkEvent_ShareCompletedCopyWith(NetworkEvent_ShareCompleted value, $Res Function(NetworkEvent_ShareCompleted) _then) = _$NetworkEvent_ShareCompletedCopyWithImpl;
-@useResult
-$Res call({
- String rootHash, String diskPath
-});
-
-
-
-
-}
-/// @nodoc
-class _$NetworkEvent_ShareCompletedCopyWithImpl<$Res>
-    implements $NetworkEvent_ShareCompletedCopyWith<$Res> {
-  _$NetworkEvent_ShareCompletedCopyWithImpl(this._self, this._then);
-
-  final NetworkEvent_ShareCompleted _self;
-  final $Res Function(NetworkEvent_ShareCompleted) _then;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? rootHash = null,Object? diskPath = null,}) {
-  return _then(NetworkEvent_ShareCompleted(
-rootHash: null == rootHash ? _self.rootHash : rootHash // ignore: cast_nullable_to_non_nullable
-as String,diskPath: null == diskPath ? _self.diskPath : diskPath // ignore: cast_nullable_to_non_nullable
-as String,
-  ));
-}
-
-
-}
-
-/// @nodoc
-
-
-class NetworkEvent_ShareFailed extends NetworkEvent {
-  const NetworkEvent_ShareFailed({required this.rootHash, required this.error}): super._();
-  
-
- final  String rootHash;
- final  String error;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$NetworkEvent_ShareFailedCopyWith<NetworkEvent_ShareFailed> get copyWith => _$NetworkEvent_ShareFailedCopyWithImpl<NetworkEvent_ShareFailed>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_ShareFailed&&(identical(other.rootHash, rootHash) || other.rootHash == rootHash)&&(identical(other.error, error) || other.error == error));
-}
-
-
-@override
-int get hashCode {
-    return Object.hash(runtimeType,rootHash,error);
-}
-
-@override
-String toString() {
-    return 'NetworkEvent.shareFailed(rootHash: $rootHash, error: $error)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $NetworkEvent_ShareFailedCopyWith<$Res> implements $NetworkEventCopyWith<$Res> {
-  factory $NetworkEvent_ShareFailedCopyWith(NetworkEvent_ShareFailed value, $Res Function(NetworkEvent_ShareFailed) _then) = _$NetworkEvent_ShareFailedCopyWithImpl;
-@useResult
-$Res call({
- String rootHash, String error
-});
-
-
-
-
-}
-/// @nodoc
-class _$NetworkEvent_ShareFailedCopyWithImpl<$Res>
-    implements $NetworkEvent_ShareFailedCopyWith<$Res> {
-  _$NetworkEvent_ShareFailedCopyWithImpl(this._self, this._then);
-
-  final NetworkEvent_ShareFailed _self;
-  final $Res Function(NetworkEvent_ShareFailed) _then;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? rootHash = null,Object? error = null,}) {
-  return _then(NetworkEvent_ShareFailed(
-rootHash: null == rootHash ? _self.rootHash : rootHash // ignore: cast_nullable_to_non_nullable
-as String,error: null == error ? _self.error : error // ignore: cast_nullable_to_non_nullable
-as String,
-  ));
-}
-
-
-}
-
-/// @nodoc
-
-
-class NetworkEvent_ShareSeedingChanged extends NetworkEvent {
-  const NetworkEvent_ShareSeedingChanged({required this.rootHash, required this.seeding, required this.seeders, required this.leechers, required this.bytesUploaded}): super._();
-  
-
- final  String rootHash;
- final  bool seeding;
- final  int seeders;
- final  int leechers;
- final  BigInt bytesUploaded;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$NetworkEvent_ShareSeedingChangedCopyWith<NetworkEvent_ShareSeedingChanged> get copyWith => _$NetworkEvent_ShareSeedingChangedCopyWithImpl<NetworkEvent_ShareSeedingChanged>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_ShareSeedingChanged&&(identical(other.rootHash, rootHash) || other.rootHash == rootHash)&&(identical(other.seeding, seeding) || other.seeding == seeding)&&(identical(other.seeders, seeders) || other.seeders == seeders)&&(identical(other.leechers, leechers) || other.leechers == leechers)&&(identical(other.bytesUploaded, bytesUploaded) || other.bytesUploaded == bytesUploaded));
-}
-
-
-@override
-int get hashCode {
-    return Object.hash(runtimeType,rootHash,seeding,seeders,leechers,bytesUploaded);
-}
-
-@override
-String toString() {
-    return 'NetworkEvent.shareSeedingChanged(rootHash: $rootHash, seeding: $seeding, seeders: $seeders, leechers: $leechers, bytesUploaded: $bytesUploaded)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $NetworkEvent_ShareSeedingChangedCopyWith<$Res> implements $NetworkEventCopyWith<$Res> {
-  factory $NetworkEvent_ShareSeedingChangedCopyWith(NetworkEvent_ShareSeedingChanged value, $Res Function(NetworkEvent_ShareSeedingChanged) _then) = _$NetworkEvent_ShareSeedingChangedCopyWithImpl;
-@useResult
-$Res call({
- String rootHash, bool seeding, int seeders, int leechers, BigInt bytesUploaded
-});
-
-
-
-
-}
-/// @nodoc
-class _$NetworkEvent_ShareSeedingChangedCopyWithImpl<$Res>
-    implements $NetworkEvent_ShareSeedingChangedCopyWith<$Res> {
-  _$NetworkEvent_ShareSeedingChangedCopyWithImpl(this._self, this._then);
-
-  final NetworkEvent_ShareSeedingChanged _self;
-  final $Res Function(NetworkEvent_ShareSeedingChanged) _then;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? rootHash = null,Object? seeding = null,Object? seeders = null,Object? leechers = null,Object? bytesUploaded = null,}) {
-  return _then(NetworkEvent_ShareSeedingChanged(
-rootHash: null == rootHash ? _self.rootHash : rootHash // ignore: cast_nullable_to_non_nullable
-as String,seeding: null == seeding ? _self.seeding : seeding // ignore: cast_nullable_to_non_nullable
-as bool,seeders: null == seeders ? _self.seeders : seeders // ignore: cast_nullable_to_non_nullable
-as int,leechers: null == leechers ? _self.leechers : leechers // ignore: cast_nullable_to_non_nullable
-as int,bytesUploaded: null == bytesUploaded ? _self.bytesUploaded : bytesUploaded // ignore: cast_nullable_to_non_nullable
-as BigInt,
-  ));
-}
-
-
-}
-
-/// @nodoc
-
-
-class NetworkEvent_ShareCreated extends NetworkEvent {
-  const NetworkEvent_ShareCreated({required this.rootHash, required this.link, required this.fileName, required this.totalSize}): super._();
-  
-
- final  String rootHash;
- final  String link;
- final  String fileName;
- final  BigInt totalSize;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$NetworkEvent_ShareCreatedCopyWith<NetworkEvent_ShareCreated> get copyWith => _$NetworkEvent_ShareCreatedCopyWithImpl<NetworkEvent_ShareCreated>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_ShareCreated&&(identical(other.rootHash, rootHash) || other.rootHash == rootHash)&&(identical(other.link, link) || other.link == link)&&(identical(other.fileName, fileName) || other.fileName == fileName)&&(identical(other.totalSize, totalSize) || other.totalSize == totalSize));
-}
-
-
-@override
-int get hashCode {
-    return Object.hash(runtimeType,rootHash,link,fileName,totalSize);
-}
-
-@override
-String toString() {
-    return 'NetworkEvent.shareCreated(rootHash: $rootHash, link: $link, fileName: $fileName, totalSize: $totalSize)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $NetworkEvent_ShareCreatedCopyWith<$Res> implements $NetworkEventCopyWith<$Res> {
-  factory $NetworkEvent_ShareCreatedCopyWith(NetworkEvent_ShareCreated value, $Res Function(NetworkEvent_ShareCreated) _then) = _$NetworkEvent_ShareCreatedCopyWithImpl;
-@useResult
-$Res call({
- String rootHash, String link, String fileName, BigInt totalSize
-});
-
-
-
-
-}
-/// @nodoc
-class _$NetworkEvent_ShareCreatedCopyWithImpl<$Res>
-    implements $NetworkEvent_ShareCreatedCopyWith<$Res> {
-  _$NetworkEvent_ShareCreatedCopyWithImpl(this._self, this._then);
-
-  final NetworkEvent_ShareCreated _self;
-  final $Res Function(NetworkEvent_ShareCreated) _then;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? rootHash = null,Object? link = null,Object? fileName = null,Object? totalSize = null,}) {
-  return _then(NetworkEvent_ShareCreated(
-rootHash: null == rootHash ? _self.rootHash : rootHash // ignore: cast_nullable_to_non_nullable
-as String,link: null == link ? _self.link : link // ignore: cast_nullable_to_non_nullable
-as String,fileName: null == fileName ? _self.fileName : fileName // ignore: cast_nullable_to_non_nullable
-as String,totalSize: null == totalSize ? _self.totalSize : totalSize // ignore: cast_nullable_to_non_nullable
-as BigInt,
-  ));
-}
-
-
-}
-
-/// @nodoc
-
-
-class NetworkEvent_ShareCreatedHidden extends NetworkEvent {
-  const NetworkEvent_ShareCreatedHidden({required this.rootHash, required this.keyHex, required this.fileName, required this.totalSize}): super._();
-  
-
- final  String rootHash;
- final  String keyHex;
- final  String fileName;
- final  BigInt totalSize;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$NetworkEvent_ShareCreatedHiddenCopyWith<NetworkEvent_ShareCreatedHidden> get copyWith => _$NetworkEvent_ShareCreatedHiddenCopyWithImpl<NetworkEvent_ShareCreatedHidden>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_ShareCreatedHidden&&(identical(other.rootHash, rootHash) || other.rootHash == rootHash)&&(identical(other.keyHex, keyHex) || other.keyHex == keyHex)&&(identical(other.fileName, fileName) || other.fileName == fileName)&&(identical(other.totalSize, totalSize) || other.totalSize == totalSize));
-}
-
-
-@override
-int get hashCode {
-    return Object.hash(runtimeType,rootHash,keyHex,fileName,totalSize);
-}
-
-@override
-String toString() {
-    return 'NetworkEvent.shareCreatedHidden(rootHash: $rootHash, keyHex: $keyHex, fileName: $fileName, totalSize: $totalSize)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $NetworkEvent_ShareCreatedHiddenCopyWith<$Res> implements $NetworkEventCopyWith<$Res> {
-  factory $NetworkEvent_ShareCreatedHiddenCopyWith(NetworkEvent_ShareCreatedHidden value, $Res Function(NetworkEvent_ShareCreatedHidden) _then) = _$NetworkEvent_ShareCreatedHiddenCopyWithImpl;
-@useResult
-$Res call({
- String rootHash, String keyHex, String fileName, BigInt totalSize
-});
-
-
-
-
-}
-/// @nodoc
-class _$NetworkEvent_ShareCreatedHiddenCopyWithImpl<$Res>
-    implements $NetworkEvent_ShareCreatedHiddenCopyWith<$Res> {
-  _$NetworkEvent_ShareCreatedHiddenCopyWithImpl(this._self, this._then);
-
-  final NetworkEvent_ShareCreatedHidden _self;
-  final $Res Function(NetworkEvent_ShareCreatedHidden) _then;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? rootHash = null,Object? keyHex = null,Object? fileName = null,Object? totalSize = null,}) {
-  return _then(NetworkEvent_ShareCreatedHidden(
-rootHash: null == rootHash ? _self.rootHash : rootHash // ignore: cast_nullable_to_non_nullable
-as String,keyHex: null == keyHex ? _self.keyHex : keyHex // ignore: cast_nullable_to_non_nullable
-as String,fileName: null == fileName ? _self.fileName : fileName // ignore: cast_nullable_to_non_nullable
-as String,totalSize: null == totalSize ? _self.totalSize : totalSize // ignore: cast_nullable_to_non_nullable
-as BigInt,
-  ));
-}
-
-
-}
-
-/// @nodoc
-
-
-class NetworkEvent_ShareList extends NetworkEvent {
-  const NetworkEvent_ShareList({required  List<ShareEntry> entries}): _entries = entries,super._();
-  
-
- final  List<ShareEntry> _entries;
- List<ShareEntry> get entries {
-  if (_entries is EqualUnmodifiableListView) return _entries;
-  // ignore: implicit_dynamic_type
-  return EqualUnmodifiableListView(_entries);
-}
-
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$NetworkEvent_ShareListCopyWith<NetworkEvent_ShareList> get copyWith => _$NetworkEvent_ShareListCopyWithImpl<NetworkEvent_ShareList>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_ShareList&&const DeepCollectionEquality().equals(other.entries, _entries));
-}
-
-
-@override
-int get hashCode {
-    return Object.hash(runtimeType,const DeepCollectionEquality().hash(_entries));
-}
-
-@override
-String toString() {
-    return 'NetworkEvent.shareList(entries: $entries)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $NetworkEvent_ShareListCopyWith<$Res> implements $NetworkEventCopyWith<$Res> {
-  factory $NetworkEvent_ShareListCopyWith(NetworkEvent_ShareList value, $Res Function(NetworkEvent_ShareList) _then) = _$NetworkEvent_ShareListCopyWithImpl;
-@useResult
-$Res call({
- List<ShareEntry> entries
-});
-
-
-
-
-}
-/// @nodoc
-class _$NetworkEvent_ShareListCopyWithImpl<$Res>
-    implements $NetworkEvent_ShareListCopyWith<$Res> {
-  _$NetworkEvent_ShareListCopyWithImpl(this._self, this._then);
-
-  final NetworkEvent_ShareList _self;
-  final $Res Function(NetworkEvent_ShareList) _then;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? entries = null,}) {
-  return _then(NetworkEvent_ShareList(
-entries: null == entries ? _self._entries : entries // ignore: cast_nullable_to_non_nullable
-as List<ShareEntry>,
-  ));
-}
-
-
-}
-
-/// @nodoc
-
-
-class NetworkEvent_ShareNeedWebRtc extends NetworkEvent {
-  const NetworkEvent_ShareNeedWebRtc({required this.peerId, required this.hidden}): super._();
-  
-
- final  String peerId;
- final  bool hidden;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$NetworkEvent_ShareNeedWebRtcCopyWith<NetworkEvent_ShareNeedWebRtc> get copyWith => _$NetworkEvent_ShareNeedWebRtcCopyWithImpl<NetworkEvent_ShareNeedWebRtc>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_ShareNeedWebRtc&&(identical(other.peerId, peerId) || other.peerId == peerId)&&(identical(other.hidden, hidden) || other.hidden == hidden));
-}
-
-
-@override
-int get hashCode {
-    return Object.hash(runtimeType,peerId,hidden);
-}
-
-@override
-String toString() {
-    return 'NetworkEvent.shareNeedWebRtc(peerId: $peerId, hidden: $hidden)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $NetworkEvent_ShareNeedWebRtcCopyWith<$Res> implements $NetworkEventCopyWith<$Res> {
-  factory $NetworkEvent_ShareNeedWebRtcCopyWith(NetworkEvent_ShareNeedWebRtc value, $Res Function(NetworkEvent_ShareNeedWebRtc) _then) = _$NetworkEvent_ShareNeedWebRtcCopyWithImpl;
-@useResult
-$Res call({
- String peerId, bool hidden
-});
-
-
-
-
-}
-/// @nodoc
-class _$NetworkEvent_ShareNeedWebRtcCopyWithImpl<$Res>
-    implements $NetworkEvent_ShareNeedWebRtcCopyWith<$Res> {
-  _$NetworkEvent_ShareNeedWebRtcCopyWithImpl(this._self, this._then);
-
-  final NetworkEvent_ShareNeedWebRtc _self;
-  final $Res Function(NetworkEvent_ShareNeedWebRtc) _then;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? peerId = null,Object? hidden = null,}) {
-  return _then(NetworkEvent_ShareNeedWebRtc(
-peerId: null == peerId ? _self.peerId : peerId // ignore: cast_nullable_to_non_nullable
-as String,hidden: null == hidden ? _self.hidden : hidden // ignore: cast_nullable_to_non_nullable
-as bool,
-  ));
-}
-
-
-}
-
-/// @nodoc
-
-
 class NetworkEvent_LicenseError extends NetworkEvent {
   const NetworkEvent_LicenseError({required this.reason}): super._();
   
@@ -11900,252 +11199,6 @@ class _$NetworkEvent_RoomCapHitCopyWithImpl<$Res>
   return _then(NetworkEvent_RoomCapHit(
 room: null == room ? _self.room : room // ignore: cast_nullable_to_non_nullable
 as String,
-  ));
-}
-
-
-}
-
-/// @nodoc
-
-
-class NetworkEvent_PublicChannelListReceived extends NetworkEvent {
-  const NetworkEvent_PublicChannelListReceived({required this.serverId, required this.serverName, required  List<PublicChannelEntryFfi> channels, this.serverAvatar, this.serverBannerThumb}): _channels = channels,super._();
-  
-
- final  String serverId;
- final  String serverName;
- final  List<PublicChannelEntryFfi> _channels;
- List<PublicChannelEntryFfi> get channels {
-  if (_channels is EqualUnmodifiableListView) return _channels;
-  // ignore: implicit_dynamic_type
-  return EqualUnmodifiableListView(_channels);
-}
-
- final  Uint8List? serverAvatar;
- final  Uint8List? serverBannerThumb;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$NetworkEvent_PublicChannelListReceivedCopyWith<NetworkEvent_PublicChannelListReceived> get copyWith => _$NetworkEvent_PublicChannelListReceivedCopyWithImpl<NetworkEvent_PublicChannelListReceived>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_PublicChannelListReceived&&(identical(other.serverId, serverId) || other.serverId == serverId)&&(identical(other.serverName, serverName) || other.serverName == serverName)&&const DeepCollectionEquality().equals(other.channels, _channels)&&const DeepCollectionEquality().equals(other.serverAvatar, serverAvatar)&&const DeepCollectionEquality().equals(other.serverBannerThumb, serverBannerThumb));
-}
-
-
-@override
-int get hashCode {
-    return Object.hash(runtimeType,serverId,serverName,const DeepCollectionEquality().hash(_channels),const DeepCollectionEquality().hash(serverAvatar),const DeepCollectionEquality().hash(serverBannerThumb));
-}
-
-@override
-String toString() {
-    return 'NetworkEvent.publicChannelListReceived(serverId: $serverId, serverName: $serverName, channels: $channels, serverAvatar: $serverAvatar, serverBannerThumb: $serverBannerThumb)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $NetworkEvent_PublicChannelListReceivedCopyWith<$Res> implements $NetworkEventCopyWith<$Res> {
-  factory $NetworkEvent_PublicChannelListReceivedCopyWith(NetworkEvent_PublicChannelListReceived value, $Res Function(NetworkEvent_PublicChannelListReceived) _then) = _$NetworkEvent_PublicChannelListReceivedCopyWithImpl;
-@useResult
-$Res call({
- String serverId, String serverName, List<PublicChannelEntryFfi> channels, Uint8List? serverAvatar, Uint8List? serverBannerThumb
-});
-
-
-
-
-}
-/// @nodoc
-class _$NetworkEvent_PublicChannelListReceivedCopyWithImpl<$Res>
-    implements $NetworkEvent_PublicChannelListReceivedCopyWith<$Res> {
-  _$NetworkEvent_PublicChannelListReceivedCopyWithImpl(this._self, this._then);
-
-  final NetworkEvent_PublicChannelListReceived _self;
-  final $Res Function(NetworkEvent_PublicChannelListReceived) _then;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? serverId = null,Object? serverName = null,Object? channels = null,Object? serverAvatar = freezed,Object? serverBannerThumb = freezed,}) {
-  return _then(NetworkEvent_PublicChannelListReceived(
-serverId: null == serverId ? _self.serverId : serverId // ignore: cast_nullable_to_non_nullable
-as String,serverName: null == serverName ? _self.serverName : serverName // ignore: cast_nullable_to_non_nullable
-as String,channels: null == channels ? _self._channels : channels // ignore: cast_nullable_to_non_nullable
-as List<PublicChannelEntryFfi>,serverAvatar: freezed == serverAvatar ? _self.serverAvatar : serverAvatar // ignore: cast_nullable_to_non_nullable
-as Uint8List?,serverBannerThumb: freezed == serverBannerThumb ? _self.serverBannerThumb : serverBannerThumb // ignore: cast_nullable_to_non_nullable
-as Uint8List?,
-  ));
-}
-
-
-}
-
-/// @nodoc
-
-
-class NetworkEvent_PublicChannelSyncReceived extends NetworkEvent {
-  const NetworkEvent_PublicChannelSyncReceived({required this.serverId, required this.channelId, required  List<GuestSyncMessageFfi> messages, required this.hasMore, required  List<SyncSenderProfileFfi> senderProfiles}): _messages = messages,_senderProfiles = senderProfiles,super._();
-  
-
- final  String serverId;
- final  String channelId;
- final  List<GuestSyncMessageFfi> _messages;
- List<GuestSyncMessageFfi> get messages {
-  if (_messages is EqualUnmodifiableListView) return _messages;
-  // ignore: implicit_dynamic_type
-  return EqualUnmodifiableListView(_messages);
-}
-
- final  bool hasMore;
- final  List<SyncSenderProfileFfi> _senderProfiles;
- List<SyncSenderProfileFfi> get senderProfiles {
-  if (_senderProfiles is EqualUnmodifiableListView) return _senderProfiles;
-  // ignore: implicit_dynamic_type
-  return EqualUnmodifiableListView(_senderProfiles);
-}
-
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$NetworkEvent_PublicChannelSyncReceivedCopyWith<NetworkEvent_PublicChannelSyncReceived> get copyWith => _$NetworkEvent_PublicChannelSyncReceivedCopyWithImpl<NetworkEvent_PublicChannelSyncReceived>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_PublicChannelSyncReceived&&(identical(other.serverId, serverId) || other.serverId == serverId)&&(identical(other.channelId, channelId) || other.channelId == channelId)&&const DeepCollectionEquality().equals(other.messages, _messages)&&(identical(other.hasMore, hasMore) || other.hasMore == hasMore)&&const DeepCollectionEquality().equals(other.senderProfiles, _senderProfiles));
-}
-
-
-@override
-int get hashCode {
-    return Object.hash(runtimeType,serverId,channelId,const DeepCollectionEquality().hash(_messages),hasMore,const DeepCollectionEquality().hash(_senderProfiles));
-}
-
-@override
-String toString() {
-    return 'NetworkEvent.publicChannelSyncReceived(serverId: $serverId, channelId: $channelId, messages: $messages, hasMore: $hasMore, senderProfiles: $senderProfiles)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $NetworkEvent_PublicChannelSyncReceivedCopyWith<$Res> implements $NetworkEventCopyWith<$Res> {
-  factory $NetworkEvent_PublicChannelSyncReceivedCopyWith(NetworkEvent_PublicChannelSyncReceived value, $Res Function(NetworkEvent_PublicChannelSyncReceived) _then) = _$NetworkEvent_PublicChannelSyncReceivedCopyWithImpl;
-@useResult
-$Res call({
- String serverId, String channelId, List<GuestSyncMessageFfi> messages, bool hasMore, List<SyncSenderProfileFfi> senderProfiles
-});
-
-
-
-
-}
-/// @nodoc
-class _$NetworkEvent_PublicChannelSyncReceivedCopyWithImpl<$Res>
-    implements $NetworkEvent_PublicChannelSyncReceivedCopyWith<$Res> {
-  _$NetworkEvent_PublicChannelSyncReceivedCopyWithImpl(this._self, this._then);
-
-  final NetworkEvent_PublicChannelSyncReceived _self;
-  final $Res Function(NetworkEvent_PublicChannelSyncReceived) _then;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? serverId = null,Object? channelId = null,Object? messages = null,Object? hasMore = null,Object? senderProfiles = null,}) {
-  return _then(NetworkEvent_PublicChannelSyncReceived(
-serverId: null == serverId ? _self.serverId : serverId // ignore: cast_nullable_to_non_nullable
-as String,channelId: null == channelId ? _self.channelId : channelId // ignore: cast_nullable_to_non_nullable
-as String,messages: null == messages ? _self._messages : messages // ignore: cast_nullable_to_non_nullable
-as List<GuestSyncMessageFfi>,hasMore: null == hasMore ? _self.hasMore : hasMore // ignore: cast_nullable_to_non_nullable
-as bool,senderProfiles: null == senderProfiles ? _self._senderProfiles : senderProfiles // ignore: cast_nullable_to_non_nullable
-as List<SyncSenderProfileFfi>,
-  ));
-}
-
-
-}
-
-/// @nodoc
-
-
-class NetworkEvent_PublicChannelConfigChanged extends NetworkEvent {
-  const NetworkEvent_PublicChannelConfigChanged({required this.serverId, required this.channelId, required this.isPublic, required this.channelName, this.category}): super._();
-  
-
- final  String serverId;
- final  String channelId;
- final  bool isPublic;
- final  String channelName;
- final  String? category;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$NetworkEvent_PublicChannelConfigChangedCopyWith<NetworkEvent_PublicChannelConfigChanged> get copyWith => _$NetworkEvent_PublicChannelConfigChangedCopyWithImpl<NetworkEvent_PublicChannelConfigChanged>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is NetworkEvent_PublicChannelConfigChanged&&(identical(other.serverId, serverId) || other.serverId == serverId)&&(identical(other.channelId, channelId) || other.channelId == channelId)&&(identical(other.isPublic, isPublic) || other.isPublic == isPublic)&&(identical(other.channelName, channelName) || other.channelName == channelName)&&(identical(other.category, category) || other.category == category));
-}
-
-
-@override
-int get hashCode {
-    return Object.hash(runtimeType,serverId,channelId,isPublic,channelName,category);
-}
-
-@override
-String toString() {
-    return 'NetworkEvent.publicChannelConfigChanged(serverId: $serverId, channelId: $channelId, isPublic: $isPublic, channelName: $channelName, category: $category)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $NetworkEvent_PublicChannelConfigChangedCopyWith<$Res> implements $NetworkEventCopyWith<$Res> {
-  factory $NetworkEvent_PublicChannelConfigChangedCopyWith(NetworkEvent_PublicChannelConfigChanged value, $Res Function(NetworkEvent_PublicChannelConfigChanged) _then) = _$NetworkEvent_PublicChannelConfigChangedCopyWithImpl;
-@useResult
-$Res call({
- String serverId, String channelId, bool isPublic, String channelName, String? category
-});
-
-
-
-
-}
-/// @nodoc
-class _$NetworkEvent_PublicChannelConfigChangedCopyWithImpl<$Res>
-    implements $NetworkEvent_PublicChannelConfigChangedCopyWith<$Res> {
-  _$NetworkEvent_PublicChannelConfigChangedCopyWithImpl(this._self, this._then);
-
-  final NetworkEvent_PublicChannelConfigChanged _self;
-  final $Res Function(NetworkEvent_PublicChannelConfigChanged) _then;
-
-/// Create a copy of NetworkEvent
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? serverId = null,Object? channelId = null,Object? isPublic = null,Object? channelName = null,Object? category = freezed,}) {
-  return _then(NetworkEvent_PublicChannelConfigChanged(
-serverId: null == serverId ? _self.serverId : serverId // ignore: cast_nullable_to_non_nullable
-as String,channelId: null == channelId ? _self.channelId : channelId // ignore: cast_nullable_to_non_nullable
-as String,isPublic: null == isPublic ? _self.isPublic : isPublic // ignore: cast_nullable_to_non_nullable
-as bool,channelName: null == channelName ? _self.channelName : channelName // ignore: cast_nullable_to_non_nullable
-as String,category: freezed == category ? _self.category : category // ignore: cast_nullable_to_non_nullable
-as String?,
   ));
 }
 

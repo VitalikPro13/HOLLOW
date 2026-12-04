@@ -82,6 +82,14 @@ class TextureRegistrar {
   // Unregisters an existing Texture object.
   // Textures must not be unregistered while they're in use.
   virtual bool UnregisterTexture(int64_t texture_id) = 0;
+
+  // HOLLOW (#166): unregisters a texture and runs |callback| once the engine
+  // can no longer be reading it, so the caller frees what the texture's
+  // pixels live in only then. Here the callback runs on the platform thread
+  // (main loop); the Windows wrapper's same call runs it on the RASTER thread,
+  // so shared callers must not assume a thread.
+  virtual void UnregisterTexture(int64_t texture_id,
+                                 std::function<void()> callback) = 0;
 };
 
 }  // namespace flutter

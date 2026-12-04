@@ -10,6 +10,7 @@ import 'package:hollow/src/core/providers/dm_navigation.dart';
 import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/local_nickname_provider.dart';
+import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/providers/profile_anim_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/selected_peer_provider.dart';
@@ -141,6 +142,27 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
   /// control (and the sheet handle on a phone), never a picture's height.
   double get _flatBannerHeight => _compact ? 48 : 72;
 
+  /// This person in [ProfileIdentityColumn.serverId]'s member list: what a
+  /// voice tile or the stream strip opening the card did not pass (#173), so
+  /// every surface shows the same role, labels and server nickname.
+  crdt_api.MemberFfi? _member() {
+    final serverId = widget.serverId;
+    if (serverId == null) return null;
+    final master = ref.watch(deviceLinkProvider).identityOf(widget.peerId);
+    return ref.watch(serverMembersProvider(serverId).select((members) =>
+        members.valueOrNull?.where((m) => m.peerId == master).firstOrNull));
+  }
+
+  String? _role() => _member()?.role ?? widget.role;
+
+  List<crdt_api.LabelFfi> _labels() =>
+      _member()?.labels ?? widget.labels ?? const [];
+
+  String? _serverNickname() {
+    final nick = _member()?.nickname;
+    return nick != null && nick.isNotEmpty ? nick : widget.nickname;
+  }
+
   double get _hPad => widget.density == ProfileCardDensity.full
       ? HollowSpacing.xl
       : HollowSpacing.lg;
@@ -166,7 +188,7 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
         ? displayName
         : shortPeerLabel(peerId);
     // Local nickname, then server nickname, then the profile's own name.
-    final override = localNick ?? widget.nickname;
+    final override = localNick ?? _serverNickname();
     final hasOverride = override != null && override.isNotEmpty;
     final primaryName = hasOverride ? override : shownName;
     final status = isBlocked ? '' : profile?.status ?? '';
@@ -412,14 +434,14 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
   /// Role first, then labels: facts, so badges.
   List<Widget> _badges() {
     final hollow = HollowTheme.of(context);
-    final role = widget.role;
+    final role = _role();
     return [
       if (role != null && role.isNotEmpty)
         HollowBadge(
           roleDisplayName(role),
           leading: _ColorDot(color: profileRoleColor(role, hollow)),
         ),
-      for (final label in widget.labels ?? const <crdt_api.LabelFfi>[])
+      for (final label in _labels())
         LabelBadge(label: label),
     ];
   }
@@ -547,6 +569,13 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
           size: iconSize,
           onPressed: _openNicknameDialog,
         ),
+        // Beside the nickname, as on the desktop DM panel: the phone's DM
+        // header leaves it to this sheet. Nothing of theirs notifies while
+        // blocked, and only a DM can be muted.
+        if (_touch && !isBlocked && (isFriend || inTheirDm)) ...[
+          const SizedBox(width: HollowSpacing.xs),
+          _DmNotifyButton(master: master, size: iconSize),
+        ],
         if (!_touch && _canManageMember()) ...[
           const SizedBox(width: HollowSpacing.xs),
           HollowIconButton(
@@ -816,7 +845,7 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
     if (serverId == null) return false;
     final myRole = ref.watch(myRoleProvider(serverId)).valueOrNull ?? 'member';
     final perms = ref.watch(myPermissionsProvider(serverId)).valueOrNull ?? 0;
-    final targetRole = widget.role ?? 'member';
+    final targetRole = _role() ?? 'member';
     return (canManageRole(myRole, targetRole) &&
             assignableRoles(myRole).isNotEmpty) ||
         (perms & Permission.manageRoles) != 0 ||
@@ -965,6 +994,47 @@ class _Banner extends ConsumerWidget {
         fit: BoxFit.cover,
         errorWidget: flat,
       ),
+    );
+  }
+}
+
+/// Mutes or unmutes notifications from a DM, keyed by the MASTER.
+class _DmNotifyButton extends ConsumerWidget {
+  final String master;
+  final double size;
+
+  const _DmNotifyButton({required this.master, required this.size});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final notifying = ref.watch(
+        notificationSettingsProvider.select((s) => s.isDmEnabled(master)));
+    return HollowIconButton(
+      icon: notifying ? LucideIcons.bell : LucideIcons.bellOff,
+      label: notifying ? 'Mute notifications' : 'Unmute notifications',
+      size: size,
+      selected: !notifying,
+      onPressed: () async {
+        try {
+          await ref
+              .read(notificationSettingsProvider.notifier)
+              .setDmEnabled(master, !notifying);
+        } catch (_) {
+          if (context.mounted) {
+            HollowToast.show(context, 'Could not change notifications',
+                type: HollowToastType.error);
+          }
+          return;
+        }
+        // A touch control has no tooltip: say what changed.
+        if (context.mounted) {
+          HollowToast.show(
+            context,
+            notifying ? 'Notifications muted' : 'Notifications unmuted',
+            type: HollowToastType.info,
+          );
+        }
+      },
     );
   }
 }

@@ -9,6 +9,7 @@ Boundary:    TB-1, TB-2
 Traces to:   phase E+F olm C-OLM-08, C-OLM-10; lead L-02
 Attacker:    P-03 stranger running its own client
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -19,7 +20,18 @@ import 'package:hollow/src/core/providers/theme_provider.dart'
 import 'package:hollow/src/core/services/attachment_export.dart'
     show exportAttachmentTo;
 import 'package:hollow/src/core/providers/display_scale_provider.dart';
+import 'package:hollow/src/core/providers/voice_channel_provider.dart'
+    show voiceChannelProvider;
+import 'package:hollow/src/core/providers/settings_provider.dart'
+    show
+        micGainProvider,
+        noiseSuppressAiProvider,
+        noiseSuppressEngineProvider,
+        voiceEnhanceDynamicProvider,
+        voiceEnhanceProvider,
+        voiceEnhanceStrengthProvider;
 import 'package:hollow/src/core/providers/overlay_mic_provider.dart';
+import 'package:hollow/src/core/providers/profile_draft_provider.dart';
 import 'package:hollow/src/core/providers/overlay_runtime_provider.dart';
 import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
 import 'package:hollow/src/core/models/overlay_look.dart';
@@ -30,6 +42,7 @@ import 'package:hollow/src/core/services/window_fullscreen.dart'
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage;
 import 'package:hollow/src/ui/app.dart' show hollowNavigatorKey;
+import 'package:hollow/src/ui/call/call_stage.dart' show CallFullscreenRoute;
 import 'package:hollow/src/ui/chat/audio_message_bubble.dart'
     show AudioMessageBubble;
 import 'package:hollow/src/ui/chat/chat_drop_zone.dart';
@@ -41,6 +54,8 @@ import 'package:hollow/src/ui/dialogs/mnemonic_dialog.dart' show RecoveryPhraseG
 import 'package:hollow/src/ui/chat/video_message_bubble.dart'
     show InlineVideoPlayer, VideoMessageBubble;
 import 'package:video_player/video_player.dart' show VideoPlayer;
+import 'package:vm_service/vm_service.dart' as vm;
+import 'package:vm_service/vm_service_io.dart' as vm;
 import 'package:hollow/src/ui/shop/hollowpack_import.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
@@ -68,6 +83,7 @@ import 'probe_targets.dart';
 /// | `right_click_at` | same as `tap_at` | secondary click on a point |
 /// | `enter_text` | `value`, `target` (default `field`) | types into a field |
 /// | `key` | `value` (`escape`, `enter`, `tab`, ...) | one key press |
+/// | `system_back` | | Android's back, as the OS hands it to the app |
 /// | `scroll` | `target`, `dy`, `dx` | drags a scrollable |
 /// | `wait` | `ms` or `frames` | pumps frames |
 /// | `shot` | `name` | writes a PNG |
@@ -172,15 +188,20 @@ class ProbeRunner {
   /// Painting the root RepaintBoundary works everywhere and needs no driver
   /// support. Platform views (WebRTC video surfaces) do not appear in the
   /// result, which is fine for chrome, menus and dialogs.
-  Future<String?> shot(String name) async {
+  /// [crops] names regions (`name` -> targets, or `{targets, pad}`) whose
+  /// rects, in logical px of the shot, go to `<name>.crops.json` beside it,
+  /// so a before|after sheet can cut the part that matters from each frame.
+  Future<String?> shot(String name,
+      {Map<String, dynamic>? crops, double ratio = 1.0}) async {
     final boundary =
         shotKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
     if (boundary == null) return null;
+    final regions = crops == null ? null : _cropRects(boundary, crops);
     String? path;
     final trace = probeEnv['UI_PROBE_TRACE'] == '1';
     if (trace) debugPrint('[ui-probe] trace: shot $name -> toImage');
     await tester.runAsync(() async {
-      final image = await boundary.toImage(pixelRatio: 1.0);
+      final image = await boundary.toImage(pixelRatio: ratio);
       if (trace) debugPrint('[ui-probe] trace: shot $name <- toImage');
       final data = await image.toByteData(format: ui.ImageByteFormat.png);
       image.dispose();
@@ -189,11 +210,56 @@ class ProbeRunner {
       if (!dir.existsSync()) dir.createSync(recursive: true);
       final file = File('$outDir/$name.png');
       file.writeAsBytesSync(data.buffer.asUint8List());
+      if (regions != null) {
+        File('$outDir/$name.crops.json').writeAsStringSync(jsonEncode({
+          'ratio': ratio,
+          'width': boundary.size.width,
+          'height': boundary.size.height,
+          'crops': regions,
+        }));
+      }
       path = file.path;
       debugPrint('[ui-probe] screenshot -> ${file.absolute.path}');
     });
     return path;
   }
+
+  /// Each crop is the union of every on-stage match of its targets, padded
+  /// and clamped to the shot; null when none of them is on screen.
+  Map<String, List<double>?> _cropRects(
+      RenderRepaintBoundary boundary, Map<String, dynamic> crops) {
+    final out = <String, List<double>?>{};
+    for (final entry in crops.entries) {
+      final spec = entry.value;
+      final targets = spec is Map ? spec['targets'] : spec;
+      final pad = spec is Map ? (spec['pad'] as num?)?.toDouble() ?? 12 : 12.0;
+      Rect? union;
+      for (final target in (targets as List? ?? const [])) {
+        for (final element in ProbeTargets.resolve('$target').evaluate()) {
+          final box = element.renderObject;
+          if (box is! RenderBox || !box.attached || !box.hasSize) continue;
+          final global = MatrixUtils.transformRect(
+              box.getTransformTo(null), Offset.zero & box.size);
+          final rect = Rect.fromPoints(boundary.globalToLocal(global.topLeft),
+              boundary.globalToLocal(global.bottomRight));
+          union = union == null ? rect : union.expandToInclude(rect);
+        }
+      }
+      if (union == null) {
+        out[entry.key] = null;
+        continue;
+      }
+      final r = union.inflate(pad).intersect(Offset.zero & boundary.size);
+      out[entry.key] = [r.left, r.top, r.right, r.bottom];
+    }
+    return out;
+  }
+
+  Map<String, dynamic>? _crops(Map<String, dynamic> step) =>
+      (step['crops'] as Map?)?.cast<String, dynamic>();
+
+  double _ratio(Map<String, dynamic> step) =>
+      (step['ratio'] as num?)?.toDouble() ?? 1.0;
 
   // ---------------------------------------------------------------------------
   // Script mode
@@ -351,6 +417,8 @@ class ProbeRunner {
         'window_state',
         'expect_window_same',
         'focus_state',
+        'mem',
+        'voice_pref',
         'export_attachment',
         'kill_deposit',
         'expect_text',
@@ -369,6 +437,87 @@ class ProbeRunner {
         light ? ThemeMode.light : ThemeMode.dark;
     await settle(frames: step['frames'] as int? ?? 20);
     return 'theme ${light ? 'light' : 'dark'}';
+  }
+
+  /// Memory census for leak soaks (#176): process RSS plus the Dart heap from
+  /// this isolate's own VM service, so native growth = RSS minus Dart.
+  /// `gc: true` (default) collects first; `classes: N` adds the top N Dart
+  /// classes by retained bytes, the diff that names a Dart-side leak.
+  Future<String> _mem(Map<String, dynamic> step) async {
+    final rss = ProcessInfo.currentRss;
+    final out = <String, Object?>{
+      'rssMb': (rss / 1048576).toStringAsFixed(1),
+      'maxRssMb': (ProcessInfo.maxRss / 1048576).toStringAsFixed(1),
+    };
+    final info = await developer.Service.getInfo();
+    final ws = info.serverWebSocketUri;
+    if (ws == null) {
+      out['dart'] = 'no vm service';
+      return 'mem ${jsonEncode(out)}';
+    }
+    final svc = await vm.vmServiceConnectUri(ws.toString());
+    try {
+      var used = 0, cap = 0, ext = 0;
+      final top = <vm.ClassHeapStats>[];
+      final topN = step['classes'] as int? ?? 0;
+      final theVm = await svc.getVM();
+      for (final iso in theVm.isolates ?? const <vm.IsolateRef>[]) {
+        final prof =
+            await svc.getAllocationProfile(iso.id!, gc: step['gc'] != false);
+        used += prof.memoryUsage?.heapUsage ?? 0;
+        cap += prof.memoryUsage?.heapCapacity ?? 0;
+        ext += prof.memoryUsage?.externalUsage ?? 0;
+        if (topN > 0) top.addAll(prof.members ?? const []);
+      }
+      out['heapUsedMb'] = (used / 1048576).toStringAsFixed(1);
+      out['heapCapMb'] = (cap / 1048576).toStringAsFixed(1);
+      out['externalMb'] = (ext / 1048576).toStringAsFixed(1);
+      if (topN > 0) {
+        top.sort((a, b) => (b.bytesCurrent ?? 0).compareTo(a.bytesCurrent ?? 0));
+        out['classes'] = [
+          for (final m in top.take(topN))
+            '${m.classRef?.name}:${m.instancesCurrent}:${m.bytesCurrent}',
+        ];
+      }
+    } finally {
+      await svc.dispose();
+    }
+    final voice = container?.read(voiceChannelProvider.notifier).service;
+    if (voice != null) out['voice'] = await voice.debugMediaCensus();
+    return 'mem ${jsonEncode(out)}';
+  }
+
+  /// Drives the voice settings a soak cycles, through the same notifiers the
+  /// Settings page writes: `{"op":"voice_pref","key":"noise_ai","value":true}`.
+  /// Keys: noise_ai, noise_engine (rnnoise|dfn3), enhance_strength (percent),
+  /// mic_gain, enhance, enhance_dynamic.
+  Future<String> _voicePref(Map<String, dynamic> step) async {
+    final c = container;
+    if (c == null) throw _ProbeFailure('voice_pref needs the provider container');
+    final key = '${step['key']}';
+    final value = step['value'];
+    switch (key) {
+      case 'noise_ai':
+        await c.read(noiseSuppressAiProvider.notifier).setEnabled(value == true);
+      case 'noise_engine':
+        await c.read(noiseSuppressEngineProvider.notifier).setEngine('$value');
+      case 'enhance_strength':
+        await c
+            .read(voiceEnhanceStrengthProvider.notifier)
+            .setStrength((value as num).toDouble());
+      case 'mic_gain':
+        await c.read(micGainProvider.notifier).setGain((value as num).toDouble());
+      case 'enhance':
+        await c.read(voiceEnhanceProvider.notifier).setEnabled(value == true);
+      case 'enhance_dynamic':
+        await c
+            .read(voiceEnhanceDynamicProvider.notifier)
+            .setEnabled(value == true);
+      default:
+        throw _ProbeFailure('voice_pref: unknown key "$key"');
+    }
+    await settle(frames: step['frames'] as int? ?? 4);
+    return 'voice_pref $key=$value';
   }
 
   /// "Listen to my mic now" without the Settings tab: `on` starts the overlay
@@ -522,6 +671,40 @@ class ProbeRunner {
         await settle(frames: step['frames'] as int? ?? 25);
         return 'long-pressed ${step['target']}';
 
+      case 'hold':
+        // A press held for `ms` with a shot taken while still down, then let
+        // go: what a hold-to-preview shows only while held (#159). `mouse`
+        // presses the left button instead of a finger.
+        final finder = _finder(step);
+        _requireHittable(finder, step);
+        final gesture = await tester.startGesture(tester.getCenter(finder),
+            kind: step['mouse'] == true
+                ? PointerDeviceKind.mouse
+                : PointerDeviceKind.touch);
+        await settle(frames: (step['ms'] as int? ?? 900) ~/ 50);
+        final held = step['shot'] == null
+            ? null
+            : await shot('${step['shot']}',
+                crops: _crops(step), ratio: _ratio(step));
+        if (held != null) extra['shot'] = held;
+        await gesture.up();
+        await settle(frames: step['frames'] as int? ?? 25);
+        return 'held ${step['target']}${held == null ? '' : ', wrote $held'}';
+
+      case 'name_color':
+        // Sets the profile draft's name colour field as if picked (#140): the
+        // editor offers swatches and a hue bar only, and a reported colour
+        // such as #C92222 is neither. Settings > Profile's Save then saves it.
+        final host = _consumerElement();
+        if (host == null) {
+          throw _ProbeFailure('no ConsumerWidget is mounted to set it through');
+        }
+        (host as WidgetRef)
+            .read(profileDraftProvider.notifier)
+            .setNameColor('${step['field'] ?? ''}');
+        await settle(frames: step['frames'] as int? ?? 20);
+        return 'name colour ${step['field']}';
+
       case 'hover':
         final finder = _finder(step);
         await _hover(tester.getCenter(finder));
@@ -534,6 +717,12 @@ class ProbeRunner {
         await settle(frames: step['frames'] as int? ?? 25);
         return 'hovering ${point.dx.round()},${point.dy.round()}';
 
+      case 'system_back':
+        // Android's back button or gesture, as the OS hands it to the app.
+        await tester.binding.handlePopRoute();
+        await settle(frames: step['frames'] as int? ?? 25);
+        return 'system back';
+
       case 'drag_at':
         // A drag from a fixed point, for gestures that care where they start
         // (the iOS back swipe from the screen's left edge).
@@ -545,6 +734,36 @@ class ProbeRunner {
         await settle(frames: step['frames'] as int? ?? 25);
         return 'dragged from ${from.dx.round()},${from.dy.round()} by '
             '${delta.dx.round()},${delta.dy.round()}';
+
+      case 'drag_shots':
+        // A mouse drag from a point (`of` + `align` + `dx`/`dy`, or `x`/`y`)
+        // in `steps` moves of `move_dx`/`move_dy`, a shot named `shot`-NN
+        // after each, then let go: a scrollbar thumb drag frame by frame
+        // (#158), where the list must follow the pointer one way.
+        final from = _point(step);
+        final move = Offset((step['move_dx'] as num?)?.toDouble() ?? 0,
+            (step['move_dy'] as num?)?.toDouble() ?? 0);
+        final steps = step['steps'] as int? ?? 10;
+        final name = '${step['shot'] ?? 'drag'}';
+        final drag = await tester.startGesture(from,
+            kind: PointerDeviceKind.mouse);
+        await settle(frames: 4);
+        final shots = <String>[];
+        for (var i = 0; i < steps; i++) {
+          await drag.moveBy(move);
+          await settle(frames: step['frames'] as int? ?? 6);
+          final taken = await shot('$name-${'$i'.padLeft(2, '0')}',
+              crops: _crops(step), ratio: _ratio(step));
+          if (taken != null) shots.add(taken);
+        }
+        await drag.up();
+        await settle(frames: 10);
+        extra['shots'] = shots;
+        return 'dragged from ${from.dx.round()},${from.dy.round()} in $steps '
+            'moves of ${move.dx.round()},${move.dy.round()}';
+
+      case 'frame_shots':
+        return _frameShots(step, extra);
 
       case 'tap_at':
       case 'right_click_at':
@@ -561,6 +780,11 @@ class ProbeRunner {
 
       case 'enter_text':
         final finder = _finder(step, fallbackTarget: 'field');
+        // The binding asks for the keyboard only when the field differs from
+        // the one it last focused, so a field that lost focus since (a button
+        // press) would take the text nowhere. Forget it, so the field is
+        // focused again as a click would.
+        tester.binding.focusedEditable = null;
         await tester.enterText(finder, '${step['value']}');
         await settle(frames: step['frames'] as int? ?? 10);
         return 'typed "${step['value']}"';
@@ -665,7 +889,8 @@ class ProbeRunner {
 
       case 'shot':
         final name = '${step['name'] ?? 'shot'}';
-        final path = await shot(name);
+        final path =
+            await shot(name, crops: _crops(step), ratio: _ratio(step));
         extra['shot'] = path;
         return path == null ? 'no boundary to paint' : 'wrote $path';
 
@@ -747,6 +972,12 @@ class ProbeRunner {
 
       case 'audio_state':
         return _audioState(step);
+
+      case 'mem':
+        return _mem(step);
+
+      case 'voice_pref':
+        return _voicePref(step);
 
       case 'export_attachment':
         return _exportAttachment(step);
@@ -1081,6 +1312,90 @@ class ProbeRunner {
       if (q[key] == null) return false;
     }
     return _rectOf(q, _windowRectKeys) == _rectOf(q, _monitorRectKeys);
+  }
+
+  /// One action (`action`: tap, click, double_click or escape on `target`),
+  /// then `count` frames `step_ms` apart, each painted to `<shot>-NN.png`:
+  /// the frames a transition draws, which a shot after `settle` never sees
+  /// (#170: a fullscreen enter or leave must draw no in-between frame). Every
+  /// frame is painted first and encoded afterwards, so encoding does not
+  /// stretch the gaps; `<shot>.frames.txt` lists each frame's view size,
+  /// fullscreen flag and the fullscreen stage route's animation value.
+  Future<String> _frameShots(
+      Map<String, dynamic> step, Map<String, dynamic> extra) async {
+    final name = '${step['shot'] ?? 'frame'}';
+    final count = step['count'] as int? ?? 20;
+    final gap = Duration(milliseconds: step['step_ms'] as int? ?? 8);
+    final ratio = _ratio(step);
+    final action = '${step['action'] ?? 'tap'}';
+    switch (action) {
+      case 'tap':
+        final finder = _finder(step);
+        _requireHittable(finder, step);
+        await tester.tap(finder, warnIfMissed: false);
+      case 'click':
+      case 'double_click':
+        final at = tester.getCenter(_finder(step));
+        final first =
+            await tester.startGesture(at, kind: PointerDeviceKind.mouse);
+        await first.up();
+        if (action == 'double_click') {
+          await tester.pump(const Duration(milliseconds: 80));
+          final second =
+              await tester.startGesture(at, kind: PointerDeviceKind.mouse);
+          await second.up();
+        }
+      case 'escape':
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      default:
+        throw _ProbeFailure('frame_shots action "$action": tap, click, '
+            'double_click or escape');
+    }
+    final boundary =
+        shotKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+    if (boundary == null) throw _ProbeFailure('no boundary to paint');
+    final images = <ui.Image>[];
+    final lines = <String>[];
+    final clock = Stopwatch()..start();
+    for (var i = 0; i < count; i++) {
+      await tester.pump(gap);
+      final view = tester.view;
+      final size = view.physicalSize / view.devicePixelRatio;
+      final probeContainer = container;
+      final full =
+          probeContainer != null && probeContainer.exists(fullscreenProvider)
+              ? '${probeContainer.read(fullscreenProvider)}'
+              : '-';
+      final stages = find
+          .byType(CallFullscreenRoute, skipOffstage: false)
+          .evaluate()
+          .map((e) => ModalRoute.of(e)?.animation?.value.toStringAsFixed(2))
+          .join(',');
+      lines.add('${'$i'.padLeft(2, '0')} t=${clock.elapsedMilliseconds}ms '
+          'size=${size.width.round()}x${size.height.round()} '
+          'fullscreen=$full stage=${stages.isEmpty ? 'none' : stages}');
+      await tester.runAsync(() async {
+        images.add(await boundary.toImage(pixelRatio: ratio));
+      });
+    }
+    final shots = <String>[];
+    await tester.runAsync(() async {
+      final dir = Directory(outDir);
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      for (var i = 0; i < images.length; i++) {
+        final data =
+            await images[i].toByteData(format: ui.ImageByteFormat.png);
+        images[i].dispose();
+        if (data == null) continue;
+        final file = File('$outDir/$name-${'$i'.padLeft(2, '0')}.png');
+        file.writeAsBytesSync(data.buffer.asUint8List());
+        shots.add(file.path);
+      }
+      File('$outDir/$name.frames.txt').writeAsStringSync('${lines.join('\n')}\n');
+    });
+    extra['shots'] = shots;
+    extra['frames'] = lines;
+    return '$action then ${shots.length} frames ${gap.inMilliseconds}ms apart';
   }
 
   /// The window's fullscreen state, style and rect, plus what Dart believes.

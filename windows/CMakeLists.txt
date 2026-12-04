@@ -49,6 +49,9 @@ endfunction()
 set(FLUTTER_MANAGED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/flutter")
 add_subdirectory(${FLUTTER_MANAGED_DIR})
 
+# Verifies the bundled ffmpeg against its pin; the runner and the install rule read the result.
+include("${CMAKE_CURRENT_SOURCE_DIR}/../third_party/ffmpeg/ffmpeg_pin.cmake")
+
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")
 
@@ -110,28 +113,19 @@ install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
 
-# Copy OpenSSL DLLs required by SQLCipher at runtime.
-set(OPENSSL_BIN_DIR "C:/Program Files/OpenSSL-Win64/bin")
-install(FILES
-  "${OPENSSL_BIN_DIR}/libcrypto-3-x64.dll"
-  "${OPENSSL_BIN_DIR}/libssl-3-x64.dll"
+# SQLCipher's libcrypto, the pinned build only (third_party/openssl).
+include("${CMAKE_CURRENT_SOURCE_DIR}/../third_party/openssl/openssl_win64_pin.cmake")
+install(FILES "${HOLLOW_LIBCRYPTO_DLL}"
   DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
-# Copy bundled ffmpeg binary used by VideoThumbnailService for first-frame
-# WebP thumbnail extraction. Sourced via scripts/fetch_ffmpeg.ps1.
-# See HOLLOW_PLAN.md Phase 6.75 "Video preview in chats".
-set(BUNDLED_FFMPEG_SRC "${CMAKE_SOURCE_DIR}/../vendor/ffmpeg/ffmpeg-win-x64.exe")
-if(EXISTS "${BUNDLED_FFMPEG_SRC}")
-  install(PROGRAMS "${BUNDLED_FFMPEG_SRC}"
+# ffmpeg for VideoThumbnailService and voice notes, only when it matches the pin
+# (third_party/ffmpeg/ffmpeg_pin.cmake, included before the runner).
+if(HOLLOW_FFMPEG_EXE)
+  install(PROGRAMS "${HOLLOW_FFMPEG_EXE}"
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     RENAME "ffmpeg.exe"
     COMPONENT Runtime)
-else()
-  message(WARNING
-    "vendor/ffmpeg/ffmpeg-win-x64.exe not found. "
-    "Run scripts/fetch_ffmpeg.ps1 to populate it. "
-    "Video thumbnail extraction will be disabled at runtime.")
 endif()
 
 # Copy bundled screen audio capturer (out-of-process WASAPI→Opus for screen

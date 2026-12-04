@@ -10,6 +10,25 @@ void _fcLog(String msg) {
   network_api.logFromDart(message: msg);
 }
 
+/// What a [FrameCryptorService.rebindSender] or
+/// [FrameCryptorService.rebindReceiver] left in place.
+enum SframeBind {
+  /// No key yet: nothing is bound, and both ends run untransformed (#27).
+  unkeyed,
+
+  /// The cryptor already sat on it.
+  kept,
+
+  /// A cryptor was made on it; none sat on another one.
+  bound,
+
+  /// A cryptor left another sender or receiver of the same (peer, kind) for it.
+  moved,
+
+  /// The native cryptor could not be made: nothing seals or opens it.
+  failed,
+}
+
 /// Reusable service managing SFrame encryption for WebRTC audio and video,
 /// wrapping flutter_webrtc's FrameCryptor and KeyProvider. One instance per
 /// call session or voice channel session.
@@ -41,6 +60,11 @@ class FrameCryptorService {
 
   /// The native sender or receiver id each cryptor is bound to, by the same keys.
   final Map<String, String> _bound = {};
+
+  /// The sender or receiver object each cryptor was made on, by the same keys:
+  /// libwebrtc names a new sender after its track, so a camera re-added on
+  /// the same track gets the id of the sender it replaced (HOL-SEC-276).
+  final Map<String, Object> _boundTo = {};
 
   /// Serializes every mutation of the cryptor maps.
   ///
@@ -144,11 +168,14 @@ class FrameCryptorService {
           {String kind = 'audio'}) =>
       _serialize(() => _enableForSenderUnlocked(peerId, sender, kind: kind));
 
-  Future<void> _enableForSenderUnlocked(String peerId, RTCRtpSender sender,
+  /// True when a cryptor of ours sits on [sender] for (peerId, kind) after it.
+  Future<bool> _enableForSenderUnlocked(String peerId, RTCRtpSender sender,
       {String kind = 'audio'}) async {
-    if (_keyProvider == null) return;
+    if (_keyProvider == null) return false;
     final key = '$peerId:$kind';
-    if (_senderCryptors.containsKey(key)) return;
+    if (_senderCryptors.containsKey(key)) {
+      return identical(_boundTo['tx:$key'], sender);
+    }
 
     try {
       final cryptor = await _factory.createFrameCryptorForRtpSender(
@@ -166,10 +193,13 @@ class FrameCryptorService {
       await cryptor.setEnabled(true);
       _senderCryptors[key] = cryptor;
       _bound['tx:$key'] = sender.senderId;
+      _boundTo['tx:$key'] = sender;
       _enabled = true;
       _fcLog('[HOLLOW-SFRAME] Sender encryption enabled for $key');
+      return true;
     } catch (e) {
       _fcLog('[HOLLOW-SFRAME] Failed to enable sender encryption for $key: $e');
+      return false;
     }
   }
 
@@ -179,11 +209,14 @@ class FrameCryptorService {
           {String kind = 'audio'}) =>
       _serialize(() => _enableForReceiverUnlocked(peerId, receiver, kind: kind));
 
-  Future<void> _enableForReceiverUnlocked(String peerId, RTCRtpReceiver receiver,
+  /// True when a decryptor of ours sits on [receiver] for (peerId, kind) after it.
+  Future<bool> _enableForReceiverUnlocked(String peerId, RTCRtpReceiver receiver,
       {String kind = 'audio'}) async {
-    if (_keyProvider == null) return;
+    if (_keyProvider == null) return false;
     final key = '$peerId:$kind';
-    if (_receiverCryptors.containsKey(key)) return;
+    if (_receiverCryptors.containsKey(key)) {
+      return identical(_boundTo['rx:$key'], receiver);
+    }
 
     try {
       final cryptor =
@@ -201,9 +234,12 @@ class FrameCryptorService {
       await cryptor.setEnabled(true);
       _receiverCryptors[key] = cryptor;
       _bound['rx:$key'] = receiver.receiverId;
+      _boundTo['rx:$key'] = receiver;
       _fcLog('[HOLLOW-SFRAME] Receiver decryption enabled for $key');
+      return true;
     } catch (e) {
       _fcLog('[HOLLOW-SFRAME] Failed to enable receiver decryption for $key: $e');
+      return false;
     }
   }
 
@@ -268,6 +304,7 @@ class FrameCryptorService {
     final key = '$peerId:$kind';
     final sender = _senderCryptors.remove(key);
     _bound.remove('tx:$key');
+    _boundTo.remove('tx:$key');
     if (sender == null) return;
     try {
       await sender.setEnabled(false);
@@ -290,6 +327,7 @@ class FrameCryptorService {
     final key = '$peerId:$kind';
     final receiver = _receiverCryptors.remove(key);
     _bound.remove('rx:$key');
+    _boundTo.remove('rx:$key');
     if (receiver == null) return;
     try {
       await receiver.setEnabled(false);
@@ -353,38 +391,60 @@ class FrameCryptorService {
 
   /// Moves the (peerId, kind) sender cryptor onto [sender], a track's NEW sender
   /// (every camera enable and device switch adds one), on the current slot. One
-  /// ladder under one lock; nothing is created before a key exists.
-  Future<void> rebindSender(String peerId, RTCRtpSender sender,
-          {required String kind}) =>
+  /// ladder under one lock; nothing is created before a key exists. [fresh]: the
+  /// caller just added [sender] (`addTrack`), so an equal id proves nothing and
+  /// the cryptor is made again unless it was made on this very object.
+  Future<SframeBind> rebindSender(String peerId, RTCRtpSender sender,
+          {required String kind, bool fresh = false}) =>
       _serialize(() async {
-        if (!_enabled) return;
+        if (!_enabled) return SframeBind.unkeyed;
         final key = '$peerId:$kind';
-        if (_senderCryptors.containsKey(key) &&
-            _bound['tx:$key'] == sender.senderId) {
-          return;
+        final held = _senderCryptors.containsKey(key);
+        if (held && identical(_boundTo['tx:$key'], sender)) {
+          return SframeBind.kept;
+        }
+        if (held && !fresh && _bound['tx:$key'] == sender.senderId) {
+          return SframeBind.kept;
         }
         await _disableSenderUnlocked(peerId, kind: kind);
-        await _enableForSenderUnlocked(peerId, sender, kind: kind);
+        if (!await _enableForSenderUnlocked(peerId, sender, kind: kind)) {
+          return SframeBind.failed;
+        }
+        return held ? SframeBind.moved : SframeBind.bound;
       });
 
-  /// Whether [sender] carries [peerId]'s [kind] under a cryptor of ours now.
+  /// Whether a cryptor of ours was made on this [sender] object for [peerId]'s
+  /// [kind] and still is; a wrapper listed again (`getSenders`) is not it.
   bool encrypts(String peerId, RTCRtpSender sender, {required String kind}) =>
       _senderCryptors.containsKey('$peerId:$kind') &&
-      _bound['tx:$peerId:$kind'] == sender.senderId;
+      identical(_boundTo['tx:$peerId:$kind'], sender);
 
   /// The receiving mirror of [rebindSender], for a NEW inbound transceiver.
-  Future<void> rebindReceiver(String peerId, RTCRtpReceiver receiver,
+  Future<SframeBind> rebindReceiver(String peerId, RTCRtpReceiver receiver,
           {required String kind}) =>
       _serialize(() async {
-        if (!_enabled) return;
+        if (!_enabled) return SframeBind.unkeyed;
         final key = '$peerId:$kind';
-        if (_receiverCryptors.containsKey(key) &&
-            _bound['rx:$key'] == receiver.receiverId) {
-          return;
+        final held = _receiverCryptors.containsKey(key);
+        if (held && identical(_boundTo['rx:$key'], receiver)) {
+          return SframeBind.kept;
+        }
+        if (held && _bound['rx:$key'] == receiver.receiverId) {
+          return SframeBind.kept;
         }
         await _disableReceiverUnlocked(peerId, kind: kind);
-        await _enableForReceiverUnlocked(peerId, receiver, kind: kind);
+        if (!await _enableForReceiverUnlocked(peerId, receiver, kind: kind)) {
+          return SframeBind.failed;
+        }
+        return held ? SframeBind.moved : SframeBind.bound;
       });
+
+  /// Whether a decryptor of ours was made on this [receiver] object for
+  /// [peerId]'s [kind] and still is.
+  bool decrypts(String peerId, RTCRtpReceiver receiver,
+          {required String kind}) =>
+      _receiverCryptors.containsKey('$peerId:$kind') &&
+      identical(_boundTo['rx:$peerId:$kind'], receiver);
 
   /// Disables and cleans up every cryptor for one peer: audio, video, screen
   /// share and the audio it forwards for others.
@@ -423,6 +483,7 @@ class FrameCryptorService {
     }
     _receiverCryptors.clear();
     _bound.clear();
+    _boundTo.clear();
     try { await _keyProvider?.dispose(); } catch (_) {}
     _keyProvider = null;
     _enabled = false;

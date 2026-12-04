@@ -12,6 +12,7 @@ Boundary:    TB-2 (contacts)
 Traces to:   phase B re-check dm A-DM-09, identity FriendRequest rows
 Attacker:    a relay or mailbox holding a request back; a removed device
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

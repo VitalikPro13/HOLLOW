@@ -28,7 +28,7 @@ The `NodeState` struct holds:
 
 ## NodeState Visibility
 
-`NodeState` and `get_node()` are `pub(crate)`, meaning other files in the `api/` module (like `api/storage.rs`, `api/crdt.rs`, `api/share.rs`) can also access the command sender to dispatch `NodeCommand`s. This is how CRDT operations, vault operations, and share operations route commands through the same channel without duplicating the static pattern.
+`NodeState` and `get_node()` are `pub(crate)`, meaning other files in the `api/` module (like `api/storage.rs`, `api/crdt.rs`) can also access the command sender to dispatch `NodeCommand`s. This is how CRDT operations, vault operations, and share operations route commands through the same channel without duplicating the static pattern.
 
 ## start_node() — Node Initialization
 
@@ -91,7 +91,7 @@ This function serves two purposes:
 1. **Logging:** A large `match &event` block logs every event variant to `hollow_debug.log` via `hollow_log!()`. This provides release-build diagnostics. Not all variants are logged — the catch-all `_ => {}` silently passes less interesting events (vault events, share events, etc. that are logged elsewhere).
 
 2. **Type conversion:** A second `match event` (by value) converts each `node::NetworkEvent` variant into the corresponding FFI `NetworkEvent` variant. Most conversions are 1:1 field copies. Notable transformations:
-   - `FileHeaderReceived`: flattens `video_thumb: Option<node::VideoThumbRef>` into `video_thumb: Option<VideoThumbRef>` via `VideoThumbRef::from()`, and splits `share_ref: Option<node::ShareRef>` into two separate fields: `share_root_hash: Option<String>` and `share_key_hex: Option<String>` (because FRB handles flat Option fields better than nested structs in some cases).
+   - `FileHeaderReceived`: flattens `video_thumb: Option<node::VideoThumbRef>` into `video_thumb: Option<VideoThumbRef>` via `VideoThumbRef::from()`.
    - `ShareList`: maps `Vec<node::ShareEntryRef>` to `Vec<ShareEntry>` field by field.
    - `LinkPreviewRef`: uses `Into::into` trait implementations for bidirectional conversion.
 
@@ -119,7 +119,7 @@ The FFI-facing event enum — ~80 variants covering every domain in the app. Org
 
 **Pinned messages:** `MessagePinned`, `MessageUnpinned`.
 
-**File transfer (Phase 3.5):** `FileHeaderReceived` (includes `video_thumb: Option<VideoThumbRef>`, `share_root_hash`, `share_key_hex`), `FileProgress`, `FileCompleted`, `FileFailed`.
+**File transfer (Phase 3.5):** `FileHeaderReceived` (includes `video_thumb: Option<VideoThumbRef>`, `thumb_b64`), `FileProgress`, `FileCompleted`, `FileFailed`.
 
 **Vault shards (Phase 4):** `ShardStored`, `ShardStoreAckReceived`, `ShardStoreFailed`, `ShardDeleted`, `ShardReceived`, `ShardRequestFailed`.
 
@@ -137,7 +137,6 @@ The FFI-facing event enum — ~80 variants covering every domain in the app. Org
 
 **Recovery pool:** `RecoveryPoolCreated`, `RecoveryPoolJoined`, `RecoveryPoolJoinFailed`, `RecoveryPoolMemberJoined`, `RecoveryPoolMemberLeft`, `RecoveryPoolStatus`, `RecoveryPoolShardTransferred`, `RecoveryPoolFileRecovered`, `RecoveryPoolStopped`.
 
-**Hollow Share (Phase 7A):** `ShareManifestReady`, `ShareProgress`, `ShareCompleted`, `ShareFailed`, `ShareSeedingChanged`, `ShareCreated`, `ShareCreatedHidden`, `ShareList`, `ShareNeedWebRtc`.
 
 **License/Twitch/Budget:** `LicenseError`, `TwitchJoinRejected`, `RoomBudgetUpdate`, `RoomCapHit`.
 
@@ -179,7 +178,7 @@ This is a synchronous blocking send from the FFI thread into the async event loo
 
 ## revoke_device(device_peer_id, lost_since_ms, with_dependents) (0.14)
 
-Removes one of OUR OWN devices: `lost_since_ms` None = retired (keeps what it did); Some = lost or stolen (keeps only what predates that moment). `with_dependents` also removes the devices only it placed; those linked after the moment go regardless. Refused for the running device or an id that is not ours. The removal moves the join lock of every server of the identity (`relay_uws_server` "Join lock chains").
+Removes one of OUR OWN devices: `lost_since_ms` None = retired (keeps what it did); Some = lost or stolen (keeps only what predates that moment). `with_dependents` also removes the devices only it placed; those linked after the moment go regardless. Refused for the running device or an id that is not ours. The removal moves the join lock of every server of the identity (`relay_uws_server` "Join lock chains"). Trap (HOL-SEC-216, 0.14.3): a lost removal settles a server only from records this device holds from before that moment (`restore_flow::held_before`); a server it first held later gets no settling or retire from it, and one we own goes to the members' witnesses through a `lost_restore:{sid}` row that survives a restart (`security_write_gates` §80).
 
 ## set_license_key()
 
@@ -387,9 +386,9 @@ Does NOT send a graceful shutdown command — `notify_shutdown()` should be call
 
 ### send_file()
 
-`network.rs:send_file(peer_id, server_id, channel_id, file_path, message_id, message_text, vthumb, override_width, override_height, share_root_hash, share_key_hex, is_voice, poster_bytes, album)` -> `Result<(), String>`
+`network.rs:send_file(peer_id, server_id, channel_id, file_path, message_id, message_text, vthumb, override_width, override_height, is_voice, poster_bytes, album)` -> `Result<(), String>`
 
-Sends `NodeCommand::SendFile`. Handles both DM and channel file sends based on which IDs are provided (empty strings filtered to `None`). The `share_root_hash`/`share_key_hex` pair is reassembled into `Option<node::ShareRef>` for share-backed large files (>34 MB). `vthumb` is converted to internal `node::VideoThumbRef` for video thumbnail back-references. `override_width`/`override_height` are for video files where Dart passes pixel dimensions (Rust extracts these itself for images). `album` (trailing) = the signed album id shared by 1 to 10 back-to-back sends; empty = none, a non-UUID returns `Err("Invalid album id")`.
+Sends `NodeCommand::SendFile`. Handles both DM and channel file sends based on which IDs are provided (empty strings filtered to `None`). `vthumb` is converted to internal `node::VideoThumbRef` for video thumbnail back-references. `override_width`/`override_height` are for video files where Dart passes pixel dimensions (Rust extracts these itself for images). `album` (trailing) = the signed album id shared by 1 to 10 back-to-back sends; empty = none, a non-UUID returns `Err("Invalid album id")`.
 
 ### request_file_from_peer()
 
@@ -443,13 +442,7 @@ Sends `NodeCommand::WebRtcSendSignal`. Dart calls this to send an SDP offer/answ
 
 `network.rs:webrtc_transfer_complete(transfer_id, temp_path, sender_peer_id, kind, shard_index)` -> `Result<(), String>`
 
-Sends `NodeCommand::WebRtcTransferComplete` with `chunk_index: 0`. Receiver-side notification that a WebRTC file transfer finished. Rust decrypts and processes the received file.
-
-### webrtc_share_chunk_complete()
-
-`network.rs:webrtc_share_chunk_complete(transfer_id, temp_path, sender_peer_id, chunk_index)` -> `Result<(), String>`
-
-Sends `NodeCommand::WebRtcTransferComplete` with `kind: "share_chunk"` and `shard_index: 0`. Distinct from `webrtc_transfer_complete()` because share chunks need a 32-bit `chunk_index` (up to 4 billion chunks per share). Routes into the share handler verify+decrypt+write path.
+Sends `NodeCommand::WebRtcTransferComplete`. Receiver-side notification that a WebRTC file transfer finished. Rust decrypts and processes the received file.
 
 ### webrtc_send_complete()
 

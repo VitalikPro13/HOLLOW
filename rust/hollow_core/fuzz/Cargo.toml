@@ -179,13 +179,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "share_wire"
-path = "fuzz_targets/share_wire.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "signed_ext"
 path = "fuzz_targets/signed_ext.rs"
 test = false

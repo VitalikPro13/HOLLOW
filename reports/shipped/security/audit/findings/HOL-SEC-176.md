@@ -17,6 +17,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-19; design D (HOL-SEC-042..044)
 Attacker:    P-05 member with a ground master id
 Found:       2026-10-22 (wave g13, hostile review of track s3)
+Affected:    0.12.0 to 0.12.2
 ```
 
 ## Description

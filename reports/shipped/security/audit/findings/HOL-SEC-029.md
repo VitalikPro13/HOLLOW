@@ -17,6 +17,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-21; candidate I2 (evidence relay:A-12a, identity:S8)
 Attacker:    P-02 any account, the thief of the device or anyone helping
 Found:       2026-09-26, phase B relay pass; confirmed by reading 2026-09-27
+Affected:    the official relay until Sep 27, 2026; no released client used it
 ```
 
 ## Description

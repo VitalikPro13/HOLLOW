@@ -12,6 +12,7 @@ Boundary:    TB-3
 Traces to:   phase B re-check files A-R4; rule safe_file_name
 Attacker:    a recovery pool member
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release with the vault through 0.11.1
 ```
 
 ## Description

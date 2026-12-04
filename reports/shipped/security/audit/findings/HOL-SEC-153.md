@@ -9,6 +9,7 @@ Boundary:    TB-3
 Traces to:   phase E+F identity part 2 C-IDENTITY-06; AR-15
 Attacker:    P-08 master-key holder
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    none (caught before release)
 ```
 
 ## Description

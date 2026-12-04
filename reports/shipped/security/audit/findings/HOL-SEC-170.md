@@ -16,6 +16,7 @@ Traces to:   C-25; RESUMABLE_SESSIONS_PLAN.md section 4 ("a stranger filling rin
              HOL-SEC-070 (same class: a table charged to the wrong party)
 Attacker:    P-05 co-member of a busy room, with throwaway identities; P-03 where a room is open
 Found:       2026-10-07 (wave 2 bounds review)
+Affected:    none (caught before release)
 ```
 
 ## Description

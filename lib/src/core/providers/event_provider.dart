@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/friendly_error.dart';
@@ -35,7 +34,6 @@ import 'package:hollow/src/core/services/pending_join_ffi.dart'
     show discardPendingJoin;
 import 'package:hollow/src/core/providers/security_alerts_provider.dart';
 import 'package:hollow/src/core/providers/selected_peer_provider.dart';
-import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
 import 'package:hollow/src/core/providers/split_view_provider.dart';
 import 'package:hollow/src/core/providers/avatar_frame_provider.dart';
 import 'package:hollow/src/core/providers/server_avatar_anim_provider.dart';
@@ -70,7 +68,6 @@ import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/providers/overlay_runtime_provider.dart';
 import 'package:hollow/src/core/providers/recovery_pool_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
-import 'package:hollow/src/core/providers/share_tab_provider.dart';
 import 'package:hollow/src/core/providers/forwarder_info_provider.dart';
 import 'package:hollow/src/core/providers/ice_config_provider.dart';
 import 'package:hollow/src/core/services/desktop_notification_service.dart'
@@ -78,9 +75,7 @@ import 'package:hollow/src/core/services/desktop_notification_service.dart'
 import 'package:hollow/src/core/services/push_hints_cache.dart';
 import 'package:hollow/src/core/providers/license_key_provider.dart';
 import 'package:hollow/src/core/providers/room_budget_provider.dart';
-import 'package:hollow/src/core/providers/guest_provider.dart';
 import 'package:hollow/src/core/providers/temporary_nickname_provider.dart';
-import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/album_notification_gate.dart';
 import 'package:hollow/src/core/message_preview.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
@@ -92,29 +87,12 @@ import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/core/providers/device_proof_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart';
-import 'package:hollow/src/rust/api/share.dart' as share_api;
 import 'package:hollow/src/core/providers/relay_denial_provider.dart';
 import 'package:hollow/src/ui/dialogs/friends_manager_dialog.dart'
     show handleNicknameLookupFailed, handleNicknameResolved;
 import 'package:hollow/src/ui/dialogs/age_gate_dialogs.dart'
     show offerAgeGateForPhones, showAgeRestrictedJoinDialog;
 import 'package:hollow/src/ui/dialogs/twitch_join_dialog.dart' show showTwitchJoinDialog, handleTwitchJoinResult, showJoinRejectedDialog, showNsfwConfirmDialog;
-
-/// The auto-download setting a share-backed file header is judged by, or null while
-/// its server's catch-up is still running or its channel is not on screen (nothing a
-/// peer posts lands on disk by itself in a channel nobody is looking at). A DM has no
-/// catch-up to wait out: its sync never completes a server's, so waiting would block
-/// every large DM file for good.
-@visibleForTesting
-String? shareAutoDownloadScope({
-  required String serverId,
-  required String senderIdentity,
-  required bool serverSyncDone,
-  required bool channelOnScreen,
-}) {
-  if (serverId.isEmpty) return 'dm:$senderIdentity';
-  return serverSyncDone && channelOnScreen ? 'server:$serverId' : null;
-}
 
 /// A voice channel or meeting of a server the relay now refuses cannot go on
 /// through it: leave it and say why. A meeting is left through its own path at
@@ -210,8 +188,8 @@ void _openOnceListed(ProviderRead read, String serverId) {
 }
 
 void _openJoinedServer(ProviderRead read, String serverId) {
-  // Close any centre tab first: joining out of Browse Public Channels is a
-  // normal flow and the tab would sit on top of the server we just selected (#28).
+  // Close any centre tab first: a join can start while one is open (an invite
+  // link), and the tab would sit on top of the server we just selected (#28).
   setShellTab(read, null);
   read(selectedServerProvider.notifier).state = serverId;
   read(selectedPeerProvider.notifier).state = null;
@@ -232,13 +210,6 @@ void _openJoinedServer(ProviderRead read, String serverId) {
 class EventStreamNotifier extends Notifier<bool> {
   StreamSubscription<NetworkEvent>? _subscription;
   final Map<String, Timer> _syncTimeouts = {};
-
-  /// Tracks shares initiated by share_ref (auto-download on manifest ready).
-  /// Key: rootHash, Value: {sequential, link, fileId}
-  final Map<String, ({bool sequential, String link, String fileId})> _pendingAutoDownloads = {};
-
-  /// Maps share rootHash → file ID for bridging Share events to file transfer state.
-  final Map<String, String> _shareToFileId = {};
 
   /// Message IDs already processed via ChannelMessageReceived, so a
   /// ChannelNotificationHint for the same id is not double-counted.
@@ -263,10 +234,6 @@ class EventStreamNotifier extends Notifier<bool> {
     if (attachments.length != count || attachments.contains(null)) return text;
     return albumPreviewText(attachments);
   }
-
-  /// Servers that have completed their initial message sync. Share-backed files
-  /// auto-download only for live messages, never during the sync burst.
-  final Set<String> _serverSyncDone = {};
 
   @override
   bool build() {
@@ -444,6 +411,7 @@ class EventStreamNotifier extends Notifier<bool> {
     ref.invalidate(myMuteStatusProvider(serverId));
     ref.invalidate(serverRecoveryProvider(serverId));
     ref.invalidate(refoldReviewsProvider(serverId));
+    ref.invalidate(inviteLinkProvider(serverId));
     ref.invalidate(restoreChoicesProvider);
     // Server events reach us once the CRDT actor has committed (the Rust event
     // forwarder waits up to 2 s), so a read here is current; the ramp covers a
@@ -963,7 +931,6 @@ class EventStreamNotifier extends Notifier<bool> {
             :final serverId, :final newMessageCount):
         debugPrint(
             '[HOLLOW] Message sync: $newMessageCount new messages for $serverId');
-        _serverSyncDone.add(serverId);
         _syncTimeouts[serverId]?.cancel();
         _syncTimeouts.remove(serverId);
         ref.read(syncingPeersProvider.notifier).clearServer(serverId);
@@ -1081,6 +1048,7 @@ class EventStreamNotifier extends Notifier<bool> {
         debugPrint('[HOLLOW] Profile updated: $peerId');
         ref.read(profileProvider.notifier).reloadProfile(peerId);
         ref.read(avatarProvider.notifier).invalidate(peerId);
+        ref.read(systemNotificationProvider.notifier).forgetAvatar(peerId);
         ref.invalidate(bannerProvider(peerId));
         ref.invalidate(showcaseAssetsProvider(peerId));
         // A re-announce is our one signal that this peer is reachable again, which
@@ -1230,6 +1198,9 @@ class EventStreamNotifier extends Notifier<bool> {
         debugPrint('[HOLLOW] Friend rejected by $peerId');
         ref.read(friendsProvider.notifier).loadAll();
 
+      case NetworkEvent_FriendRequestsWaitingChanged():
+        ref.read(friendsProvider.notifier).loadAll();
+
       case NetworkEvent_FriendsBackfilled(:final count):
         // Multi-device: a sibling shared our identity's friend list and the node
         // inserted rows. Reload so device-collapse online status can resolve them.
@@ -1341,6 +1312,7 @@ class EventStreamNotifier extends Notifier<bool> {
 
       case NetworkEvent_RelayConnected():
         ref.read(relayLoginDenialProvider.notifier).state = null;
+        ref.read(relayKeyFullProvider.notifier).state = false;
         ref.read(connectionStatusProvider.notifier).onRelayEvent(event);
         // After the status, so the link flow reads the relay as up.
         ref.read(deviceLinkSyncProvider.notifier).onRelayConnected();
@@ -1433,11 +1405,8 @@ class EventStreamNotifier extends Notifier<bool> {
       case NetworkEvent_FileHeaderReceived(
             :final fileId, :final fileName, :final sizeBytes,
             :final isImage, :final width, :final height,
-            :final messageId, :final senderId,
-            :final serverId, :final channelId,
-            :final videoThumb,
-            :final shareRootHash, :final shareKeyHex, :final thumbB64):
-        debugPrint('[HOLLOW] File header: $fileId ($fileName, $sizeBytes bytes)${shareRootHash != null ? ' [share-backed]' : ''}');
+            :final serverId, :final videoThumb):
+        debugPrint('[HOLLOW] File header: $fileId ($fileName, $sizeBytes bytes)');
         // In erasure coding mode (6+ members), file data comes via vault shards,
         // not P2P streaming — so don't mark as "downloading".
         final isVaultMode = serverId.isNotEmpty &&
@@ -1451,79 +1420,8 @@ class EventStreamNotifier extends Notifier<bool> {
               height: height?.toInt(),
               isVaultMode: isVaultMode,
               videoThumb: videoThumb,
-              shareRootHash: shareRootHash,
             );
-        // Guest live path: the public-channel file message's metadata arrives right
-        // after the row, so attach it (a RAM-only no-op for rows that carry one).
-        if (serverId.isNotEmpty && channelId.isNotEmpty && messageId.isNotEmpty) {
-          final dotExt = fileName.contains('.') ? fileName.split('.').last : '';
-          ref.read(channelChatProvider.notifier).attachFileMeta(
-                serverId, channelId, messageId,
-                FileAttachment(
-                  fileId: fileId,
-                  fileName: fileName,
-                  fileExt: dotExt,
-                  mimeType: '',
-                  sizeBytes: sizeBytes.toInt(),
-                  isImage: isImage,
-                  width: width?.toInt(),
-                  height: height?.toInt(),
-                  totalChunks: 0,
-                  videoThumb: videoThumb,
-                  shareRootHash: shareRootHash,
-                  shareKeyHex: shareKeyHex,
-                  thumbB64: thumbB64,
-                ),
-              );
-        }
         _reloadChatForFile(fileId);
-
-        // A hidden server's media is never pulled on its own.
-        if (shareRootHash != null && shareKeyHex != null && !_ageHidden(serverId)) {
-          final scope = shareAutoDownloadScope(
-            serverId: serverId,
-            senderIdentity: ref.read(deviceLinkProvider).identityOf(senderId),
-            serverSyncDone: _serverSyncDone.contains(serverId),
-            channelOnScreen: ref
-                .read(channelsOnScreenProvider)
-                .contains((serverId: serverId, channelId: channelId)),
-          );
-          if (scope == null) {
-            debugPrint('[HOLLOW] Share-backed file during sync or off screen — skipping auto-download for $fileId');
-          } else {
-          // Per-conversation override then global threshold; 0 = off (#41).
-          final thresholdMb = effectiveAutoDownloadMbRead(ref, scope);
-          final autoDownloadThreshold = thresholdMb * 1024 * 1024;
-          final autoDownload =
-              thresholdMb > 0 && sizeBytes.toInt() <= autoDownloadThreshold;
-          final isVideo = const {'mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'}
-              .contains(fileName.split('.').last.toLowerCase());
-
-          _shareToFileId[shareRootHash] = fileId;
-
-          if (autoDownload) {
-            debugPrint('[HOLLOW] Share-backed file <=${thresholdMb}MB — auto-downloading $fileId');
-            _pendingAutoDownloads[shareRootHash] = (
-              sequential: isVideo,
-              link: 'hollow://share/$shareRootHash',
-              fileId: fileId,
-            );
-            share_api.shareStartFromRef(
-              rootHash: shareRootHash,
-              keyHex: shareKeyHex,
-              saveDir: '',
-              sequential: isVideo,
-              serverId: serverId,
-              contextType: 'channel',
-            ).catchError((e) {
-              debugPrint('[HOLLOW] Failed to initiate share: $e');
-              _pendingAutoDownloads.remove(shareRootHash);
-            });
-          } else {
-            debugPrint('[HOLLOW] Share-backed file >${thresholdMb}MB — manual download required for $fileId');
-          }
-          } // end sync-done else
-        }
 
       case NetworkEvent_FileProgress(
             :final fileId, :final chunksReceived, :final totalChunks):
@@ -1651,10 +1549,9 @@ class EventStreamNotifier extends Notifier<bool> {
 
       case NetworkEvent_WebRtcSendFile(
             :final peerId, :final transferId, :final filePath,
-            :final totalSize, :final kind, :final shardIndex, :final chunkIndex):
+            :final totalSize, :final kind, :final shardIndex):
         ref.read(webRtcProvider.notifier).handleSendFile(
-              peerId, transferId, filePath, totalSize.toInt(), kind, shardIndex,
-              chunkIndex: chunkIndex);
+              peerId, transferId, filePath, totalSize.toInt(), kind, shardIndex);
 
       case NetworkEvent_SiblingCallState(
             :final device,
@@ -1684,7 +1581,8 @@ class EventStreamNotifier extends Notifier<bool> {
         final callMaster =
             ref.read(deviceLinkProvider).identityOf(peerId);
         ref.read(callProvider.notifier).handleCallSignal(
-              callMaster, signalType, payload);
+              callMaster, signalType, payload,
+              fromDevice: peerId);
 
       case NetworkEvent_VoiceChannelJoined(
             :final serverId, :final channelId, :final peerId, :final isSelf):
@@ -1879,82 +1777,12 @@ class EventStreamNotifier extends Notifier<bool> {
         ref.read(recoveryPoolProvider.notifier).onFileRecovered(serverId, contentId, diskPath);
       case NetworkEvent_RecoveryPoolStopped(:final serverId):
         ref.read(recoveryPoolProvider.notifier).onPoolStopped(serverId);
-      case NetworkEvent_ShareManifestReady(
-            :final rootHash, :final fileName, :final totalSize, :final chunkCount):
-        debugPrint('[HOLLOW-SHARE] manifest ready: $fileName ($totalSize bytes, $chunkCount chunks) root=$rootHash');
-        ref.read(shareTabProvider.notifier).handleShareManifestReady(rootHash, fileName, totalSize.toInt(), chunkCount);
-
-        final pending = _pendingAutoDownloads.remove(rootHash);
-        if (pending != null) {
-          debugPrint('[HOLLOW-SHARE] Auto-starting download for share-backed file $rootHash');
-          share_api.shareStartDownload(
-            rootHash: rootHash,
-            saveDir: '',
-            link: pending.link,
-            sequential: pending.sequential,
-          ).catchError((e) {
-            debugPrint('[HOLLOW] Auto-download failed: $e');
-          });
-        }
-      case NetworkEvent_ShareProgress(
-            :final rootHash, :final chunksHave, :final chunksTotal, :final seeders, :final leechers, :final bytesPerSec):
-        debugPrint('[HOLLOW-SHARE] progress $rootHash: $chunksHave/$chunksTotal chunks, $seeders seeders, $leechers leechers, $bytesPerSec B/s');
-        ref.read(shareTabProvider.notifier).handleShareProgress(rootHash, chunksHave, chunksTotal, seeders, leechers, bytesPerSec.toInt());
-        final progressFileId = _shareToFileId[rootHash];
-        if (progressFileId != null) {
-          ref.read(fileTransferProvider.notifier).onFileProgress(
-            progressFileId, chunksHave, chunksTotal,
-          );
-          ref.read(fileTransferProvider.notifier).onSeedersUpdate(
-            progressFileId, seeders,
-          );
-        }
-      case NetworkEvent_ShareCompleted(:final rootHash, :final diskPath):
-        debugPrint('[HOLLOW-SHARE] completed $rootHash → $diskPath');
-        ref.read(shareTabProvider.notifier).handleShareCompleted(rootHash, diskPath);
-        final completedFileId = _shareToFileId.remove(rootHash);
-        if (completedFileId != null) {
-          debugPrint('[HOLLOW-SHARE] Bridging share completion to file $completedFileId → $diskPath');
-          // Rust refuses bytes that are not the file its id commits to, so the card
-          // completes only once it agrees.
-          storage_api.markFileComplete(fileId: completedFileId, diskPath: diskPath).then((_) {
-            ref.read(fileTransferProvider.notifier).onFileCompleted(completedFileId, diskPath);
-            _reloadChatForFile(completedFileId);
-          }).catchError((Object e) {
-            debugPrint('[HOLLOW] markFileComplete failed: $e');
-            ref.read(fileTransferProvider.notifier).onFileFailed(completedFileId, friendlyError(e));
-          });
-        }
-      case NetworkEvent_ShareFailed(:final rootHash, :final error):
-        debugPrint('[HOLLOW-SHARE] failed $rootHash: $error');
-        ref.read(shareTabProvider.notifier).handleShareFailed(rootHash, error);
-      case NetworkEvent_ShareSeedingChanged(
-            :final rootHash, :final seeding, :final seeders, :final leechers, :final bytesUploaded):
-        debugPrint('[HOLLOW-SHARE] seeding changed $rootHash: seeding=$seeding seeders=$seeders leechers=$leechers uploaded=$bytesUploaded');
-        ref.read(shareTabProvider.notifier).handleShareSeedingChanged(rootHash, seeding, seeders, leechers, bytesUploaded.toInt());
-      case NetworkEvent_ShareCreated(
-            :final rootHash, :final link, :final fileName, :final totalSize):
-        debugPrint('[HOLLOW-SHARE] created $fileName ($totalSize bytes) root=$rootHash link=$link');
-        ref.read(shareTabProvider.notifier).handleShareCreated(rootHash, link, fileName, totalSize.toInt());
-        ref.read(fileTransferProvider.notifier).onShareCreatedForFile(link, fileName, rootHash);
-      case NetworkEvent_ShareCreatedHidden(
-            :final rootHash, :final keyHex, :final fileName, :final totalSize):
-        debugPrint('[HOLLOW-SHARE] hidden share created $fileName ($totalSize bytes) root=$rootHash key=${keyHex.substring(0, 8)}...');
-      case NetworkEvent_ShareList(:final entries):
-        debugPrint('[HOLLOW-SHARE] list: ${entries.length} entries');
-        ref.read(shareTabProvider.notifier).handleShareList(entries);
-      case NetworkEvent_ShareNeedWebRtc(:final peerId, :final hidden):
-        // Share rides its OWN peer connection: the general one carries TURN (and is
-        // TURN-only under "Always relay calls"), and Share must stay off the relay.
-        ref.read(webRtcProvider.notifier).ensureShareConnection(
-              peerId,
-              hidden
-                  ? ref.read(streamIceConfigProvider)
-                  : ref.read(shareIceConfigProvider),
-            );
-
       case NetworkEvent_LicenseError(:final reason):
-        ref.read(licenseErrorProvider.notifier).state = reason;
+        ref.read(relayKeyFullProvider.notifier).state =
+            reason == kLicenseKeyInUse;
+        if (reason != kLicenseKeyNotFull) {
+          ref.read(licenseErrorProvider.notifier).state = reason;
+        }
 
       // The relay's operator refuses a server or meeting: it opens read-only.
       case NetworkEvent_ServerUnavailable(:final serverId):
@@ -1993,13 +1821,9 @@ class EventStreamNotifier extends Notifier<bool> {
 
       case NetworkEvent_RoomCapHit(:final room):
         debugPrint('[HOLLOW] Room cap hit: $room');
-        final kind = room.startsWith('share:')
-            ? 'Share'
-            : room.startsWith('inbox:')
-                ? 'Inbox'
-                : 'Connection';
+        final kind = room.startsWith('inbox:') ? 'Inbox' : 'Connection';
         showEventToast(
-          '$kind limit reached. Try leaving unused servers or stopping share seeds.',
+          '$kind limit reached. Try leaving unused servers.',
           kind: 'room_limit',
           type: HollowToastType.error,
         );
@@ -2085,7 +1909,7 @@ class EventStreamNotifier extends Notifier<bool> {
                   'reached its member limit${max.isEmpty ? '' : ' ($max)'}.',
             );
           }
-        } else if (reason == 'invite_outdated' || reason == 'invite_reset') {
+        } else if (reason == 'invite_outdated' || reason == 'invite_reset' || reason == 'join_withdrawn') {
           final msg = pendingJoinReasonText(reason);
           final handled = handleTwitchJoinResult(success: false, error: msg);
           if (!handled) {
@@ -2117,152 +1941,6 @@ class EventStreamNotifier extends Notifier<bool> {
           final handled = handleTwitchJoinResult(success: false, error: reason);
           if (!handled) {
             showEventToast(reason, kind: 'join_refused', type: HollowToastType.error);
-          }
-        }
-
-      case NetworkEvent_PublicChannelListReceived(
-            :final serverId, :final serverName, :final channels, :final serverAvatar,
-            :final serverBannerThumb):
-        debugPrint('[HOLLOW] Guest: received ${channels.length} public channels for $serverName ($serverId)');
-        ref.read(savedGuestServersProvider.notifier).updateServerName(serverId, serverName);
-        if (serverAvatar != null && serverAvatar.isNotEmpty) {
-          final avatarMap = Map<String, List<int>>.from(ref.read(guestServerAvatarProvider));
-          avatarMap[serverId] = serverAvatar;
-          ref.read(guestServerAvatarProvider.notifier).state = avatarMap;
-        }
-        if (serverBannerThumb != null && serverBannerThumb.isNotEmpty) {
-          final bannerMap = Map<String, List<int>>.from(ref.read(guestServerBannerProvider));
-          bannerMap[serverId] = serverBannerThumb;
-          ref.read(guestServerBannerProvider.notifier).state = bannerMap;
-        }
-        ref.read(guestChannelMapProvider.notifier).setChannels(
-          serverId,
-          channels
-              .map((c) => GuestChannelEntry(
-                    channelId: c.channelId,
-                    name: c.name,
-                    category: c.category,
-                  ))
-              .toList(),
-        );
-        final guestLoading = Set<String>.from(ref.read(guestLoadingProvider));
-        guestLoading.remove(serverId);
-        ref.read(guestLoadingProvider.notifier).state = guestLoading;
-
-      case NetworkEvent_PublicChannelSyncReceived(
-            :final serverId, :final channelId, :final messages, :final hasMore, :final senderProfiles):
-        debugPrint('[HOLLOW] Guest: received ${messages.length} messages for $channelId in $serverId');
-        final guestHasMoreMap = Map<String, bool>.from(ref.read(guestHasMoreProvider));
-        guestHasMoreMap['$serverId:$channelId'] = hasMore;
-        ref.read(guestHasMoreProvider.notifier).state = guestHasMoreMap;
-        final chatMessages = messages.map((m) {
-          final reactions = <String, List<String>>{};
-          for (final r in m.reactions) {
-            reactions.putIfAbsent(r.emoji, () => []).add(r.peerId);
-          }
-          // Metadata attachment: the card renders name/size/type and bytes arrive via
-          // requestPublicFile. `diskPath` is set ONLY when previewing our own server,
-          // so the owner's preview renders instantly with no peer fetch.
-          final fm = m.fileMeta;
-          final attachment = fm == null
-              ? null
-              : FileAttachment(
-                  fileId: fm.fileId,
-                  fileName: fm.fileName,
-                  fileExt: fm.fileExt,
-                  mimeType: fm.mimeType,
-                  sizeBytes: fm.sizeBytes.toInt(),
-                  isImage: fm.isImage,
-                  width: fm.width?.toInt(),
-                  height: fm.height?.toInt(),
-                  totalChunks: 0,
-                  chunksReceived: 0,
-                  isComplete: fm.diskPath != null,
-                  diskPath: fm.diskPath,
-                );
-          return ChannelChatMessage(
-            senderId: m.senderId,
-            text: m.text,
-            isMe: false,
-            timestamp: DateTime.fromMillisecondsSinceEpoch(m.timestamp.toInt()),
-            signature: m.signature,
-            publicKey: m.publicKey,
-            messageId: m.messageId,
-            editedAt: m.editedAt != null
-                ? DateTime.fromMillisecondsSinceEpoch(m.editedAt!.toInt())
-                : null,
-            hiddenAt: m.hiddenAt != null
-                ? DateTime.fromMillisecondsSinceEpoch(m.hiddenAt!.toInt())
-                : null,
-            replyToMid: m.replyTo,
-            reactions: reactions,
-            fileAttachment: attachment,
-            // Signature-covered on the Rust side before it reached us, so this renders
-            // like any member's card and still fetches nothing.
-            linkPreview: m.linkPreview,
-          );
-        }).toList();
-        ref.read(channelChatProvider.notifier).setGuestMessages(
-              serverId, channelId, chatMessages);
-
-        // Inject sender profiles so guest-synced peers get names/avatars.
-        if (senderProfiles.isNotEmpty) {
-          final currentGuest = Map<String, GuestSenderProfile>.from(
-              ref.read(guestSenderProfilesProvider));
-          final currentProfiles = Map<String, storage_api.UserProfile>.from(
-              ref.read(profileProvider));
-          for (final p in senderProfiles) {
-            final avatar = p.avatar != null && p.avatar!.isNotEmpty
-                ? Uint8List.fromList(p.avatar!)
-                : null;
-            currentGuest[p.peerId] = GuestSenderProfile(
-              name: p.name ?? '',
-              avatar: avatar,
-            );
-            if (avatar != null) {
-              ref.read(avatarProvider.notifier).setAvatar(p.peerId, avatar);
-            }
-            final existing = currentProfiles[p.peerId];
-            if (p.name != null && p.name!.isNotEmpty &&
-                (existing == null || existing.displayName.isEmpty)) {
-              currentProfiles[p.peerId] = storage_api.UserProfile(
-                peerId: p.peerId,
-                displayName: p.name!,
-                status: existing?.status ?? '',
-                aboutMe: existing?.aboutMe ?? '',
-                updatedAt: existing?.updatedAt ?? 0,
-                avatarBytes: null,
-                bannerBytes: null,
-                twitchUsername: existing?.twitchUsername ?? '',
-                showcaseBoard: existing?.showcaseBoard ?? '',
-                // Frames stay OFF the guest sync path (it ships a 64px avatar thumb), so
-                // this only carries a frame we already knew. Same for the animated hashes.
-                avatarFrame: existing?.avatarFrame ?? '',
-                avatarAnim: existing?.avatarAnim ?? '',
-                bannerAnim: existing?.bannerAnim ?? '',
-                supportCreds: existing?.supportCreds ?? '',
-                nameColor: existing?.nameColor ?? '',
-              );
-            }
-          }
-          ref.read(guestSenderProfilesProvider.notifier).state = currentGuest;
-          ref.read(profileProvider.notifier).state = currentProfiles;
-        }
-
-      case NetworkEvent_PublicChannelConfigChanged(
-            :final serverId, :final channelId, :final isPublic, :final channelName, :final category):
-        debugPrint('[HOLLOW] Guest: channel config changed: $channelId in $serverId is_public=$isPublic');
-        if (isPublic) {
-          ref.read(guestChannelMapProvider.notifier).addChannel(
-            serverId,
-            GuestChannelEntry(channelId: channelId, name: channelName, category: category),
-          );
-        } else {
-          ref.read(guestChannelMapProvider.notifier).removeChannel(serverId, channelId);
-          ref.read(channelChatProvider.notifier).clearGuestChannel(serverId, channelId);
-          if (ref.read(guestSelectedChannelProvider) == channelId &&
-              ref.read(guestSelectedServerProvider) == serverId) {
-            ref.read(guestSelectedChannelProvider.notifier).state = null;
           }
         }
 
@@ -2327,40 +2005,6 @@ class EventStreamNotifier extends Notifier<bool> {
   /// retried. Sourced from the friend AND our own online sibling devices.
   Future<void> requestMissingDmFilesOnOpen(String peerId) =>
       _requestMissingFilesForDm(peerId);
-
-  /// Manually start a share-backed download (issue #41). Registers the same
-  /// bridging state as the auto-download path. The share ref comes from the
-  /// persisted `files.share_ref_json`, so this works after a restart, which a
-  /// direct FileRequest cannot (its response is share-less and hits the size cap).
-  Future<void> startManualShareDownload({
-    required String fileId,
-    required String rootHash,
-    required String keyHex,
-    required String serverId,
-    required bool sequential,
-  }) async {
-    ref.read(fileTransferProvider.notifier).clearDeclined(fileId);
-    _shareToFileId[rootHash] = fileId;
-    _pendingAutoDownloads[rootHash] = (
-      sequential: sequential,
-      link: 'hollow://share/$rootHash',
-      fileId: fileId,
-    );
-    try {
-      await share_api.shareStartFromRef(
-        rootHash: rootHash,
-        keyHex: keyHex,
-        saveDir: '',
-        sequential: sequential,
-        serverId: serverId,
-        contextType: 'channel',
-      );
-    } catch (e) {
-      _pendingAutoDownloads.remove(rootHash);
-      debugPrint('[HOLLOW] Manual share download failed to start: $e');
-      rethrow;
-    }
-  }
 
   /// Request missing files after DM sync, scoped to THIS conversation: the
   /// account-global sweep leaked unrelated file ids to the DM peer.

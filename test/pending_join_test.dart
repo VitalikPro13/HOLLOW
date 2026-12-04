@@ -36,6 +36,11 @@ void main() {
           'Night Shift is full');
     });
 
+    test('a withdrawn ask reads as a sentence', () {
+      expect(pendingJoinReasonText('join_withdrawn'),
+          'This request was withdrawn. Request again to join.');
+    });
+
     test('a nameless private/full still reads', () {
       expect(pendingJoinReasonText('server_private:'),
           'This server is private');

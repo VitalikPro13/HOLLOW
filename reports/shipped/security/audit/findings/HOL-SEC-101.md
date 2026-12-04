@@ -12,6 +12,7 @@ Boundary:    TB-3 (server members) / TB-2 (contacts)
 Traces to:   C-16; phase B re-check channel A-CH02, A-CH05
 Attacker:    a member; a stranger with a relaying member
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

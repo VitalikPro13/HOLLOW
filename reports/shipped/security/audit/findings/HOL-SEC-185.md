@@ -14,6 +14,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   AS-11 (availability)
 Attacker:    none needed; P-05 member asking for pages
 Found:       2026-10-23 (wave g13, storage measurement track)
+Affected:    every release through 0.12.2
 ```
 
 ## Description

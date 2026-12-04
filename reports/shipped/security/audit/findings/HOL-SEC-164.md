@@ -16,6 +16,7 @@ Traces to:   AS-11 (relay availability); RESUMABLE_SESSIONS_PLAN.md section 9.7
              (`inactive` / `active`); wave 1 of resumable sessions
 Attacker:    P-03 stranger with a throwaway identity
 Found:       2026-10-07 (wave 2 review of the resume handshake)
+Affected:    none (caught before release)
 ```
 
 ## Description

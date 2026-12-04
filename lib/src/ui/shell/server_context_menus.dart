@@ -19,7 +19,6 @@ import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/core/providers/sidebar_items_provider.dart';
 import 'package:hollow/src/core/shop_availability.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
-import 'package:hollow/src/ui/chat/hollow_link_utils.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_menu.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
@@ -28,7 +27,6 @@ import 'package:hollow/src/ui/dialogs/invite_dialog.dart';
 import 'package:hollow/src/ui/shell/sidebar_places.dart';
 import 'package:hollow/src/ui/server_settings/server_settings_catalog.dart'
     show confirmDeleteServer, confirmLeaveServer;
-import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 /// The right-click menu for one server icon in the strip.
@@ -66,6 +64,9 @@ List<HollowMenuEntry> _serverIconEntries(
   final muted = menuRef
       .watch(notificationSettingsProvider)
       .isServerMuted(serverId);
+  // An invite from a server that no longer counts us hands out a key it may
+  // have retired.
+  final heldOut = menuRef.watch(serverHeldOutProvider(serverId));
 
   return <HollowMenuEntry>[
     HollowMenuItem(
@@ -94,15 +95,12 @@ List<HollowMenuEntry> _serverIconEntries(
       },
     ),
     const HollowMenuDivider(),
+    if (!heldOut)
     HollowMenuItem(
       icon: LucideIcons.userPlus,
       label: 'Invite people',
       onTap: () =>
-          showInviteDialog(
-              context,
-              serverInviteLinkFor(serverId,
-                  relay: menuRef.read(relayDomainProvider)),
-              serverId),
+          showInviteDialog(context, serverId),
     ),
     HollowMenuItem(
       icon: LucideIcons.settings,

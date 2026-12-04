@@ -121,7 +121,7 @@ Takes the composer's `expandedText()` as the caption, clears the controller, and
 ## File Staging
 
 ### _stageFiles(List<StagedAttachment> incoming)
-The one staging entry (paste, drop, picker). `admitStagedAttachments(context, current: _staged, incoming:)` applies the 10-item album cap (toast for the overflow) and asks ONE `confirmLargeFilesShare` for every file over `kLargeFileThresholdBytes` in the batch (declined ones drop out); then `appendStaged` re-applies the cap against whatever `_staged` became while the question was open. Requests focus.
+The one staging entry (paste, drop, picker). `admitStagedAttachments(context, current: _staged, incoming:)` leaves out every file over `kMaxFileSendBytes` (34 MB, `core/file_send_limit.dart`) with ONE info toast (`fileTooLargeNotice(name)` for one, `filesTooLargeNotice(n)` for several; the rest of the batch stages; Hollow Share and its confirm dialog were removed Nov 2026), then applies the 10-item album cap (toast for the overflow); `appendStaged` re-applies the cap against whatever `_staged` became meanwhile. Requests focus.
 
 ### _stageClipboardImage(String path, String name)
 Called by the clipboard paste handler when an image is found; stages it via `_stageFiles`.
@@ -132,7 +132,7 @@ Opens `FilePicker.platform.pickFiles(allowMultiple: true)` and stages every pick
 ## Voice Recording
 
 ### _stageVoiceMessage(VoiceRecordingResult result)
-Callback from `VoiceRecorderBar` when the user finishes recording. Checks that the `.ogg` file exists; over the large-file threshold it asks `confirmLargeFileShare` (declined = delete the temp file). Otherwise sends it at once via `_sendFiles([...])` named "Voice message.ogg" (the name sets `isVoice`) -- voice messages auto-send without a confirmation step. Sets `_isRecordingVoice = false`.
+Callback from `VoiceRecorderBar` when the user finishes recording. Checks that the `.ogg` file exists; over the 34 MB send limit it deletes the temp file and shows `kVoiceMessageTooLargeNotice` (info toast), nothing is sent. Otherwise sends it at once via `_sendFiles([...])` named "Voice message.ogg" (the name sets `isVoice`) -- voice messages auto-send without a confirmation step. Sets `_isRecordingVoice = false`.
 
 Voice recording is toggled by tapping the microphone button in the input bar. When `_isRecordingVoice` is true, the entire text input row is replaced by `VoiceRecorderBar`. The mic button is disabled when a file is already staged.
 
@@ -265,6 +265,8 @@ File: `lib/src/ui/chat/chat_drop_zone.dart`. `StatefulWidget` wrapping any child
 
 **Events**: `onDragEntered` sets `_dragging = true`, `onDragExited` sets `_dragging = false`, `onDragDone` calls `_handleDrop`.
 
+**Linux drops (#169)**: `desktop_drop` is a VENDORED fork (`packages/desktop_drop`, `dependency_overrides`). Its GTK target list puts `application/vnd.portal.filetransfer` first, and KDE's Dolphin offers that key for every local-file drag (`KUrlMimeData::exportUrlsToPortal`, autostop off) but stops the transfer once the drop finishes. Upstream 0.8.4 let GTK finish the drop and asked the portal from Dart afterwards, so a Dolphin drop always came back empty and nothing happened. The fork asks `RetrieveFiles` asynchronously from the plugin while the drop is still open, finishes it from the reply, and falls back to the source's `text/uri-list` if the portal fails. One drop is open at a time: while it waits (2 s at most), a newer drag is refused in drag-motion, and a superseded drop asks for no fallback and never finishes a context that now belongs to the newer drag (GTK 3 on Wayland keeps one per seat). KWin cancels the first drag's source when a second drag starts on Wayland, so that first drop then stages nothing. GTK4 sources (Nautilus) worked either way, because their transfers end only at the first read. Guard: `test/desktop_drop_linux_guard_test.dart`.
+
 ## ChatInputShortcuts
 
 File: `lib/src/ui/chat/chat_input_shortcuts.dart`. Contains the `handleChatInputKey()` function and supporting utilities.
@@ -303,7 +305,7 @@ Takes controller, before string, and after string. If no text is selected, inser
 
 ## The call in a DM (rebuilt 2026-09-25)
 
-The call UI no longer lives in this file: see wiki `ui_call_surfaces`. Under the header sits `DmCallRow` (ringing out = "Calling X" + Cancel; in the call = both of you as compact tiles, "Voice call" + timer or "Weak connection", an inline share offer with Watch, camera / share / "Open the call" | mute / deafen | Leave). When `watchDmStageShown` is true the message list is replaced by `CallStage(source: DmCallStageSource(peerId))`, the header gets `_InCallMark` ("In a call" + timer) and two panel toggles (Chat, Profile) that swap the ONE right panel: `_StageChatPanel` (320 px, `surface`, the same `_buildMessageArea`) or `DmProfilePanel`. The header's call buttons hide during a call with this person and start through `startDmCallFlow`. Deleted: `_InlineCallPanel*`, `_ScreenShareFullView` (and its camera-promoting `_resolveBig`), `_ScreenShareControlsOverlay`, `_ChatOverlaySlider`, the source pill and helpers, the resizable video area, `components/active_call_bar.dart`, `components/call_video_view.dart`, `ChatOverlayToggleButton`.
+The call UI no longer lives in this file: see wiki `ui_call_surfaces`. Under the header sits `DmCallRow` (ringing out = "Calling X" + Cancel; in the call = both of you as compact tiles, "Voice call" + timer, or the link's state ("Unstable connection", "Reconnecting", "Connection lost") while it is not healthy, an inline share offer with Watch, camera / share / "Open the call" | mute / deafen | Leave). When `watchDmStageShown` is true the message list is replaced by `CallStage(source: DmCallStageSource(peerId))`, the header gets `_InCallMark` ("In a call" + timer) and two panel toggles (Chat, Profile) that swap the ONE right panel: `_StageChatPanel` (320 px, `surface`, the same `_buildMessageArea`) or `DmProfilePanel`. The header's call buttons hide during a call with this person and start through `startDmCallFlow`. Deleted: `_InlineCallPanel*`, `_ScreenShareFullView` (and its camera-promoting `_resolveBig`), `_ScreenShareControlsOverlay`, `_ChatOverlaySlider`, the source pill and helpers, the resizable video area, `components/active_call_bar.dart`, `components/call_video_view.dart`, `ChatOverlayToggleButton`.
 
 ## _DmProfilePanelSlider
 
@@ -361,7 +363,7 @@ The DM list is `ScrollablePositionedList` with `reverse: true`: the NEWEST messa
 
 ## Scrollbar rail (issue #54, 2026-08-21)
 
-The list is built by `reversedChatList`, which since 2026-08-21 hangs `ChatScrollRail` in a column beside it on desktop (index scrollbar + a jump cap at each end). The pane's only job is to pass `onJumpToNewest: _scrollToBottom` — "jump to present" MUST go through the pane, because the display list is frozen while reading (`_frozenLen`) and index 0 is not the newest message until that freeze is released. Mechanics and the traps (reversed index maths, the window-edge dead strip, why it is a column and not an overlay) live in `wiki/ui_chat_pane_shared.md`.
+The list is built by `reversedChatList`, which since 2026-08-21 hangs `ChatScrollRail` in a column beside it on desktop (a scrollbar sized from measured row heights, #158, + a jump cap at each end). The pane's only job is to pass `onJumpToNewest: _scrollToBottom` — "jump to present" MUST go through the pane, because the display list is frozen while reading (`_frozenLen`) and index 0 is not the newest message until that freeze is released. Mechanics and the traps (reversed index maths, the window-edge dead strip, why it is a column and not an overlay) live in `wiki/ui_chat_pane_shared.md`.
 
 ## Message search and the unread line (issue #54, 2026-08-21)
 

@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:hollow/src/core/color_utils.dart';
+import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/models/strip_item.dart';
 import 'package:hollow/src/core/providers/archive_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
@@ -58,6 +59,7 @@ import 'package:hollow/src/ui/components/server_avatar.dart';
 import 'package:hollow/src/ui/components/server_folder_popup.dart';
 import 'package:hollow/src/ui/components/status_dot.dart';
 import 'package:hollow/src/ui/components/voice_here_badge.dart';
+import 'package:hollow/src/ui/dialogs/access_key_full_dialog.dart';
 import 'package:hollow/src/ui/dialogs/create_server_dialog.dart';
 import 'package:hollow/src/ui/dialogs/relay_denied_dialog.dart';
 import 'package:hollow/src/ui/shell/new_server_entry.dart';
@@ -250,10 +252,6 @@ void _openPlace(WidgetRef ref, ShellTab tab) {
       _clearSelection(ref);
     case ShellTab.settings:
       openSettings(ref.read);
-    case ShellTab.guest || ShellTab.share:
-      _closeSplit(ref);
-      setShellTab(ref.read, tab);
-      _clearSelection(ref);
   }
 }
 
@@ -396,6 +394,14 @@ class DockIdentity extends ConsumerWidget {
         subtle: true,
         semanticLabel: '${visual.label}, show why',
         onTap: () => showRelayLoginDenial(context, refusal),
+        borderRadius: BorderRadius.circular(hollow.radiusXs),
+        child: _statusLine(visual.label, hollow.warning),
+      );
+    } else if (overall == OverallConnection.keyFull) {
+      line = HollowPressable(
+        subtle: true,
+        semanticLabel: '${visual.label}, show why',
+        onTap: () => showAccessKeyFull(context),
         borderRadius: BorderRadius.circular(hollow.radiusXs),
         child: _statusLine(visual.label, hollow.warning),
       );
@@ -800,8 +806,12 @@ class _ServerListState extends ConsumerState<_ServerList> {
   }
 
   Widget _buildServer({required int index, required String serverId}) {
-    final name = ref.watch(serverListProvider.select((m) => m[serverId]?.name)) ??
-        '';
+    final listed =
+        ref.watch(serverListProvider.select((m) => m[serverId]?.name));
+    // A layout entry for a server no longer listed (left, removed, or a join
+    // of ours asking again) is no server to open.
+    if (listed == null) return const SizedBox.shrink();
+    final name = serverNameShown(listed);
     final active = serverId == _activeServerId;
     final muted = ref.watch(notificationSettingsProvider
         .select((n) => n.isServerMuted(serverId)));
@@ -838,7 +848,7 @@ class _ServerListState extends ConsumerState<_ServerList> {
                     onOpenSettings: () => _openServerSettings(ref, serverId),
                   ),
           child: ServerAvatar(
-              serverId: serverId, name: name, size: _kTile, animate: active),
+              serverId: serverId, name: listed, size: _kTile, animate: active),
         );
 
     Widget tile = DragTarget<_StripDragData>(
@@ -1096,8 +1106,6 @@ class _ReorderGap extends StatelessWidget {
 /// The dock keeps its own order, Conferences first, as before #141.
 const _kDockPlaceOrder = [
   SidebarItem.conferences,
-  SidebarItem.publicChannels,
-  SidebarItem.share,
   SidebarItem.archive,
   SidebarItem.shop,
 ];

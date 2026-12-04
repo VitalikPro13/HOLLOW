@@ -3,9 +3,11 @@
 #import <WebRTC/WebRTC.h>
 #import <dlfcn.h>
 #import <math.h>
+#import <pthread.h>
 #import <stdatomic.h>
 #import <string.h>
 #import <time.h>
+#import <unistd.h>
 
 // Port of common/cpp/src/flutter_capture_gain_processor.cc — keep in sync.
 // WebRTC's APM delivers float PCM in int16 scale (~ +/-32768), not +/-1.0;
@@ -368,12 +370,15 @@ typedef int32_t (*HollowDfnProcessExFn)(void *, float *, int32_t, int32_t,
                                         int32_t, int32_t);
 typedef float (*HollowDfnLastVadFn)(void *);
 typedef void (*HollowDfnSetF32Fn)(void *, float);
+typedef void (*HollowDfnFreeFn)(void *);
 
 static _Atomic(HollowDfnProcessExFn) gDfnProcessEx;
 static HollowDfnCreateEngineFn gDfnCreateEngine = NULL;
 static HollowDfnLastVadFn gDfnLastVad = NULL;
 static HollowDfnSetF32Fn gDfnSetAttenLim = NULL;
 static HollowDfnSetF32Fn gDfnSetPfBeta = NULL;
+// Optional: without it a replaced engine stays allocated, never broken.
+static HollowDfnFreeFn gDfnFree = NULL;
 static BOOL gDfnBound = NO;
 
 static BOOL HollowDfnBind(void) {
@@ -404,6 +409,7 @@ static BOOL HollowDfnBind(void) {
       NSLog(@"[hollow_dfn] incomplete symbol set — AI NS unavailable");
       return;
     }
+    gDfnFree = (HollowDfnFreeFn)dlsym(RTLD_DEFAULT, "hollow_dfn_free");
     gDfnCreateEngine = create;
     gDfnLastVad = lastVad;
     gDfnSetAttenLim = setAtten;
@@ -412,6 +418,11 @@ static BOOL HollowDfnBind(void) {
     gDfnBound = YES;
   });
   return gDfnBound;
+}
+
+// Leaves the audio thread's handle bracket (see maybeProcessDfn).
+static void HollowDfnSeqExit(_Atomic(uint64_t) **seq) {
+  atomic_fetch_add_explicit(*seq, 1, memory_order_release);
 }
 
 static double HollowDfnNowMs(void) {
@@ -429,9 +440,20 @@ static double HollowDfnNowMs(void) {
   _Atomic(BOOL) _servoHold;
   // AI noise suppression (RNNoise default / DFN3 optional) — mirrors the
   // C++ port's fields. An engine swap publishes a new handle over the old
-  // one (which deliberately leaks — the audio thread may still be in it).
+  // one and frees the old one once the audio thread has left it (#176).
   _Atomic(BOOL) _noiseSuppressAi;
   _Atomic(void *) _dfnHandle;
+  // Audio-thread use counter around the handle (odd = inside a frame).
+  _Atomic(uint64_t) _dfnSeq;
+  // The engine Dart asked for last, with its parameters; _dfnWantLock
+  // orders it against _dfnCreateInFlight so neither side misses the other.
+  int _dfnWantEngine;
+  float _dfnWantAtten;
+  float _dfnWantBeta;
+  pthread_mutex_t _dfnWantLock;
+  // A parameter update staging into the loaded handle vs a retire freeing
+  // it; never taken on the audio thread.
+  pthread_mutex_t _dfnRetireLock;
   _Atomic(int) _dfnEngine;
   _Atomic(BOOL) _dfnCreateInFlight;
   _Atomic(BOOL) _dfnBailed;
@@ -502,6 +524,10 @@ static double HollowDfnNowMs(void) {
     atomic_init(&_servoHold, NO);
     atomic_init(&_noiseSuppressAi, NO);
     atomic_init(&_dfnHandle, NULL);
+    atomic_init(&_dfnSeq, 0);
+    _dfnWantEngine = -1;
+    pthread_mutex_init(&_dfnWantLock, NULL);
+    pthread_mutex_init(&_dfnRetireLock, NULL);
     atomic_init(&_dfnEngine, -1);
     atomic_init(&_dfnCreateInFlight, NO);
     atomic_init(&_dfnBailed, NO);
@@ -540,51 +566,126 @@ static double HollowDfnNowMs(void) {
   if (!enabled || !HollowDfnBind()) {
     return;
   }
-  void *handle = atomic_load_explicit(&_dfnHandle, memory_order_acquire);
-  if (handle != NULL &&
-      atomic_load_explicit(&_dfnEngine, memory_order_relaxed) == engine) {
+  pthread_mutex_lock(&_dfnRetireLock);
+  void *handle = atomic_load_explicit(&_dfnHandle, memory_order_seq_cst);
+  const BOOL loaded =
+      handle != NULL &&
+      atomic_load_explicit(&_dfnEngine, memory_order_relaxed) == engine;
+  if (loaded) {
     // Right engine already loaded: live parameter update (lock-free
-    // staging in the FFI).
+    // staging in the FFI); the lock keeps a retire from freeing it meanwhile.
     gDfnSetAttenLim(handle, attenLimDb);
     gDfnSetPfBeta(handle, postFilterBeta);
+  }
+  pthread_mutex_unlock(&_dfnRetireLock);
+  pthread_mutex_lock(&_dfnWantLock);
+  _dfnWantEngine = engine;
+  _dfnWantAtten = attenLimDb;
+  _dfnWantBeta = postFilterBeta;
+  const BOOL owns = [self tryBeginDfnCreate:engine];
+  pthread_mutex_unlock(&_dfnWantLock);
+  // An owned create must start, or the in-flight flag never clears.
+  (void)loaded;
+  if (!owns) {
     return;
   }
-  BOOL expected = NO;
-  if (!atomic_compare_exchange_strong(&_dfnCreateInFlight, &expected, YES)) {
-    return;  // create already in flight
-  }
-  // One-shot background engine create (RNNoise instant; DFN3 100-500 ms) —
-  // NEVER the audio thread. A different-engine call is a LIVE SWAP: the
-  // new handle is published over the old one, latches reset.
+  // Background engine create (RNNoise instant; DFN3 100-500 ms) — NEVER the
+  // audio thread. A different-engine call is a LIVE SWAP: the new handle is
+  // published over the old one, latches reset, the old one retired; an
+  // engine asked for while this one loaded is created next.
   __weak CaptureGainProcessor *weakSelf = self;
   dispatch_async(
       dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        void *h = gDfnCreateEngine != NULL ? gDfnCreateEngine(engine) : NULL;
-        CaptureGainProcessor *strongSelf = weakSelf;
-        if (strongSelf == NULL) {
-          return;
+        int want = engine;
+        float atten = attenLimDb, beta = postFilterBeta;
+        for (;;) {
+          void *h = gDfnCreateEngine != NULL ? gDfnCreateEngine(want) : NULL;
+          CaptureGainProcessor *strongSelf = weakSelf;
+          if (strongSelf == NULL) {
+            if (h != NULL && gDfnFree != NULL) gDfnFree(h);
+            return;
+          }
+          if (h != NULL) {
+            // Each engine starts with the parameters asked with it.
+            gDfnSetAttenLim(h, atten);
+            gDfnSetPfBeta(h, beta);
+            [strongSelf retireDfnHandle:[strongSelf publishDfnHandle:h
+                                                              engine:want]];
+          }
+          pthread_mutex_lock(&strongSelf->_dfnWantLock);
+          const int next = strongSelf->_dfnWantEngine;
+          const BOOL again = h != NULL && next != want && next >= 0;
+          if (again) {
+            atten = strongSelf->_dfnWantAtten;
+            beta = strongSelf->_dfnWantBeta;
+          } else {
+            atomic_store_explicit(&strongSelf->_dfnCreateInFlight, NO,
+                                  memory_order_seq_cst);
+          }
+          pthread_mutex_unlock(&strongSelf->_dfnWantLock);
+          if (!again) return;
+          want = next;
         }
-        if (h != NULL) {
-          gDfnSetAttenLim(h, attenLimDb);
-          gDfnSetPfBeta(h, postFilterBeta);
-          // Publish + reset the latches/watchdog: a new engine deserves a
-          // fresh verdict.
-          atomic_store_explicit(&strongSelf->_dfnFrames, 0,
-                                memory_order_relaxed);
-          atomic_store_explicit(&strongSelf->_dfnMsEma, 0.0f,
-                                memory_order_relaxed);
-          atomic_store_explicit(&strongSelf->_dfnBailed, NO,
-                                memory_order_relaxed);
-          atomic_store_explicit(&strongSelf->_dfnFormatOk, YES,
-                                memory_order_relaxed);
-          atomic_store_explicit(&strongSelf->_dfnEngine, engine,
-                                memory_order_relaxed);
-          atomic_store_explicit(&strongSelf->_dfnHandle, h,
-                                memory_order_release);
-        }
-        atomic_store_explicit(&strongSelf->_dfnCreateInFlight, NO,
-                              memory_order_release);
       });
+}
+
+// First caller wins the create: nothing loaded for `engine` and no create
+// in flight.
+- (BOOL)tryBeginDfnCreate:(int)engine {
+  if (atomic_load_explicit(&_dfnHandle, memory_order_acquire) != NULL &&
+      atomic_load_explicit(&_dfnEngine, memory_order_relaxed) == engine) {
+    return NO;
+  }
+  BOOL expected = NO;
+  return atomic_compare_exchange_strong(&_dfnCreateInFlight, &expected, YES);
+}
+
+// Publishes `h` with fresh latches (a new engine deserves a fresh verdict)
+// and returns the handle it replaced.
+- (void *)publishDfnHandle:(void *)h engine:(int)engine {
+  atomic_store_explicit(&_dfnFrames, 0, memory_order_relaxed);
+  atomic_store_explicit(&_dfnMsEma, 0.0f, memory_order_relaxed);
+  atomic_store_explicit(&_dfnBailed, NO, memory_order_relaxed);
+  atomic_store_explicit(&_dfnFormatOk, YES, memory_order_relaxed);
+  atomic_store_explicit(&_dfnEngine, engine, memory_order_relaxed);
+  return atomic_exchange_explicit(&_dfnHandle, h, memory_order_seq_cst);
+}
+
+// Frees a replaced handle once no frame can still be inside it: an even use
+// count read after the swap means every later frame loads the new handle. A
+// frame stuck for 2 s keeps the old one (leaked, never freed under it).
+- (void)retireDfnHandle:(void *)old {
+  if (old == NULL || gDfnFree == NULL) return;
+  const uint64_t seen = atomic_load_explicit(&_dfnSeq, memory_order_seq_cst);
+  if (seen & 1u) {
+    BOOL left = NO;
+    for (int i = 0; i < 200; i++) {
+      if (atomic_load_explicit(&_dfnSeq, memory_order_acquire) != seen) {
+        left = YES;
+        break;
+      }
+      usleep(10000);
+    }
+    if (!left) {
+      NSLog(@"[hollow_dfn] audio frame stuck for 2 s; old engine kept");
+      return;
+    }
+  }
+  // A barrier, not held across the free (a DFN3 model takes a while to drop
+  // and a slider step waits on this lock): a parameter update still staging
+  // into `old` ends first, and every later one loads the new handle.
+  pthread_mutex_lock(&_dfnRetireLock);
+  pthread_mutex_unlock(&_dfnRetireLock);
+  gDfnFree(old);
+}
+
+// Plugin-lifetime in the app; a test (or a new owner) drops its engine with
+// it. No create runs here: each holds a strong reference until it ends.
+- (void)dealloc {
+  void *h = atomic_exchange_explicit(&_dfnHandle, NULL, memory_order_seq_cst);
+  if (h != NULL && gDfnFree != NULL) gDfnFree(h);
+  pthread_mutex_destroy(&_dfnWantLock);
+  pthread_mutex_destroy(&_dfnRetireLock);
 }
 
 - (NSDictionary<NSString *, NSNumber *> *)captureLevel {
@@ -795,7 +896,13 @@ static double HollowDfnNowMs(void) {
       atomic_load_explicit(&_dfnBailed, memory_order_relaxed)) {
     return;
   }
-  void *handle = atomic_load_explicit(&_dfnHandle, memory_order_acquire);
+  // Odd while this frame may hold the handle: retireDfnHandle frees a
+  // replaced handle only once it reads an even count after the swap.
+  atomic_fetch_add_explicit(&_dfnSeq, 1, memory_order_seq_cst);
+  _Atomic(uint64_t) *seqExit __attribute__((cleanup(HollowDfnSeqExit))) =
+      &_dfnSeq;
+  (void)seqExit;
+  void *handle = atomic_load_explicit(&_dfnHandle, memory_order_seq_cst);
   if (handle == NULL) {
     return;  // engine still loading (or unavailable) — pass through
   }

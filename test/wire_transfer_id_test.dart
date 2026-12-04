@@ -18,7 +18,6 @@ void main() {
       const hex32 = '0123456789abcdef0123456789abcdef';
       for (final id in [
         hex32,
-        '$hex32:7', // share chunk
         'link_ABC123',
         'a-b_c',
         'a' * 64,
@@ -37,6 +36,10 @@ void main() {
         'a/b',
         'a b',
         'a.b',
+        // A colon names an NTFS alternate data stream; only the removed share
+        // chunks ever used one.
+        '0123456789abcdef0123456789abcdef:7',
+        'a:b',
         '',
       ]) {
         expect(parseWireTransferId(_frame(id), 1), isNull, reason: id);
@@ -70,10 +73,7 @@ void main() {
       }
     });
 
-    test('a share chunk keeps its own id shape', () {
-      const chunk = '0123456789abcdef0123456789abcdef:7';
-      expect(rtcStreamIdFits('share_chunk', chunk), isTrue);
-      expect(isStreamTransferId(chunk), isFalse);
+    test('a stream id parses off the wire', () {
       expect(parseWireTransferId(_frame(streamId), 1), streamId);
     });
   });

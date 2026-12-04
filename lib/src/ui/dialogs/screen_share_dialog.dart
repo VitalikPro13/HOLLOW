@@ -86,11 +86,15 @@ class ScreenShareSelection {
 }
 
 //// Shows the screen share picker, returning null when it is cancelled.
-Future<ScreenShareSelection?> showScreenShareDialog(
-    BuildContext context) async {
+///
+/// [changeSource] picks a new source for a share already running (#172):
+/// only the source is asked, the live share keeps its quality and audio, and
+/// on Wayland the portal always asks afresh.
+Future<ScreenShareSelection?> showScreenShareDialog(BuildContext context,
+    {bool changeSource = false}) async {
   return showHollowDialog<ScreenShareSelection>(
     context: context,
-    builder: (context) => const ScreenShareDialog(),
+    builder: (context) => ScreenShareDialog(changeSource: changeSource),
   );
 }
 
@@ -111,7 +115,15 @@ enum _SourceLoad { loading, ready, denied, failed }
 class ScreenShareDialog extends StatefulWidget {
   final ScreenShareSources sources;
 
-  const ScreenShareDialog({super.key, this.sources = const ScreenShareSources()});
+  /// Picks a new source for the share already running: no quality or audio
+  /// rows, since the live share keeps its own.
+  final bool changeSource;
+
+  const ScreenShareDialog({
+    super.key,
+    this.sources = const ScreenShareSources(),
+    this.changeSource = false,
+  });
 
   @override
   State<ScreenShareDialog> createState() => _ScreenShareDialogState();
@@ -239,17 +251,25 @@ class _ScreenShareDialogState extends State<ScreenShareDialog> {
             .firstOrNull;
       });
 
-      _refreshTimer?.cancel();
-      _refreshTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-        _capturer
-            .updateSources(types: DesktopCaptureSupport.sourceTypes)
-            .catchError((_) => false);
-      });
+      _scheduleRefresh();
     } catch (_) {
       if (!mounted) return;
       setState(() =>
           _load = _isMacOS && !permitted ? _SourceLoad.denied : _SourceLoad.failed);
     }
+  }
+
+  /// The next re-list starts 3 s after the last one ended, never on a fixed
+  /// beat: a refresh the native side answers slowly (while we share, on a busy
+  /// machine) would otherwise queue more behind it on the platform thread.
+  void _scheduleRefresh() {
+    _refreshTimer?.cancel();
+    _refreshTimer = Timer(const Duration(seconds: 3), () async {
+      try {
+        await _capturer.updateSources(types: DesktopCaptureSupport.sourceTypes);
+      } catch (_) {}
+      if (mounted) _scheduleRefresh();
+    });
   }
 
   List<DesktopCapturerSource> get _filteredSources {
@@ -270,7 +290,11 @@ class _ScreenShareDialogState extends State<ScreenShareDialog> {
       // The id is the sentinel the native side maps onto the generic PipeWire
       // capturer, and a fresh pick bumps the restore generation so the portal
       // prompts again.
-      if (_portalFresh) DesktopCaptureSupport.bumpPortalGeneration();
+      // A change of source is a new pick by definition: the same generation
+      // would silently re-share what is already shared.
+      if (_portalFresh || widget.changeSource) {
+        DesktopCaptureSupport.bumpPortalGeneration();
+      }
       final portalId = DesktopCaptureSupport.portalSourceId;
       _log('[SCREEN-AUDIO] Share confirmed: portal id=$portalId '
           'audio=$_shareAudio');
@@ -327,13 +351,15 @@ class _ScreenShareDialogState extends State<ScreenShareDialog> {
 
     return HollowDialogSurface(
       width: 680,
-      maxHeight: 560,
+      // Change mode hides the quality and audio rows; the grid must not
+      // stretch into their space.
+      maxHeight: widget.changeSource ? 408 : 560,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Share your screen',
+            widget.changeSource ? 'Change what you share' : 'Share your screen',
             style: HollowTypography.heading.copyWith(
               color: hollow.textPrimary,
             ),
@@ -359,9 +385,11 @@ class _ScreenShareDialogState extends State<ScreenShareDialog> {
             const SizedBox(height: HollowSpacing.lg),
           ],
 
-          _buildOptions(hollow),
-          const SizedBox(height: HollowSpacing.md),
-          _buildAudio(hollow),
+          if (!widget.changeSource) ...[
+            _buildOptions(hollow),
+            const SizedBox(height: HollowSpacing.md),
+            _buildAudio(hollow),
+          ],
           const SizedBox(height: HollowSpacing.xl),
 
           HollowButtonTouchScope(
@@ -389,7 +417,7 @@ class _ScreenShareDialogState extends State<ScreenShareDialog> {
                 const SizedBox(width: HollowSpacing.sm),
                 HollowButton.filled(
                   onPressed: canShare ? _share : null,
-                  child: const Text('Share'),
+                  child: Text(widget.changeSource ? 'Switch' : 'Share'),
                 ),
               ],
             ),
@@ -588,13 +616,17 @@ class _ScreenShareDialogState extends State<ScreenShareDialog> {
   /// The Wayland portal-first section: one explanatory entry, plus the choice
   /// between a silent re-share and a fresh portal prompt once a grant exists.
   Widget _buildPortalSection(HollowTheme hollow) {
-    final canReuse = DesktopCaptureSupport.portalGrantLikely;
+    final canReuse =
+        DesktopCaptureSupport.portalGrantLikely && !widget.changeSource;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const HollowDialogText(
-          'Press Share and your desktop opens its own dialog. Pick a whole '
-          'screen or a single window there.',
+        HollowDialogText(
+          widget.changeSource
+              ? 'Press Switch and your desktop opens its own dialog. Pick the '
+                  'screen or window to share instead.'
+              : 'Press Share and your desktop opens its own dialog. Pick a '
+                  'whole screen or a single window there.',
         ),
         if (canReuse) ...[
           const SizedBox(height: HollowSpacing.md),

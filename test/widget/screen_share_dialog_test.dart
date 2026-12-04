@@ -48,8 +48,15 @@ class _Capturer extends DesktopCapturer {
     return sources;
   }
 
+  /// Set to hold every refresh until the test completes it.
+  Completer<bool>? updateGate;
+  int updates = 0;
+
   @override
-  Future<bool> updateSources({required List<SourceType> types}) async => true;
+  Future<bool> updateSources({required List<SourceType> types}) async {
+    updates++;
+    return updateGate?.future ?? true;
+  }
 }
 
 class _Sources extends ScreenShareSources {
@@ -64,7 +71,7 @@ class _Sources extends ScreenShareSources {
 }
 
 Future<void> _open(WidgetTester tester, ScreenShareSources sources,
-    {double textScale = 1}) async {
+    {double textScale = 1, bool changeSource = false}) async {
   tester.view.physicalSize = const Size(1440, 900);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
@@ -82,7 +89,9 @@ Future<void> _open(WidgetTester tester, ScreenShareSources sources,
     })),
   ));
   showHollowDialog(
-      context: host, builder: (_) => ScreenShareDialog(sources: sources));
+      context: host,
+      builder: (_) =>
+          ScreenShareDialog(sources: sources, changeSource: changeSource));
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 300));
 }
@@ -107,6 +116,24 @@ void main() {
     expect(find.text('Open System Settings'), findsOneWidget);
     await _close(tester);
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('a slow refresh is never stacked with the next one',
+      (tester) async {
+    final capturer = _Capturer([screen, window])..updateGate = Completer();
+    await _open(tester, _Sources(capturer));
+    await tester.pump(const Duration(seconds: 3));
+    expect(capturer.updates, 1);
+    await tester.pump(const Duration(seconds: 12));
+    expect(capturer.updates, 1,
+        reason: 'refreshes queued behind a slow one freeze the platform thread');
+
+    capturer.updateGate!.complete(true);
+    capturer.updateGate = null;
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 3));
+    expect(capturer.updates, 2, reason: 'the refresh stopped for good');
+    await _close(tester);
+  });
 
   testWidgets('a failed listing is not "No screens found" and can retry',
       (tester) async {
@@ -181,4 +208,43 @@ void main() {
     expect(capturer.removed.hasListener, isFalse);
     expect(capturer.thumbs.hasListener, isFalse);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  // #172: picking a new source for a live share asks only for the source.
+  testWidgets('change mode asks for the source alone and says Switch',
+      (tester) async {
+    ScreenShareSelection? picked;
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    late BuildContext host;
+    await tester.pumpWidget(MaterialApp(
+      theme: HollowThemeData.dark(),
+      home: Scaffold(body: Builder(builder: (context) {
+        host = context;
+        return const SizedBox.expand();
+      })),
+    ));
+    showHollowDialog<ScreenShareSelection>(
+      context: host,
+      builder: (_) => ScreenShareDialog(
+          sources: _Sources(_Capturer([screen, window])), changeSource: true),
+    ).then((v) => picked = v);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('Change what you share'), findsOneWidget);
+    expect(find.text('Share your screen'), findsNothing);
+    expect(find.text('Share audio'), findsNothing,
+        reason: 'the live share keeps its own audio and quality');
+    expect(find.widgetWithText(HollowButton, 'Share'), findsNothing);
+
+    await tester.tap(find.text('Windows'));
+    await tester.pump();
+    await tester.tap(find.text('Notes'));
+    await tester.pump();
+    await tester.tap(find.widgetWithText(HollowButton, 'Switch'));
+    await tester.pumpAndSettle();
+    expect(picked?.sourceId, '1234');
+    expect(picked?.windowHwnd, 1234);
+  });
 }

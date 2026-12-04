@@ -37,7 +37,6 @@ The loop owns ~40 mutable state variables. They are NOT consolidated into a stru
 - `synced_peers: HashSet<String>` — peers we have already triggered sync for this session. Prevents duplicate sync when both WS and signaling fire.
 - `webrtc_peers: HashSet<String>` — peers with active WebRTC data channels. Updated via `NodeCommand::WebRtcPeerConnected/Disconnected`.
 - `active_room: Option<String>` — the current DM room code.
-- `guest_rooms: HashSet<String>` — WS rooms joined as a non-member for browsing public channels (guest sync).
 
 ### Encryption State
 - `olm: OlmManager` — mutable Olm encryption manager for DM sessions.
@@ -76,11 +75,6 @@ The loop owns ~40 mutable state variables. They are NOT consolidated into a stru
 - `voice_channel_gossip_mode: HashMap<String, bool>` — true=gossip, false=mesh per voice channel.
 - `gossip_overlays: HashMap<String, GossipOverlay>` — gossip relay tree state per server room.
 
-### Hollow Share State
-- `share_registry: ShareRegistry` — registry of active share swarms.
-- `seed_budget: SeedBudget` — process-wide outbound seed bandwidth bucket.
-- `last_message_traffic: Instant` — coexistence: messaging/voice sends bump this; share scheduler pauses while recent.
-
 ### Other
 - `recovery_pool_state: Option<RecoveryPoolState>` — evidence recovery pool state.
 - `is_invisible: bool` — invisible mode flag.
@@ -113,7 +107,6 @@ loop {
         _ = gossip_rotation_timer.tick()   => { /* Gossip neighbor rotation (5 min) */ }
         _ = gossip_eviction_timer.tick()   => { /* Gossip dedup eviction (60s) */ }
         _ = gossip_exchange_timer.tick()   => { /* Gossip peer exchange (2 min) */ }
-        _ = share_tick_timer.tick()        => { /* Share scheduler (50ms) */ }
         _ = grant_sweep_timer.tick()       => { /* Temp channel-grant expiry sweep (30s prod, 2s cfg(test)) */ }
     }
 }
@@ -147,11 +140,8 @@ All timers consume their immediate first tick during initialization so they do n
 - `KickMember` / `BanMember` / `UnbanMember` -> `sync_handler::handle_*_member()`
 - `LeaveServer` -> `sync_handler::handle_leave_server()`
 - `CreateLabel` / `DeleteLabel` / `UpdateLabel` / `AssignLabel` / `UnassignLabel` -> `sync_handler::handle_label_op()` with appropriate `CrdtPayload` variant.
-- `SetChannelVisibility` / `SetChannelPosting` / `SetChannelPublic` -> `sync_handler::handle_set_channel_*()`
+- `SetChannelVisibility` / `SetChannelPosting` -> `sync_handler::handle_set_channel_*()`
 - `SetNickname` / `SetTwitchUsername` -> `sync_handler::handle_set_*()`
-- `RequestPublicChannels` -> inline: if member, emit from local state; else join WS room as guest + broadcast `PublicChannelListRequest`.
-- `RequestPublicChannelSync` -> inline: if member, serve from local DB; else broadcast `PublicChannelSyncRequest` to room.
-- `LeaveGuestRoom` -> inline: remove from `guest_rooms`, send `WsCommand::LeaveRoom`.
 - `RequestChannelSync` -> `sync_handler::handle_request_channel_sync()`
 - `UpdateChannelLayout` -> `sync_handler::handle_update_channel_layout()`
 - `PinMessage` / `UnpinMessage` -> `sync_handler::handle_*_message()`
@@ -179,7 +169,7 @@ All timers consume their immediate first tick during initialization so they do n
 ### WebRTC (voice_handler / file_handler)
 - `WebRtcPeerConnected` / `WebRtcPeerDisconnected` -> `voice_handler::handle_webrtc_peer_*()`
 - `WebRtcSendSignal` -> `voice_handler::handle_webrtc_send_signal()`
-- `WebRtcTransferComplete` -> `file_handler::handle_webrtc_transfer_complete()` or `share_handler::handle_webrtc_share_chunk_complete()` (if kind=="share_chunk")
+- `WebRtcTransferComplete` -> `file_handler::handle_webrtc_transfer_complete()`
 - `WebRtcSendComplete` -> `file_handler::handle_webrtc_send_complete()`
 - `WebRtcTransferFailed` -> `file_handler::handle_webrtc_transfer_failed()`
 - `WebRtcPingReport` -> `voice_handler::handle_webrtc_ping_report()`
@@ -189,11 +179,6 @@ All timers consume their immediate first tick during initialization so they do n
 - `CallSendSignal` -> `voice_handler::handle_call_send_signal()`
 - `VoiceChannelJoin` / `VoiceChannelLeave` -> `voice_handler::handle_voice_channel_*()`
 - `VoiceChannelSendSignal` -> `voice_handler::handle_voice_channel_send_signal()`
-
-### Hollow Share (share_handler)
-- `ShareCreate` / `ShareCreateHidden` -> `share_handler::handle_command_share_create()`
-- `ShareOpenLink` -> `share_handler::handle_command_share_open_link()`
-- `ShareStart` / `ShareCancel` / `ShareSetSeeding` / `ShareRemove` / `ShareList` -> `share_handler::handle_command_share_*()`
 
 ### Other
 - `JoinRoom` — sets active_room, joins WS relay room, registers with signaling.
@@ -213,7 +198,18 @@ forgotten). Orders: a drop with a session gives `Suspended`, then `Resumed` or `
   Emits `NetworkEvent::RelaySuspended` (Dart: Reconnecting, nothing lost).
 - **`Resumed { gap: false }`**: no joins, no reconnect work, `RelayConnected`. The relay's fresh
   `members` per room run through the normal `RoomMembers` arm (vanished peers purge, `is_new`
-  stays false for peers already synced).
+  stays false for peers already synced). ONE exception, both gaps: our voice seats are said again.
+  Presence follows the socket (relay `enter_grace`): the room heard `peer_left` at the drop and
+  dropped our seat, which gates every VC signal we send it; we kept everything, so nothing else
+  tells it again (Dec 2, `i15_media_desktop`: the sharer refused the watcher's every signal as a
+  non-participant). `Resumed` only MARKS each non-forwarder room where we hold a seat
+  (`seats_owed_after_resume`); the next `RoomMembers` for that room consumes the mark and announces
+  against that FRESH list (`voice_handler::announce_seats_to_room`: MLS, a restricted channel's
+  subgroup, plus Olm only to listed leafless viewers), never the list kept through the drop (it
+  names devices gone meanwhile, which would get a buffered frame and a push wake, and misses ones
+  that came). See `RoomMembers` step 8. Harness `vc_seat_returns_after_a_resumed_session`,
+  `vc_seat_reaches_a_peer_that_arrived_during_our_grace`,
+  `vc_seat_resume_never_reaches_a_peer_gone_during_our_grace`.
 - **`Resumed { gap: true }`**: `sync_handler::repair_after_gap` first (re-arms `relay_catchup_done`,
   `join_hold.went_away`, topic + join-ring catch-ups per server room, `SyncRequest` + channel sync
   to each member device the rooms show, `DmSyncRequest` with a gap digest to each DM-room
@@ -254,7 +250,7 @@ Critical path — triggers most of the sync machinery:
 5. Updates gossip overlay (adds known peer, maybe connects as neighbor).
 6. If `synced_peers.insert(peer_id)` returns true (first time this session):
    - Sends own profile (with invisible flag).
-   - Initiates Olm key exchange if no session exists.
+   - Initiates Olm key exchange if no session exists, only with a device `keyx_reach::may_start` relates to us (ours, a member's by a server we hold, a bound leaf of a group of ours, a friend's or one we asked; never revoked or blocked) or one we queued sends for; a stranger in the same room gets nothing (HOL-SEC-236). The RoomMembers twin applies the same gate. A relationship that begins later (a seat, an admission, a placement) is keyed by the loop head's `keyx_reach::Watch` -> `ask_related_online`, since arrival came first and asked nothing.
    - If Olm session exists: emits SessionEstablished, hands pending_messages to the frame budget (DM copies held 6 s, the rest paced; a sibling's at once), flushes pending_sync_requests.
    - For each shared server: sends CRDT SyncReq (always plaintext — MLS epoch may be stale after reconnect), registers for channel sync via coordinator, requests MLS KeyPackage if coordinator. These asks, and the coordinator's per-channel asks, are paced through the device's frame budget lane (see Rate Limiting).
    - Re-broadcasts voice channel joins to reconnecting peer.
@@ -282,14 +278,14 @@ Fires when we join a room — provides the full member list. This is the relay's
 6. **Sibling server re-announce (reconnecting side):** mirror of the PeerJoined re-announce. RoomMembers fires on the device that JUST reconnected and lists peers already present, so PeerJoined never fires for them here — without this branch, servers created/joined while WE were offline would never sync back. If a listed peer is in our `inbox:{master}`, re-announce every non-deleted server to it via `SiblingServerAnnounce`.
 6b. **The `~join` ring (pending joins rung 1).** Read once per connection, by BOTH roles that need it: a MEMBER collects parked requests + other members' resolutions it missed, and a JOINER (not in `server_states` at all, so it cannot ride the per-server block above) collects the resolution addressed to it. Gated on `relay_catchup_secs() > 0 || pending_server_joins.contains_key(room)` and deduped through `relay_catchup_done.insert((room, JOIN_TOPIC))`; requests `WsCommand::TopicCatchup { max_age_secs: 0 }` (no watermark; unlike channel frames, an OLD join request is exactly the one to want). Members never SUBSCRIBE to `~join`: live joins stay unicast, the ring is read-by-catch-up only. Immediately after, a STILL-PARKED join of our own re-deposits its copy (`sync_handler::deposit_parked_join` + `upsert_pending_join`) but only once `now - last_deposited_at >= REDEPOSIT_INTERVAL_MS` (12h): the ring is 200 frames shared by every joiner of that server, so a joiner that flaps every minute would own the whole thing.
 7. **OUTSIDE the `is_new` guard (2026-06-23) — REQUIRED twin of the PeerJoined out-of-guard block:** the friend request/removal/accept drains AND the DM-room co-presence Olm re-key (see PeerJoined #7). Both MUST be out of `is_new` because RoomMembers fires for a peer ALREADY present when WE join/reconnect → `is_new=false` for an already-synced peer. Two bugs this fixed: (a) a **re-add while online** never delivered (the queued FriendRequest drain was inside `is_new`, peer already in `synced_peers`); (b) the friend-handshake Olm wedge where the wedged side learns of the peer's DM-room entry via RoomMembers, not PeerJoined.
+8. **Our voice seats, against this fresh list (Dec 3).** If `Resumed` marked the room (above) and we are not hidden, the whole room hears our seats once (`announce_seats_to_room`). Every device NEW to the list (`arrived`, a fresh session of ours after `SessionLost` included, since that clears `ws_room_peers`) gets a per-device Olm carry through `reannounce_voice_seats` unless the room announce already carried to it. Both pass `may_hear_our_seat`: a server room = member AND `can_see_channel` (no state = nobody, J3/D4); a meeting = a device seated in its group (`conference::seated`), never a knocker. While hidden (`ws_client::backgrounded()`) nothing goes and the mark waits for the `members` we get when we show again. `SessionLost` clears the marks (the fresh session lists everyone as `arrived`). Harness `vc_seat_returns_after_a_lost_session`, `vc_seat_waits_while_our_resumed_session_is_hidden`.
 
 ### WsEvent::Message / DirectMessage { room, from, data }
 The main incoming message path:
 1. Rate limiting: token bucket check on the relay-stamped `from` (100 burst, 20/sec per peer; our own devices exempt), BEFORE the seal check and the parse, so a frame past the bucket costs a map lookup, not an Ed25519 verify (2026-10-08: the old verify-then-drop order cost ~10 ms per dropped frame under coverage, and a 300-frame burst outran the harness flush on CI). Drop if rate-limited, remembered for one repair once the sender stops (see Rate Limiting above).
 2. `frame_auth::open` against `from`'s key, then parses JSON as `HavenMessage`.
 3. **Recovery interception:** if message is a Recovery* variant, handle inline and `continue`.
-4. **Share interception:** if message is a Share* variant, dispatch to `share_handler::handle_envelope_share_*()` and `continue`.
-5. Otherwise: passes to `handle_incoming_request()`.
+4. Otherwise (Hollow Share's frames no longer parse at step 2 since its removal, Nov 2026): passes to `handle_incoming_request()`.
 
 ### WsEvent::BinaryDirect { room, from, data }
 Binary stream data. Passed to `ws_stream_transfer::ws_stream_receive()`. If complete, dispatches to `file_handler::handle_completed_stream()`.
@@ -299,7 +295,7 @@ Forwarded directly to Dart as NetworkEvent variants.
 
 ### WsEvent::RoomDenied / RelayDenied (0.14 operator denylist, `node/relay_denial.rs`)
 `RoomDenied { room }` is taken only for a room that is OURS to refuse (`relay_denial::ours_to_refuse`:
-a held server, a pending join, a guest room, a leave the leave book holds, a meeting): anything else
+a held server, a pending join, a leave the leave book holds, a meeting): anything else
 is logged and ignored, so a relay cannot use a refusal to cut an inbox, DM, own-device, forwarder,
 link or share room. For a server we are a member of, `UnsentOps::refused` saves a mark below every op
 made since (`node/unsent_ops.rs`, `MARGIN_MS` 60 s below the refusal, survives a restart);
@@ -387,7 +383,7 @@ These are handled directly in `handle_incoming_request()`:
 - `ChannelSyncRequest` — queries DB for messages since timestamp (per-sender or legacy), plus the rows behind its `gap` digest (#90), responds with `ChannelSyncBatch` over Olm, paced through the frame budget to anyone but our own devices. Every first-page site builds the ask with `sync_handler::channel_sync_request(store, sid, cid, with_gap)`; the next page is `sync_handler::channel_next_page_request` (see `ChannelSyncBatch` below). The responder's 2 s de-dup is keyed by the ask itself (`channel_sync_ask_key`: since, every watermark, the digest), so a repeat is answered once and the next page's ask at once; keyed per channel, it dropped every page after the first. A page cut by its 200-row limit takes no gap row past its last row: the next pages serve every sender from there, and a gap row past the end would move the requester's cursor over tail rows it never got.
 - `ChannelSyncProbeResponse` (plaintext and MLS) also requests a sync when the peer holds MORE rows (`msg_count > ours`): a row missed behind our newest never moves `latest`.
 - `ChannelSyncProbe` / `ChannelSyncProbeResponse` — lightweight probe/response for checking if sync is needed.
-- `DmSyncRequest { since_timestamp, both_directions, gap, changes, changes_after, gap_after, ask }` — **since 0.15 the arm is a boxed call into `dm_sync::answer_friend_off_loop` (the answer's store scans run on a blocking thread, the pages are sent from the arm), and the gap and change parts, parking, continuations and the landing live in `node/dm_sync.rs` (HOL-SEC-247; `rust_sync_handler.md` "DM catch-up", wiki `security_write_gates` section 84). What follows describes the since page and the ask back, which kept their rules.** Carried in Olm since 2026-09-28 (on presence only over an existing session, `NoSession::Drop`, because a new session asks on its own via `request_dm_resync_after_rekey`). (friend↔friend) responds with `DmSyncBatch` via Olm; a `gap` digest (#90) gets a gap page first (the rows behind `since` the requester is missing, `is_mine=1` only unless `both_directions`; since 0.15 paged by a (timestamp, id) cursor with a `gap_seen` echo). Replies go through `send_dm_sync_reply` (send, or queue + KeyRequest with no session). Item packing is `sync_handler::dm_sync_items(store, rows, local_master)` (the two parties' reactions and removals, the conversation's own file card, no row sharing a channel post's id), shared with the sibling responder below. **Multi-device PEER-FALLBACK (Step 5 second half, 2026-06-18):** `both_directions` (`#[serde(default)]`) is set by a MULTI-DEVICE requester (`!resolver::devices_for(local_master).is_empty()`); when set, the responder serves `get_dm_messages_for_sibling(convo, since, 200)` (BOTH directions) instead of `get_dm_messages_since` (`is_mine=1`-only). This lets a friend re-serve the requester's OWN messages that were sent from another (now-offline) device — otherwise stranded (the sibling backfill below needs the sibling ONLINE). Decision lives on the REQUESTER (always knows it's multi-device; the responder may not have ingested the requester's device list — cold-start race). Set at all FOUR DM-sync triggers (PeerJoined, RoomMembers, the ask back, `DmSyncBatch` pagination follow-up); the first three start from `dm_sync_anchor` (both directions), the follow-up from the page's own end (see `DmSyncBatch` below). **The ask back (#152, 0.14.2):** DM catch-up is ask-only, and a friend back in a FRESH session (a restart, another relay) only asks; what it wrote away from us reaches us only through an ask of ours, and presence cannot be trusted to tell us it came back (we were hidden or suspended, or it dropped silently: no `peer_left`, no `peer_joined`, an empty `members` diff, `is_new` false). So after answering an ACCEPTED FRIEND's `DmSyncRequest` (past every early return: blocked asker, our own removal) the responder asks that device back from its own `dm_sync_anchor`, same Olm carry (`NoSession::Drop`). Throttle `sync_handler::should_ask_dm_back`: once per (device, the ask's anchor = since, both_directions, gap digest) per 60 s, kept in `channel_sync_sent` under `dm_asked_back:` (pruned at 60 s). Keyed by the ask, not the device alone: a device-only key set at startup blocked the return of a friend that came back within the minute; a new session that wrote rows asks with a new anchor and is asked back at once, while two friends asking each other back stop as soon as their rows (so their anchors) stop changing. Since 0.15 (HOL-SEC-259) every ask back credits the device with DM pages, so one device gets at most `DM_ASK_BACKS_PER_GAP` = 3 asks back a minute however it varies its anchor (slots `dm_asked_back:{device}#i`). Strangers are never asked back. Harness: `fix152r_*_whose_app_was_in_the_background`, `fix152r_*_whose_socket_was_suspended`, `fix152_*_after_the_senders_silent_drop` (RED without it), `fix152r_the_dm_ask_back_stops_after_one_round`, `fix152r_a_stranger_is_never_asked_back`, `fix152r_each_device_is_asked_back_for_the_same_ask`; two `MockRelay`s via `move_node_to_relay`. **`DmSyncBatch` receiver — `mine` is RESPONDER-RELATIVE:** `DmSyncItem.mine` is `is_mine` in the SENDER's DB. From a FRIEND it's the OPPOSITE of ours (their sent = our received), so the receiver computes `is_mine = if same_identity(sender) { msg.mine } else { !msg.mine }` and uses it for BOTH the insert AND the per-direction sig-verify context. (The pre-both-directions path hardcoded the insert to `false` and only ever got the friend's own sends → implicitly `!mine` for that single case; this generalizes it.) Single-device + normal single-device friends never set the flag → byte-for-byte unchanged. NO FFI/codegen.
+- `DmSyncRequest { since_timestamp, both_directions, gap, changes, changes_after, gap_after, ask }` — **since 0.15 the arm is a boxed call into `dm_sync::answer_friend_off_loop` (the answer's store scans run on a blocking thread, the pages are sent from the arm), and the gap and change parts, parking, continuations and the landing live in `node/dm_sync.rs` (HOL-SEC-247; `rust_sync_handler.md` "DM catch-up", wiki `security_write_gates` section 92). What follows describes the since page and the ask back, which kept their rules.** Carried in Olm since 2026-09-28 (on presence only over an existing session, `NoSession::Drop`, because a new session asks on its own via `request_dm_resync_after_rekey`). (friend↔friend) responds with `DmSyncBatch` via Olm; a `gap` digest (#90) gets a gap page first (the rows behind `since` the requester is missing, `is_mine=1` only unless `both_directions`; since 0.15 paged by a (timestamp, id) cursor with a `gap_seen` echo). Replies go through `send_dm_sync_reply` (send, or queue + KeyRequest with no session). Item packing is `sync_handler::dm_sync_items(store, rows, local_master)` (the two parties' reactions and removals, the conversation's own file card, no row sharing a channel post's id), shared with the sibling responder below. **Multi-device PEER-FALLBACK (Step 5 second half, 2026-06-18):** `both_directions` (`#[serde(default)]`) is set by a MULTI-DEVICE requester (`!resolver::devices_for(local_master).is_empty()`); when set, the responder serves `get_dm_messages_for_sibling(convo, since, 200)` (BOTH directions) instead of `get_dm_messages_since` (`is_mine=1`-only). This lets a friend re-serve the requester's OWN messages that were sent from another (now-offline) device — otherwise stranded (the sibling backfill below needs the sibling ONLINE). Decision lives on the REQUESTER (always knows it's multi-device; the responder may not have ingested the requester's device list — cold-start race). Set at all FOUR DM-sync triggers (PeerJoined, RoomMembers, the ask back, `DmSyncBatch` pagination follow-up); the first three start from `dm_sync_anchor` (both directions), the follow-up from the page's own end (see `DmSyncBatch` below). **The ask back (#152, 0.14.2):** DM catch-up is ask-only, and a friend back in a FRESH session (a restart, another relay) only asks; what it wrote away from us reaches us only through an ask of ours, and presence cannot be trusted to tell us it came back (we were hidden or suspended, or it dropped silently: no `peer_left`, no `peer_joined`, an empty `members` diff, `is_new` false). So after answering an ACCEPTED FRIEND's `DmSyncRequest` (past every early return: blocked asker, our own removal) the responder asks that device back from its own `dm_sync_anchor`, same Olm carry (`NoSession::Drop`). Throttle `sync_handler::should_ask_dm_back`: once per (device, the ask's anchor = since, both_directions, gap digest) per 60 s, kept in `channel_sync_sent` under `dm_asked_back:` (pruned at 60 s). Keyed by the ask, not the device alone: a device-only key set at startup blocked the return of a friend that came back within the minute; a new session that wrote rows asks with a new anchor and is asked back at once, while two friends asking each other back stop as soon as their rows (so their anchors) stop changing. Since 0.15 (HOL-SEC-259) every ask back credits the device with DM pages, so one device gets at most `DM_ASK_BACKS_PER_GAP` = 3 asks back a minute however it varies its anchor (slots `dm_asked_back:{device}#i`). Strangers are never asked back. Harness: `fix152r_*_whose_app_was_in_the_background`, `fix152r_*_whose_socket_was_suspended`, `fix152_*_after_the_senders_silent_drop` (RED without it), `fix152r_the_dm_ask_back_stops_after_one_round`, `fix152r_a_stranger_is_never_asked_back`, `fix152r_each_device_is_asked_back_for_the_same_ask`; two `MockRelay`s via `move_node_to_relay`. **`DmSyncBatch` receiver — `mine` is RESPONDER-RELATIVE:** `DmSyncItem.mine` is `is_mine` in the SENDER's DB. From a FRIEND it's the OPPOSITE of ours (their sent = our received), so the receiver computes `is_mine = if same_identity(sender) { msg.mine } else { !msg.mine }` and uses it for BOTH the insert AND the per-direction sig-verify context. (The pre-both-directions path hardcoded the insert to `false` and only ever got the friend's own sends → implicitly `!mine` for that single case; this generalizes it.) Single-device + normal single-device friends never set the flag → byte-for-byte unchanged. NO FFI/codegen.
 - `DmSiblingSyncRequest` — (since 0.15 answered by `dm_sync::answer_sibling_off_loop`, on a blocking thread: change digests for at most 128 conversations an ask, any cursor = a continuation serving only cursor parts, no gap or change compare of a blocked conversation, nothing while this device is removed) (multi-device Step 5, sibling DM offline-gap backfill) honored ONLY from a `same_identity` sender (a FRIEND must never pull our whole DB). Carries `per_convo_since: Vec<(friend_master, latest_ts)>` and `gaps: HashMap<convo, GapDigest>` (#90; each convo's gap rows go out as their own batch before the tail). Enumerates `get_dm_peer_ids()` and serves one `DmSiblingSyncBatch` per conversation via `get_dm_messages_for_sibling(convo, since, 200)` — **BOTH directions** (a sibling needs the friend's half too; `get_dm_messages_since` is `is_mine=1`-only). `DmSiblingSyncBatch` receiver files under `convo` (the FRIEND master, NOT `resolve(sender)`=our own master since the sender is our sibling), preserves `is_mine` direction, verifies the ORIGINAL sig context per direction (sigs never involve device ids → validate intact), emits `MessageReceived { is_own: msg.mine }`. Triggered from BOTH sibling-detection paths (swarm.rs inbox-proof AND `crypto_handler::ingest_sibling_device_list`) with our per-convo high-water from `get_latest_dm_timestamp_any()` (MAX ts, no is_mine filter); idempotent (message_id dedup), so the redundant double-fire is harmless. NO FFI/codegen.
 
 **MLS management:**
@@ -407,17 +403,10 @@ These are handled directly in `handle_incoming_request()`:
 - `ProfileRelay` — delegates to `social::handle_profile_relay()` (saves profile + avatar with timestamp check, emits ProfileUpdated).
 - `PeerDisconnecting` — emits PeerDisconnected.
 
-**Public channel messages (plaintext, no MLS):**
-- `PublicChannelMessage` / `PublicChannelEdit` / `PublicChannelDelete` / `PublicChannelAddReaction` / `PublicChannelRemoveReaction` — skip-if-self, delegate to existing `message_ops::handle_envelope_*()` functions. Broadcast via SendToRoom (received by members AND guests).
-
-**Guest sync (public channels):**
-- `PublicChannelListRequest` — member responds with `PublicChannelListResponse` listing public text channels. Uses `send_message_to_peer()` for targeted response.
-- `PublicChannelListResponse` — guest-side: guards with `guest_rooms.contains()`, emits `PublicChannelListReceived`.
-- `PublicChannelSyncRequest` — member verifies `is_channel_public()`, rate-limits via `channel_sync_sent`, serves 50-msg paginated history with reactions + file metadata. Targeted response.
-- `PublicChannelSyncResponse` — guest-side: converts `SyncMessageItem` to `GuestSyncMessageFfi`, emits `PublicChannelSyncReceived`.
+**Removed public channels (0.14.4):** `RetiredPublic {}` (all twelve old `pub_*` tags) is `Lane::Retired`, so every lane check refuses an old client's frame before dispatch; the arm only logs `[HOLLOW-SECURITY] Dropped a removed public-channel frame`.
 
 **File transfer:**
-- `FileRequest` — reads file from disk, AES-encrypts, sends FileHeader + streams data. Arrives carried in Olm (as do `FileUnavailable`, `PublicFileHeader`, `EmoteRequest`/`EmoteAssets`, `AutoDownloadPref`, `DmSyncRequest`); a plaintext copy is dropped at the relay entry.
+- `FileRequest` — reads file from disk, AES-encrypts, sends FileHeader + streams data. Arrives carried in Olm (as do `FileUnavailable`, `EmoteRequest`/`EmoteAssets`, `AutoDownloadPref`, `DmSyncRequest`); a plaintext copy is dropped at the relay entry.
 
 ### Layer 2: MessageEnvelope after decryption
 
@@ -480,7 +469,7 @@ Result: N recovering peers = 2 total epoch advances instead of 2N.
 **Commit fan-out (Tier 1 large-server scaling, 2026-07-06):** both phases broadcast the commit as ONE `SendToRoom` frame via `crypto_handler::broadcast_mls_commit()` — never a per-device `SendDirect` loop (commit bytes are identical for every recipient; the relay fans out). The wire `MlsCommit` carries a `#[serde(default)] epoch` (POST-merge): receivers at/past that epoch SKIP processing instead of erroring into the drop-group + re-bootstrap path (a room broadcast also lands on fresh Welcome joiners and duplicates). Kick/leave/ban and `remove_identity_from_subgroups` use the same helper; commit-path `fan_to_own_siblings` was removed (siblings are in the room). See `reports/shipped/relay-and-sync/LARGE_SERVER_SCALING_2026.md` §7.
 
 ### rebootstrap_timer (30 seconds)
-Presence audits (g13, `node/presence_audit.rs`): each audited room (every server room plus the active room, `audited_rooms`) is audited once every `AUDIT_TICKS` (10) ticks, 300 s, on its own phase (`due_on_tick(room, device, tick)`). ws_client sends `discover_peers` with `digest: true` and compares the relay's digest with what its socket was told, at the moment the answer is read; only a difference that survives a recheck raises `WsEvent::PresenceDrift`, and the node re-joins that room (the authoritative `members`). Before 0.13 every device asked for the full peer list of every room every 30 s: N^2 bytes per server (SCALE_PROBE_2026_10.md 2.6). Also hosts the Olm session reconciliation sweep, which also re-keys any co-present device of an audited room (the old full-list answer did that).
+Presence audits (g13, `node/presence_audit.rs`): each audited room (every server room plus the active room, `audited_rooms`) is audited once every `AUDIT_TICKS` (10) ticks, 300 s, on its own phase (`due_on_tick(room, device, tick)`). ws_client sends `discover_peers` with `digest: true` and compares the relay's digest with what its socket was told, at the moment the answer is read; only a difference that survives a recheck raises `WsEvent::PresenceDrift`, and the node re-joins that room (the authoritative `members`). Before 0.13 every device asked for the full peer list of every room every 30 s: N^2 bytes per server (SCALE_PROBE_2026_10.md 2.6). Also hosts the Olm session reconciliation sweep (see Olm session establishment self-heal); since HOL-SEC-236 it no longer re-keys a co-present device of an audited room just for being there.
 
 ### turn_refresh_timer (50 minutes)
 Sends `WsCommand::GetTurnCredentials` so long-lived sessions refresh TURN credentials (1h TTL) before expiry. A fresh set is also requested on every `WsEvent::Connected`; the resulting `WsEvent::TurnCredentials` is forwarded to Dart as `NetworkEvent::TurnCredentials` → `iceConfigProvider`.
@@ -514,9 +503,6 @@ Event-driven vault rebalance triggered by peer join/leave. Processes `rebalance_
 ### gossip_exchange_timer (2 minutes)
 `gossip_relay::handle_gossip_exchange()` — shares neighbor lists with peers.
 
-### share_tick_timer (50ms)
-Drives Hollow Share scheduler. Chunk requests, Have rebroadcast every 10s, in-flight timeout/retry. Pauses chunk requests when `last_message_traffic` is recent (coexistence with messaging/voice).
-
 ### roster_show_timer (30 min + up to 5 min jitter, 0.14)
 `roster_book::show_relay` re-shows our roster to the relay, so its fold (and `roster_check` answers) never goes stale between changes. Its first tick is spent at start (the show on connect already ran).
 
@@ -526,7 +512,9 @@ Tokio worker threads have a 2048 KiB stack. In a DEBUG build an async function's
 - `handle_incoming_request` is a plain (non-async) fn that builds and boxes `handle_incoming_request_inner` in its own short frame. New work that needs a future from the loop or a request arm goes through a `BoxedStep<'a>` built in a short non-async helper (`settle_age_gate`, `relay_refuses`, `emit_boxed`), never inline.
 - Store calls from those arms run on the blocking pool (`off_worker_stack`): SQLCipher's frames do not fit.
 - Large values ride boxed: `ServerState` boxes its large fields (3088 -> 1920 bytes), a join lock link's device proof is boxed inside `CrdtPayload`, and the server load, silent re-ask and join snapshot adoption leave the loop's poll frame.
-- After 74dae4d6 the worst path is 1965 KiB (about 56 KiB headroom). Release frames are far smaller, so only the Windows debug suite shows an overflow: run it on the PC for any change that adds an arm.
+- `MlsManager` is a by-value type in `run_event_loop`. Built inline, its restore and creation kept about nine copies of it in the loop's frame (each 48-byte table added to the manager cost about 430 bytes of stack); they now run in the plain fns `restore_mls_manager` / `new_mls_manager` (the loop's frame fell by 15.7 KiB). Keep it that way, and put a new table behind a pointer: `LeadBook` keeps its tables in a boxed `Inner` (guard test `the_lead_book_stays_one_box_wide`). In Nov 2026, seven tables added to `LeadBook` grew the loop by 3.7 KiB and aborted 76 harness tests on the CrdtOpBroadcast fold path (loop + `handle_incoming_request_inner` + `apply_remote_crdt_op_inner` 73 KiB + the fold's sync frames).
+- After 74dae4d6 the worst path was 1965 KiB (about 56 KiB headroom); later work spent nearly all of it. Frames measured on the PC on Nov 27 2026: `run_event_loop` poll 1087000 bytes after the fix (1104920 on main 6ab4b8e29), `handle_incoming_request_inner` 773080. Release frames are far smaller, so only the Windows debug suite shows an overflow: run it on the PC for any change that adds an arm or a field to a type the loop holds by value.
+- To see which frames grew, read the frame sizes rather than guess: after a debug test build on the PC, `llvm-readobj --unwind` (rustup's llvm-tools) over the `.o` files of the newest `target/debug/incremental/hollow_core-*/s-*` session lists every function's ALLOC_SMALL/ALLOC_LARGE. Diff two builds (base and change) by demangled name.
 
 ## Signaling Events — REMOVED (2026-07)
 
@@ -567,7 +555,7 @@ The event loop coordinates all three transport layers:
 ### Olm session establishment self-heal
 The relay never ACKs a direct message, so a dropped KeyRequest/KeyBundle/SessionAck/PreKey would strand the handshake (recoverable only by both peers restarting). Hardening:
 - **Confirmed vs unconfirmed sessions** — `OlmManager` exposes `has_confirmed_session()` (inbound-derived, or outbound that the peer acknowledged via SessionAck / a decrypted reply that cleared `outbound_only`) and `has_unconfirmed_session()`. `SessionEstablished` is emitted ONLY on real confirmation (SessionAck received at the `MessageEnvelope::SessionAck` arm, or a successful normal-decrypt that flips an unconfirmed session) — never optimistically on outbound-session creation. Optimistic emit was the "A sends, B never sees it" bug.
-- **Reconciliation sweep** — in the 30s `rebootstrap_timer`, for every online peer (in `ws_room_peers`, gated to shared-server members / **accepted friends (2026-06-23)** / peers with queued DMs / half-built sessions) lacking a confirmed session whose `key_request_in_flight` entry is stale, resend `KeyRequest`. The `is_friend` term (built once per sweep from `load_friends(Some("accepted"))`, matched via `resolve(peer)`) is the BACKSTOP for the friend-handshake Olm wedge — the deferred side holds NO session (absent, not unconfirmed → `half_session` false), so without `is_friend` a wedged friend with no queued DM was never swept. The prompt heal is the DM-room co-presence re-key (PeerJoined/RoomMembers); this guarantees EVENTUAL convergence. Converts "wedged until restart" into "self-heals within ~30s" (and now within seconds via the co-presence re-key).
+- **Reconciliation sweep** — in the 30s `rebootstrap_timer`, `ask_related_online`: for every online peer (in `ws_room_peers`, gated to `keyx_reach::may_start` (own devices, accepted friends and our own pending requests, shared-server members, bound leaves of our groups; HOL-SEC-236) / peers with queued sends) lacking a confirmed session whose `key_request_in_flight` entry is stale, resend `KeyRequest`. A half-built session no longer counts alone: a stranger's unasked KeyBundle builds one. The `is_friend` term (built once per sweep from `load_friends(Some("accepted"))` plus our pending outgoing rows, matched via `resolve(peer)`) is the BACKSTOP for the friend-handshake Olm wedge (the deferred side holds NO session at all), so without it a wedged friend with no queued DM was never swept. The same helper runs at the loop head when `keyx_reach::Watch` sees a relationship begin, without the friend rows. The prompt heal is the DM-room co-presence re-key (PeerJoined/RoomMembers); this guarantees EVENTUAL convergence. Converts "wedged until restart" into "self-heals within ~30s" (and now within seconds via the co-presence re-key).
 - **KeyRequest against an existing session** — no longer silently ignored: if the session is unconfirmed or the peer re-requests, tear down + re-bundle (gated by the 5s `decrypt_fail_cooldown`).
 - **Glare defer** (higher peer) REFRESHES its in-flight timestamp instead of clearing it, so a dropped low-peer PreKey self-heals via the sweep.
 - **Prune** (`prune_stale_sessions`) returns pruned peer IDs; the caller clears their `key_request_in_flight` + `decrypt_fail_cooldown`.
@@ -609,7 +597,7 @@ After joining from Welcome, sends plaintext `ChannelSyncRequest` for channels wi
 The architecture follows a strict delegation pattern:
 - `swarm.rs` owns all mutable state and the `select!` loop.
 - `swarm.rs:handle_incoming_request()` handles plaintext HavenMessage dispatch and Olm decryption, with inline handling for crypto handshake and some message types.
-- Domain-specific modules (`message_ops`, `sync_handler`, `file_handler`, `vault_ops`, `voice_handler`, `social`, `share_handler`, `gossip_relay`) export `pub(crate) async fn handle_*()` functions.
+- Domain-specific modules (`message_ops`, `sync_handler`, `file_handler`, `vault_ops`, `voice_handler`, `social`, `gossip_relay`) export `pub(crate) async fn handle_*()` functions.
 - Handler functions receive individual state variables as parameters (not a context struct).
 - Both Olm and MLS paths converge on the same handler functions (e.g., `message_ops::handle_envelope_channel_message()` is called from both the Olm inline match and the MLS dispatch).
 - Recovery/Share messages are intercepted before `handle_incoming_request()` in the WS event match and handled with `continue` to skip the general dispatcher.
@@ -634,7 +622,7 @@ The event loop enforces security at multiple levels:
 - **Signature verification** on messages using `message_signing_payload()` + `verify_message_signature()`.
 - **Message text truncation** to 4,000 characters.
 - **Profile field truncation** (display_name 64, status 96, about_me 256 chars).
-- **File size validation** against server limit (default 34 MB), skipped for share-backed files.
+- **File size validation** against server limit (default 34 MB), the larger of the server limit and the send limit for an explicit pull.
 - **Emoji length limit** on reactions (10 characters).
 - **Ban check** on ServerJoinRequest before any other verification.
 - **Twitch proof validation** on server join with enriched rejection reasons.

@@ -140,7 +140,7 @@ Current variants that correctly emit `ServerUpdated`: `ServerSettingChanged`, `S
 
 ### Channel property changes require optimistic UI updates
 
-**Rule:** Channel property changes (visibility, posting, is_public) must apply optimistic updates via `channelListProvider.updateChannel()` BEFORE the FFI call, not after.
+**Rule:** Channel property changes (visibility, posting, access labels) must apply optimistic updates via `channelListProvider.updateChannel()` BEFORE the FFI call, not after.
 
 **Why:** CrdtStore is a fire-and-forget actor that batches writes via mpsc. When the `ServerUpdated` event fires (triggered by the CRDT broadcast), the DB write may not be flushed yet. The `_refreshServerState()` handler in `event_provider.dart` calls `loadForServer()` which reads from the DB -- if the write hasn't landed, it reads stale data and the UI reverts briefly. The 50ms delay on `loadForServer` in `_refreshServerState()` mitigates this but optimistic update is the primary fix.
 
@@ -160,7 +160,7 @@ Current variants that correctly emit `ServerUpdated`: `ServerSettingChanged`, `S
 
 **Correct approach:** Every new field on a persisted struct gets `#[serde(default)]`. Use appropriate default values (empty HashMap, empty Vec, false, 0, None). Test by verifying that a DB created before the change still loads correctly after the change.
 
-Fields that already have `#[serde(default)]` in ServerState: `nicknames`, `twitch_usernames`, `pinned_messages`, `channel_layout`, `storage_pledges`, `settings` (actually required), `role_permissions`, `banned_members`, `labels`, `label_assignments`. Also `ChannelInfo.is_public` has `#[serde(default)]` (defaults to `false` = private/MLS-encrypted).
+Fields that already have `#[serde(default)]` in ServerState: `nicknames`, `twitch_usernames`, `pinned_messages`, `channel_layout`, `storage_pledges`, `settings` (actually required), `role_permissions`, `banned_members`, `labels`, `label_assignments`. Also `ChannelInfo.is_public` has `#[serde(default)]`: public channels were removed in 0.14.4, but the field stays so old stored states still load; no transport or access decision reads it.
 
 ---
 
@@ -176,6 +176,8 @@ Fields that already have `#[serde(default)]` in ServerState: `nicknames`, `twitc
 - `lib/src/core/services/voice_channel_service.dart` -- `startCamera()`, `stopCamera()`, `_addLocalVideoTracks()`
 - `lib/src/core/services/voice_service.dart` -- `toggleVideo()`
 - Any code that adds/removes media tracks on an existing RTCPeerConnection
+
+**The one exception (#172):** a screen share changing source replaces its LIVE video track with another live one on the same sender (`ScreenShareService.replaceCaptureStream`): the receiver keeps its track and simply gets frames of the new source, and SFrame stays bound to the sender. Proven on the Windows fleet (`i15_media_desktop`: the watcher keeps decoding after the switch, SFrame on, on a forwarder ingest leg). The Dart side is tested on the real method (`test/screen_share_replace_test.dart`).
 
 **Correct approach:** To add media: `pc.addTrack(track, stream)` followed by a renegotiation offer. To remove media: find the sender via `pc.getSenders()`, call `pc.removeTrack(sender)`, then renegotiate. This creates fresh transceivers which reliably fires `onTrack` on the remote peer.
 
@@ -238,19 +240,6 @@ final iceServers = turnUris.map((uri) => {
 {'video': {'optional': [{'sourceId': deviceId}], 'width': 640, 'height': 480}}
 ```
 
-### Share WebRTC reconnection: receiver-initiates, sender-catches
-
-**Rule:** For Share (file sharing) WebRTC connections, the downloader (receiver) drives reconnection. The seeder (sender) only accepts incoming offers passively.
-
-**Why:** Without a single reconnection driver, both peers could attempt reconnection simultaneously, causing glare (duplicate offers). The `connectToPeer` call has a 10-second stale-offer timeout specifically to prevent dead connections from blocking all future attempts. If the seeder drove reconnection, it would need to track download state it does not own.
-
-**Where:**
-- Receiver side: Share tick's `ShareNeedWebRtc` signal in `share_handler.rs`
-- Sender side: `swarm.rs` accepts incoming SDP offers from Share peers
-- `lib/src/core/services/webrtc_service.dart:connectToPeer()` -- 10s timeout
-
-**Correct approach:** Receiver requests reconnection via `ShareNeedWebRtc`. Sender passively accepts offers. `forget_peer` in Share state keeps `peer_have` intact (which peers have which chunks) but clears `inflight` (active transfers). This lets reconnection resume from where it left off without re-discovering chunk availability.
-
 ### Forked flutter_webrtc: WASAPI audio track must NOT attach to returned stream
 
 **Rule:** When using `getDisplayMedia({audio: true})` on the forked flutter_webrtc (Windows), the WASAPI loopback audio track must NOT be attached to the returned MediaStream at the native C++ level. Dart adds it via `pc.addTrack(audioTrack, stream)` on the screen-share PC.
@@ -298,6 +287,29 @@ What it cost: the voice mesh's presence re-announce sat inside it.
 could SEND voice signals and never receive one. `BLOCKED VC SDP offer from
 non-participant` on the side that was asking for the rebuild.
 
+### A resumed session must say its voice seat again (Dec 2)
+
+Resumable sessions flip the asymmetry above. The relay's presence follows the SOCKET
+(`enter_grace`: every room hears `peer_left` at the drop, `peer_joined` at the resume) while
+delivery follows the session, so the side that stayed runs `PeerLeft` and drops the peer's voice
+seat, and the side that resumed hears only `Suspended`/`Resumed` and keeps everything. The
+stayer's `PeerJoined` re-announces ITS seat; nothing made the resumer re-announce its own, so the
+stayer refused every VC signal from it for the rest of the call (`BLOCKED VC screen watch /
+SDP offer / ICE from non-participant`).
+
+The hook is the relay's FRESH `members`, never `Resumed` itself: the list we kept through the
+drop names devices that left meanwhile (a carry to one is buffered and wakes its phone) and
+misses devices that came. So `Resumed` only marks the rooms where we hold a seat, the next
+`RoomMembers` for each consumes the mark and announces to that list (MLS + leafless Olm, J3/D4),
+and every `RoomMembers` also tells each `arrived` device, which covers a `SessionLost` (the
+stayer heard `peer_left`, our fresh session hears only `members`) and a device that came during
+our grace. Nothing goes while our session is hidden; the mark waits. Meetings (`conf:{id}`)
+judge by group seating, and a seat key is `{room}:{channel}` with a colon INSIDE the room, so
+strip the room as a prefix, never split at the first colon (it silently skipped every meeting).
+Anything else a peer drops on our `PeerLeft` and needs from us again belongs on the same hook,
+unless the stayer asks for it on `PeerJoined` (the sibling call state does:
+`SiblingCallState { ask: true }`).
+
 ### Reconnect tests must drop the socket SILENTLY
 
 `MockRelay::set_online(peer, false)` broadcasts `PeerLeft` to everyone, which
@@ -320,44 +332,13 @@ socket and tells nobody, mirroring the field.
 
 **Why:** The minimal build (`--disable-everything --enable-small`) rejected `-pred mixed` outright and has no `webp` muxer (output format can't be guessed from a `.webp` extension — needs explicit `-f image2 -update 1`). This silently killed every video thumbnail/dimension/poster extraction for months; the failure log truncated stderr from the head, showing only the version banner. Error logs for subprocess ffmpeg must log the stderr TAIL. See memory `project_ffmpeg_minimal_build`. Its only video filter is `scale` (no `thumbnail`, `blackframe`, `signalstats`, `select`, `fps`), so a choice that needs pixel statistics samples tiny WebP frames with output `-r` and measures them in Dart (the video poster, wiki `services_media_storage`). A system ffmpeg is no stand-in either way: Homebrew's 9.x has no `libwebp` encoder at all.
 
-### Explicit file requests carry a receipt that bypasses the size cap
+### Explicit file requests carry a receipt that bypasses the server's size cap
 
-**Rule:** Every explicit pull (`NodeCommand::RequestFile` / `RequestPublicFile`) records `requested_file_receipts[fid]`; the answering FileHeader bypasses the per-context size cap AND the auto-download gate. Never remove this — the >34 MB share-backed fallback re-serve arrives WITHOUT a share_ref and would be rejected by the requester's own 34 MB cap (the pre-#41 "manual download of big files is broken" bug). The persisted `files.share_ref_json` column is the other half of that fix.
+**Rule:** Every explicit pull (`NodeCommand::RequestFile`) records `requested_file_receipts[fid]`; the answering FileHeader bypasses the auto-download gate and is judged against the larger of the server limit and the send limit, so a file a lowered limit would refuse still downloads. Since Hollow Share was removed (Nov 2026) nothing over the send limit downloads at all; `files.share_ref_json` is never read.
 
 ### Portable mode: the data folder is `hollow_data`, never `data`
 
 **Rule:** Portable detection (marker next to the exe) pins the data root to `<exe dir>/hollow_data`. The Flutter runner already ships a `data\` folder next to the exe — naming collision would corrupt the runner assets. Markers accepted: `portable.txt`, `portable.txt.txt` (Explorer hidden-extensions trap — a real user hit this), bare `portable`, an existing `hollow_data/` holding `identity.key` or `identity.device` (a database alone is not an identity: 0.12.1 to 0.14.1 shipped a stray `hollow_data/messages.db` and every updated copy went portable on it, #155), or `--portable`. The plain release zip and the installer must NEVER include the marker or any profile data (it would detach existing users from their APPDATA profile); only `-portable.zip` ships `portable.txt`. `build_release.ps1` refuses such a Release folder (`release_payload_guard.ps1`), `hollow.iss` excludes it, and the updater never installs a `hollow_data/` entry or a marker beside the exe (`never_installed`). See memory `project_portable_mode`.
-
-### Share-backed files (>34 MB) bypass size checks in THREE places
-
-**Rule:** `FileHeader.share_ref` must bypass size validation and `PendingFileStream` registration in exactly three code locations.
-
-**Why:** Files larger than 34 MB use a hidden Share for delivery instead of the normal WSS/WebRTC binary stream. The Share system handles chunking, encryption, and multi-peer distribution independently. If the size check is not bypassed, the sender cannot send the file. If `PendingFileStream` is registered, the system waits forever for binary stream data that will never arrive (Share delivers it through a completely different path).
-
-**Where (all three bypass points):**
-
-| # | File | What is bypassed |
-|---|------|-----------------|
-| 1 | `rust/hollow_core/src/node/file_handler.rs:handle_send_file()` ~line 83 | Sender-side size limit: `if share_ref.is_none() && file_data.len() > max_size` |
-| 2 | `rust/hollow_core/src/node/file_handler.rs:handle_envelope_file_header()` ~line 978 | Receiver-side MLS path: size check + PendingFileStream registration |
-| 3 | `swarm.rs` DM FileHeader handler ~line 3451 | Receiver-side Olm/DM path: size check + PendingFileStream registration |
-
-Additionally, `handle_send_file()` skips writing ciphertext to temp file and skips all binary streaming when `share_ref.is_some()`.
-
-**Correct approach:** Guard each of the three locations with `if share_ref.is_none()` before the size check and before registering `PendingFileStream`. When adding new file transfer features, verify they handle `share_ref.is_some()` as a special case (no binary stream, no chunk tracking, Share handles everything).
-
-### Auto-download of share-backed files requires two-step activation
-
-**Rule:** Auto-download of share-backed files follows `ShareOpenLink` -> `ShareManifestReady` -> `ShareStart`. It cannot be a single step.
-
-**Why:** The Share system needs to first join the swarm, discover peers, and download the manifest before it can begin the actual file download. The Dart event handler bridges `ShareProgress`/`ShareCompleted` events to `fileTransferProvider` via the `_shareToFileId` map so that file cards in the chat UI show download progress.
-
-**Where:**
-- `lib/src/core/providers/event_provider.dart:_dispatch()` -- `_pendingAutoDownloads` map and `_shareToFileId` map
-- `FileHeaderReceived` event handler triggers `ShareOpenLink` for share-backed files
-- Share events bridge to file transfer provider
-
-**Correct approach:** On `FileHeaderReceived` with `share_ref`: call `ShareOpenLink` with the root hash and key. When `ShareManifestReady` fires, call `ShareStart`. Bridge progress via `_shareToFileId[rootHash] = fileId`.
 
 ### Sender-side FileCompleted emit is required
 
@@ -401,12 +382,12 @@ Additionally, `handle_send_file()` skips writing ciphertext to temp file and ski
 
 ### Sync `hidden_at` applies ONLY with the author's deletion proof (REJECT-ABSENT, 0.8.4)
 
-**Rule:** A `hidden_at` arriving on a sync item is applied ONLY when its `hidden_sig`/`hidden_pk` verify as the AUTHOR's own `"ch-delete"`/`"dm-delete"` signature, reconstructed from the RECEIVER's row (`message_ops::apply_verified_channel_deletion` / `apply_verified_dm_deletion`; the guest public-channel preview verifies item-locally via `verified_guest_hidden_at`). Absent proof = the flag is DROPPED — there is deliberately NO tolerate-absent fallback (omitting the sig would reopen the hole). Never call the bare `set_*_message_hidden` from a sync path.
+**Rule:** A `hidden_at` arriving on a sync item is applied ONLY when its `hidden_sig`/`hidden_pk` verify as the AUTHOR's own `"ch-delete"`/`"dm-delete"` signature, reconstructed from the RECEIVER's row (`message_ops::apply_verified_channel_deletion` / `apply_verified_dm_deletion`). Absent proof = the flag is DROPPED — there is deliberately NO tolerate-absent fallback (omitting the sig would reopen the hole). Never call the bare `set_*_message_hidden` from a sync path.
 
-**Why:** A bare hidden flag in a sync batch is a forge-a-deletion / censorship primitive: any sync responder (or a relay tampering with a plaintext public-channel batch) could hide arbitrary messages on the victim. Deletes are SELF-ONLY, so verification is a plain author-signature check — but the author MUST be derived from the receiver's row (channel: `get_channel_message_sender` → resolve; DM: `get_dm_message_is_mine` picks signer/ctx), never from item fields the responder controls: trusting the item's `mine` flag would let a friend "delete" YOUR message with THEIR own valid signature.
+**Why:** A bare hidden flag in a sync batch is a forge-a-deletion / censorship primitive: any sync responder could hide arbitrary messages on the victim. Deletes are SELF-ONLY, so verification is a plain author-signature check — but the author MUST be derived from the receiver's row (channel: `get_channel_message_sender` → resolve; DM: `get_dm_message_is_mine` picks signer/ctx), never from item fields the responder controls: trusting the item's `mine` flag would let a friend "delete" YOUR message with THEIR own valid signature.
 
 **Where:**
-- Build (attach proof): `message_ops::deletion_proof_fields()` reads `message_deletions` via `store.load_deletion_proof()`; sites: `sync_handler.rs:channel_sync_items`, `swarm.rs:build_dm_sync_items`, the swarm.rs public-channel sync responder
+- Build (attach proof): `message_ops::deletion_proof_fields()` reads `message_deletions` via `store.load_deletion_proof()`; sites: `sync_handler.rs:channel_sync_items`, `swarm.rs:build_dm_sync_items`
 - Apply (verify + store-forward): `sync_handler.rs:apply_sync_item_extras` and the swarm.rs ChannelSyncBatch / DmSyncBatch / DmSiblingSyncBatch arms — all through `apply_verified_*_deletion`, which also ADOPTS the proof (`set_*_hidden_verified`) so the deletion keeps propagating under reject-absent
 - Accepted cost: pre-signing (unsigned) legacy deletions no longer propagate through sync; since 0.8.5 v1 delete sigs no longer verify either
 
@@ -485,7 +466,7 @@ Related: `FadeTransition` drops its subtree from the SEMANTICS tree at opacity 0
 
 ### Never wrap SelectionArea AROUND a scrolling message list
 
-**Rule:** Scope selection to the ROWS whenever the interface scale is not 100%. `reversedChatList` (and `archive_message_list.dart`, `guest_chat_pane.dart`) branch on `selectionMustBeScopedToRows(context)` and wrap each row in `chatSelectionArea()` instead of the list.
+**Rule:** Scope selection to the ROWS whenever the interface scale is not 100%. `reversedChatList` (and `archive_message_list.dart`) branch on `selectionMustBeScopedToRows(context)` and wrap each row in `chatSelectionArea()` instead of the list.
 
 **Why:** Flutter 3.44's `_ScrollableSelectionContainerDelegate` (`widgets/scrollable.dart`) infers the selection edge by adding the scroll delta in LOCAL space — `box.localToGlobal(local.translate(deltaToOrigin))` — then subtracting the same delta in GLOBAL space. Our root `UiScale` transform sits between the two, leaving an error of `scrollOffset * (scale - 1)`: exactly zero at 100%, growing with how far back the conversation is scrolled. Once that phantom edge lands in the 100px auto-scroll zone, `EdgeDraggingAutoScroller` starts, and NOTHING stops it on pointer-up (only a `pending` child result or `dispose` call `stopAutoScroll`). Issue #35: a plain left-click jumped the chat; a drag toward the top edge never stopped. Scoping selection to the row removes the Scrollable from between the `SelectableRegion` and the selectables, so the delegate never exists.
 
@@ -548,7 +529,7 @@ Related: `FadeTransition` drops its subtree from the SEMANTICS tree at opacity 0
 
 **Why:** the interface scale (`UiScale`, issue #20) puts a `Transform` between the window and the Navigator, so "global" coordinates and the coordinate space an `Overlay` child is positioned in differ by the zoom factor. At 150% a popup anchored with raw global coordinates lands half a screen from its button. The helpers resolve the same `Overlay.of(context)` the popup helpers insert into, so anchor and entry always share one space — and at 100% they return exactly what the old code did, which is why the conversion was safe to do wholesale.
 
-**Where:** 16 sites — tooltip, profile card, server folder, download manager, emoji picker + emote context menu, message action bar, both volume popups, guest context menu, composer emoji anchors. `message_action_bar.dart` and `share_volume_control.dart` already passed `ancestor: overlayBox` and were correct all along.
+**Where:** 15 sites (the guest context menu went with public channels) — tooltip, profile card, server folder, download manager, emoji picker + emote context menu, message action bar, both volume popups, composer emoji anchors. `message_action_bar.dart` and `share_volume_control.dart` already passed `ancestor: overlayBox` and were correct all along.
 
 **Verified NOT affected (do not re-chase):** `DragUpdateDetails.delta` is already child-local under a transform, `CompositedTransformFollower`/`LayerLink` are transform-aware, and `Slider` maps the pointer through `globalToLocal`.
 
@@ -666,7 +647,7 @@ This is the single most dangerous gotcha in the codebase. It has caused data los
 
 ### Channel visibility is cryptographically enforced via per-channel MLS subgroups (Option B, TEXT + VOICE)
 
-**Rule (UPDATED 2026-06-22 — Option B Phase 1 TEXT + Phase 2 VOICE both live):** A RESTRICTED channel (`visibility != Everyone && !is_public`, i.e. `ServerState::channel_uses_subgroup`) is MLS-encrypted under its OWN subgroup keyed `crate::crypto::subgroup_id(server, channel)` = `"{server}#{channel}"`, NOT the server-wide group. Only members whose role satisfies the tier hold the subgroup key, so a non-qualifying member never receives a decryptable copy. `Everyone` channels stay on the server-wide group; public channels stay plaintext.
+**Rule (UPDATED 2026-06-22 — Option B Phase 1 TEXT + Phase 2 VOICE both live):** A RESTRICTED channel (`visibility != Everyone` or any visibility label, i.e. `ServerState::channel_uses_subgroup` = `ChannelInfo::restricted`) is MLS-encrypted under its OWN subgroup keyed `crate::crypto::subgroup_id(server, channel)` = `"{server}#{channel}"`, NOT the server-wide group. Only members whose role satisfies the tier hold the subgroup key, so a non-qualifying member never receives a decryptable copy. `Everyone` channels stay on the server-wide group (every channel is MLS since public channels went in 0.14.4).
 
 **VOICE (Phase 2):** a restricted voice channel's SFrame media key is derived from the SUBGROUP `export_secret`, not the server group — a non-qualifying member can't derive it (decodes nothing) AND is rejected from joining outright (`handle_voice_channel_join` `can_see_channel` guard). `NetworkEvent::MlsEpochChanged` carries `channel_id: Option<String>` so Dart routes the key to that voice channel's cryptor; `voiceChannelProvider` caches SFrame keyed `(serverId, channelId)`. Mid-call demotion → subgroup remove-commit → MlsEpochChanged(cid) → forward-secrecy re-key for remaining participants + `auto_leave_invisible_voice_channels` hangs up the demoted member (runs on BOTH the plaintext AND MLS CrdtOp apply paths; Dart `_evictVoiceIfInvisible` is the belt-and-suspenders that calls `leaveChannel()`). VC participants key on the ROUTABLE WS sender, never the MLS leaf credential (multi-device: they differ → phantom participant).
 

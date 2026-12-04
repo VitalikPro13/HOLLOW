@@ -299,7 +299,6 @@ pub(crate) struct Claim<'a> {
     pub mid: Option<&'a str>,
     pub sid: Option<&'a str>,
     pub size: u64,
-    pub share_backed: bool,
     pub pin: Option<&'a str>,
     /// The author master the committed file id names.
     pub author: Option<&'a str>,
@@ -307,13 +306,13 @@ pub(crate) struct Claim<'a> {
     pub sender: &'a str,
 }
 
-/// Whether this card is node-pinned: a DM file over the send limit with no Share (channels
+/// Whether this card is node-pinned: a DM file over the send limit (channels
 /// never: phase 1 keeps blobs for DMs and Saved messages only) whose author's stored DM row
 /// names it under exactly this pin. That row landed only once its v4 signature verified with
 /// the pin, so the author said a storage node holds the file. The sender is not judged here:
 /// `header_claim_refused` already bound the committed id's author to it, or to a device we asked.
 pub(crate) fn lands(store: &crate::storage::MessageStore, local_master: &str, c: &Claim<'_>) -> bool {
-    if c.sid.is_some() || c.share_backed || c.size <= DEFAULT_MAX_FILE_SIZE || c.size > MAX_NODE_FILE_BYTES {
+    if c.sid.is_some() || c.size <= DEFAULT_MAX_FILE_SIZE || c.size > MAX_NODE_FILE_BYTES {
         return false;
     }
     let (Some(mid), Some(pin), Some(author)) = (c.mid, c.pin, c.author) else { return false };
@@ -334,10 +333,9 @@ fn supplier(store: &crate::storage::MessageStore, local_master: &str, device: &s
 }
 
 /// Whether the push fetch leaves this DM header to the app: it could be a node-pinned card
-/// (over the send limit, a pin, no Share, no inline bytes), which only the live arm lands.
+/// (over the send limit, a pin, no inline bytes), which only the live arm lands.
 pub(crate) fn for_the_app(h: &super::types::FileHeaderPayload) -> bool {
     h.sid.is_none()
-        && h.share_ref.is_none()
         && h.inline_bytes.is_none()
         && h.blob_pin.is_some()
         && h.size > DEFAULT_MAX_FILE_SIZE
@@ -388,7 +386,7 @@ pub(crate) fn land_synced(
     pin: Option<&str>,
 ) -> bool {
     let claim = Claim {
-        fid: &card.fid, mid: Some(mid), sid: None, size: card.size, share_backed: false,
+        fid: &card.fid, mid: Some(mid), sid: None, size: card.size,
         pin, author: Some(author), sender: sync_sender,
     };
     lands(store, local_master, &claim) && land(store, local_master, &claim, card.held_ref.as_deref())

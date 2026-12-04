@@ -15,6 +15,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-06, C-12; candidate H13 (evidence files:V5-1, V8)
 Attacker:    P-05 server member without access to the channel
 Found:       2026-09-26, phase B files pass; confirmed by reading 2026-09-27
+Affected:    every release with the vault through 0.11.1
 ```
 
 ## Description

@@ -52,6 +52,26 @@ pub(crate) fn store_test_lock() -> std::sync::MutexGuard<'static, ()> {
     lock
 }
 
+/// A file name someone else chose, as the one inert path component a Save dialog
+/// may suggest: the rule received files already follow.
+#[frb(sync)]
+pub fn safe_save_name(raw: String) -> String {
+    crate::node::file_name::safe_file_name(&raw)
+}
+
+/// Evict vault cache files that exceed the 1 GB cap.
+/// `exempt_paths` lists files that should NOT be evicted (e.g. currently playing video).
+/// Returns bytes freed.
+#[frb]
+pub fn evict_vault_cache(exempt_paths: Vec<String>) -> Result<u64, String> {
+    let exempt: std::collections::HashSet<std::path::PathBuf> =
+        exempt_paths.iter().map(std::path::PathBuf::from).collect();
+    crate::vault::pipeline::evict_cache_if_needed(
+        crate::vault::pipeline::VAULT_CACHE_CAP,
+        &exempt,
+    )
+}
+
 static CACHED_PEER_ID: OnceLock<String> = OnceLock::new();
 
 pub(crate) fn get_peer_id() -> Result<&'static str, String> {
@@ -72,7 +92,7 @@ fn derive_db_key() -> Result<String, String> {
 
 /// The database key of the identity `master`: the first 32 bytes of its protobuf
 /// encoding, deterministic per identity.
-fn db_key_of(master: &crate::identity::native_identity::NativeKeypair) -> Result<String, String> {
+pub(crate) fn db_key_of(master: &crate::identity::native_identity::NativeKeypair) -> Result<String, String> {
     let proto = master
         .to_protobuf_encoding()
         .map_err(|e| format!("Failed to encode keypair: {e}"))?;
@@ -568,6 +588,45 @@ pub fn get_avatar(peer_id: String) -> Result<Option<Vec<u8>>, String> {
     Ok(shown(bytes))
 }
 
+/// A peer's avatar as an OS notification may carry it (the iOS push hints the
+/// Notification Service Extension attaches).
+pub struct NotificationAvatar {
+    /// Our PNG of the checked still, never the stored bytes. `None` when there is none,
+    /// it is refused, not drawn yet, or unchanged.
+    pub icon: Option<Vec<u8>>,
+    /// Not drawn yet (busy, or being checked or drawn): keep the last icon and ask again
+    /// in a few seconds, a draw is under way.
+    pub pending: bool,
+    /// The stored avatar's digest, kept with the icon file and handed back as
+    /// `drawn_from`. `None` when there is no avatar.
+    pub digest: Option<String>,
+    /// The avatar still hashes to `drawn_from` and passes: the caller's icon stands.
+    pub unchanged: bool,
+}
+
+/// The iOS push hints' picture of `peer_id`: our icon, or why there is none now.
+/// `drawn_from` = the digest the caller's own icon file was drawn from, if it has one.
+#[frb]
+pub fn get_notification_avatar(peer_id: String, drawn_from: Option<String>) -> Result<NotificationAvatar, String> {
+    use crate::node::image_gate::{digest, notification_icon_shared, Icon};
+    let bytes = {
+        let store = get_store();
+        let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+        let ms = guard.as_ref().ok_or("Message store is not open")?;
+        ms.load_avatar_for_display(&peer_id)?
+    };
+    let Some(bytes) = bytes else {
+        return Ok(NotificationAvatar { icon: None, pending: false, digest: None, unchanged: false });
+    };
+    let icon = notification_icon_shared(&bytes, drawn_from.as_deref());
+    Ok(NotificationAvatar {
+        pending: icon == Icon::Pending,
+        unchanged: icon == Icon::Unchanged,
+        digest: Some(digest(&bytes)),
+        icon: icon.drawn(),
+    })
+}
+
 /// Get only the banner bytes for a peer (lazy load for profile card/DM header).
 #[frb]
 pub fn get_banner(peer_id: String) -> Result<Option<Vec<u8>>, String> {
@@ -819,6 +878,16 @@ pub fn load_friends(status: Option<String>) -> Result<Vec<FriendFfi>, String> {
             updated_at,
         })
         .collect())
+}
+
+/// How many friend requests were turned away because their share of the pending
+/// incoming requests was full, and still wait for room (0 = none). RAM only.
+#[frb]
+pub fn waiting_friend_requests() -> Result<u32, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    crate::node::social::waiting_for_room_in(ms)
 }
 
 /// Block an identity (MASTER-keyed): persists the row and warms the in-memory set the
@@ -1097,11 +1166,6 @@ pub struct StoredFileInfo {
     /// Back-reference to the vault-stored video this file is a thumbnail for, which the
     /// UI uses to draw the play overlay and start the vault download on tap.
     pub video_thumb: Option<crate::api::network::VideoThumbRef>,
-    /// Persisted share swarm root hash for share-backed (>34 MB) files —
-    /// lets a manual download rejoin the share after a restart (issue #41).
-    pub share_root_hash: Option<String>,
-    /// Persisted share AES key (hex) paired with `share_root_hash`.
-    pub share_key_hex: Option<String>,
     /// Tiny base64 WebP placeholder, rendered blurred under the Download button while
     /// the real bytes are gated or undownloaded.
     pub thumb_b64: Option<String>,
@@ -1133,8 +1197,6 @@ fn stored_file_to_ffi(f: crate::storage::messages::StoredFile) -> StoredFileInfo
         disk_path: f.disk_path,
         expired_at: f.expired_at,
         video_thumb: f.video_thumb.map(crate::api::network::VideoThumbRef::from),
-        share_root_hash: f.share_ref.as_ref().map(|s| s.root_hash.clone()),
-        share_key_hex: f.share_ref.map(|s| s.key),
         thumb_b64: f
             .thumb_b64
             .and_then(|t| crate::node::image_convert::peer_thumb_for_display(&t))
@@ -1846,7 +1908,7 @@ fn transfer_temp(leaf: &str) -> bool {
 
 /// A file of `vault/` or `files/` a snapshot carries.
 fn snapshot_leaf(leaf: &str) -> bool {
-    !transfer_temp(leaf) && crate::node::share_handler::is_inert_file_name(leaf)
+    !transfer_temp(leaf) && crate::node::file_name::is_inert_file_name(leaf)
 }
 
 /// Where a snapshot entry lands under the data folder; `None` for a transfer temp an
@@ -1914,21 +1976,58 @@ fn check_snapshot(zip_bytes: &[u8]) -> Result<CheckedSnapshot<'_>, String> {
 /// The database as it may leave this device: a copy with this device's Olm and MLS
 /// identities and any stored recovery phrase removed. The live database is untouched.
 fn scrubbed_db_copy(data_dir: &std::path::Path, db_path: &std::path::Path) -> Result<Vec<u8>, String> {
-    let db_passphrase = derive_db_key()?;
-    let copy = data_dir.join("export_scrub.db");
+    scrubbed_copy_under(data_dir, db_path, &derive_db_key()?)
+}
+
+/// One export's scratch copy at a time (a link export and a backup can run at once):
+/// an export must read back only the copy it scrubbed itself (HOL-SEC-233).
+static EXPORT_SCRUB: Mutex<()> = Mutex::new(());
+const EXPORT_SCRATCH: &str = "export_scrub";
+
+#[cfg(test)]
+type ExportStage = Option<Box<dyn FnMut(&str)>>;
+#[cfg(test)]
+thread_local! {
+    /// Runs as an export reaches "copied" (the raw copy is made) and "scrubbed".
+    static EXPORT_SCRUB_STAGE: std::cell::RefCell<ExportStage> = const { std::cell::RefCell::new(None) };
+}
+
+/// A scratch name of this export's own.
+fn export_scratch_name() -> Result<String, String> {
+    let mut tag = [0u8; 8];
+    getrandom::fill(&mut tag).map_err(|e| format!("Failed to name the export's copy: {e}"))?;
+    Ok(format!("{EXPORT_SCRATCH}-{}.db", hex::encode(tag)))
+}
+
+fn scrubbed_copy_under(data_dir: &std::path::Path, db_path: &std::path::Path, db_passphrase: &str) -> Result<Vec<u8>, String> {
+    let _one = EXPORT_SCRUB.lock().unwrap_or_else(|e| e.into_inner());
+    // An export a crash cut short left its unscrubbed copy behind; none runs now.
+    if let Ok(dir) = std::fs::read_dir(data_dir) {
+        for leftover in dir.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(EXPORT_SCRATCH)) {
+            let _ = std::fs::remove_file(leftover.path());
+        }
+    }
+    let name = export_scratch_name()?;
+    let part = |suffix: &str| data_dir.join(format!("{name}{suffix}"));
+    let copy = part("");
     let clear = || {
-        for leftover in ["export_scrub.db", "export_scrub.db-wal", "export_scrub.db-shm"] {
-            let _ = std::fs::remove_file(data_dir.join(leftover));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(part(suffix));
         }
     };
-    clear();
-    let scrubbed = backup_database(db_path, &copy, &db_passphrase).and_then(|()| {
-        let store = crate::storage::MessageStore::open(copy.to_str().unwrap_or_default(), &db_passphrase)?;
+    #[cfg(test)]
+    let stage = |at: &str| EXPORT_SCRUB_STAGE.with_borrow_mut(|f| f.as_mut().map(|f| f(at)));
+    let scrubbed = backup_database(db_path, &copy, db_passphrase).and_then(|()| {
+        #[cfg(test)]
+        stage("copied");
+        let store = crate::storage::MessageStore::open(copy.to_str().unwrap_or_default(), db_passphrase)?;
         store.scrub_device_secrets()?;
         drop(store);
+        #[cfg(test)]
+        stage("scrubbed");
         // Closing the only connection folds its WAL into the file; one left over would
         // hold rows the read below misses.
-        if std::fs::metadata(data_dir.join("export_scrub.db-wal")).is_ok_and(|m| m.len() > 0) {
+        if std::fs::metadata(part("-wal")).is_ok_and(|m| m.len() > 0) {
             return Err("The scrubbed copy kept part of itself in its WAL".to_string());
         }
         std::fs::read(&copy).map_err(|e| format!("Failed to read the scrubbed copy: {e}"))
@@ -1960,6 +2059,8 @@ thread_local! {
     static SNAPSHOT_HOLD_LIMIT_OVERRIDE: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
     /// Runs between two steps of a stepped snapshot, where a writer could commit.
     static SNAPSHOT_BETWEEN_STEPS: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    /// Steps that came back busy, for the loop to wait out.
+    static SNAPSHOT_BUSY_STEPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Copies the committed state of `from` into a new database at `to` under the same key,
@@ -1974,10 +2075,14 @@ fn backup_database(from: &std::path::Path, to: &std::path::Path, passphrase: &st
     let key = format!("PRAGMA key = \"x'{passphrase}'\";");
     let source = rusqlite::Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(failed)?;
     source.execute_batch(&key).map_err(failed)?;
+    // This first read waits out a writer's commit as the steps below do; the steps
+    // then run with no busy handler, since the loop paces its own waits.
+    source.busy_timeout(SNAPSHOT_BUSY_WAIT).map_err(failed)?;
     let wal = source
         .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
         .map_err(failed)?
         .eq_ignore_ascii_case("wal");
+    source.busy_timeout(std::time::Duration::ZERO).map_err(failed)?;
     let (mut pages, pause) = if wal { (-1, std::time::Duration::ZERO) } else { (SNAPSHOT_STEP_PAGES, SNAPSHOT_STEP_PAUSE) };
     #[cfg(not(test))]
     let hold_limit = SNAPSHOT_HOLD_LIMIT;
@@ -2017,6 +2122,8 @@ fn backup_database(from: &std::path::Path, to: &std::path::Path, passphrase: &st
                 std::thread::sleep(pause);
             }
             _ => {
+                #[cfg(test)]
+                SNAPSHOT_BUSY_STEPS.set(SNAPSHOT_BUSY_STEPS.get() + 1);
                 let until = *busy_until.get_or_insert_with(|| std::time::Instant::now() + SNAPSHOT_BUSY_WAIT);
                 if std::time::Instant::now() >= until {
                     return Err("Failed to copy messages.db: it stayed busy".to_string());
@@ -2822,6 +2929,25 @@ pub fn settle_link_throwaway() -> Result<bool, String> {
     Ok(false)
 }
 
+/// True when a launch's boot gates have work in this data root: a wipe, a link's
+/// throwaway, a stashed or half-landed link, a relink or a set-aside. Each gate spares an
+/// identity this process holds open, so an Android engine that comes after an earlier one
+/// in the same process (whose node and store are still open) ends the process instead and
+/// the next launch runs them (`EngineExit.kt`).
+#[frb]
+pub fn boot_gates_pending() -> Result<bool, String> {
+    let root = crate::identity::data_dir()?;
+    Ok(boot_gates_pending_at(&root))
+}
+
+fn boot_gates_pending_at(root: &std::path::Path) -> bool {
+    [PENDING_WIPE_MARKER, LINK_THROWAWAY_MARKER, LANDED, LANDING_STAGE, LANDING_ASIDE]
+        .into_iter()
+        .chain(["pending_link.hollow", "pending_link.code"])
+        .any(|name| present(&root.join(name)))
+        || crate::api::recovery::relink_or_set_aside_pending(root)
+}
+
 // ── Pending data-dir wipe: next-boot clean slate ─────────────────────────────
 //
 // Used by the "Link a device" cancel flow, which created a THROWAWAY identity to
@@ -3101,6 +3227,18 @@ pub(crate) fn move_database_to(root: &std::path::Path, stem: &str) -> Result<(),
     Ok(())
 }
 
+/// Removes the database in `root` with the files SQLite keeps beside it: only one a
+/// failed phrase restore made itself, holding nothing but what that restore wrote.
+pub(crate) fn remove_database(root: &std::path::Path) -> Result<(), String> {
+    for part in DB_PARTS {
+        let path = root.join(format!("messages.db{part}"));
+        if present(&path) {
+            std::fs::remove_file(&path).map_err(|e| format!("Failed to remove messages.db{part}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Undoes [`set_database_aside`] for `stem`, never over a file already in place.
 pub(crate) fn put_database_back(root: &std::path::Path, stem: &str) -> Result<(), String> {
     let back: Vec<&str> = DB_PARTS.into_iter().filter(|part| present(&root.join(format!("{stem}{part}")))).collect();
@@ -3161,7 +3299,6 @@ mod tests {
             hidden_at: None,
             expired_at: None,
             video_thumb: None,
-            share_ref: None,
             thumb_b64: Some(thumb),
             sha256: None,
             node_pinned: false,
@@ -3466,14 +3603,6 @@ mod tests {
             file("cc33", &ours);
             let climbs = data.join("files").join("..").join("..").join("presenter").join("files").join("bb22.png");
             file("dd44", &climbs.to_string_lossy());
-            let doc = theirs.join("doc.pdf");
-            std::fs::write(&doc, b"theirs").unwrap();
-            store
-                .upsert_share(
-                    &"ee".repeat(32), "doc", "pdf", "application/pdf", 6, 6, 1, "{}", &[7u8; 32], "link",
-                    "completed", true, Some(doc.to_str().unwrap()), Some(theirs.to_str().unwrap()), 1000, None, None,
-                )
-                .unwrap();
             store.save_setting("ringtone_path", &their_file("ring.mp3")).unwrap();
             store.wal_checkpoint().unwrap();
         }
@@ -3493,11 +3622,6 @@ mod tests {
         let own = data.join("files").join("cc33.png").to_string_lossy().to_string();
         assert_eq!(path_of("cc33"), (Some(own), true), "a path in our own folder was dropped");
         assert_eq!(path_of("dd44"), (None, false), "a path climbing out of our folder is read");
-        let share = store.load_share(&"ee".repeat(32)).unwrap().unwrap();
-        assert_eq!(share.disk_path, None, "a share serves the presenter's file");
-        assert!(!share.seeding, "a share seeds bytes this device does not hold");
-        assert_eq!(share.state, "stale");
-        assert_eq!(share.save_dir, None, "a share saves into the presenter's folder");
         assert_eq!(store.load_setting("ringtone_path").unwrap(), None, "the ringtone plays the presenter's file");
     }
 
@@ -5152,8 +5276,8 @@ mod landing_tests {
     }
 
     /// A snapshot of a rollback-journal database (iOS) holds a read lock while it
-    /// reads, and no writer commits under one. A writer with a short busy wait must
-    /// still commit while a large snapshot runs, and the snapshot holds its row.
+    /// reads, and no writer commits under one. A writer asking to commit while a large
+    /// snapshot runs waits out only the step under way, and the snapshot holds its row.
     #[test]
     fn a_writer_commits_while_a_snapshot_of_a_large_rollback_journal_database_runs() {
         const ROWS: i64 = 6000;
@@ -5164,7 +5288,7 @@ mod landing_tests {
         let open = |busy_ms: u32| {
             let conn = rusqlite::Connection::open(&db).unwrap();
             conn.execute_batch(&format!(
-                "PRAGMA key = \"x'{pass}'\"; PRAGMA journal_mode = TRUNCATE; PRAGMA busy_timeout = {busy_ms};"
+                "PRAGMA key = \"x'{pass}'\"; PRAGMA busy_timeout = {busy_ms}; PRAGMA journal_mode = TRUNCATE;"
             ))
             .unwrap();
             conn
@@ -5178,23 +5302,219 @@ mod landing_tests {
             .unwrap();
         drop(filler);
 
+        let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let snapshot = {
-            let (db, copy, pass) = (db.clone(), copy.clone(), pass.clone());
-            std::thread::spawn(move || backup_database(&db, &copy, &pass))
+            let (db, copy, pass, steps) = (db.clone(), copy.clone(), pass.clone(), steps.clone());
+            std::thread::spawn(move || {
+                SNAPSHOT_BETWEEN_STEPS.set(Some(Box::new(move || {
+                    steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })));
+                backup_database(&db, &copy, &pass)
+            })
         };
         while !SNAPSHOT_READING.lock().unwrap().contains(&copy) {
             std::thread::yield_now();
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let committed = open(250).execute("INSERT INTO t VALUES (x'01')", []);
+        // The writer's wait is counted in snapshot steps, not milliseconds a loaded
+        // machine stretches, under the node's own 4 s busy wait. EXCLUSIVE takes the
+        // PENDING lock at once: the lock that holds the next step off.
+        let writer = open(4000);
+        let before = steps.load(std::sync::atomic::Ordering::SeqCst);
+        let locked = writer.execute_batch("BEGIN EXCLUSIVE;");
+        let waited = steps.load(std::sync::atomic::Ordering::SeqCst) - before;
+        let committed = locked.and_then(|()| writer.execute_batch("INSERT INTO t VALUES (x'01'); COMMIT;"));
         let finished_first = snapshot.is_finished();
         snapshot.join().unwrap().expect("snapshot");
         assert!(!finished_first, "the snapshot ended before the writer tried: make the database larger");
         assert!(committed.is_ok(), "a writer could not commit while the snapshot ran: {committed:?}");
+        assert!(waited <= 1, "the writer waited behind {waited} snapshot steps, not only the one under way");
         let copied = rusqlite::Connection::open(&copy).unwrap();
         copied.execute_batch(&format!("PRAGMA key = \"x'{pass}'\";")).unwrap();
         let rows: i64 = copied.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, ROWS + 1, "the snapshot misses the row committed while it ran");
+        // Steps of 256 pages at most: a larger step holds every writer off longer.
+        let pages: i64 = copied.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        let taken = steps.load(std::sync::atomic::Ordering::SeqCst) as i64 + 1;
+        assert!(taken * 256 >= pages, "{pages} pages went in {taken} steps, more than 256 a step");
+    }
+
+    /// A step that meets a writer's commit comes back busy and the loop waits it out:
+    /// the first read's busy wait is gone by then, so a wait inside SQLite never counts
+    /// as the reading time the one-read estimate judges.
+    #[test]
+    fn a_snapshot_step_that_meets_a_commit_leaves_the_wait_to_the_loop() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("stepped.db");
+        let copy = tmp.path().join("copy.db");
+        let pass = "cd".repeat(32);
+        let open = {
+            let (db, pass) = (db.clone(), pass.clone());
+            move || {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                conn.execute_batch(&format!("PRAGMA key = \"x'{pass}'\"; PRAGMA busy_timeout = 4000; PRAGMA journal_mode = TRUNCATE;")).unwrap();
+                conn
+            }
+        };
+        open()
+            .execute_batch(
+                "CREATE TABLE t(b BLOB); BEGIN; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600) \
+                 INSERT INTO t SELECT randomblob(16000) FROM n; COMMIT;",
+            )
+            .unwrap();
+        let (go_tx, go) = std::sync::mpsc::channel::<()>();
+        let (held_tx, held) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let conn = open();
+            go.recv().unwrap();
+            conn.execute_batch("BEGIN EXCLUSIVE; INSERT INTO t VALUES (x'02');").unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+        let mut first = Some(go_tx);
+        SNAPSHOT_BETWEEN_STEPS.set(Some(Box::new(move || {
+            if let Some(go) = first.take() {
+                go.send(()).unwrap();
+                held.recv().unwrap();
+            }
+        })));
+        SNAPSHOT_BUSY_STEPS.set(0);
+        let copied = backup_database(&db, &copy, &pass);
+        SNAPSHOT_BETWEEN_STEPS.set(None);
+        writer.join().unwrap();
+        assert_eq!(copied, Ok(()));
+        assert!(SNAPSHOT_BUSY_STEPS.get() > 0, "a step waited out the writer's commit inside SQLite");
+    }
+
+    /// The database rows a device's own copy keeps and an exported one must not.
+    fn exported_secret_rows(bytes: &[u8], pass: &str) -> i64 {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("exported.db");
+        std::fs::write(&path, bytes).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(&format!("PRAGMA key = \"x'{pass}'\";")).unwrap();
+        conn.query_row("SELECT count(*) FROM app_settings WHERE key = 'recovery_mnemonic'", [], |r| r.get(0)).unwrap()
+    }
+
+    /// A data root holding a database with a stored recovery phrase; returns its path.
+    fn database_with_a_secret(root: &std::path::Path, pass: &str) -> std::path::PathBuf {
+        let db = root.join("messages.db");
+        drop(MessageStore::open(db.to_str().unwrap(), pass).unwrap());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA key = \"x'{pass}'\"; INSERT INTO app_settings (key, value) VALUES ('recovery_mnemonic', 'abandon ability');"
+        ))
+        .unwrap();
+        db
+    }
+
+    /// HOL-SEC-233: a link export and a backup at once each ship the copy they scrubbed
+    /// themselves. One runs only once the other is done with its copy: before, the second
+    /// export's fresh unscrubbed copy took the first one's name between its scrub and
+    /// its read, and the first shipped it.
+    #[test]
+    fn two_exports_at_once_each_ship_their_own_scrubbed_copy() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let pass = "aa".repeat(32);
+        let db = database_with_a_secret(&root, &pass);
+        // A pauses once its copy is scrubbed and before it reads it back.
+        let (a_at_tx, a_at) = std::sync::mpsc::channel::<()>();
+        let (a_go_tx, a_go) = std::sync::mpsc::channel::<()>();
+        let a = {
+            let (root, db, pass) = (root.clone(), db.clone(), pass.clone());
+            std::thread::spawn(move || {
+                EXPORT_SCRUB_STAGE.set(Some(Box::new(move |at: &str| {
+                    if at == "scrubbed" {
+                        a_at_tx.send(()).unwrap();
+                        a_go.recv().unwrap();
+                    }
+                })));
+                scrubbed_copy_under(&root, &db, &pass)
+            })
+        };
+        a_at.recv().unwrap();
+        // B pauses once its raw copy is on disk, as far as anything lets it get.
+        let (b_at_tx, b_at) = std::sync::mpsc::channel::<()>();
+        let (b_go_tx, b_go) = std::sync::mpsc::channel::<()>();
+        let b = {
+            let (root, db, pass) = (root.clone(), db.clone(), pass.clone());
+            std::thread::spawn(move || {
+                EXPORT_SCRUB_STAGE.set(Some(Box::new(move |at: &str| {
+                    if at == "copied" {
+                        b_at_tx.send(()).unwrap();
+                        let _ = b_go.recv();
+                    }
+                })));
+                scrubbed_copy_under(&root, &db, &pass)
+            })
+        };
+        let b_ran_beside_a = b_at.recv_timeout(std::time::Duration::from_millis(500)).is_ok();
+        a_go_tx.send(()).unwrap();
+        let a = a.join().unwrap().expect("export A");
+        b_go_tx.send(()).unwrap();
+        let b = b.join().unwrap().expect("export B");
+        assert_eq!(exported_secret_rows(&a, &pass), 0, "an export shipped another export's unscrubbed copy");
+        assert_eq!(exported_secret_rows(&b, &pass), 0, "an export shipped an unscrubbed copy");
+        assert!(!b_ran_beside_a, "an export made its copy while another one's was still in use");
+        let left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with(EXPORT_SCRATCH)).collect();
+        assert!(left.is_empty(), "the exports left their copies behind: {left:?}");
+    }
+
+    /// Each export names its copy afresh, so it never reads a file another export (or
+    /// another process on this root) made; leftovers of a cut-short export are swept.
+    #[test]
+    fn an_export_names_its_copy_afresh_and_sweeps_a_cut_short_ones() {
+        let (one, two) = (export_scratch_name().unwrap(), export_scratch_name().unwrap());
+        assert_ne!(one, two, "two exports share a scratch name");
+        assert!(one.starts_with(EXPORT_SCRATCH) && one.ends_with(".db"));
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let pass = "bb".repeat(32);
+        let db = database_with_a_secret(tmp.path(), &pass);
+        for leftover in ["export_scrub.db", "export_scrub-0123456789abcdef.db", "export_scrub-0123456789abcdef.db-journal"] {
+            std::fs::write(tmp.path().join(leftover), b"unscrubbed").unwrap();
+        }
+        let shipped = scrubbed_copy_under(tmp.path(), &db, &pass).expect("export");
+        assert_eq!(exported_secret_rows(&shipped, &pass), 0);
+        let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with(EXPORT_SCRATCH)).collect();
+        assert!(left.is_empty(), "a cut-short export's copy outlived the next export: {left:?}");
+    }
+
+    /// A snapshot that starts while a writer holds the database for its commit waits
+    /// for that commit, as its steps do, instead of failing on its first read.
+    #[test]
+    fn a_snapshot_started_during_a_commit_waits_for_it() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("committing.db");
+        let copy = tmp.path().join("copy.db");
+        let pass = "ef".repeat(32);
+        let open = {
+            let (db, pass) = (db.clone(), pass.clone());
+            move || {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                conn.execute_batch(&format!("PRAGMA key = \"x'{pass}'\"; PRAGMA journal_mode = TRUNCATE;")).unwrap();
+                conn
+            }
+        };
+        open().execute_batch("CREATE TABLE t(b BLOB); INSERT INTO t VALUES (x'01');").unwrap();
+        let (held, holding) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let conn = open();
+            conn.execute_batch("BEGIN EXCLUSIVE; INSERT INTO t VALUES (x'02');").unwrap();
+            held.send(()).unwrap();
+            // The commit's hold on the file, as a slow disk stretches it.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+        holding.recv().unwrap();
+        let copied = backup_database(&db, &copy, &pass);
+        writer.join().unwrap();
+        assert_eq!(copied, Ok(()), "a snapshot failed on a writer's commit instead of waiting for it");
+        let copied = rusqlite::Connection::open(&copy).unwrap();
+        copied.execute_batch(&format!("PRAGMA key = \"x'{pass}'\";")).unwrap();
+        let rows: i64 = copied.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 2, "the snapshot misses the row its wait let in");
     }
 
     /// A snapshot of a rollback-journal database that a writer changes every 2 ms and
@@ -5219,19 +5539,31 @@ mod landing_tests {
             )
             .unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // The two writers take turns, so a busy wait running out can only be the
+        // snapshot's doing: a rollback journal is no queue, and on a loaded disk one
+        // writer's commits can starve the other's 4 s wait with no snapshot at all.
+        let turn = std::sync::Arc::new(std::sync::Mutex::new(()));
         let writer = {
-            let (stop, writer) = (stop.clone(), open(&db));
+            let (stop, writer, turn) = (stop.clone(), open(&db), turn.clone());
             std::thread::spawn(move || {
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while !stop.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < until {
-                    writer.execute("INSERT INTO t VALUES (x'01')", []).expect("a writer failed behind the snapshot");
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    let held = {
+                        let _turn = turn.lock().unwrap();
+                        let began = std::time::Instant::now();
+                        writer.execute("INSERT INTO t VALUES (x'01')", []).expect("a writer failed behind the snapshot");
+                        began.elapsed()
+                    };
+                    // As long off the file as on it: where a commit's fsync takes 100 ms, a
+                    // 2 ms gap leaves a reader no way in, the snapshot's 10 s wait included.
+                    std::thread::sleep(held.max(std::time::Duration::from_millis(2)));
                 }
             })
         };
         // A thread on a loaded machine can miss every gap between steps; this one cannot.
         let between = open(&db);
         SNAPSHOT_BETWEEN_STEPS.set(Some(Box::new(move || {
+            let _turn = turn.lock().unwrap();
             between.execute("INSERT INTO t VALUES (x'02')", []).expect("a writer failed between snapshot steps");
         })));
         SNAPSHOT_HOLD_LIMIT_OVERRIDE.set(Some(hold_limit));
@@ -5417,7 +5749,12 @@ mod landing_tests {
         crate::api::identity::unlock_identity(None).unwrap();
         crate::identity::encryption::clear_session_key();
         assert_eq!(kept_aside(&root).len(), 1, "another identity's database came back");
-        assert!(!root.join("messages.db").exists(), "another identity's database came back");
+        let (restored, _) = crate::identity::recovery::keys_from_phrase(PHRASE_B).unwrap();
+        let db = root.join("messages.db");
+        assert!(
+            !db.exists() || database_opens_with(&db, &db_key_of(&restored).unwrap()).unwrap(),
+            "another identity's database came back",
+        );
     }
 
     /// A key write through `write_key_file` (a password change) and a key landing at
@@ -6153,5 +6490,40 @@ mod w2c_clear_files {
         assert_eq!(after_clear, kept, "the clear forgot a name it could not unlink, or kept one it did");
         assert_eq!(after_failed_start, kept, "a start forgot a name it could not unlink");
         assert!(unlinked && after_start.is_empty(), "the start did not unlink and forget the kept name ({after_start:?})");
+    }
+}
+
+#[cfg(test)]
+mod boot_gate_tests {
+    use super::*;
+
+    // An Android engine replacing an earlier one in the same process may not skip these: each
+    // gate spares the identity still open here, so the process ends and the next launch runs it.
+    #[test]
+    fn every_boot_gate_with_work_is_seen() {
+        for name in [
+            PENDING_WIPE_MARKER,
+            LINK_THROWAWAY_MARKER,
+            LANDED,
+            LANDING_STAGE,
+            LANDING_ASIDE,
+            "pending_link.hollow",
+            "pending_link.code",
+            "relink.json",
+            "set_aside.pending",
+        ] {
+            let dir = crate::test_tmp::tempdir().unwrap();
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+            assert!(boot_gates_pending_at(dir.path()), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_root_with_no_gate_work_has_none() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        for name in ["identity.key", "messages.db", "hollow_debug.log"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        assert!(!boot_gates_pending_at(dir.path()));
     }
 }

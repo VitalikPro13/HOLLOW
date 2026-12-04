@@ -119,9 +119,6 @@ pub enum WsCommand {
     LeaveRoom { room_code: String },
     /// Broadcast an encrypted message to all peers in a room.
     SendToRoom { room_code: String, data: Vec<u8> },
-    /// A room broadcast that also reaches the peers a door-locked room hides: public
-    /// channel traffic, which guests read.
-    SendPublic { room_code: String, data: Vec<u8> },
     /// Send directly to a specific peer in a room (for shard transfers).
     SendDirect { room_code: String, target_peer: String, data: Vec<u8> },
     /// Send directly to a peer, flagged as carrying an inlined image. Identical
@@ -300,7 +297,9 @@ pub enum WsEvent {
     DirectMessage { room: String, from: String, data: Vec<u8> },
     /// Binary data from a specific peer (file/shard streaming chunks).
     BinaryDirect { room: String, from: String, data: Vec<u8> },
-    /// License key validation failed — do not auto-reconnect.
+    /// The relay judged our access key: one of [`LicenseRefusal`]'s codes (a busy key keeps
+    /// retrying, the others stop the client), or [`LICENSE_KEY_NOT_FULL`] once a busy key
+    /// no longer is what turns us away.
     LicenseError { reason: String },
     /// The relay will not carry this server or meeting room (its operator's denylist),
     /// spelled as we joined it. Nothing changes until the node, which alone knows its
@@ -342,6 +341,9 @@ pub enum WsEvent {
     LinkCodeError { error: String, code: String },
     /// Link code resolved to the populated sibling's peer_id.
     LinkCodeResolved { code: String, peer_id: String },
+    /// The relay took one of our reports: `report_acks` matches it (both empty = an
+    /// older relay's bare ack).
+    ReportAck { target: String, category: String },
     /// A destruction order the relay parked for this device, handed over right
     /// after auth. Opaque here: the swarm verifies it against OUR master.
     KillSignal { blob: String, signal: KillSignalId },
@@ -393,6 +395,7 @@ impl WsEvent {
             Self::LinkCodeReleased => "LinkCodeReleased",
             Self::LinkCodeError { .. } => "LinkCodeError",
             Self::LinkCodeResolved { .. } => "LinkCodeResolved",
+            Self::ReportAck { .. } => "ReportAck",
             Self::KillSignal { .. } => "KillSignal",
             Self::LockChain { .. } => "LockChain",
             Self::RelayRosterCheck { .. } => "RelayRosterCheck",
@@ -514,6 +517,8 @@ enum ServerMsg {
     LinkCodeReleased,
     LinkCodeError { error: String, #[serde(default)] code: String },
     LinkCodeResolved { code: String, peer_id: String },
+    /// The relay took a report; it names it back (empty from a relay before 0.14.4).
+    ReportAck { #[serde(default)] target: String, #[serde(default)] category: String },
     KillSignal { #[serde(default)] blob: String, #[serde(default)] issued_at_ms: i64, #[serde(default)] issuer: String },
     KillDeposited { #[serde(default)] stored: u32 },
     LockChain {
@@ -902,7 +907,6 @@ impl Rooms {
             | WsCommand::DiscoverPeers { room_code }
             | WsCommand::RosterCheck { room_code, .. }
             | WsCommand::SendToRoom { room_code, .. }
-            | WsCommand::SendPublic { room_code, .. }
             | WsCommand::SendToRoomTopic { room_code, .. }
             | WsCommand::SendDirect { room_code, .. }
             | WsCommand::SendDirectImage { room_code, .. }
@@ -1475,7 +1479,6 @@ impl Client {
                 Price { room_state: true, ..at(room_code, relay_pace::broadcast_cost(rooms, room_code), None) }
             }
             WsCommand::SendToRoom { room_code, .. }
-            | WsCommand::SendPublic { room_code, .. }
             | WsCommand::SendToRoomTopic { room_code, .. } => at(room_code, relay_pace::broadcast_cost(rooms, room_code), None),
             WsCommand::SendDirect { room_code, target_peer, .. } | WsCommand::SendDirectImage { room_code, target_peer, .. } => {
                 Price { to: Some(target_peer.clone()), ..at(room_code, relay_pace::direct_cost(rooms, room_code), Some(target_peer)) }
@@ -2232,6 +2235,8 @@ impl Client {
                 // per outage; only a refused key stops the client. Only the relay's
                 // exact refusal codes count, never text that merely mentions a license.
                 match e {
+                    // Said once per spell: the UI keeps showing it until a login fails for
+                    // another reason or gets in.
                     ConnectError::License(LicenseRefusal::InUse) => {
                         if !self.license_busy_notified {
                             self.license_busy_notified = true;
@@ -2245,10 +2250,13 @@ impl Client {
                         return;
                     }
                     ConnectError::Denied(kind) => {
+                        self.key_no_longer_full();
                         self.on_login_denied(kind, held);
                         return;
                     }
-                    ConnectError::Refused(_) | ConnectError::Other(_) | ConnectError::Cooldown(_) => {}
+                    ConnectError::Refused(_) | ConnectError::Other(_) | ConnectError::Cooldown(_) => {
+                        self.key_no_longer_full();
+                    }
                 }
                 if !held {
                     let _ = self.event_tx.send(WsEvent::SessionLost);
@@ -2381,6 +2389,14 @@ impl Client {
                 // A failed write already took the socket down; nothing follows here.
                 let _ = self.sync_flag().await;
             }
+        }
+    }
+
+    /// A login failed for a reason other than the key, so the status stops saying the key
+    /// is full (#153 review item 4).
+    fn key_no_longer_full(&mut self) {
+        if std::mem::take(&mut self.license_busy_notified) {
+            let _ = self.event_tx.send(WsEvent::LicenseError { reason: LICENSE_KEY_NOT_FULL.into() });
         }
     }
 
@@ -2535,7 +2551,6 @@ impl Queued for WsCommand {
         const OVERHEAD: usize = 128;
         let payload = match self {
             WsCommand::SendToRoom { data, .. }
-            | WsCommand::SendPublic { data, .. }
             | WsCommand::SendDirect { data, .. }
             | WsCommand::SendDirectImage { data, .. }
             | WsCommand::SendBinaryDirect { data, .. }
@@ -2560,7 +2575,6 @@ impl Queued for WsCommand {
             | WsCommand::SetDoor { .. }
             | WsCommand::SetOfflineBuffer { .. } => Class::RoomState,
             WsCommand::SendToRoom { data, .. }
-            | WsCommand::SendPublic { data, .. }
             | WsCommand::SendDirect { data, .. }
             | WsCommand::SendDirectImage { data, .. }
             | WsCommand::SendBinaryDirect { data, .. }
@@ -2602,7 +2616,7 @@ fn sealed_parts(frame: &[u8]) -> Option<(i64, &[u8])> {
 fn binary_payload(frame: &[u8]) -> Option<&[u8]> {
     let (&op, mut rest) = frame.split_first()?;
     let fields = match op {
-        0x03 | 0x0A => 1,
+        0x03 => 1,
         0x02 | 0x04 | 0x07 | 0x08 => 2,
         0x09 => 3,
         _ => return None,
@@ -2635,7 +2649,6 @@ fn command_frame(cmd: &WsCommand) -> Option<Frame> {
     match cmd {
         WsCommand::SendBinaryDirect { room_code, target_peer, data, .. } => Some(binary_frame(0x02, &[room_code, target_peer], data)),
         WsCommand::SendToRoom { room_code, data } => Some(binary_frame(0x03, &[room_code], data)),
-        WsCommand::SendPublic { room_code, data } => Some(binary_frame(0x0A, &[room_code], data)),
         WsCommand::SendDirect { room_code, target_peer, data } => Some(binary_frame(0x04, &[room_code, target_peer], data)),
         // Same layout as 0x04, but 0x08 tells the relay this direct carries an inlined
         // image, so the image cap applies to its offline buffer.
@@ -2825,6 +2838,10 @@ impl RelayDenial {
     }
 }
 
+/// The [`WsEvent::LicenseError`] reason that ends a busy-key spell without a login: no relay
+/// sends it, so it never reads as a refusal (`LicenseRefusal::from_code`).
+pub(crate) const LICENSE_KEY_NOT_FULL: &str = "license_key_not_full";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LicenseRefusal {
     Invalid,
@@ -2879,12 +2896,23 @@ pub(crate) fn relay_auth_domain(url: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
-/// The TURN/STUN URIs whose host is the relay's own. A relay could otherwise route
-/// every call's media, Always-relay calls included, through a server of its choosing.
+/// TURN URIs a call config carries: the desktop native ICE list holds 8 servers
+/// (`kMaxIceServerSize`), and every trusted leg puts the relay's STUN entry first.
+pub(crate) const MAX_TURN_URIS: usize = 7;
+
+/// The TURN/STUN URIs whose host is the relay's own, at most [`MAX_TURN_URIS`]. A
+/// relay could otherwise route every call's media, Always-relay calls included,
+/// through a server of its choosing; the cap gives every leg and platform one set.
 pub(crate) fn turn_uris_on_relay(uris: Vec<String>, relay_host: &str) -> Vec<String> {
-    uris.into_iter()
+    let mut kept: Vec<String> = uris
+        .into_iter()
         .filter(|uri| !relay_host.is_empty() && turn_uri_host(uri).is_some_and(|h| h == relay_host))
-        .collect()
+        .collect();
+    if kept.len() > MAX_TURN_URIS {
+        hollow_log!("[HOLLOW-WS] Kept {MAX_TURN_URIS} of {} TURN URI(s) on the relay", kept.len());
+        kept.truncate(MAX_TURN_URIS);
+    }
+    kept
 }
 
 /// The lowercase host of a `turn:`, `turns:`, `stun:` or `stuns:` URI.
@@ -3574,7 +3602,7 @@ fn handle_server_message(
             let offered = uris.len();
             let uris = turn_uris_on_relay(uris, relay_host);
             if uris.len() < offered {
-                hollow_log!("[HOLLOW-WS] Dropped {} TURN URI(s) naming a host other than the relay", offered - uris.len());
+                hollow_log!("[HOLLOW-WS] Dropped {} TURN URI(s): another host, or past the cap", offered - uris.len());
             }
             if uris.is_empty() {
                 return;
@@ -3645,6 +3673,7 @@ fn handle_server_message(
             hollow_log!("[HOLLOW-DESTROY] Kill signal received from the relay");
             WsEvent::KillSignal { blob, signal: KillSignalId { issuer, issued_at_ms } }
         }
+        ServerMsg::ReportAck { target, category } => WsEvent::ReportAck { target, category },
         ServerMsg::KillDeposited { stored } => {
             hollow_log!("[HOLLOW-DESTROY] Relay parked {stored} destruction order(s)");
             return;
@@ -4153,6 +4182,22 @@ mod tests {
         assert_eq!(kill_ack_frame(None), serde_json::json!({ "type": "kill_ack" }), "only a wipe acks everything");
     }
 
+    /// The relay's report ack reaches the swarm, naming the report or (an older relay) bare.
+    #[tokio::test]
+    async fn a_report_ack_reaches_the_swarm_named_or_bare() {
+        let mut rooms = Rooms::default();
+        let mut joins = HashMap::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for (frame, want) in [
+            (r#"{"type":"report_ack","target":"12D3KooWT","category":"spam"}"#, ("12D3KooWT", "spam")),
+            (r#"{"type":"report_ack"}"#, ("", "")),
+        ] {
+            handle_server_message(&tx, serde_json::from_str(frame).unwrap(), &mut rooms, &mut joins, "", "me", false);
+            let Ok(WsEvent::ReportAck { target, category }) = rx.try_recv() else { panic!("no report ack for {frame}") };
+            assert_eq!((target.as_str(), category.as_str()), want);
+        }
+    }
+
     fn auth_frames(msg: Message) -> impl futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin {
         futures_util::stream::iter(vec![Ok(msg)])
     }
@@ -4420,6 +4465,18 @@ mod tests {
     }
 
     #[test]
+    fn a_relay_offering_more_turn_uris_than_a_call_config_holds_is_cut_to_the_cap() {
+        let offered: Vec<String> = (0..12).map(|i| format!("turn:relay.example.com:{}", 3000 + i)).collect();
+        let kept = turn_uris_on_relay(offered.clone(), "relay.example.com");
+        assert_eq!(kept.len(), MAX_TURN_URIS);
+        assert_eq!(kept, offered[..MAX_TURN_URIS].to_vec(), "the relay's first URIs, in order");
+        assert_eq!(MAX_TURN_URIS + 1, 8, "one STUN entry plus the TURN URIs fill the native kMaxIceServerSize");
+        let mut mixed = vec!["turn:evil.example.net:3478".to_string()];
+        mixed.extend(offered[..MAX_TURN_URIS].iter().cloned());
+        assert_eq!(turn_uris_on_relay(mixed, "relay.example.com").len(), MAX_TURN_URIS, "other hosts never count toward the cap");
+    }
+
+    #[test]
     fn only_the_relays_exact_codes_are_license_refusals() {
         assert_eq!(LicenseRefusal::from_code("invalid_license_key"), Some(LicenseRefusal::Invalid));
         assert_eq!(LicenseRefusal::from_code("license_key_in_use"), Some(LicenseRefusal::InUse));
@@ -4430,6 +4487,52 @@ mod tests {
         assert!(is_auth_nonce(&"a0".repeat(32)));
         assert!(!is_auth_nonce(&"A0".repeat(32)));
         assert!(!is_auth_nonce("abcd"));
+    }
+
+    /// #153 review item 4: "Access key full" lasts only while the key is what turns us away.
+    /// A login failing for any other reason ends the spell once; the next busy answer starts
+    /// a new one.
+    #[tokio::test]
+    async fn a_busy_key_spell_ends_when_a_login_fails_for_another_reason() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut client = Client::new(
+            Dial { url: "wss://relay.example/ws".into(), peer_id: "me".into(), keypair_proto: vec![], pub_key_b64: String::new(), license_key: Some("K".into()), fetch: false },
+            Timing::default(),
+            tx,
+            false,
+        );
+        fn said(rx: &mut mpsc::UnboundedReceiver<WsEvent>) -> Vec<String> {
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                if let WsEvent::LicenseError { reason } = ev {
+                    out.push(reason);
+                }
+            }
+            out
+        }
+        async fn fail(client: &mut Client, e: ConnectError) {
+            client.attempt = Some(Attempt { fut: Box::pin(std::future::pending()), purpose: Purpose::Connect, signing: false, started: Instant::now() });
+            client.on_attempt(Err(e)).await;
+        }
+        let busy = || ConnectError::License(LicenseRefusal::InUse);
+        fail(&mut client, busy()).await;
+        fail(&mut client, busy()).await;
+        assert_eq!(said(&mut rx), ["license_key_in_use"], "said once per spell");
+        fail(&mut client, ConnectError::Other("unreachable".into())).await;
+        assert_eq!(said(&mut rx), [LICENSE_KEY_NOT_FULL], "a failure for another reason ends it");
+        fail(&mut client, ConnectError::Refused("keys_unreadable".into())).await;
+        assert!(said(&mut rx).is_empty(), "and only once");
+        for other in [
+            ConnectError::Refused("ip_limit".into()),
+            ConnectError::Cooldown(Duration::from_secs(1)),
+            ConnectError::Denied(RelayDenial::Account),
+        ] {
+            fail(&mut client, busy()).await;
+            fail(&mut client, other).await;
+            assert_eq!(said(&mut rx), ["license_key_in_use", LICENSE_KEY_NOT_FULL]);
+        }
+        assert!(!client.stopped, "none of these stops the client");
+        assert_eq!(LicenseRefusal::from_code(LICENSE_KEY_NOT_FULL), None, "no relay answer reads as it");
     }
 
     #[test]
@@ -4597,7 +4700,6 @@ mod tests {
             other => panic!("not text: {other:?}"),
         };
         assert_eq!(bin(WsCommand::SendToRoom { room_code: "r".into(), data: vec![1, 2] }), b"\x03r\x00\x01\x02");
-        assert_eq!(bin(WsCommand::SendPublic { room_code: "r".into(), data: vec![1] }), b"\x0ar\x00\x01");
         assert_eq!(bin(WsCommand::SendDirect { room_code: "r".into(), target_peer: "p".into(), data: vec![1] }), b"\x04r\x00p\x00\x01");
         assert_eq!(bin(WsCommand::SendDirectImage { room_code: "r".into(), target_peer: "p".into(), data: vec![1] }), b"\x08r\x00p\x00\x01");
         assert_eq!(bin(WsCommand::SendBinaryDirect { room_code: "r".into(), target_peer: "p".into(), data: vec![1], credit: Default::default() }), b"\x02r\x00p\x00\x01");

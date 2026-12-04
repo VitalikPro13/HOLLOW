@@ -9,6 +9,7 @@ Boundary:    TB-4
 Traces to:   phase E+F identity C-IDENTITY-13, C-IDENTITY-07; claim C-07
 Attacker:    P-09 coercer
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    none (caught before release)
 ```
 
 ## Description

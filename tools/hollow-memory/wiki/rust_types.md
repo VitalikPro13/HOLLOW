@@ -111,7 +111,7 @@ Emitted via `StreamSink` from the Rust event loop to Dart. Consumed by `EventStr
 
 ### File Transfer
 
-- **`FileHeaderReceived { file_id, file_name, size_bytes, is_image, width, height, message_id, sender_id, server_id, channel_id, video_thumb, share_ref }`** — file metadata header received. `server_id` empty for DMs, `channel_id` is peer_id for DMs. `video_thumb: Option<VideoThumbRef>` present when the file is a thumbnail for a vault video. `share_ref: Option<ShareRef>` present when file bytes come via Share P2P instead of direct stream.
+- **`FileHeaderReceived { file_id, file_name, size_bytes, is_image, width, height, message_id, sender_id, server_id, channel_id, video_thumb, thumb_b64 }`** — file metadata header received. `server_id` empty for DMs, `channel_id` is peer_id for DMs. `video_thumb: Option<VideoThumbRef>` present when the file is a thumbnail for a vault video.
 - **`FileProgress { file_id, chunks_received, total_chunks }`** — file download progress.
 - **`FileCompleted { file_id, disk_path }`** — file download finished, written to disk. CRITICAL: sender side must also emit this for new FileHeader fields to appear in sender's UI.
 - **`FileFailed { file_id, error }`** — file transfer failed.
@@ -144,7 +144,7 @@ Emitted via `StreamSink` from the Rust event loop to Dart. Consumed by `EventStr
 ### WebRTC Events
 
 - **`WebRtcSignal { peer_id, signal_type, payload, conn_id }`** — forward incoming WebRTC signaling to Dart (SDP offer/answer, ICE candidate). `conn_id` identifies the specific connection.
-- **`WebRtcSendFile { peer_id, transfer_id, file_path, total_size, kind, shard_index, chunk_index }`** — tells Dart to send a file over WebRTC data channel. `kind` is "file", "shard", or "share_chunk". `chunk_index` only meaningful for "share_chunk".
+- **`WebRtcSendFile { peer_id, transfer_id, file_path, total_size, kind, shard_index }`** — tells Dart to send a file over WebRTC data channel. `kind` is "file" or "shard".
 
 ### Voice Call Events
 
@@ -175,18 +175,6 @@ Emitted via `StreamSink` from the Rust event loop to Dart. Consumed by `EventStr
 - **`RecoveryPoolShardTransferred { server_id, content_id, shard_index }`** — a shard was transferred within the recovery pool.
 - **`RecoveryPoolFileRecovered { server_id, content_id, disk_path }`** — a file was fully recovered from pool shards.
 - **`RecoveryPoolStopped { server_id }`** — recovery pool stopped.
-
-### Hollow Share Events (Phase 7A)
-
-- **`ShareManifestReady { root_hash, file_name, total_size, chunk_count }`** — manifest fetched and verified; download can be started.
-- **`ShareProgress { root_hash, chunks_have, chunks_total, seeders, leechers, bytes_per_sec }`** — periodic progress for active share download or seed.
-- **`ShareCompleted { root_hash, disk_path }`** — download finished, file written.
-- **`ShareFailed { root_hash, error }`** — fatal error, swarm state dropped.
-- **`ShareSeedingChanged { root_hash, seeding, seeders, leechers, bytes_uploaded }`** — seeding flag toggled (manual or auto-seed on completion).
-- **`ShareCreated { root_hash, link, file_name, total_size }`** — `share_create_from_file` finished; share link ready.
-- **`ShareCreatedHidden { root_hash, key_hex, file_name, total_size }`** — hidden share created for large file / video streaming. Contains root_hash + key_hex needed to build a `ShareRef` for the FileHeader.
-- **`ShareList { entries: Vec<ShareEntryRef> }`** — result of `ShareList` command, streamed back via event.
-- **`ShareNeedWebRtc { peer_id, hidden }`** — a share peer needs a WebRTC connection. Dart should call `ensureConnection`. `hidden` = true means use TURN-enabled ICE config.
 
 ### License & Misc
 
@@ -234,7 +222,7 @@ Commands sent from the Flutter FFI layer into the Rust swarm event loop via `mps
 - **`UpdateServerSetting { server_id, key, value }`** — update a server setting (icon, description, twitch gate, etc.). Handler: `sync_handler.rs`.
 - **`DeleteServer { server_id }`** — delete server (owner only). Handler: `sync_handler.rs:handle_delete_server()`.
 - **`JoinServer { server_id, twitch_proof_json, nsfw_confirmed }`**: request to join a server. `twitch_proof_json: Option<String>` for Twitch-gated servers; `nsfw_confirmed: bool` set after the user accepts the NSFW consent prompt on a re-request. Handler: `sync_handler.rs:handle_join_server()`. **Pending joins rung 1 (2026-08-29):** a join with nobody online no longer fails after 15s, it PARKS (persisted row + `ServerJoinParked`), see `NetworkEvent::ServerJoinParked`/`PendingJoinUpdated` and `NodeCommand::DiscardPendingJoin`/`RequestPendingJoinAgain` below.
-- **`DiscardPendingJoin { server_id }`** (pending joins rung 1): user gave up on a pending or rejected tile, drops the local row + RAM entry, leaves the WS room (so a late admission's buffered snapshot can never reach us), emits `PendingJoinUpdated{discarded}`. Handler: `sync_handler.rs:handle_discard_pending_join()`.
+- **`DiscardPendingJoin { server_id }`** (pending joins rung 1): user gave up on a pending or rejected tile, drops the local row + RAM entry, leaves the WS room (so a late admission's buffered snapshot can never reach us), emits `PendingJoinUpdated{discarded}`, and drops a state the join folded that never counted us, with its stored rows (`discard_drops_state`). Handler: `sync_handler.rs:handle_discard_pending_join()`.
 - **`RequestPendingJoinAgain { server_id }`** ("Request again" on a rejected tile): re-runs `handle_join_server()` with the row's stored NSFW consent / Twitch proof under a FRESH nonce. Deliberately NOT `RetryPendingJoin`, which is the internal 4s coordinator-window re-ask and must keep the SAME nonce.
 - **`RequestChannelSync { server_id, channel_id }`** — manually request channel message sync. Handler: `sync_handler.rs`.
 - **`LeaveServer { server_id }`** — leave a server voluntarily. Handler: `sync_handler.rs:handle_leave_server()`.
@@ -259,13 +247,7 @@ Commands sent from the Flutter FFI layer into the Rust swarm event loop via `mps
 
 - **`SetChannelVisibility { server_id, channel_id, visibility }`** — set who can see a channel ("all", or specific role names). Handler: `sync_handler.rs`.
 - **`SetChannelPosting { server_id, channel_id, posting }`** — set who can post in a channel ("all", "moderator+", "admin+"). Handler: `sync_handler.rs`.
-- **`SetChannelPublic { server_id, channel_id, is_public }`** — toggle public (plaintext) vs private (MLS-encrypted) message transport for a channel. Handler: `sync_handler.rs:handle_set_channel_public()`.
-
-### Guest Sync
-
-- **`RequestPublicChannels { server_id }`** — if member, emit from local state; else join WS room as guest + broadcast request.
-- **`RequestPublicChannelSync { server_id, channel_id, before_timestamp }`** — if member, serve from local DB; else broadcast to room.
-- **`LeaveGuestRoom { server_id }`** — remove from `guest_rooms`, leave WS room.
+Public channels were removed in 0.14.4: `SetChannelPublic`, `RequestPublicChannels`, `RequestPublicChannelSync`, `RequestPublicFile` and `LeaveGuestRoom` are gone, and every channel's traffic rides MLS.
 
 ### Member Metadata
 
@@ -297,7 +279,7 @@ Commands sent from the Flutter FFI layer into the Rust swarm event loop via `mps
 
 ### File Sharing
 
-- **`SendFile(Box<SendFilePayload>)`** — send a file. Boxed to reduce enum size. `SendFilePayload` fields: `peer_id` (DMs), `server_id`+`channel_id` (channels), `file_path`, `message_id`, `message_text`, `vthumb: Option<VideoThumbRef>`, `override_width`/`override_height` (video preview), `share_ref: Option<ShareRef>` (>34 MB files), `album: Option<String>` (signed album grouping id). Handler: `file_handler.rs:handle_send_file()`. `DirectMessagePayload`, `ChannelMessagePayload` and `FileHeaderPayload` also carry `album` (serde default, skipped when none, so album-less traffic serializes byte-identically).
+- **`SendFile(Box<SendFilePayload>)`** — send a file. Boxed to reduce enum size. `SendFilePayload` fields: `peer_id` (DMs), `server_id`+`channel_id` (channels), `file_path`, `message_id`, `message_text`, `vthumb: Option<VideoThumbRef>`, `override_width`/`override_height` (video preview), `album: Option<String>` (signed album grouping id). Handler: `file_handler.rs:handle_send_file()`. `DirectMessagePayload`, `ChannelMessagePayload` and `FileHeaderPayload` also carry `album` (serde default, skipped when none, so album-less traffic serializes byte-identically).
 - **`RequestFile { file_id, peer_id, chunks }`** — request file chunks from a peer. `chunks` empty = all. Handler: `file_handler.rs:handle_request_file()`.
 
 ### Storage Pledge
@@ -317,7 +299,7 @@ Commands sent from the Flutter FFI layer into the Rust swarm event loop via `mps
 - **`WebRtcPeerConnected { peer_id }`** — Dart notifies Rust that a WebRTC data channel is established. Handler: swarm.rs.
 - **`WebRtcPeerDisconnected { peer_id }`** — Dart notifies Rust that a WebRTC data channel closed. Handler: swarm.rs.
 - **`WebRtcSendSignal { peer_id, signal_type, payload, conn_id }`** — Dart sends a WebRTC signal (SDP/ICE) to relay to a peer. Handler: swarm.rs.
-- **`WebRtcTransferComplete { transfer_id, temp_path, sender_peer_id, kind, shard_index, chunk_index }`** — Dart reports a completed WebRTC file receive. `kind` is "file", "shard", or "share_chunk". Handler: `file_handler.rs` / `vault_ops.rs` depending on kind.
+- **`WebRtcTransferComplete { transfer_id, temp_path, sender_peer_id, kind, shard_index }`** — Dart reports a completed WebRTC file receive. `kind` is "file" or "shard". Handler: `file_handler.rs` / `vault_ops.rs` depending on kind.
 - **`WebRtcSendComplete { transfer_id }`** — Dart reports a completed WebRTC file send. Handler: swarm.rs.
 - **`WebRtcTransferFailed { transfer_id, peer_id, error }`** — WebRTC transfer failed. Handler: swarm.rs.
 - **`WebRtcBroadcastReceived { transfer_id, broadcast_id, ttl, origin_peer_id, sender_peer_id, temp_path, total_size, kind, shard_index }`** — Dart reports a completed broadcast file transfer for gossip relay decision. Handler: `gossip_relay.rs`.
@@ -342,19 +324,6 @@ Commands sent from the Flutter FFI layer into the Rust swarm event loop via `mps
 - **`InitiateRecoveryPool { server_id, token }`** — create a recovery pool for a dead server. Handler: `recovery_pool.rs`.
 - **`JoinRecoveryPool { server_id, token }`** — join an existing recovery pool. Handler: `recovery_pool.rs`.
 - **`StopRecoveryPool { server_id }`** — stop a recovery pool. Handler: `recovery_pool.rs`.
-
-### Hollow Share Commands (Phase 7A)
-
-- **`ShareCreate { source_path }`** — build ShareManifest from a local file, persist, generate link, start auto-seeding. Emits `ShareCreated`. Handler: `swarm.rs` (share module).
-- **`ShareCreateHidden { source_path }`** — create a hidden share (not shown in Share tab) for large file / video streaming. Emits `ShareCreatedHidden`. Handler: `swarm.rs` (share module).
-- **`ShareOpenLink { link, server_id, context_type }`** — decode a `hollow://share/` link, join swarm room, fetch manifest. `server_id`/`context_type` are optional metadata. Emits `ShareManifestReady` or `ShareFailed`. Handler: `swarm.rs`.
-- **`ShareStart { root_hash, save_dir, link, sequential }`** — begin downloading chunks. `sequential: true` for video streaming (in-order fetch). Handler: `swarm.rs`.
-- **`ShareCancel { root_hash }`** — stop an in-flight download (keeps partial + bitmap for resume). Handler: `swarm.rs`.
-- **`ShareSetSeeding { root_hash, seeding }`** — toggle seeding for a completed share (joins/leaves swarm room). Handler: `swarm.rs`.
-- **`ShareRemove { root_hash, delete_file }`** — drop a share entry. `delete_file: true` also unlinks file/partial. Handler: `swarm.rs`.
-- **`ShareList`** — enumerate persisted shares; result returned via `NetworkEvent::ShareList`. Handler: `swarm.rs`.
-
----
 
 ## HavenMessage (Wire Protocol)
 
@@ -399,26 +368,9 @@ These are the plaintext variants used before MLS is established or as fallback. 
 - **`DmSyncRequest { since_timestamp, both_directions, gap, changes, changes_after, gap_after, ask }`** — `"dm_sync_req"` — request missed DMs from a peer since timestamp; `gap: Option<GapDigest>` (#90) covers the rows behind it; `changes` (HOL-SEC-247) is the change digest, `changes_after` / `gap_after` continue a cut compare (any cursor = a continuation: `since` = `i64::MAX`, no ask back), `ask` the nonce the pages echo. `DmSiblingSyncRequest` carries `gaps`, `changes`, `changes_after`, `gap_after` as `HashMap<convo, ..>` and one `ask`. Build them ONLY with `dm_sync::{dm_sync_request, dm_next_page_request, dm_sibling_sync_request}` or `sync_handler::sibling_next_page_request`.
 - **`GapDigest { from, until, days: Vec<GapDay { d, n, h }> }`** — per UTC day `d`: row count `n` and XOR `h` of the message_id hashes in `[from, until)`; see rust_storage_db "Gap digest".
 
-### Public Channel Messages (Plaintext Transport)
+### Retired public-channel frames
 
-These variants carry channel messages for public channels. They are Ed25519-signed but NOT MLS-encrypted, sent as plaintext `SendToRoom` broadcasts. All room participants receive them. Receive handlers in `swarm.rs` delegate to the same `handle_envelope_*` functions used by the MLS path.
-
-- **`PublicChannelMessage { server_id, channel_id, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album }`** (`album` boxed like the event's) — `"pub_ch_msg"` — plaintext channel message for public channels.
-- **`PublicChannelEdit { server_id, channel_id, mid, text, ts, sig, pk }`** — `"pub_ch_edit"` — plaintext edit for public channels.
-- **`PublicChannelDelete { server_id, channel_id, mid, ts, sig, pk }`** — `"pub_ch_del"` — plaintext delete for public channels.
-- **`PublicChannelAddReaction { server_id, channel_id, mid, emoji, ts, sig, pk }`** — `"pub_ch_react"` — plaintext reaction add for public channels.
-- **`PublicChannelRemoveReaction { server_id, channel_id, mid, emoji, ts, sig, pk }`** — `"pub_ch_unreact"` — plaintext reaction remove for public channels.
-
-### Guest Sync (Public Channels Phase 3)
-
-- **`PublicChannelListRequest { server_id }`** — `"pub_ch_list_req"` — guest asks what public channels a server has.
-- **`PublicChannelListResponse { server_id, server_name, channels: Vec<PublicChannelEntry> }`** — `"pub_ch_list_resp"` — member responds with list of public text channels.
-- **`PublicChannelSyncRequest { server_id, channel_id, before_timestamp: Option<i64> }`** — `"pub_ch_sync_req"` — guest requests paginated message history.
-- **`PublicChannelSyncResponse { server_id, channel_id, messages: Vec<SyncMessageItem>, has_more: bool }`** — `"pub_ch_sync_resp"` — member responds with up to 50 messages.
-
-Helper struct: `PublicChannelEntry { channel_id, name, category }`. FFI structs: `PublicChannelEntryFfi`, `GuestSyncMessageFfi`, `GuestReactionFfi`.
-
-`GuestSyncMessageFfi` carries `link_preview` — guests hold no rows, so the card comes straight off the wire. That is only safe because `message_ops::guest_item_accepted` folds the shipped card into the signature check it already runs (the batch is PLAINTEXT, so without binding the card a relay could paste a phishing one onto the surface strangers see).
+- **`RetiredPublic {}`**: public channels were removed in 0.14.4. All twelve old tags (`pub_ch_msg`, `pub_ch_edit`, `pub_lp_set`, `pub_ch_del`, `pub_ch_react`, `pub_ch_unreact`, `pub_ch_list_req`, `pub_ch_list_resp`, `pub_ch_sync_req`, `pub_ch_sync_resp`, `pub_ch_config`, `pub_file_hdr`) parse into this one empty variant so an old client's frame is refused by name: `lane()` = `Lane::Retired` (no lane check accepts it, so it never reaches a handler; the swarm arm only logs a drop), `live_only()` true, `server_scope()` None. Nothing sends it.
 
 ### Lifecycle
 
@@ -462,11 +414,7 @@ Helper struct: `PublicChannelEntry { channel_id, name, category }`. FFI structs:
 - **`RtcOffer { sdp, conn_id }`** — `"rtc_offer"` — SDP offer for WebRTC data channel connection.
 - **`RtcAnswer { sdp, conn_id }`** — `"rtc_answer"` — SDP answer for WebRTC data channel connection.
 - **`RtcIceCandidate { candidate, sdp_mid, sdp_mline_index, conn_id }`** — `"rtc_ice"` — ICE candidate for WebRTC connection establishment.
-- **`RtcShareOffer { sdp, conn_id }`** — `"rtc_share_offer"` — SDP offer for the DEDICATED Hollow Share data channel.
-- **`RtcShareAnswer { sdp, conn_id }`** — `"rtc_share_answer"` — SDP answer for the Share data channel.
-- **`RtcShareIceCandidate { candidate, sdp_mid, sdp_mline_index, conn_id }`** — `"rtc_share_ice"` — ICE candidate for the Share data channel.
-
-Share signalling has its OWN variants rather than a flag on the three above, and that is load-bearing: Share needs a second, STUN-only peer connection (HOLLOW_PLAN §7A), and a client that predates it cannot parse these tags so it DROPS them here at the envelope layer. Reusing `rtc_offer` would hand a Share offer to that client's single-connection data-channel layer, where the glare tiebreaker tears down (or flaps) the live `hollow-data` connection its DMs, files and screen audio depend on. `RtcShareOffer` carries the same `MAX_SDP_SIZE` + blocklist guards as `RtcOffer`. See memory `project_share_data_channel_reuse_turn`.
+Hollow Share's `rtc_share_offer` / `rtc_share_answer` / `rtc_share_ice` are gone (Nov 2026): they no longer parse, so an older client's offer drops unread (`retired_share_frames_are_refused_at_parse`).
 
 ### Voice Call Signaling (1:1 Calls)
 
@@ -508,17 +456,9 @@ These use plaintext HavenMessage instead of MLS MessageEnvelope so they survive 
 - **`RecoveryStatus { status_json }`** — `"recovery_status"` — coordinator broadcasts pool-wide status for the dashboard.
 - **`RecoveryStop`** — `"recovery_stop"` — initiator stops the pool.
 
-### Hollow Share (Phase 7A)
+### Hollow Share (REMOVED Nov 2026)
 
-Share control lives in HavenMessage (not MessageEnvelope) because share swarms have no stable MLS group — anyone with the link joins/leaves freely.
-
-- **`ShareManifestRequest { root_hash }`** — `"share_manifest_req"` — peer just joined a share swarm and needs the manifest. Any seeder responds.
-- **`ShareManifestResponse { root_hash, manifest_b64 }`** — `"share_manifest_resp"` — manifest payload (base64 JSON of ShareManifest). Receiver verifies SHA-256(manifest_bytes) == root_hash.
-- **`ShareHave { root_hash, bitmap_b64, chunk_count }`** — `"share_have"` — periodic broadcast of which chunks sender holds. `bitmap_b64` is base64(little-endian-packed bits, MSB-first within each byte).
-- **`ShareChunkRequest { root_hash, indices }`** — `"share_chunk_req"` — request a batch of chunks from a specific peer.
-- **`ShareChunkResponse { root_hash, index, data_b64 }`** — `"share_chunk_resp"` — inline chunk delivery for very small chunks. Bulk path uses ws_stream binary frames + WebRtcSendFile pipeline with kind = "share_chunk". Receiver verifies SHA-256(data) == manifest.chunk_hashes[index] then AES-GCM decrypts.
-
----
+`share_manifest_req`, `share_manifest_resp`, `share_have`, `share_chunk_req`, `share_chunk_resp` and `share_sealed` (and `Lane::Share`) are gone; a frame of them fails to parse. Wiki `security_write_gates` §84.
 
 ## MessageEnvelope (Encrypted Message Formats)
 
@@ -556,13 +496,13 @@ Many variants include a `target: Option<String>` field — when present, only th
   - `target: Option<String>` — only the targeted peer processes this batch
   - `held_from: Option<i64>` — the row this holder vouches from (AR-39)
   - `newest_first: bool` — echo of a newest-first ask (0.15, skipped when false): `has_more` = rows below the page's first item, `held_from` only on the page that reached it, neither = the stretch's start; the next cursor is the first item's (`ts`, `mid`)
-  - Every channel, DM and guest page is cut to `sync_handler::SYNC_PAGE_WIRE_BYTES` (24 MiB of JSON, half the relay frame after Olm base64) by `fit_page`, reactions counted; a cut sets `has_more` (HOL-SEC-240)
+  - Every channel and DM page is cut to `sync_handler::SYNC_PAGE_WIRE_BYTES` (24 MiB of JSON, half the relay frame after Olm base64) by `fit_page`, reactions counted; a cut sets `has_more` (HOL-SEC-240)
 
 - **`DmSyncBatch` (`"dm_sync"`)** — batch of synced DMs; `gap_seen` / `changes_seen` (`ChangeEcho`: the responder's entries for every differing day, `more` = rows remain past it) and `ask` (the nonce) since 0.15. `DmSiblingSyncBatch` the same per conversation. `DmSyncItem.unreacts` carries removals (per party the 32 newest with no present add).
   - `messages: Vec<DmSyncItem>` — the synced DMs
   - `has_more: Option<bool>` — if true, more DMs available
 
-**Sync items carry link previews.** `SyncMessageItem` and `DmSyncItem` both hold `lp: Option<Box<LinkPreviewRef>>` (the card) alongside `lp_digest` (the hash the v2 signature binds). Boxed for the same reason as `LinkPreviewRef::rich` — these types live in the swarm's async frames. Packed by `sync_handler::channel_sync_items`, `swarm::build_dm_sync_items`, and the guest `PublicChannelSyncResponse` builder; applied via `message_ops::apply_synced_link_preview`.
+**Sync items carry link previews.** `SyncMessageItem` and `DmSyncItem` both hold `lp: Option<Box<LinkPreviewRef>>` (the card) alongside `lp_digest` (the hash the v2 signature binds). Boxed for the same reason as `LinkPreviewRef::rich` — these types live in the swarm's async frames. Packed by `sync_handler::channel_sync_items`, `swarm::build_dm_sync_items`; applied via `message_ops::apply_synced_link_preview`.
 
 **Preview budget and the pagination floor.** Cards are up to ~100 KB base64 and a page holds 200 messages, so a packer stops at `sync_handler::SYNC_PREVIEW_BUDGET_BYTES` (2 MB) and returns `SyncPage { items, truncated }`; every responder must fold `truncated` into its `has_more`. Cutting the page (rather than stripping cards) is deliberate — nothing in the protocol re-requests a stripped card. `MIN_ITEMS_BEFORE_TRUNCATION = 50` is a correctness floor, not tuning: the per-sender and DM watermark queries are INCLUSIVE (`timestamp >= …`), so the head of every page after the first is rows the requester already has, and a page short enough to be all-overlap would leave the watermark unmoved and loop forever.
 
@@ -612,7 +552,6 @@ Many variants include a `target: Option<String>` field — when present, only th
   - `aes_nonce` — AES-256-GCM nonce (hex); present with aes_key
   - `target` — only targeted peer processes
   - `vthumb: Option<VideoThumbRef>` — video thumbnail back-reference (Phase 6.75); present when this file is a thumbnail for a vault video
-  - `share_ref: Option<ShareRef>` — hidden share back-reference; when present, file bytes delivered via Share P2P instead of direct stream
 
 - **`FileChunk` (`"file_chunk"`)** — a single file chunk.
   - `fid` — file ID
@@ -791,34 +730,6 @@ pub(crate) struct DiscoveredPeer {
 ```
 A discovered peer on the local network. Used in `NetworkEvent::PeerDiscovered`.
 
-### `ShareEntryRef`
-Lightweight share entry for streaming lists to Dart. The persisted row is wider (manifest_json, encryption_key blob, etc.); Dart only needs what it renders.
-- `root_hash: String` — share identifier
-- `file_name: String` — original file name
-- `total_size: u64` — file size in bytes
-- `chunks_have: u32` — chunks downloaded so far
-- `chunks_total: u32` — total chunk count
-- `state: String` — "downloading" | "completed" | "paused" | "failed"
-- `seeding: bool` — whether actively seeding
-- `disk_path: Option<String>` — path to completed file
-- `bytes_uploaded: u64` — total bytes uploaded while seeding
-- `share_link: String` — the `hollow://share/` link
-- `created_at: i64` — Unix timestamp at creation
-- `server_id: Option<String>` — server context (for hidden shares backing channel files)
-- `context_type: Option<String>` — context metadata
-
-### `ShareManifest`
-Describes a shared file. Transmitted in the clear over the swarm room (the manifest's SHA-256 IS the root_hash from the share link, so encrypting it would prevent discovery). The decryption key is in the link only, never in the manifest.
-- `version: u16` — format version (bump if chunk hash domain or nonce derivation changes)
-- `file_name: String` — original file name
-- `mime: String` — MIME type
-- `total_size: u64` — total file size
-- `chunk_size: u32` — 262144 (256 KiB) for v1
-- `chunk_count: u32` — number of chunks
-- `chunk_hashes: Vec<[u8; 32]>` — SHA-256 of each encrypted chunk (ciphertext || GCM tag), in order
-- `created_at: u64` — Unix seconds at creation
-- `note: Option<String>` — optional creator-supplied note
-
 ### `VideoThumbRef`
 Back-reference from a thumbnail image (sent via P2P image path) to the underlying video bytes (stored in vault). Carried in `MessageEnvelope::FileHeader` and persisted alongside file metadata. Phase 6.75 video preview.
 - `cid: String` — vault content_id (SHA-256 of ciphertext) of the underlying video
@@ -826,11 +737,6 @@ Back-reference from a thumbnail image (sent via P2P image path) to the underlyin
 - `name: String` — original video file name (for Save As dialog)
 - `size: u64` — video size in bytes
 - `dur_ms: u32` — video duration in milliseconds
-
-### `ShareRef`
-Back-reference to a hidden Share for large files (>34 MB) or progressive video streaming. Embedded in `MessageEnvelope::FileHeader` so receiver can join the share swarm.
-- `root_hash: String` — root hash of the share manifest (hex, 64 chars)
-- `key: String` — AES-256-GCM encryption key for share chunks (hex, 64 chars)
 
 ### `LinkPreviewRef`
 Sender-generated URL preview embedded in outgoing DMs/channel messages. Receivers render the card from these fields and NEVER make HTTP requests to the previewed URL (privacy requirement).

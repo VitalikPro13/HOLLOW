@@ -12,6 +12,7 @@ Boundary:    TB-2 (peer <-> peer), TB-1 (relay)
 Traces to:   candidate C9 (evidence channel:S13)
 Attacker:    P-03 stranger browsing a public channel as a guest
 Found:       2026-09-26, phase B channel pass; confirmed by reading and test 2026-09-27
+Affected:    every release with public channels through 0.11.1
 ```
 
 ## Description

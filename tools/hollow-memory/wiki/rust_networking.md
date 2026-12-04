@@ -43,9 +43,9 @@ The relay URL is built from the `relay_domain` passed through `spawn_node()` (Da
 Room state: `JoinRoom`, `JoinInbox { room_code, roster }` (our own `inbox:{master}` room, showing
 our roster; design ID-1R), `SetDoor { room_code, door }` (the newest door of a server room; never
 written itself, joins of that room prove it), `LeaveRoom`, `Subscribe { room_code, topics }`,
-`SetOfflineBuffer`. Data: `SendToRoom` (0x03), `SendPublic` (0x0A), `SendDirect` (0x04),
+`SetOfflineBuffer`. Data: `SendToRoom` (0x03), `SendDirect` (0x04),
 `SendDirectImage` (0x08), `SendBinaryDirect` (0x02), `SendToRoomTopic` (0x07), `SendChannelDirect`
-(0x09), `Carry` (writes nothing here: the sealing stage hands it to the node's Olm lane). Control:
+(0x09), `Carry` (writes nothing here: the sealing stage hands it to the node's Olm lane). `SendPublic` (0x0A) was removed with public channels in 0.14.4; the client never sends 0x0A. Control:
 `CheckPeers`, `DiscoverPeers`, `GetTurnCredentials`, `GetMediaForwarder`, `Claim/Release/ResolveNickname`,
 `Claim/Release/ResolveLinkCode`, `RegisterPushToken`, `UnregisterPushToken`, `SetPushPrefs`,
 `SetTopicBuffer`, `TopicCatchup`, `KillDeposit`, `KillAck`, `LockGet`, `LockPut`, `ReportUser`,
@@ -401,7 +401,6 @@ Layouts pinned by `commands_keep_their_wire_layout`.
 | `0x07` | `[0x07][room][0x00][topic][0x00][data]` | Topic broadcast (channel rings) |
 | `0x08` | `[0x08][room][0x00][target][0x00][data]` | Direct carrying an inlined image (image cap offline) |
 | `0x09` | `[0x09][room][0x00][target][0x00][channel][0x00][flags][data]` | Channel copy for an offline member; flags bit0 = mention |
-| `0x0A` | `[0x0A][room][0x00][data]` | Public broadcast (reaches sockets a locked room hides) |
 
 **Inbound (relay to client):**
 | Type byte | Format | Emits |
@@ -457,7 +456,7 @@ Chunked binary streaming of files, vault shards, and Share chunks over WebSocket
 - `WS_CHUNK_SIZE` = 256 KB — max payload per WS binary frame
 - `TYPE_FILE` = `0x00` — file transfer
 - `TYPE_SHARD` = `0x01` — vault shard transfer
-- `TYPE_SHARE_CHUNK` = `0x02` — Hollow Share encrypted chunk
+- `0x02` — retired (Hollow Share's chunk type); a frame of it opens no stream
 - `TYPE_CONTINUATION` = `0xFF` — continuation chunk (not the first)
 
 ### StreamKind Enum

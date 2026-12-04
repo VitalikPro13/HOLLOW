@@ -4,11 +4,9 @@ import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/forwarder_info_provider.dart';
 import 'package:hollow/src/core/providers/ice_config_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
+import 'package:hollow/src/core/providers/no_turn_provider.dart';
 import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:hollow/src/core/services/webrtc_service.dart';
-import 'package:hollow/src/ui/app.dart' show hollowNavigatorKey;
-import 'package:hollow/src/ui/components/hollow_toast.dart';
-import 'package:hollow/src/core/peer_id_label.dart';
 
 /// Per-peer WebRTC connection status.
 enum WebRtcPeerStatus { connecting, connected, failed }
@@ -37,7 +35,10 @@ class WebRtcNotifier extends Notifier<WebRtcState> {
         // Live device→master resolver for the glare tiebreaker (multi-device).
         // Read on each call so it reflects the latest device-link mirror.
         resolveIdentity: (id) => ref.read(deviceLinkProvider).identityOf(id),
-      );
+      )
+        // Per peer, offer and answer side: relay-only for non-friends.
+        ..iceConfigFor =
+            (peerId) => ref.read(iceConfigProvider.notifier).forPeer(peerId);
       _wireCallbacks();
     } else {
       // Keep ICE config up to date (TURN credentials refresh).
@@ -47,7 +48,13 @@ class WebRtcNotifier extends Notifier<WebRtcState> {
   }
 
   @override
-  WebRtcState build() => const WebRtcState();
+  WebRtcState build() {
+    // Who we trust moved in Rust: a leg built under the old verdict is rebuilt.
+    ref.listen(legTrustRevisionProvider, (_, _) {
+      _service?.rejudgeGeneralLegs().catchError((_) => const <String>[]);
+    });
+    return const WebRtcState();
+  }
 
   void _wireCallbacks() {
     _service!.onSendComplete = (transferId) {
@@ -66,49 +73,30 @@ class WebRtcNotifier extends Notifier<WebRtcState> {
         ensureConnection(peerId);
       });
     };
-
-    _service!.onShareConnectionFailed = (peerId) {
-      final short = shortPeerLabel(peerId);
-      debugPrint('[HOLLOW-SHARE] STUN-only connection failed to $peerId — peer unreachable without TURN');
-      final overlay = hollowNavigatorKey.currentState?.overlay;
-      final ctx = overlay?.context;
-      if (overlay != null && ctx != null && ctx.mounted) {
-        HollowToast.show(
-          ctx,
-          'Share: peer $short unreachable (strict NAT)',
-          type: HollowToastType.error,
-          overlayState: overlay,
-        );
-      }
-    };
   }
 
   /// Handle incoming signaling message from Rust event.
   Future<void> handleSignal(
       String peerId, String signalType, String payload, String connId) async {
     final s = service;
-    // Update state to show connecting. [state.peers] tracks the GENERAL lane
-    // (it drives gossip broadcast fan-out), so Share signalling leaves it alone.
-    if (!signalType.startsWith('share_')) {
-      final peers = Map<String, WebRtcPeerStatus>.from(state.peers);
-      if (!peers.containsKey(peerId)) {
-        peers[peerId] = WebRtcPeerStatus.connecting;
-        state = state.copyWith(peers: peers);
-      }
+    // Update state to show connecting; [state.peers] drives gossip broadcast
+    // fan-out.
+    final peers = Map<String, WebRtcPeerStatus>.from(state.peers);
+    if (!peers.containsKey(peerId)) {
+      peers[peerId] = WebRtcPeerStatus.connecting;
+      state = state.copyWith(peers: peers);
     }
     await s.handleSignal(peerId, signalType, payload, connId);
   }
 
   /// Handle WebRtcSendFile event from Rust.
   Future<void> handleSendFile(String peerId, String transferId,
-      String filePath, int totalSize, String kind, int shardIndex,
-      {int chunkIndex = 0}) async {
+      String filePath, int totalSize, String kind, int shardIndex) async {
     await service.sendFile(
-        peerId, transferId, filePath, totalSize, kind, shardIndex,
-        chunkIndex: chunkIndex);
+        peerId, transferId, filePath, totalSize, kind, shardIndex);
   }
 
-  /// Proactively establish the GENERAL WebRTC connection to a peer.
+  /// Proactively establish the WebRTC connection to a peer.
   ///
   /// Never to the relay's media forwarder: our Olm session with it (the
   /// forwarder lane) is no friendship or shared server, so Rust refuses the
@@ -122,21 +110,6 @@ class WebRtcNotifier extends Notifier<WebRtcState> {
     peers[peerId] = WebRtcPeerStatus.connecting;
     state = state.copyWith(peers: peers);
     await s.connectToPeer(peerId);
-  }
-
-  /// Proactively establish the dedicated STUN-only SHARE connection to a peer.
-  ///
-  /// Separate from [ensureConnection]: Share gets its own peer connection even
-  /// when a general one is open, because that one carries TURN and Share must
-  /// never touch the relay (HOLLOW_PLAN §7A).
-  Future<void> ensureShareConnection(
-      String peerId, Map<String, dynamic> shareIceConfig) async {
-    final s = service;
-    // Register the Share config even when we don't dial: a Share SEEDER usually
-    // answers the downloader's offer, and the answer path needs the STUN-only config.
-    s.noteShareIceConfig(peerId, shareIceConfig);
-    if (s.hasShareChannel(peerId)) return;
-    await s.connectShareToPeer(peerId, shareIceConfig);
   }
 
   /// Mark peer as connected (called when data channel opens).

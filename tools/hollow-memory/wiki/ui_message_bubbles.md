@@ -9,13 +9,13 @@ Covers every message rendering widget, action bar, text parser, link preview car
 **File:** `lib/src/ui/chat/message_row.dart`
 **Class:** `MessageRow extends ConsumerWidget`
 
-The only message row: DMs, channels, meetings, the guest view, the archive viewers and the phone all render through it. `MessageBubble` (`message_bubble.dart`, DM) and `ChannelMessageBubble` (`channel_message_bubble.dart`) are thin adapters that map their model's fields onto it and keep every call site unchanged. Before 2026-09-24 they were two ~90%-identical copies that had already drifted.
+The only message row: DMs, channels, meetings, the archive viewers and the phone all render through it. `MessageBubble` (`message_bubble.dart`, DM) and `ChannelMessageBubble` (`channel_message_bubble.dart`) are thin adapters that map their model's fields onto it and keep every call site unchanged. Before 2026-09-24 they were two ~90%-identical copies that had already drifted.
 
 **Inputs:** `messageId`, `senderId` (raw, device or master), `isMe`, `text`, `timestamp`, `editedAt`, `replyToMid`, `reactions`, `fileAttachment`, `linkPreview`, `showHeader`; `serverId` (non-null makes it a channel row: sender resolved with the server nickname via `serverDisplayNameForPeer`, mentions against `serverMemberNamesProvider`, `ProfileTapTarget` gets the nickname + server); `replyToSenderId/Name/Text/ImagePath`, `isHighlighted`, `isMentioned` (both paint the 8% accent wash), `onReplyTap`, `onToggleReaction`, `tileWithPrev/Next` (sticker tiling), `album`.
 
-**Sender:** always collapsed to the MASTER through `deviceLinkProvider.identityOf` (public channels store raw frame authors; old rows predate the Rust resolve).
+**Sender:** always collapsed to the MASTER through `deviceLinkProvider.identityOf` (old rows predate the Rust resolve).
 
-**Name colour:** `nameColorFor(master, hollow)` (`core/color_utils.dart`): FNV-1a hash of the master id onto the hue circle minus 35 degrees either side of the CURRENT accent, tone raised to 7:1 on every dark surface / 5:1 on every light one. Since #140 (0.14.1) a person may CHOOSE one colour or a 2-3 stop gradient (`name_color` profile field, signed on its own; wiki `security_write_gates` §74): `namePaintFor(master, hollow, field:)` returns a `NamePaint` with the chosen stops moved in lightness to the same floors (saturation kept), else the hashed colour. Someone else's stop within the 35 degree accent band turns its hue to the band's nearest edge, and where the RGB blend between two of their neighbouring stops would pass through the band, the gradient blends each up to its own edge and steps across at the pair's midpoint (`NamePaint.gradientColors`/`gradientPositions`; `stops` stay the chosen ones) (`self: true` only for the viewer's own name; `ref.namePaint` / `chosenNamePaintOf` find it through `ownNameMasterProvider`), so only you wear the accent. `NameText` draws one colour as a text colour and a gradient as the text's own foreground shader, measured once per name and cached, painted at the text's origin (`_PaintAtOrigin`; a paragraph paints its shader in layer space): no layer per name, and an emoji keeps its colours. The paint cache keys on the raw field, so a hit never parses. The viewer's "Show custom name colours" (Appearance, per device, default on) blanks the field (`shownNameColorProvider`). Your own name is your chosen colour if you picked one, else `accentText` (`ref.personNamePaint`). No own-message strip any more (`OwnMessageMarker` and its test were deleted): the accent name is the mark.
+**Name colour:** `nameColorFor(master, hollow)` (`core/color_utils.dart`): FNV-1a hash of the master id onto the hue circle minus 35 degrees either side of the CURRENT accent, tone raised to 7:1 on every dark surface / 5:1 on every light one. Since #140 (0.14.1) a person may CHOOSE one colour or a 2-3 stop gradient (`name_color` profile field, signed on its own; wiki `security_write_gates` §74): `namePaintFor(master, hollow, field:)` returns a `NamePaint` with the chosen stops moved in lightness to the same floors (saturation kept), else the hashed colour. A chosen colour never depends on the viewer's accent (#168, Nov 28): until then someone else's stop within 35 degrees of the VIEWER's accent turned to the band's edge, so three people with orange-ish accents each saw the others' orange as yellow or red. Now everyone draws the same stops (only the per-theme contrast floor moves lightness); the hashed colours still skip the accent band. `NameText` draws one colour as a text colour and a gradient as the text's own foreground shader, measured once per name and cached, painted at the text's origin (`_PaintAtOrigin`; a paragraph paints its shader in layer space): no layer per name, and an emoji keeps its colours. The paint cache keys on the raw field, so a hit never parses. The viewer's "Show custom name colours" (Appearance, per device, default on) blanks the field (`shownNameColorProvider`). Your own name is your chosen colour if you picked one, else `accentText` (`ref.personNamePaint`). No own-message strip any more (`OwnMessageMarker` and its test were deleted): the accent name is the mark.
 
 **Cozy (default):** 36 px avatar, `md` 12 gap (`kMessageIndent` 48), name `body` 600 (`bodyTouch` on a phone), time `monoSmall` + tabular figures at `textTertiary`. A grouped continuation (`showHeader == false`) keeps the avatar column empty and shows its time there only while the row is hovered (`_HoverTime` reads `HoverScope`). Every gutter time (hover, compact rows, call records) is a `MessageTimeLabel`: one line, `FittedBox(scaleDown)`, so it shrinks at large text/UI scale instead of wrapping (#108); the compact time column grows with text scale. Padding is on the ramp: header row `xs` top, `xxs` bottom; continuations `xxs`; tiled seams drop to 0.
 
@@ -153,12 +153,10 @@ Circular 36x36 container with the accent color. Play icon is nudged 1.5px right 
 
 `_buildThumbnail(hollow)`:
 - Background: thumbnail image via `Image.file` if `_resolveThumbnailImagePath()` returns a path; black container otherwise.
-- **No seeders overlay:** When share-backed, not complete, seeders == 0, and no chunks received: dark overlay with `cloudOff` icon and "No seeders" text.
-- **Play button:** 64x64 circle, black at 55% alpha, white border (2px, 85% alpha), white play icon (28px). Always visible unless no-seeders overlay is active.
+- **Play button:** 64x64 circle, black at 55% alpha, white border (2px, 85% alpha), white play icon (28px).
 - **Download progress bar:** When downloading: 3px `LinearProgressIndicator` at bottom, and a `_Badge` showing percentage at bottom-left.
 - **Duration badge:** When not downloading and vault video has duration > 0: badge at bottom-left showing formatted duration.
 - **Size badge:** Always at bottom-right showing formatted file size.
-- **Keep & Seed button:** When the file is in `vault_cache/` and a share root hash exists: `_KeepAndSeedButton` at top-right.
 
 ### Preparing Mode
 
@@ -250,17 +248,6 @@ Time format: `m:ss` via `formatMediaDuration` (`media_viewer_controls.dart`).
 
 `_FullscreenVideoView` is gone (2026-09-14, see "Fullscreen" above). What used to be a `showHollowDialog()` video dialog is now the shared media viewer route; full detail (ownership rules, the transport, `VerticalVolumePopover`) lives in wiki `ui_media_viewer.md`.
 
-### _KeepAndSeedButton
-
-**Class:** `_KeepAndSeedButton extends ConsumerStatefulWidget` (private)
-
-For share-backed videos cached in `vault_cache/`. Three-state toggle:
-1. **Not kept:** Shows `hardDrive` icon + "Keep & Seed" label. Tapping calls `share_api.shareKeepAndSeed(rootHash:)`.
-2. **Kept but paused:** Shows `pause` icon + "Paused". Tapping calls `share_api.shareSetSeeding(rootHash:, seeding: true)`.
-3. **Seeding:** Shows `check` icon + "Seeding", accent background. Tapping calls `share_api.shareSetSeeding(rootHash:, seeding: false)`.
-
-Loading state shows a small spinner. Watches `shareTabProvider` for reactive updates.
-
 ### _Badge
 
 Small rounded container with black at 65% alpha background, white text at 11px w500. Used for duration and file size overlays on the thumbnail.
@@ -291,13 +278,12 @@ Small rounded container with black at 65% alpha background, white text at 11px w
 ### Delegation Logic
 
 1. If `attachment.isExpired` -- renders expired card.
-2. If share-backed with no seeders and no chunks received -- renders unavailable card.
-3. If `_isVideoAttachment()` -- delegates to `VideoMessageBubble`.
-4. If `_isAudioAttachment()` -- delegates to `AudioMessageBubble`.
+2. If `_isVideoAttachment()` -- delegates to `VideoMessageBubble`.
+3. If `_isAudioAttachment()` -- delegates to `AudioMessageBubble`.
 
-A manual download (placeholder tap, album chip) goes through the top-level `startManualAttachmentDownload(context, ref, attachment)` in the same file: share-backed files rejoin their swarm via the persisted share ref, a public-channel guest uses `RequestPublicFile`, everything else a FileRequest.
-5. If `attachment.isImage` -- renders inline image preview.
-6. Otherwise -- renders generic file card.
+A manual download (placeholder tap, album chip) goes through the top-level `startManualAttachmentDownload(context, ref, attachment)` in the same file: a FileRequest to the file's holder (the DM peer, or a channel file's sender).
+4. If `attachment.isImage` -- renders inline image preview.
+5. Otherwise -- renders generic file card.
 
 ### Video Detection
 
@@ -331,15 +317,9 @@ Watches `fileTransferProvider.select((s) => s[attachment.fileId])` for live down
 ### Manual Download (issue #41)
 
 `_startManualDownload(context, ref)` — the pressable-placeholder twin of the hover-bar Download button. Self-contained: resolves the conversation from the file's own metadata row (`getFileMetadata`), calls `clearDeclined` first, then routes:
-- share-backed (persisted `shareRootHash`/`shareKeyHex` on the attachment / metadata row) → `EventStreamNotifier.startManualShareDownload`;
 - channel where we're NOT a member (guest public channel) → `crdt_api.requestPublicFile(peerHint: senderId)`;
 - otherwise → `requestFileFromPeer` (DM: contextId master; channel: senderId — Rust reroutes to another holder when offline).
 Toasts: info on request, error on failure.
-
-### Unavailable Card (No Seeders)
-
-`_buildUnavailableCard(hollow, onDownload)`:
-- Same layout as expired card but with `cloudOff` icon and "No seeders . tap to retry . {formattedSize}" text; whole card is a `HollowPressable` that retries via `_startManualDownload`.
 
 ### Image Preview
 
@@ -379,11 +359,13 @@ Toasts: info on request, error on failure.
 
 **File:** `lib/src/ui/chat/reaction_bar.dart`. One `HollowChip` per reaction (emoji or emote as `leading`, the count as the label), sorted by count then insertion. Yours is the SELECTED chip (accent-muted fill, accent text, weight unchanged). `onToggleReaction == null` renders them inert (read-only surfaces). Since 2026-09-24; before that a hand-built pill with a pill radius and a weight change.
 
+**Glyph size (#82, Nov 26):** an emote and a Unicode emoji share ONE glyph box, `kReactionGlyphSize` (22 px at text scale 1, scaled by the ambient `TextScaler` like the count beside it), so every chip stands 32 px (the desktop control height) whatever it carries. The emote fills the box; the emoji is drawn at 20 (Apple draws a 20 px glyph at font size 20, Noto a little larger) centred in it at the body line height (a `height: 1` line sat the glyph 2.5 px high on Apple, `reaction_emoji_centre_test`). On a phone each chip passes `HollowChip(touchTarget: true)`: a 44 px tap area around the unchanged 32 px painting; the Wrap's spacing gives the margin back, and the gap between wrapped rows is at least the margin (6 px at x1), so a lower row's target never covers the chip painted above it (`reaction_tap_target_test`). The count keeps the chip's `label` type. Before: emote 16 fixed, emoji `body` 14, and the two chips differed in height. `test/widget/emote_size_test.dart`.
+
 ---
 
 ## MessageActionBar
 
-**File:** `lib/src/ui/chat/message_action_bar.dart`. The hover highlight, the hover bar, the message menu and inline edit, for every surface that wraps rows in `MessageHoverWrapper` (DM, channel, guest, archive viewers).
+**File:** `lib/src/ui/chat/message_action_bar.dart`. The hover highlight, the hover bar, the message menu and inline edit, for every surface that wraps rows in `MessageHoverWrapper` (DM, channel, archive viewers).
 
 ### MessageActionBarController / MessageActionBarScope
 
@@ -394,13 +376,15 @@ Only one row shows its bar at a time: `claim(key, forceClose)` closes the previo
 The old version inserted a highlight OverlayEntry and a bar OverlayEntry at the row's position measured on hover, so any scroll stranded them over the wrong message, and each pane hid it by calling `dismissAll()` on every ScrollUpdate. Now:
 
 - **Highlight:** painted by the row itself, a `DecoratedBox` behind the message driven by `_highlighted` (row hovered OR bar hovered), colour `hollow.rowHover` (half a step from canvas to `elevated`, so a card inside the row still shows). No layout change, scrolls with the row.
-- **Bar:** an OverlayEntry of `Positioned.fromRect(list viewport, extended up by half the bar) > ClipRect > Stack > CompositedTransformFollower(link: the row's LayerLink, targetAnchor: centerRight, followerAnchor: centerRight, offset -16)`. It is centred vertically on its row, so the pointer reaches it without crossing into the row above and losing the hover; the compositor carries it with the row. The half-bar extension above the list keeps a compact top row's bar from being cut. The theme is read from the ENTRY's context so a theme switch repaints it.
+- **Bar (#167, Vitalik Nov 29):** an OverlayEntry of `Positioned.fromRect(list viewport) > ClipRect > Stack > CompositedTransformFollower(link: the row's LayerLink, topRight on topRight, offset -16 across)`. It sits INSIDE the hovered row's own top-right corner: never over the row above (the border bar of Nov 28 covered the end of the row above) and, sized by `actionBarHeightFor(row height)` (24 px, down to 20 on a shorter row), never over the row below: a one-line follow-up (23.6 px at text scale 1) gets a bar its own height. On a group start the 24 px bar fills the name line's band, so it reaches no message text; on a follow-up it may cover the end of its own first line while hovered (accepted by Vitalik). A row starting above the list top gets its bar pinned to the list top (`_barDrop`, re-pinned one frame after each scroll through a listener on the list's `ScrollPosition`), whole rather than cut by the clip. The compositor carries it with the row. The theme is read from the ENTRY's context so a theme switch repaints it.
+- **Covered corner:** text under the bar is not lost: a selection drag started in the row runs on under it (pointer moves route to the recognizer that took the down), and Copy text sits in More. In the narrow side chat a file-only follow-up's card can reach the corner; its actions are in More too.
+- **Wheel and trackpad:** the bar lives in the Overlay, so neither a wheel nor a two-finger trackpad scroll over it reached the list (#167: "scrolling stops" in the narrow voice room chat). `_forwardToList` hit-tests the list's own render box at the pointer (`addWithRawTransform` from global) and hands the event to that path: every `PointerScrollEvent` (`onPointerSignal`) and the `PointerPanZoomStartEvent` (`onPointerPanZoomStart`) of a trackpad pan, after which the list's drag recognizer gets the updates by pointer id (review F1). Nothing in the bar scrolls.
 - **Handoff:** row exit starts a 60 ms timer; entering the bar cancels it (overlay regions are opaque, so the row always sees the exit first). A scroll under a still pointer moves the hover to the next row by itself (MouseTracker re-hit-tests after frames).
 - Pinned by `test/widget/message_hover_test.dart`.
 
-### The bar (`_ActionBarContent`, 32 px, `overlay` + hairline + `HollowShadows.float`)
+### The bar (`_ActionBarContent`, 24 px, `overlay` + hairline + `HollowShadows.float`)
 
-Three quick reactions (`kQuickReactionEmojis[0..2]`), a hairline, Add reaction (opens the full picker anchored to the button), Reply, Edit (own messages only), More. Each is a `_BarButton` (24 px square inside the 32 bar, 16 px icon, tooltip + semantic label). Download, copy, pin, proof and delete moved OFF the bar into the menu. More opens the menu leftward from the button (`alignEnd`).
+Buttons, in the shipped order (#167, Vitalik Nov 29): the three most recently used reactions (`recentReactions(3)` in `emoji_picker.dart`: the picker's recents, newest first, padded from `kQuickReactionEmojis`; a custom emote in the recents draws as its emote), a hairline divider, Add reaction (the full picker anchored to the button), Reply, Edit (only on our own messages: `isMe` and the surface's `onEditStart`), More. A row narrower than `kActionBarCompactBelow` (600 px: the side chat beside a call, voice room or meeting) drops the reactions, Reply and Edit and keeps Add reaction and More (Vitalik, Nov 29: the two-button bar is for that panel only; Reply and Edit are in More there). More shows while the menu holds anything beyond reactions; the menu (also the right-click menu) lists Reply and Edit everywhere. Seven buttons on a wide row take about 137 px of its right end, so a short line's text never reaches them (`message_hover_test` "the wide bar stays in its row's corner"). A reaction from the bar or the menu's strip is recorded (`noteReactionUsed`, which loads the stored list first so it never overwrites it); `MessageActionBarScope` loads the list once so the bar can read it synchronously. Each is a `_BarButton` (a square 6 px short of the bar's height, 18 px on a 24 px bar, 16 px icon, glyphs scale down to fit; tooltip + semantic label). Hover only: phones keep their long-press sheet. More opens the menu leftward from the button (`alignEnd`).
 
 ### The message menu (right click or More)
 
@@ -452,7 +436,7 @@ Processing order (each character is checked against these patterns):
 
 1. **URL detection:** If character is `h` or `H` and `_looksLikeUrlStart()` matches, tries `_inlineUrlRegex.matchAsPrefix()`. Regex: `(?:https?|hollow)://[^\s<>"')\]}]+`. Renders as `WidgetSpan` containing `MouseRegion(cursor: click)` + `GestureDetector(onTap: _openUrl)` + `Text` styled with accent color and underline. **Uses WidgetSpan + GestureDetector (not TextSpan)** to avoid the SelectionArea gesture stealing issue.
 
-2. **Custom emote token:** If character is `[`, tries `emoteTokenRegex.matchAsPrefix()` (`\[e:([a-z0-9_]{2,24}):([0-9a-f]{64})\]` from `emote_image.dart`). Produces `_TokenKind.customEmote` (text = name, `extra` = hash), rendered as a middle-aligned `WidgetSpan` `EmoteImage` sized `fontSize * 1.45` with a `:name:` text fallback while bytes load. Unknown hashes trigger a network pull via the surrounding `EmoteScope` (serverId/peerHint).
+2. **Custom emote token:** If character is `[`, tries `emoteTokenRegex.matchAsPrefix()` (`\[e:([a-z0-9_]{2,24}):([0-9a-f]{64})\]` from `emote_image.dart`). Produces `_TokenKind.customEmote` (text = name, `extra` = hash), rendered as a middle-aligned `WidgetSpan` `EmoteImage` sized `fontSize * 1.45` (scaled) with a `:name:` text fallback while bytes load. 1.45 keeps the emote as tall as the 1.4 text line; a bigger inline emote would open uneven gaps between the lines of a paragraph, so #82 grew only the reaction chips (`emote_size_test` pins both). Unknown hashes trigger a network pull via the surrounding `EmoteScope` (serverId/peerHint).
 
 3. **@mention detection:** If character is `@`, checks for `@everyone` first, then longest-match against `memberNames`. Renders as `WidgetSpan` containing a `Container` with accent at 15% alpha background, 3px radius, 4px horizontal / 1px vertical padding. Text in accent color at w600 weight. **Also uses WidgetSpan + GestureDetector pattern.**
 
@@ -545,13 +529,6 @@ Verified visually by `test/screenshots/link_preview_card_screenshot_test.dart` �
 
 Delegates to four sub-cards based on `link.type`:
 
-#### _ShareLinkCard
-
-- Icon: `share2` (20px, accent)
-- If share already exists in `shareTabProvider`: shows filename, size, chunk count, "In shares" badge (success green).
-- If not: shows "Hollow Share" title, "Click to download" subtitle, "Open" outline button.
-- Tap opens `PasteLinkDialog` with the share URL pre-filled.
-
 #### _ServerInviteCard
 
 - Icon: `server` (20px, accent)
@@ -576,30 +553,25 @@ Delegates to four sub-cards based on `link.type`:
 ### StagedHollowLinkCard
 
 **File:** `lib/src/ui/chat/staged_hollow_link_card.dart`
-**Class:** `StagedHollowLinkCard extends ConsumerStatefulWidget`
+**Class:** `StagedHollowLinkCard extends ConsumerWidget`
 **Purpose:** Compose-box preview for `hollow://` links detected while typing.
 
-**Share link validation:** On init (and when URL changes), calls `share_api.shareDecodeLink(link:)` to validate. Sets `_shareValid = false` on failure.
-
 **Display per link type:**
-- **Share (valid, existing):** filename + size/chunks + "In your shares" (success)
-- **Share (valid, new):** "Hollow Share" + "Valid share link"
-- **Share (invalid):** "Invalid Share Link" (error) + "This link could not be decoded"
 - **Server invite (joined):** server name + member count + "Already joined" (success)
 - **Server invite (not joined):** "Server Invite" + "You haven't joined this server"
 - **Room invite:** "Room Invite" + "Room: {id}"
 - **Recovery:** "Recovery Pool Invite" + "Server: {id}"
 
-Layout: 48x48 icon box (accent or error colored) + title/subtitle + dismiss X button.
+Layout: 48x48 icon box + title/subtitle + dismiss X button.
 
 ### HollowLink Model & Extraction
 
 **File:** `lib/src/ui/chat/hollow_link_utils.dart`
 
-`HollowLink` data class: `type` (share/serverInvite/roomInvite/recovery), `fullUrl` (always the CANONICAL `hollow://` form — web-form https links are normalized), `id`.
+`HollowLink` data class: `type` (serverInvite/roomInvite/recovery/conference/redeem), `fullUrl` (always the CANONICAL `hollow://` form — web-form https links are normalized), `id`.
 
 `classifyHollowLink(url)` — single-URL classifier (also used by `DeepLinkService` for OS-delivered links):
-- `hollow://share/{payload}` -- share link (payload is the root hash + encoded data).
+- `hollow://share/...` (Hollow Share, removed Nov 2026) classifies as NOTHING: an old share link from an older client is plain text in a message (`isRetiredHollowLink`, checked in `message_text_parser.dart` `_matchUrl`, so it is not even a tappable link), gets no card or composer preview, and opening one as a deep link does nothing at all (`DeepLinkService._handle` returns before raising the window or toasting "Unrecognized Hollow link"). Tests: `test/hollow_link_utils_test.dart`, `untrusted_link_test` "an old Hollow Share link is plain text", `deep_link_lock_test` "an old Hollow Share link opens nothing".
 - `hollow://join?server={id}` -- server invite.
 - `hollow://join?room={code}` -- room invite.
 - `hollow://recovery?server={id}&token={t}` -- recovery pool invite (both params required).
@@ -649,6 +621,19 @@ Creates an `OverlayEntry` (360x440, anchor-clamped) with a dismiss barrier hosti
 ## ExpressionPicker (2026-09-24)
 
 **File:** `lib/src/ui/chat/expression_picker.dart`. The composer's ONE picker for emoji, GIFs and stickers, replacing three composer buttons. `showExpressionPicker()` (desktop Overlay host, 360 x 440, above its button, flips below when there is no room, steps aside via `hidden` while an emoji-tab dialog runs, #76; enters through `PopupAnimator(rise: true)`, fading and rising 8 px from its button side rather than scaling). The tabs themselves are the public `ExpressionPanel`, which the phone opens in a tall modal sheet (`_openExpressions`, `kSheetTallHeightFactor`, since 2026-10-07; wiki ui_mobile). Tabs Emoji / GIFs / Stickers as the shared `HollowTabBar` (2 px accent bar under the open one, 48 tall on touch); each tab is the existing body (`EmojiPickerBody`, `GifPickerBody`, `StickerPickerBody`) and ONLY the open tab is built, so the GIF tab never calls the proxy unless opened. The last tab is remembered for the run. An emoji inserts and closes, on desktop and phone. A GIF or sticker SENDS (#36): the desktop picker stays open, the phone sheet closes; sharing a pack closes it. The emoji body's first chip is "Standard" (was "Emoji", which repeated the tab).
+
+### Hold to preview (#159, 2026-11-22)
+
+**File:** `lib/src/ui/chat/expression_preview.dart`. Every sticker, GIF, emote and emoji cell is an `ExpressionPreviewTarget`; each body wraps itself in an `ExpressionPreviewArea` (the panel the preview centres over, and the registry a held preview slides across), so the composer picker, the phone sheet and the reaction picker all get it.
+
+- **Desktop:** hold the left button (the long-press deadline) for a magnified preview; it follows the pointer from cell to cell; letting go closes it. Right-click opens the cell's menu with "Preview" first, then the cell's own actions (favourites, packs, Remove from recents); a preview opened from there stays, with "Send" ("Use this emoji" / "Use this emote" in the emoji tab) under it, until a click outside, Escape or an action.
+- **Phone:** a long press shows the preview while the finger is down (sliding to other cells, a selection haptic per cell); on release it STAYS with "Send" and the cell's actions under it, because a phone has no right-click and those actions used to live on the long press. It is an overlay, not a tooltip: hover-only tooltips stay the rule.
+- **A released hold never sends.** The long-press recognizer wins the gesture arena at its deadline, which cancels the cell's own tap; a short tap or click still sends as before.
+- The preview is ONE `OverlayEntry` on the overlay the picker sits in (above it: the desktop picker is itself a raw entry above every route), a peek ignores the pointer so the held gesture stays with the cell. Peek and kept preview both register with `OverlayHosts`, so the app lock clears them in the same frame (no exit animation over the cover). It closes when its picker goes away, and a PEEK also when its held cell, or the cell it slid onto, is disposed (GIF results landing, a wheel scroll in the lazy grid): no end arrives then, and the peek stayed for good before (review of #159).
+- **A kept preview owns the keyboard on desktop.** It takes focus (a `FocusScope` with an autofocus `Focus` in the entry) and handles Escape there, then hands focus back at once to whatever had it (not after the exit animation). On a phone it leaves focus alone: there is no Escape to catch, and focus handed back to the composer would raise the keyboard over the sheet. Never a `HardwareKeyboard` handler: Flutter runs every such handler beside focus, so the Escape also cancelled an edit box and closed the media viewer under it. It registers with `holdsKeys: true`, and every screen-level `HardwareKeyboard` handler (media viewer, call stage full screen) returns false while `OverlayHosts.keysHeld`. Its barrier carries a screen-reader dismiss ("Close preview").
+- Media reuse the cells' own paths, larger: `ChatAssetImage` for vault stickers (asset rail, image_gate), `EmoteImage` for emotes, the cell's `GifThumbCache` bytes for catalog GIFs and stickers (the animated variant, loading it if only the still had loaded; a cell that rebuilds with new bytes refreshes the preview a frame later, never during its own build). Nothing new is fetched or decoded outside those paths. A unicode emoji is the glyph scaled up in a `FittedBox`.
+- The cell menus are `showGifMenu` (its rows are `GifMenuRow`, shared with the kept preview); the emoji tab's old one-item `_showEmoteContextMenu` is gone.
+- Tests `test/widget/expression_preview_test.dart` (incl. `a held cell that leaves the grid takes its peek with it`, `Escape on a kept preview does not also reach the focused widget`), `media_viewer_test` / `own_share_fullscreen_test` `escape stays with a host that holds the keyboard`; fleet `ui158_desktop.json`, `ui158_mobile.json` (the probe's `hold` op shoots while the press is still down).
 
 ## VoiceRecorderBar
 
@@ -746,5 +731,4 @@ Both bubbles take two more flags from the pane, decided the same way `showHeader
 - **currentlyPlayingAudioProvider / currentlyPlayingVideoProvider** — global playback coordination. Starting one type stops the other. Only one audio and one video can play at a time.
 - **profileProvider + serverNicknamesProvider** — name resolution for sender display names, @mention matching.
 - **serverMembersProvider** — member list for @mention name set construction in channel messages.
-- **shareTabProvider** — share state for "Keep & Seed" buttons and `HollowLinkCard` share status.
 - **MessageActionBarScope** — inherited controller ensuring only one message's action bar is visible at a time. No dismissal on scroll: the bar follows its row through a LayerLink.

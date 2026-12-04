@@ -57,38 +57,29 @@ final shownNameColorProvider = Provider.family<String, String>((ref, peerId) {
   return ref.watch(profileProvider.select((p) => p[master]?.nameColor ?? ''));
 });
 
-/// Our own MASTER id, '' before the identity loads: the one name that may wear
-/// the accent.
+/// Our own MASTER id, '' before the identity loads.
 final ownNameMasterProvider = Provider<String>((ref) => ref
     .watch(deviceLinkProvider)
     .identityOf(ref.watch(identityProvider).peerId ?? ''));
 
 extension NamePaintRef on WidgetRef {
-  bool _isOwn(String master) {
-    final own = watch(ownNameMasterProvider);
-    return own.isNotEmpty &&
-        watch(deviceLinkProvider).identityOf(master) == own;
-  }
-
   /// How [master]'s name is painted here: their chosen colour when this device
   /// shows them, else their hashed one.
   NamePaint namePaint(String master, HollowTheme hollow) => namePaintFor(
       master, hollow,
-      field: watch(shownNameColorProvider(master)), self: _isOwn(master));
+      field: watch(shownNameColorProvider(master)));
 
   /// Their chosen paint only, null when they have none to show: for surfaces
   /// that stay neutral otherwise.
   NamePaint? chosenNamePaintOf(String master, HollowTheme hollow) =>
-      chosenNamePaint(hollow, watch(shownNameColorProvider(master)),
-          self: _isOwn(master));
+      chosenNamePaint(hollow, watch(shownNameColorProvider(master)));
 
   /// A name in a chat or a call: someone else's paint, or for [isSelf] the
   /// colour you chose, else [selfColor] (the accent text unless given).
   NamePaint personNamePaint(String master, HollowTheme hollow,
           {required bool isSelf, Color? selfColor}) =>
       isSelf
-          ? chosenNamePaint(hollow, watch(shownNameColorProvider(master)),
-                  self: true) ??
+          ? chosenNamePaint(hollow, watch(shownNameColorProvider(master))) ??
               NamePaint([selfColor ?? hollow.accentText])
           : namePaint(master, hollow);
 }

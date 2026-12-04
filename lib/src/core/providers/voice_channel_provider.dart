@@ -17,10 +17,12 @@ import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/viewer_display.dart';
 import 'package:hollow/src/core/providers/forwarder_info_provider.dart';
 import 'package:hollow/src/core/providers/ice_config_provider.dart';
+import 'package:hollow/src/core/providers/no_turn_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/providers/media_route_provider.dart';
+import 'package:hollow/src/core/services/call_audio_hold.dart';
 import 'package:hollow/src/core/services/realtime_session_flag.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
@@ -29,12 +31,16 @@ import 'package:hollow/src/core/providers/voice_level_provider.dart';
 import 'package:hollow/src/core/services/overlay_mic.dart';
 import 'package:hollow/src/core/services/audio_route.dart';
 import 'package:hollow/src/core/services/desktop_capture_support.dart';
+import 'package:hollow/src/core/mute_deafen.dart';
 import 'package:hollow/src/core/services/frame_cryptor_service.dart';
+import 'package:hollow/src/core/services/ice_privacy.dart' as ice_privacy;
 import 'package:hollow/src/core/services/ice_route_probe.dart';
 import 'package:hollow/src/core/services/macos_version.dart';
 import 'package:hollow/src/core/services/mac_sck_screen_audio_capturer.dart';
 import 'package:hollow/src/core/services/mobile_screen_audio_capturer.dart';
 import 'package:hollow/src/core/services/screen_audio_capturer.dart';
+export 'package:hollow/src/core/services/screen_audio_capturer.dart'
+    show ShareAudioCapture, ShareAudioCaptureStarter;
 import 'package:hollow/src/core/services/screen_audio_receiver.dart';
 import 'package:hollow/src/core/services/share_audio_level.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
@@ -303,17 +309,6 @@ class VoiceChannelState {
   }
 }
 
-/// A running share-audio capture: the desktop capturer process, or a phone's
-/// native capture feeding the Rust encoder.
-abstract interface class ShareAudioCapture {
-  bool get isActive;
-  Future<void> stop();
-}
-
-/// Starts the platform's share-audio capture; null when it could not start.
-typedef ShareAudioCaptureStarter = Future<ShareAudioCapture?> Function(
-    void Function(Uint8List packet) onPacket);
-
 class _ShareAudioAdapter implements ShareAudioCapture {
   _ShareAudioAdapter(this._isActive, this._stop);
   final bool Function() _isActive;
@@ -373,11 +368,19 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// branches. SOFT: with no branch rung the viewer still gets a direct PC.
   static const int maxDirectShareCopies = 1;
 
+  /// Most member ids a watch names in `relay_with`; more are left out and
+  /// still refused by both ends of a leg.
+  static const int maxRelayWithHint = 64;
+
   VoiceChannelService? _service;
 
   final Map<String, ScreenShareService> _outgoingScreenShares = {};
 
   final Map<String, ScreenShareService> _incomingScreenShares = {};
+
+  /// The member each DIRECT incoming share leg runs to, by originator: the
+  /// peer its policy was judged on.
+  final Map<String, String> _incomingShareDeliverer = {};
 
   /// Early ICE candidates that arrived before the service was created.
   /// Key: "incoming:peerId" or "outgoing:peerId"
@@ -419,8 +422,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   final Map<String, _FwdBranch> _fwdBranches = {};
 
   /// Sharer side: per-watcher route hint, forwarding capability and privacy
-  /// flag from their screen_watch. Candidates = fwd_capable && route ==
-  /// 'direct'; relayPrivate viewers only ever route through operator infra.
+  /// flags from their screen_watch. Candidates = fwd_capable && route ==
+  /// 'direct'; relayPrivate viewers only ever route through operator infra;
+  /// relayWith names the members a watcher's leg would keep relay-only, so it
+  /// neither rides nor serves them (null = an older client that said nothing).
   final Map<
           String,
           ({
@@ -428,7 +433,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
             bool fwdCapable,
             bool relayPrivate,
             bool fwdSimulcast,
-            bool fwdFeed
+            bool fwdFeed,
+            Set<String>? relayWith,
           })>
       _watcherRoutes = {};
 
@@ -495,13 +501,20 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   int _sframeKeylessTicks = 0;
 
   /// Whether a channel is cryptographically isolated in its own MLS subgroup:
-  /// restricted visibility AND not public. Mirrors Rust `channel_uses_subgroup`;
+  /// restricted visibility. Mirrors Rust `channel_uses_subgroup`;
   /// such a channel's SFrame key comes ONLY from its subgroup.
   bool _channelUsesSubgroup(String channelId) =>
       ref.read(channelListProvider)[channelId]?.usesSubgroup ?? false;
 
   /// Shared screen capture stream (captured once, shared across outgoing PCs).
-  MediaStream? _screenCaptureStream;
+  /// Every write is announced through [ShareCapture.noteOwnShare].
+  MediaStream? _screenCaptureStreamValue;
+  MediaStream? get _screenCaptureStream => _screenCaptureStreamValue;
+  set _screenCaptureStream(MediaStream? capture) {
+    _screenCaptureStreamValue = capture;
+    ShareCapture.noteOwnShare(ShareOwner.room, capture);
+  }
+
   RTCVideoRenderer? _localScreenPreviewRenderer;
   int _screenShareMaxWidth = 1920;
   int _screenShareMaxHeight = 1080;
@@ -583,7 +596,42 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     ref.listen<Duration>(voicePollIntervalProvider, (_, next) {
       _service?.setPollInterval(next);
     });
+    // Who we trust moved: a leg built direct to someone now relayed is rebuilt.
+    ref.listen(legTrustRevisionProvider, (_, _) => _rejudgeLegs());
     return const VoiceChannelState();
+  }
+
+  /// Rebuilds relay-only every leg of this room built direct to a member the
+  /// verdict now relays (HOL-SEC-237): voice legs, our share to a viewer, and
+  /// a share we watch directly. A loosening waits for the next natural
+  /// rebuild. Forwarder legs keep their own gates.
+  @visibleForTesting
+  void debugRejudgeLegs() => _rejudgeLegs();
+
+  void _rejudgeLegs() {
+    if (!state.isInVoiceChannel) return;
+    _service?.rejudgeLegs().catchError((_) => const <String>[]);
+    final ice = ref.read(iceConfigProvider.notifier);
+    for (final e in _outgoingScreenShares.entries.toList()) {
+      if (e.value.forwarderLeg || e.value.relayOnly) continue;
+      if (!ice.relayOnlyWith(e.key)) continue;
+      _vcLog('[HOLLOW-VC] Our share to ${e.key}: leg policy moved to '
+          'relay-only, offering it again');
+      unawaited(_sendScreenShareToPeer(e.key).catchError((_) {}));
+    }
+    for (final e in _incomingScreenShares.entries.toList()) {
+      final deliverer = _incomingShareDeliverer[e.key];
+      if (e.value.forwarderLeg || e.value.relayOnly || deliverer == null) {
+        continue;
+      }
+      if (!ice.relayOnlyWith(deliverer)) continue;
+      _vcLog('[HOLLOW-VC] Share of ${e.key}: leg policy moved to relay-only, '
+          'watching it again');
+      unawaited(() async {
+        await stopWatchingScreenShare(e.key);
+        await watchScreenShare(e.key);
+      }().catchError((_) {}));
+    }
   }
 
   /// Whether share audio arriving from [peerId] may play (HOL-SEC-058). Sharers
@@ -783,6 +831,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     // a phone also stays visible and connected in the background. Taken only
     // now: a blocked join or the old room's leave above must not strand it.
     RealtimeSessionFlag.acquire('voice-channel');
+    CallAudioHold.acquire('voice-channel');
     try {
       await network_api.voiceChannelJoin(
         serverId: serverId,
@@ -790,6 +839,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       );
     } catch (_) {
       RealtimeSessionFlag.release('voice-channel');
+      CallAudioHold.release('voice-channel');
       rethrow;
     }
   }
@@ -831,6 +881,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   Future<void> onLocalJoined(String serverId, String channelId) async {
     // A join this device did not start through joinChannel holds it too.
     RealtimeSessionFlag.acquire('voice-channel');
+    CallAudioHold.acquire('voice-channel');
     final gen = ++_joinGen;
     if (state.currentServerId != serverId ||
         state.currentChannelId != channelId) {
@@ -877,7 +928,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     final svc = VoiceChannelService(
       localPeerId: localPeerId,
       iceServers: iceConfig,
-    );
+    )
+      // Each leg picks its own policy: relay-only for non-friends.
+      ..iceConfigFor =
+          (peerId) => ref.read(iceConfigProvider.notifier).forPeer(peerId);
     _service = svc;
     final ownMaster = ref.read(identityProvider).peerId ?? '';
     svc.channelMembers = () {
@@ -1048,6 +1102,12 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
     // Cryptor failure states drive recovery instead of playing garbage.
     svc.onSframeCryptorState = _onSframeCryptorState;
+    // A camera the service could not seal toward someone is off, not in clear.
+    svc.onCameraUnsealed = () {
+      if (state.isCameraOn && !_leaving) {
+        unawaited(toggleCamera().catchError((_) {}));
+      }
+    };
 
     // Before the mic opens: a muted join opens its track off and never
     // records while alone (the meter loopback runs only while unmuted).
@@ -1078,28 +1138,27 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       }));
     }
 
-    ref.listen(micGainProvider, (_, next) {
-      final gain = next.valueOrNull ?? kMicGainDefault;
-      _service?.updateMicGain(gain);
-    });
-
-    ref.listen(voiceEnhanceProvider, (_, next) {
-      final enabled = next.valueOrNull ?? true;
-      _service?.updateVoiceEnhance(enabled);
-    });
-    ref.listen(voiceEnhanceStrengthProvider, (_, next) {
-      final pct = next.valueOrNull ?? kEnhanceStrengthDefault;
-      _service?.updateVoiceEnhanceStrength(enhanceStrengthToMakeupDb(pct));
-    });
-    ref.listen(voiceEnhanceDynamicProvider, (_, next) {
-      final enabled = next.valueOrNull ?? true;
-      _service?.updateVoiceEnhanceDynamic(enabled);
-    });
-
     // Registered ONCE: this join path re-runs per join and would stack duplicate
-    // listeners. Guard on prev==next because AsyncNotifier fires on initial load.
+    // listeners (#176: nine joins applied every slider step nine times). Guard
+    // on prev==next because AsyncNotifier fires on initial load.
     if (!_deviceListenersWired) {
       _deviceListenersWired = true;
+      ref.listen(micGainProvider, (_, next) {
+        final gain = next.valueOrNull ?? kMicGainDefault;
+        _service?.updateMicGain(gain);
+      });
+      ref.listen(voiceEnhanceProvider, (_, next) {
+        final enabled = next.valueOrNull ?? true;
+        _service?.updateVoiceEnhance(enabled);
+      });
+      ref.listen(voiceEnhanceStrengthProvider, (_, next) {
+        final pct = next.valueOrNull ?? kEnhanceStrengthDefault;
+        _service?.updateVoiceEnhanceStrength(enhanceStrengthToMakeupDb(pct));
+      });
+      ref.listen(voiceEnhanceDynamicProvider, (_, next) {
+        final enabled = next.valueOrNull ?? true;
+        _service?.updateVoiceEnhanceDynamic(enabled);
+      });
       ref.listen(audioInputDeviceProvider, (prev, next) {
         if (prev?.valueOrNull == next.valueOrNull) return;
         unawaited(_service
@@ -1320,6 +1379,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   Future<void> leaveChannel() async {
     _noTurnWarned = false;
     RealtimeSessionFlag.release('voice-channel');
+    CallAudioHold.release('voice-channel');
     if (!state.isInVoiceChannel || _leaving) return;
     _leaving = true;
     // Retire the join before the FFI round-trip, not after it.
@@ -1438,6 +1498,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   void onLocalLeft() {
     // A forced leave never runs leaveChannel, which is the other release.
     RealtimeSessionFlag.release('voice-channel');
+    CallAudioHold.release('voice-channel');
     final ownLeave = _leaving;
     _leaving = false;
     if (state.isInVoiceChannel) {
@@ -1450,8 +1511,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       }
       unawaited(_teardownCall());
     }
-    // So the next call doesn't inherit a stale speakerphone state.
-    if (_isMobile) {
+    // So the next call doesn't inherit a stale speakerphone state. A DM call
+    // taking over (accepted from inside the room) owns the route by now; a
+    // bare ring owns nothing, so the reset still runs under it.
+    if (_isMobile && !ref.read(callProvider.notifier).ownsRoute) {
       unawaited(Helper.setSpeakerphoneOn(false).catchError((_) {}));
       ref.read(audioRouteProvider.notifier).reset();
     }
@@ -1501,34 +1564,52 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     _applyTxGate();
   }
 
+  /// The mic before the current deafen ([MuteDeafen]); read only while deafened.
+  bool _mutedBeforeDeafen = false;
+
+  /// While deafened this unmutes AND undeafens (#154, [MuteDeafen]).
   void toggleMute() {
     if (_leaving) return;
-    final newMuted = !state.isMuted;
-    state = state.copyWith(isMuted: newMuted);
-    SoundService.instance.play(HollowSound.toggle, duringCall: true);
-    _applyTxGate();
-    _broadcastAudioState();
+    _setMic(_micModel.tapMute());
   }
 
+  /// Deafen silences the room and mutes our mic; undeafen gives back the mic
+  /// from before the deafen ([MuteDeafen]).
   void toggleDeafen() {
     if (_leaving) return;
+    _setMic(_micModel.tapDeafen());
+  }
+
+  MuteDeafen get _micModel => MuteDeafen(
+      muted: state.isMuted,
+      deafened: state.isDeafened,
+      mutedBeforeDeafen: _mutedBeforeDeafen);
+
+  void _setMic(MuteDeafen next) {
     SoundService.instance.play(HollowSound.toggle, duringCall: true);
-    final newDeafened = !state.isDeafened;
-    state = state.copyWith(
-      isMuted: newDeafened ? true : state.isMuted,
-      isDeafened: newDeafened,
-    );
+    final deafenChanged = next.deafened != state.isDeafened;
+    _mutedBeforeDeafen = next.mutedBeforeDeafen;
+    state = state.copyWith(isMuted: next.muted, isDeafened: next.deafened);
     _applyTxGate();
-    // Fire-and-forget, so it carries its own catch: a sync try/catch around an
-    // un-awaited future catches nothing and the rejection hits the zone handler.
-    unawaited(_service?.setDeafened(newDeafened).catchError((_) {}) ??
-        Future.value());
-    // setDeafened only zeroes WebRTC voice tracks; share audio has its own player.
-    ShareAudioLevel.setDeafened(newDeafened);
+    if (deafenChanged) {
+      // Fire-and-forget, so it carries its own catch: a sync try/catch around
+      // an un-awaited future catches nothing and the rejection hits the zone
+      // handler.
+      unawaited(_service?.setDeafened(next.deafened).catchError((_) {}) ??
+          Future.value());
+      // setDeafened only zeroes WebRTC voice tracks; share audio has its own
+      // player.
+      ShareAudioLevel.setDeafened(next.deafened);
+    }
     _broadcastAudioState();
   }
 
-  static bool get _isMobile => Platform.isAndroid || Platform.isIOS;
+  /// Lets host tests run the phone-only audio route paths.
+  @visibleForTesting
+  static bool? debugMobileOverride;
+
+  static bool get _isMobile =>
+      debugMobileOverride ?? (Platform.isAndroid || Platform.isIOS);
 
   /// Route audio to the loudspeaker (true) or earpiece (false). Mobile only.
   void _setSpeakerRoute(bool speaker) {
@@ -1550,9 +1631,12 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   }
 
   /// Toggle loudspeaker/earpiece while in a voice channel. Mobile only.
-  void toggleSpeaker() {
+  void toggleSpeaker() => setSpeaker(!state.isSpeakerOn);
+
+  /// Loudspeaker on or off, as the call notification's Speaker asks.
+  void setSpeaker(bool on) {
     if (_leaving || !state.isInVoiceChannel) return;
-    _setSpeakerRoute(!state.isSpeakerOn);
+    _setSpeakerRoute(on);
   }
 
   Future<void> selectAudioRoute(AudioRoute route) async {
@@ -1811,6 +1895,124 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// the picker is up meanwhile, and a second start would race it.
   bool _shareStarting = false;
 
+  /// True while [switchScreenShareSource] moves the share to a new capture.
+  bool _shareSwitching = false;
+
+  /// Moves our live share to another screen or window without ending it
+  /// (#172). The session, its origin, every leg, sender and frame cryptor stay,
+  /// so watchers keep watching with no new prompt; only the capture changes,
+  /// and the share audio is captured again for the new source. A cancelled or
+  /// failed capture leaves the share as it was. True once the share runs on
+  /// the new source.
+  Future<bool> switchScreenShareSource(
+    String sourceId, {
+    int pid = 0,
+    int windowHwnd = 0,
+  }) async {
+    final session = _shareSessionId;
+    if (session == null ||
+        !state.isScreenSharing ||
+        _shareSwitching ||
+        _shareSuperseded(session)) {
+      return false;
+    }
+    _shareSwitching = true;
+    MediaStream? capture;
+    try {
+      capture = await ShareCapture.open(
+          sourceId: sourceId,
+          width: _screenShareMaxWidth,
+          height: _screenShareMaxHeight,
+          fps: _screenShareFps,
+          shareAudio: _screenShareAudio);
+      if (_shareSuperseded(session)) return false;
+      final old = _screenCaptureStream;
+      // The fields move first: the track poller, any leg built from here on
+      // and any audio capture started from here on read the new source.
+      _screenCaptureStream = capture;
+      _screenSharePid = pid;
+      _screenShareHwnd = windowHwnd;
+      final next = capture;
+      capture = null;
+      _localScreenPreviewRenderer?.srcObject = next;
+      final direct = {..._outgoingScreenShares};
+      final ingests = {
+        for (final branch in _fwdBranches.values)
+          if (branch.ingest != null) branch: branch.ingest!,
+      };
+      final rebuild = <String>[];
+      final reingest = <_FwdBranch>[];
+      for (final e in direct.entries) {
+        if (!await _moveLeg(e.value, next)) rebuild.add(e.key);
+      }
+      for (final e in ingests.entries) {
+        if (!await _moveLeg(e.value, next)) reingest.add(e.key);
+      }
+      // A leg that cannot carry the new source (or its cap at the new size)
+      // is offered again from it, never left on the capture about to stop.
+      for (final viewer in rebuild) {
+        if (_shareSuperseded(session) ||
+            !identical(_outgoingScreenShares[viewer], direct[viewer])) {
+          continue;
+        }
+        try {
+          await _sendScreenShareToPeer(viewer);
+        } catch (e) {
+          _vcLog('[HOLLOW-VC] Share leg to $viewer not rebuilt: $e');
+        }
+      }
+      for (final branch in reingest) {
+        final svc = ingests[branch];
+        if (_shareSuperseded(session) || !identical(branch.ingest, svc)) {
+          continue;
+        }
+        branch.ingest = null;
+        await svc?.close();
+        await _dropShareCryptors(branch.forwarderId);
+        await _ensureIngestLeg(branch);
+      }
+      if (_screenShareAudio && !_shareSuperseded(session)) {
+        await _restartShareAudioFor(session);
+      }
+      await ShareCapture.close(old, null);
+      _vcLog('[HOLLOW-VC] Share moved to a new source');
+      return true;
+    } catch (e) {
+      _vcLog('[HOLLOW-VC] Share source switch failed, keeping the old one: $e');
+      return false;
+    } finally {
+      _shareSwitching = false;
+      await ShareCapture.close(capture, null);
+    }
+  }
+
+  /// Moves one outgoing leg to [next]; false when it must be offered again.
+  Future<bool> _moveLeg(ScreenShareService leg, MediaStream next) async {
+    try {
+      return await leg.replaceCaptureStream(next);
+    } catch (e) {
+      _vcLog('[HOLLOW-VC] A share leg could not take the new source: $e');
+      return false;
+    }
+  }
+
+  /// The share audio follows a new source: the old capture stops before the
+  /// first await that could let a packet of it through, the entire-screen
+  /// voice redirect is armed or disarmed for the new kind (stop the capture
+  /// first, then disarm), and one new capture starts.
+  Future<void> _restartShareAudioFor(String session) async {
+    await _stopShareAudio();
+    final entire = _screenSharePid == 0 && _screenShareHwnd == 0;
+    final wantRedirect = entire && (debugArmEveryShare || Platform.isWindows);
+    if (!wantRedirect && _voiceRedirectActive) {
+      await _disarmVoiceRedirect();
+    } else if (wantRedirect && !_voiceRedirectActive) {
+      await _armVoiceRedirect(session);
+    }
+    if (_shareSuperseded(session)) return;
+    await _startShareAudio(session);
+  }
+
   /// A stop, a leave, a kick or a newer start took [session] while it opened.
   bool _shareStartLost(String session) =>
       _shareSessionId != session || !state.isInVoiceChannel || _leaving;
@@ -1854,6 +2056,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       if (_shareStartLost(session)) return null;
       kept = true;
       return (capture: capture, preview: preview, origin: origin);
+    } catch (e) {
+      _vcLog('[HOLLOW-VC] Share capture did not open ($sourceId): $e');
+      rethrow;
     } finally {
       _shareStarting = false;
       if (!kept) {
@@ -2229,7 +2434,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   Future<void> _sendScreenShareToPeer(String peerId) async {
     if (_screenCaptureStream == null) return;
 
-    final iceConfig = ref.read(iceConfigProvider);
+    final iceConfig = ref.read(iceConfigProvider.notifier).forPeer(peerId);
     final localPeerId = ref.read(identityProvider).peerId ?? '';
 
     final service = debugDirectLegFactory?.call() ??
@@ -2279,13 +2484,19 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     try {
       // Clamp to what THIS viewer's display can show.
       final (effMaxW, effMaxH) = _effectiveCapFor(peerId);
+      final offered = _screenCaptureStream!;
       final sdp = await service.createOfferFromStream(
-        _screenCaptureStream!,
+        offered,
         maxWidth: effMaxW,
         maxHeight: effMaxH,
         fps: _screenShareFps,
         profile: _screenShareProfile,
       );
+      // The share changed source while this leg was built.
+      final current = _screenCaptureStream;
+      if (current != null && !identical(current, offered)) {
+        await service.replaceCaptureStream(current);
+      }
 
       if (service.pc != null && _service?.frameCryptor != null) {
         await _enableSframeOnScreenSharePc(
@@ -2413,8 +2624,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     sharing[originPeer] = true;
     state = state.copyWith(peerScreenSharing: sharing);
 
-    final iceConfig =
-        viaForwarder ? _forwarderLegIceConfig() : ref.read(iceConfigProvider);
+    final iceConfig = viaForwarder
+        ? _forwarderLegIceConfig()
+        : ref.read(iceConfigProvider.notifier).forPeer(delivererPeer);
     final localPeerId = ref.read(identityProvider).peerId ?? '';
 
     // Drop the old cryptors too, so the new PC's receivers re-enable cleanly.
@@ -2430,6 +2642,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       iceServers: iceConfig,
       forwarderLeg: viaForwarder,
     );
+    if (!viaForwarder) _incomingShareDeliverer[originPeer] = delivererPeer;
 
     service.preferredAudioOutputDeviceId =
         await ref.read(audioOutputDeviceProvider.future);
@@ -2629,6 +2842,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     final relayPrivate = v['relay_private'] as bool? ?? false;
     final fwdSimulcast = v['fwd_simulcast'] as bool? ?? false;
     final fwdFeed = v['fwd_feed'] as bool? ?? false;
+    final relayWithRaw = v['relay_with'];
+    final relayWith = relayWithRaw is List
+        ? relayWithRaw.whereType<String>().take(maxRelayWithHint).toSet()
+        : null;
     debugPrint('[HOLLOW-VC] Screen watch from $peerId: want=$want '
         'viewer=${viewerW}x$viewerH route=$route '
         'fwd_capable=$fwdCapable relay_private=$relayPrivate '
@@ -2649,6 +2866,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         relayPrivate: relayPrivate,
         fwdSimulcast: fwdSimulcast,
         fwdFeed: fwdFeed,
+        relayWith: relayWith,
       );
 
       // A relay-routed step-3-capable viewer (non-empty route; old viewers must
@@ -2794,12 +3012,20 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   ///
   /// DELIBERATELY not [iceConfigProvider]: "Always relay calls" forces a relay
   /// policy there and a forced-TURN leg would blackhole it - the forwarder IS
-  /// the relay replacement. Not [shareIceConfigProvider] either (file lane).
+  /// the relay replacement.
   ///
   /// CRITICAL - the list must stay EMPTY. Configuring STUN servers BREAKS the
   /// leg: libwebrtc withholds its host candidates while it waits on them, so a
   /// host with IPv6-first DNS and no routable IPv6 path produced ZERO candidates.
   Map<String, dynamic> _forwarderLegIceConfig() => const {'iceServers': []};
+
+  /// Our SDP for a leg to [forwarder]: the relay's own forwarder never learns
+  /// our LAN (HOL-SEC-237); a member's engine may be on it with us, so a peer
+  /// forwarder (a friend) gets every host candidate. The node strips again.
+  String _sdpForForwarder(String forwarder, String sdp) =>
+      ice_privacy.sdpForForwarder(sdp,
+          forwarder: forwarder,
+          infraForwarder: ref.read(forwarderInfoProvider).peerId);
 
   /// Whether a share may leave for a forwarder, or a forwarder's copy be shown:
   /// the forwarder ends DTLS, so only an SFrame layer keeps the share from it.
@@ -2840,6 +3066,25 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     return null;
   }
 
+  /// Whether [forwarderPeer] may carry our share, for [viewer] when named. A
+  /// forwarder leg has no ICE servers, so each one hands its far end the
+  /// address of the near one (HOL-SEC-237): our leg to the forwarder must be
+  /// one our policy connects directly, and neither the forwarder nor the
+  /// viewer said its leg to the other is relay-only. Each end still refuses
+  /// on its own; this only keeps us from picking a leg one of them refuses.
+  /// The VPS forwarder is the relay's own box and is never judged here.
+  bool _peerForwarderAllowed(String forwarderPeer, {String? viewer}) {
+    if (ref.read(iceConfigProvider.notifier).relayOnlyWith(forwarderPeer)) {
+      return false;
+    }
+    if (viewer == null || viewer == forwarderPeer) return true;
+    final viewerRefuses =
+        _watcherRoutes[viewer]?.relayWith?.contains(forwarderPeer) ?? false;
+    final forwarderRefuses =
+        _watcherRoutes[forwarderPeer]?.relayWith?.contains(viewer) ?? false;
+    return !viewerRefuses && !forwarderRefuses;
+  }
+
   /// Static selection for a relay-routed [viewer]: an existing peer branch with
   /// capacity, a promotable candidate, the VPS forwarder, or null (direct+TURN).
   /// Forwarders that already failed for this viewer are skipped, and after two
@@ -2861,6 +3106,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           continue;
         }
         if (b.usedLegs >= maxPeerForwarderLegs) continue;
+        if (!_peerForwarderAllowed(b.forwarderId, viewer: viewer)) continue;
         return b.forwarderId;
       }
       for (final entry in _watcherRoutes.entries) {
@@ -2869,6 +3115,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         if (!entry.value.fwdCapable || entry.value.route != 'direct') continue;
         if (!_watchers.contains(cand)) continue;
         if (_fwdBranches.containsKey(cand)) continue;
+        if (!_peerForwarderAllowed(cand, viewer: viewer)) continue;
         return cand;
       }
     }
@@ -2883,8 +3130,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// budget. Differs from [_pickForwarderFor] in two deliberate ways:
   /// - Promotion prefers a watcher that already HOLDS a direct copy (it closes
   ///   on promotion), then the viewer ITSELF, then any other capable watcher.
-  /// - The VPS rung only applies to a branch ALREADY serving. A fresh VPS
-  ///   branch would trade zero relay bytes for `B + B.k` and save nothing.
+  /// - With no peer forwarder to take the viewer, the VPS rung starts a branch
+  ///   if none serves yet: past the direct-copy budget every further viewer
+  ///   then costs the sharer no upload at all.
   String? _pickSpreadTargetFor(String viewer) {
     if (!forwarderMayCarry(_service?.frameCryptor)) return null;
     final failed = _viewerFwdFailures[viewer] ?? const <String>{};
@@ -2897,6 +3145,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           continue;
         }
         if (b.usedLegs >= maxPeerForwarderLegs) continue;
+        if (!_peerForwarderAllowed(b.forwarderId, viewer: viewer)) continue;
         return b.forwarderId;
       }
       bool promotable(String cand) {
@@ -2907,7 +3156,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
             _watchers.contains(cand) &&
             !_fwdBranches.containsKey(cand) &&
             _branchOf(cand) == null &&
-            !failed.contains(cand);
+            !failed.contains(cand) &&
+            _peerForwarderAllowed(cand, viewer: viewer);
       }
 
       for (final cand in _outgoingScreenShares.keys) {
@@ -2919,10 +3169,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       }
     }
     final fwd = ref.read(forwarderInfoProvider);
-    if (fwd.usable && !failed.contains(fwd.peerId)) {
-      final vps = _fwdBranches[fwd.peerId];
-      if (vps != null && !vps.isPeer && vps.ingest != null) return fwd.peerId;
-    }
+    if (fwd.usable && !failed.contains(fwd.peerId)) return fwd.peerId;
     return null;
   }
 
@@ -2938,6 +3185,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     if (r == null || !r.fwdCapable || r.route != 'direct' || r.relayPrivate) {
       return false;
     }
+    if (!_peerForwarderAllowed(candidate)) return false;
     if (!_watchers.contains(candidate)) return false;
     // No chains: an existing head or branch rider is not a promotion target.
     if (_fwdBranches.containsKey(candidate)) return false;
@@ -2950,6 +3198,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         .where((viewer) =>
             _watchers.contains(viewer) &&
             !(_watcherRoutes[viewer]?.relayPrivate ?? false) &&
+            _peerForwarderAllowed(candidate, viewer: viewer) &&
             !(_viewerFwdFailures[viewer]?.contains(candidate) ?? false))
         .take(maxPeerForwarderLegs)
         .toList();
@@ -3124,6 +3373,13 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     var branch = _fwdBranches[forwarderPeerId];
     final isNewPeerBranch =
         branch == null && _watchers.contains(forwarderPeerId);
+    final peerBranch = branch?.isPeer ?? isNewPeerBranch;
+    if (peerBranch &&
+        !_peerForwarderAllowed(forwarderPeerId, viewer: viewerPeer)) {
+      _vcLog('[HOLLOW-VC] Not routing $viewerPeer through $forwarderPeerId: '
+          'a leg on that path is relay-only');
+      return;
+    }
     if (branch == null) {
       branch = _FwdBranch(forwarderPeerId,
           isPeer: _watchers.contains(forwarderPeerId));
@@ -3313,14 +3569,19 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     };
     try {
       final (capW, capH) = _ingestCap(branch);
+      final offered = _screenCaptureStream!;
       await service.createOfferFromStream(
-        _screenCaptureStream!,
+        offered,
         maxWidth: capW,
         maxHeight: capH,
         fps: _screenShareFps,
         profile: _screenShareProfile,
         simulcast: branch.simulcast,
       );
+      final current = _screenCaptureStream;
+      if (current != null && !identical(current, offered)) {
+        await service.replaceCaptureStream(current);
+      }
       if (service.pc != null && _service?.frameCryptor != null) {
         await _enableSframeOnScreenSharePc(
             service.pc!, _service!.frameCryptor!, branch.forwarderId,
@@ -3334,7 +3595,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       await network_api.forwarderSendSignal(
         forwarderPeerId: branch.forwarderId,
         signalType: 'fwd_ingest_offer',
-        payload: jsonEncode({'origin': origin, 'sdp': fullSdp}),
+        payload: jsonEncode({
+          'origin': origin,
+          'sdp': _sdpForForwarder(branch.forwarderId, fullSdp),
+        }),
       );
       _vcLog('[HOLLOW-VC] Ingest leg to ${branch.forwarderId} offered '
           '(${capW}x$capH)');
@@ -3622,17 +3886,20 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       _fallbackToDirect(originPeer);
       return;
     }
-    // Privacy hard gate: with "Always relay calls" on, a PEER forwarder leg
-    // would expose our address to another member. Only the operator-run infra
-    // forwarder is acceptable; this catches a buggy or malicious sharer.
-    if (ref.read(alwaysRelayCallsProvider)) {
-      final advertised = ref.read(forwarderInfoProvider).peerId;
-      if (advertised.isEmpty || forwarder != advertised) {
-        _vcLog('[HOLLOW-VC] screen_assign names a peer forwarder while '
-            'Always-relay is on — refusing, walking the ladder');
-        _fallbackToDirect(originPeer);
-        return;
-      }
+    // Privacy hard gate: a PEER forwarder leg has no ICE servers and hands
+    // that member our address, so it is taken only from someone our policy
+    // connects to directly (never under "Always relay calls", never from a
+    // non-friend unless direct connections with them are on, HOL-SEC-237).
+    // The operator-run infra forwarder is always acceptable; this catches a
+    // buggy or malicious sharer.
+    final advertised = ref.read(forwarderInfoProvider).peerId;
+    final isInfra = advertised.isNotEmpty && forwarder == advertised;
+    if (!isInfra &&
+        ref.read(iceConfigProvider.notifier).relayOnlyWith(forwarder)) {
+      _vcLog('[HOLLOW-VC] screen_assign names a peer forwarder our leg to it '
+          'would keep relay-only — refusing, walking the ladder');
+      _fallbackToDirect(originPeer);
+      return;
     }
     _myDevicePeerId ??= await network_api.getLocalDevicePeerId();
     final isSelf = forwarder == _myDevicePeerId;
@@ -3790,7 +4057,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         .forwarderSendSignal(
           forwarderPeerId: fromPeer,
           signalType: 'fwd_egress_answer',
-          payload: jsonEncode({'origin': rawOrigin, 'sdp': fullAnswer}),
+          payload: jsonEncode({
+            'origin': rawOrigin,
+            'sdp': _sdpForForwarder(fromPeer, fullAnswer),
+          }),
         )
         .catchError((_) {});
   }
@@ -3880,8 +4150,11 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   }
 
   /// Whether this client may serve as a viewer-peer forwarder: desktop only,
-  /// gated on the "Peer media forwarding" toggle, and NEVER under "Always relay
-  /// calls" - serving is exactly the address exposure that setting promises away.
+  /// gated on the "Peer media forwarding" toggle and NEVER under "Always relay
+  /// calls". The engine's legs carry no ICE servers, so each leg is judged
+  /// alone (HOL-SEC-237): the watch names the members we keep relay-only
+  /// ([_relayWithHint]), we say no capability to a sharer we keep relay-only,
+  /// and the node refuses a register or attach from such a peer.
   bool _canForwardShares() {
     if (kIsWeb) return false;
     if (!(Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
@@ -3891,13 +4164,32 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     return ref.read(peerForwardingProvider);
   }
 
+  /// The members in this room our leg would keep relay-only, at most
+  /// [maxRelayWithHint]: the sharer never routes us through them nor them
+  /// through us. A member who joins later is not named; its forwarder leg is
+  /// still refused by both ends.
+  List<String> _relayWithHint(String sharerPeer) {
+    final sid = state.currentServerId;
+    final cid = state.currentChannelId;
+    if (sid == null || cid == null) return const [];
+    final ice = ref.read(iceConfigProvider.notifier);
+    final me = _myDevicePeerId;
+    return [
+      for (final p in state.participants[sid]?[cid] ?? const <String>{})
+        if (p != sharerPeer && p != me && ice.relayOnlyWith(p)) p,
+    ].take(maxRelayWithHint).toList();
+  }
+
   /// Build a want=true screen_watch payload for [sharerPeer], shared by every
   /// send site so the capability flags can never drift. Advertising capability
   /// also arms the engine's expectation (we only forward streams we watch).
   Map<String, dynamic> _watchPayload(String sharerPeer,
       {required String route}) {
     final (viewerW, viewerH) = largestDisplayResolution();
-    final canFwd = _canForwardShares();
+    // Serving the sharer's ingest hands it our address: only when our leg to
+    // it may be direct.
+    final canFwd = _canForwardShares() &&
+        !ref.read(iceConfigProvider.notifier).relayOnlyWith(sharerPeer);
     if (canFwd) {
       network_api
           .setForwarderExpectation(
@@ -3913,8 +4205,11 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       'route': route,
       'fwd_capable': canFwd,
       // Privacy: forced-relay viewers only ever route through OPERATOR
-      // infrastructure, so the sharer skips the peer-forwarder rungs.
+      // infrastructure, so the sharer skips the peer rungs.
       'relay_private': ref.read(alwaysRelayCallsProvider),
+      // Members our leg keeps relay-only: never our forwarder, never ours to
+      // serve (HOL-SEC-237).
+      'relay_with': _relayWithHint(sharerPeer),
       // The sharer offers a simulcast ingest only to forwarders that said so:
       // an old engine would interleave both layers down one egress stream.
       'fwd_simulcast': canFwd,

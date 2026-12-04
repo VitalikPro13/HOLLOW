@@ -9,7 +9,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 import 'showcase.dart';
 part 'network.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `a_node_runs`, `event_forwarding_task`, `flat`, `forward_off_loop`, `get_event_rx`, `get_http_runtime`, `get_license_key`, `get_node`, `get_relay_domain`, `get_runtime`, `import_hollowpack_bytes`, `import_verified_pack`, `message_proof_of`, `open_local_store`, `openable_card_url`, `peek_page_ffi`, `push_channel_meta_in`, `push_profile_in`, `reads_persisted_server_state`, `refuse_oversized_message`, `send_node_command`, `store_profile_media`, `to_ffi_event`
+// These functions are ignored because they are not marked as `pub`: `a_node_runs`, `built_once`, `event_forwarding_task`, `flat`, `forward_off_loop`, `get_event_rx`, `get_http_runtime`, `get_license_key`, `get_node`, `get_relay_domain`, `get_runtime`, `import_hollowpack_bytes`, `import_verified_pack`, `message_proof_of`, `open_local_store`, `openable_card_url`, `peek_page_ffi`, `push_channel_meta_in`, `push_profile_in`, `reads_persisted_server_state`, `refuse_oversized_message`, `send_node_command`, `store_profile_media`, `to_ffi_event`, `wait_for_report_ack`, `wait_until_stopped`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventFeed`, `NodeState`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseNotAllowedOwner): `push`
@@ -75,6 +75,28 @@ void setChannelsOnScreen({
   serverIds: serverIds,
   channelIds: channelIds,
 );
+
+/// Whether a WebRTC leg with `peer_id` (a device or a master) must be relay-only on
+/// our side (HOL-SEC-237): the ONE verdict, the same the node scrubs our signals by.
+/// Dart reads it whenever it builds a peer connection, so a block, an unfriend or a
+/// toggle reaches the next leg. `local_master` = our own identity. Fails closed: no
+/// open store means relay-only.
+bool peerLegRelayOnly({required String localMaster, required String peerId}) =>
+    RustLib.instance.api.crateApiNetworkPeerLegRelayOnly(
+      localMaster: localMaster,
+      peerId: peerId,
+    );
+
+/// Whether a leg with `peer_id` (a DEVICE) is trusted (HOL-SEC-237): one of our own
+/// devices or a friend's, not blocked, revoked or a bare master. The half of
+/// [`peer_leg_relay_only`] the toggles do not touch, so the call screens can tell
+/// who a relay without TURN strands whatever either side's toggle says. Fails
+/// closed: no open store means not trusted.
+bool peerLegTrusted({required String localMaster, required String peerId}) =>
+    RustLib.instance.api.crateApiNetworkPeerLegTrusted(
+      localMaster: localMaster,
+      peerId: peerId,
+    );
 
 /// Start the node with the persistent identity from disk. Returns the local peer ID.
 Future<String> startNode() => RustLib.instance.api.crateApiNetworkStartNode();
@@ -438,15 +460,27 @@ Future<void> resolveNickname({required String nickname}) =>
 Future<void> claimNickname({required String nickname}) =>
     RustLib.instance.api.crateApiNetworkClaimNickname(nickname: nickname);
 
-/// File a user report with the relay ("spam", "harassment", "illegal_content" or
-/// "impersonation"). Fire-and-forget: the relay keeps only per-(target, category)
-/// counts, deduped by fingerprints keyed with a relay secret kept outside its
-/// reports file, so that file alone cannot confirm who reported whom.
+/// File a user report with the relay ("spam", "harassment", "illegal_content",
+/// "impersonation" or "blocked") without waiting for its answer: the count a block sends.
+/// The relay keeps only per-(target, category) counts, deduped by fingerprints keyed with
+/// a relay secret kept outside its reports file, so that file alone cannot confirm who
+/// reported whom.
 Future<void> reportUser({required String target, required String category}) =>
     RustLib.instance.api.crateApiNetworkReportUser(
       target: target,
       category: category,
     );
+
+/// File a user report and wait for the relay to take it: true once the relay acks it,
+/// false when no ack came within 10 seconds (offline, an older relay that drops the
+/// category, a lost session). A repeat is safe, the relay counts a report once.
+Future<bool> reportUserConfirmed({
+  required String target,
+  required String category,
+}) => RustLib.instance.api.crateApiNetworkReportUserConfirmed(
+  target: target,
+  category: category,
+);
 
 /// Release the currently claimed temporary nickname.
 Future<void> releaseNickname() =>
@@ -490,8 +524,14 @@ Future<void> declineLinkPush({required String targetPeer}) =>
 
 /// Load a peer's cached profile straight from SQLCipher for push display. Works
 /// without a running node; `None` when there is no profile or identity is locked.
-Future<PushProfile?> getPushProfile({required String peerId}) =>
-    RustLib.instance.api.crateApiNetworkGetPushProfile(peerId: peerId);
+/// `with_avatar` false (a name only, or banners hidden) reads and decodes no image.
+Future<PushProfile?> getPushProfile({
+  required String peerId,
+  required bool withAvatar,
+}) => RustLib.instance.api.crateApiNetworkGetPushProfile(
+  peerId: peerId,
+  withAvatar: withAvatar,
+);
 
 /// Whether a push wake from `peer_id` may name its sender in a content-free
 /// fallback banner: false for a stranger, a blocked or revoked device, and for a
@@ -815,8 +855,6 @@ Future<void> sendFile({
   VideoThumbRef? vthumb,
   int? overrideWidth,
   int? overrideHeight,
-  String? shareRootHash,
-  String? shareKeyHex,
   bool? isVoice,
   Uint8List? posterBytes,
   String? album,
@@ -830,8 +868,6 @@ Future<void> sendFile({
   vthumb: vthumb,
   overrideWidth: overrideWidth,
   overrideHeight: overrideHeight,
-  shareRootHash: shareRootHash,
-  shareKeyHex: shareKeyHex,
   isVoice: isVoice,
   posterBytes: posterBytes,
   album: album,
@@ -883,35 +919,6 @@ Future<void> webrtcPeerConnected({required String peerId}) =>
 Future<void> webrtcPeerDisconnected({required String peerId}) =>
     RustLib.instance.api.crateApiNetworkWebrtcPeerDisconnected(peerId: peerId);
 
-/// Notify Rust that the DEDICATED Hollow Share data channel is open with a peer.
-///
-/// Tracked in its own set: Share runs a second, STUN-only peer connection so its
-/// bytes never ride the relay, and reporting it as a general channel would let Rust
-/// schedule Share chunks over the TURN-capable one.
-Future<void> webrtcSharePeerConnected({required String peerId}) => RustLib
-    .instance
-    .api
-    .crateApiNetworkWebrtcSharePeerConnected(peerId: peerId);
-
-/// Notify Rust that the dedicated Hollow Share data channel has closed.
-Future<void> webrtcSharePeerDisconnected({required String peerId}) => RustLib
-    .instance
-    .api
-    .crateApiNetworkWebrtcSharePeerDisconnected(peerId: peerId);
-
-/// Notify Rust that a Share chunk transfer failed on the Share data channel.
-/// Kept apart from [`webrtc_transfer_failed`], which also evicts the peer from the
-/// general set and drives the WS relay retry; neither applies to Share.
-Future<void> webrtcShareTransferFailed({
-  required String transferId,
-  required String peerId,
-  required String error,
-}) => RustLib.instance.api.crateApiNetworkWebrtcShareTransferFailed(
-  transferId: transferId,
-  peerId: peerId,
-  error: error,
-);
-
 /// Send a WebRTC signaling message to a peer, routed through the WSS relay.
 Future<void> webrtcSendSignal({
   required String peerId,
@@ -941,18 +948,15 @@ Future<void> webrtcTransferComplete({
   shardIndex: shardIndex,
 );
 
-/// Notify Rust that a WebRTC share-chunk transfer completed. Distinct from
-/// `webrtc_transfer_complete` because share chunks need a 32-bit chunk_index.
-Future<void> webrtcShareChunkComplete({
+/// The most bytes a data channel shard stream `transfer_id` from device `sender_peer_id`
+/// may declare: the shard our pull of it expects, else the shard send limit (HOL-SEC-270).
+/// Safe before the node starts.
+BigInt webrtcShardStreamCeiling({
   required String transferId,
-  required String tempPath,
   required String senderPeerId,
-  required int chunkIndex,
-}) => RustLib.instance.api.crateApiNetworkWebrtcShareChunkComplete(
+}) => RustLib.instance.api.crateApiNetworkWebrtcShardStreamCeiling(
   transferId: transferId,
-  tempPath: tempPath,
   senderPeerId: senderPeerId,
-  chunkIndex: chunkIndex,
 );
 
 /// Report bytes received so far on a WebRTC file stream; Rust shows them on the card of
@@ -1322,155 +1326,6 @@ class FetchedMessage {
           imagePath == other.imagePath &&
           serverId == other.serverId &&
           channelId == other.channelId;
-}
-
-/// FFI-facing file metadata for a guest message (metadata only, no bytes).
-class GuestFileMetaFfi {
-  final String fileId;
-  final String fileName;
-  final String fileExt;
-  final String mimeType;
-  final BigInt sizeBytes;
-  final bool isImage;
-  final int? width;
-  final int? height;
-
-  /// Set ONLY when previewing our own server and the file is complete on OUR disk,
-  /// so the card renders without any peer fetch.
-  final String? diskPath;
-
-  const GuestFileMetaFfi({
-    required this.fileId,
-    required this.fileName,
-    required this.fileExt,
-    required this.mimeType,
-    required this.sizeBytes,
-    required this.isImage,
-    this.width,
-    this.height,
-    this.diskPath,
-  });
-
-  @override
-  int get hashCode =>
-      fileId.hashCode ^
-      fileName.hashCode ^
-      fileExt.hashCode ^
-      mimeType.hashCode ^
-      sizeBytes.hashCode ^
-      isImage.hashCode ^
-      width.hashCode ^
-      height.hashCode ^
-      diskPath.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is GuestFileMetaFfi &&
-          runtimeType == other.runtimeType &&
-          fileId == other.fileId &&
-          fileName == other.fileName &&
-          fileExt == other.fileExt &&
-          mimeType == other.mimeType &&
-          sizeBytes == other.sizeBytes &&
-          isImage == other.isImage &&
-          width == other.width &&
-          height == other.height &&
-          diskPath == other.diskPath;
-}
-
-/// FFI-facing guest reaction.
-class GuestReactionFfi {
-  final String emoji;
-  final String peerId;
-  final PlatformInt64 addedAt;
-
-  const GuestReactionFfi({
-    required this.emoji,
-    required this.peerId,
-    required this.addedAt,
-  });
-
-  @override
-  int get hashCode => emoji.hashCode ^ peerId.hashCode ^ addedAt.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is GuestReactionFfi &&
-          runtimeType == other.runtimeType &&
-          emoji == other.emoji &&
-          peerId == other.peerId &&
-          addedAt == other.addedAt;
-}
-
-/// FFI-facing guest sync message.
-class GuestSyncMessageFfi {
-  final String senderId;
-  final String text;
-  final PlatformInt64 timestamp;
-  final String? messageId;
-  final String? signature;
-  final String? publicKey;
-  final PlatformInt64? editedAt;
-  final String? replyTo;
-  final PlatformInt64? hiddenAt;
-  final List<GuestReactionFfi> reactions;
-
-  /// Attachment metadata (never bytes) — Dart builds the file card from it.
-  final GuestFileMetaFfi? fileMeta;
-
-  /// The message's link preview card, signature-covered before it got here, so the
-  /// guest browser renders it like a member would and never fetches the URL.
-  final LinkPreviewRef? linkPreview;
-
-  const GuestSyncMessageFfi({
-    required this.senderId,
-    required this.text,
-    required this.timestamp,
-    this.messageId,
-    this.signature,
-    this.publicKey,
-    this.editedAt,
-    this.replyTo,
-    this.hiddenAt,
-    required this.reactions,
-    this.fileMeta,
-    this.linkPreview,
-  });
-
-  @override
-  int get hashCode =>
-      senderId.hashCode ^
-      text.hashCode ^
-      timestamp.hashCode ^
-      messageId.hashCode ^
-      signature.hashCode ^
-      publicKey.hashCode ^
-      editedAt.hashCode ^
-      replyTo.hashCode ^
-      hiddenAt.hashCode ^
-      reactions.hashCode ^
-      fileMeta.hashCode ^
-      linkPreview.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is GuestSyncMessageFfi &&
-          runtimeType == other.runtimeType &&
-          senderId == other.senderId &&
-          text == other.text &&
-          timestamp == other.timestamp &&
-          messageId == other.messageId &&
-          signature == other.signature &&
-          publicKey == other.publicKey &&
-          editedAt == other.editedAt &&
-          replyTo == other.replyTo &&
-          hiddenAt == other.hiddenAt &&
-          reactions == other.reactions &&
-          fileMeta == other.fileMeta &&
-          linkPreview == other.linkPreview;
 }
 
 /// One file that came out of a `.hollowpack`, with every value RECOMPUTED from the
@@ -2059,6 +1914,11 @@ sealed class NetworkEvent with _$NetworkEvent {
   const factory NetworkEvent.friendsBackfilled({required int count}) =
       NetworkEvent_FriendsBackfilled;
 
+  /// Friend requests turned away for a full share started or stopped waiting:
+  /// read `waiting_friend_requests` again.
+  const factory NetworkEvent.friendRequestsWaitingChanged() =
+      NetworkEvent_FriendRequestsWaitingChanged;
+
   /// Multi-device: another device of ours blocked or unblocked someone.
   const factory NetworkEvent.blockListChanged() = NetworkEvent_BlockListChanged;
 
@@ -2148,10 +2008,6 @@ sealed class NetworkEvent with _$NetworkEvent {
     /// Video thumbnail back-reference, present when the FileHeader is a thumbnail
     /// for a vault video.
     VideoThumbRef? videoThumb,
-
-    /// Hidden Share back-reference for large files / progressive video streaming.
-    String? shareRootHash,
-    String? shareKeyHex,
 
     /// Tiny base64 WebP placeholder thumbnail — rendered blurred under the
     /// Download button for gated/undownloaded images (issue #41 carry-over).
@@ -2327,7 +2183,6 @@ sealed class NetworkEvent with _$NetworkEvent {
     required BigInt totalSize,
     required String kind,
     required int shardIndex,
-    required int chunkIndex,
   }) = NetworkEvent_WebRtcSendFile;
 
   /// Forward incoming voice call signaling message to Dart.
@@ -2514,53 +2369,6 @@ sealed class NetworkEvent with _$NetworkEvent {
   }) = NetworkEvent_RecoveryPoolFileRecovered;
   const factory NetworkEvent.recoveryPoolStopped({required String serverId}) =
       NetworkEvent_RecoveryPoolStopped;
-  const factory NetworkEvent.shareManifestReady({
-    required String rootHash,
-    required String fileName,
-    required BigInt totalSize,
-    required int chunkCount,
-  }) = NetworkEvent_ShareManifestReady;
-  const factory NetworkEvent.shareProgress({
-    required String rootHash,
-    required int chunksHave,
-    required int chunksTotal,
-    required int seeders,
-    required int leechers,
-    required BigInt bytesPerSec,
-  }) = NetworkEvent_ShareProgress;
-  const factory NetworkEvent.shareCompleted({
-    required String rootHash,
-    required String diskPath,
-  }) = NetworkEvent_ShareCompleted;
-  const factory NetworkEvent.shareFailed({
-    required String rootHash,
-    required String error,
-  }) = NetworkEvent_ShareFailed;
-  const factory NetworkEvent.shareSeedingChanged({
-    required String rootHash,
-    required bool seeding,
-    required int seeders,
-    required int leechers,
-    required BigInt bytesUploaded,
-  }) = NetworkEvent_ShareSeedingChanged;
-  const factory NetworkEvent.shareCreated({
-    required String rootHash,
-    required String link,
-    required String fileName,
-    required BigInt totalSize,
-  }) = NetworkEvent_ShareCreated;
-  const factory NetworkEvent.shareCreatedHidden({
-    required String rootHash,
-    required String keyHex,
-    required String fileName,
-    required BigInt totalSize,
-  }) = NetworkEvent_ShareCreatedHidden;
-  const factory NetworkEvent.shareList({required List<ShareEntry> entries}) =
-      NetworkEvent_ShareList;
-  const factory NetworkEvent.shareNeedWebRtc({
-    required String peerId,
-    required bool hidden,
-  }) = NetworkEvent_ShareNeedWebRtc;
   const factory NetworkEvent.licenseError({required String reason}) =
       NetworkEvent_LicenseError;
 
@@ -2594,27 +2402,6 @@ sealed class NetworkEvent with _$NetworkEvent {
   }) = NetworkEvent_RoomBudgetUpdate;
   const factory NetworkEvent.roomCapHit({required String room}) =
       NetworkEvent_RoomCapHit;
-  const factory NetworkEvent.publicChannelListReceived({
-    required String serverId,
-    required String serverName,
-    required List<PublicChannelEntryFfi> channels,
-    Uint8List? serverAvatar,
-    Uint8List? serverBannerThumb,
-  }) = NetworkEvent_PublicChannelListReceived;
-  const factory NetworkEvent.publicChannelSyncReceived({
-    required String serverId,
-    required String channelId,
-    required List<GuestSyncMessageFfi> messages,
-    required bool hasMore,
-    required List<SyncSenderProfileFfi> senderProfiles,
-  }) = NetworkEvent_PublicChannelSyncReceived;
-  const factory NetworkEvent.publicChannelConfigChanged({
-    required String serverId,
-    required String channelId,
-    required bool isPublic,
-    required String channelName,
-    String? category,
-  }) = NetworkEvent_PublicChannelConfigChanged;
 
   /// A look for `master` arrived (theirs, or ours from another of our devices).
   const factory NetworkEvent.overlayLookReceived({required String master}) =
@@ -2766,6 +2553,31 @@ class PeekFileFfi {
           height == other.height;
 }
 
+/// One reaction on a peeked row (shown read-only).
+class PeekReactionFfi {
+  final String emoji;
+  final String peerId;
+  final PlatformInt64 addedAt;
+
+  const PeekReactionFfi({
+    required this.emoji,
+    required this.peerId,
+    required this.addedAt,
+  });
+
+  @override
+  int get hashCode => emoji.hashCode ^ peerId.hashCode ^ addedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PeekReactionFfi &&
+          runtimeType == other.runtimeType &&
+          emoji == other.emoji &&
+          peerId == other.peerId &&
+          addedAt == other.addedAt;
+}
+
 /// A row shown from another member's copy, read-only. `sender_id` is the master.
 class PeekRowFfi {
   final String senderId;
@@ -2776,7 +2588,7 @@ class PeekRowFfi {
   final PlatformInt64? editedAt;
   final String? replyTo;
   final String? albumId;
-  final List<GuestReactionFfi> reactions;
+  final List<PeekReactionFfi> reactions;
   final PeekFileFfi? file;
   final LinkPreviewRef? linkPreview;
 
@@ -2868,7 +2680,7 @@ class ProcessedProfileMedia {
 
   /// The STILL companion (frame 0, same ceiling), which the caller must pass as
   /// `avatar_bytes` / `banner_bytes`: it stays inside the pushed profile so old
-  /// clients and the guest thumb still see a face.
+  /// clients still see a face.
   final Uint8List still;
 
   const ProcessedProfileMedia({
@@ -2888,31 +2700,6 @@ class ProcessedProfileMedia {
           hash == other.hash &&
           bytes == other.bytes &&
           still == other.still;
-}
-
-/// FFI-facing public channel entry for guest viewer.
-class PublicChannelEntryFfi {
-  final String channelId;
-  final String name;
-  final String? category;
-
-  const PublicChannelEntryFfi({
-    required this.channelId,
-    required this.name,
-    this.category,
-  });
-
-  @override
-  int get hashCode => channelId.hashCode ^ name.hashCode ^ category.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is PublicChannelEntryFfi &&
-          runtimeType == other.runtimeType &&
-          channelId == other.channelId &&
-          name == other.name &&
-          category == other.category;
 }
 
 /// Display metadata for a channel push notification (Tier 1-style: resolved
@@ -2958,12 +2745,24 @@ class PushChannelMeta {
 /// Profile data for push notifications (Tier 1: cached profile, no node needed).
 class PushProfile {
   final String displayName;
+
+  /// A PNG we encoded from the checked avatar's first frame, at most 192 px square:
+  /// the only avatar bytes an OS notification may carry.
   final Uint8List? avatarBytes;
 
-  const PushProfile({required this.displayName, this.avatarBytes});
+  /// No icon yet, but one may come (the check or the render did not run now): a
+  /// caller keeping avatars keeps none of this answer.
+  final bool avatarPending;
+
+  const PushProfile({
+    required this.displayName,
+    this.avatarBytes,
+    required this.avatarPending,
+  });
 
   @override
-  int get hashCode => displayName.hashCode ^ avatarBytes.hashCode;
+  int get hashCode =>
+      displayName.hashCode ^ avatarBytes.hashCode ^ avatarPending.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -2971,7 +2770,8 @@ class PushProfile {
       other is PushProfile &&
           runtimeType == other.runtimeType &&
           displayName == other.displayName &&
-          avatarBytes == other.avatarBytes;
+          avatarBytes == other.avatarBytes &&
+          avatarPending == other.avatarPending;
 }
 
 /// FFI mirror of `node::types::ReadMarker`: one conversation's read pointer.
@@ -3000,95 +2800,6 @@ class ReadMarkerEntry {
           key == other.key &&
           messageId == other.messageId &&
           ts == other.ts;
-}
-
-/// Lightweight FFI mirror of node::types::ShareEntryRef.
-class ShareEntry {
-  final String rootHash;
-  final String fileName;
-  final BigInt totalSize;
-  final int chunksHave;
-  final int chunksTotal;
-  final String state;
-  final bool seeding;
-  final String? diskPath;
-  final BigInt bytesUploaded;
-  final String shareLink;
-  final PlatformInt64 createdAt;
-  final String? serverId;
-  final String? contextType;
-
-  const ShareEntry({
-    required this.rootHash,
-    required this.fileName,
-    required this.totalSize,
-    required this.chunksHave,
-    required this.chunksTotal,
-    required this.state,
-    required this.seeding,
-    this.diskPath,
-    required this.bytesUploaded,
-    required this.shareLink,
-    required this.createdAt,
-    this.serverId,
-    this.contextType,
-  });
-
-  @override
-  int get hashCode =>
-      rootHash.hashCode ^
-      fileName.hashCode ^
-      totalSize.hashCode ^
-      chunksHave.hashCode ^
-      chunksTotal.hashCode ^
-      state.hashCode ^
-      seeding.hashCode ^
-      diskPath.hashCode ^
-      bytesUploaded.hashCode ^
-      shareLink.hashCode ^
-      createdAt.hashCode ^
-      serverId.hashCode ^
-      contextType.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is ShareEntry &&
-          runtimeType == other.runtimeType &&
-          rootHash == other.rootHash &&
-          fileName == other.fileName &&
-          totalSize == other.totalSize &&
-          chunksHave == other.chunksHave &&
-          chunksTotal == other.chunksTotal &&
-          state == other.state &&
-          seeding == other.seeding &&
-          diskPath == other.diskPath &&
-          bytesUploaded == other.bytesUploaded &&
-          shareLink == other.shareLink &&
-          createdAt == other.createdAt &&
-          serverId == other.serverId &&
-          contextType == other.contextType;
-}
-
-/// FFI-facing sender profile for guest sync.
-class SyncSenderProfileFfi {
-  final String peerId;
-  final String? name;
-  final Uint8List? avatar;
-
-  const SyncSenderProfileFfi({required this.peerId, this.name, this.avatar});
-
-  @override
-  int get hashCode => peerId.hashCode ^ name.hashCode ^ avatar.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is SyncSenderProfileFfi &&
-          runtimeType == other.runtimeType &&
-          peerId == other.peerId &&
-          name == other.name &&
-          avatar == other.avatar;
 }
 
 /// FFI-facing video thumbnail back-reference.

@@ -148,13 +148,20 @@ impl Rule {
     /// stale, so two copies of a fork would each keep the other side out and never probe
     /// across. A leaf from before the tally refreshes when its device commits.
     pub(crate) fn admits(&self, master: &str, _local_master: &str, peers: &Peers) -> bool {
-        let Rule::Standing(Some(Holders { leaves, us, declaring })) = self else { return true };
+        let Rule::Standing(Some(Holders { leaves, us, declaring, .. })) = self else { return true };
         let online = |device: &str| device == us || peers.values().any(|room| room.contains(device));
         if knobs::on(knobs::Knob::Rule014, us) {
             let declaring_online = leaves.keys().any(|d| declaring.contains(d) && online(d));
             return leaves.iter().any(|(d, m)| m == master && (declaring.contains(d) || !declaring_online) && online(d));
         }
         leaves.iter().any(|(device, m)| m == master && online(device))
+    }
+
+    /// Whether our probes found `master` silent in this group ([`LeadBook::skipped`]).
+    /// Every device holding a copy echoes a direct probe, so a silent master's leaf in
+    /// our tree is one no device of it can commit from: a Welcome it holds or never got.
+    pub(crate) fn silent(&self, master: &str) -> bool {
+        matches!(self, Rule::Standing(Some(h)) if h.silent.contains(master))
     }
 }
 
@@ -166,6 +173,16 @@ pub(crate) struct Holders {
     pub(crate) us: String,
     /// The devices whose leaves declare the tally, read only by a device standing in for 0.14.
     pub(crate) declaring: HashSet<String>,
+    /// Masters our probes found silent here ([`Rule::silent`]); this replica's alone.
+    pub(crate) silent: HashSet<String>,
+}
+
+impl From<HashMap<String, String>> for Holders {
+    /// Every leaf declaring the tally.
+    fn from(leaves: HashMap<String, String>) -> Self {
+        let declaring = leaves.keys().cloned().collect();
+        Holders { leaves, declaring, ..Default::default() }
+    }
 }
 
 /// Every leaf bound and declaring the tally capability. `declares`, never `capable`, so
@@ -176,7 +193,7 @@ pub(crate) fn tree_declares(records: &[LeafRecord]) -> bool {
 
 impl PartialEq for Holders {
     fn eq(&self, other: &Self) -> bool {
-        self.leaves == other.leaves && self.us == other.us
+        self.leaves == other.leaves && self.us == other.us && self.silent == other.silent
     }
 }
 
@@ -185,7 +202,7 @@ impl Eq for Holders {}
 fn holders(records: &[LeafRecord]) -> Holders {
     let leaves = records.iter().filter_map(|r| r.identity.as_ref().map(|i| (i.device.clone(), i.master.clone())));
     let declaring = records.iter().filter(|r| r.declares).filter_map(|r| r.identity.as_ref().map(|i| i.device.clone())).collect();
-    Holders { leaves: leaves.collect(), us: String::new(), declaring }
+    Holders { leaves: leaves.collect(), declaring, ..Default::default() }
 }
 
 /// Whether every leaf a commit writes into the group must declare the tally (the
@@ -207,6 +224,17 @@ pub(crate) fn rule(mls: &MlsManager, state: &ServerState, group_key: &str) -> Ru
     let mut rule = rule_from(&mls.leaf_records(&server_id), state.anchor() == Anchor::Legacy, subgroup.as_ref().map(Option::as_deref));
     if let Rule::Standing(Some(holders)) = &mut rule {
         holders.us = mls.credential_identity();
+        holders.silent = mls.lead.skipped(group_key);
+    }
+    rule
+}
+
+/// [`rule`] for who answers a join ask: an owner holding no MLS copy still answers joins
+/// from the CRDT, so our probes' silence never passes it over there (two answerers).
+pub(crate) fn join_rule(mls: &MlsManager, state: &ServerState, server_id: &str) -> Rule {
+    let mut rule = rule(mls, state, server_id);
+    if let Rule::Standing(Some(holders)) = &mut rule {
+        holders.silent.clear();
     }
     rule
 }
@@ -239,6 +267,12 @@ pub(crate) fn pass_gap(passes: u32) -> Duration {
 
 /// A required probe unanswered this long counts as silence.
 pub(crate) const SILENCE_AFTER: Duration = Duration::from_secs(15);
+/// How long our own fresh restriction lets us found its subgroup without asking first.
+pub(crate) const FRESH_FOR: Duration = Duration::from_secs(60);
+/// How long a subgroup we may read goes without our copy before we ask its coordinator
+/// ourselves: a seat already under way (the committer's pull, a reconcile's ask, a
+/// Welcome on its way) lands well within it, and a second package would cost an epoch.
+pub(crate) const LOST_COPY_GRACE: Duration = Duration::from_secs(10);
 /// How long a silent responder is skipped, and the window holding at most one skip.
 pub(crate) const SKIP_FOR: Duration = Duration::from_secs(600);
 /// A silence clock starts only on a probe at least this long after the previous one
@@ -263,6 +297,10 @@ pub(crate) enum KpOutcome {
     /// Holds no group and will not found one, or refuses the package.
     #[default]
     Cannot,
+    /// Holds the group but cannot seat the sender now (its view lags the sender's
+    /// admission, no forward went out, no fit committer): an asker's founding waits on
+    /// it as on a seat claim. A build before it drops the ack unread, as no answer.
+    Holds,
 }
 
 /// Whether `via`, the committer a forward of our repair package names, may seat us: the
@@ -279,23 +317,180 @@ pub(crate) fn package_tag(key_package: &[u8]) -> String {
     hex::encode(&Sha256::digest(key_package)[..16])
 }
 
+/// One device a walk's pass asked, and what it answered.
+#[derive(Clone, Debug)]
+struct DeviceAsk {
+    device: String,
+    master: String,
+    sent: Instant,
+    answer: Option<KpOutcome>,
+}
+
+/// A master's empty seat claims before its claims count as silence: claims no Welcome
+/// followed within `mls_authority::ASKED_WINDOW`.
+pub(crate) const CLAIM_TRIES: usize = 2;
+/// Finished passes seat claims may hold a founding for, whoever made them: a member
+/// that keeps claiming a seat it never gives, or several taking turns, cannot hold a
+/// group unfounded for good; the fork heal covers a real holder that slipped.
+pub(crate) const HOLD_PASSES: u32 = 3;
+/// Targets a pass that asks all at once reaches per batch tick.
+pub(crate) const WALK_FANOUT: usize = 32;
+
 /// One leafless ask in flight for a group.
 #[derive(Clone, Debug)]
 struct Walk {
     /// Masters asked in this pass, in order.
     asked: Vec<String>,
+    /// A pass asking every target at once ([`LeadBook::begin_walk_pass`]): the masters,
+    /// frozen when it began, it has yet to send to. None for a walk of one target at a time.
+    pending: Option<Vec<String>>,
     /// The package this pass sends to every target, so a slow committer and a later
     /// forward of the same bytes never seat us twice.
     package: Vec<u8>,
-    /// The devices of the current target and when they were asked.
-    devices: Vec<String>,
+    /// Every device this pass asked: a late answer from an earlier target still counts.
+    asks: Vec<DeviceAsk>,
+    /// When the newest ask went out.
     sent: Instant,
     /// When this pass began and how many passes came before it ([`pass_gap`]).
     pass_started: Instant,
     passes: u32,
-    ack: Option<KpOutcome>,
     /// The membership it serves ([`membership_span`]).
     span: usize,
+    /// A target of this pass was stepped past with no answer at all.
+    quiet: bool,
+    /// Finished passes in a row that no live seat claim held.
+    unseated_passes: u32,
+    /// Masters that claimed a seat in this pass, at their first claim.
+    claims: HashMap<String, Instant>,
+    /// The claims of finished passes, per master (the newest few).
+    claim_log: HashMap<String, Vec<Instant>>,
+    /// Finished passes a live seat claim held ([`HOLD_PASSES`]).
+    held_passes: u32,
+}
+
+impl Walk {
+    fn new(span: usize) -> Self {
+        let now = Instant::now();
+        Self {
+            asked: Vec::new(),
+            pending: None,
+            package: Vec::new(),
+            asks: Vec::new(),
+            sent: now,
+            pass_started: now,
+            passes: 0,
+            span,
+            quiet: false,
+            unseated_passes: 0,
+            claims: HashMap::new(),
+            claim_log: HashMap::new(),
+            held_passes: 0,
+        }
+    }
+
+    /// What `master` answered in this pass: a seat claim from any of its devices, Cannot
+    /// once every device asked said so, else nothing yet.
+    fn answer_of(&self, master: &str) -> Option<KpOutcome> {
+        let mut theirs = self.asks.iter().filter(|a| a.master == master).peekable();
+        theirs.peek()?;
+        let mut all_cannot = true;
+        for ask in theirs {
+            match ask.answer {
+                Some(KpOutcome::Cannot) => {}
+                Some(claim) => return Some(claim),
+                None => all_cannot = false,
+            }
+        }
+        all_cannot.then_some(KpOutcome::Cannot)
+    }
+
+    fn reached(&self, master: &str) -> bool {
+        self.asks.iter().any(|a| a.master == master)
+    }
+
+    /// When `master`'s devices were asked in this pass.
+    fn sent_to(&self, master: &str) -> Instant {
+        self.asks.iter().filter(|a| a.master == master).map(|a| a.sent).max().unwrap_or(self.sent)
+    }
+
+    /// Whether `master` is done with in this pass: it answered, nothing of it was
+    /// reached, or [`WALK_STEP`] passed.
+    fn due(&self, master: &str, now: Instant) -> bool {
+        self.answer_of(master).is_some() || !self.reached(master) || now.saturating_duration_since(self.sent_to(master)) >= WALK_STEP
+    }
+
+    /// `master`'s claims, this pass's included, that no Welcome followed in time.
+    fn empty_claims(&self, master: &str, now: Instant) -> usize {
+        let old = |at: &Instant| now.saturating_duration_since(*at) >= super::mls_authority::ASKED_WINDOW;
+        self.claim_log.get(master).map_or(0, |log| log.iter().filter(|at| old(at)).count())
+            + self.claims.get(master).filter(|at| old(at)).map_or(0, |_| 1)
+    }
+
+    /// Whether `master`'s claim in this pass still holds a founding.
+    fn claim_live(&self, master: &str, now: Instant) -> bool {
+        self.held_passes < HOLD_PASSES && self.claims.contains_key(master) && self.empty_claims(master, now) < CLAIM_TRIES
+    }
+
+    fn live_claim(&self, now: Instant) -> bool {
+        self.claims.keys().any(|m| self.claim_live(m, now))
+    }
+
+    /// A claim of this pass that no longer holds the founding counts as silence.
+    fn stale_claim(&self, now: Instant) -> bool {
+        self.claims.keys().any(|m| !self.claim_live(m, now))
+    }
+
+    /// A target that took our package (Commit or Forwarded, not Holds) and still counts:
+    /// its Welcome is on the way, so no new pass begins before the ordinary re-ask.
+    fn seating(&self, now: Instant) -> bool {
+        self.asks.iter().any(|a| matches!(a.answer, Some(KpOutcome::Commit | KpOutcome::Forwarded)) && self.claim_live(&a.master, now))
+    }
+
+    /// The walk moves past its current target: one that never answered marks the pass quiet.
+    fn step_past(&mut self) {
+        if self.pending.is_none()
+            && let Some(current) = self.asked.last()
+            && self.reached(current)
+            && self.answer_of(current).is_none()
+        {
+            self.quiet = true;
+        }
+    }
+
+    /// A pass ends: its claims go to the log, and whether one held it is counted.
+    fn finish_pass(&mut self, now: Instant) {
+        if self.live_claim(now) {
+            self.held_passes = self.held_passes.saturating_add(1);
+            self.unseated_passes = 0;
+        } else {
+            self.unseated_passes = self.unseated_passes.saturating_add(1);
+        }
+        for (master, at) in std::mem::take(&mut self.claims) {
+            let log = self.claim_log.entry(master).or_default();
+            log.push(at);
+            if log.len() > CLAIM_TRIES + 2 {
+                log.remove(0);
+            }
+        }
+        self.quiet = false;
+        self.asked.clear();
+        self.asks.clear();
+        self.pending = None;
+        self.pass_started = now;
+        self.passes = self.passes.saturating_add(1);
+    }
+
+    /// Record `devices` of `master` as asked now.
+    fn ask(&mut self, master: &str, devices: Vec<String>, now: Instant) {
+        if !self.asked.iter().any(|m| m == master) {
+            self.asked.push(master.to_string());
+        }
+        for device in devices {
+            self.asks.retain(|a| a.device != device);
+            self.asks.push(DeviceAsk { device, master: master.to_string(), sent: now, answer: None });
+        }
+        self.sent = now;
+    }
 }
 
 #[derive(Default)]
@@ -307,6 +502,11 @@ struct Inner {
     clocks: HashMap<(String, String), Instant>,
     /// group -> (skipped master, when).
     skips: HashMap<String, (String, Instant)>,
+    /// group -> the owner master our probes went to ([`LeadBook::note_owner`]).
+    owners: HashMap<String, String>,
+    /// group -> (the skipped owner, when): its own slot, so a responder's skip never
+    /// swallows the owner's silence. Ended by contact only ([`LeadBook::heard`]).
+    owner_skips: HashMap<String, (String, Instant)>,
     /// group -> (the master whose repair request we answered, our package's tag, when).
     answers: HashMap<String, (String, String, Instant)>,
     /// group -> (the master whose repair request we answered, the master it forwarded
@@ -315,13 +515,48 @@ struct Inner {
     /// (group, master) -> when this device last sent that master an epoch probe or hint,
     /// a fork-stay deferral or a repair ask (HOL-SEC-209).
     invites: HashMap<(String, String), Instant>,
+    /// group -> (our epoch, the master that sent another commit into it, when).
+    forks: HashMap<String, (u64, String, Instant)>,
+    /// (subgroup, member master) -> when we last asked it for a KeyPackage to seat it.
+    pulls: HashMap<(String, String), Instant>,
+    /// subgroup -> when our own command made its channel restricted: nobody holds it yet.
+    fresh: HashMap<String, Instant>,
+    /// (group, device) -> (its master, when that device asked US, holding no copy, for
+    /// a leaf there).
+    seatless: HashMap<(String, String), (String, Instant)>,
+    /// subgroup -> since when we may read it, hold its server group and no copy of it
+    /// ([`LeadBook::lost_copies_at`]); only groups judged so on the last pass.
+    missing: HashMap<String, Instant>,
+    /// Server rooms this relay session listed us the members of ([`LeadBook::list_room`]).
+    listed: HashSet<String>,
+    /// group -> KeyPackages that reached us, holding no copy, while we asked first.
+    held: HashMap<String, Vec<HeldPackage>>,
 }
+
+/// A KeyPackage, verified as the KeyPackage arm verifies one, that reached a device
+/// holding no copy of its group while that device's founding waited on its walk: the
+/// asker re-asks only a pass later, so the founding seats it from here.
+#[derive(Clone, Debug)]
+pub(crate) struct HeldPackage {
+    pub(crate) leaf: crate::crypto::LeafIdentity,
+    pub(crate) package: Vec<u8>,
+    pub(crate) from_sibling: bool,
+    at: Instant,
+}
+
+/// Held KeyPackages per group, per master within a group, and in all ([`LeadBook::hold_package`]).
+pub(crate) const HELD_PER_GROUP: usize = 32;
+pub(crate) const HELD_PER_MASTER: usize = 4;
+pub(crate) const HELD_TOTAL: usize = 128;
 
 /// RAM-only bookkeeping of the leaders a device talks to: leafless walks and silent
 /// catch-up responders. Never persisted; a restart starts both afresh.
 #[derive(Default)]
 pub(crate) struct LeadBook {
-    inner: std::sync::Mutex<Inner>,
+    /// Boxed: `MlsManager` holds this inline and debug frames (the event loop,
+    /// the fetch node) keep several copies of the manager, so every table here would
+    /// cost the 2 MiB Windows worker stack that many times over (0xc00000fd).
+    inner: std::sync::Mutex<Box<Inner>>,
 }
 
 impl LeadBook {
@@ -337,22 +572,13 @@ impl LeadBook {
         self.with(|i| {
             i.walks
                 .get(group_key)
-                .filter(|w| w.ack != Some(KpOutcome::Commit) && !w.package.is_empty())
+                .filter(|w| !w.asks.iter().any(|a| a.answer == Some(KpOutcome::Commit)) && !w.package.is_empty())
                 .map(|w| w.package.clone())
         })
     }
 
     fn walk_entry<'a>(i: &'a mut Inner, group_key: &str, span: usize) -> &'a mut Walk {
-        i.walks.entry(group_key.to_string()).or_insert_with(|| Walk {
-            asked: Vec::new(),
-            package: Vec::new(),
-            devices: Vec::new(),
-            sent: Instant::now(),
-            pass_started: Instant::now(),
-            passes: 0,
-            ack: None,
-            span,
-        })
+        i.walks.entry(group_key.to_string()).or_insert_with(|| Walk::new(span))
     }
 
     /// Keep a package minted before the walk could send it (our join's), for its pass.
@@ -372,11 +598,8 @@ impl LeadBook {
         self.settle_walk(group_key, span);
         self.with(|i| {
             let walk = Self::walk_entry(i, group_key, span);
-            if !walk.asked.iter().any(|m| m == target) {
-                walk.asked.push(target.to_string());
-            }
-            walk.devices.clear();
-            walk.ack = None;
+            walk.step_past();
+            walk.ask(target, Vec::new(), Instant::now());
         })
     }
 
@@ -400,44 +623,117 @@ impl LeadBook {
     }
 
     /// Record an ask of `target` (its `devices`) with `package` for membership `span`;
-    /// a full pass restarts.
+    /// a full pass restarts. One target at a time: the server group's walk.
     pub(crate) fn note_walk_ask(&self, group_key: &str, target: &str, devices: Vec<String>, package: Vec<u8>, restart: bool, span: usize) {
+        self.note_walk_ask_at(group_key, target, devices, package, restart, span, Instant::now());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn note_walk_ask_at(&self, group_key: &str, target: &str, devices: Vec<String>, package: Vec<u8>, restart: bool, span: usize, now: Instant) {
         self.settle_walk(group_key, span);
         self.with(|i| {
-            let walk = i.walks.entry(group_key.to_string()).or_insert_with(|| Walk {
-                asked: Vec::new(),
-                package: package.clone(),
-                devices: Vec::new(),
-                sent: Instant::now(),
-                pass_started: Instant::now(),
-                passes: 0,
-                ack: None,
-                span,
-            });
+            let walk = Self::walk_entry(i, group_key, span);
+            walk.step_past();
             if restart {
-                walk.asked.clear();
-                walk.pass_started = Instant::now();
-                walk.passes = walk.passes.saturating_add(1);
+                walk.finish_pass(now);
             }
+            walk.pending = None;
             walk.package = package;
-            walk.asked.push(target.to_string());
-            walk.devices = devices;
-            walk.sent = Instant::now();
-            walk.ack = None;
+            walk.ask(target, devices, now);
         })
     }
 
-    /// An ack from `device` for `tag`: counts only from a device we asked, for the
-    /// package we sent it.
+    /// Begin a pass that asks every master of `targets` (frozen now) with `package`, at
+    /// most [`WALK_FANOUT`] per tick ([`Self::next_walk_targets`]).
+    pub(crate) fn begin_walk_pass(&self, group_key: &str, targets: Vec<String>, package: Vec<u8>, span: usize) {
+        self.settle_walk(group_key, span);
+        self.with(|i| {
+            let now = Instant::now();
+            let walk = Self::walk_entry(i, group_key, span);
+            if !walk.asked.is_empty() || walk.pending.is_some() {
+                walk.finish_pass(now);
+            }
+            walk.package = package;
+            walk.pending = Some(targets);
+        })
+    }
+
+    /// The next masters, at most `n`, a pass begun by [`Self::begin_walk_pass`] sends to,
+    /// and its package; taken off the pass's list.
+    pub(crate) fn next_walk_targets(&self, group_key: &str, n: usize) -> Option<(Vec<String>, Vec<u8>)> {
+        self.with(|i| {
+            let walk = i.walks.get_mut(group_key)?;
+            let pending = walk.pending.as_mut().filter(|p| !p.is_empty())?;
+            let take = pending.len().min(n);
+            Some((pending.drain(..take).collect(), walk.package.clone()))
+        })
+    }
+
+    /// `master` was sent this pass's package on `devices` (none reached: asked all the same).
+    pub(crate) fn note_walk_reach(&self, group_key: &str, master: &str, devices: Vec<String>) {
+        self.note_walk_reach_at(group_key, master, devices, Instant::now());
+    }
+
+    pub(crate) fn note_walk_reach_at(&self, group_key: &str, master: &str, devices: Vec<String>, now: Instant) {
+        self.with(|i| {
+            if let Some(walk) = i.walks.get_mut(group_key) {
+                walk.ask(master, devices, now);
+            }
+        })
+    }
+
+    /// Whether the pass under way still has masters to send to.
+    pub(crate) fn walk_pending(&self, group_key: &str) -> bool {
+        self.with(|i| i.walks.get(group_key).and_then(|w| w.pending.as_ref()).is_some_and(|p| !p.is_empty()))
+    }
+
+    /// Whether a pass asking every target at once has heard from all of them, or waited
+    /// [`WALK_STEP`] on each.
+    #[cfg(test)]
+    pub(crate) fn walk_pass_done(&self, group_key: &str) -> bool {
+        self.walk_pass_done_at(group_key, Instant::now())
+    }
+
+    pub(crate) fn walk_pass_done_at(&self, group_key: &str, now: Instant) -> bool {
+        self.with(|i| {
+            i.walks.get(group_key).is_none_or(|w| {
+                w.pending.as_ref().is_none_or(Vec::is_empty) && w.asked.iter().all(|m| w.due(m, now))
+            })
+        })
+    }
+
+    /// Whether the next pass of a walk asking all at once may begin: the last one is done
+    /// ([`Self::walk_pass_done_at`]) and its gap ran out ([`pass_gap`]). A pass sent over
+    /// several ticks waits on its last targets past the gap.
+    pub(crate) fn walk_may_begin_pass(&self, group_key: &str) -> bool {
+        self.walk_may_begin_pass_at(group_key, Instant::now())
+    }
+
+    pub(crate) fn walk_may_begin_pass_at(&self, group_key: &str, now: Instant) -> bool {
+        let gap = self.with(|i| i.walks.get(group_key).is_none_or(|w| now.saturating_duration_since(w.pass_started) >= pass_gap(w.passes)));
+        gap && self.walk_pass_done_at(group_key, now)
+    }
+
+    /// An ack from `device` for `tag`: counts only from a device this pass asked, for
+    /// the package we sent it. A seat claim stands against a later Cannot.
     pub(crate) fn note_ack(&self, group_key: &str, device: &str, tag: &str, outcome: KpOutcome) -> bool {
+        self.note_ack_at(group_key, device, tag, outcome, Instant::now())
+    }
+
+    pub(crate) fn note_ack_at(&self, group_key: &str, device: &str, tag: &str, outcome: KpOutcome, now: Instant) -> bool {
         self.with(|i| {
             let Some(walk) = i.walks.get_mut(group_key) else { return false };
-            if !walk.devices.iter().any(|d| d == device) || package_tag(&walk.package) != tag {
+            if package_tag(&walk.package) != tag {
                 return false;
             }
-            // One device's Cannot never outweighs a sibling that took it.
-            if walk.ack.is_none() || outcome != KpOutcome::Cannot {
-                walk.ack = Some(outcome);
+            let Some(ask) = walk.asks.iter_mut().find(|a| a.device == device) else { return false };
+            if ask.answer.is_none_or(|a| a == KpOutcome::Cannot) {
+                ask.answer = Some(outcome);
+            }
+            let master = ask.master.clone();
+            if outcome != KpOutcome::Cannot {
+                walk.claims.entry(master.clone()).or_insert(now);
+                i.seatless.retain(|(g, _), (m, _)| g != group_key || *m != master);
             }
             true
         })
@@ -450,15 +746,21 @@ impl LeadBook {
         self.with(|i| i.walks.get(group_key).is_none_or(|w| w.pass_started.elapsed() >= pass_gap(w.passes)))
     }
 
-    /// Whether the walk should step on now: the target said it cannot, or nothing came
-    /// back within [`WALK_STEP`]. An ack that it commits or forwards waits for the
-    /// ordinary re-ask.
+    /// Whether the walk should step on now. One target at a time: every device of the
+    /// current target said it cannot seat us (or holds the group but cannot now), or
+    /// nothing came back within [`WALK_STEP`]. All at once: targets are left to send to,
+    /// or the pass is done. A target that commits or forwards our package (and still
+    /// counts, [`CLAIM_TRIES`]) waits for the ordinary re-ask.
     pub(crate) fn walk_step_due(&self, group_key: &str) -> bool {
         self.with(|i| {
-            i.walks.get(group_key).is_some_and(|w| match w.ack {
-                Some(KpOutcome::Cannot) => true,
-                Some(_) => false,
-                None => w.sent.elapsed() >= WALK_STEP,
+            let now = Instant::now();
+            i.walks.get(group_key).is_some_and(|w| match &w.pending {
+                Some(pending) => !pending.is_empty() || (w.asked.iter().all(|m| w.due(m, now)) && !w.seating(now)),
+                None => w.asked.last().is_some_and(|t| match w.answer_of(t) {
+                    Some(KpOutcome::Commit | KpOutcome::Forwarded) if w.claim_live(t, now) => false,
+                    Some(_) => true,
+                    None => now.saturating_duration_since(w.sent) >= WALK_STEP,
+                }),
             })
         })
     }
@@ -498,6 +800,42 @@ impl LeadBook {
         })
     }
 
+    /// Whether a device holding no copy of `group_key` may found it now (ask first): a
+    /// pass of our walk asked every master of `order` (the online members who could seat
+    /// us, less those whose every device asked us, [`Self::unseatless`]) and none took
+    /// our package. A pass asking all at once judges the targets it froze when it began:
+    /// a member arriving later waits for the next pass. A target that stayed silent, or
+    /// whose seat claims came to nothing ([`CLAIM_TRIES`]), holds the founding for one
+    /// more pass; seat claims hold it for at most [`HOLD_PASSES`] passes. With nobody to
+    /// ask it may at once. A held Welcome is the caller's.
+    pub(crate) fn nobody_seats(&self, group_key: &str, order: &[String]) -> bool {
+        self.nobody_seats_at(group_key, order, Instant::now())
+    }
+
+    pub(crate) fn nobody_seats_at(&self, group_key: &str, order: &[String], now: Instant) -> bool {
+        self.with(|i| {
+            let Some(w) = i.walks.get(group_key) else { return order.is_empty() };
+            if w.live_claim(now) {
+                return false;
+            }
+            if order.is_empty() {
+                return true;
+            }
+            // A target counts only while it may still seat us.
+            let judged: Vec<&String> = match &w.pending {
+                Some(_) => w.asked.iter().filter(|m| order.contains(m)).collect(),
+                None => w.asked.last().filter(|t| order.contains(t)).into_iter().collect(),
+            };
+            let all_asked = match &w.pending {
+                Some(pending) => pending.is_empty() && !w.asked.is_empty(),
+                None => order.iter().all(|m| w.asked.contains(m)),
+            };
+            let done = judged.iter().all(|m| w.due(m, now));
+            let silent = w.quiet || w.stale_claim(now) || judged.iter().any(|m| w.reached(m) && w.answer_of(m).is_none());
+            all_asked && done && (!silent || w.unseated_passes >= 1)
+        })
+    }
+
     /// We answered `master`'s repair request in `group_key` with `key_package`.
     pub(crate) fn note_repair_answer(&self, group_key: &str, master: &str, key_package: &[u8]) {
         self.with(|i| {
@@ -529,6 +867,23 @@ impl LeadBook {
             true
         })
     }
+
+    /// `master` sent a commit into `epoch`, ours, other than the one we merged.
+    pub(crate) fn note_fork(&self, group_key: &str, epoch: u64, master: &str) {
+        self.with(|i| {
+            i.forks.insert(group_key.to_string(), (epoch, master.to_string(), Instant::now()));
+        })
+    }
+
+    /// Whether `master` lately showed us a fork of `group_key` at `epoch`, still ours.
+    pub(crate) fn forked_with(&self, group_key: &str, epoch: u64, master: &str) -> bool {
+        self.with(|i| {
+            i.forks.get(group_key).is_some_and(|(e, m, at)| {
+                *e == epoch && at.elapsed() < SKIP_FOR && super::resolver::same_identity(m, master)
+            })
+        })
+    }
+
 
     /// The master `requester` lately named as committing the repair we answered it with.
     pub(crate) fn repair_delegate(&self, group_key: &str, requester: &str) -> Option<String> {
@@ -564,12 +919,228 @@ impl LeadBook {
         })
     }
 
+    /// Whether the subgroup we commit for may ask `master` for a KeyPackage now, at most
+    /// once per [`PASS_EVERY`] (an unanswered ask costs the member nothing but a reply it
+    /// may refuse); notes the ask when it may.
+    pub(crate) fn pull_due(&self, group_key: &str, master: &str) -> bool {
+        self.pull_due_at(group_key, master, Instant::now())
+    }
+
+    pub(crate) fn pull_due_at(&self, group_key: &str, master: &str, now: Instant) -> bool {
+        self.with(|i| {
+            i.pulls.retain(|_, at| now.saturating_duration_since(*at) < PASS_EVERY);
+            let key = (group_key.to_string(), master.to_string());
+            if i.pulls.contains_key(&key) {
+                return false;
+            }
+            i.pulls.insert(key, now);
+            true
+        })
+    }
+
+    /// Of `groups` (the subgroups we now may read and hold no copy of), those missing for
+    /// [`LOST_COPY_GRACE`] or longer. Every group not in `groups` is forgotten, so the
+    /// table holds at most the last pass's groups.
+    pub(crate) fn lost_copies_at(&self, groups: &[String], now: Instant) -> Vec<String> {
+        self.with(|i| {
+            i.missing.retain(|g, _| groups.contains(g));
+            groups
+                .iter()
+                .filter(|g| now.saturating_duration_since(*i.missing.entry((*g).clone()).or_insert(now)) >= LOST_COPY_GRACE)
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// `device` of `master` sent us, holding no copy of `group_key`, its KeyPackage for a
+    /// leaf there: that device holds none either ([`PASS_EVERY`]).
+    pub(crate) fn note_seatless(&self, group_key: &str, device: &str, master: &str) {
+        self.note_seatless_at(group_key, device, master, Instant::now());
+    }
+
+    pub(crate) fn note_seatless_at(&self, group_key: &str, device: &str, master: &str, now: Instant) {
+        self.with(|i| {
+            i.seatless.retain(|_, (_, at)| now.saturating_duration_since(*at) < PASS_EVERY);
+            i.seatless.insert((group_key.to_string(), device.to_string()), (master.to_string(), now));
+        })
+    }
+
+    /// The masters of `targets` (each with its online devices) our ask-first pass still
+    /// waits on: one leaves only once every online device of it asked us for a leaf, as
+    /// a device holding the group never asks. One device never speaks for a sibling.
+    pub(crate) fn unseatless(&self, group_key: &str, targets: &[(String, Vec<String>)]) -> Vec<String> {
+        self.unseatless_at(group_key, targets, Instant::now())
+    }
+
+    pub(crate) fn unseatless_at(&self, group_key: &str, targets: &[(String, Vec<String>)], now: Instant) -> Vec<String> {
+        self.with(|i| {
+            i.seatless.retain(|_, (_, at)| now.saturating_duration_since(*at) < PASS_EVERY);
+            let asked = |d: &String| i.seatless.contains_key(&(group_key.to_string(), d.clone()));
+            targets
+                .iter()
+                .filter(|(_, devices)| devices.is_empty() || !devices.iter().all(asked))
+                .map(|(m, _)| m.clone())
+                .collect()
+        })
+    }
+
+    /// This relay session listed the members of server room `room` (`shown`), or hides
+    /// them (a door-locked room we prove no door of): until it lists them, a presence
+    /// view with nobody in it says nothing about who is online.
+    pub(crate) fn list_room(&self, room: &str, shown: bool) {
+        self.with(|i| {
+            if shown {
+                i.listed.insert(room.to_string());
+            } else {
+                i.listed.remove(room);
+            }
+        })
+    }
+
+    /// A new relay session, or none: no room is listed until it says.
+    pub(crate) fn forget_listings(&self) {
+        self.with(|i| i.listed.clear())
+    }
+
+    /// Whether this relay session listed server room `room`'s members ([`Self::list_room`]).
+    pub(crate) fn room_listed(&self, room: &str) -> bool {
+        self.with(|i| i.listed.contains(room))
+    }
+
+    /// Keep `package` from `leaf` for `group_key` until we found it or a pass ends
+    /// ([`PASS_EVERY`]); the newest package per device wins. Bounded per group, per master
+    /// and in all: a full table gives way by the heaviest master's share, else refuses.
+    pub(crate) fn hold_package(&self, group_key: &str, leaf: &crate::crypto::LeafIdentity, package: &[u8], from_sibling: bool) -> bool {
+        self.hold_package_at(group_key, leaf, package, from_sibling, Instant::now())
+    }
+
+    pub(crate) fn hold_package_at(&self, group_key: &str, leaf: &crate::crypto::LeafIdentity, package: &[u8], from_sibling: bool, now: Instant) -> bool {
+        self.with(|i| {
+            Self::prune_held(i, now);
+            let entry = HeldPackage { leaf: leaf.clone(), package: package.to_vec(), from_sibling, at: now };
+            let group = i.held.entry(group_key.to_string()).or_default();
+            if let Some(same) = group.iter_mut().find(|h| h.leaf.device == leaf.device) {
+                *same = entry;
+                return true;
+            }
+            if group.iter().filter(|h| h.leaf.master == leaf.master).count() >= HELD_PER_MASTER {
+                return false;
+            }
+            if group.len() >= HELD_PER_GROUP && !Self::evict_heaviest(group, &leaf.master) {
+                return false;
+            }
+            let total: usize = i.held.values().map(Vec::len).sum();
+            if total >= HELD_TOTAL {
+                // The heaviest master in all gives way, from its fullest group.
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                for h in i.held.values().flatten() {
+                    *counts.entry(h.leaf.master.clone()).or_default() += 1;
+                }
+                let ours = counts.get(&leaf.master).copied().unwrap_or(0);
+                let Some((heavy, _)) = counts.into_iter().filter(|(_, c)| *c > ours + 1).max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))) else {
+                    return false;
+                };
+                let Some(victim) = i.held.values_mut().filter(|g| g.iter().any(|h| h.leaf.master == heavy)).max_by_key(|g| g.len()) else { return false };
+                if let Some(pos) = victim.iter().position(|h| h.leaf.master == heavy) {
+                    victim.remove(pos);
+                }
+            }
+            i.held.entry(group_key.to_string()).or_default().push(entry);
+            true
+        })
+    }
+
+    /// Drops one package of the master holding the most in `group`, if it holds more
+    /// than `newcomer` would.
+    fn evict_heaviest(group: &mut Vec<HeldPackage>, newcomer: &str) -> bool {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for h in group.iter() {
+            *counts.entry(h.leaf.master.as_str()).or_default() += 1;
+        }
+        let ours = counts.get(newcomer).copied().unwrap_or(0);
+        let Some((heavy, _)) = counts.into_iter().filter(|(_, c)| *c > ours + 1).max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0))) else {
+            return false;
+        };
+        let heavy = heavy.to_string();
+        match group.iter().position(|h| h.leaf.master == heavy) {
+            Some(pos) => {
+                group.remove(pos);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn prune_held(i: &mut Inner, now: Instant) {
+        for group in i.held.values_mut() {
+            group.retain(|h| now.saturating_duration_since(h.at) < PASS_EVERY);
+        }
+        i.held.retain(|_, g| !g.is_empty());
+    }
+
+    /// The groups holding KeyPackages still within their pass.
+    pub(crate) fn held_groups(&self) -> Vec<String> {
+        self.with(|i| {
+            Self::prune_held(i, Instant::now());
+            i.held.keys().cloned().collect()
+        })
+    }
+
+    /// The KeyPackages held for `group_key` still within their pass.
+    pub(crate) fn held_packages(&self, group_key: &str) -> Vec<HeldPackage> {
+        self.with(|i| {
+            Self::prune_held(i, Instant::now());
+            i.held.get(group_key).cloned().unwrap_or_default()
+        })
+    }
+
+    /// [`Self::held_packages`], ending the hold: the group is founded now.
+    pub(crate) fn take_held_packages(&self, group_key: &str) -> Vec<HeldPackage> {
+        self.with(|i| {
+            Self::prune_held(i, Instant::now());
+            i.held.remove(group_key).unwrap_or_default()
+        })
+    }
+
+    /// Our own command just made the channel of subgroup `group_key` restricted: we may
+    /// found it without asking, since no member can hold it yet.
+    pub(crate) fn note_fresh_subgroup(&self, group_key: &str) {
+        self.with(|i| {
+            i.fresh.insert(group_key.to_string(), Instant::now());
+        })
+    }
+
+    /// Whether [`Self::note_fresh_subgroup`] still holds for `group_key` ([`FRESH_FOR`]).
+    pub(crate) fn fresh_subgroup(&self, group_key: &str) -> bool {
+        self.with(|i| i.fresh.get(group_key).is_some_and(|at| at.elapsed() < FRESH_FOR))
+    }
+
+    /// The founding a fresh restriction allowed is spent.
+    pub(crate) fn take_fresh_subgroup(&self, group_key: &str) {
+        self.with(|i| {
+            i.fresh.remove(group_key);
+        })
+    }
+
+    /// `owner` is the owner of `group_key` our probes go to: its silence takes the owner's
+    /// slot, never the one other responders share.
+    pub(crate) fn note_owner(&self, group_key: &str, owner: &str) {
+        self.with(|i| {
+            i.owners.insert(group_key.to_string(), owner.to_string());
+        })
+    }
+
     /// Anything for the group from `master`: its clock stops and a skip of it ends.
+    /// A master heard in a group holds a copy: no device of it speaks for it as seatless.
     pub(crate) fn heard(&self, group_key: &str, master: &str) {
         self.with(|i| {
+            i.seatless.retain(|(g, _), (m, _)| g != group_key || m != master);
             i.clocks.remove(&(group_key.to_string(), master.to_string()));
             if i.skips.get(group_key).is_some_and(|(m, _)| m == master) {
                 i.skips.remove(group_key);
+            }
+            if i.owner_skips.get(group_key).is_some_and(|(m, _)| m == master) {
+                i.owner_skips.remove(group_key);
             }
         })
     }
@@ -582,23 +1153,31 @@ impl LeadBook {
 
     pub(crate) fn skipped_at(&self, group_key: &str, now: Instant) -> HashSet<String> {
         self.with(|i| {
+            // The owner's skip has no window: `probe_silent_owners` keeps probing it, so
+            // contact ends it, while a lapse would wait for a clock its steady probes never
+            // space out to start.
             if i.skips.get(group_key).is_some_and(|(_, at)| now.saturating_duration_since(*at) >= SKIP_FOR) {
                 i.skips.remove(group_key);
             }
-            let silent: Option<(String, Instant)> = i
+            let owner = i.owners.get(group_key).cloned();
+            let mut silent: Vec<(String, Instant)> = i
                 .clocks
                 .iter()
                 .filter(|((g, _), started)| g == group_key && now.saturating_duration_since(**started) >= SILENCE_AFTER)
                 .map(|((_, m), started)| (m.clone(), *started))
-                .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-            if let Some((master, _)) = silent {
+                .collect();
+            silent.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            // The owner's silence apart, one skip per window: a second silent responder
+            // waits for this one's to lapse.
+            let owners_clock = silent.iter().position(|(m, _)| owner.as_deref() == Some(m.as_str()));
+            let others_first = silent.iter().position(|(m, _)| owner.as_deref() != Some(m.as_str()));
+            for pos in [owners_clock, others_first].into_iter().flatten() {
+                let master = silent[pos].0.clone();
                 i.clocks.remove(&(group_key.to_string(), master.clone()));
-                // One skip per window: a second silent responder waits for this one's to lapse.
-                if !i.skips.contains_key(group_key) {
-                    i.skips.insert(group_key.to_string(), (master, now));
-                }
+                let slot = if owner.as_deref() == Some(master.as_str()) { &mut i.owner_skips } else { &mut i.skips };
+                slot.entry(group_key.to_string()).or_insert((master, now));
             }
-            i.skips.get(group_key).map(|(m, _)| m.clone()).into_iter().collect()
+            [i.skips.get(group_key), i.owner_skips.get(group_key)].into_iter().flatten().map(|(m, _)| m.clone()).collect()
         })
     }
 }
@@ -795,6 +1374,19 @@ mod tests {
     use crate::crdt::admin_lww::AdminLwwReg;
     use crate::crdt::server_state::{MemberInfo, MemberSpan};
 
+    /// A table added to the book must not widen `MlsManager`, which debug frames
+    /// copy several times over on a 2 MiB Windows worker stack. Not on macOS, whose
+    /// std `Mutex` is a lazily boxed pthread mutex one word wider.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn the_lead_book_stays_one_box_wide() {
+        assert!(
+            std::mem::size_of::<LeadBook>() <= 2 * std::mem::size_of::<usize>(),
+            "LeadBook is {} bytes",
+            std::mem::size_of::<LeadBook>()
+        );
+    }
+
     fn hlc(ms: u64) -> HlcTimestamp {
         HlcTimestamp { physical_ms: ms, counter: 0, actor: "a".into() }
     }
@@ -885,7 +1477,7 @@ mod tests {
         let mixed = vec![rec("o-d", "o", true), rec("a-d", "a", false)];
         let unbound = vec![rec("o-d", "o", true), LeafRecord { identity: None, ..rec("x", "x", true) }];
         let led_by = |leaves: &[(&str, &str)]| {
-            Rule::Standing(Some(Holders { leaves: leaves.iter().map(|(d, m)| (d.to_string(), m.to_string())).collect(), us: String::new(), declaring: Default::default() }))
+            Rule::Standing(Some(Holders { leaves: leaves.iter().map(|(d, m)| (d.to_string(), m.to_string())).collect(), ..Default::default() }))
         };
         assert_eq!(rule_from(&on, false, None), led_by(&[("o-d", "o"), ("a-d", "a")]), "all declare");
         assert_eq!(rule_from(&mixed, false, None), led_by(&[("o-d", "o"), ("a-d", "a")]), "a stale leaf never turns standing off");
@@ -1229,6 +1821,151 @@ mod tests {
         assert_eq!(book.skipped_at("g", t0 + Duration::from_secs(716)), HashSet::from(["a".to_string()]));
         book.heard("g", "a");
         assert!(book.skipped_at("g", t0 + Duration::from_secs(717)).is_empty(), "contact ends the skip");
+    }
+
+    /// A subgroup asks one member for a KeyPackage at most once per pass, each member on
+    /// its own clock.
+    #[test]
+    fn a_pull_is_due_once_per_pass_per_member() {
+        let book = LeadBook::default();
+        let t0 = Instant::now();
+        assert!(book.pull_due_at("s#c", "a", t0));
+        assert!(!book.pull_due_at("s#c", "a", t0 + Duration::from_secs(30)), "asked twice in a pass");
+        assert!(book.pull_due_at("s#c", "b", t0 + Duration::from_secs(30)), "another member waits on the first");
+        assert!(book.pull_due_at("s#d", "a", t0 + Duration::from_secs(30)), "another subgroup waits on the first");
+        assert!(book.pull_due_at("s#c", "a", t0 + PASS_EVERY), "never asked again");
+    }
+
+    /// Ask first: a walk lets its device found only after a pass asked every target and
+    /// none took the package; a target that stayed silent counts only on a second pass in
+    /// a row that seated nobody; with nobody to ask it may at once.
+    #[test]
+    fn a_walk_pass_seats_nobody_only_after_every_target_answered() {
+        let book = LeadBook::default();
+        let order = vec!["a".to_string(), "b".to_string()];
+        let tag = package_tag(b"p");
+        assert!(book.nobody_seats("g", &[]), "nobody online to ask");
+        assert!(!book.nobody_seats("g", &order), "nobody asked yet");
+        book.note_walk_ask("g", "a", vec!["a-d".into()], b"p".to_vec(), false, 0);
+        book.note_ack("g", "a-d", &tag, KpOutcome::Cannot);
+        let later = Instant::now() + WALK_STEP;
+        assert!(!book.nobody_seats_at("g", &order, later), "b was never asked");
+        book.note_walk_ask("g", "b", vec!["b-d".into()], b"p".to_vec(), false, 0);
+        assert!(!book.nobody_seats_at("g", &order, Instant::now()), "b may still answer");
+        book.note_ack("g", "b-d", &tag, KpOutcome::Cannot);
+        assert!(book.nobody_seats("g", &order), "every target said it cannot");
+        // A target that took the package holds the pass, whatever the others say.
+        let took = LeadBook::default();
+        took.note_walk_ask("g", "a", vec!["a-d".into()], b"p".to_vec(), false, 0);
+        took.note_ack("g", "a-d", &tag, KpOutcome::Forwarded);
+        took.note_walk_ask("g", "b", vec!["b-d".into()], b"p".to_vec(), false, 0);
+        took.note_ack("g", "b-d", &tag, KpOutcome::Cannot);
+        assert!(!took.nobody_seats("g", &order), "a forward is a seating under way");
+        // A pass where `a` stayed silent, then one where everyone said it cannot.
+        let lost = LeadBook::default();
+        lost.note_walk_ask("g", "a", vec!["a-d".into()], b"p".to_vec(), false, 0);
+        lost.note_walk_ask("g", "b", vec!["b-d".into()], b"p".to_vec(), false, 0);
+        lost.note_ack("g", "b-d", &tag, KpOutcome::Cannot);
+        assert!(!lost.nobody_seats("g", &order), "one silent target in the only pass");
+        let tag2 = package_tag(b"q");
+        lost.note_walk_ask("g", "a", vec!["a-d".into()], b"q".to_vec(), true, 0);
+        lost.note_ack("g", "a-d", &tag2, KpOutcome::Cannot);
+        lost.note_walk_ask("g", "b", vec!["b-d".into()], b"q".to_vec(), false, 0);
+        lost.note_ack("g", "b-d", &tag2, KpOutcome::Cannot);
+        assert!(lost.nobody_seats("g", &order), "a second pass where every target said it cannot");
+        // A target whose every online device asked us for a leaf holds no copy: its answer
+        // is not waited on, not even as the walk's current target, while a seating under
+        // way still holds.
+        let targets = vec![("a".to_string(), vec!["a-d".to_string()]), ("b".to_string(), vec!["b-d".to_string()])];
+        let waits_on = |book: &LeadBook| book.unseatless("g", &targets);
+        let asked_us = LeadBook::default();
+        asked_us.note_walk_ask("g", "b", vec!["b-d".into()], b"p".to_vec(), false, 0);
+        asked_us.note_ack("g", "b-d", &tag, KpOutcome::Cannot);
+        asked_us.note_walk_ask("g", "a", vec!["a-d".into()], b"p".to_vec(), false, 0);
+        assert!(!asked_us.nobody_seats("g", &waits_on(&asked_us)), "precondition: a may still answer");
+        asked_us.note_seatless("g", "a-d", "a");
+        assert!(asked_us.nobody_seats("g", &waits_on(&asked_us)), "we wait on a target that asked us for a leaf");
+        asked_us.note_seatless("g", "b-d", "b");
+        assert!(asked_us.nobody_seats("g", &waits_on(&asked_us)), "every target asked us, yet we wait");
+        let under_way = LeadBook::default();
+        under_way.note_walk_ask("g", "a", vec!["a-d".into()], b"p".to_vec(), false, 0);
+        under_way.note_ack("g", "a-d", &tag, KpOutcome::Forwarded);
+        under_way.note_seatless("g", "a-d", "a");
+        under_way.note_seatless("g", "b-d", "b");
+        assert!(!under_way.nobody_seats("g", &waits_on(&under_way)), "a seating under way, yet we found");
+        // A pass that stepped past a silent target, which then asked us: nothing to wait on.
+        let quiet = LeadBook::default();
+        quiet.note_walk_ask("g", "a", vec!["a-d".into()], b"p".to_vec(), false, 0);
+        quiet.note_walk_ask("g", "b", vec!["b-d".into()], b"p".to_vec(), false, 0);
+        quiet.note_seatless("g", "a-d", "a");
+        quiet.note_seatless("g", "b-d", "b");
+        assert!(quiet.nobody_seats("g", &waits_on(&quiet)), "a silent target that asked us since still holds the founding");
+    }
+
+    /// KeyPackages held while we ask first: the newest per device, at most
+    /// [`HELD_PER_MASTER`] per master in a group, a full group gives way by the heaviest
+    /// master's share (never a lone master's one package), and a pass ends the hold.
+    #[test]
+    fn held_packages_are_bounded_fair_and_end_with_the_pass() {
+        let leaf = |d: &str, m: &str| crate::crypto::LeafIdentity { device: d.into(), master: m.into() };
+        let book = LeadBook::default();
+        let t0 = Instant::now();
+        assert!(book.hold_package_at("g", &leaf("a1", "a"), b"old", false, t0));
+        assert!(book.hold_package_at("g", &leaf("a1", "a"), b"new", false, t0));
+        let held = book.held_packages("g");
+        assert_eq!((held.len(), held[0].package.as_slice()), (1, b"new".as_slice()), "the newest package per device wins");
+        for n in 2..=HELD_PER_MASTER {
+            assert!(book.hold_package_at("g", &leaf(&format!("a{n}"), "a"), b"p", false, t0));
+        }
+        assert!(!book.hold_package_at("g", &leaf("a9", "a"), b"p", false, t0), "one master past its share in a group");
+        // Fill the group with one package per master: a newcomer evicts the heavy master's.
+        let mut m = 0;
+        while book.held_packages("g").len() < HELD_PER_GROUP {
+            assert!(book.hold_package_at("g", &leaf(&format!("x{m}"), &format!("x{m}")), b"p", false, t0));
+            m += 1;
+        }
+        let heavy = || book.held_packages("g").iter().filter(|h| h.leaf.master == "a").count();
+        assert_eq!(heavy(), HELD_PER_MASTER, "precondition");
+        assert!(book.hold_package_at("g", &leaf("n1", "n"), b"p", false, t0), "a full group refused a newcomer while one master held four");
+        assert_eq!((heavy(), book.held_packages("g").len()), (HELD_PER_MASTER - 1, HELD_PER_GROUP), "the heaviest share gave way");
+        let lone = LeadBook::default();
+        for k in 0..HELD_PER_GROUP {
+            assert!(lone.hold_package_at("g", &leaf(&format!("y{k}"), &format!("y{k}")), b"p", false, t0));
+        }
+        assert!(!lone.hold_package_at("g", &leaf("z", "z"), b"p", false, t0), "a lone master's only package gave way");
+        // In all: groups of distinct masters past the total refuse a newcomer of none.
+        let all = LeadBook::default();
+        for k in 0..HELD_TOTAL {
+            let g = format!("g{}", k / HELD_PER_GROUP);
+            assert!(all.hold_package_at(&g, &leaf(&format!("d{k}"), &format!("m{k}")), b"p", false, t0));
+        }
+        assert!(!all.hold_package_at("other", &leaf("e", "e"), b"p", false, t0), "the whole table grew past its bound");
+        // The pass ends the hold, and founding takes it.
+        let short = LeadBook::default();
+        assert!(short.hold_package_at("g", &leaf("a1", "a"), b"p", true, t0 - PASS_EVERY));
+        assert!(short.held_packages("g").is_empty() && short.held_groups().is_empty(), "a hold outlived its pass");
+        assert!(short.hold_package("g", &leaf("a1", "a"), b"p", true));
+        assert_eq!(short.take_held_packages("g").len(), 1);
+        assert!(short.held_packages("g").is_empty(), "the founding left its packages held");
+    }
+
+    /// The owner's silence has its own slot: while another responder's skip holds, a silent
+    /// owner is still passed over, and contact with it ends only its own skip (review R3).
+    #[test]
+    fn a_silent_owner_is_passed_over_though_another_responder_was_skipped() {
+        let book = LeadBook::default();
+        let t0 = Instant::now();
+        book.note_owner("g", "owner");
+        book.note_probe_at("g", "admin", true, t0);
+        assert_eq!(book.skipped_at("g", t0 + SILENCE_AFTER), HashSet::from(["admin".to_string()]), "precondition");
+        book.note_probe_at("g", "owner", true, t0 + Duration::from_secs(30));
+        let mid = book.skipped_at("g", t0 + Duration::from_secs(60));
+        assert_eq!(mid, HashSet::from(["admin".to_string(), "owner".to_string()]), "the owner's silence was never acted on");
+        book.note_probe_at("g", "b", true, t0 + Duration::from_secs(60));
+        assert!(!book.skipped_at("g", t0 + Duration::from_secs(90)).contains("b"), "the owner's slot is no second responder slot");
+        assert!(book.skipped_at("g", t0 + SKIP_FOR * 2).contains("owner"), "the owner's skip outlasts the window it is probed through");
+        book.heard("g", "owner");
+        assert!(book.skipped_at("g", t0 + SKIP_FOR * 2).is_empty(), "contact ends the owner's skip");
     }
 
     /// Unit 14 (round 3): over 30 simulated minutes of responders that each go silent,

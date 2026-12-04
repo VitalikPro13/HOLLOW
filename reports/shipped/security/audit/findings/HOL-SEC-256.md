@@ -3,6 +3,8 @@
 ```
 ID:          HOL-SEC-256                 Status: Fixed on epic/0.15-history (embargoed),
                                           retest at release (track e15-sec254, 2026-11-23)
+                                          Moot since 0.14.4: Hollow Share was removed
+                                          (HOL-SEC-270), with Keep & Seed
 Severity:    Low                         (Impact M: one attachment's bytes on disk replaced
                                           by a share's and its key retired, so its card
                                           opens the share's content instead;

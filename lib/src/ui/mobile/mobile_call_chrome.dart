@@ -12,6 +12,7 @@ import 'package:hollow/src/core/providers/selected_peer_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/services/audio_route.dart';
+import 'package:hollow/src/core/services/os_call_service.dart';
 import 'package:hollow/src/theme/hollow_colors.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -36,6 +37,7 @@ import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_screen_share_sheet.dart';
 import 'package:hollow/src/ui/mobile/mobile_voice_channel_route.dart';
+import 'package:hollow/src/ui/mobile/server/mobile_server_navigation.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
@@ -118,12 +120,21 @@ void openMobileCallChat(
           container.read(selectedChannelProvider) == channelId;
   nav.pop();
   if (showing) return;
-  if (peer != null) {
-    container.read(selectedPeerProvider.notifier).state = peer;
-    container.read(selectedServerProvider.notifier).state = null;
-  } else {
+  if (peer == null) {
+    // A room's chat sits under its server's page, as every channel does.
+    // A meeting has no server page: its chat stacks as before.
+    if (serverId != null &&
+        channelId != null &&
+        !serverId.startsWith('conf:')) {
+      openMobileChannelOn(nav,
+          serverId: serverId, channelId: channelId, channelName: channelName);
+      return;
+    }
     container.read(selectedServerProvider.notifier).state = serverId;
     container.read(selectedChannelProvider.notifier).state = channelId;
+  } else {
+    container.read(selectedPeerProvider.notifier).state = peer;
+    container.read(selectedServerProvider.notifier).state = null;
   }
   nav.popUntil(
       (r) => r.settings.name != MobileChatRoute.routeName || r.isFirst);
@@ -480,7 +491,9 @@ MobileCallControl leaveControl(
 
 /// Speaker: tap for loud and back, long press for the route sheet (a tap too
 /// once a headset or car is there). The toggle goes through the provider's
-/// `preferLoudRoute`, so a connected headset always keeps the audio.
+/// `preferLoudRoute`, so a connected headset always keeps the audio. While a
+/// carrier call holds ours both ask the OS to resume: a route change then
+/// would move the carrier call's audio.
 MobileCallControl speakerControl(
   BuildContext context,
   WidgetRef ref, {
@@ -497,8 +510,10 @@ MobileCallControl speakerControl(
     label: 'Speaker',
     semanticLabel: active == null ? 'Speaker' : 'Audio device, ${active.label}',
     tone: on ? MobileControlTone.on : MobileControlTone.rest,
-    onTap: !enabled ? null : (routes.hasExternalRoute ? sheet : toggle),
-    onLongPress: enabled ? sheet : null,
+    onTap: !enabled
+        ? null
+        : unlessOsHeld(ref.read, routes.hasExternalRoute ? sheet : toggle),
+    onLongPress: enabled ? unlessOsHeld(ref.read, sheet) : null,
   );
 }
 
@@ -892,12 +907,16 @@ class MobileWatchingView extends StatelessWidget {
   final String peopleTitle;
   final VoidCallback onFullscreen;
 
+  /// Above the share, scrolling with it (a room's no-TURN line).
+  final Widget? lead;
+
   const MobileWatchingView({
     super.key,
     required this.data,
     required this.share,
     required this.peopleTitle,
     required this.onFullscreen,
+    this.lead,
   });
 
   @override
@@ -914,6 +933,7 @@ class MobileWatchingView extends StatelessWidget {
     return ListView(
       padding: const EdgeInsets.only(bottom: HollowSpacing.lg),
       children: [
+        ?lead,
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: HollowSpacing.md),
           child: MobileLiveShare(

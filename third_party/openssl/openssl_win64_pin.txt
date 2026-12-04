@@ -1,0 +1,7 @@
+# The OpenSSL libcrypto the Windows build ships next to hollow.exe (SQLCipher's crypto
+# provider; network TLS is rustls). It comes from the build PC's Win64 OpenSSL install
+# (slproweb.com) at C:/Program Files/OpenSSL-Win64, so windows/CMakeLists.txt refuses to
+# configure unless that DLL hashes to this pin, and scripts/release_provenance.py records
+# it and checks the copy inside the release zip. Bump both fields when the PC's OpenSSL is
+# upgraded: <version> <sha256 of bin/libcrypto-3-x64.dll>
+3.5.9 81bc67d537fcd320d8ede1c5a49506629f0fd04e42ec7e9b0bab70a822d4fba5

@@ -13,6 +13,12 @@ INSTALLER_COPY=$LIB_DIR/installer
 VERSION_FILE=$LIB_DIR/VERSION
 BUILT_FROM_FILE=$LIB_DIR/BUILT_FROM
 PREVIOUS_DIR=$LIB_DIR/previous
+PROGRAMS_DIR=/usr/local/bin
+# The third-party notices a release carries in its setup copy, installed beside
+# the programs from the verified download (scripts/build_relay_binaries.sh
+# NOTICES, FWD_NOTICES): a first install keeps the copy of the setup it runs
+# from, which may predate them.
+RELEASE_NOTICES="THIRD_PARTY_NOTICES.txt THIRD_PARTY_NOTICES_FORWARDER.txt"
 STATE_DIR=/var/lib/hollow-installer
 BUILD_DIR=/var/cache/hollow-build
 BUILD_SWAP=$STATE_DIR/build.swap
@@ -41,8 +47,9 @@ SYS_MODULE=/sys/module
 RUNTIME_PACKAGES="openssl ca-certificates curl jq"
 
 # The libraries the ready-made programs link to (scripts/build_relay_binaries.sh
-# refuses a build whose programs link to any other set).
-PREBUILT_NEEDS="libssl.so.3 libcrypto.so.3 libsodium.so.23 libz.so.1 libstdc++.so.6 libm.so.6
+# refuses a build whose programs link to any other set). Since 0.14.3 the
+# relay carries libsodium inside it, so no libsodium soname is named here.
+PREBUILT_NEEDS="libssl.so.3 libcrypto.so.3 libz.so.1 libstdc++.so.6 libm.so.6
 libgcc_s.so.1 libc.so.6"
 # The ready-made forwarder's own share of them. Where only the relay's are
 # missing, the signed forwarder is installed and the relay is built here.
@@ -50,7 +57,8 @@ FORWARDER_NEEDS="libcrypto.so.3 libgcc_s.so.1 libm.so.6 libc.so.6"
 
 # Each library by its exact soname, with the packages that hold that version on
 # Ubuntu and Debian. Never a newer soname's package: a program built for
-# libsodium.so.23 cannot load libsodium.so.26 (#153).
+# libsodium.so.23 cannot load libsodium.so.26 (#153). The libsodium names stay
+# for relays built here and for the ready-made ones up to 0.14.2.
 LIB_PACKAGES="libsodium.so.23=libsodium23 libsodium.so.26=libsodium26
 libssl.so.3=libssl3t64,libssl3 libcrypto.so.3=libssl3t64,libssl3 libssl.so.4=libssl4
 libcrypto.so.4=libssl4 libz.so.1=zlib1g libzstd.so.1=libzstd1 libstdc++.so.6=libstdc++6
@@ -84,22 +92,34 @@ installed_source() { [ -r "$BUILT_FROM_FILE" ] && head -n 1 "$BUILT_FROM_FILE"; 
 install_programs() {
     local dir=$1 f
     # An update that an earlier run started already kept the pair it replaces.
-    if [ "$DRY_RUN" = 0 ] && [ -x /usr/local/bin/hollow-relay ] && ! update_kept programs; then
+    if [ "$DRY_RUN" = 0 ] && [ -x "$PROGRAMS_DIR/hollow-relay" ] && ! update_kept programs; then
         install -d -m 0755 "$PREVIOUS_DIR"
         rm -f -- "$PREVIOUS_DIR/hollow-relay" "$PREVIOUS_DIR/hollow-forwarder" "$PREVIOUS_DIR/VERSION" "$PREVIOUS_DIR/BUILT_FROM"
-        for f in /usr/local/bin/hollow-relay /usr/local/bin/hollow-forwarder "$VERSION_FILE" "$BUILT_FROM_FILE"; do
+        for f in $RELEASE_NOTICES; do rm -f -- "${PREVIOUS_DIR:?}/$f"; done
+        for f in "$PROGRAMS_DIR/hollow-relay" "$PROGRAMS_DIR/hollow-forwarder" "$VERSION_FILE" "$BUILT_FROM_FILE"; do
             [ -e "$f" ] && cp -p "$f" "$PREVIOUS_DIR/"
+        done
+        for f in $RELEASE_NOTICES; do
+            [ -f "$LIB_DIR/$f" ] && cp -p "$LIB_DIR/$f" "$PREVIOUS_DIR/"
         done
         if update_pending; then update_mark_add programs; fi
     fi
     for f in hollow-relay hollow-forwarder; do
         [ -f "$dir/$f" ] || continue
         if [ "$DRY_RUN" = 1 ]; then
-            say "  would install: /usr/local/bin/$f"
+            say "  would install: $PROGRAMS_DIR/$f"
             continue
         fi
-        install -m 0755 -o root -g root "$dir/$f" "/usr/local/bin/$f.new"
-        mv -f "/usr/local/bin/$f.new" "/usr/local/bin/$f"
+        install -m 0755 -o root -g root "$dir/$f" "$PROGRAMS_DIR/$f.new"
+        mv -f "$PROGRAMS_DIR/$f.new" "$PROGRAMS_DIR/$f"
+    done
+    # The notices of the programs from a release, never of programs built here.
+    for f in $RELEASE_NOTICES; do
+        if [ "$2" != source ] && [ -f "$dir/setup/deploy/$f" ]; then
+            put_file "$LIB_DIR/$f" 0644 root root <"$dir/setup/deploy/$f"
+        elif [ "$DRY_RUN" = 0 ]; then
+            rm -f -- "${LIB_DIR:?}/$f"
+        fi
     done
     put_file "$VERSION_FILE" 0644 root root <"$dir/VERSION"
     # An if, not &&: under set -e a false test at the end fails the pipe.
@@ -115,15 +135,17 @@ restore_previous_programs() {
     [ -x "$PREVIOUS_DIR/hollow-relay" ] || return 1
     for f in hollow-relay hollow-forwarder; do
         [ -f "$PREVIOUS_DIR/$f" ] || continue
-        install -m 0755 -o root -g root "$PREVIOUS_DIR/$f" "/usr/local/bin/$f.new"
-        mv -f "/usr/local/bin/$f.new" "/usr/local/bin/$f"
+        install -m 0755 -o root -g root "$PREVIOUS_DIR/$f" "$PROGRAMS_DIR/$f.new"
+        mv -f "$PROGRAMS_DIR/$f.new" "$PROGRAMS_DIR/$f"
     done
     [ -f "$PREVIOUS_DIR/VERSION" ] && cp -p "$PREVIOUS_DIR/VERSION" "$VERSION_FILE"
     [ -f "$PREVIOUS_DIR/BUILT_FROM" ] && cp -p "$PREVIOUS_DIR/BUILT_FROM" "$BUILT_FROM_FILE"
+    for f in $RELEASE_NOTICES; do
+        if [ -f "$PREVIOUS_DIR/$f" ]; then cp -p "$PREVIOUS_DIR/$f" "$LIB_DIR/$f"; else rm -f -- "${LIB_DIR:?}/$f"; fi
+    done
     return 0
 }
 
-PROGRAMS_DIR=/usr/local/bin
 programs_present() {
     [ -x "$PROGRAMS_DIR/hollow-relay" ] || return 1
     [ "$CFG_FORWARDER" != yes ] || [ -x "$PROGRAMS_DIR/hollow-forwarder" ] || return 1

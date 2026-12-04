@@ -16,7 +16,7 @@ import 'package:hollow/src/ui/components/hollow_section_header.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/dialogs/recovery_pool_dialog.dart';
 import 'package:hollow/src/ui/dialogs/shard_bundle_dialog.dart';
-import 'package:hollow/src/ui/share/share_card.dart' show ShareCard;
+import 'package:hollow/src/core/byte_size_format.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 /// Vault files: every server you belong to, each opening to the files it keeps
@@ -286,7 +286,7 @@ class _VaultFileRow extends StatelessWidget {
           size: 20, color: hollow.textSecondary),
       title: file.fileName,
       subtitle: '${calendarDateLabel(created)} · '
-          '${ShareCard.formatSize(file.originalSize)}',
+          '${formatByteSize(file.originalSize)}',
       trailing: HollowBadge(
         file.isReconstructable
             ? 'Recoverable'

@@ -12,14 +12,17 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:hollow/src/core/call_invite_decision.dart';
 import 'package:hollow/src/core/call_setup_trace.dart';
 import 'package:hollow/src/core/models/call_record.dart';
+import 'package:hollow/src/core/mute_deafen.dart';
 import 'package:hollow/src/core/providers/call_records_provider.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/audio_route_provider.dart';
 import 'package:hollow/src/core/providers/ice_config_provider.dart';
+import 'package:hollow/src/core/providers/no_turn_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
+import 'package:hollow/src/core/providers/lost_call_provider.dart';
 import 'package:hollow/src/core/providers/media_route_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
@@ -39,11 +42,13 @@ import 'package:hollow/src/core/services/ice_route_probe.dart';
 import 'package:hollow/src/core/services/link_watchdog.dart';
 import 'package:hollow/src/core/services/macos_version.dart';
 import 'package:hollow/src/core/services/overlay_mic.dart';
+import 'package:hollow/src/core/services/call_audio_hold.dart';
 import 'package:hollow/src/core/services/realtime_session_flag.dart';
 import 'package:hollow/src/core/services/setup_failure_grace.dart';
 import 'package:hollow/src/core/services/screen_audio_receiver.dart';
 import 'package:hollow/src/core/services/share_audio_level.dart';
 import 'package:hollow/src/core/services/screen_share_service.dart';
+import 'package:hollow/src/core/services/sdp_sections.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
 import 'package:hollow/src/core/viewer_display.dart';
@@ -206,6 +211,11 @@ class CallState {
   static const idle = CallState();
 }
 
+/// Whether a phone's 1:1 call starts on the loud route. A video call is
+/// hands-free by nature, so [startOnSpeaker] only decides voice calls.
+bool dmCallStartsLoud({required bool video, required bool startOnSpeaker}) =>
+    video || startOnSpeaker;
+
 class CallNotifier extends Notifier<CallState> {
   VoiceService? _voiceService;
   Timer? _ringTimer;
@@ -216,6 +226,18 @@ class CallNotifier extends Notifier<CallState> {
   /// What is tearing the current call down, set by the path that ends it and
   /// read once by [_cleanup]. Unset means the link gave out.
   CallEndCause? _endCause;
+
+  /// The teardown under way, from its first step until the state is idle. Both
+  /// sides hanging up at once deliver their `end` while ours still runs; see
+  /// [_endOnce].
+  Future<void>? _ending;
+
+  /// Why the last call ended, kept past the reset for the OS call mirror
+  /// (`os_call_service.dart`), which reads it once the state is idle. Set by
+  /// the call's FIRST teardown (no cause = the link gave out, as the record
+  /// says); a new call starts with none.
+  CallEndCause? get lastEndCause => _lastEndCause;
+  CallEndCause? _lastEndCause;
   Timer? _statsTimer;
 
   /// SECURITY (Phase 6.25): Guard against concurrent renegotiations.
@@ -264,13 +286,29 @@ class CallNotifier extends Notifier<CallState> {
 
   /// How long one rebuild owns the recovery. Comfortably longer than a call
   /// setup, which is what a rebuild is.
-  static const _mediaRestartWindow = Duration(seconds: 10);
+  @visibleForTesting
+  static Duration mediaRestartWindow = const Duration(seconds: 10);
 
-  bool get _mediaRestartRecentlyStarted {
+  bool get _mediaRestartRecentlyStarted => _mediaRestartLeft != null;
+
+  /// How long the rebuild under way still owns the recovery, or null.
+  Duration? get _mediaRestartLeft {
     final at = _mediaRestartAt;
-    return at != null &&
-        DateTime.now().difference(at) < _mediaRestartWindow;
+    if (at == null) return null;
+    final left = mediaRestartWindow - DateTime.now().difference(at);
+    return left > Duration.zero ? left : null;
   }
+
+  /// A trust move landed while the call's connection was being built: it is
+  /// judged once that connection is up.
+  bool _legTrustPending = false;
+  bool _endingUntrusted = false;
+
+  /// The side that does not own a trust rebuild waits this long for the
+  /// owner's before rebuilding itself.
+  @visibleForTesting
+  static Duration trustRebuildDelay = const Duration(seconds: 2);
+  Timer? _trustRebuildTimer;
 
   /// What to put back once the rebuilt session connects: a rebuild is a fresh
   /// peer connection, so mute and camera return at their defaults.
@@ -314,7 +352,12 @@ class CallNotifier extends Notifier<CallState> {
 
   /// Capture stream + preview owned by the PROVIDER (not the share PC), so
   /// capture/preview live independently of whether the peer watches.
-  MediaStream? _dmScreenStream;
+  MediaStream? _dmScreenStreamValue;
+  MediaStream? get _dmScreenStream => _dmScreenStreamValue;
+  set _dmScreenStream(MediaStream? capture) {
+    _dmScreenStreamValue = capture;
+    ShareCapture.noteOwnShare(ShareOwner.dmCall, capture);
+  }
   RTCVideoRenderer? _dmScreenPreviewRenderer;
   Timer? _dmScreenTrackPoller;
 
@@ -338,13 +381,18 @@ class CallNotifier extends Notifier<CallState> {
   int _dmShareHwnd = 0;
   ScreenContentProfile _dmShareProfile = ScreenContentProfile.motion;
 
+  /// The call's media service, made once. Overridden in tests, which stand in
+  /// a service that needs no WebRTC.
+  @visibleForOverriding
+  VoiceService createVoiceService() => VoiceService(
+      localPeerId: ref.read(identityProvider).peerId ?? '',
+      iceServers: ref.read(iceConfigProvider),
+      relayDomain: ref.read(relayDomainProvider));
+
   VoiceService get _service {
     if (_voiceService == null) {
-      final localPeerId = ref.read(identityProvider).peerId ?? '';
-      final iceConfig = ref.read(iceConfigProvider);
-      final relayDomain = ref.read(relayDomainProvider);
-      _voiceService = VoiceService(
-          localPeerId: localPeerId, iceServers: iceConfig, relayDomain: relayDomain);
+      // Every leg's ICE servers come from its own peer's trust (HOL-SEC-237).
+      _voiceService = createVoiceService()..iceConfigFor = legIceConfig;
       _wireCallbacks();
     } else {
       // Keep ICE config up to date (TURN credentials refresh).
@@ -383,8 +431,17 @@ class CallNotifier extends Notifier<CallState> {
     // A block, here or on another of our devices, ends a call with that person
     // at once, ringing or live.
     ref.listen<Set<String>>(blockedUsersProvider, (_, _) => _endIfPeerBlocked());
+    ref.listen(legTrustRevisionProvider, (_, _) => _rejudgeCallLegs());
     ref.listen<Duration>(voicePollIntervalProvider,
         (_, next) => _voiceService?.setPollInterval(next));
+    // A call that never reached media never touched the route, so its
+    // teardown must not reset it (a ring declined inside a voice room).
+    listenSelf((_, next) {
+      if (next.status == CallStatus.connecting ||
+          next.status == CallStatus.active) {
+        _ownsRoute = true;
+      }
+    });
     return const CallState();
   }
 
@@ -403,12 +460,13 @@ class CallNotifier extends Notifier<CallState> {
     final callId = state.callId!;
     final links = ref.read(deviceLinkProvider);
     if (!elsewhere.isDmCall || elsewhere.peer == links.identityOf(peerId)) {
-      _endCause = CallEndCause.answeredElsewhere;
+      unawaited(_endOnce(CallEndCause.answeredElsewhere, _cleanup));
     } else {
-      _sendSignal(peerId, 'busy', callId);
-      _endCause = CallEndCause.ringTimeout;
+      unawaited(_endOnce(CallEndCause.ringTimeout, () {
+        _sendSignal(peerId, 'busy', callId);
+        return _cleanup();
+      }));
     }
-    unawaited(_cleanup());
   }
 
   bool _isBlocked(String peerId) =>
@@ -422,6 +480,91 @@ class CallNotifier extends Notifier<CallState> {
     unawaited(endCall().catchError((Object _) {}));
   }
 
+  /// Who we trust moved (HOL-SEC-237). A call with a device that is no longer
+  /// a friend's or ours ends: both nodes drop its signals from then on, so no
+  /// leg could be rebuilt and a direct one would keep reaching our host
+  /// sockets. A leg built direct to a device still trusted but now relayed
+  /// (Always relay) is rebuilt relay-only. Never the reverse: a loosened
+  /// verdict waits for the next natural rebuild. The rebuild owner (as for ICE
+  /// repair) rebuilds at once, the other side only if no rebuild of the
+  /// owner's reached it.
+  void _rejudgeCallLegs({bool connected = false}) {
+    final peerId = state.peerId;
+    if (peerId == null || state.status == CallStatus.idle) return;
+    // The block listener ends that call.
+    if (_isBlocked(peerId)) return;
+    if (!legRelayOnly(peerId)) return;
+    final device = _legDevice;
+    if (device != null && !_stillTrusted(device)) {
+      // Several trust inputs move for one unfriend; the call ends once.
+      if (_endingUntrusted) return;
+      _endingUntrusted = true;
+      _callLog('[HOLLOW-CALL] Ending call=${state.callId}: the peer is no '
+          'longer a friend');
+      unawaited(endCall().catchError((Object _) {}));
+      return;
+    }
+    _tightenShareLegs();
+    final svc = _voiceService;
+    if (svc != null && svc.peerConnection != null && svc.relayOnly) return;
+    if (svc == null ||
+        svc.peerConnection == null ||
+        _mediaRestartInFlight ||
+        (!connected && state.status != CallStatus.active)) {
+      _legTrustPending = true;
+      return;
+    }
+    if (shouldInitiateIceRepair(localPeerId, peerId)) {
+      _rebuildIfStillDirect();
+      return;
+    }
+    _trustRebuildTimer?.cancel();
+    _trustRebuildTimer = Timer(trustRebuildDelay, _rebuildIfStillDirect);
+  }
+
+  /// Rust's trust read on the call's device. A read that fails is no proof
+  /// the friendship ended: the leg is rebuilt relay-only instead.
+  bool _stillTrusted(String device) {
+    try {
+      return network_api.peerLegTrusted(
+          localMaster: localPeerId, peerId: device);
+    } catch (e) {
+      _callLog('[HOLLOW-CALL] Trust read unavailable ($e), keeping the call');
+      return true;
+    }
+  }
+
+  void _rebuildIfStillDirect() {
+    final peerId = state.peerId;
+    final svc = _voiceService;
+    if (peerId == null || state.status != CallStatus.active) return;
+    if (svc == null || svc.peerConnection == null || svc.relayOnly) return;
+    if (!legRelayOnly(peerId)) return;
+    _callLog('[HOLLOW-CALL] Leg policy for call=${state.callId} moved to '
+        'relay-only, rebuilding the media session');
+    unawaited(_restartMediaSession(trustMoved: true));
+  }
+
+  /// The call's share legs, either way, rebuilt from the verdict now.
+  void _tightenShareLegs() {
+    if (state.status != CallStatus.active) return;
+    final outgoing = _outgoingScreenShare;
+    if (outgoing != null && !outgoing.relayOnly) {
+      _callLog('[HOLLOW-CALL] Our share leg moved to relay-only, offering it '
+          'again');
+      unawaited(_sendDmScreenOffer().catchError((Object _) {}));
+    }
+    final incoming = _incomingScreenShare;
+    if (incoming != null && !incoming.relayOnly && state.watchingRemoteShare) {
+      _callLog('[HOLLOW-CALL] The share leg we watch moved to relay-only, '
+          'watching it again');
+      unawaited(() async {
+        await stopWatchingRemoteScreenShare();
+        await watchRemoteScreenShare();
+      }().catchError((Object _) {}));
+    }
+  }
+
   /// Says why a call cannot start here, when another of our devices is in one.
   bool _blockedElsewhere() {
     final elsewhere = ref.read(callElsewhereProvider);
@@ -432,6 +575,9 @@ class CallNotifier extends Notifier<CallState> {
 
   void _wireCallbacks() {
     _voiceService!.isCallLive = () => state.status != CallStatus.idle;
+    _voiceService!.onMicResent =
+        () => unawaited(_sendDeviceSwitchReneg('mic-heal'));
+    _voiceService!.onMediaRebuildWanted = _spacedMediaRebuild;
     // SFrame heal-lite: on sustained cryptor failure the service rebinds its
     // receiver and pings us to re-apply the static call key.
     _voiceService!.onSframeHealNeeded = () {
@@ -445,6 +591,11 @@ class CallNotifier extends Notifier<CallState> {
     };
     _voiceService!.onConnected = (peerId) {
       debugPrint('[HOLLOW-CALL] Voice connected with $peerId');
+      // After this callback has marked the call active.
+      if (_legTrustPending) {
+        _legTrustPending = false;
+        scheduleMicrotask(() => _rejudgeCallLegs(connected: true));
+      }
       // A rebuilt media session lands here with the call ALREADY active, so mute
       // and camera came back at their defaults and must be re-applied.
       if (state.status == CallStatus.active) _restoreAfterMediaRestart();
@@ -477,8 +628,13 @@ class CallNotifier extends Notifier<CallState> {
           }));
         }
 
-        // Voice calls start on the earpiece, video calls on the loudspeaker.
-        _setSpeakerRoute(state.isVideoCall);
+        // A phone call starts loud (#154; a headset still wins); "Start calls
+        // on the speaker" off sends a voice call to the earpiece.
+        _setSpeakerRoute(dmCallStartsLoud(
+          video: state.isVideoCall,
+          startOnSpeaker: _startOnSpeaker ?? kStartCallsOnSpeakerDefault,
+        ));
+        _applyLateStartRoute();
 
         // VAD writes go to callSpeakingProvider, not CallState, so a flip rebuilds
         // only the avatar glow. stopVad() emits (false,false), resetting it on hangup.
@@ -760,6 +916,10 @@ class CallNotifier extends Notifier<CallState> {
   @visibleForTesting
   VoiceService get debugVoiceService => _service;
 
+  /// Arms the live call's real link watch, as going active does.
+  @visibleForTesting
+  void debugStartLinkWatch() => _startLinkWatch(state.peerId!);
+
   /// Start holding this call open across network trouble.
   ///
   /// Called once the call goes active; everything before that is call setup and
@@ -800,13 +960,23 @@ class CallNotifier extends Notifier<CallState> {
   /// exists, and four separate repair approaches never produced working audio.
   /// A fresh peer connection fixes both at once and is the same path call
   /// setup already takes; the call id, SFrame key and UI state all survive.
-  Future<void> _restartMediaSession() async {
+  /// Rebuilds the live call's media session as a lost link would; the fleet
+  /// probe's `call_rebuild` op, since no test may cut a real network.
+  @visibleForTesting
+  Future<void> debugRebuildMediaSession() => _restartMediaSession();
+
+  /// [trustMoved]: a trust move asks for it, which a rebuild that just began
+  /// does not answer (it may have read the old verdict).
+  Future<void> _restartMediaSession({bool trustMoved = false}) async {
     final peerId = state.peerId;
     final callId = state.callId;
     if (peerId == null || callId == null) return;
     if (state.status != CallStatus.active) return;
-    if (_mediaRestartInFlight) return;
-    if (_mediaRestartRecentlyStarted) {
+    if (_mediaRestartInFlight) {
+      if (trustMoved) _legTrustPending = true;
+      return;
+    }
+    if (_mediaRestartRecentlyStarted && !trustMoved) {
       _callLog('[HOLLOW-CALL] A media rebuild is already under way — standing '
           'down rather than crossing it');
       return;
@@ -842,6 +1012,39 @@ class CallNotifier extends Notifier<CallState> {
     } finally {
       _mediaRestartInFlight = false;
     }
+  }
+
+  /// The peer's description opened more media sections than the cap
+  /// (HOL-SEC-274) and was never applied, refused by the node or the voice
+  /// service. A 0.14.x friend grows a section per mic re-capture, so the media
+  /// session is rebuilt (a fresh connection has a few), spaced out.
+  void _onSdpOverCap() {
+    _callLog('[HOLLOW-SECURITY] A description over the media section cap was '
+        'not applied; rebuilding the media session');
+    _spacedMediaRebuild();
+  }
+
+  /// Media rebuilds the peer's input called for, one per growing interval,
+  /// so a hostile peer cannot loop them; one held back runs once it may.
+  final RebuildBackoff _forcedRebuilds = RebuildBackoff();
+  Timer? _forcedRebuildRetry;
+
+  void _spacedMediaRebuild() {
+    if (state.status != CallStatus.active || _forcedRebuildRetry != null) {
+      return;
+    }
+    // A rebuild under way would refuse this one: wait it out unspent.
+    final wait = _mediaRestartInFlight
+        ? mediaRestartWindow
+        : _mediaRestartLeft ?? _forcedRebuilds.admit('call');
+    if (wait == Duration.zero) {
+      unawaited(_restartMediaSession());
+      return;
+    }
+    _forcedRebuildRetry = Timer(wait, () {
+      _forcedRebuildRetry = null;
+      _spacedMediaRebuild();
+    });
   }
 
   /// The peer is rebuilding the media session. Tear ours down so the offer
@@ -893,6 +1096,10 @@ class CallNotifier extends Notifier<CallState> {
   int _cameraAutoEnableDelayMs(String peerId) =>
       localPeerId.compareTo(peerId) < 0 ? 300 : 1500;
 
+  /// The watchdog giving up on the link, for tests that have no live link.
+  @visibleForTesting
+  Future<void> debugLinkGaveOut(String reason) => _endCallForLinkLoss(reason);
+
   /// End the call because the link is genuinely gone.
   ///
   /// The ONLY path from a network problem to a hangup; everything short of this
@@ -902,8 +1109,25 @@ class CallNotifier extends Notifier<CallState> {
         state.status != CallStatus.connecting) {
       return;
     }
+    // An end already under way (our hang-up, theirs) owns the teardown: it
+    // closes at once, never lingers, and keeps its own cause.
+    if (_ending != null) {
+      _callLog('[HOLLOW-CALL] Link gave out ($reason) during an end: '
+          'leaving it to that end');
+      return;
+    }
     _callLog('[HOLLOW-CALL] Ending call: $reason');
-    _endCause = CallEndCause.linkLost;
+    // A live call's surfaces stay a few seconds to say the link went, set
+    // before the teardown so they never blink out first.
+    final lostCallId = state.callId;
+    final lostPeer = state.peerId;
+    if (state.status == CallStatus.active &&
+        lostCallId != null &&
+        lostPeer != null) {
+      ref.read(lostCallProvider.notifier).show(
+          callId: lostCallId,
+          peerMaster: ref.read(deviceLinkProvider).identityOf(lostPeer));
+    }
     // With the relay unreachable the `end` below is dropped before it leaves.
     final peerId = state.peerId;
     final callId = state.callId;
@@ -918,7 +1142,7 @@ class CallNotifier extends Notifier<CallState> {
     // The FULL teardown, not just a state reset: the path this replaced left the
     // peer connection, mic and camera running, and an undisposed PC costs about
     // 200 MB per session (`feedback_webrtc_close_dispose_eventchannel`).
-    await endCall();
+    await _hangUp(CallEndCause.linkLost);
     // AFTER the teardown, or the toast rides an overlay that is about to be
     // rebuilt (`feedback_toast_from_nonwidget_overlaystate`).
     _showToast(ref.read(iceConfigProvider.notifier).hasTurnCredentials
@@ -936,7 +1160,7 @@ class CallNotifier extends Notifier<CallState> {
   /// a QUIESCENT window; only the polite side initiates.
   void _scheduleIceRepair(String peerId, {int attempt = 0}) {
     if (_iceRepairDone) return;
-    if (ref.read(alwaysRelayCallsProvider)) return;
+    if (legRelayOnly(peerId)) return;
     if (!shouldInitiateIceRepair(localPeerId, peerId)) {
       // The other side owns the attempt; we just answer its offer.
       _iceRepairDone = true;
@@ -1039,6 +1263,11 @@ class CallNotifier extends Notifier<CallState> {
     // in about a second. Taken at the START: the invite and accept ride it too.
     RealtimeSessionFlag.acquire('dm-call');
     if (state.status != CallStatus.idle) return;
+    unawaited(_readStartRoute());
+    // Android call audio is held from here (the person is on screen, so the
+    // mic service may start) to `_cleanup()`, across a room's leave and any
+    // media rebuild.
+    CallAudioHold.acquire('dm-call');
 
     await _leaveVoiceChannelIfActive(hostMeeting);
     // The leave awaited real teardown; an incoming invite may have started ringing.
@@ -1050,6 +1279,7 @@ class CallNotifier extends Notifier<CallState> {
     _callLog('[HOLLOW-CALL] Starting ${withVideo ? 'video' : 'voice'} call '
         'to $peerId call=$callId');
     CallSetupTrace.begin(callId: callId, outgoing: true);
+    _legDevice = null;
     state = CallState(
       status: CallStatus.ringing,
       peerId: peerId,
@@ -1063,6 +1293,7 @@ class CallNotifier extends Notifier<CallState> {
     );
     _ringStartedAt = DateTime.now();
     _endCause = null;
+    _lastEndCause = null;
 
     // Ringback (#55): every path out of "ringing" stops it, the accept below and
     // `_cleanup()` for reject / busy / timeout / hang-up.
@@ -1081,9 +1312,10 @@ class CallNotifier extends Notifier<CallState> {
           state.direction == CallDirection.outgoing) {
         _callLog('[HOLLOW-CALL] Ring timeout — no response from $peerId '
             '(call=$callId)');
-        _sendSignal(peerId, 'end', callId);
-        _endCause = CallEndCause.ringTimeout;
-        await _cleanup();
+        await _endOnce(CallEndCause.ringTimeout, () {
+          _sendSignal(peerId, 'end', callId);
+          return _cleanup();
+        });
       }
     });
 
@@ -1114,11 +1346,15 @@ class CallNotifier extends Notifier<CallState> {
 
     final peerId = state.peerId!;
     final callId = state.callId!;
+    unawaited(_readStartRoute());
 
     _ringTimer?.cancel();
     // Everything before this was the user deciding; machine time starts here.
     CallSetupTrace.markCurrent(CallSetupTrace.kAccept);
     state = state.copyWith(status: CallStatus.connecting);
+    // Held before the room lets go, so nothing empties call audio until the
+    // caller's offer brings the call's own mic and connection.
+    CallAudioHold.acquire('dm-call');
 
     // Leave any voice channel before the call media comes up (issue #49).
     await _leaveVoiceChannelIfActive(hostMeeting);
@@ -1136,35 +1372,40 @@ class CallNotifier extends Notifier<CallState> {
   }
 
   /// Reject an incoming call.
-  Future<void> rejectCall() async {
+  Future<void> rejectCall() => _decline(CallEndCause.localDecline);
+
+  Future<void> _decline(CallEndCause cause) async {
     if (state.status != CallStatus.ringing ||
         state.direction != CallDirection.incoming) {
       return;
     }
-
-    _sendSignal(state.peerId!, 'reject', state.callId!);
-    _endCause ??= CallEndCause.localDecline;
-    await _cleanup();
+    final peerId = state.peerId!;
+    final callId = state.callId!;
+    await _endOnce(cause, () {
+      _sendSignal(peerId, 'reject', callId);
+      return _cleanup();
+    });
   }
 
   /// End the current call (active or ringing).
-  Future<void> endCall() async {
+  Future<void> endCall() => _hangUp(CallEndCause.localHangup);
+
+  Future<void> _hangUp(CallEndCause cause) async {
     if (state.status == CallStatus.idle) return;
-    _endCause ??= CallEndCause.localHangup;
+    await _endOnce(cause, () async {
+      final peerId = state.peerId;
+      final callId = state.callId;
+      if (peerId != null && callId != null) {
+        _sendSignal(peerId, 'end', callId);
+      }
 
-    final peerId = state.peerId;
-    final callId = state.callId;
-    if (peerId != null && callId != null) {
-      _sendSignal(peerId, 'end', callId);
-    }
+      await _takeOutgoingScreenShare()?.close();
+      await _incomingScreenShare?.close();
+      _incomingScreenShare = null;
 
-    await _outgoingScreenShare?.close();
-    _outgoingScreenShare = null;
-    await _incomingScreenShare?.close();
-    _incomingScreenShare = null;
-
-    await _service.endCall();
-    await _cleanup();
+      await _service.endCall();
+      await _cleanup();
+    });
   }
 
   // Push-to-talk transmit gate (issue #38). PTT flags live OUTSIDE CallState
@@ -1173,9 +1414,15 @@ class CallNotifier extends Notifier<CallState> {
   bool _pttMode = false;
   bool _pttTransmit = false;
 
+  bool get _txGated =>
+      state.isMuted || state.isDeafened || (_pttMode && !_pttTransmit);
+
+  /// Whether the mic is gated off right now (mute, deafen, push-to-talk).
+  @visibleForTesting
+  bool get debugTxGated => _txGated;
+
   void _applyTxGate({bool force = false}) {
-    final gated =
-        state.isMuted || state.isDeafened || (_pttMode && !_pttTransmit);
+    final gated = _txGated;
     if (_pttMode && state.status == CallStatus.active) {
       _callLog('[HOLLOW-HOTKEY] DM tx gate: gated=$gated '
           '(muted=${state.isMuted} deafened=${state.isDeafened} '
@@ -1203,27 +1450,36 @@ class CallNotifier extends Notifier<CallState> {
     if (state.status == CallStatus.active) _applyTxGate();
   }
 
+  /// The mic before the current deafen ([MuteDeafen]); read only while deafened.
+  bool _mutedBeforeDeafen = false;
+
+  MuteDeafen get _micModel => MuteDeafen(
+      muted: state.isMuted,
+      deafened: state.isDeafened,
+      mutedBeforeDeafen: _mutedBeforeDeafen);
+
+  /// While deafened this unmutes AND undeafens (#154, [MuteDeafen]).
   void toggleMute() {
     if (state.status != CallStatus.active) return;
-    state = state.copyWith(isMuted: !state.isMuted);
-    SoundService.instance.play(HollowSound.toggle, duringCall: true);
-    _applyTxGate();
-    _sendAudioState();
+    _setMic(_micModel.tapMute());
   }
 
-  /// Toggle deafen: silence the remote peer AND mute our mic. Mirrors voice
-  /// channels — un-deafening keeps the mic muted.
+  /// Deafen silences the remote peer and mutes our mic; undeafen gives back
+  /// the mic from before the deafen ([MuteDeafen]).
   void toggleDeafen() {
     if (state.status != CallStatus.active) return;
+    _setMic(_micModel.tapDeafen());
+  }
+
+  void _setMic(MuteDeafen next) {
     SoundService.instance.play(HollowSound.toggle, duringCall: true);
-    final newDeafened = !state.isDeafened;
-    unawaited(_service
-        .setRemoteAudioVolume(newDeafened ? 0.0 : _lastRemoteVolume)
-        .catchError((_) {}));
-    state = state.copyWith(
-      isDeafened: newDeafened,
-      isMuted: newDeafened ? true : state.isMuted,
-    );
+    if (next.deafened != state.isDeafened) {
+      unawaited(_service
+          .setRemoteAudioVolume(next.deafened ? 0.0 : _lastRemoteVolume)
+          .catchError((_) {}));
+    }
+    _mutedBeforeDeafen = next.mutedBeforeDeafen;
+    state = state.copyWith(isMuted: next.muted, isDeafened: next.deafened);
     _applyTxGate();
     _sendAudioState();
   }
@@ -1243,7 +1499,74 @@ class CallNotifier extends Notifier<CallState> {
         }));
   }
 
-  static bool get _isMobile => Platform.isAndroid || Platform.isIOS;
+  /// "Start calls on the speaker" as read when this call started; null = the
+  /// store could not answer, so the default applies.
+  bool? _startOnSpeaker;
+
+  /// This call reached media, so its teardown may reset the route it set.
+  bool _ownsRoute = false;
+
+  /// Whether this call has set the route; a voice room's leave must not reset
+  /// it under the call (a bare ring owns nothing).
+  bool get ownsRoute => _ownsRoute;
+
+  /// The start-route read in flight, its generation, and whether it landed.
+  Future<void>? _startRouteRead;
+  int _startRouteGen = 0;
+  bool _startRouteLanded = false;
+
+  /// The person (or the camera) chose a route after the start route applied.
+  bool _routeChosen = false;
+
+  /// Read at call start, never at build: the first frame builds this notifier
+  /// before the message store opens, and a failed read would otherwise stick
+  /// for the whole process.
+  Future<void> _readStartRoute() {
+    final gen = ++_startRouteGen;
+    _startOnSpeaker = null;
+    _startRouteLanded = false;
+    return _startRouteRead = () async {
+      bool? read;
+      try {
+        if (ref.read(startCallsOnSpeakerProvider).hasError) {
+          ref.invalidate(startCallsOnSpeakerProvider);
+        }
+        read = await ref
+            .read(startCallsOnSpeakerProvider.future)
+            .timeout(const Duration(seconds: 2));
+      } catch (_) {}
+      if (gen != _startRouteGen) return;
+      _startOnSpeaker = read;
+      _startRouteLanded = true;
+    }();
+  }
+
+  /// Media connected before the setting answered (a busy store): apply the
+  /// stored choice when it lands, unless the call changed or a route was chosen.
+  void _applyLateStartRoute() {
+    _routeChosen = false;
+    final pending = _startRouteRead;
+    if (_startRouteLanded || pending == null) return;
+    final callId = state.callId;
+    unawaited(pending.then((_) {
+      final stored = _startOnSpeaker;
+      if (state.callId != callId ||
+          state.status != CallStatus.active ||
+          _routeChosen ||
+          stored == null) {
+        return;
+      }
+      _setSpeakerRoute(
+          dmCallStartsLoud(video: state.isVideoCall, startOnSpeaker: stored));
+    }));
+  }
+
+  /// Lets host tests run the phone-only audio route paths.
+  @visibleForTesting
+  static bool? debugMobileOverride;
+
+  static bool get _isMobile =>
+      debugMobileOverride ?? (Platform.isAndroid || Platform.isIOS);
 
   /// Route audio to the loudspeaker (true) or earpiece (false). Mobile only.
   void _setSpeakerRoute(bool speaker) {
@@ -1265,14 +1588,20 @@ class CallNotifier extends Notifier<CallState> {
   }
 
   /// Toggle loudspeaker/earpiece during a call. Mobile only.
-  void toggleSpeaker() {
+  void toggleSpeaker() => setSpeaker(!state.isSpeakerOn);
+
+  /// Loudspeaker on or off, as the call notification's Speaker asks: a set,
+  /// not a toggle, because hands-free can differ from the route audio is on.
+  void setSpeaker(bool on) {
     if (state.status == CallStatus.idle) return;
-    _setSpeakerRoute(!state.isSpeakerOn);
+    _routeChosen = true;
+    _setSpeakerRoute(on);
   }
 
   /// Switch this call to an explicit output route (mobile route sheet).
   Future<void> selectAudioRoute(AudioRoute route) async {
     if (!_isMobile || state.status == CallStatus.idle) return;
+    _routeChosen = true;
     // Keep isSpeakerOn meaning "hands-free" for proximity blanking and the row.
     state = state.copyWith(isSpeakerOn: route.kind != AudioRouteKind.earpiece);
     await ref.read(audioRouteProvider.notifier).select(route);
@@ -1300,6 +1629,7 @@ class CallNotifier extends Notifier<CallState> {
 
     // Camera on mid-call implies hands-off use; off keeps the active route.
     if (enabled && !wasEnabled && _isMobile && !state.isSpeakerOn) {
+      _routeChosen = true;
       _setSpeakerRoute(true);
     }
 
@@ -1445,12 +1775,16 @@ class CallNotifier extends Notifier<CallState> {
         await _sendDmScreenOffer();
       }
     } catch (e) {
-      debugPrint('[HOLLOW-CALL] Failed to start screen share: $e');
+      _callLog('[HOLLOW-CALL] Failed to start screen share: $e');
+      // Read before the teardown, which moves the share generation on.
+      final ended = lost();
       ShareAudioLevel.setSendingShareAudio(false);
       await _disarmVoiceRedirect();
       await _teardownDmShareCapture();
       state = state.copyWith(
           isScreenSharing: false, clearScreenShareLabel: true);
+      // The caller tells the person; a call that already ended has nothing to say.
+      if (!ended) rethrow;
     } finally {
       _dmShareStarting = false;
       await ShareCapture.close(capture, preview);
@@ -1464,17 +1798,21 @@ class CallNotifier extends Notifier<CallState> {
     if (_dmScreenStream == null) return;
     final peerId = state.peerId!;
     final callId = state.callId!;
-    final iceConfig = ref.read(iceConfigProvider);
+    final iceConfig = legIceConfig(peerId);
 
     // Close any prior outgoing share first, or its PC + thread-set is orphaned.
-    await _outgoingScreenShare?.close();
+    await _takeOutgoingScreenShare()?.close();
 
-    _outgoingScreenShare = ScreenShareService(
-      localPeerId: localPeerId,
-      iceServers: iceConfig,
-    );
+    final leg = debugDmShareLegFactory?.call() ??
+        ScreenShareService(
+          localPeerId: localPeerId,
+          iceServers: iceConfig,
+        );
+    _outgoingScreenShare = leg;
+    // An unwatch, stop, hang-up or newer offer took the share meanwhile.
+    bool lost() => !identical(leg, _outgoingScreenShare);
 
-    _outgoingScreenShare!.onIceCandidate = (candidate) {
+    leg.onIceCandidate = (candidate) {
       _sendSignal(peerId, 'screen_ice', jsonEncode({
         'call_id': callId,
         'candidate': candidate.candidate,
@@ -1487,70 +1825,237 @@ class CallNotifier extends Notifier<CallState> {
     try {
       // Clamp the share quality to what the peer's display can show.
       final (effMaxW, effMaxH) = _dmEffectiveCap();
-      final offerSdp = await _outgoingScreenShare!.createOfferFromStream(
-        _dmScreenStream!,
+      final offered = _dmScreenStream!;
+      final offerSdp = await leg.createOfferFromStream(
+        offered,
         maxWidth: effMaxW,
         maxHeight: effMaxH,
         fps: _dmShareFps,
         profile: _dmShareProfile,
       );
+      if (lost()) {
+        await leg.close();
+        return;
+      }
+      // The share changed source while this leg was built.
+      final current = _dmScreenStream;
+      if (current != null && !identical(current, offered)) {
+        await leg.replaceCaptureStream(current);
+        if (lost()) {
+          await leg.close();
+          return;
+        }
+      }
 
-      if (_outgoingScreenShare!.pc != null) {
-        await _enableSframeOnScreenShare(
-            _outgoingScreenShare!.pc!, peerId, isSender: true);
+      if (leg.pc != null) {
+        await _enableSframeOnScreenShare(leg.pc!, peerId, isSender: true);
+        if (lost()) {
+          await leg.close();
+          return;
+        }
       }
 
       _sendSignal(peerId, 'screen_offer',
           jsonEncode({'call_id': callId, 'sdp': offerSdp}));
 
-      // Share audio rides the data channel on Windows, Linux, macOS 13+, Android
-      // 10+ and iOS; mobile failures degrade gracefully to video-only.
-      final dcAudio = Platform.isWindows ||
-          Platform.isLinux ||
-          Platform.isAndroid ||
-          Platform.isIOS ||
-          (Platform.isMacOS && MacOsScreenAudioSupport.hasSckAudio);
-      if (_dmShareAudio && dcAudio) {
-        final webrtc = ref.read(webRtcProvider.notifier).service;
-        if (!webrtc.hasPeerChannel(peerId)) {
-          _callLog('[HOLLOW-AU-SCREEN] Ensuring WebRtcService DC for $peerId');
-          await webrtc.connectToPeer(peerId);
-        }
-
-        // ENTIRE-SCREEN anti-echo (Windows): the remote call voice plays from
-        // hollow.exe, so render it out-of-process and exclude THAT pid from the
-        // capture; Hollow's own in-app media is still captured.
-        int excludePid = 0;
-        final isEntireScreen = _dmSharePid == 0 && _dmShareHwnd == 0;
-        if (Platform.isWindows && isEntireScreen) {
-          try {
-            excludePid = await _service.startVoiceRedirect();
-            _voiceRedirectActive = excludePid != 0;
-            _callLog('[HOLLOW-AU-SCREEN] Voice redirect '
-                '${_voiceRedirectActive ? "armed (pid=$excludePid)" : "not armed "
-                    "(voices will be excluded via hollow.exe fallback)"}');
-          } catch (e) {
-            _callLog('[HOLLOW-AU-SCREEN] Voice redirect failed to arm: $e');
-          }
-        }
-
-        final streamId = _outgoingScreenShare!.pc?.getLocalStreams().firstOrNull?.id ?? 'call_$callId';
-        _callLog('[HOLLOW-AU-SCREEN] Starting screen audio capture (stream=$streamId)');
-        await _outgoingScreenShare!.startScreenAudioCapture(
-          streamId,
-          pid: _dmSharePid,
-          windowHwnd: _dmShareHwnd,
-          excludePid: excludePid,
-          onPacket: (packet) {
-            webrtc.sendScreenAudio(peerId, packet);
-          },
-        );
-      }
+      await _startDmShareAudio(leg, peerId, callId);
     } catch (e) {
       debugPrint('[HOLLOW-CALL] Failed to send screen share offer: $e');
-      await _disarmVoiceRedirect();
-      await _outgoingScreenShare?.close();
-      _outgoingScreenShare = null;
+      if (identical(leg, _outgoingScreenShare)) {
+        _outgoingScreenShare = null;
+        await _disarmVoiceRedirect();
+      }
+      await leg.close();
+    }
+  }
+
+  /// Takes our outgoing DM share leg for the caller to close. Taken BEFORE
+  /// the close: a share-audio start resuming during it must not find the leg
+  /// current, or its capture would start on a closed leg.
+  ScreenShareService? _takeOutgoingScreenShare() {
+    final leg = _outgoingScreenShare;
+    _outgoingScreenShare = null;
+    return leg;
+  }
+
+  /// Test seams: the DM share leg, and share audio plus the entire-screen
+  /// voice redirect on every platform.
+  @visibleForTesting
+  ScreenShareService Function()? debugDmShareLegFactory;
+  @visibleForTesting
+  bool debugArmEveryShare = false;
+
+  /// The excluded render child's pid while the voice redirect is armed.
+  int _dmExcludePid = 0;
+
+  /// Names the DM share-audio start running now; a start that resumes to
+  /// another one, or a packet of it, is dropped.
+  Object? _dmShareAudioToken;
+
+  /// Whether the live DM share still wants the entire-screen voice redirect.
+  bool _dmShareWantsRedirect() =>
+      _outgoingScreenShare != null &&
+      _dmShareAudio &&
+      _dmSharePid == 0 &&
+      _dmShareHwnd == 0 &&
+      (debugArmEveryShare || Platform.isWindows);
+
+  /// Starts [leg]'s share audio for the current source: over the data channel
+  /// to the device in the call, with the entire-screen voice redirect armed
+  /// once (Windows). Every await may lose the leg (an unwatch, Stop sharing,
+  /// a hang-up, a switch): from then on this start opens nothing more, and
+  /// a redirect it armed for nobody is disarmed.
+  Future<void> _startDmShareAudio(
+      ScreenShareService leg, String peerId, String callId) async {
+    // Share audio rides the data channel on Windows, Linux, macOS 13+, Android
+    // 10+ and iOS; mobile failures degrade gracefully to video-only.
+    final dcAudio = debugArmEveryShare ||
+        Platform.isWindows ||
+        Platform.isLinux ||
+        Platform.isAndroid ||
+        Platform.isIOS ||
+        (Platform.isMacOS && MacOsScreenAudioSupport.hasSckAudio);
+    if (!_dmShareAudio || !dcAudio) return;
+    final token = Object();
+    _dmShareAudioToken = token;
+    bool live() =>
+        identical(_dmShareAudioToken, token) &&
+        identical(leg, _outgoingScreenShare) &&
+        state.callId == callId &&
+        state.status == CallStatus.active &&
+        state.isScreenSharing;
+    Future<void> drop() async {
+      if (identical(_dmShareAudioToken, token)) _dmShareAudioToken = null;
+      if (_voiceRedirectActive && !_dmShareWantsRedirect()) {
+        await _disarmVoiceRedirect();
+      }
+    }
+
+    final webrtc = ref.read(webRtcProvider.notifier).service;
+    // The data channel is device-keyed: to the device in the call, never
+    // the master (Rust would pick its lowest device and relay the leg).
+    final audioPeer = legPeer(peerId);
+    if (!webrtc.hasPeerChannel(audioPeer)) {
+      _callLog('[HOLLOW-AU-SCREEN] Ensuring WebRtcService DC for $audioPeer');
+      await webrtc.connectToPeer(audioPeer);
+      if (!live()) return drop();
+    }
+
+    // ENTIRE-SCREEN anti-echo (Windows): the remote call voice plays from
+    // hollow.exe, so render it out-of-process and exclude THAT pid from the
+    // capture; Hollow's own in-app media is still captured.
+    if (_dmShareWantsRedirect() && !_voiceRedirectActive) {
+      try {
+        _dmExcludePid = await _service.startVoiceRedirect();
+        _voiceRedirectActive = _dmExcludePid != 0;
+        _callLog('[HOLLOW-AU-SCREEN] Voice redirect '
+            '${_voiceRedirectActive ? "armed (pid=$_dmExcludePid)" : "not armed "
+                "(voices will be excluded via hollow.exe fallback)"}');
+      } catch (e) {
+        _callLog('[HOLLOW-AU-SCREEN] Voice redirect failed to arm: $e');
+      }
+      if (!live()) return drop();
+    }
+
+    final streamId =
+        leg.pc?.getLocalStreams().firstOrNull?.id ?? 'call_$callId';
+    _callLog('[HOLLOW-AU-SCREEN] Starting screen audio capture (stream=$streamId)');
+    // A close of the leg during this start stops what it opens (the leg's own
+    // audio generation); a packet leaves only while this start is current.
+    await leg.startScreenAudioCapture(
+      streamId,
+      pid: _dmSharePid,
+      windowHwnd: _dmShareHwnd,
+      excludePid: _voiceRedirectActive ? _dmExcludePid : 0,
+      onPacket: (packet) {
+        if (!live()) return;
+        webrtc.sendScreenAudio(audioPeer, packet);
+      },
+    );
+  }
+
+  bool _dmShareSwitching = false;
+
+  /// Moves our live DM share to another screen or window without ending it
+  /// (#172): the leg, its sender and frame cryptor stay, so the peer keeps
+  /// watching with no new prompt. The share audio is captured again for the
+  /// new source. A cancelled or failed capture leaves the share as it was; a
+  /// leg that cannot carry the new source is offered again from it.
+  Future<bool> switchScreenShareSource(
+    String sourceId, {
+    int pid = 0,
+    int windowHwnd = 0,
+  }) async {
+    final peerId = state.peerId;
+    final callId = state.callId;
+    if (peerId == null ||
+        callId == null ||
+        state.status != CallStatus.active ||
+        !state.isScreenSharing ||
+        _dmShareStarting ||
+        _dmShareSwitching) {
+      return false;
+    }
+    final gen = _dmShareGen;
+    bool lost() =>
+        gen != _dmShareGen ||
+        state.callId != callId ||
+        state.status != CallStatus.active ||
+        !state.isScreenSharing;
+    _dmShareSwitching = true;
+    MediaStream? capture;
+    try {
+      capture = await ShareCapture.open(
+          sourceId: sourceId,
+          width: _dmShareMaxWidth,
+          height: _dmShareMaxHeight,
+          fps: _dmShareFps,
+          shareAudio: _dmShareAudio);
+      if (lost()) return false;
+      final old = _dmScreenStream;
+      // The source moves before the first await: a leg built from here on (a
+      // re-watch) sends this capture and captures this source's audio.
+      _dmScreenStream = capture;
+      _dmSharePid = pid;
+      _dmShareHwnd = windowHwnd;
+      final next = capture;
+      capture = null;
+      _dmScreenPreviewRenderer?.srcObject = next;
+      final leg = _outgoingScreenShare;
+      if (leg != null) {
+        if (_dmShareAudio) {
+          // The old source's audio stops first, then the redirect disarms
+          // when the new source is not a whole screen (the stop order).
+          _dmShareAudioToken = null;
+          await leg.stopScreenAudioCapture();
+          if (_voiceRedirectActive && !_dmShareWantsRedirect()) {
+            await _disarmVoiceRedirect();
+          }
+        }
+        var moved = false;
+        try {
+          moved = await leg.replaceCaptureStream(next);
+        } catch (e) {
+          _callLog('[HOLLOW-CALL] The share leg could not take the new source: $e');
+        }
+        if (!lost() && identical(leg, _outgoingScreenShare)) {
+          if (!moved) {
+            // Never left on the capture about to stop, nor above its cap.
+            await _sendDmScreenOffer();
+          } else if (_dmShareAudio) {
+            await _startDmShareAudio(leg, peerId, callId);
+          }
+        }
+      }
+      await ShareCapture.close(old, null);
+      _callLog('[HOLLOW-CALL] Share moved to a new source');
+      return true;
+    } catch (e) {
+      _callLog('[HOLLOW-CALL] Share source switch failed, keeping the old one: $e');
+      return false;
+    } finally {
+      _dmShareSwitching = false;
+      await ShareCapture.close(capture, null);
     }
   }
 
@@ -1567,6 +2072,7 @@ class CallNotifier extends Notifier<CallState> {
   /// Dispose the provider-owned DM capture stream + preview + poller.
   Future<void> _teardownDmShareCapture() async {
     _dmShareGen++;
+    _dmShareAudioToken = null;
     _dmScreenTrackPoller?.cancel();
     _dmScreenTrackPoller = null;
     if (_dmScreenPreviewRenderer != null) {
@@ -1628,8 +2134,7 @@ class CallNotifier extends Notifier<CallState> {
     _dmViewerHeight = 0;
     // Stop the capturer FIRST, then disarm: otherwise the window where the
     // remote voice's in-process volume is restored gets captured (echo blip).
-    await _outgoingScreenShare?.close();
-    _outgoingScreenShare = null;
+    await _takeOutgoingScreenShare()?.close();
     await _disarmVoiceRedirect();
     await _teardownDmShareCapture();
     state = state.copyWith(
@@ -1762,9 +2267,12 @@ class CallNotifier extends Notifier<CallState> {
   ///
   /// Every signal but an invite belongs to the live call, so it must come from
   /// that call's peer: the call id alone let anyone who learned it end, answer
-  /// or re-point someone else's call (M1).
+  /// or re-point someone else's call (M1). [peerId] is the sender's identity;
+  /// [fromDevice] the device Rust heard it from, which an invite or accept
+  /// makes the call's leg device.
   Future<void> handleCallSignal(
-      String peerId, String signalType, String payload) async {
+      String peerId, String signalType, String payload,
+      {String? fromDevice}) async {
     if (signalType != 'invite' &&
         signalType != 'invite_busy' &&
         !_fromCallPeer(peerId)) {
@@ -1774,13 +2282,13 @@ class CallNotifier extends Notifier<CallState> {
     try {
       switch (signalType) {
         case 'invite':
-          _handleInvite(peerId, payload);
+          _handleInvite(peerId, payload, fromDevice);
         case 'invite_busy':
           _handleInviteBusy(peerId, payload);
         case 'answered_elsewhere':
           await _handleAnsweredElsewhere(peerId, payload);
         case 'accept':
-          await _handleAccept(peerId, payload);
+          await _handleAccept(peerId, payload, fromDevice);
         case 'reject':
           _handleReject(peerId, payload);
         case 'end':
@@ -1793,6 +2301,9 @@ class CallNotifier extends Notifier<CallState> {
           await _handleSdpOffer(peerId, payload);
         case 'sdp_answer':
           await _handleSdpAnswer(peerId, payload);
+        case 'sdp_over_cap':
+          final callId = (jsonDecode(payload) as Map)['call_id'];
+          if (callId == state.callId) _onSdpOverCap();
         case 'ice':
           await _handleIce(peerId, payload);
         case 'video_state':
@@ -1834,8 +2345,10 @@ class CallNotifier extends Notifier<CallState> {
     if (watch == null) {
       debugPrint('[HOLLOW-CALL] Peer $peerId disconnected before connect, '
           'ending call');
-      await _service.endCall();
-      await _cleanup();
+      await _endOnce(CallEndCause.linkLost, () async {
+        await _service.endCall();
+        await _cleanup();
+      });
       return;
     }
     watch.notePeerPresenceLost();
@@ -1922,7 +2435,7 @@ class CallNotifier extends Notifier<CallState> {
     });
   }
 
-  void _handleInvite(String peerId, String payload) {
+  void _handleInvite(String peerId, String payload, String? fromDevice) {
     String callId;
     bool withVideo = false;
     String sframeKey = '';
@@ -1957,7 +2470,7 @@ class CallNotifier extends Notifier<CallState> {
       theirMaster: links.identityOf(peerId),
       lapsingCallWithThisDevice: state.status == CallStatus.active &&
           state.callId != callId &&
-          peerId == _callDevice &&
+          _isCallDevice(peerId, fromDevice) &&
           callLinkLapsing,
     );
 
@@ -1967,7 +2480,12 @@ class CallNotifier extends Notifier<CallState> {
             'call=${state.callId} with it is down: its side lost it');
         // The latest invite wins; one it replaces is told busy.
         final superseded = _pendingLostInvite;
-        _pendingLostInvite = (peerId: peerId, callId: callId, payload: payload);
+        _pendingLostInvite = (
+          peerId: peerId,
+          callId: callId,
+          payload: payload,
+          device: fromDevice,
+        );
         if (superseded != null) {
           _sendSignal(superseded.peerId, 'busy', superseded.callId);
           return;
@@ -2013,6 +2531,7 @@ class CallNotifier extends Notifier<CallState> {
     // The polite glare path falls through to ordinary incoming setup, THEIR
     // sframe key included: the caller always encrypts with the key it generated
     // in startCall, so keeping ours would leave the two ends on different keys.
+    _legDevice = fromDevice;
     state = CallState(
       status: CallStatus.ringing,
       peerId: peerId,
@@ -2023,6 +2542,7 @@ class CallNotifier extends Notifier<CallState> {
     );
     _ringStartedAt = DateTime.now();
     _endCause = null;
+    _lastEndCause = null;
     // The ring starts the clock on this side.
     CallSetupTrace.begin(callId: callId, outgoing: false);
 
@@ -2032,19 +2552,48 @@ class CallNotifier extends Notifier<CallState> {
           state.direction == CallDirection.incoming &&
           state.callId == callId) {
         debugPrint('[HOLLOW-CALL] Incoming ring timeout, auto-rejecting');
-        _endCause = CallEndCause.ringTimeout;
-        rejectCall();
+        unawaited(_decline(CallEndCause.ringTimeout));
       }
     });
   }
 
   /// The invite waiting for a lost call's teardown; an `end` naming it drops it.
-  ({String peerId, String callId, String payload})? _pendingLostInvite;
+  ({String peerId, String callId, String payload, String? device})?
+      _pendingLostInvite;
 
   /// The device in the live call: the only one that may replace it.
   String? get _callDevice => state.direction == CallDirection.incoming
       ? state.peerId
       : state.answeredBy;
+
+  /// Whether a signal from [peerId] (raw [fromDevice]) came from the device in
+  /// the live call. Both call ids are the collapsed MASTER once the device is
+  /// placed, so the raw devices decide; without them the call ids are devices.
+  bool _isCallDevice(String peerId, String? fromDevice) =>
+      (_legDevice ?? _callDevice) == (fromDevice ?? peerId);
+
+  /// The device that rang us or answered our call: the far end of every leg of
+  /// it. [CallState.peerId] is the identity, a MASTER once the device is placed.
+  String? _legDevice;
+
+  /// Who a leg of this call is with, for the leg verdict (HOL-SEC-237). The
+  /// call addresses the friend's MASTER, which Rust never trusts (G1), so the
+  /// call's own peer is judged as the device in the call; with none yet it
+  /// stays the master and the leg fails closed (relay-only).
+  @visibleForTesting
+  String legPeer(String peerId) =>
+      peerId == state.peerId ? (_legDevice ?? peerId) : peerId;
+
+  /// The ICE config for a leg of this call with [peerId]: every DM call leg
+  /// (voice, both share legs) builds from this, never `forPeer` directly.
+  @visibleForTesting
+  Map<String, dynamic> legIceConfig(String peerId) =>
+      ref.read(iceConfigProvider.notifier).forPeer(legPeer(peerId));
+
+  /// Whether a leg of this call with [peerId] is relay-only on our side.
+  @visibleForTesting
+  bool legRelayOnly(String peerId) =>
+      ref.read(iceConfigProvider.notifier).relayOnlyWith(legPeer(peerId));
 
   /// Whether the live call's media link is lapsing. Overridden in tests,
   /// which have no live connection to watch.
@@ -2055,8 +2604,7 @@ class CallNotifier extends Notifier<CallState> {
   Future<void> _replaceLostCall() async {
     final lost = state.callId;
     try {
-      _endCause = CallEndCause.linkLost;
-      await endCall();
+      await _hangUp(CallEndCause.linkLost);
     } catch (e) {
       _callLog('[HOLLOW-CALL] Ending the lost call failed: $e');
     }
@@ -2068,10 +2616,11 @@ class CallNotifier extends Notifier<CallState> {
       return;
     }
     // Anything that arrived meanwhile is judged as usual: ring, or busy.
-    _handleInvite(next.peerId, next.payload);
+    _handleInvite(next.peerId, next.payload, next.device);
   }
 
-  Future<void> _handleAccept(String peerId, String payload) async {
+  Future<void> _handleAccept(
+      String peerId, String payload, String? fromDevice) async {
     String callId;
     try {
       final v = jsonDecode(payload);
@@ -2090,6 +2639,7 @@ class CallNotifier extends Notifier<CallState> {
     // They picked up; machine time starts here, everything earlier was deciding.
     CallSetupTrace.markCurrent(CallSetupTrace.kAccept);
     SoundService.instance.stopRingback();
+    _legDevice = fromDevice;
     state = state.copyWith(status: CallStatus.connecting, answeredBy: peerId);
 
     await _ensureDevicePreferences();
@@ -2144,16 +2694,16 @@ class CallNotifier extends Notifier<CallState> {
       return;
     }
     _callLog('[HOLLOW-CALL] Call $callId was answered on another device');
-    _endCause = CallEndCause.answeredElsewhere;
-    await _service.endCall();
-    await _cleanup();
+    await _endOnce(CallEndCause.answeredElsewhere, () async {
+      await _service.endCall();
+      await _cleanup();
+    });
   }
 
   Future<void> _handleReject(String peerId, String callId) async {
     if (state.callId != callId) return;
     debugPrint('[HOLLOW-CALL] Call rejected by $peerId');
-    _endCause = CallEndCause.remoteReject;
-    await _cleanup();
+    await _endOnce(CallEndCause.remoteReject, _cleanup);
   }
 
   Future<void> _handleEnd(String peerId, String callId) async {
@@ -2164,13 +2714,13 @@ class CallNotifier extends Notifier<CallState> {
     }
     if (state.callId != callId) return;
     debugPrint('[HOLLOW-CALL] Call ended by $peerId');
-    _endCause = CallEndCause.remoteEnd;
-    await _outgoingScreenShare?.close();
-    _outgoingScreenShare = null;
-    await _incomingScreenShare?.close();
-    _incomingScreenShare = null;
-    await _service.endCall();
-    await _cleanup();
+    await _endOnce(CallEndCause.remoteEnd, () async {
+      await _takeOutgoingScreenShare()?.close();
+      await _incomingScreenShare?.close();
+      _incomingScreenShare = null;
+      await _service.endCall();
+      await _cleanup();
+    });
   }
 
   Future<void> _handleBusy(String peerId, String callId) async {
@@ -2179,9 +2729,9 @@ class CallNotifier extends Notifier<CallState> {
     // Tear the call down FIRST: a thrown toast used to abort _handleBusy before
     // cleanup, leaving the "Calling..." sheet stuck on screen.
     final busyPeer = peerId;
-    _endCause = CallEndCause.remoteBusy;
-    await _cleanup();
-    _showBusyToast(busyPeer);
+    if (await _endOnce(CallEndCause.remoteBusy, _cleanup)) {
+      _showBusyToast(busyPeer);
+    }
   }
 
   /// Toast the caller that the peer they dialed is already in another call.
@@ -2240,6 +2790,7 @@ class CallNotifier extends Notifier<CallState> {
       }
       _renegotiationInProgress = true;
       var answered = false;
+      var overCap = false;
       try {
         final answerSdp = await _service.handleRenegotiationOffer(sdp);
         if (answerSdp != null) {
@@ -2248,12 +2799,16 @@ class CallNotifier extends Notifier<CallState> {
           _sendSignal(peerId, 'sdp_answer', answerPayload);
           answered = true;
         }
+      } on SdpSectionCapExceeded {
+        overCap = true;
       } catch (e) {
         _callLog('[HOLLOW-CALL] Renegotiation answer failed: $e');
       } finally {
         _renegotiationInProgress = false;
       }
-      if (answered) {
+      if (overCap) {
+        _onSdpOverCap();
+      } else if (answered) {
         _renegOfferAttempts = 0;
         _drainQueuedRenegOffer();
       } else if (_renegOfferAttempts < 2) {
@@ -2273,12 +2828,18 @@ class CallNotifier extends Notifier<CallState> {
       await _ensureDevicePreferences();
       // Initial call setup: always audio-only, matching createOffer above; the
       // camera is enabled post-connect via the mid-call addTrack path.
-      final answerSdp = await _service.handleOffer(
-        peerId,
-        callId,
-        sdp,
-        withVideo: false,
-      );
+      final String answerSdp;
+      try {
+        answerSdp = await _service.handleOffer(
+          peerId,
+          callId,
+          sdp,
+          withVideo: false,
+        );
+      } on SdpSectionCapExceeded {
+        _onSdpOverCap();
+        return;
+      }
 
       final keyHex = state.sframeKey;
       if (keyHex.isNotEmpty) {
@@ -2305,7 +2866,12 @@ class CallNotifier extends Notifier<CallState> {
 
     // The deadline gathering had to beat: checks can start from here.
     CallSetupTrace.markCurrent(CallSetupTrace.kRemoteSdp);
-    await _service.handleAnswer(sdp);
+    try {
+      await _service.handleAnswer(sdp);
+    } on SdpSectionCapExceeded {
+      _onSdpOverCap();
+      return;
+    }
     _linkWatch?.noteRebuildAnswered();
     // Our renegotiation round-trip settled: process any offer that collided.
     _drainQueuedRenegOffer();
@@ -2444,7 +3010,7 @@ class CallNotifier extends Notifier<CallState> {
 
     debugPrint('[HOLLOW-CALL] Screen offer from $peerId');
 
-    final iceConfig = ref.read(iceConfigProvider);
+    final iceConfig = legIceConfig(peerId);
 
     if (_incomingScreenShare != null) {
       await _incomingScreenShare!.close();
@@ -2568,8 +3134,39 @@ class CallNotifier extends Notifier<CallState> {
     );
   }
 
+  /// Runs [teardown] as the call's one end, for [cause]. An end arriving while
+  /// another runs (their `end` crossing our hang-up, a busy, the link giving
+  /// out) waits for it and changes nothing: the first end keeps its cause, so
+  /// the call's line and the lost-call linger read as that end. False then.
+  Future<bool> _endOnce(
+      CallEndCause cause, Future<void> Function() teardown) async {
+    final inFlight = _ending;
+    if (inFlight != null) {
+      _callLog('[HOLLOW-CALL] ${cause.name} during an end: leaving it to '
+          'that end');
+      await inFlight;
+      return false;
+    }
+    final done = Completer<void>();
+    _ending = done.future;
+    _endCause = cause;
+    try {
+      await teardown();
+    } finally {
+      _ending = null;
+      done.complete();
+    }
+    return true;
+  }
+
   Future<void> _cleanup() async {
+    _legDevice = null;
+    _legTrustPending = false;
+    _endingUntrusted = false;
+    _trustRebuildTimer?.cancel();
+    _trustRebuildTimer = null;
     _recordEndedCall();
+    _lastEndCause ??= _endCause ?? CallEndCause.linkLost;
     _ringStartedAt = null;
     _endCause = null;
     // A call that never reached `connected` still has a story worth reading.
@@ -2593,8 +3190,12 @@ class CallNotifier extends Notifier<CallState> {
     _mediaRestartAt = null;
     _mediaRestartInFlight = false;
     _pendingMediaRestart = null;
+    _forcedRebuildRetry?.cancel();
+    _forcedRebuildRetry = null;
+    _forcedRebuilds.clear();
     _restoreVideoAfterRestart = false;
     RealtimeSessionFlag.release('dm-call');
+    CallAudioHold.release('dm-call');
     ref.read(callLinkHealthProvider.notifier).clear();
     ref.read(callMediaRouteProvider.notifier).clear();
     ref.read(callShareRouteProvider.notifier).clear();
@@ -2618,8 +3219,7 @@ class CallNotifier extends Notifier<CallState> {
       ref.read(webRtcProvider.notifier).service.onScreenAudioReceived = null;
     } catch (_) {}
     // Phase 6.25: Dispose screen share services to prevent GPU/memory leaks.
-    await _outgoingScreenShare?.close();
-    _outgoingScreenShare = null;
+    await _takeOutgoingScreenShare()?.close();
     await _incomingScreenShare?.close();
     _incomingScreenShare = null;
     // Opt-in watching (issue #38): call over = capture + watch state over.
@@ -2634,11 +3234,15 @@ class CallNotifier extends Notifier<CallState> {
     await _disarmVoiceRedirect();
     ref.read(focusedDmSourceProvider.notifier).state =
         const DmFocusedSource.none();
-    // So the next call doesn't inherit a stale speakerphone state.
-    if (_isMobile) {
+    // So the next call doesn't inherit a stale speakerphone state; a voice room
+    // still live owns the route, and a call that never reached media never set it.
+    if (_isMobile &&
+        _ownsRoute &&
+        !ref.read(voiceChannelProvider).isInVoiceChannel) {
       unawaited(Helper.setSpeakerphoneOn(false).catchError((_) {}));
       ref.read(audioRouteProvider.notifier).reset();
     }
+    _ownsRoute = false;
     ref.read(callLevelProvider.notifier).reset();
     state = const CallState();
     // The call's media is gone: listening for the overlay may resume.

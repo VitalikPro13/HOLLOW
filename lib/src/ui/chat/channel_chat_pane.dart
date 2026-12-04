@@ -29,7 +29,6 @@ import 'package:hollow/src/ui/dialogs/report_user_dialog.dart';
 import 'package:hollow/src/core/providers/composer_focus_provider.dart';
 import 'package:hollow/src/core/providers/composer_insert_provider.dart';
 import 'package:hollow/src/core/providers/download_manager_provider.dart';
-import 'package:hollow/src/core/providers/event_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
@@ -82,7 +81,7 @@ import 'package:hollow/src/ui/components/hollow_text_field.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/media/media_item.dart';
 import 'package:hollow/src/ui/media/media_viewer_scope.dart';
-import 'package:hollow/src/ui/components/large_file_share_dialog.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/ui/components/hollow_tooltip.dart';
 import 'package:hollow/src/ui/components/status_dot.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
@@ -1050,8 +1049,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   }
 
   /// Adds files to the composer's album. A media-only channel keeps only
-  /// media; over 34 MB they are offered as Hollow Shares, one question for
-  /// the whole batch.
+  /// media; a file over the send limit is left out with a notice.
   Future<void> _stageFiles(List<StagedAttachment> incoming) async {
     if (!mounted || incoming.isEmpty) return;
     final accepted = await admitStagedAttachments(context,
@@ -1098,15 +1096,13 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       return;
     }
     final size = await file.length();
-    if (size > kLargeFileThresholdBytes) {
-      final ok = mounted &&
-          await confirmLargeFileShare(context,
-              fileName: 'Voice message.ogg', sizeBytes: size);
-      if (!ok) {
-        try { await file.delete(); } catch (_) {}
-        if (mounted) setState(() => _isRecordingVoice = false);
-        return;
-      }
+    if (fileTooLargeToSend(size)) {
+      try { await file.delete(); } catch (_) {}
+      if (!mounted) return;
+      setState(() => _isRecordingVoice = false);
+      HollowToast.show(context, kVoiceMessageTooLargeNotice,
+          type: HollowToastType.info);
+      return;
     }
     setState(() => _isRecordingVoice = false);
     await _sendFiles([
@@ -2430,23 +2426,6 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         _vaultDownloadAndSaveVideo(attachment);
       } else if (attachment.diskPath != null) {
         _saveFile(attachment);
-      } else if (attachment.shareRootHash != null &&
-          attachment.shareKeyHex != null) {
-        // Share-backed (>34 MB): rejoin the swarm through the persisted ref,
-        // because a direct FileRequest response carries no share_ref and our own
-        // size cap rejects it (issue #41).
-        ref.read(eventStreamProvider.notifier).startManualShareDownload(
-              fileId: attachment.fileId,
-              rootHash: attachment.shareRootHash!,
-              keyHex: attachment.shareKeyHex!,
-              serverId: widget.serverId,
-              sequential: false,
-            ).catchError((e) {
-          if (context.mounted) {
-            HollowToast.show(context, friendlyError(e, fallback: "Couldn't download the file. Try again."),
-                type: HollowToastType.error);
-          }
-        });
       } else {
         // Under 6 members the server replicates fully, so the sender still has
         // the bytes; above that they come from the vault.

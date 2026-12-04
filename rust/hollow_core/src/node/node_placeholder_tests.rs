@@ -45,7 +45,7 @@ fn store(tmp: &crate::test_tmp::TestDir) -> crate::storage::MessageStore {
 }
 
 fn claim<'a>(sender: &'a str) -> Claim<'a> {
-    Claim { fid: "f1", mid: Some("m1"), sid: None, size: LIMIT + 1, share_backed: false, pin: Some(PIN), author: Some("friend"), sender }
+    Claim { fid: "f1", mid: Some("m1"), sid: None, size: LIMIT + 1, pin: Some(PIN), author: Some("friend"), sender }
 }
 
 fn pinned(s: &crate::storage::MessageStore) -> bool {
@@ -197,9 +197,8 @@ fn w2_a_node_card_needs_the_authors_pinned_post() {
     let tmp = crate::test_tmp::tempdir().unwrap();
     let s = store(&tmp);
     assert!(lands(&s, "me", &claim("friend")));
-    let refused: [(&str, Claim<'_>); 10] = [
+    let refused: [(&str, Claim<'_>); 9] = [
         ("a channel file", Claim { sid: Some("srv"), ..claim("friend") }),
-        ("a Share delivers it", Claim { share_backed: true, ..claim("friend") }),
         ("within the send limit", Claim { size: LIMIT, ..claim("friend") }),
         ("past what a node holds", Claim { size: MAX_NODE_FILE_BYTES + 1, ..claim("friend") }),
         ("no pin", Claim { pin: None, ..claim("friend") }),
@@ -323,7 +322,6 @@ fn w2_the_push_fetch_leaves_only_a_possible_node_card_header_to_the_app() {
     assert!(for_the_app(&header(serde_json::json!({}))));
     for (why, extra) in [
         ("a channel header", serde_json::json!({ "sid": "srv", "cid": "gen" })),
-        ("a Share", serde_json::json!({ "share_ref": { "root_hash": "r", "key": "k" } })),
         ("inline bytes", serde_json::json!({ "inline_bytes": "AAAA" })),
         ("no pin", serde_json::json!({ "blob_pin": null })),
         ("within the limit", serde_json::json!({ "size": LIMIT })),
@@ -335,7 +333,7 @@ fn w2_the_push_fetch_leaves_only_a_possible_node_card_header_to_the_app() {
 
 /// The Olm header arm: an UNASKED node-pinned header lands its card through the size gate's
 /// exemption and takes no bytes past the send limit (no inline write, decline or stream); an
-/// explicit pull keeps the ordinary path. These byte paths have no other signal without
+/// explicit pull keeps the ordinary path, held to the send limit (HOL-SEC-270). These byte paths have no other signal without
 /// 34 MiB of real bytes.
 #[test]
 fn w2_the_olm_arm_lands_an_unasked_node_card_without_bytes() {
@@ -346,13 +344,14 @@ fn w2_the_olm_arm_lands_an_unasked_node_card_without_bytes() {
     let arm = &src[start..start + src[start..].find("// -- Vault shard receive handlers --").expect("its end")];
     for wired in [
         "let node_backed = super::node_placeholder::lands(&store, master_peer_str, &node_claim);",
-        "if !explicitly_requested\n                        && let Some(reason) = file_handler::header_size_refused(",
-        "server_states, sid.as_deref(), size, share_ref.is_some(), node_backed,",
+        "if let Some(reason) = file_handler::header_size_refused(",
+        "server_states, sid.as_deref(), size, node_backed,",
+        "inline_bytes.as_ref().map_or(0, String::len), explicitly_requested,",
         "let card_only = node_backed && !explicitly_requested;",
         "super::node_placeholder::land(&store, master_peer_str, &node_claim, held_ref.as_deref());",
-        "if !already_complete && !card_only && share_ref.is_none() && ctx_type == \"dm\" {",
+        "if !already_complete && !card_only && ctx_type == \"dm\" {",
         "if !already_complete && !inline_done && !auto_ok && !card_only",
-        "if !already_complete && !inline_done && auto_ok && !card_only && share_ref.is_none()",
+        "if !already_complete && !inline_done && auto_ok && !card_only",
     ] {
         assert!(arm.contains(wired), "swarm.rs Olm FileHeader arm lost: {wired}");
     }

@@ -7,7 +7,9 @@ import 'package:hollow/src/core/providers/app_lock_provider.dart';
 import 'package:hollow/src/core/services/deep_link_service.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/app.dart' show hollowNavigatorKey;
+import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
+import 'package:hollow/src/ui/shell/mobile_nav.dart';
 
 import '../helpers/test_app.dart';
 
@@ -83,5 +85,33 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Join Server?'), findsOneWidget);
     await _closeConfirm(tester);
+  });
+
+  testWidgets('an old Hollow Share link opens nothing and says nothing',
+      (tester) async {
+    await _app(tester);
+    var raised = false;
+    DeepLinkService.instance.bringToForeground = () async => raised = true;
+    DeepLinkService.instance.handleUrl('hollow://share/0123abcd:4567ef');
+    await tester.pumpAndSettle();
+    expect(find.byType(HollowDialog), findsNothing);
+    expect(find.text('Unrecognized Hollow link'), findsNothing);
+    expect(raised, isFalse, reason: 'a dead link must not pull the window up');
+  });
+
+  // #154 review M2: servers left the phone's Chats, so a joined server lands
+  // on the Servers tab where it shows up.
+  testWidgets('a confirmed server invite opens the phone on Servers',
+      (tester) async {
+    final container = await _app(tester);
+    expect(container.read(mobileTabProvider), MobileTab.chats);
+    DeepLinkService.instance.handleUrl(_invite);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Join'));
+    await tester.pumpAndSettle();
+    expect(container.read(mobileTabProvider), MobileTab.servers);
+    // The "Joining server" toast runs out.
+    await tester.pump(const Duration(seconds: 10));
+    await tester.pumpAndSettle();
   });
 }

@@ -124,7 +124,7 @@ network_api.PeekRowFfi _remote(int i) => network_api.PeekRowFfi(
       text: 'peeked $i',
       timestamp: _t0 - (_db.remote - i) * 1000,
       messageId: 'rid$i',
-      reactions: const [network_api.GuestReactionFfi(emoji: '\u{1f600}', peerId: 'peer1', addedAt: _t0)],
+      reactions: const [network_api.PeekReactionFfi(emoji: '\u{1f600}', peerId: 'peer1', addedAt: _t0)],
     );
 
 /// The node answering the newest open ask the way a holder would.

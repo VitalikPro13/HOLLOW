@@ -14,6 +14,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-26; candidates I7, I11 (evidence relay:A-23a, A-05)
 Attacker:    P-03 anyone who knows a server id, P-02 guest socket
 Found:       2026-09-26, phase B relay pass; confirmed by reading 2026-09-27
+Affected:    the official relay and every relay build through 0.11.1
 ```
 
 ## Description

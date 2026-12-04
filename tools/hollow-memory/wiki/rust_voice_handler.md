@@ -160,6 +160,8 @@ Outbound handler for all voice channel signaling within server voice channels. C
 
 **Self-target belt (first check, 2026-08-07):** a `peer_id` matching EITHER of our own id forms (master or device) is dropped with a loud log before anything else — encrypting to ourselves can never succeed (it produced the "Encryption failed: No session" storms of the self-ghost bug, one per trickled ICE candidate) and a master-form target is never routable. Sibling devices have distinct device ids and are never blocked.
 
+**Targeted delivery (HOL-SEC-236, Nov 27):** a targeted signal (SDP, ICE, screen offer/answer/ICE) goes Olm-encrypted into the server room via `send_encrypted_message_in_room` when we hold any session with the target; without one it is carried with `olm_lane::carry_json(.., Some(server_id), .., NoSession::Queue)`, so it waits in order in `pending_messages` and starts the key exchange, drained the moment the session forms. Before, it failed with "No session" and was lost: room arrival no longer keys strangers, and a meeting peer or new co-member is keyed only once its seat or admission lands (`keyx_reach::Watch`), which can trail the first offer.
+
 ### Signal types and their MessageEnvelope variants
 
 All envelope variants include `sid`, `cid`, and a `target: None` field (target is unused in the current implementation; reserved for future SFU routing).

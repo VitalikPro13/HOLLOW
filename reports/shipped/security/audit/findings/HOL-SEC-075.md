@@ -16,6 +16,7 @@ Boundary:    the relay host's disk
 Traces to:   C-37, legal/PRIVACY_POLICY.md (relay, push tokens, TURN)
 Attacker:    P-09 applied to the relay host (a seized disk, a provider snapshot)
 Found:       2026-09-30 (session 19)
+Affected:    the official relay box before Sep 30, 2026
 ```
 
 ## Description

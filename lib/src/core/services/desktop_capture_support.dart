@@ -95,9 +95,11 @@ class ShareCapture {
       });
     } else {
       // A Wayland portal-first share MUST NOT re-enumerate: enumerating here
-      // would pop an extra xdg-desktop-portal dialog.
+      // would pop an extra xdg-desktop-portal dialog. A re-list only: a full
+      // listing also captures a thumbnail of every source, and on Windows the
+      // platform thread waits behind those (#172: minutes, while sharing).
       if (!DesktopCaptureSupport.isPortalSourceId(sourceId)) {
-        await desktopCapturer.getSources(
+        await desktopCapturer.updateSources(
           types: DesktopCaptureSupport.sourceTypes,
         );
       }
@@ -125,6 +127,24 @@ class ShareCapture {
     }
   }
 
+  /// The video track ids of the shares we are sending now, desktop or phone,
+  /// by owner; a call recording films one and follows it when the source
+  /// changes (#171, #172).
+  static final OwnShares ownShares = OwnShares._();
+
+  /// Called by [owner] whenever its live capture stream changes; null = it
+  /// shares nothing now. Never touches another owner's share.
+  static void noteOwnShare(ShareOwner owner, MediaStream? capture) {
+    String? id;
+    try {
+      final tracks = capture?.getVideoTracks() ?? const <MediaStreamTrack>[];
+      id = tracks.isEmpty ? null : tracks.first.id;
+    } catch (_) {
+      id = null;
+    }
+    ownShares.note(owner, id);
+  }
+
   static RTCVideoRenderer newPreview() =>
       debugRenderer?.call() ?? RTCVideoRenderer();
 
@@ -149,4 +169,29 @@ class ShareCapture {
       await capture.dispose();
     } catch (_) {}
   }
+}
+
+/// Who sends a share of ours: a voice room or meeting, or a DM call.
+enum ShareOwner { room, dmCall }
+
+/// Our live shares' video track ids, one per owner, so one owner ending (a DM
+/// ring cleaned up while a room share runs) never ends another's.
+class OwnShares extends ChangeNotifier {
+  OwnShares._();
+  final Map<ShareOwner, String> _tracks = {};
+
+  /// The owner whose share went live last; null while we share nothing.
+  ShareOwner? get newest => _tracks.isEmpty ? null : _tracks.keys.last;
+
+  String? trackOf(ShareOwner? owner) => owner == null ? null : _tracks[owner];
+
+  void note(ShareOwner owner, String? trackId) {
+    if (_tracks[owner] == trackId) return;
+    _tracks.remove(owner);
+    if (trackId != null) _tracks[owner] = trackId;
+    notifyListeners();
+  }
+
+  @visibleForTesting
+  void debugReset() => _tracks.clear();
 }

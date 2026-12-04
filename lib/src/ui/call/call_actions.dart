@@ -176,6 +176,34 @@ Future<void> toggleDmScreenShare(BuildContext context, WidgetRef ref) async {
   }
 }
 
+/// Moves our live share in the DM call to another screen or window (#172).
+Future<void> changeDmShareSource(BuildContext context, WidgetRef ref) async {
+  final calls = ref.read(callProvider.notifier);
+  final selection = await showScreenShareDialog(context, changeSource: true);
+  if (selection == null) return;
+  final moved = await calls.switchScreenShareSource(selection.sourceId,
+      pid: selection.pid, windowHwnd: selection.windowHwnd);
+  if (!moved && context.mounted && ref.read(callProvider).isScreenSharing) {
+    HollowToast.show(context, "Couldn't switch what you share",
+        type: HollowToastType.error);
+  }
+}
+
+/// Moves our live share in the voice room to another screen or window (#172).
+Future<void> changeVcShareSource(BuildContext context, WidgetRef ref) async {
+  final vc = ref.read(voiceChannelProvider.notifier);
+  final selection = await showScreenShareDialog(context, changeSource: true);
+  if (selection == null) return;
+  final moved = await vc.switchScreenShareSource(selection.sourceId,
+      pid: selection.pid, windowHwnd: selection.windowHwnd);
+  if (!moved &&
+      context.mounted &&
+      ref.read(voiceChannelProvider).isScreenSharing) {
+    HollowToast.show(context, "Couldn't switch what you share",
+        type: HollowToastType.error);
+  }
+}
+
 /// Starts or stops our share in the voice room.
 Future<void> toggleVcScreenShare(BuildContext context, WidgetRef ref) async {
   final vc = ref.read(voiceChannelProvider.notifier);

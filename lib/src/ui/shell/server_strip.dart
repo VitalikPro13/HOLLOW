@@ -7,15 +7,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/providers/archive_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
-import 'package:hollow/src/core/providers/guest_provider.dart';
 import 'package:hollow/src/core/providers/help_panel_provider.dart';
-import 'package:hollow/src/core/providers/share_tab_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/core/providers/shop_tab_provider.dart';
 import 'package:hollow/src/core/providers/sidebar_items_provider.dart';
 import 'package:hollow/src/core/shop_availability.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/selected_peer_provider.dart';
+import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/models/strip_item.dart';
 import 'package:hollow/src/ui/components/server_icon_image.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
@@ -72,8 +71,6 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
 
     final dmUnreadTotal = ref.watch(dmUnreadBadgeProvider);
     final archiveOpen = ref.watch(archiveTabOpenProvider);
-    final shareOpen = ref.watch(shareTabOpenProvider);
-    final guestOpen = ref.watch(guestTabOpenProvider);
     final conferencesOpen = ref.watch(conferenceTabOpenProvider);
     final helpOpen = ref.watch(helpPanelOpenProvider);
     final shopOpen = ref.watch(shopTabOpenProvider);
@@ -119,8 +116,6 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
       open: ref.watch(openShellTabProvider),
     );
     final placeOpen = {
-      SidebarItem.publicChannels: guestOpen,
-      SidebarItem.share: shareOpen,
       SidebarItem.archive: archiveOpen,
       SidebarItem.conferences: conferencesOpen,
       SidebarItem.shop: shopOpen,
@@ -331,16 +326,11 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
         ref.invalidate(archiveDmListProvider);
         ref.invalidate(archiveChannelListProvider);
         selectArchiveConversation(ref.read);
-      case SidebarItem.publicChannels || SidebarItem.share:
-        break;
     }
     setShellTab(ref.read, item.tab);
     ref.read(selectedServerProvider.notifier).state = null;
     ref.read(channelListProvider.notifier).clear();
     ref.read(selectedChannelProvider.notifier).state = null;
-    if (item == SidebarItem.publicChannels) {
-      ref.read(selectedPeerProvider.notifier).state = null;
-    }
     ref.read(serverSettingsOpenProvider.notifier).state = false;
   }
 
@@ -368,6 +358,10 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
     final awaitingSetup = ref.watch(
         awaitingSetupProvider.select((s) => s.contains(serverId)));
     final name = server?.name ?? '';
+
+    // A layout entry for a server no longer listed (left, removed, or a join
+    // of ours asking again) is no server to open.
+    if (server == null) return const SizedBox.shrink();
 
     Widget serverIconChild = ServerIconImage(
       serverId: serverId,
@@ -441,7 +435,7 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
                 child: _ServerIcon(
                   isSelected: isSelected,
                   backgroundColor: colorFromId(serverId),
-                  tooltip: name,
+                  tooltip: serverNameShown(name),
                   onTap: () => _selectServer(serverId),
                   child: serverIconChild,
                 ),

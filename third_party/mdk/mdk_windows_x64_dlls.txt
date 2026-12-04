@@ -1,0 +1,15 @@
+# The mdk DLLs a Windows release ships, as they come out of the pinned SDK archive
+# (third_party/mdk/mdk_pin.cmake, which fvp extracts into its windows/mdk-sdk folder).
+# scripts/release_pins_guard.ps1 refuses a Release folder whose copies are not these
+# (by PE content digest, so our signatures do not count) and removes any other mdk or
+# ffmpeg-N DLL an older SDK left there. The archive line must name mdk_pin.cmake's
+# Windows version and digest. An mdk bump re-extracts the archive and replaces every line:
+#   archive <version> <sha256 of the .7z>
+#   <dll> <sha256 of bin/x64/<dll>>
+archive 0.40.1 15b37964a57c62edd4abd078c5866cd4ff35f70c0dd1ca1b0a3d463213df8338
+mdk.dll 523dc2cfc15547ba1f30ad5f346ae1c83b60036d084c9f98e5764595308c2c3e
+mdk-braw.dll c9e809146e8bd454b3b0d9a1eb6f0ed8ddff1681767c9a28e59b04b0ec295229
+mdk-nvjp2k.dll 0fb52245d9ef1d225b4005997c033bfc96947028ea5afbddee27cadb971e31a6
+mdk-r3d.dll 2fc810cb42a9781b743cf184922f482f711ee265a14cf434d85517522a17cbdb
+ffmpeg-9.dll 3c6102b037ccfc314ff6c92b0df5ee53b29f89fcdf41450e338282fcf563d5c9
+libass.dll 8926708f8c821c9a4b5b41a83661236358cac1f92f1828ec4044973f148f60b8

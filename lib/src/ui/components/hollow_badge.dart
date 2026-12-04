@@ -26,13 +26,51 @@ class HollowBadge extends StatelessWidget {
   /// caller at 14; wins over [icon].
   final Widget? leading;
 
+  /// The word ends in an ellipsis when the badge gets less than its width.
+  /// Only where that width is bounded: a badge is never scaled to fit.
+  final bool ellipsize;
+
   const HollowBadge(
     this.label, {
     super.key,
     this.kind = HollowBadgeKind.neutral,
     this.icon,
     this.leading,
+    this.ellipsize = false,
   });
+
+  /// The height every badge draws at under [context]'s text scale, for a line
+  /// that must keep one height whether a badge is on it or not.
+  static double heightOf(BuildContext context, {bool mono = false}) {
+    final painter = TextPainter(
+      text: TextSpan(
+          text: '0',
+          style: mono ? HollowTypography.monoSmall : HollowTypography.micro),
+      textScaler: MediaQuery.textScalerOf(context),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    final text = painter.height;
+    painter.dispose();
+    return (text > _iconSize ? text : _iconSize) + 2 * HollowSpacing.xxs;
+  }
+
+  /// The width a badge saying [label] with no icon draws at under [context]'s
+  /// text scale.
+  static double plainWidthOf(BuildContext context, String label) {
+    final painter = TextPainter(
+      text: TextSpan(
+          text: label,
+          style: HollowTypography.micro
+              .copyWith(fontFeatures: const [FontFeature.tabularFigures()])),
+      textScaler: MediaQuery.textScalerOf(context),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    final width = painter.width;
+    painter.dispose();
+    return width + 2 * HollowSpacing.xs;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -63,7 +101,16 @@ class HollowBadge extends StatelessWidget {
             leading ?? Icon(icon, size: _iconSize, color: foreground),
             const SizedBox(width: HollowSpacing.xs),
           ],
-          Text(label, style: style),
+          if (ellipsize)
+            Flexible(
+              child: Text(label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: style),
+            )
+          else
+            Text(label, style: style),
         ],
       ),
     );

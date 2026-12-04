@@ -31,7 +31,7 @@ Every changed DM row carries a convergent change key over what the two people di
 the responder serves the rows of each differing day in both directions, each change under its
 own proof, removals included (`DmSyncItem.unreacts`), with the nonce-bound settle,
 continuation and parking rules of `node/dm_sync.rs` and `node/dm_change_asks.rs`. Every DM
-change stamp is refused past its ceiling. Wiki `security_write_gates` section 84.
+change stamp is refused past its ceiling. Wiki `security_write_gates` section 92.
 
 ## Tests
 
@@ -65,4 +65,4 @@ identity that came last), in O(log n), and no write scans a table. Units `rev_an
   we hold once we no longer hold the post (for example after leaving the server). Display-only
   attribution of an emoji (Info, extends D-T13); the root cause is sender-chosen message ids.
   Fix in a later wire version by domain-separating DM reaction signatures.
-- Wiki `security_write_gates` section 84 lists the rest (D-T7, D-T8, DM-R1, 0.14 peers).
+- Wiki `security_write_gates` section 92 lists the rest (D-T7, D-T8, DM-R1, 0.14 peers).

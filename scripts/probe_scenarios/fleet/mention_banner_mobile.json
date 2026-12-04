@@ -1,0 +1,568 @@
+{
+  "_": [
+    "The phone's in-chat banner for a post in ANOTHER channel of the server whose channel is open",
+    "(A-MENTION, 2026-11-26). b owns a throwaway server with #general and #second-RUN; a joins and",
+    "sits in #general. Phase 1: a plain post in #second raises no banner (a never-set server",
+    "notifies on mentions only). Phase 2: a mention of a in #second shows the banner over #general.",
+    "Phase 3: a mutes #second; a mention there stays silent. The server is deleted at the end.",
+    "ANDROID ONLY: an iOS Simulator never answers the notification prompt, which keeps the app",
+    "inactive, so every in-app banner is skipped there (wiki fleet_probe, iOS trap).",
+    "run (Mac mini): FLEET_BACKEND=android FLEET_RELAY=hollowtest.duckdns.org pwsh scripts/fleet.ps1 -Scenario mention_banner_mobile -Peers a=m,b=n"
+  ],
+  "peers": [
+    "a",
+    "b"
+  ],
+  "steps": [
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "connection",
+      "equals": "connected",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 2000
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "text:Hide",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Add a server",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "hint:My Awesome Server",
+      "value": "arc-${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Create",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Servers",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:arc-${RUN}",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "peer": "b",
+      "op": "long_press",
+      "target": "text:arc-${RUN}",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Create channel",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "dialog > type:EditableText",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "dialog > type:EditableText",
+      "value": "second-${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "dialog > text:Create",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "dialog",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "peer": "b",
+      "op": "long_press",
+      "target": "text:arc-${RUN}",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Invite people",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:HollowCopyField",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "b",
+      "op": "capture",
+      "target": "type:HollowCopyField",
+      "as": "INVITE"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "dialog > semantics:Close",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Add a server",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "peer": "a",
+      "op": "enter_text",
+      "target": "hint:Invite link",
+      "value": "${INVITE}"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Join",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Servers",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:arc-${RUN}",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 8000
+    },
+    {
+      "op": "log",
+      "message": "PHASE 1: a sits in #general; b posts a plain line in #second (never-set server = mentions only: no banner)",
+      "peer": "a"
+    },
+    {
+      "op": "tap",
+      "target": "text:arc-${RUN}",
+      "index": 0,
+      "why": "opens the server page",
+      "peer": "a"
+    },
+    {
+      "op": "wait",
+      "ms": 1200,
+      "peer": "a"
+    },
+    {
+      "op": "tap",
+      "target": "text:general",
+      "index": 0,
+      "peer": "a"
+    },
+    {
+      "op": "wait_for",
+      "target": "field",
+      "timeout_ms": 15000,
+      "peer": "a"
+    },
+    {
+      "op": "wait",
+      "ms": 2000,
+      "peer": "a"
+    },
+    {
+      "op": "tap",
+      "target": "semantics:Servers",
+      "index": 0,
+      "soft": true,
+      "peer": "b"
+    },
+    {
+      "op": "tap",
+      "target": "text:arc-${RUN}",
+      "index": 0,
+      "peer": "b"
+    },
+    {
+      "op": "wait",
+      "ms": 1200,
+      "peer": "b"
+    },
+    {
+      "op": "tap",
+      "target": "text:second-${RUN}",
+      "index": 0,
+      "peer": "b"
+    },
+    {
+      "op": "wait",
+      "ms": 1500,
+      "peer": "b"
+    },
+    {
+      "op": "enter_text",
+      "target": "field",
+      "value": "plain p1 ${RUN}",
+      "peer": "b"
+    },
+    {
+      "op": "tap",
+      "target": "semantics:Send message",
+      "index": 0,
+      "peer": "b"
+    },
+    {
+      "op": "wait",
+      "ms": 6000,
+      "why": "absence proof: a plain post raises no banner",
+      "peer": "a"
+    },
+    {
+      "op": "expect_count",
+      "target": "contains:#second-${RUN}",
+      "value": 0,
+      "why": "the banner title names the channel",
+      "peer": "a"
+    },
+    {
+      "op": "shot",
+      "name": "mb-01-plain-no-banner",
+      "peer": "a"
+    },
+    {
+      "op": "log",
+      "message": "PHASE 2: b mentions a in #second: the in-chat banner shows over #general",
+      "peer": "a"
+    },
+    {
+      "op": "enter_text",
+      "target": "field",
+      "value": "@probe-a mention p2 ${RUN}",
+      "peer": "b"
+    },
+    {
+      "op": "tap",
+      "target": "semantics:Send message",
+      "index": 0,
+      "peer": "b"
+    },
+    {
+      "op": "wait_for",
+      "target": "contains:#second-${RUN}",
+      "timeout_ms": 15000,
+      "peer": "a"
+    },
+    {
+      "op": "shot",
+      "name": "mb-02-mention-banner",
+      "peer": "a"
+    },
+    {
+      "op": "expect_text",
+      "value": "mention p2 ${RUN}",
+      "soft": true,
+      "why": "the banner quotes the line",
+      "peer": "a"
+    },
+    {
+      "op": "wait",
+      "ms": 8000,
+      "why": "the banner counts down and leaves",
+      "peer": "a"
+    },
+    {
+      "op": "expect_count",
+      "target": "contains:#second-${RUN}",
+      "value": 0,
+      "peer": "a"
+    },
+    {
+      "op": "log",
+      "message": "PHASE 3: a mutes #second; a mention there stays silent",
+      "peer": "a"
+    },
+    {
+      "op": "tap",
+      "target": "semantics:Back to channels",
+      "index": 0,
+      "peer": "a"
+    },
+    {
+      "op": "wait",
+      "ms": 1000,
+      "peer": "a"
+    },
+    {
+      "op": "long_press",
+      "target": "text:second-${RUN}",
+      "index": 0,
+      "peer": "a"
+    },
+    {
+      "op": "wait",
+      "ms": 1000,
+      "peer": "a"
+    },
+    {
+      "op": "tap",
+      "target": "text:Mute channel",
+      "index": 0,
+      "peer": "a"
+    },
+    {
+      "op": "wait",
+      "ms": 1000,
+      "peer": "a"
+    },
+    {
+      "op": "tap",
+      "target": "text:general",
+      "index": 0,
+      "peer": "a"
+    },
+    {
+      "op": "wait_for",
+      "target": "field",
+      "timeout_ms": 15000,
+      "peer": "a"
+    },
+    {
+      "op": "wait",
+      "ms": 2000,
+      "peer": "a"
+    },
+    {
+      "op": "enter_text",
+      "target": "field",
+      "value": "@probe-a muted p3 ${RUN}",
+      "peer": "b"
+    },
+    {
+      "op": "tap",
+      "target": "semantics:Send message",
+      "index": 0,
+      "peer": "b"
+    },
+    {
+      "op": "wait",
+      "ms": 8000,
+      "why": "absence proof: a muted channel raises no banner",
+      "peer": "a"
+    },
+    {
+      "op": "expect_count",
+      "target": "contains:#second-${RUN}",
+      "value": 0,
+      "peer": "a"
+    },
+    {
+      "op": "shot",
+      "name": "mb-03-muted-no-banner",
+      "peer": "a"
+    },
+    {
+      "op": "tap",
+      "target": "semantics:Back to channels",
+      "index": 0,
+      "soft": true,
+      "peer": "b"
+    },
+    {
+      "op": "tap",
+      "target": "semantics:Back to channels",
+      "index": 0,
+      "soft": true,
+      "peer": "a"
+    }
+  ],
+  "cleanup": [
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "semantics:Back to channels",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "semantics:Back to servers",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "semantics:Back",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "semantics:Back",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "semantics:Servers",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "b",
+      "op": "long_press",
+      "target": "text:arc-${RUN}",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Server settings",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1500
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Overview",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1200
+    },
+    {
+      "peer": "b",
+      "op": "reveal",
+      "target": "text:Delete server",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Delete server",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "dialog > text:Delete server",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "text:arc-${RUN}",
+      "timeout_ms": 30000,
+      "soft": true
+    }
+  ]
+}

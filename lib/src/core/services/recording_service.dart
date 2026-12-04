@@ -10,6 +10,7 @@ import '../../rust/api/network.dart' as network_api;
 import '../../rust/api/wipe.dart' as wipe_api;
 import '../perf_sentinel.dart';
 import 'macos_version.dart';
+import 'screen_audio_renderer.dart';
 import 'video_thumbnail_service.dart';
 
 void _recLog(String msg) {
@@ -29,14 +30,21 @@ class RecordingResult {
   });
 }
 
-/// Spawns a recorder for the full screen plus microphone, and system audio
-/// where the platform allows, into an MP4 the user can upload.
+/// Records a call into an MP4 the user can upload: the picture of what we
+/// share (or Hollow's own window), the whole call's audio and the microphone.
 ///
 /// One recording at a time; the MP4 is the only artifact left behind.
 class RecordingService {
-  RecordingService._();
+  @visibleForTesting
+  RecordingService.internal();
 
-  static final RecordingService instance = RecordingService._();
+  static final RecordingService _instance = RecordingService.internal();
+
+  /// Test seam: stands in for the platform recorder.
+  @visibleForTesting
+  static RecordingService? debugOverride;
+
+  static RecordingService get instance => debugOverride ?? _instance;
 
   static const MethodChannel _channel = MethodChannel('FlutterWebRTC.Method');
 
@@ -45,6 +53,9 @@ class RecordingService {
   String? _currentFilePath;
   DateTime? _startedAt;
   bool _capturedSystemAudio = false;
+  // macOS answers whether it takes watched shares' sound from their packets
+  // (26 and later); earlier its system tap hears the playback helper.
+  bool _sharesInProcess = false;
   Completer<int>? _exitCompleter;
   final StringBuffer _stderrTail = StringBuffer();
   static const int _stderrTailLimit = 4096;
@@ -86,7 +97,15 @@ class RecordingService {
   /// endpoint ids Hollow is configured to use, so the recorder loopbacks the
   /// device remote voices actually play on and captures the mic actually in
   /// use, not the eConsole defaults (#53).
-  Future<void> start({String? renderDeviceId, String? captureDeviceId}) async {
+  ///
+  /// [videoTrackId] names our share's video track: the picture is exactly
+  /// what we share. Without it the picture is Hollow's own window, never the
+  /// whole screen (#171).
+  Future<void> start({
+    String? renderDeviceId,
+    String? captureDeviceId,
+    String? videoTrackId,
+  }) async {
     if (isRecording) {
       throw StateError('Already recording');
     }
@@ -110,6 +129,7 @@ class RecordingService {
           method,
           {
             'path': outFile,
+            'videoTrackId': ?videoTrackId,
             if (Platform.isWindows && renderDeviceId != null &&
                 renderDeviceId.isNotEmpty)
               'renderDeviceId': renderDeviceId,
@@ -119,6 +139,7 @@ class RecordingService {
           },
         );
         _capturedSystemAudio = res?['capturedSystemAudio'] == true;
+        _sharesInProcess = res?['sharesInProcess'] == true;
       } on PlatformException catch (e) {
         throw RecordingException('Recording start failed: ${e.message ?? e.code}');
       }
@@ -170,6 +191,64 @@ class RecordingService {
     }));
   }
 
+  /// Hands a received share packet (`[seq:4 LE][opus]`, as the share-audio
+  /// receiver gets it) to a running macOS recording, at the [gain] we hear
+  /// that share with. macOS 26 leaves Hollow and its playback helper out of
+  /// every system tap, so the recorder decodes the share's sound itself;
+  /// earlier macOS and Windows hear the helper play it and need nothing here.
+  void sharePacket(String key, Uint8List packet, double gain) {
+    if (!debugIsMacOS || !_nativeRecording || !_sharesInProcess) return;
+    if (!ScreenAudioRenderer.isPlayable(packet)) return;
+    _channel.invokeMethod<void>('hollowMacRecordSharePacket', {
+      'key': key,
+      'packet': Uint8List.sublistView(packet, 4),
+      'gain': gain.clamp(0.0, 1.0).toDouble(),
+    }).catchError((_) {});
+  }
+
+  /// The receiver named [key] stopped: a macOS recording drops its decoder.
+  void shareEnded(String key) {
+    if (!debugIsMacOS || !_nativeRecording || !_sharesInProcess) return;
+    _channel.invokeMethod<void>('hollowMacRecordShareEnded', {'key': key})
+        .catchError((_) {});
+  }
+
+  /// Test seams: the platform and a running native recording.
+  @visibleForTesting
+  static bool debugIsMacOS = Platform.isMacOS;
+  @visibleForTesting
+  set debugNativeRecording(bool on) => _nativeRecording = on;
+  @visibleForTesting
+  set debugSharesInProcess(bool on) => _sharesInProcess = on;
+
+  /// Points the picture at our share's new video track, after the share
+  /// changed source (#172). The file, its audio and its clock carry on.
+  Future<void> followTrack(String videoTrackId) async {
+    if (!_nativeRecording) return;
+    final method = Platform.isMacOS
+        ? 'hollowMacRecordFollowTrack'
+        : 'hollowWinRecordFollowTrack';
+    try {
+      await PerfSentinel.timedChannelCall<bool>(
+          _channel, method, {'videoTrackId': videoTrackId});
+    } on PlatformException catch (e) {
+      _recLog('follow track failed: ${e.code} ${e.message}');
+    }
+  }
+
+  /// Asks the native recorder to finalize. Windows answers `true`, macOS a
+  /// map whose `diag` carries the writer's counts (how much of the call's
+  /// sound and the mic reached the file); returned for the log.
+  @visibleForTesting
+  static Future<String?> nativeStop(String method) async {
+    final res = await PerfSentinel.timedChannelCall<Object?>(_channel, method);
+    if (res is Map) {
+      final diag = res['diag'];
+      if (diag is String && diag.isNotEmpty) return diag;
+    }
+    return null;
+  }
+
   /// Stop the current recording, finalize the MP4, and return the result.
   /// Returns null if no recording was active.
   Future<RecordingResult?> stop() async {
@@ -184,8 +263,8 @@ class RecordingService {
           ? 'hollowMacStopScreenRecord'
           : 'hollowWinStopScreenRecord';
       try {
-        await PerfSentinel.timedChannelCall<bool>(_channel, method);
-        _recLog('native stop OK ($method)');
+        final diag = await nativeStop(method);
+        _recLog('native stop OK ($method)${diag == null ? '' : ' $diag'}');
       } on PlatformException catch (e) {
         // The native recorder embeds writer status, per-track sample counts
         // and the AVAssetWriter error in the message.
@@ -196,6 +275,7 @@ class RecordingService {
       _currentFilePath = null;
       _startedAt = null;
       _capturedSystemAudio = false;
+      _sharesInProcess = false;
 
       final outFile = File(filePath);
       final outSize = outFile.existsSync() ? outFile.lengthSync() : 0;

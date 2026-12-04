@@ -13,6 +13,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-26; candidate I1 (evidence relay:A-01a, A-01c)
 Attacker:    P-02 anyone on the internet
 Found:       2026-09-26, phase B relay pass; confirmed by reading 2026-09-27
+Affected:    the official relay and every relay build through 0.11.1
 ```
 
 ## Description

@@ -16,6 +16,7 @@ Boundary:    TB-3 (server members)
 Traces to:   session 31 follow-up e ("snapshot + 7 ops" seen after a kick), HOL-SEC-092
 Attacker:    none needed; a joiner removed after its admission benefits
 Found:       2026-10-03 (follow-up e)
+Affected:    every release with parked joins through 0.11.1
 ```
 
 ## Description

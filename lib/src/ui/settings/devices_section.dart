@@ -11,6 +11,7 @@ import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/components/hollow_badge.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
+import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
 import 'package:hollow/src/ui/components/hollow_menu.dart';
 import 'package:hollow/src/ui/components/overlay_anchor.dart';
@@ -84,11 +85,21 @@ class _DevicesCategoryViewState extends ConsumerState<DevicesCategoryView> {
               title: 'Link another device',
               subtitle: "Show a code here, type it on the new device. Keep both "
                   "online until it's done.",
-              trailing: HollowButton.filled(
-                compact: true,
-                onPressed: () =>
-                    showDeviceLinkDialog(context, mode: DeviceLinkMode.showCode),
-                child: const Text('Link a device'),
+              // As the waiting row above it: under the text once beside it the
+              // text would break inside words.
+              stackWhenNarrow: true,
+              stackLeadShare: 0.6,
+              trailing: HollowDialogActionRow(
+                leadingCount: 0,
+                children: [
+                  HollowButton.filled(
+                    compact: !SettingsDensity.touchOf(context),
+                    touch: SettingsDensity.touchOf(context),
+                    onPressed: () =>
+                        showDeviceLinkDialog(context, mode: DeviceLinkMode.showCode),
+                    child: const Text('Link a device'),
+                  ),
+                ],
               ),
             ),
           ],
@@ -218,8 +229,9 @@ String _rosterDeviceTitle(WidgetRef ref, String id) =>
         kinds: ref.watch(deviceKindProvider)) ??
     shortPeerLabel(id);
 
-/// A device restored from a backup that asks to join. Unless the phrase turned
-/// it off, it joins on its own once seven days pass with nobody refusing it.
+/// A device that asks to join: restored from a backup, or cut off by a recovery
+/// (named so). Unless the phrase turned it off, it joins on its own once seven
+/// days pass with nobody refusing it.
 class _WaitingDeviceRow extends ConsumerStatefulWidget {
   final roster_api.RosterDevice device;
   final bool joinsByWaiting;
@@ -253,33 +265,95 @@ class _WaitingDeviceRowState extends ConsumerState<_WaitingDeviceRow> {
     }
   }
 
+  /// A device the recovery cut off was cut off because someone else may hold it:
+  /// letting it back in hands that holder our messages, so it takes a second step.
+  Future<void> _approve() async {
+    if (widget.device.cutOffAtMs == null) return _answer(true);
+    final id = widget.device.devicePeerId;
+    final name = deviceGivenName(id,
+            labels: ref.read(deviceLabelProvider), kinds: ref.read(deviceKindProvider)) ??
+        shortPeerLabel(id);
+    const risk = ' If you approve it, whoever holds it gets your messages again, '
+        'including everything sent since the recovery. Approve it only if you '
+        'have it with you.';
+    final approved = await showHollowConfirm(
+      context: context,
+      title: 'Let this device back in?',
+      message: widget.device.cutOff == 'ours'
+          ? 'Your recovery phrase cut $name off in case someone else holds it.$risk'
+          : '$name may be one of your old devices, or a copy someone else holds.$risk',
+      confirmLabel: 'Approve',
+      destructive: true,
+      onConfirm: () => roster_api.approveDevice(devicePeerId: id),
+    );
+    if (approved) ref.read(pendingDeviceAsksProvider.notifier).answered(id);
+  }
+
   @override
   Widget build(BuildContext context) {
     final seen = widget.device.firstSeenMs;
     final joins = seen == null || !widget.joinsByWaiting
         ? null
         : DateTime.fromMillisecondsSinceEpoch(seen.toInt()).add(const Duration(days: 7));
-    return SettingsRow(
-      title: _rosterDeviceTitle(ref, widget.device.devicePeerId),
-      titleTrailing: const HollowBadge('Waiting'),
-      leading: const _KindTile(LucideIcons.monitorSmartphone),
-      subtitle: joins == null
+    final cutOff = widget.device.cutOffAtMs;
+    final String subtitle;
+    if (cutOff != null) {
+      // HOL-SEC-229: never a restored backup, and approving it here is the one way back.
+      final cut = rosterDateLabel(context, DateTime.fromMillisecondsSinceEpoch(cutOff.toInt()));
+      final again = joins == null ? '' : ' If nobody refuses it, it joins again on ${rosterDateLabel(context, joins)}.';
+      subtitle = widget.device.cutOff == 'ours'
+          ? 'Your recovery phrase cut it off on $cut. Approve it only if you '
+              'have it with you.$again'
+          : 'Your recovery phrase cut off your old devices on $cut. It may be '
+              'one of them, or a copy someone else has. Approve it only if you '
+              'have it with you.$again';
+    } else {
+      subtitle = joins == null
           ? 'Restored from a backup. It asks to join your identity.'
           : 'Restored from a backup. It joins on ${rosterDateLabel(context, joins)} '
-              'unless you refuse it.',
-      trailing: Row(
+              'unless you refuse it.';
+    }
+    final id = widget.device.devicePeerId;
+    final title = _rosterDeviceTitle(ref, id);
+    final touch = SettingsDensity.touchOf(context);
+    return SettingsRow(
+      title: title,
+      // One line beside its badge: a name ellipsizes, an id keeps its ending.
+      titleWidget: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          Flexible(
+            child: title == shortPeerLabel(id)
+                ? PeerIdText(id,
+                    style: HollowTypography.mono.copyWith(color: HollowTheme.of(context).textPrimary))
+                : Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+          ),
+          const SizedBox(width: HollowSpacing.sm),
+          const HollowBadge('Waiting'),
+        ],
+      ),
+      leading: const _KindTile(LucideIcons.monitorSmartphone),
+      subtitle: subtitle,
+      // Beside a three-line explanation the buttons leave it a word a line on a
+      // phone; short of three fifths of the row they go below it.
+      stackWhenNarrow: true,
+      stackLeadShare: 0.6,
+      trailingTop: true,
+      // One line when both fit, else full width, as a dialog's actions do.
+      trailing: HollowDialogActionRow(
+        leadingCount: 0,
+        children: [
           HollowButton.ghost(
-            compact: true,
+            compact: !touch,
+            touch: touch,
             onPressed: _approving != null ? null : () => _answer(false),
             loading: _approving == false,
             child: const Text('Refuse'),
           ),
-          const SizedBox(width: HollowSpacing.sm),
           HollowButton.outline(
-            compact: true,
-            onPressed: _approving != null ? null : () => _answer(true),
+            compact: !touch,
+            touch: touch,
+            onPressed: _approving != null ? null : _approve,
             loading: _approving == true,
             child: const Text('Approve'),
           ),

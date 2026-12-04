@@ -12,6 +12,7 @@ Boundary:    TB-2 (peer and peer), TB-3 (own identity and its devices)
 Traces to:   C-01, C-04; HOL-SEC-077 (design ID-1)
 Attacker:    P-03 (stranger who knows an id), P-05 (server member), P-08
 Found:       2026-10-02 (session 25, while mirroring the fold on the relay for ID-1R)
+Affected:    none (caught before release)
 ```
 
 ## Description

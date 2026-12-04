@@ -6,6 +6,7 @@ import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/emote_image.dart';
+import 'package:hollow/src/ui/chat/hollow_link_utils.dart' show isRetiredHollowLink;
 
 /// Parses message text with lightweight markup (bold, italic, strikethrough,
 /// inline code, code blocks, spoilers, mentions, links) into styled spans. No
@@ -151,7 +152,7 @@ _TokenMatch? _matchTokenAt(
 _TokenMatch? _matchUrl(String text, int i) {
   if ((text[i] == 'h' || text[i] == 'H') && _looksLikeUrlStart(text, i)) {
     final match = _inlineUrlRegex.matchAsPrefix(text, i);
-    if (match != null) {
+    if (match != null && !isRetiredHollowLink(match.group(0)!)) {
       return _TokenMatch(_Token(_TokenKind.url, match.group(0)!), match.end);
     }
   }

@@ -474,68 +474,6 @@ CREATE TABLE IF NOT EXISTS file_chunks (
 
 Tracks individual chunk receipt for resumable file transfers. Used by `mark_chunk_received()` and `get_missing_chunks()`.
 
-## Table: shares (Hollow Share / Phase 7A)
-
-```sql
-CREATE TABLE IF NOT EXISTS shares (
-    root_hash       TEXT PRIMARY KEY,
-    file_name       TEXT NOT NULL,
-    file_ext        TEXT NOT NULL,
-    mime            TEXT NOT NULL,
-    total_size      INTEGER NOT NULL,
-    chunk_size      INTEGER NOT NULL,
-    chunk_count     INTEGER NOT NULL,
-    manifest_json   TEXT NOT NULL,
-    encryption_key  BLOB NOT NULL,
-    share_link      TEXT NOT NULL,
-    state           TEXT NOT NULL,
-    seeding         INTEGER NOT NULL DEFAULT 1,
-    disk_path       TEXT,
-    save_dir        TEXT,
-    bytes_uploaded  INTEGER NOT NULL DEFAULT 0,
-    created_at      INTEGER NOT NULL,
-    completed_at    INTEGER
-    -- Migrated columns:
-    --   save_dir TEXT       (also in CREATE, migration is idempotent)
-    --   server_id TEXT
-    --   context_type TEXT
-)
-```
-
-Indexes:
-- `idx_shares_state ON shares(state)`
-- `idx_shares_seeding ON shares(seeding)`
-
-One row per share. `encryption_key` is the AES-256-GCM key from the share link. If the user loses the link and the row is deleted, the file is unrecoverable.
-
-### Share Operations
-
-- `messages.rs:upsert_share()` -- `INSERT OR REPLACE INTO shares`. Preserves existing `bytes_uploaded` and `completed_at` via COALESCE subselect on conflict.
-- `messages.rs:set_share_save_dir()` -- `UPDATE shares SET save_dir = ?2 WHERE root_hash = ?1`.
-- `messages.rs:load_share()` -- Full SELECT by root_hash. Uses `stored_share_from_row()` helper. Returns `Option<StoredShare>`.
-- `messages.rs:load_shares()` -- `SELECT ... FROM shares ORDER BY created_at DESC`. Returns `Vec<StoredShare>`.
-- `messages.rs:mark_share_complete()` -- `UPDATE shares SET state = 'completed', disk_path, completed_at`.
-- `messages.rs:update_share_disk_path()` -- `UPDATE shares SET disk_path = ?2`.
-- `messages.rs:set_share_state()` -- `UPDATE shares SET state = ?2`.
-- `messages.rs:set_share_seeding()` -- `UPDATE shares SET seeding = ?2`.
-- `messages.rs:add_share_bytes_uploaded()` -- `UPDATE shares SET bytes_uploaded = bytes_uploaded + ?2`. Atomic increment.
-- `messages.rs:delete_share()` -- Deletes from both `share_chunks` and `shares` for the root_hash.
-
-## Table: share_chunks (Download Resume Bitmap)
-
-```sql
-CREATE TABLE IF NOT EXISTS share_chunks (
-    root_hash    TEXT PRIMARY KEY,
-    bitmap_blob  BLOB NOT NULL,
-    updated_at   INTEGER NOT NULL
-)
-```
-
-Persists little-endian-packed bit bitmap for paused/resumed share downloads.
-
-- `messages.rs:save_chunk_bitmap()` -- `INSERT OR REPLACE INTO share_chunks`.
-- `messages.rs:load_chunk_bitmap()` -- `SELECT bitmap_blob WHERE root_hash = ?1`. Returns `Option<Vec<u8>>`.
-
 ## Table: pending_server_joins (pending joins, rung 1, 2026-08-29)
 
 ```sql
@@ -641,7 +579,7 @@ Tables created in `MessageStore::open()` constructor order:
 24b. album_id migration on messages/channel_messages
 25. avatar/banner migration on user_profiles
 26. verified_peers
-27. shares + share_chunks
+27. shares + share_chunks (dropped since Hollow Share was removed: `drop_share_tables` erases them under `secure_delete` and empties `files.share_ref_json`, which stays for older builds)
 
 ---
 
@@ -759,12 +697,12 @@ Keypair stored at `{data_dir}/identity.key`.
 
 ### IdentityData
 
-Struct returned by all identity functions: `{ keypair: NativeKeypair, peer_id: String, mnemonic: Option<String> }`. Mnemonic is only `Some` on generation/restore, `None` on load (one-time backup).
+Struct returned by all identity functions: `{ keypair: NativeKeypair, peer_id: String, mnemonic: Option<String> }`. Mnemonic is only `Some` on generation (one-time backup), `None` on load and on every phrase restore (0.14.3).
 
 ### Identity Lifecycle
 
 - `keys.rs:generate_new_identity()` -- Generates 32 bytes of entropy via `getrandom`, creates 24-word BIP-39 mnemonic (256 bits), derives keypair, saves to disk (encrypted if session key active). Returns IdentityData with mnemonic.
-- `keys.rs:restore_identity_from_mnemonic(phrase)` -- Parses mnemonic phrase, derives keypair, saves to disk. Returns IdentityData with mnemonic.
+- `keys.rs:restore_with_phrase(mnemonic, how, welcome)` -- The ONE phrase restore (Welcome and in-app; `restore_identity_from_mnemonic` wraps it). Lands the master key, keeps the device already here when it may (HOL-SEC-217) or mints one after `forget_device_secrets`, signs the admission or recovery into the database (not a bootstrap file), writes `identity.device` last. Returns no mnemonic. See `rust_ffi_share_identity` and `security_write_gates` §80.
 - `keys.rs:load_or_create_identity()` -- Checks if `identity.key` exists. If yes: detects format (plaintext protobuf or HKEYV1 encrypted), decrypts via session key if encrypted, returns without mnemonic. If no: calls `generate_new_identity()`.
 - `keys.rs:save_keypair(keypair)` -- Internal helper. Encodes keypair to protobuf. If session wrapping key is active, re-encrypts as HKEYV1 envelope preserving current flags. Otherwise writes plaintext.
 
@@ -796,7 +734,7 @@ Two formats detected by `encryption::detect_format()`:
 
 ## Dedup indexes, unread counts, sync lookback (2026-07-03)
 
-- **No content keys on channel rows (0.14):** `channel_messages` dedups by message id only (the unique partial `idx_channel_msgs_msg_id` plus the `channel_message_exists` pre-checks), so a new row MUST carry an id: `insert_channel_message_judged` and every ingest path refuse one without a well-formed id (`is_row_message_id`, HOL-SEC-241), a held row with an absent or empty id rides no sync, gap or guest page and counts in no digest or page count (ONE predicate, `SERVED_CHANNEL_ROW`; this device's own reads, the pane's first load and `load_channel_messages_page`, search and export, keep such a row on purpose and never take the predicate), and id-less copies collapse once at start (`collapse_id_less_channel_copies`); the DM table keeps its partial `idx_messages_dedup_legacy` (`WHERE message_id IS NULL`). The old full-table content keys dropped DISTINCT identical-text same-millisecond messages via INSERT OR IGNORE.
+- **No content keys on channel rows (0.14):** `channel_messages` dedups by message id only (the unique partial `idx_channel_msgs_msg_id` plus the `channel_message_exists` pre-checks), so a new row MUST carry an id: `insert_channel_message_judged` and every ingest path refuse one without a well-formed id (`is_row_message_id`, HOL-SEC-241), a held row with an absent or empty id rides no sync or gap page and counts in no digest or page count (ONE predicate, `SERVED_CHANNEL_ROW`; this device's own reads, the pane's first load and `load_channel_messages_page`, search and export, keep such a row on purpose and never take the predicate), and id-less copies collapse once at start (`collapse_id_less_channel_copies`); the DM table keeps its partial `idx_messages_dedup_legacy` (`WHERE message_id IS NULL`). The old full-table content keys dropped DISTINCT identical-text same-millisecond messages via INSERT OR IGNORE.
 - **Unread counts are millisecond-granular:** `count_unread_dm` / `count_unread_channel` / `count_unread_channel_with_mentions` count rows with `timestamp >` the seen row's timestamp (seen resolved by message_id; missing seen → 0). Never rowid (backfill rows have higher rowids), never the full order_us tuple (Dart marks seen from a ms-sorted `.last`). Regression test: `unread_counts_are_millisecond_granular`.
 - **`SYNC_LOOKBACK_MS` (30 min):** `get_per_sender_timestamps` subtracts it (channels), and `dm_sync_anchor` subtracts it from `get_latest_dm_timestamp[_any]`. Overlap is mid-deduped on receipt. The lookback alone still lost any row more than 30 min older than the newest (issue #90), hence the gap digest below.
 - **Gap digest (#90, 2026-09-23):** every DM and channel sync request carries a `GapDigest { from, until, days }` of what the requester holds in the 30 days behind its lookback-adjusted `since`: per UTC day, row count + XOR of `mid_hash` (FNV-1a of the message_id, frozen forever; rows without a mid excluded, channel rows with an empty one too). Built by `dm_sync_anchor(convo, any_direction)` / `channel_gap_anchor(sid, cid)`; responders call `get_dm_gap_messages(convo, digest, mine_only, limit)` / `get_channel_gap_messages(...)`, which re-serve every row on a day whose digest differs (a day only the requester holds is skipped). A digest wider than window + 1 day, empty or inverted is ignored (`gap_span_ok`). DM rows are only ever hidden, never deleted, so a re-serve cannot resurrect anything; channel retention would need an ingest cutoff if it ever starts pruning (it currently never does, see memory `project_issue90_dm_gap_digest`).

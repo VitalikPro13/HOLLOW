@@ -15,6 +15,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-09, C-19; candidates D2, D6; lead L-03
 Attacker:    P-05 member with a modified client
 Found:       2026-09-26, phase B server/MLS pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

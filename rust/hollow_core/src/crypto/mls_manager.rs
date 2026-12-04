@@ -559,6 +559,8 @@ pub(crate) struct MlsManager {
     pub(crate) lead: crate::node::standing::LeadBook,
     /// Servers whose groups take no change while the relay refuses them ([`Self::set_frozen`]).
     frozen: HashSet<String>,
+    /// Moves with every epoch a group of ours takes and every group it drops (RAM-only).
+    seat_moves: u64,
 }
 
 /// Commits kept per group for catch-up replay. A desktop, the device that answers
@@ -640,6 +642,7 @@ impl MlsManager {
             leaf_cache: Mutex::new(HashMap::new()),
             lead: Default::default(),
             frozen: HashSet::new(),
+            seat_moves: 0,
         }
     }
 
@@ -761,6 +764,11 @@ impl MlsManager {
         )
         .id()
         .to_string()
+    }
+
+    /// Who this credential's bound certificate names, `None` for a legacy unbound one.
+    pub(crate) fn bound_leaf(&self) -> Option<LeafIdentity> {
+        classify_leaf(self.credential_with_key.credential.serialized_content(), self.signer.public()).bound().cloned()
     }
 
     /// This device's certificate (its bound credential's text), `None` while the
@@ -975,6 +983,20 @@ impl MlsManager {
                 Some((device, ms))
             })
             .collect()
+    }
+
+    /// TEST-ONLY: whether the MLS store still holds the private half of a KeyPackage.
+    #[cfg(test)]
+    pub fn holds_key_package(&self, kp_bytes: &[u8]) -> bool {
+        let Ok(kp_in) = <KeyPackageIn as TlsDeserialize>::tls_deserialize_exact(kp_bytes) else { return false };
+        let Ok(kp) = kp_in.validate(self.provider.crypto(), ProtocolVersion::Mls10) else { return false };
+        kp.hash_ref(self.provider.crypto()).is_ok_and(|r| key_package_held(&self.provider, &r))
+    }
+
+    /// TEST-ONLY: the groups we minted an unparked KeyPackage for that is still listed.
+    #[cfg(test)]
+    pub fn minted_groups(&self) -> Vec<String> {
+        self.minted.lock().map(|m| m.iter().filter(|(_, v)| !v.is_empty()).map(|(g, _)| g.clone()).collect()).unwrap_or_default()
     }
 
     /// Drop a KeyPackage we minted but will never be Welcomed for.
@@ -1731,6 +1753,19 @@ impl MlsManager {
         server_id: &str,
         ciphertext: &[u8],
     ) -> Result<Decrypted, DecryptFail> {
+        let opened = self.open_fresh(server_id, ciphertext);
+        // A frame from a bound leaf proves its master holds a copy: never silent to us.
+        if let Ok(Decrypted::Fresh { sender, .. }) = &opened {
+            self.lead.heard(server_id, &sender.master);
+        }
+        opened
+    }
+
+    fn open_fresh(
+        &mut self,
+        server_id: &str,
+        ciphertext: &[u8],
+    ) -> Result<Decrypted, DecryptFail> {
         let group = self.groups.get_mut(server_id)
             .ok_or_else(|| DecryptFail::Garbage(format!("No MLS group for server {server_id}")))?;
 
@@ -1826,6 +1861,10 @@ impl MlsManager {
             Sender::Member(index) => group.member_at(*index).map(|m| member_view(&self.leaf_cache, &m)),
             _ => None,
         };
+        // An authenticated commit proves its committer holds a copy, whatever its verdict.
+        if let Some(leaf) = committer.as_ref().and_then(LeafView::bound) {
+            self.lead.heard(server_id, &leaf.master);
+        }
         let staged = match processed.into_content() {
             ProcessedMessageContent::StagedCommitMessage(staged) => *staged,
             _ => return Err(CommitError::Other("Expected a commit message".to_string())),
@@ -2164,6 +2203,7 @@ impl MlsManager {
     }
 
     fn note_epoch(&mut self, group_key: &str) {
+        self.seat_moves = self.seat_moves.wrapping_add(1);
         let (Ok(epoch), Some(digest)) = (self.epoch(group_key), self.epoch_auth_digest(group_key)) else { return };
         if self.own_staged.get(group_key).is_some_and(|(e, _)| *e < epoch) {
             self.own_staged.remove(group_key);
@@ -2178,6 +2218,7 @@ impl MlsManager {
 
     /// Remove MLS group for a server (on server delete/leave).
     pub fn remove_group(&mut self, server_id: &str) {
+        self.seat_moves = self.seat_moves.wrapping_add(1);
         if let Some(mut group) = self.groups.remove(server_id) {
             // Delete from OpenMLS provider storage so join_from_welcome doesn't hit GroupAlreadyExists.
             let _ = group.delete(self.provider.storage());
@@ -2349,6 +2390,11 @@ impl MlsManager {
             .unwrap_or_default()
     }
 
+    /// Moves whenever a group of ours may seat someone new, so a caller knows to look again.
+    pub(crate) fn seat_moves(&self) -> u64 {
+        self.seat_moves
+    }
+
     /// The other members' bound leaves: what a send under the group reaches. Cached
     /// per epoch, since every send asks.
     pub fn other_bound_leaves(&self, group_key: &str) -> std::sync::Arc<Vec<LeafIdentity>> {
@@ -2483,6 +2529,22 @@ pub(crate) mod test_keys {
         mgr.commit_membership(group_key, &[], &[(device, kp)]).unwrap();
         mgr.merge_pending_commit(group_key).unwrap();
     }
+
+    /// Seat `joiner` (device id `joiner_id`) in `owner`'s `group` from a KeyPackage it mints,
+    /// for node/ tests, whose source a guard keeps free of raw mints.
+    pub(crate) fn seat(owner: &mut MlsManager, group: &str, joiner: &MlsManager, joiner_id: &str) {
+        let kp = joiner.generate_key_package_for(group, false).unwrap();
+        owner.add_members_batch(group, &[(joiner_id.to_string(), kp)]).unwrap();
+        owner.merge_pending_commit(group).unwrap();
+    }
+
+    /// `owner` founds `group` and seats `member`'s device in it (node tests may not mint).
+    pub(crate) fn found_with(owner: &mut MlsManager, group: &str, member: &MlsManager, member_dev: &str) {
+        owner.create_group(group).unwrap();
+        let kp = member.generate_key_package().unwrap();
+        owner.add_members_batch(group, &[(member_dev.to_string(), kp)]).unwrap();
+        owner.merge_pending_commit(group).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -2608,6 +2670,36 @@ mod tests {
         let (decrypted2, sender2) = sender_of(&mut alice, "server1", &bob_ct);
         assert_eq!(decrypted2, b"Hello from Bob!".to_vec());
         assert_eq!(sender2.device, bob_dev);
+    }
+
+    /// A frame or a commit from a bound leaf proves its master holds a copy: our skip of
+    /// it as a silent owner ends at once (a16 review R1).
+    #[test]
+    fn a_frame_or_a_commit_from_a_master_ends_its_silence() {
+        use crate::node::standing::SILENCE_AFTER;
+        let (mut alice, _) = bound(1, 2);
+        alice.create_group("server1").unwrap();
+        let (mut bob, _) = bound(3, 4);
+        let (_, welcome) = alice.add_member("server1", &bob.generate_key_package().unwrap()).unwrap();
+        alice.merge_pending_commit("server1").unwrap();
+        bob.join_from_welcome("server1", &welcome).unwrap();
+        let owner = keypair(1).peer_id();
+        let t0 = std::time::Instant::now();
+        let silence = |bob: &MlsManager, at: std::time::Instant| {
+            bob.lead.note_owner("server1", &owner);
+            bob.lead.note_probe_at("server1", &owner, true, at);
+            bob.lead.skipped_at("server1", at + SILENCE_AFTER).contains(&owner)
+        };
+        assert!(silence(&bob, t0), "precondition: the owner is silent to bob");
+        let ct = alice.encrypt("server1", b"still here").unwrap();
+        bob.decrypt("server1", &ct).unwrap();
+        assert!(!bob.lead.skipped("server1").contains(&owner), "the owner's frame left it silent");
+        assert!(silence(&bob, t0 + std::time::Duration::from_secs(60)), "precondition: silent again");
+        let (carol, _) = bound(5, 6);
+        let (commit, _) = alice.add_member("server1", &carol.generate_key_package().unwrap()).unwrap();
+        alice.merge_pending_commit("server1").unwrap();
+        bob.process_commit("server1", &commit).unwrap();
+        assert!(!bob.lead.skipped("server1").contains(&owner), "the owner's commit left it silent");
     }
 
     #[test]

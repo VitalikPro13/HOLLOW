@@ -9,12 +9,15 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../../rust/api/network.dart' as network_api;
 import '../call_setup_trace.dart';
 import 'frame_cryptor_service.dart';
+import 'ice_privacy.dart';
 import 'ice_repair.dart';
 import 'ice_route_probe.dart';
 import '../providers/voice_level_provider.dart';
 import 'local_speaking_detector.dart';
+import 'mic_swap.dart';
 import 'overlay_mic.dart';
 import 'pending_ice_queue.dart';
+import 'sdp_sections.dart';
 import 'remote_track_volume.dart';
 import 'voice_redirect_arm.dart';
 import 'video_quality_ladder.dart';
@@ -35,6 +38,20 @@ class VoiceService {
 
   /// ICE configuration (STUN + TURN). Updated by CallNotifier.
   Map<String, dynamic> iceServers;
+
+  /// The call leg's config for its peer (`IceConfigNotifier.forPeer`), read
+  /// when the leg is built; [iceServers] only when unset.
+  Map<String, dynamic> Function(String peerId)? iceConfigFor;
+
+  /// The current leg was built relay-only (HOL-SEC-237): only relay
+  /// candidates may leave, in SDP or trickled.
+  bool _relayOnly = false;
+
+  /// Whether the call's current connection was built relay-only.
+  bool get relayOnly => _relayOnly;
+
+  String _outgoingSdp(String sdp) =>
+      _relayOnly ? scrubSdpForRelayOnly(sdp) : sdp;
 
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
@@ -125,6 +142,10 @@ class VoiceService {
   FrameCryptorService? _frameCryptor;
   FrameCryptorService? get frameCryptor => _frameCryptor;
 
+  /// The native cryptor side a call builds on; tests hand in a fake.
+  @visibleForTesting
+  FrameCryptorFactory? debugCryptorFactory;
+
   Timer? _vadTimer;
   final Map<String, double> _prevEnergy = {};
   bool _localSpeaking = false;
@@ -158,9 +179,15 @@ class VoiceService {
   /// Seat [pc] as the call's peer connection, before its remote description,
   /// as call setup leaves it; null drops it the way a teardown does.
   @visibleForTesting
-  void debugAdoptPeerConnection(RTCPeerConnection? pc, {String? callId}) {
+  void debugAdoptPeerConnection(RTCPeerConnection? pc,
+      {String? callId, MediaStream? localStream, String? peerId}) {
     _pc = pc;
     if (callId != null) _activeCallId = callId;
+    if (localStream != null) _localStream = localStream;
+    if (pc != null && peerId != null) {
+      _activePeerId = peerId;
+      pc.onTrack = (event) => _onRemoteTrack(peerId, event);
+    }
   }
 
   /// Audio quality preset; controls Opus bitrate and stereo via SDP munging.
@@ -220,7 +247,7 @@ class VoiceService {
 
       _log('[HOLLOW-VOICE] Offer created, SDP length=${mungedOffer.length}');
       _dumpSdp('OFFER-OUT', mungedOffer);
-      return mungedOffer;
+      return _outgoingSdp(mungedOffer);
     } catch (e) {
       // A throw mid-setup leaves a partially-built PC and capturers
       // stranded. Tear them down before propagating, or their thread-sets
@@ -244,6 +271,8 @@ class VoiceService {
     bool withVideo = false,
   }) async {
     _log('[HOLLOW-VOICE] Handling offer from $peerId call=$callId');
+    // Before any teardown or capture: a refused offer changes nothing here.
+    checkSdpSections(sdp);
 
     // Tear down any prior session's media BEFORE capturing new media (see
     // createOffer), or a second inbound offer during the capture window
@@ -293,7 +322,7 @@ class VoiceService {
 
       _log('[HOLLOW-VOICE] Answer created, SDP length=${mungedAnswer.length}');
       _dumpSdp('ANSWER-OUT', mungedAnswer);
-      return mungedAnswer;
+      return _outgoingSdp(mungedAnswer);
     } catch (e) {
       // setRemoteDescription on an unsupported-codec SDP is a classic throw
       // point; dispose the partial PC and capturers before propagating.
@@ -330,12 +359,54 @@ class VoiceService {
     }
 
     await _offerVideoAsVp8Only(_pc!);
-    final offer = await _pc!.createOffer();
-    await _pc!.setLocalDescription(offer);
+    final pc = _pc!;
+    final seq = (_offerSeq[pc] ?? 0) + 1;
+    _offerSeq[pc] = seq;
+    await stopRetiredSections(pc, _sectionBook(pc), () => _settled(pc));
+    final offer = await _offerStep(pc, seq, pc.createOffer());
+    await _offerStep(pc, seq, pc.setLocalDescription(offer));
 
     _log('[HOLLOW-VOICE] Renegotiation offer created, SDP length=${offer.sdp?.length}');
     _dumpSdp('RENEG-OFFER-OUT', offer.sdp!);
-    return offer.sdp!;
+    return _outgoingSdp(offer.sdp!);
+  }
+
+  /// Per connection: re-offers begun, so a native step that answers late
+  /// knows whether a newer one has taken over.
+  final Expando<int> _offerSeq = Expando('offerSeq');
+
+  /// [step] of re-offer [seq], bounded by [nativeStepBound]; past it, it
+  /// throws and the call is not left as it stands (see the voice channel
+  /// twin): a step that lands later has an unsent offer rolled back and asks
+  /// the call owner to offer again ([onMicResent]); one that never lands asks
+  /// for a media rebuild.
+  Future<T> _offerStep<T>(RTCPeerConnection pc, int seq, Future<T> step) async {
+    try {
+      return await step.timeout(nativeStepBound);
+    } on TimeoutException {
+      var landed = false;
+      unawaited(step.then<void>((_) {}, onError: (_) {}).then((_) async {
+        landed = true;
+        bool current() => identical(_pc, pc) && _offerSeq[pc] == seq;
+        if (!current()) return;
+        if (pc.signalingState ==
+            RTCSignalingState.RTCSignalingStateHaveLocalOffer) {
+          try {
+            await pc.setLocalDescription(RTCSessionDescription('', 'rollback'));
+          } catch (_) {}
+        }
+        if (!current()) return;
+        _log('[HOLLOW-VOICE] A late re-offer step landed, offering again');
+        onMicResent?.call();
+      }));
+      Timer(nativeStepBound, () {
+        if (landed || !identical(_pc, pc)) return;
+        _log('[HOLLOW-VOICE] A re-offer step never answered; asking for a '
+            'media rebuild');
+        onMediaRebuildWanted?.call();
+      });
+      rethrow;
+    }
   }
 
   /// Handles a renegotiation offer on an existing voice PC; null with no PC.
@@ -346,14 +417,26 @@ class VoiceService {
     }
 
     _dumpSdp('RENEG-OFFER-IN', sdp);
+    checkSdpSections(sdp);
+    final pc = _pc!;
+    // The peer offering again is its own heal; this offer is judged afresh.
+    _peerVoiceWatch?.cancel();
+    final peerVoiceLost = _sectionBook(pc).peerSendsOnStopped(sdpSendingMids(sdp));
 
     try {
       final iceRestarted = _noteRemoteIceCredentials(sdp);
-      await _pc!.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
-      _remoteDescriptionSet = true;
-
-      final answer = await _pc!.createAnswer();
-      await _pc!.setLocalDescription(answer);
+      final RTCSessionDescription answer;
+      _applyingRemote[pc] = (_applyingRemote[pc] ?? 0) + 1;
+      try {
+        await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+        _remoteDescriptionSet = true;
+        answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+      } finally {
+        _applyingRemote[pc] = (_applyingRemote[pc] ?? 1) - 1;
+      }
+      if (peerVoiceLost) _watchPeerVoice(pc);
+      _scheduleMicHeal(pc);
 
       // The transport was rebuilt under us, so the frame cryptors are stale.
       // After setLocalDescription, so the new transport exists to bind to.
@@ -366,7 +449,7 @@ class VoiceService {
       // build the renderer; it does nothing once a renderer exists.
       Future.delayed(const Duration(milliseconds: 150), _checkRemoteVideoTrack);
 
-      return answer.sdp!;
+      return _outgoingSdp(answer.sdp!);
     } catch (e) {
       // A failed renegotiation must NOT leave the PC stuck in
       // have-remote-offer: createOffer then errors out forever and this call
@@ -500,11 +583,19 @@ class VoiceService {
       return;
     }
     _dumpSdp('ANSWER-IN', sdp);
+    checkSdpSections(sdp);
     _log('[HOLLOW-VOICE] Setting remote description (answer)');
     final iceRestarted = _noteRemoteIceCredentials(sdp);
-    await _pc!.setRemoteDescription(RTCSessionDescription(sdp, 'answer'));
+    final pc = _pc!;
+    _applyingRemote[pc] = (_applyingRemote[pc] ?? 0) + 1;
+    try {
+      await pc.setRemoteDescription(RTCSessionDescription(sdp, 'answer'));
+    } finally {
+      _applyingRemote[pc] = (_applyingRemote[pc] ?? 1) - 1;
+    }
     _remoteDescriptionSet = true;
     await _flushPendingCandidates();
+    _scheduleMicHeal(pc);
 
     // Answering an ICE restart obliges fresh credentials on this side too,
     // so this fires on the offering side as well.
@@ -560,6 +651,9 @@ class VoiceService {
   }
 
   void toggleMute() => setMuted(!_isMuted);
+
+  @visibleForTesting
+  double get debugRemoteVolume => _remoteVolume;
 
   /// Sets how loud the remote peer is heard: 0.0 silent, 1.0 normal, 2.0
   /// double.
@@ -677,14 +771,17 @@ class VoiceService {
 
   /// Desktop video-disable branch of [toggleVideo].
   Future<void> _disableVideoDesktop() async {
-    // removeTrack, not replaceTrack(null): it drops the video m-line at the
-    // next renegotiation, which the remote reads as "no more video" and
-    // tears down its receive side cleanly.
+    // removeTrack, not replaceTrack(null): the section goes send-free at the
+    // next renegotiation, which the remote reads as "no more video", and that
+    // offer judges and stops it like a retired mic's (a sender that once sent
+    // is never reused, so each toggle would leave one more for good).
     try {
-      final senders = await _pc!.getSenders();
+      final pc = _pc!;
+      final senders = await pc.getSenders();
       for (final s in senders) {
         if (s.track?.kind == 'video') {
-          await _pc!.removeTrack(s);
+          _sectionBook(pc).retired.add(s.senderId);
+          await pc.removeTrack(s);
           _log('[HOLLOW-VOICE] toggleVideo: removed video sender');
           break;
         }
@@ -741,7 +838,7 @@ class VoiceService {
       await _pc!.addTrack(videoTrack, _localVideoStream!);
       _log('[HOLLOW-VOICE] toggleVideo: added new video track via addTrack');
       // Before the renegotiation that lets its first frame out.
-      await _bindSframeVideoSender();
+      await _bindSframeVideoSender(fresh: true);
 
       // Constrain the offer to universal codecs (VP8 first): desktop builds
       // otherwise advertise H.265/AV1 payload types that break the iOS
@@ -822,7 +919,7 @@ class VoiceService {
       final videoTrack = videoTracks.first;
       await _pc!.addTrack(videoTrack, _localVideoStream!);
       _log('[HOLLOW-VOICE] toggleVideo: opened camera + added track (Linux)');
-      await _bindSframeVideoSender();
+      await _bindSframeVideoSender(fresh: true);
       if (videoTrack.id != null) {
         await _constrainCameraCodecs(videoTrack.id!);
       }
@@ -903,16 +1000,54 @@ class VoiceService {
     return _recaptureMic(deviceId);
   }
 
+  /// Re-captures run one at a time: two interleaved swaps each found the old
+  /// sender and the call kept two live mic senders (#176).
+  Future<void> _micSwapLock = Future<void>.value();
+
   /// Shared live mic re-capture, for a device switch OR an NS-constraint
   /// flip. Same renegotiation contract as [setAudioInputDevice].
-  Future<bool> _recaptureMic(String? deviceId) async {
+  Future<bool> _recaptureMic(String? deviceId) {
+    final seq = ++_micSwapsQueued;
+    final run = _micSwapLock.then((_) => _recaptureMicNow(deviceId, seq));
+    _micSwapLock = _releasedAfter(run, 're-capture');
+    return run;
+  }
+
+  /// Re-captures queued, and the newest that began: one that answers after
+  /// the lock bound freed the lock must not undo a newer one.
+  int _micSwapsQueued = 0;
+  int _micSwapRunning = 0;
+
+  Future<bool> _recaptureMicNow(String? deviceId, int seq) async {
+    _micSwapRunning = seq;
+    bool superseded() => _micSwapRunning != seq;
+    Future<void> release(MediaStream stream) async {
+      try {
+        for (final t in stream.getAudioTracks()) {
+          await t.stop();
+        }
+        await stream.dispose();
+      } catch (_) {}
+    }
+
+    // The call may have ended while this waited its turn.
+    final pc = _pc;
+    if (pc == null || _localStream == null) return false;
     // Capture the NEW mic first — if it fails, keep the old one working.
     final newStream = await _captureSwitchMicStream(deviceId);
     if (newStream == null) return false;
+    // The call ended (or another began) during the capture, or a newer
+    // re-capture began (the lock bound freed the lock).
+    if (!identical(_pc, pc) || _localStream == null || superseded()) {
+      _log('[HOLLOW-VOICE] Mic switch: the call changed or a newer switch '
+          'began during the capture, releasing the new mic');
+      await release(newStream);
+      return false;
+    }
     final newTrack = newStream.getAudioTracks().first;
     newTrack.enabled = !_isMuted; // preserve mute state across the swap
 
-    if (!await _swapAudioSender(newTrack, newStream)) return false;
+    if (!await _swapAudioSender(newTrack, newStream, superseded)) return false;
 
     final oldStream = _localStream;
     _localStream = newStream;
@@ -974,26 +1109,42 @@ class VoiceService {
 
   /// Swaps the PC's audio sender to [newTrack] via removeTrack + addTrack;
   /// NEVER replaceTrack, which fails silently on Windows libwebrtc. On
-  /// failure the new capture is released and false is returned.
-  Future<bool> _swapAudioSender(
-      MediaStreamTrack newTrack, MediaStream newStream) async {
-    try {
-      final senders = await _pc!.getSenders();
-      for (final s in senders) {
-        if (s.track?.kind == 'audio') {
-          await _pc!.removeTrack(s);
-          break;
-        }
-      }
-      await _pc!.addTrack(newTrack, newStream);
-      return true;
-    } catch (e) {
-      _log('[HOLLOW-VOICE] Mic switch: sender swap failed: $e');
+  /// failure, or once [superseded] (checked after every native step, which
+  /// the newer swap's steps queue behind), the new capture is released and
+  /// false is returned.
+  Future<bool> _swapAudioSender(MediaStreamTrack newTrack,
+      MediaStream newStream, bool Function() superseded) async {
+    Future<bool> release() async {
       try {
         await newTrack.stop();
         await newStream.dispose();
       } catch (_) {}
       return false;
+    }
+
+    try {
+      final pc = _pc!;
+      final senders = await pc.getSenders();
+      if (superseded()) return await release();
+      for (final s in senders) {
+        if (s.track?.kind == 'audio') {
+          // Judged and stopped at the caller's offer (mic_swap.dart).
+          _sectionBook(pc).retired.add(s.senderId);
+          await pc.removeTrack(s);
+          break;
+        }
+      }
+      if (superseded()) return await release();
+      final mine = await pc.addTrack(newTrack, newStream);
+      if (superseded()) {
+        // The newer swap may have read the call before our sender landed.
+        await pc.removeTrack(mine);
+        return await release();
+      }
+      return true;
+    } catch (e) {
+      _log('[HOLLOW-VOICE] Mic switch: sender swap failed: $e');
+      return release();
     }
   }
 
@@ -1086,19 +1237,21 @@ class VoiceService {
   Future<bool> _swapVideoSender(
       MediaStreamTrack newTrack, MediaStream newStream) async {
     try {
-      final senders = await _pc!.getSenders();
+      final pc = _pc!;
+      final senders = await pc.getSenders();
       for (final sender in senders) {
         if (sender.track?.kind == 'video') {
-          await _pc!.removeTrack(sender);
+          _sectionBook(pc).retired.add(sender.senderId);
+          await pc.removeTrack(sender);
           break;
         }
       }
-      await _pc!.addTrack(newTrack, newStream);
+      await pc.addTrack(newTrack, newStream);
       // Same VP8-first constraint as every camera enable (iOS answerer).
       if (newTrack.id != null) {
         await _constrainCameraCodecs(newTrack.id!);
       }
-      await _bindSframeVideoSender();
+      await _bindSframeVideoSender(fresh: true);
       return true;
     } catch (e) {
       _log('[HOLLOW-VOICE] Camera switch: sender swap failed: $e');
@@ -1198,7 +1351,24 @@ class VoiceService {
         '${lines.isEmpty ? "no audio reports" : lines.join(" | ")}');
   }
 
+  /// A poll in flight: a beat that lands meanwhile is skipped, never queued.
+  bool _vadInFlight = false;
+
+  @visibleForTesting
+  Future<void> debugPollVad() => _pollVad();
+
   Future<void> _pollVad() async {
+    if (_vadInFlight) return;
+    _vadInFlight = true;
+    try {
+      // Bounded: a getStats that never answers must not freeze speaking state.
+      await _pollVadOnce().timeout(const Duration(seconds: 3), onTimeout: () {});
+    } finally {
+      _vadInFlight = false;
+    }
+  }
+
+  Future<void> _pollVadOnce() async {
     if (_pc == null) return;
     bool newRemote = false;
 
@@ -1370,6 +1540,9 @@ class VoiceService {
 
   Future<void> endCall() async {
     _log('[HOLLOW-VOICE] Ending call with $_activePeerId');
+    _peerVoiceWatch?.cancel();
+    _peerVoiceWatch = null;
+    _micHeals.clear();
     // Our own `pc.close()` is about to report `closed`; the policy owner reads
     // that as the remote end going away.
     _tearingDown = true;
@@ -1384,6 +1557,115 @@ class VoiceService {
     _redirect.reset();
     Helper.setCaptureMuted(false).catchError((_) {});
     _useFrontCamera = true;
+  }
+
+  /// Per connection: the mic sections re-captures retired and stopped.
+  final Expando<RetiredSections> _retiredSections = Expando('micSections');
+  RetiredSections _sectionBook(RTCPeerConnection pc) =>
+      _retiredSections[pc] ??= RetiredSections();
+
+  /// Per connection: remote descriptions being applied.
+  final Expando<int> _applyingRemote = Expando('applyingRemote');
+
+  bool _settled(RTCPeerConnection pc) =>
+      identical(_pc, pc) &&
+      pc.signalingState == RTCSignalingState.RTCSignalingStateStable &&
+      (_applyingRemote[pc] ?? 0) == 0;
+
+  /// The call owner renegotiates, as after a device switch: the mic or camera
+  /// went back on a fresh sender after the peer stopped the section it rode,
+  /// or a re-offer step answered too late to be sent.
+  void Function()? onMicResent;
+
+  /// The media session wants a rebuild the peer's input called for (its
+  /// voice rode a section we stopped and it never offered again, or a mic
+  /// heal over budget); the call owner spaces these out.
+  void Function()? onMediaRebuildWanted;
+
+  final RebuildBackoff _micHeals =
+      RebuildBackoff(first: const Duration(seconds: 5));
+  Timer? _peerVoiceWatch;
+  @visibleForTesting
+  static Duration peerVoiceHealWait = const Duration(seconds: 4);
+
+  void _watchPeerVoice(RTCPeerConnection pc) {
+    _peerVoiceWatch?.cancel();
+    _peerVoiceWatch = Timer(peerVoiceHealWait, () {
+      _peerVoiceWatch = null;
+      if (!identical(_pc, pc)) return;
+      _log('[HOLLOW-VOICE] The peer voice rode a section we stopped and it '
+          'never offered again; asking for a media rebuild');
+      onMediaRebuildWanted?.call();
+    });
+  }
+
+  /// Checks, behind the swap lock, that our live mic still rides a live
+  /// section of [pc] after a remote description; else sends it again.
+  /// How long one swap or heal may hold [_micSwapLock] (see the voice
+  /// channel twin).
+  @visibleForTesting
+  static Duration micSwapBound = const Duration(seconds: 20);
+
+  /// A native re-offer step that does not answer within this has failed.
+  @visibleForTesting
+  static Duration nativeStepBound = const Duration(seconds: 10);
+
+  Future<void> _releasedAfter(Future<Object?> run, String what) => run
+          .then<void>((_) {})
+          .timeout(micSwapBound, onTimeout: () {
+        _log('[HOLLOW-VOICE] A mic $what still runs after '
+            '${micSwapBound.inSeconds}s; the next one goes ahead');
+      }).catchError((_) {});
+
+  void _scheduleMicHeal(RTCPeerConnection pc) {
+    final run = _micSwapLock.then((_) => _healLostMic(pc));
+    _micSwapLock = _releasedAfter(run, 'heal');
+  }
+
+  /// The peer stopped the section our mic or camera rides: that track goes on
+  /// a fresh sender and the call owner offers again; past its budget the
+  /// media session is rebuilt instead.
+  Future<void> _healLostMic(RTCPeerConnection pc) async {
+    final mic = await _healLostTrack(pc, 'audio');
+    final camera = await _healLostTrack(pc, 'video');
+    if (mic || camera) onMicResent?.call();
+  }
+
+  Future<bool> _healLostTrack(RTCPeerConnection pc, String kind) async {
+    final audio = kind == 'audio';
+    if (!audio && !_isVideoEnabled) return false;
+    final stream = audio ? _localStream : _localVideoStream;
+    final tracks = (audio ? stream?.getAudioTracks() : stream?.getVideoTracks()) ??
+        const <MediaStreamTrack>[];
+    if (stream == null || tracks.isEmpty || !identical(_pc, pc)) return false;
+    final loss = await sectionLost(pc, tracks.first);
+    bool same() =>
+        identical(_pc, pc) &&
+        identical(audio ? _localStream : _localVideoStream, stream);
+    if (loss == null || !same()) return false;
+    if (_micHeals.admit('call/$kind') != Duration.zero) {
+      onMediaRebuildWanted?.call();
+      return false;
+    }
+    final what = audio ? 'mic' : 'camera';
+    _log('[HOLLOW-VOICE] Our $what rode a section the peer stopped, sending it again');
+    try {
+      if (loss.stale != null) await pc.removeTrack(loss.stale!);
+    } catch (_) {}
+    try {
+      await pc.addTrack(tracks.first, stream);
+    } catch (e) {
+      _log('[HOLLOW-VOICE] Re-adding the $what failed: $e');
+      onMediaRebuildWanted?.call();
+      return false;
+    }
+    if (audio) {
+      await _rebindSframeSenderTo(tracks.first);
+    } else {
+      await _bindSframeVideoSender(fresh: true);
+      if (tracks.first.id != null) await _constrainCameraCodecs(tracks.first.id!);
+    }
+    return true;
   }
 
   /// Fired (throttled) when a cryptor reports a sustained failure state: the
@@ -1405,7 +1687,7 @@ class VoiceService {
   Future<void> setSframeKey(String peerId, Uint8List key) async {
     if (_pc == null) return;
 
-    _frameCryptor ??= FrameCryptorService();
+    _frameCryptor ??= FrameCryptorService(factory: debugCryptorFactory);
     if (!_cryptorInited) {
       _cryptorInited = true;
       await _frameCryptor!.init(sharedKey: true);
@@ -1566,7 +1848,9 @@ class VoiceService {
 
   /// Puts the camera's SFrame cryptor on its CURRENT sender (each enable or
   /// device switch adds a new one), or drops it when the camera is off.
-  Future<void> _bindSframeVideoSender() async {
+  /// [fresh]: the caller just added it, whose id can repeat the replaced
+  /// sender's (libwebrtc names a sender after its track).
+  Future<void> _bindSframeVideoSender({bool fresh = false}) async {
     final peerId = _activePeerId;
     final fc = _frameCryptor;
     final pc = _pc;
@@ -1580,7 +1864,7 @@ class VoiceService {
         await fc.disableSender(peerId, kind: 'video');
         return;
       }
-      await fc.rebindSender(peerId, live, kind: 'video');
+      await fc.rebindSender(peerId, live, kind: 'video', fresh: fresh);
       _log('[HOLLOW-VOICE] SFrame on the camera sender ${live.senderId}');
     } catch (e) {
       _log('[HOLLOW-VOICE] SFrame camera sender bind failed: $e');
@@ -1651,9 +1935,11 @@ class VoiceService {
     _discardPendingCandidates('initPeerConnection', keepCallId: callId);
     _remoteDescriptionSet = false;
 
-    _logIceServerConfig();
+    final config = iceConfigFor?.call(peerId) ?? iceServers;
+    _relayOnly = isRelayOnlyConfig(config);
+    _logIceServerConfig(config);
 
-    final pc = await createPeerConnection(iceServers);
+    final pc = await createPeerConnection(config);
     _pc = pc;
 
     pc.onIceCandidate =
@@ -1681,15 +1967,16 @@ class VoiceService {
         (state) => _onConnectionStateChanged(pc, peerId, state);
   }
 
-  void _logIceServerConfig() {
-    final servers = (iceServers['iceServers'] as List?) ?? [];
+  void _logIceServerConfig(Map<String, dynamic> config) {
+    final servers = (config['iceServers'] as List?) ?? [];
     final hasTurn = servers.any((s) {
       final urls = s['urls'];
       if (urls is String) return urls.startsWith('turn');
       if (urls is List) return urls.any((u) => u.toString().startsWith('turn'));
       return false;
     });
-    _log('[HOLLOW-VOICE] Creating PC with ${servers.length} ICE server groups, TURN=$hasTurn');
+    _log('[HOLLOW-VOICE] Creating PC with ${servers.length} ICE server groups, '
+        'TURN=$hasTurn relayOnly=$_relayOnly');
   }
 
   /// Forwards a freshly gathered local candidate to the peer via call
@@ -1697,7 +1984,8 @@ class VoiceService {
   void _sendLocalIceCandidate(
       String peerId, String callId, RTCIceCandidate candidate) {
     if (candidate.candidate == null || candidate.candidate!.isEmpty) return;
-    final c = candidate.candidate!;
+    final c = candidateForLeg(candidate.candidate!, relayOnly: _relayOnly);
+    if (c == null) return;
     final type = c.contains('typ host')
         ? 'host'
         : c.contains('typ srflx')
@@ -1711,7 +1999,7 @@ class VoiceService {
     if (type != 'unknown') CallSetupTrace.markCurrent('cand-$type');
     final payload = jsonEncode({
       'call_id': callId,
-      'candidate': candidate.candidate,
+      'candidate': c,
       'sdpMid': candidate.sdpMid,
       'sdpMLineIndex': candidate.sdpMLineIndex,
     });
@@ -2027,7 +2315,7 @@ class VoiceService {
         await _constrainCameraCodecs(track.id!);
       }
     }
-    await _bindSframeVideoSender();
+    await _bindSframeVideoSender(fresh: true);
     _log('[HOLLOW-VOICE] Added video track via addTrack');
   }
 
@@ -2453,6 +2741,7 @@ class VoiceService {
     // One transceiver at a time: a stopped one throws, and the rest must
     // still leave VP8-only.
     for (final t in transceivers) {
+      if (t.stoped) continue;
       try {
         if (t.receiver.track?.kind == 'video' ||
             t.sender.track?.kind == 'video') {
@@ -2480,7 +2769,5 @@ String? iceUfragOf(String sdp) =>
 Map<String, dynamic> _defaultIceServers({String domain = 'relay.anonlisten.com'}) => {
   'iceServers': [
     {'urls': 'stun:$domain:3478'},
-    {'urls': 'stun:stun.cloudflare.com:3478'},
-    {'urls': 'stun:stun.l.google.com:19302'},
   ],
 };

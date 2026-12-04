@@ -345,8 +345,6 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
               diskPath: info.diskPath,
               videoThumb: info.videoThumb,
               expiredAt: info.expiredAt?.toInt(),
-              shareRootHash: info.shareRootHash,
-              shareKeyHex: info.shareKeyHex,
               thumbB64: info.thumbB64,
               nodePinned: info.nodePinned,
             );
