@@ -12,6 +12,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-09, C-13; candidate L4 (evidence dm:S-04, transport:S-15)
 Attacker:    P-04 friend or blocked former friend with a modified client
 Found:       2026-09-26, phase B DM and transport passes; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

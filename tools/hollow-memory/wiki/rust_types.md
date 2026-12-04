@@ -247,7 +247,7 @@ Commands sent from the Flutter FFI layer into the Rust swarm event loop via `mps
 
 - **`SetChannelVisibility { server_id, channel_id, visibility }`** — set who can see a channel ("all", or specific role names). Handler: `sync_handler.rs`.
 - **`SetChannelPosting { server_id, channel_id, posting }`** — set who can post in a channel ("all", "moderator+", "admin+"). Handler: `sync_handler.rs`.
-Public channels were removed in 0.15: `SetChannelPublic`, `RequestPublicChannels`, `RequestPublicChannelSync`, `RequestPublicFile` and `LeaveGuestRoom` are gone, and every channel's traffic rides MLS.
+Public channels were removed in 0.14.4: `SetChannelPublic`, `RequestPublicChannels`, `RequestPublicChannelSync`, `RequestPublicFile` and `LeaveGuestRoom` are gone, and every channel's traffic rides MLS.
 
 ### Member Metadata
 
@@ -370,7 +370,7 @@ These are the plaintext variants used before MLS is established or as fallback. 
 
 ### Retired public-channel frames
 
-- **`RetiredPublic {}`**: public channels were removed in 0.15. All twelve old tags (`pub_ch_msg`, `pub_ch_edit`, `pub_lp_set`, `pub_ch_del`, `pub_ch_react`, `pub_ch_unreact`, `pub_ch_list_req`, `pub_ch_list_resp`, `pub_ch_sync_req`, `pub_ch_sync_resp`, `pub_ch_config`, `pub_file_hdr`) parse into this one empty variant so an old client's frame is refused by name: `lane()` = `Lane::Retired` (no lane check accepts it, so it never reaches a handler; the swarm arm only logs a drop), `live_only()` true, `server_scope()` None. Nothing sends it.
+- **`RetiredPublic {}`**: public channels were removed in 0.14.4. All twelve old tags (`pub_ch_msg`, `pub_ch_edit`, `pub_lp_set`, `pub_ch_del`, `pub_ch_react`, `pub_ch_unreact`, `pub_ch_list_req`, `pub_ch_list_resp`, `pub_ch_sync_req`, `pub_ch_sync_resp`, `pub_ch_config`, `pub_file_hdr`) parse into this one empty variant so an old client's frame is refused by name: `lane()` = `Lane::Retired` (no lane check accepts it, so it never reaches a handler; the swarm arm only logs a drop), `live_only()` true, `server_scope()` None. Nothing sends it.
 
 ### Lifecycle
 

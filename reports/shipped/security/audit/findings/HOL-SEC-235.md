@@ -1,8 +1,7 @@
 # HOL-SEC-235: A key in force before the loss kept admitting during a recovery hold
 
 ```
-ID:          HOL-SEC-235                 Status: Fixed in the release after 0.14.3
-                                          (track a16-sec235, 2026-11-27)
+ID:          HOL-SEC-235                 Status: Fixed in 0.14.4
 Severity:    Medium                      (Impact M: whoever holds the owner's lost device
                                           knows the invite key in force, so the people it
                                           hands the link to join while the restore waits,
@@ -25,8 +24,8 @@ Attacker:    whoever holds the owner's lost or stolen device, and the people it 
              server's invite link to, all with unmodified clients
 Found:       2026-11-26 (HOL-SEC-234 fix round, by reading; proven by the harness test below)
 Affected:    0.14.3
-Fix commit:  (lead fills in)
-Disclosure:  with the release that carries the fix
+Fix commit:  e035ff277, 84f8d5d63, 4ebc57749
+Disclosure:  published with 0.14.4
 ```
 
 ## Description
@@ -44,7 +43,7 @@ admitted on that key too.
 ## Fix
 
 The join key is judged by its stamp against the owner identity's newest cut, the same rule on
-members and on the owner's devices (Vitalik, Nov 27). The cut (`ServerState::owner_cut_ms`)
+members and on the owner's devices (Vitalii, 2026-11-27). The cut (`ServerState::owner_cut_ms`)
 is the owner roster's newest recovery time (`Authority::cut_ms`); on the owner's own devices
 the view raises it to the newest cut their HOL-SEC-229 cut-off record holds, which a
 lost-or-stolen removal now also writes (`roster_book::remove`), since a removal statement

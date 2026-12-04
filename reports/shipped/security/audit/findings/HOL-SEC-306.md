@@ -36,7 +36,7 @@ type is a font type (`font/*`, `application/x-truetype-font`, `application/vnd.m
 and the other legacy names), or when it has no type or `application/octet-stream` and its
 name ends in `.ttf`, `.otf`, `.ttc`, `.otc`, `.woff` or `.woff2`. Subtitles need their fonts, and a font holds no
 capture details. Pictures and files of any other or unknown type go. A CRC-32 of the
-Attachments element goes with them, since it no longer matches. Chapters stay, by Vitalik's
+Attachments element goes with them, since it no longer matches. Chapters stay, by Vitalii's
 call, because viewers use them to move through the video. A file without these keeps the bytes it
 kept before.
 

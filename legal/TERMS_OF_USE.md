@@ -1,6 +1,6 @@
 # Hollow: Terms of Use
 
-**Last updated: November 16, 2026**
+**Last updated: November 28, 2026**
 
 These Terms of Use ("Terms") govern your access to and use of the Hollow application and related services ("Services") provided by AnonListen ("we", "us", "our"). By using Hollow, you agree to these Terms. Hollow asks you to agree to them before you create, restore or link an identity.
 

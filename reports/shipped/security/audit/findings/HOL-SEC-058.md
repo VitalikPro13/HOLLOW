@@ -12,6 +12,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-22, C-21; calls inventory (A12 trace)
 Attacker:    P-05 / P-06 peer with a data channel
 Found:       2026-09-27, design A inventories
+Affected:    every release with screen-share audio through 0.11.1
 ```
 
 ## Description

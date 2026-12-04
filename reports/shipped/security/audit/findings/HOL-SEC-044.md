@@ -15,6 +15,7 @@ Boundary:    TB-1 (relay), TB-2 (peer <-> peer)
 Traces to:   C-19; candidate D4 (evidence S-18, S-21, S-24)
 Attacker:    P-01 relay operator, P-03 room peer
 Found:       2026-09-26, phase B server/MLS pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

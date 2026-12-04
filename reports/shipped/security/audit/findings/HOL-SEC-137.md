@@ -9,6 +9,7 @@ Boundary:    TB-4
 Traces to:   phase E+F mls C-MLS-08 (lead L-08 residuals)
 Attacker:    none, or a member forcing churn
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

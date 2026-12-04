@@ -16,6 +16,7 @@ Boundary:    TB-4 (server members)
 Traces to:   C-15; decision D3 (2026-10-02); phase B re-check server_mls A-01 (PARTIAL)
 Attacker:    P-05 member with a modified client
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

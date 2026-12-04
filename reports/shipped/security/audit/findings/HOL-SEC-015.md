@@ -13,6 +13,7 @@ Boundary:    TB-2 (peer <-> peer), TB-1 (relay)
 Traces to:   C-17, C-18; candidate C10 (evidence channel:S15, S16, transport:S-13), L3 (typing half)
 Attacker:    P-03 stranger who knows the server id, P-05 member without access to the channel
 Found:       2026-09-26, phase B channel and transport passes; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

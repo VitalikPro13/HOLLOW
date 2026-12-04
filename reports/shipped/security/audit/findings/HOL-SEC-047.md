@@ -17,6 +17,7 @@ Boundary:    TB-1 (relay), TB-2 (peer <-> peer)
 Traces to:   C-15, C-25; candidates E3, E5, E15 (evidence crdt:S5, crdt:S6, crdt:S18)
 Attacker:    P-01 relay, P-06 formerly trusted peer keeping old ops
 Found:       2026-09-26, phase B CRDT pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

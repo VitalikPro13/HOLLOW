@@ -1,8 +1,7 @@
 # HOL-SEC-239: a video texture was freed while the raster thread still read it
 
 ```
-ID:          HOL-SEC-239                 Status: Fixed on security/hol-sec-239-linux-texture-race
-                                         (embargoed until the release that ships it)
+ID:          HOL-SEC-239                 Status: Fixed in 0.14.4
 Severity:    Medium                      (Impact M: a use-after-free or a corrupted map in
                                           the desktop app's video renderer, seen as a crash
                                           when a share stops; Exploitability L-M: renderer
@@ -20,8 +19,8 @@ Found:       2026-11-27 (#166, a Linux crash on stopping a window share; the Win
              half by the track's hostile review)
 Affected:    every desktop client with the forked flutter_webrtc through 0.14.3
              (the Windows dispose pattern and the task runners came from upstream)
-Fix commit:  (lead fills in)
-Disclosure:  with the release that ships the fix
+Fix commit:  b853a321a
+Disclosure:  published with 0.14.4
 ```
 
 ## Description

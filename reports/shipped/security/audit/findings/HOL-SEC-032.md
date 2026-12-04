@@ -17,6 +17,7 @@ Boundary:    TB-2 (peer <-> peer), TB-3 (device <-> device of one identity)
 Traces to:   C-05, C-06; candidates F4, F5 (evidence identity:S4, dm:S-18)
 Attacker:    P-07 revoked device, P-01 relay
 Found:       2026-09-26, phase B identity pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

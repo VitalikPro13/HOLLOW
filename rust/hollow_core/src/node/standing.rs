@@ -1322,8 +1322,10 @@ mod tests {
     use crate::crdt::server_state::{MemberInfo, MemberSpan};
 
     /// A table added to the book must not widen `MlsManager`, which debug frames
-    /// copy several times over on a 2 MiB Windows worker stack.
+    /// copy several times over on a 2 MiB Windows worker stack. Not on macOS, whose
+    /// std `Mutex` is a lazily boxed pthread mutex one word wider.
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn the_lead_book_stays_one_box_wide() {
         assert!(
             std::mem::size_of::<LeadBook>() <= 2 * std::mem::size_of::<usize>(),

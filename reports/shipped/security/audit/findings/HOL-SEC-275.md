@@ -1,7 +1,7 @@
 # HOL-SEC-275: a deleted access label could be assigned again and still opened its channel
 
 ```
-ID:          HOL-SEC-275                 Status: Fixed in 0.15 (embargoed until release)
+ID:          HOL-SEC-275                 Status: Fixed in 0.14.4
 Severity:    Low                         (Impact M: a plain member reads and posts in a
                                           restricted channel, takes its subgroup key and
                                           is served its history, while every screen says
@@ -16,8 +16,8 @@ Traces to:   R-CH-25, R-CH-01
 Attacker:    a member with the Manage roles permission and a modified client
 Found:       2026-11-28 (hostile review of the issues wave track i-ui, #174, finding F2)
 Affected:    every client since access labels (#32), through 0.14.3
-Fix commit:  pending (local branch fix/issues-ui)
-Disclosure:  with the release that ships it
+Fix commit:  030e5763b
+Disclosure:  published with 0.14.4
 ```
 
 ## Description

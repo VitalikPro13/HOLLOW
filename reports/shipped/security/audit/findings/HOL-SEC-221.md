@@ -47,7 +47,7 @@ server with its oldest restore point the settling undoes everything that device 
 members it admitted included, as "a vague answer undoes more"
 (DEVICE_PROOF_DESIGN 8.1) says.
 
-Decided (Vitalik, 2026-11-22): this stays the rule. A "not sure" settling of a server the
+Decided (Vitalii, 2026-11-22): this stays the rule. A "not sure" settling of a server the
 lost device founded, with no restore point before T, undoes everything that device did
 there, members it admitted included (DEVICE_PROOF_DESIGN 8.1). A not-sure T is the first
 fold of the oldest restore point held here and R must have folded before T, so such a

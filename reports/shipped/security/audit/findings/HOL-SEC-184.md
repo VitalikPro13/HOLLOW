@@ -14,6 +14,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   AS-11 (availability); G1 scale probe
 Attacker:    none needed (honest load at scale)
 Found:       2026-10-22 (wave g13, G1 scale probe, track s1b)
+Affected:    every release and relay build through 0.12.2
 ```
 
 ## Description

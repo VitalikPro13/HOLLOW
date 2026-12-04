@@ -1,8 +1,7 @@
 # HOL-SEC-233: Two exports at once could ship an unscrubbed database copy
 
 ```
-ID:          HOL-SEC-233                 Status: Fixed in the release after 0.14.3
-                                          (track a16-flakes, 2026-11-26)
+ID:          HOL-SEC-233                 Status: Fixed in 0.14.4
 Severity:    Low                         (Impact M: a link snapshot or a backup file
                                           carries this device's Olm account and sessions,
                                           MLS identity and groups and any stored recovery
@@ -22,8 +21,8 @@ Attacker:    none by itself: the person who later holds the backup file or the l
              device's snapshot receives secrets meant to stay on this device
 Found:       2026-11-26 (hostile review of track a16-flakes)
 Affected:    0.12.0 through 0.14.3
-Fix commit:  (lead fills in)
-Disclosure:  with the release that carries the fix
+Fix commit:  09ec7af18
+Disclosure:  published with 0.14.4
 ```
 
 ## Description

@@ -13,6 +13,7 @@ Boundary:    TB-2 (peer <-> peer), TB-1 for guests
 Traces to:   C-21, C-24; files inventory section 9 (H8 remainder, candidate A30)
 Attacker:    P-05 / P-06 member or asked holder; P-01 relay for public-channel guests
 Found:       2026-09-27, design A inventories
+Affected:    every release through 0.11.1
 ```
 
 ## Description

@@ -621,8 +621,10 @@ for killed instances to exit (a still-locked `messages.db` broke the next reset 
 rename and delete reaching members, edit/react/reply/delete in a channel, pin, @mention marker),
 `regress_social` (fresh: profile audience while a request is pending, nickname
 claim + lookup, block/unblock), `regress_media` (fresh, `-StepTimeoutSeconds 300`: video,
-auto-download gate at Off, a 40 MB file (share-backed until Nov 2026; since Hollow Share was removed it is refused with the "too big to send" notice, so the scenario needs updating), a `Voice message.ogg` attachment that
-goes out as a voice note), `regress_voice3` (three in a voice channel, one leaves, screen-share
+the auto-download switch turned off holding back a 6 MiB file until b taps Download, a 40 MiB
+file over the 34 MiB send limit that a's attach refuses with the "is too big to send" notice
+and that never reaches b, a `Voice message.ogg` attachment that goes out as a voice note and
+arrives with the switch still off), `regress_voice3` (three in a voice channel, one leaves, screen-share
 watch opt-in). Fixtures: `python scripts/make_regress_fixtures.py` (needs an ffmpeg with
 libx264 and libopus; `C:/ffmpeg/bin` has both). `regress_app_lock` is NOT in fleet_all and
 must not run on Vitalik's Windows account: the app lock's unlock secret lives in

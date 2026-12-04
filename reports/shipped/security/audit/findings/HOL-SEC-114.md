@@ -12,6 +12,7 @@ Boundary:    TB-3 (server members)
 Traces to:   HOL-SEC-097 residual (section 2 follow-up 3a)
 Attacker:    none (an honest kick or ban)
 Found:       2026-10-03 (HOL-SEC-097 fix)
+Affected:    none (caught before release)
 ```
 
 ## Description

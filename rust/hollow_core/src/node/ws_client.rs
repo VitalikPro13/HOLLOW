@@ -517,7 +517,7 @@ enum ServerMsg {
     LinkCodeReleased,
     LinkCodeError { error: String, #[serde(default)] code: String },
     LinkCodeResolved { code: String, peer_id: String },
-    /// The relay took a report; it names it back (empty from a relay before 0.15).
+    /// The relay took a report; it names it back (empty from a relay before 0.14.4).
     ReportAck { #[serde(default)] target: String, #[serde(default)] category: String },
     KillSignal { #[serde(default)] blob: String, #[serde(default)] issued_at_ms: i64, #[serde(default)] issuer: String },
     KillDeposited { #[serde(default)] stored: u32 },

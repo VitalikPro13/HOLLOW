@@ -1,7 +1,7 @@
 # HOL-SEC-274: unbounded media sections in an inbound voice or call offer
 
 ```
-ID:          HOL-SEC-274                 Status: Fixed on fix/176-memory-leak
+ID:          HOL-SEC-274                 Status: Fixed in 0.14.4
 Severity:    Medium                      (Impact M: every member a hostile participant has
                                           a leg to holds a transceiver per media section of
                                           its offer for the leg's life, about 1 MB each on
@@ -20,9 +20,9 @@ Boundary:    TB-3 (peer <-> peer, signals over the relay)
 Traces to:   R-ME-11
 Attacker:    P-03 a seated member, an admitted meeting guest or a DM friend
 Found:       2026-11-29 (hostile review of the #176 memory leak track)
-Affected:    every client since voice channels
-Fix commit:  TODO (lead)
-Disclosure:  embargoed until release
+Affected:    every client since voice channels, through 0.14.3
+Fix commit:  1658af7b4
+Disclosure:  published with 0.14.4
 ```
 
 ## Description
@@ -39,7 +39,7 @@ add several hundred megabytes to every member it had a leg to. Each section the
 sender may send on also fires a track event, which rebuilds a frame cryptor
 and walks the speaking poll's stats.
 
-An honest 0.14.x peer grows its leg by one section per mic re-capture (the leak
+An honest peer on 0.14.3 or older grows its leg by one section per mic re-capture (the leak
 #176 fixes), so after a long session it carries 50 to 120 idle sections. A plain
 drop at a low cap would have left such a peer's offer unanswered and its leg
 silent.
@@ -61,7 +61,7 @@ A refused voice leg or DM call description is never applied. The node hands the
 app `sdp_over_cap` instead (the signal type only, no SDP), and the app rebuilds
 the leg: a voice channel member that dials redials, the other side sends
 `leg_restart`, a DM call rebuilds its media session. A fresh connection has a
-few sections, so an honest 0.14.x peer keeps its voice and is rebuilt about once
+few sections, so an honest peer on 0.14.3 or older keeps its voice and is rebuilt about once
 every 30 mic re-captures. The rebuilds a peer can cause are spaced by
 `RebuildBackoff`: the first runs at once, each further one waits twice as long
 (30 s, then 60 s, up to 5 minutes), and a quiet 10 minutes starts over, so a

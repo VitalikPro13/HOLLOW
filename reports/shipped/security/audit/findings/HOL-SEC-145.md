@@ -9,6 +9,7 @@ Boundary:    TB-1, TB-2
 Traces to:   phase E+F olm C-OLM-03, -04, -06
 Attacker:    P-01 relay, P-03 stranger
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

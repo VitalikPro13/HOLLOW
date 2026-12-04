@@ -13,6 +13,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-24, C-25; candidate A24; files inventory (recovery pool)
 Attacker:    P-01 malicious relay
 Found:       2026-09-27 (design A inventory)
+Affected:    every release with the recovery pool through 0.11.1
 ```
 
 ## Description

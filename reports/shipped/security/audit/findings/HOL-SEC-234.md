@@ -1,8 +1,7 @@
 # HOL-SEC-234: A member a settling drops could keep the server's join key
 
 ```
-ID:          HOL-SEC-234                 Status: Fixed in the release after 0.14.3
-                                          (track a16-sec234, 2026-11-26)
+ID:          HOL-SEC-234                 Status: Fixed in 0.14.4
 Severity:    Medium                      (Impact M: a member the owner's restore drops,
                                           typically one the stolen device let in, keeps a
                                           working invite key, so it can ask to join again or
@@ -23,8 +22,8 @@ Attacker:    a member the cut-off device admitted after the person lost it (an a
              of whoever holds that device), with an unmodified client
 Found:       2026-11-26 (two reviewers by reading; proven by the harness test below)
 Affected:    0.14.3
-Fix commit:  (lead fills in)
-Disclosure:  with the release that carries the fix
+Fix commit:  0f423e3b8
+Disclosure:  published with 0.14.4
 ```
 
 ## Description

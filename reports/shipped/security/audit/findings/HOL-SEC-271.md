@@ -1,7 +1,7 @@
 # HOL-SEC-271: a join ask its joiner gave up was still admitted from the join ring
 
 ```
-ID:          HOL-SEC-271                 Status: Fixed in 0.15 (embargoed until release)
+ID:          HOL-SEC-271                 Status: Fixed in 0.14.4
 Severity:    Low                         (Impact L: members count a person who left
                                           before being let in, list them, and send server
                                           traffic to their devices until a kick or the
@@ -17,8 +17,8 @@ Traces to:   R-CR-20, R-CR-19, C-15
 Attacker:    none needed (a stranger with an invite link for the fix's own bounds)
 Found:       2026-11-27 (residual of the leave-while-pending fix, b5effce59)
 Affected:    every client with parked joins (0.12 on), through 0.14.3
-Fix commit:  pending (local branch security/hol-sec-271-join-withdrawal)
-Disclosure:  with the release that ships it
+Fix commit:  fc4294054
+Disclosure:  published with 0.14.4
 ```
 
 ## Description
@@ -60,7 +60,7 @@ server while the joiner is out. From its point no admission on a covered ask ope
 folded before it stands, and a newer ask is never spent. Because the author picks the
 op's point, the record can do no more than a kick the same author could backdate there.
 At most 8 withdrawals per joiner and 1024 in all are kept, past which the recorder
-holding the most gives up its oldest. Checkpoints carry them. A 0.14 member cannot read a
+holding the most gives up its oldest. Checkpoints carry them. A member on 0.14.3 or older cannot read a
 withdrawal; it skips the parked ask when it reads a newer member's refusal resolution
 first, and an admission it makes stands wherever it folds before a record.
 
@@ -77,9 +77,9 @@ stranger's device. All three are fixed above.
 
 ## Residuals
 
-- A 0.14 member that reads the ring before any 0.15 member admits still admits the ask;
+- A member on 0.14.3 or older that reads the ring before any 0.14.4 member admits still admits the ask;
   its admission stands wherever it folds before a record and is void where a record
-  folds first. With only 0.14 members back, the ask admits as before.
+  folds first. With only older members back, the ask admits as before.
 - A withdrawal is recorded only where a member with kick rights meets the ask. Where none
   ever does, the live refusals hold, but the fold has no record for a later 0.14
   admission to meet.

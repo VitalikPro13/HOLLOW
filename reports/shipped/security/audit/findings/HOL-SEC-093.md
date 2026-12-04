@@ -16,6 +16,7 @@ Boundary:    TB-4 (server members)
 Traces to:   C-15; decision D2 (2026-10-02); phase B re-check crdt A-06 (PARTIAL), CRDT-S1
 Attacker:    P-05 member with a modified client
 Found:       2026-10-02 (phase B re-check)
+Affected:    none (caught before release)
 ```
 
 ## Description

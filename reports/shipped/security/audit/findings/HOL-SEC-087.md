@@ -12,6 +12,7 @@ Boundary:    TB-2 (contacts)
 Traces to:   C-13; HOL-SEC-036 (the block gaps closed then)
 Attacker:    a friend we blocked
 Found:       2026-10-02 (phase B re-check, dm A-DM-19 and A-DM-27)
+Affected:    every release with blocking through 0.11.1
 ```
 
 ## Description

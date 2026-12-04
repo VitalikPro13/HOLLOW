@@ -13,6 +13,7 @@ Boundary:    TB-1 (client <-> relay), TB-2 (peer <-> peer)
 Traces to:   C-08, C-10, C-21, C-30; threat model F-20 (KeyBundle / KeyRequest), AT-3 "MITM the key exchange"; authz row A-DM-03
 Attacker:    P-01 hostile relay (the official operator, any self-hosted operator, anyone who compromises a relay host)
 Found:       2026-09-26, phase B, walking the KeyBundle row: "what authenticates each Curve25519 key that ends up in a session?"
+Affected:    0.8.2 to 0.11.1
 ```
 
 ## Description

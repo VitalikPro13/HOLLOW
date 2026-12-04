@@ -9,6 +9,7 @@ Boundary:    TB-1
 Traces to:   phase E+F media C-MEDIA-03; claim C-21
 Attacker:    P-01 relay operator
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release with the media forwarder through 0.11.1
 ```
 
 ## Description

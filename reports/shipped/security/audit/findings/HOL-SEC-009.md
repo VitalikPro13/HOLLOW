@@ -15,6 +15,7 @@ Boundary:    TB-2 (peer <-> peer), TB-1 (relay)
 Traces to:   C-17, C-18, C-20; candidates C1, C4, C5, C13; authz rows A-CH01, A-CH10, A-CH11
 Attacker:    P-03 stranger who knows the server id, P-01 with its own keys, P-05 member (posting and moderation rules)
 Found:       2026-09-26, phase B channel and transport passes; confirmed by reading and test 2026-09-27
+Affected:    every release with public channels through 0.11.1
 ```
 
 ## Description

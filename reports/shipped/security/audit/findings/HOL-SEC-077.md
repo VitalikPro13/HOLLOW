@@ -13,6 +13,7 @@ Traces to:   C-01, C-02, C-03; AR-02; candidates F2 (unbound half), F3, F6;
              the stolen-device half of HOL-SEC-041
 Attacker:    P-08 (own removed device, stolen and usable), P-09 (a holder of a backup file)
 Found:       2026-09-26 (AR-02, while writing the claims); designed as ID-1, 2026-09-30
+Affected:    every release through 0.11.1
 ```
 
 ## Description

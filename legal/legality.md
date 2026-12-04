@@ -1,6 +1,6 @@
 # Hollow: Legal Research
 
-*Last updated: Jul 10, 2026*
+*Last updated: Dec 4, 2026*
 
 Research into age verification laws, illegal-content/CSAM, encryption regulations, and legal liability for encrypted messaging infrastructure providers. Covers the US, UK, and EU.
 
@@ -232,7 +232,7 @@ In force since February 2024. Creates a tiered regulatory framework [44][45]:
 - Currently designated: Google, Meta, Amazon, Apple, TikTok, X, Wikipedia, Booking.com [43].
 - WhatsApp is designated a VLOP only for its "Channels" feature; private messaging is excluded [43].
 
-**Note on public channels:** Hollow removed its public channels in 0.15, so no Hollow feature now disseminates content to an unlimited audience. The private messaging portion remains excluded regardless.
+**Note on public channels:** Hollow removed its public channels, and the website that showed them, in 0.14.4. Every channel is now end-to-end encrypted for the server's members, so no Hollow feature shows content to people outside a server. The private messaging portion remains excluded regardless.
 
 ### GDPR for Zero-Data Services
 
@@ -546,7 +546,7 @@ The way to make the no-capability position unambiguous, and to demonstrate good 
 
 4. **Legal harassment.** Even with perfect legal standing, a provider can be dragged through proceedings (Windscribe: 2 years before acquittal [28]). This is the realistic risk: not liability, but cost of defense.
 
-5. **Public channels, removed in 0.15.** Hollow used to let a server open single channels to anyone holding its identifier, and the project's website showed them under hollow.anonlisten.com. Both are gone. Every channel is now end-to-end encrypted for the server's members, and current clients drop any public post an older client still sends. A client older than 0.15 that still holds a channel as public can keep serving it to visitors until the close reaches it or it updates; one device of an admin running a current version writes that close once for each such channel. A server can still hand out an open invite link, and anyone holding it can join; that is the server operator's choice, as it is for a self-hosted Matrix homeserver or Mastodon instance. Joining makes a person a member, and the relay still carries only ciphertext it cannot read. The private messaging portion is excluded from the DSA definition outright [44].
+5. **Public channels, removed in 0.14.4.** Hollow used to let a server open single channels to anyone holding its identifier, and the project's website showed them under hollow.anonlisten.com. Both are gone. Every channel is now end-to-end encrypted for the server's members, and current clients drop any public post an older client still sends. A client older than 0.14.4 that still holds a channel as public can keep serving it to visitors until the close reaches it or it updates; one device of an admin running a current version writes that close once for each such channel. A server can still hand out an open invite link, and anyone holding it can join; that is the server operator's choice, as it is for a self-hosted Matrix homeserver or Mastodon instance. Joining makes a person a member, and the relay still carries only ciphertext it cannot read. The private messaging portion is excluded from the DSA definition outright [44].
 
 6. **Future legislation.** The law could change. Maintaining zero-knowledge architecture is the best hedge.
 

@@ -9,6 +9,7 @@ Boundary:    TB-2
 Traces to:   claim C-29; same family as HOL-SEC-129; found while triaging an Aikido path-traversal report on 2026-10-06
 Attacker:    P-04 malicious friend or P-05 co-member who can send a file (a plain client is enough, since `hollow` is an ordinary file name)
 Found:       2026-10-06 (scanner triage session)
+Affected:    every release through 0.12.0
 ```
 
 ## Description

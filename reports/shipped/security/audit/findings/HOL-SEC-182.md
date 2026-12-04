@@ -14,6 +14,7 @@ Boundary:    TB-3 (own identity and its devices), TB-1
 Traces to:   C-03; design ID-1 (HOL-SEC-077)
 Attacker:    P-08 holder of the removed device (benefits, does not cause it)
 Found:       2026-10-23 (wave g13, while fixing a flaky harness test)
+Affected:    0.12.0 to 0.12.2
 ```
 
 ## Description

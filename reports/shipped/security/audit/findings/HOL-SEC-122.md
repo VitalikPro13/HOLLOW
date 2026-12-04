@@ -13,6 +13,7 @@ Boundary:    TB-3 (server members), TB-2 (contacts)
 Traces to:   phase B matrix files A-F7, transport A-T20 (HOL-SEC-102 residual)
 Attacker:    any device in a room with us that knows the file id
 Found:       2026-10-03 (matrix rebuild)
+Affected:    none (caught before release)
 ```
 
 ## Description

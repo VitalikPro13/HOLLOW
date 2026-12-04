@@ -1,6 +1,6 @@
 # Hollow Protocol Whitepaper
 
-**Version 0.14.3**\
+**Version 0.14.4**\
 **Author: Vitalii Rovinskyi**\
 *This document was generated with the assistance of Claude (AI). All technical content reflects the author's architecture and design decisions. Some sections may not match the version number shown above until the next release.*
 
@@ -1038,9 +1038,9 @@ The full visibility predicate is therefore evaluated in order: Owner always; an 
 
 ### 11.6 Public Channels (Removed)
 
-Public channels were removed in 0.15. They were the one part of a server that people outside it could read. Their posts crossed the relay as signed plaintext, anyone in the server's room could read them, and the project's website showed them to anyone holding the server's identifier. A channel that was public is now an ordinary channel. Its members and history stay, and new posts, edits, reactions and files go through the server's MLS group like any other channel. A community that wants to stay open shares an open invite link, and everything inside stays end-to-end encrypted.
+Public channels were removed in 0.14.4. They were the one part of a server that people outside it could read. Their posts crossed the relay as signed plaintext, anyone in the server's room could read them, and the project's website showed them to anyone holding the server's identifier. A channel that was public is now an ordinary channel. Its members and history stay, and new posts, edits, reactions and files go through the server's MLS group like any other channel. A community that wants to stay open shares an open invite link, and everything inside stays end-to-end encrypted.
 
-A client older than 0.15 may still send public posts, edits, reactions and deletions, and the old guest requests. A current client drops each of them before any handler reads it, so nothing in them is stored or shown. Posts an older client sends to a formerly public channel therefore reach only other older clients until those update.
+A client older than 0.14.4 may still send public posts, edits, reactions and deletions, and the old guest requests. A current client drops each of them before any handler reads it, so nothing in them is stored or shown. Posts an older client sends to a formerly public channel therefore reach only other older clients until those update.
 
 Older clients can also still leak. A 0.14 client that holds a channel as public keeps answering guests' requests for it in the clear through the relay, and that includes the posts and files current clients sent over MLS. So current clients close each such channel with the same `ChannelPublicChanged` operation a 0.14 client wrote when an admin turned the switch off. A 0.14 client keeps whichever of an opening and a close is newer, so the close is dated after the newest opening the current client knows of. Each member who may manage channels writes it from one caught-up, on-screen device, once per opening, so a member still on 0.14 cannot hold it up. Older clients apply the close and stop serving the channel. Turning the flag off is the only form of that operation a current client accepts, and an owner's checkpoint carries the flag forward only until the owner's client has applied the close. A 0.14 client serves the channel until the close reaches it. If a 0.14 admin turns the switch back on, current clients refuse that operation and never pass it on. They close the channel again once an admin's current client sees the reopening. The flag still parses in stored server state, and no access, sending or serving rule reads it.
 

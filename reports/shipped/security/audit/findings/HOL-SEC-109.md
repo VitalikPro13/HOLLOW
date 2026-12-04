@@ -11,6 +11,7 @@ Boundary:    TB-1
 Traces to:   phase B re-check media A-MED-09; HOL-SEC-053, HOL-SEC-054
 Attacker:    P-01 / P-02
 Found:       2026-10-02 (phase B re-check)
+Affected:    none (caught before release)
 ```
 
 ## Description

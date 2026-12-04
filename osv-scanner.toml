@@ -65,4 +65,4 @@ name = "curve25519-dalek"
 version = "4.1.3"
 ecosystem = "crates.io"
 vulnerability.ignore = true
-reason = "RUSTSEC-2026-0620: the AVX-512 backend of 4.1.3 compiles only under a nightly rustc and every shipped build is stable; 5.x is at the fixed 5.1.0. Scoped to 4.1.3 so a 5.x below 5.1.0 still fails; cargo deny still judges 4.1.3 by advisory id. See rust/deny.toml."
+reason = "RUSTSEC-2026-0620: the AVX-512 backend of 4.1.3 compiles only under a nightly rustc and every shipped build is stable; 5.x is at the fixed 5.1.0. Scoped to 4.1.3 so a 5.x below 5.1.0 still fails. This override hides EVERY OSV advisory for 4.1.3; cargo deny still judges 4.1.3 by advisory id, so only a GHSA that never reaches RustSec would go unseen. Same revisit and drop triggers as rust/deny.toml."

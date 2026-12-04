@@ -15,6 +15,7 @@ Boundary:    TB-3 (own identity and its devices), TB-2
 Traces to:   C-01, C-03, C-04; design ID-1 (HOL-SEC-077)
 Attacker:    P-08 holder of a removed device
 Found:       2026-10-22 (wave g13, track c-roster, outside its scope; confirmed by its reviewer)
+Affected:    0.12.0 to 0.12.2
 ```
 
 ## Description

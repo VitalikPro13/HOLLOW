@@ -4990,7 +4990,7 @@ mod tests {
         );
     }
 
-    /// Public channels are removed (0.15): no fold admits opening one, the owner's own
+    /// Public channels are removed (0.14.4): no fold admits opening one, the owner's own
     /// op included, and one applied anyway changes nothing; the close a 0.14 replica
     /// still needs is admitted and clears the flag as 0.14 applies it.
     #[test]

@@ -1,7 +1,7 @@
 # HOL-SEC-272: a channel post or change for a server with no local state skipped its live gates
 
 ```
-ID:          HOL-SEC-272                 Status: Fixed in 0.15
+ID:          HOL-SEC-272                 Status: Fixed in 0.14.4
 Severity:    Low                         (Impact L: a validly signed post from someone who
                                           is not a member is stored and shown under a
                                           server id the device holds no state for;
@@ -18,8 +18,8 @@ Traces to:   R-CH-02, C-17
 Attacker:    a member of an MLS group whose server state this device does not hold
 Found:       2026-11-28 (builder of track T7-PUBCH, session A; confirmed by the hostile review)
 Affected:    every client since the channel ingest took an optional state, through 0.14.3
-Fix commit:  (the 0.15 public channels removal)
-Disclosure:  published with 0.15
+Fix commit:  39d5d2db5
+Disclosure:  published with 0.14.4
 ```
 
 ## Description

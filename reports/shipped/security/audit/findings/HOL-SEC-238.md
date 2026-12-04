@@ -1,7 +1,7 @@
 # HOL-SEC-238: the updater could apply a file another download was still writing, had no download cap, and replaced the macOS and Windows app without a way back
 
 ```
-ID:          HOL-SEC-238                 Status: Fixed (embargoed, ships with the next release)
+ID:          HOL-SEC-238                 Status: Fixed in 0.14.4
 Severity:    Low                         (three Low items. N1: Impact H only with a hostile
                                           update host that also serves bytes for the second
                                           download, Exploitability L: the person must press
@@ -20,8 +20,8 @@ Traces to:   R-DI-01, R-DI-07, R-DI-10, C-DIST-06
 Attacker:    whoever serves the update files; none for N3
 Found:       2026-11-26 (review of an outside claim list, claim 5)
 Affected:    every desktop client through 0.14.3
-Fix commit:  pending (local branch security/hol-sec-238-updater)
-Disclosure:  with the release that carries the fix
+Fix commit:  618bc10ac
+Disclosure:  published with 0.14.4
 ```
 
 ## Description

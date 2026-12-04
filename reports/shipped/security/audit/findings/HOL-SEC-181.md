@@ -16,6 +16,7 @@ Boundary:    TB-2 (contacts), TB-3 (own devices)
 Traces to:   C-12; HOL-SEC-112, HOL-SEC-113, HOL-SEC-115
 Attacker:    none needed
 Found:       2026-10-23 (wave g13, track readd, from a harness test that failed on the merged tree)
+Affected:    0.12.0 to 0.12.2
 ```
 
 ## Description

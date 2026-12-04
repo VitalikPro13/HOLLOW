@@ -17,6 +17,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-25; HOL-SEC-065 residual
 Attacker:    P-06 anyone with a legacy server's id
 Found:       2026-09-29 (A-D4 residual, session 17)
+Affected:    the official relay until Sep 29, 2026; no released client used it
 ```
 
 ## Description

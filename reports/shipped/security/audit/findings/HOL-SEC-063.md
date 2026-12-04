@@ -16,6 +16,7 @@ Traces to:   C-25; candidates A17, I4 (fetch sockets); relay inventory A.1..A.4,
 Attacker:    P-01 operator of a second relay the victim connects to; P-06 anyone in a room with a
              fetch socket (presence)
 Found:       2026-09-26 (phase B), re-confirmed 2026-09-27 in the design A inventory
+Affected:    the official relay and every relay build through 0.11.1
 ```
 
 ## Description

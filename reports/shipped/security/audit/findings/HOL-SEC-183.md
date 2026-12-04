@@ -16,6 +16,7 @@ Traces to:   AS-11 (availability); same class as HOL-SEC-069
 Attacker:    P-03 stranger with throwaway identities on a few addresses
 Found:       2026-10-23 (wave g13, phase G2 traffic work, by reading the uWebSockets source; a
              hostile design review then estimated it cheaper)
+Affected:    the official relay and every relay build through 0.12.2
 ```
 
 ## Description

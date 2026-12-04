@@ -403,7 +403,7 @@ These are handled directly in `handle_incoming_request()`:
 - `ProfileRelay` — delegates to `social::handle_profile_relay()` (saves profile + avatar with timestamp check, emits ProfileUpdated).
 - `PeerDisconnecting` — emits PeerDisconnected.
 
-**Removed public channels (0.15):** `RetiredPublic {}` (all twelve old `pub_*` tags) is `Lane::Retired`, so every lane check refuses an old client's frame before dispatch; the arm only logs `[HOLLOW-SECURITY] Dropped a removed public-channel frame`.
+**Removed public channels (0.14.4):** `RetiredPublic {}` (all twelve old `pub_*` tags) is `Lane::Retired`, so every lane check refuses an old client's frame before dispatch; the arm only logs `[HOLLOW-SECURITY] Dropped a removed public-channel frame`.
 
 **File transfer:**
 - `FileRequest` — reads file from disk, AES-encrypts, sends FileHeader + streams data. Arrives carried in Olm (as do `FileUnavailable`, `EmoteRequest`/`EmoteAssets`, `AutoDownloadPref`, `DmSyncRequest`); a plaintext copy is dropped at the relay entry.

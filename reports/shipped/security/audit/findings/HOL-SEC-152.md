@@ -9,6 +9,7 @@ Boundary:    TB-3, TB-4
 Traces to:   phase E+F identity C-IDENTITY-02; claims C-01, C-02
 Attacker:    P-08 master-key holder with P-02 or luck
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    none (caught before release)
 ```
 
 ## Description

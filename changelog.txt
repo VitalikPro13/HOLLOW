@@ -1,3 +1,84 @@
+v0.14.4 - IP Privacy, Share Switching & macOS Audio Devices
+
+No breaking changes, so 0.14.3 and 0.14.4 work together. Self-hosters who update their relay get reports saved within seconds, with a backup kept through a damaged save.
+
+SECURITY
+
+- Important security fixes for account recovery, invite links, desktop updates, calls, screen shares, device links and backups
+- Photos you send in TIFF, DNG, PSD and JXL files and 3GP videos now lose their location and camera data, like JPEG and PNG already did
+
+PRIVACY & PROTECTION
+
+- Calls, voice rooms and screen shares with people who aren't your friends now go through the relay only, so they can't see your IP address
+- A new setting, Direct connections with non-friends, lets you connect directly when both of you turn it on
+- Hollow looks up your public address only through your relay, no longer through Google or Cloudflare
+
+REMOVED
+
+- Public channels and their web viewer are removed, and every channel is for members only
+- Hollow Share is removed, so files over 34 MB can't be sent for now
+- Files you downloaded from a share to your own folders stay readable
+- Automatic downloads are now a plain on/off switch
+
+VOICE & CALLS
+
+- You can change what you share without stopping the share (#172)
+- A recording stops when the share or call ends and never films your whole screen (#171)
+- Entering and leaving a stream's fullscreen no longer flickers (#170)
+- Fixed a shared window on Windows turning skewed after a resize (#165)
+- Closing a shared window now ends the share instead of freezing on its last frame
+- Fixed Hollow crashing on Linux when you stop a screen share (#166)
+- Fixed memory growing each time you toggle noise suppression or switch your mic or camera (#176)
+- Joining or starting a meeting while you're in a voice room now asks before you leave it (#175)
+- Calls and screen shares recover after a short relay drop instead of staying stuck
+
+PHONES
+
+- The call bar shows Unstable connection or Reconnecting while a call's link has trouble
+- Fixed Android sometimes failing to connect after you reopen Hollow
+- Friend pictures are back on iPhone notifications
+- Android voice room notifications show the server's picture
+
+MESSAGES
+
+- The message hover bar sits in the message's own corner, so it no longer covers the message above or blocks scrolling (#167)
+- Emotes and emoji in reactions are bigger, and easier to tap on phones (#82)
+
+PROFILES
+
+- A chosen name color now looks the same to everyone (#168)
+- A profile opened from a voice room, call tile or stream shows the member's server role, labels and nickname (#173)
+- A friend's new picture shows in notifications without restarting Hollow
+
+SERVERS
+
+- A channel's access settings count only labels the server still has (#174)
+- Invite links made before an owner's recovery are paused, and the invite dialog shows this, with a reset for the owner
+- A server whose owner's recovery left you out now tells you, instead of quietly failing
+- Members show their names instead of bare ids after a phrase restore
+- Reporting someone says Report sent only once the relay confirms it
+
+FRIENDS
+
+- The Requests list says when more friend requests are waiting for room
+
+MACOS
+
+- A microphone or speaker chosen in Settings now applies on macOS, at call start and mid-call, as it already did on Windows
+- Calls no longer play at half speed and a lower pitch while AirPods or another Bluetooth headset are your microphone
+- The Change what you share list no longer shows a small helper window named Window
+- A call recording now captures the whole call, not only your microphone
+
+LINUX
+
+- You can drag files from Dolphin and other KDE apps into a chat (#169)
+
+SELF-HOSTING
+
+- On a relay without TURN, people who aren't friends connect only when both allow direct connections, and voice rooms and meetings tell you
+- The relay saves reports within seconds, keeps the last good save as a backup, and never replaces a damaged file with an empty one
+- The setup says what the public stats page can tell an outsider instead of recommending it
+
 v0.14.3 - Phrase Restore, Phone Servers, System Calls & Sticker Previews
 
 No breaking changes, so 0.14.2 and 0.14.3 work together. Self-hosters, update your relay too, so access-key seats come back when a device disconnects, a members-only relay stays shut while its key file cannot be read, and the ready-made relay now also runs on Ubuntu 26.10.

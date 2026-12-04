@@ -1,7 +1,7 @@
 # HOL-SEC-270: file size caps bypassed by an asked holder's stream and a raised server limit
 
 ```
-ID:          HOL-SEC-270                 Status: Fixed, held for the release after 0.14.3
+ID:          HOL-SEC-270                 Status: Fixed in 0.14.4
 Severity:    Medium                      (Impact M: a peer fills the receiver's disk with a
                                           file of any size, or a server admin lifts every
                                           member's receive limit; Exploitability M: the
@@ -16,8 +16,8 @@ Traces to:   R-AR-13, C-24
 Attacker:    a device we asked for a file; a server owner or admin
 Found:       2026-11-28 (hostile review of the Hollow Share removal, session A)
 Affected:    every release through 0.14.3
-Fix commit:  pending (security/hol-sec-270-remove-share)
-Disclosure:  with the release that ships the fix
+Fix commit:  cd1b2c8f9
+Disclosure:  published with 0.14.4
 ```
 
 ## Description

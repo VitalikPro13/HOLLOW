@@ -9,6 +9,7 @@ Boundary:    TB-4
 Traces to:   phase E+F local C-LOCAL-02, C-LOCAL-03; relay_push C-RP-04; claim C-35
 Attacker:    P-09 whoever holds the locked device
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release with App Lock through 0.11.1
 ```
 
 ## Description

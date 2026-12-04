@@ -9,6 +9,7 @@ Boundary:    TB-1
 Traces to:   phase E+F relay_push C-RP-01; AR-15, AR-19 (their "rare reboot" loss became attacker-triggered)
 Attacker:    P-03 stranger with a throwaway identity
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    the official relay and every relay build through 0.11.1
 ```
 
 ## Description

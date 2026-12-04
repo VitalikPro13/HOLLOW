@@ -98,7 +98,7 @@ Signature: `fn set_channel_visibility(server_id: String, channel_id: String, vis
 ### crdt.rs:set_channel_posting()
 Signature: `fn set_channel_posting(server_id: String, channel_id: String, posting: String) -> Result<(), String>`. Sends `NodeCommand::SetChannelPosting`. Posting values: "everyone", "moderator", "admin". Same UI-only enforcement caveat as visibility.
 
-### crdt.rs:set_channel_public() (removed in 0.15)
+### crdt.rs:set_channel_public() (removed in 0.14.4)
 Gone with public channels, along with `request_public_channels`, `request_public_channel_sync`, `request_public_file` and `leave_guest_room`; every channel uses the MLS/Olm path.
 
 ### crdt.rs:update_channel_layout()

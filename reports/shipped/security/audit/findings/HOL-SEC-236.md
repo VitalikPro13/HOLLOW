@@ -1,7 +1,7 @@
 # HOL-SEC-236: Sharing a room with us was enough to get a key request from each of our devices
 
 ```
-ID:          HOL-SEC-236                 Status: Fixed on local branch (2026-11-27), embargoed
+ID:          HOL-SEC-236                 Status: Fixed in 0.14.4
 Severity:    Low                         (Impact L, privacy: a stranger learned which of our
                                           devices were online and got a request signed by
                                           each device key; nothing opened to it by this
@@ -19,6 +19,8 @@ Traces to:   R-E2-15; HOL-SEC-040 (its "a stranger can still complete an Olm key
 Attacker:    P-02 stranger, P-03 room peer
 Found:       2026-11-26 (builder A-SOCIAL2, session A)
 Affected:    every client since the WS transport, through 0.14.3
+Fix commit:  36bb3d5a8
+Disclosure:  published with 0.14.4
 ```
 
 ## Description

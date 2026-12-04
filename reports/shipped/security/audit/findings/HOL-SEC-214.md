@@ -117,7 +117,7 @@ a name pointing at a proxy in front of the server is never taken; a forwarder-on
 (no TURN) moves only to an address one of the machine's interfaces holds, since the TLS pin
 alone would also pass a port-443 passthrough (sslh, a front HAProxy, the same key elsewhere),
 so one behind NAT is confirmed by hand, and check-host fails naming both addresses until it
-is (second review finding 5, option C, Vitalik Nov 21). The follower
+is (second review finding 5, option C, Vitalii, 2026-11-21). The follower
 also puts hand edits of these address fields back within five minutes.
 
 A bare IP address or a LAN address typed for a relay only the home network uses gets no

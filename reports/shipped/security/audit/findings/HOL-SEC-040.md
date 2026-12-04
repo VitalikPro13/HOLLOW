@@ -17,6 +17,7 @@ Boundary:    TB-1 (relay), TB-2 (peer <-> peer)
 Traces to:   C-24; candidates J1, J2, J3, J6 (evidence relay:12, 13, 14, dm:S-23, transport:S-14)
 Attacker:    P-02 stranger, P-03 room peer
 Found:       2026-09-26, phase B relay and transport passes; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

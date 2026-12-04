@@ -1,7 +1,7 @@
 # HOL-SEC-237: any server co-member learned a member's IP address with no click
 
 ```
-ID:          HOL-SEC-237                 Status: Fixed on security/hol-sec-237-nonfriend-relay
+ID:          HOL-SEC-237                 Status: Fixed in 0.14.4
 Severity:    Medium (Impact M: the public and LAN address of a member, a location
                                 hint and a target for flooding;
              Exploitability H: joining a server through an open invite is free,
@@ -17,8 +17,8 @@ Boundary:    TB-2 (co-members of a server), meeting participants
 Traces to:   R-ME-08; claim C-21; WHITEPAPER 6 (address visibility)
 Found:       2026-11-26 (claims review of an outside report, claim 10)
 Affected:    every release up to 0.14.3
-Fix commit:  TODO (lead)
-Disclosure:  embargoed until release
+Fix commit:  f5eb9f9e3, 5222fce7c
+Disclosure:  published with 0.14.4
 ```
 
 ## Description
@@ -82,8 +82,8 @@ The public STUN servers are gone; the relay's own coturn is the only STUN server
 
 ## Not covered
 
-Hollow Share and files over 34 MB keep their STUN-only direct lane (the setting texts
-say so); Share is being removed (tmp7 item 13). On a relay without TURN, connections
+Hollow Share and its STUN-only direct lane for files over 34 MB were removed in the same
+release (HOL-SEC-270), so no file lane goes around the rule any more. On a relay without TURN, connections
 with non-friends now fail unless both people allow direct connections with non-friends.
 On a relay without a media forwarder, each relayed viewer of a share gets its own copy
 over TURN from the sharer. A connection already open keeps its route until a restart.

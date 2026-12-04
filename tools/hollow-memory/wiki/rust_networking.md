@@ -45,7 +45,7 @@ our roster; design ID-1R), `SetDoor { room_code, door }` (the newest door of a s
 written itself, joins of that room prove it), `LeaveRoom`, `Subscribe { room_code, topics }`,
 `SetOfflineBuffer`. Data: `SendToRoom` (0x03), `SendDirect` (0x04),
 `SendDirectImage` (0x08), `SendBinaryDirect` (0x02), `SendToRoomTopic` (0x07), `SendChannelDirect`
-(0x09), `Carry` (writes nothing here: the sealing stage hands it to the node's Olm lane). `SendPublic` (0x0A) was removed with public channels in 0.15; the client never sends 0x0A. Control:
+(0x09), `Carry` (writes nothing here: the sealing stage hands it to the node's Olm lane). `SendPublic` (0x0A) was removed with public channels in 0.14.4; the client never sends 0x0A. Control:
 `CheckPeers`, `DiscoverPeers`, `GetTurnCredentials`, `GetMediaForwarder`, `Claim/Release/ResolveNickname`,
 `Claim/Release/ResolveLinkCode`, `RegisterPushToken`, `UnregisterPushToken`, `SetPushPrefs`,
 `SetTopicBuffer`, `TopicCatchup`, `KillDeposit`, `KillAck`, `LockGet`, `LockPut`, `ReportUser`,

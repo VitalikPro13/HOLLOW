@@ -15,6 +15,7 @@ Boundary:    TB-1 (client <-> relay), the relay host itself
 Traces to:   SECURITY_AUDIT_PLAN.md section 4 "H"; C-26 (the Firebase credential)
 Attacker:    any client or stranger reaching a service on the box, who becomes P-01 through one bug
 Found:       2026-09-29 (session 18: `systemd-analyze security hollow-relay` = 9.2 UNSAFE)
+Affected:    the official relay box before Sep 30, 2026
 ```
 
 ## Description

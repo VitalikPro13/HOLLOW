@@ -14,6 +14,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   AS-11 (availability); AR-28; same class as HOL-SEC-007; AT-5 (parsers of peer bytes)
 Attacker:    P-03 stranger who knows a master id
 Found:       2026-10-22 (wave g13, track i-image-check, by fuzzing the new image check)
+Affected:    0.12.0 to 0.12.2
 ```
 
 ## Description

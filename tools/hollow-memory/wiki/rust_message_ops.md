@@ -126,7 +126,7 @@ Parameters: `olm`, `crypto_store`, `mls`, `server_states`, `event_tx`, `ws_cmd_t
 
 ### MLS vs Olm broadcasting pattern
 
-All 5 channel operations (send, edit, delete, add reaction, remove reaction) take the same dual-path MLS/Olm pattern for every channel (public channels were removed in 0.15; there is no plaintext path any more). Try MLS, fall back to Olm fan-out:
+All 5 channel operations (send, edit, delete, add reaction, remove reaction) take the same dual-path MLS/Olm pattern for every channel (public channels were removed in 0.14.4; there is no plaintext path any more). Try MLS, fall back to Olm fan-out:
 
 ```
 let use_mls = mls.as_ref().is_some_and(|m| m.has_group(&server_id));
@@ -449,7 +449,7 @@ DB path: `~/.hollow/messages.db`.
 
 12. **Channel posts carry a DEVICE proof (0.14, track C, `node/post_proof.rs`)** beside the master signature: a post (`hollow-msg-dev1`) or an edit (`hollow-edit-dev1`) is signed by the device over the version it holds, its words included; deletions (`hollow-del-dev1`), reactions (`hollow-react-dev1`), link cards (`hollow-card-dev1`) and file cards (`hollow-filemeta-dev1`) carry their own domain-separated proofs. `post_proof::refused` / `change_refused` / `item_refused` judge them live (`handle_envelope_channel_message` and every live transport) and in backfill: each needs a counted device, a carried post window (`DeviceRetired.posts_until_ms`) or a date before the server's cut. A backfilled edit is judged at the held post's date; a 0.13 member's proof-less post past the cut is refused. A post refused because no roster of its member is held asks one member of another identity for that roster and catches the channel up once it lands. A row keeps the proof of the version it holds.
 13. **No state, no change (HOL-SEC-272).** Every live channel ingest (post, edit, card, deletion, reaction add and remove, file card) needs our state for the server the frame names: each handler takes it through `live_change_state` (posts: their own let-else), and the gates (`live_change_dropped`, `post_proof::refused`, `change_refused`) take a `&ServerState`, never an Option, so no caller can pass "nothing to judge". The swarm arms drop first: Olm via `olm_change_for_unknown_server`, MLS via `mls_change_state` (holding a server's group is no state). A server we left keeps its rows as history; sync backfill for servers we hold is unchanged.
-14. **Deleted posts stay with members (HOL-SEC-194, c7caff62).** The sync page (deleted rows with their text) goes only to a current member who may see the channel (`crypto_handler::sync_partner`), and a non-member asking for any channel file gets no answer (`channel_readable_by` is membership AND `can_see_channel` since public channels went in 0.15).
+14. **Deleted posts stay with members (HOL-SEC-194, c7caff62).** The sync page (deleted rows with their text) goes only to a current member who may see the channel (`crypto_handler::sync_partner`), and a non-member asking for any channel file gets no answer (`channel_readable_by` is membership AND `can_see_channel` since public channels went in 0.14.4).
 
 ---
 

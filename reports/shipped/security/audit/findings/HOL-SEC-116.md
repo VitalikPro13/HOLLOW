@@ -13,6 +13,7 @@ Boundary:    TB-2 (direct peers)
 Traces to:   HOL-SEC-102 residual (section 2 follow-up 3c)
 Attacker:    a data channel peer
 Found:       2026-10-03 (HOL-SEC-102 fix)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

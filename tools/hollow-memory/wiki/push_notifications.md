@@ -182,7 +182,7 @@ db_passphrase) -> Vec<FetchedDm>`.
   sender lands in the one shared thread. Single-device → every resolve is identity.
 - Joins exactly one DM room (DM wake) or the server room (`server_room` Some =
   channel wake), parses binary `0x06` (text) + `0x08` (image) frames + `EditMessage`
-  (DM) / MLS channel posts (channel; public channels are gone since 0.15, and an old
+  (DM) / MLS channel posts (channel; public channels are gone since 0.14.4, and an old
   client's `pub_ch_msg` parses as `RetiredPublic` and is skipped).
 - **Keeps what it does not show (HOL-SEC-244, 0.14.2).** The relay DELETES what it
   buffered for the room as it hands it to the fetch socket (`replay_buffered_msgs`),

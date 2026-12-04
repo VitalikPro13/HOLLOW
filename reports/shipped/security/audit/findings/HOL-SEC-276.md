@@ -1,7 +1,7 @@
 # HOL-SEC-276: a voice channel camera turned off and on again sends without SFrame
 
 ```
-ID:          HOL-SEC-276                 Status: Fixed on security/hol-sec-276-camera-sframe
+ID:          HOL-SEC-276                 Status: Fixed in 0.14.4
 Severity:    Low                         (Impact L: DTLS-SRTP still runs end to end on every
                                           leg, so the relay and TURN see ciphertext; the
                                           SFrame layer was gone from the second camera-on of
@@ -21,9 +21,9 @@ Boundary:    TB-3 (peer <-> peer media)
 Traces to:   R-ME-01, R-ME-13
 Attacker:    P-06 a member removed from the server group whose mesh leg is still up
 Found:       2026-11-29 (the #176 memory leak track, round 3)
-Affected:    every client since voice channel cameras carried SFrame
-Fix commit:  TODO (lead)
-Disclosure:  embargoed until release
+Affected:    every client since voice channel cameras carried SFrame, through 0.14.3
+Fix commit:  86545460a
+Disclosure:  published with 0.14.4
 ```
 
 ## Description
@@ -70,7 +70,7 @@ the last negotiation settled as receiving, also at a key change and heal step
 attached. Both now report whether the cryptor had to leave another sender or
 receiver.
 
-A 0.14.x member binds its camera decryptor once per leg and never moves it, and
+A member on 0.14.3 or older binds its camera decryptor once per leg and never moves it, and
 its heal ladder never notices (a decryptor on a dead receiver reports no
 failure). So every description we send names `s=hollow-cam-sframe1` as its
 session name (`camera_sframe.dart`; libwebrtc ignores the value, and our own
@@ -79,7 +79,7 @@ a leg whose peer did not name it, the leg is rebuilt once it is settled, on the
 camera's own timer (at once, then 10 s doubling to 60 s; a peer's offer never
 cancels it, only a fresh leg ends it, and it asks again while the peer has not
 rebuilt): a closed leg drops every cryptor, and a fresh one carries the camera
-on its only video section, which the 0.14.x member binds. Until then the camera is dark,
+on its only video section, which the older member binds. Until then the camera is dark,
 never in clear, both ways, and that peer's camera decryption failures do not
 feed the MLS heal ladder (they would escalate to group surgery for nothing). A
 peer that strips the mark only buys itself a rebuild.

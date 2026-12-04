@@ -15,6 +15,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-21; decision D5 (2026-10-02); phase B re-check relay A-12b, identity A-32
 Attacker:    P-02 any account that knows the device id (room rosters show it)
 Found:       2026-10-02 (phase B re-check)
+Affected:    the official relay until Oct 3, 2026; no released client used it
 ```
 
 ## Description

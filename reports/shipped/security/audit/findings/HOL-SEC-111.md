@@ -12,6 +12,7 @@ Boundary:    TB-1 / TB-2
 Traces to:   phase B re-check dm A-DM-01; candidate L6 (AR-09 CLOSED by HOL-SEC-054)
 Attacker:    P-02 any account
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

@@ -11,6 +11,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-05, C-06, C-23; threat model flow F-12
 Attacker:    P-01 hostile or compromised relay (official operator, any self-hosted operator, anyone with the relay host)
 Found:       2026-09-26, while drawing the device-linking flow of the data-flow diagram
+Affected:    every release with device linking through 0.11.1
 ```
 
 ## Description

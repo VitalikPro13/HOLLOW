@@ -15,6 +15,7 @@ Boundary:    TB-2 (peer <-> peer), TB-1
 Traces to:   C-02, C-05; attack tree AT-1 ("any other path to the wipe routine"), AT-2; authz rows A-ID-20..22
 Attacker:    P-03 stranger (anyone who can join the victim's inbox room, which is every authenticated socket), P-01
 Found:       2026-09-26, phase B (identity and relay enumeration passes, independently), confirmed by reading and test
+Affected:    every release with device linking through 0.11.1
 ```
 
 ## Description
