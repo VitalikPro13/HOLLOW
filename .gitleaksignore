@@ -120,3 +120,9 @@ fb1a1b274482c1a1e3bfcbafb1bdfc6e8916ed8a:rust/hollow_core/src/node/test_harness.
 # ever issued it.
 da376655b629f35553e0b72812e2e08ec2893d98:test/widget/relay_switch_close_test.dart:generic-api-key:317
 96a569bcaabecb7aa4c37e1c9bbf608ee412134f:test/widget/relay_switch_close_test.dart:generic-api-key:266
+
+# Reviewed 2026-12-04 (0.14.4). Harness post labels ("a16-subsweep-from-j",
+# "a16-subsweep-from-f") beside a variable named secret, which holds the test's
+# restricted channel id; no credential.
+c15deee99464a784caddf917eff0c00b7c3a2f41:rust/hollow_core/src/node/test_harness.rs:generic-api-key:75997
+c15deee99464a784caddf917eff0c00b7c3a2f41:rust/hollow_core/src/node/test_harness.rs:generic-api-key:75998
