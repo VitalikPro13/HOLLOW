@@ -29,6 +29,28 @@
 #                tone we send reaches the mic lane from the capture adapter. The
 #                sender renders offline: no microphone, no permission. macOS
 #                only, needs the WebRTC pod.
+#   adm-rate-darwin  the stock CoreAudio device module keeps converting for an
+#                output's old rate after the device changes it (AirPods mic
+#                -> HFP 24 kHz: the call at half speed); MacAdmFormatWatch
+#                restarts playout. Recording initialized (never started) on a
+#                one-channel mic puts the module in the mono state that refuses
+#                the change; it plays on the "Odyssey G40B" monitor output, moved
+#                48000 -> 32000 -> 48000 Hz and a 32000/44100 burst, and the
+#                playout pull per second is measured. The G40B is put back at
+#                48000 Hz on every exit (skipped without that monitor). macOS
+#                only, WebRTC pod.
+#   adm-device-darwin  a picked device (a CoreAudio UID from Dart) maps to the
+#                module's own id and moves a running recording or playout
+#                (the module refuses a change while initialized). No mic.
+#   gum-source-darwin  getUserMedia's sourceId reaches selectAudioInput in the
+#                macOS build of FlutterRTCMediaStream.m (preprocessed with the
+#                real SDK headers: TARGET_OS_IPHONE is defined, as 0, there).
+#   share-windows-darwin  the share picker offers no system UI window and no
+#                helper window under 100x50 points (Brave's 66x20 window, listed
+#                as a purple "Window"): the MacShareableWindows decision on window
+#                entries and live on this Mac, a refusal reaching a warning-level
+#                log sink, and the macOS build of FlutterRTCDesktopCapturer.m
+#                filtering both the listing and desktopSourceAdded. No permission.
 # No argument runs MODES, or every mode. Extra compiler flags (e.g.
 # -DHOLLOW_OLD_CALLER) ride CXXFLAGS_EXTRA; WRAPPER_DIR, COMMON_DIR, LINUX_DIR
 # and LIBWEBRTC_INCLUDE point at another copy of the sources under test. ASan
@@ -45,7 +67,7 @@ libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
-all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers dfn-swap dfn-swap-darwin rec-audio-darwin rec-call-tap-darwin"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers dfn-swap dfn-swap-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin"
 if [ "$#" -gt 0 ]; then
   modes="$*"
 else
@@ -185,6 +207,73 @@ rec_call_tap_darwin() {
     "$dir/rec_call_tap_darwin" coreaudio && "$dir/rec_call_tap_darwin" mic
 }
 
+adm_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  local fw classes dir rc
+  fw="$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
+  if [ -z "$fw" ]; then echo "skipped: no WebRTC pod (pod install in macos/)"; return 0; fi
+  classes="$plugin/common/darwin/Classes"
+  dir="$(mktemp -d)"
+  clang -fobjc-arc -g -F"$fw" -I"$classes" -I"$plugin/macos/Classes" -framework WebRTC \
+    -framework Foundation -framework AVFoundation -framework CoreAudio -Wl,-rpath,"$fw" \
+    "$plugin/macos/test/adm_device_test.m" "$classes/AudioManager.m" \
+    "$classes/AudioProcessingAdapter.m" "$plugin/macos/Classes/MacAdmDevices.m" \
+    -o "$dir/adm_device_darwin" || { rm -rf "$dir"; return 1; }
+  rc=0
+  "$dir/adm_device_darwin" "$1" || rc=$?
+  # A killed run cannot put the monitor back itself.
+  if [ "$1" = rate ]; then "$dir/adm_device_darwin" restore || rc=1; fi
+  rm -rf "$dir"
+  return "$rc"
+}
+
+gum_source_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  local fw flutter_fw classes body
+  fw="$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
+  flutter_fw="$(ls -d "$(dirname "$(readlink -f "$(command -v flutter)")")"/cache/artifacts/engine/darwin-x64/FlutterMacOS.xcframework/macos* 2>/dev/null | head -1)"
+  if [ -z "$fw" ] || [ -z "$flutter_fw" ]; then echo "skipped: no WebRTC pod or FlutterMacOS framework"; return 0; fi
+  classes="$plugin/common/darwin/Classes"
+  body="$(clang -E -fobjc-arc -F"$fw" -F"$flutter_fw" -I"$classes" -I"$plugin/macos/Classes" \
+    "$classes/FlutterRTCMediaStream.m" |
+    awk '/^- \(void\)getUserAudio:/{on=1} /^- \(void\)getUserMedia:/{on=0} on')" || return 1
+  if [ -z "$body" ]; then echo "getUserAudio not found in the preprocessed source"; return 1; fi
+  if ! printf '%s\n' "$body" | grep -q 'selectAudioInput:audioDeviceId'; then
+    echo "the macOS build of getUserAudio never applies the sourceId (selectAudioInput compiled out)"
+    return 1
+  fi
+  echo "gum-source-darwin: passed (getUserAudio selects the sourceId on macOS)"
+}
+
+share_windows_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  local fw flutter_fw classes dir rc src list added
+  fw="$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
+  flutter_fw="$(ls -d "$(dirname "$(readlink -f "$(command -v flutter)")")"/cache/artifacts/engine/darwin-x64/FlutterMacOS.xcframework/macos* 2>/dev/null | head -1)"
+  if [ -z "$fw" ] || [ -z "$flutter_fw" ]; then echo "skipped: no WebRTC pod or FlutterMacOS framework"; return 0; fi
+  classes="$plugin/common/darwin/Classes"
+  src="${DESKTOP_CAPTURER_SRC:-$classes/FlutterRTCDesktopCapturer.m}"
+  dir="$(mktemp -d)"
+  rc=0
+  clang -fobjc-arc -g -F"$fw" -I"$plugin/macos/Classes" -framework WebRTC -framework AppKit \
+    -framework CoreGraphics -Wl,-rpath,"$fw" \
+    "$plugin/macos/test/share_windows_test.m" "$plugin/macos/Classes/MacShareableWindows.m" \
+    -o "$dir/share_windows_darwin" && "$dir/share_windows_darwin" || rc=1
+  # The two paths a window reaches Dart by, as the macOS build compiles them.
+  list="$(clang -E -fobjc-arc -F"$fw" -F"$flutter_fw" -I"$classes" -I"$plugin/macos/Classes" "$src" |
+    awk '/^- \(BOOL\)buildDesktopSourcesListWithTypes:/{on=1} /^#pragma mark/{on=0} on')" || rc=1
+  added="$(clang -E -fobjc-arc -F"$fw" -F"$flutter_fw" -I"$classes" -I"$plugin/macos/Classes" "$src" |
+    awk '/^- \(void\)didDesktopSourceAdded:/{on=1} /^- \(void\)didDesktopSourceRemoved:/{on=0} on')" || rc=1
+  if ! printf '%s\n' "$list" | grep -q 'MacShareableWindows shareableSources:\[_window getSources\]'; then
+    echo "  FAIL the window listing is not filtered by MacShareableWindows"; rc=1
+  else echo "  ok   the window listing is filtered"; fi
+  if ! printf '%s\n' "$added" | grep -q 'if (self.eventSink && \[MacShareableWindows isShareableSource:source'; then
+    echo "  FAIL desktopSourceAdded is not filtered by MacShareableWindows"; rc=1
+  else echo "  ok   desktopSourceAdded is filtered"; fi
+  rm -rf "$dir"
+  return "$rc"
+}
+
 built=0
 status=0
 for mode in $modes; do
@@ -208,6 +297,22 @@ for mode in $modes; do
       ;;
     rec-call-tap-darwin)
       if ! rec_call_tap_darwin; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    adm-rate-darwin)
+      if ! adm_darwin rate; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    adm-device-darwin)
+      if ! adm_darwin devices; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    gum-source-darwin)
+      if ! gum_source_darwin; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    share-windows-darwin)
+      if ! share_windows_darwin; then echo "FAILED: $mode"; status=1; fi
       continue
       ;;
     lifetime|renderer|firstframe|vector|string) binary=registrar_asan ;;
