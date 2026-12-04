@@ -38,6 +38,7 @@
 #import "MacScreenShareAudioTap.h"
 #import "MacScreenShareAudioCapturer.h"
 #import "MacAudioDevices.h"
+#import "MacAdmDevices.h"
 #import "MacRecordingAudioDevice.h"
 #import "MacScreenRecorder.h"
 #import <objc/runtime.h>
@@ -252,6 +253,12 @@ static NSString* HollowStringArg(id value) {
   // Hollow fork: media-path PCM player for received screen-share audio, driven
   // by startScreenAudioPlayer / writeScreenAudioPcm / stopScreenAudioPlayer.
   ScreenAudioPlayer* _screenAudioPlayer;
+
+#if TARGET_OS_OSX
+  // Hollow fork: restarts playout when its device changes format (AirPods
+  // HFP), which the stock CoreAudio module refuses to follow.
+  MacAdmFormatWatch* _admFormatWatch;
+#endif
 
   // Hollow fork (#154): the CallKit-mode safety net's once-a-second check.
   BOOL _hollowNetArmed;
@@ -677,6 +684,10 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
                 NSLog(@"CoreAudio ADM: Selected output device: %@", defaultOutput.name);
             }
         }
+        if (audioDeviceModule) {
+            _admFormatWatch = [[MacAdmFormatWatch alloc] initWithModule:audioDeviceModule];
+            [_admFormatWatch start];
+        }
 #endif
 
         RTCPeerConnectionFactoryOptions *options = [[RTCPeerConnectionFactoryOptions alloc] init];
@@ -754,6 +765,10 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     [peerConnection.eventChannel setStreamHandler:peerConnection];
 
     self.peerConnections[peerConnectionId] = peerConnection;
+#if TARGET_OS_OSX
+    // Hollow fork: the module comes up with this connection on "default".
+    [MacAdmDevices applyPicksLaterOn:self.peerConnectionFactory.audioDeviceModule];
+#endif
     result(@{@"peerConnectionId" : peerConnectionId});
   } else if ([@"getUserMedia" isEqualToString:call.method]) {
     NSDictionary* argsMap = call.arguments;

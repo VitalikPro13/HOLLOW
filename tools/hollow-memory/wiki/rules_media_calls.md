@@ -200,7 +200,12 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 ## WebRTC plumbing
 
 - flutter_webrtc native input selection (audio+video) uses `sourceId`:
-  `{'optional': [{'sourceId': deviceId}]}`; `{'deviceId': ...}` is silently ignored.
+  `{'optional': [{'sourceId': deviceId}]}`; `{'deviceId': ...}` is silently ignored. macOS
+  applies it in `getUserAudio` under `#if TARGET_OS_OSX` (TargetConditionals DEFINES
+  `TARGET_OS_IPHONE` as 0 there, so a `!defined(TARGET_OS_IPHONE)` guard compiles the
+  block out: until Dec 4 no picked mic was ever used on a Mac); Windows and Linux apply it in
+  `flutter_media_stream.cc` (`SetRecordingDevice`). No sourceId leaves the module's mic as it
+  is (Settings probes with plain `audio: true` mid-call).
 - TURN ICE config: each TURN URI = its OWN `IceServer` entry (native has one `uri` per
   struct). Credentials arrive via the authed WS (`NetworkEvent::TurnCredentials` ->
   `iceConfigProvider`); never re-add a Dart HTTP fetch; WS `discover_peers` is discovery.
@@ -394,6 +399,40 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `CallAudioHoldersTest`/`CallAudioWiringTest`. Adaptive capture respects
   `setCaptureMuted` + `setCaptureServoHold`; voice-QUALITY bugs only count from a REMOTE
   peer. `feedback_capture_servo_mute_freeze`, wiki `os_calls`.
+- macOS call audio runs on WebRTC-SDK's STOCK CoreAudio module (`AudioDeviceMac`, pod
+  binary, no patch possible), and two of its rules bite. (1) It refuses a device's stream
+  format change whenever the channel count differs from its recording channels (1), so for
+  every stereo output it keeps converting for the old rate: AirPods whose mic opens flip to
+  HFP (24 kHz) and the call plays at half speed, an octave down (`Changing channels not
+  supported (mChannelsPerFrame = 2)`, `[PLAY: ...] rate: 24000, rate diff: 50%`).
+  `MacAdmFormatWatch` (`macos/Classes/MacAdmDevices.m`, started with the factory) listens to
+  the device the module plays on (its pick, else the system default) for rate and output
+  format changes, waits 300 ms for the burst to settle, and restarts playout
+  (stop, init, start) when the format moved. The baseline is re-read ONLY when the watched
+  device changes (a same-device re-pick, which Dart and `applyPicksOn:` make at every call
+  start and connection, swallowed the pending restart); a restart counts only once playout runs
+  again, else it is retried (4 tries, 1 s apart, then at the next change) and logged at Error.
+  CoreAudio's listener blocks only forward; every module call (restarts, picks,
+  `applyPicksLaterOn:`) runs on ONE serial queue (`MacAdmDevices.queue`), never the Flutter
+  platform thread (a stop waits up to 2 s for the device). A mono INPUT the module follows itself; a stereo
+  mic changing rate (C920) is not covered yet. (2) It names devices "default" or by decimal
+  AudioDeviceID (Dart sends the CoreAudio UID from `MacAudioDevices`), refuses
+  `SetRecordingDevice`/`SetPlayoutDevice` while that side is initialized, lists nothing and
+  takes no device until a peer connection exists, and goes back to "default" when the last
+  one closes. So every pick goes through `MacAdmDevices pickInput/pickOutput` (UID mapping,
+  stop/set/init/start of a running side, the pick remembered) and the plugin re-applies it
+  after each `createPeerConnection` (`applyPicksLaterOn:`); never the raw `setInputDevice:`. A
+  device that will not run moves the side BACK to the previous device and answers NO (Dart
+  keeps the old mic). Hollow's mute is a track flag, but the voice engine stops the module's
+  recording when every send stream is muted (`MuteStream: ADM:1`, `StopRecording`), so a
+  `[REC ...]` window that spans a mute reads short in `hollow_debug.log`; that is no rate bug.
+  The refusal needs the module in MONO recording (a one-channel mic initialized, as AirPods in
+  HFP are; with a stereo mic such as the C920 it follows the change itself), so
+  `run_native_tests.sh adm-rate-darwin` initializes recording on a one-channel mic (never
+  started: nothing is captured, no permission), plays on the "Odyssey G40B" monitor output and
+  moves it 48000 -> 32000 -> 48000 Hz (playout pull per second: 0.664 without the restart,
+  1.0 with it; skips without that monitor, puts it back at 48000 Hz on every exit),
+  `adm-device-darwin`, `gum-source-darwin`; `test/mac_adm_device_guard_test.dart`.
 - Audio-track ops (`setEnabled`/`setVolume`/dispose) are blocking signaling-thread hops:
   ONLY via `runAudioTrackOp`/`HollowRunAudioTrackOp`/`HollowAudioOpQueue`; the FRB TRACE
   loggers are capped at Warn, NEVER remove the cap. `feedback_android_audio_track_proxy_ui_freeze`,
@@ -476,8 +515,8 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   newer one joins the queue (`draining`), else it reaches Dart first. Both task runners run a
   task WITHOUT their queue lock (a task that waits on a thread posting a task deadlocked the
   platform thread); on Linux a task posted from inside a task runs after it.
-  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (15 modes: 10 registrar modes under
-  TSan + ASan, any host with GLib, plus `ice-servers`, `dfn-swap`, `dfn-swap-darwin`, `rec-audio-darwin` and `rec-call-tap-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
+  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (18 modes: 10 registrar modes under
+  TSan + ASan, any host with GLib, plus `ice-servers`, `dfn-swap`, `dfn-swap-darwin`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin` and `gum-source-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
   runner against a fake engine, incl. a Windows-style registrar (`winrenderer`).
 
 ## Screen share
@@ -500,10 +539,11 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   completion: they share a queue (the recorder's 5 s start).
   `project_screen_capture`.
 - NOTHING that runs during a call opens an audio device of its own on macOS (a recorder, a
-  meter, a test): opening a Bluetooth headset's mic flips it to HFP (24 kHz), and WebRTC's stock
-  `AudioDeviceMac` keeps pulling playout at the old rate, so the live call plays at half speed,
-  an octave down (`[PLAY: ...] rate: 24000, rate diff: 50%`). Take sound from WebRTC's own
-  paths (`AudioManager` capture/render adapters). Dec 3, mac-rec NEW4.
+  meter, a test): opening a Bluetooth headset's mic flips it to HFP (24 kHz); WebRTC's stock
+  `AudioDeviceMac` kept pulling playout at the old rate (half speed, an octave down), and even
+  with `MacAdmFormatWatch` restarting playout (Audio) the flip cuts the call's sound for a
+  moment and drops headset playback to call quality. Take sound from WebRTC's own paths
+  (`AudioManager` capture/render adapters). Dec 3, mac-rec NEW4.
 - Windows/Linux share VIDEO = the wrapper's `RTCDesktopCapturerImpl` (the plugin's WGC
   `NativeScreenCapturer` is gated off, not even compiled): a frame is read ONLY by its own
   size and `stride()`, never a window rect, and leaves at the share's ONE output size (first
@@ -521,6 +561,16 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   picker's refresh and a share start/switch re-list (`updateDesktopSources`, no thumbnails),
   and the next refresh starts only after the last one ended. A thumbnail round per 3 s tick
   while a share captured froze the app for minutes (#172, fleet stacks in `i-media` HANDOFF).
+- The macOS picker offers only real windows: WebRTC keeps any on-screen layer-0 window, so an
+  untitled 66x20 helper window Brave put up when a share started listed as a purple "Window"
+  that vanished and could not be shared (Dec 4; Electron apps keep one up for good).
+  `MacShareableWindows` (macos/Classes) drops a window that is gone, not at layer 0, under
+  100x50 points, owned by no app (WindowServer) or by an Apple background agent (Control
+  Center, WindowManager, screencaptureui), on BOTH the listing and the `desktopSourceAdded`
+  event; third-party menu bar apps keep theirs. Each refusal logs `Share picker leaves out
+  window` at WARNING: Hollow's native log sink (`webrtc_native_log.dart`) forwards warnings and
+  up only, so an `RTCLogInfo` line never reaches hollow_debug.log.
+  `run_native_tests.sh share-windows-darwin`.
 - That capturer's thread NEVER waits on the signaling thread (#166, `BUILDING.md` item 6): the
   signaling thread destroys a stopped share's capturer and joins the capture thread, so a
   paused/failed/resumed report is POSTED with a reference, and `Stop()` ends the loop and
