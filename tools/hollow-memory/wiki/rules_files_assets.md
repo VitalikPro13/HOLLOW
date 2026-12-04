@@ -97,16 +97,16 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   IFD walk charges every pointer array to a `Budget`, since zero pointers reach no IFD and dodge
   `MAX_IFDS`), JPEG XL keeps its codestream boxes (bare `FF 0A` codestream only as `.jxl`), PSD its
   picture resources (smart objects and PSB refused), 3GP/3G2 ride the MP4 strip (HOL-SEC-277).
-  Camera RAW (`RAW_EXTS`, HOL-SEC-278) is LOCATION-ONLY, never the `TIFF_KEEP` clean: a raw's
+  Camera RAW (`RAW_EXTS`, HOL-SEC-278) loses location AND who/when outside the maker note (`RAW_IDENTITY_TAGS`: times, offsets, artist/copyright/owner, serials, image id; Make/Model stay, decoders key on them), never the `TIFF_KEEP` clean: a raw's
   maker note and private tags hold its curves, white balance and black levels, so zeroing them
-  breaks its colours. `strip_raw_tiff` (NEF/NRW, CR2, ARW/SR2/SRF, PEF, SRW, ORF/ORI) empties
+  breaks its colours. `strip_raw_tiff` (NEF/NRW, CR2, ARW/ARQ/SR2/SRF, PEF, SRW, ORF/ORI) empties
   every GPS IFD in place, zeroes `RAW_PLACE_TAGS` values (XMP, IPTC, Photoshop, GeoTIFF,
-  description, user comment, XP*) and walks every kept JPEG like `embedded_jpeg`; the maker note
+  description and the other free text: document/page name, host computer, Exif 3.0 title/photographer/editor, user comment, XP*) and walks every kept JPEG like `embedded_jpeg`; the maker note
   is judged by the format's maker (`maker_note`: Canon/Sony by Make, Pentax/Olympus by header,
-  Nikon's own TIFF loses `0x0039`/`0x00C3`, a Samsung note naming a place REFUSES, any other note
+  Nikon's own TIFF loses `0x0039`/`0x00C3`, an Olympus/OM note its manometer `0x2020`->`0x0900`/`0x0901` at the note's base (old `OLYMP\0` whole), a Samsung note naming a place REFUSES, any other note
   refuses). `strip_cr3` empties CMT4 to a valid empty GPS TIFF, cleans CMT1/CMT2 the same way, frees
-  the XMP `uuid`, keeps CMT3 and the raw. Every cleaned raw then passes `metadata_left` (an Exif,
-  XMP or IPTC mark left anywhere, e.g. a preview inside a maker note, REFUSES). Every other raw
+  the XMP `uuid`, keeps CMT3 and the raw. Every cleaned raw then passes `metadata_left` (a `METADATA_MARKS` start left anywhere,
+  e.g. a preview inside a maker note, REFUSES; JPEG comments and bare IPTC records are too short to check, a residual). Every other raw
   (RAF, RW2/RWL, 3FR, DCR/KDC, MOS, IIQ, X3F, MRW, CRW...) is refused; a `.raw` refuses only when
   its bytes start like a camera file. A GPR is a DNG (`IMAGE_EXTS`). A new raw format joins
   `raw_maker` only with ExifTool's tag tables checked for maker-note place tags. A

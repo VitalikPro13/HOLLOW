@@ -1710,7 +1710,7 @@ fn strip_tiff(d: &mut [u8]) -> Result<(), String> {
 /// Camera raw files other than DNG. Those whose layout a location-only clean
 /// can vouch for are cleaned; every other one is refused (HOL-SEC-278).
 const RAW_EXTS: &[&str] = &[
-    "3fr", "ari", "arw", "bay", "braw", "cap", "cr2", "cr3", "crm", "crw", "cs1", "dc2", "dcr", "dcs", "drf", "eip",
+    "3fr", "ari", "arq", "arw", "bay", "braw", "cap", "cr2", "cr3", "crm", "crw", "cs1", "dc2", "dcr", "dcs", "drf", "eip",
     "erf", "fff", "iiq", "k25", "kc2", "kdc", "mdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "ori", "pef", "ptx",
     "pxn", "qtk", "r3d", "raf", "raw", "rdc", "rw2", "rwl", "rwz", "sr2", "srf", "srw", "sti", "x3f",
 ];
@@ -1738,7 +1738,8 @@ fn raw_maker(ext: &str) -> Option<Maker> {
     Some(match ext {
         "nef" | "nrw" => Maker::Nikon,
         "cr2" => Maker::Canon,
-        "arw" | "sr2" | "srf" => Maker::Sony,
+        // ARQ is a pixel-shift ARW stack, laid out as one.
+        "arw" | "arq" | "sr2" | "srf" => Maker::Sony,
         "pef" => Maker::Pentax,
         "srw" => Maker::Samsung,
         "orf" | "ori" => Maker::Olympus,
@@ -1763,23 +1764,46 @@ fn strip_raw(ext: &str, mut d: Vec<u8>) -> Result<Vec<u8>, String> {
     Ok(d)
 }
 
-/// How an Exif block, an XMP packet and Photoshop's IPTC block start. A
-/// cleaned raw still holding one keeps metadata where the clean does not
-/// look (a preview inside a maker note, a private tag), so it is refused.
-const METADATA_MARKS: &[&[u8]] = &[b"Exif\0\0", b"<x:xmpmeta", b"<?xpacket", b"http://ns.adobe.com/xap/1.0/", b"Photoshop 3.0\0"];
+/// How an Exif block (any byte after its "Exif\0"), an XMP packet (UTF-8 or,
+/// read from its '<', UTF-16 in either order), bare RDF and Photoshop's IPTC
+/// block or resource start. A cleaned raw still holding one keeps metadata
+/// where the clean does not look (a preview inside a maker note, a private
+/// tag), so it is refused. Bare IPTC records and JPEG comments are too short
+/// to tell from picture data.
+const METADATA_MARKS: &[&[u8]] = &[
+    b"Exif\0",
+    b"<x:xmpmeta",
+    b"<?xpacket",
+    b"<\0?\0x\0p\0a\0c\0k\0e\0t",
+    b"<rdf:RDF",
+    b"http://ns.adobe.com/xap/1.0/",
+    b"Photoshop 3.0\0",
+    b"8BIM\x04\x04",
+];
 
 fn metadata_left(d: &[u8]) -> bool {
     d.iter()
         .enumerate()
-        .any(|(i, b)| matches!(b, b'E' | b'<' | b'h' | b'P') && METADATA_MARKS.iter().any(|m| d[i..].starts_with(m)))
+        .any(|(i, b)| matches!(b, b'E' | b'<' | b'h' | b'P' | b'8') && METADATA_MARKS.iter().any(|m| d[i..].starts_with(m)))
 }
 
 /// Tags outside a raw's GPS IFD that can name a place and take no part in
-/// rendering it: the description, XMP, IPTC, Photoshop data, GeoTIFF, the
-/// Exif user comment and Windows' title, comment, author, keywords, subject.
+/// rendering it: the description and the other free text an editor fills
+/// (document and page name, host computer, Exif 3.0 title, photographer and
+/// editor), XMP, IPTC, Photoshop data, GeoTIFF, the Exif user comment and
+/// Windows' title, comment, author, keywords, subject.
 const RAW_PLACE_TAGS: &[u16] = &[
-    0x010E, 0x02BC, 0x830E, 0x83BB, 0x8480, 0x8482, 0x85D8, 0x8649, 0x87AF, 0x87B0, 0x87B1, 0x9286, 0x9C9B, 0x9C9C,
-    0x9C9D, 0x9C9E, 0x9C9F,
+    0x010D, 0x010E, 0x011D, 0x013C, 0x02BC, 0x830E, 0x83BB, 0x8480, 0x8482, 0x85D8, 0x8649, 0x87AF, 0x87B0, 0x87B1,
+    0x9286, 0x9C9B, 0x9C9C, 0x9C9D, 0x9C9E, 0x9C9F, 0xA436, 0xA437, 0xA438,
+];
+/// Tags outside the maker note that say who took a raw and when, which a
+/// sent photo of any other kind loses too and no raw decoder reads: the
+/// times, sub-seconds and time zone offsets, artist, copyright and owner
+/// names, body, camera and lens serial numbers, image id and number, image
+/// history, and the original file name (Adobe and DNG tags included).
+const RAW_IDENTITY_TAGS: &[u16] = &[
+    0x0132, 0x013B, 0x8298, 0x882A, 0x9003, 0x9004, 0x9010, 0x9011, 0x9012, 0x9211, 0x9213, 0x9290, 0x9291, 0x9292,
+    0xA420, 0xA430, 0xA431, 0xA435, 0xC62F, 0xC68B, 0xFDE8, 0xFDE9, 0xFE4C,
 ];
 const MAKE: u16 = 0x010F;
 const EXIF_IFD: u16 = 0x8769;
@@ -1799,12 +1823,13 @@ enum RawIfd {
     Gps,
 }
 
-/// Removes a TIFF-based raw's location in place and keeps everything else:
-/// its maker note and private tags hold the curves, white balance and black
-/// levels it renders with, which [`strip_tiff`]'s whole clean would zero.
-/// Every GPS IFD becomes empty, the place tags' values become zero, a Nikon
-/// maker note loses its place tags, and a JPEG inside loses its own Exif,
-/// XMP and comments. Nothing moves. A maker note other than the one the
+/// Removes a TIFF-based raw's location, and who took it and when, in place
+/// and keeps everything else: its maker note and private tags hold the
+/// curves, white balance and black levels it renders with, which
+/// [`strip_tiff`]'s whole clean would zero. Every GPS IFD becomes empty, the
+/// place and identity tags' values become zero, Nikon and Olympus maker
+/// notes lose their place tags, and a JPEG inside loses its own Exif, XMP
+/// and comments. Nothing moves. A maker note other than the one the
 /// format's maker writes, or one this cannot read, is refused.
 fn strip_raw_tiff(d: &mut [u8], maker: Maker) -> Result<(), String> {
     let le = match d.get(..4) {
@@ -1833,7 +1858,7 @@ fn strip_raw_tiff(d: &mut [u8], maker: Maker) -> Result<(), String> {
         let mut data: [Option<Entry>; 6] = Default::default();
         for k in 0..t.entries(ifd)? {
             let e = t.entry(ifd, k)?;
-            if kind == RawIfd::Gps || RAW_PLACE_TAGS.contains(&e.tag) {
+            if kind == RawIfd::Gps || RAW_PLACE_TAGS.contains(&e.tag) || RAW_IDENTITY_TAGS.contains(&e.tag) {
                 blank_value(t, &e, 0, &mut blank, &mut budget)?;
                 continue;
             }
@@ -1912,10 +1937,11 @@ fn blank_value(t: Tiff, e: &Entry, base: usize, blank: &mut ByteSet, budget: &mu
 }
 
 /// Judges a raw's maker note and marks what in it names a place. Canon,
-/// Sony, Pentax and Olympus notes name none (Canon and Pentax keep only the
-/// home time zone's city, as Exif keeps a time offset), so they stay whole;
-/// a Nikon note loses its place tags; a Samsung note naming a place is
-/// refused, because where its values sit varies by model.
+/// Sony and Pentax notes name none (Canon and Pentax keep only the world
+/// clock's city, at time zone grain, as Exif keeps a time offset), so they
+/// stay whole; Nikon and Olympus notes lose their place and altitude tags; a
+/// Samsung note naming a place is refused, because where its values sit
+/// varies by model.
 fn maker_note(t: Tiff, e: &Entry, maker: Maker, make: &[u8], blank: &mut ByteSet, budget: &mut Budget) -> Result<(), String> {
     let r = match t.value(e)? {
         Value::At(r) => r,
@@ -1928,7 +1954,7 @@ fn maker_note(t: Tiff, e: &Entry, maker: Maker, make: &[u8], blank: &mut ByteSet
         Maker::Canon if made_by(b"Canon") => Ok(()),
         Maker::Sony if made_by(b"SONY") => Ok(()),
         Maker::Pentax if note.starts_with(b"AOC\0") || note.starts_with(b"PENTAX \0") => Ok(()),
-        Maker::Olympus if note.starts_with(b"OLYMP") || note.starts_with(b"OM SYSTEM\0") => Ok(()),
+        Maker::Olympus => olympus_note(note, r.start, blank, budget),
         Maker::Nikon if note.starts_with(b"Nikon\0\x02") => {
             // A TIFF of its own ten bytes in, its offsets counted from there.
             let base = r.start + 10;
@@ -1953,6 +1979,49 @@ fn maker_note(t: Tiff, e: &Entry, maker: Maker, make: &[u8], blank: &mut ByteSet
         }
         _ => Err("a maker note this cannot vouch for".into()),
     }
+}
+
+/// An Olympus maker note's camera settings: the manometer's pressure and
+/// its altitude or depth reading.
+const OLYMPUS_SETTINGS: u16 = 0x2020;
+const OLYMPUS_PLACE_TAGS: &[u16] = &[0x0900, 0x0901];
+
+/// An Olympus note, which starts `base` bytes into the file, loses its
+/// manometer readings. The "OLYMPUS\0" and "OM SYSTEM\0" notes count their
+/// offsets from the note's start, so where a value sits is certain; the old
+/// "OLYMP\0" note predates the manometer cameras and stays whole.
+fn olympus_note(note: &[u8], base: usize, blank: &mut ByteSet, budget: &mut Budget) -> Result<(), String> {
+    let (start, order) = if note.starts_with(b"OLYMPUS\0") {
+        (12, 8)
+    } else if note.starts_with(b"OM SYSTEM\0") {
+        (16, 12)
+    } else if note.starts_with(b"OLYMP\0") {
+        return Ok(());
+    } else {
+        return Err("a maker note this cannot vouch for".into());
+    };
+    let le = match note.get(order..order + 2) {
+        Some(b"II") => true,
+        Some(b"MM") => false,
+        _ => return Err("an Olympus maker note of no byte order".into()),
+    };
+    let t = Tiff { d: note, le };
+    for s in note_entries(t, start, base, &[OLYMPUS_SETTINGS], budget)? {
+        // The settings as their own IFD; older cameras store them inside a
+        // block, where the base of their values is not certain.
+        let (table, certain) = match (s.kind, s.count, t.value(&s)?) {
+            (4 | 13, 1, _) => (t.u32(s.at + 8)? as usize, true),
+            (7, _, Value::At(r)) => (r.start, false),
+            _ => return Err("Olympus camera settings this cannot read".into()),
+        };
+        for e in note_entries(t, table, base, OLYMPUS_PLACE_TAGS, budget)? {
+            if !certain {
+                return Err("an Olympus manometer reading this cannot place".into());
+            }
+            blank_value(t, &e, base, blank, budget)?;
+        }
+    }
+    Ok(())
 }
 
 /// The entries of the IFD at `ifd` of a maker note's TIFF, which starts
@@ -4778,9 +4847,50 @@ pub(crate) mod hol278 {
         note
     }
 
+    /// What an Olympus maker note's camera settings record from the
+    /// manometer: the pressure (in its entry) and the altitude or depth.
+    const OLYMPUS_PRESSURE: &[u8] = b"PRES";
+    const OLYMPUS_ALTITUDE: &[u8] = b"ALT-123m";
+    /// An old-style Olympus maker note, kept whole.
+    const OLYMPUS_OLD_NOTE: &[u8] = b"OLYMP\0\x01\0OLD-OLYMPUS-WB-LEVELS";
+
+    /// An Olympus maker note as the manometer cameras write it: "OLYMPUS\0"
+    /// (or, with `om`, "OM SYSTEM\0") and a byte order, then an IFD whose
+    /// offsets count from the note's start, its camera settings holding the
+    /// manometer and its image processing the white balance.
+    pub(crate) fn olympus_note(le: bool, om: bool) -> Vec<u8> {
+        let head: &[u8] = match (om, le) {
+            (false, true) => b"OLYMPUS\0II\x03\0",
+            (false, false) => b"OLYMPUS\0MM\0\x03",
+            (true, true) => b"OM SYSTEM\0\0\0II\x04\0",
+            (true, false) => b"OM SYSTEM\0\0\0MM\0\x04",
+        };
+        let mut w = TiffW::new(le);
+        w.b.resize(head.len(), 0);
+        let main = w.ifd(vec![(0x0000, TiffW::undef(b"0100")), (0x2020, (13, 1, vec![0; 4])), (0x2040, (13, 1, vec![0; 4]))]).0 as usize;
+        let settings = w
+            .ifd(vec![
+                (0x0100, w.long(&[1])),
+                (0x0900, (3, 2, OLYMPUS_PRESSURE.to_vec())),
+                (0x0901, (9, 2, OLYMPUS_ALTITUDE.to_vec())),
+                (0x0908, TiffW::ascii(b"2026:12:04 09:00:00")),
+            ])
+            .0;
+        let processing = w.ifd(vec![(0x0100, (3, 4, b"OLYWBLVL".to_vec()))]).0;
+        w.set32(main + 2 + 12 + 8, settings);
+        w.set32(main + 2 + 24 + 8, processing);
+        let mut note = w.b;
+        note[..head.len()].copy_from_slice(head);
+        note
+    }
+
     /// An Olympus raw: a TIFF whose magic says ORF.
     pub(crate) fn orf(le: bool) -> Vec<u8> {
-        let mut d = raw_with_location(le, b"OLYMPUS IMAGING CORP.", b"OLYMPUS\0II\x03\0OLYMPUS-WB-LEVELS");
+        orf_with(le, &olympus_note(le, false))
+    }
+
+    fn orf_with(le: bool, note: &[u8]) -> Vec<u8> {
+        let mut d = raw_with_location(le, b"OLYMPUS IMAGING CORP.", note);
         d[2..4].copy_from_slice(if le { b"RO" } else { b"OR" });
         d
     }
@@ -4788,8 +4898,11 @@ pub(crate) mod hol278 {
     /// Every TIFF-based raw the clean vouches for: (extension, file, maker note).
     pub(crate) fn cameras() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
         let mut v = vec![
-            ("orf", orf(true), b"OLYMPUS\0II\x03\0OLYMPUS-WB-LEVELS".to_vec()),
-            ("ori", orf(false), b"OLYMPUS\0II\x03\0OLYMPUS-WB-LEVELS".to_vec()),
+            ("orf", orf(true), olympus_note(true, false)),
+            ("ori", orf(false), olympus_note(false, false)),
+            ("orf", orf_with(true, &olympus_note(true, true)), olympus_note(true, true)),
+            ("orf", orf_with(false, &olympus_note(false, true)), olympus_note(false, true)),
+            ("orf", orf_with(true, OLYMPUS_OLD_NOTE), OLYMPUS_OLD_NOTE.to_vec()),
         ];
         for (ext, le, make, note) in [
             ("nef", true, b"NIKON CORPORATION".as_slice(), nikon_note(true, true)),
@@ -4804,6 +4917,7 @@ pub(crate) mod hol278 {
             ("pef", true, b"RICOH IMAGING COMPANY, LTD.", b"PENTAX \0IIPENTAX-WB-LEVELS".to_vec()),
             ("srw", false, b"SAMSUNG", samsung_note(false, false)),
             ("srw", true, b"SAMSUNG", samsung_note(true, false)),
+            ("arq", true, b"SONY", SONY_NOTE.to_vec()),
         ] {
             v.push((ext, raw_with_location(le, make, &note), note));
         }
@@ -4837,13 +4951,17 @@ pub(crate) mod hol278 {
         for (ext, raw, note) in cameras() {
             let out = strip_for_send(ext, raw.clone()).unwrap_or_else(|e| panic!("{ext}: {e}"));
             assert_eq!(out.len(), raw.len());
-            for s in [b"PIXEL1".as_slice(), b"RAWRAW", b"SERIAL123", b"MODEL", b"2026:12:04 10:00:00", b"R98"] {
+            for s in [b"PIXEL1".as_slice(), b"RAWRAW", b"MODEL", b"R98"] {
                 let k = at(&raw, s);
                 assert_eq!(&out[k..k + s.len()], s, "{ext}: {} changed", String::from_utf8_lossy(s));
             }
+            for s in [b"SERIAL123".as_slice(), b"2026:12:04 10:00:00"] {
+                let k = at(&raw, s);
+                assert!(out[k..k + s.len()].iter().all(|b| *b == 0), "{ext}: {} stays", String::from_utf8_lossy(s));
+            }
             let k = at(&raw, &note);
             let mut want = note.clone();
-            for place in [NIKON_PLACE, NIKON_ALTITUDE] {
+            for place in [NIKON_PLACE, NIKON_ALTITUDE, OLYMPUS_PRESSURE, OLYMPUS_ALTITUDE] {
                 if let Some(p) = want.windows(place.len()).position(|w| w == place) {
                     want[p..p + place.len()].fill(0);
                 }
@@ -5139,7 +5257,8 @@ pub(crate) mod hol278 {
             assert_eq!(out[k..k + keep.len()], keep[..], "{}", String::from_utf8_lossy(keep));
         }
         let k = at(&cr3, &exif);
-        assert!(out[k..k + exif.len()].windows(9).any(|w| w == b"SERIAL123"), "the Exif stays");
+        assert!(!holds(&out, b"SERIAL123") && !holds(&out, b"2026:12:04"), "the Exif box keeps its serial or time");
+        assert!(out[k..k + exif.len()].starts_with(b"II*\0"), "the Exif box stays a TIFF");
         let k = at(&cr3, &gps);
         let mut empty = b"II*\0\x08\0\0\0".to_vec();
         empty.resize(gps.len(), 0);
@@ -5198,6 +5317,165 @@ pub(crate) mod hol278 {
     fn a_gopro_raw_takes_the_dng_strip() {
         let dng = super::hol277::dng_with_gps();
         assert_eq!(strip_for_send("GPR", dng.clone()), strip_for_send("dng", dng));
+    }
+
+    /// A Canon raw whose IFD0 and Exif IFD also hold the given tags, with
+    /// `note` as its maker note.
+    fn canon_raw(ifd0_extra: Vec<(u16, Val)>, exif_extra: Vec<(u16, Val)>, note: Option<&[u8]>) -> Vec<u8> {
+        let mut w = TiffW::new(true);
+        let pix = w.data(b"PIXEL1");
+        let mut e = exif_extra;
+        if let Some(n) = note {
+            e.push((0x927C, TiffW::undef(n)));
+        }
+        let exif = w.ifd(e).0;
+        let mut ifd0 = w.picture(2, pix);
+        ifd0.push((0x010F, TiffW::ascii(b"Canon")));
+        ifd0.extend(ifd0_extra);
+        ifd0.push((0x8769, w.long(&[exif])));
+        let ifd0 = w.ifd(ifd0).0;
+        w.first(ifd0)
+    }
+
+    fn naming(prefix: &[u8]) -> Val {
+        TiffW::ascii(&[prefix, LOCATION].concat())
+    }
+
+    /// The free text tags beside the description that editors fill (a path,
+    /// a title, a computer's name) are zeroed like it.
+    #[test]
+    fn free_text_tags_that_can_name_a_place_are_zeroed() {
+        for (what, ifd0, exif) in [
+            ("ImageTitle", vec![], vec![(0xA436, naming(b"Sunset at "))]),
+            ("Photographer", vec![], vec![(0xA437, naming(b"Studio "))]),
+            ("ImageEditor", vec![], vec![(0xA438, naming(b"Hotel desk "))]),
+            ("DocumentName", vec![(0x010D, naming(b"C:/Trips/"))], vec![]),
+            ("PageName", vec![(0x011D, naming(b"page "))], vec![]),
+            ("HostComputer", vec![(0x013C, naming(b"cabin-"))], vec![]),
+        ] {
+            let raw = canon_raw(ifd0, exif, None);
+            assert!(holds(&raw, LOCATION), "precondition: {what}");
+            let out = strip_for_send("cr2", raw).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(!holds(&out, LOCATION), "{what} leaves with a place");
+        }
+    }
+
+    /// Sony's pixel-shift raw is TIFF like an ARW and is cleaned like one.
+    #[test]
+    fn a_sony_pixel_shift_arq_is_cleaned_as_an_arw() {
+        let arq = raw_with_location(true, b"SONY", SONY_NOTE);
+        assert!(strips_on_send("arq") && strips_on_send("ARQ"));
+        let out = vault_bytes_for("pixelshift.ARQ", &arq).expect("an ARQ cleans");
+        assert!(!holds(&out, LOCATION));
+        assert_eq!(strip_for_send("arq", arq.clone()), strip_for_send("arw", arq));
+    }
+
+    /// An Olympus note's manometer (pressure, and the altitude or depth it
+    /// gives) is zeroed at the note's own base, as a Nikon note's altitude is;
+    /// the rest of the note stays.
+    #[test]
+    fn an_olympus_note_loses_its_manometer_reading() {
+        for (le, om) in [(true, false), (false, false), (true, true), (false, true)] {
+            let note = olympus_note(le, om);
+            let raw = orf_with(le, &note);
+            assert!(holds(&raw, OLYMPUS_ALTITUDE) && holds(&raw, OLYMPUS_PRESSURE));
+            let out = strip_for_send("orf", raw.clone()).unwrap_or_else(|e| panic!("{le} {om}: {e}"));
+            assert!(!holds(&out, OLYMPUS_ALTITUDE), "{le} {om}: the altitude stays");
+            assert!(!holds(&out, OLYMPUS_PRESSURE), "{le} {om}: the pressure stays");
+            for keep in [b"OLYWBLVL".as_slice(), b"2026:12:04 09:00:00"] {
+                assert!(holds(&out, keep), "{le} {om}: {} went", String::from_utf8_lossy(keep));
+            }
+        }
+    }
+
+    /// An Olympus note this cannot walk with certainty is refused.
+    #[test]
+    fn an_olympus_note_that_cannot_be_walked_is_refused() {
+        let good = olympus_note(true, false);
+        let mut block = good.clone();
+        // The camera settings stored inside an undefined block: where its
+        // values start is not certain.
+        let settings = u32::from_le_bytes(block[12 + 2 + 12 + 8..12 + 2 + 12 + 12].try_into().unwrap());
+        block[12 + 2 + 12 + 2..12 + 2 + 12 + 4].copy_from_slice(&7u16.to_le_bytes());
+        block[12 + 2 + 12 + 4..12 + 2 + 12 + 8].copy_from_slice(&80u32.to_le_bytes());
+        block[12 + 2 + 12 + 8..12 + 2 + 12 + 12].copy_from_slice(&settings.to_le_bytes());
+        let mut two = good.clone();
+        two[12 + 2 + 12 + 4] = 2;
+        let mut shorts = good.clone();
+        shorts[12 + 2 + 12 + 2] = 3;
+        for (what, note) in [
+            ("a table past the note", [b"OLYMPUS\0II\x03\0\xFF\x7F".as_slice(), &[0; 20]].concat()),
+            // Empty tables, which would read in either order.
+            ("no byte order", b"OLYMPUS\0XX\x03\0\0\0\0\0\0\0".to_vec()),
+            ("an OM note of no byte order", b"OM SYSTEM\0\0\0XX\x04\0\0\0\0\0\0\0".to_vec()),
+            ("camera settings in a block", block),
+            ("two camera settings pointers", two),
+            ("camera settings of another type", shorts),
+            ("an unknown Olympus header", [b"OLYMPIA\0".as_slice(), &good[8..]].concat()),
+            ("altitude past the note", good[..at(&good, OLYMPUS_ALTITUDE) + 4].to_vec()),
+        ] {
+            assert!(strip_for_send("orf", orf_with(true, &note)).is_err(), "{what}");
+        }
+    }
+
+    /// Every mark the backstop knows refuses a raw that still holds it where
+    /// the clean does not look (here, inside a Canon maker note).
+    #[test]
+    fn every_metadata_mark_left_refuses_the_raw() {
+        let utf16 = |s: &[u8], le: bool| -> Vec<u8> { s.iter().flat_map(|c| if le { [*c, 0] } else { [0, *c] }).collect() };
+        let app1 = |head: &[u8]| [vec![0xFF, 0xD8], super::hol277::jpeg_segment(0xE1, &[head, LOCATION].concat())].concat();
+        for (what, tail) in [
+            ("Exif", app1(b"Exif\0\0")),
+            ("Exif with any pad byte", app1(b"Exif\0\xFF")),
+            ("an XMP packet", [b"<?xpacket begin?>".as_slice(), LOCATION].concat()),
+            ("XMP metadata", [b"<x:xmpmeta>".as_slice(), LOCATION].concat()),
+            ("XMP's namespace", [b"'http://ns.adobe.com/xap/1.0/'".as_slice(), LOCATION].concat()),
+            ("bare RDF", [b"<rdf:RDF xmlns:exif='http://ns.adobe.com/exif/1.0/' exif:GPSLatitude='".as_slice(), LOCATION].concat()),
+            ("UTF-16LE XMP", [utf16(b"<?xpacket begin", true), LOCATION.to_vec()].concat()),
+            ("UTF-16BE XMP", [utf16(b"<?xpacket begin", false), LOCATION.to_vec()].concat()),
+            ("a Photoshop APP13", [b"Photoshop 3.0\0".as_slice(), LOCATION].concat()),
+            ("a bare IPTC resource", [b"8BIM\x04\x04\0\0".as_slice(), LOCATION].concat()),
+        ] {
+            let note = [CANON_NOTE, &tail].concat();
+            assert!(strip_for_send("cr2", canon_raw(vec![], vec![], Some(&note))).is_err(), "{what}");
+        }
+        let plain = strip_for_send("cr2", canon_raw(vec![], vec![], Some(CANON_NOTE)));
+        assert!(plain.is_ok(), "control: a note without a mark cleans");
+    }
+
+    /// Who took a raw and when leave with it no more than with any other
+    /// picture: the identity and time tags outside the maker note are zeroed,
+    /// in every IFD the clean walks; Make, Model and the maker note stay.
+    #[test]
+    fn identity_and_time_tags_outside_the_maker_note_are_zeroed() {
+        let id = |tag: u16| -> (u16, Val) { (tag, TiffW::ascii(format!("WHO-OR-WHEN-{tag:04X}").as_bytes())) };
+        let ifd0_tags = [0x0132, 0x013B, 0x8298, 0x882A, 0x9211, 0x9213, 0xC62F, 0xC68B, 0xFDE8, 0xFDE9, 0xFE4C];
+        let exif_tags = [0x9003, 0x9004, 0x9010, 0x9011, 0x9012, 0x9290, 0x9291, 0x9292, 0xA420, 0xA430, 0xA431, 0xA435];
+        let raw = canon_raw(
+            ifd0_tags.iter().map(|t| id(*t)).chain([(0x0110, TiffW::ascii(b"EOS MODEL"))]).collect(),
+            exif_tags.iter().map(|t| id(*t)).chain([(0x9214, (3, 2, b"TZIN".to_vec()))]).collect(),
+            Some(CANON_NOTE),
+        );
+        let out = strip_for_send("cr2", raw.clone()).expect("cleans");
+        for tag in ifd0_tags.iter().chain(&exif_tags) {
+            let v = format!("WHO-OR-WHEN-{tag:04X}");
+            assert!(holds(&raw, v.as_bytes()), "precondition {tag:04X}");
+            assert!(!holds(&out, v.as_bytes()), "{tag:04X} leaves with the raw");
+        }
+        for keep in [b"Canon".as_slice(), b"EOS MODEL", CANON_NOTE, b"TZIN", b"PIXEL1"] {
+            assert!(holds(&out, keep), "{} went", String::from_utf8_lossy(keep));
+        }
+        // An inline value and a page reached as a sub-IFD lose them too.
+        let mut w = TiffW::new(false);
+        let pix = w.data(b"PIXEL1");
+        let mut sub = w.picture(2, pix);
+        sub.extend([(0x9003, TiffW::ascii(b"SUB-IFD-TIME")), (0x882A, (3, 2, b"TZON".to_vec()))]);
+        let sub = w.ifd(sub).0;
+        let mut ifd0 = w.picture(2, pix);
+        ifd0.extend([(0x010F, TiffW::ascii(b"SONY")), (0x014A, w.long(&[sub]))]);
+        let ifd0 = w.ifd(ifd0).0;
+        let out = strip_for_send("arw", w.first(ifd0)).expect("cleans");
+        assert!(!holds(&out, b"SUB-IFD-TIME") && !holds(&out, b"TZON"), "a sub-IFD keeps who or when");
     }
 }
 
