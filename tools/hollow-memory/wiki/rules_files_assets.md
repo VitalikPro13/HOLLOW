@@ -92,7 +92,10 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   first EOI) (HOL-SEC-308); Samsung's `sefd` box (capture time, country code, path hash, embedded media) becomes `free` at a video's, a clip's or a HEIF's top level and inside `moov`, unread (HOL-SEC-309); `camm` tracks, `gps ` boxes and
   Matroska attached files that are not fonts go too, fonts and Chapters STAY (Vitalik,
   HOL-SEC-306). TIFF/DNG are cleaned in place by an ALLOWLIST (`TIFF_KEEP`; a new tag stays
-  out unless it only lays out or colours a picture), JPEG XL keeps its codestream boxes, PSD its
+  out unless it only lays out or colours a picture; a JPEG it keeps, thumbnail, JPEG strips/tiles or
+  `JPEGTables`, loses its APPn/COM payloads in place via `embedded_jpeg`, unwalkable = refused; the
+  IFD walk charges every pointer array to a `Budget`, since zero pointers reach no IFD and dodge
+  `MAX_IFDS`), JPEG XL keeps its codestream boxes (bare `FF 0A` codestream only as `.jxl`), PSD its
   picture resources (smart objects and PSB refused), 3GP/3G2 ride the MP4 strip (HOL-SEC-277); a
   file type is covered only when its extension is in `IMAGE_EXTS`/`VIDEO_EXTS` (`mime_from_ext`
   maps none of these, so the image path never sees them). Residuals: subtitle tracks, dashcam GPS blocks inside `mdat`, chapter

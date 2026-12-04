@@ -34,6 +34,10 @@ pub(crate) fn strip_for_send(ext: &str, mut data: Vec<u8>) -> Result<Vec<u8>, St
     if VIDEO_EXTS.contains(&ext.as_str()) {
         strip_video(&mut data)?;
         Ok(data)
+    } else if ext == "jxl" && data.starts_with(&[0xFF, 0x0A]) {
+        // A bare JPEG XL codestream has nowhere to keep metadata. Under any
+        // other photo's name those bytes are damage, and refused.
+        Ok(data)
     } else if IMAGE_EXTS.contains(&ext.as_str()) {
         strip_image(data)
     } else {
@@ -86,9 +90,6 @@ pub(crate) fn strip_image(data: Vec<u8>) -> Result<Vec<u8>, String> {
         Ok(data)
     } else if data.starts_with(JXL_SIGNATURE) {
         strip_jxl(&data)
-    } else if data.starts_with(&[0xFF, 0x0A]) {
-        // A bare JPEG XL codestream has nowhere to keep metadata.
-        Ok(data)
     } else if data.starts_with(b"8BPS") {
         strip_psd(&data)
     } else {
@@ -1356,6 +1357,11 @@ const TIFF_REMOVED_IFDS: &[u16] = &[0x8769, 0x8825, 0xA005];
 const TIFF_DATA: [(u16, u16); 3] = [(0x0111, 0x0117), (0x0144, 0x0145), (0x0201, 0x0202)];
 /// Pages, sub-images and metadata IFDs one file may hold.
 const MAX_IFDS: usize = 4096;
+/// Compressions whose strips and tiles are JPEG streams: old-style JPEG,
+/// JPEG, and DNG's lossy JPEG.
+const TIFF_JPEG: &[u64] = &[6, 7, 34892];
+const COMPRESSION: u16 = 0x0103;
+const JPEG_TABLES: u16 = 0x015B;
 
 fn tiff_keeps(tag: u16) -> bool {
     TIFF_KEEP.binary_search(&tag).is_ok()
@@ -1462,9 +1468,11 @@ impl ByteSet {
 }
 
 /// Every IFD a TIFF reaches, start to (end, kept), walked without recursion.
-/// IFDs may not overlap, which also ends a chain that loops.
+/// IFDs may not overlap, which also ends a chain that loops. Pointer arrays
+/// may, and zero pointers reach no IFD, so the arrays read share one budget.
 fn tiff_ifds(t: Tiff) -> Result<std::collections::BTreeMap<usize, (usize, bool)>, String> {
     let mut ifds = std::collections::BTreeMap::new();
+    let mut budget = Budget::for_file(t.d.len());
     let mut todo = vec![(t.u32(4)? as usize, true)];
     let push = |todo: &mut Vec<(usize, bool)>, found: usize, at: u64, kept: bool| {
         if found + todo.len() >= MAX_IFDS {
@@ -1489,6 +1497,9 @@ fn tiff_ifds(t: Tiff) -> Result<std::collections::BTreeMap<usize, (usize, bool)>
             } else {
                 continue;
             };
+            if let Value::At(r) = t.value(&e)? {
+                budget.charge(&r)?;
+            }
             for j in 0..e.count as usize {
                 let at = t.number(&e, j)?;
                 if at != 0 {
@@ -1504,11 +1515,59 @@ fn tiff_ifds(t: Tiff) -> Result<std::collections::BTreeMap<usize, (usize, bool)>
     Ok(ifds)
 }
 
+/// Walks a JPEG that a TIFF keeps, from its start to its first scan (or the
+/// end of a tables-only stream), and adds the payload of every segment a sent
+/// JPEG drops to `blank`. Markers and lengths stay, so nothing moves. Returns
+/// the bytes walked; a stream that cannot be walked is refused.
+fn embedded_jpeg(d: &[u8], r: Range<usize>, blank: &mut ByteSet) -> Result<Range<usize>, String> {
+    if r.is_empty() {
+        // A sparse strip or tile holds no bytes.
+        return Ok(r);
+    }
+    let s = d.get(r.clone()).ok_or("a JPEG past the end")?;
+    if !s.starts_with(&[0xFF, 0xD8]) {
+        return Err("a JPEG picture that does not start as one".into());
+    }
+    let mut i = 2;
+    loop {
+        if *s.get(i).ok_or("a JPEG picture cut before its scan")? != 0xFF {
+            return Err("expected a JPEG marker".into());
+        }
+        let marker = *s.get(i + 1).ok_or("truncated marker")?;
+        match marker {
+            0xFF => {
+                i += 1;
+                continue;
+            }
+            0xD9 => return Ok(r.start..r.start + i + 2),
+            0x01 | 0xD0..=0xD7 => {
+                i += 2;
+                continue;
+            }
+            0x00 | 0xD8 => return Err("not a JPEG marker".into()),
+            _ => {}
+        }
+        let len = be16(s, i + 2)? as usize;
+        let end = i + 2 + len;
+        if len < 2 || end > s.len() {
+            return Err("JPEG segment overruns its picture".into());
+        }
+        if marker == 0xDA {
+            return Ok(r.start..r.start + end);
+        }
+        if !keeps_jpeg_segment(marker, &s[i + 4..end]) {
+            blank.add(r.start + i + 4..r.start + end);
+        }
+        i = end;
+    }
+}
+
 /// Removes a TIFF's metadata in place: each kept IFD keeps only its
 /// [`TIFF_KEEP`] entries, moved up its own table, and every byte that no kept
-/// entry, table or picture names becomes zero. Nothing moves, so every offset
-/// stays valid and nothing is re-encoded. A file this cannot clean with
-/// certainty is refused.
+/// entry, table or picture names becomes zero; a JPEG it keeps (a thumbnail,
+/// JPEG strips or tiles, JPEG tables) loses its own Exif, XMP and comments.
+/// Nothing moves, so every offset stays valid and nothing is re-encoded. A
+/// file this cannot clean with certainty is refused.
 fn strip_tiff(d: &mut [u8]) -> Result<(), String> {
     let le = d.starts_with(b"II");
     let t = Tiff { d: &*d, le };
@@ -1524,8 +1583,11 @@ fn strip_tiff(d: &mut [u8]) -> Result<(), String> {
     }
     let mut keep = ByteSet::new(d.len());
     let mut budget = Budget::for_file(d.len());
+    // A set, not a list: a crafted JPEG of 4-byte segments would make a list
+    // several times the file.
+    let mut blank = ByteSet::new(d.len());
     // What a kept picture reads may not lie in any IFD, which is about to change.
-    let mut place = |keep: &mut ByteSet, r: Range<usize>| -> Result<(), String> {
+    let place = |keep: &mut ByteSet, budget: &mut Budget, r: Range<usize>| -> Result<(), String> {
         budget.charge(&r)?;
         if tables.touches(r.clone()) {
             return Err("picture data inside an IFD".into());
@@ -1533,11 +1595,12 @@ fn strip_tiff(d: &mut [u8]) -> Result<(), String> {
         keep.add(r);
         Ok(())
     };
-    place(&mut keep, 0..8)?;
+    place(&mut keep, &mut budget, 0..8)?;
     for (&ifd, _) in ifds.iter().filter(|(_, (_, kept))| *kept) {
         let n = t.entries(ifd)?;
         let mut held = 0;
         let mut data: [Option<Entry>; 6] = Default::default();
+        let mut compression = 1;
         for k in 0..n {
             let e = t.entry(ifd, k)?;
             if TIFF_REFUSE.contains(&e.tag) {
@@ -1547,9 +1610,17 @@ fn strip_tiff(d: &mut [u8]) -> Result<(), String> {
                 continue;
             }
             held += 1;
+            if e.tag == COMPRESSION {
+                compression = t.number(&e, 0)?;
+            }
             match t.value(&e)? {
                 Value::Inline => {}
-                Value::At(r) => place(&mut keep, r)?,
+                Value::At(r) => {
+                    place(&mut keep, &mut budget, r.clone())?;
+                    if e.tag == JPEG_TABLES {
+                        budget.charge(&embedded_jpeg(t.d, r, &mut blank)?)?;
+                    }
+                }
                 Value::Unknown => return Err("a kept tag of an unknown type".into()),
             }
             if let Some(slot) = TIFF_DATA.iter().flat_map(|(o, l)| [*o, *l]).position(|tag| tag == e.tag) {
@@ -1557,8 +1628,10 @@ fn strip_tiff(d: &mut [u8]) -> Result<(), String> {
             }
         }
         keep.add(ifd..ifd + 2 + 12 * held + 4);
-        for pair in data.chunks_exact(2) {
+        for (p, pair) in data.as_chunks::<2>().0.iter().enumerate() {
             let (Some(offsets), lengths) = (&pair[0], &pair[1]) else { continue };
+            // The third pair is a JPEG thumbnail or preview whatever the compression.
+            let jpeg = p == 2 || TIFF_JPEG.contains(&compression);
             let lengths = lengths.as_ref().ok_or("picture data without its lengths")?;
             if offsets.count != lengths.count {
                 return Err("picture offsets and lengths differ in number".into());
@@ -1568,7 +1641,11 @@ fn strip_tiff(d: &mut [u8]) -> Result<(), String> {
                 if at + len > d.len() as u64 {
                     return Err("picture data past the end".into());
                 }
-                place(&mut keep, at as usize..(at + len) as usize)?;
+                let r = at as usize..(at + len) as usize;
+                place(&mut keep, &mut budget, r.clone())?;
+                if jpeg {
+                    budget.charge(&embedded_jpeg(t.d, r, &mut blank)?)?;
+                }
             }
         }
     }
@@ -1605,7 +1682,7 @@ fn strip_tiff(d: &mut [u8]) -> Result<(), String> {
         d[w..w + 4].copy_from_slice(&next);
     }
     for (i, b) in d.iter_mut().enumerate() {
-        if !keep.has(i) {
+        if !keep.has(i) || blank.has(i) {
             *b = 0;
         }
     }
@@ -4017,6 +4094,255 @@ pub(crate) mod hol277 {
             let out = strip_for_send(ext, mp4.clone()).unwrap();
             assert!(!holds(&out, LOCATION), "{ext}");
             assert_eq!(out, want, "{ext}");
+        }
+    }
+
+    /// A TIFF whose IFD0 holds `entries` copies of pointer tag `tag`, each an
+    /// array of `array / 4` zero pointers over one shared block.
+    fn tiff_of_zero_pointers(tag: u16, entries: usize, array: usize) -> Vec<u8> {
+        let mut w = TiffW::new(true);
+        let zeros = w.data(&vec![0; array]);
+        let pix = w.data(b"PIXEL1");
+        let mut ifd0 = w.picture(2, pix);
+        let at = w.n32(zeros).to_vec();
+        ifd0.extend((0..entries).map(|_| (tag, (4u16, (array / 4) as u32, at.clone()))));
+        let ifd0 = w.ifd(ifd0).0;
+        w.first(ifd0)
+    }
+
+    /// The IFD walk reads each pointer array against the file's budget: arrays
+    /// laid over one block are refused in time, even at the send cap, and
+    /// arrays side by side are each read once.
+    #[test]
+    fn ifd_pointer_arrays_cost_what_the_file_holds() {
+        let cases = [
+            ("65,000 Exif pointer arrays over one 1 MiB block", tiff_of_zero_pointers(0x8769, 65_000, 1 << 20)),
+            ("65,000 sub-IFD arrays over one 1 MiB block", tiff_of_zero_pointers(SUB_IFDS, 65_000, 1 << 20)),
+            ("1,000 GPS pointer arrays over one 32 MiB block", tiff_of_zero_pointers(0x8825, 1_000, 32 << 20)),
+        ];
+        for (what, tiff) in cases {
+            let answer = within(20, move || strip_for_send("tif", tiff).map(|_| ()));
+            assert!(matches!(answer, Some(Err(_))), "{what}: {answer:?}");
+        }
+        let mut w = TiffW::new(true);
+        let pix = w.data(b"PIXEL1");
+        let mut ifd0 = w.picture(2, pix);
+        for _ in 0..32 {
+            let zeros = w.data(&vec![0; 1 << 20]);
+            ifd0.push((0x8769, (4, 1 << 18, w.n32(zeros).to_vec())));
+        }
+        let ifd0 = w.ifd(ifd0).0;
+        let tiff = w.first(ifd0);
+        let answer = within(20, move || strip_for_send("tif", tiff).map(|out| holds(&out, b"PIXEL1")));
+        assert_eq!(answer, Some(Ok(true)), "32 MiB of pointer arrays side by side");
+    }
+
+    fn jpeg_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+        [&[0xFF, marker][..], &((payload.len() + 2) as u16).to_be_bytes(), payload].concat()
+    }
+
+    /// A JPEG as a camera embeds it in a TIFF or DNG, with its own Exif, XMP,
+    /// comment and Photoshop block naming [`LOCATION`]; and the same JPEG as
+    /// it must leave, those payloads zeroed in place.
+    fn jpeg_with_its_own_exif() -> (Vec<u8>, Vec<u8>) {
+        let jfif = b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0".as_slice();
+        let icc = b"ICC_PROFILE\0\x01\x01ICCPROFILE".as_slice();
+        let dropped = [
+            (0xE1, [b"Exif\0\0GPS ".as_slice(), LOCATION].concat()),
+            (0xE1, [b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta>".as_slice(), LOCATION].concat()),
+            (0xFE, [b"Taken at ".as_slice(), LOCATION].concat()),
+            (0xED, [b"Photoshop 3.0\0".as_slice(), LOCATION].concat()),
+        ];
+        let picture = [
+            jpeg_segment(0xDB, &[1; 65]),
+            jpeg_segment(0xC0, &[8, 0, 1, 0, 2, 1, 1, 0x11, 0]),
+            jpeg_segment(0xDA, &[1, 1, 0, 0, 63, 0]),
+            vec![1, 2, 3, 0xFF, 0, 4, 0xFF, 0xD9],
+        ]
+        .concat();
+        let head = [vec![0xFF, 0xD8], jpeg_segment(0xE0, jfif)].concat();
+        let segments = dropped.iter().map(|(m, p)| jpeg_segment(*m, p)).collect::<Vec<_>>().concat();
+        let blank = dropped.iter().map(|(m, p)| jpeg_segment(*m, &vec![0; p.len()])).collect::<Vec<_>>().concat();
+        let file = [head.clone(), segments, jpeg_segment(0xE2, icc), picture.clone()].concat();
+        let want = [head, blank, jpeg_segment(0xE2, icc), picture].concat();
+        (file, want)
+    }
+
+    /// JPEG tables as a JPEG-compressed TIFF keeps them, with an Exif segment;
+    /// and the tables as they must leave.
+    fn jpeg_tables_with_exif() -> (Vec<u8>, Vec<u8>) {
+        let exif = [b"Exif\0\0".as_slice(), LOCATION].concat();
+        let tables = jpeg_segment(0xDB, &[2; 65]);
+        let file = [vec![0xFF, 0xD8], jpeg_segment(0xE1, &exif), tables.clone(), vec![0xFF, 0xD9]].concat();
+        let want = [vec![0xFF, 0xD8], jpeg_segment(0xE1, &vec![0; exif.len()]), tables, vec![0xFF, 0xD9]].concat();
+        (file, want)
+    }
+
+    /// The places a TIFF keeps a JPEG: 0 an Exif-style thumbnail, 1 JPEG strips
+    /// (one of them sparse), 2 a DNG's lossy JPEG tiles, 3 JPEG tables, 4 a
+    /// preview beside uncompressed pixels, 5 old-style JPEG strips. Returns the
+    /// file and where each JPEG sits with what it must become.
+    fn tiff_with_jpeg(kind: u8) -> (Vec<u8>, Vec<(usize, Vec<u8>)>) {
+        let (jpg, want) = jpeg_with_its_own_exif();
+        let n = jpg.len() as u32;
+        let mut w = TiffW::new(kind.is_multiple_of(2));
+        let pix = w.data(b"PIXEL1");
+        let mut placed = Vec::new();
+        let ifd0 = match kind {
+            0 => {
+                let thumb = w.data(&jpg);
+                placed.push((thumb as usize, want));
+                let ifd1 = w.ifd(vec![(0x0103, w.short(&[6])), (0x0201, w.long(&[thumb])), (0x0202, w.long(&[n]))]).0;
+                let (ifd0, next) = w.ifd(w.picture(2, pix));
+                w.set32(next, ifd1);
+                ifd0
+            }
+            1 | 5 => {
+                let (a, b) = (w.data(&jpg), w.data(&jpg));
+                placed.extend([(a as usize, want.clone()), (b as usize, want)]);
+                let mut ifd0 = w.picture(2, pix);
+                ifd0.retain(|(t, _)| ![0x0103, 0x0111, 0x0117].contains(t));
+                let compression = if kind == 1 { 7 } else { 6 };
+                ifd0.extend([(0x0103, w.short(&[compression])), (0x0111, w.long(&[a, b, 0])), (0x0117, w.long(&[n, n, 0]))]);
+                w.ifd(ifd0).0
+            }
+            4 => {
+                let preview = w.data(&jpg);
+                placed.push((preview as usize, want));
+                let mut ifd0 = w.picture(2, pix);
+                ifd0.extend([(0x0201, w.long(&[preview])), (0x0202, w.long(&[n]))]);
+                w.ifd(ifd0).0
+            }
+            2 => {
+                let tile = w.data(&jpg);
+                placed.push((tile as usize, want));
+                let raw = vec![
+                    (0x00FE, w.long(&[0])),
+                    (0x0100, w.short(&[16])),
+                    (0x0101, w.short(&[16])),
+                    (0x0103, w.short(&[34892])),
+                    (0x0142, w.short(&[16])),
+                    (0x0143, w.short(&[16])),
+                    (0x0144, w.long(&[tile])),
+                    (0x0145, w.long(&[n])),
+                ];
+                let raw = w.ifd(raw).0;
+                let mut ifd0 = w.picture(2, pix);
+                ifd0.push((SUB_IFDS, w.long(&[raw])));
+                w.ifd(ifd0).0
+            }
+            3 => {
+                let strip = w.data(&jpg);
+                placed.push((strip as usize, want));
+                let mut ifd0 = w.picture(2, strip);
+                ifd0.retain(|(t, _)| ![0x0103, 0x0117].contains(t));
+                ifd0.extend([(0x0103, w.short(&[7])), (0x0117, w.long(&[n])), (0x015B, TiffW::undef(&jpeg_tables_with_exif().0))]);
+                w.ifd(ifd0).0
+            }
+            _ => unreachable!("no such layout"),
+        };
+        let tiff = w.first(ifd0);
+        if kind == 3 {
+            let (tables, want) = jpeg_tables_with_exif();
+            placed.push((tiff.windows(tables.len()).position(|x| x == tables).unwrap(), want));
+        }
+        (tiff, placed)
+    }
+
+    /// A JPEG a TIFF keeps as picture data loses its own Exif, XMP, comment and
+    /// Photoshop payloads in place; markers, lengths, JFIF, ICC and the picture
+    /// stay, so nothing moves.
+    #[test]
+    fn a_jpeg_inside_a_tiff_loses_its_own_metadata() {
+        for kind in 0..6 {
+            let (tiff, placed) = tiff_with_jpeg(kind);
+            assert!(holds(&tiff, LOCATION), "precondition {kind}");
+            let ext = if kind == 2 { "dng" } else { "tif" };
+            let out = strip_for_send(ext, tiff.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            assert_eq!(out.len(), tiff.len(), "{kind}: nothing moves");
+            assert!(!holds(&out, LOCATION), "{kind}: an embedded JPEG keeps its own location");
+            for (at, want) in placed {
+                assert_eq!(&out[at..at + want.len()], &want[..], "{kind}: the JPEG at {at}");
+            }
+        }
+        // Uncompressed pixels that happen to read as a JPEG are pixels.
+        let (jpg, _) = jpeg_with_its_own_exif();
+        let mut w = TiffW::new(true);
+        let pix = w.data(&jpg);
+        let mut ifd0 = w.picture(2, pix);
+        ifd0.retain(|(t, _)| *t != 0x0117);
+        ifd0.push((0x0117, w.long(&[jpg.len() as u32])));
+        let ifd0 = w.ifd(ifd0).0;
+        let out = strip_for_send("tif", w.first(ifd0)).unwrap();
+        assert_eq!(&out[pix as usize..pix as usize + jpg.len()], &jpg[..]);
+    }
+
+    /// An embedded JPEG this cannot walk to its scan is refused, never sent
+    /// with its metadata; damage never panics.
+    #[test]
+    fn a_jpeg_inside_a_tiff_that_cannot_be_walked_is_refused() {
+        let (tiff, placed) = tiff_with_jpeg(1);
+        let at = placed[0].0;
+        let t = Tiff { d: &tiff, le: tiff.starts_with(b"II") };
+        let n32 = |v: u32| if t.le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let ifd = t.u32(4).unwrap() as usize;
+        let e = (0..t.entries(ifd).unwrap()).map(|k| t.entry(ifd, k).unwrap()).find(|e| e.tag == 0x0117).unwrap();
+        let Value::At(lengths) = t.value(&e).unwrap() else { panic!("three lengths sit apart") };
+        let lengths = lengths.start;
+        let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+        let mut c = tiff.clone();
+        c[at + 1] = 0xD9;
+        cases.push(("a JPEG strip that does not start as one", c));
+        let mut c = tiff.clone();
+        set(&mut c, lengths, &n32(30));
+        cases.push(("a JPEG strip cut inside its Exif", c));
+        let mut c = tiff.clone();
+        set(&mut c, lengths, &n32(20));
+        cases.push(("a JPEG strip cut before its scan", c));
+        let mut c = tiff.clone();
+        c[at + 20] = 0x00;
+        cases.push(("a JPEG strip with no marker where one belongs", c));
+        let mut c = tiff.clone();
+        set(&mut c, at + 22, &0xFFFFu16.to_be_bytes());
+        cases.push(("a JPEG segment longer than its strip", c));
+        let mut c = tiff.clone();
+        set(&mut c, at + 22, &1u16.to_be_bytes());
+        cases.push(("a JPEG segment shorter than its length field", c));
+        let header = [vec![0xFF, 0xD8], jpeg_segment(0xE1, &vec![7; 60_000]), jpeg_segment(0xDA, &[1, 1, 0, 0, 63, 0]), vec![0xFF, 0xD9]].concat();
+        let mut w = TiffW::new(true);
+        let one = w.data(&header);
+        let mut ifd0 = w.picture(2, one);
+        ifd0.retain(|(t, _)| ![0x0103, 0x0111, 0x0117].contains(t));
+        let n = header.len() as u32;
+        ifd0.extend([(0x0103, w.short(&[7])), (0x0111, w.long(&[one, one])), (0x0117, w.long(&[n, n]))]);
+        let ifd0 = w.ifd(ifd0).0;
+        cases.push(("two JPEG strips over one JPEG that is all header", w.first(ifd0)));
+        let (mut c, placed) = tiff_with_jpeg(3);
+        c[placed[1].0] = 0;
+        cases.push(("JPEG tables that do not start as JPEG", c));
+        for (what, bytes) in cases {
+            let answer = within(20, move || strip_for_send("tif", bytes).map(|_| ()));
+            assert!(matches!(answer, Some(Err(_))), "{what}: {answer:?}");
+        }
+        for k in 0..tiff.len() {
+            for v in [0u8, 0xD8, 0xDA, 0xFF, tiff[k] ^ 0x80] {
+                let mut d = tiff.clone();
+                d[k] = v;
+                assert!(std::panic::catch_unwind(move || strip_tiff(&mut d)).is_ok(), "panic at {k}={v}");
+            }
+            let mut d = tiff[..k].to_vec();
+            assert!(std::panic::catch_unwind(move || strip_tiff(&mut d)).is_ok(), "panic cut at {k}");
+        }
+    }
+
+    /// Only a .jxl may be a bare JPEG XL codestream; another photo starting
+    /// with its two bytes is refused, as before HOL-SEC-277.
+    #[test]
+    fn a_bare_jpeg_xl_codestream_passes_only_as_a_jxl() {
+        let bare = vec![0xFF, 0x0A, 9, 9, 9];
+        assert_eq!(strip_for_send("JXL", bare.clone()), Ok(bare.clone()));
+        for ext in ["jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "heif", "avif", "tif", "tiff", "dng", "psd"] {
+            assert!(strip_for_send(ext, bare.clone()).is_err(), "{ext}");
         }
     }
 }

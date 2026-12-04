@@ -9,8 +9,9 @@ Severity:    Low                         (Impact L: the place a photo or clip wa
                                           needs the sender to pick one of these file types,
                                           which arrive as a file card rather than a photo)
 Category:    Privacy
-Component:   rust/hollow_core/src/node/media_strip.rs (IMAGE_EXTS, VIDEO_EXTS, strip_image,
-             strip_tiff, tiff_ifds, strip_jxl, strip_psd), node/image_convert.rs
+Component:   rust/hollow_core/src/node/media_strip.rs (IMAGE_EXTS, VIDEO_EXTS, strip_for_send,
+             strip_image, strip_tiff, tiff_ifds, embedded_jpeg, strip_jxl, strip_psd),
+             node/image_convert.rs
              (should_convert_to_webp)
 Boundary:    TB-2
 Traces to:   R-AR-11, R-RB-03, C-FILES-03
@@ -49,16 +50,25 @@ whole Exif block: GPS, Exif, XMP, IPTC, Photoshop and maker data, GeoTIFF, make,
 software, times, names, the DNG camera serial number, lens, private data and embedded
 original file. Every byte no kept tag, table or picture names is then zeroed. Nothing
 moves, so every offset and the file id's size stay valid, and the pixels stay as
-written.
+written. A thumbnail or preview, the strips or tiles of a JPEG-compressed page and the
+JPEG tables are JPEGs of their own and can carry their own Exif, XMP and comments. The
+strip reads each one up to its first scan and zeroes the inside of every segment a sent
+JPEG would lose. Markers and lengths stay, so decoders skip the empty segments.
 
 The strip refuses a file it cannot clean with certainty: a BigTIFF, an IFD or value past
 the end, picture data inside an IFD, removed metadata sharing bytes with the picture,
 strips without lengths or with a different number of lengths, a kept tag of an unknown
-type, and old-style JPEG tables. It marks and checks at most twice the file's length in
-bytes, the bound the other strips keep (HOL-SEC-269).
+type, old-style JPEG tables, and a kept JPEG it cannot read up to its first scan. The
+IFD walk counts every pointer array it reads against twice the file's length, because
+arrays can lie over each other and a zero pointer reaches no IFD; without that count a
+crafted file of under 2 MB kept a release build busy past 20 seconds. The bytes the
+strip marks and checks, the kept JPEG headers included, cost at most twice the file's
+length again, the bound the other strips keep (HOL-SEC-269).
 
 A JPEG XL in its container keeps only its signature, `ftyp`, level, codestream, frame
-index and gain map boxes; a bare codestream has nowhere to keep metadata and passes. A
+index and gain map boxes; a bare codestream has nowhere to keep metadata and passes
+when the file is named `.jxl`, while any other photo type starting with those two bytes
+is refused, as before. A
 Photoshop file keeps the image resources that describe the picture (resolution, colour,
 channels, guides, paths, layer groups) and loses the rest; a PSB, or a PSD whose layers
 embed or link another file (a smart object, which carries its own metadata), is
@@ -81,6 +91,10 @@ there go with it, and its `UniqueCameraModel` tag stays because DNG readers need
 sub-image), `a_dng_keeps_its_raw_picture_and_loses_its_location`,
 `tiff_keep_list_is_sorted_and_names_no_metadata`,
 `a_damaged_or_crafted_tiff_is_refused_in_time`,
+`ifd_pointer_arrays_cost_what_the_file_holds` (a 34 MB file included),
+`a_jpeg_inside_a_tiff_loses_its_own_metadata` (thumbnail, JPEG strips, lossy DNG tiles,
+JPEG tables), `a_jpeg_inside_a_tiff_that_cannot_be_walked_is_refused`,
+`a_bare_jpeg_xl_codestream_passes_only_as_a_jxl`,
 `a_tiff_of_many_tags_and_strips_cleans_in_time`,
 `a_file_named_as_a_covered_type_that_does_not_parse_is_refused`,
 `a_jpeg_xl_loses_its_metadata_boxes`, `a_photoshop_file_loses_its_file_info`,
