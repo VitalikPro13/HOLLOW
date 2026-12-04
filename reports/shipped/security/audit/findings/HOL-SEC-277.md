@@ -18,7 +18,7 @@ Traces to:   R-AR-11, R-RB-03, C-FILES-03
 Attacker:    any recipient of a DM or channel post, any holder of the server's vault key
 Found:       2026-12-04 (session B probe X2)
 Affected:    every client through 0.14.3
-Fix commit:  TODO (lead)
+Fix commit:  pending (local branch security/hol-sec-277-location-strip: e81ccd3d + e414182b)
 Disclosure:  embargoed until release
 ```
 
