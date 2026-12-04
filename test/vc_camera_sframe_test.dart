@@ -211,6 +211,17 @@ void main() {
       final first = legOf('a');
       await a.stopCamera();
       await pump(wire, members);
+      // A loaded machine can end the pump before the stop's renegotiation
+      // settles, and a camera started then waits for a stable leg.
+      for (var i = 0;
+          i < 20 &&
+              legOf('a').signalingState !=
+                  RTCSignalingState.RTCSignalingStateStable;
+          i++) {
+        await pump(wire, members);
+      }
+      expect(legOf('a').signalingState, RTCSignalingState.RTCSignalingStateStable,
+          reason: 'the camera stop never settled');
       await a.startCamera();
       expect(a.frameCryptor!.encrypts('b', camOf(legOf('a')).sender, kind: 'video'),
           isTrue,
