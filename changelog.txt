@@ -6,6 +6,7 @@ SECURITY
 
 - Important security fixes for account recovery, invite links, desktop updates, calls, screen shares, device links and backups
 - Photos you send in TIFF, DNG, PSD and JXL files and 3GP videos now lose their location and camera data, like JPEG and PNG already did
+- Camera RAW photos from Nikon, Canon, Sony, Pentax, Samsung and Olympus now lose their location when you send them, and other RAW formats can't be sent for now
 
 PRIVACY & PROTECTION
 
