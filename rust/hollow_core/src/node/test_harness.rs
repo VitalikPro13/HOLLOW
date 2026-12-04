@@ -78910,3 +78910,82 @@ async fn m044_a_lost_owner_echo_forks_a_subgroup_until_the_next_echo_is_heard() 
     assert!(quiet_agreed_group(&[o, x], &sid, 15).await.is_some(), "O and X hold one server group");
     drop(nodes);
 }
+
+// hol277-tiff-strip
+/// HOL-SEC-277: a TIFF photo sent through the real send path (the stage a
+/// channel post and a DM share) leaves without its GPS location.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn hol277_a_tiff_photo_sent_leaves_without_its_location() {
+    use super::media_strip::fixtures::LOCATION;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 211;
+    const B_MASTER: u8 = 212;
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    drain_events(&mut a);
+    drain_events(&mut b);
+
+    let original = super::media_strip::hol277::tiff_photo_with_gps();
+    let picked = global_tmp.path().join("holiday.tif");
+    std::fs::write(&picked, &original).expect("the user's own file");
+    b.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: Some(a.master_id.clone()),
+            server_id: None,
+            channel_id: None,
+            file_path: picked.to_str().unwrap().to_string(),
+            message_id: "hol277-tiff".into(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: false,
+            poster: None,
+            album: None,
+        })))
+        .await
+        .unwrap();
+    let wait = std::time::Duration::from_secs(20);
+    let mut fid = None;
+    let mut sent_name = String::new();
+    assert!(
+        wait_event(&mut a, wait, |ev| match ev {
+            NetworkEvent::FileHeaderReceived { file_id, file_name, .. } if file_name.starts_with("holiday") => {
+                fid = Some(file_id.clone());
+                sent_name = file_name.clone();
+                true
+            }
+            _ => false,
+        })
+        .await,
+        "the header arrives"
+    );
+    let fid = fid.unwrap();
+    let mut stored = None;
+    assert!(
+        wait_event(&mut a, wait, |ev| match ev {
+            NetworkEvent::FileCompleted { file_id, disk_path } if *file_id == fid => {
+                stored = Some(disk_path.clone());
+                true
+            }
+            _ => false,
+        })
+        .await,
+        "the transfer completes"
+    );
+    let got = super::at_rest::read_all(std::path::Path::new(&stored.unwrap())).expect("receiver reads its copy");
+    assert!(
+        !got.windows(LOCATION.len()).any(|w| w == LOCATION),
+        "the receiver holds the photo's GPS location (sent as {sent_name}, {} bytes, unchanged: {})",
+        got.len(),
+        got == original
+    );
+}

@@ -28,7 +28,7 @@ Receives: `peer_id` (Some for DM), `server_id`+`channel_id` (Some for channel), 
 3b. **Mint the send stamp.** `order_us = chat_clock::next_send_stamp_us()` is taken BEFORE the conversion / video-poster hop and rides `SendFileConvertedPayload` (with `album`) into `finish_send_file`, whose `timestamp` is `order_us / 1000`. Conversions finish in any order (an animated GIF encodes slowest); stamping after them reordered an album's items.
 
 4. **WebP conversion (image pipeline).** Reads the user's `image_quality` setting from SQLCipher (`app_settings` table) to determine `WebpQuality` tier. Then branches:
-   - **Convertible images** (png/jpg/jpeg/bmp/tiff): `image_convert::convert_to_webp_with_quality()`. On failure, falls back to original bytes via `std::mem::take()` (zero-copy).
+   - **Convertible images** (png/jpg/jpeg/bmp): `image_convert::convert_to_webp_with_quality()`. On failure, falls back to original bytes via `std::mem::take()` (zero-copy).
    - **WebP passthrough**: Strips metadata via decode+re-encode (`image_convert::strip_webp_metadata()`). On strip failure, takes original via `std::mem::take()`.
    - **GIF**: Converts to animated WebP via `image_convert::convert_gif_to_animated_webp()` at all quality tiers (even lossless WebP beats GIF LZW). On failure, strips GIF metadata and sends as GIF.
    - **Non-images**: Uses `std::mem::take(&mut file_data)` to move the buffer (zero-copy, no 34MB clone). Uses `override_width`/`override_height` from Dart (for video preview dimensions).
@@ -278,7 +278,7 @@ Three user-configurable tiers stored in `app_settings`:
 
 ## should_convert_to_webp()
 
-`image_convert.rs:should_convert_to_webp()` -- Returns true for: png, jpg, jpeg, bmp, tiff, tif. GIFs excluded (handled separately for animation). WebP excluded (already encoded).
+`image_convert.rs:should_convert_to_webp()` -- Returns true for: png, jpg, jpeg, bmp (TIFF has no image MIME and is cleaned in place by `media_strip`, HOL-SEC-277). GIFs excluded (handled separately for animation). WebP excluded (already encoded).
 
 ## convert_to_webp_with_quality()
 
