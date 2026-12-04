@@ -1858,10 +1858,11 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ====LICENSE_START====
 License: BSD 3-Clause "New" or "Revised" License
 Used by:
-  curve25519-dalek 5.0.0
+  curve25519-dalek 5.1.0
 ---TEXT---
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -8796,7 +8797,7 @@ Used by:
   pest_derive 2.9.0
   pest_generator 2.9.0
   pest_meta 2.9.0
-  pin-project-lite 0.2.17
+  pin-project-lite 0.2.19
   portable-atomic 1.15.0
   prettyplease 0.2.37
   proc-macro-crate 3.5.0
