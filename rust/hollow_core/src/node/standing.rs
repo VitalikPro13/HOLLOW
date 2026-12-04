@@ -825,8 +825,6 @@ impl LeadBook {
         })
     }
 
-    /// Whether we asked `master` to lead the heal of `group_key` within the window a
-    /// repair's Welcome gets (`mls_authority::ASKED_WINDOW`).
     /// `master` sent a commit into `epoch`, ours, other than the one we merged.
     pub(crate) fn note_fork(&self, group_key: &str, epoch: u64, master: &str) {
         self.with(|i| {
@@ -843,6 +841,8 @@ impl LeadBook {
         })
     }
 
+    /// Whether we asked `master` to lead the heal of `group_key` within the window a
+    /// repair's Welcome gets (`mls_authority::ASKED_WINDOW`).
     pub(crate) fn heal_asked(&self, group_key: &str, master: &str) -> bool {
         self.with(|i| {
             i.heal_asks.get(group_key).is_some_and(|(m, at)| {

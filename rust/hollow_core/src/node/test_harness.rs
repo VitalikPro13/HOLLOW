@@ -78911,6 +78911,143 @@ async fn m044_a_lost_owner_echo_forks_a_subgroup_until_the_next_echo_is_heard() 
     drop(nodes);
 }
 
+impl MockRelay {
+    /// Take the held direct frames of one wire kind out of the hold, to deliver later.
+    fn take_held_kind(&self, from: &str, target: &str, kind: &str) -> Vec<BufferedMsg> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(held) = inner.held_directs.get_mut(&(from.to_string(), target.to_string())) else { return Vec::new() };
+        let (taken, stay): (Vec<_>, Vec<_>) = std::mem::take(held).into_iter().partition(|m| {
+            TapFrame { from: m.from.clone(), room: m.room.clone(), to: None, topic: None, body: super::frame_auth::unchecked_body(&m.data).to_vec() }
+                .label() == kind
+        });
+        *held = stay;
+        taken
+    }
+
+    /// Deliver frames [`Self::take_held_kind`] took, in order.
+    fn deliver_taken(&self, target: &str, taken: Vec<BufferedMsg>) {
+        let mut inner = self.inner.lock().unwrap();
+        for m in taken {
+            inner.deliver_admitted_direct(&m.room, &m.from, target, m.data, m.direct);
+        }
+    }
+
+    /// Lose the held 0x03 broadcasts of one wire kind from `from` to `target`, keep the rest.
+    fn discard_held_broadcast_kind(&self, from: &str, target: &str, kind: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(held) = inner.held_broadcasts.get_mut(&(from.to_string(), target.to_string())) {
+            held.retain(|event| match event {
+                WsEvent::Message { room, from, data } => {
+                    TapFrame { from: from.clone(), room: room.clone(), to: None, topic: None, body: super::frame_auth::unchecked_body(data).to_vec() }
+                        .label() != kind
+                }
+                _ => true,
+            });
+        }
+    }
+}
+
+/// [`m044_fork_while_silent`], but X learns of O's commit only from O's catch-up: O's
+/// commit broadcast to X is lost for good, and a probe X sent from the starting epoch
+/// reaches O only once both committed, so O answers it with that commit. The catch-up
+/// ends O's silence and X skips the commit; X's probes are lost until then.
+async fn m044_fork_seen_only_in_a_catchup(relay: &MockRelay, o: &TestNode, x: &TestNode, group_key: &str, probe: NodeCommand, cause: NodeCommand) -> u64 {
+    let (start, _) = quiet_agreed_group(&[o, x], group_key, 30).await.expect("one group before");
+    for kind in M044_ANSWERS {
+        relay.swallow_kind(&o.device_id, kind);
+    }
+    for (from, to) in [(o, x), (x, o)] {
+        relay.hold_broadcasts(&from.device_id, &to.device_id);
+    }
+    x.cmd_tx.send(probe).await.unwrap();
+    assert!(
+        wait_until(40, async || m044_passes_over(x, group_key, &o.master_id).await).await,
+        "precondition: X never found the owner silent in {group_key}",
+    );
+    relay.hold_direct(&x.device_id, &o.device_id);
+    assert!(
+        wait_until(30, async || relay.held_kinds(&x.device_id, &o.device_id).iter().any(|k| k == "mls_epoch_probe")).await,
+        "precondition: X probes the silent owner again from {start}",
+    );
+    let late_probe = relay.take_held_kind(&x.device_id, &o.device_id, "mls_epoch_probe");
+    relay.swallow_kind(&x.device_id, "mls_epoch_probe");
+    relay.release_held(&x.device_id, &o.device_id);
+    x.cmd_tx.send(cause).await.unwrap();
+    assert!(
+        wait_until(30, async || o.mls_epoch(group_key).await == Some(start + 1) && x.mls_epoch(group_key).await == Some(start + 1)).await,
+        "precondition: O and X each commit at {start}: o={:?} x={:?}",
+        o.mls_epoch_state(group_key).await,
+        x.mls_epoch_state(group_key).await,
+    );
+    assert_ne!(o.mls_epoch_state(group_key).await, x.mls_epoch_state(group_key).await, "precondition: two forks at one epoch");
+    relay.start_wiretap();
+    relay.discard_held_broadcast_kind(&o.device_id, &x.device_id, "mls_commit");
+    for kind in M044_ANSWERS {
+        relay.unswallow_kind(&o.device_id, kind);
+    }
+    for (from, to) in [(o, x), (x, o)] {
+        relay.release_broadcasts(&from.device_id, &to.device_id);
+    }
+    relay.deliver_taken(&o.device_id, late_probe);
+    assert!(
+        wait_until(20, async || !m044_passes_over(x, group_key, &o.master_id).await).await,
+        "precondition: the owner's catch-up never ended its silence",
+    );
+    assert_eq!(g13w3_sent(relay, &o.device_id, &x.device_id, "mls_epoch_probe"), 0, "precondition: the owner sent X no echo");
+    relay.unswallow_kind(&x.device_id, "mls_epoch_probe");
+    start + 1
+}
+
+/// The owner's commit into X's epoch reaches X only inside the catch-up that ends its
+/// silence: the catch-up notes the fork as a skipped broadcast does, so X keeps probing
+/// the owner until it repairs X's copy (review F1 of the m044 fix).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn m044_a_fork_only_the_owners_catchup_shows_is_still_repaired() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) =
+        g13w3_server(&relay, &mut knobs, &[231, 232, 233], "Catch-up fork", 3, &[], &[(1, "admin"), (2, "moderator")]).await;
+    let (o, x, v) = (&nodes[0], &nodes[1], &nodes[2]);
+    let voice = new_voice_channel(o, &[x, v], &sid).await;
+    o.cmd_tx
+        .send(NodeCommand::SetChannelVisibility { server_id: sid.clone(), channel_id: voice.clone(), visibility: "moderator".into() })
+        .await
+        .unwrap();
+    let sub = crate::crypto::subgroup_id(&sid, &voice);
+    for n in [o, x, v] {
+        for leaf in [o, x, v] {
+            expect_mls_leaf(n, &sub, &leaf.device_id, 60).await;
+        }
+    }
+    let probe = NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() };
+    let demote = NodeCommand::ChangeRole { server_id: sid.clone(), peer_id: v.master_id.clone(), new_role: "member".into() };
+    let forked_at = m044_fork_seen_only_in_a_catchup(&relay, o, x, &sub, probe, demote).await;
+
+    let t0 = std::time::Instant::now();
+    let healed = quiet_agreed_group(&[o, x], &sub, 60).await;
+    hollow_log!("BSG-F1 subgroup agreed={} after {} ms", healed.is_some(), t0.elapsed().as_millis());
+    assert!(
+        healed.is_some(),
+        "M044-F1-STALL the fork the catch-up showed never converged: o={:?} x={:?}, probes x->o {} o->x {}, catch-ups o->x {}",
+        o.mls_epoch_state(&sub).await,
+        x.mls_epoch_state(&sub).await,
+        g13w3_sent(&relay, &x.device_id, &o.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &x.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &x.device_id, "mls_commit_catchup"),
+    );
+    assert!(healed.as_ref().is_some_and(|(e, _)| *e > forked_at), "X was repaired by a commit past the fork");
+    assert_eq!(t16_welcomes_to(&relay, &o.device_id), 0, "the owner's copy stays: nobody repairs the owner");
+    assert!(t16_welcomes_to(&relay, &x.device_id) >= 1, "X's copy yields: the owner repairs it");
+    assert!(g13w3_required_probes(&relay, &x.device_id, &o.device_id) >= 1, "X kept probing the owner");
+    expect_no_mls_leaf(x, &sub, &v.device_id, 5).await;
+    assert!(quiet_agreed_group(&[o, x], &sid, 15).await.is_some(), "O and X hold one server group");
+    drop(nodes);
+}
+
 // hol277-tiff-strip
 /// HOL-SEC-277: a TIFF photo sent through the real send path (the stage a
 /// channel post and a DM share) leaves without its GPS location.

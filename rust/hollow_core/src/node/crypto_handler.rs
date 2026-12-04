@@ -3022,9 +3022,7 @@ pub(crate) fn probe_silent_owners(
         if super::conference::is_conference_sid(&server_id) || !mls.is_active(&group_key) {
             continue;
         }
-        let owner = state.members.keys().find(|m| {
-            state.roles.get(*m).is_some_and(|r| *r.read() == crate::crdt::operations::MemberRole::Owner)
-        });
+        let owner = crdt_owner(state);
         let rule = super::standing::rule(mls, state, &group_key);
         let Ok(epoch) = mls.epoch(&group_key) else { continue };
         // A silence ended by a frame showing the owner's fork of our epoch still needs
@@ -3731,13 +3729,34 @@ pub(crate) fn welcome_grace_start(welcome_due: bool) -> std::time::Instant {
     if welcome_due { now } else { super::types::earlier_by(now, MLS_WELCOME_GRACE) }
 }
 
-/// A skipped commit into `epoch` that is not the commit we merged there: the sender's
-/// copy forked from ours ([`probe_silent_owners`] keeps probing an owner that sent one
-/// into the epoch we still hold).
-fn note_fork_on_skip(mls: &MlsManager, group_key: &str, epoch: u64, commit_b64: &str, frame_sender: &str) {
+/// The server's owner master, by its role in our CRDT.
+fn crdt_owner(state: &crate::crdt::server_state::ServerState) -> Option<&String> {
+    state.members.keys().find(|m| {
+        state.roles.get(*m).is_some_and(|r| *r.read() == crate::crdt::operations::MemberRole::Owner)
+    })
+}
+
+/// A skipped commit frame (broadcast or catch-up) into `epoch` that is not the commit we
+/// merged there: the owner's copy forked from ours ([`probe_silent_owners`] keeps probing
+/// an owner that sent one into the epoch we still hold).
+/// Only a device our copy certifies as the owner's may set the one fork slot: any room
+/// device can send a skipped frame, and the owner is the only master ever probed for it.
+pub(crate) fn note_fork_on_skip(
+    mls: &MlsManager,
+    state: Option<&crate::crdt::server_state::ServerState>,
+    group_key: &str,
+    epoch: u64,
+    commit_b64: &str,
+    frame_sender: &str,
+) {
+    let Some(owner) = state.and_then(crdt_owner) else { return };
+    let owners_leaf = mls.group_leaves(group_key).iter().any(|l| l.bound().is_some_and(|b| b.device == frame_sender && b.master == *owner));
+    if !owners_leaf {
+        return;
+    }
     let ours = mls.cached_commits_after(group_key, epoch.saturating_sub(1), epoch).and_then(|c| c.into_iter().find(|(e, _)| *e == epoch));
     if ours.is_some_and(|(_, c)| c != commit_b64) {
-        mls.lead.note_fork(group_key, epoch, &super::resolver::resolve(frame_sender));
+        mls.lead.note_fork(group_key, epoch, owner);
     }
 }
 
@@ -3781,7 +3800,7 @@ pub(crate) async fn handle_mls_commit_frame(
     if already_applied {
         let we = wire_epoch.unwrap_or(0);
         hollow_log!("[HOLLOW-MLS] Skipping commit for {group_key} at epoch {we} — already at/past it");
-        note_fork_on_skip(mls_mgr, &group_key, we, commit_b64, frame_sender);
+        note_fork_on_skip(mls_mgr, server_states.get(server_id), &group_key, we, commit_b64, frame_sender);
         return CommitApplyOutcome::Skipped;
     }
     let commit_bytes = match base64::engine::general_purpose::STANDARD.decode(commit_b64) {
@@ -8596,16 +8615,79 @@ mod a16_owner_seat_tests {
             sent_to(&mut rx, "epochprobe")
         };
         assert!(probes(&mls).is_empty(), "precondition: an owner heard and not forked is left alone");
-        note_fork_on_skip(&mls, &sub, epoch, "ours", &od);
+        let skip = |epoch: u64, commit: &str| note_fork_on_skip(&mls, states.get(&sid), &sub, epoch, commit, &od);
+        skip(epoch, "ours");
         assert!(probes(&mls).is_empty(), "our own commit again is no fork");
-        note_fork_on_skip(&mls, &sub, epoch + 1, "theirs", &od);
+        skip(epoch + 1, "theirs");
         assert!(probes(&mls).is_empty(), "a commit past our epoch is no fork of it");
-        note_fork_on_skip(&mls, &sub, epoch, "theirs", &od);
+        skip(epoch, "theirs");
         let probed = probes(&mls);
         let left = mls.lead.forked_with(&sub, epoch + 1, &om);
         super::super::resolver::clear_all();
         assert_eq!(probed, vec![od], "the owner whose commit forked our epoch was not probed");
         assert!(!left, "a fork at an epoch we since left still counts");
+    }
+
+    /// Only a device our copy certifies as the owner's notes the owner's fork: another
+    /// member's skipped frame, the owner's bare master id or an owner device holding no leaf
+    /// here neither sets the one fork slot nor clears the owner's note.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_non_owners_skipped_commit_neither_sets_nor_clears_the_owners_fork_note() {
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("b5f0a3");
+        let (p_dev, p_master, o_dev, o_master, n_dev, n_master) = (kp(215), kp(216), kp(217), kp(218), kp(219), kp(220));
+        let (pd, pm, od, om, nd, nm) = (p_dev.peer_id(), p_master.peer_id(), o_dev.peer_id(), o_master.peer_id(), n_dev.peer_id(), n_master.peer_id());
+        let od2 = kp(221).peer_id();
+        super::super::resolver::update_many(&om, [od.as_str(), od2.as_str()]);
+        super::super::resolver::update_many(&pm, [pd.as_str()]);
+        super::super::resolver::update_many(&nm, [nd.as_str()]);
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &pm, Some(MemberRole::Admin));
+        member(&mut state, &nm, Some(MemberRole::Admin));
+        for channel in state.channels.values_mut() {
+            channel.visibility = ChannelVisibility::AdminPlus;
+        }
+        let cid = state.subgroup_channel_ids()[0].clone();
+        let sub = crate::crypto::subgroup_id(&sid, &cid);
+        let mut mls = MlsManager::new(&p_dev, &p_master).unwrap();
+        let owner = MlsManager::new(&o_dev, &o_master).unwrap();
+        let other = MlsManager::new(&n_dev, &n_master).unwrap();
+        mls.create_group(&sub).unwrap();
+        for leaf in [&owner, &other] {
+            mls.add_member(&sub, &crate::crypto::throwaway_key_package_for_test(leaf, &sub)).unwrap();
+            mls.merge_pending_commit(&sub).unwrap();
+        }
+        let epoch = mls.epoch(&sub).unwrap();
+        mls.cache_commit(&sub, epoch, "ours".into());
+        mls.lead.note_owner(&sub, &om);
+        let states = HashMap::from([(sid.clone(), state)]);
+        let online = rooms(&sid, &[&pd, &od, &nd]);
+        let probes = |mls: &MlsManager| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            probe_silent_owners(mls, &tx, &online, &states, &mut HashMap::new(), &pm);
+            sent_to(&mut rx, "epochprobe")
+        };
+        let skip = |sender: &str, commit: &str| note_fork_on_skip(&mls, states.get(&sid), &sub, epoch, commit, sender);
+        skip(&nd, "theirs");
+        let by_member = mls.lead.forked_with(&sub, epoch, &om) || mls.lead.forked_with(&sub, epoch, &nm);
+        skip(&om, "theirs");
+        let by_bare_master = mls.lead.forked_with(&sub, epoch, &om);
+        skip(&od2, "theirs");
+        let by_leafless_device = mls.lead.forked_with(&sub, epoch, &om);
+        let before = probes(&mls);
+        skip(&od, "theirs");
+        skip(&nd, "another");
+        let kept = mls.lead.forked_with(&sub, epoch, &om);
+        let after = probes(&mls);
+        super::super::resolver::clear_all();
+        assert!(!by_member, "another member's skipped commit noted a fork");
+        assert!(!by_bare_master, "the owner's bare master id noted a fork");
+        assert!(!by_leafless_device, "an owner device holding no leaf in our copy noted a fork");
+        assert!(before.is_empty(), "the owner was probed with no fork of its own: {before:?}");
+        assert!(kept, "another member's skipped commit cleared the owner's fork note");
+        assert_eq!(after, vec![od], "the owner whose commit forked our epoch was not probed");
     }
 
     /// An echo showing the fork of an owner we found silent: the owner's copy stays and we

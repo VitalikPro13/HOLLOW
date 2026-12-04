@@ -14661,7 +14661,12 @@ async fn handle_incoming_request_inner(
                     tokio::task::yield_now().await;
                     let Ok(own) = mls_mgr.epoch(&group_key) else { break };
                     if entry_epoch <= own {
-                        continue; // already there
+                        // Already there, but an owner's commit into our epoch that is not
+                        // ours shows its fork, as a skipped broadcast does.
+                        crate::node::crypto_handler::note_fork_on_skip(
+                            mls_mgr, server_states.get(&server_id), &group_key, entry_epoch, &commit_b64, peer_str,
+                        );
+                        continue;
                     }
                     if entry_epoch != own + 1 {
                         hollow_log!("[HOLLOW-MLS] Catch-up gap for {group_key}: at {own}, next frame is {entry_epoch} — stopping");
