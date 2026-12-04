@@ -79126,3 +79126,83 @@ async fn hol277_a_tiff_photo_sent_leaves_without_its_location() {
         got == original
     );
 }
+
+// hol278-raw-strip
+/// HOL-SEC-278: a camera raw sent through the real send path (the stage a
+/// channel post and a DM share) leaves without its location.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn hol278_a_camera_raw_sent_leaves_without_its_location() {
+    use super::media_strip::fixtures::LOCATION;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 213;
+    const B_MASTER: u8 = 214;
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    drain_events(&mut a);
+    drain_events(&mut b);
+
+    let (_, original, _) = super::media_strip::hol278::cameras().into_iter().find(|c| c.0 == "nef").expect("a NEF");
+    let picked = global_tmp.path().join("holiday.NEF");
+    std::fs::write(&picked, &original).expect("the user's own file");
+    b.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: Some(a.master_id.clone()),
+            server_id: None,
+            channel_id: None,
+            file_path: picked.to_str().unwrap().to_string(),
+            message_id: "hol278-raw".into(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: false,
+            poster: None,
+            album: None,
+        })))
+        .await
+        .unwrap();
+    let wait = std::time::Duration::from_secs(20);
+    let mut fid = None;
+    let mut sent_name = String::new();
+    assert!(
+        wait_event(&mut a, wait, |ev| match ev {
+            NetworkEvent::FileHeaderReceived { file_id, file_name, .. } if file_name.starts_with("holiday") => {
+                fid = Some(file_id.clone());
+                sent_name = file_name.clone();
+                true
+            }
+            _ => false,
+        })
+        .await,
+        "the header arrives"
+    );
+    let fid = fid.unwrap();
+    let mut stored = None;
+    assert!(
+        wait_event(&mut a, wait, |ev| match ev {
+            NetworkEvent::FileCompleted { file_id, disk_path } if *file_id == fid => {
+                stored = Some(disk_path.clone());
+                true
+            }
+            _ => false,
+        })
+        .await,
+        "the transfer completes"
+    );
+    let got = super::at_rest::read_all(std::path::Path::new(&stored.unwrap())).expect("receiver reads its copy");
+    assert!(
+        !got.windows(LOCATION.len()).any(|w| w == LOCATION),
+        "the receiver holds the raw's location (sent as {sent_name}, {} bytes, unchanged: {})",
+        got.len(),
+        got == original
+    );
+    assert_eq!(got, super::media_strip::strip_for_send("nef", original).unwrap(), "the cleaned copy");
+}
