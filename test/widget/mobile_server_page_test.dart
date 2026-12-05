@@ -9,6 +9,7 @@ import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/server_banner_provider.dart';
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/system_notification_provider.dart';
 import 'package:hollow/src/core/reduce_motion.dart';
@@ -16,6 +17,8 @@ import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/core/device_proof_copy.dart';
 import 'package:hollow/src/ui/chat/held_out_server.dart';
+import 'package:hollow/src/ui/components/hollow_count_badge.dart';
+import 'package:hollow/src/ui/components/hollow_list_row.dart';
 import 'package:hollow/src/ui/animations/hollow_curves.dart';
 import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_member_panel.dart';
@@ -241,6 +244,45 @@ void main() {
     expect(find.text('Invite people'), findsNothing,
         reason: 'the server sheet offers no invite either');
   });
+
+  // An owner notice (HOL-SEC-260/264) dots the way to it: More, then the
+  // sheet's Server settings row. Owner only, gone once the notice is.
+  for (final owner in [true, false]) {
+    testWidgets(
+        owner
+            ? 'an owner notice dots More and Server settings'
+            : 'a member sees no notice dot', (tester) async {
+      _tester = tester;
+      await _pumpHost(tester, extra: [
+        myRoleProvider.overrideWith(
+            (ref, serverId) async => owner ? 'owner' : 'member'),
+      ]);
+      _container
+          .read(ownerNoticeProvider.notifier)
+          .show(kServerId1, OwnerNotice.joinsWaiting);
+      await _openServer(tester);
+      final dotted = 'Server options. $kOwnerNoticeDotLabel';
+      expect(find.bySemanticsLabel(dotted), owner ? findsOneWidget : findsNothing);
+      expect(find.bySemanticsLabel('Server options'),
+          owner ? findsNothing : findsOneWidget);
+      expect(find.byType(HollowCountBadge), owner ? findsOneWidget : findsNothing,
+          reason: 'the dot itself, not only its label, on More');
+      await tester.tap(find.bySemanticsLabel(owner ? dotted : 'Server options'));
+      await _settle(tester);
+      final dot = find.descendant(
+          of: find.widgetWithText(HollowListRow, 'Server settings'),
+          matching: find.byWidgetPredicate((w) =>
+              w is HollowCountBadge && w.semanticLabel == kOwnerNoticeDotLabel));
+      expect(dot, owner ? findsOneWidget : findsNothing);
+      if (!owner) return;
+      _container
+          .read(ownerNoticeProvider.notifier)
+          .dismiss(kServerId1, OwnerNotice.joinsWaiting);
+      await _settle(tester);
+      expect(dot, findsNothing, reason: 'the dot goes with the notice');
+      expect(find.bySemanticsLabel('Server options'), findsOneWidget);
+    });
+  }
 
   testWidgets('a member server keeps its invite in the bar and the sheet',
       (tester) async {

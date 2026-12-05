@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/device_proof_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/server_settings_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -130,12 +131,16 @@ class MobileServerSettingsRoute extends ConsumerWidget {
           lostDevices: showsLostDevices(
               ref.watch(refoldReviewsProvider(serverId)),
               role: access.role));
+      final noticeDot = ref.watch(ownerNoticeDotProvider(serverId));
       Widget row(ServerSettingsPage p) => MobileSettingsNavRow(
             key: ValueKey(p),
             icon: p.icon,
             title: p.label,
             value: valueFor(p),
             onTap: () => _open(context, ref, p),
+            attention: p == ServerSettingsPage.access && noticeDot
+                ? kOwnerNoticeDotLabel
+                : null,
           );
       body = ListView(
         padding: const EdgeInsets.only(bottom: HollowSpacing.xl),

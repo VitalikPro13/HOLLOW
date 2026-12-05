@@ -352,6 +352,8 @@ class _AccessPageState extends ConsumerState<AccessPage>
             if (paused)
               SettingsRow(
                 title: 'Invite links are paused',
+                stackWhenNarrow: true,
+                stackLeadShare: 0.6,
                 subtitle: pausedResetNote ?? kInvitePausedReason,
                 trailing: HollowButton.outline(
                   compact: true,
