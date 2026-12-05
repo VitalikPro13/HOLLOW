@@ -1267,6 +1267,9 @@ async fn run_event_loop(
                         refused,
                         card: card.clone(),
                         follows_leave,
+                        // A restart inside a wait asks nothing until it ends.
+                        next_ask_at: row.next_ask_at,
+                        wait_step: u8::try_from(row.wait_step.clamp(0, i64::from(crate::crdt::limits::JOIN_WAIT_MAX_STEP))).unwrap_or(0),
                         ..Default::default()
                     });
                     if let Some(p) = pending_server_joins.get_mut(&row.server_id) {
@@ -4555,7 +4558,9 @@ async fn run_event_loop(
                         }
                         // A joiner sees nobody in a locked room: its request goes to the room.
                         if !proved
-                            && let Some(pending) = pending_server_joins.get_mut(&room).filter(|p| !p.stops_asking())
+                            && let Some(pending) = pending_server_joins
+                                .get_mut(&room)
+                                .filter(|p| !p.stops_asking() && !p.waits_to_ask(super::types::now_ms()))
                             && super::join_lane::send_request_to_room(&ws_cmd_tx, &room, &device_peer_id, pending)
                         {
                             hollow_log!("[HOLLOW-CRDT] Sent our join request for {room} to the whole room");
@@ -6209,6 +6214,9 @@ async fn run_event_loop(
                     );
                 }
                 sync_handler::reask_join_locks(&mut pending_server_joins, &ws_cmd_tx);
+                sync_handler::ask_waiting_joins_again(
+                    &mut pending_server_joins, &ws_cmd_tx, &crdt_store, &master_keypair, super::types::now_ms(),
+                );
                 outwaited_joins_step(
                     &mut pending_server_joins, &mut server_states, &mut crdt_resync.shared_joins, &mut mls,
                     &event_tx, &ws_cmd_tx, &crypto_store, &crdt_store, &mut leave_book, &local_peer_str, &device_peer_id,

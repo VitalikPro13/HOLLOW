@@ -427,3 +427,59 @@ fn a_removed_channel_lifts_its_grants_and_decides_older_ones() {
     let late = op_at(ADMIN, &sid, t + 12, P::ChannelGrantSet { channel_id: c2.clone(), peer_id: id(ADMIN), expires_at: u64::MAX });
     assert!(m.base.as_ref().unwrap().judge().dominates(&late, true), "the base decides a grant older than the channel as it stands");
 }
+
+/// HOL-SEC-260 (DESIGN section 27): a grant's target is judged on the id as stored, so
+/// two replicas whose resolvers differ give one verdict: a device id this replica maps
+/// to a member is still no member.
+#[test]
+fn a_grant_verdict_ignores_the_local_resolver() {
+    let _g = crate::node::resolver::test_lock();
+    crate::node::resolver::clear_all();
+    let (owner, _, t) = staffed();
+    let sid = owner.server_id.clone();
+    let ch = general(&owner);
+    let device = id(78);
+    let ops = [
+        op_at(ADMIN, &sid, t + 10, P::ChannelGrantSet { channel_id: ch.clone(), peer_id: device.clone(), expires_at: u64::MAX }),
+        op_at(ADMIN, &sid, t + 10, P::ChannelGrantSet { channel_id: ch.clone(), peer_id: id(MEMBER), expires_at: u64::MAX }),
+        op_at(ADMIN, &sid, t + 10, P::ChannelGrantRevoked { channel_id: ch.clone(), peer_id: device.clone() }),
+    ];
+    let unmapped: Vec<bool> = ops.iter().map(|op| owner.op_allowed(op)).collect();
+    crate::node::resolver::warm_from_links(&[(device.clone(), id(MEMBER))]);
+    assert_eq!(crate::node::resolver::resolve(&device), id(MEMBER), "precondition: this replica maps the device to the member");
+    let mapped: Vec<bool> = ops.iter().map(|op| owner.op_allowed(op)).collect();
+    crate::node::resolver::clear_all();
+    assert_eq!(unmapped, vec![false, true, false], "a device id took a grant, or the member did not");
+    assert_eq!(mapped, unmapped, "the local resolver changed a grant verdict");
+}
+
+/// HOL-SEC-260..266 (DESIGN section 27): no fold clause this track added reads the local
+/// resolver: every replica must judge an op alike.
+#[test]
+fn no_new_fold_clause_reads_the_resolver() {
+    let read = |path: &str| std::fs::read_to_string(format!("{}/src/crdt/{path}", env!("CARGO_MANIFEST_DIR"))).expect("source").replace("\r\n", "\n");
+    let body = |src: &str, start: &str| -> String {
+        let at = src.find(start).unwrap_or_else(|| panic!("{start} is gone: update this guard"));
+        let rest = &src[at..];
+        let end = ["\n    fn ", "\n    pub", "\nfn ", "\npub"].iter().filter_map(|m| rest[1..].find(m)).min().map_or(rest.len(), |e| e + 1);
+        rest[..end].to_string()
+    };
+    let state = read("server_state.rs");
+    let members = read("members.rs");
+    let dominance = read("dominance.rs");
+    let clauses = [
+        body(&state, "fn grant_fits("),
+        body(&state, "fn grant_moot("),
+        body(&state, "fn pin_fits("),
+        body(&state, "fn admission_refusal_with("),
+        body(&state, "fn setting_allowed_for("),
+        body(&state, "fn compact_removed("),
+        body(&members, "pub(crate) fn bounded("),
+        body(&dominance, "pub(crate) fn element_op("),
+    ];
+    for clause in &clauses {
+        for word in ["resolver::", "resolve(", "resolve_identity", "devices_for", "same_identity"] {
+            assert!(!clause.contains(word), "a fold clause reads the resolver ({word}):\n{}", &clause[..clause.len().min(200)]);
+        }
+    }
+}

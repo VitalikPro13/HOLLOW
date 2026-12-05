@@ -149,3 +149,27 @@ fn every_setting_the_app_writes_is_on_the_list() {
     let missing: Vec<&String> = keys.iter().filter(|k| setting_bound(k).is_none()).collect();
     assert!(missing.is_empty(), "keys the app writes that the fold refuses: {missing:?}");
 }
+
+/// HOL-SEC-262 (DESIGN section 20): a key a newer build adds is refused and parked here,
+/// shows nothing, and lands when this replica updates and refolds.
+#[test]
+fn a_newer_builds_setting_parks_here_and_lands_after_the_upgrade() {
+    limits::clear_for_test();
+    let (mut s, _) = owner();
+    let op = s.create_op(set("newer_key", "on"));
+    s.ingest_remote(std::slice::from_ref(&op));
+    assert!(!s.settings.contains_key("newer_key"), "this build took a key it cannot read");
+    // Held for the rebuilds of this run; after a restart the digest sync hands it back.
+    assert!(
+        s.held.iter().any(|(o, _)| o.content_hash() == op.content_hash())
+            || s.stored.iter().any(|(o, k)| o.content_hash() == op.content_hash() && matches!(k, crate::crdt::fold::RowKind::Parked(_))),
+        "the refused op was not kept for a later build",
+    );
+    // The update: this build now lists the key; the refused op is only held in RAM, so
+    // it lands when a catch-up hands it over again (the digest sync after the restart).
+    limits::learn_setting_for_test("newer_key", 16);
+    s.held.clear(); // the restart into the new build
+    s.ingest_remote(std::slice::from_ref(&op));
+    limits::clear_for_test();
+    assert_eq!(s.settings.get("newer_key").map(|r| r.read().clone()), Some("on".to_string()), "the parked op never landed after the upgrade");
+}

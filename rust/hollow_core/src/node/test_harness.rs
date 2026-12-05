@@ -82449,6 +82449,7 @@ fn a16lj_leaving_row(sid: &str, left_at: i64) -> crate::storage::messages::Pendi
         server_id: sid.to_string(), requested_at: left_at, nsfw_confirmed: false, twitch_proof_json: None,
         state: super::sync_handler::LEAVING_ROW.to_string(), reason: String::new(), last_deposited_at: 0, created_at: left_at,
         key_package: None, owner_pin: None, join_key: Some(fresh_reply_key()), reply_secret: None, left_at,
+        next_ask_at: 0, wait_step: 0,
     }
 }
 
@@ -85189,4 +85190,66 @@ async fn sec264_only_the_owner_hears_that_joins_wait_once_a_day() {
     assert!(!wait_event(&mut o, std::time::Duration::from_secs(8), waits).await, "once a day, not once an ask");
     assert!(!j.raw_crdt_member_keys(&server_id).contains(&tag_kp(j_t).peer_id()), "the waiting joiner is not admitted");
     drop((o, m, j));
+}
+
+/// HOL-SEC-264, the joiner's wait (DESIGN section 49): a joiner over the pace waits in
+/// silence, asks once more live when its wait runs out, then gives up. With the day's
+/// room free again, a member coming back (one folding as 0.14 does) reads the ring copy
+/// and admits nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_a_joiner_that_gives_up_while_waiting_is_never_admitted() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m_t, x_t, j_t) = (207u8, 208u8, 209u8, 210u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let x_master = tag_kp(x_t).peer_id();
+    crate::crdt::limits::fold_as_014(&x_master, true);
+    let others = [tag_kp(m_t).peer_id(), x_master.clone()];
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &others.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    let mut x = spawn_node_with_friends(&relay, x_t, x_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    expect_dm_pair_ready(&relay, &o, &x, 15).await;
+    let sid = create_server_and_wait(&mut o, "sec264 gives up").await;
+    join_and_wait(&mut m, &sid).await;
+    join_and_wait(&mut x, &sid).await;
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the join ring");
+    // Three brand-new identities today: the room is taken. A 0.14 answerer never waits,
+    // so the old member is away while the joiner asks.
+    crate::crdt::limits::set_pace_for_test(Some(3));
+    crate::crdt::limits::set_join_wait_for_test(Some(4_000));
+    go_offline(&relay, &x, &sid).await;
+
+    let mut j = spawn_node_with_friends(&relay, j_t, j_t, &[]).await;
+    let j_master = j.master_id.clone();
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut j, &sid).await, "precondition: nobody answers a waiting ask, so it parks");
+    let first = pending_nonce_of(&j, &sid);
+    assert!(
+        wait_until(25, async || pending_nonce_of(&j, &sid) > first).await,
+        "the joiner never asked again when its wait ran out",
+    );
+    for n in [&o, &m] {
+        assert!(!n.raw_crdt_member_keys(&sid).contains(&j_master), "precondition: {} admitted a joiner over the pace", n.device_id);
+    }
+    let parked = ring_copies_of(&relay, &sid, &j.device_id).len();
+    j.cmd_tx.send(NodeCommand::DiscardPendingJoin { server_id: sid.clone() }).await.unwrap();
+    assert!(wait_until(10, async || ring_copies_of(&relay, &sid, &j.device_id).len() > parked).await, "the give-up left no withdrawal in the ring");
+    drop(j);
+
+    // The day's room frees; the old member comes back and reads the ring.
+    crate::crdt::limits::set_pace_for_test(Some(10));
+    relay.set_online(&x.device_id, true);
+    assert!(
+        wait_until(30, async || t7w_ring_refusals(&relay, &sid, &x.device_id).iter().any(|r| r == super::sync_handler::JOIN_WITHDRAWN)).await,
+        "precondition: the returning member read the ring copy and refused the withdrawn ask",
+    );
+    sleep_ms(3000).await; // absence: an admission on its way
+    for n in [&o, &m, &x] {
+        assert!(!n.raw_crdt_member_keys(&sid).contains(&j_master), "{} admitted a joiner that gave up while waiting", n.device_id);
+    }
+    drop((o, m, x, relay));
 }

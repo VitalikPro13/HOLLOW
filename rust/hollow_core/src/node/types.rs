@@ -885,6 +885,13 @@ pub(crate) struct PendingJoin {
     /// Our own leave met this join while it could still land (`sync_handler::handle_leave_server`):
     /// the leave runs once it lands. Kept in the row as `leaving`, which no tile shows.
     pub(crate) leaving: Option<LeaveWait>,
+    /// Unix ms before which no live copy of this parked ask goes out; 0 = no wait running.
+    /// Persisted: a restart or reconnect inside the wait asks nothing (HOL-SEC-264).
+    pub(crate) next_ask_at: i64,
+    /// Unanswered waits in a row: each doubles the next ([`crate::crdt::limits::join_wait_ms`]).
+    pub(crate) wait_step: u8,
+    /// A wait ran out: the ask goes once more, live, on the lock read it asked for.
+    pub(crate) live_reask: bool,
 }
 
 /// A leave of ours waiting on the join it met ([`PendingJoin::leaving`]).
@@ -926,6 +933,30 @@ impl PendingJoin {
     /// `LeaveWait::ask_on_lock`). Answers to copies already out still land.
     pub(crate) fn stops_asking(&self) -> bool {
         self.asked || self.leaving.as_ref().is_some_and(|w| !w.ask_on_lock)
+    }
+
+    /// A parked ask is between two live copies: none goes out now, but for the one a
+    /// wait's end sends. Only an ask of our own waits: a join the user left (its owed
+    /// ask still goes), a sibling's announce and a re-entry admit nobody new.
+    pub(crate) fn waits_to_ask(&self, now_ms: i64) -> bool {
+        !self.unasked() && now_ms < self.next_ask_at
+    }
+
+    /// Start the next wait from `from_ms`, each one up to twice the last.
+    pub(crate) fn start_wait(&mut self, from_ms: i64) {
+        if self.unasked() {
+            return;
+        }
+        let wait = crate::crdt::limits::join_wait_ms(self.wait_step, super::roster_check::random_u64());
+        self.next_ask_at = from_ms.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX));
+        self.wait_step = self.wait_step.saturating_add(1).min(crate::crdt::limits::JOIN_WAIT_MAX_STEP);
+    }
+
+    /// A member answered (a refusal, an answer from an older door): the waits start over.
+    pub(crate) fn clear_wait(&mut self) {
+        self.next_ask_at = 0;
+        self.wait_step = 0;
+        self.live_reask = false;
     }
 
     /// A keyless re-entry, completed only by a sync from `sync_from` (F5).

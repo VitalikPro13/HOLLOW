@@ -190,6 +190,7 @@ The MemberAdded / snapshot / SyncResponse admission happens in `swarm.rs`'s `Ser
 3. `deposit_parked_join()` writes the copy into the server room's `~join` ring.
 4. `crdt_store.upsert_pending_join(pending_join_row(&server_id, pending, "pending", ""))`: the row's `state` column stays `"pending"`; only `parked`/`last_deposited_at` (RAM-only fields) changed.
 5. Emit `NetworkEvent::ServerJoinParked { server_id }`.
+6. `PendingJoin::start_wait`: the next live copy of the ask waits (HOL-SEC-264, below).
 
 The node STAYS in the room, which is how both legs of the eventual answer reach it: the relay buffers targeted frames (snapshot, SyncResponse, rejects) and replays them on this device's next join of that room, and the `~join` ring catch-up is gated on room membership. `ServerJoinFailed` has no Rust emitter anywhere any more (the variant stays in `types.rs` for old Dart builds).
 
@@ -225,6 +226,18 @@ Called from `handle_check_pending_join_timeout` (first park) and from the `WsEve
 
 - **Interactive reason** (`is_interactive_reason`, NSFW consent / Twitch proof): `TwitchJoinRejected` fires ONCE per ask (`pending.asked`), and the ask stays open under it but stops parking and re-sending. The user's answer re-asks through `handle_join_server` (fresh nonce); Dart discards the pending join if the user cancels the prompt (`showNsfwConfirmDialog` / `showTwitchJoinDialog` `.then`).
 - **Final reason**: `pending.refused = reason`, row state `rejected` (via `tile_state`); `TwitchJoinRejected` only `if !pending.parked`; `PendingJoinUpdated { state: "rejected", reason }`. A repeat of the same reason is ignored. A refused join still parks (silently, no `ServerJoinParked`) and deposits its ring copy, so a real member can admit it later. Boot restores `rejected` rows as live joins too.
+
+## The joiner's wait (HOL-SEC-264, 0.15)
+
+A member over the server's daily pace of new identities answers NOTHING (`Verdict::Wait`), which the joiner cannot tell from nobody online, so every parked ask of our own waits between live copies. Persisted on the row (`next_ask_at`, `wait_step`; a restart or reconnect inside the wait asks nothing):
+
+- The park sets the first wait: a draw up to 15 min, each unanswered one doubling the cap (30, 60, 120, 240 min, then 6 h), full jitter (`limits::join_wait_ms`; tests pin it with `set_join_wait_for_test`).
+- Every live ask site checks `PendingJoin::waits_to_ask` beside `stops_asking`: `send_pending_request` (PeerJoined, RoomMembers), `handle_retry_pending_join`, the first lock read in `handle_join_lock_chain`, and the swarm `DoorStatus` send to the room.
+- `ask_waiting_joins_again` (batch tick, beside `reask_join_locks`): a parked join of ours with no wait running starts one; one whose wait ran out re-signs the ask through `PendingJoin::ask_again` (the withdrawal is signed again for the new nonce), sets `live_reask`, starts the next wait counted from the live window's end, and reads the lock; `handle_join_lock_chain` then sends it live once. No ring copy (the 12 h re-deposit stays on `last_deposited_at`) and no `reasked_for`, so the stale-door re-ask stays once per lock. A refused tile and a question to the user are not re-asked this way.
+- A real answer clears the wait (`handle_join_refused`, the stale-door `reask_join`).
+- Never waits: the give-up withdrawal (`join_lane::withdraw`), a leaving row and its owed ask, a sibling's announce, a re-entry (`waits_to_ask` and `start_wait` read `unasked()`).
+
+Traps: gating `reask_join` or the withdrawal on the wait; depositing the re-ask into the ring (it would refill the 200-frame ring per waiting joiner); a wait on a join that signs no ask (a keyless F5 re-entry stopped reaching its friends).
 
 ## The join lock, joiner side (2026-09-28)
 

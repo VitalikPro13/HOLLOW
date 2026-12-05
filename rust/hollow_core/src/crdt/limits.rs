@@ -74,7 +74,20 @@ pub(crate) fn setting_bound(key: &str) -> Option<usize> {
         // The digest fixtures' numbered registers.
         return Some(64);
     }
+    #[cfg(test)]
+    if let Some(max) = NEWER_SETTINGS.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(k, _)| k == key).map(|(_, m)| *m) {
+        return Some(max);
+    }
     SETTINGS.iter().find(|(k, _)| *k == key).map(|(_, max)| *max)
+}
+
+/// Test only: keys a newer build lists, for the upgrade the test plays.
+#[cfg(test)]
+static NEWER_SETTINGS: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn learn_setting_for_test(key: &str, max: usize) {
+    NEWER_SETTINGS.lock().unwrap_or_else(|p| p.into_inner()).push((key.to_string(), max));
 }
 
 /// A server name: 1 to 100 characters, none a control character.
@@ -211,6 +224,41 @@ pub(crate) fn set_pace_for_test(pace: Option<u32>) {
     }
 }
 
+/// A parked joiner's first wait between live asks; each unanswered one doubles it up to
+/// [`JOIN_WAIT_MAX_MS`]. The joiner cannot tell a full day of new members from nobody
+/// online, so every parked join waits, and waiting joiners spread their asks (HOL-SEC-264).
+pub(crate) const JOIN_WAIT_BASE_MS: u64 = 15 * 60 * 1000;
+pub(crate) const JOIN_WAIT_MAX_MS: u64 = 6 * 3600 * 1000;
+/// Doublings counted; past it every wait is drawn under [`JOIN_WAIT_MAX_MS`].
+pub(crate) const JOIN_WAIT_MAX_STEP: u8 = 5;
+
+/// The wait before a parked join's next live ask, after `step` unanswered ones: drawn
+/// uniformly up to its cap from `roll` (full jitter), so joiners waiting on one server
+/// do not ask together.
+pub(crate) fn join_wait_ms(step: u8, roll: u64) -> u64 {
+    #[cfg(test)]
+    if let Some(wait) = TEST_JOIN_WAIT.lock().ok().and_then(|w| *w) {
+        return wait;
+    }
+    roll % (join_wait_cap_ms(step) + 1)
+}
+
+/// The longest wait after `step` unanswered asks.
+pub(crate) fn join_wait_cap_ms(step: u8) -> u64 {
+    JOIN_WAIT_BASE_MS.saturating_mul(1u64 << step.min(JOIN_WAIT_MAX_STEP)).min(JOIN_WAIT_MAX_MS)
+}
+
+#[cfg(test)]
+static TEST_JOIN_WAIT: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// A test's exact joiner wait, no jitter; `None` restores the drawn one.
+#[cfg(test)]
+pub(crate) fn set_join_wait_for_test(wait: Option<u64>) {
+    if let Ok(mut w) = TEST_JOIN_WAIT.lock() {
+        *w = wait;
+    }
+}
+
 /// Test only: identities whose replicas fold as 0.14.x does, none of this track's rules.
 #[cfg(test)]
 static OLD_FOLDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
@@ -235,5 +283,7 @@ pub(crate) fn folds_as_014(master: &str) -> bool {
 pub(crate) fn clear_for_test() {
     set_pace_for_test(None);
     set_elem_floor_lag_for_test(None);
+    set_join_wait_for_test(None);
+    NEWER_SETTINGS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     OLD_FOLDS.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
