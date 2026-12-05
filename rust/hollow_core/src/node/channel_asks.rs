@@ -124,6 +124,19 @@ pub(crate) struct Asked {
     pub(crate) pages: u32,
     /// What a routine catch-up compared (HOL-SEC-245), for the settle and the check.
     pub(crate) check: Option<CheckAsk>,
+    /// A first catch-up's own rows (A2), counted when it was built.
+    pub(crate) held: Option<Held>,
+}
+
+/// What a first catch-up asked of rows this device holds, counted on our own store as
+/// the responder counts its `total` (A2): `rows` held of those asked; `from` its newest
+/// watermark (our newest row less the lookback) and `lowest` its lowest, the bounds a
+/// return's floor stays within whatever the first page says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub(crate) rows: u32,
+    pub(crate) from: i64,
+    pub(crate) lowest: i64,
 }
 
 /// What a catch-up ask sent for its compares, as recorded when it went out.
@@ -437,6 +450,29 @@ impl ChannelAsks {
         }
     }
 
+    pub(crate) fn set_held(&mut self, nonce: u64, held: Held) {
+        if let Some(a) = self.asked.get_mut(&nonce) {
+            a.held = Some(held);
+        }
+    }
+
+    /// A2: the catch-up `device` holds ends at its first page though more follow: the rest
+    /// comes newest first. Counted as synced, like a whole answer.
+    pub(crate) fn end_catch_up(&mut self, server_id: &str, channel_id: &str, device: &str, now: Instant) {
+        let key = (server_id.to_string(), channel_id.to_string());
+        if self.asks.get(&key).is_some_and(|a| a.holder == device) {
+            self.asks.remove(&key);
+            self.note_synced(key, now);
+        }
+    }
+
+    fn note_synced(&mut self, key: Key, now: Instant) {
+        if self.synced_at.len() >= self.cap {
+            self.synced_at.retain(|_, at| now.saturating_duration_since(*at) < RECENTLY_SYNCED);
+        }
+        self.synced_at.insert(key, now);
+    }
+
     /// An ask recorded but never sent: its record goes, and the slot it held ends, so the
     /// channel is asked afresh rather than waiting on an answer that cannot come.
     pub(crate) fn abandon(&mut self, nonce: u64) {
@@ -638,7 +674,7 @@ impl ChannelAsks {
             }
         }
         self.recorded = self.recorded.wrapping_add(1);
-        let asked = Asked { sid: key.0, cid: key.1, device: device.to_string(), slot, shape, sent_at: now, seq: self.recorded, began, pages, check: None };
+        let asked = Asked { sid: key.0, cid: key.1, device: device.to_string(), slot, shape, sent_at: now, seq: self.recorded, began, pages, check: None, held: None };
         self.asked.insert(nonce, asked);
         Some(nonce)
     }
@@ -745,10 +781,7 @@ impl ChannelAsks {
         match a.slot {
             Slot::Catch if taken.current => {
                 self.asks.remove(&key);
-                if self.synced_at.len() >= self.cap {
-                    self.synced_at.retain(|_, at| now.saturating_duration_since(*at) < RECENTLY_SYNCED);
-                }
-                self.synced_at.insert(key, now);
+                self.note_synced(key, now);
             }
             Slot::Aside if taken.current => {
                 self.asides.remove(&(key.0, key.1, a.device.clone()));
@@ -848,6 +881,7 @@ impl ChannelAsks {
             began: f.began,
             pages: f.pages,
             check: None,
+            held: None,
         })
     }
 
