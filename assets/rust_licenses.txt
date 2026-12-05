@@ -6814,7 +6814,7 @@ DEALINGS IN THE SOFTWARE.
 ====LICENSE_START====
 License: MIT License
 Used by:
-  crypto-bigint 0.7.5
+  crypto-bigint 0.7.11
   spki 0.8.1
 ---TEXT---
 Copyright (c) 2021-2026 The RustCrypto Project Developers
@@ -7147,7 +7147,7 @@ SOFTWARE.
 ====LICENSE_START====
 License: MIT License
 Used by:
-  ctutils 0.4.2
+  ctutils 0.4.8
 ---TEXT---
 Copyright (c) 2025-2026 The RustCrypto Project Developers
 
