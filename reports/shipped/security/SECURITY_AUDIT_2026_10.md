@@ -2,13 +2,13 @@
 
 **Internal security review**\
 **Hollow version: 0.14.4**\
-**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3) and December 4, 2026 (0.14.4)**\
+**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3) and December 5, 2026 (0.14.4)**\
 **Scope: the 0.14.4 release, tag `v0.14.4-beta`**\
 **Review period: 2026-09-26 to 2026-12-04**\
 **Author: Vitalii Rovinskyi**\
 *This report was generated with the assistance of Claude (AI), and the review it describes was carried out with Claude agents directed by the author. Every decision on what Hollow must allow, every severity and every conclusion is the author's. This is not an audit by an independent firm.*
 
-*Revision note: this edition was revised for 0.14.4 on December 4, 2026. It describes Hollow at the 0.14.4 release. The 15 findings fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. This edition also lists the findings that reached a released version (the advisories) apart from those the reviews caught before a release (end of section 1). The findings table lists every number from 001 to 309, so a number whose fix has not shipped yet is marked reserved until the release that carries it. The 0.14.3 edition of November 25, 2026 stays in the repository's history (commit 76455bc9), the 0.14 edition of November 15, 2026 with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
+*Revision note: this edition was revised for 0.14.4 on December 5, 2026. It describes Hollow at the 0.14.4 release. The 16 findings fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. This edition also lists the findings that reached a released version (the advisories) apart from those the reviews caught before a release (end of section 1). The findings table lists every number from 001 to 309, so a number whose fix has not shipped yet is marked reserved until the release that carries it. The 0.14.3 edition of November 25, 2026 stays in the repository's history (commit 76455bc9), the 0.14 edition of November 15, 2026 with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
 
 ---
 
@@ -25,27 +25,27 @@ self-hosted relay's setup wizard. It ran from 2026-09-26 to 2026-12-04, across t
 releases 0.12.0 (2026-10-05), 0.12.1 (2026-10-16), 0.12.2 (2026-10-20), the 0.13 wave
 (2026-10-22 to 2026-10-24, released as 0.13.0 on 2026-10-30), the 0.14 work
 (2026-10-31 to 2026-11-15) and the patch releases 0.14.1 (2026-11-19), 0.14.2
-(2026-11-21), 0.14.3 (2026-11-24) and 0.14.4 (2026-12-04).
+(2026-11-21), 0.14.3 (2026-11-24) and 0.14.4 (2026-12-05).
 
 ### Headline numbers
 
-This edition reports 256 findings, numbered HOL-SEC-001 to HOL-SEC-309. The numbers 166 to
-169 were never used, 278 to 299 are not used yet, and the rest of the
+This edition reports 257 findings, numbered HOL-SEC-001 to HOL-SEC-309. The numbers 166 to
+169 were never used, 279 to 299 are not used yet, and the rest of the
 numbers up to 309 are reserved for findings whose fix has not shipped yet (see section
 3.10). Every finding reported here is fixed. What a fix did not remove is
 recorded as a residual in the finding and, where it is a decision, in the accepted-risk
 register (section 6).
 
-Of the 256 findings, 232 were in a released version or the official relay and are
+Of the 257 findings, 233 were in a released version or the official relay and are
 published advisories, and 24 were caught by the reviews before any release carried them.
 All 24 were in code written for 0.12.0 and 0.12.1 and fixed before those releases. The two
 lists close section 1.
 
 | Kind | Critical | High | Medium | Low | Info | Total |
 |------------------------------------------|------|------|------|------|------|------|
-| Advisories (in a released version or the official relay) | 8 | 33 | 92 | 96 | 3 | 232 |
+| Advisories (in a released version or the official relay) | 8 | 33 | 92 | 97 | 3 | 233 |
 | Caught before release | 0 | 2 | 9 | 13 | 0 | 24 |
-| Total | 8 | 35 | 101 | 109 | 3 | 256 |
+| Total | 8 | 35 | 101 | 110 | 3 | 257 |
 
 Every finding also has a class, so that the totals do not read as if every bug were a
 break of confidentiality:
@@ -62,9 +62,9 @@ break of confidentiality:
 | Critical | 7 | 1 | 0 | 0 | 8 |
 | High | 28 | 7 | 0 | 0 | 35 |
 | Medium | 57 | 29 | 14 | 1 | 101 |
-| Low | 62 | 32 | 14 | 1 | 109 |
+| Low | 62 | 32 | 15 | 1 | 110 |
 | Info | 2 | 0 | 1 | 0 | 3 |
-| Total | 156 | 69 | 29 | 2 | 256 |
+| Total | 156 | 69 | 30 | 2 | 257 |
 
 Where the fixes shipped:
 
@@ -77,8 +77,8 @@ Where the fixes shipped:
 | 0.14.1 | 2 | 0 | 0 | 0 | 2 | 0 |
 | 0.14.2 (relay setup fixes on `main` ahead of it) | 7 | 0 | 0 | 2 | 5 | 0 |
 | 0.14.3 (with relay 0.14.3; one relay setup fix on `main` ahead of it) | 30 | 0 | 0 | 9 | 20 | 1 |
-| 0.14.4 | 15 | 0 | 0 | 6 | 9 | 0 |
-| Total | 256 | 8 | 35 | 101 | 109 | 3 |
+| 0.14.4 | 16 | 0 | 0 | 6 | 10 | 0 |
+| Total | 257 | 8 | 35 | 101 | 110 | 3 |
 
 ### Verdict
 
@@ -126,8 +126,8 @@ made to hold several times a file's size by a crafted file (HOL-SEC-267 to 269, 
 (HOL-SEC-304 to 309). The
 background push fetch lost frames it read but did not show (HOL-SEC-244, 249).
 
-0.14.4 fixed 15 more, none Critical or High. Six are Medium and nine Low; nine are class
-C, three class A and three class P. Anyone who joined one of a person's servers could
+0.14.4 fixed 16 more, none Critical or High. Six are Medium and ten Low; nine are class
+C, three class A and four class P. Anyone who joined one of a person's servers could
 learn that person's IP address through a direct connection the app answered by itself
 (HOL-SEC-237), and a stranger sharing a room with us drew a signed key request from each
 of our devices (HOL-SEC-236). A second look at the 0.14.3 recovery found that a member
@@ -137,7 +137,7 @@ could open hundreds of media sections and exhaust a member's memory (HOL-SEC-274
 desktop video renderer freed a texture the engine still read (HOL-SEC-239), and an asked
 holder or a server admin could get past the file size caps (HOL-SEC-270). The metadata
 strip had never cleaned TIFF and four other formats, so their location left with them
-(HOL-SEC-277).
+(HOL-SEC-277), and the same held for camera raw files (HOL-SEC-278).
 
 We believe Hollow 0.14.4 keeps the promises in `audit/claims.md` as far as
 tests can show, with the residuals listed per finding and in section 6. This belief rests
@@ -165,13 +165,13 @@ on an internal review, and the limits below are real.
 
 ### What changed since the 0.14.3 edition
 
-- **15 new findings**, HOL-SEC-233 to 239 and 270 to 277, all fixed in 0.14.4. They came
+- **16 new findings**, HOL-SEC-233 to 239 and 270 to 278, all fixed in 0.14.4. They came
   from the hostile reviews of the release's tracks, a check of the claims an outside report
   made about Hollow (HOL-SEC-237, 238), issue reports (#166, #176) and a probe of the file
-  types the metadata strip covers (HOL-SEC-277). They sit in sections 4 and 5, and the
+  types the metadata strip covers (HOL-SEC-277, 278). They sit in sections 4 and 5, and the
   totals above count them.
 - **Advisories and catches before release are listed apart.** Every finding now says
-  which released versions it affected, or `none (caught before release)`. 232 are
+  which released versions it affected, or `none (caught before release)`. 233 are
   advisories and 24 were caught before a release (the last two parts of this section).
 - **Public channels and Hollow Share are removed.** Every channel is end-to-end encrypted
   for its server's members, the website no longer shows any channel, and claim C-20 is
@@ -238,10 +238,11 @@ on an internal review, and the limits below are real.
 
 ### Published advisories
 
-These 232 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
+These 233 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
 
 | ID | Title | Severity | Affected releases | Fixed in |
 |-------------|--------------------------------|--------|----------------------|--------|
+| HOL-SEC-278 | A camera raw file other than DNG was sent with its location | Low | every release through 0.14.3 | 0.14.4 |
 | HOL-SEC-277 | A TIFF, DNG, JPEG XL, Photoshop or 3GP file was sent with its location | Low | every release through 0.14.3 | 0.14.4 |
 | HOL-SEC-276 | A voice channel camera turned off and on again was sent without SFrame | Low | every release whose voice channel cameras carry SFrame, through 0.14.3 | 0.14.4 |
 | HOL-SEC-275 | A deleted access label could be assigned again and still opened its channel | Low | every release with access labels (#32), through 0.14.3 | 0.14.4 |
@@ -726,7 +727,7 @@ drafts were void and used no number.
 While work for 0.14.x and the next release ran side by side, numbers were handed out in
 blocks, so the numbers after 206 were not filed in order. From 2026-11-25 one shared
 counter hands out the lowest free number, so new findings fill the free numbers first.
-The findings of 0.14.4 took HOL-SEC-233 to 239 and 270 to 277, and 278 to 299 are listed
+The findings of 0.14.4 took HOL-SEC-233 to 239 and 270 to 278, and 279 to 299 are listed
 as not used yet. A number taken by a finding
 whose fix has not shipped is listed as reserved, with no detail. Its finding is added to
 this report, and its file published, with the release that fixes it.
@@ -1034,8 +1035,9 @@ the client release.
 | HOL-SEC-274 | A peer's voice or call offer could open any number of media sections | Medium | A | Fixed | 0.14.4 (1658af7b) |
 | HOL-SEC-275 | A deleted access label could be assigned again and still opened its channel | Low | C | Fixed | 0.14.4 (030e5763) |
 | HOL-SEC-276 | A voice channel camera turned off and on again was sent without SFrame | Low | C | Fixed | 0.14.4 (86545460) |
-| HOL-SEC-277 | A TIFF, DNG, JPEG XL, Photoshop or 3GP file was sent with its location | Low | P | Fixed | 0.14.4 |
-| HOL-SEC-278 to 299 | Not used yet | | | | |
+| HOL-SEC-277 | A TIFF, DNG, JPEG XL, Photoshop or 3GP file was sent with its location | Low | P | Fixed | 0.14.4 (e81ccd3d, e414182b) |
+| HOL-SEC-278 | A camera raw file other than DNG was sent with its location | Low | P | Fixed | 0.14.4 (596eba2e, fab96fe3) |
+| HOL-SEC-279 to 299 | Not used yet | | | | |
 | HOL-SEC-300 | Reserved: details are published with the release that fixes it | | | Reserved | |
 | HOL-SEC-301 | A WebP of many EXIF chunks made the metadata strip run for hours | Low | A | Fixed | 0.14.3 (d2cd7ae4) |
 | HOL-SEC-302 | The metadata strip held about 24 bytes for every sample of a GPS track | Low | A | Fixed | 0.14.3 (d2cd7ae4, 73f9d9e0) |
@@ -4243,9 +4245,23 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Fix.** TIFF and DNG are cleaned in place without decoding: every image keeps only the tags that lay out, decode and colour its picture, every other tag goes, and every byte no kept tag names is zeroed, so offsets and the file's size stay valid. A JPEG XL keeps only its picture boxes, a Photoshop file only the resources that describe the picture, and a 3GP goes through the MP4 strip. A file the strip cannot clean with certainty is refused, under the same work bound as the other strips. The DM send, the channel post, a received file sent on and the vault upload all carry the same cleaned bytes.
 
-**Residual.** Other camera RAW formats (NEF, CR2, CR3, ARW, ORF, RW2 and the like) still leave with their metadata.
+**Residual.** Other camera RAW formats (NEF, CR2, CR3, ARW, ORF, RW2 and the like) were left to HOL-SEC-278, fixed in the same release.
 
 **Test.** `media_strip::hol277::a_tiff_photo_reaches_the_vault_without_its_location`, `a_tiff_keeps_its_pictures_and_loses_every_other_tag`, `a_dng_keeps_its_raw_picture_and_loses_its_location`, `a_damaged_or_crafted_tiff_is_refused_in_time`, `a_jpeg_xl_loses_its_metadata_boxes`, `a_photoshop_file_loses_its_file_info`, `a_3gp_video_loses_its_location`; harness `hol277_a_tiff_photo_sent_leaves_without_its_location`.
+
+### HOL-SEC-278: A camera raw file other than DNG was sent with its location
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** P. **Fixed in:** 0.14.4 (596eba2e, fab96fe3). **Affected:** every release through 0.14.3.
+
+**Impact.** The place a photo was taken reached every recipient of a DM or channel post, and the holders of the server's vault copy. The sender had to pick a raw file, and many raws are over the 34 MB send limit.
+
+**Description.** HOL-SEC-277 added TIFF and DNG to the strip, but no other camera raw format. A NEF, CR2, CR3, ARW, ORF, RW2, RAF, PEF or the like left byte for byte, with its GPS IFD, its XMP packet and the Exif inside its JPEG previews. Some maker notes name a place too: Nikon's location and altitude, Samsung's location names. The TIFF strip could not take these files as they are, because it zeroes the maker note and private tags a raw is developed from.
+
+**Fix.** NEF, NRW, CR2, ARW, ARQ, SR2, SRF, PEF, SRW, ORF and ORI files are cleaned in place without decoding. Every GPS IFD is emptied, and the tags that can name a place or say who took the picture and when are zeroed: XMP, IPTC, GeoTIFF, descriptions and comments, capture times, owner and artist names, serial numbers. Make and Model stay, because raw decoders need them. The JPEG previews lose what a sent JPEG would lose. A maker note is judged by its maker: Canon, Sony and Pentax notes stay whole, a Nikon note loses its location and altitude, an Olympus note its pressure and altitude readings, and a note the strip cannot read for certain is refused. A CR3 loses its GPS and XMP boxes and has its Exif boxes cleaned the same way. A raw that still holds Exif, XMP or IPTC anywhere after the clean is refused, and every other raw format (RAF, RW2, CRW, MRW, X3F and the rest) is refused and not sent. The work stays bounded on crafted files.
+
+**Residual.** A raw keeps what the camera needs to develop it: make, model, software, lens, and the whole maker note of a Canon, Sony or Pentax, so serial numbers, an owner name a Canon or Pentax stores, shutter counts and the world clock city stay; that city is only as fine as a time zone, but it is a place. A CR3 keeps its maker note box, its previews and the metadata copies in its timed tracks.
+
+**Test.** `media_strip::hol278::a_camera_raw_reaches_the_vault_without_its_location`, `a_cleaned_raw_keeps_its_maker_note_and_pictures`, `camera_raw_formats_without_a_cleaner_are_refused`, `a_raw_whose_maker_note_cannot_be_vouched_for_is_refused`, `metadata_the_raw_clean_does_not_know_refuses_the_file`, `a_damaged_or_crafted_raw_is_refused_in_time`, `a_cr3_loses_its_gps_and_xmp_and_keeps_the_rest`, `identity_and_time_tags_outside_the_maker_note_are_zeroed`; harness `hol278_a_camera_raw_sent_leaves_without_its_location`. Real Canon, Nikon, Sony, Pentax, Samsung and Olympus raws changed only in their metadata and developed to the same pixels.
 
 ### HOL-SEC-301: A WebP of many EXIF chunks made the metadata strip run for hours
 
@@ -4778,8 +4794,8 @@ step, or a residual already stated in a finding or an accepted risk.
 - **From 0.14.4.** A removal statement carries no time, so a member that opens no hold for
   the owner's lost device admits on the old invite key until the settling, which then drops
   whom it admitted (HOL-SEC-235); a signed removal time would close it. Linux keeps a
-  released video texture 2 s, a margin rather than a proof (HOL-SEC-239). Camera RAW
-  formats other than DNG still leave with their metadata (HOL-SEC-277). Until every member
+  released video texture 2 s, a margin rather than a proof (HOL-SEC-239). A camera raw
+  keeps its maker note, and a raw format the strip cannot clean is not sent (HOL-SEC-278). Until every member
   updates, a member on 0.14.3 or older still admits a withdrawn parked ask and applies a
   dead label assignment (HOL-SEC-271, 275). On a relay without TURN, people who are not
   friends connect only when both allow direct connections (HOL-SEC-237).
@@ -5528,7 +5544,7 @@ the full Rust suite, and a fleet run where it changed behaviour.
 | Joins | A parked ask its joiner gave up | HOL-SEC-271 | R-CR-20 |
 | Public channel removal | Channel ingest for a server with no local state | HOL-SEC-272 | R-CH-02 |
 | Issue wave (#174) | Access labels after a delete | HOL-SEC-275 | R-CH-25 |
-| Metadata strip coverage | File types the strip never listed | HOL-SEC-277 | R-AR-11 |
+| Metadata strip coverage | File types the strip never listed | HOL-SEC-277, 278 | R-AR-11 |
 
 #### Exit criteria against the record
 
@@ -5599,7 +5615,7 @@ the full Rust suite, and a fleet run where it changed behaviour.
 | 2026-11-20 to 11-21 | 0.14.2 | HOL-SEC-211 to 214, 244, 248, 249; released 11-21 |
 | 2026-11-21 to 11-24 | 0.14.3 | HOL-SEC-215 to 232, 267 to 269, 301 to 309; released 11-24 |
 | 2026-11-25 | The 0.14.3 edition | every number listed in section 4, reserved ones without detail |
-| 2026-11-25 to 2026-12-04 | 0.14.4 | HOL-SEC-233 to 239, 270 to 277; released 2026-12-04 |
+| 2026-11-25 to 2026-12-05 | 0.14.4 | HOL-SEC-233 to 239, 270 to 278; released 2026-12-05 |
 | 2026-12-04 | This edition | the 0.14.4 findings added |
 
 ### Appendix B: Whitepaper claims check

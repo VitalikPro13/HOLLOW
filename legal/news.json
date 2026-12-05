@@ -1,5 +1,11 @@
 [
   {
+    "id": "2026-12-05-v0144",
+    "date": "December 5, 2026",
+    "title": "v0.14.4 - IP Privacy, Share Switching & macOS Audio Devices",
+    "body": "If you were worried about your IP address, worry no more! Everything in servers now goes through the relay by default, while direct connections are still possible with your friends. You can change this in Settings anytime. All the changes are in the changelog, as always. Thank you!"
+  },
+  {
     "id": "2026-11-24-v0143",
     "date": "November 24, 2026",
     "title": "v0.14.3 - Phrase Restore, Phone Servers, System Calls & Sticker Previews",

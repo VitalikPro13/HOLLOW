@@ -80,7 +80,7 @@ sender sees the existing notice (`media_strip::REFUSED`). The dead `tif` arm is 
 ## Residual risk
 
 Other camera RAW formats (NEF, CR2, CR3, ARW, ORF, RW2 and the like) are not covered and
-still leave with their metadata. A DNG loses its XMP, so rendering hints a few apps keep
+still leave with their metadata (HOL-SEC-278). A DNG loses its XMP, so rendering hints a few apps keep
 there go with it, and its `UniqueCameraModel` tag stays because DNG readers need it.
 
 ## Test
