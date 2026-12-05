@@ -302,7 +302,9 @@ fn pin_compaction_keeps_the_newest_unpins_and_decides_adds_only() {
     let ch = general(&owner);
     let keep = op_at(ADMIN, &sid, t + 5, pin(&ch, "keep"));
     let mut churn = vec![keep.clone()];
-    for i in 0..15u64 {
+    // Five more unpins than are kept: m00 to m04 drop.
+    let n = limits::PIN_TOMBSTONES_KEPT as u64 + 5;
+    for i in 0..n {
         churn.push(op_at(ADMIN, &sid, t + 10 + 2 * i, pin(&ch, &format!("m{i:02}"))));
         churn.push(op_at(ADMIN, &sid, t + 11 + 2 * i, unpin(&ch, &format!("m{i:02}"))));
     }
@@ -310,8 +312,8 @@ fn pin_compaction_keeps_the_newest_unpins_and_decides_adds_only() {
     ops.extend(churn);
     let cp = cadence(&mut owner, crate::crdt::hlc::wall_clock_ms());
     let kept = owner.stamps.pins.get(&ch).unwrap();
-    assert_eq!(kept.len(), limits::PIN_TOMBSTONES_KEPT + 1, "the newest 10 unpins and the live pin keep stamps");
-    assert!(kept.contains_key("keep") && kept.contains_key("m14") && !kept.contains_key("m04"));
+    assert_eq!(kept.len(), limits::PIN_TOMBSTONES_KEPT + 1, "the newest unpins and the live pin keep stamps");
+    assert!(kept.contains_key("keep") && kept.contains_key(&format!("m{:02}", n - 1)) && !kept.contains_key("m04"));
     let floor = HlcTimestamp { physical_ms: t + 11 + 2 * 4, counter: 0, actor: id(ADMIN) };
     assert_eq!(owner.stamps.pin_floor.get(&ch), Some(&floor), "the floor is the newest dropped stamp");
 

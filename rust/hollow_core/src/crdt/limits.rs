@@ -24,7 +24,10 @@ pub(crate) const MAX_LABEL_COLOR_BYTES: usize = 16;
 
 /// Live labels one member holds, and labels remembered for one member (assigned or not).
 pub(crate) const MAX_LABELS_PER_MEMBER: usize = 16;
-pub(crate) const MAX_REMEMBERED_LABELS_PER_MEMBER: usize = 32;
+pub(crate) const MAX_REMEMBERED_LABELS_PER_MEMBER: usize = 20;
+
+/// Bytes of a label id: the app writes `lbl-` and 8 hex digits.
+pub(crate) const MAX_LABEL_ID_BYTES: usize = 16;
 
 // Listed for the budget test; the fold reads them where they are defined.
 #[cfg_attr(not(test), allow(unused_imports))]
@@ -33,8 +36,18 @@ pub(crate) use super::server_state::{MAX_SERVER_EMOTES, MAX_SERVER_STICKERS};
 /// Entries of the channel layout: every live channel plus categories and separators.
 pub(crate) const MAX_LAYOUT_ITEMS: usize = MAX_CHANNELS + 200;
 
-/// Bytes a whole state keeps of a setting no build reads (one a newer build wrote).
+/// Bytes a whole state keeps of the settings no build here reads (ones a newer build
+/// wrote), keys and values together.
 pub(crate) const MAX_UNKNOWN_SETTING_BYTES: usize = 4096;
+
+/// The still server icon's key, whose value is the one large setting.
+pub(crate) const SERVER_AVATAR_KEY: &str = "server_avatar";
+
+/// Whether `value` has a shape `key`'s reader takes. The still icon is standard base64,
+/// all `get_server_avatar` decodes, so its quarter of a MiB never escapes in a checkpoint.
+pub(crate) fn setting_shape_fits(key: &str, value: &str) -> bool {
+    key != SERVER_AVATAR_KEY || value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
 
 /// The server settings this build reads or writes, each with the most bytes its value may
 /// hold (HOL-SEC-262). Every bound sits above what the key's reader parses as valid, so
@@ -44,7 +57,7 @@ pub(crate) const SETTINGS: &[(&str, usize)] = &[
     ("description", 4096),
     // Base64 of a still icon (`image_convert::MAX_SERVER_ICON_STILL_BYTES`), with room
     // for icons made before that cap.
-    ("server_avatar", 256 * 1024),
+    (SERVER_AVATAR_KEY, 256 * 1024),
     ("server_avatar_anim", 64),
     ("server_banner", 64),
     ("server_banner_animated", 16),
@@ -100,16 +113,16 @@ pub(crate) fn valid_text(s: &str, max: usize) -> bool {
     !s.is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control)
 }
 
-/// A label id: the channel id rule (`lbl-` and 8 hex digits from the app).
+/// A label id: the channel id's characters, at most [`MAX_LABEL_ID_BYTES`].
 pub(crate) fn valid_label_id(id: &str) -> bool {
-    super::valid_channel_id(id)
+    id.len() <= MAX_LABEL_ID_BYTES && super::valid_channel_id(id)
 }
 
 /// Characters of a nickname (the app writes 32; empty clears it) (HOL-SEC-261).
 pub(crate) const MAX_NICKNAME_CHARS: usize = 64;
 
 /// Live pins across the whole server (HOL-SEC-260); each channel keeps its own 50 too.
-pub(crate) const MAX_PINS_PER_SERVER: usize = 2500;
+pub(crate) const MAX_PINS_PER_SERVER: usize = 1000;
 
 /// Grant registers across the server, revoked ones included: lifetime until 0.16
 /// compacts revoked ones (HOL-SEC-260).
@@ -125,7 +138,7 @@ const _: () = assert!(ELEM_FLOOR_LAG_MS > super::refold::R_REACH_MS + super::ref
 /// Removed elements a cadence checkpoint keeps the stamps of: per channel for unpinned
 /// messages, server-wide for emotes and stickers. The newest one it drops becomes that
 /// scope's count floor, which decides late ADDS only (HOL-SEC-260).
-pub(crate) const PIN_TOMBSTONES_KEPT: usize = 10;
+pub(crate) const PIN_TOMBSTONES_KEPT: usize = 5;
 pub(crate) const EMOTE_TOMBSTONES_KEPT: usize = 100;
 pub(crate) const STICKER_TOMBSTONES_KEPT: usize = 100;
 
@@ -156,9 +169,10 @@ pub(crate) fn set_elem_floor_lag_for_test(lag: Option<u64>) {
 /// Bytes of a Twitch username (Twitch's own limit).
 pub(crate) const MAX_TWITCH_NAME_BYTES: usize = 25;
 
-/// Active bans one staff author may hold on identities with no record (pre-bans); the
-/// owner is exempt (HOL-SEC-264).
+/// Active bans one staff author may hold on identities with no record (pre-bans), and
+/// all staff together; the owner is exempt (HOL-SEC-264).
 pub(crate) const PREBANS_PER_AUTHOR: usize = 64;
+pub(crate) const MAX_STAFF_PREBANS: usize = 2048;
 
 /// Spans one identity's record may hold: a puppet cannot grow one record by join-leave
 /// churn (HOL-SEC-264).
@@ -166,7 +180,7 @@ pub(crate) const MAX_SPANS_PER_IDENTITY: usize = 32;
 
 /// Distinct members recorded admitting one span: answerers race, three at most in practice
 /// (HOL-SEC-265).
-pub(crate) const MAX_ADMITTERS_PER_SPAN: usize = 16;
+pub(crate) const MAX_ADMITTERS_PER_SPAN: usize = 4;
 
 /// Bytes of the display name an admission carries. The answerer writes the joiner's
 /// short id (11 characters), so no honest admission meets it.

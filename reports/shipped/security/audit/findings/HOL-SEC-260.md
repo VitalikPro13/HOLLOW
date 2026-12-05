@@ -58,7 +58,7 @@ under the cap, and the owner was not told.
   removal names a live channel. `op_allowed` judges each at the op's point in the fold, and
   the apply arm repeats the channel cap for the re-fold path, so every replica refuses the
   same op.
-- **Pins and grants.** Besides 50 per channel, at most 2,500 live pins per server
+- **Pins and grants.** Besides 50 per channel, at most 1,000 live pins per server
   (`MAX_PINS_PER_SERVER`; a re-pin passes). A grant names a live channel and a target of
   peer-id shape whose member record is held under that raw id (never the local resolver);
   a grant set also needs a current member, and a fresh register needs room under
@@ -78,7 +78,7 @@ under the cap, and the owner was not told.
   (`floors_behind`). A join snapshot carries no floor. A row a part A recovery hold keeps is
   stored dormant, never dropped (`part_a_keeps`).
 - **Count floors for cosmetic tables.** The cadence checkpoint keeps the stamps of the
-  newest 10 unpinned messages per channel and the newest 100 removed emotes and stickers;
+  newest 5 unpinned messages per channel and the newest 100 removed emotes and stickers;
   the newest stamp it drops becomes that scope's floor, which decides late adds only
   (`MessagePinned`, `EmojiAdded`, `StickerAdded`, and a pin companion whose pin was
   dropped). An unpin or removal is never decided by a count floor, so an admin's churn can
@@ -107,13 +107,17 @@ before. Ops are unchanged on the wire.
 
 ## Residuals
 
-- OPEN: the declared budget does not hold. `limits_tests::the_state_at_every_cap_fits_one_checkpoint_and_one_settling`
-  (ignored until decided) measures the state at every bound at about 396 MiB against the 12 MiB
-  budget: live member records at 32 spans of 16 admitters (193 MiB for 512 members), the
-  carried re-fold and retire sets (126 MiB) and the join lock's grants (56 MiB) have no byte
-  bound below the 16 MiB checkpoint cap, and channels, pins, grants, labels, settings and
-  pre-bans each measure over their design share. A checkpoint past 16 MiB is refused by
-  every receiver and the owner is told (`CheckpointTooLarge`); bounds are for the lead to set.
+- OPEN (session A's families): `limits_tests::the_state_at_every_cap_fits_one_checkpoint_and_one_settling`
+  holds every family this track bounds within its share (about 10 MiB of the 12 MiB budget,
+  measured at the worst bytes with real 52-character identity ids). The join lock's grants
+  (53 MiB at their bounds) and the carried re-fold and retire sets (123 MiB) still have no
+  byte bound below the 16 MiB checkpoint cap; `the_whole_state_at_every_cap_fits_the_budget`
+  stays ignored until their caps meet the proposed shares. A checkpoint past 16 MiB is
+  refused by every receiver and the owner is told (`CheckpointTooLarge`).
+- Member records have no count bound in 0.15 (the span cap is the answerer's, `FOLD_PACE`):
+  what the budget leaves (3.98 MiB) holds about 4,080 departed identities at a typical 1 KB
+  (8 days of full default pace) or 617 at the worst single span (6.8 KB); 0.16 evicts
+  departed members.
 - An element op that reaches a replica more than 90 days late is decided by the floor and
   lost, an access-tightening one (a restriction, a revocation, an unassignment) included.
   On that point 0.15 is looser than a 0.14.x replica, which still folds it. Accepted by

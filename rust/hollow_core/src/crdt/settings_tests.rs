@@ -180,3 +180,32 @@ fn a_newer_builds_setting_parks_here_and_lands_after_the_upgrade() {
     limits::clear_for_test();
     assert_eq!(s.settings.get("newer_key").map(|r| r.read().clone()), Some("on".to_string()), "the parked op never landed after the upgrade");
 }
+
+#[test]
+fn the_still_icon_takes_only_the_base64_its_reader_decodes() {
+    let (mut s, _) = owner();
+    assert!(try_op(&mut s, set(limits::SERVER_AVATAR_KEY, "UklGRg+/AA==")));
+    assert!(try_op(&mut s, set(limits::SERVER_AVATAR_KEY, "")), "a clear");
+    for bad in ["\"\"\"\"", "\\\\", "data:image/webp;base64,UklGRg==", "UklG Rg=="] {
+        assert!(!try_op(&mut s, set(limits::SERVER_AVATAR_KEY, bad)), "{bad:?}");
+    }
+    let hlc = s.hlc.as_ref().unwrap().latest();
+    s.settings.insert(limits::SERVER_AVATAR_KEY.into(), AdminLwwReg::new("\"".repeat(16), hlc.clone(), 1));
+    s.retain_bounded();
+    assert!(!s.settings.contains_key(limits::SERVER_AVATAR_KEY), "a whole state keeps no icon its reader cannot decode");
+}
+
+#[test]
+fn unknown_settings_share_one_budget_in_key_order() {
+    let (mut s, _) = owner();
+    let hlc = s.hlc.as_ref().unwrap().latest();
+    let third = limits::MAX_UNKNOWN_SETTING_BYTES / 3;
+    for key in ["newer_c", "newer_a", "newer_b", "newer_d"] {
+        s.settings.insert(key.into(), AdminLwwReg::new("v".repeat(third), hlc.clone(), 1));
+    }
+    s.settings.insert("is_nsfw".into(), AdminLwwReg::new("true".into(), hlc.clone(), 1));
+    s.retain_bounded();
+    let mut kept: Vec<&str> = s.settings.keys().map(String::as_str).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, ["is_nsfw", "newer_a", "newer_b"]);
+}

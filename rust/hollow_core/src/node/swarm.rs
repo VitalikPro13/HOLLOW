@@ -3708,6 +3708,11 @@ async fn run_event_loop(
                     }
 
                     #[cfg(test)]
+                    NodeCommand::TestJoinStashHolds { server_id, master, reply } => {
+                        let _ = reply.send(super::join_stash::holds_for_test(&server_id, &master));
+                    }
+
+                    #[cfg(test)]
                     NodeCommand::TestAgeHeldCommits { by } => {
                         if let Some(mls_mgr) = mls.as_mut() {
                             mls_mgr.age_held_commits(by);

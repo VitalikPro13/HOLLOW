@@ -2289,7 +2289,24 @@ impl ServerState {
         self.nicknames.retain(|_, r| name_fits(&CrdtPayload::NicknameChanged { peer_id: String::new(), nickname: r.read().clone() }));
         self.twitch_usernames
             .retain(|_, r| name_fits(&CrdtPayload::TwitchUsernameChanged { peer_id: String::new(), twitch_username: r.read().clone() }));
-        self.settings.retain(|key, r| r.read().len() <= setting_bound(key).unwrap_or(MAX_UNKNOWN_SETTING_BYTES));
+        self.settings.retain(|key, r| {
+            let value = r.read();
+            setting_bound(key).is_none_or(|max| value.len() <= max) && limits::setting_shape_fits(key, value)
+        });
+        // Unknown keys share one budget, kept in key order so every replica keeps the same.
+        let mut unknown: Vec<(String, usize)> =
+            self.settings.iter().filter(|(k, _)| setting_bound(k).is_none()).map(|(k, r)| (k.clone(), k.len() + r.read().len())).collect();
+        unknown.sort();
+        let mut left = MAX_UNKNOWN_SETTING_BYTES;
+        for (key, bytes) in unknown {
+            match left.checked_sub(bytes) {
+                Some(rest) => left = rest,
+                None => {
+                    self.settings.remove(&key);
+                    left = 0;
+                }
+            }
+        }
     }
 
     /// The pins of a state no fold made (a saved legacy state) or that a fold must not
@@ -2784,7 +2801,9 @@ impl ServerState {
 
     fn setting_allowed_for(&self, role: &MemberRole, perms: u32, key: &str, value: &str) -> bool {
         // Only a key this build knows, within its bound (HOL-SEC-262).
-        if !self.folds_as_014() && super::limits::setting_bound(key).is_none_or(|max| value.len() > max) {
+        if !self.folds_as_014()
+            && (super::limits::setting_bound(key).is_none_or(|max| value.len() > max) || !super::limits::setting_shape_fits(key, value))
+        {
             return false;
         }
         match key {
@@ -3042,19 +3061,22 @@ impl ServerState {
     }
 
     /// A ban of an identity with no record is a pre-ban: each staff author holds at most
-    /// `PREBANS_PER_AUTHOR` in force, the owner any number (HOL-SEC-264). Judged on the
-    /// raw ids as stored, never the local resolver.
+    /// `PREBANS_PER_AUTHOR` in force and all staff `MAX_STAFF_PREBANS`, the owner any
+    /// number (HOL-SEC-264). Judged on the raw ids as stored, never the local resolver.
     fn preban_fits(&self, role: &MemberRole, author: &str, target: &str) -> bool {
         let recorded = |id: &str| self.has_record(id);
         if *role == MemberRole::Owner || recorded(target) || self.banned_members.get(target).is_some_and(|r| *r.read()) {
             return true;
         }
-        let held = self
-            .banned_members
-            .iter()
-            .filter(|(id, r)| *r.read() && r.hlc().actor == author && !recorded(id))
-            .count();
-        held < super::limits::PREBANS_PER_AUTHOR
+        let owner = self.anchor_owner();
+        let (mut held, mut staff) = (0, 0);
+        for (id, r) in &self.banned_members {
+            if *r.read() && owner.as_deref() != Some(r.hlc().actor.as_str()) && !recorded(id) {
+                staff += 1;
+                held += usize::from(r.hlc().actor == author);
+            }
+        }
+        held < super::limits::PREBANS_PER_AUTHOR && staff < super::limits::MAX_STAFF_PREBANS
     }
 
     /// Whether `event`, a leave or removal of `master`, closes a span open at its clock:

@@ -164,6 +164,17 @@ fn label(i: usize) -> CrdtPayload {
 }
 
 #[test]
+fn a_label_id_is_at_most_16_bytes() {
+    let (mut s, _) = owner();
+    let make = |id: String| CrdtPayload::LabelCreated { label_id: id, name: "L".into(), color: "#a0b0c0".into(), access: false };
+    assert!(try_op(&mut s, make("l".repeat(limits::MAX_LABEL_ID_BYTES))));
+    assert!(!try_op(&mut s, make("l".repeat(limits::MAX_LABEL_ID_BYTES + 1))));
+    s.stamps.labels.insert("l".repeat(limits::MAX_LABEL_ID_BYTES + 1), Default::default());
+    s.retain_bounded();
+    assert!(s.stamps.labels.keys().all(|k| k.len() <= limits::MAX_LABEL_ID_BYTES), "a whole state keeps no longer id");
+}
+
+#[test]
 fn labels_are_capped_and_their_fields_bounded() {
     let (mut s, _) = owner();
     for i in 0..MAX_LABELS {
@@ -267,7 +278,7 @@ fn a_members_remembered_labels_are_capped() {
         assert!(try_op(&mut s, assign(&lbl(i), &m)));
         assert!(try_op(&mut s, unassign(&lbl(i), &m)));
     }
-    assert!(!try_op(&mut s, assign(&lbl(limits::MAX_REMEMBERED_LABELS_PER_MEMBER), &m)), "a fresh one past 32 remembered");
+    assert!(!try_op(&mut s, assign(&lbl(limits::MAX_REMEMBERED_LABELS_PER_MEMBER), &m)), "a fresh one past the remembered cap");
     assert!(try_op(&mut s, assign(&lbl(0), &m)), "a remembered one");
 }
 
@@ -372,6 +383,31 @@ fn prebans_are_a_share_per_staff_author_and_the_owner_always_prebans() {
     s.apply_op(&op).unwrap();
     let other = crate::crdt::testkeys::keys_n(5001).1;
     assert!(s.op_allowed_by_rules(&by(&s, &m1, ban(&other))), "an unban frees the author's room");
+}
+
+/// All staff together hold at most `MAX_STAFF_PREBANS` pre-bans, so many moderators cannot
+/// fill a checkpoint with them; the owner stays exempt (HOL-SEC-264).
+#[test]
+fn all_staff_prebans_share_one_server_budget() {
+    let (mut s, _) = owner();
+    let staff = limits::MAX_STAFF_PREBANS.div_ceil(limits::PREBANS_PER_AUTHOR);
+    let mods: Vec<String> = (0..=staff).map(|i| moderator(&mut s, 10 + i as u8)).collect();
+    let mut n = 10_000u32;
+    for (i, m) in mods.iter().take(staff).enumerate() {
+        let share = (limits::MAX_STAFF_PREBANS - i * limits::PREBANS_PER_AUTHOR).min(limits::PREBANS_PER_AUTHOR);
+        for _ in 0..share {
+            let op = by(&s, m, ban(&crate::crdt::testkeys::keys_n(n).1));
+            assert!(s.op_allowed_by_rules(&op), "pre-ban {n} fits");
+            s.apply_op(&op).unwrap();
+            n += 1;
+        }
+    }
+    let next = crate::crdt::testkeys::keys_n(n).1;
+    assert!(!s.op_allowed_by_rules(&by(&s, &mods[staff], ban(&next))), "a fresh moderator's pre-ban past the staff budget");
+    assert!(try_op(&mut s, ban(&next)), "the owner always pre-bans");
+    let op = by(&s, &mods[0], CrdtPayload::MemberUnbanned { peer_id: crate::crdt::testkeys::keys_n(10_000).1 });
+    s.apply_op(&op).unwrap();
+    assert!(s.op_allowed_by_rules(&by(&s, &mods[staff], ban(&crate::crdt::testkeys::keys_n(n + 1).1))), "an unban frees room");
 }
 
 /// The share counts pre-bans in force only: a ban of a recorded identity and a re-ban

@@ -55,7 +55,8 @@ owner checkpoint past the 16 MiB cap, with the consequences described in HOL-SEC
 - An unban needs a ban in force on that raw id and a target of peer-id shape.
 - A ban names a target of peer-id shape (HOL-SEC-266). A ban of an identity with no record
   is a pre-ban: each staff author holds at most 64 pre-bans in force
-  (`PREBANS_PER_AUTHOR`, counted from the register's writer), the owner any number. An unban
+  (`PREBANS_PER_AUTHOR`, counted from the register's writer) and all staff together 2,048
+  (`MAX_STAFF_PREBANS`), the owner any number. An unban
   frees its author's room; a lifted register stays as the tombstone that keeps an older ban
   from returning. Judged at the op's point in the fold.
 

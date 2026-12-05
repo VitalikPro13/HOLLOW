@@ -1579,6 +1579,9 @@ pub(crate) enum NodeCommand {
     /// TEST-ONLY: whether the MLS store still holds the private half of a KeyPackage.
     #[cfg(test)]
     TestHoldsKeyPackage { kp_b64: String, reply: tokio::sync::oneshot::Sender<bool> },
+    /// TEST-ONLY: whether this node's join stash holds `master`'s ask for `server_id`.
+    #[cfg(test)]
+    TestJoinStashHolds { server_id: String, master: String, reply: tokio::sync::oneshot::Sender<bool> },
     /// TEST-ONLY: any join-lane message sealed to the members of `server_id` (the door and
     /// invite key of our pending join, else of our state), into the ring or live, as a
     /// modified client holding the invite could send it. Absent in release builds.
@@ -1795,6 +1798,8 @@ impl NodeCommand {
             Self::TestAgeHeldCommits { .. } => "TestAgeHeldCommits",
             #[cfg(test)]
             Self::TestHoldsKeyPackage { .. } => "TestHoldsKeyPackage",
+            #[cfg(test)]
+            Self::TestJoinStashHolds { .. } => "TestJoinStashHolds",
             #[cfg(test)]
             Self::TestSealJoinBox { .. } => "TestSealJoinBox",
             Self::OverlaySetFlags { .. } => "OverlaySetFlags",

@@ -192,6 +192,11 @@ pub(crate) fn hold(server_id: &str, master: &str, sender: &str, roster: Roster, 
         .unwrap_or(false)
 }
 
+#[cfg(test)]
+pub(crate) fn holds_for_test(server_id: &str, master: &str) -> bool {
+    STASH.try_with(|s| s.borrow().held.contains_key(&(server_id.to_string(), master.to_string()))).unwrap_or(false)
+}
+
 /// [`JoinStash::take_admitted`] on this node's stash.
 pub(crate) fn take_admitted(standing: impl Fn(&str, &str) -> Standing) -> Vec<Held> {
     STASH

@@ -29,7 +29,7 @@ identity's record, and every owner checkpoint, without bound.
 
 ## Fix
 
-- In one span: an admission lands only in a span open at its clock, at most 16 distinct
+- In one span: an admission lands only in a span open at its clock, at most 4 distinct
   admitters are noted (`MAX_ADMITTERS_PER_SPAN`; three answerers race in practice), and an
   author already noted there is noted again only on a strictly newer ask (a rejoin it
   admitted without seeing the leave, which a late leave then turns into the next span's

@@ -34,14 +34,17 @@ checkpoint, with the consequences described in HOL-SEC-260.
   and reader), each with a maximum value length set above every value its reader accepts.
   An unknown key, or a value past its key's bound, is refused at the op's point in the fold
   and the previous value stays. Format checks that existed (retention, home relay, voice
-  text chat) stay where they were. The new owner-only `fresh_member_pace` (HOL-SEC-264) is on
+  text chat) stay where they were. The still icon (`server_avatar`) takes standard base64
+  only, all its reader decodes, so its 256 KiB bound never doubles by escaping in a
+  checkpoint. The new owner-only `fresh_member_pace` (HOL-SEC-264) is on
   the list, 1 to 5,000.
 - **Server name**: 1 to 100 characters, no control character.
 - **Channel layout**: must parse, at most `MAX_LAYOUT_ITEMS` = 700 entries (the channel cap
   plus 200), a category name at most 100 characters, each channel entry a valid channel id.
 - **Whole states.** A checkpoint base and a legacy state on load drop a listed setting whose
-  value passes its bound, and an unknown one past 4 KiB (`retain_bounded`); a newer build's
-  small unknown key stays in a base it wrote.
+  value passes its bound or shape, and keep unknown keys in key order while their keys and
+  values together stay within 4 KiB (`retain_bounded`); a newer build's small unknown key
+  stays in a base it wrote.
 - **Guard.** A source test checks that every key the app writes is on the list, so a new
   setting cannot ship without its bound.
 - **Rule for whoever adds a key** (wiki `rust_crdt.md`): add it to the list with its bound
@@ -71,6 +74,8 @@ previous valid value, so 0.15 is never looser. A 0.14.x replica stores
 `each_listed_setting_takes_values_up_to_its_bound`,
 `an_over_long_setting_value_keeps_the_previous_one`, `server_names_and_layouts_are_bounded`,
 `a_whole_state_drops_what_no_op_could_write`, `every_setting_the_app_writes_is_on_the_list`,
-`a_newer_builds_setting_parks_here_and_lands_after_the_upgrade`;
+`a_newer_builds_setting_parks_here_and_lands_after_the_upgrade`,
+`the_still_icon_takes_only_the_base64_its_reader_decodes`,
+`unknown_settings_share_one_budget_in_key_order`;
 `crdt::pace_tests::the_owner_sets_the_pace_within_its_bounds`;
 `crdt::table_014_tests::a_014_style_fold_and_ours_differ_only_where_the_table_says`.
