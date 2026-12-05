@@ -239,6 +239,8 @@ A member over the server's daily pace of new identities answers NOTHING (`Verdic
 
 Traps: gating `reask_join` or the withdrawal on the wait; depositing the re-ask into the ring (it would refill the 200-frame ring per waiting joiner); a wait on a join that signs no ask (a keyless F5 re-entry stopped reaching its friends).
 
+A keyed re-entry lapses into the person's "join it?" list after `shared_servers::REENTRY_WAIT` (90 s; 16 s under cfg(test)). A member back in the room answers only after its `join_hold` (`HOLD_WAIT`, 10 s), so the re-entry wait stays at least 5 s past it (const assert). The 8 s test value lapsed a recovered owner's re-entry under load with the member's answer on its way (Dec 5, f5lr harness): a timing race, not the joiner's wait.
+
 ## The join lock, joiner side (2026-09-28)
 
 Design: `design_A_frame_authority.md` "BUILT (session 16, the join lock)"; memory `project_join_lock`.

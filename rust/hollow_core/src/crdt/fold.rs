@@ -1262,7 +1262,7 @@ impl ServerState {
                     }
                     let enables = match &op.payload {
                         CrdtPayload::MessagePinned { .. } | CrdtPayload::MessageUnpinned { .. } => self.frees_a_held_pin(op),
-                        p => enables_others(p),
+                        p => enables_others(p) || frees_room(p),
                     };
                     if enables {
                         enabling.get_or_insert(i);
@@ -3245,6 +3245,20 @@ pub(super) fn enables_others(payload: &CrdtPayload) -> bool {
             | CrdtPayload::JoinKeySet { .. }
             | CrdtPayload::ServerCreated { .. }
             | CrdtPayload::ServerCheckpoint { .. }
+    )
+}
+
+/// Removals that free room under a cap (HOL-SEC-260, -263): an add held at the cap may fit
+/// once one folds at the tail. Kept out of `enables_others`, which also decides what waits
+/// for a roster.
+fn frees_room(payload: &CrdtPayload) -> bool {
+    matches!(
+        payload,
+        CrdtPayload::ChannelRemoved { .. }
+            | CrdtPayload::EmojiRemoved { .. }
+            | CrdtPayload::StickerRemoved { .. }
+            | CrdtPayload::LabelDeleted { .. }
+            | CrdtPayload::LabelUnassigned { .. }
     )
 }
 

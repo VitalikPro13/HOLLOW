@@ -3082,7 +3082,7 @@ pub(crate) fn refuse_withdrawn_ask(
 ) {
     let (server_id, joiner, at) = (answer.server_id, answer.joiner_master, withdrawal.at);
     hollow_log!("[HOLLOW-CRDT] Refusing {joiner}'s ask for {server_id} (nonce {}): withdrawn at {at}", answer.requested_at);
-    send_join_rejection(ws_cmd_tx, answer, JOIN_WITHDRAWN, catchup_secs);
+    send_join_rejection(ws_cmd_tx, answer, JOIN_WITHDRAWN, true, catchup_secs);
     if state.ask_withdrawn(joiner, at) || !state.can_kick(local_peer_str, joiner) {
         return;
     }
@@ -3204,6 +3204,7 @@ pub(crate) fn send_join_rejection(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     answer: &super::join_lane::Answer<'_>,
     reason: &str,
+    settles: bool,
     catchup_secs: i64,
 ) {
     answer.reply(ws_cmd_tx, &HavenMessage::ServerJoinRejected {
@@ -3211,8 +3212,11 @@ pub(crate) fn send_join_rejection(
         reason: reason.to_string(),
         requested_at: answer.requested_at,
     });
+    // A refusal that leaves the ask open (a question, `rejoin_limit` from a member below
+    // staff) writes no resolution: members reading the ring would skip the parked copy
+    // that staff may still admit.
     let interactive = is_interactive_reason(reason);
-    if answer.requested_at != 0 && !interactive && catchup_secs > 0 {
+    if answer.requested_at != 0 && settles && !interactive && catchup_secs > 0 {
         publish_join_resolution(ws_cmd_tx, answer, false, reason, None);
     }
 }
@@ -11063,6 +11067,44 @@ mod sec264_wait_tests {
             p.next_ask_at = i64::MAX;
             assert!(!p.waits_to_ask(0) && !p.waits_to_ask(i64::MAX - 1), "a join that signs no ask waited");
         }
+    }
+
+    /// Dec 5 span cap: a member below staff refuses an over-cap rejoin with `rejoin_limit`
+    /// but leaves the ask open, so it writes no ring resolution: members reading the ring
+    /// would skip the parked copy a moderator or the owner may still admit.
+    #[test]
+    fn a_refusal_that_leaves_the_ask_open_writes_no_ring_resolution() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let secret = sealed_box::new_secret().expect("door");
+        let door = sealed_box::public_of(&secret);
+        let invite = sealed_box::public_of(&sealed_box::new_secret().expect("invite"));
+        let reply = sealed_box::key_to_text(&sealed_box::public_of(&sealed_box::new_secret().expect("reply")));
+        let answer = super::super::join_lane::Answer {
+            server_id: "srv",
+            our_device: "me-dev",
+            door: Some((1, door, secret)),
+            invite: Some(invite),
+            joiner_device: "joiner-dev",
+            joiner_master: "joiner",
+            reply_key: &reply,
+            requested_at: 7,
+            join_ring: "~join".into(),
+        };
+        let sent = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsCommand>| {
+            let (mut live, mut ring) = (0, 0);
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    WsCommand::SendDirect { .. } => live += 1,
+                    WsCommand::SendToRoomTopic { .. } => ring += 1,
+                    _ => {}
+                }
+            }
+            (live, ring)
+        };
+        send_join_rejection(&tx, &answer, super::super::join_verdict::REJOIN_LIMIT, false, 60);
+        assert_eq!(sent(&mut rx), (1, 0), "a refusal that leaves the ask open resolved it in the ring");
+        send_join_rejection(&tx, &answer, "banned", true, 60);
+        assert_eq!(sent(&mut rx), (1, 2), "control: a settling refusal resolves the ask for members and the joiner");
     }
 
     /// A recovered owner device's keyed re-entry (F5) is never starved by the wait: an

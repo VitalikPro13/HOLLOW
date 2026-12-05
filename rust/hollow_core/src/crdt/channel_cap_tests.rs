@@ -366,3 +366,48 @@ fn prebans_are_a_share_per_staff_author_and_the_owner_always_prebans() {
     let other = crate::crdt::testkeys::keys_n(5001).1;
     assert!(s.op_allowed_by_rules(&by(&s, &m1, ban(&other))), "an unban frees the author's room");
 }
+
+/// An owner-signed op at `ms`.
+fn signed_at(sid: &str, ms: u64, payload: CrdtPayload) -> CrdtOp {
+    let (kp, id, pk) = keys(1);
+    let mut op = CrdtOp { server_id: sid.into(), hlc: HlcTimestamp { physical_ms: ms, counter: 0, actor: id.clone() }, author: id, payload, auth: None, dev: None };
+    op.sign(&kp, &pk);
+    op
+}
+
+/// An add refused at a cap is held; a removal that frees its room, older than the add
+/// but arriving after it at the tail, must judge it again, or replicas differ by arrival
+/// order until something else rebuilds (HOL-SEC-260, -263).
+#[test]
+fn a_held_add_lands_when_an_older_removal_arrives_at_the_tail() {
+    let (kp, oid, pk) = keys(1);
+    let (_, founding) = ServerState::found("S".into(), oid.clone(), kp, pk);
+    let sid = founding.server_id.clone();
+    let t = founding.hlc.physical_ms;
+    let replica = || {
+        let (kp, id, pk) = keys(9);
+        let mut s = ServerState::skeleton(sid.clone());
+        s.set_hlc(crate::crdt::hlc::Hlc::new(id));
+        s.set_signer(kp, pk);
+        s.ingest_remote(std::slice::from_ref(&founding));
+        s
+    };
+    let have = replica().channels.len();
+    let mut full: Vec<CrdtOp> = (have..MAX_CHANNELS).map(|i| signed_at(&sid, t + 1 + i as u64, add(&format!("c{i}")))).collect();
+    full.extend((0..MAX_SERVER_EMOTES).map(|i| signed_at(&sid, t + 1000 + i as u64, emote(&format!("e{i}")))));
+    let cases = [
+        ("channel", signed_at(&sid, t + 2000, CrdtPayload::ChannelRemoved { channel_id: format!("c{have}") }), signed_at(&sid, t + 2001, add("fresh"))),
+        ("emote", signed_at(&sid, t + 2000, CrdtPayload::EmojiRemoved { name: "e0".into() }), signed_at(&sid, t + 2001, emote("fresh"))),
+    ];
+    for (what, removal, late_add) in cases {
+        let mut s = replica();
+        s.ingest_remote(&full);
+        s.ingest_remote(std::slice::from_ref(&late_add));
+        assert!(!s.op_log.iter().any(|o| o.hlc == late_add.hlc), "precondition: the {what} past the cap is held");
+        s.ingest_remote(std::slice::from_ref(&removal));
+        let mut control = replica();
+        control.ingest_remote(&full.iter().chain([&removal, &late_add]).cloned().collect::<Vec<_>>());
+        assert!(control.op_log.iter().any(|o| o.hlc == late_add.hlc), "control: in clock order the {what} fits");
+        assert!(s.op_log.iter().any(|o| o.hlc == late_add.hlc), "the held {what} stayed held after an older removal freed its room");
+    }
+}

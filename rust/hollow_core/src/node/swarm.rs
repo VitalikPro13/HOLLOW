@@ -12748,7 +12748,7 @@ async fn handle_incoming_request_inner(
                             if requested_at != 0 {
                                 join_resolutions.insert(resolution_key, requested_at);
                             }
-                            sync_handler::send_join_rejection(ws_cmd_tx, &answer, sync_handler::JOIN_WITHDRAWN, catchup_secs);
+                            sync_handler::send_join_rejection(ws_cmd_tx, &answer, sync_handler::JOIN_WITHDRAWN, true, catchup_secs);
                             return;
                         }
                         hollow_log!("[HOLLOW-CRDT] Left {peer_str}'s join ask for {server_id} unanswered: the day's room for new members is taken");
@@ -12763,7 +12763,7 @@ async fn handle_incoming_request_inner(
                         if settles && requested_at != 0 {
                             join_resolutions.insert(resolution_key, requested_at);
                         }
-                        sync_handler::send_join_rejection(ws_cmd_tx, &answer, &reason, catchup_secs);
+                        sync_handler::send_join_rejection(ws_cmd_tx, &answer, &reason, settles, catchup_secs);
                         return;
                     }
                 }
