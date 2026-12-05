@@ -1,6 +1,6 @@
 # History sync for big servers: newest-first join and a per-device history window (0.15)
 
-Status: planned (Vitalik, Nov 19 2026: goes to 0.15). Area: relay-and-sync. Related: `STORAGE_NODES_PLAN.md` §17 and phase 2b (referenced, not edited), wiki `security_write_gates` §55 and §65, memories `project_local_history_storage`, `project_storage_node_server_answer`, `project_issue90_dm_gap_digest`, `project_restricted_channel_backfill_gate`, finding HOL-SEC-185.
+Status: built for 0.15 on `epic/0.15-history` (T0-T6 and T8 done; T7 waits for STORAGE_NODES phase 2b; A2 not built, recommendation in §9 "T8 results"). Area: relay-and-sync. Related: `STORAGE_NODES_PLAN.md` §17 and phase 2b (referenced, not edited), wiki `security_write_gates` §55 and §65, memories `project_local_history_storage`, `project_storage_node_server_answer`, `project_issue90_dm_gap_digest`, `project_restricted_channel_backfill_gate`, finding HOL-SEC-185.
 
 ## 0. Summary
 
@@ -147,6 +147,38 @@ DMs are 1:1 and usually small; a linked device gets the database whole at link t
 | T6 | Archive honesty: manifest, dialog, viewers, empty state | builder | none for cleared/joined-later; window reason after T4 |
 | T7 | Node read ladder | builder-secure | STORAGE_NODES phase 2b |
 | T8 | Re-measure and fleet; wiki §65 and `rust_sync_handler` update | runner + lead | T2, T4, T5 |
+
+**T8 results (Dec 5 2026).** Same rig as T0 (`t8_remeasure_history_sync`, block `// e15-t8`; Mac mini M4, debug harness, MockRelay, 100 authors, 17% link cards, 1% deleted). Raw lines in the T8 report.
+
+| rows | ch | Welcome | newest 50 (from join) | TTFM (Welcome to newest 50) | all, harness | all, desktop pace | all, phone pace | relay bytes (T0) | pages |
+|---|---|---|---|---|---|---|---|---|---|
+| 1k | 1 | 1.6 s | 1.7 s (T0 1.2 s) | 0.10 s (T0 -0.4 s) | 2.7 s | 3.1 s | 5.5 s | 1.07 MB (1.29) | 6 |
+| 1k | 10 | 1.5 s | 1.8 s (T0 0.8 s) | 0.30 s (T0 -0.3 s) | 2.1 s | 2.9 s | 6.9 s | 1.09 MB (1.96) | 10 |
+| 10k | 1 | 1.0 s | 1.1 s (T0 5.7 s) | 0.10 s (T0 4.9 s) | 6.3 s | 10.4 s | 31 s | 8.98 MB (9.63) | 51 |
+| 10k | 10 | 0.8 s | 1.4 s (T0 5.5 s) | 0.59 s (T0 4.4 s) | 6.8 s | 11.6 s | 36 s | 9.01 MB (10.81) | 60 |
+| 100k | 1 | 2.2 s | 2.3 s (T0 51.3 s) | 0.10 s (T0 50.4 s) | 52.8 s | 93 s | 4.9 min | 88.4 MB (93.3) | 501 |
+| 100k | 10 | 1.8 s | 2.1 s (T0 49.2 s) | 0.31 s (T0 47.8 s) | 53.2 s | 94 s | 5.0 min | 88.4 MB (89.2) | 510 |
+
+"Desktop pace" and "phone pace" add what the product's fill gap adds per page (100 ms and 500 ms against the harness's 20 ms). Acceptance met: TTFM is flat across 1k/10k/100k, and the whole history crosses once (bytes 1-17% below T0, never above). Two costs: at 1k rows the newest rows land about 0.5-1 s LATER than in T0, which carried a small history whole over Olm before the Welcome while a tail now waits for it; and the joiner's database is 7-17% larger for the same rows (12.9 MB against 12.0 at 10k, 130 MB against 111 at 100k; not traced, likely index pages filled out of order by descending landing).
+
+Responder ms per page (median of 5, any depth): newest-first tail (100 rows) 2.7-2.8, a 200-row fill page at the middle or the bottom 5.4-5.5, at 1k, 10k and 100k rows; an ascending page at the bottom of 100k rows still costs 19.0 (T0 19.4), the top 6.0.
+
+Prune to "1 week" of 60 days of history (debug). On a database a device has started once (`auto_vacuum = INCREMENTAL`, build VM, which seeds about 3x slower than the Mac): 10,000 rows, 8,785 pruned, 11.7 MB to 2.3 MB in 0.34 s; 100,000 rows, 87,845 pruned, 111 MB to 14.7 MB in 10.7 s, most of it the one `incremental_vacuum` that hands every freed page back at the end. On a fresh store without it (Mac) the same prunes take 91 ms and 1.2 s and the file does not shrink. The idle hourly prune after it costs 0.3-4.5 ms. A phone was not timed: the fleet's posts are all from today, so "1 week" prunes nothing there (the fleet proves the setting, its confirm and that nothing held is lost). Follow-up: `finish_prune` frees every page in one statement, holding the write lock for seconds on a large prune; freeing in bounded steps, as the startup hygiene does (100 pages), would keep other writers from waiting on it.
+
+Returns (catch-ups are still ascending; A2 not built). "Quiet" = 100 rows held, "busy" = 1,000 held, all inside the 30-minute lookback, so a return re-serves them:
+
+| held | new | first page `total` | newest 50 | all | relay bytes | pages |
+|---|---|---|---|---|---|---|
+| 100 | 500 | 600 | 1.1 s | 1.6 s | 0.65 MB | 4 |
+| 100 | 2,000 | 2,100 | 1.8 s | 2.1 s | 1.96 MB | 11 |
+| 100 | 10,000 | 10,100 | 5.8 s | 5.8 s | 8.99 MB | 51 |
+| 1,000 | 500 | 1,500 | 1.5 s (T0 1.7) | 1.5 s | 2.24 MB (2.34) | 8 |
+| 1,000 | 2,000 | 3,000 | 2.3 s (T0 2.5) | 2.7 s | 3.55 MB (3.73) | 16 |
+| 1,000 | 10,000 | 11,000 | 6.4 s (T0 6.1) | 6.8 s | 10.59 MB (11.15) | 56 |
+
+**A2 recommendation: build it, with the threshold at 2,000 rows the asker does not already hold.** A return's newest rows still arrive last, about one page (200 rows) per round trip: 10,000 missed rows cost 5.8-6.4 s in the harness and about 50 relay round trips in the product, while a join shows its newest rows one round trip after the Welcome. Up to a `total` of about 2,000 (10 pages) the ascending catch-up shows the newest rows within about 2 s in the harness, so a tail gains little there and the device stays a whole holder. Count the threshold on `total` MINUS the rows the asker holds inside its own lookback (a local count), not on `total`: the busy runs show the lookback re-serving the asker's own recent rows (1,000 here, 1.6 MB at 10k new), and a channel above about 67 rows a minute would otherwise switch to a tail with nothing new. The cost Vitalik accepted in decision 4 stands: while the return's hole is open the device vouches only from the hole's top.
+
+Fleet proof: NOT run yet (Dec 5 the test relay was powered off). Two scenarios are ready on throwaway peers: `t8_history_fleet` (a Windows owner seeds 10,000 posts; a Windows, an Android and an iPhone joiner each time the newest post on screen and every row stored; the phones then narrow to 1 week and keep every post) and `t8_peek_fixture` (the T5 fixture: a windowed device peeks 160 old posts past its window, opens an old pin, sees the export notice and the "nobody online" line, and stores nothing it peeked). 100k rows stay a harness number: seeding them through a test relay on one small VM is not worth its load.
 
 ## 10. Decisions for Vitalik
 

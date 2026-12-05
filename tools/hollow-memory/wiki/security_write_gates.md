@@ -1346,6 +1346,8 @@ Since 0.15 (section 91) `channel_held_from` has a third arm, what the device kee
 
 
 T5 (§93): a peek is a fill's or an All device's ask on the wire (`since` -1 or the retention arm, never the clear's floor; no `from_row`); its pages never vouch, claim or settle. A member asked learns that the asker is reading that stretch now.
+T8 (0.15 history sync, Dec 5 2026): no new write or gate; re-measured (the fleet drive is still to run). A residual made more frequent by windows (plan §8.4): every ask names only rows we hold (X, the cursor) and a windowed device's X sits near its window, so a member it asks can tell roughly where its history starts, as with a late joiner or a cleared device; the window value itself never leaves the device. Numbers: plan §9 "T8 results".
+
 ## 66. The operator denylist, relay side (track t14-deny, 0.14)
 
 Design `.team/DENYLIST_DESIGN.md` + hostile review D1-D13 (t14-deny worktree). Relay side here; the client's `denied` set and its rows come from track t14-deny-client. Code: `relay-uws/src/deny_list.h` (pure), the deny section of `ws_handler.cpp`, `snapshot_codec.h` v12, `file_stamp.h`. Every match is an exact compare on an id the relay already sees (server ids and `conf:` meeting ids lower-cased, master peer ids, `ip_limit_key` keys); the relay logs counts only, never an entry or a refusal.

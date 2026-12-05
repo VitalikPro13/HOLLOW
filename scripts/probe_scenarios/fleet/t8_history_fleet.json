@@ -1,0 +1,605 @@
+{
+ "_": [
+  "HISTORY_SYNC T8 fleet: a (Windows) seeds 10000 posts in a throwaway server on the TEST relay;",
+  "b (Windows), c (Android) and d (iPhone) join one after another; each times the newest post on screen",
+  "(wait_for) and every row stored (wait_rows), then the phones narrow to 1 week and keep every post.",
+  "Throwaway ids, hollowtest.duckdns.org only (Vitalik Nov 19).",
+  "run (Mac mini): FLEET_ANDROID_PEERS=r pwsh scripts/fleet.ps1 -Scenario t8_history_fleet -StepTimeoutSeconds 3600 -Relay hollowtest.duckdns.org -Peers a=windows:p,b=windows:q,c=r,d=s"
+ ],
+ "peers": [
+  "a",
+  "b",
+  "c",
+  "d"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 2000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:Hide",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "d",
+   "op": "tap",
+   "target": "text:Hide",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "seed_server",
+   "name": "hist-${RUN}",
+   "as": "INVITE"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "T8: a seeds 10000 posts in #general, 2000 a step"
+  },
+  {
+   "peer": "a",
+   "op": "seed_posts",
+   "server": "hist-${RUN}",
+   "channel": "general",
+   "count": 2000,
+   "prefix": "${RUN}",
+   "from": 1,
+   "last": false
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 100
+  },
+  {
+   "peer": "a",
+   "op": "seed_posts",
+   "server": "hist-${RUN}",
+   "channel": "general",
+   "count": 2000,
+   "prefix": "${RUN}",
+   "from": 2001,
+   "last": false
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 100
+  },
+  {
+   "peer": "a",
+   "op": "seed_posts",
+   "server": "hist-${RUN}",
+   "channel": "general",
+   "count": 2000,
+   "prefix": "${RUN}",
+   "from": 4001,
+   "last": false
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 100
+  },
+  {
+   "peer": "a",
+   "op": "seed_posts",
+   "server": "hist-${RUN}",
+   "channel": "general",
+   "count": 2000,
+   "prefix": "${RUN}",
+   "from": 6001,
+   "last": false
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 100
+  },
+  {
+   "peer": "a",
+   "op": "seed_posts",
+   "server": "hist-${RUN}",
+   "channel": "general",
+   "count": 2000,
+   "prefix": "${RUN}",
+   "from": 8001,
+   "last": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 100
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 15000,
+   "why": "the last sends leave before any join is timed"
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "T8 JOIN b: start"
+  },
+  {
+   "peer": "b",
+   "op": "seed_join",
+   "invite": "${INVITE}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "server:hist-${RUN}",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "b",
+   "op": "open_server",
+   "name": "hist-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "contains:${RUN} last",
+   "timeout_ms": 300000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "t8-b-01-newest"
+  },
+  {
+   "peer": "b",
+   "op": "wait_rows",
+   "server": "hist-${RUN}",
+   "channel": "general",
+   "count": 10000,
+   "timeout_ms": 1800000
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "T8 JOIN b: all rows"
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "t8-b-02-all"
+  },
+  {
+   "peer": "c",
+   "op": "log",
+   "message": "T8 JOIN c: start"
+  },
+  {
+   "peer": "c",
+   "op": "seed_join",
+   "invite": "${INVITE}"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Servers",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "text:hist-${RUN}",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:hist-${RUN}",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:general",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "contains:${RUN} last",
+   "timeout_ms": 300000
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "t8-c-01-newest"
+  },
+  {
+   "peer": "c",
+   "op": "wait_rows",
+   "server": "hist-${RUN}",
+   "channel": "general",
+   "count": 10000,
+   "timeout_ms": 1800000
+  },
+  {
+   "peer": "c",
+   "op": "log",
+   "message": "T8 JOIN c: all rows"
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "t8-c-02-all"
+  },
+  {
+   "peer": "d",
+   "op": "log",
+   "message": "T8 JOIN d: start"
+  },
+  {
+   "peer": "d",
+   "op": "seed_join",
+   "invite": "${INVITE}"
+  },
+  {
+   "peer": "d",
+   "op": "tap",
+   "target": "semantics:Servers",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "d",
+   "op": "wait_for",
+   "target": "text:hist-${RUN}",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "d",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "d",
+   "op": "tap",
+   "target": "text:hist-${RUN}",
+   "index": 0
+  },
+  {
+   "peer": "d",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "d",
+   "op": "tap",
+   "target": "text:general",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "d",
+   "op": "wait_for",
+   "target": "contains:${RUN} last",
+   "timeout_ms": 300000
+  },
+  {
+   "peer": "d",
+   "op": "shot",
+   "name": "t8-d-01-newest"
+  },
+  {
+   "peer": "d",
+   "op": "wait_rows",
+   "server": "hist-${RUN}",
+   "channel": "general",
+   "count": 10000,
+   "timeout_ms": 1800000
+  },
+  {
+   "peer": "d",
+   "op": "log",
+   "message": "T8 JOIN d: all rows"
+  },
+  {
+   "peer": "d",
+   "op": "shot",
+   "name": "t8-d-02-all"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Back",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Back",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "c",
+   "op": "scroll",
+   "target": "text:Network",
+   "index": 0,
+   "dy": -400
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "text:Files & storage",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:Files & storage",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 2500
+  },
+  {
+   "peer": "c",
+   "op": "reveal",
+   "target": "text:Keep server messages",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "t8-c-03-history-all"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:1 week",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "dialog > text:Keep 1 week",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "t8-c-04-confirm"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "dialog > text:Keep 1 week",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "t8-c-05-one-week"
+  },
+  {
+   "peer": "c",
+   "op": "wait_rows",
+   "server": "hist-${RUN}",
+   "channel": "general",
+   "count": 10000,
+   "timeout_ms": 5000,
+   "why": "every post is from today: the week keeps them all"
+  },
+  {
+   "peer": "d",
+   "op": "tap",
+   "target": "semantics:Back",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "d",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "d",
+   "op": "tap",
+   "target": "semantics:Back",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "d",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "d",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "d",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "d",
+   "op": "scroll",
+   "target": "text:Network",
+   "index": 0,
+   "dy": -400
+  },
+  {
+   "peer": "d",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "d",
+   "op": "wait_for",
+   "target": "text:Files & storage",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "d",
+   "op": "tap",
+   "target": "text:Files & storage",
+   "index": 0
+  },
+  {
+   "peer": "d",
+   "op": "wait",
+   "ms": 2500
+  },
+  {
+   "peer": "d",
+   "op": "reveal",
+   "target": "text:Keep server messages",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "d",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "d",
+   "op": "shot",
+   "name": "t8-d-03-history-all"
+  },
+  {
+   "peer": "d",
+   "op": "tap",
+   "target": "text:1 week",
+   "index": 0
+  },
+  {
+   "peer": "d",
+   "op": "wait_for",
+   "target": "dialog > text:Keep 1 week",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "d",
+   "op": "shot",
+   "name": "t8-d-04-confirm"
+  },
+  {
+   "peer": "d",
+   "op": "tap",
+   "target": "dialog > text:Keep 1 week",
+   "index": 0
+  },
+  {
+   "peer": "d",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "d",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "d",
+   "op": "shot",
+   "name": "t8-d-05-one-week"
+  },
+  {
+   "peer": "d",
+   "op": "wait_rows",
+   "server": "hist-${RUN}",
+   "channel": "general",
+   "count": 10000,
+   "timeout_ms": 5000,
+   "why": "every post is from today: the week keeps them all"
+  }
+ ],
+ "cleanup": [
+  {
+   "peer": "a",
+   "op": "seed_delete_server",
+   "name": "hist-${RUN}"
+  }
+ ]
+}

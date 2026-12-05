@@ -22,6 +22,7 @@ import 'package:hollow/src/rust/api/crdt.dart' as crdt;
 import 'package:hollow/src/rust/api/emotes.dart' as emotes_api;
 import 'package:hollow/src/rust/api/stickers.dart' as stickers_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
+import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/ui/chat/hollow_link_utils.dart';
 import 'package:hollow/src/ui/chat/staged_attachments.dart';
 import 'package:path_provider/path_provider.dart';
@@ -46,6 +47,8 @@ import 'package:path_provider/path_provider.dart';
 /// | `seed_folder` | `name`, `servers` (two server names) | puts two servers in one dock folder |
 /// | `seed_sticker` | `seed` | a generated sticker in my stickers |
 /// | `seed_emote` | `server`, `name` | a generated server emote on a server we own |
+/// | `seed_posts` | `server`, `channel`, `count`, `prefix`, `from` (1), `last` (true) | `count` posts numbered from `from` straight through the send FFI; with `last` the final one reads `<prefix> last` |
+/// | `wait_rows` | `server`, `channel`, `count`, `timeout_ms`, `exact` | waits until this device stores `count` rows of the channel (`exact`: no more) |
 const linkSeedOps = {
   'seed_server',
   'seed_join',
@@ -60,6 +63,8 @@ const linkSeedOps = {
   'seed_folder',
   'seed_sticker',
   'seed_emote',
+  'seed_posts',
+  'wait_rows',
 };
 
 class LinkSeedFailure implements Exception {
@@ -116,6 +121,38 @@ Future<String> linkSeedOp(String op, WidgetTester tester,
           .read(channelChatProvider.notifier)
           .sendMessage(where!.$1, where.$2, text));
       return 'posted in ${step['server']}';
+    case 'seed_posts':
+      final count = int.tryParse(arg('count')) ?? 0;
+      if (count < 1) throw LinkSeedFailure('seed_posts needs a positive "count"');
+      final prefix = arg('prefix');
+      final from = int.tryParse('${step['from'] ?? 1}') ?? 1;
+      final last = '${step['last'] ?? true}' != 'false';
+      final where = await tester.runAsync(
+          () => _channel(arg('server'), '${step['channel'] ?? 'general'}'));
+      final took = await tester.runAsync(
+          () => _seedPosts(where!.$1, where.$2, count, prefix, from, last));
+      return 'posted $count in ${step['server']} in ${took}ms';
+    case 'wait_rows':
+      final want = int.tryParse(arg('count')) ?? 0;
+      final exact = '${step['exact'] ?? false}' == 'true';
+      final within = Duration(
+          milliseconds: int.tryParse('${step['timeout_ms'] ?? ''}') ?? 600000);
+      final where = await tester.runAsync(
+          () => _channel(arg('server'), '${step['channel'] ?? 'general'}'));
+      final started = DateTime.now();
+      var held = 0;
+      while (true) {
+        held = (await tester.runAsync(() => storage_api.countChannelMessagesFfi(
+                serverId: where!.$1, channelId: where.$2)))!;
+        if (exact ? held == want : held >= want) break;
+        if (DateTime.now().difference(started) >= within) {
+          throw LinkSeedFailure('wait_rows: $held of $want rows after '
+              '${DateTime.now().difference(started).inMilliseconds}ms');
+        }
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 500)));
+      }
+      return '$held rows after ${DateTime.now().difference(started).inMilliseconds}ms';
     case 'seed_image':
       return _seedImage(tester, container, step, arg('name'));
     case 'seed_avatar':
@@ -281,6 +318,38 @@ Future<String> _seedImage(WidgetTester tester, ProviderContainer container,
     throw LinkSeedFailure('the image send failed: ${outcome?.firstError}');
   }
   return 'sent image $name';
+}
+
+/// A history of [count] posts sent as the composer sends them, minus the pane:
+/// thousands of UI list appends would measure the probe, not the sync. Returns
+/// once the last one is stored here (ms from the first send).
+Future<int> _seedPosts(String serverId, String channelId, int count,
+    String prefix, int from, bool last) async {
+  const filler = 'the channel keeps talking about everything and nothing, '
+      'stems and mixes and who is online tonight and what broke this time';
+  final started = DateTime.now();
+  final before = await storage_api.countChannelMessagesFfi(
+      serverId: serverId, channelId: channelId);
+  for (var i = from; i < from + count; i++) {
+    final text = last && i == from + count - 1
+        ? '$prefix last'
+        : '$prefix $i ${filler.substring(0, 20 + (i * 37) % (filler.length - 20))}';
+    await network_api.sendChannelMessage(
+        serverId: serverId,
+        channelId: channelId,
+        text: text,
+        messageId: generateMessageId());
+  }
+  final deadline = DateTime.now().add(const Duration(minutes: 30));
+  while (await storage_api.countChannelMessagesFfi(
+          serverId: serverId, channelId: channelId) <
+      before + count) {
+    if (DateTime.now().isAfter(deadline)) {
+      throw LinkSeedFailure('seed_posts: not every post was stored');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+  }
+  return DateTime.now().difference(started).inMilliseconds;
 }
 
 Future<String> _serverId(String name, Duration within) async {

@@ -71378,10 +71378,9 @@ async fn t0_join_run(n: usize, channels: usize, max_secs: u64) -> serde_json::Va
     drain_events(&mut j);
     drain_events(&mut o);
     let meter = relay.meter().unwrap_or_default();
-    let pages = j
-        .carried_of_type("ch_sync_req")
-        .await
-        .len();
+    let asks = j.carried_of_type("ch_sync_req").await;
+    let pages = asks.len();
+    let desc_pages = asks.iter().filter(|v| v.get("newest_first").and_then(|b| b.as_bool()) == Some(true)).count();
     let (db_main, db_wal, db_checkpointed) = t0_db_bytes(&j.db_path, &j.passphrase);
     let line = serde_json::json!({
         "kind": "join",
@@ -71406,6 +71405,10 @@ async fn t0_join_run(n: usize, channels: usize, max_secs: u64) -> serde_json::Va
         "relay_direct_frames": meter.direct_deliveries,
         "relay_broadcast_frames": meter.broadcast_deliveries,
         "channel_asks": pages,
+        "desc_asks": desc_pages,
+        // The harness fill waits 20 ms between pages; a desktop 100 ms, a phone 500 ms.
+        "join_to_all_ms_desktop_est": w.all_ms.map(|a| a + desc_pages as u64 * 80),
+        "join_to_all_ms_mobile_est": w.all_ms.map(|a| a + desc_pages as u64 * 480),
         "joiner_db_bytes": db_main,
         "joiner_wal_bytes": db_wal,
         "joiner_db_bytes_checkpointed": db_checkpointed,
@@ -71452,12 +71455,14 @@ async fn t0_return_run(base: usize, n: usize, max_secs: u64) -> serde_json::Valu
     let (first_ms, first_rows, first_total) = t0_serve(&o.store(), &server_id, &general, &ask);
 
     drain_events(&mut r);
+    let asks_before = r.carried_of_type("ch_sync_req").await.len();
     relay.expire_session(&r.device_id);
     relay.reset_meter();
     relay.resume(&r.device_id);
     let w = t0_wait(&mut r, &mut [&mut o], &server_id, &t0_newest_50(&later, &general), base, n, false, max_secs).await;
     sleep_ms(2_000).await; // ABSENCE: pages still on their way count too
     let meter = relay.meter().unwrap_or_default();
+    let return_pages = r.carried_of_type("ch_sync_req").await.len().saturating_sub(asks_before);
     let line = serde_json::json!({
         "kind": "return",
         "base_rows": base,
@@ -71473,6 +71478,7 @@ async fn t0_return_run(base: usize, n: usize, max_secs: u64) -> serde_json::Valu
         "complete": w.landed >= n,
         "relay_bytes": meter.bytes_out,
         "relay_frames": meter.deliveries,
+        "return_asks": return_pages,
     });
     t0_emit(&line);
     line
@@ -85086,5 +85092,187 @@ mod e15_t5b_review {
             assert!(!b1_resync(n).await.0.get(&sid).is_some_and(|mark| mark.due), "{} marked the server for a whole-log fetch", n.device_id);
         }
         drop(o);
+    }
+}
+
+// e15-t8: the T8 re-measure (HISTORY_SYNC_PLAN 9): the T0 join runs again, returns from a
+// quiet and a busy channel (A2 input), descending responder pages at depth, the window prune.
+
+/// The responder's page for `ask`, timed as the swarm builds it: median ms of 5 builds,
+/// rows served, `has_more`.
+fn t8_serve(store: &crate::storage::MessageStore, ask: &super::types::HavenMessage) -> (f64, usize, Option<bool>) {
+    let super::types::HavenMessage::ChannelSyncRequest {
+        server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask, gap_after, changes, changes_after, mids,
+    } = ask.clone()
+    else {
+        panic!("not a channel ask");
+    };
+    let shape = super::sync_handler::PageShape {
+        newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false, mids,
+    };
+    let mut times = Vec::new();
+    let mut last = (0, None);
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        let (page, count) = super::sync_handler::build_channel_sync_batch(
+            store, &server_id, &channel_id, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, shape.clone(),
+        )
+        .expect("serve a page");
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+        let more = match page {
+            super::types::MessageEnvelope::ChannelSyncBatch { has_more, .. } => has_more,
+            _ => None,
+        };
+        last = (count, more);
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    (times[2], last.0, last.1)
+}
+
+fn t8_round(ms: f64) -> f64 {
+    (ms * 100.0).round() / 100.0
+}
+
+/// A scratch store's place and what was planted in it.
+struct T8Scratch {
+    _dir: crate::test_tmp::TestDir,
+    path: String,
+    sid: String,
+    cid: String,
+    rows: Vec<T0Row>,
+    seed_s: f64,
+}
+
+/// A scratch store holding `n` rows of one channel by the 100 authors, `span_ms` apart in
+/// all, ending an hour ago.
+fn t8_scratch(n: usize, span_ms: i64, authors: &[(NativeKeypair, String)]) -> T8Scratch {
+    let dir = crate::test_tmp::tempdir().expect("scratch");
+    let path = dir.path().join("t8.db").to_str().unwrap().to_string();
+    let store = crate::storage::MessageStore::open(&path, "t8").expect("scratch store");
+    let sid = "t8".repeat(20);
+    let cid = general_channel_of(&sid);
+    let step = (span_ms / n.max(1) as i64).max(1);
+    let start = super::types::now_ms() - 3_600_000 - n as i64 * step;
+    let started = std::time::Instant::now();
+    let rows = t0_plant(&store, &sid, std::slice::from_ref(&cid), authors, 0, n, start, step, "s");
+    T8Scratch { _dir: dir, path, sid, cid, rows, seed_s: started.elapsed().as_secs_f64() }
+}
+
+/// Responder cost per page at depth, both directions: the T0 ascending pair (bottom = an
+/// empty asker, top = every sender just below the newest 200) beside the descending tail
+/// (newest 100), a fill page at the middle and one at the channel's oldest 200 rows.
+fn t8_responder_run(n: usize, authors: &[(NativeKeypair, String)]) -> serde_json::Value {
+    let T8Scratch { _dir, path, sid, cid, rows, seed_s } = t8_scratch(n, 9 * 60 * 1000, authors);
+    let store = crate::storage::MessageStore::open(&path, "t8").expect("scratch store");
+    let (bottom, top) = t0_bottom_and_top_asks(&sid, &cid, &rows, authors);
+    let (asc_bottom_ms, asc_bottom_rows, _) = t8_serve(&store, &bottom);
+    let (asc_top_ms, asc_top_rows, _) = t8_serve(&store, &top);
+    let empty = crate::test_tmp::tempdir().expect("scratch");
+    let asker = crate::storage::MessageStore::open(empty.path().join("a.db").to_str().unwrap(), "t8").expect("asker store");
+    let below = |i: usize| Some((rows[i].ts, Some(rows[i].mid.clone())));
+    let tail = super::sync_handler::channel_desc_request(&asker, &sid, &cid, None, super::history_fill::TAIL_LIMIT, 1);
+    let middle = super::sync_handler::channel_desc_request(&asker, &sid, &cid, below(n / 2), super::history_fill::FILL_LIMIT, 2);
+    let deep = super::sync_handler::channel_desc_request(&asker, &sid, &cid, below(200.min(n - 1)), super::history_fill::FILL_LIMIT, 3);
+    let (tail_ms, tail_rows, tail_more) = t8_serve(&store, &tail);
+    let (mid_ms, mid_rows, _) = t8_serve(&store, &middle);
+    let (deep_ms, deep_rows, deep_more) = t8_serve(&store, &deep);
+    let line = serde_json::json!({
+        "kind": "responder",
+        "rows": n,
+        "build": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "seed_s": (seed_s * 10.0).round() / 10.0,
+        "asc_bottom_ms": t8_round(asc_bottom_ms), "asc_bottom_rows": asc_bottom_rows,
+        "asc_top_ms": t8_round(asc_top_ms), "asc_top_rows": asc_top_rows,
+        "desc_tail_ms": t8_round(tail_ms), "desc_tail_rows": tail_rows, "desc_tail_has_more": tail_more,
+        "desc_middle_ms": t8_round(mid_ms), "desc_middle_rows": mid_rows,
+        "desc_bottom_ms": t8_round(deep_ms), "desc_bottom_rows": deep_rows, "desc_bottom_has_more": deep_more,
+    });
+    t0_emit(&line);
+    line
+}
+
+/// The "Last week" prune of `n` rows spread over 60 days, as the hourly tick runs it.
+fn t8_prune_run(n: usize, authors: &[(NativeKeypair, String)]) -> serde_json::Value {
+    const DAY: i64 = 86_400_000;
+    let T8Scratch { _dir, path, sid, cid, seed_s, .. } = t8_scratch(n, 60 * DAY, authors);
+    // A device's database is INCREMENTAL from its first start, so a prune can shrink it.
+    crate::storage::MessageStore::migrate_auto_vacuum_once(&path, "t8").expect("auto_vacuum");
+    let (_, _, before) = t0_db_bytes(&path, "t8");
+    let store = crate::storage::MessageStore::open(&path, "t8").expect("scratch store");
+    let now = super::types::now_ms();
+    store.set_history_window(Some(7), now).expect("narrow to a week");
+    let started = std::time::Instant::now();
+    let pruned = store.prune_below_window_at(now, now).expect("prune");
+    let prune_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let started = std::time::Instant::now();
+    let again = store.prune_below_window_at(now, now).expect("prune again");
+    let again_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let left = t0_count(&store, &sid);
+    let mark: Option<i64> = store
+        .conn_for_test()
+        .query_row("SELECT kept_from FROM channel_window_marks WHERE server_id = ?1 AND channel_id = ?2", [&sid, &cid], |r| r.get(0))
+        .ok();
+    drop(store);
+    let (_, _, after) = t0_db_bytes(&path, "t8");
+    assert!(pruned.messages > 0 && again.messages == 0 && mark.is_some(), "the prune took nothing or left no mark");
+    let line = serde_json::json!({
+        "kind": "prune",
+        "rows": n,
+        "days": 60,
+        "window_days": 7,
+        "build": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "seed_s": (seed_s * 10.0).round() / 10.0,
+        "pruned": pruned.messages,
+        "rows_left": left,
+        "prune_ms": t8_round(prune_ms),
+        "prune_again_ms": t8_round(again_ms),
+        "db_bytes_before": before,
+        "db_bytes_after": after,
+    });
+    t0_emit(&line);
+    line
+}
+
+/// T8 re-measure (HISTORY_SYNC_PLAN 9), lines to `HOLLOW_MEASURE_OUT` like T0's. The T0
+/// join lists apply (`HOLLOW_T0_ROWS`, `HOLLOW_T0_CHANNELS`); returns run for every base in
+/// `HOLLOW_T8_RETURN_BASES` (100 = a quiet channel, 1000 = a busy one: all of it inside
+/// the 30-min lookback) times `HOLLOW_T0_RETURNS`; `HOLLOW_T8_RESP_ROWS` and
+/// `HOLLOW_T8_PRUNE_ROWS` size the store-only runs. An empty list skips that part.
+///   HOLLOW_MEASURE=1 HOLLOW_MEASURE_OUT=/path/t8.jsonl \
+///   cargo test --lib t8_remeasure_history_sync -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "T8 benchmark: seeds up to 100k rows. HOLLOW_MEASURE=1, run with --ignored."]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn t8_remeasure_history_sync() {
+    if std::env::var("HOLLOW_MEASURE").ok().as_deref() != Some("1") {
+        return;
+    }
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let list = |name: &str, default: &[usize]| -> Vec<usize> {
+        match std::env::var(name) {
+            Ok(v) if v.trim().is_empty() => Vec::new(),
+            Ok(v) => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+            Err(_) => default.to_vec(),
+        }
+    };
+    let authors = t0_authors();
+    for n in list("HOLLOW_T8_RESP_ROWS", &[1_000, 10_000, 100_000]) {
+        t8_responder_run(n, &authors);
+    }
+    for n in list("HOLLOW_T8_PRUNE_ROWS", &[10_000, 100_000]) {
+        t8_prune_run(n, &authors);
+    }
+    let max_secs = g1_env_u64("HOLLOW_T0_MAX_SECS", 1_800);
+    for n in list("HOLLOW_T0_ROWS", &[1_000, 10_000, 100_000]) {
+        for channels in list("HOLLOW_T0_CHANNELS", &[1, 10]) {
+            t0_join_run(n, channels, max_secs).await;
+        }
+    }
+    for base in list("HOLLOW_T8_RETURN_BASES", &[100, 1_000]) {
+        for n in list("HOLLOW_T0_RETURNS", &[500, 2_000, 10_000]) {
+            t0_return_run(base, n, max_secs).await;
+        }
     }
 }
