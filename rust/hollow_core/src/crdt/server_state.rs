@@ -11,6 +11,34 @@ use super::operations::{CrdtOp, CrdtPayload, Endorsement, MemberRole, Permission
 use super::operations::OpReject;
 use crate::identity::native_identity::NativeKeypair;
 
+/// Why the fold refuses an admission at its point (`ServerState::admission_refusal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdmissionRefusal {
+    /// Not a `MemberAdded` carrying an ask its joiner signed for this server.
+    Unsigned,
+    /// A display name past `MAX_ADMISSION_NAME_BYTES`.
+    Name,
+    Banned,
+    /// Dated before its own ask.
+    AskAhead,
+    /// Inside the record's history, or on an ask the record's rules spend.
+    Record,
+    Withdrawn,
+    /// A rejoin's ask made before a later leave (HOL-SEC-207).
+    Follows,
+    /// Made with a link an invite reset retired.
+    StaleLink,
+    Private,
+    Full,
+    Twitch,
+    /// The identity holds `MAX_SPANS_PER_IDENTITY` spans already.
+    Spans,
+    /// A brand-new identity dated `BACKDATE_MS` before the base.
+    Backdated,
+    /// The day's room for brand-new identities is taken.
+    Pace,
+}
+
 /// The MASTER keypair this replica authors ops with, plus its base64 protobuf public
 /// key: `create_op` needs both to produce an op any peer will accept. Debug is
 /// hand-written because a secret key has no business in a log line.
@@ -2607,6 +2635,10 @@ impl ServerState {
             HOME_RELAY_KEY => {
                 *role == MemberRole::Owner && crate::node::home_relay::canonical(value).as_deref() == Some(value)
             }
+            super::limits::FRESH_MEMBER_PACE_KEY => {
+                *role == MemberRole::Owner
+                    && value.parse::<u32>().is_ok_and(|p| super::limits::FRESH_MEMBER_PACE_RANGE.contains(&p))
+            }
             _ => perms & Permission::MANAGE_SERVER != 0,
         }
     }
@@ -2719,9 +2751,7 @@ impl ServerState {
                 self.kick_allowed(&role, perms, peer_id)
                     && self.lifts_register(&role, self.muted_members.get(&super::resolve_identity(peer_id)))
             }
-            CrdtPayload::MemberAdded { peer_id, follow, ask, .. } => {
-                self.admission_allowed(&role, op, peer_id, follow.as_deref(), ask.as_ref())
-            }
+            CrdtPayload::MemberAdded { .. } => self.admission_refusal(op).is_none(),
             CrdtPayload::JoinWithdrawn { joiner, withdrawal } => self.withdrawal_allowed(&role, perms, op, joiner, withdrawal),
             // Self, or Owner/Admin over a member ranked below them (never the Owner).
             CrdtPayload::NicknameChanged { peer_id, .. }
@@ -2815,41 +2845,56 @@ impl ServerState {
     }
 
     /// E7: the join gates the admitter ran, re-checked by every member against the
-    /// state at the op's own point in the fold. Any member may admit (owner-offline
-    /// joins keep working); nobody admits past a ban, a private server, the member
-    /// cap, owner-verify or the Twitch follow gate. D3: nor anyone but the identity
-    /// that signed the ask, with an ask newer than every one that admitted it before.
-    fn admission_allowed(
-        &self,
-        author: &MemberRole,
-        op: &CrdtOp,
-        target: &str,
-        follow: Option<&str>,
-        ask: Option<&super::operations::JoinAsk>,
-    ) -> bool {
-        let Some(ask) = ask.filter(|a| a.verifies(&self.server_id, target)) else {
-            return false;
+    /// state at the op's own point in the fold, in the order tried (the first that
+    /// applies is the answer). Any member may admit (owner-offline joins keep working);
+    /// nobody admits past a ban, a private server, the member cap, owner-verify or the
+    /// Twitch follow gate. D3: nor anyone but the identity that signed the ask, with an
+    /// ask newer than every one that admitted it before. The span cap, the backdating
+    /// clause and the pace wait for `limits::FOLD_PACE`: until then the answerer alone
+    /// judges them, on this same list (`admission_refusal_answering`).
+    pub(crate) fn admission_refusal(&self, op: &CrdtOp) -> Option<AdmissionRefusal> {
+        self.admission_refusal_with(op, super::limits::FOLD_PACE)
+    }
+
+    /// [`Self::admission_refusal`] with every rule on, as a member answering a join reads it.
+    pub(crate) fn admission_refusal_answering(&self, op: &CrdtOp) -> Option<AdmissionRefusal> {
+        self.admission_refusal_with(op, true)
+    }
+
+    fn admission_refusal_with(&self, op: &CrdtOp, paced: bool) -> Option<AdmissionRefusal> {
+        let CrdtPayload::MemberAdded { peer_id: target, display_name, follow, ask } = &op.payload else {
+            return Some(AdmissionRefusal::Unsigned);
         };
+        let role = self.author_role(&op.author).unwrap_or(MemberRole::Member);
+        let new_rules = !self.folds_as_014();
+        let Some(ask) = ask.as_ref().filter(|a| a.verifies(&self.server_id, target)) else {
+            return Some(AdmissionRefusal::Unsigned);
+        };
+        if new_rules && display_name.len() > super::limits::MAX_ADMISSION_NAME_BYTES {
+            return Some(AdmissionRefusal::Name);
+        }
         if self.is_banned(target) {
-            return false;
+            return Some(AdmissionRefusal::Banned);
         }
         // H2: never dated before its own ask, and judged at its clock against the spans
         // around it: an admission inside history only repeats a span or moves the next one
         // back on that span's own ask.
         if i128::from(ask.at) > i128::from(op.hlc.physical_ms) + i128::from(super::hlc::MAX_DRIFT_MS) {
-            return false;
+            return Some(AdmissionRefusal::AskAhead);
         }
         let event = MemberEvent::Admit { at: op.hlc.clone(), by: op.author.clone(), ask: ask.at, name: String::new() };
         let events = self.events_of(target);
         let extends = match super::members::admission(&events, &event) {
-            super::members::Admission::Repeat => return true,
-            super::members::Admission::Ignored | super::members::Admission::Rewrites => return false,
+            super::members::Admission::Repeat => return None,
+            super::members::Admission::Ignored | super::members::Admission::Rewrites => {
+                return Some(AdmissionRefusal::Record);
+            }
             super::members::Admission::Extends => true,
             super::members::Admission::Opens => false,
         };
         // An ask its joiner withdrew before this point admits nobody; one already in stands.
         if self.stamps.spends(target, ask.at, Some(&op.hlc)) {
-            return false;
+            return Some(AdmissionRefusal::Withdrawn);
         }
         // HOL-SEC-207: a rejoin's ask names the leave it follows. When a later leave or
         // removal closed the span before this admission, the ask was made before it unless
@@ -2858,7 +2903,7 @@ impl ServerState {
         if let Some(follows) = ask.follows.as_ref() {
             let later_leave = super::members::closer_before(&events, &op.hlc).filter(|l| *l > follows.leave);
             if later_leave.is_some_and(|l| i128::from(follows.made) <= i128::from(l.physical_ms)) {
-                return false;
+                return Some(AdmissionRefusal::Follows);
             }
         }
         // An ask made with a link an invite reset retired opens no span after the reset,
@@ -2869,23 +2914,76 @@ impl ServerState {
             None => !self.join_secrets_retired.is_empty(),
         };
         if stale_link {
-            return false;
+            return Some(AdmissionRefusal::StaleLink);
         }
         if extends {
-            return true;
+            return None;
         }
-        if self.is_private() || self.max_members().is_some_and(|max| self.members.len() as u32 >= max) {
-            return false;
+        if self.is_private() {
+            return Some(AdmissionRefusal::Private);
         }
-        match crate::node::twitch::TwitchServerSettings::from_server_state(self) {
-            None => true,
-            Some(tw) => {
-                (!tw.owner_verify || *author == MemberRole::Owner)
-                    && follow.is_some_and(|entry| {
-                        crate::node::twitch::follow_credential_admits_at(entry, target, &tw, op.hlc.physical_ms)
-                    })
+        if self.max_members().is_some_and(|max| self.members.len() as u32 >= max) {
+            return Some(AdmissionRefusal::Full);
+        }
+        if let Some(tw) = crate::node::twitch::TwitchServerSettings::from_server_state(self) {
+            let passes = (!tw.owner_verify || role == MemberRole::Owner)
+                && follow.as_deref().is_some_and(|entry| {
+                    crate::node::twitch::follow_credential_admits_at(entry, target, &tw, op.hlc.physical_ms)
+                });
+            if !passes {
+                return Some(AdmissionRefusal::Twitch);
             }
         }
+        if !new_rules || !paced {
+            return None;
+        }
+        if self.member_record.get(target).is_some_and(|spans| spans.len() >= super::limits::MAX_SPANS_PER_IDENTITY) {
+            return Some(AdmissionRefusal::Spans);
+        }
+        // Only a brand-new identity is paced, and only from the rule's start: a rejoin, a
+        // member from before records and an earlier burst never are.
+        let at = op.hlc.physical_ms;
+        if !events.is_empty() || self.members.contains_key(target) || at < super::limits::PACE_FROM_MS {
+            return None;
+        }
+        if self.checkpoint_hlc.as_ref().is_some_and(|base| at.saturating_add(super::limits::BACKDATE_MS) < base.physical_ms) {
+            return Some(AdmissionRefusal::Backdated);
+        }
+        (self.fresh_in_window(at) >= self.fresh_member_pace() as usize).then_some(AdmissionRefusal::Pace)
+    }
+
+    /// Identities whose first admission lies in the pace window ending at `at`.
+    fn fresh_in_window(&self, at: u64) -> usize {
+        let from = at.saturating_sub(super::limits::PACE_WINDOW_MS);
+        self.member_record
+            .values()
+            .filter_map(|spans| spans.first())
+            .filter(|s| s.from_ms > from && s.from_ms <= at && s.from_ms >= super::limits::PACE_FROM_MS)
+            .count()
+    }
+
+    /// Brand-new identities this server admits a day (the owner's `fresh_member_pace`).
+    pub(crate) fn fresh_member_pace(&self) -> u32 {
+        super::limits::fresh_member_pace(self.settings.get(super::limits::FRESH_MEMBER_PACE_KEY).map(|r| r.read().as_str()))
+    }
+
+    /// The admission we would author for `payload` now, unsigned and without moving our
+    /// clock: stamped after the base we hold, as `author_admission` stamps it.
+    pub(crate) fn admission_probe(&self, payload: CrdtPayload) -> Option<CrdtOp> {
+        let mut hlc = self.hlc.clone()?;
+        if let Some(base) = self.checkpoint_hlc.as_ref() {
+            hlc.witness(base);
+        }
+        Some(CrdtOp { server_id: self.server_id.clone(), hlc: hlc.now(), author: hlc.actor().to_string(), payload, auth: None, dev: None })
+    }
+
+    /// Test only: this replica folds as a 0.14.x one, none of HOL-SEC-260..266's rules.
+    fn folds_as_014(&self) -> bool {
+        #[cfg(test)]
+        if let Some(signer) = self.signer.as_ref() {
+            return super::limits::folds_as_014(&signer.keypair.peer_id());
+        }
+        false
     }
 
     /// A member records a joiner's own withdrawal of its ask: only one who may kick the
@@ -6360,6 +6458,9 @@ mod tests {
 #[cfg(test)]
 #[path = "pin_tests.rs"]
 mod pin_tests;
+#[cfg(test)]
+#[path = "pace_tests.rs"]
+mod pace_tests;
 #[cfg(test)]
 #[path = "pin_author_tests.rs"]
 mod pin_author_tests;

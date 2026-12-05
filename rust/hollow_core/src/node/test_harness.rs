@@ -26,6 +26,7 @@ pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
     let g = super::resolver::test_lock();
     super::resolver::clear_for_test();
     super::member_cap::set_cap_for_test(None);
+    crate::crdt::limits::clear_for_test();
     super::roster_reach::clear_for_test();
     super::roster_book::clear_hand_offs_for_test();
     g
@@ -85087,4 +85088,72 @@ mod e15_t5b_review {
         }
         drop(o);
     }
+}
+
+// e15-sec260
+
+/// HOL-SEC-264, the build gate (DESIGN section 43): a 0.14.x owner admits a 0.14.x
+/// brand-new identity over the pace, which 0.15 members refuse in their fold, and commits
+/// its leaf.
+/// The group must not fork: the owner and the members stay on one epoch and read each
+/// other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_a_014_admission_over_the_pace_forks_no_group() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m1_t, m2_t, j_t) = (200u8, 201u8, 202u8, 203u8);
+    let o_master = tag_kp(o_t).peer_id();
+    crate::crdt::limits::fold_as_014(&o_master, true);
+    crate::crdt::limits::fold_as_014(&tag_kp(j_t).peer_id(), true);
+    crate::crdt::limits::set_pace_for_test(Some(3));
+    let others = [tag_kp(m1_t).peer_id(), tag_kp(m2_t).peer_id(), tag_kp(j_t).peer_id()];
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &others.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let mut m1 = spawn_node_with_friends(&relay, m1_t, m1_t, &[&o_master]).await;
+    let mut m2 = spawn_node_with_friends(&relay, m2_t, m2_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m1, 15).await;
+    expect_dm_pair_ready(&relay, &o, &m2, 15).await;
+    let server_id = create_server_and_wait(&mut o, "sec264 gate").await;
+    join_and_wait(&mut m1, &server_id).await;
+    join_and_wait(&mut m2, &server_id).await;
+    expect_mls_leaf(&o, &server_id, &m1.device_id, 20).await;
+    expect_mls_leaf(&o, &server_id, &m2.device_id, 20).await;
+
+    // The founder and two members are today's brand-new identities: the room is taken.
+    let mut j = spawn_node_with_friends(&relay, j_t, j_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &j, 15).await;
+    join_and_wait(&mut j, &server_id).await;
+    expect_mls_leaf(&o, &server_id, &j.device_id, 30).await;
+    let j_master = tag_kp(j_t).peer_id();
+    assert!(o.raw_crdt_member_keys(&server_id).contains(&j_master), "the 0.14 owner admitted the joiner");
+    // RED with the pace in the fold (Dec 5: the add lapsed on both members, the owner one
+    // epoch ahead for good), so the fold leaves it to the answerer (`limits::FOLD_PACE`).
+    assert!(
+        wait_until(15, async || m1.raw_crdt_member_keys(&server_id).contains(&j_master)).await,
+        "a 0.15 member's fold refused the 0.14 owner's admission",
+    );
+
+    for n in [&m1, &m2] {
+        n.cmd_tx.send(NodeCommand::TestAgeHeldCommits { by: std::time::Duration::from_secs(3600) }).await.unwrap();
+    }
+    let one_epoch = wait_until(60, async || {
+        let ours = o.mls_epoch_state(&server_id).await;
+        ours.is_some() && ours == m1.mls_epoch_state(&server_id).await && ours == m2.mls_epoch_state(&server_id).await
+    })
+    .await;
+    hollow_log!(
+        "[SEC264-GATE] one_epoch={one_epoch} o={:?} m1={:?} m2={:?} held_m1={:?}",
+        o.mls_epoch_state(&server_id).await, m1.mls_epoch_state(&server_id).await,
+        m2.mls_epoch_state(&server_id).await, md_mls_held(&m1).await,
+    );
+    assert!(one_epoch, "the owner and the 0.15 members split over the paced admission");
+    drain_events(&mut o);
+    drain_events(&mut m1);
+    m1.cmd_tx.send(md_mls_post(&server_id, "from a 0.15 member", "sec264-gate-1")).await.unwrap();
+    assert!(md_mls_hears(&mut o, "from a 0.15 member").await, "the owner never read the member");
+    o.cmd_tx.send(md_mls_post(&server_id, "from the 0.14 owner", "sec264-gate-2")).await.unwrap();
+    assert!(md_mls_hears(&mut m1, "from the 0.14 owner").await, "the member never read the owner");
+    drop((o, m1, m2, j));
 }

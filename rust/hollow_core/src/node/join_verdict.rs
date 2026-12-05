@@ -21,6 +21,9 @@ pub(crate) enum Verdict {
     /// device cut off then may hold (`ServerState::join_key_waits`). Nothing is answered
     /// and nothing records it as answered: the ask is judged again once a new key is set.
     Later,
+    /// HOL-SEC-264: the only rule the admission would meet is the day's pace of brand-new
+    /// identities. Nothing is answered, kept or recorded: the joiner asks again later.
+    Wait,
 }
 
 /// The refusal an ask made with a link the owner reset gets.
@@ -124,7 +127,32 @@ pub(crate) fn verdict(
     if state.is_nsfw() && !nsfw_confirmed {
         return refuse(format!("nsfw_confirm:{}", state.name()), false);
     }
+    // Last, so every refusal a joiner can act on is told first.
+    if !already_member && paced(state, member_master, ask, twitch_proof_json) {
+        return Verdict::Wait;
+    }
     Verdict::Admit
+}
+
+/// The display name an admission carries: the joiner's short id.
+pub(crate) fn admission_name(master: &str) -> String {
+    format!("{}...{}", &master[..4.min(master.len())], &master[master.len().saturating_sub(4)..])
+}
+
+/// Whether the admission we would author now meets only the day's pace or the span cap
+/// (`AdmissionRefusal::{Pace, Spans}`), the rules an answerer judges for the fold.
+fn paced(state: &ServerState, master: &str, ask: Option<&JoinAsk>, twitch_proof_json: Option<&str>) -> bool {
+    let payload = crate::crdt::operations::CrdtPayload::MemberAdded {
+        peer_id: master.to_string(),
+        display_name: admission_name(master),
+        follow: TwitchServerSettings::from_server_state(state).and(twitch_proof_json.map(str::to_string)),
+        ask: ask.cloned(),
+    };
+    use crate::crdt::server_state::AdmissionRefusal;
+    matches!(
+        state.admission_probe(payload).and_then(|op| state.admission_refusal_answering(&op)),
+        Some(AdmissionRefusal::Pace | AdmissionRefusal::Spans)
+    )
 }
 
 /// Whether an ask may keep its asker's roster and card: only one the server would admit,

@@ -6,6 +6,7 @@ pub(crate) mod dominance;
 pub(crate) mod fold;
 pub(crate) mod hold;
 pub(crate) mod hlc;
+pub(crate) mod limits;
 pub(crate) mod lock_state;
 pub(crate) mod members;
 pub(crate) mod operations;
