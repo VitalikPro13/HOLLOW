@@ -102,13 +102,20 @@ fn a_whole_state_drops_what_no_op_could_write() {
     s.nicknames.insert("m".into(), reg("n".repeat(limits::MAX_NICKNAME_CHARS + 1)));
     s.stamps.channels.insert("x".repeat(1 << 16), Default::default());
     s.stamps.emotes.insert("Not An Emote".into(), hlc.clone());
+    s.stamps.labels.insert("Not A Label".into(), Default::default());
+    s.twitch_usernames.insert("m".into(), reg("t".repeat(limits::MAX_TWITCH_NAME_BYTES + 1)));
+    // A join snapshot is a whole state too: it trims on the way in.
+    let snap = ServerState::accept_join_snapshot(s.lean_snapshot(), "s1", None).unwrap();
+    assert!(!snap.settings.contains_key("description") && snap.nicknames.is_empty(), "a join snapshot kept what no op could write");
     s.retain_bounded();
     assert!(!s.settings.contains_key("description") && !s.settings.contains_key("garbage"));
     assert!(s.settings.contains_key("from_a_newer_build"), "a newer build's small key stays in a base it wrote");
     assert!(s.settings.contains_key("is_nsfw"));
     assert!(s.nicknames.is_empty());
+    assert!(s.twitch_usernames.is_empty());
     assert!(s.stamps.channels.keys().all(|k| k.len() <= 64));
     assert!(s.stamps.emotes.is_empty());
+    assert!(s.stamps.labels.is_empty());
 }
 
 /// The literal ending at the first `'` after each `marker`.

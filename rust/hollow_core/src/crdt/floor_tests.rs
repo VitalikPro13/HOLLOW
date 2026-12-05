@@ -110,6 +110,13 @@ fn member_on(ops: &[CrdtOp], cp: &CrdtOp) -> ServerState {
     m
 }
 
+fn withdrawn() -> P {
+    let key = crate::node::sealed_box::key_to_text(&crate::node::sealed_box::public_of(&[9u8; 32]));
+    let (kp, id, _) = keys(5);
+    let withdrawal = crate::crdt::operations::JoinWithdrawal::sign("s", 1, &key, &kp).unwrap();
+    P::JoinWithdrawn { joiner: id, withdrawal: Box::new(withdrawal) }
+}
+
 #[test]
 fn element_op_classifies_every_payload() {
     let at = HlcTimestamp::zero("a");
@@ -137,6 +144,7 @@ fn element_op_classifies_every_payload() {
         (P::ServerRenamed { new_name: "n".into() }, false),
         (P::RoleChanged { peer_id: "p".into(), role: MemberRole::Admin, priority: 3 }, false),
         (P::ServerDeleted { deleted_at: 1 }, false),
+        (withdrawn(), false),
     ] {
         assert_eq!(element_op(&p), want, "{p:?}");
     }
@@ -198,6 +206,11 @@ fn a_settling_never_advances_a_floor_and_compacts_nothing() {
     let st: ServerState = serde_json::from_str(&json).unwrap();
     assert_eq!(st.cp_elem_floor, floor, "a later settling carries the parent's floor unchanged");
     assert_eq!(st.stamps.pin_floor, owner.stamps.pin_floor);
+
+    // A cadence whose own clock reads behind the floor it carries keeps that floor.
+    cadence(&mut owner, t + 1);
+    let written = owner.base.as_ref().unwrap().state.cp_elem_floor.clone();
+    assert_eq!(written, floor, "a later cadence wrote its floor back");
 }
 
 #[test]
@@ -239,6 +252,11 @@ fn every_judge_site_reads_the_same_floor() {
         (0..12u64).flat_map(|i| [op_at(ADMIN, &sid, t + 10 + 2 * i, pin(&ch, &format!("m{i:02}"))), op_at(ADMIN, &sid, t + 11 + 2 * i, unpin(&ch, &format!("m{i:02}")))]).collect();
     owner.ingest_remote(&churn);
     ops.extend(churn);
+    let emotes: Vec<CrdtOp> = (0..limits::EMOTE_TOMBSTONES_KEPT as u64 + 2)
+        .flat_map(|i| [op_at(OWNER, &sid, t + 40 + 2 * i, emote(&format!("e{i:03}"))), op_at(OWNER, &sid, t + 41 + 2 * i, P::EmojiRemoved { name: format!("e{i:03}") })])
+        .collect();
+    owner.ingest_remote(&emotes);
+    ops.extend(emotes);
     let head = op_at(ADMIN, &sid, t + 200, pin(&ch, "head"));
     owner.ingest_remote(std::slice::from_ref(&head));
     ops.push(head);
@@ -248,13 +266,21 @@ fn every_judge_site_reads_the_same_floor() {
     let child = plain_checkpoint(&mut owner, |st| {
         st.cp_elem_floor = None;
         st.stamps.pin_floor.clear();
+        st.stamps.emote_floor = None;
     })
     .expect("a floorless child is still a base");
     let m = member_on(&ops, &child);
     let base = m.base.as_ref().unwrap();
     assert!(base.state.cp_elem_floor.is_none() && base.state.stamps.pin_floor.is_empty(), "precondition: the child carries none");
     let p = m.parent.as_ref().expect("its parent is held");
+    assert!(p.floors.emotes.is_some(), "precondition: the parent compacted emotes");
     assert_eq!(base.floors, p.floors, "the child stands on its parent's floors");
+    // The materialized state carries them too: its apply guard and its next checkpoint read it.
+    assert_eq!(m.cp_elem_floor, p.floors.elem, "the inherited element floor is out of the state");
+    let mut raw = m.clone();
+    let under = format!("{}-c8", &sid[..8]);
+    raw.apply_op(&op_at(ADMIN, &sid, t + 41, text(&under))).unwrap();
+    assert!(!raw.channels.contains_key(&under), "apply landed an element op under the inherited floor");
 
     let late = [
         op_at(ADMIN, &sid, t + 40, text(&format!("{}-c9", &sid[..8]))),
@@ -392,6 +418,12 @@ fn a_grant_needs_a_live_channel_a_recorded_member_and_room() {
     assert!(!ok(&owner, &op_at(ADMIN, &sid, t + 10, set(&ch, &"x".repeat(5000)))), "a malformed target");
     assert!(!ok(&owner, &op_at(ADMIN, &sid, t + 10, P::ChannelGrantRevoked { channel_id: ch.clone(), peer_id: "x".repeat(5000) })));
 
+    let mut left = owner.clone();
+    left.ingest_remote(&[op_at(MEMBER, &sid, t + 5, P::MemberRemoved { peer_id: id(MEMBER), seen: None })]);
+    assert!(!left.is_member(&id(MEMBER)) && left.member_record.contains_key(&id(MEMBER)), "precondition: departed, recorded");
+    assert!(!ok(&left, &op_at(ADMIN, &sid, t + 10, set(&ch, &id(MEMBER)))), "a set for a departed member");
+    assert!(ok(&left, &op_at(ADMIN, &sid, t + 10, P::ChannelGrantRevoked { channel_id: ch.clone(), peer_id: id(MEMBER) })), "a revoke still lands");
+
     let mut full = owner.clone();
     let regs = full.channel_grants.entry(ch.clone()).or_default();
     for i in 0..limits::MAX_GRANTS {
@@ -421,6 +453,17 @@ fn a_removed_channel_lifts_its_grants_and_decides_older_ones() {
     raw.apply_op(&op_at(ADMIN, &sid, t + 15, P::ChannelGrantSet { channel_id: c2.clone(), peer_id: id(MEMBER), expires_at: u64::MAX }))
         .unwrap();
     assert_eq!(raw.channel_grants.get(&c2).and_then(|m| m.get(&id(MEMBER))).map(|r| *r.read()), Some(0), "a grant older than the making is moot");
+    // Where no lifted register stands to win by clock, only the moot check keeps them out.
+    raw.apply_op(&op_at(ADMIN, &sid, t + 14, P::ChannelGrantSet { channel_id: c2.clone(), peer_id: id(ADMIN), expires_at: u64::MAX })).unwrap();
+    raw.apply_op(&op_at(ADMIN, &sid, t + 16, P::ChannelGrantRevoked { channel_id: c2.clone(), peer_id: id(OWNER) })).unwrap();
+    let regs = raw.channel_grants.get(&c2);
+    assert!(regs.is_some_and(|m| !m.contains_key(&id(ADMIN))), "a set older than the making left a register");
+    assert!(regs.is_some_and(|m| !m.contains_key(&id(OWNER))), "a revoke older than the making left a register");
+    let c3 = format!("{}-c3", &sid[..8]);
+    raw.apply_op(&op_at(ADMIN, &sid, t + 30, text(&c3))).unwrap();
+    raw.apply_op(&op_at(ADMIN, &sid, t + 31, P::ChannelRemoved { channel_id: c3.clone() })).unwrap();
+    raw.apply_op(&op_at(ADMIN, &sid, t + 32, P::ChannelGrantSet { channel_id: c3.clone(), peer_id: id(MEMBER), expires_at: u64::MAX })).unwrap();
+    assert!(!raw.channel_grants.contains_key(&c3), "a grant on a gone channel left a register");
 
     let cp = cadence(&mut owner, crate::crdt::hlc::wall_clock_ms());
     let m = member_on(&ops, &cp);

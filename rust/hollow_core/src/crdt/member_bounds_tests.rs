@@ -231,6 +231,11 @@ fn an_unmute_names_a_mute() {
     assert!(s.op_allowed_by_rules(&lift));
     s.apply_op(&lift).unwrap();
     assert!(!s.op_allowed_by_rules(&op_at(&owner, next(&s) + 2, unmute(&m))), "lifted already");
+    // A register no rule would write (a legacy state's) names no record to lift.
+    let stranger = keys(40).1;
+    let hlc = HlcTimestamp { physical_ms: next(&s), counter: 0, actor: owner.clone() };
+    s.muted_members.insert(stranger.clone(), AdminLwwReg::new(u64::MAX, hlc, MemberRole::Owner.priority()));
+    assert!(!s.op_allowed_by_rules(&op_at(&owner, next(&s) + 3, unmute(&stranger))), "an unmute of an identity with no record");
 }
 
 #[test]

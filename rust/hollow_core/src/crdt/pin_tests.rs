@@ -498,8 +498,11 @@ fn a_saved_legacy_state_keeps_only_foldable_pins() {
     many.insert(1, "bad:id".into());
     saved.pinned_messages.insert(lch.clone(), many);
     saved.pinned_messages.insert("gone".into(), vec!["m1".into()]);
+    let long = "d".repeat(crate::crdt::limits::setting_bound("description").unwrap() + 1);
+    saved.settings.insert("description".into(), AdminLwwReg::new(long, op.hlc.clone(), 1));
     let (back, refolded) = restored(&saved, &legacy);
     assert!(!refolded, "a legacy state is never folded");
+    assert!(!back.settings.contains_key("description"), "a setting no op could write, kept on load");
     assert_eq!(back.get_pinned_messages(&lch), (0..MAX_PINS_PER_CHANNEL).map(mid).collect::<Vec<_>>(), "trimmed on load");
     assert!(!back.pinned_messages.contains_key("gone"));
     assert!(back.channels.contains_key(&lch), "its channels stay as they were");

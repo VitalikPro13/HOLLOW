@@ -6344,6 +6344,15 @@ mod tests {
         state.apply_op(&rename).unwrap();
         assert_eq!(state.name(), "Fine", "an honest write must be able to win again");
         assert_eq!(state.current_owner().as_deref(), Some(owner_id.as_str()));
+
+        // The floors date late ops: one at the end of time would decide every honest write.
+        let far = HlcTimestamp { physical_ms: u64::MAX, counter: 0, actor: String::new() };
+        state.cp_floor = Some(far.clone());
+        state.cp_elem_floor = Some(far);
+        state.clamp_future_hlcs(now);
+        for f in [&state.cp_floor, &state.cp_elem_floor] {
+            assert!(f.as_ref().is_some_and(|f| f.physical_ms <= bound), "a floor left beyond the drift bound: {f:?}");
+        }
     }
 
     fn hlc_now() -> u64 {

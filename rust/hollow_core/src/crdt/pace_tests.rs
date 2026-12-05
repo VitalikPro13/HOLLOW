@@ -101,6 +101,10 @@ fn a_rejoin_is_not_charged() {
     admit(&mut s, &owner, &joiner(1).0, NOW - 1000);
     assert_eq!(answered(&s, &admission(&s, &owner, &joiner(2).0, NOW)), Some(AdmissionRefusal::Pace));
     assert_eq!(answered(&s, &admission(&s, &owner, &back, NOW)), None, "a returning identity needs no room");
+    let (legacy, legacy_id) = joiner(3);
+    s.members.insert(legacy_id.clone(), MemberInfo { peer_id: legacy_id.clone(), display_name: "m".into() });
+    assert!(s.events_of(&legacy_id).is_empty(), "precondition: a member from before records");
+    assert_eq!(answered(&s, &admission(&s, &owner, &legacy, NOW)), None, "a member from before records needs no room");
 }
 
 #[test]
@@ -112,6 +116,8 @@ fn admissions_before_the_rule_are_not_charged() {
     admit(&mut s, &owner, &joiner(2).0, PACE_FROM_MS - 500);
     let before = admission(&s, &owner, &joiner(3).0, PACE_FROM_MS - 100);
     assert_eq!(answered(&s, &before), None, "an admission dated before the rule is never paced");
+    s.checkpoint_hlc = Some(HlcTimestamp { physical_ms: NOW, counter: 0, actor: owner.clone() });
+    assert_eq!(answered(&s, &before), None, "nor meets the backdating clause, days behind the base");
 }
 
 #[test]
@@ -235,6 +241,44 @@ fn invite_reset_outranks_the_pace_at_the_answerer() {
         Verdict::Refuse { reason: join_verdict::INVITE_RESET.into(), settles: true },
         "a reset link is told, never left waiting",
     );
+}
+
+/// The link gate answers first even on a server that never set a key, where the fold's
+/// own list finds no stale link and would meet only the pace (DESIGN M104).
+#[test]
+fn the_answer_order_is_reset_later_ban_withdrawn_then_the_pace() {
+    let (mut s, owner) = owned_state("s1", "Keyless", 1);
+    let op = s.create_op(CrdtPayload::ServerSettingChanged { key: limits::FRESH_MEMBER_PACE_KEY.into(), value: "1".into() });
+    s.apply_op(&op).unwrap();
+    let wall = crate::crdt::hlc::wall_clock_ms();
+    admit(&mut s, &owner, &joiner(0).0, wall - 1000);
+    assert!(s.join_public_text().is_none(), "precondition: no key was ever set");
+    let (j, _) = joiner(1);
+    let named = JoinAsk::sign_for_invite("s1", wall as i64, &key_text(9), &j).unwrap();
+    let keyless = JoinAsk::sign("s1", wall as i64, &j);
+    let refused = |reason: &str| Verdict::Refuse { reason: reason.into(), settles: true };
+    assert_eq!(verdict_of(&s, &j, &named), refused(join_verdict::INVITE_RESET), "a key the server never set");
+    assert_eq!(verdict_of(&s, &j, &keyless), refused(crate::node::sync_handler::INVITE_OUTDATED), "an ask naming no key");
+}
+
+/// HOL-SEC-235 before the pace: a key set at the owner's cut leaves a newcomer Later,
+/// never Wait (DESIGN M108).
+#[test]
+fn a_paused_key_is_later_never_wait() {
+    let (mut s, owner) = server(1);
+    let wall = crate::crdt::hlc::wall_clock_ms();
+    admit(&mut s, &owner, &joiner(0).0, wall - 1000);
+    let (j, _) = joiner(1);
+    let ask = JoinAsk::sign_for_invite("s1", wall as i64, &key_text(9), &j).unwrap();
+    assert_eq!(verdict_of(&s, &j, &ask), Verdict::Wait, "precondition: the pace alone holds it");
+    let cut = s.join_secret.as_ref().unwrap().hlc().physical_ms;
+    s.cut = true;
+    let mut view = crate::crdt::authority::AuthorityView::judging();
+    let auth = crate::identity::roster::Authority { cut_ms: Some(cut as i64), ..Default::default() };
+    view.insert(owner, crate::crdt::authority::ViewEntry { key: Some("k".into()), auth: Some(auth) });
+    s.authority = std::sync::Arc::new(view);
+    assert!(s.join_key_waits(), "precondition: the key was set at the owner's cut");
+    assert_eq!(verdict_of(&s, &j, &ask), Verdict::Later);
 }
 
 #[test]

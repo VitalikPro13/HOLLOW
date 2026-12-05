@@ -178,6 +178,7 @@ fn labels_are_capped_and_their_fields_bounded() {
     assert!(!try_op(&mut s, made("bad id", "L", "#fff")), "an id no label carries");
     assert!(!try_op(&mut s, made("lbl-x", &"n".repeat(limits::MAX_NAME_CHARS + 1), "#fff")), "a long name");
     assert!(!try_op(&mut s, made("lbl-x", "L", &"#".repeat(limits::MAX_LABEL_COLOR_BYTES + 1))), "a long color");
+    assert!(!try_op(&mut s, made("lbl-x", "L", "#f\u{7}f")), "a control character in the color");
     assert!(try_op(&mut s, made("lbl-x", "L", "#fff")));
     let update = |name: &str| CrdtPayload::LabelUpdated { label_id: "lbl-x".into(), name: name.into(), color: "#fff".into(), access: Some(false) };
     assert!(!try_op(&mut s, update("")));
@@ -359,12 +360,37 @@ fn prebans_are_a_share_per_staff_author_and_the_owner_always_prebans() {
     let recorded = member(&mut s, 7);
     assert!(s.op_allowed_by_rules(&by(&s, &m1, ban(&recorded))), "a ban of a recorded identity needs no room");
     assert!(try_op(&mut s, ban(&next)), "the owner always pre-bans");
+    let owner_id = s.current_owner().unwrap();
+    for n in 6000..6000 + limits::PREBANS_PER_AUTHOR as u32 + 1 {
+        let op = by(&s, &owner_id, ban(&crate::crdt::testkeys::keys_n(n).1));
+        assert!(s.op_allowed_by_rules(&op), "the owner's pre-ban {n} is past any share");
+        s.apply_op(&op).unwrap();
+    }
     let lifted = crate::crdt::testkeys::keys_n(1000).1;
     let op = by(&s, &m1, CrdtPayload::MemberUnbanned { peer_id: lifted });
     assert!(s.op_allowed_by_rules(&op));
     s.apply_op(&op).unwrap();
     let other = crate::crdt::testkeys::keys_n(5001).1;
     assert!(s.op_allowed_by_rules(&by(&s, &m1, ban(&other))), "an unban frees the author's room");
+}
+
+/// The share counts pre-bans in force only: a ban of a recorded identity and a re-ban
+/// of one banned already take no room (HOL-SEC-264).
+#[test]
+fn bans_of_recorded_identities_and_re_bans_take_no_share() {
+    let (mut s, _) = owner();
+    let m1 = moderator(&mut s, 5);
+    let recorded = member(&mut s, 7);
+    let op = by(&s, &m1, ban(&recorded));
+    assert!(s.op_allowed_by_rules(&op));
+    s.apply_op(&op).unwrap();
+    for n in 1000..1000 + limits::PREBANS_PER_AUTHOR as u32 {
+        let op = by(&s, &m1, ban(&crate::crdt::testkeys::keys_n(n).1));
+        assert!(s.op_allowed_by_rules(&op), "pre-ban {n} fits beside a member's ban");
+        s.apply_op(&op).unwrap();
+    }
+    let again = crate::crdt::testkeys::keys_n(1000).1;
+    assert!(s.op_allowed_by_rules(&by(&s, &m1, ban(&again))), "a re-ban of an id banned in force at a full share");
 }
 
 /// An owner-signed op at `ms`.
