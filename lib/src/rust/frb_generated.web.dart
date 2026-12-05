@@ -430,6 +430,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  List<PrunedChannelFfi> dco_decode_list_pruned_channel_ffi(dynamic raw);
+
+  @protected
   List<ReadMarkerEntry> dco_decode_list_read_marker_entry(dynamic raw);
 
   @protected
@@ -678,6 +681,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProtectionStatus dco_decode_protection_status(dynamic raw);
+
+  @protected
+  PrunedChannelFfi dco_decode_pruned_channel_ffi(dynamic raw);
 
   @protected
   PushChannelMeta dco_decode_push_channel_meta(dynamic raw);
@@ -1367,6 +1373,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
+  List<PrunedChannelFfi> sse_decode_list_pruned_channel_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<ReadMarkerEntry> sse_decode_list_read_marker_entry(
     SseDeserializer deserializer,
   );
@@ -1697,6 +1708,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProtectionStatus sse_decode_protection_status(SseDeserializer deserializer);
+
+  @protected
+  PrunedChannelFfi sse_decode_pruned_channel_ffi(SseDeserializer deserializer);
 
   @protected
   PushChannelMeta sse_decode_push_channel_meta(SseDeserializer deserializer);
@@ -2575,6 +2589,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_pruned_channel_ffi(
+    List<PrunedChannelFfi> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_read_marker_entry(
     List<ReadMarkerEntry> self,
     SseSerializer serializer,
@@ -3009,6 +3029,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_protection_status(
     ProtectionStatus self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_pruned_channel_ffi(
+    PrunedChannelFfi self,
     SseSerializer serializer,
   );
 

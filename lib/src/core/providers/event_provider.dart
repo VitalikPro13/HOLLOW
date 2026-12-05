@@ -1584,6 +1584,17 @@ class EventStreamNotifier extends Notifier<bool> {
       case NetworkEvent_DeviceKindsChanged():
         ref.read(deviceKindProvider.notifier).refresh();
 
+      case NetworkEvent_ChannelHistoryPruned(:final channels):
+        // Rows the history window or a server's retention deleted leave memory too, else
+        // an open channel shows them on and never reaches its peek.
+        final chats = ref.read(channelChatProvider.notifier);
+        for (final c in channels) {
+          chats.dropPruned(c.serverId, c.channelId, c.fromMs.toInt(), c.toMs.toInt(),
+              whole: c.whole);
+        }
+        ref.invalidate(channelHistoryCoverageProvider);
+        ref.invalidate(channelHistoryCheckProvider);
+
       case NetworkEvent_CallSignal(
             :final peerId, :final signalType, :final payload):
         // Multi-device: the relay reports the caller's DEVICE id, but the call UI

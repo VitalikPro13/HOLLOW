@@ -85276,3 +85276,57 @@ async fn t8_remeasure_history_sync() {
         }
     }
 }
+
+// e15-t8b: a history prune tells Dart which channels lost rows (the T8 peek drive).
+mod e15_t8b {
+    use super::*;
+
+    /// RED before T8b: a narrowed window deleted the rows and told Dart nothing, so an open
+    /// channel kept showing them from memory and never reached its peek.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn hs_a_window_prune_names_each_channel_it_pruned() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut n = spawn_node_with_friends(&relay, 243, 244, &[]).await;
+        let now = super::super::types::now_ms();
+        const DAY: i64 = 86_400_000;
+        let (sid, old_cid, new_cid) = ("t8b-server", "t8b-old", "t8b-new");
+        let old: Vec<(i64, String)> = (0..5).map(|i| (now - (40 - i) * DAY, format!("t8b-o{i}"))).collect();
+        let fresh = |c: &str| vec![(now - 60_000, format!("{c}-f"))];
+        plant_signed_channel_rows(&n.store(), 243, sid, old_cid, &old);
+        plant_signed_channel_rows(&n.store(), 243, sid, old_cid, &fresh(old_cid));
+        plant_signed_channel_rows(&n.store(), 243, sid, new_cid, &fresh(new_cid));
+        crate::storage::messages::trust_clock_for_test(now);
+        n.store().set_history_window(Some(30), now).unwrap();
+        drain_events(&mut n);
+        n.cmd_tx.send(NodeCommand::HistoryWindowChanged).await.unwrap();
+        let mut named = None;
+        let heard = wait_event(&mut n, std::time::Duration::from_secs(30), |ev| match ev {
+            NetworkEvent::ChannelHistoryPruned { channels } => {
+                named = Some(channels.clone());
+                true
+            }
+            _ => false,
+        })
+        .await;
+        assert!(heard, "the prune told Dart nothing");
+        let want = crate::storage::messages::PrunedChannel {
+            server_id: sid.into(),
+            channel_id: old_cid.into(),
+            from_ms: old[0].0,
+            to_ms: old[4].0,
+            whole: true,
+        };
+        assert_eq!(named.unwrap(), vec![want], "the event must name exactly the pruned channel and its span");
+        assert!(old.iter().all(|(_, m)| !n.store().channel_message_exists(m)), "the old rows stayed");
+        assert!(n.store().channel_message_exists(&format!("{new_cid}-f")));
+
+        // Nothing left to prune: no event.
+        n.cmd_tx.send(NodeCommand::HistoryWindowChanged).await.unwrap();
+        let again = wait_event(&mut n, std::time::Duration::from_secs(3), |ev| matches!(ev, NetworkEvent::ChannelHistoryPruned { .. })).await;
+        assert!(!again, "a prune that deleted nothing still told Dart");
+    }
+}

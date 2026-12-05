@@ -444,7 +444,9 @@ impl MessageStore {
         let channels = self.channels_with_rows_below(None, w)?;
         let mut out = ClearedHistory::default();
         for (sid, cid) in channels {
-            out.messages += self.prune_channel_batches(&sid, &cid, "timestamp < ?3", &[&w])?;
+            // Every row below the bound goes, so none is left in the span.
+            let span = self.prune_channel_batches(&sid, &cid, "timestamp < ?3", &[&w])?;
+            out.note_pruned(sid, cid, span, true);
         }
         self.finish_prune(out)
     }
@@ -472,14 +474,26 @@ impl MessageStore {
         let channels = self.channels_with_rows_below(Some(server_id), arm)?;
         let mut out = ClearedHistory::default();
         for (sid, cid) in channels {
-            out.messages += self.prune_channel_batches(
+            let span = self.prune_channel_batches(
                 &sid,
                 &cid,
                 "timestamp >= ?3 AND timestamp < ?4 AND id > ?5",
                 &[&since, &arm, &seen_row],
             )?;
+            let whole = span.0 == 0 || !self.channel_has_rows_between(&sid, &cid, span.1, span.2)?;
+            out.note_pruned(sid, cid, span, whole);
         }
         self.finish_prune(out)
+    }
+
+    fn channel_has_rows_between(&self, sid: &str, cid: &str, from: i64, to: i64) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM channel_messages WHERE server_id = ?1 AND channel_id = ?2 AND timestamp BETWEEN ?3 AND ?4)",
+                params![sid, cid, from, to],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Failed to read the channel: {e}"))
     }
 
     fn channels_with_rows_below(&self, server_id: Option<&str>, below: i64) -> Result<Vec<(String, String)>, String> {
@@ -497,8 +511,9 @@ impl MessageStore {
     }
 
     /// One channel's prune, `cond` over `?3..` (`args`), a batch per transaction; the
-    /// channel's mark rises past each batch's newest row.
-    fn prune_channel_batches(&self, sid: &str, cid: &str, cond: &str, args: &[&dyn rusqlite::ToSql]) -> Result<u64, String> {
+    /// channel's mark rises past each batch's newest row. Returns the rows pruned and the
+    /// oldest and newest of their timestamps.
+    fn prune_channel_batches(&self, sid: &str, cid: &str, cond: &str, args: &[&dyn rusqlite::ToSql]) -> Result<(u64, i64, i64), String> {
         self.conn
             .execute_batch(
                 "CREATE TEMP TABLE IF NOT EXISTS clear_batch (id INTEGER PRIMARY KEY, mid TEXT);
@@ -509,27 +524,34 @@ impl MessageStore {
             "INSERT OR IGNORE INTO temp.clear_batch (id, mid) SELECT id, message_id FROM channel_messages
              WHERE server_id = ?1 AND channel_id = ?2 AND {cond} ORDER BY timestamp LIMIT {CLEAR_BATCH_ROWS}"
         );
-        let mut pruned = 0u64;
+        let (mut pruned, mut from, mut to) = (0u64, i64::MAX, i64::MIN);
         loop {
-            let batch = in_write_tx(&self.conn, |conn| {
+            let (batch, oldest, newest) = in_write_tx(&self.conn, |conn| {
                 conn.execute_batch("DELETE FROM temp.clear_batch").map_err(|e| e.to_string())?;
                 let mut params: Vec<&dyn rusqlite::ToSql> = vec![&sid, &cid];
                 params.extend_from_slice(args);
                 let rows = conn.execute(&select, params.as_slice()).map_err(|e| e.to_string())?;
-                if rows > 0 {
-                    let newest: i64 = conn
-                        .query_row("SELECT MAX(timestamp) FROM channel_messages WHERE id IN (SELECT id FROM temp.clear_batch)", [], |r| r.get(0))
-                        .map_err(|e| e.to_string())?;
-                    conn.execute_batch(CLEAR_BATCH_DELETE).map_err(|e| e.to_string())?;
-                    raise_window_mark(conn, sid, cid, newest.saturating_add(1)).map_err(|e| e.to_string())?;
+                if rows == 0 {
+                    return Ok((0, i64::MAX, i64::MIN));
                 }
-                Ok(rows)
+                let (oldest, newest): (i64, i64) = conn
+                    .query_row(
+                        "SELECT MIN(timestamp), MAX(timestamp) FROM channel_messages WHERE id IN (SELECT id FROM temp.clear_batch)",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| e.to_string())?;
+                conn.execute_batch(CLEAR_BATCH_DELETE).map_err(|e| e.to_string())?;
+                raise_window_mark(conn, sid, cid, newest.saturating_add(1)).map_err(|e| e.to_string())?;
+                Ok((rows, oldest, newest))
             })
             .map_err(|e| format!("Failed to prune messages: {e}"))?;
             if batch == 0 {
-                return Ok(pruned);
+                return Ok((pruned, from, to));
             }
             pruned += batch as u64;
+            from = from.min(oldest);
+            to = to.max(newest);
         }
     }
 

@@ -1221,6 +1221,37 @@ class ChannelChatNotifier
   static bool _sameRow(ChannelChatMessage a, ChannelChatMessage b) =>
       a.messageId != null ? a.messageId == b.messageId : identical(a, b);
 
+  /// A prune deleted this channel's rows dated [fromMs]..[toMs] from the database: they
+  /// leave memory too. A channel no pane shows reads the database again when next shown;
+  /// a shown one keeps its place unless the prune left rows inside the span ([whole]
+  /// false), emptied it, or it reads far back, and then starts again at the newest.
+  void dropPruned(String serverId, String channelId, int fromMs, int toMs,
+      {required bool whole}) {
+    final key = _key(serverId, channelId);
+    bool pruned(ChannelChatMessage m) {
+      final at = m.timestamp.millisecondsSinceEpoch;
+      return at >= fromMs && at <= toMs;
+    }
+
+    _held[key]?.removeWhere((h) => pruned(h.message));
+    final list = state[key];
+    if (list == null) return;
+    if (!_openPanes.containsKey(key)) {
+      final updated = Map.of(state)..remove(key);
+      _held.remove(key);
+      ref.read(channelWindowProvider.notifier).retainOnly(updated.keys.toSet(),
+          prefix: '$serverId:');
+      state = updated;
+      return;
+    }
+    final kept = [for (final m in list) if (!pruned(m)) m];
+    if (kept.length == list.length) return;
+    state = Map.of(state)..[key] = kept;
+    if (!whole || kept.isEmpty || _window(key).detached) {
+      loadHistory(serverId, channelId, reopen: true, sync: false);
+    }
+  }
+
   /// Clear cached messages for a server (forces reload from DB on next view).
   /// [keepOpen] keeps the channels a pane shows (a sync's refresh merges those).
   void clearServerCache(String serverId, {bool keepOpen = false}) {

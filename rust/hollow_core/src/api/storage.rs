@@ -6419,6 +6419,7 @@ mod w2c_clear_files {
             files: [("f1", "png"), ("../escape", "png"), ("v1", "ogg"), ("gone", "png")]
                 .map(|(a, b)| (a.to_string(), b.to_string()))
                 .to_vec(),
+            ..Default::default()
         };
         let (freed, _) = unlink_cleared_files(&cleared);
         unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
@@ -6442,9 +6443,9 @@ mod w2c_clear_files {
         unsafe { std::env::set_var("HOLLOW_DATA_DIR", &data) };
         let written = crate::node::file_transfer::final_file_path("f1abcdef", "c++");
         std::fs::write(&written, b"int main() {}").unwrap();
-        let cleared = crate::storage::messages::ClearedHistory { messages: 1, files: vec![("f1abcdef".to_string(), "c++".to_string())] };
+        let cleared = crate::storage::messages::ClearedHistory { messages: 1, files: vec![("f1abcdef".to_string(), "c++".to_string())], ..Default::default() };
         let (freed, _) = unlink_cleared_files(&cleared);
-        let nameless = crate::storage::messages::ClearedHistory { messages: 1, files: vec![("..".to_string(), "".to_string())] };
+        let nameless = crate::storage::messages::ClearedHistory { messages: 1, files: vec![("..".to_string(), "".to_string())], ..Default::default() };
         let (_, nameless_done) = unlink_cleared_files(&nameless);
         let files_kept = crate::vault::pipeline::files_dir().is_dir();
         unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };

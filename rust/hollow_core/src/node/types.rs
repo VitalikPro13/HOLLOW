@@ -611,6 +611,9 @@ pub(crate) enum NetworkEvent {
     SiblingCallState { device: String, active: bool, kind: String, with: String, channel: String, started_ms: i64 },
     /// A sibling told us what kind of device it is ("desktop" or "phone").
     DeviceKindsChanged,
+    /// A prune (this device's history window or a server's retention) deleted rows of
+    /// these channels.
+    ChannelHistoryPruned { channels: Vec<crate::storage::messages::PrunedChannel> },
     // -- Voice channel events --
     /// `is_self` = this is OUR OWN join or leave, set by the emitting handler. Dart
     /// must branch on it and never compare `peer_id` against a local id: the

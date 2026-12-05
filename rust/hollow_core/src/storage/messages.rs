@@ -1524,6 +1524,30 @@ pub struct ClearedHistory {
     /// The cleared messages' files (`file_id`, `file_ext`), whose rows are gone: the
     /// caller unlinks our own download of each through `at_rest`.
     pub files: Vec<(String, String)>,
+    /// The channels a prune took rows from, for the app to drop them from memory too.
+    pub channels: Vec<PrunedChannel>,
+}
+
+impl ClearedHistory {
+    /// Counts one channel's prune (`rows`, oldest and newest timestamp).
+    pub(crate) fn note_pruned(&mut self, server_id: String, channel_id: String, (rows, from_ms, to_ms): (u64, i64, i64), whole: bool) {
+        self.messages += rows;
+        if rows > 0 {
+            self.channels.push(PrunedChannel { server_id, channel_id, from_ms, to_ms, whole });
+        }
+    }
+}
+
+/// One channel's rows a prune deleted, all dated in `[from_ms, to_ms]`. `whole` = no row
+/// of the channel in that span is left (a retention band can keep rows this device held
+/// at its first sight of the server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrunedChannel {
+    pub server_id: String,
+    pub channel_id: String,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub whole: bool,
 }
 
 /// How a channel row fared at [`MessageStore::insert_channel_message_judged`].

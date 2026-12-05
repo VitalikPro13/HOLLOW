@@ -658,3 +658,55 @@ fn history_coverage_names_retention_when_the_servers_limit_binds() {
     s.set_history_window(Some(365), t).unwrap();
     assert_eq!(s.channel_history_coverage(SID, CID).unwrap().map(|c| c.reason), Some(HistoryReason::Retention), "a looser window hid the retention");
 }
+
+/// T8b: a prune names each channel it took rows from and their span, and says whether
+/// any row of the channel is left inside it (the app re-reads the channel then).
+#[test]
+fn a_prune_names_each_channel_and_whether_its_span_is_gone_whole() {
+    let s = open();
+    let t = now();
+    post(&s, t - 45 * DAY, &mid(1));
+    s.note_retention_seen(SID, t).unwrap();
+    post(&s, t - 50 * DAY, &mid(2));
+    post(&s, t - 40 * DAY, &mid(3));
+    s.set_server_retention(SID, Some((0, 30))).unwrap();
+    let done = s.prune_retention_at(SID, t, t).unwrap();
+    let held_at_first_sight = crate::storage::messages::PrunedChannel {
+        server_id: SID.into(),
+        channel_id: CID.into(),
+        from_ms: t - 50 * DAY,
+        to_ms: t - 40 * DAY,
+        whole: false,
+    };
+    assert_eq!(done.channels, vec![held_at_first_sight], "mid(1) is still inside the span");
+
+    let w = open();
+    post(&w, t - 40 * DAY, &mid(4));
+    post(&w, t - 35 * DAY, &mid(5));
+    post_in(&w, &format!("{SID}-other"), t - DAY, &mid(6));
+    w.set_history_window(Some(30), t).unwrap();
+    let done = w.prune_below_window_at(t, t).unwrap();
+    let all_below = crate::storage::messages::PrunedChannel {
+        server_id: SID.into(),
+        channel_id: CID.into(),
+        from_ms: t - 40 * DAY,
+        to_ms: t - 35 * DAY,
+        whole: true,
+    };
+    assert_eq!(done.channels, vec![all_below], "the window names only the channel it pruned");
+    assert_eq!(w.prune_below_window_at(t, t).unwrap().channels, vec![], "a second prune names nothing");
+}
+
+/// T8b: a keep step asked for while one runs makes that one pass again, once, so a
+/// narrowed window prunes at once instead of at the next tick.
+#[test]
+fn a_keep_step_asked_for_while_one_runs_passes_again_once() {
+    let g = crate::node::sync_handler::KeepPruneGate::default();
+    assert!(g.enter(), "an idle gate lets the first step run");
+    g.pass_start();
+    assert!(!g.enter(), "a second step ran beside the first");
+    assert!(g.pass_done(), "the step asked for meanwhile was lost");
+    g.pass_start();
+    assert!(!g.pass_done(), "a pass nobody asked for ran");
+    assert!(g.enter(), "the gate stayed shut after the step ended");
+}
