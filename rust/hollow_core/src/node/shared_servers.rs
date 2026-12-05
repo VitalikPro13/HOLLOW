@@ -443,7 +443,10 @@ pub(crate) fn take_held_share(db_path: &str, server_id: &str) -> Option<HeldShar
 }
 
 /// How long a re-entry may wait for a member's answer before the person decides.
-pub(crate) const REENTRY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 8 } else { 90 });
+pub(crate) const REENTRY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 16 } else { 90 });
+// A member back in the room answers only after its join hold, so a shorter wait lapses
+// the re-entry with that answer on its way (tests too: the hold is not test-sized).
+const _: () = assert!(REENTRY_WAIT.as_secs() >= super::join_hold::HOLD_WAIT.as_secs() + 5);
 /// Shared servers joined at once per event-loop tick.
 const JOINS_PER_TICK: usize = 4;
 

@@ -11065,6 +11065,27 @@ mod sec264_wait_tests {
         }
     }
 
+    /// A recovered owner device's keyed re-entry (F5) is never starved by the wait: an
+    /// unanswered live window parks it with no wait, the tick gives it none, and the next
+    /// member to arrive is asked at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restore_reentry_is_never_starved_by_the_wait() {
+        let mut k = kit();
+        let (ev_tx, _ev) = mpsc::channel(8);
+        let mut p = PendingJoin { reentry: true, ..parked(&k) };
+        p.parked = false;
+        p.first_sent_at = Some(std::time::Instant::now() - JOIN_RETRY_WINDOW);
+        let mut joins = HashMap::from([(k.sid.clone(), p)]);
+        handle_check_pending_join_timeout(&mut joins, &ev_tx, &k.tx, &HashMap::new(), "me", "me-dev", k.sid.clone(), false, 5, &k.crdt).await;
+        assert!(joins[&k.sid].parked, "precondition: the live window ended unanswered");
+        assert_eq!(joins[&k.sid].next_ask_at, 0, "the park gave a re-entry a wait");
+        ask_waiting_joins_again(&mut joins, &k.tx, &k.crdt, &k.master, i64::MAX);
+        assert_eq!(joins[&k.sid].next_ask_at, 0, "the tick gave a re-entry a wait");
+        sent(&mut k.rx);
+        send_pending_request(&k.tx, &k.sid, "me-dev", joins.get_mut(&k.sid).unwrap(), "member-dev");
+        assert_eq!(sent(&mut k.rx), (1, 0), "a member arriving after the park was not asked");
+    }
+
     /// Section 49: any real answer (a refusal, an answer from an older door) starts the
     /// waits over.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
