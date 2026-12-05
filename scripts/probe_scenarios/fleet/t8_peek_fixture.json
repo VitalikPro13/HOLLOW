@@ -1,8 +1,10 @@
 {
  "_": [
-  "HISTORY_SYNC T8: the T5 peek fixture driven (D:\\dev\\fixtures\\t5-peek README). a = probe-n (owner, holds all 160 posts),",
+  "HISTORY_SYNC T8: the T5 peek fixture driven (D:\\dev\\fixtures\\t5-peek README). a = probe-n (owner, holds all 160 posts), (T8 fix: lazy list needs Jump/wheel, reveal only finds built rows)",
   "b = probe-o; the posts are from Nov 23, so 1 week keeps only today's. Copy the fixture into the run dirs first; never onboard n or o.",
-  "run (Mac mini): FLEET_BACKEND=macos pwsh scripts/fleet.ps1 -Scenario t8_peek_fixture -ReuseData -StepTimeoutSeconds 600 -Relay hollowtest.duckdns.org -Peers a=windows:n,b=windows:o"
+  "run (Mac mini): FLEET_BACKEND=macos pwsh scripts/fleet.ps1 -Scenario t8_peek_fixture -ReuseData -StepTimeoutSeconds 600 -Relay hollowtest.duckdns.org -Peers a=windows:n,b=windows:o",
+  "wait_rows: the window keeps this run's fresh post and any earlier run's the relay still carries (a rerun adds one), never the 160 fixture posts: 1..8 rows.",
+  "The peek starts as the windowed channel opens (its few kept rows reach the top at once), so the divider is checked before scrolling."
  ],
  "peers": [
   "a",
@@ -24,7 +26,7 @@
   {
    "peer": "a",
    "op": "log",
-   "message": "T8 PEEK: a (owner, holds all 160) pins fixture 020 and posts one fresh message"
+   "message": "T8 PEEK: a (owner, holds all 160) pins fixture 010 and posts one fresh message"
   },
   {
    "peer": "a",
@@ -43,14 +45,31 @@
   },
   {
    "peer": "a",
+   "op": "tap",
+   "target": "semantics:Jump to the oldest message",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:fixture 010",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
    "op": "reveal",
-   "target": "contains:fixture 020",
+   "target": "contains:fixture 010",
    "index": 0
   },
   {
    "peer": "a",
    "op": "right_click",
-   "target": "contains:fixture 020",
+   "target": "contains:fixture 010",
    "index": 0
   },
   {
@@ -63,6 +82,18 @@
    "op": "tap",
    "target": "menu > text:Pin message",
    "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Jump to the newest message",
+   "index": 0,
+   "soft": true
   },
   {
    "peer": "a",
@@ -207,9 +238,9 @@
    "server": "t5-peek-fixture",
    "channel": "general",
    "count": 1,
-   "exact": true,
    "timeout_ms": 60000,
-   "why": "the week keeps only the fresh post"
+   "why": "the week keeps only the fresh post; earlier runs' fresh posts reach it from the relay too, so up to 8",
+   "max": 8
   },
   {
    "peer": "b",
@@ -258,30 +289,6 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
-   "index": 0,
-   "dy": 900
-  },
-  {
-   "peer": "b",
-   "op": "wait",
-   "ms": 700
-  },
-  {
-   "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
-   "index": 0,
-   "dy": 900
-  },
-  {
-   "peer": "b",
-   "op": "wait",
-   "ms": 700
-  },
-  {
-   "peer": "b",
    "op": "wait_for",
    "target": "text:Messages above this line aren't saved on this device.",
    "timeout_ms": 30000
@@ -299,10 +306,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": 900
+   "dy": -600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -311,10 +319,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": 900
+   "dy": -600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -323,10 +332,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": 900
+   "dy": -600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -335,10 +345,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": 900
+   "dy": -600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -347,10 +358,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": 900
+   "dy": -600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -359,10 +371,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": 900
+   "dy": -600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -371,10 +384,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": 900
+   "dy": -600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -383,10 +397,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": 900
+   "dy": -600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -395,10 +410,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": 900
+   "dy": -600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -407,10 +423,37 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": 900
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -435,9 +478,9 @@
    "server": "t5-peek-fixture",
    "channel": "general",
    "count": 1,
-   "exact": true,
    "timeout_ms": 5000,
-   "why": "peeked rows stay in memory"
+   "why": "peeked rows stay in memory; earlier runs' fresh posts reach it from the relay too, so up to 8",
+   "max": 8
   },
   {
    "peer": "b",
@@ -446,10 +489,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": -1200
+   "dy": 600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -458,10 +502,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": -1200
+   "dy": 600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -470,10 +515,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": -1200
+   "dy": 600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -482,10 +528,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": -1200
+   "dy": 600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -494,10 +541,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": -1200
+   "dy": 600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -506,10 +554,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": -1200
+   "dy": 600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -518,10 +567,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": -1200
+   "dy": 600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -530,10 +580,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": -1200
+   "dy": 600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -542,10 +593,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": -1200
+   "dy": 600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -554,10 +606,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": -1200
+   "dy": 600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -566,10 +619,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": -1200
+   "dy": 600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -578,10 +632,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": -1200
+   "dy": 600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -619,7 +674,7 @@
   {
    "peer": "b",
    "op": "wait_for",
-   "target": "contains:fixture 020",
+   "target": "contains:fixture 010",
    "timeout_ms": 30000
   },
   {
@@ -662,7 +717,7 @@
   {
    "peer": "b",
    "op": "tap",
-   "target": "text:Archive",
+   "target": "semantics:Archive",
    "index": 0
   },
   {
@@ -735,10 +790,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": 900
+   "dy": -600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -747,10 +803,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": 900
+   "dy": -600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -759,10 +816,11 @@
   },
   {
    "peer": "b",
-   "op": "scroll",
-   "target": "type:ScrollablePositionedList",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
    "index": 0,
-   "dy": 900
+   "dy": -600,
+   "frames": 12
   },
   {
    "peer": "b",
@@ -786,8 +844,9 @@
    "server": "t5-peek-fixture",
    "channel": "general",
    "count": 1,
-   "exact": true,
-   "timeout_ms": 5000
+   "timeout_ms": 5000,
+   "max": 8,
+   "why": "earlier runs' fresh posts reach it from the relay too, so up to 8"
   }
  ],
  "cleanup": [

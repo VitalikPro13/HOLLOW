@@ -85356,3 +85356,103 @@ async fn hol278_a_camera_raw_sent_leaves_without_its_location() {
     );
     assert_eq!(got, super::media_strip::strip_for_send("nef", original).unwrap(), "the cleaned copy");
 }
+
+// e15-t8b: a history prune tells Dart which channels lost rows (the T8 peek drive).
+mod e15_t8b {
+    use super::*;
+
+    /// RED before T8b: a narrowed window deleted the rows and told Dart nothing, so an open
+    /// channel kept showing them from memory and never reached its peek.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn hs_a_window_prune_names_each_channel_it_pruned() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut n = spawn_node_with_friends(&relay, 243, 244, &[]).await;
+        let now = super::super::types::now_ms();
+        const DAY: i64 = 86_400_000;
+        let (sid, old_cid, new_cid) = ("t8b-server", "t8b-old", "t8b-new");
+        let old: Vec<(i64, String)> = (0..5).map(|i| (now - (40 - i) * DAY, format!("t8b-o{i}"))).collect();
+        let fresh = |c: &str| vec![(now - 60_000, format!("{c}-f"))];
+        plant_signed_channel_rows(&n.store(), 243, sid, old_cid, &old);
+        plant_signed_channel_rows(&n.store(), 243, sid, old_cid, &fresh(old_cid));
+        plant_signed_channel_rows(&n.store(), 243, sid, new_cid, &fresh(new_cid));
+        crate::storage::messages::trust_clock_for_test(now);
+        n.store().set_history_window(Some(30), now).unwrap();
+        drain_events(&mut n);
+        n.cmd_tx.send(NodeCommand::HistoryWindowChanged).await.unwrap();
+        let mut named = None;
+        let heard = wait_event(&mut n, std::time::Duration::from_secs(30), |ev| match ev {
+            NetworkEvent::ChannelHistoryPruned { channels } => {
+                named = Some(channels.clone());
+                true
+            }
+            _ => false,
+        })
+        .await;
+        assert!(heard, "the prune told Dart nothing");
+        let want = crate::storage::messages::PrunedChannel {
+            server_id: sid.into(),
+            channel_id: old_cid.into(),
+            from_ms: old[0].0,
+            to_ms: old[4].0,
+            whole: true,
+        };
+        assert_eq!(named.unwrap(), vec![want], "the event must name exactly the pruned channel and its span");
+        assert!(old.iter().all(|(_, m)| !n.store().channel_message_exists(m)), "the old rows stayed");
+        assert!(n.store().channel_message_exists(&format!("{new_cid}-f")));
+
+        // Nothing left to prune: no event.
+        n.cmd_tx.send(NodeCommand::HistoryWindowChanged).await.unwrap();
+        let again = wait_event(&mut n, std::time::Duration::from_secs(3), |ev| matches!(ev, NetworkEvent::ChannelHistoryPruned { .. })).await;
+        assert!(!again, "a prune that deleted nothing still told Dart");
+    }
+}
+
+// e15-t8b-fix: a keep step whose prune fails partway still tells Dart what it took.
+mod e15_t8b_fix {
+    use super::*;
+
+    /// RED before the fix: the window prune failed on the second channel and the step
+    /// sent nothing, so the first channel's rows, already gone, stayed on screen.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn hs_a_keep_step_failing_partway_names_what_it_pruned() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut n = spawn_node_with_friends(&relay, 245, 246, &[]).await;
+        let now = super::super::types::now_ms();
+        const DAY: i64 = 86_400_000;
+        let sid = "t8bf-server";
+        let old = |c: &str| vec![(now - 40 * DAY, format!("{c}-o"))];
+        plant_signed_channel_rows(&n.store(), 245, sid, "t8bf-a", &old("t8bf-a"));
+        plant_signed_channel_rows(&n.store(), 245, sid, "t8bf-b", &old("t8bf-b"));
+        crate::storage::messages::trust_clock_for_test(now);
+        n.store().set_history_window(Some(30), now).unwrap();
+        // Stands in for a busy lock past its timeout on the second channel.
+        n.store()
+            .conn_for_test()
+            .execute_batch("CREATE TRIGGER t8bf_stop_b BEFORE DELETE ON channel_messages WHEN old.channel_id = 't8bf-b' BEGIN SELECT RAISE(ABORT, 'database is locked'); END;")
+            .unwrap();
+        drain_events(&mut n);
+        n.cmd_tx.send(NodeCommand::HistoryWindowChanged).await.unwrap();
+        let mut named = None;
+        let heard = wait_event(&mut n, std::time::Duration::from_secs(30), |ev| match ev {
+            NetworkEvent::ChannelHistoryPruned { channels } => {
+                named = Some(channels.clone());
+                true
+            }
+            _ => false,
+        })
+        .await;
+        n.store().conn_for_test().execute_batch("DROP TRIGGER t8bf_stop_b;").unwrap();
+        assert!(!n.store().channel_message_exists("t8bf-a-o") && n.store().channel_message_exists("t8bf-b-o"), "precondition: a pruned, b failed");
+        assert!(heard, "a prune failing partway told Dart nothing of the rows it took");
+        let named: Vec<_> = named.unwrap().into_iter().map(|c| c.channel_id).collect();
+        assert_eq!(named, vec!["t8bf-a".to_string()]);
+    }
+}

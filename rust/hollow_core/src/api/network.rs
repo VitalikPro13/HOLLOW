@@ -424,6 +424,9 @@ pub enum NetworkEvent {
     SiblingCallState { device: String, active: bool, kind: String, with: String, channel: String, started_ms: i64 },
     /// A sibling told us whether it is a desktop or a phone: re-read the kinds.
     DeviceKindsChanged,
+    /// A prune (this device's history window or a server's retention) deleted rows of
+    /// these channels from the database: the app drops them from memory too.
+    ChannelHistoryPruned { channels: Vec<PrunedChannelFfi> },
     // -- Voice channel events (Phase 5C) --
     /// `is_self` = our own join/leave, decided by the Rust handler that knows. Dart
     /// branches on this flag, never on comparing peer_id to a local id: peer_id is the
@@ -568,6 +571,16 @@ pub enum NetworkEvent {
         end: PeekEndFfi,
         retry_ms: u32,
     },
+}
+
+/// One channel a prune took rows from, all dated in `[from_ms, to_ms]`. `whole` = no row
+/// of the channel in that span is left, so memory may drop the span without a re-read.
+pub struct PrunedChannelFfi {
+    pub server_id: String,
+    pub channel_id: String,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub whole: bool,
 }
 
 /// FFI mirror of `node::types::ReadMarker`: one conversation's read pointer.
@@ -1243,6 +1256,12 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
             NetworkEvent::SiblingCallState { device, active, kind, with, channel, started_ms }
         }
         node::NetworkEvent::DeviceKindsChanged => NetworkEvent::DeviceKindsChanged,
+        node::NetworkEvent::ChannelHistoryPruned { channels } => NetworkEvent::ChannelHistoryPruned {
+            channels: channels
+                .into_iter()
+                .map(|c| PrunedChannelFfi { server_id: c.server_id, channel_id: c.channel_id, from_ms: c.from_ms, to_ms: c.to_ms, whole: c.whole })
+                .collect(),
+        },
         // -- Voice channel events (Phase 5C) --
         node::NetworkEvent::VoiceChannelJoined { server_id, channel_id, peer_id, is_self } => {
             NetworkEvent::VoiceChannelJoined { server_id, channel_id, peer_id, is_self }

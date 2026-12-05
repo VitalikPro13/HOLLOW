@@ -658,3 +658,138 @@ fn history_coverage_names_retention_when_the_servers_limit_binds() {
     s.set_history_window(Some(365), t).unwrap();
     assert_eq!(s.channel_history_coverage(SID, CID).unwrap().map(|c| c.reason), Some(HistoryReason::Retention), "a looser window hid the retention");
 }
+
+/// T8b: a prune names each channel it took rows from and their span, and says whether
+/// any row of the channel is left inside it (the app re-reads the channel then).
+#[test]
+fn a_prune_names_each_channel_and_whether_its_span_is_gone_whole() {
+    let s = open();
+    let t = now();
+    post(&s, t - 45 * DAY, &mid(1));
+    s.note_retention_seen(SID, t).unwrap();
+    post(&s, t - 50 * DAY, &mid(2));
+    post(&s, t - 40 * DAY, &mid(3));
+    s.set_server_retention(SID, Some((0, 30))).unwrap();
+    let done = s.prune_retention_at(SID, t, t).unwrap();
+    let held_at_first_sight = crate::storage::messages::PrunedChannel {
+        server_id: SID.into(),
+        channel_id: CID.into(),
+        from_ms: t - 50 * DAY,
+        to_ms: t - 40 * DAY,
+        whole: false,
+    };
+    assert_eq!(done.channels, vec![held_at_first_sight], "mid(1) is still inside the span");
+
+    let w = open();
+    post(&w, t - 40 * DAY, &mid(4));
+    post(&w, t - 35 * DAY, &mid(5));
+    post_in(&w, &format!("{SID}-other"), t - DAY, &mid(6));
+    w.set_history_window(Some(30), t).unwrap();
+    let done = w.prune_below_window_at(t, t).unwrap();
+    let all_below = crate::storage::messages::PrunedChannel {
+        server_id: SID.into(),
+        channel_id: CID.into(),
+        from_ms: t - 40 * DAY,
+        to_ms: t - 35 * DAY,
+        whole: true,
+    };
+    assert_eq!(done.channels, vec![all_below], "the window names only the channel it pruned");
+    assert_eq!(w.prune_below_window_at(t, t).unwrap().channels, vec![], "a second prune names nothing");
+}
+
+/// T8b: a keep step asked for while one runs makes that one pass again, once, so a
+/// narrowed window prunes at once instead of at the next tick.
+#[test]
+fn a_keep_step_asked_for_while_one_runs_passes_again_once() {
+    let g = crate::node::sync_handler::KeepPruneGate::default();
+    assert!(g.enter(Vec::new()), "an idle gate lets the first step run");
+    g.pass_start();
+    assert!(!g.enter(Vec::new()), "a second step ran beside the first");
+    assert!(g.pass_done(), "the step asked for meanwhile was lost");
+    g.pass_start();
+    assert!(!g.pass_done(), "a pass nobody asked for ran");
+    assert!(g.enter(Vec::new()), "the gate stayed shut after the step ended");
+}
+
+// e15-t8b-fix
+/// T8b: the pass a later step asks for runs with that step's server list, so a retention
+/// change or a server joined or left meanwhile is mirrored at once, never stale.
+#[test]
+fn a_keep_step_asked_for_while_one_runs_passes_with_the_newest_servers() {
+    let g = crate::node::sync_handler::KeepPruneGate::default();
+    let first = vec![(SID.to_string(), None)];
+    let newest = vec![(SID.to_string(), Some((0, 30))), (format!("{SID}-joined"), None)];
+    assert!(g.enter(first.clone()));
+    assert_eq!(g.pass_start(), first, "the first pass ran without its list");
+    assert!(!g.enter(vec![(SID.to_string(), Some((0, 7)))]));
+    assert!(!g.enter(newest.clone()));
+    assert!(g.pass_done());
+    assert_eq!(g.pass_start(), newest, "the pass again ran with a stale list");
+    assert!(!g.pass_done());
+}
+
+/// T8b: a prune that fails on a later channel still names the channels whose rows it
+/// already deleted and committed, else the app shows them until a restart.
+#[test]
+fn a_failed_prune_still_names_the_channels_it_committed() {
+    let s = open();
+    let t = now();
+    post_in(&s, "a-chan", t - 40 * DAY, &mid(1));
+    post_in(&s, "b-chan", t - 40 * DAY, &mid(2));
+    s.set_history_window(Some(30), t).unwrap();
+    // Stands in for any write failure on the second channel (a busy lock past busy_timeout).
+    s.conn_for_test()
+        .execute_batch("CREATE TEMP TRIGGER stop_b BEFORE DELETE ON main.channel_messages WHEN old.channel_id = 'b-chan' BEGIN SELECT RAISE(ABORT, 'database is locked'); END;")
+        .unwrap();
+    let failed = s.prune_below_window_at(t, t).expect_err("b-chan's failure went unreported");
+    assert!(!s.channel_message_exists(&mid(1)), "precondition: a-chan was pruned and committed");
+    assert!(s.channel_message_exists(&mid(2)), "precondition: b-chan failed");
+    let named: Vec<_> = failed.done.channels.iter().map(|c| (c.channel_id.as_str(), c.whole)).collect();
+    assert_eq!(named, vec![("a-chan", true)], "a-chan's rows left the database but no entry names them");
+    assert_eq!(failed.done.messages, 1);
+}
+
+/// T8b: retention's prune, failing on a later channel, names the ones it committed too.
+#[test]
+fn a_failed_retention_prune_still_names_the_channels_it_committed() {
+    let s = open();
+    let t = now();
+    s.note_retention_seen(SID, t).unwrap();
+    post_in(&s, "a-chan", t - 40 * DAY, &mid(1));
+    post_in(&s, "b-chan", t - 40 * DAY, &mid(2));
+    s.set_server_retention(SID, Some((0, 30))).unwrap();
+    s.conn_for_test()
+        .execute_batch("CREATE TEMP TRIGGER stop_b BEFORE DELETE ON main.channel_messages WHEN old.channel_id = 'b-chan' BEGIN SELECT RAISE(ABORT, 'database is locked'); END;")
+        .unwrap();
+    let failed = s.prune_retention_at(SID, t, t).expect_err("b-chan's failure went unreported");
+    assert!(!s.channel_message_exists(&mid(1)), "precondition: a-chan was pruned and committed");
+    let named: Vec<_> = failed.done.channels.iter().map(|c| (c.channel_id.as_str(), c.whole)).collect();
+    assert_eq!(named, vec![("a-chan", true)], "a-chan's rows left the database but no entry names them");
+}
+
+/// T8b: a channel whose prune fails after some batches committed is named for those
+/// rows, as not whole (the failed batch's rows are still there).
+#[test]
+fn a_prune_failing_mid_channel_names_its_committed_batches() {
+    let s = open();
+    let t = now();
+    let rows = 2001;
+    for i in 0..rows {
+        post(&s, t - 40 * DAY + i as i64, &mid(i));
+    }
+    s.set_history_window(Some(30), t).unwrap();
+    let last = mid(rows - 1);
+    s.conn_for_test()
+        .execute_batch(&format!("CREATE TEMP TRIGGER stop_last BEFORE DELETE ON main.channel_messages WHEN old.message_id = '{last}' BEGIN SELECT RAISE(ABORT, 'database is locked'); END;"))
+        .unwrap();
+    let failed = s.prune_below_window_at(t, t).expect_err("the failed batch went unreported");
+    assert!(s.channel_message_exists(&last) && !s.channel_message_exists(&mid(0)), "precondition: the first batch committed, the second failed");
+    let span = crate::storage::messages::PrunedChannel {
+        server_id: SID.into(),
+        channel_id: CID.into(),
+        from_ms: t - 40 * DAY,
+        to_ms: t - 40 * DAY + rows as i64 - 2,
+        whole: false,
+    };
+    assert_eq!(failed.done.channels, vec![span]);
+}

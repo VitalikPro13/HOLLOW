@@ -631,6 +631,24 @@ class ChannelPeekNotifier extends Notifier<Map<String, ChannelPeek>> {
     _put(key, updated);
   }
 
+  /// A prune took saved rows at or below the oldest one in memory: a peek joined there
+  /// would skip them. A reader among the peeked rows keeps them, detached, so scrolling
+  /// down fills the stretch; otherwise the peek goes and is asked again below the oldest
+  /// row kept. An ask answered from before the prune lands nowhere.
+  void savedTopPruned(String serverId, String channelId, {String? readerId}) {
+    final key = keyOf(serverId, channelId);
+    final peek = state[key];
+    final reading = peek != null && peek.rows.isNotEmpty && peek.ids.contains(readerId);
+    if (!reading) {
+      drop(serverId, channelId);
+      return;
+    }
+    // A Newer page may have been judged joined against the rows before the prune.
+    if (_open[key]?.newer == true) _open.remove(key)?.safety.cancel();
+    _newerNext.remove(key);
+    _put(key, peek.copyWith(detached: true, newer: PeekStatus.idle));
+  }
+
   /// A window change, a hole closing or a reopen: a channel told Unavailable may ask
   /// again.
   void rearm(String serverId, String channelId) {

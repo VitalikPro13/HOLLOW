@@ -1346,7 +1346,7 @@ Since 0.15 (section 91) `channel_held_from` has a third arm, what the device kee
 
 
 T5 (§93): a peek is a fill's or an All device's ask on the wire (`since` -1 or the retention arm, never the clear's floor; no `from_row`); its pages never vouch, claim or settle. A member asked learns that the asker is reading that stretch now.
-T8 (0.15 history sync, Dec 5 2026): no new write or gate; re-measured (the fleet drive is still to run). A residual made more frequent by windows (plan §8.4): every ask names only rows we hold (X, the cursor) and a windowed device's X sits near its window, so a member it asks can tell roughly where its history starts, as with a late joiner or a cleared device; the window value itself never leaves the device. Numbers: plan §9 "T8 results".
+T8 (0.15 history sync, Dec 5 2026): no new write or gate; re-measured and driven on the test relay (plan §9 "Fleet proof"; T8b: a prune now names the channels it took rows from, `ChannelHistoryPruned`, a local event only, so Dart drops them from memory). A residual made more frequent by windows (plan §8.4): every ask names only rows we hold (X, the cursor) and a windowed device's X sits near its window, so a member it asks can tell roughly where its history starts, as with a late joiner or a cleared device; the window value itself never leaves the device. Numbers: plan §9 "T8 results".
 
 ## 66. The operator denylist, relay side (track t14-deny, 0.14)
 

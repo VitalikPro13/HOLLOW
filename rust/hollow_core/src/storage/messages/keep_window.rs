@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::{collect_rows, ddl, in_write_tx, release_free_pages, ClearedHistory, MessageStore, CLEAR_BATCH_DELETE, CLEAR_BATCH_ROWS, DAY_MS};
+use super::{collect_rows, ddl, in_write_tx, release_free_pages, ClearedHistory, MessageStore, PartialPrune, PrunedSpan, CLEAR_BATCH_DELETE, CLEAR_BATCH_ROWS, DAY_MS};
 
 /// `app_settings` key of this device's window, in days.
 pub(crate) const HISTORY_WINDOW_KEY: &str = "history_window_days";
@@ -431,11 +431,11 @@ impl MessageStore {
     /// Delete the rows older than the window, with what hangs off them, a batch per
     /// transaction; each channel's mark rises past its newest pruned row. Writes no floor,
     /// no cleared id, no count. Waits while our clock looks to have run ahead.
-    pub fn prune_below_window(&self, now: i64) -> Result<ClearedHistory, String> {
+    pub fn prune_below_window(&self, now: i64) -> Result<ClearedHistory, PartialPrune> {
         self.prune_below_window_at(now, peer_now())
     }
 
-    pub(crate) fn prune_below_window_at(&self, now: i64, peer_now: i64) -> Result<ClearedHistory, String> {
+    pub(crate) fn prune_below_window_at(&self, now: i64, peer_now: i64) -> Result<ClearedHistory, PartialPrune> {
         let Some(days) = self.history_window_days() else { return Ok(ClearedHistory::default()) };
         if !clock_trusted(now, peer_now) {
             return Ok(ClearedHistory::default());
@@ -444,7 +444,14 @@ impl MessageStore {
         let channels = self.channels_with_rows_below(None, w)?;
         let mut out = ClearedHistory::default();
         for (sid, cid) in channels {
-            out.messages += self.prune_channel_batches(&sid, &cid, "timestamp < ?3", &[&w])?;
+            match self.prune_channel_batches(&sid, &cid, "timestamp < ?3", &[&w]) {
+                // Every row below the bound goes, so none is left in the span.
+                Ok(span) => out.note_pruned(sid, cid, span, true),
+                Err((span, error)) => {
+                    out.note_pruned(sid, cid, span, false);
+                    return Err(PartialPrune { done: out, error });
+                }
+            }
         }
         self.finish_prune(out)
     }
@@ -453,11 +460,11 @@ impl MessageStore {
     /// after this device first saw the server on 0.15; each channel's mark rises past its
     /// newest pruned row. Lifts every check of the server to the arm. Waits while our
     /// clock looks to have run ahead, or the server was never seen.
-    pub fn prune_retention(&self, server_id: &str, now: i64) -> Result<ClearedHistory, String> {
+    pub fn prune_retention(&self, server_id: &str, now: i64) -> Result<ClearedHistory, PartialPrune> {
         self.prune_retention_at(server_id, now, peer_now())
     }
 
-    pub(crate) fn prune_retention_at(&self, server_id: &str, now: i64, peer_now: i64) -> Result<ClearedHistory, String> {
+    pub(crate) fn prune_retention_at(&self, server_id: &str, now: i64, peer_now: i64) -> Result<ClearedHistory, PartialPrune> {
         let Some((since, arm)) = self.retention_band(server_id, now) else { return Ok(ClearedHistory::default()) };
         if !clock_trusted(now, peer_now) {
             return Ok(ClearedHistory::default());
@@ -472,14 +479,35 @@ impl MessageStore {
         let channels = self.channels_with_rows_below(Some(server_id), arm)?;
         let mut out = ClearedHistory::default();
         for (sid, cid) in channels {
-            out.messages += self.prune_channel_batches(
+            let pruned = self.prune_channel_batches(
                 &sid,
                 &cid,
                 "timestamp >= ?3 AND timestamp < ?4 AND id > ?5",
                 &[&since, &arm, &seen_row],
-            )?;
+            );
+            match pruned {
+                Ok(span) => {
+                    // A failed read says "rows left": the app then checks the span itself.
+                    let whole = span.0 == 0 || !self.channel_has_rows_between(&sid, &cid, span.1, span.2).unwrap_or(true);
+                    out.note_pruned(sid, cid, span, whole);
+                }
+                Err((span, error)) => {
+                    out.note_pruned(sid, cid, span, false);
+                    return Err(PartialPrune { done: out, error });
+                }
+            }
         }
         self.finish_prune(out)
+    }
+
+    fn channel_has_rows_between(&self, sid: &str, cid: &str, from: i64, to: i64) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM channel_messages WHERE server_id = ?1 AND channel_id = ?2 AND timestamp BETWEEN ?3 AND ?4)",
+                params![sid, cid, from, to],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Failed to read the channel: {e}"))
     }
 
     fn channels_with_rows_below(&self, server_id: Option<&str>, below: i64) -> Result<Vec<(String, String)>, String> {
@@ -497,46 +525,66 @@ impl MessageStore {
     }
 
     /// One channel's prune, `cond` over `?3..` (`args`), a batch per transaction; the
-    /// channel's mark rises past each batch's newest row.
-    fn prune_channel_batches(&self, sid: &str, cid: &str, cond: &str, args: &[&dyn rusqlite::ToSql]) -> Result<u64, String> {
+    /// channel's mark rises past each batch's newest row. Returns the rows pruned and the
+    /// oldest and newest of their timestamps; on an error, those of the batches committed
+    /// before it.
+    fn prune_channel_batches(&self, sid: &str, cid: &str, cond: &str, args: &[&dyn rusqlite::ToSql]) -> Result<PrunedSpan, (PrunedSpan, String)> {
+        let (mut pruned, mut from, mut to) = (0u64, i64::MAX, i64::MIN);
         self.conn
             .execute_batch(
                 "CREATE TEMP TABLE IF NOT EXISTS clear_batch (id INTEGER PRIMARY KEY, mid TEXT);
                  CREATE TEMP TABLE IF NOT EXISTS clear_near (id INTEGER PRIMARY KEY);",
             )
-            .map_err(|e| format!("Failed to prepare the prune: {e}"))?;
+            .map_err(|e| ((pruned, from, to), format!("Failed to prepare the prune: {e}")))?;
         let select = format!(
             "INSERT OR IGNORE INTO temp.clear_batch (id, mid) SELECT id, message_id FROM channel_messages
              WHERE server_id = ?1 AND channel_id = ?2 AND {cond} ORDER BY timestamp LIMIT {CLEAR_BATCH_ROWS}"
         );
-        let mut pruned = 0u64;
         loop {
-            let batch = in_write_tx(&self.conn, |conn| {
+            let (batch, oldest, newest) = in_write_tx(&self.conn, |conn| {
                 conn.execute_batch("DELETE FROM temp.clear_batch").map_err(|e| e.to_string())?;
                 let mut params: Vec<&dyn rusqlite::ToSql> = vec![&sid, &cid];
                 params.extend_from_slice(args);
                 let rows = conn.execute(&select, params.as_slice()).map_err(|e| e.to_string())?;
-                if rows > 0 {
-                    let newest: i64 = conn
-                        .query_row("SELECT MAX(timestamp) FROM channel_messages WHERE id IN (SELECT id FROM temp.clear_batch)", [], |r| r.get(0))
-                        .map_err(|e| e.to_string())?;
-                    conn.execute_batch(CLEAR_BATCH_DELETE).map_err(|e| e.to_string())?;
-                    raise_window_mark(conn, sid, cid, newest.saturating_add(1)).map_err(|e| e.to_string())?;
+                if rows == 0 {
+                    return Ok((0, i64::MAX, i64::MIN));
                 }
-                Ok(rows)
+                let (oldest, newest): (i64, i64) = conn
+                    .query_row(
+                        "SELECT MIN(timestamp), MAX(timestamp) FROM channel_messages WHERE id IN (SELECT id FROM temp.clear_batch)",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| e.to_string())?;
+                conn.execute_batch(CLEAR_BATCH_DELETE).map_err(|e| e.to_string())?;
+                raise_window_mark(conn, sid, cid, newest.saturating_add(1)).map_err(|e| e.to_string())?;
+                Ok((rows, oldest, newest))
             })
-            .map_err(|e| format!("Failed to prune messages: {e}"))?;
+            .map_err(|e| ((pruned, from, to), format!("Failed to prune messages: {e}")))?;
             if batch == 0 {
-                return Ok(pruned);
+                return Ok((pruned, from, to));
             }
             pruned += batch as u64;
+            from = from.min(oldest);
+            to = to.max(newest);
         }
     }
 
-    fn finish_prune(&self, mut out: ClearedHistory) -> Result<ClearedHistory, String> {
+    fn finish_prune(&self, mut out: ClearedHistory) -> Result<ClearedHistory, PartialPrune> {
         if out.messages == 0 {
             return Ok(out);
         }
+        match self.pruned_files() {
+            Ok(files) => out.files = files,
+            Err(error) => return Err(PartialPrune { done: out, error }),
+        }
+        // Space only: a failure here leaves a larger file, never a wrong one.
+        let _ = self.conn.execute_batch("INSERT INTO channel_messages_fts(channel_messages_fts) VALUES('optimize');");
+        release_free_pages(&self.conn, None);
+        Ok(out)
+    }
+
+    fn pruned_files(&self) -> Result<Vec<(String, String)>, String> {
         let mut stmt = self
             .conn
             .prepare("SELECT file_id, file_ext FROM channel_cleared_files")
@@ -544,11 +592,7 @@ impl MessageStore {
         let names = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| format!("Failed to read the pruned files: {e}"))?;
-        out.files = collect_rows(names, "pruned file")?;
-        // Space only: a failure here leaves a larger file, never a wrong one.
-        let _ = self.conn.execute_batch("INSERT INTO channel_messages_fts(channel_messages_fts) VALUES('optimize');");
-        release_free_pages(&self.conn, None);
-        Ok(out)
+        collect_rows(names, "pruned file")
     }
 }
 

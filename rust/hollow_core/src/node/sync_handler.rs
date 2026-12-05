@@ -5725,57 +5725,109 @@ pub(crate) fn server_retention_policy(state: &crate::crdt::server_state::ServerS
     Some((since_s.saturating_mul(1000), days))
 }
 
+/// Each server's retention policy as the keep step mirrors it.
+pub(crate) type KeepServers = Vec<(String, Option<(i64, u32)>)>;
+
+/// One keep step at a time; a step asked for while one runs makes that one run again,
+/// with the newest server list (a narrowed window then prunes at once, never at the next
+/// tick, and a retention change heard meanwhile is not mirrored stale).
+#[derive(Default)]
+pub(crate) struct KeepPruneGate {
+    busy: std::sync::atomic::AtomicBool,
+    again: std::sync::atomic::AtomicBool,
+    servers: std::sync::Mutex<KeepServers>,
+}
+
+impl KeepPruneGate {
+    /// Whether this caller runs the step; if not, the one running passes again.
+    pub(crate) fn enter(&self, servers: KeepServers) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        *self.servers.lock().unwrap_or_else(|e| e.into_inner()) = servers;
+        self.again.store(true, SeqCst);
+        !self.busy.swap(true, SeqCst)
+    }
+
+    /// A pass begins, with the newest list a step was asked with.
+    pub(crate) fn pass_start(&self) -> KeepServers {
+        self.again.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.servers.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// After a pass: whether to pass again (a step was asked for meanwhile).
+    pub(crate) fn pass_done(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.busy.store(false, SeqCst);
+        self.again.load(SeqCst) && !self.busy.swap(true, SeqCst)
+    }
+}
+
 /// The maintenance tick's keep step (T4), off the event loop: note each server's first
 /// sight on 0.15, mirror its retention, prune what retention and this device's window no
-/// longer keep, and unlink the pruned rows' downloads. One step at a time (`busy`).
+/// longer keep, and unlink the pruned rows' downloads. The channels that lost rows go to
+/// Dart (`ChannelHistoryPruned`), which holds some of them in memory.
 pub(crate) fn keep_prune_step(
-    servers: Vec<(String, Option<(i64, u32)>)>,
-    busy: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    servers: KeepServers,
+    gate: &std::sync::Arc<KeepPruneGate>,
     db_path: &str,
     db_passphrase: &str,
+    event_tx: &mpsc::Sender<NetworkEvent>,
 ) {
-    use std::sync::atomic::Ordering;
-    if busy.swap(true, Ordering::AcqRel) {
+    if !gate.enter(servers) {
         return;
     }
-    let (path, pass, busy) = (db_path.to_string(), db_passphrase.to_string(), busy.clone());
-    tokio::task::spawn_blocking(move || {
-        if let Ok(store) = crate::storage::MessageStore::lease(&path, &pass) {
-            let now = super::types::now_ms();
-            let mut pruned = Vec::new();
-            for (sid, policy) in &servers {
-                let _ = store.note_retention_seen(sid, now);
-                if let Err(e) = store.set_server_retention(sid, *policy) {
-                    hollow_log!("[HOLLOW-RETENTION] {e}");
-                    continue;
-                }
-                match store.prune_retention(sid, now) {
-                    Ok(done) => {
-                        if done.messages > 0 {
-                            hollow_log!("[HOLLOW-RETENTION] Pruned {} channel messages of {sid}", done.messages);
-                        }
-                        pruned.push(done);
-                    }
-                    Err(e) => hollow_log!("[HOLLOW-RETENTION] {e}"),
-                }
-            }
-            match store.prune_below_window(now) {
-                Ok(done) => {
-                    if done.messages > 0 {
-                        hollow_log!("[HOLLOW-STORAGE] Pruned {} channel messages below the history window", done.messages);
-                    }
-                    pruned.push(done);
-                }
-                Err(e) => hollow_log!("[HOLLOW-STORAGE] {e}"),
-            }
-            // Each result names every file still to unlink; the last one is the newest list.
-            if let Some(done) = pruned.into_iter().rev().find(|d| d.messages > 0) {
-                let (_, settled) = crate::api::storage::unlink_cleared_files(&done);
-                let _ = store.forget_cleared_files(&settled);
-            }
+    let (path, pass, gate, tx) = (db_path.to_string(), db_passphrase.to_string(), gate.clone(), event_tx.clone());
+    tokio::task::spawn_blocking(move || loop {
+        let channels = keep_prune_once(&gate.pass_start(), &path, &pass);
+        if !channels.is_empty() {
+            let _ = tx.blocking_send(NetworkEvent::ChannelHistoryPruned { channels });
         }
-        busy.store(false, Ordering::Release);
+        if !gate.pass_done() {
+            break;
+        }
     });
+}
+
+/// One pass of [`keep_prune_step`]: the channels it took rows from, an entry per prune,
+/// a prune that failed partway included.
+fn keep_prune_once(servers: &[(String, Option<(i64, u32)>)], path: &str, pass: &str) -> Vec<crate::storage::messages::PrunedChannel> {
+    let Ok(store) = crate::storage::MessageStore::lease(path, pass) else { return Vec::new() };
+    let now = super::types::now_ms();
+    let mut pruned = Vec::new();
+    for (sid, policy) in servers {
+        let _ = store.note_retention_seen(sid, now);
+        if let Err(e) = store.set_server_retention(sid, *policy) {
+            hollow_log!("[HOLLOW-RETENTION] {e}");
+            continue;
+        }
+        let done = what_it_took(store.prune_retention(sid, now), "[HOLLOW-RETENTION]");
+        if done.messages > 0 {
+            hollow_log!("[HOLLOW-RETENTION] Pruned {} channel messages of {sid}", done.messages);
+        }
+        pruned.push(done);
+    }
+    let done = what_it_took(store.prune_below_window(now), "[HOLLOW-STORAGE]");
+    if done.messages > 0 {
+        hollow_log!("[HOLLOW-STORAGE] Pruned {} channel messages below the history window", done.messages);
+    }
+    pruned.push(done);
+    // Each finished prune names every file still to unlink, so the last list is the
+    // newest; one that failed partway names none (the next prune does).
+    if let Some(done) = pruned.iter().rev().find(|d| !d.files.is_empty()) {
+        let (_, settled) = crate::api::storage::unlink_cleared_files(done);
+        let _ = store.forget_cleared_files(&settled);
+    }
+    pruned.into_iter().flat_map(|d| d.channels).collect()
+}
+
+/// What a prune took, one that failed partway included (its error is logged).
+fn what_it_took(
+    done: Result<crate::storage::messages::ClearedHistory, crate::storage::messages::PartialPrune>,
+    tag: &str,
+) -> crate::storage::messages::ClearedHistory {
+    done.unwrap_or_else(|p| {
+        hollow_log!("{tag} {}", p.error);
+        p.done
+    })
 }
 
 /// Whether our catch-up of `sid/cid` asks for a change compare (HOL-SEC-245), read on

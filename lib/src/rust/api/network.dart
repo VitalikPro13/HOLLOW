@@ -11,7 +11,7 @@ part 'network.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `a_node_runs`, `built_once`, `event_forwarding_task`, `flat`, `forward_off_loop`, `get_event_rx`, `get_http_runtime`, `get_license_key`, `get_node`, `get_relay_domain`, `get_runtime`, `import_hollowpack_bytes`, `import_verified_pack`, `message_proof_of`, `open_local_store`, `openable_card_url`, `peek_page_ffi`, `push_channel_meta_in`, `push_profile_in`, `reads_persisted_server_state`, `refuse_oversized_message`, `send_node_command`, `store_profile_media`, `to_ffi_event`, `wait_for_report_ack`, `wait_until_stopped`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventFeed`, `NodeState`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseNotAllowedOwner): `push`
 
 Future<void> setLicenseKey({String? key}) =>
@@ -2223,6 +2223,12 @@ sealed class NetworkEvent with _$NetworkEvent {
   const factory NetworkEvent.deviceKindsChanged() =
       NetworkEvent_DeviceKindsChanged;
 
+  /// A prune (this device's history window or a server's retention) deleted rows of
+  /// these channels from the database: the app drops them from memory too.
+  const factory NetworkEvent.channelHistoryPruned({
+    required List<PrunedChannelFfi> channels,
+  }) = NetworkEvent_ChannelHistoryPruned;
+
   /// `is_self` = our own join/leave, decided by the Rust handler that knows. Dart
   /// branches on this flag, never on comparing peer_id to a local id: peer_id is the
   /// ROUTABLE DEVICE id, and id-form guessing caused the self-ghost dial bug.
@@ -2743,6 +2749,43 @@ class ProcessedProfileMedia {
           hash == other.hash &&
           bytes == other.bytes &&
           still == other.still;
+}
+
+/// One channel a prune took rows from, all dated in `[from_ms, to_ms]`. `whole` = no row
+/// of the channel in that span is left, so memory may drop the span without a re-read.
+class PrunedChannelFfi {
+  final String serverId;
+  final String channelId;
+  final PlatformInt64 fromMs;
+  final PlatformInt64 toMs;
+  final bool whole;
+
+  const PrunedChannelFfi({
+    required this.serverId,
+    required this.channelId,
+    required this.fromMs,
+    required this.toMs,
+    required this.whole,
+  });
+
+  @override
+  int get hashCode =>
+      serverId.hashCode ^
+      channelId.hashCode ^
+      fromMs.hashCode ^
+      toMs.hashCode ^
+      whole.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PrunedChannelFfi &&
+          runtimeType == other.runtimeType &&
+          serverId == other.serverId &&
+          channelId == other.channelId &&
+          fromMs == other.fromMs &&
+          toMs == other.toMs &&
+          whole == other.whole;
 }
 
 /// Display metadata for a channel push notification (Tier 1-style: resolved

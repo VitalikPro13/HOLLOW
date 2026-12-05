@@ -1436,7 +1436,7 @@ async fn run_event_loop(
     let mut change_key_timer = tokio::time::interval(Duration::from_millis(if cfg!(test) { 300 } else { 2000 }));
     change_key_timer.tick().await;
     let change_key_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let keep_prune_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let keep_prune_gate = std::sync::Arc::new(super::sync_handler::KeepPruneGate::default());
 
     // cfg(test) shortens the period so the harness can watch a query.
     let liveness_secs: u64 = if cfg!(test) { 3 } else { 60 };
@@ -2560,7 +2560,7 @@ async fn run_event_loop(
                         }
                         super::sync_handler::keep_prune_step(
                             server_states.iter().map(|(sid, st)| (sid.clone(), super::sync_handler::server_retention_policy(st))).collect(),
-                            &keep_prune_busy, &db_path, &db_passphrase,
+                            &keep_prune_gate, &db_path, &db_passphrase, &event_tx,
                         );
                     }
                     NodeCommand::PeekChannelHistory { server_id, channel_id, request, dir, from } => {
@@ -7096,7 +7096,7 @@ async fn run_event_loop(
                     // window, off the event loop: never a row held at first sight on 0.15.
                     super::sync_handler::keep_prune_step(
                         server_states.iter().map(|(sid, st)| (sid.clone(), super::sync_handler::server_retention_policy(st))).collect(),
-                        &keep_prune_busy, &db_path, &db_passphrase,
+                        &keep_prune_gate, &db_path, &db_passphrase, &event_tx,
                     );
 
                     // 3. Shard health: detect under-replicated content and request repairs via MLS.

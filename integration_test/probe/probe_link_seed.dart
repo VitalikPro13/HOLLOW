@@ -48,7 +48,7 @@ import 'package:path_provider/path_provider.dart';
 /// | `seed_sticker` | `seed` | a generated sticker in my stickers |
 /// | `seed_emote` | `server`, `name` | a generated server emote on a server we own |
 /// | `seed_posts` | `server`, `channel`, `count`, `prefix`, `from` (1), `last` (true) | `count` posts numbered from `from` straight through the send FFI; with `last` the final one reads `<prefix> last` |
-/// | `wait_rows` | `server`, `channel`, `count`, `timeout_ms`, `exact` | waits until this device stores `count` rows of the channel (`exact`: no more) |
+/// | `wait_rows` | `server`, `channel`, `count`, `timeout_ms`, `exact`, `max` | waits until this device stores `count` rows of the channel (`exact`: no more; `max`: at most that many) |
 const linkSeedOps = {
   'seed_server',
   'seed_join',
@@ -135,6 +135,7 @@ Future<String> linkSeedOp(String op, WidgetTester tester,
     case 'wait_rows':
       final want = int.tryParse(arg('count')) ?? 0;
       final exact = '${step['exact'] ?? false}' == 'true';
+      final most = exact ? want : int.tryParse('${step['max'] ?? ''}');
       final within = Duration(
           milliseconds: int.tryParse('${step['timeout_ms'] ?? ''}') ?? 600000);
       final where = await tester.runAsync(
@@ -144,9 +145,9 @@ Future<String> linkSeedOp(String op, WidgetTester tester,
       while (true) {
         held = (await tester.runAsync(() => storage_api.countChannelMessagesFfi(
                 serverId: where!.$1, channelId: where.$2)))!;
-        if (exact ? held == want : held >= want) break;
+        if (held >= want && (most == null || held <= most)) break;
         if (DateTime.now().difference(started) >= within) {
-          throw LinkSeedFailure('wait_rows: $held of $want rows after '
+          throw LinkSeedFailure('wait_rows: $held of $want${most == null ? '' : '..$most'} rows after '
               '${DateTime.now().difference(started).inMilliseconds}ms');
         }
         await tester.runAsync(

@@ -19486,6 +19486,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<PrunedChannelFfi> dco_decode_list_pruned_channel_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_pruned_channel_ffi).toList();
+  }
+
+  @protected
   List<ReadMarkerEntry> dco_decode_list_read_marker_entry(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_read_marker_entry).toList();
@@ -20332,20 +20338,24 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       case 110:
         return NetworkEvent_DeviceKindsChanged();
       case 111:
+        return NetworkEvent_ChannelHistoryPruned(
+          channels: dco_decode_list_pruned_channel_ffi(raw[1]),
+        );
+      case 112:
         return NetworkEvent_VoiceChannelJoined(
           serverId: dco_decode_String(raw[1]),
           channelId: dco_decode_String(raw[2]),
           peerId: dco_decode_String(raw[3]),
           isSelf: dco_decode_bool(raw[4]),
         );
-      case 112:
+      case 113:
         return NetworkEvent_VoiceChannelLeft(
           serverId: dco_decode_String(raw[1]),
           channelId: dco_decode_String(raw[2]),
           peerId: dco_decode_String(raw[3]),
           isSelf: dco_decode_bool(raw[4]),
         );
-      case 113:
+      case 114:
         return NetworkEvent_VoiceChannelSignal(
           serverId: dco_decode_String(raw[1]),
           channelId: dco_decode_String(raw[2]),
@@ -20353,22 +20363,22 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           signalType: dco_decode_String(raw[4]),
           payload: dco_decode_String(raw[5]),
         );
-      case 114:
+      case 115:
         return NetworkEvent_ForwarderSignal(
           fromPeer: dco_decode_String(raw[1]),
           signalType: dco_decode_String(raw[2]),
           payload: dco_decode_String(raw[3]),
         );
-      case 115:
+      case 116:
         return NetworkEvent_MediaForwarderInfo(
           peerId: dco_decode_String(raw[1]),
           online: dco_decode_bool(raw[2]),
         );
-      case 116:
-        return NetworkEvent_GossipConnect(peerId: dco_decode_String(raw[1]));
       case 117:
-        return NetworkEvent_GossipDisconnect(peerId: dco_decode_String(raw[1]));
+        return NetworkEvent_GossipConnect(peerId: dco_decode_String(raw[1]));
       case 118:
+        return NetworkEvent_GossipDisconnect(peerId: dco_decode_String(raw[1]));
+      case 119:
         return NetworkEvent_GossipRelayFile(
           broadcastId: dco_decode_String(raw[1]),
           ttl: dco_decode_u_8(raw[2]),
@@ -20381,90 +20391,90 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           serverId: dco_decode_String(raw[9]),
           channelId: dco_decode_String(raw[10]),
         );
-      case 119:
+      case 120:
         return NetworkEvent_GossipRelayOp(
           targets: dco_decode_list_String(raw[1]),
           payload: dco_decode_list_prim_u_8_strict(raw[2]),
         );
-      case 120:
+      case 121:
         return NetworkEvent_VoiceChannelModeChanged(
           serverId: dco_decode_String(raw[1]),
           channelId: dco_decode_String(raw[2]),
           mode: dco_decode_String(raw[3]),
           gossipNeighbors: dco_decode_list_String(raw[4]),
         );
-      case 121:
+      case 122:
         return NetworkEvent_MlsEpochChanged(
           serverId: dco_decode_String(raw[1]),
           epoch: dco_decode_u_64(raw[2]),
           sframeKey: dco_decode_list_prim_u_8_strict(raw[3]),
           channelId: dco_decode_opt_String(raw[4]),
         );
-      case 122:
+      case 123:
         return NetworkEvent_ConferenceJoinRequestReceived(
           confId: dco_decode_String(raw[1]),
           peerId: dco_decode_String(raw[2]),
           displayName: dco_decode_String(raw[3]),
           avatarHash: dco_decode_String(raw[4]),
         );
-      case 123:
+      case 124:
         return NetworkEvent_ConferenceJoinDenied(
           confId: dco_decode_String(raw[1]),
           reason: dco_decode_String(raw[2]),
         );
-      case 124:
+      case 125:
         return NetworkEvent_ConferenceLobbyInfo(
           confId: dco_decode_String(raw[1]),
           hostPeerId: dco_decode_String(raw[2]),
           hostName: dco_decode_String(raw[3]),
           hostAvatarHash: dco_decode_String(raw[4]),
         );
-      case 125:
+      case 126:
         return NetworkEvent_ConferenceAdmitted(
           confId: dco_decode_String(raw[1]),
         );
-      case 126:
+      case 127:
         return NetworkEvent_ConferenceChatMessage(
           confId: dco_decode_String(raw[1]),
           senderPeerId: dco_decode_String(raw[2]),
           text: dco_decode_String(raw[3]),
           timestamp: dco_decode_i_64(raw[4]),
         );
-      case 127:
+      case 128:
         return NetworkEvent_ConferenceEnded(
           confId: dco_decode_String(raw[1]),
           byPeerId: dco_decode_String(raw[2]),
         );
-      case 128:
+      case 129:
         return NetworkEvent_ConferenceKicked(
           confId: dco_decode_String(raw[1]),
           byPeerId: dco_decode_String(raw[2]),
         );
-      case 129:
+      case 130:
         return NetworkEvent_RecoveryPoolCreated(
           serverId: dco_decode_String(raw[1]),
           inviteLink: dco_decode_String(raw[2]),
         );
-      case 130:
+      case 131:
         return NetworkEvent_RecoveryPoolJoined(
           serverId: dco_decode_String(raw[1]),
         );
-      case 131:
+      case 132:
         return NetworkEvent_RecoveryPoolJoinFailed(
           serverId: dco_decode_String(raw[1]),
           reason: dco_decode_String(raw[2]),
         );
-      case 132:
+      case 133:
         return NetworkEvent_RecoveryPoolMemberJoined(
           serverId: dco_decode_String(raw[1]),
           peerId: dco_decode_String(raw[2]),
         );
-      case 133:
+      case 134:
         return NetworkEvent_RecoveryPoolMemberLeft(
           serverId: dco_decode_String(raw[1]),
           peerId: dco_decode_String(raw[2]),
         );
-      case 134:
+      case 135:
         return NetworkEvent_RecoveryPoolStatus(
           serverId: dco_decode_String(raw[1]),
           totalFiles: dco_decode_u_32(raw[2]),
@@ -20473,71 +20483,71 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           noShards: dco_decode_u_32(raw[5]),
           progressPct: dco_decode_f_32(raw[6]),
         );
-      case 135:
+      case 136:
         return NetworkEvent_RecoveryPoolShardTransferred(
           serverId: dco_decode_String(raw[1]),
           contentId: dco_decode_String(raw[2]),
           shardIndex: dco_decode_u_16(raw[3]),
         );
-      case 136:
+      case 137:
         return NetworkEvent_RecoveryPoolFileRecovered(
           serverId: dco_decode_String(raw[1]),
           contentId: dco_decode_String(raw[2]),
           diskPath: dco_decode_String(raw[3]),
         );
-      case 137:
+      case 138:
         return NetworkEvent_RecoveryPoolStopped(
           serverId: dco_decode_String(raw[1]),
         );
-      case 138:
-        return NetworkEvent_LicenseError(reason: dco_decode_String(raw[1]));
       case 139:
+        return NetworkEvent_LicenseError(reason: dco_decode_String(raw[1]));
+      case 140:
         return NetworkEvent_ServerUnavailable(
           serverId: dco_decode_String(raw[1]),
         );
-      case 140:
+      case 141:
         return NetworkEvent_ServerAvailable(
           serverId: dco_decode_String(raw[1]),
         );
-      case 141:
+      case 142:
         return NetworkEvent_ServerElsewhere(
           serverId: dco_decode_String(raw[1]),
           relay: dco_decode_opt_String(raw[2]),
           owned: dco_decode_bool(raw[3]),
         );
-      case 142:
-        return NetworkEvent_RelayDenied(kind: dco_decode_String(raw[1]));
       case 143:
+        return NetworkEvent_RelayDenied(kind: dco_decode_String(raw[1]));
+      case 144:
         return NetworkEvent_TwitchJoinRejected(
           serverId: dco_decode_String(raw[1]),
           reason: dco_decode_String(raw[2]),
         );
-      case 144:
+      case 145:
         return NetworkEvent_RoomBudgetUpdate(
           joined: dco_decode_u_32(raw[1]),
           limit: dco_decode_u_32(raw[2]),
         );
-      case 145:
-        return NetworkEvent_RoomCapHit(room: dco_decode_String(raw[1]));
       case 146:
+        return NetworkEvent_RoomCapHit(room: dco_decode_String(raw[1]));
+      case 147:
         return NetworkEvent_OverlayLookReceived(
           master: dco_decode_String(raw[1]),
         );
-      case 147:
+      case 148:
         return NetworkEvent_OverlayPersonRemoved(
           master: dco_decode_String(raw[1]),
         );
-      case 148:
+      case 149:
         return NetworkEvent_OverlayFieldChanged(
           master: dco_decode_String(raw[1]),
         );
-      case 149:
-        return NetworkEvent_OverlayPortChanged(port: dco_decode_u_16(raw[1]));
       case 150:
+        return NetworkEvent_OverlayPortChanged(port: dco_decode_u_16(raw[1]));
+      case 151:
         return NetworkEvent_OverlayStreamsChanged(
           open: dco_decode_u_32(raw[1]),
         );
-      case 151:
+      case 152:
         return NetworkEvent_ChannelOlderPage(
           serverId: dco_decode_String(raw[1]),
           channelId: dco_decode_String(raw[2]),
@@ -20549,7 +20559,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           end: dco_decode_peek_end_ffi(raw[8]),
           retryMs: dco_decode_u_32(raw[9]),
         );
-      case 152:
+      case 153:
         return NetworkEvent_ChannelPeekedChanged(
           serverId: dco_decode_String(raw[1]),
           channelId: dco_decode_String(raw[2]),
@@ -20558,7 +20568,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           newText: dco_decode_opt_String(raw[5]),
           editedAt: dco_decode_opt_box_autoadd_i_64(raw[6]),
         );
-      case 153:
+      case 154:
         return NetworkEvent_ChannelPinnedPage(
           serverId: dco_decode_String(raw[1]),
           channelId: dco_decode_String(raw[2]),
@@ -21051,6 +21061,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       hasPassword: dco_decode_bool(arr[1]),
       hasOsKeychain: dco_decode_bool(arr[2]),
       osKeychainAvailable: dco_decode_bool(arr[3]),
+    );
+  }
+
+  @protected
+  PrunedChannelFfi dco_decode_pruned_channel_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    return PrunedChannelFfi(
+      serverId: dco_decode_String(arr[0]),
+      channelId: dco_decode_String(arr[1]),
+      fromMs: dco_decode_i_64(arr[2]),
+      toMs: dco_decode_i_64(arr[3]),
+      whole: dco_decode_bool(arr[4]),
     );
   }
 
@@ -23613,6 +23638,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<PrunedChannelFfi> sse_decode_list_pruned_channel_ffi(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <PrunedChannelFfi>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_pruned_channel_ffi(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
   List<ReadMarkerEntry> sse_decode_list_read_marker_entry(
     SseDeserializer deserializer,
   ) {
@@ -24940,6 +24979,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       case 110:
         return NetworkEvent_DeviceKindsChanged();
       case 111:
+        var var_channels = sse_decode_list_pruned_channel_ffi(deserializer);
+        return NetworkEvent_ChannelHistoryPruned(channels: var_channels);
+      case 112:
         var var_serverId = sse_decode_String(deserializer);
         var var_channelId = sse_decode_String(deserializer);
         var var_peerId = sse_decode_String(deserializer);
@@ -24950,7 +24992,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           peerId: var_peerId,
           isSelf: var_isSelf,
         );
-      case 112:
+      case 113:
         var var_serverId = sse_decode_String(deserializer);
         var var_channelId = sse_decode_String(deserializer);
         var var_peerId = sse_decode_String(deserializer);
@@ -24961,7 +25003,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           peerId: var_peerId,
           isSelf: var_isSelf,
         );
-      case 113:
+      case 114:
         var var_serverId = sse_decode_String(deserializer);
         var var_channelId = sse_decode_String(deserializer);
         var var_peerId = sse_decode_String(deserializer);
@@ -24974,7 +25016,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           signalType: var_signalType,
           payload: var_payload,
         );
-      case 114:
+      case 115:
         var var_fromPeer = sse_decode_String(deserializer);
         var var_signalType = sse_decode_String(deserializer);
         var var_payload = sse_decode_String(deserializer);
@@ -24983,20 +25025,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           signalType: var_signalType,
           payload: var_payload,
         );
-      case 115:
+      case 116:
         var var_peerId = sse_decode_String(deserializer);
         var var_online = sse_decode_bool(deserializer);
         return NetworkEvent_MediaForwarderInfo(
           peerId: var_peerId,
           online: var_online,
         );
-      case 116:
-        var var_peerId = sse_decode_String(deserializer);
-        return NetworkEvent_GossipConnect(peerId: var_peerId);
       case 117:
         var var_peerId = sse_decode_String(deserializer);
-        return NetworkEvent_GossipDisconnect(peerId: var_peerId);
+        return NetworkEvent_GossipConnect(peerId: var_peerId);
       case 118:
+        var var_peerId = sse_decode_String(deserializer);
+        return NetworkEvent_GossipDisconnect(peerId: var_peerId);
+      case 119:
         var var_broadcastId = sse_decode_String(deserializer);
         var var_ttl = sse_decode_u_8(deserializer);
         var var_originPeerId = sse_decode_String(deserializer);
@@ -25019,14 +25061,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           serverId: var_serverId,
           channelId: var_channelId,
         );
-      case 119:
+      case 120:
         var var_targets = sse_decode_list_String(deserializer);
         var var_payload = sse_decode_list_prim_u_8_strict(deserializer);
         return NetworkEvent_GossipRelayOp(
           targets: var_targets,
           payload: var_payload,
         );
-      case 120:
+      case 121:
         var var_serverId = sse_decode_String(deserializer);
         var var_channelId = sse_decode_String(deserializer);
         var var_mode = sse_decode_String(deserializer);
@@ -25037,7 +25079,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           mode: var_mode,
           gossipNeighbors: var_gossipNeighbors,
         );
-      case 121:
+      case 122:
         var var_serverId = sse_decode_String(deserializer);
         var var_epoch = sse_decode_u_64(deserializer);
         var var_sframeKey = sse_decode_list_prim_u_8_strict(deserializer);
@@ -25048,7 +25090,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sframeKey: var_sframeKey,
           channelId: var_channelId,
         );
-      case 122:
+      case 123:
         var var_confId = sse_decode_String(deserializer);
         var var_peerId = sse_decode_String(deserializer);
         var var_displayName = sse_decode_String(deserializer);
@@ -25059,14 +25101,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           displayName: var_displayName,
           avatarHash: var_avatarHash,
         );
-      case 123:
+      case 124:
         var var_confId = sse_decode_String(deserializer);
         var var_reason = sse_decode_String(deserializer);
         return NetworkEvent_ConferenceJoinDenied(
           confId: var_confId,
           reason: var_reason,
         );
-      case 124:
+      case 125:
         var var_confId = sse_decode_String(deserializer);
         var var_hostPeerId = sse_decode_String(deserializer);
         var var_hostName = sse_decode_String(deserializer);
@@ -25077,10 +25119,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           hostName: var_hostName,
           hostAvatarHash: var_hostAvatarHash,
         );
-      case 125:
+      case 126:
         var var_confId = sse_decode_String(deserializer);
         return NetworkEvent_ConferenceAdmitted(confId: var_confId);
-      case 126:
+      case 127:
         var var_confId = sse_decode_String(deserializer);
         var var_senderPeerId = sse_decode_String(deserializer);
         var var_text = sse_decode_String(deserializer);
@@ -25091,52 +25133,52 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           text: var_text,
           timestamp: var_timestamp,
         );
-      case 127:
+      case 128:
         var var_confId = sse_decode_String(deserializer);
         var var_byPeerId = sse_decode_String(deserializer);
         return NetworkEvent_ConferenceEnded(
           confId: var_confId,
           byPeerId: var_byPeerId,
         );
-      case 128:
+      case 129:
         var var_confId = sse_decode_String(deserializer);
         var var_byPeerId = sse_decode_String(deserializer);
         return NetworkEvent_ConferenceKicked(
           confId: var_confId,
           byPeerId: var_byPeerId,
         );
-      case 129:
+      case 130:
         var var_serverId = sse_decode_String(deserializer);
         var var_inviteLink = sse_decode_String(deserializer);
         return NetworkEvent_RecoveryPoolCreated(
           serverId: var_serverId,
           inviteLink: var_inviteLink,
         );
-      case 130:
+      case 131:
         var var_serverId = sse_decode_String(deserializer);
         return NetworkEvent_RecoveryPoolJoined(serverId: var_serverId);
-      case 131:
+      case 132:
         var var_serverId = sse_decode_String(deserializer);
         var var_reason = sse_decode_String(deserializer);
         return NetworkEvent_RecoveryPoolJoinFailed(
           serverId: var_serverId,
           reason: var_reason,
         );
-      case 132:
+      case 133:
         var var_serverId = sse_decode_String(deserializer);
         var var_peerId = sse_decode_String(deserializer);
         return NetworkEvent_RecoveryPoolMemberJoined(
           serverId: var_serverId,
           peerId: var_peerId,
         );
-      case 133:
+      case 134:
         var var_serverId = sse_decode_String(deserializer);
         var var_peerId = sse_decode_String(deserializer);
         return NetworkEvent_RecoveryPoolMemberLeft(
           serverId: var_serverId,
           peerId: var_peerId,
         );
-      case 134:
+      case 135:
         var var_serverId = sse_decode_String(deserializer);
         var var_totalFiles = sse_decode_u_32(deserializer);
         var var_reconstructable = sse_decode_u_32(deserializer);
@@ -25151,7 +25193,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           noShards: var_noShards,
           progressPct: var_progressPct,
         );
-      case 135:
+      case 136:
         var var_serverId = sse_decode_String(deserializer);
         var var_contentId = sse_decode_String(deserializer);
         var var_shardIndex = sse_decode_u_16(deserializer);
@@ -25160,7 +25202,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           contentId: var_contentId,
           shardIndex: var_shardIndex,
         );
-      case 136:
+      case 137:
         var var_serverId = sse_decode_String(deserializer);
         var var_contentId = sse_decode_String(deserializer);
         var var_diskPath = sse_decode_String(deserializer);
@@ -25169,19 +25211,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           contentId: var_contentId,
           diskPath: var_diskPath,
         );
-      case 137:
+      case 138:
         var var_serverId = sse_decode_String(deserializer);
         return NetworkEvent_RecoveryPoolStopped(serverId: var_serverId);
-      case 138:
+      case 139:
         var var_reason = sse_decode_String(deserializer);
         return NetworkEvent_LicenseError(reason: var_reason);
-      case 139:
-        var var_serverId = sse_decode_String(deserializer);
-        return NetworkEvent_ServerUnavailable(serverId: var_serverId);
       case 140:
         var var_serverId = sse_decode_String(deserializer);
-        return NetworkEvent_ServerAvailable(serverId: var_serverId);
+        return NetworkEvent_ServerUnavailable(serverId: var_serverId);
       case 141:
+        var var_serverId = sse_decode_String(deserializer);
+        return NetworkEvent_ServerAvailable(serverId: var_serverId);
+      case 142:
         var var_serverId = sse_decode_String(deserializer);
         var var_relay = sse_decode_opt_String(deserializer);
         var var_owned = sse_decode_bool(deserializer);
@@ -25190,42 +25232,42 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           relay: var_relay,
           owned: var_owned,
         );
-      case 142:
+      case 143:
         var var_kind = sse_decode_String(deserializer);
         return NetworkEvent_RelayDenied(kind: var_kind);
-      case 143:
+      case 144:
         var var_serverId = sse_decode_String(deserializer);
         var var_reason = sse_decode_String(deserializer);
         return NetworkEvent_TwitchJoinRejected(
           serverId: var_serverId,
           reason: var_reason,
         );
-      case 144:
+      case 145:
         var var_joined = sse_decode_u_32(deserializer);
         var var_limit = sse_decode_u_32(deserializer);
         return NetworkEvent_RoomBudgetUpdate(
           joined: var_joined,
           limit: var_limit,
         );
-      case 145:
+      case 146:
         var var_room = sse_decode_String(deserializer);
         return NetworkEvent_RoomCapHit(room: var_room);
-      case 146:
-        var var_master = sse_decode_String(deserializer);
-        return NetworkEvent_OverlayLookReceived(master: var_master);
       case 147:
         var var_master = sse_decode_String(deserializer);
-        return NetworkEvent_OverlayPersonRemoved(master: var_master);
+        return NetworkEvent_OverlayLookReceived(master: var_master);
       case 148:
         var var_master = sse_decode_String(deserializer);
-        return NetworkEvent_OverlayFieldChanged(master: var_master);
+        return NetworkEvent_OverlayPersonRemoved(master: var_master);
       case 149:
+        var var_master = sse_decode_String(deserializer);
+        return NetworkEvent_OverlayFieldChanged(master: var_master);
+      case 150:
         var var_port = sse_decode_u_16(deserializer);
         return NetworkEvent_OverlayPortChanged(port: var_port);
-      case 150:
+      case 151:
         var var_open = sse_decode_u_32(deserializer);
         return NetworkEvent_OverlayStreamsChanged(open: var_open);
-      case 151:
+      case 152:
         var var_serverId = sse_decode_String(deserializer);
         var var_channelId = sse_decode_String(deserializer);
         var var_request = sse_decode_u_32(deserializer);
@@ -25246,7 +25288,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           end: var_end,
           retryMs: var_retryMs,
         );
-      case 152:
+      case 153:
         var var_serverId = sse_decode_String(deserializer);
         var var_channelId = sse_decode_String(deserializer);
         var var_messageId = sse_decode_String(deserializer);
@@ -25261,7 +25303,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           newText: var_newText,
           editedAt: var_editedAt,
         );
-      case 153:
+      case 154:
         var var_serverId = sse_decode_String(deserializer);
         var var_channelId = sse_decode_String(deserializer);
         var var_request = sse_decode_u_32(deserializer);
@@ -25966,6 +26008,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       hasPassword: var_hasPassword,
       hasOsKeychain: var_hasOsKeychain,
       osKeychainAvailable: var_osKeychainAvailable,
+    );
+  }
+
+  @protected
+  PrunedChannelFfi sse_decode_pruned_channel_ffi(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_serverId = sse_decode_String(deserializer);
+    var var_channelId = sse_decode_String(deserializer);
+    var var_fromMs = sse_decode_i_64(deserializer);
+    var var_toMs = sse_decode_i_64(deserializer);
+    var var_whole = sse_decode_bool(deserializer);
+    return PrunedChannelFfi(
+      serverId: var_serverId,
+      channelId: var_channelId,
+      fromMs: var_fromMs,
+      toMs: var_toMs,
+      whole: var_whole,
     );
   }
 
@@ -28458,6 +28517,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_list_pruned_channel_ffi(
+    List<PrunedChannelFfi> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_pruned_channel_ffi(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_list_read_marker_entry(
     List<ReadMarkerEntry> self,
     SseSerializer serializer,
@@ -29704,13 +29775,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_i_64(startedMs, serializer);
       case NetworkEvent_DeviceKindsChanged():
         sse_encode_i_32(110, serializer);
+      case NetworkEvent_ChannelHistoryPruned(channels: final channels):
+        sse_encode_i_32(111, serializer);
+        sse_encode_list_pruned_channel_ffi(channels, serializer);
       case NetworkEvent_VoiceChannelJoined(
         serverId: final serverId,
         channelId: final channelId,
         peerId: final peerId,
         isSelf: final isSelf,
       ):
-        sse_encode_i_32(111, serializer);
+        sse_encode_i_32(112, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(channelId, serializer);
         sse_encode_String(peerId, serializer);
@@ -29721,7 +29795,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         peerId: final peerId,
         isSelf: final isSelf,
       ):
-        sse_encode_i_32(112, serializer);
+        sse_encode_i_32(113, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(channelId, serializer);
         sse_encode_String(peerId, serializer);
@@ -29733,7 +29807,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         signalType: final signalType,
         payload: final payload,
       ):
-        sse_encode_i_32(113, serializer);
+        sse_encode_i_32(114, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(channelId, serializer);
         sse_encode_String(peerId, serializer);
@@ -29744,7 +29818,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         signalType: final signalType,
         payload: final payload,
       ):
-        sse_encode_i_32(114, serializer);
+        sse_encode_i_32(115, serializer);
         sse_encode_String(fromPeer, serializer);
         sse_encode_String(signalType, serializer);
         sse_encode_String(payload, serializer);
@@ -29752,14 +29826,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         peerId: final peerId,
         online: final online,
       ):
-        sse_encode_i_32(115, serializer);
+        sse_encode_i_32(116, serializer);
         sse_encode_String(peerId, serializer);
         sse_encode_bool(online, serializer);
       case NetworkEvent_GossipConnect(peerId: final peerId):
-        sse_encode_i_32(116, serializer);
+        sse_encode_i_32(117, serializer);
         sse_encode_String(peerId, serializer);
       case NetworkEvent_GossipDisconnect(peerId: final peerId):
-        sse_encode_i_32(117, serializer);
+        sse_encode_i_32(118, serializer);
         sse_encode_String(peerId, serializer);
       case NetworkEvent_GossipRelayFile(
         broadcastId: final broadcastId,
@@ -29773,7 +29847,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         serverId: final serverId,
         channelId: final channelId,
       ):
-        sse_encode_i_32(118, serializer);
+        sse_encode_i_32(119, serializer);
         sse_encode_String(broadcastId, serializer);
         sse_encode_u_8(ttl, serializer);
         sse_encode_String(originPeerId, serializer);
@@ -29788,7 +29862,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         targets: final targets,
         payload: final payload,
       ):
-        sse_encode_i_32(119, serializer);
+        sse_encode_i_32(120, serializer);
         sse_encode_list_String(targets, serializer);
         sse_encode_list_prim_u_8_strict(payload, serializer);
       case NetworkEvent_VoiceChannelModeChanged(
@@ -29797,7 +29871,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         mode: final mode,
         gossipNeighbors: final gossipNeighbors,
       ):
-        sse_encode_i_32(120, serializer);
+        sse_encode_i_32(121, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(channelId, serializer);
         sse_encode_String(mode, serializer);
@@ -29808,7 +29882,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sframeKey: final sframeKey,
         channelId: final channelId,
       ):
-        sse_encode_i_32(121, serializer);
+        sse_encode_i_32(122, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_u_64(epoch, serializer);
         sse_encode_list_prim_u_8_strict(sframeKey, serializer);
@@ -29819,7 +29893,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         displayName: final displayName,
         avatarHash: final avatarHash,
       ):
-        sse_encode_i_32(122, serializer);
+        sse_encode_i_32(123, serializer);
         sse_encode_String(confId, serializer);
         sse_encode_String(peerId, serializer);
         sse_encode_String(displayName, serializer);
@@ -29828,7 +29902,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         confId: final confId,
         reason: final reason,
       ):
-        sse_encode_i_32(123, serializer);
+        sse_encode_i_32(124, serializer);
         sse_encode_String(confId, serializer);
         sse_encode_String(reason, serializer);
       case NetworkEvent_ConferenceLobbyInfo(
@@ -29837,13 +29911,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         hostName: final hostName,
         hostAvatarHash: final hostAvatarHash,
       ):
-        sse_encode_i_32(124, serializer);
+        sse_encode_i_32(125, serializer);
         sse_encode_String(confId, serializer);
         sse_encode_String(hostPeerId, serializer);
         sse_encode_String(hostName, serializer);
         sse_encode_String(hostAvatarHash, serializer);
       case NetworkEvent_ConferenceAdmitted(confId: final confId):
-        sse_encode_i_32(125, serializer);
+        sse_encode_i_32(126, serializer);
         sse_encode_String(confId, serializer);
       case NetworkEvent_ConferenceChatMessage(
         confId: final confId,
@@ -29851,7 +29925,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         text: final text,
         timestamp: final timestamp,
       ):
-        sse_encode_i_32(126, serializer);
+        sse_encode_i_32(127, serializer);
         sse_encode_String(confId, serializer);
         sse_encode_String(senderPeerId, serializer);
         sse_encode_String(text, serializer);
@@ -29860,45 +29934,45 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         confId: final confId,
         byPeerId: final byPeerId,
       ):
-        sse_encode_i_32(127, serializer);
+        sse_encode_i_32(128, serializer);
         sse_encode_String(confId, serializer);
         sse_encode_String(byPeerId, serializer);
       case NetworkEvent_ConferenceKicked(
         confId: final confId,
         byPeerId: final byPeerId,
       ):
-        sse_encode_i_32(128, serializer);
+        sse_encode_i_32(129, serializer);
         sse_encode_String(confId, serializer);
         sse_encode_String(byPeerId, serializer);
       case NetworkEvent_RecoveryPoolCreated(
         serverId: final serverId,
         inviteLink: final inviteLink,
       ):
-        sse_encode_i_32(129, serializer);
+        sse_encode_i_32(130, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(inviteLink, serializer);
       case NetworkEvent_RecoveryPoolJoined(serverId: final serverId):
-        sse_encode_i_32(130, serializer);
+        sse_encode_i_32(131, serializer);
         sse_encode_String(serverId, serializer);
       case NetworkEvent_RecoveryPoolJoinFailed(
         serverId: final serverId,
         reason: final reason,
       ):
-        sse_encode_i_32(131, serializer);
+        sse_encode_i_32(132, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(reason, serializer);
       case NetworkEvent_RecoveryPoolMemberJoined(
         serverId: final serverId,
         peerId: final peerId,
       ):
-        sse_encode_i_32(132, serializer);
+        sse_encode_i_32(133, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(peerId, serializer);
       case NetworkEvent_RecoveryPoolMemberLeft(
         serverId: final serverId,
         peerId: final peerId,
       ):
-        sse_encode_i_32(133, serializer);
+        sse_encode_i_32(134, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(peerId, serializer);
       case NetworkEvent_RecoveryPoolStatus(
@@ -29909,7 +29983,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         noShards: final noShards,
         progressPct: final progressPct,
       ):
-        sse_encode_i_32(134, serializer);
+        sse_encode_i_32(135, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_u_32(totalFiles, serializer);
         sse_encode_u_32(reconstructable, serializer);
@@ -29921,7 +29995,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         contentId: final contentId,
         shardIndex: final shardIndex,
       ):
-        sse_encode_i_32(135, serializer);
+        sse_encode_i_32(136, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(contentId, serializer);
         sse_encode_u_16(shardIndex, serializer);
@@ -29930,65 +30004,65 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         contentId: final contentId,
         diskPath: final diskPath,
       ):
-        sse_encode_i_32(136, serializer);
+        sse_encode_i_32(137, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(contentId, serializer);
         sse_encode_String(diskPath, serializer);
       case NetworkEvent_RecoveryPoolStopped(serverId: final serverId):
-        sse_encode_i_32(137, serializer);
+        sse_encode_i_32(138, serializer);
         sse_encode_String(serverId, serializer);
       case NetworkEvent_LicenseError(reason: final reason):
-        sse_encode_i_32(138, serializer);
+        sse_encode_i_32(139, serializer);
         sse_encode_String(reason, serializer);
       case NetworkEvent_ServerUnavailable(serverId: final serverId):
-        sse_encode_i_32(139, serializer);
+        sse_encode_i_32(140, serializer);
         sse_encode_String(serverId, serializer);
       case NetworkEvent_ServerAvailable(serverId: final serverId):
-        sse_encode_i_32(140, serializer);
+        sse_encode_i_32(141, serializer);
         sse_encode_String(serverId, serializer);
       case NetworkEvent_ServerElsewhere(
         serverId: final serverId,
         relay: final relay,
         owned: final owned,
       ):
-        sse_encode_i_32(141, serializer);
+        sse_encode_i_32(142, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_opt_String(relay, serializer);
         sse_encode_bool(owned, serializer);
       case NetworkEvent_RelayDenied(kind: final kind):
-        sse_encode_i_32(142, serializer);
+        sse_encode_i_32(143, serializer);
         sse_encode_String(kind, serializer);
       case NetworkEvent_TwitchJoinRejected(
         serverId: final serverId,
         reason: final reason,
       ):
-        sse_encode_i_32(143, serializer);
+        sse_encode_i_32(144, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(reason, serializer);
       case NetworkEvent_RoomBudgetUpdate(
         joined: final joined,
         limit: final limit,
       ):
-        sse_encode_i_32(144, serializer);
+        sse_encode_i_32(145, serializer);
         sse_encode_u_32(joined, serializer);
         sse_encode_u_32(limit, serializer);
       case NetworkEvent_RoomCapHit(room: final room):
-        sse_encode_i_32(145, serializer);
+        sse_encode_i_32(146, serializer);
         sse_encode_String(room, serializer);
       case NetworkEvent_OverlayLookReceived(master: final master):
-        sse_encode_i_32(146, serializer);
-        sse_encode_String(master, serializer);
-      case NetworkEvent_OverlayPersonRemoved(master: final master):
         sse_encode_i_32(147, serializer);
         sse_encode_String(master, serializer);
-      case NetworkEvent_OverlayFieldChanged(master: final master):
+      case NetworkEvent_OverlayPersonRemoved(master: final master):
         sse_encode_i_32(148, serializer);
         sse_encode_String(master, serializer);
-      case NetworkEvent_OverlayPortChanged(port: final port):
+      case NetworkEvent_OverlayFieldChanged(master: final master):
         sse_encode_i_32(149, serializer);
+        sse_encode_String(master, serializer);
+      case NetworkEvent_OverlayPortChanged(port: final port):
+        sse_encode_i_32(150, serializer);
         sse_encode_u_16(port, serializer);
       case NetworkEvent_OverlayStreamsChanged(open: final open):
-        sse_encode_i_32(150, serializer);
+        sse_encode_i_32(151, serializer);
         sse_encode_u_32(open, serializer);
       case NetworkEvent_ChannelOlderPage(
         serverId: final serverId,
@@ -30001,7 +30075,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         end: final end,
         retryMs: final retryMs,
       ):
-        sse_encode_i_32(151, serializer);
+        sse_encode_i_32(152, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(channelId, serializer);
         sse_encode_u_32(request, serializer);
@@ -30019,7 +30093,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         newText: final newText,
         editedAt: final editedAt,
       ):
-        sse_encode_i_32(152, serializer);
+        sse_encode_i_32(153, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(channelId, serializer);
         sse_encode_String(messageId, serializer);
@@ -30035,7 +30109,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         end: final end,
         retryMs: final retryMs,
       ):
-        sse_encode_i_32(153, serializer);
+        sse_encode_i_32(154, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(channelId, serializer);
         sse_encode_u_32(request, serializer);
@@ -30634,6 +30708,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.hasPassword, serializer);
     sse_encode_bool(self.hasOsKeychain, serializer);
     sse_encode_bool(self.osKeychainAvailable, serializer);
+  }
+
+  @protected
+  void sse_encode_pruned_channel_ffi(
+    PrunedChannelFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.serverId, serializer);
+    sse_encode_String(self.channelId, serializer);
+    sse_encode_i_64(self.fromMs, serializer);
+    sse_encode_i_64(self.toMs, serializer);
+    sse_encode_bool(self.whole, serializer);
   }
 
   @protected
