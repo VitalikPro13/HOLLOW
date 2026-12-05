@@ -26,6 +26,8 @@ pub(crate) const MAX_LABEL_COLOR_BYTES: usize = 16;
 pub(crate) const MAX_LABELS_PER_MEMBER: usize = 16;
 pub(crate) const MAX_REMEMBERED_LABELS_PER_MEMBER: usize = 32;
 
+// Listed for the budget test; the fold reads them where they are defined.
+#[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use super::server_state::{MAX_SERVER_EMOTES, MAX_SERVER_STICKERS};
 
 /// Entries of the channel layout: every live channel plus categories and separators.
@@ -127,6 +129,8 @@ pub(crate) const PIN_TOMBSTONES_KEPT: usize = 10;
 pub(crate) const EMOTE_TOMBSTONES_KEPT: usize = 100;
 pub(crate) const STICKER_TOMBSTONES_KEPT: usize = 100;
 
+// Listed for the budget test; the fold reads them where they are defined.
+#[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use super::dominance::{WITHDRAWN_MAX, WITHDRAWN_PER_JOINER};
 
 /// [`ELEM_FLOOR_LAG_MS`], or a test's.
@@ -287,3 +291,7 @@ pub(crate) fn clear_for_test() {
     NEWER_SETTINGS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     OLD_FOLDS.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
+
+#[cfg(test)]
+#[path = "limits_tests.rs"]
+mod limits_tests;
