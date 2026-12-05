@@ -29,8 +29,10 @@ pub(super) const CHECKPOINT_MIN_GAP_MS: u64 = 3600 * 1000;
 /// The generation of the rules a fold judges by (`op_allowed`, the apply rules, the
 /// whole-state trims). Bump it with every such change: it rides the saved print, so the
 /// first start of a build with new rules refolds every anchored server from its log once.
-/// 1 = HOL-SEC-258 (pins). 2 = a pin's post author (T5b F1).
-pub(crate) const FOLD_RULES: u32 = 2;
+/// 1 = HOL-SEC-258 (pins). 2 = a pin's post author (T5b F1). 3 = HOL-SEC-260..266 (caps,
+/// bounds, records, sanctions) and 0.14.4's rules (271 withdrawals, 272 openings, 275
+/// assignments), whose release line had no generation of its own.
+pub(crate) const FOLD_RULES: u32 = 3;
 
 fn rules_print(print: String) -> String {
     format!("r{FOLD_RULES}/{print}")
@@ -2667,8 +2669,9 @@ impl ServerState {
             for gone in self.op_log.drain(..excess) {
                 self.op_log_dedup.remove(&(gone.author, gone.hlc));
             }
-            // A legacy state is never folded again: its pins are trimmed as a base's are.
+            // A legacy state is never folded again: it is trimmed as a base is.
             self.retain_foldable_pins();
+            self.retain_bounded();
             return false;
         }
         if checkpointed && self.owner_pin.is_none() {
@@ -6101,6 +6104,8 @@ mod tests {
     /// checkpoint has a bound of its own, far above a 512-identity state.
     #[test]
     fn an_op_past_its_byte_bound_is_refused() {
+        // A name the HOL-SEC-262 bound refuses: this measures the byte door alone.
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
         let mut r = joiner(&sid, 9);
@@ -6125,6 +6130,8 @@ mod tests {
     /// same trees as one that folded everything at once.
     #[test]
     fn a_joiner_built_op_by_op_charges_as_a_whole_rebuild_does() {
+        // Bulk filler the HOL-SEC-261/262 bounds refuse: these measure the quota alone.
+        crate::crdt::limits::fold_as_014("*", true);
         let (_owner, history, t) = staffed();
         let sid = history[0].server_id.clone();
         let mut all = history.clone();

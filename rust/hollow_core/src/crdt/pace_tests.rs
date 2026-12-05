@@ -266,3 +266,20 @@ fn a_014_answerer_never_waits() {
     limits::fold_as_014(&owner, false);
     assert_eq!(v, Verdict::Admit);
 }
+
+/// The span cap never clears, so its joiner is told instead of left waiting.
+#[test]
+fn the_span_cap_is_refused_with_a_reason_never_a_wait() {
+    let (mut s, owner) = server(5000);
+    let (churn, churn_id) = joiner(0);
+    let wall = crate::crdt::hlc::wall_clock_ms();
+    let mut at = wall - 40 * DAY;
+    for _ in 0..limits::MAX_SPANS_PER_IDENTITY {
+        admit(&mut s, &owner, &churn, at);
+        leave(&mut s, &churn_id, at + 10);
+        at += 1000;
+    }
+    let ask = JoinAsk::sign_for_invite("s1", wall as i64, &key_text(9), &churn).unwrap();
+    assert_eq!(verdict_of(&s, &churn, &ask), Verdict::Refuse { reason: join_verdict::REJOIN_LIMIT.into(), settles: true });
+    assert!(!join_verdict::may_keep(&verdict_of(&s, &churn, &ask), "s1", &churn_id, false, false, Some(&ask)), "a refused ask keeps nothing");
+}

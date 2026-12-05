@@ -28,6 +28,58 @@ pub(crate) const MAX_REMEMBERED_LABELS_PER_MEMBER: usize = 32;
 
 pub(crate) use super::server_state::{MAX_SERVER_EMOTES, MAX_SERVER_STICKERS};
 
+/// Entries of the channel layout: every live channel plus categories and separators.
+pub(crate) const MAX_LAYOUT_ITEMS: usize = MAX_CHANNELS + 200;
+
+/// Bytes a whole state keeps of a setting no build reads (one a newer build wrote).
+pub(crate) const MAX_UNKNOWN_SETTING_BYTES: usize = 4096;
+
+/// The server settings this build reads or writes, each with the most bytes its value may
+/// hold (HOL-SEC-262). Every bound sits above what the key's reader parses as valid, so
+/// 0.15 is never stricter about a value than 0.14 reads it. A key a newer build adds is
+/// refused here: it joins this list, with its bound, in the diff that adds it.
+pub(crate) const SETTINGS: &[(&str, usize)] = &[
+    ("description", 4096),
+    // Base64 of a still icon (`image_convert::MAX_SERVER_ICON_STILL_BYTES`), with room
+    // for icons made before that cap.
+    ("server_avatar", 256 * 1024),
+    ("server_avatar_anim", 64),
+    ("server_banner", 64),
+    ("server_banner_animated", 16),
+    ("is_private", 16),
+    ("is_nsfw", 16),
+    ("max_members", 20),
+    ("max_file_size_mb", 20),
+    ("min_pledge_mb", 20),
+    ("relay_catchup_secs", 20),
+    ("twitch_verification_enabled", 16),
+    ("twitch_owner_verify", 16),
+    ("twitch_require_sub", 16),
+    ("twitch_min_follow_days", 20),
+    ("twitch_channel_id", 32),
+    ("twitch_channel_name", 25),
+    ("retention_files", 16),
+    ("retention_messages", 16),
+    ("retention_files_since", 20),
+    ("retention_messages_since", 20),
+    (super::server_state::VOICE_TEXT_CHAT_KEY, 16),
+    (super::server_state::HOME_RELAY_KEY, 256),
+    (FRESH_MEMBER_PACE_KEY, 20),
+];
+
+/// The bound of a listed setting; `None` for a key this build does not know.
+pub(crate) fn setting_bound(key: &str) -> Option<usize> {
+    #[cfg(test)]
+    if key.len() > 1 && key.starts_with('k') && key[1..].bytes().all(|b| b.is_ascii_digit()) {
+        // The digest fixtures' numbered registers.
+        return Some(64);
+    }
+    SETTINGS.iter().find(|(k, _)| *k == key).map(|(_, max)| *max)
+}
+
+/// A server name: 1 to 100 characters, none a control character.
+pub(crate) const MAX_SERVER_NAME_CHARS: usize = 100;
+
 /// 1 to `max` characters, none a control character (Unicode Cc only, so ZWJ emoji pass).
 pub(crate) fn valid_text(s: &str, max: usize) -> bool {
     !s.is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control)

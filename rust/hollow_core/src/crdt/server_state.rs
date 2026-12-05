@@ -201,6 +201,21 @@ fn name_fits(payload: &CrdtPayload) -> bool {
     }
 }
 
+/// A channel layout that parses, within `MAX_LAYOUT_ITEMS`, every entry within its
+/// bound (HOL-SEC-262).
+fn layout_fits(layout_json: &str) -> bool {
+    serde_json::from_str::<Vec<ChannelLayoutItem>>(layout_json).is_ok_and(|items| {
+        items.len() <= super::limits::MAX_LAYOUT_ITEMS
+            && items.iter().all(|item| match item {
+                ChannelLayoutItem::Category { name } => {
+                    name.chars().count() <= super::limits::MAX_NAME_CHARS && !name.chars().any(char::is_control)
+                }
+                ChannelLayoutItem::Channel { channel_id } => super::valid_channel_id(channel_id),
+                ChannelLayoutItem::Separator => true,
+            })
+    })
+}
+
 /// A channel's label list: bounded, label ids, no repeats (HOL-SEC-260).
 fn label_list_fits(labels: &[String]) -> bool {
     labels.len() <= super::limits::MAX_CHANNEL_LABELS
@@ -2176,6 +2191,22 @@ impl ServerState {
     pub(super) fn retain_well_formed_channels(&mut self) {
         self.channels.retain(|id, ch| super::valid_channel_id(id) && ch.channel_id == *id);
         self.retain_foldable_pins();
+        self.retain_bounded();
+    }
+
+    /// What no allowed op can write, out of a state no fold made (HOL-SEC-260..262): stamp
+    /// keys no op can name decide nothing, and an over-long name or setting reads as
+    /// garbage anyway. A newer build's small unknown setting stays in a base it wrote.
+    pub(super) fn retain_bounded(&mut self) {
+        use super::limits::{self, setting_bound, MAX_UNKNOWN_SETTING_BYTES};
+        self.stamps.channels.retain(|id, _| super::valid_channel_id(id));
+        self.stamps.labels.retain(|id, _| limits::valid_label_id(id));
+        self.stamps.emotes.retain(|name, _| super::valid_emote_name(name));
+        self.stamps.stickers.retain(|hash, _| super::valid_emote_hash(hash));
+        self.nicknames.retain(|_, r| name_fits(&CrdtPayload::NicknameChanged { peer_id: String::new(), nickname: r.read().clone() }));
+        self.twitch_usernames
+            .retain(|_, r| name_fits(&CrdtPayload::TwitchUsernameChanged { peer_id: String::new(), twitch_username: r.read().clone() }));
+        self.settings.retain(|key, r| r.read().len() <= setting_bound(key).unwrap_or(MAX_UNKNOWN_SETTING_BYTES));
     }
 
     /// The pins of a state no fold made (a saved legacy state) or that a fold must not
@@ -2667,6 +2698,10 @@ impl ServerState {
     }
 
     fn setting_allowed_for(&self, role: &MemberRole, perms: u32, key: &str, value: &str) -> bool {
+        // Only a key this build knows, within its bound (HOL-SEC-262).
+        if !self.folds_as_014() && super::limits::setting_bound(key).is_none_or(|max| value.len() > max) {
+            return false;
+        }
         match key {
             "retention_files" | "retention_messages" => {
                 *role == MemberRole::Owner
@@ -2735,8 +2770,8 @@ impl ServerState {
             CrdtPayload::ChannelRemoved { channel_id } => {
                 has(Permission::MANAGE_CHANNELS) && (!new || self.channels.contains_key(channel_id))
             }
-            CrdtPayload::ChannelLayoutUpdated { .. }
-            | CrdtPayload::ChannelGrantSet { .. }
+            CrdtPayload::ChannelLayoutUpdated { layout_json } => has(Permission::MANAGE_CHANNELS) && (!new || layout_fits(layout_json)),
+            CrdtPayload::ChannelGrantSet { .. }
             | CrdtPayload::ChannelGrantRevoked { .. } => has(Permission::MANAGE_CHANNELS),
             // A pin names a channel that exists at the op's point and an id a post can sign,
             // and a new one needs room under the cap there (HOL-SEC-258).
@@ -2784,7 +2819,9 @@ impl ServerState {
                 has(Permission::MANAGE_CHANNELS)
                     && self.channels.get(channel_id).is_some_and(|c| c.channel_type == ChannelType::Voice)
             }
-            CrdtPayload::ServerRenamed { .. } => has(Permission::MANAGE_SERVER),
+            CrdtPayload::ServerRenamed { new_name } => {
+                has(Permission::MANAGE_SERVER) && (!new || super::limits::valid_text(new_name, super::limits::MAX_SERVER_NAME_CHARS))
+            }
             CrdtPayload::JoinKeySet { secret } => role == MemberRole::Owner && join_secret_shape(&secret.0).is_some(),
             CrdtPayload::JoinLock { link, door, grants } => self.join_lock_allowed(op, &role, link, door.as_ref(), grants),
             CrdtPayload::DeviceRetired { device, ops, posts_until_ms, restore } => {
@@ -6670,6 +6707,9 @@ mod channel_cap_tests;
 #[cfg(test)]
 #[path = "member_bounds_tests.rs"]
 mod member_bounds_tests;
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod settings_tests;
 #[cfg(test)]
 #[path = "pin_author_tests.rs"]
 mod pin_author_tests;

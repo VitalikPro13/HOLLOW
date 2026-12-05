@@ -5,7 +5,7 @@
 //! and that bound read [`verdict`], so they never part.
 
 use crate::crdt::operations::{JoinAsk, MemberRole};
-use crate::crdt::server_state::ServerState;
+use crate::crdt::server_state::{AdmissionRefusal, ServerState};
 
 use super::twitch::{self, TwitchServerSettings};
 
@@ -127,32 +127,36 @@ pub(crate) fn verdict(
     if state.is_nsfw() && !nsfw_confirmed {
         return refuse(format!("nsfw_confirm:{}", state.name()), false);
     }
-    // Last, so every refusal a joiner can act on is told first.
-    if !already_member && paced(state, member_master, ask, twitch_proof_json) {
-        return Verdict::Wait;
+    // Last, so every refusal a joiner can act on is told first. The span cap never clears,
+    // so it is told; the pace clears within the day, so its joiner waits unanswered.
+    if !already_member {
+        match answered_refusal(state, member_master, ask, twitch_proof_json) {
+            Some(AdmissionRefusal::Spans) => return refuse(REJOIN_LIMIT.into(), true),
+            Some(AdmissionRefusal::Pace) => return Verdict::Wait,
+            _ => {}
+        }
     }
     Verdict::Admit
 }
+
+/// The refusal an identity that holds `MAX_SPANS_PER_IDENTITY` spans gets (HOL-SEC-264).
+pub(crate) const REJOIN_LIMIT: &str = "rejoin_limit";
 
 /// The display name an admission carries: the joiner's short id.
 pub(crate) fn admission_name(master: &str) -> String {
     format!("{}...{}", &master[..4.min(master.len())], &master[master.len().saturating_sub(4)..])
 }
 
-/// Whether the admission we would author now meets only the day's pace or the span cap
-/// (`AdmissionRefusal::{Pace, Spans}`), the rules an answerer judges for the fold.
-fn paced(state: &ServerState, master: &str, ask: Option<&JoinAsk>, twitch_proof_json: Option<&str>) -> bool {
+/// What the admission we would author now meets of every rule, the span cap and the pace
+/// included (the rules an answerer judges for the fold).
+fn answered_refusal(state: &ServerState, master: &str, ask: Option<&JoinAsk>, twitch_proof_json: Option<&str>) -> Option<AdmissionRefusal> {
     let payload = crate::crdt::operations::CrdtPayload::MemberAdded {
         peer_id: master.to_string(),
         display_name: admission_name(master),
         follow: TwitchServerSettings::from_server_state(state).and(twitch_proof_json.map(str::to_string)),
         ask: ask.cloned(),
     };
-    use crate::crdt::server_state::AdmissionRefusal;
-    matches!(
-        state.admission_probe(payload).and_then(|op| state.admission_refusal_answering(&op)),
-        Some(AdmissionRefusal::Pace | AdmissionRefusal::Spans)
-    )
+    state.admission_probe(payload).and_then(|op| state.admission_refusal_answering(&op))
 }
 
 /// Whether an ask may keep its asker's roster and card: only one the server would admit,
