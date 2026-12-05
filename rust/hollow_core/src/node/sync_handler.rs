@@ -5361,6 +5361,8 @@ pub(crate) async fn handle_grant_channel_access(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) -> bool {
+    // The fold judges a grant on the identity's own id, never a device's (HOL-SEC-260).
+    let peer_id = crate::crdt::resolve_identity(&peer_id);
     if let Some(state) = server_states.get(&server_id) {
         if !state.channels.contains_key(&channel_id) {
             return deny(event_tx, "Channel not found").await;
@@ -5397,6 +5399,7 @@ pub(crate) async fn handle_revoke_channel_access(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) -> bool {
+    let peer_id = crate::crdt::resolve_identity(&peer_id);
     author_broadcast_op(
         server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
         &server_id,

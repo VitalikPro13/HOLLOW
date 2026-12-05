@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::dominance::Judge;
+use super::dominance::{Floors, Judge};
 use super::hlc::HlcTimestamp;
 use super::operations::{CrdtOp, CrdtPayload, OpReject};
 use super::server_state::{fold_order, Anchor, MemberSpan, ServerState};
@@ -315,6 +315,8 @@ pub struct Base {
     pub generation: u64,
     pub parent: Option<[u8; 32]>,
     pub state: Arc<ServerState>,
+    /// Its own floors until the fold links it to its parent ([`Floors::over`]).
+    pub floors: Floors,
 }
 
 impl Base {
@@ -329,6 +331,7 @@ impl Base {
             covers: (!self.state.cp_stamped).then_some(&self.covers),
             floor: self.state.cp_floor.as_ref(),
             parent_retired: &[],
+            floors: Some(&self.floors),
         }
     }
 
@@ -827,7 +830,7 @@ impl ServerState {
     /// signed, and a try that is not kept waits `CHECKPOINT_MIN_GAP_MS` for the next.
     pub fn author_due_checkpoint(&mut self, me: &str, past_authors: &[String], now_ms: u64) -> Option<(CrdtOp, Ingested)> {
         let kept = self
-            .checkpoint_json(me, past_authors, now_ms)
+            .checkpoint_json_at(me, past_authors, now_ms, true)
             .filter(|json| checkpoint_fits(json))
             .and_then(|state| {
                 let covers = self.checkpoint_covers();
@@ -988,7 +991,22 @@ impl ServerState {
     /// vouches for: every current member from the start, and every author of a channel
     /// post it holds up to now.
     pub fn checkpoint_json(&self, me: &str, past_authors: &[String], now_ms: u64) -> Option<String> {
+        self.checkpoint_json_at(me, past_authors, now_ms, false)
+    }
+
+    /// `checkpoint_json`; a `cadence` one (`author_due_checkpoint`) alone advances the
+    /// element floor and compacts the cosmetic tables: a settling carries its parent's
+    /// floors and stamps unchanged (HOL-SEC-260).
+    fn checkpoint_json_at(&self, me: &str, past_authors: &[String], now_ms: u64, cadence: bool) -> Option<String> {
         let mut base = self.lean_snapshot();
+        if cadence {
+            let lag = super::limits::elem_floor_lag_ms();
+            let clock = self.hlc.as_ref().map_or(now_ms, |h| h.latest().physical_ms).min(now_ms);
+            if let Some(ms) = clock.checked_sub(lag) {
+                super::dominance::raise(&mut base.cp_elem_floor, &HlcTimestamp { physical_ms: ms, counter: 0, actor: String::new() });
+            }
+            base.compact_removed();
+        }
         base.owner_pin = None;
         base.checkpoint_hlc = None;
         base.retained_print = None;
@@ -1093,6 +1111,7 @@ impl ServerState {
         snap.cp_parent = None;
         snap.cp_stamped = false;
         snap.cp_floor = None;
+        snap.cp_elem_floor = None;
         snap.retained_print = None;
         Ok(snap)
     }
@@ -1424,6 +1443,12 @@ impl ServerState {
             })
     }
 
+    /// Whether a part A hold keeps `op`'s row: a floor may decide it, never drop it, so
+    /// the record settling still finds it (HOL-SEC-260).
+    fn part_a_keeps(&self, op: &CrdtOp) -> bool {
+        self.recovery.as_ref().is_some_and(|r| r.keeps(op))
+    }
+
     /// Where the base sends a live op that is not a checkpoint: to the fold, stored
     /// unfolded (decided by the base, not by its parent), or nowhere.
     fn door(&self, op: &CrdtOp, genesis: bool) -> Class {
@@ -1432,7 +1457,7 @@ impl ServerState {
             return Class::Fold;
         }
         match &self.parent {
-            Some(parent) if parent.judge().dominates(op, genesis) => Class::Drop,
+            Some(parent) if parent.judge().dominates(op, genesis) && !self.part_a_keeps(op) => Class::Drop,
             _ => Class::Row(RowKind::Dormant),
         }
     }
@@ -1531,14 +1556,20 @@ impl ServerState {
             .filter(|(_, reg)| *reg.read() == super::operations::MemberRole::Owner)
             .map(|(id, _)| id)
             .collect();
-        if parsed.server_id != self.server_id || parsed.deleted || owners != [&op.author] || parsed.cp_floor.as_ref().is_some_and(|f| f > covers) {
+        if parsed.server_id != self.server_id
+            || parsed.deleted
+            || owners != [&op.author]
+            || parsed.cp_floor.as_ref().is_some_and(|f| f > covers)
+            || !floors_behind(&parsed, &op.hlc)
+        {
             return None;
         }
         let parent = match &parsed.cp_parent {
             None => None,
             Some(text) => Some(<[u8; 32]>::try_from(hex::decode(text).ok()?).ok()?),
         };
-        Some(Base { hash, hlc: op.hlc.clone(), covers: covers.clone(), generation: parsed.cp_generation, parent, state: parsed })
+        let floors = Floors::of(&parsed);
+        Some(Base { hash, hlc: op.hlc.clone(), covers: covers.clone(), generation: parsed.cp_generation, parent, state: parsed, floors })
     }
 
     /// An op the device clause refused at the tail: parked as a row when the rules admit it
@@ -2028,6 +2059,13 @@ impl ServerState {
         }
         let base = bases.iter().filter(|(_, b)| eligible.contains(&b.hash)).max_by(|a, b| a.1.key().cmp(&b.1.key())).cloned();
         let parent = base.as_ref().and_then(|(_, b)| b.parent).and_then(|p| bases.iter().find(|(_, q)| q.hash == p).cloned());
+        // One effective floor per base: the door, the digest and the voids read the same.
+        let base = base.map(|(i, mut b)| {
+            if let Some((_, p)) = &parent {
+                b.floors = std::mem::take(&mut b.floors).over(&p.floors);
+            }
+            (i, b)
+        });
 
         let refold_pins = base.as_ref().map(|(_, b)| refold_pins(&b.state, now_ms)).unwrap_or_default();
         let rivals = self.rival_settlings(&all, &bases, base.as_ref().map(|(_, b)| b), owner.as_deref());
@@ -2067,7 +2105,13 @@ impl ServerState {
                 match &base {
                     Some((_, b)) if b.judge_over(parent.as_ref().map(|(_, p)| p)).dominates(op, genesis) => match &parent {
                         Some((_, p)) if p.judge().dominates(op, genesis) => {
-                            if me.as_deref() == Some(op.author.as_str()) { Class::Row(RowKind::Own) } else { Class::Drop }
+                            if me.as_deref() == Some(op.author.as_str()) {
+                                Class::Row(RowKind::Own)
+                            } else if self.part_a_keeps(op) {
+                                Class::Row(RowKind::Dormant)
+                            } else {
+                                Class::Drop
+                            }
                         }
                         _ => Class::Row(RowKind::Dormant),
                     },
@@ -2909,6 +2953,7 @@ impl ServerState {
     /// Rebase on `base`: replace everything materialized with its state.
     fn apply_base(&mut self, base: &Base, author: &str) {
         self.rebase_on((*base.state).clone(), author, &base.covers);
+        base.floors.write_into(self);
     }
 
     /// Whether this pin op can let in a held one of its channel: an unpin frees room for a
@@ -3129,6 +3174,15 @@ pub(super) fn cut_after(parent: &Base) -> Option<HlcTimestamp> {
 
 /// Whether stamped `child` agrees with its held `parent` on what it copies (section 7):
 /// else it is no base.
+/// Whether a checkpoint's floors stand where its writer at `clock` could put them: the
+/// element floor at least the lag behind, a count floor (a stamp it dropped) not ahead.
+fn floors_behind(state: &ServerState, clock: &HlcTimestamp) -> bool {
+    let lag = super::limits::elem_floor_lag_ms();
+    let st = &state.stamps;
+    state.cp_elem_floor.as_ref().is_none_or(|f| f.physical_ms.saturating_add(lag) <= clock.physical_ms)
+        && st.pin_floor.values().chain(&st.emote_floor).chain(&st.sticker_floor).all(|f| f <= clock)
+}
+
 fn agrees_with_parent(child: &Base, parent: &Base) -> bool {
     // A settling names itself; any other checkpoint copies its parent's.
     let settles_here = child.state.cp_settles.as_ref().is_some_and(|s| {
@@ -3403,7 +3457,7 @@ mod tests {
         let _ = r.ingest_remote(&history[..1]);
         let _ = r.ingest_remote(std::slice::from_ref(&cp));
         assert!(r.ask_withdrawn(&id(6), ask_at), "the checkpoint lost the withdrawal");
-        let judge = super::super::dominance::Judge { state: &r, covers: None, floor: None, parent_retired: &[] };
+        let judge = super::super::dominance::Judge { state: &r, covers: None, floor: None, parent_retired: &[], floors: None };
         assert!(judge.dominates(&w, true), "the base does not decide the withdrawal it carries");
         let admit = op_at(2, &sid, t + 20, P::MemberAdded {
             peer_id: id(6), display_name: "m".into(), follow: None,

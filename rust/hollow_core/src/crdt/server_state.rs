@@ -578,6 +578,12 @@ pub struct ServerState {
     /// it, so a stamped child never forgets what its unstamped ancestor decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cp_floor: Option<HlcTimestamp>,
+    /// Every element op (`dominance::element_op`: channels, layout, pins, labels,
+    /// assignments, emotes, stickers, grants) at or below this clock is decided. Only a
+    /// cadence checkpoint moves it, [`super::limits::ELEM_FLOOR_LAG_MS`] behind its
+    /// writer's clock (HOL-SEC-260).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cp_elem_floor: Option<HlcTimestamp>,
     /// In a 0.14 checkpoint's own state (DEVICE_PROOF_DESIGN section 7): its last 64
     /// ancestors by content id, nearest first; the clock of the first stamped checkpoint
     /// of its lineage (`None` = its own clock); the id of the newest settling on its line.
@@ -723,7 +729,7 @@ impl ServerState {
             settings, role_permissions, banned_members, muted_members,
             channel_grants, labels, label_assignments, emotes, stickers, deleted,
             member_record, join_secret, join_secrets_retired, join_lock, owner_pin, checkpoint_hlc, member_events, stamps,
-            cp_generation, cp_parent, cp_stamped, cp_floor, cp_lineage, cp_cut, cp_settled, cp_retired, cp_endorsed, cp_posts_until, cp_refolded, cp_settles: _, cp_roster: _, retained_print,
+            cp_generation, cp_parent, cp_stamped, cp_floor, cp_elem_floor, cp_lineage, cp_cut, cp_settled, cp_retired, cp_endorsed, cp_posts_until, cp_refolded, cp_settles: _, cp_roster: _, retained_print,
             op_log: _, hlc: _, op_log_dedup: _, held: _, id_memo: _, stored: _, base: _, parent: _, signer: _,
             quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
         } = self;
@@ -764,6 +770,7 @@ impl ServerState {
             cp_parent: cp_parent.clone(),
             cp_stamped: *cp_stamped,
             cp_floor: cp_floor.clone(),
+            cp_elem_floor: cp_elem_floor.clone(),
             cp_lineage: cp_lineage.clone(),
             cp_cut: cp_cut.clone(),
             cp_settled: cp_settled.clone(),
@@ -841,6 +848,7 @@ impl ServerState {
             cp_parent: None,
             cp_stamped: false,
             cp_floor: None,
+            cp_elem_floor: None,
             cp_lineage: Vec::new(),
             cp_cut: None,
             cp_settled: None,
@@ -1373,7 +1381,7 @@ impl ServerState {
             stickers: _, deleted: _, member_record: _, owner_pin: _, join_secrets_retired: _,
             checkpoint_hlc: _, op_log: _, hlc: _, op_log_dedup: _, held: _,
             id_memo: _, stored: _, base: _, parent: _, signer: _, member_events: _,
-            cp_generation: _, cp_parent: _, cp_stamped: _, cp_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
+            cp_generation: _, cp_parent: _, cp_stamped: _, cp_floor, cp_elem_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
         } = self;
 
         if name.clamp_hlc(max_ms) {
@@ -1384,7 +1392,7 @@ impl ServerState {
         }
         clamped += join_lock.clamp_hlcs(max_ms);
         clamped += stamps.clamp(max_ms);
-        if let Some(f) = cp_floor.as_mut().filter(|f| f.physical_ms > max_ms) {
+        for f in [cp_floor, cp_elem_floor].into_iter().flatten().filter(|f| f.physical_ms > max_ms) {
             f.physical_ms = max_ms;
             clamped += 1;
         }
@@ -1475,6 +1483,9 @@ impl ServerState {
     pub(super) fn apply_payload(&mut self, op: &CrdtOp) {
         let at = &op.hlc;
         if self.cp_floor.as_ref().is_some_and(|f| at <= f) && super::dominance::below_floor_counts(&op.payload) {
+            return;
+        }
+        if self.cp_elem_floor.as_ref().is_some_and(|f| at <= f) && super::dominance::element_op(&op.payload) {
             return;
         }
         match &op.payload {
@@ -1595,6 +1606,18 @@ impl ServerState {
                     self.pinned_by.remove(channel_id);
                     self.pinned_post_author.remove(channel_id);
                     self.stamps.pins.remove(channel_id);
+                    self.stamps.pin_floor.remove(channel_id);
+                    // Its grants go as lifted registers, never deleted entries: a late
+                    // grant older than the removal must still find one (HOL-SEC-260).
+                    if !self.folds_as_014() {
+                        let priority = self.author_priority(&op.author);
+                        if let Some(regs) = self.channel_grants.get_mut(channel_id) {
+                            let peers: Vec<String> = regs.keys().cloned().collect();
+                            for p in peers {
+                                merge_into(regs, &p, 0u64, at, priority);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1697,12 +1720,18 @@ impl ServerState {
             // Grants, mutes and bans keep their lifted register as a tombstone: a late
             // op older than the lift must find it.
             CrdtPayload::ChannelGrantSet { channel_id, peer_id, expires_at } => {
+                if self.grant_moot(channel_id, at) {
+                    return;
+                }
                 let priority = self.author_priority(&op.author);
                 let per_chan = self.channel_grants.entry(channel_id.clone()).or_default();
                 merge_into(per_chan, peer_id, *expires_at, at, priority);
             }
 
             CrdtPayload::ChannelGrantRevoked { channel_id, peer_id } => {
+                if self.grant_moot(channel_id, at) {
+                    return;
+                }
                 let priority = self.author_priority(&op.author);
                 let per_chan = self.channel_grants.entry(channel_id.clone()).or_default();
                 merge_into(per_chan, peer_id, 0u64, at, priority);
@@ -2109,11 +2138,64 @@ impl ServerState {
         true
     }
 
+    /// A cadence checkpoint's count compaction (HOL-SEC-260): each cosmetic scope keeps
+    /// the stamps of its newest removed elements and its floor rises to the newest one
+    /// dropped. Live elements keep every stamp (pin and emote order read them).
+    pub(super) fn compact_removed(&mut self) {
+        use super::limits::{EMOTE_TOMBSTONES_KEPT, PIN_TOMBSTONES_KEPT, STICKER_TOMBSTONES_KEPT};
+        for (c, stamps) in self.stamps.pins.iter_mut() {
+            let live = self.pinned_messages.get(c);
+            let Some(f) = drop_oldest_removed(stamps, |m| live.is_none_or(|l| !l.contains(m)), PIN_TOMBSTONES_KEPT) else {
+                continue;
+            };
+            raise_floor(self.stamps.pin_floor.entry(c.clone()).or_insert_with(|| f.clone()), &f);
+            if let Some(authors) = self.pinned_post_author.get_mut(c) {
+                authors.retain(|m, _| stamps.contains_key(m));
+            }
+        }
+        self.stamps.pins.retain(|_, m| !m.is_empty());
+        self.pinned_post_author.retain(|_, m| !m.is_empty());
+        let emotes = &self.emotes;
+        if let Some(f) = drop_oldest_removed(&mut self.stamps.emotes, |n| !emotes.contains_key(n), EMOTE_TOMBSTONES_KEPT) {
+            super::dominance::raise(&mut self.stamps.emote_floor, &f);
+        }
+        let stickers = &self.stickers;
+        if let Some(f) = drop_oldest_removed(&mut self.stamps.stickers, |h| !stickers.contains_key(h), STICKER_TOMBSTONES_KEPT) {
+            super::dominance::raise(&mut self.stamps.sticker_floor, &f);
+        }
+    }
+
     /// Whether pinning `message_id` keeps the channel within [`MAX_PINS_PER_CHANNEL`].
+    /// A grant write outside its channel as it stands (gone, or made again after it)
+    /// changes nothing, as a pin's (HOL-SEC-260).
+    fn grant_moot(&self, channel_id: &str, at: &HlcTimestamp) -> bool {
+        if self.folds_as_014() {
+            return false;
+        }
+        let made = self.stamps.channels.get(channel_id).and_then(|c| c.created.as_ref());
+        !self.channels.contains_key(channel_id) || made.is_some_and(|c| c > at)
+    }
+
+    /// A re-pin always fits; a new pin also needs room server-wide (HOL-SEC-260).
     fn pin_fits(&self, channel_id: &str, message_id: &str) -> bool {
-        self.pinned_messages
-            .get(channel_id)
-            .is_none_or(|p| p.len() < MAX_PINS_PER_CHANNEL || p.iter().any(|m| m == message_id))
+        let list = self.pinned_messages.get(channel_id);
+        if list.is_some_and(|p| p.iter().any(|m| m == message_id)) {
+            return true;
+        }
+        list.is_none_or(|p| p.len() < MAX_PINS_PER_CHANNEL)
+            && (self.folds_as_014() || self.pinned_messages.values().map(Vec::len).sum::<usize>() < super::limits::MAX_PINS_PER_SERVER)
+    }
+
+    /// A grant names a live channel and the raw id of a recorded identity, never one the
+    /// local resolver maps; a set one a current member; a fresh register needs room
+    /// under [`super::limits::MAX_GRANTS`] (HOL-SEC-260).
+    fn grant_fits(&self, channel_id: &str, peer_id: &str, set: bool) -> bool {
+        let regs = || self.channel_grants.values().map(HashMap::len).sum::<usize>();
+        self.channels.contains_key(channel_id)
+            && super::peer_id_shape(peer_id)
+            && self.member_record.contains_key(peer_id)
+            && (!set || self.members.contains_key(peer_id))
+            && (self.channel_grants.get(channel_id).is_some_and(|m| m.contains_key(peer_id)) || regs() < super::limits::MAX_GRANTS)
     }
 
     /// Assignments are kept in assignment-clock order, like pins.
@@ -2145,7 +2227,7 @@ impl ServerState {
             member_record, join_secret, join_secrets_retired, join_lock, member_events, stamps,
             owner_pin: _, checkpoint_hlc: _, op_log: _, hlc: _, op_log_dedup: _,
             held: _, id_memo: _, stored: _, base: _, parent: _, signer: _,
-            cp_generation: _, cp_parent: _, cp_stamped, cp_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
+            cp_generation: _, cp_parent: _, cp_stamped, cp_floor, cp_elem_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
         } = base;
         self.name = name;
         self.channels = channels;
@@ -2177,6 +2259,7 @@ impl ServerState {
         self.retain_well_formed_channels();
         // An unstamped base decided everything up to its `covers`.
         self.cp_floor = if cp_stamped { cp_floor } else { cp_floor.into_iter().chain([covers.clone()]).max() };
+        self.cp_elem_floor = cp_elem_floor;
         self.owner_pin = Some(owner.to_string());
         self.checkpoint_hlc = Some(covers.clone());
         // The owner is trusted with the values, never with timestamps that would
@@ -2215,6 +2298,7 @@ impl ServerState {
         let channels = &self.channels;
         self.pinned_messages.retain(|c, _| channels.contains_key(c));
         self.stamps.pins.retain(|c, _| channels.contains_key(c));
+        self.stamps.pin_floor.retain(|c, _| channels.contains_key(c));
         for pins in self.pinned_messages.values_mut() {
             let mut seen = std::collections::HashSet::new();
             pins.retain(|m| crate::node::crypto_handler::is_signed_id_shape(m) && seen.insert(m.clone()));
@@ -2244,7 +2328,7 @@ impl ServerState {
             member_record, join_secret, join_secrets_retired, join_lock, checkpoint_hlc, member_events, stamps,
             owner_pin: _, op_log: _, hlc: _, op_log_dedup: _, held: _, id_memo: _,
             stored: _, base: _, parent: _, signer: _,
-            cp_generation: _, cp_parent: _, cp_stamped: _, cp_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
+            cp_generation: _, cp_parent: _, cp_stamped: _, cp_floor, cp_elem_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
         } = fresh;
         self.name = name;
         self.channels = channels;
@@ -2274,6 +2358,7 @@ impl ServerState {
         self.member_events = member_events;
         self.stamps = stamps;
         self.cp_floor = cp_floor;
+        self.cp_elem_floor = cp_elem_floor;
         self.checkpoint_hlc = checkpoint_hlc;
     }
 
@@ -2771,8 +2856,12 @@ impl ServerState {
                 has(Permission::MANAGE_CHANNELS) && (!new || self.channels.contains_key(channel_id))
             }
             CrdtPayload::ChannelLayoutUpdated { layout_json } => has(Permission::MANAGE_CHANNELS) && (!new || layout_fits(layout_json)),
-            CrdtPayload::ChannelGrantSet { .. }
-            | CrdtPayload::ChannelGrantRevoked { .. } => has(Permission::MANAGE_CHANNELS),
+            CrdtPayload::ChannelGrantSet { channel_id, peer_id, .. } => {
+                has(Permission::MANAGE_CHANNELS) && (!new || self.grant_fits(channel_id, peer_id, true))
+            }
+            CrdtPayload::ChannelGrantRevoked { channel_id, peer_id } => {
+                has(Permission::MANAGE_CHANNELS) && (!new || self.grant_fits(channel_id, peer_id, false))
+            }
             // A pin names a channel that exists at the op's point and an id a post can sign,
             // and a new one needs room under the cap there (HOL-SEC-258).
             CrdtPayload::MessagePinned { channel_id, message_id } => {
@@ -6186,6 +6275,7 @@ mod tests {
             CrdtPayload::RolePermissionsChanged { role: "member".into(), permissions: 1 },
             CrdtPayload::MemberBanned { peer_id: "banned".into(), seen: None },
             CrdtPayload::MemberMuted { peer_id: member_id.clone(), expires_at: u64::MAX },
+            CrdtPayload::ChannelAdded { channel_id: "c".into(), name: "c".into(), category: None, channel_type: "text".into() },
             CrdtPayload::ChannelGrantSet {
                 channel_id: "c".into(),
                 peer_id: member_id.clone(),
@@ -6695,6 +6785,25 @@ mod tests {
     }
 }
 
+/// Drop all but the newest `keep` stamps of the removed elements of one scope; the
+/// newest dropped stamp, if any.
+fn drop_oldest_removed(map: &mut HashMap<String, HlcTimestamp>, removed: impl Fn(&String) -> bool, keep: usize) -> Option<HlcTimestamp> {
+    let mut gone: Vec<(HlcTimestamp, String)> = map.iter().filter(|(k, _)| removed(k)).map(|(k, v)| (v.clone(), k.clone())).collect();
+    let n = gone.len().checked_sub(keep).filter(|n| *n > 0)?;
+    gone.sort();
+    gone.truncate(n);
+    for (_, k) in &gone {
+        map.remove(k);
+    }
+    gone.pop().map(|(at, _)| at)
+}
+
+fn raise_floor(floor: &mut HlcTimestamp, at: &HlcTimestamp) {
+    if at > floor {
+        *floor = at.clone();
+    }
+}
+
 #[cfg(test)]
 #[path = "pin_tests.rs"]
 mod pin_tests;
@@ -6713,3 +6822,6 @@ mod settings_tests;
 #[cfg(test)]
 #[path = "pin_author_tests.rs"]
 mod pin_author_tests;
+#[cfg(test)]
+#[path = "floor_tests.rs"]
+mod floor_tests;

@@ -147,12 +147,12 @@ fn a_ban_of_a_departed_member_is_decided_by_its_register() {
     s.apply_op(&b).unwrap();
     assert!(s.is_banned(&m));
     assert_eq!(events(&s, &m), before, "it writes no removal event");
-    let judge = super::super::dominance::Judge { state: &s, covers: None, floor: None, parent_retired: &[] };
+    let judge = super::super::dominance::Judge { state: &s, covers: None, floor: None, parent_retired: &[], floors: None };
     assert!(judge.dominates(&b, false), "its register decides it, so no replay rides the log");
     let k = admit(&mut s, &owner, 3, t + 30);
     let kb = op_at(&owner, t + 40, ban(&k));
     s.banned_members.insert(k.clone(), AdminLwwReg::new(true, kb.hlc.clone(), MemberRole::Owner.priority()));
-    let judge = super::super::dominance::Judge { state: &s, covers: None, floor: None, parent_retired: &[] };
+    let judge = super::super::dominance::Judge { state: &s, covers: None, floor: None, parent_retired: &[], floors: None };
     assert!(!judge.dominates(&kb, false), "a ban of a member in its span is decided only once its removal is held");
 }
 

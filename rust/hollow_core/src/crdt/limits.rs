@@ -93,6 +93,49 @@ pub(crate) fn valid_label_id(id: &str) -> bool {
 /// Characters of a nickname (the app writes 32; empty clears it) (HOL-SEC-261).
 pub(crate) const MAX_NICKNAME_CHARS: usize = 64;
 
+/// Live pins across the whole server (HOL-SEC-260); each channel keeps its own 50 too.
+pub(crate) const MAX_PINS_PER_SERVER: usize = 2500;
+
+/// Grant registers across the server, revoked ones included: lifetime until 0.16
+/// compacts revoked ones (HOL-SEC-260).
+pub(crate) const MAX_GRANTS: usize = 2048;
+
+/// How far behind its writer's clock a cadence checkpoint puts its element floor
+/// (`ServerState::cp_elem_floor`): every channel, layout, pin, label, assignment, emote,
+/// sticker and grant op at or below it is decided. Past every re-fold's reach, so no
+/// re-fold reverts an op the floor decided.
+pub(crate) const ELEM_FLOOR_LAG_MS: u64 = 90 * 24 * 3600 * 1000;
+const _: () = assert!(ELEM_FLOOR_LAG_MS > super::refold::R_REACH_MS + super::refold::LISTED_TIMEOUT_MS);
+
+/// Removed elements a cadence checkpoint keeps the stamps of: per channel for unpinned
+/// messages, server-wide for emotes and stickers. The newest one it drops becomes that
+/// scope's count floor, which decides late ADDS only (HOL-SEC-260).
+pub(crate) const PIN_TOMBSTONES_KEPT: usize = 10;
+pub(crate) const EMOTE_TOMBSTONES_KEPT: usize = 100;
+pub(crate) const STICKER_TOMBSTONES_KEPT: usize = 100;
+
+pub(crate) use super::dominance::{WITHDRAWN_MAX, WITHDRAWN_PER_JOINER};
+
+/// [`ELEM_FLOOR_LAG_MS`], or a test's.
+pub(crate) fn elem_floor_lag_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(lag) = TEST_LAG.lock().ok().and_then(|l| *l) {
+        return lag;
+    }
+    ELEM_FLOOR_LAG_MS
+}
+
+#[cfg(test)]
+static TEST_LAG: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// A test's element floor lag; `None` restores the real one.
+#[cfg(test)]
+pub(crate) fn set_elem_floor_lag_for_test(lag: Option<u64>) {
+    if let Ok(mut l) = TEST_LAG.lock() {
+        *l = lag;
+    }
+}
+
 /// Bytes of a Twitch username (Twitch's own limit).
 pub(crate) const MAX_TWITCH_NAME_BYTES: usize = 25;
 
@@ -191,5 +234,6 @@ pub(crate) fn folds_as_014(master: &str) -> bool {
 #[cfg(test)]
 pub(crate) fn clear_for_test() {
     set_pace_for_test(None);
+    set_elem_floor_lag_for_test(None);
     OLD_FOLDS.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
