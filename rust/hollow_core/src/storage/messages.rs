@@ -1528,9 +1528,26 @@ pub struct ClearedHistory {
     pub channels: Vec<PrunedChannel>,
 }
 
+/// One channel's prune: rows deleted, and the oldest and newest of their timestamps.
+pub(crate) type PrunedSpan = (u64, i64, i64);
+
+/// A prune that failed partway: what it had committed before the error, which the
+/// app must still drop from memory.
+#[derive(Debug)]
+pub struct PartialPrune {
+    pub done: ClearedHistory,
+    pub error: String,
+}
+
+impl From<String> for PartialPrune {
+    fn from(error: String) -> Self {
+        Self { done: ClearedHistory::default(), error }
+    }
+}
+
 impl ClearedHistory {
-    /// Counts one channel's prune (`rows`, oldest and newest timestamp).
-    pub(crate) fn note_pruned(&mut self, server_id: String, channel_id: String, (rows, from_ms, to_ms): (u64, i64, i64), whole: bool) {
+    /// Counts one channel's prune.
+    pub(crate) fn note_pruned(&mut self, server_id: String, channel_id: String, (rows, from_ms, to_ms): PrunedSpan, whole: bool) {
         self.messages += rows;
         if rows > 0 {
             self.channels.push(PrunedChannel { server_id, channel_id, from_ms, to_ms, whole });
