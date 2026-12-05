@@ -2,6 +2,42 @@
 //! (HOL-SEC-260..266). A new growable table or string field joins this list with its
 //! bound, and the budget test proves the state at every bound still fits a checkpoint.
 
+/// Live channels, text and voice alike (HOL-SEC-260).
+pub(crate) const MAX_CHANNELS: usize = 500;
+
+/// Channel ids the state holds stamps for, live and removed: a fresh id past it is
+/// refused, a remembered one still comes back. Lifetime until 0.16 compacts removed ones.
+pub(crate) const MAX_CHANNEL_SLOTS: usize = 1000;
+
+/// Characters of a channel name or category, and of a label name (the app writes 32).
+pub(crate) const MAX_NAME_CHARS: usize = 100;
+
+/// Labels one channel's visibility or posting list names.
+pub(crate) const MAX_CHANNEL_LABELS: usize = 16;
+
+/// Live labels, and label ids remembered live or deleted (HOL-SEC-263).
+pub(crate) const MAX_LABELS: usize = 100;
+pub(crate) const MAX_LABEL_SLOTS: usize = 200;
+
+/// Bytes of a label's color (the app writes `#rrggbb`).
+pub(crate) const MAX_LABEL_COLOR_BYTES: usize = 16;
+
+/// Live labels one member holds, and labels remembered for one member (assigned or not).
+pub(crate) const MAX_LABELS_PER_MEMBER: usize = 16;
+pub(crate) const MAX_REMEMBERED_LABELS_PER_MEMBER: usize = 32;
+
+pub(crate) use super::server_state::{MAX_SERVER_EMOTES, MAX_SERVER_STICKERS};
+
+/// 1 to `max` characters, none a control character (Unicode Cc only, so ZWJ emoji pass).
+pub(crate) fn valid_text(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control)
+}
+
+/// A label id: the channel id rule (`lbl-` and 8 hex digits from the app).
+pub(crate) fn valid_label_id(id: &str) -> bool {
+    super::valid_channel_id(id)
+}
+
 /// Spans one identity's record may hold: a puppet cannot grow one record by join-leave
 /// churn (HOL-SEC-264).
 pub(crate) const MAX_SPANS_PER_IDENTITY: usize = 32;

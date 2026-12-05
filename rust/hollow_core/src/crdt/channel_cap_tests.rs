@@ -1,0 +1,300 @@
+//! HOL-SEC-260 and -263: live caps, remembered ids, removals of live elements only and
+//! bounded fields, each judged in the rules (layer 1) and again where ops apply without
+//! them (layer 2).
+
+use super::*;
+use crate::crdt::limits::{self, MAX_CHANNELS, MAX_CHANNEL_SLOTS, MAX_LABELS, MAX_LABEL_SLOTS};
+use crate::crdt::testkeys::{keys, owned_state};
+
+fn owner() -> (ServerState, String) {
+    owned_state("s1", "Caps", 1)
+}
+
+fn add(id: &str) -> CrdtPayload {
+    CrdtPayload::ChannelAdded { channel_id: id.into(), name: id.into(), category: None, channel_type: "text".into() }
+}
+
+/// Author `payload` as the owner: whether the rules let it, and the op (applied when they did).
+fn try_op(s: &mut ServerState, payload: CrdtPayload) -> bool {
+    let op = s.create_op(payload);
+    let ok = s.op_allowed_by_rules(&op);
+    if ok {
+        s.apply_op(&op).unwrap();
+    }
+    ok
+}
+
+/// Apply `payload` as the owner without the rules, as the re-fold's held ops do.
+fn apply_bare(s: &mut ServerState, payload: CrdtPayload) {
+    let op = s.create_op(payload);
+    s.apply_op(&op).unwrap();
+}
+
+fn fill_channels(s: &mut ServerState, n: usize) {
+    let have = s.channels.len();
+    for i in have..n {
+        assert!(try_op(s, add(&format!("c{i}"))), "channel {i} fits");
+    }
+}
+
+#[test]
+fn channels_are_capped_in_the_fold() {
+    let (mut s, _) = owner();
+    fill_channels(&mut s, MAX_CHANNELS);
+    assert!(!try_op(&mut s, add("one-more")), "the 501st is refused");
+    assert_eq!(s.channels.len(), MAX_CHANNELS);
+    assert!(try_op(&mut s, add("c3")), "a repeat add of a live channel at the cap passes");
+    assert!(try_op(&mut s, CrdtPayload::ChannelRemoved { channel_id: "c3".into() }));
+    assert!(try_op(&mut s, add("one-more")), "a removal frees a live place");
+}
+
+#[test]
+fn a_removal_frees_a_live_place_and_a_fresh_id_needs_a_slot() {
+    let (mut s, _) = owner();
+    let mut i = 0;
+    while s.stamps.channels.len() + s.channels.keys().filter(|c| !s.stamps.channels.contains_key(*c)).count() < MAX_CHANNEL_SLOTS {
+        let id = format!("churn{i}");
+        assert!(try_op(&mut s, add(&id)));
+        assert!(try_op(&mut s, CrdtPayload::ChannelRemoved { channel_id: id }));
+        i += 1;
+    }
+    assert!(!try_op(&mut s, add("fresh")), "a fresh id past the slots is refused");
+    assert!(try_op(&mut s, add("churn0")), "a remembered id comes back");
+}
+
+#[test]
+fn a_removal_names_a_live_channel() {
+    let (mut s, _) = owner();
+    for id in ["never-made".to_string(), "x".repeat(1 << 20)] {
+        assert!(!try_op(&mut s, CrdtPayload::ChannelRemoved { channel_id: id.clone() }));
+        apply_bare(&mut s, CrdtPayload::ChannelRemoved { channel_id: id.clone() });
+        assert!(!s.stamps.channels.contains_key(&id), "no stamp minted for a channel that is not there");
+    }
+}
+
+#[test]
+fn channel_names_categories_and_label_lists_are_bounded() {
+    let (mut s, _) = owner();
+    let long = "n".repeat(limits::MAX_NAME_CHARS + 1);
+    let with = |name: &str, category: Option<&str>| CrdtPayload::ChannelAdded {
+        channel_id: "c".into(), name: name.into(), category: category.map(str::to_string), channel_type: "text".into(),
+    };
+    for (payload, why) in [
+        (with(&long, None), "a long name"),
+        (with("a\u{7}b", None), "a control character"),
+        (with("", None), "an empty name"),
+        (with("ok", Some(&long)), "a long category"),
+        (with("ok", Some("")), "an empty category"),
+    ] {
+        assert!(!try_op(&mut s, payload), "{why} is refused");
+    }
+    assert!(try_op(&mut s, with(&"é".repeat(limits::MAX_NAME_CHARS), Some("👨‍👩‍👧"))), "100 characters and a ZWJ emoji pass");
+    let rename = |name: String| CrdtPayload::ChannelRenamed { channel_id: "c".into(), new_name: name };
+    assert!(!try_op(&mut s, rename(long.clone())));
+    assert!(try_op(&mut s, rename("fine".into())));
+    let labels = |n: usize| (0..n).map(|i| format!("lbl-{i:08x}")).collect::<Vec<_>>();
+    let vis = |labels: Vec<String>| CrdtPayload::ChannelVisibilityLabelsChanged { channel_id: "c".into(), labels };
+    let post = |labels: Vec<String>| CrdtPayload::ChannelPostingLabelsChanged { channel_id: "c".into(), labels };
+    assert!(try_op(&mut s, vis(labels(limits::MAX_CHANNEL_LABELS))));
+    assert!(!try_op(&mut s, vis(labels(limits::MAX_CHANNEL_LABELS + 1))), "17 labels");
+    assert!(!try_op(&mut s, post(vec!["lbl-1".into(), "lbl-1".into()])), "a repeated label");
+    assert!(!try_op(&mut s, post(vec!["no spaces".into()])), "not a label id");
+    assert!(try_op(&mut s, post(labels(2))));
+}
+
+#[test]
+fn emote_sticker_and_label_removals_name_live_elements() {
+    let (mut s, _) = owner();
+    let hash = "a".repeat(64);
+    for payload in [
+        CrdtPayload::EmojiRemoved { name: "ghost".into() },
+        CrdtPayload::StickerRemoved { hash: hash.clone() },
+        CrdtPayload::LabelDeleted { label_id: "lbl-00000001".into() },
+    ] {
+        assert!(!try_op(&mut s, payload.clone()), "{payload:?} names nothing live");
+        apply_bare(&mut s, payload);
+    }
+    assert!(s.stamps.emotes.is_empty() && s.stamps.stickers.is_empty() && s.stamps.labels.is_empty(), "nothing minted");
+}
+
+#[test]
+fn apply_lands_no_channel_past_the_cap_or_the_slots() {
+    let (mut s, _) = owner();
+    fill_channels(&mut s, MAX_CHANNELS);
+    apply_bare(&mut s, add("past-cap"));
+    assert!(!s.channels.contains_key("past-cap") && !s.stamps.channels.contains_key("past-cap"));
+}
+
+fn emote(name: &str) -> CrdtPayload {
+    CrdtPayload::EmojiAdded { name: name.into(), hash: "b".repeat(64), animated: false }
+}
+
+fn sticker(i: usize) -> CrdtPayload {
+    CrdtPayload::StickerAdded { hash: format!("{i:064x}"), name: "s".into(), pack: "p".into(), animated: false, w: 1, h: 1 }
+}
+
+#[test]
+fn emotes_past_50_are_refused_in_the_fold_and_a_readd_passes() {
+    let (mut s, _) = owner();
+    for i in 0..MAX_SERVER_EMOTES {
+        assert!(try_op(&mut s, emote(&format!("e{i}"))));
+    }
+    assert!(!try_op(&mut s, emote("one_more")));
+    apply_bare(&mut s, emote("one_more"));
+    assert!(!s.emotes.contains_key("one_more"), "the apply layer holds the cap too");
+    assert!(try_op(&mut s, emote("e7")), "a re-add of a live one passes");
+    assert!(try_op(&mut s, CrdtPayload::EmojiRemoved { name: "e7".into() }));
+    assert!(try_op(&mut s, emote("one_more")));
+}
+
+#[test]
+fn stickers_past_50_are_refused_in_the_fold() {
+    let (mut s, _) = owner();
+    for i in 0..MAX_SERVER_STICKERS {
+        assert!(try_op(&mut s, sticker(i)));
+    }
+    assert!(!try_op(&mut s, sticker(999)));
+    apply_bare(&mut s, sticker(999));
+    assert_eq!(s.stickers.len(), MAX_SERVER_STICKERS);
+    assert!(try_op(&mut s, sticker(3)), "a re-add of a live one passes");
+}
+
+fn label(i: usize) -> CrdtPayload {
+    CrdtPayload::LabelCreated { label_id: format!("lbl-{i:08x}"), name: "L".into(), color: "#a0b0c0".into(), access: false }
+}
+
+#[test]
+fn labels_are_capped_and_their_fields_bounded() {
+    let (mut s, _) = owner();
+    for i in 0..MAX_LABELS {
+        assert!(try_op(&mut s, label(i)));
+    }
+    assert!(!try_op(&mut s, label(MAX_LABELS)), "the 101st label");
+    assert!(try_op(&mut s, label(5)), "a repeat create of a live label");
+    let made = |id: &str, name: &str, color: &str| CrdtPayload::LabelCreated {
+        label_id: id.into(), name: name.into(), color: color.into(), access: false,
+    };
+    assert!(try_op(&mut s, CrdtPayload::LabelDeleted { label_id: format!("lbl-{:08x}", 5) }));
+    assert!(!try_op(&mut s, made("bad id", "L", "#fff")), "an id no label carries");
+    assert!(!try_op(&mut s, made("lbl-x", &"n".repeat(limits::MAX_NAME_CHARS + 1), "#fff")), "a long name");
+    assert!(!try_op(&mut s, made("lbl-x", "L", &"#".repeat(limits::MAX_LABEL_COLOR_BYTES + 1))), "a long color");
+    assert!(try_op(&mut s, made("lbl-x", "L", "#fff")));
+    let update = |name: &str| CrdtPayload::LabelUpdated { label_id: "lbl-x".into(), name: name.into(), color: "#fff".into(), access: Some(false) };
+    assert!(!try_op(&mut s, update("")));
+    assert!(try_op(&mut s, update("M")));
+}
+
+#[test]
+fn a_fresh_label_id_needs_a_slot() {
+    let (mut s, _) = owner();
+    for i in 0..MAX_LABEL_SLOTS {
+        assert!(try_op(&mut s, label(i)));
+        assert!(try_op(&mut s, CrdtPayload::LabelDeleted { label_id: format!("lbl-{i:08x}") }));
+    }
+    assert!(!try_op(&mut s, label(MAX_LABEL_SLOTS)), "a fresh id past the slots");
+    assert!(try_op(&mut s, label(0)), "a remembered id comes back");
+}
+
+/// A member `tag` of `s`, admitted by the owner.
+fn member(s: &mut ServerState, tag: u8) -> String {
+    let (kp, id, _) = keys(tag);
+    let ask = crate::crdt::operations::JoinAsk::sign("s1", 1, &kp);
+    apply_bare(s, CrdtPayload::MemberAdded { peer_id: id.clone(), display_name: "m".into(), follow: None, ask: Some(ask) });
+    assert!(s.is_member(&id));
+    id
+}
+
+fn assign(id: &str, m: &str) -> CrdtPayload {
+    CrdtPayload::LabelAssigned { label_id: id.into(), peer_id: m.into() }
+}
+
+fn unassign(id: &str, m: &str) -> CrdtPayload {
+    CrdtPayload::LabelUnassigned { label_id: id.into(), peer_id: m.into() }
+}
+
+fn lbl(i: usize) -> String {
+    format!("lbl-{i:08x}")
+}
+
+#[test]
+fn an_unassignment_names_an_assigned_label() {
+    let (mut s, _) = owner();
+    let m = member(&mut s, 5);
+    assert!(try_op(&mut s, label(1)));
+    assert!(!try_op(&mut s, unassign(&lbl(1), &m)), "not assigned");
+    assert!(!s.stamps.assigned.get(&m).is_some_and(|a| a.contains_key(&lbl(1))));
+    assert!(try_op(&mut s, assign(&lbl(1), &m)));
+    assert!(try_op(&mut s, unassign(&lbl(1), &m)));
+}
+
+#[test]
+fn a_dead_assignment_can_be_unassigned() {
+    let (mut s, _) = owner();
+    let m = member(&mut s, 5);
+    assert!(try_op(&mut s, label(1)));
+    assert!(try_op(&mut s, assign(&lbl(1), &m)));
+    // A label gone under its assignment (an older checkpoint, a legacy arrival order).
+    s.labels.remove(&lbl(1));
+    assert!(try_op(&mut s, unassign(&lbl(1), &m)), "a dead assignment stays removable");
+}
+
+#[test]
+fn a_members_labels_are_capped_and_dead_ones_never_fill_it() {
+    let (mut s, _) = owner();
+    let m = member(&mut s, 5);
+    for i in 0..limits::MAX_LABELS_PER_MEMBER + 1 {
+        assert!(try_op(&mut s, label(i)));
+    }
+    for i in 0..limits::MAX_LABELS_PER_MEMBER {
+        assert!(try_op(&mut s, assign(&lbl(i), &m)));
+    }
+    let next = lbl(limits::MAX_LABELS_PER_MEMBER);
+    assert!(!try_op(&mut s, assign(&next, &m)), "the 17th live label");
+    assert!(try_op(&mut s, assign(&lbl(2), &m)), "a repeat of a held one");
+    s.labels.remove(&lbl(0));
+    assert!(try_op(&mut s, assign(&next, &m)), "a dead assignment fills no live place");
+}
+
+#[test]
+fn a_members_remembered_labels_are_capped() {
+    let (mut s, _) = owner();
+    let m = member(&mut s, 5);
+    for i in 0..limits::MAX_REMEMBERED_LABELS_PER_MEMBER + 1 {
+        assert!(try_op(&mut s, label(i)));
+    }
+    for i in 0..limits::MAX_REMEMBERED_LABELS_PER_MEMBER {
+        assert!(try_op(&mut s, assign(&lbl(i), &m)));
+        assert!(try_op(&mut s, unassign(&lbl(i), &m)));
+    }
+    assert!(!try_op(&mut s, assign(&lbl(limits::MAX_REMEMBERED_LABELS_PER_MEMBER), &m)), "a fresh one past 32 remembered");
+    assert!(try_op(&mut s, assign(&lbl(0), &m)), "a remembered one");
+}
+
+/// In fold order (HLC): the assignment, then the leave, then a rejoin.
+#[test]
+fn a_leave_clears_the_members_labels_and_a_rejoin_has_none() {
+    let (mut s, _) = owner();
+    let (kp, m, _) = keys(5);
+    let _ = member(&mut s, 5);
+    assert!(try_op(&mut s, label(1)));
+    assert!(try_op(&mut s, label(2)));
+    assert!(try_op(&mut s, assign(&lbl(1), &m)));
+    assert!(try_op(&mut s, assign(&lbl(2), &m)));
+    s.labels.remove(&lbl(2));
+    let at = s.hlc.as_ref().unwrap().latest().physical_ms + 10;
+    let left = CrdtOp {
+        server_id: "s1".into(),
+        hlc: HlcTimestamp { physical_ms: at, counter: 0, actor: m.clone() },
+        author: m.clone(),
+        payload: CrdtPayload::MemberRemoved { peer_id: m.clone(), seen: None },
+        auth: None,
+        dev: None,
+    };
+    s.apply_op(&left).unwrap();
+    assert!(!s.label_assignments.contains_key(&m), "the leave took its labels, the dead one too");
+    assert!(s.stamps.assigned[&m].values().all(|stamp| *stamp == left.hlc), "as stamped unassignments");
+    let ask = crate::crdt::operations::JoinAsk::sign("s1", i64::try_from(at).unwrap() + 1, &kp);
+    apply_bare(&mut s, CrdtPayload::MemberAdded { peer_id: m.clone(), display_name: "m".into(), follow: None, ask: Some(ask) });
+    assert!(s.is_member(&m));
+    assert!(!s.label_assignments.contains_key(&m), "a rejoined member has no old labels");
+}

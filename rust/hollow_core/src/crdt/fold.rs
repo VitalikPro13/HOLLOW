@@ -5793,7 +5793,8 @@ mod tests {
             op_at(1, &sid, t + 31, text(&c3)),
             op_at(1, &sid, t + 32, P::ChannelRemoved { channel_id: c4.clone() }),
             op_at(1, &sid, t + 33, P::MessagePinned { channel_id: ch.clone(), message_id: "m2".into() }),
-            op_at(1, &sid, t + 34, P::LabelAssigned { label_id: "l3".into(), peer_id: id(4) }),
+            // After the re-admission: the removal before it takes the member's labels.
+            op_at(1, &sid, t + 41, P::LabelAssigned { label_id: "l3".into(), peer_id: id(4) }),
             op_at(1, &sid, t + 35, P::LabelDeleted { label_id: "l4".into() }),
             op_at(1, &sid, t + 36, P::EmojiAdded { name: "e2".into(), hash: format!("{:064x}", 9), animated: false }),
             op_at(1, &sid, t + 37, layout(2)),

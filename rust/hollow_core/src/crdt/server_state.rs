@@ -188,6 +188,19 @@ pub const MAX_STICKER_LABEL: usize = 32;
 
 /// Grammar for a sticker label / pack name: short, no control characters.
 /// Empty is legal (an unnamed sticker in the default pack).
+/// A channel's label list: bounded, label ids, no repeats (HOL-SEC-260).
+fn label_list_fits(labels: &[String]) -> bool {
+    labels.len() <= super::limits::MAX_CHANNEL_LABELS
+        && labels.iter().all(|l| super::limits::valid_label_id(l))
+        && labels.iter().enumerate().all(|(i, l)| !labels[..i].contains(l))
+}
+
+fn label_fields_fit(name: &str, color: &str) -> bool {
+    super::limits::valid_text(name, super::limits::MAX_NAME_CHARS)
+        && color.len() <= super::limits::MAX_LABEL_COLOR_BYTES
+        && !color.chars().any(char::is_control)
+}
+
 pub fn valid_sticker_label(s: &str) -> bool {
     s.chars().count() <= MAX_STICKER_LABEL && !s.chars().any(|c| c.is_control())
 }
@@ -982,6 +995,11 @@ impl ServerState {
         match (before, after) {
             (Some(_), None) => {
                 self.join_lock.note_removal(at);
+                // As unassignments that keep their stamps, so a late assignment from the
+                // span that ended stays decided (HOL-SEC-263).
+                for label in self.label_assignments.get(master).cloned().unwrap_or_default() {
+                    self.write_assignment(master, &label, at, false);
+                }
                 self.members.remove(master);
                 self.roles.remove(master);
                 self.nicknames.remove(master);
@@ -1498,6 +1516,11 @@ impl ServerState {
             }
 
             CrdtPayload::ChannelAdded { channel_id, name, category, channel_type } => {
+                // The cap again, for the paths that apply without the rules (the re-fold's
+                // held ops, a legacy server's arrival order).
+                if !self.channel_fits(channel_id) {
+                    return;
+                }
                 let stamps = self.stamps.channels.entry(channel_id.clone()).or_default();
                 if !newer(&stamps.exist, at) {
                     return;
@@ -1527,6 +1550,9 @@ impl ServerState {
             }
 
             CrdtPayload::ChannelRemoved { channel_id } => {
+                if !self.channels.contains_key(channel_id) {
+                    return;
+                }
                 let stamps = self.stamps.channels.entry(channel_id.clone()).or_default();
                 if newer(&stamps.exist, at) {
                     raise(&mut stamps.exist, at);
@@ -1762,6 +1788,9 @@ impl ServerState {
             }
 
             CrdtPayload::LabelDeleted { label_id } => {
+                if !self.labels.contains_key(label_id) {
+                    return;
+                }
                 let stamps = self.stamps.labels.entry(label_id.clone()).or_default();
                 if !newer(&stamps.exist, at) {
                     return;
@@ -1800,24 +1829,24 @@ impl ServerState {
                 }
             }
 
-            // No refusal past the cap: which 50 show is decided at read time by add
-            // clock (`emotes_list`), so it never depends on the order ops arrived in.
+            // The fold refuses a fresh one past the cap at its point (HOL-SEC-263), in clock
+            // order; states from before keep theirs and `emotes_list` still shows 50.
             CrdtPayload::EmojiAdded { name, hash, animated } => {
-                if newer(&self.stamps.emotes.get(name).cloned(), at) {
+                if self.emote_fits(name) && newer(&self.stamps.emotes.get(name).cloned(), at) {
                     self.stamps.emotes.insert(name.clone(), at.clone());
                     self.emotes.insert(name.clone(), EmoteInfo { name: name.clone(), hash: hash.clone(), animated: *animated });
                 }
             }
 
             CrdtPayload::EmojiRemoved { name } => {
-                if newer(&self.stamps.emotes.get(name).cloned(), at) {
+                if self.emotes.contains_key(name) && newer(&self.stamps.emotes.get(name).cloned(), at) {
                     self.stamps.emotes.insert(name.clone(), at.clone());
                     self.emotes.remove(name);
                 }
             }
 
             CrdtPayload::StickerAdded { hash, name, pack, animated, w, h } => {
-                if newer(&self.stamps.stickers.get(hash).cloned(), at) {
+                if self.sticker_fits(hash) && newer(&self.stamps.stickers.get(hash).cloned(), at) {
                     self.stamps.stickers.insert(hash.clone(), at.clone());
                     self.stickers.insert(hash.clone(), StickerInfo {
                         hash: hash.clone(),
@@ -1831,7 +1860,7 @@ impl ServerState {
             }
 
             CrdtPayload::StickerRemoved { hash } => {
-                if newer(&self.stamps.stickers.get(hash).cloned(), at) {
+                if self.stickers.contains_key(hash) && newer(&self.stamps.stickers.get(hash).cloned(), at) {
                     self.stamps.stickers.insert(hash.clone(), at.clone());
                     self.stickers.remove(hash);
                 }
@@ -2674,11 +2703,18 @@ impl ServerState {
         let has = |bits: u32| perms & bits != 0;
         match &op.payload {
             CrdtPayload::ServerCreated { .. } | CrdtPayload::ServerCheckpoint { .. } => false,
-            CrdtPayload::ChannelAdded { channel_id, .. } => {
-                has(Permission::MANAGE_CHANNELS) && super::valid_channel_id(channel_id)
+            CrdtPayload::ChannelAdded { channel_id, name, category, .. } => {
+                has(Permission::MANAGE_CHANNELS)
+                    && super::valid_channel_id(channel_id)
+                    && super::limits::valid_text(name, super::limits::MAX_NAME_CHARS)
+                    && category.as_deref().is_none_or(|c| super::limits::valid_text(c, super::limits::MAX_NAME_CHARS))
+                    && self.channel_fits(channel_id)
             }
-            CrdtPayload::ChannelRemoved { .. }
-            | CrdtPayload::ChannelLayoutUpdated { .. }
+            // A removal of anything but a live channel would only mint a stamp (HOL-SEC-260).
+            CrdtPayload::ChannelRemoved { channel_id } => {
+                has(Permission::MANAGE_CHANNELS) && self.channels.contains_key(channel_id)
+            }
+            CrdtPayload::ChannelLayoutUpdated { .. }
             | CrdtPayload::ChannelGrantSet { .. }
             | CrdtPayload::ChannelGrantRevoked { .. } => has(Permission::MANAGE_CHANNELS),
             // A pin names a channel that exists at the op's point and an id a post can sign,
@@ -2704,13 +2740,19 @@ impl ServerState {
             }
             // A field of a channel that does not exist at the op's point changes nothing,
             // and would stay in every log undecided: refused, so it is parked and expires.
-            CrdtPayload::ChannelRenamed { channel_id, .. }
-            | CrdtPayload::ChannelVisibilityChanged { channel_id, .. }
+            CrdtPayload::ChannelRenamed { channel_id, new_name } => {
+                has(Permission::MANAGE_CHANNELS)
+                    && self.channels.contains_key(channel_id)
+                    && super::limits::valid_text(new_name, super::limits::MAX_NAME_CHARS)
+            }
+            CrdtPayload::ChannelVisibilityLabelsChanged { channel_id, labels }
+            | CrdtPayload::ChannelPostingLabelsChanged { channel_id, labels } => {
+                has(Permission::MANAGE_CHANNELS) && self.channels.contains_key(channel_id) && label_list_fits(labels)
+            }
+            CrdtPayload::ChannelVisibilityChanged { channel_id, .. }
             | CrdtPayload::ChannelPostingChanged { channel_id, .. }
             | CrdtPayload::ChannelSlowModeChanged { channel_id, .. }
-            | CrdtPayload::ChannelMediaOnlyChanged { channel_id, .. }
-            | CrdtPayload::ChannelVisibilityLabelsChanged { channel_id, .. }
-            | CrdtPayload::ChannelPostingLabelsChanged { channel_id, .. } => {
+            | CrdtPayload::ChannelMediaOnlyChanged { channel_id, .. } => {
                 has(Permission::MANAGE_CHANNELS) && self.channels.contains_key(channel_id)
             }
             CrdtPayload::RoleChanged { peer_id, role: new_role, .. } => {
@@ -2781,8 +2823,18 @@ impl ServerState {
                     && has(Permission::MANAGE_CHANNELS)
                     && self.channels.get(channel_id).is_some_and(|ch| ch.channel_type == ChannelType::Text)
             }
-            CrdtPayload::LabelCreated { .. } | CrdtPayload::LabelDeleted { .. } => has(Permission::MANAGE_ROLES),
-            CrdtPayload::LabelUpdated { label_id, .. } => has(Permission::MANAGE_ROLES) && self.labels.contains_key(label_id),
+            // HOL-SEC-263: bounded fields, a live cap and remembered ids; a delete names a
+            // live label.
+            CrdtPayload::LabelCreated { label_id, name, color, .. } => {
+                has(Permission::MANAGE_ROLES)
+                    && super::limits::valid_label_id(label_id)
+                    && label_fields_fit(name, color)
+                    && self.label_fits(label_id)
+            }
+            CrdtPayload::LabelDeleted { label_id } => has(Permission::MANAGE_ROLES) && self.labels.contains_key(label_id),
+            CrdtPayload::LabelUpdated { label_id, name, color, .. } => {
+                has(Permission::MANAGE_ROLES) && self.labels.contains_key(label_id) && label_fields_fit(name, color)
+            }
             // Self-toggle only for existing COSMETIC labels; access labels need
             // MANAGE_ROLES. An assignment lands only on a current member and names a
             // label the state holds at its point: a deleted id still sits in channel
@@ -2790,15 +2842,20 @@ impl ServerState {
             CrdtPayload::LabelAssigned { label_id, peer_id } => {
                 self.is_member(peer_id)
                     && self.labels.contains_key(label_id)
+                    && self.assignment_fits(peer_id, label_id)
                     && (self.self_toggles(&op.author, peer_id, label_id) || has(Permission::MANAGE_ROLES))
             }
+            // Only a label the member holds, live or dead (HOL-SEC-263): anything else
+            // would only leave a stamp.
             CrdtPayload::LabelUnassigned { label_id, peer_id } => {
-                self.self_toggles(&op.author, peer_id, label_id) || has(Permission::MANAGE_ROLES)
+                self.label_assignments.get(peer_id).is_some_and(|l| l.iter().any(|id| id == label_id))
+                    && (self.self_toggles(&op.author, peer_id, label_id) || has(Permission::MANAGE_ROLES))
             }
             CrdtPayload::EmojiAdded { name, hash, .. } => {
                 has(Permission::MANAGE_EMOTES)
                     && super::valid_emote_name(name)
                     && super::valid_emote_hash(hash)
+                    && self.emote_fits(name)
             }
             // Stickers reuse MANAGE_EMOTES rather than adding a permission bit.
             CrdtPayload::StickerAdded { hash, name, pack, w, h, .. } => {
@@ -2811,12 +2868,56 @@ impl ServerState {
                     // replicating.
                     && (1..=4096).contains(w)
                     && (1..=4096).contains(h)
+                    && self.sticker_fits(hash)
             }
-            CrdtPayload::EmojiRemoved { .. } | CrdtPayload::StickerRemoved { .. } => {
-                has(Permission::MANAGE_EMOTES)
-            }
+            CrdtPayload::EmojiRemoved { name } => has(Permission::MANAGE_EMOTES) && self.emotes.contains_key(name),
+            CrdtPayload::StickerRemoved { hash } => has(Permission::MANAGE_EMOTES) && self.stickers.contains_key(hash),
             CrdtPayload::ServerDeleted { .. } => role == MemberRole::Owner,
         }
+    }
+
+    /// A live channel stays; a fresh one needs a live place and, unless its id is still
+    /// remembered, a slot (HOL-SEC-260). Channels from before stamps hold a slot too.
+    fn channel_fits(&self, id: &str) -> bool {
+        use super::limits::{MAX_CHANNELS, MAX_CHANNEL_SLOTS};
+        if self.channels.contains_key(id) {
+            return true;
+        }
+        let slots = self.stamps.channels.len() + self.channels.keys().filter(|c| !self.stamps.channels.contains_key(*c)).count();
+        self.channels.len() < MAX_CHANNELS && (self.stamps.channels.contains_key(id) || slots < MAX_CHANNEL_SLOTS)
+    }
+
+    /// [`Self::channel_fits`] for labels (HOL-SEC-263).
+    fn label_fits(&self, id: &str) -> bool {
+        use super::limits::{MAX_LABELS, MAX_LABEL_SLOTS};
+        if self.labels.contains_key(id) {
+            return true;
+        }
+        let slots = self.stamps.labels.len() + self.labels.keys().filter(|l| !self.stamps.labels.contains_key(*l)).count();
+        self.labels.len() < MAX_LABELS && (self.stamps.labels.contains_key(id) || slots < MAX_LABEL_SLOTS)
+    }
+
+    /// A member holds at most so many live labels, and so many remembered.
+    fn assignment_fits(&self, member: &str, label_id: &str) -> bool {
+        use super::limits::{MAX_LABELS_PER_MEMBER, MAX_REMEMBERED_LABELS_PER_MEMBER};
+        let held = self.label_assignments.get(member);
+        if held.is_some_and(|l| l.iter().any(|id| id == label_id)) {
+            return true;
+        }
+        let live = held.map_or(0, |l| l.iter().filter(|id| self.labels.contains_key(*id)).count());
+        let remembered = self.stamps.assigned.get(member);
+        live < MAX_LABELS_PER_MEMBER
+            && (remembered.is_some_and(|r| r.contains_key(label_id))
+                || remembered.map_or(0, HashMap::len) < MAX_REMEMBERED_LABELS_PER_MEMBER)
+    }
+
+    /// A live emote stays; a fresh one needs room under the cap the list shows.
+    fn emote_fits(&self, name: &str) -> bool {
+        self.emotes.contains_key(name) || self.emotes.len() < MAX_SERVER_EMOTES
+    }
+
+    fn sticker_fits(&self, hash: &str) -> bool {
+        self.stickers.contains_key(hash) || self.stickers.len() < MAX_SERVER_STICKERS
     }
 
     fn pin_target_ok(&self, channel_id: &str, message_id: &str) -> bool {
@@ -3496,6 +3597,16 @@ mod tests {
                 color: "#fff".into(),
                 access,
             });
+            let _ = s.apply_op(&op);
+        }
+        // Held, so the unassign and removal rows judge the permission (HOL-SEC-263).
+        for payload in [
+            CrdtPayload::LabelAssigned { label_id: "l1".into(), peer_id: "bob".into() },
+            CrdtPayload::LabelAssigned { label_id: "lacc".into(), peer_id: "alice".into() },
+            CrdtPayload::EmojiAdded { name: "pog".into(), hash: "b".repeat(64), animated: false },
+            CrdtPayload::StickerAdded { hash: "a".repeat(64), name: "s".into(), pack: "p".into(), animated: false, w: 1, h: 1 },
+        ] {
+            let op = s.create_op(payload);
             let _ = s.apply_op(&op);
         }
 
@@ -6461,6 +6572,9 @@ mod pin_tests;
 #[cfg(test)]
 #[path = "pace_tests.rs"]
 mod pace_tests;
+#[cfg(test)]
+#[path = "channel_cap_tests.rs"]
+mod channel_cap_tests;
 #[cfg(test)]
 #[path = "pin_author_tests.rs"]
 mod pin_author_tests;
