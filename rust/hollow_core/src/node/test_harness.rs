@@ -71462,7 +71462,12 @@ async fn t0_return_run(base: usize, n: usize, max_secs: u64) -> serde_json::Valu
     let w = t0_wait(&mut r, &mut [&mut o], &server_id, &t0_newest_50(&later, &general), base, n, false, max_secs).await;
     sleep_ms(2_000).await; // ABSENCE: pages still on their way count too
     let meter = relay.meter().unwrap_or_default();
-    let return_pages = r.carried_of_type("ch_sync_req").await.len().saturating_sub(asks_before);
+    let return_asks = r.carried_of_type("ch_sync_req").await;
+    let return_pages = return_asks.len().saturating_sub(asks_before);
+    let return_desc = return_asks[asks_before.min(return_asks.len())..]
+        .iter()
+        .filter(|v| v.get("newest_first").and_then(|b| b.as_bool()) == Some(true))
+        .count();
     let line = serde_json::json!({
         "kind": "return",
         "base_rows": base,
@@ -71479,6 +71484,7 @@ async fn t0_return_run(base: usize, n: usize, max_secs: u64) -> serde_json::Valu
         "relay_bytes": meter.bytes_out,
         "relay_frames": meter.deliveries,
         "return_asks": return_pages,
+        "return_desc_asks": return_desc,
     });
     t0_emit(&line);
     line
@@ -85274,5 +85280,127 @@ async fn t8_remeasure_history_sync() {
         for n in list("HOLLOW_T0_RETURNS", &[500, 2_000, 10_000]) {
             t0_return_run(base, n, max_secs).await;
         }
+    }
+}
+
+// e15-a2: a member back from a long absence takes a channel newest first (HISTORY_SYNC_PLAN 3.4)
+mod a2_return {
+    use super::*;
+    use super::super::types::HavenMessage;
+
+    fn setup() -> crate::test_tmp::TestDir {
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        global_tmp
+    }
+
+    fn master(tag: u8) -> String {
+        NativeKeypair::from_secret_bytes(&seed_bytes(tag)).peer_id()
+    }
+
+    fn plant_at(nodes: &[&TestNode], tag: u8, sid: &str, cid: &str, n: usize, prefix: &str, t: i64) -> Vec<String> {
+        let rows: Vec<(i64, String)> = (0..n).map(|i| (t + i as i64 * 10, format!("{prefix}-{i:05}"))).collect();
+        for node in nodes {
+            plant_signed_channel_rows(&node.store(), tag, sid, cid, &rows);
+        }
+        rows.into_iter().map(|(_, mid)| mid).collect()
+    }
+
+    fn held(node: &TestNode, mids: &[String]) -> usize {
+        let store = node.store();
+        mids.iter().filter(|m| store.channel_message_exists(m)).count()
+    }
+
+    /// R held `base` rows of #general (inside the 30-minute lookback, as T8's returns) and
+    /// was away while `missed` more arrived; then it opens the channel. Every ask R sent
+    /// O for #general from then on, oldest first, and the missed rows.
+    async fn back_from_away(o_tag: u8, r_tag: u8, base: usize, missed: usize) -> (TestNode, TestNode, String, String, Vec<String>, Vec<HavenMessage>) {
+        let relay = MockRelay::new();
+        let mut o = spawn_node_with_friends(&relay, o_tag, o_tag, &[&master(r_tag)]).await;
+        let mut r = spawn_node_with_friends(&relay, r_tag, r_tag, &[&master(o_tag)]).await;
+        expect_dm_pair_ready(&relay, &o, &r, 25).await;
+        let sid = create_server_and_wait(&mut o, "Back From Away").await;
+        let general = general_channel_of(&sid);
+        let now = super::super::types::now_ms();
+        plant_at(&[&o, &r], o_tag, &sid, &general, base, "a2b", now - 8 * 60_000);
+        r.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+        assert!(expect_joined(&mut r, &sid, 20).await, "R joins");
+        assert!(r.store().channel_hole(&sid, &general).is_none(), "precondition: R holds #general whole");
+        // Past the join's own catch-up (RECENTLY_SYNCED is 8 s in tests).
+        for _ in 0..10 {
+            drain_events(&mut o);
+            drain_events(&mut r);
+            sleep_ms(1_000).await;
+        }
+        let missed = plant_at(&[&o], o_tag, &sid, &general, missed, "a2m", now - 7 * 60_000);
+        let before = super::t2_history::asks(&r, &o, &general).await.len();
+        // An open right after a catch-up asks nothing (RECENTLY_SYNCED): opened again
+        // until the return's first ask goes out.
+        let mut opened_at = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        let landed = wait_until(90, async || {
+            drain_events(&mut o);
+            drain_events(&mut r);
+            if opened_at.elapsed() >= std::time::Duration::from_secs(6) && super::t2_history::asks(&r, &o, &general).await.len() == before {
+                r.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.clone(), channel_id: general.clone() }).await.unwrap();
+                opened_at = std::time::Instant::now();
+            }
+            held(&r, &missed) == missed.len() && r.store().channel_hole(&sid, &general).is_none()
+        })
+        .await;
+        assert!(landed, "R took {} of {} missed rows; hole {:?}", held(&r, &missed), missed.len(), r.store().channel_hole(&sid, &general));
+        let sent = super::t2_history::asks(&r, &o, &general).await.split_off(before);
+        (o, r, sid, general, missed, sent)
+    }
+
+    fn is_newest_first(m: &HavenMessage) -> bool {
+        matches!(m, HavenMessage::ChannelSyncRequest { newest_first: true, .. })
+    }
+
+    fn is_next_ascending_page(m: &HavenMessage) -> bool {
+        matches!(m, HavenMessage::ChannelSyncRequest { newest_first: false, after_mid: Some(_), .. })
+    }
+
+    /// 2,500 missed rows: the catch-up's first page turns the channel, the newest page is
+    /// R's very next ask, no ascending page follows, the fill takes the rest top-down, and
+    /// R ends a whole holder again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn a2_a_long_absence_takes_the_newest_page_next_and_fills_the_rest() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let (_o, r, sid, general, _missed, sent) = back_from_away(225, 226, 100, 2_500).await;
+        assert!(sent.len() >= 3, "asks: {sent:?}");
+        assert!(!is_newest_first(&sent[0]), "the return did not catch up first: {:?}", sent[0]);
+        assert!(
+            matches!(&sent[1], HavenMessage::ChannelSyncRequest { newest_first: true, until: None, .. }),
+            "the ask after the first page was not the newest page: {:?}",
+            sent[1]
+        );
+        assert!(!sent.iter().any(is_next_ascending_page), "an ascending next page went out after the turn");
+        assert!(sent[2..].iter().all(is_newest_first), "the fill was not top-down");
+        assert_eq!(r.store().channel_held_from(&sid, &general), None, "the filled member does not answer as a whole holder");
+    }
+
+    /// 1,500 missed rows: under the threshold the ascending catch-up stays, and R never
+    /// stops vouching for its history.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn a2_a_short_absence_keeps_the_ascending_catch_up() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let (_o, _r, _sid, _general, _missed, sent) = back_from_away(227, 228, 100, 1_500).await;
+        assert!(!sent.iter().any(is_newest_first), "a short absence turned newest first: {sent:?}");
+        assert!(sent.iter().any(is_next_ascending_page), "precondition: the catch-up took more than one page");
+    }
+
+    /// A busy channel: 1,000 held rows inside the lookback plus 1,500 missed make a first
+    /// page of 2,500, yet R misses only 1,500: no turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn a2_rows_the_lookback_serves_again_never_turn_a_busy_channel() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let (_o, _r, _sid, _general, _missed, sent) = back_from_away(238, 239, 1_000, 1_500).await;
+        assert!(!sent.iter().any(is_newest_first), "the lookback's own rows turned the channel: {sent:?}");
     }
 }

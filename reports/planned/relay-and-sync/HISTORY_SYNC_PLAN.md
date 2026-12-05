@@ -1,6 +1,6 @@
 # History sync for big servers: newest-first join and a per-device history window (0.15)
 
-Status: built for 0.15 on `epic/0.15-history` (T0-T6 and T8 done; T7 waits for STORAGE_NODES phase 2b; A2 not built, recommendation in §9 "T8 results"). Area: relay-and-sync. Related: `STORAGE_NODES_PLAN.md` §17 and phase 2b (referenced, not edited), wiki `security_write_gates` §55 and §65, memories `project_local_history_storage`, `project_storage_node_server_answer`, `project_issue90_dm_gap_digest`, `project_restricted_channel_backfill_gate`, finding HOL-SEC-185.
+Status: built for 0.15 on `epic/0.15-history` (T0-T6, T8 and A2 done; T7 waits for STORAGE_NODES phase 2b; A2 results in §9). Area: relay-and-sync. Related: `STORAGE_NODES_PLAN.md` §17 and phase 2b (referenced, not edited), wiki `security_write_gates` §55 and §65, memories `project_local_history_storage`, `project_storage_node_server_answer`, `project_issue90_dm_gap_digest`, `project_restricted_channel_backfill_gate`, finding HOL-SEC-185.
 
 ## 0. Summary
 
@@ -75,9 +75,9 @@ Non-goals: changing the default ("All" stays: full history on every member is de
 - **Scheduler, new `node/history_fill.rs`** (pure state, unit-tested like `channel_asks`). Priorities: (1) the open channel's tail, (2) its scroll-up page, (3) other channels' tails, (4) catch-ups (existing, never throttled), (5) background hole fill, top-down, round-robin. Background fill: one page in flight per server, at most 2 servers at once, a minimum gap between pages (desktop/mobile constants from T0), paused while backgrounded on mobile, resumable (state lives in `channel_sync_holes`); `MAX_TENURE` expiring mid-fill moves the ask on.
 - **Dart.** `MessageSyncProgress` totals stop meaning "remaining"; during a fill the progress line reads "Loading older messages". `channelHistoryBeginsLaterProvider` already refreshes on completion (`event_provider.dart:931`).
 
-### 3.4 A2: returning member after a long absence (optional, after T0 data)
+### 3.4 A2: returning member after a long absence (built, track e15-a2, Dec 5)
 
-If the first catch-up page's `total` (already counted, `sync_handler.rs:1056-1067`) exceeds a threshold (proposed 2,000), switch to a tail ask; the gap between the watermark and the tail's bottom becomes a hole with `all_from` at the oldest watermark. Cost: while that hole is open, `channel_held_from` vouches only from its top, so this device stops serving older history to others (a bounded, asker-chosen exception to AR-39 "no contagion"). Vitalik decides.
+The blocking build of a first catch-up counts the rows that ask names which the device already holds, as the responder counts `total` (`held_in_ask`). When that ask's first page has more to come and `total` less those rows exceeds 2,000 (`RETURN_TAIL_MISSING`, from the T8 data), the channel turns newest first: a hole opens from the ask's newest watermark (our newest row less the 30-minute lookback) up to our clock (`open_return_hole`), the catch-up slot ends, and the holder that answered is asked for the newest 100 rows at once; `history_fill` fills the rest top-down and the hole closes at its floor. Below the threshold the ascending catch-up stays and the device stays a whole holder. Choices against the first sketch: the floor is the NEWEST watermark, not the oldest (a sender quiet for a year would drag the hole over the year); the hole opens at the turn with our clock as its top instead of after the tail lands, so it lives in the store and survives a restart or a silent holder; a cleared channel never turns (its asks count what the clear took). Cost (decision 4): while the hole is open, `channel_held_from` vouches only from its top. The page decides only whether to turn, never the hole's bounds; residuals in wiki `security_write_gates` §95.
 
 ## 4. B. Per-device history window
 
@@ -177,6 +177,19 @@ Returns (catch-ups are still ascending; A2 not built). "Quiet" = 100 rows held, 
 | 1,000 | 10,000 | 11,000 | 6.4 s (T0 6.1) | 6.8 s | 10.59 MB (11.15) | 56 |
 
 **A2 recommendation: build it, with the threshold at 2,000 rows the asker does not already hold.** A return's newest rows still arrive last, about one page (200 rows) per round trip: 10,000 missed rows cost 5.8-6.4 s in the harness and about 50 relay round trips in the product, while a join shows its newest rows one round trip after the Welcome. Up to a `total` of about 2,000 (10 pages) the ascending catch-up shows the newest rows within about 2 s in the harness, so a tail gains little there and the device stays a whole holder. Count the threshold on `total` MINUS the rows the asker holds inside its own lookback (a local count), not on `total`: the busy runs show the lookback re-serving the asker's own recent rows (1,000 here, 1.6 MB at 10k new), and a channel above about 67 rows a minute would otherwise switch to a tail with nothing new. The cost Vitalik accepted in decision 4 stands: while the return's hole is open the device vouches only from the hole's top.
+
+**A2 results (Dec 5 2026, track e15-a2, built as §3.4 says).** Same T8 rig, run on the PC (debug harness, MockRelay) for both columns: "before" = the same tree with the turn disabled and the page release in one statement. The return clock starts when the member resumes, so about 1 s of every row is the reconnect and the catch-up's first round trip.
+
+| held | new | turned | newest 50, before | newest 50, after | all, before | all, after | relay MB before / after | asks before / after (newest first) |
+|---|---|---|---|---|---|---|---|---|
+| 100 | 500 | no | 1.0 s | 1.2 s | 1.1 s | 1.6 s | 0.65 / 0.66 | 4 / 5 (0) |
+| 100 | 2,000 | no | 1.8 s | 2.2 s | 2.1 s | 2.6 s | 1.96 / 1.96 | 11 / 11 (0) |
+| 100 | 10,000 | yes | 5.9 s | 0.9 s | 6.1 s | 7.4 s | 8.99 / 9.17 | 51 / 52 (51) |
+| 1,000 | 500 | no | 1.5 s | 1.5 s | 1.6 s | 1.5 s | 2.24 / 2.24 | 8 / 8 (0) |
+| 1,000 | 2,000 | no | 2.5 s | 2.4 s | 2.6 s | 2.6 s | 3.94 / 3.55 | 16 / 16 (0) |
+| 1,000 | 10,000 | yes | 6.4 s | 1.1 s | 6.4 s | 9.0 s | 10.87 / 10.42 | 57 / 57 (56) |
+
+At 10,000 missed rows the newest rows land with the first descending page, about one round trip after the catch-up's first page, instead of last; the whole stretch takes 1.3-2.6 s longer, as the fill is paced (20 ms between pages in the harness, 100 ms on a desktop, 500 ms on a phone) and the hole's floor sits at our newest row's lookback, so the rows held inside it come again (the same rows the ascending lookback served again). Below 2,000 rows we do not hold nothing changes (differences are run-to-run noise), and the busy channel's 3,000-row first page stays ascending. Page release in bounded steps (T8 follow-up): the "1 week" prune of 100,000 rows took 4.8 s with one release statement and 5.8 s in steps (10,000 rows: 0.18 s and 1.3 s, mostly the 110 ms pauses); a write from another connection now lands between steps instead of waiting for the whole release (`e15_release_steps_tests`).
 
 Fleet proof: NOT run yet (Dec 5 the test relay was powered off). Two scenarios are ready on throwaway peers: `t8_history_fleet` (a Windows owner seeds 10,000 posts; a Windows, an Android and an iPhone joiner each time the newest post on screen and every row stored; the phones then narrow to 1 week and keep every post) and `t8_peek_fixture` (the T5 fixture: a windowed device peeks 160 old posts past its window, opens an old pin, sees the export notice and the "nobody online" line, and stores nothing it peeked). 100k rows stay a harness number: seeding them through a test relay on one small VM is not worth its load.
 

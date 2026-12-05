@@ -5116,17 +5116,27 @@ impl MessageStore {
         let Some((mark, _)) = self.held_arm(server_id, channel_id)? else {
             return Ok(None);
         };
+        self.oldest_row_from(server_id, channel_id, mark).map(Some)
+    }
+
+    /// The oldest row of a channel at or after `mark`, `i64::MAX` with none.
+    fn oldest_row_from(&self, server_id: &str, channel_id: &str, mark: i64) -> rusqlite::Result<i64> {
         let oldest: Option<i64> = self
             .conn
             .prepare_cached("SELECT MIN(timestamp) FROM channel_messages WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3")
             .and_then(|mut s| s.query_row(params![server_id, channel_id, mark], |r| r.get(0)))?;
-        Ok(Some(oldest.unwrap_or(i64::MAX)))
+        Ok(oldest.unwrap_or(i64::MAX))
     }
 
     /// The highest point below which this device lacks a channel's rows, and which arm
     /// set it: its clear's floor, its hole, or what it keeps (the window's mark, the
     /// server's retention arm; on a tie the keep arm binds).
     pub(crate) fn held_arm(&self, server_id: &str, channel_id: &str) -> rusqlite::Result<Option<(i64, keep_window::HeldArm)>> {
+        self.held_arm_of(server_id, channel_id, true)
+    }
+
+    /// [`Self::held_arm`], the hole left out when `with_hole` is false.
+    fn held_arm_of(&self, server_id: &str, channel_id: &str, with_hole: bool) -> rusqlite::Result<Option<(i64, keep_window::HeldArm)>> {
         use keep_window::HeldArm;
         // Read typed: an unreadable floor is an error (lacking everything), never a number.
         let floor: Option<i64> = self
@@ -5152,7 +5162,8 @@ impl MessageStore {
                              ELSE below END
                  FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2",
             )
-            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)).optional())?;
+            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)).optional())?
+            .filter(|_| with_hole);
         let keep = self.keep_arm(server_id, channel_id, crate::node::frame_auth::now_ms());
         let arms = [(keep, HeldArm::Keep), (floor, HeldArm::Floor), (hole, HeldArm::Hole)];
         Ok(arms.into_iter().filter_map(|(m, arm)| m.map(|m| (m, arm))).fold(None, |best: Option<(i64, HeldArm)>, (m, arm)| {
@@ -5269,6 +5280,25 @@ impl MessageStore {
             }
         }
         Ok(opened)
+    }
+
+    /// A2: a member back from a long absence takes a channel newest first. The hole lacks
+    /// every row from `all_from` (its catch-up's newest watermark) up to `top` (our
+    /// clock when it turned), so the device vouches only from `top` until the fill comes
+    /// down. Both bounds are ours, never a page's. Never over a clear's floor or another
+    /// hole. Whether it opened.
+    pub fn open_return_hole(&self, server_id: &str, channel_id: &str, all_from: i64, top: i64) -> Result<bool, String> {
+        self.conn
+            .execute(
+                "INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from)
+                 SELECT ?1, ?2, ?3, ?4
+                 WHERE ?4 > 0 AND ?4 < ?3
+                   AND NOT EXISTS (SELECT 1 FROM channel_floors WHERE server_id = ?1 AND channel_id = ?2)
+                   AND NOT EXISTS (SELECT 1 FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2)",
+                params![server_id, channel_id, top, all_from],
+            )
+            .map(|n| n > 0)
+            .map_err(|e| format!("Failed to open a return's hole: {e}"))
     }
 
     /// A descending page of our own ask landed (in its transaction, after its rows):
@@ -5513,16 +5543,31 @@ impl MessageStore {
     /// A read error is an error, never a reason it does not know.
     pub fn channel_history_coverage(&self, server_id: &str, channel_id: &str) -> Result<Option<HistoryCoverage>, String> {
         let read = |e: rusqlite::Error| format!("Failed to read where channel history begins: {e}");
-        let Some(held) = self.try_channel_held_from(server_id, channel_id).map_err(read)? else {
+        // A return's hole (A2) lies in the middle, rows held below it: the history still
+        // begins where the other arms say.
+        let middle = self.hole_has_rows_below(server_id, channel_id).map_err(read)?;
+        let Some((mark, arm)) = self.held_arm_of(server_id, channel_id, !middle).map_err(read)? else {
             return Ok(None);
         };
-        let reason = match self.held_arm(server_id, channel_id).map_err(read)? {
-            Some((_, keep_window::HeldArm::Keep)) if self.keep_by_retention(server_id, crate::node::frame_auth::now_ms()) => HistoryReason::Retention,
-            Some((_, keep_window::HeldArm::Keep)) => HistoryReason::Window,
-            Some((_, keep_window::HeldArm::Floor)) => HistoryReason::Cleared,
-            _ => HistoryReason::JoinedLater,
+        let held = self.oldest_row_from(server_id, channel_id, mark).map_err(read)?;
+        let reason = match arm {
+            keep_window::HeldArm::Keep if self.keep_by_retention(server_id, crate::node::frame_auth::now_ms()) => HistoryReason::Retention,
+            keep_window::HeldArm::Keep => HistoryReason::Window,
+            keep_window::HeldArm::Floor => HistoryReason::Cleared,
+            keep_window::HeldArm::Hole => HistoryReason::JoinedLater,
         };
         Ok(Some(HistoryCoverage { from: (held != i64::MAX).then_some(held), reason }))
+    }
+
+    /// Whether the channel's hole has held rows below its floor: a gap in the middle (A2).
+    fn hole_has_rows_below(&self, server_id: &str, channel_id: &str) -> rusqlite::Result<bool> {
+        self.conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM channel_sync_holes h JOIN channel_messages m
+                     ON m.server_id = h.server_id AND m.channel_id = h.channel_id AND m.timestamp < h.all_from
+                 WHERE h.server_id = ?1 AND h.channel_id = ?2 AND h.all_from IS NOT NULL)",
+            )
+            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)))
     }
 
     /// The senders a catch-up ask of a channel names, with their newest rows. A device

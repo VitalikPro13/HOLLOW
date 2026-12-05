@@ -5860,10 +5860,42 @@ pub(crate) fn attach_changes(
 pub(crate) struct BuiltAsk {
     pub(crate) request: HavenMessage,
     pub(crate) digest: Option<GapDigest>,
+    /// A first ask's own rows, for the turn to newest first (A2).
+    pub(crate) held: Option<super::channel_asks::Held>,
 }
 
 /// The deferred asks, each built on a blocking thread (`None` = nothing to send).
 pub(crate) type DigestsDone = Vec<(super::channel_asks::DeferredAsk, Option<BuiltAsk>)>;
+
+/// A2: a first catch-up page offering more than this many rows we do not hold turns the
+/// channel newest first (T8: below it an ascending catch-up shows the newest rows within
+/// about 2 s, and the device stays a whole holder).
+pub(crate) const RETURN_TAIL_MISSING: u32 = 2_000;
+
+/// How many of the rows an ascending first ask names this device already holds, counted
+/// as a responder counts its `total` (the lookback re-serves our own recent rows), and
+/// where its newest watermark starts. A store scan: blocking threads only.
+pub(crate) fn held_in_ask(store: &crate::storage::MessageStore, request: &HavenMessage) -> Option<super::channel_asks::Held> {
+    let HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, from_row, newest_first: false, after_mid: None, until: None, .. } = request else {
+        return None;
+    };
+    let (since, marks) = match from_row {
+        Some(row) => (
+            (*since_timestamp).max(row.saturating_sub(1)),
+            store.channel_marks_from(server_id, channel_id, *row, *since_timestamp, sender_timestamps).ok()?,
+        ),
+        None => (*since_timestamp, sender_timestamps.clone()),
+    };
+    let rows = if marks.is_empty() {
+        store.count_channel_messages_since(server_id, channel_id, since).ok()?
+    } else {
+        store.count_channel_messages_since_per_sender(server_id, channel_id, &marks).ok()?
+    };
+    // Our newest row's lookback, never the lowest mark: a sender quiet for a year would
+    // drag a return's hole over the year, though all we missed while away lies above it.
+    let from = marks.values().max().copied().unwrap_or(since.saturating_add(1));
+    Some(super::channel_asks::Held { rows, from })
+}
 
 /// Build a deferred ask from the store as it stands now, as the ask would have been
 /// built at send time. A clear landing while it builds (the floor moved under it) builds
@@ -5892,7 +5924,8 @@ fn build_deferred_once(store: &crate::storage::MessageStore, d: &super::channel_
             return None;
         }
     }
-    Some(BuiltAsk { request, digest })
+    let held = if d.cont.is_none() { held_in_ask(store, &request) } else { None };
+    Some(BuiltAsk { request, digest, held })
 }
 
 /// The catch-up asks waiting for their build (HOL-SEC-245), never built on the event
@@ -5944,7 +5977,7 @@ pub(crate) fn finish_change_digests(
         if !asks.is_asked(d.nonce) {
             continue;
         }
-        let Some(BuiltAsk { mut request, digest }) = built else {
+        let Some(BuiltAsk { mut request, digest, held }) = built else {
             asks.abandon(d.nonce);
             continue;
         };
@@ -5954,6 +5987,9 @@ pub(crate) fn finish_change_digests(
         };
         if *from_row != d.from_row {
             asks.reshape_from_row(d.nonce, *from_row);
+        }
+        if let Some(held) = held {
+            asks.set_held(d.nonce, held);
         }
         if let Some(digest) = digest {
             let cont = d.cont.is_some();
@@ -6024,6 +6060,27 @@ pub(crate) fn send_desc(
     below: Option<(i64, String)>,
     contiguous: bool,
 ) -> bool {
+    match desc_ask(asks, store, server_id, channel_id, device, kind, below, contiguous) {
+        Some(msg) => {
+            send_via(ws_cmd_tx, via, device, &msg);
+            true
+        }
+        None => false,
+    }
+}
+
+/// A descending ask of `device`, recorded in the asked-set; `None` when it cannot be.
+#[allow(clippy::too_many_arguments)]
+fn desc_ask(
+    asks: &mut super::channel_asks::ChannelAsks,
+    store: &crate::storage::MessageStore,
+    server_id: &str,
+    channel_id: &str,
+    device: &str,
+    kind: super::channel_asks::DescKind,
+    below: Option<(i64, String)>,
+    contiguous: bool,
+) -> Option<HavenMessage> {
     use super::channel_asks::{DescKind, Shape, Slot};
     let hole = store.channel_hole(server_id, channel_id);
     let floor = store.channel_floor(server_id, channel_id);
@@ -6045,13 +6102,10 @@ pub(crate) fn send_desc(
     };
     let shape = Shape::Desc { below: below.clone(), kind, contiguous, held_nothing, held_oldest, limit };
     let chain = asks.fill_chain(server_id, channel_id).filter(|c| c.device == device && kind != DescKind::Tail);
-    let Some(nonce) = asks.record(server_id, channel_id, device, Slot::Fill, shape, chain.as_ref(), std::time::Instant::now()) else {
-        return false;
-    };
+    let nonce = asks.record(server_id, channel_id, device, Slot::Fill, shape, chain.as_ref(), std::time::Instant::now())?;
     hollow_log!("[HOLLOW-SYNC] Asking {device} for older history of {channel_id} in {server_id} ({kind:?})");
     let cursor = below.map(|(ts, mid)| (ts, Some(mid).filter(|m| !m.is_empty())));
-    send_via(ws_cmd_tx, via, device, &channel_desc_request(store, server_id, channel_id, cursor, limit, nonce));
-    true
+    Some(channel_desc_request(store, server_id, channel_id, cursor, limit, nonce))
 }
 
 /// One ask the scheduler wants, made: whom to ask is decided here (`channel_asks`).
@@ -6575,6 +6629,19 @@ pub(crate) fn receive_channel_page(
                 let our_device = state.and_then(|s| s.device_signer()).map(|k| k.peer_id());
                 hear_compares(store, asks, sid, cid, from, local_peer, our_device.as_deref(), &page, check, after.is_none() && !legacy, &landing, now);
             }
+            // A2: back from a long absence, the rest comes newest first, never this
+            // holder's next ascending page.
+            let held = taken.asked.held.filter(|_| {
+                heard.follow.is_some() && !heard.continued && !legacy && !old_app && !walk && taken.asked.slot == super::channel_asks::Slot::Catch
+            });
+            if let Some(held) = held
+                && page.total.saturating_sub(held.rows) > RETURN_TAIL_MISSING
+                && let Some(first) = turn_to_newest(store, asks, sid, cid, from, held, page.total, now)
+            {
+                landed.next = first;
+                landed.completed = true;
+                return Some(landed);
+            }
             if let Some(after) = heard.follow {
                 let shape = Shape::Asc { after: Some(after.clone()), from_row, walk };
                 if let Some(nonce) = asks.record(sid, cid, from, taken.asked.slot, shape, Some(&taken.asked), now) {
@@ -6680,6 +6747,41 @@ pub(crate) fn receive_channel_page(
             })
         }
     }
+}
+
+/// A2: a member back from a long absence takes the channel newest first. A hole opens from
+/// its catch-up's newest watermark (our newest row less the lookback) up to our clock
+/// (both ours, never the page's), so the device vouches only from the top until
+/// the fill comes down (decision 4). The holder that answered gets the first descending
+/// ask (or the fill's own holder, if one is under way); the scheduler fills the rest.
+/// `None` = not turned (a clear, a hole already open); `Some(None)` = turned, the
+/// scheduler asks.
+#[allow(clippy::too_many_arguments)]
+fn turn_to_newest(
+    store: &crate::storage::MessageStore,
+    asks: &mut super::channel_asks::ChannelAsks,
+    sid: &str,
+    cid: &str,
+    from: &str,
+    held: super::channel_asks::Held,
+    total: u32,
+    now: std::time::Instant,
+) -> Option<Option<(String, HavenMessage)>> {
+    use super::channel_asks::{DescKind, Holder, Standing};
+    let top = super::types::now_ms();
+    if !store.open_return_hole(sid, cid, held.from, top).unwrap_or(false) {
+        return None;
+    }
+    hollow_log!(
+        "[HOLLOW-SYNC] {cid} in {sid}: {} rows missed, taken newest first",
+        total.saturating_sub(held.rows)
+    );
+    asks.end_catch_up(sid, cid, from, now);
+    asks.history.dirty(sid);
+    let holder = Holder { device: from.to_string(), master: super::resolver::resolve(from), standing: Standing::Established };
+    let top = Some((top, String::new()));
+    let device = asks.start_fill(sid, cid, DescKind::Up, top, std::slice::from_ref(&holder), None, &[], now);
+    Some(device.and_then(|device| desc_ask(asks, store, sid, cid, &device, DescKind::Up, None, true).map(|ask| (device, ask))))
 }
 
 /// A start confirmed (by the channel's creator or two identities): the hole closes and
