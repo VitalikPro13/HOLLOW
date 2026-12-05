@@ -2,7 +2,9 @@
  "_": [
   "HISTORY_SYNC T8: the T5 peek fixture driven (D:\\dev\\fixtures\\t5-peek README). a = probe-n (owner, holds all 160 posts), (T8 fix: lazy list needs Jump/wheel, reveal only finds built rows)",
   "b = probe-o; the posts are from Nov 23, so 1 week keeps only today's. Copy the fixture into the run dirs first; never onboard n or o.",
-  "run (Mac mini): FLEET_BACKEND=macos pwsh scripts/fleet.ps1 -Scenario t8_peek_fixture -ReuseData -StepTimeoutSeconds 600 -Relay hollowtest.duckdns.org -Peers a=windows:n,b=windows:o"
+  "run (Mac mini): FLEET_BACKEND=macos pwsh scripts/fleet.ps1 -Scenario t8_peek_fixture -ReuseData -StepTimeoutSeconds 600 -Relay hollowtest.duckdns.org -Peers a=windows:n,b=windows:o",
+  "wait_rows: the window keeps this run's fresh post and any earlier run's the relay still carries (a rerun adds one), never the 160 fixture posts: 1..8 rows.",
+  "The peek starts as the windowed channel opens (its few kept rows reach the top at once), so the divider is checked before scrolling."
  ],
  "peers": [
   "a",
@@ -236,9 +238,9 @@
    "server": "t5-peek-fixture",
    "channel": "general",
    "count": 1,
-   "exact": true,
    "timeout_ms": 60000,
-   "why": "the week keeps only the fresh post"
+   "why": "the week keeps only the fresh post; earlier runs' fresh posts reach it from the relay too, so up to 8",
+   "max": 8
   },
   {
    "peer": "b",
@@ -284,32 +286,6 @@
    "peer": "b",
    "op": "shot",
    "name": "t8p-b-04-channel-windowed"
-  },
-  {
-   "peer": "b",
-   "op": "wheel",
-   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
-   "index": 0,
-   "dy": -600,
-   "frames": 12
-  },
-  {
-   "peer": "b",
-   "op": "wait",
-   "ms": 700
-  },
-  {
-   "peer": "b",
-   "op": "wheel",
-   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
-   "index": 0,
-   "dy": -600,
-   "frames": 12
-  },
-  {
-   "peer": "b",
-   "op": "wait",
-   "ms": 700
   },
   {
    "peer": "b",
@@ -460,6 +436,32 @@
   },
   {
    "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
    "op": "wait_for",
    "target": "contains:fixture 001",
    "timeout_ms": 60000,
@@ -476,9 +478,9 @@
    "server": "t5-peek-fixture",
    "channel": "general",
    "count": 1,
-   "exact": true,
    "timeout_ms": 5000,
-   "why": "peeked rows stay in memory"
+   "why": "peeked rows stay in memory; earlier runs' fresh posts reach it from the relay too, so up to 8",
+   "max": 8
   },
   {
    "peer": "b",
@@ -842,8 +844,9 @@
    "server": "t5-peek-fixture",
    "channel": "general",
    "count": 1,
-   "exact": true,
-   "timeout_ms": 5000
+   "timeout_ms": 5000,
+   "max": 8,
+   "why": "earlier runs' fresh posts reach it from the relay too, so up to 8"
   }
  ],
  "cleanup": [

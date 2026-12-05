@@ -4,7 +4,9 @@
   "b (Windows), c (Android) and d (iPhone) join one after another; each times the newest post on screen",
   "(wait_for) and every row stored (wait_rows), then the phones narrow to 1 week and keep every post.",
   "Throwaway ids, hollowtest.duckdns.org only (Vitalik Nov 19).",
-  "run (Mac mini): FLEET_ANDROID_PEERS=r pwsh scripts/fleet.ps1 -Scenario t8_history_fleet -StepTimeoutSeconds 3600 -Relay hollowtest.duckdns.org -Peers a=windows:p,b=windows:q,c=r,d=s"
+  "run (Mac mini): FLEET_ANDROID_PEERS=r pwsh scripts/fleet.ps1 -Scenario t8_history_fleet -StepTimeoutSeconds 3600 -Relay hollowtest.duckdns.org -Peers a=windows:p,b=windows:q,c=r,d=s",
+  "Phones leave the chat by its named back buttons (Back to channels, then Back to servers).",
+  "a waits 35 s after creating the server, before seeding: see the step's why."
  ],
  "peers": [
   "a",
@@ -44,6 +46,12 @@
    "op": "seed_server",
    "name": "hist-${RUN}",
    "as": "INVITE"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 35000,
+   "why": "the node tells the relay pacer the new server room's size on its 30 s tick; until then each post is priced as the biggest server's, and 10,000 of them would hold every later frame of a for hours"
   },
   {
    "peer": "a",
@@ -339,7 +347,7 @@
   {
    "peer": "c",
    "op": "tap",
-   "target": "semantics:Back",
+   "target": "semantics:Back to channels",
    "index": 0,
    "soft": true
   },
@@ -351,7 +359,7 @@
   {
    "peer": "c",
    "op": "tap",
-   "target": "semantics:Back",
+   "target": "semantics:Back to servers",
    "index": 0,
    "soft": true
   },
@@ -468,7 +476,7 @@
   {
    "peer": "d",
    "op": "tap",
-   "target": "semantics:Back",
+   "target": "semantics:Back to channels",
    "index": 0,
    "soft": true
   },
@@ -480,7 +488,7 @@
   {
    "peer": "d",
    "op": "tap",
-   "target": "semantics:Back",
+   "target": "semantics:Back to servers",
    "index": 0,
    "soft": true
   },
