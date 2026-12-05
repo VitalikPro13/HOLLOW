@@ -1,21 +1,25 @@
 {
-  "latest": "0.14.3",
+  "latest": "0.14.4",
   "versions": [
     {
-      "version": "0.14.3",
-      "date": "November 24, 2026",
-      "url_windows": "https://anonlisten.com/hollow/releases/hollow-0.14.3-win64.zip",
-      "url_windows_setup": "https://anonlisten.com/hollow/releases/hollow-0.14.3-win64-setup.exe",
-      "url_macos": "https://anonlisten.com/hollow/releases/hollow-0.14.3-macos.zip",
-      "url_macos_dmg": "https://anonlisten.com/hollow/releases/hollow-0.14.3.dmg",
-      "url_linux": "https://anonlisten.com/hollow/releases/hollow-0.14.3-linux-x86_64.flatpak",
-      "url_linux_targz": "https://anonlisten.com/hollow/releases/hollow-0.14.3-linux.tar.gz",
-      "url_android": "https://anonlisten.com/hollow/releases/hollow-0.14.3-android.apk",
-      "notes": "Phrase Restore, Phone Servers, System Calls & Sticker Previews",
-      "sha256_windows": "81375a20eb282f0ae2db9ab4efd124daf476df63b11716fdfd6ddc3c524fa026",
-      "sha256_macos": "b3bd99593dc3fde7fdfe2cc585a30efa79868d50e5f0676bd87c153d6dcdbf7f",
-      "sha256_linux": "72ac2e35a2a8703e05c21ec3dcef8ede7e1a3ff22dace12f56f200ce47279484",
-      "sha256_linux_targz": "43748ac7d6260227c4ee670ff35fc1b47456a6dcb48b22ba2c425e8014b1cba3"
+      "version": "0.14.4",
+      "date": "December 5, 2026",
+      "url_windows": "https://anonlisten.com/hollow/releases/hollow-0.14.4-win64.zip",
+      "url_windows_setup": "https://anonlisten.com/hollow/releases/hollow-0.14.4-win64-setup.exe",
+      "url_macos": "https://anonlisten.com/hollow/releases/hollow-0.14.4-macos.zip",
+      "url_macos_dmg": "https://anonlisten.com/hollow/releases/hollow-0.14.4.dmg",
+      "url_linux": "https://anonlisten.com/hollow/releases/hollow-0.14.4-linux-x86_64.flatpak",
+      "url_linux_targz": "https://anonlisten.com/hollow/releases/hollow-0.14.4-linux.tar.gz",
+      "url_android": "https://anonlisten.com/hollow/releases/hollow-0.14.4-android.apk",
+      "notes": "IP Privacy, Share Switching & macOS Audio Devices",
+      "sha256_windows": "4302d86960f3003071ef2a64f4f9339127e004174cc4f6e42a469b233bdbb1f0",
+      "sha256_macos": "44b2da67d63916612bc074f1747aee5a2a5ed61d207800efd5190b19b8ad0f62",
+      "sha256_linux": "afea41791f184ede9b04b32b4d7c88e70316ce55650af4992ef7629a1816cc81",
+      "sha256_linux_targz": "ce9b7e20fbbdc035f5f616122ffc2980a7ab17c0c3ec09c525cc14b53884e07d",
+      "size_windows": 92949775,
+      "size_macos": 170525673,
+      "size_linux": 64736104,
+      "size_linux_targz": 88047866
     }
   ]
 }
