@@ -807,13 +807,30 @@ fn release_free_pages(conn: &Connection, pages: Option<u32>) {
 const FREE_STEP_HOLD: std::time::Duration = std::time::Duration::from_millis(150);
 /// The pause after each step: longer than the longest sleep of SQLite's busy handler
 /// between tries (100 ms), so a writer waiting on the lock always takes it in the pause.
-pub(crate) const WRITER_GAP: std::time::Duration = std::time::Duration::from_millis(110);
+const WRITER_GAP: std::time::Duration = std::time::Duration::from_millis(110);
 
 /// [`release_free_pages`] of every free page, a bounded step per statement with the lock
 /// let go between steps: one statement over a big prune's pages held the write lock for
 /// seconds, and a write waiting longer than `busy_timeout` (4 s) failed as "database is
 /// locked". Stops when a step frees nothing (busy, or not `INCREMENTAL`).
 pub(crate) fn release_free_pages_in_steps(conn: &Connection) {
+    release_free_pages_paced(conn, &mut std::thread::sleep);
+}
+
+/// The next step's page count: doubled after a quick step, halved after one that held
+/// the lock past [`FREE_STEP_HOLD`], so a step holds it about that long on any device.
+pub(crate) fn next_free_step(pages: u32, took: std::time::Duration) -> u32 {
+    if took < FREE_STEP_HOLD / 4 {
+        pages.saturating_mul(2).min(16_384)
+    } else if took > FREE_STEP_HOLD {
+        (pages / 2).max(16)
+    } else {
+        pages
+    }
+}
+
+/// [`release_free_pages_in_steps`], each pause through `pause` (a test seam).
+pub(crate) fn release_free_pages_paced(conn: &Connection, pause: &mut dyn FnMut(std::time::Duration)) {
     let free = |conn: &Connection| conn.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0)).unwrap_or(0);
     let mut pages: u32 = 64;
     let mut left = free(conn);
@@ -826,15 +843,9 @@ pub(crate) fn release_free_pages_in_steps(conn: &Connection) {
             return;
         }
         left = now_left;
-        pages = if took < FREE_STEP_HOLD / 4 {
-            pages.saturating_mul(2).min(16_384)
-        } else if took > FREE_STEP_HOLD {
-            (pages / 2).max(16)
-        } else {
-            pages
-        };
+        pages = next_free_step(pages, took);
         if left > 0 {
-            std::thread::sleep(WRITER_GAP);
+            pause(WRITER_GAP);
         }
     }
 }
