@@ -75,7 +75,7 @@ ed25519-dalek = { version = "2", features = ["pkcs8"] }
 zeroize = { version = "1", features = ["derive"] }
 # Artist shop support credentials: RFC 9474 blind signatures (node/support_rsa.rs).
 # Pinned exactly: the shop signs with the same crate through the hollowpack binary.
-blind-rsa-signatures = "=0.17.2"
+blind-rsa-signatures = "=0.19.0"
 bs58 = "0.5"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # Packed MLS past epochs (crypto/mls_past.rs); already in the tree through zip and png.

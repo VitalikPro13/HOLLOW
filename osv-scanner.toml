@@ -18,10 +18,6 @@ id = "RUSTSEC-2026-0186"
 reason = "memmap2 0.5 advise_range/flush_range, via tract-onnx: those functions are never called. See rust/deny.toml."
 
 [[IgnoredVulns]]
-id = "RUSTSEC-2023-0071"
-reason = "rsa Marvin timing attack, via blind-rsa-signatures: no private-key operation runs on a user's machine; the fix needs blind-rsa-signatures 0.19. See rust/deny.toml."
-
-[[IgnoredVulns]]
 id = "RUSTSEC-2026-0253"
 reason = "lru 0.7 pop() panic safety, via reed-solomon-erasure: no key or value Drop can panic. See rust/deny.toml."
 

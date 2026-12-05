@@ -23,7 +23,6 @@ unmaintained = "all"
 unsound = "all"
 yanked = "deny"
 ignore = [
-  { id = "RUSTSEC-2023-0071", reason = "rsa (Marvin timing attack) via blind-rsa-signatures: it recovers a PRIVATE key by timing private-key operations; the app only blinds and verifies (every blind_sign/keygen call in hollow_core is #[cfg(test)]), and the issuing key lives on the shop host in hollow_art's CLI, never on a user's machine. rsa 0.10.0 fixes it, but blind-rsa-signatures 0.17 does not build against it; the move to blind-rsa-signatures 0.19 is its own change." },
   { id = "RUSTSEC-2026-0217", reason = "tract-nnef OOB read on NNEF tensor parse, via deep_filter: reached only by loading a model file, and the only model we load is the DeepFilterNet3 blob we ship. deep_filter v0.5.6 pins the tract 0.19 line; the fix is in 0.21+." },
   { id = "RUSTSEC-2026-0186", reason = "memmap2 0.5 unchecked pointer offset in advise_range/flush_range, via tract-onnx via deep_filter: tract maps our own bundled model file and never calls those functions with an attacker's range." },
   { id = "RUSTSEC-2026-0253", reason = "lru 0.7 use-after-free when a key's Drop panics inside pop(), via reed-solomon-erasure 6.0: its one cache maps Vec<usize> to Arc<Matrix>, and neither Drop can panic." },

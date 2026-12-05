@@ -2688,7 +2688,7 @@ third-party/chromium/LICENSE.
 ====LICENSE_START====
 License: ISC License
 Used by:
-  hmac-sha256 1.1.14
+  hmac-sha256 1.1.15
 ---TEXT---
 ISC License
 
@@ -2710,7 +2710,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ====LICENSE_START====
 License: ISC License
 Used by:
-  hmac-sha512 1.1.12
+  hmac-sha512 1.1.13
 ---TEXT---
 ISC License
 
@@ -6485,7 +6485,7 @@ License: MIT License
 Used by:
   const-oid 0.10.2
   cpufeatures 0.3.1
-  der 0.8.1
+  der 0.8.3
   pkcs8 0.11.0
 ---TEXT---
 Copyright (c) 2020-2026 The RustCrypto Project Developers
@@ -6718,9 +6718,40 @@ DEALINGS IN THE SOFTWARE.
 License: MIT License
 Used by:
   pem-rfc7468 1.0.0
-  pkcs1 0.8.0-rc.4
 ---TEXT---
 Copyright (c) 2021-2025 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+====LICENSE_END====
+====LICENSE_START====
+License: MIT License
+Used by:
+  pkcs1 0.8.0
+---TEXT---
+Copyright (c) 2021-2026 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -6784,7 +6815,7 @@ DEALINGS IN THE SOFTWARE.
 License: MIT License
 Used by:
   crypto-bigint 0.7.5
-  spki 0.8.0
+  spki 0.8.1
 ---TEXT---
 Copyright (c) 2021-2026 The RustCrypto Project Developers
 
@@ -7461,7 +7492,7 @@ DEALINGS IN THE SOFTWARE.
 ====LICENSE_START====
 License: MIT License
 Used by:
-  rand 0.10.2
+  rand 0.10.4
   rand 0.8.8
   rand 0.9.5
   rand_chacha 0.10.0
@@ -7542,7 +7573,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ====LICENSE_START====
 License: MIT License
 Used by:
-  crypto-primes 0.7.0
+  crypto-primes 0.7.2
 ---TEXT---
 Copyright 2022-* Bogdan Opanchuk
 
@@ -7640,7 +7671,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 ====LICENSE_START====
 License: MIT License
 Used by:
-  rand 0.10.2
+  rand 0.10.4
   rand 0.9.5
   rand_chacha 0.10.0
   rand_chacha 0.3.1
@@ -8215,7 +8246,7 @@ SOFTWARE.
 ====LICENSE_START====
 License: MIT License
 Used by:
-  blind-rsa-signatures 0.17.2
+  blind-rsa-signatures 0.19.0
 ---TEXT---
 MIT License
 
@@ -8747,7 +8778,7 @@ MIT OR Apache-2.0
 ====LICENSE_START====
 License: MIT License
 Used by:
-  rsa 0.10.0-rc.18
+  rsa 0.10.0
   rustc-hash 2.1.3
 ---TEXT---
 Permission is hereby granted, free of charge, to any

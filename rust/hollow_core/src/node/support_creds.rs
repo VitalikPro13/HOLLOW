@@ -160,7 +160,7 @@ pub fn issuer_message(issuer_pk: &[u8; 32]) -> Vec<u8> {
 }
 
 /// What the issuer signs for one listing: type, item, period and the RSA
-/// public key (PKCS#1 DER) under the key domain tag.
+/// public key (SPKI DER, as issued) under the key domain tag.
 pub fn key_message(t: u8, item: &[u8; 32], period: u32, key_der: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(KEY_DOMAIN.len() + 1 + 32 + 4 + key_der.len());
     out.extend_from_slice(KEY_DOMAIN);
@@ -360,7 +360,7 @@ pub struct CredentialEntry {
     /// tier]` for a follow.
     #[serde(default)]
     pub parts: Vec<String>,
-    /// The listing's RSA issuing public key, PKCS#1 DER, base64.
+    /// The listing's RSA issuing public key, SPKI DER as issued, base64.
     #[serde(default)]
     pub key: String,
     /// Issuer signature over [`key_message`], base64.
@@ -416,7 +416,7 @@ pub struct VerifiedChain {
     pub item: [u8; 32],
     /// Sorted, deduplicated, exactly what the entry must carry.
     pub parts: Vec<String>,
-    /// The issuing public key, PKCS#1 DER, parsed and sized.
+    /// The issuing public key, DER as issued, parsed and sized.
     pub key_der: Vec<u8>,
 }
 
@@ -1122,6 +1122,59 @@ mod tests {
         };
         verify_entry(&entry, "master-X", &root_verifying_key()).expect("the binary's signature verifies");
         assert!(verify_entry(&entry, "master-Y", &root_verifying_key()).is_err());
+    }
+
+    /// A credential finalized under blind-rsa-signatures 0.17.2 (what every
+    /// shipped app holds) still finishes, verifies through the whole chain and
+    /// survives the sanitizer, and only for the master it was made for.
+    #[test]
+    fn a_credential_made_under_blind_rsa_0_17_2_still_verifies() {
+        let f: serde_json::Value =
+            serde_json::from_str(include_str!("support_rsa_fixtures/blind_rsa_0_17_2.json")).unwrap();
+        let hx = |v: &serde_json::Value, k: &str| hex::decode(v[k].as_str().unwrap()).unwrap();
+        let parts: Vec<String> = serde_json::from_value(f["parts"].clone()).unwrap();
+        let (item, parts) = item_hash(&parts).unwrap();
+        assert_eq!(hex::encode(item), f["item"].as_str().unwrap());
+        let pk_der = hx(&f, "pk_der");
+        let issuer = test_issuer();
+        let key_sig = sign_key(&issuer.sk, T_ITEM, &item, 0, &pk_der);
+
+        let samples = f["samples"].as_array().unwrap();
+        for s in samples {
+            let master = s["master"].as_str().unwrap();
+            let message = credential_message(T_ITEM, master, &item, 0);
+            assert_eq!(message, hx(s, "message"), "the vector signs the pinned message");
+
+            // The client's finish step, from the 0.17.2 blinding state.
+            let request = BlindRequest {
+                blinded: hx(s, "blinded"),
+                message: message.clone(),
+                state: blind_rsa_signatures::BlindingResult {
+                    blind_message: blind_rsa_signatures::BlindMessage(hx(s, "blinded")),
+                    secret: blind_rsa_signatures::Secret(hx(s, "unblinder")),
+                    msg_randomizer: None,
+                },
+            };
+            let sig = finish_request(&pk_der, &request, &hx(s, "blind_sig")).expect("finish");
+            assert_eq!(sig, hx(s, "sig"));
+
+            let entry = CredentialEntry {
+                t: T_ITEM,
+                item: hex::encode(item),
+                period: 0,
+                parts: parts.clone(),
+                key: B64.encode(&pk_der),
+                key_sig: B64.encode(key_sig),
+                issuer: B64.encode(issuer.pk),
+                issuer_sig: B64.encode(issuer.root_sig),
+                sig: B64.encode(&sig),
+                badge: false,
+            };
+            verify_entry(&entry, master, &root_verifying_key()).expect("a 0.17.2 credential verifies");
+            assert!(verify_entry(&entry, "someone-else", &root_verifying_key()).is_err());
+            let raw = encode_entries(std::slice::from_ref(&entry));
+            assert_eq!(sanitize_incoming_support_creds(Some(&raw), master), Some(raw.clone()));
+        }
     }
 
     #[test]
