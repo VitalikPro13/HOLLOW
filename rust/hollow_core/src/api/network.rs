@@ -198,6 +198,12 @@ pub enum NetworkEvent {
     /// The personal emote set changed through a sibling device, so Dart
     /// invalidates `personalEmotesProvider`.
     PersonalEmotesUpdated,
+    /// A server we own left a join ask unanswered: the day's room for brand-new identities
+    /// is taken (HOL-SEC-264). At most once a day per server, on owner devices only.
+    JoinsWaiting { server_id: String },
+    /// A server we own could not write its checkpoint: the state no longer fits one
+    /// (HOL-SEC-260). At most once a day per server, on owner devices only.
+    CheckpointTooLarge { server_id: String },
     ChannelAdded { server_id: String, channel_id: String, name: String, channel_type: String },
     ChannelRemoved { server_id: String, channel_id: String },
     ChannelRenamed { server_id: String, channel_id: String, new_name: String },
@@ -944,6 +950,8 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
             NetworkEvent::EmoteAssetsReceived { hashes }
         }
         node::NetworkEvent::PersonalEmotesUpdated => NetworkEvent::PersonalEmotesUpdated,
+        node::NetworkEvent::JoinsWaiting { server_id } => NetworkEvent::JoinsWaiting { server_id },
+        node::NetworkEvent::CheckpointTooLarge { server_id } => NetworkEvent::CheckpointTooLarge { server_id },
         node::NetworkEvent::ChannelAdded { server_id, channel_id, name, channel_type } => {
             NetworkEvent::ChannelAdded { server_id, channel_id, name, channel_type }
         }

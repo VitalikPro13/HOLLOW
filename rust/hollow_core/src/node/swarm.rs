@@ -12744,6 +12744,10 @@ async fn handle_incoming_request_inner(
                             return;
                         }
                         hollow_log!("[HOLLOW-CRDT] Left {peer_str}'s join ask for {server_id} unanswered: the day's room for new members is taken");
+                        let owner = state.current_owner().as_deref() == Some(local_peer_str);
+                        if owner && super::join_verdict::owner_notice_due("joins_waiting", &server_id, crate::crdt::hlc::wall_clock_ms()) {
+                            let _ = event_tx.send(NetworkEvent::JoinsWaiting { server_id: server_id.clone() }).await;
+                        }
                         return;
                     }
                     super::join_verdict::Verdict::Refuse { reason, settles } => {

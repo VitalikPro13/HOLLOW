@@ -365,6 +365,11 @@ pub(crate) async fn author_due_checkpoints(
         let refolded_before = state.base.as_ref().map(|b| b.state.cp_refolded.clone()).unwrap_or_default();
         let Some((op, ingested)) = state.author_due_checkpoint(local_peer_str, &past_authors, now) else {
             hollow_log!("[HOLLOW-CRDT] Could not checkpoint {server_id}; next try in an hour");
+            if state.checkpoint_overflows(local_peer_str, &past_authors, now)
+                && super::join_verdict::owner_notice_due("checkpoint_too_large", &server_id, now)
+            {
+                let _ = event_tx.send(NetworkEvent::CheckpointTooLarge { server_id: server_id.clone() }).await;
+            }
             continue;
         };
         let refolded = state.base.as_ref().is_some_and(|b| b.state.cp_refolded != refolded_before);

@@ -9,6 +9,29 @@ use crate::crdt::server_state::{AdmissionRefusal, ServerState};
 
 use super::twitch::{self, TwitchServerSettings};
 
+/// The owner's notices (`NetworkEvent::JoinsWaiting`, `CheckpointTooLarge`) at most once
+/// a day per server: the last time each was shown, bounded since a stranger's asks
+/// reach the answer path (oldest first out).
+static NOTICES: std::sync::Mutex<Vec<(&'static str, String, u64)>> = std::sync::Mutex::new(Vec::new());
+const NOTICE_EVERY_MS: u64 = 24 * 3600 * 1000;
+const MAX_NOTICES: usize = 256;
+
+/// Whether the owner's `kind` notice for `server_id` is due at `now_ms`; marks it shown.
+pub(crate) fn owner_notice_due(kind: &'static str, server_id: &str, now_ms: u64) -> bool {
+    let mut seen = NOTICES.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(i) = seen.iter().position(|(k, s, _)| *k == kind && s == server_id) {
+        if now_ms.saturating_sub(seen[i].2) < NOTICE_EVERY_MS {
+            return false;
+        }
+        seen.remove(i);
+    }
+    if seen.len() >= MAX_NOTICES {
+        seen.remove(0);
+    }
+    seen.push((kind, server_id.to_string(), now_ms));
+    true
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Admit,
@@ -327,5 +350,22 @@ mod tests {
         assert_eq!(judge(&s, 9, false), refused, "an older ask the withdrawal covers");
         assert_eq!(judge(&s, 11, false), Verdict::Admit, "a newer ask of the same joiner");
         assert_eq!(judge(&s, 10, true), Verdict::Admit, "a member asking again");
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    #[test]
+    fn an_owner_notice_shows_once_a_day_per_server_and_kind() {
+        let day = super::NOTICE_EVERY_MS;
+        assert!(super::owner_notice_due("joins_waiting", "s1", 1_000));
+        assert!(!super::owner_notice_due("joins_waiting", "s1", 1_000 + day - 1), "not twice a day");
+        assert!(super::owner_notice_due("checkpoint_too_large", "s1", 1_000), "each kind on its own");
+        assert!(super::owner_notice_due("joins_waiting", "s2", 1_000), "each server on its own");
+        assert!(super::owner_notice_due("joins_waiting", "s1", 1_000 + day), "again a day on");
+        for i in 0..super::MAX_NOTICES + 10 {
+            super::owner_notice_due("joins_waiting", &format!("x{i}"), 5_000);
+        }
+        assert!(super::NOTICES.lock().unwrap().len() <= super::MAX_NOTICES, "bounded");
     }
 }

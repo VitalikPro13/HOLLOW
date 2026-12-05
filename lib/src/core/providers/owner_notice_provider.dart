@@ -1,0 +1,38 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+/// What the owner of a server should hear about it, newest per server
+/// (HOL-SEC-260, HOL-SEC-264). The node says each at most once a day.
+enum OwnerNotice { joinsWaiting, checkpointTooLarge }
+
+class OwnerNoticeNotifier extends Notifier<Map<String, Set<OwnerNotice>>> {
+  @override
+  Map<String, Set<OwnerNotice>> build() => const {};
+
+  void show(String serverId, OwnerNotice notice) {
+    final now = {...?state[serverId], notice};
+    state = {...state, serverId: now};
+  }
+
+  void dismiss(String serverId, OwnerNotice notice) {
+    final left = {...?state[serverId]}..remove(notice);
+    state = {...state}..[serverId] = left;
+    if (left.isEmpty) state = {...state}..remove(serverId);
+  }
+}
+
+final ownerNoticeProvider =
+    NotifierProvider<OwnerNoticeNotifier, Map<String, Set<OwnerNotice>>>(
+        OwnerNoticeNotifier.new);
+
+/// The one notice the Access page shows for [serverId] after paused invite
+/// links: joins waiting first, then a checkpoint too large.
+final ownerNoticeForServerProvider =
+    Provider.family<OwnerNotice?, String>((ref, serverId) {
+  final set = ref.watch(ownerNoticeProvider)[serverId];
+  if (set == null) return null;
+  if (set.contains(OwnerNotice.joinsWaiting)) return OwnerNotice.joinsWaiting;
+  if (set.contains(OwnerNotice.checkpointTooLarge)) {
+    return OwnerNotice.checkpointTooLarge;
+  }
+  return null;
+});

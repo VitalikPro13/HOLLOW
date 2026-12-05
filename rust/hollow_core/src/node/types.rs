@@ -356,6 +356,12 @@ pub(crate) enum NetworkEvent {
     EmoteAssetsReceived { hashes: Vec<String> },
     /// A sibling changed the personal emote set; Dart re-reads its emote list.
     PersonalEmotesUpdated,
+    /// A server we own left a join ask unanswered: the day's room for brand-new identities
+    /// is taken (HOL-SEC-264). At most once a day per server, on owner devices only.
+    JoinsWaiting { server_id: String },
+    /// A server we own could not write its checkpoint: the state no longer fits one
+    /// (HOL-SEC-260). At most once a day per server, on owner devices only.
+    CheckpointTooLarge { server_id: String },
     ChannelAdded { server_id: String, channel_id: String, name: String, channel_type: String },
     ChannelRemoved { server_id: String, channel_id: String },
     ChannelRenamed { server_id: String, channel_id: String, new_name: String },

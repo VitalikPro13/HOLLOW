@@ -85157,3 +85157,36 @@ async fn sec264_a_014_admission_over_the_pace_forks_no_group() {
     assert!(md_mls_hears(&mut m1, "from the 0.14 owner").await, "the member never read the owner");
     drop((o, m1, m2, j));
 }
+
+/// HOL-SEC-264, the owner's notice (DESIGN sections 44, 59): an ask over the pace makes the
+/// owner's device say so once a day; a member's Wait says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_only_the_owner_hears_that_joins_wait_once_a_day() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m_t, j_t) = (204u8, 205u8, 206u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let others = [tag_kp(m_t).peer_id(), tag_kp(j_t).peer_id()];
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &others.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let server_id = create_server_and_wait(&mut o, "sec264 notice").await;
+    join_and_wait(&mut m, &server_id).await;
+    // The founder and the member are today's brand-new identities: the room is taken.
+    crate::crdt::limits::set_pace_for_test(Some(2));
+    drain_events(&mut o);
+    drain_events(&mut m);
+    let mut j = spawn_node_with_friends(&relay, j_t, j_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &j, 15).await;
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    let waits = |e: &NetworkEvent| matches!(e, NetworkEvent::JoinsWaiting { server_id: s } if *s == server_id);
+    assert!(wait_event(&mut o, std::time::Duration::from_secs(20), waits).await, "the owner hears that a join waits");
+    assert!(!wait_event(&mut m, std::time::Duration::from_secs(3), waits).await, "a member's Wait says nothing");
+    j.cmd_tx.send(NodeCommand::RequestPendingJoinAgain { server_id: server_id.clone() }).await.unwrap();
+    assert!(!wait_event(&mut o, std::time::Duration::from_secs(8), waits).await, "once a day, not once an ask");
+    assert!(!j.raw_crdt_member_keys(&server_id).contains(&tag_kp(j_t).peer_id()), "the waiting joiner is not admitted");
+    drop((o, m, j));
+}

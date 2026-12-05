@@ -842,6 +842,12 @@ impl ServerState {
         kept
     }
 
+    /// Whether the checkpoint `me` would write now is past what one may hold: what keeps
+    /// `author_due_checkpoint` from writing one (HOL-SEC-260).
+    pub fn checkpoint_overflows(&self, me: &str, past_authors: &[String], now_ms: u64) -> bool {
+        self.checkpoint_json_at(me, past_authors, now_ms, true).is_some_and(|json| !checkpoint_fits(&json))
+    }
+
     /// Whether the owner (`me`) owes this server a checkpoint now: once to move it off
     /// the legacy anchor or off a base from before 0.14, then whenever its log has grown
     /// past `CHECKPOINT_AFTER_OPS`, at most once an hour after the base's own clock. On a

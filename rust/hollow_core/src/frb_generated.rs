@@ -19536,6 +19536,18 @@ impl SseDecode for crate::api::network::NetworkEvent {
             }
             16 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
+                return crate::api::network::NetworkEvent::JoinsWaiting {
+                    server_id: var_serverId,
+                };
+            }
+            17 => {
+                let mut var_serverId = <String>::sse_decode(deserializer);
+                return crate::api::network::NetworkEvent::CheckpointTooLarge {
+                    server_id: var_serverId,
+                };
+            }
+            18 => {
+                let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_name = <String>::sse_decode(deserializer);
                 let mut var_channelType = <String>::sse_decode(deserializer);
@@ -19546,7 +19558,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     channel_type: var_channelType,
                 };
             }
-            17 => {
+            19 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ChannelRemoved {
@@ -19554,7 +19566,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     channel_id: var_channelId,
                 };
             }
-            18 => {
+            20 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_newName = <String>::sse_decode(deserializer);
@@ -19564,13 +19576,13 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     new_name: var_newName,
                 };
             }
-            19 => {
+            21 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ServerDeleted {
                     server_id: var_serverId,
                 };
             }
-            20 => {
+            22 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::MemberJoined {
@@ -19578,7 +19590,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     peer_id: var_peerId,
                 };
             }
-            21 => {
+            23 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::MemberLeft {
@@ -19586,7 +19598,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     peer_id: var_peerId,
                 };
             }
-            22 => {
+            24 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_opsApplied = <u32>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::SyncCompleted {
@@ -19594,7 +19606,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     ops_applied: var_opsApplied,
                 };
             }
-            23 => {
+            25 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_name = <String>::sse_decode(deserializer);
                 let mut var_quiet = <bool>::sse_decode(deserializer);
@@ -19606,7 +19618,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     from_sibling: var_fromSibling,
                 };
             }
-            24 => {
+            26 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_reason = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ServerJoinFailed {
@@ -19614,13 +19626,13 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     reason: var_reason,
                 };
             }
-            25 => {
+            27 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ServerJoinParked {
                     server_id: var_serverId,
                 };
             }
-            26 => {
+            28 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_state = <String>::sse_decode(deserializer);
                 let mut var_reason = <String>::sse_decode(deserializer);
@@ -19630,7 +19642,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     reason: var_reason,
                 };
             }
-            27 => {
+            29 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::MessageSyncStarted {
@@ -19638,7 +19650,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     peer_id: var_peerId,
                 };
             }
-            28 => {
+            30 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_newMessageCount = <u32>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::MessageSyncCompleted {
@@ -19646,7 +19658,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     new_message_count: var_newMessageCount,
                 };
             }
-            29 => {
+            31 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_error = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::MessageSyncFailed {
@@ -19654,7 +19666,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     error: var_error,
                 };
             }
-            30 => {
+            32 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_receivedCount = <u32>::sse_decode(deserializer);
@@ -19668,7 +19680,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     older: var_older,
                 };
             }
-            31 => {
+            33 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_newRole = <String>::sse_decode(deserializer);
@@ -19678,7 +19690,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     new_role: var_newRole,
                 };
             }
-            32 => {
+            34 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_newMessageCount = <u32>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::DmSyncCompleted {
@@ -19686,26 +19698,26 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     new_message_count: var_newMessageCount,
                 };
             }
-            33 => {
+            35 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ProfileUpdated {
                     peer_id: var_peerId,
                 };
             }
-            34 => {
+            36 => {
                 let mut var_masterPeerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::DeviceListUpdated {
                     master_peer_id: var_masterPeerId,
                 };
             }
-            35 => {
+            37 => {
                 let mut var_markers =
                     <Vec<crate::api::network::ReadMarkerEntry>>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ReadMarkersReceived {
                     markers: var_markers,
                 };
             }
-            36 => {
+            38 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_kind = <String>::sse_decode(deserializer);
                 let mut var_detail = <String>::sse_decode(deserializer);
@@ -19717,7 +19729,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     created_at: var_createdAt,
                 };
             }
-            37 => {
+            39 => {
                 let mut var_by = <String>::sse_decode(deserializer);
                 let mut var_wipeAtMs = <i64>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::DeviceRemoved {
@@ -19725,20 +19737,20 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     wipe_at_ms: var_wipeAtMs,
                 };
             }
-            38 => {
+            40 => {
                 return crate::api::network::NetworkEvent::DeviceRestored;
             }
-            39 => {
+            41 => {
                 let mut var_devicePeerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::PendingDeviceAsking {
                     device_peer_id: var_devicePeerId,
                 };
             }
-            40 => {
+            42 => {
                 let mut var_scope = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::DestroyReceived { scope: var_scope };
             }
-            41 => {
+            43 => {
                 let mut var_masterPeerId = <String>::sse_decode(deserializer);
                 let mut var_issuedAtMs = <i64>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::IdentityDestroyedByFriend {
@@ -19746,7 +19758,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     issued_at_ms: var_issuedAtMs,
                 };
             }
-            42 => {
+            44 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
@@ -19764,7 +19776,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     public_key: var_publicKey,
                 };
             }
-            43 => {
+            45 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
                 let mut var_newText = <String>::sse_decode(deserializer);
@@ -19780,7 +19792,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     public_key: var_publicKey,
                 };
             }
-            44 => {
+            46 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
@@ -19793,7 +19805,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     preview: var_preview,
                 };
             }
-            45 => {
+            47 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
                 let mut var_preview =
@@ -19804,7 +19816,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     preview: var_preview,
                 };
             }
-            46 => {
+            48 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
@@ -19816,7 +19828,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     deleted_at: var_deletedAt,
                 };
             }
-            47 => {
+            49 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
                 let mut var_deletedAt = <i64>::sse_decode(deserializer);
@@ -19826,7 +19838,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     deleted_at: var_deletedAt,
                 };
             }
-            48 => {
+            50 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
@@ -19842,7 +19854,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     added_at: var_addedAt,
                 };
             }
-            49 => {
+            51 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
                 let mut var_emoji = <String>::sse_decode(deserializer);
@@ -19856,7 +19868,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     added_at: var_addedAt,
                 };
             }
-            50 => {
+            52 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
@@ -19872,7 +19884,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     removed_at: var_removedAt,
                 };
             }
-            51 => {
+            53 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
                 let mut var_emoji = <String>::sse_decode(deserializer);
@@ -19886,60 +19898,60 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     removed_at: var_removedAt,
                 };
             }
-            52 => {
+            54 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::FriendRequestReceived {
                     peer_id: var_peerId,
                 };
             }
-            53 => {
+            55 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::FriendRequestAccepted {
                     peer_id: var_peerId,
                 };
             }
-            54 => {
+            56 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::FriendRequestRejected {
                     peer_id: var_peerId,
                 };
             }
-            55 => {
+            57 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::FriendRemoved {
                     peer_id: var_peerId,
                 };
             }
-            56 => {
+            58 => {
                 let mut var_count = <u32>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::FriendsBackfilled { count: var_count };
             }
-            57 => {
+            59 => {
                 return crate::api::network::NetworkEvent::FriendRequestsWaitingChanged;
             }
-            58 => {
+            60 => {
                 return crate::api::network::NetworkEvent::BlockListChanged;
             }
-            59 => {
+            61 => {
                 let mut var_allowed = <bool>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::AgeGateChanged {
                     allowed: var_allowed,
                 };
             }
-            60 => {
+            62 => {
                 let mut var_nickname = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::NicknameClaimed {
                     nickname: var_nickname,
                 };
             }
-            61 => {
+            63 => {
                 return crate::api::network::NetworkEvent::NicknameReleased;
             }
-            62 => {
+            64 => {
                 let mut var_error = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::NicknameClaimFailed { error: var_error };
             }
-            63 => {
+            65 => {
                 let mut var_nickname = <String>::sse_decode(deserializer);
                 let mut var_error = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::NicknameResolveFailed {
@@ -19947,7 +19959,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     error: var_error,
                 };
             }
-            64 => {
+            66 => {
                 let mut var_nickname = <String>::sse_decode(deserializer);
                 let mut var_masterId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::NicknameResolved {
@@ -19955,28 +19967,28 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     master_id: var_masterId,
                 };
             }
-            65 => {
+            67 => {
                 return crate::api::network::NetworkEvent::RelayDisconnected;
             }
-            66 => {
+            68 => {
                 return crate::api::network::NetworkEvent::RelayConnected;
             }
-            67 => {
+            69 => {
                 let mut var_reconnecting = <bool>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::RelayConnecting {
                     reconnecting: var_reconnecting,
                 };
             }
-            68 => {
+            70 => {
                 return crate::api::network::NetworkEvent::RelaySuspended;
             }
-            69 => {
+            71 => {
                 let mut var_offsetSecs = <Option<i64>>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::RelayClockOffset {
                     offset_secs: var_offsetSecs,
                 };
             }
-            70 => {
+            72 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_fromPeer = <String>::sse_decode(deserializer);
@@ -19994,7 +20006,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     is_reply_to_own: var_isReplyToOwn,
                 };
             }
-            71 => {
+            73 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
@@ -20004,7 +20016,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     channel_id: var_channelId,
                 };
             }
-            72 => {
+            74 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_status = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::PeerStatusChanged {
@@ -20012,7 +20024,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     status: var_status,
                 };
             }
-            73 => {
+            75 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
@@ -20022,7 +20034,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     message_id: var_messageId,
                 };
             }
-            74 => {
+            76 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
@@ -20032,7 +20044,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     message_id: var_messageId,
                 };
             }
-            75 => {
+            77 => {
                 let mut var_fileId = <String>::sse_decode(deserializer);
                 let mut var_fileName = <String>::sse_decode(deserializer);
                 let mut var_sizeBytes = <u64>::sse_decode(deserializer);
@@ -20061,7 +20073,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     thumb_b64: var_thumbB64,
                 };
             }
-            76 => {
+            78 => {
                 let mut var_fileId = <String>::sse_decode(deserializer);
                 let mut var_chunksReceived = <u32>::sse_decode(deserializer);
                 let mut var_totalChunks = <u32>::sse_decode(deserializer);
@@ -20071,7 +20083,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     total_chunks: var_totalChunks,
                 };
             }
-            77 => {
+            79 => {
                 let mut var_fileId = <String>::sse_decode(deserializer);
                 let mut var_diskPath = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::FileCompleted {
@@ -20079,7 +20091,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     disk_path: var_diskPath,
                 };
             }
-            78 => {
+            80 => {
                 let mut var_fileId = <String>::sse_decode(deserializer);
                 let mut var_error = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::FileFailed {
@@ -20087,7 +20099,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     error: var_error,
                 };
             }
-            79 => {
+            81 => {
                 let mut var_fileId = <String>::sse_decode(deserializer);
                 let mut var_state = <String>::sse_decode(deserializer);
                 let mut var_peerId = <String>::sse_decode(deserializer);
@@ -20097,7 +20109,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     peer_id: var_peerId,
                 };
             }
-            80 => {
+            82 => {
                 let mut var_username = <String>::sse_decode(deserializer);
                 let mut var_password = <String>::sse_decode(deserializer);
                 let mut var_ttl = <u64>::sse_decode(deserializer);
@@ -20109,11 +20121,11 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     uris: var_uris,
                 };
             }
-            81 => {
+            83 => {
                 let mut var_code = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::LinkCodeClaimed { code: var_code };
             }
-            82 => {
+            84 => {
                 let mut var_error = <String>::sse_decode(deserializer);
                 let mut var_code = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::LinkCodeError {
@@ -20121,7 +20133,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     code: var_code,
                 };
             }
-            83 => {
+            85 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_theirMsgCount = <u32>::sse_decode(deserializer);
                 let mut var_theirFriendCount = <u32>::sse_decode(deserializer);
@@ -20135,7 +20147,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     kind: var_kind,
                 };
             }
-            84 => {
+            86 => {
                 let mut var_linkId = <String>::sse_decode(deserializer);
                 let mut var_bytesReceived = <u64>::sse_decode(deserializer);
                 let mut var_totalBytes = <u64>::sse_decode(deserializer);
@@ -20145,7 +20157,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     total_bytes: var_totalBytes,
                 };
             }
-            85 => {
+            87 => {
                 let mut var_linkId = <String>::sse_decode(deserializer);
                 let mut var_msgCount = <u32>::sse_decode(deserializer);
                 let mut var_friendCount = <u32>::sse_decode(deserializer);
@@ -20157,7 +20169,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     server_count: var_serverCount,
                 };
             }
-            86 => {
+            88 => {
                 let mut var_linkId = <String>::sse_decode(deserializer);
                 let mut var_error = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::LinkFailed {
@@ -20165,11 +20177,11 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     error: var_error,
                 };
             }
-            87 => {
+            89 => {
                 let mut var_bytes = <u64>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::LinkPushComplete { bytes: var_bytes };
             }
-            88 => {
+            90 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_shardIndex = <u16>::sse_decode(deserializer);
@@ -20181,7 +20193,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     from_peer: var_fromPeer,
                 };
             }
-            89 => {
+            91 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_shardIndex = <u16>::sse_decode(deserializer);
@@ -20195,7 +20207,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     error: var_error,
                 };
             }
-            90 => {
+            92 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_shardIndex = <u16>::sse_decode(deserializer);
@@ -20209,7 +20221,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     error: var_error,
                 };
             }
-            91 => {
+            93 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ShardDeleted {
@@ -20217,7 +20229,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     content_id: var_contentId,
                 };
             }
-            92 => {
+            94 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_shardIndex = <u16>::sse_decode(deserializer);
@@ -20229,7 +20241,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     from_peer: var_fromPeer,
                 };
             }
-            93 => {
+            95 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_shardIndex = <u16>::sse_decode(deserializer);
@@ -20241,7 +20253,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     error: var_error,
                 };
             }
-            94 => {
+            96 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_phase = <String>::sse_decode(deserializer);
@@ -20253,7 +20265,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     progress: var_progress,
                 };
             }
-            95 => {
+            97 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
@@ -20263,7 +20275,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     channel_id: var_channelId,
                 };
             }
-            96 => {
+            98 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_error = <String>::sse_decode(deserializer);
@@ -20273,7 +20285,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     error: var_error,
                 };
             }
-            97 => {
+            99 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_phase = <String>::sse_decode(deserializer);
@@ -20285,7 +20297,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     progress: var_progress,
                 };
             }
-            98 => {
+            100 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_diskPath = <String>::sse_decode(deserializer);
@@ -20295,7 +20307,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     disk_path: var_diskPath,
                 };
             }
-            99 => {
+            101 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_error = <String>::sse_decode(deserializer);
@@ -20305,7 +20317,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     error: var_error,
                 };
             }
-            100 => {
+            102 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_shardsToMove = <u32>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::RebalanceStarted {
@@ -20313,7 +20325,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     shards_to_move: var_shardsToMove,
                 };
             }
-            101 => {
+            103 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_moved = <u32>::sse_decode(deserializer);
                 let mut var_total = <u32>::sse_decode(deserializer);
@@ -20323,13 +20335,13 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     total: var_total,
                 };
             }
-            102 => {
+            104 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::RebalanceCompleted {
                     server_id: var_serverId,
                 };
             }
-            103 => {
+            105 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_online = <usize>::sse_decode(deserializer);
@@ -20341,13 +20353,13 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     needed: var_needed,
                 };
             }
-            104 => {
+            106 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::KeyExchangeStarted {
                     peer_id: var_peerId,
                 };
             }
-            105 => {
+            107 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_stage = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::KeyExchangeProgress {
@@ -20355,7 +20367,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     stage: var_stage,
                 };
             }
-            106 => {
+            108 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_signalType = <String>::sse_decode(deserializer);
                 let mut var_payload = <String>::sse_decode(deserializer);
@@ -20367,7 +20379,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     conn_id: var_connId,
                 };
             }
-            107 => {
+            109 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_transferId = <String>::sse_decode(deserializer);
                 let mut var_filePath = <String>::sse_decode(deserializer);
@@ -20383,7 +20395,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     shard_index: var_shardIndex,
                 };
             }
-            108 => {
+            110 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_signalType = <String>::sse_decode(deserializer);
                 let mut var_payload = <String>::sse_decode(deserializer);
@@ -20393,7 +20405,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     payload: var_payload,
                 };
             }
-            109 => {
+            111 => {
                 let mut var_device = <String>::sse_decode(deserializer);
                 let mut var_active = <bool>::sse_decode(deserializer);
                 let mut var_kind = <String>::sse_decode(deserializer);
@@ -20409,10 +20421,10 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     started_ms: var_startedMs,
                 };
             }
-            110 => {
+            112 => {
                 return crate::api::network::NetworkEvent::DeviceKindsChanged;
             }
-            111 => {
+            113 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_peerId = <String>::sse_decode(deserializer);
@@ -20424,7 +20436,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     is_self: var_isSelf,
                 };
             }
-            112 => {
+            114 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_peerId = <String>::sse_decode(deserializer);
@@ -20436,7 +20448,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     is_self: var_isSelf,
                 };
             }
-            113 => {
+            115 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_peerId = <String>::sse_decode(deserializer);
@@ -20450,7 +20462,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     payload: var_payload,
                 };
             }
-            114 => {
+            116 => {
                 let mut var_fromPeer = <String>::sse_decode(deserializer);
                 let mut var_signalType = <String>::sse_decode(deserializer);
                 let mut var_payload = <String>::sse_decode(deserializer);
@@ -20460,7 +20472,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     payload: var_payload,
                 };
             }
-            115 => {
+            117 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_online = <bool>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::MediaForwarderInfo {
@@ -20468,19 +20480,19 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     online: var_online,
                 };
             }
-            116 => {
+            118 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::GossipConnect {
                     peer_id: var_peerId,
                 };
             }
-            117 => {
+            119 => {
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::GossipDisconnect {
                     peer_id: var_peerId,
                 };
             }
-            118 => {
+            120 => {
                 let mut var_broadcastId = <String>::sse_decode(deserializer);
                 let mut var_ttl = <u8>::sse_decode(deserializer);
                 let mut var_originPeerId = <String>::sse_decode(deserializer);
@@ -20504,7 +20516,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     channel_id: var_channelId,
                 };
             }
-            119 => {
+            121 => {
                 let mut var_targets = <Vec<String>>::sse_decode(deserializer);
                 let mut var_payload = <Vec<u8>>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::GossipRelayOp {
@@ -20512,7 +20524,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     payload: var_payload,
                 };
             }
-            120 => {
+            122 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_mode = <String>::sse_decode(deserializer);
@@ -20524,7 +20536,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     gossip_neighbors: var_gossipNeighbors,
                 };
             }
-            121 => {
+            123 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_epoch = <u64>::sse_decode(deserializer);
                 let mut var_sframeKey = <Vec<u8>>::sse_decode(deserializer);
@@ -20536,7 +20548,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     channel_id: var_channelId,
                 };
             }
-            122 => {
+            124 => {
                 let mut var_confId = <String>::sse_decode(deserializer);
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 let mut var_displayName = <String>::sse_decode(deserializer);
@@ -20548,7 +20560,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     avatar_hash: var_avatarHash,
                 };
             }
-            123 => {
+            125 => {
                 let mut var_confId = <String>::sse_decode(deserializer);
                 let mut var_reason = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ConferenceJoinDenied {
@@ -20556,7 +20568,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     reason: var_reason,
                 };
             }
-            124 => {
+            126 => {
                 let mut var_confId = <String>::sse_decode(deserializer);
                 let mut var_hostPeerId = <String>::sse_decode(deserializer);
                 let mut var_hostName = <String>::sse_decode(deserializer);
@@ -20568,13 +20580,13 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     host_avatar_hash: var_hostAvatarHash,
                 };
             }
-            125 => {
+            127 => {
                 let mut var_confId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ConferenceAdmitted {
                     conf_id: var_confId,
                 };
             }
-            126 => {
+            128 => {
                 let mut var_confId = <String>::sse_decode(deserializer);
                 let mut var_senderPeerId = <String>::sse_decode(deserializer);
                 let mut var_text = <String>::sse_decode(deserializer);
@@ -20586,7 +20598,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     timestamp: var_timestamp,
                 };
             }
-            127 => {
+            129 => {
                 let mut var_confId = <String>::sse_decode(deserializer);
                 let mut var_byPeerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ConferenceEnded {
@@ -20594,7 +20606,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     by_peer_id: var_byPeerId,
                 };
             }
-            128 => {
+            130 => {
                 let mut var_confId = <String>::sse_decode(deserializer);
                 let mut var_byPeerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ConferenceKicked {
@@ -20602,7 +20614,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     by_peer_id: var_byPeerId,
                 };
             }
-            129 => {
+            131 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_inviteLink = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::RecoveryPoolCreated {
@@ -20610,13 +20622,13 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     invite_link: var_inviteLink,
                 };
             }
-            130 => {
+            132 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::RecoveryPoolJoined {
                     server_id: var_serverId,
                 };
             }
-            131 => {
+            133 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_reason = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::RecoveryPoolJoinFailed {
@@ -20624,7 +20636,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     reason: var_reason,
                 };
             }
-            132 => {
+            134 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::RecoveryPoolMemberJoined {
@@ -20632,7 +20644,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     peer_id: var_peerId,
                 };
             }
-            133 => {
+            135 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_peerId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::RecoveryPoolMemberLeft {
@@ -20640,7 +20652,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     peer_id: var_peerId,
                 };
             }
-            134 => {
+            136 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_totalFiles = <u32>::sse_decode(deserializer);
                 let mut var_reconstructable = <u32>::sse_decode(deserializer);
@@ -20656,7 +20668,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     progress_pct: var_progressPct,
                 };
             }
-            135 => {
+            137 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_shardIndex = <u16>::sse_decode(deserializer);
@@ -20666,7 +20678,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     shard_index: var_shardIndex,
                 };
             }
-            136 => {
+            138 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_contentId = <String>::sse_decode(deserializer);
                 let mut var_diskPath = <String>::sse_decode(deserializer);
@@ -20676,29 +20688,29 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     disk_path: var_diskPath,
                 };
             }
-            137 => {
+            139 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::RecoveryPoolStopped {
                     server_id: var_serverId,
                 };
             }
-            138 => {
+            140 => {
                 let mut var_reason = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::LicenseError { reason: var_reason };
             }
-            139 => {
+            141 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ServerUnavailable {
                     server_id: var_serverId,
                 };
             }
-            140 => {
+            142 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ServerAvailable {
                     server_id: var_serverId,
                 };
             }
-            141 => {
+            143 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_relay = <Option<String>>::sse_decode(deserializer);
                 let mut var_owned = <bool>::sse_decode(deserializer);
@@ -20708,11 +20720,11 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     owned: var_owned,
                 };
             }
-            142 => {
+            144 => {
                 let mut var_kind = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::RelayDenied { kind: var_kind };
             }
-            143 => {
+            145 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_reason = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::TwitchJoinRejected {
@@ -20720,7 +20732,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     reason: var_reason,
                 };
             }
-            144 => {
+            146 => {
                 let mut var_joined = <u32>::sse_decode(deserializer);
                 let mut var_limit = <u32>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::RoomBudgetUpdate {
@@ -20728,37 +20740,37 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     limit: var_limit,
                 };
             }
-            145 => {
+            147 => {
                 let mut var_room = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::RoomCapHit { room: var_room };
             }
-            146 => {
+            148 => {
                 let mut var_master = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::OverlayLookReceived {
                     master: var_master,
                 };
             }
-            147 => {
+            149 => {
                 let mut var_master = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::OverlayPersonRemoved {
                     master: var_master,
                 };
             }
-            148 => {
+            150 => {
                 let mut var_master = <String>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::OverlayFieldChanged {
                     master: var_master,
                 };
             }
-            149 => {
+            151 => {
                 let mut var_port = <u16>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::OverlayPortChanged { port: var_port };
             }
-            150 => {
+            152 => {
                 let mut var_open = <u32>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::OverlayStreamsChanged { open: var_open };
             }
-            151 => {
+            153 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_request = <u32>::sse_decode(deserializer);
@@ -20780,7 +20792,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     retry_ms: var_retryMs,
                 };
             }
-            152 => {
+            154 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
@@ -20796,7 +20808,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     edited_at: var_editedAt,
                 };
             }
-            153 => {
+            155 => {
                 let mut var_serverId = <String>::sse_decode(deserializer);
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_request = <u32>::sse_decode(deserializer);
@@ -25485,13 +25497,19 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
             crate::api::network::NetworkEvent::PersonalEmotesUpdated => {
                 [15.into_dart()].into_dart()
             }
+            crate::api::network::NetworkEvent::JoinsWaiting { server_id } => {
+                [16.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
+            }
+            crate::api::network::NetworkEvent::CheckpointTooLarge { server_id } => {
+                [17.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
+            }
             crate::api::network::NetworkEvent::ChannelAdded {
                 server_id,
                 channel_id,
                 name,
                 channel_type,
             } => [
-                16.into_dart(),
+                18.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 name.into_into_dart().into_dart(),
@@ -25502,7 +25520,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 server_id,
                 channel_id,
             } => [
-                17.into_dart(),
+                19.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
             ]
@@ -25512,23 +25530,23 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 channel_id,
                 new_name,
             } => [
-                18.into_dart(),
+                20.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 new_name.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::ServerDeleted { server_id } => {
-                [19.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
+                [21.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::MemberJoined { server_id, peer_id } => [
-                20.into_dart(),
+                22.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 peer_id.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::MemberLeft { server_id, peer_id } => [
-                21.into_dart(),
+                23.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 peer_id.into_into_dart().into_dart(),
             ]
@@ -25537,7 +25555,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 server_id,
                 ops_applied,
             } => [
-                22.into_dart(),
+                24.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 ops_applied.into_into_dart().into_dart(),
             ]
@@ -25548,7 +25566,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 quiet,
                 from_sibling,
             } => [
-                23.into_dart(),
+                25.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 name.into_into_dart().into_dart(),
                 quiet.into_into_dart().into_dart(),
@@ -25556,27 +25574,27 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::ServerJoinFailed { server_id, reason } => [
-                24.into_dart(),
+                26.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 reason.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::ServerJoinParked { server_id } => {
-                [25.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
+                [27.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::PendingJoinUpdated {
                 server_id,
                 state,
                 reason,
             } => [
-                26.into_dart(),
+                28.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 state.into_into_dart().into_dart(),
                 reason.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::MessageSyncStarted { server_id, peer_id } => [
-                27.into_dart(),
+                29.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 peer_id.into_into_dart().into_dart(),
             ]
@@ -25585,13 +25603,13 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 server_id,
                 new_message_count,
             } => [
-                28.into_dart(),
+                30.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 new_message_count.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::MessageSyncFailed { server_id, error } => [
-                29.into_dart(),
+                31.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 error.into_into_dart().into_dart(),
             ]
@@ -25603,7 +25621,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 total_count,
                 older,
             } => [
-                30.into_dart(),
+                32.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 received_count.into_into_dart().into_dart(),
@@ -25616,7 +25634,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 peer_id,
                 new_role,
             } => [
-                31.into_dart(),
+                33.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 new_role.into_into_dart().into_dart(),
@@ -25626,19 +25644,19 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 peer_id,
                 new_message_count,
             } => [
-                32.into_dart(),
+                34.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 new_message_count.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::ProfileUpdated { peer_id } => {
-                [33.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
+                [35.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::DeviceListUpdated { master_peer_id } => {
-                [34.into_dart(), master_peer_id.into_into_dart().into_dart()].into_dart()
+                [36.into_dart(), master_peer_id.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::ReadMarkersReceived { markers } => {
-                [35.into_dart(), markers.into_into_dart().into_dart()].into_dart()
+                [37.into_dart(), markers.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::SecurityAlert {
                 peer_id,
@@ -25646,7 +25664,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 detail,
                 created_at,
             } => [
-                36.into_dart(),
+                38.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 kind.into_into_dart().into_dart(),
                 detail.into_into_dart().into_dart(),
@@ -25654,23 +25672,23 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::DeviceRemoved { by, wipe_at_ms } => [
-                37.into_dart(),
+                39.into_dart(),
                 by.into_into_dart().into_dart(),
                 wipe_at_ms.into_into_dart().into_dart(),
             ]
             .into_dart(),
-            crate::api::network::NetworkEvent::DeviceRestored => [38.into_dart()].into_dart(),
+            crate::api::network::NetworkEvent::DeviceRestored => [40.into_dart()].into_dart(),
             crate::api::network::NetworkEvent::PendingDeviceAsking { device_peer_id } => {
-                [39.into_dart(), device_peer_id.into_into_dart().into_dart()].into_dart()
+                [41.into_dart(), device_peer_id.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::DestroyReceived { scope } => {
-                [40.into_dart(), scope.into_into_dart().into_dart()].into_dart()
+                [42.into_dart(), scope.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::IdentityDestroyedByFriend {
                 master_peer_id,
                 issued_at_ms,
             } => [
-                41.into_dart(),
+                43.into_dart(),
                 master_peer_id.into_into_dart().into_dart(),
                 issued_at_ms.into_into_dart().into_dart(),
             ]
@@ -25684,7 +25702,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 signature,
                 public_key,
             } => [
-                42.into_dart(),
+                44.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
@@ -25702,7 +25720,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 signature,
                 public_key,
             } => [
-                43.into_dart(),
+                45.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
                 new_text.into_into_dart().into_dart(),
@@ -25717,7 +25735,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 message_id,
                 preview,
             } => [
-                44.into_dart(),
+                46.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
@@ -25729,7 +25747,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 message_id,
                 preview,
             } => [
-                45.into_dart(),
+                47.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
                 preview.into_into_dart().into_dart(),
@@ -25741,7 +25759,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 message_id,
                 deleted_at,
             } => [
-                46.into_dart(),
+                48.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
@@ -25753,7 +25771,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 message_id,
                 deleted_at,
             } => [
-                47.into_dart(),
+                49.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
                 deleted_at.into_into_dart().into_dart(),
@@ -25767,7 +25785,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 reactor,
                 added_at,
             } => [
-                48.into_dart(),
+                50.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
@@ -25783,7 +25801,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 reactor,
                 added_at,
             } => [
-                49.into_dart(),
+                51.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
                 emoji.into_into_dart().into_dart(),
@@ -25799,7 +25817,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 reactor,
                 removed_at,
             } => [
-                50.into_dart(),
+                52.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
@@ -25815,7 +25833,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 reactor,
                 removed_at,
             } => [
-                51.into_dart(),
+                53.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
                 emoji.into_into_dart().into_dart(),
@@ -25824,36 +25842,36 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::FriendRequestReceived { peer_id } => {
-                [52.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
-            }
-            crate::api::network::NetworkEvent::FriendRequestAccepted { peer_id } => {
-                [53.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
-            }
-            crate::api::network::NetworkEvent::FriendRequestRejected { peer_id } => {
                 [54.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
             }
-            crate::api::network::NetworkEvent::FriendRemoved { peer_id } => {
+            crate::api::network::NetworkEvent::FriendRequestAccepted { peer_id } => {
                 [55.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
             }
+            crate::api::network::NetworkEvent::FriendRequestRejected { peer_id } => {
+                [56.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
+            }
+            crate::api::network::NetworkEvent::FriendRemoved { peer_id } => {
+                [57.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
+            }
             crate::api::network::NetworkEvent::FriendsBackfilled { count } => {
-                [56.into_dart(), count.into_into_dart().into_dart()].into_dart()
+                [58.into_dart(), count.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::FriendRequestsWaitingChanged => {
-                [57.into_dart()].into_dart()
+                [59.into_dart()].into_dart()
             }
-            crate::api::network::NetworkEvent::BlockListChanged => [58.into_dart()].into_dart(),
+            crate::api::network::NetworkEvent::BlockListChanged => [60.into_dart()].into_dart(),
             crate::api::network::NetworkEvent::AgeGateChanged { allowed } => {
-                [59.into_dart(), allowed.into_into_dart().into_dart()].into_dart()
+                [61.into_dart(), allowed.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::NicknameClaimed { nickname } => {
-                [60.into_dart(), nickname.into_into_dart().into_dart()].into_dart()
+                [62.into_dart(), nickname.into_into_dart().into_dart()].into_dart()
             }
-            crate::api::network::NetworkEvent::NicknameReleased => [61.into_dart()].into_dart(),
+            crate::api::network::NetworkEvent::NicknameReleased => [63.into_dart()].into_dart(),
             crate::api::network::NetworkEvent::NicknameClaimFailed { error } => {
-                [62.into_dart(), error.into_into_dart().into_dart()].into_dart()
+                [64.into_dart(), error.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::NicknameResolveFailed { nickname, error } => [
-                63.into_dart(),
+                65.into_dart(),
                 nickname.into_into_dart().into_dart(),
                 error.into_into_dart().into_dart(),
             ]
@@ -25862,19 +25880,19 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 nickname,
                 master_id,
             } => [
-                64.into_dart(),
+                66.into_dart(),
                 nickname.into_into_dart().into_dart(),
                 master_id.into_into_dart().into_dart(),
             ]
             .into_dart(),
-            crate::api::network::NetworkEvent::RelayDisconnected => [65.into_dart()].into_dart(),
-            crate::api::network::NetworkEvent::RelayConnected => [66.into_dart()].into_dart(),
+            crate::api::network::NetworkEvent::RelayDisconnected => [67.into_dart()].into_dart(),
+            crate::api::network::NetworkEvent::RelayConnected => [68.into_dart()].into_dart(),
             crate::api::network::NetworkEvent::RelayConnecting { reconnecting } => {
-                [67.into_dart(), reconnecting.into_into_dart().into_dart()].into_dart()
+                [69.into_dart(), reconnecting.into_into_dart().into_dart()].into_dart()
             }
-            crate::api::network::NetworkEvent::RelaySuspended => [68.into_dart()].into_dart(),
+            crate::api::network::NetworkEvent::RelaySuspended => [70.into_dart()].into_dart(),
             crate::api::network::NetworkEvent::RelayClockOffset { offset_secs } => {
-                [69.into_dart(), offset_secs.into_into_dart().into_dart()].into_dart()
+                [71.into_dart(), offset_secs.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::ChannelNotificationHint {
                 server_id,
@@ -25885,7 +25903,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 mentioned_names,
                 is_reply_to_own,
             } => [
-                70.into_dart(),
+                72.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 from_peer.into_into_dart().into_dart(),
@@ -25900,14 +25918,14 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 server_id,
                 channel_id,
             } => [
-                71.into_dart(),
+                73.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::PeerStatusChanged { peer_id, status } => [
-                72.into_dart(),
+                74.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 status.into_into_dart().into_dart(),
             ]
@@ -25917,7 +25935,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 channel_id,
                 message_id,
             } => [
-                73.into_dart(),
+                75.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
@@ -25928,7 +25946,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 channel_id,
                 message_id,
             } => [
-                74.into_dart(),
+                76.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
@@ -25948,7 +25966,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 video_thumb,
                 thumb_b64,
             } => [
-                75.into_dart(),
+                77.into_dart(),
                 file_id.into_into_dart().into_dart(),
                 file_name.into_into_dart().into_dart(),
                 size_bytes.into_into_dart().into_dart(),
@@ -25968,20 +25986,20 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 chunks_received,
                 total_chunks,
             } => [
-                76.into_dart(),
+                78.into_dart(),
                 file_id.into_into_dart().into_dart(),
                 chunks_received.into_into_dart().into_dart(),
                 total_chunks.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::FileCompleted { file_id, disk_path } => [
-                77.into_dart(),
+                79.into_dart(),
                 file_id.into_into_dart().into_dart(),
                 disk_path.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::FileFailed { file_id, error } => [
-                78.into_dart(),
+                80.into_dart(),
                 file_id.into_into_dart().into_dart(),
                 error.into_into_dart().into_dart(),
             ]
@@ -25991,7 +26009,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 state,
                 peer_id,
             } => [
-                79.into_dart(),
+                81.into_dart(),
                 file_id.into_into_dart().into_dart(),
                 state.into_into_dart().into_dart(),
                 peer_id.into_into_dart().into_dart(),
@@ -26003,7 +26021,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 ttl,
                 uris,
             } => [
-                80.into_dart(),
+                82.into_dart(),
                 username.into_into_dart().into_dart(),
                 password.into_into_dart().into_dart(),
                 ttl.into_into_dart().into_dart(),
@@ -26011,10 +26029,10 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::LinkCodeClaimed { code } => {
-                [81.into_dart(), code.into_into_dart().into_dart()].into_dart()
+                [83.into_dart(), code.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::LinkCodeError { error, code } => [
-                82.into_dart(),
+                84.into_dart(),
                 error.into_into_dart().into_dart(),
                 code.into_into_dart().into_dart(),
             ]
@@ -26026,7 +26044,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 their_has_profile,
                 kind,
             } => [
-                83.into_dart(),
+                85.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 their_msg_count.into_into_dart().into_dart(),
                 their_friend_count.into_into_dart().into_dart(),
@@ -26039,7 +26057,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 bytes_received,
                 total_bytes,
             } => [
-                84.into_dart(),
+                86.into_dart(),
                 link_id.into_into_dart().into_dart(),
                 bytes_received.into_into_dart().into_dart(),
                 total_bytes.into_into_dart().into_dart(),
@@ -26051,7 +26069,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 friend_count,
                 server_count,
             } => [
-                85.into_dart(),
+                87.into_dart(),
                 link_id.into_into_dart().into_dart(),
                 msg_count.into_into_dart().into_dart(),
                 friend_count.into_into_dart().into_dart(),
@@ -26059,13 +26077,13 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::LinkFailed { link_id, error } => [
-                86.into_dart(),
+                88.into_dart(),
                 link_id.into_into_dart().into_dart(),
                 error.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::LinkPushComplete { bytes } => {
-                [87.into_dart(), bytes.into_into_dart().into_dart()].into_dart()
+                [89.into_dart(), bytes.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::ShardStored {
                 server_id,
@@ -26073,7 +26091,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 shard_index,
                 from_peer,
             } => [
-                88.into_dart(),
+                90.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 shard_index.into_into_dart().into_dart(),
@@ -26087,7 +26105,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 success,
                 error,
             } => [
-                89.into_dart(),
+                91.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 shard_index.into_into_dart().into_dart(),
@@ -26102,7 +26120,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 target_peer,
                 error,
             } => [
-                90.into_dart(),
+                92.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 shard_index.into_into_dart().into_dart(),
@@ -26114,7 +26132,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 server_id,
                 content_id,
             } => [
-                91.into_dart(),
+                93.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
             ]
@@ -26125,7 +26143,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 shard_index,
                 from_peer,
             } => [
-                92.into_dart(),
+                94.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 shard_index.into_into_dart().into_dart(),
@@ -26138,7 +26156,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 shard_index,
                 error,
             } => [
-                93.into_dart(),
+                95.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 shard_index.into_into_dart().into_dart(),
@@ -26151,7 +26169,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 phase,
                 progress,
             } => [
-                94.into_dart(),
+                96.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 phase.into_into_dart().into_dart(),
@@ -26163,7 +26181,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 content_id,
                 channel_id,
             } => [
-                95.into_dart(),
+                97.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
@@ -26174,7 +26192,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 content_id,
                 error,
             } => [
-                96.into_dart(),
+                98.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 error.into_into_dart().into_dart(),
@@ -26186,7 +26204,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 phase,
                 progress,
             } => [
-                97.into_dart(),
+                99.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 phase.into_into_dart().into_dart(),
@@ -26198,7 +26216,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 content_id,
                 disk_path,
             } => [
-                98.into_dart(),
+                100.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 disk_path.into_into_dart().into_dart(),
@@ -26209,7 +26227,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 content_id,
                 error,
             } => [
-                99.into_dart(),
+                101.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 error.into_into_dart().into_dart(),
@@ -26219,7 +26237,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 server_id,
                 shards_to_move,
             } => [
-                100.into_dart(),
+                102.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 shards_to_move.into_into_dart().into_dart(),
             ]
@@ -26229,14 +26247,14 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 moved,
                 total,
             } => [
-                101.into_dart(),
+                103.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 moved.into_into_dart().into_dart(),
                 total.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::RebalanceCompleted { server_id } => {
-                [102.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
+                [104.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::VaultUploadReplicationFallback {
                 server_id,
@@ -26244,7 +26262,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 online,
                 needed,
             } => [
-                103.into_dart(),
+                105.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 online.into_into_dart().into_dart(),
@@ -26252,10 +26270,10 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::KeyExchangeStarted { peer_id } => {
-                [104.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
+                [106.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::KeyExchangeProgress { peer_id, stage } => [
-                105.into_dart(),
+                107.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 stage.into_into_dart().into_dart(),
             ]
@@ -26266,7 +26284,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 payload,
                 conn_id,
             } => [
-                106.into_dart(),
+                108.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 signal_type.into_into_dart().into_dart(),
                 payload.into_into_dart().into_dart(),
@@ -26281,7 +26299,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 kind,
                 shard_index,
             } => [
-                107.into_dart(),
+                109.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 transfer_id.into_into_dart().into_dart(),
                 file_path.into_into_dart().into_dart(),
@@ -26295,7 +26313,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 signal_type,
                 payload,
             } => [
-                108.into_dart(),
+                110.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 signal_type.into_into_dart().into_dart(),
                 payload.into_into_dart().into_dart(),
@@ -26309,7 +26327,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 channel,
                 started_ms,
             } => [
-                109.into_dart(),
+                111.into_dart(),
                 device.into_into_dart().into_dart(),
                 active.into_into_dart().into_dart(),
                 kind.into_into_dart().into_dart(),
@@ -26318,14 +26336,14 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 started_ms.into_into_dart().into_dart(),
             ]
             .into_dart(),
-            crate::api::network::NetworkEvent::DeviceKindsChanged => [110.into_dart()].into_dart(),
+            crate::api::network::NetworkEvent::DeviceKindsChanged => [112.into_dart()].into_dart(),
             crate::api::network::NetworkEvent::VoiceChannelJoined {
                 server_id,
                 channel_id,
                 peer_id,
                 is_self,
             } => [
-                111.into_dart(),
+                113.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 peer_id.into_into_dart().into_dart(),
@@ -26338,7 +26356,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 peer_id,
                 is_self,
             } => [
-                112.into_dart(),
+                114.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 peer_id.into_into_dart().into_dart(),
@@ -26352,7 +26370,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 signal_type,
                 payload,
             } => [
-                113.into_dart(),
+                115.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 peer_id.into_into_dart().into_dart(),
@@ -26365,23 +26383,23 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 signal_type,
                 payload,
             } => [
-                114.into_dart(),
+                116.into_dart(),
                 from_peer.into_into_dart().into_dart(),
                 signal_type.into_into_dart().into_dart(),
                 payload.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::MediaForwarderInfo { peer_id, online } => [
-                115.into_dart(),
+                117.into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 online.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::GossipConnect { peer_id } => {
-                [116.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
+                [118.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::GossipDisconnect { peer_id } => {
-                [117.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
+                [119.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::GossipRelayFile {
                 broadcast_id,
@@ -26395,7 +26413,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 server_id,
                 channel_id,
             } => [
-                118.into_dart(),
+                120.into_dart(),
                 broadcast_id.into_into_dart().into_dart(),
                 ttl.into_into_dart().into_dart(),
                 origin_peer_id.into_into_dart().into_dart(),
@@ -26409,7 +26427,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::GossipRelayOp { targets, payload } => [
-                119.into_dart(),
+                121.into_dart(),
                 targets.into_into_dart().into_dart(),
                 payload.into_into_dart().into_dart(),
             ]
@@ -26420,7 +26438,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 mode,
                 gossip_neighbors,
             } => [
-                120.into_dart(),
+                122.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 mode.into_into_dart().into_dart(),
@@ -26433,7 +26451,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 sframe_key,
                 channel_id,
             } => [
-                121.into_dart(),
+                123.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 epoch.into_into_dart().into_dart(),
                 sframe_key.into_into_dart().into_dart(),
@@ -26446,7 +26464,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 display_name,
                 avatar_hash,
             } => [
-                122.into_dart(),
+                124.into_dart(),
                 conf_id.into_into_dart().into_dart(),
                 peer_id.into_into_dart().into_dart(),
                 display_name.into_into_dart().into_dart(),
@@ -26454,7 +26472,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::ConferenceJoinDenied { conf_id, reason } => [
-                123.into_dart(),
+                125.into_dart(),
                 conf_id.into_into_dart().into_dart(),
                 reason.into_into_dart().into_dart(),
             ]
@@ -26465,7 +26483,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 host_name,
                 host_avatar_hash,
             } => [
-                124.into_dart(),
+                126.into_dart(),
                 conf_id.into_into_dart().into_dart(),
                 host_peer_id.into_into_dart().into_dart(),
                 host_name.into_into_dart().into_dart(),
@@ -26473,7 +26491,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::ConferenceAdmitted { conf_id } => {
-                [125.into_dart(), conf_id.into_into_dart().into_dart()].into_dart()
+                [127.into_dart(), conf_id.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::ConferenceChatMessage {
                 conf_id,
@@ -26481,7 +26499,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 text,
                 timestamp,
             } => [
-                126.into_dart(),
+                128.into_dart(),
                 conf_id.into_into_dart().into_dart(),
                 sender_peer_id.into_into_dart().into_dart(),
                 text.into_into_dart().into_dart(),
@@ -26492,7 +26510,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 conf_id,
                 by_peer_id,
             } => [
-                127.into_dart(),
+                129.into_dart(),
                 conf_id.into_into_dart().into_dart(),
                 by_peer_id.into_into_dart().into_dart(),
             ]
@@ -26501,7 +26519,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 conf_id,
                 by_peer_id,
             } => [
-                128.into_dart(),
+                130.into_dart(),
                 conf_id.into_into_dart().into_dart(),
                 by_peer_id.into_into_dart().into_dart(),
             ]
@@ -26510,28 +26528,28 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 server_id,
                 invite_link,
             } => [
-                129.into_dart(),
+                131.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 invite_link.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::RecoveryPoolJoined { server_id } => {
-                [130.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
+                [132.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::RecoveryPoolJoinFailed { server_id, reason } => [
-                131.into_dart(),
+                133.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 reason.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::RecoveryPoolMemberJoined { server_id, peer_id } => [
-                132.into_dart(),
+                134.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 peer_id.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::RecoveryPoolMemberLeft { server_id, peer_id } => [
-                133.into_dart(),
+                135.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 peer_id.into_into_dart().into_dart(),
             ]
@@ -26544,7 +26562,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 no_shards,
                 progress_pct,
             } => [
-                134.into_dart(),
+                136.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 total_files.into_into_dart().into_dart(),
                 reconstructable.into_into_dart().into_dart(),
@@ -26558,7 +26576,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 content_id,
                 shard_index,
             } => [
-                135.into_dart(),
+                137.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 shard_index.into_into_dart().into_dart(),
@@ -26569,67 +26587,67 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 content_id,
                 disk_path,
             } => [
-                136.into_dart(),
+                138.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 content_id.into_into_dart().into_dart(),
                 disk_path.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::RecoveryPoolStopped { server_id } => {
-                [137.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
-            }
-            crate::api::network::NetworkEvent::LicenseError { reason } => {
-                [138.into_dart(), reason.into_into_dart().into_dart()].into_dart()
-            }
-            crate::api::network::NetworkEvent::ServerUnavailable { server_id } => {
                 [139.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
             }
+            crate::api::network::NetworkEvent::LicenseError { reason } => {
+                [140.into_dart(), reason.into_into_dart().into_dart()].into_dart()
+            }
+            crate::api::network::NetworkEvent::ServerUnavailable { server_id } => {
+                [141.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
+            }
             crate::api::network::NetworkEvent::ServerAvailable { server_id } => {
-                [140.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
+                [142.into_dart(), server_id.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::ServerElsewhere {
                 server_id,
                 relay,
                 owned,
             } => [
-                141.into_dart(),
+                143.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 relay.into_into_dart().into_dart(),
                 owned.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::RelayDenied { kind } => {
-                [142.into_dart(), kind.into_into_dart().into_dart()].into_dart()
+                [144.into_dart(), kind.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::TwitchJoinRejected { server_id, reason } => [
-                143.into_dart(),
+                145.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 reason.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::RoomBudgetUpdate { joined, limit } => [
-                144.into_dart(),
+                146.into_dart(),
                 joined.into_into_dart().into_dart(),
                 limit.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::RoomCapHit { room } => {
-                [145.into_dart(), room.into_into_dart().into_dart()].into_dart()
+                [147.into_dart(), room.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::OverlayLookReceived { master } => {
-                [146.into_dart(), master.into_into_dart().into_dart()].into_dart()
-            }
-            crate::api::network::NetworkEvent::OverlayPersonRemoved { master } => {
-                [147.into_dart(), master.into_into_dart().into_dart()].into_dart()
-            }
-            crate::api::network::NetworkEvent::OverlayFieldChanged { master } => {
                 [148.into_dart(), master.into_into_dart().into_dart()].into_dart()
             }
+            crate::api::network::NetworkEvent::OverlayPersonRemoved { master } => {
+                [149.into_dart(), master.into_into_dart().into_dart()].into_dart()
+            }
+            crate::api::network::NetworkEvent::OverlayFieldChanged { master } => {
+                [150.into_dart(), master.into_into_dart().into_dart()].into_dart()
+            }
             crate::api::network::NetworkEvent::OverlayPortChanged { port } => {
-                [149.into_dart(), port.into_into_dart().into_dart()].into_dart()
+                [151.into_dart(), port.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::OverlayStreamsChanged { open } => {
-                [150.into_dart(), open.into_into_dart().into_dart()].into_dart()
+                [152.into_dart(), open.into_into_dart().into_dart()].into_dart()
             }
             crate::api::network::NetworkEvent::ChannelOlderPage {
                 server_id,
@@ -26642,7 +26660,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 end,
                 retry_ms,
             } => [
-                151.into_dart(),
+                153.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 request.into_into_dart().into_dart(),
@@ -26662,7 +26680,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 new_text,
                 edited_at,
             } => [
-                152.into_dart(),
+                154.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
@@ -26680,7 +26698,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 end,
                 retry_ms,
             } => [
-                153.into_dart(),
+                155.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 request.into_into_dart().into_dart(),
@@ -30163,13 +30181,21 @@ impl SseEncode for crate::api::network::NetworkEvent {
             crate::api::network::NetworkEvent::PersonalEmotesUpdated => {
                 <i32>::sse_encode(15, serializer);
             }
+            crate::api::network::NetworkEvent::JoinsWaiting { server_id } => {
+                <i32>::sse_encode(16, serializer);
+                <String>::sse_encode(server_id, serializer);
+            }
+            crate::api::network::NetworkEvent::CheckpointTooLarge { server_id } => {
+                <i32>::sse_encode(17, serializer);
+                <String>::sse_encode(server_id, serializer);
+            }
             crate::api::network::NetworkEvent::ChannelAdded {
                 server_id,
                 channel_id,
                 name,
                 channel_type,
             } => {
-                <i32>::sse_encode(16, serializer);
+                <i32>::sse_encode(18, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(name, serializer);
@@ -30179,7 +30205,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 server_id,
                 channel_id,
             } => {
-                <i32>::sse_encode(17, serializer);
+                <i32>::sse_encode(19, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
             }
@@ -30188,22 +30214,22 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 channel_id,
                 new_name,
             } => {
-                <i32>::sse_encode(18, serializer);
+                <i32>::sse_encode(20, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(new_name, serializer);
             }
             crate::api::network::NetworkEvent::ServerDeleted { server_id } => {
-                <i32>::sse_encode(19, serializer);
+                <i32>::sse_encode(21, serializer);
                 <String>::sse_encode(server_id, serializer);
             }
             crate::api::network::NetworkEvent::MemberJoined { server_id, peer_id } => {
-                <i32>::sse_encode(20, serializer);
+                <i32>::sse_encode(22, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(peer_id, serializer);
             }
             crate::api::network::NetworkEvent::MemberLeft { server_id, peer_id } => {
-                <i32>::sse_encode(21, serializer);
+                <i32>::sse_encode(23, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(peer_id, serializer);
             }
@@ -30211,7 +30237,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 server_id,
                 ops_applied,
             } => {
-                <i32>::sse_encode(22, serializer);
+                <i32>::sse_encode(24, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <u32>::sse_encode(ops_applied, serializer);
             }
@@ -30221,19 +30247,19 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 quiet,
                 from_sibling,
             } => {
-                <i32>::sse_encode(23, serializer);
+                <i32>::sse_encode(25, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(name, serializer);
                 <bool>::sse_encode(quiet, serializer);
                 <bool>::sse_encode(from_sibling, serializer);
             }
             crate::api::network::NetworkEvent::ServerJoinFailed { server_id, reason } => {
-                <i32>::sse_encode(24, serializer);
+                <i32>::sse_encode(26, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(reason, serializer);
             }
             crate::api::network::NetworkEvent::ServerJoinParked { server_id } => {
-                <i32>::sse_encode(25, serializer);
+                <i32>::sse_encode(27, serializer);
                 <String>::sse_encode(server_id, serializer);
             }
             crate::api::network::NetworkEvent::PendingJoinUpdated {
@@ -30241,13 +30267,13 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 state,
                 reason,
             } => {
-                <i32>::sse_encode(26, serializer);
+                <i32>::sse_encode(28, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(state, serializer);
                 <String>::sse_encode(reason, serializer);
             }
             crate::api::network::NetworkEvent::MessageSyncStarted { server_id, peer_id } => {
-                <i32>::sse_encode(27, serializer);
+                <i32>::sse_encode(29, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(peer_id, serializer);
             }
@@ -30255,12 +30281,12 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 server_id,
                 new_message_count,
             } => {
-                <i32>::sse_encode(28, serializer);
+                <i32>::sse_encode(30, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <u32>::sse_encode(new_message_count, serializer);
             }
             crate::api::network::NetworkEvent::MessageSyncFailed { server_id, error } => {
-                <i32>::sse_encode(29, serializer);
+                <i32>::sse_encode(31, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(error, serializer);
             }
@@ -30271,7 +30297,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 total_count,
                 older,
             } => {
-                <i32>::sse_encode(30, serializer);
+                <i32>::sse_encode(32, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <u32>::sse_encode(received_count, serializer);
@@ -30283,7 +30309,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 peer_id,
                 new_role,
             } => {
-                <i32>::sse_encode(31, serializer);
+                <i32>::sse_encode(33, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(new_role, serializer);
@@ -30292,20 +30318,20 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 peer_id,
                 new_message_count,
             } => {
-                <i32>::sse_encode(32, serializer);
+                <i32>::sse_encode(34, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <u32>::sse_encode(new_message_count, serializer);
             }
             crate::api::network::NetworkEvent::ProfileUpdated { peer_id } => {
-                <i32>::sse_encode(33, serializer);
+                <i32>::sse_encode(35, serializer);
                 <String>::sse_encode(peer_id, serializer);
             }
             crate::api::network::NetworkEvent::DeviceListUpdated { master_peer_id } => {
-                <i32>::sse_encode(34, serializer);
+                <i32>::sse_encode(36, serializer);
                 <String>::sse_encode(master_peer_id, serializer);
             }
             crate::api::network::NetworkEvent::ReadMarkersReceived { markers } => {
-                <i32>::sse_encode(35, serializer);
+                <i32>::sse_encode(37, serializer);
                 <Vec<crate::api::network::ReadMarkerEntry>>::sse_encode(markers, serializer);
             }
             crate::api::network::NetworkEvent::SecurityAlert {
@@ -30314,33 +30340,33 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 detail,
                 created_at,
             } => {
-                <i32>::sse_encode(36, serializer);
+                <i32>::sse_encode(38, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(kind, serializer);
                 <String>::sse_encode(detail, serializer);
                 <i64>::sse_encode(created_at, serializer);
             }
             crate::api::network::NetworkEvent::DeviceRemoved { by, wipe_at_ms } => {
-                <i32>::sse_encode(37, serializer);
+                <i32>::sse_encode(39, serializer);
                 <String>::sse_encode(by, serializer);
                 <i64>::sse_encode(wipe_at_ms, serializer);
             }
             crate::api::network::NetworkEvent::DeviceRestored => {
-                <i32>::sse_encode(38, serializer);
+                <i32>::sse_encode(40, serializer);
             }
             crate::api::network::NetworkEvent::PendingDeviceAsking { device_peer_id } => {
-                <i32>::sse_encode(39, serializer);
+                <i32>::sse_encode(41, serializer);
                 <String>::sse_encode(device_peer_id, serializer);
             }
             crate::api::network::NetworkEvent::DestroyReceived { scope } => {
-                <i32>::sse_encode(40, serializer);
+                <i32>::sse_encode(42, serializer);
                 <String>::sse_encode(scope, serializer);
             }
             crate::api::network::NetworkEvent::IdentityDestroyedByFriend {
                 master_peer_id,
                 issued_at_ms,
             } => {
-                <i32>::sse_encode(41, serializer);
+                <i32>::sse_encode(43, serializer);
                 <String>::sse_encode(master_peer_id, serializer);
                 <i64>::sse_encode(issued_at_ms, serializer);
             }
@@ -30353,7 +30379,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 signature,
                 public_key,
             } => {
-                <i32>::sse_encode(42, serializer);
+                <i32>::sse_encode(44, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(message_id, serializer);
@@ -30370,7 +30396,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 signature,
                 public_key,
             } => {
-                <i32>::sse_encode(43, serializer);
+                <i32>::sse_encode(45, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(message_id, serializer);
                 <String>::sse_encode(new_text, serializer);
@@ -30384,7 +30410,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 message_id,
                 preview,
             } => {
-                <i32>::sse_encode(44, serializer);
+                <i32>::sse_encode(46, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(message_id, serializer);
@@ -30395,7 +30421,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 message_id,
                 preview,
             } => {
-                <i32>::sse_encode(45, serializer);
+                <i32>::sse_encode(47, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(message_id, serializer);
                 <Option<crate::api::network::LinkPreviewRef>>::sse_encode(preview, serializer);
@@ -30406,7 +30432,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 message_id,
                 deleted_at,
             } => {
-                <i32>::sse_encode(46, serializer);
+                <i32>::sse_encode(48, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(message_id, serializer);
@@ -30417,7 +30443,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 message_id,
                 deleted_at,
             } => {
-                <i32>::sse_encode(47, serializer);
+                <i32>::sse_encode(49, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(message_id, serializer);
                 <i64>::sse_encode(deleted_at, serializer);
@@ -30430,7 +30456,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 reactor,
                 added_at,
             } => {
-                <i32>::sse_encode(48, serializer);
+                <i32>::sse_encode(50, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(message_id, serializer);
@@ -30445,7 +30471,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 reactor,
                 added_at,
             } => {
-                <i32>::sse_encode(49, serializer);
+                <i32>::sse_encode(51, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(message_id, serializer);
                 <String>::sse_encode(emoji, serializer);
@@ -30460,7 +30486,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 reactor,
                 removed_at,
             } => {
-                <i32>::sse_encode(50, serializer);
+                <i32>::sse_encode(52, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(message_id, serializer);
@@ -30475,7 +30501,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 reactor,
                 removed_at,
             } => {
-                <i32>::sse_encode(51, serializer);
+                <i32>::sse_encode(53, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(message_id, serializer);
                 <String>::sse_encode(emoji, serializer);
@@ -30483,48 +30509,48 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 <i64>::sse_encode(removed_at, serializer);
             }
             crate::api::network::NetworkEvent::FriendRequestReceived { peer_id } => {
-                <i32>::sse_encode(52, serializer);
-                <String>::sse_encode(peer_id, serializer);
-            }
-            crate::api::network::NetworkEvent::FriendRequestAccepted { peer_id } => {
-                <i32>::sse_encode(53, serializer);
-                <String>::sse_encode(peer_id, serializer);
-            }
-            crate::api::network::NetworkEvent::FriendRequestRejected { peer_id } => {
                 <i32>::sse_encode(54, serializer);
                 <String>::sse_encode(peer_id, serializer);
             }
-            crate::api::network::NetworkEvent::FriendRemoved { peer_id } => {
+            crate::api::network::NetworkEvent::FriendRequestAccepted { peer_id } => {
                 <i32>::sse_encode(55, serializer);
                 <String>::sse_encode(peer_id, serializer);
             }
-            crate::api::network::NetworkEvent::FriendsBackfilled { count } => {
+            crate::api::network::NetworkEvent::FriendRequestRejected { peer_id } => {
                 <i32>::sse_encode(56, serializer);
+                <String>::sse_encode(peer_id, serializer);
+            }
+            crate::api::network::NetworkEvent::FriendRemoved { peer_id } => {
+                <i32>::sse_encode(57, serializer);
+                <String>::sse_encode(peer_id, serializer);
+            }
+            crate::api::network::NetworkEvent::FriendsBackfilled { count } => {
+                <i32>::sse_encode(58, serializer);
                 <u32>::sse_encode(count, serializer);
             }
             crate::api::network::NetworkEvent::FriendRequestsWaitingChanged => {
-                <i32>::sse_encode(57, serializer);
+                <i32>::sse_encode(59, serializer);
             }
             crate::api::network::NetworkEvent::BlockListChanged => {
-                <i32>::sse_encode(58, serializer);
+                <i32>::sse_encode(60, serializer);
             }
             crate::api::network::NetworkEvent::AgeGateChanged { allowed } => {
-                <i32>::sse_encode(59, serializer);
+                <i32>::sse_encode(61, serializer);
                 <bool>::sse_encode(allowed, serializer);
             }
             crate::api::network::NetworkEvent::NicknameClaimed { nickname } => {
-                <i32>::sse_encode(60, serializer);
+                <i32>::sse_encode(62, serializer);
                 <String>::sse_encode(nickname, serializer);
             }
             crate::api::network::NetworkEvent::NicknameReleased => {
-                <i32>::sse_encode(61, serializer);
+                <i32>::sse_encode(63, serializer);
             }
             crate::api::network::NetworkEvent::NicknameClaimFailed { error } => {
-                <i32>::sse_encode(62, serializer);
+                <i32>::sse_encode(64, serializer);
                 <String>::sse_encode(error, serializer);
             }
             crate::api::network::NetworkEvent::NicknameResolveFailed { nickname, error } => {
-                <i32>::sse_encode(63, serializer);
+                <i32>::sse_encode(65, serializer);
                 <String>::sse_encode(nickname, serializer);
                 <String>::sse_encode(error, serializer);
             }
@@ -30532,25 +30558,25 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 nickname,
                 master_id,
             } => {
-                <i32>::sse_encode(64, serializer);
+                <i32>::sse_encode(66, serializer);
                 <String>::sse_encode(nickname, serializer);
                 <String>::sse_encode(master_id, serializer);
             }
             crate::api::network::NetworkEvent::RelayDisconnected => {
-                <i32>::sse_encode(65, serializer);
+                <i32>::sse_encode(67, serializer);
             }
             crate::api::network::NetworkEvent::RelayConnected => {
-                <i32>::sse_encode(66, serializer);
+                <i32>::sse_encode(68, serializer);
             }
             crate::api::network::NetworkEvent::RelayConnecting { reconnecting } => {
-                <i32>::sse_encode(67, serializer);
+                <i32>::sse_encode(69, serializer);
                 <bool>::sse_encode(reconnecting, serializer);
             }
             crate::api::network::NetworkEvent::RelaySuspended => {
-                <i32>::sse_encode(68, serializer);
+                <i32>::sse_encode(70, serializer);
             }
             crate::api::network::NetworkEvent::RelayClockOffset { offset_secs } => {
-                <i32>::sse_encode(69, serializer);
+                <i32>::sse_encode(71, serializer);
                 <Option<i64>>::sse_encode(offset_secs, serializer);
             }
             crate::api::network::NetworkEvent::ChannelNotificationHint {
@@ -30562,7 +30588,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 mentioned_names,
                 is_reply_to_own,
             } => {
-                <i32>::sse_encode(70, serializer);
+                <i32>::sse_encode(72, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(from_peer, serializer);
@@ -30576,13 +30602,13 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 server_id,
                 channel_id,
             } => {
-                <i32>::sse_encode(71, serializer);
+                <i32>::sse_encode(73, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
             }
             crate::api::network::NetworkEvent::PeerStatusChanged { peer_id, status } => {
-                <i32>::sse_encode(72, serializer);
+                <i32>::sse_encode(74, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(status, serializer);
             }
@@ -30591,7 +30617,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 channel_id,
                 message_id,
             } => {
-                <i32>::sse_encode(73, serializer);
+                <i32>::sse_encode(75, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(message_id, serializer);
@@ -30601,7 +30627,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 channel_id,
                 message_id,
             } => {
-                <i32>::sse_encode(74, serializer);
+                <i32>::sse_encode(76, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(message_id, serializer);
@@ -30620,7 +30646,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 video_thumb,
                 thumb_b64,
             } => {
-                <i32>::sse_encode(75, serializer);
+                <i32>::sse_encode(77, serializer);
                 <String>::sse_encode(file_id, serializer);
                 <String>::sse_encode(file_name, serializer);
                 <u64>::sse_encode(size_bytes, serializer);
@@ -30639,18 +30665,18 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 chunks_received,
                 total_chunks,
             } => {
-                <i32>::sse_encode(76, serializer);
+                <i32>::sse_encode(78, serializer);
                 <String>::sse_encode(file_id, serializer);
                 <u32>::sse_encode(chunks_received, serializer);
                 <u32>::sse_encode(total_chunks, serializer);
             }
             crate::api::network::NetworkEvent::FileCompleted { file_id, disk_path } => {
-                <i32>::sse_encode(77, serializer);
+                <i32>::sse_encode(79, serializer);
                 <String>::sse_encode(file_id, serializer);
                 <String>::sse_encode(disk_path, serializer);
             }
             crate::api::network::NetworkEvent::FileFailed { file_id, error } => {
-                <i32>::sse_encode(78, serializer);
+                <i32>::sse_encode(80, serializer);
                 <String>::sse_encode(file_id, serializer);
                 <String>::sse_encode(error, serializer);
             }
@@ -30659,7 +30685,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 state,
                 peer_id,
             } => {
-                <i32>::sse_encode(79, serializer);
+                <i32>::sse_encode(81, serializer);
                 <String>::sse_encode(file_id, serializer);
                 <String>::sse_encode(state, serializer);
                 <String>::sse_encode(peer_id, serializer);
@@ -30670,18 +30696,18 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 ttl,
                 uris,
             } => {
-                <i32>::sse_encode(80, serializer);
+                <i32>::sse_encode(82, serializer);
                 <String>::sse_encode(username, serializer);
                 <String>::sse_encode(password, serializer);
                 <u64>::sse_encode(ttl, serializer);
                 <Vec<String>>::sse_encode(uris, serializer);
             }
             crate::api::network::NetworkEvent::LinkCodeClaimed { code } => {
-                <i32>::sse_encode(81, serializer);
+                <i32>::sse_encode(83, serializer);
                 <String>::sse_encode(code, serializer);
             }
             crate::api::network::NetworkEvent::LinkCodeError { error, code } => {
-                <i32>::sse_encode(82, serializer);
+                <i32>::sse_encode(84, serializer);
                 <String>::sse_encode(error, serializer);
                 <String>::sse_encode(code, serializer);
             }
@@ -30692,7 +30718,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 their_has_profile,
                 kind,
             } => {
-                <i32>::sse_encode(83, serializer);
+                <i32>::sse_encode(85, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <u32>::sse_encode(their_msg_count, serializer);
                 <u32>::sse_encode(their_friend_count, serializer);
@@ -30704,7 +30730,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 bytes_received,
                 total_bytes,
             } => {
-                <i32>::sse_encode(84, serializer);
+                <i32>::sse_encode(86, serializer);
                 <String>::sse_encode(link_id, serializer);
                 <u64>::sse_encode(bytes_received, serializer);
                 <u64>::sse_encode(total_bytes, serializer);
@@ -30715,19 +30741,19 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 friend_count,
                 server_count,
             } => {
-                <i32>::sse_encode(85, serializer);
+                <i32>::sse_encode(87, serializer);
                 <String>::sse_encode(link_id, serializer);
                 <u32>::sse_encode(msg_count, serializer);
                 <u32>::sse_encode(friend_count, serializer);
                 <u32>::sse_encode(server_count, serializer);
             }
             crate::api::network::NetworkEvent::LinkFailed { link_id, error } => {
-                <i32>::sse_encode(86, serializer);
+                <i32>::sse_encode(88, serializer);
                 <String>::sse_encode(link_id, serializer);
                 <String>::sse_encode(error, serializer);
             }
             crate::api::network::NetworkEvent::LinkPushComplete { bytes } => {
-                <i32>::sse_encode(87, serializer);
+                <i32>::sse_encode(89, serializer);
                 <u64>::sse_encode(bytes, serializer);
             }
             crate::api::network::NetworkEvent::ShardStored {
@@ -30736,7 +30762,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 shard_index,
                 from_peer,
             } => {
-                <i32>::sse_encode(88, serializer);
+                <i32>::sse_encode(90, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <u16>::sse_encode(shard_index, serializer);
@@ -30749,7 +30775,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 success,
                 error,
             } => {
-                <i32>::sse_encode(89, serializer);
+                <i32>::sse_encode(91, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <u16>::sse_encode(shard_index, serializer);
@@ -30763,7 +30789,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 target_peer,
                 error,
             } => {
-                <i32>::sse_encode(90, serializer);
+                <i32>::sse_encode(92, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <u16>::sse_encode(shard_index, serializer);
@@ -30774,7 +30800,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 server_id,
                 content_id,
             } => {
-                <i32>::sse_encode(91, serializer);
+                <i32>::sse_encode(93, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
             }
@@ -30784,7 +30810,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 shard_index,
                 from_peer,
             } => {
-                <i32>::sse_encode(92, serializer);
+                <i32>::sse_encode(94, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <u16>::sse_encode(shard_index, serializer);
@@ -30796,7 +30822,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 shard_index,
                 error,
             } => {
-                <i32>::sse_encode(93, serializer);
+                <i32>::sse_encode(95, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <u16>::sse_encode(shard_index, serializer);
@@ -30808,7 +30834,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 phase,
                 progress,
             } => {
-                <i32>::sse_encode(94, serializer);
+                <i32>::sse_encode(96, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <String>::sse_encode(phase, serializer);
@@ -30819,7 +30845,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 content_id,
                 channel_id,
             } => {
-                <i32>::sse_encode(95, serializer);
+                <i32>::sse_encode(97, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
@@ -30829,7 +30855,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 content_id,
                 error,
             } => {
-                <i32>::sse_encode(96, serializer);
+                <i32>::sse_encode(98, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <String>::sse_encode(error, serializer);
@@ -30840,7 +30866,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 phase,
                 progress,
             } => {
-                <i32>::sse_encode(97, serializer);
+                <i32>::sse_encode(99, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <String>::sse_encode(phase, serializer);
@@ -30851,7 +30877,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 content_id,
                 disk_path,
             } => {
-                <i32>::sse_encode(98, serializer);
+                <i32>::sse_encode(100, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <String>::sse_encode(disk_path, serializer);
@@ -30861,7 +30887,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 content_id,
                 error,
             } => {
-                <i32>::sse_encode(99, serializer);
+                <i32>::sse_encode(101, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <String>::sse_encode(error, serializer);
@@ -30870,7 +30896,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 server_id,
                 shards_to_move,
             } => {
-                <i32>::sse_encode(100, serializer);
+                <i32>::sse_encode(102, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <u32>::sse_encode(shards_to_move, serializer);
             }
@@ -30879,13 +30905,13 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 moved,
                 total,
             } => {
-                <i32>::sse_encode(101, serializer);
+                <i32>::sse_encode(103, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <u32>::sse_encode(moved, serializer);
                 <u32>::sse_encode(total, serializer);
             }
             crate::api::network::NetworkEvent::RebalanceCompleted { server_id } => {
-                <i32>::sse_encode(102, serializer);
+                <i32>::sse_encode(104, serializer);
                 <String>::sse_encode(server_id, serializer);
             }
             crate::api::network::NetworkEvent::VaultUploadReplicationFallback {
@@ -30894,18 +30920,18 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 online,
                 needed,
             } => {
-                <i32>::sse_encode(103, serializer);
+                <i32>::sse_encode(105, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <usize>::sse_encode(online, serializer);
                 <usize>::sse_encode(needed, serializer);
             }
             crate::api::network::NetworkEvent::KeyExchangeStarted { peer_id } => {
-                <i32>::sse_encode(104, serializer);
+                <i32>::sse_encode(106, serializer);
                 <String>::sse_encode(peer_id, serializer);
             }
             crate::api::network::NetworkEvent::KeyExchangeProgress { peer_id, stage } => {
-                <i32>::sse_encode(105, serializer);
+                <i32>::sse_encode(107, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(stage, serializer);
             }
@@ -30915,7 +30941,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 payload,
                 conn_id,
             } => {
-                <i32>::sse_encode(106, serializer);
+                <i32>::sse_encode(108, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(signal_type, serializer);
                 <String>::sse_encode(payload, serializer);
@@ -30929,7 +30955,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 kind,
                 shard_index,
             } => {
-                <i32>::sse_encode(107, serializer);
+                <i32>::sse_encode(109, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(transfer_id, serializer);
                 <String>::sse_encode(file_path, serializer);
@@ -30942,7 +30968,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 signal_type,
                 payload,
             } => {
-                <i32>::sse_encode(108, serializer);
+                <i32>::sse_encode(110, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(signal_type, serializer);
                 <String>::sse_encode(payload, serializer);
@@ -30955,7 +30981,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 channel,
                 started_ms,
             } => {
-                <i32>::sse_encode(109, serializer);
+                <i32>::sse_encode(111, serializer);
                 <String>::sse_encode(device, serializer);
                 <bool>::sse_encode(active, serializer);
                 <String>::sse_encode(kind, serializer);
@@ -30964,7 +30990,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 <i64>::sse_encode(started_ms, serializer);
             }
             crate::api::network::NetworkEvent::DeviceKindsChanged => {
-                <i32>::sse_encode(110, serializer);
+                <i32>::sse_encode(112, serializer);
             }
             crate::api::network::NetworkEvent::VoiceChannelJoined {
                 server_id,
@@ -30972,7 +30998,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 peer_id,
                 is_self,
             } => {
-                <i32>::sse_encode(111, serializer);
+                <i32>::sse_encode(113, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(peer_id, serializer);
@@ -30984,7 +31010,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 peer_id,
                 is_self,
             } => {
-                <i32>::sse_encode(112, serializer);
+                <i32>::sse_encode(114, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(peer_id, serializer);
@@ -30997,7 +31023,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 signal_type,
                 payload,
             } => {
-                <i32>::sse_encode(113, serializer);
+                <i32>::sse_encode(115, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(peer_id, serializer);
@@ -31009,22 +31035,22 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 signal_type,
                 payload,
             } => {
-                <i32>::sse_encode(114, serializer);
+                <i32>::sse_encode(116, serializer);
                 <String>::sse_encode(from_peer, serializer);
                 <String>::sse_encode(signal_type, serializer);
                 <String>::sse_encode(payload, serializer);
             }
             crate::api::network::NetworkEvent::MediaForwarderInfo { peer_id, online } => {
-                <i32>::sse_encode(115, serializer);
+                <i32>::sse_encode(117, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <bool>::sse_encode(online, serializer);
             }
             crate::api::network::NetworkEvent::GossipConnect { peer_id } => {
-                <i32>::sse_encode(116, serializer);
+                <i32>::sse_encode(118, serializer);
                 <String>::sse_encode(peer_id, serializer);
             }
             crate::api::network::NetworkEvent::GossipDisconnect { peer_id } => {
-                <i32>::sse_encode(117, serializer);
+                <i32>::sse_encode(119, serializer);
                 <String>::sse_encode(peer_id, serializer);
             }
             crate::api::network::NetworkEvent::GossipRelayFile {
@@ -31039,7 +31065,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 server_id,
                 channel_id,
             } => {
-                <i32>::sse_encode(118, serializer);
+                <i32>::sse_encode(120, serializer);
                 <String>::sse_encode(broadcast_id, serializer);
                 <u8>::sse_encode(ttl, serializer);
                 <String>::sse_encode(origin_peer_id, serializer);
@@ -31052,7 +31078,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 <String>::sse_encode(channel_id, serializer);
             }
             crate::api::network::NetworkEvent::GossipRelayOp { targets, payload } => {
-                <i32>::sse_encode(119, serializer);
+                <i32>::sse_encode(121, serializer);
                 <Vec<String>>::sse_encode(targets, serializer);
                 <Vec<u8>>::sse_encode(payload, serializer);
             }
@@ -31062,7 +31088,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 mode,
                 gossip_neighbors,
             } => {
-                <i32>::sse_encode(120, serializer);
+                <i32>::sse_encode(122, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(mode, serializer);
@@ -31074,7 +31100,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 sframe_key,
                 channel_id,
             } => {
-                <i32>::sse_encode(121, serializer);
+                <i32>::sse_encode(123, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <u64>::sse_encode(epoch, serializer);
                 <Vec<u8>>::sse_encode(sframe_key, serializer);
@@ -31086,14 +31112,14 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 display_name,
                 avatar_hash,
             } => {
-                <i32>::sse_encode(122, serializer);
+                <i32>::sse_encode(124, serializer);
                 <String>::sse_encode(conf_id, serializer);
                 <String>::sse_encode(peer_id, serializer);
                 <String>::sse_encode(display_name, serializer);
                 <String>::sse_encode(avatar_hash, serializer);
             }
             crate::api::network::NetworkEvent::ConferenceJoinDenied { conf_id, reason } => {
-                <i32>::sse_encode(123, serializer);
+                <i32>::sse_encode(125, serializer);
                 <String>::sse_encode(conf_id, serializer);
                 <String>::sse_encode(reason, serializer);
             }
@@ -31103,14 +31129,14 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 host_name,
                 host_avatar_hash,
             } => {
-                <i32>::sse_encode(124, serializer);
+                <i32>::sse_encode(126, serializer);
                 <String>::sse_encode(conf_id, serializer);
                 <String>::sse_encode(host_peer_id, serializer);
                 <String>::sse_encode(host_name, serializer);
                 <String>::sse_encode(host_avatar_hash, serializer);
             }
             crate::api::network::NetworkEvent::ConferenceAdmitted { conf_id } => {
-                <i32>::sse_encode(125, serializer);
+                <i32>::sse_encode(127, serializer);
                 <String>::sse_encode(conf_id, serializer);
             }
             crate::api::network::NetworkEvent::ConferenceChatMessage {
@@ -31119,7 +31145,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 text,
                 timestamp,
             } => {
-                <i32>::sse_encode(126, serializer);
+                <i32>::sse_encode(128, serializer);
                 <String>::sse_encode(conf_id, serializer);
                 <String>::sse_encode(sender_peer_id, serializer);
                 <String>::sse_encode(text, serializer);
@@ -31129,7 +31155,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 conf_id,
                 by_peer_id,
             } => {
-                <i32>::sse_encode(127, serializer);
+                <i32>::sse_encode(129, serializer);
                 <String>::sse_encode(conf_id, serializer);
                 <String>::sse_encode(by_peer_id, serializer);
             }
@@ -31137,7 +31163,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 conf_id,
                 by_peer_id,
             } => {
-                <i32>::sse_encode(128, serializer);
+                <i32>::sse_encode(130, serializer);
                 <String>::sse_encode(conf_id, serializer);
                 <String>::sse_encode(by_peer_id, serializer);
             }
@@ -31145,26 +31171,26 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 server_id,
                 invite_link,
             } => {
-                <i32>::sse_encode(129, serializer);
+                <i32>::sse_encode(131, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(invite_link, serializer);
             }
             crate::api::network::NetworkEvent::RecoveryPoolJoined { server_id } => {
-                <i32>::sse_encode(130, serializer);
+                <i32>::sse_encode(132, serializer);
                 <String>::sse_encode(server_id, serializer);
             }
             crate::api::network::NetworkEvent::RecoveryPoolJoinFailed { server_id, reason } => {
-                <i32>::sse_encode(131, serializer);
+                <i32>::sse_encode(133, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(reason, serializer);
             }
             crate::api::network::NetworkEvent::RecoveryPoolMemberJoined { server_id, peer_id } => {
-                <i32>::sse_encode(132, serializer);
+                <i32>::sse_encode(134, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(peer_id, serializer);
             }
             crate::api::network::NetworkEvent::RecoveryPoolMemberLeft { server_id, peer_id } => {
-                <i32>::sse_encode(133, serializer);
+                <i32>::sse_encode(135, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(peer_id, serializer);
             }
@@ -31176,7 +31202,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 no_shards,
                 progress_pct,
             } => {
-                <i32>::sse_encode(134, serializer);
+                <i32>::sse_encode(136, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <u32>::sse_encode(total_files, serializer);
                 <u32>::sse_encode(reconstructable, serializer);
@@ -31189,7 +31215,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 content_id,
                 shard_index,
             } => {
-                <i32>::sse_encode(135, serializer);
+                <i32>::sse_encode(137, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <u16>::sse_encode(shard_index, serializer);
@@ -31199,25 +31225,25 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 content_id,
                 disk_path,
             } => {
-                <i32>::sse_encode(136, serializer);
+                <i32>::sse_encode(138, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(content_id, serializer);
                 <String>::sse_encode(disk_path, serializer);
             }
             crate::api::network::NetworkEvent::RecoveryPoolStopped { server_id } => {
-                <i32>::sse_encode(137, serializer);
-                <String>::sse_encode(server_id, serializer);
-            }
-            crate::api::network::NetworkEvent::LicenseError { reason } => {
-                <i32>::sse_encode(138, serializer);
-                <String>::sse_encode(reason, serializer);
-            }
-            crate::api::network::NetworkEvent::ServerUnavailable { server_id } => {
                 <i32>::sse_encode(139, serializer);
                 <String>::sse_encode(server_id, serializer);
             }
-            crate::api::network::NetworkEvent::ServerAvailable { server_id } => {
+            crate::api::network::NetworkEvent::LicenseError { reason } => {
                 <i32>::sse_encode(140, serializer);
+                <String>::sse_encode(reason, serializer);
+            }
+            crate::api::network::NetworkEvent::ServerUnavailable { server_id } => {
+                <i32>::sse_encode(141, serializer);
+                <String>::sse_encode(server_id, serializer);
+            }
+            crate::api::network::NetworkEvent::ServerAvailable { server_id } => {
+                <i32>::sse_encode(142, serializer);
                 <String>::sse_encode(server_id, serializer);
             }
             crate::api::network::NetworkEvent::ServerElsewhere {
@@ -31225,47 +31251,47 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 relay,
                 owned,
             } => {
-                <i32>::sse_encode(141, serializer);
+                <i32>::sse_encode(143, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <Option<String>>::sse_encode(relay, serializer);
                 <bool>::sse_encode(owned, serializer);
             }
             crate::api::network::NetworkEvent::RelayDenied { kind } => {
-                <i32>::sse_encode(142, serializer);
+                <i32>::sse_encode(144, serializer);
                 <String>::sse_encode(kind, serializer);
             }
             crate::api::network::NetworkEvent::TwitchJoinRejected { server_id, reason } => {
-                <i32>::sse_encode(143, serializer);
+                <i32>::sse_encode(145, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(reason, serializer);
             }
             crate::api::network::NetworkEvent::RoomBudgetUpdate { joined, limit } => {
-                <i32>::sse_encode(144, serializer);
+                <i32>::sse_encode(146, serializer);
                 <u32>::sse_encode(joined, serializer);
                 <u32>::sse_encode(limit, serializer);
             }
             crate::api::network::NetworkEvent::RoomCapHit { room } => {
-                <i32>::sse_encode(145, serializer);
+                <i32>::sse_encode(147, serializer);
                 <String>::sse_encode(room, serializer);
             }
             crate::api::network::NetworkEvent::OverlayLookReceived { master } => {
-                <i32>::sse_encode(146, serializer);
-                <String>::sse_encode(master, serializer);
-            }
-            crate::api::network::NetworkEvent::OverlayPersonRemoved { master } => {
-                <i32>::sse_encode(147, serializer);
-                <String>::sse_encode(master, serializer);
-            }
-            crate::api::network::NetworkEvent::OverlayFieldChanged { master } => {
                 <i32>::sse_encode(148, serializer);
                 <String>::sse_encode(master, serializer);
             }
-            crate::api::network::NetworkEvent::OverlayPortChanged { port } => {
+            crate::api::network::NetworkEvent::OverlayPersonRemoved { master } => {
                 <i32>::sse_encode(149, serializer);
+                <String>::sse_encode(master, serializer);
+            }
+            crate::api::network::NetworkEvent::OverlayFieldChanged { master } => {
+                <i32>::sse_encode(150, serializer);
+                <String>::sse_encode(master, serializer);
+            }
+            crate::api::network::NetworkEvent::OverlayPortChanged { port } => {
+                <i32>::sse_encode(151, serializer);
                 <u16>::sse_encode(port, serializer);
             }
             crate::api::network::NetworkEvent::OverlayStreamsChanged { open } => {
-                <i32>::sse_encode(150, serializer);
+                <i32>::sse_encode(152, serializer);
                 <u32>::sse_encode(open, serializer);
             }
             crate::api::network::NetworkEvent::ChannelOlderPage {
@@ -31279,7 +31305,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 end,
                 retry_ms,
             } => {
-                <i32>::sse_encode(151, serializer);
+                <i32>::sse_encode(153, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <u32>::sse_encode(request, serializer);
@@ -31298,7 +31324,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 new_text,
                 edited_at,
             } => {
-                <i32>::sse_encode(152, serializer);
+                <i32>::sse_encode(154, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(message_id, serializer);
@@ -31315,7 +31341,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 end,
                 retry_ms,
             } => {
-                <i32>::sse_encode(153, serializer);
+                <i32>::sse_encode(155, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <u32>::sse_encode(request, serializer);

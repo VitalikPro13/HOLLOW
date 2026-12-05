@@ -28,6 +28,7 @@ import 'package:hollow/src/core/providers/chat_provider.dart';
 import 'package:hollow/src/core/providers/emote_provider.dart';
 import 'package:hollow/src/core/providers/sticker_provider.dart';
 import 'package:hollow/src/core/providers/node_provider.dart';
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/core/providers/peers_provider.dart';
 import 'package:hollow/src/core/providers/pending_join_provider.dart';
 import 'package:hollow/src/core/services/pending_join_ffi.dart'
@@ -796,6 +797,12 @@ class EventStreamNotifier extends Notifier<bool> {
 
       case NetworkEvent_PersonalEmotesUpdated():
         ref.invalidate(personalEmotesProvider);
+
+      case NetworkEvent_JoinsWaiting(:final serverId):
+        ref.read(ownerNoticeProvider.notifier).show(serverId, OwnerNotice.joinsWaiting);
+
+      case NetworkEvent_CheckpointTooLarge(:final serverId):
+        ref.read(ownerNoticeProvider.notifier).show(serverId, OwnerNotice.checkpointTooLarge);
 
       case NetworkEvent_ChannelAdded(
             :final serverId, :final channelId, :final name, :final channelType):

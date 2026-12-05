@@ -1709,6 +1709,16 @@ sealed class NetworkEvent with _$NetworkEvent {
   /// invalidates `personalEmotesProvider`.
   const factory NetworkEvent.personalEmotesUpdated() =
       NetworkEvent_PersonalEmotesUpdated;
+
+  /// A server we own left a join ask unanswered: the day's room for brand-new identities
+  /// is taken (HOL-SEC-264). At most once a day per server, on owner devices only.
+  const factory NetworkEvent.joinsWaiting({required String serverId}) =
+      NetworkEvent_JoinsWaiting;
+
+  /// A server we own could not write its checkpoint: the state no longer fits one
+  /// (HOL-SEC-260). At most once a day per server, on owner devices only.
+  const factory NetworkEvent.checkpointTooLarge({required String serverId}) =
+      NetworkEvent_CheckpointTooLarge;
   const factory NetworkEvent.channelAdded({
     required String serverId,
     required String channelId,
