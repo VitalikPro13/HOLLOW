@@ -134,6 +134,8 @@ mod e15_t9t4_tests;
 #[cfg(test)]
 mod e15_t4_tests;
 #[cfg(test)]
+mod e15_release_steps_tests;
+#[cfg(test)]
 mod rev_t9t4_tests;
 pub(crate) mod dm_change_asks;
 pub(crate) mod dm_sync;

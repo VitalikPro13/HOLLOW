@@ -803,6 +803,42 @@ fn release_free_pages(conn: &Connection, pages: Option<u32>) {
     }
 }
 
+/// How long one step of [`release_free_pages_in_steps`] aims to hold the write lock.
+const FREE_STEP_HOLD: std::time::Duration = std::time::Duration::from_millis(150);
+/// The pause after each step: longer than the longest sleep of SQLite's busy handler
+/// between tries (100 ms), so a writer waiting on the lock always takes it in the pause.
+pub(crate) const WRITER_GAP: std::time::Duration = std::time::Duration::from_millis(110);
+
+/// [`release_free_pages`] of every free page, a bounded step per statement with the lock
+/// let go between steps: one statement over a big prune's pages held the write lock for
+/// seconds, and a write waiting longer than `busy_timeout` (4 s) failed as "database is
+/// locked". Stops when a step frees nothing (busy, or not `INCREMENTAL`).
+pub(crate) fn release_free_pages_in_steps(conn: &Connection) {
+    let free = |conn: &Connection| conn.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    let mut pages: u32 = 64;
+    let mut left = free(conn);
+    while left > 0 {
+        let started = std::time::Instant::now();
+        release_free_pages(conn, Some(pages));
+        let took = started.elapsed();
+        let now_left = free(conn);
+        if now_left >= left {
+            return;
+        }
+        left = now_left;
+        pages = if took < FREE_STEP_HOLD / 4 {
+            pages.saturating_mul(2).min(16_384)
+        } else if took > FREE_STEP_HOLD {
+            (pages / 2).max(16)
+        } else {
+            pages
+        };
+        if left > 0 {
+            std::thread::sleep(WRITER_GAP);
+        }
+    }
+}
+
 fn table_exists(conn: &Connection, name: &str) -> bool {
     conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
         .and_then(|mut s| s.exists([name]))
@@ -4882,7 +4918,7 @@ impl MessageStore {
         if cleared.messages > 0 {
             // Space only: a failure here leaves a larger file, never a wrong one.
             let _ = self.conn.execute_batch("INSERT INTO channel_messages_fts(channel_messages_fts) VALUES('optimize');");
-            release_free_pages(&self.conn, None);
+            release_free_pages_in_steps(&self.conn);
             let _ = self.wal_checkpoint();
         }
         Ok(cleared)

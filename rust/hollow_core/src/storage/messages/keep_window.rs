@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::{collect_rows, ddl, in_write_tx, release_free_pages, ClearedHistory, MessageStore, CLEAR_BATCH_DELETE, CLEAR_BATCH_ROWS, DAY_MS};
+use super::{collect_rows, ddl, in_write_tx, release_free_pages_in_steps, ClearedHistory, MessageStore, CLEAR_BATCH_DELETE, CLEAR_BATCH_ROWS, DAY_MS};
 
 /// `app_settings` key of this device's window, in days.
 pub(crate) const HISTORY_WINDOW_KEY: &str = "history_window_days";
@@ -547,7 +547,7 @@ impl MessageStore {
         out.files = collect_rows(names, "pruned file")?;
         // Space only: a failure here leaves a larger file, never a wrong one.
         let _ = self.conn.execute_batch("INSERT INTO channel_messages_fts(channel_messages_fts) VALUES('optimize');");
-        release_free_pages(&self.conn, None);
+        release_free_pages_in_steps(&self.conn);
         Ok(out)
     }
 }
