@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/ui/components/hollow_count_badge.dart';
@@ -416,17 +417,34 @@ class ChannelSidebar extends StatelessWidget {
             ),
             HollowTooltip(
               message: 'Server settings',
-              child: HollowPressable(
-                semanticLabel: 'Server settings',
-                onTap: onOpenSettings,
-                borderRadius: BorderRadius.circular(hollow.radiusMd),
-                padding: const EdgeInsets.all(HollowSpacing.xs),
-                child: Icon(
-                  LucideIcons.settings,
-                  size: 16,
-                  color: hollow.textSecondary,
-                ),
-              ),
+              child: Consumer(builder: (context, ref, _) {
+                final dot = ref
+                    .watch(ownerNoticeDotProvider(selectedServer!.serverId));
+                return HollowPressable(
+                  semanticLabel: dot
+                      ? 'Server settings. $kOwnerNoticeDotLabel'
+                      : 'Server settings',
+                  onTap: onOpenSettings,
+                  borderRadius: BorderRadius.circular(hollow.radiusMd),
+                  padding: const EdgeInsets.all(HollowSpacing.xs),
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Icon(
+                        LucideIcons.settings,
+                        size: 16,
+                        color: hollow.textSecondary,
+                      ),
+                      if (dot)
+                        const Positioned(
+                          right: -HollowSpacing.xs,
+                          top: -HollowSpacing.xs,
+                          child: HollowCountBadge.dot(),
+                        ),
+                    ],
+                  ),
+                );
+              }),
             ),
           ],
         ],

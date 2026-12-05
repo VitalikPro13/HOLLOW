@@ -4,6 +4,7 @@ import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
@@ -74,6 +75,19 @@ String? memberLimitAboveCap(int limit, int? hardCap) =>
         ? "The limit can't be more than $hardCap."
         : null;
 
+/// Brand-new people a server lets in a day when its owner set nothing
+/// (Rust `limits::DEFAULT_FRESH_MEMBER_PACE`).
+const int kFreshMemberPaceDefault = 500;
+
+/// The owner may set the pace from 1 to this (Rust `FRESH_MEMBER_PACE_RANGE`).
+const int kFreshMemberPaceMax = 5000;
+
+/// What an out-of-range pace is told, or null when it fits.
+String? freshMemberPaceProblem(int pace) =>
+    pace < 1 || pace > kFreshMemberPaceMax
+        ? 'New members per day must be from 1 to $kFreshMemberPaceMax.'
+        : null;
+
 /// A draft save that failed for a reason the person can fix.
 class ServerDraftError implements Exception {
   final String message;
@@ -88,10 +102,16 @@ class ServerDraftState {
   const ServerDraftState({this.dirty = false, this.saving = false});
 }
 
-typedef _Texts = ({String name, String description, String max, String nick});
+typedef _Texts = ({
+  String name,
+  String description,
+  String max,
+  String nick,
+  String pace,
+});
 
 /// Unsaved text edits for one server's settings: name, description, member
-/// limit and your nickname. They outlive a page switch or a close, so the place
+/// limit, new members per day and your nickname. They outlive a page switch or a close, so the place
 /// shows ONE unsaved bar wherever the person is. Switches, chips and menus
 /// apply at once and never pass through here.
 class ServerSettingsDraftNotifier
@@ -100,13 +120,16 @@ class ServerSettingsDraftNotifier
   late TextEditingController _description;
   late TextEditingController _max;
   late TextEditingController _nick;
+  late TextEditingController _pace;
 
   TextEditingController get name => _name;
   TextEditingController get description => _description;
   TextEditingController get maxMembers => _max;
   TextEditingController get nickname => _nick;
+  TextEditingController get freshMemberPace => _pace;
 
-  _Texts _baseline = (name: '', description: '', max: '', nick: '');
+  _Texts _baseline =
+      (name: '', description: '', max: '', nick: '', pace: '');
   bool _syncing = false;
   int _loadGen = 0;
 
@@ -116,7 +139,8 @@ class ServerSettingsDraftNotifier
     _description = TextEditingController();
     _max = TextEditingController();
     _nick = TextEditingController();
-    final all = [_name, _description, _max, _nick];
+    _pace = TextEditingController();
+    final all = [_name, _description, _max, _nick, _pace];
     for (final c in all) {
       c.addListener(_onText);
     }
@@ -130,6 +154,7 @@ class ServerSettingsDraftNotifier
       description: '',
       max: '',
       nick: '',
+      pace: '',
     );
     _setTexts(_baseline);
     // A rename from another device lands in a clean draft.
@@ -141,6 +166,7 @@ class ServerSettingsDraftNotifier
         description: _baseline.description,
         max: _baseline.max,
         nick: _baseline.nick,
+        pace: _baseline.pace,
       );
       _setTexts(_baseline);
     });
@@ -153,6 +179,7 @@ class ServerSettingsDraftNotifier
         description: _description.text,
         max: _max.text,
         nick: _nick.text,
+        pace: _pace.text,
       );
 
   void _onText() {
@@ -170,6 +197,7 @@ class ServerSettingsDraftNotifier
       }
       if (_max.text != t.max) _max.text = t.max;
       if (_nick.text != t.nick) _nick.text = t.nick;
+      if (_pace.text != t.pace) _pace.text = t.pace;
     } finally {
       _syncing = false;
     }
@@ -182,12 +210,15 @@ class ServerSettingsDraftNotifier
     String description = '';
     String max = '';
     String nick = '';
+    String pace = '';
     try {
       description = await ref.read(
           serverSettingProvider((serverId: sid, key: 'description')).future);
       final raw = await ref
           .read(serverSettingProvider((serverId: sid, key: 'max_members')).future);
       max = (raw.isEmpty || raw == '0') ? '' : raw;
+      pace = await ref.read(serverSettingProvider(
+          (serverId: sid, key: 'fresh_member_pace')).future);
       final me = ref.read(identityProvider).peerId ?? '';
       final members = await ref.read(serverMembersProvider(sid).future);
       nick = members.where((m) => m.peerId == me).firstOrNull?.nickname ?? '';
@@ -200,6 +231,7 @@ class ServerSettingsDraftNotifier
       description: description,
       max: max,
       nick: nick,
+      pace: pace,
     );
     _setTexts(_baseline);
   }
@@ -242,6 +274,13 @@ class ServerSettingsDraftNotifier
               "Max can't be below the current member count ($count).");
         }
       }
+      // Blank asks for the default; Rust refuses an empty value.
+      final paceChanged = sent.pace.trim() != _baseline.pace.trim();
+      final pace = int.tryParse(sent.pace.trim()) ?? kFreshMemberPaceDefault;
+      if (paceChanged) {
+        final problem = freshMemberPaceProblem(pace);
+        if (problem != null) throw ServerDraftError(problem);
+      }
       if (name != _baseline.name.trim()) {
         await crdt_api.renameServer(serverId: sid, newName: name);
       }
@@ -263,11 +302,24 @@ class ServerSettingsDraftNotifier
         );
         ref.invalidate(serverMembersProvider(sid));
       }
+      if (paceChanged) {
+        await crdt_api.updateServerSetting(
+            serverId: sid, key: 'fresh_member_pace', value: '$pace');
+        final before =
+            int.tryParse(_baseline.pace.trim()) ?? kFreshMemberPaceDefault;
+        // More room is the cure for joins waiting; a lower pace is not.
+        if (pace > before) {
+          ref
+              .read(ownerNoticeProvider.notifier)
+              .dismiss(sid, OwnerNotice.joinsWaiting);
+        }
+      }
       _baseline = (
         name: name,
         description: sent.description.trim(),
         max: maxValue == '0' ? '' : maxValue,
         nick: sent.nick.trim(),
+        pace: paceChanged ? '$pace' : _baseline.pace,
       );
       // Anything typed while the save was in flight stays pending.
       if (_texts() == sent) _setTexts(_baseline);

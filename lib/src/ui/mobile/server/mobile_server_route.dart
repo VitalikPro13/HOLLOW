@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/core/providers/server_banner_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/reduce_motion.dart';
@@ -12,6 +13,7 @@ import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/held_out_server.dart';
 import 'package:hollow/src/ui/components/animated_gif_image.dart';
+import 'package:hollow/src/ui/components/hollow_count_badge.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/server_avatar.dart';
@@ -385,6 +387,7 @@ class _BarRow extends ConsumerWidget {
         ),
       ),
     );
+    final noticeDot = ref.watch(ownerNoticeDotProvider(serverId));
     return Padding(
       // Over the art the round scrims keep the screen edge's 8 px.
       padding: EdgeInsets.symmetric(
@@ -419,12 +422,28 @@ class _BarRow extends ConsumerWidget {
             ),
             SizedBox(width: overArt ? HollowSpacing.sm : HollowSpacing.xs),
           ],
-          HollowIconButton(
-            icon: LucideIcons.ellipsis,
-            label: 'Server options',
-            size: 44,
-            onMedia: overArt,
-            onPressed: () => showMobileServerSheet(context, ref, serverId),
+          Stack(
+            clipBehavior: Clip.none,
+            children: [
+              HollowIconButton(
+                icon: LucideIcons.ellipsis,
+                label: noticeDot
+                    ? 'Server options. $kOwnerNoticeDotLabel'
+                    : 'Server options',
+                tooltip: 'Server options',
+                size: 44,
+                onMedia: overArt,
+                onPressed: () => showMobileServerSheet(context, ref, serverId),
+              ),
+              if (noticeDot)
+                const Positioned(
+                  right: HollowSpacing.sm,
+                  top: HollowSpacing.sm,
+                  child: IgnorePointer(
+                    child: HollowCountBadge.dot(),
+                  ),
+                ),
+            ],
           ),
         ],
       ),

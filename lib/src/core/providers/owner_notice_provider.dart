@@ -1,4 +1,5 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
 
 /// What the owner of a server should hear about it, newest per server
 /// (HOL-SEC-260, HOL-SEC-264). The node says each at most once a day.
@@ -36,3 +37,12 @@ final ownerNoticeForServerProvider =
   }
   return null;
 });
+
+/// Whether [serverId]'s settings entry and its Access row carry the notice
+/// dot: one of the owner's notices stands and the server is still ours.
+final ownerNoticeDotProvider = Provider.family<bool, String>((ref, serverId) =>
+    ref.watch(ownerNoticeForServerProvider(serverId)) != null &&
+    ref.watch(myRoleProvider(serverId)).valueOrNull == 'owner');
+
+/// What the dot says to a screen reader.
+const String kOwnerNoticeDotLabel = 'Needs your attention';
