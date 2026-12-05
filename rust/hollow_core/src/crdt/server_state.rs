@@ -188,6 +188,19 @@ pub const MAX_STICKER_LABEL: usize = 32;
 
 /// Grammar for a sticker label / pack name: short, no control characters.
 /// Empty is legal (an unnamed sticker in the default pack).
+/// A nickname or Twitch name within its bound; any other payload passes.
+fn name_fits(payload: &CrdtPayload) -> bool {
+    match payload {
+        CrdtPayload::NicknameChanged { nickname, .. } => {
+            nickname.chars().count() <= super::limits::MAX_NICKNAME_CHARS && !nickname.chars().any(char::is_control)
+        }
+        CrdtPayload::TwitchUsernameChanged { twitch_username, .. } => {
+            twitch_username.len() <= super::limits::MAX_TWITCH_NAME_BYTES && !twitch_username.chars().any(char::is_control)
+        }
+        _ => true,
+    }
+}
+
 /// A channel's label list: bounded, label ids, no repeats (HOL-SEC-260).
 fn label_list_fits(labels: &[String]) -> bool {
     labels.len() <= super::limits::MAX_CHANNEL_LABELS
@@ -997,7 +1010,8 @@ impl ServerState {
                 self.join_lock.note_removal(at);
                 // As unassignments that keep their stamps, so a late assignment from the
                 // span that ended stays decided (HOL-SEC-263).
-                for label in self.label_assignments.get(master).cloned().unwrap_or_default() {
+                let held = if self.folds_as_014() { Vec::new() } else { self.label_assignments.get(master).cloned().unwrap_or_default() };
+                for label in held {
                     self.write_assignment(master, &label, at, false);
                 }
                 self.members.remove(master);
@@ -1518,7 +1532,7 @@ impl ServerState {
             CrdtPayload::ChannelAdded { channel_id, name, category, channel_type } => {
                 // The cap again, for the paths that apply without the rules (the re-fold's
                 // held ops, a legacy server's arrival order).
-                if !self.channel_fits(channel_id) {
+                if !self.folds_as_014() && !self.channel_fits(channel_id) {
                     return;
                 }
                 let stamps = self.stamps.channels.entry(channel_id.clone()).or_default();
@@ -1550,7 +1564,7 @@ impl ServerState {
             }
 
             CrdtPayload::ChannelRemoved { channel_id } => {
-                if !self.channels.contains_key(channel_id) {
+                if !self.channels.contains_key(channel_id) && !self.folds_as_014() {
                     return;
                 }
                 let stamps = self.stamps.channels.entry(channel_id.clone()).or_default();
@@ -1788,7 +1802,7 @@ impl ServerState {
             }
 
             CrdtPayload::LabelDeleted { label_id } => {
-                if !self.labels.contains_key(label_id) {
+                if !self.labels.contains_key(label_id) && !self.folds_as_014() {
                     return;
                 }
                 let stamps = self.stamps.labels.entry(label_id.clone()).or_default();
@@ -1832,21 +1846,21 @@ impl ServerState {
             // The fold refuses a fresh one past the cap at its point (HOL-SEC-263), in clock
             // order; states from before keep theirs and `emotes_list` still shows 50.
             CrdtPayload::EmojiAdded { name, hash, animated } => {
-                if self.emote_fits(name) && newer(&self.stamps.emotes.get(name).cloned(), at) {
+                if (self.folds_as_014() || self.emote_fits(name)) && newer(&self.stamps.emotes.get(name).cloned(), at) {
                     self.stamps.emotes.insert(name.clone(), at.clone());
                     self.emotes.insert(name.clone(), EmoteInfo { name: name.clone(), hash: hash.clone(), animated: *animated });
                 }
             }
 
             CrdtPayload::EmojiRemoved { name } => {
-                if self.emotes.contains_key(name) && newer(&self.stamps.emotes.get(name).cloned(), at) {
+                if (self.folds_as_014() || self.emotes.contains_key(name)) && newer(&self.stamps.emotes.get(name).cloned(), at) {
                     self.stamps.emotes.insert(name.clone(), at.clone());
                     self.emotes.remove(name);
                 }
             }
 
             CrdtPayload::StickerAdded { hash, name, pack, animated, w, h } => {
-                if self.sticker_fits(hash) && newer(&self.stamps.stickers.get(hash).cloned(), at) {
+                if (self.folds_as_014() || self.sticker_fits(hash)) && newer(&self.stamps.stickers.get(hash).cloned(), at) {
                     self.stamps.stickers.insert(hash.clone(), at.clone());
                     self.stickers.insert(hash.clone(), StickerInfo {
                         hash: hash.clone(),
@@ -1860,7 +1874,7 @@ impl ServerState {
             }
 
             CrdtPayload::StickerRemoved { hash } => {
-                if self.stickers.contains_key(hash) && newer(&self.stamps.stickers.get(hash).cloned(), at) {
+                if (self.folds_as_014() || self.stickers.contains_key(hash)) && newer(&self.stamps.stickers.get(hash).cloned(), at) {
                     self.stamps.stickers.insert(hash.clone(), at.clone());
                     self.stickers.remove(hash);
                 }
@@ -2701,18 +2715,21 @@ impl ServerState {
         }
         let perms = self.permissions_of(&role);
         let has = |bits: u32| perms & bits != 0;
+        // HOL-SEC-260..266's rules; a test's 0.14.x replica folds without them.
+        let new = !self.folds_as_014();
         match &op.payload {
             CrdtPayload::ServerCreated { .. } | CrdtPayload::ServerCheckpoint { .. } => false,
             CrdtPayload::ChannelAdded { channel_id, name, category, .. } => {
                 has(Permission::MANAGE_CHANNELS)
                     && super::valid_channel_id(channel_id)
-                    && super::limits::valid_text(name, super::limits::MAX_NAME_CHARS)
-                    && category.as_deref().is_none_or(|c| super::limits::valid_text(c, super::limits::MAX_NAME_CHARS))
-                    && self.channel_fits(channel_id)
+                    && (!new
+                        || (super::limits::valid_text(name, super::limits::MAX_NAME_CHARS)
+                            && category.as_deref().is_none_or(|c| super::limits::valid_text(c, super::limits::MAX_NAME_CHARS))
+                            && self.channel_fits(channel_id)))
             }
             // A removal of anything but a live channel would only mint a stamp (HOL-SEC-260).
             CrdtPayload::ChannelRemoved { channel_id } => {
-                has(Permission::MANAGE_CHANNELS) && self.channels.contains_key(channel_id)
+                has(Permission::MANAGE_CHANNELS) && (!new || self.channels.contains_key(channel_id))
             }
             CrdtPayload::ChannelLayoutUpdated { .. }
             | CrdtPayload::ChannelGrantSet { .. }
@@ -2743,11 +2760,11 @@ impl ServerState {
             CrdtPayload::ChannelRenamed { channel_id, new_name } => {
                 has(Permission::MANAGE_CHANNELS)
                     && self.channels.contains_key(channel_id)
-                    && super::limits::valid_text(new_name, super::limits::MAX_NAME_CHARS)
+                    && (!new || super::limits::valid_text(new_name, super::limits::MAX_NAME_CHARS))
             }
             CrdtPayload::ChannelVisibilityLabelsChanged { channel_id, labels }
             | CrdtPayload::ChannelPostingLabelsChanged { channel_id, labels } => {
-                has(Permission::MANAGE_CHANNELS) && self.channels.contains_key(channel_id) && label_list_fits(labels)
+                has(Permission::MANAGE_CHANNELS) && self.channels.contains_key(channel_id) && (!new || label_list_fits(labels))
             }
             CrdtPayload::ChannelVisibilityChanged { channel_id, .. }
             | CrdtPayload::ChannelPostingChanged { channel_id, .. }
@@ -2783,10 +2800,13 @@ impl ServerState {
                 self.kick_allowed(&role, perms, peer_id)
                     && seen.as_deref().is_none_or(super::voids::seen_well_formed)
                     && !self.removal_unresolved(op)
+                    && (!matches!(op.payload, CrdtPayload::MemberBanned { .. }) || !new || self.preban_fits(&role, &op.author, peer_id))
             }
             CrdtPayload::MemberMuted { peer_id, .. } => self.kick_allowed(&role, perms, peer_id),
+            // Only a ban in force, as stored: anything else would only mint a register.
             CrdtPayload::MemberUnbanned { peer_id } => {
                 has(Permission::KICK_MEMBERS)
+                    && (!new || self.banned_members.get(peer_id).is_some_and(|r| *r.read()))
                     && self.lifts_register(&role, self.banned_members.get(&super::resolve_identity(peer_id)))
             }
             CrdtPayload::MemberUnmuted { peer_id } => {
@@ -2795,14 +2815,15 @@ impl ServerState {
             }
             CrdtPayload::MemberAdded { .. } => self.admission_refusal(op).is_none(),
             CrdtPayload::JoinWithdrawn { joiner, withdrawal } => self.withdrawal_allowed(&role, perms, op, joiner, withdrawal),
-            // Self, or Owner/Admin over a member ranked below them (never the Owner).
+            // Self, or Owner/Admin over a member ranked below them (never the Owner), with
+            // a bounded name (HOL-SEC-261).
             CrdtPayload::NicknameChanged { peer_id, .. }
             | CrdtPayload::TwitchUsernameChanged { peer_id, .. }
             | CrdtPayload::StoragePledgeChanged { peer_id, .. } => {
-                *peer_id == op.author
+                (!new || name_fits(&op.payload)) && (*peer_id == op.author
                     || (matches!(role, MemberRole::Owner | MemberRole::Admin)
                         && self.is_member(peer_id)
-                        && role.outranks(&self.get_role(peer_id)))
+                        && role.outranks(&self.get_role(peer_id))))
             }
             // A named role below the author's own, granting only bits the author holds.
             CrdtPayload::RolePermissionsChanged { role: target, permissions } => {
@@ -2827,13 +2848,11 @@ impl ServerState {
             // live label.
             CrdtPayload::LabelCreated { label_id, name, color, .. } => {
                 has(Permission::MANAGE_ROLES)
-                    && super::limits::valid_label_id(label_id)
-                    && label_fields_fit(name, color)
-                    && self.label_fits(label_id)
+                    && (!new || (super::limits::valid_label_id(label_id) && label_fields_fit(name, color) && self.label_fits(label_id)))
             }
-            CrdtPayload::LabelDeleted { label_id } => has(Permission::MANAGE_ROLES) && self.labels.contains_key(label_id),
+            CrdtPayload::LabelDeleted { label_id } => has(Permission::MANAGE_ROLES) && (!new || self.labels.contains_key(label_id)),
             CrdtPayload::LabelUpdated { label_id, name, color, .. } => {
-                has(Permission::MANAGE_ROLES) && self.labels.contains_key(label_id) && label_fields_fit(name, color)
+                has(Permission::MANAGE_ROLES) && self.labels.contains_key(label_id) && (!new || label_fields_fit(name, color))
             }
             // Self-toggle only for existing COSMETIC labels; access labels need
             // MANAGE_ROLES. An assignment lands only on a current member and names a
@@ -2842,20 +2861,20 @@ impl ServerState {
             CrdtPayload::LabelAssigned { label_id, peer_id } => {
                 self.is_member(peer_id)
                     && self.labels.contains_key(label_id)
-                    && self.assignment_fits(peer_id, label_id)
+                    && (!new || self.assignment_fits(peer_id, label_id))
                     && (self.self_toggles(&op.author, peer_id, label_id) || has(Permission::MANAGE_ROLES))
             }
             // Only a label the member holds, live or dead (HOL-SEC-263): anything else
             // would only leave a stamp.
             CrdtPayload::LabelUnassigned { label_id, peer_id } => {
-                self.label_assignments.get(peer_id).is_some_and(|l| l.iter().any(|id| id == label_id))
+                (!new || self.label_assignments.get(peer_id).is_some_and(|l| l.iter().any(|id| id == label_id)))
                     && (self.self_toggles(&op.author, peer_id, label_id) || has(Permission::MANAGE_ROLES))
             }
             CrdtPayload::EmojiAdded { name, hash, .. } => {
                 has(Permission::MANAGE_EMOTES)
                     && super::valid_emote_name(name)
                     && super::valid_emote_hash(hash)
-                    && self.emote_fits(name)
+                    && (!new || self.emote_fits(name))
             }
             // Stickers reuse MANAGE_EMOTES rather than adding a permission bit.
             CrdtPayload::StickerAdded { hash, name, pack, w, h, .. } => {
@@ -2868,12 +2887,28 @@ impl ServerState {
                     // replicating.
                     && (1..=4096).contains(w)
                     && (1..=4096).contains(h)
-                    && self.sticker_fits(hash)
+                    && (!new || self.sticker_fits(hash))
             }
-            CrdtPayload::EmojiRemoved { name } => has(Permission::MANAGE_EMOTES) && self.emotes.contains_key(name),
-            CrdtPayload::StickerRemoved { hash } => has(Permission::MANAGE_EMOTES) && self.stickers.contains_key(hash),
+            CrdtPayload::EmojiRemoved { name } => has(Permission::MANAGE_EMOTES) && (!new || self.emotes.contains_key(name)),
+            CrdtPayload::StickerRemoved { hash } => has(Permission::MANAGE_EMOTES) && (!new || self.stickers.contains_key(hash)),
             CrdtPayload::ServerDeleted { .. } => role == MemberRole::Owner,
         }
+    }
+
+    /// A ban of an identity with no record is a pre-ban: each staff author holds at most
+    /// `PREBANS_PER_AUTHOR` in force, the owner any number (HOL-SEC-264). Judged on the
+    /// raw ids as stored, never the local resolver.
+    fn preban_fits(&self, role: &MemberRole, author: &str, target: &str) -> bool {
+        let recorded = |id: &str| self.member_record.contains_key(id) || self.members.contains_key(id);
+        if *role == MemberRole::Owner || recorded(target) || self.banned_members.get(target).is_some_and(|r| *r.read()) {
+            return true;
+        }
+        let held = self
+            .banned_members
+            .iter()
+            .filter(|(id, r)| *r.read() && r.hlc().actor == author && !recorded(id))
+            .count();
+        held < super::limits::PREBANS_PER_AUTHOR
     }
 
     /// A live channel stays; a fresh one needs a live place and, unless its id is still
@@ -3080,6 +3115,10 @@ impl ServerState {
 
     /// Test only: this replica folds as a 0.14.x one, none of HOL-SEC-260..266's rules.
     fn folds_as_014(&self) -> bool {
+        #[cfg(test)]
+        if super::limits::folds_as_014("*") {
+            return true;
+        }
         #[cfg(test)]
         if let Some(signer) = self.signer.as_ref() {
             return super::limits::folds_as_014(&signer.keypair.peer_id());
@@ -3609,6 +3648,8 @@ mod tests {
             let op = s.create_op(payload);
             let _ = s.apply_op(&op);
         }
+        let ban = op_by(&mut s, "moder", CrdtPayload::MemberBanned { peer_id: "gone".into(), seen: None });
+        let _ = s.apply_op(&ban);
 
         let ch = |cid: &str| CrdtPayload::ChannelRenamed {
             channel_id: cid.into(),
@@ -3666,8 +3707,9 @@ mod tests {
             ("moder", CrdtPayload::MemberBanned { peer_id: "bob".into(), seen: None }, true),
             ("moder", CrdtPayload::MemberBanned { peer_id: "admin".into(), seen: None }, false),
             ("alice", CrdtPayload::MemberBanned { peer_id: "bob".into(), seen: None }, false),
-            ("moder", CrdtPayload::MemberUnbanned { peer_id: "bob".into() }, true),
-            ("alice", CrdtPayload::MemberUnbanned { peer_id: "bob".into() }, false),
+            ("moder", CrdtPayload::MemberUnbanned { peer_id: "gone".into() }, true),
+            ("alice", CrdtPayload::MemberUnbanned { peer_id: "gone".into() }, false),
+            ("moder", CrdtPayload::MemberUnbanned { peer_id: "bob".into() }, false),
             ("moder", CrdtPayload::MemberMuted { peer_id: "bob".into(), expires_at: u64::MAX }, true),
             ("alice", CrdtPayload::MemberMuted { peer_id: "bob".into(), expires_at: u64::MAX }, false),
             ("moder", CrdtPayload::MemberUnmuted { peer_id: "bob".into() }, true),

@@ -38,6 +38,16 @@ pub(crate) fn valid_label_id(id: &str) -> bool {
     super::valid_channel_id(id)
 }
 
+/// Characters of a nickname (the app writes 32; empty clears it) (HOL-SEC-261).
+pub(crate) const MAX_NICKNAME_CHARS: usize = 64;
+
+/// Bytes of a Twitch username (Twitch's own limit).
+pub(crate) const MAX_TWITCH_NAME_BYTES: usize = 25;
+
+/// Active bans one staff author may hold on identities with no record (pre-bans); the
+/// owner is exempt (HOL-SEC-264).
+pub(crate) const PREBANS_PER_AUTHOR: usize = 64;
+
 /// Spans one identity's record may hold: a puppet cannot grow one record by join-leave
 /// churn (HOL-SEC-264).
 pub(crate) const MAX_SPANS_PER_IDENTITY: usize = 32;

@@ -298,3 +298,71 @@ fn a_leave_clears_the_members_labels_and_a_rejoin_has_none() {
     assert!(s.is_member(&m));
     assert!(!s.label_assignments.contains_key(&m), "a rejoined member has no old labels");
 }
+
+#[test]
+fn a_member_cannot_set_a_nickname_past_64_chars_or_a_long_twitch_name() {
+    let (mut s, owner) = owner();
+    let nick = |n: String| CrdtPayload::NicknameChanged { peer_id: owner.clone(), nickname: n };
+    assert!(try_op(&mut s, nick("😀".repeat(limits::MAX_NICKNAME_CHARS))), "64 characters, four bytes each");
+    assert!(try_op(&mut s, nick(String::new())), "empty clears");
+    assert!(!try_op(&mut s, nick("n".repeat(limits::MAX_NICKNAME_CHARS + 1))));
+    assert!(!try_op(&mut s, nick("a\nb".into())), "a control character");
+    let tw = |n: String| CrdtPayload::TwitchUsernameChanged { peer_id: owner.clone(), twitch_username: n };
+    assert!(try_op(&mut s, tw("a".repeat(limits::MAX_TWITCH_NAME_BYTES))));
+    assert!(!try_op(&mut s, tw("a".repeat(limits::MAX_TWITCH_NAME_BYTES + 1))));
+    assert!(!try_op(&mut s, tw("a\u{0}".into())));
+}
+
+/// A moderator `tag` of `s`.
+fn moderator(s: &mut ServerState, tag: u8) -> String {
+    let id = member(s, tag);
+    apply_bare(s, CrdtPayload::RoleChanged { peer_id: id.clone(), role: MemberRole::Moderator, priority: MemberRole::Moderator.priority() });
+    id
+}
+
+/// `payload` authored by `author` at a clock past everything `s` holds.
+fn by(s: &ServerState, author: &str, payload: CrdtPayload) -> CrdtOp {
+    let at = s.hlc.as_ref().unwrap().latest().physical_ms + 1;
+    CrdtOp { server_id: "s1".into(), hlc: HlcTimestamp { physical_ms: at, counter: 0, actor: author.into() }, author: author.into(), payload, auth: None, dev: None }
+}
+
+fn ban(id: &str) -> CrdtPayload {
+    CrdtPayload::MemberBanned { peer_id: id.into(), seen: None }
+}
+
+#[test]
+fn an_unban_names_a_ban() {
+    let (mut s, owner) = owner();
+    let stranger = keys(40).1;
+    assert!(!try_op(&mut s, CrdtPayload::MemberUnbanned { peer_id: stranger.clone() }), "no ban to lift");
+    assert!(try_op(&mut s, ban(&stranger)));
+    assert!(try_op(&mut s, CrdtPayload::MemberUnbanned { peer_id: stranger.clone() }));
+    assert!(!try_op(&mut s, CrdtPayload::MemberUnbanned { peer_id: stranger }), "lifted already");
+    let _ = owner;
+}
+
+#[test]
+fn prebans_are_a_share_per_staff_author_and_the_owner_always_prebans() {
+    let (mut s, _) = owner();
+    let (m1, m2) = (moderator(&mut s, 5), moderator(&mut s, 6));
+    let fill = |s: &mut ServerState, who: &str, from: u32| {
+        for n in from..from + limits::PREBANS_PER_AUTHOR as u32 {
+            let op = by(s, who, ban(&crate::crdt::testkeys::keys_n(n).1));
+            assert!(s.op_allowed_by_rules(&op), "pre-ban {n} fits");
+            s.apply_op(&op).unwrap();
+        }
+    };
+    fill(&mut s, &m1, 1000);
+    let next = crate::crdt::testkeys::keys_n(5000).1;
+    assert!(!s.op_allowed_by_rules(&by(&s, &m1, ban(&next))), "one moderator's 65th pre-ban");
+    assert!(s.op_allowed_by_rules(&by(&s, &m2, ban(&next))), "another moderator's share is its own");
+    let recorded = member(&mut s, 7);
+    assert!(s.op_allowed_by_rules(&by(&s, &m1, ban(&recorded))), "a ban of a recorded identity needs no room");
+    assert!(try_op(&mut s, ban(&next)), "the owner always pre-bans");
+    let lifted = crate::crdt::testkeys::keys_n(1000).1;
+    let op = by(&s, &m1, CrdtPayload::MemberUnbanned { peer_id: lifted });
+    assert!(s.op_allowed_by_rules(&op));
+    s.apply_op(&op).unwrap();
+    let other = crate::crdt::testkeys::keys_n(5001).1;
+    assert!(s.op_allowed_by_rules(&by(&s, &m1, ban(&other))), "an unban frees the author's room");
+}

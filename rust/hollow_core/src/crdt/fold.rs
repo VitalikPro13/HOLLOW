@@ -4186,7 +4186,9 @@ mod tests {
         let sid = owner.server_id.clone();
         let unban = op_at(1, &sid, t + 40, P::MemberUnbanned { peer_id: id(3) });
         let ban = op_at(1, &sid, t + 30, P::MemberBanned { peer_id: id(3), seen: None });
-        owner.ingest_remote(std::slice::from_ref(&unban));
+        // An unban needs its ban at its point (HOL-SEC-264): the owner held both; the
+        // ban's copy below arrives again, late.
+        owner.ingest_remote(&[ban.clone(), unban]);
         let cp = checkpoint(&mut owner);
         let uncovered = vec![
             op_at(4, &sid, t + 20, P::MemberRemoved { peer_id: id(4), seen: None }),
@@ -5862,6 +5864,8 @@ mod tests {
     /// moderator keeps every op beside twenty puppets flooding.
     #[test]
     fn a_puppet_tree_charges_the_member_who_started_it() {
+        // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
         let cp = checkpoint(&mut owner);
@@ -6165,6 +6169,8 @@ mod tests {
     /// those acts come first now, as a whole rebuild of the same set has them.
     #[test]
     fn an_owner_promotion_at_the_bound_counts_parked_staff_acts() {
+        // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, mut history, t) = staffed();
         let sid = owner.server_id.clone();
         let admit5 = op_at(1, &sid, t + 6, add(&sid, 5));
@@ -6252,6 +6258,8 @@ mod tests {
     /// `PARK_GROUP_BYTES` of it, the oldest first.
     #[test]
     fn a_group_keeps_its_parked_rows_within_their_bound() {
+        // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
         let cp = checkpoint(&mut owner);
