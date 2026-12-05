@@ -124,3 +124,61 @@ fn a_step_that_held_the_lock_too_long_halves_the_next() {
     assert_eq!(next_free_step(16_384, Duration::from_millis(1)), 16_384, "never above 16,384 pages");
     assert_eq!(next_free_step(300, Duration::from_millis(100)), 300, "a step near the target keeps its size");
 }
+
+/// R-REL-1: a clear from Settings gives its pages back without the app's store lock held
+/// across the steps and their pauses: a read of the open chat or a list through that lock
+/// gets in between two steps, never only after the whole release.
+#[test]
+fn the_apps_store_is_free_between_two_steps_of_a_clears_release() {
+    let _g = crate::node::resolver::test_lock();
+    let _s = crate::api::storage::store_test_lock();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    // SAFETY: serialized by the locks above.
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", &data) };
+    let path = data.join("messages.db").to_str().unwrap().to_string();
+    let pass = "ab".repeat(32);
+    {
+        let s = MessageStore::open(&path, &pass).expect("store");
+        s.conn_for_test()
+            .execute(
+                "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id)
+                 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 19999)
+                 SELECT 'srv', 'ch', 'alice', ?1 || i, 0, 1000 + i, 'ffi-' || i FROM n",
+                ["z".repeat(400)],
+            )
+            .expect("seed");
+    }
+    MessageStore::migrate_auto_vacuum_once(&path, &pass).expect("auto_vacuum");
+    crate::api::storage::set_test_store(MessageStore::open(&path, &pass).expect("store"));
+    let free = |s: &MessageStore| s.conn_for_test().query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0)).unwrap();
+    let store = crate::api::storage::get_store();
+    let clearing = std::thread::spawn(|| crate::api::storage::clear_server_messages(None).map(|c| c.messages));
+    let mut between = 0u32;
+    while !clearing.is_finished() {
+        if store.lock().unwrap().as_ref().is_some_and(|ms| free(ms) > 0) {
+            between += 1;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    let cleared = clearing.join().expect("the clearing thread");
+    let left = store.lock().unwrap().take().map(|ms| free(&ms));
+    unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
+    assert_eq!(cleared, Ok(20_000), "precondition: the clear took every row");
+    assert_eq!(left, Some(0), "free pages were left behind");
+    assert!(between > 0, "no read through the app's store got in while the pages went back: its lock was held for the whole release");
+}
+
+/// A start paces a cut-short clear's release only while something else may write: the
+/// app's own store once Dart opened it, or a phone's push process; else one statement.
+#[test]
+fn a_start_paces_the_release_only_while_something_else_may_write() {
+    let _s = crate::api::storage::store_test_lock();
+    let phone = cfg!(any(target_os = "ios", target_os = "android"));
+    assert_eq!(crate::api::storage::others_write_at_start(), phone, "with the app's store closed");
+    crate::api::storage::set_test_store(MessageStore::open(":memory:", &"ab".repeat(32)).expect("store"));
+    let open = crate::api::storage::others_write_at_start();
+    crate::api::storage::get_store().lock().unwrap().take();
+    assert!(open, "the app's open store may write meanwhile");
+}

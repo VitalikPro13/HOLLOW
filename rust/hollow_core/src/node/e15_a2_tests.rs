@@ -154,7 +154,8 @@ fn a_first_page_past_the_threshold_turns_the_channel_newest_first() {
     let (to, next) = landed.next.expect("the newest page is asked at once");
     assert_eq!(to, w.member, "of the holder that just answered");
     assert!(newest_first_without_cursor(&next), "the next ask is not the newest page: {next:?}");
-    assert!(landed.completed && landed.progress.is_none(), "the ascending chain ended here");
+    assert!(!landed.completed, "the turn completed before the newest rows came");
+    assert_eq!(landed.progress, Some((200, 100 + RETURN_TAIL_MISSING + 1, false)), "the turn's page brought no progress line");
     let hole = w.s.channel_hole(&w.sid, &w.general).expect("a return's hole");
     assert_eq!(hole.from, w.held.from, "the hole starts at our own oldest watermark, never at a page's row");
     assert!(!hole.eager() && hole.claimed_by.is_none() && hole.live_from.is_none());
@@ -162,6 +163,8 @@ fn a_first_page_past_the_threshold_turns_the_channel_newest_first() {
     assert_eq!(w.s.channel_held_from(&w.sid, &w.general), Some(i64::MAX), "while it lacks the top, it vouches for nothing");
     assert!(!w.asks.catch_in_flight(&w.sid, &w.general, std::time::Instant::now()), "the catch-up slot ended, so nothing waits on it");
     assert!(w.asks.fill_in_flight(&w.sid, &w.general, std::time::Instant::now()), "the newest page holds the fill slot");
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    assert_eq!(w.asks.history.flush(later, false), vec![(w.sid.clone(), 200)], "the turn's rows never complete");
 
     // The newest page lands: the hole comes down to its bottom row and the device vouches
     // from there, still never for its old rows.
@@ -288,4 +291,148 @@ fn open_return_hole_refuses_a_floor_a_hole_and_empty_bounds() {
     assert_eq!((hole.below, hole.from, hole.below_mid, hole.live_from), (100, 50, None, None));
     s.conn_execute_for_test("INSERT INTO channel_floors (server_id, channel_id, floor_ts) VALUES ('s', 'd', 5)");
     assert!(!s.open_return_hole("s", "d", 50, 100).unwrap(), "over a clear's floor");
+}
+
+/// The return's bounds kept to our own marks however a page ends (R-A2-1): a first page
+/// ending below the lowest mark we asked from never turns, as the rows between its end
+/// and any floor we may set would be asked by nothing; the ascending catch-up goes on.
+#[test]
+fn a_first_page_ending_below_our_lowest_mark_never_turns() {
+    let _g = resolver::test_lock();
+    let mut w = world(100);
+    // Rows of a sender we hold none of (served in full) from below our only mark.
+    let stranger = crate::crdt::testkeys::keys(2).0;
+    let low = w.held.lowest - 10_000;
+    let messages = (0..200).map(|i| signed(&stranger, &w.sid, &w.general, &format!("low-{i:05}"), low + i)).collect();
+    let page = IncomingPage { newest_first: false, messages, total: 100_000, has_more: Some(true), held_from: None, ask: Some(w.nonce), gap_seen: None, changes_seen: None };
+    let landed = land(&mut w, page);
+    assert!(w.s.channel_hole(&w.sid, &w.general).is_none(), "a page ending below our lowest mark turned the channel");
+    let (_, next) = landed.next.expect("the ascending catch-up goes on");
+    assert!(matches!(next, HavenMessage::ChannelSyncRequest { newest_first: false, .. }), "not the next ascending page: {next:?}");
+}
+
+/// R-A2-1: ONE fresh row (a live post, a ring replay, our own "back") never lifts the
+/// return's floor above what we missed. We held #general to 10 days ago; 5 days ago the
+/// owner posted thousands of rows; a minute ago we posted. The first page serves the 200
+/// oldest missed rows: the hole starts where that page ended, so the rest is filled.
+#[test]
+fn one_fresh_row_never_lifts_the_returns_floor_above_the_missed_stretch() {
+    use crate::crdt::operations::{CrdtPayload, JoinAsk};
+    use crate::crdt::testkeys::keys;
+    const DAY: i64 = 86_400_000;
+    let _g = resolver::test_lock();
+    let (kp, owner, pk) = keys(1);
+    let (mut state, _) = ServerState::found("S".into(), owner.clone(), kp, pk);
+    let sid = state.server_id.clone();
+    for (n, peer) in [(2u8, keys(2).1), (3, us())] {
+        let ask = JoinAsk::sign(&sid, 1, &keys(n).0);
+        state
+            .author_checked(CrdtPayload::MemberAdded { peer_id: peer, display_name: "m".into(), follow: None, ask: Some(ask) })
+            .expect("the owner admits");
+    }
+    let now = super::types::now_ms();
+    // A month-old server: every span starts then.
+    for spans in state.member_record.values_mut() {
+        for span in spans.iter_mut() {
+            span.from_ms = u64::try_from(now - 30 * DAY).unwrap();
+        }
+    }
+    let member = keys(2).1;
+    let general = format!("{}-general", &sid[..8]);
+    let s = open();
+    for i in 0..100 {
+        let ts = now - 10 * DAY + i;
+        s.insert_channel_message(&sid, &general, &owner, "x", false, ts, None, None, Some(&format!("base-{i:05}")), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE)
+            .unwrap();
+    }
+    let fresh = now - 60_000;
+    s.insert_channel_message(&sid, &general, &us(), "back", true, fresh, None, None, Some("fresh-1"), None, None, Some(fresh * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    let mut asks = ChannelAsks::with_seed(41);
+    let t = std::time::Instant::now();
+    let holder = Holder { device: member.clone(), master: resolver::resolve(&member), standing: Standing::Established };
+    assert_eq!(asks.start_catch_up(&sid, &general, std::slice::from_ref(&holder), t).as_deref(), Some(member.as_str()));
+    let request = sync_handler::channel_sync_request(&s, &sid, &general, true);
+    let held = sync_handler::held_in_ask(&s, &request).expect("a first ask counts its own rows");
+    assert_eq!(held.from, fresh - crate::storage::messages::SYNC_LOOKBACK_MS, "precondition: the fresh row sets the newest mark");
+    let from_row = sync_handler::catch_up_ask_from_row(&s, &sid, &general);
+    let nonce = asks.record(&sid, &general, &member, Slot::Catch, Shape::Asc { after: None, from_row, walk: false }, None, t).expect("recorded");
+    asks.set_held(nonce, held);
+
+    let missed_from = now - 5 * DAY;
+    let messages: Vec<SyncMessageItem> = (1..=200).map(|i| signed(&keys(1).0, &sid, &general, &format!("new-{i:05}"), missed_from + i)).collect();
+    let page = IncomingPage { newest_first: false, messages, total: 101 + RETURN_TAIL_MISSING + 3_000, has_more: Some(true), held_from: None, ask: Some(nonce), gap_seen: None, changes_seen: None };
+    let landed = sync_handler::receive_channel_page(&s, &mut asks, Some(&state), &sid, &general, &member, &us(), page, false).expect("our ask's answer");
+    assert_eq!(landed.new_count, 200, "precondition: the first page's rows land");
+    assert!(landed.next.as_ref().is_some_and(|(_, m)| newest_first_without_cursor(m)), "precondition: the channel turned newest first");
+    let hole = s.channel_hole(&sid, &general).expect("a return's hole");
+    assert_eq!(hole.from, missed_from + 200, "the hole starts above the first page's end: the rest of the missed stretch is asked by nothing");
+    assert!(hole.returned);
+}
+
+/// The return's compares (gap rows, missed edits and deletions) stop at the turn, as
+/// nothing below the top is vouched for: when the fill closes the hole, one catch-up
+/// compares afresh. A hole no return opened owes none.
+#[test]
+fn a_returns_compares_run_again_once_its_hole_closes() {
+    let _g = resolver::test_lock();
+    for returned in [true, false] {
+        let mut w = world(100);
+        let landed = land_first(&mut w, 100 + RETURN_TAIL_MISSING + 1);
+        let (_, next) = landed.next.expect("the newest page is asked at once");
+        if !returned {
+            w.s.conn_execute_for_test("UPDATE channel_sync_holes SET returned = NULL");
+        }
+        let floor = w.s.channel_hole(&w.sid, &w.general).expect("a return's hole").from;
+        // The newest page reaches down past the floor, and nothing is below it.
+        let messages: Vec<SyncMessageItem> = (201..=260).map(|i| signed(&w.okp, &w.sid, &w.general, &format!("new-{i:05}"), w.since + i)).collect();
+        assert!(floor < w.since + 201, "precondition: the page reaches the floor");
+        let page = IncomingPage { newest_first: true, messages, total: 60, has_more: None, held_from: None, ask: ask_of(&next), gap_seen: None, changes_seen: None };
+        land(&mut w, page);
+        assert!(w.s.channel_hole(&w.sid, &w.general).is_none(), "precondition: the hole closed at its floor");
+        let owed: Vec<_> = w.asks.history.owed_catch_ups().cloned().collect();
+        let key = (w.sid.clone(), w.general.clone());
+        assert_eq!(owed.contains(&key), returned, "returned {returned}: owed catch-ups {owed:?}");
+    }
+}
+
+/// R-A2-2: while a return's hole holds no row at or above its top (before the fill lands
+/// one, a silent holder, a restart), a catch-up asks from the top, never the whole
+/// channel from its start; with a window too, never from the window's mark.
+#[test]
+fn a_catch_up_while_a_return_hole_is_open_never_walks_the_whole_channel() {
+    let s = open();
+    let now = super::types::now_ms();
+    let day = 86_400_000;
+    for i in 0..50 {
+        let ts = now - 3 * day + i;
+        s.insert_channel_message("srv", "ch", "alice", "x", false, ts, None, None, Some(&format!("old-{i:03}")), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE)
+            .unwrap();
+    }
+    let floor = now - 3 * day + 49 - crate::storage::messages::SYNC_LOOKBACK_MS;
+    assert!(s.open_return_hole("srv", "ch", floor, now).unwrap(), "the turn's hole");
+    assert!(!sync_handler::needs_tail(&s, "srv", "ch"), "precondition: a catch-up is still wanted");
+    let req = sync_handler::channel_sync_request(&s, "srv", "ch", true);
+    let HavenMessage::ChannelSyncRequest { from_row, .. } = &req else { panic!("a channel ask") };
+    assert_eq!(*from_row, Some(now), "the catch-up does not ask from the hole's top");
+
+    // A window that dropped rows below: the hole's top still binds.
+    s.conn_execute_for_test(&format!("INSERT INTO channel_window_marks (server_id, channel_id, kept_from) VALUES ('srv', 'ch', {})", now - 20 * day));
+    assert!(s.window_mark("srv", "ch").is_some(), "precondition: a window mark");
+    assert_eq!(sync_handler::catch_up_ask_from_row(&s, "srv", "ch"), Some(now), "a window's mark lowered the ask below the hole's top");
+}
+
+/// R-A2-3: only a return's hole reads as a gap in the middle. Any other hole over held rows
+/// (a widen's, a copy's) still tells a later start, as before A2.
+#[test]
+fn only_a_returns_hole_reads_as_a_gap_in_the_middle() {
+    let s = open();
+    post_in(&s, "c", "old-1", 1_000);
+    s.conn_execute_for_test("INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES ('s', 'c', 9000, 5000)");
+    post_in(&s, "c", "new-1", 9_500);
+    assert_eq!(
+        s.channel_history_coverage("s", "c").unwrap(),
+        Some(crate::storage::messages::HistoryCoverage { from: Some(9_500), reason: crate::storage::messages::HistoryReason::JoinedLater }),
+        "a hole no return opened read as a gap in the middle"
+    );
 }

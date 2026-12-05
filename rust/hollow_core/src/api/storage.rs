@@ -1525,6 +1525,9 @@ pub fn clear_server_messages(server_id: Option<String>) -> Result<ClearedMessage
         .collect();
     let cleared = ms.clear_history_in(server_id.as_deref(), &channels, crate::node::frame_auth::now_ms())?;
     drop(guard);
+    if cleared.messages > 0 {
+        release_pages_between_calls(store);
+    }
     let (file_bytes, settled) = unlink_cleared_files(&cleared);
     // The rest stay named (an unlink or this forget failed): the next start tries again.
     if let Some(ms) = store.lock().ok().as_ref().and_then(|g| g.as_ref()) {
@@ -1537,11 +1540,38 @@ pub fn clear_server_messages(server_id: Option<String>) -> Result<ClearedMessage
     })
 }
 
+/// Give a clear's pages back a step at a time, taking the store's lock only for each step:
+/// held across the steps and their pauses, it kept every read of the open chat and the
+/// lists waiting for the whole release.
+fn release_pages_between_calls(store: &Mutex<Option<MessageStore>>) {
+    let mut release = crate::storage::messages::FreePages::new();
+    loop {
+        let more = store.lock().ok().is_some_and(|g| g.as_ref().is_some_and(|ms| ms.free_pages_step(&mut release)));
+        if !more {
+            break;
+        }
+        std::thread::sleep(crate::storage::messages::WRITER_GAP);
+    }
+    if let Some(ms) = store.lock().ok().as_ref().and_then(|g| g.as_ref()) {
+        let _ = ms.wal_checkpoint();
+    }
+}
+
+/// Whether anything else may write the database while the node starts: the app's own
+/// store once Dart opened it, and on a phone the push process. With neither, a cut-short
+/// clear's pages go back in one statement, without the writers' pauses.
+pub(crate) fn others_write_at_start() -> bool {
+    cfg!(any(target_os = "ios", target_os = "android")) || get_store().lock().map_or(true, |g| g.is_some())
+}
+
 /// Finish a history clear a crash or kill cut short, at start before anything shows
 /// the rows it had still to delete, and unlink the downloads it had still to unlink.
 pub(crate) fn finish_interrupted_clear(store: &MessageStore) {
     match store.finish_cleared_history() {
         Ok(rest) if rest.messages > 0 || !rest.files.is_empty() => {
+            if rest.messages > 0 {
+                store.release_cleared_pages(others_write_at_start());
+            }
             let (_, settled) = unlink_cleared_files(&rest);
             let _ = store.forget_cleared_files(&settled);
             hollow_log!("[HOLLOW-STORAGE] finished an interrupted clear: {} messages, {} files", rest.messages, rest.files.len());

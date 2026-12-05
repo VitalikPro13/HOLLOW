@@ -643,6 +643,9 @@ pub struct ChannelHole {
     pub claimed_by: Option<String>,
     /// An eager hole's mark: what came since we joined (or came to see the channel).
     pub live_from: Option<i64>,
+    /// Opened by a return taken newest first (A2): rows held below its floor are history
+    /// before a gap in the middle, never a later start.
+    pub returned: bool,
 }
 
 impl ChannelHole {
@@ -654,6 +657,11 @@ impl ChannelHole {
     /// The top as a cursor; `None` for an eager hole (no cursor = the newest).
     pub fn top(&self) -> Option<(i64, Option<String>)> {
         (!self.eager()).then(|| (self.below, self.below_mid.clone().filter(|m| !m.is_empty())))
+    }
+
+    /// Where a non-eager hole's device vouches from (`held_arm`'s hole mark).
+    pub fn top_mark(&self) -> Option<i64> {
+        self.top().map(|(below, mid)| if mid.is_some() { below.saturating_add(1) } else { below })
     }
 }
 
@@ -807,7 +815,7 @@ fn release_free_pages(conn: &Connection, pages: Option<u32>) {
 const FREE_STEP_HOLD: std::time::Duration = std::time::Duration::from_millis(150);
 /// The pause after each step: longer than the longest sleep of SQLite's busy handler
 /// between tries (100 ms), so a writer waiting on the lock always takes it in the pause.
-const WRITER_GAP: std::time::Duration = std::time::Duration::from_millis(110);
+pub(crate) const WRITER_GAP: std::time::Duration = std::time::Duration::from_millis(110);
 
 /// [`release_free_pages`] of every free page, a bounded step per statement with the lock
 /// let go between steps: one statement over a big prune's pages held the write lock for
@@ -831,22 +839,42 @@ pub(crate) fn next_free_step(pages: u32, took: std::time::Duration) -> u32 {
 
 /// [`release_free_pages_in_steps`], each pause through `pause` (a test seam).
 pub(crate) fn release_free_pages_paced(conn: &Connection, pause: &mut dyn FnMut(std::time::Duration)) {
-    let free = |conn: &Connection| conn.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0)).unwrap_or(0);
-    let mut pages: u32 = 64;
-    let mut left = free(conn);
-    while left > 0 {
+    let mut release = FreePages::new();
+    while release.step(conn) {
+        pause(WRITER_GAP);
+    }
+}
+
+/// One stepped release of free pages, driven a step at a time, so a caller can let go of
+/// its own lock in each pause.
+pub(crate) struct FreePages {
+    pages: u32,
+    left: Option<i64>,
+}
+
+impl FreePages {
+    pub(crate) fn new() -> Self {
+        Self { pages: 64, left: None }
+    }
+
+    /// One bounded step; whether pages remain after it (the pause comes next).
+    pub(crate) fn step(&mut self, conn: &Connection) -> bool {
+        let free = |conn: &Connection| conn.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        let left = self.left.unwrap_or_else(|| free(conn));
+        if left <= 0 {
+            return false;
+        }
         let started = std::time::Instant::now();
-        release_free_pages(conn, Some(pages));
+        release_free_pages(conn, Some(self.pages));
         let took = started.elapsed();
         let now_left = free(conn);
         if now_left >= left {
-            return;
+            self.left = Some(0);
+            return false;
         }
-        left = now_left;
-        pages = next_free_step(pages, took);
-        if left > 0 {
-            pause(WRITER_GAP);
-        }
+        self.left = Some(now_left);
+        self.pages = next_free_step(self.pages, took);
+        now_left > 0
     }
 }
 
@@ -2170,6 +2198,8 @@ impl MessageStore {
         migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN live_from INTEGER;");
         migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN claimed_by TEXT;");
         migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN claimed_at INTEGER;");
+        // A2: 1 = opened by a return taken newest first (`open_return_hole`).
+        migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN returned INTEGER;");
         // What this device KNOWS it holds of a channel, one row per source ('start2': two
         // identities confirmed the channel's start). Written only by our own confirmed
         // asks, never copied to another install, forgotten with any new hole or clear.
@@ -4819,7 +4849,11 @@ impl MessageStore {
 
     /// Clear every server channel's history on THIS device; see [`Self::clear_history_in`].
     pub fn clear_channel_history(&self, now_ms: i64) -> Result<ClearedHistory, String> {
-        self.clear_history_in(None, &[], now_ms)
+        let cleared = self.clear_history_in(None, &[], now_ms)?;
+        if cleared.messages > 0 {
+            self.release_cleared_pages(true);
+        }
+        Ok(cleared)
     }
 
     /// Clear the history of every channel of `server_id` (every server when `None`) on
@@ -4827,7 +4861,8 @@ impl MessageStore {
     /// its floor: its newest row but never past `now_ms`, or `now_ms` for a channel of
     /// `channels` (server, channel) holding nothing yet. The ids cleared within
     /// `CLEAR_SKEW_MS` of it are remembered, and the senders it held. Then every row
-    /// the floors refuse goes with what hangs off it, and the file shrinks. Nothing is
+    /// the floors refuse goes with what hangs off it; the caller gives the pages back
+    /// (`release_cleared_pages`, or a step at a time outside its own lock). Nothing is
     /// sent: other members keep theirs.
     pub fn clear_history_in(&self, server_id: Option<&str>, channels: &[(String, String)], now_ms: i64) -> Result<ClearedHistory, String> {
         in_write_tx(&self.conn, |conn| {
@@ -4880,8 +4915,8 @@ impl MessageStore {
     }
 
     /// Delete every row the floors refuse, with its edits, deletions, reactions and file
-    /// rows, a batch per transaction, then give the file's pages back. The second half
-    /// of a clear, and at start the rest of one a crash or kill cut short.
+    /// rows, a batch per transaction; the pages go back after (`release_cleared_pages`).
+    /// The second half of a clear, and at start the rest of one a crash or kill cut short.
     pub fn finish_cleared_history(&self) -> Result<ClearedHistory, String> {
         let pending: bool = self
             .conn
@@ -4929,10 +4964,25 @@ impl MessageStore {
         if cleared.messages > 0 {
             // Space only: a failure here leaves a larger file, never a wrong one.
             let _ = self.conn.execute_batch("INSERT INTO channel_messages_fts(channel_messages_fts) VALUES('optimize');");
-            release_free_pages_in_steps(&self.conn);
-            let _ = self.wal_checkpoint();
         }
         Ok(cleared)
+    }
+
+    /// Give a clear's pages back and checkpoint the log, in paced steps or (`paced` false:
+    /// nothing else writes meanwhile) one statement. Space only: a failure leaves a larger
+    /// file, never a wrong one.
+    pub(crate) fn release_cleared_pages(&self, paced: bool) {
+        if paced {
+            release_free_pages_in_steps(&self.conn);
+        } else {
+            release_free_pages(&self.conn, None);
+        }
+        let _ = self.wal_checkpoint();
+    }
+
+    /// One step of a stepped release (see [`FreePages`]); whether more remain.
+    pub(crate) fn free_pages_step(&self, release: &mut FreePages) -> bool {
+        release.step(&self.conn)
     }
 
     /// Forget the names of cleared files once the caller has unlinked them.
@@ -5240,11 +5290,12 @@ impl MessageStore {
     pub fn channel_hole(&self, server_id: &str, channel_id: &str) -> Option<ChannelHole> {
         self.conn
             .prepare_cached(
-                "SELECT below, COALESCE(all_from, 0), below_mid, claimed_by, live_from FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2",
+                "SELECT below, COALESCE(all_from, 0), below_mid, claimed_by, live_from, COALESCE(returned, 0) = 1 FROM channel_sync_holes
+                 WHERE server_id = ?1 AND channel_id = ?2",
             )
             .and_then(|mut s| {
                 s.query_row(params![server_id, channel_id], |r| {
-                    Ok(ChannelHole { below: r.get(0)?, from: r.get(1)?, below_mid: r.get(2)?, claimed_by: r.get(3)?, live_from: r.get(4)? })
+                    Ok(ChannelHole { below: r.get(0)?, from: r.get(1)?, below_mid: r.get(2)?, claimed_by: r.get(3)?, live_from: r.get(4)?, returned: r.get(5)? })
                 })
             })
             .ok()
@@ -5301,8 +5352,8 @@ impl MessageStore {
     pub fn open_return_hole(&self, server_id: &str, channel_id: &str, all_from: i64, top: i64) -> Result<bool, String> {
         self.conn
             .execute(
-                "INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from)
-                 SELECT ?1, ?2, ?3, ?4
+                "INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from, returned)
+                 SELECT ?1, ?2, ?3, ?4, 1
                  WHERE ?4 > 0 AND ?4 < ?3
                    AND NOT EXISTS (SELECT 1 FROM channel_floors WHERE server_id = ?1 AND channel_id = ?2)
                    AND NOT EXISTS (SELECT 1 FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2)",
@@ -5555,8 +5606,8 @@ impl MessageStore {
     pub fn channel_history_coverage(&self, server_id: &str, channel_id: &str) -> Result<Option<HistoryCoverage>, String> {
         let read = |e: rusqlite::Error| format!("Failed to read where channel history begins: {e}");
         // A return's hole (A2) lies in the middle, rows held below it: the history still
-        // begins where the other arms say.
-        let middle = self.hole_has_rows_below(server_id, channel_id).map_err(read)?;
+        // begins where the other arms say. Only a return's: any other hole is a later start.
+        let middle = self.return_hole_has_rows_below(server_id, channel_id).map_err(read)?;
         let Some((mark, arm)) = self.held_arm_of(server_id, channel_id, !middle).map_err(read)? else {
             return Ok(None);
         };
@@ -5570,13 +5621,14 @@ impl MessageStore {
         Ok(Some(HistoryCoverage { from: (held != i64::MAX).then_some(held), reason }))
     }
 
-    /// Whether the channel's hole has held rows below its floor: a gap in the middle (A2).
-    fn hole_has_rows_below(&self, server_id: &str, channel_id: &str) -> rusqlite::Result<bool> {
+    /// Whether the channel's hole is a return's with held rows below its floor: a gap in
+    /// the middle (A2).
+    fn return_hole_has_rows_below(&self, server_id: &str, channel_id: &str) -> rusqlite::Result<bool> {
         self.conn
             .prepare_cached(
                 "SELECT EXISTS (SELECT 1 FROM channel_sync_holes h JOIN channel_messages m
                      ON m.server_id = h.server_id AND m.channel_id = h.channel_id AND m.timestamp < h.all_from
-                 WHERE h.server_id = ?1 AND h.channel_id = ?2 AND h.all_from IS NOT NULL)",
+                 WHERE h.server_id = ?1 AND h.channel_id = ?2 AND h.all_from IS NOT NULL AND h.returned = 1)",
             )
             .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)))
     }
@@ -14784,7 +14836,7 @@ mod w3_ar39 {
         let a = cleared(tmp.path());
         a.scrub_device_secrets().unwrap();
         assert_eq!(a.channel_floor("srv", "ch"), None);
-        assert_eq!(a.channel_hole("srv", "ch"), Some(ChannelHole { below: T + 5_000, from: 0, below_mid: None, claimed_by: None, live_from: None }), "the copy's hole names its oldest row, never the floor");
+        assert_eq!(a.channel_hole("srv", "ch"), Some(ChannelHole { below: T + 5_000, from: 0, below_mid: None, claimed_by: None, live_from: None, returned: false }), "the copy's hole names its oldest row, never the floor");
         assert_eq!(a.channel_held_from("srv", "ch"), Some(T + 5_000));
         assert!(a.channel_history_begins_later("srv", "ch"));
         let j = late(tmp.path());

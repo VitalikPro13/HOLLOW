@@ -130,11 +130,13 @@ pub(crate) struct Asked {
 
 /// What a first catch-up asked of rows this device holds, counted on our own store as
 /// the responder counts its `total` (A2): `rows` held of those asked; `from` its newest
-/// watermark (our newest row less the lookback), above which lies all we missed away.
+/// watermark (our newest row less the lookback) and `lowest` its lowest, the bounds a
+/// return's floor stays within whatever the first page says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Held {
     pub(crate) rows: u32,
     pub(crate) from: i64,
+    pub(crate) lowest: i64,
 }
 
 /// What a catch-up ask sent for its compares, as recorded when it went out.

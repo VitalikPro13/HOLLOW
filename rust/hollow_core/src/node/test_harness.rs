@@ -71422,7 +71422,7 @@ async fn t0_join_run(n: usize, channels: usize, max_secs: u64) -> serde_json::Va
 }
 
 /// A member holding `base` rows is away while `n` more arrive, then returns.
-async fn t0_return_run(base: usize, n: usize, max_secs: u64) -> serde_json::Value {
+async fn t0_return_run(base: usize, n: usize, max_secs: u64, fresh: bool) -> serde_json::Value {
     let relay = MockRelay::new();
     let authors = t0_authors();
     let (mut o, server_id, cids) = t0_server(&relay, 1).await;
@@ -71451,6 +71451,11 @@ async fn t0_return_run(base: usize, n: usize, max_secs: u64) -> serde_json::Valu
     assert!(wait_until(10, async || !o.sees_peer(&r.device_id).await).await, "R goes away");
 
     let later = t0_plant(&o.store(), &server_id, &cids, &authors, base, n, start + base as i64 * step, step, "b");
+    if fresh {
+        // R-A2-1's shape: one row of R's own whose lookback lies above the whole missed
+        // stretch (the server is minutes old, so it is dated ahead, not weeks later).
+        plant_signed_channel_rows(&r.store(), T0_R, &server_id, &general, &[(super::types::now_ms() + 30 * 60_000, "t0-fresh".to_string())]);
+    }
     let ask = super::sync_handler::channel_sync_request(&r.store(), &server_id, &general, true);
     let (first_ms, first_rows, first_total) = t0_serve(&o.store(), &server_id, &general, &ask);
 
@@ -71485,6 +71490,7 @@ async fn t0_return_run(base: usize, n: usize, max_secs: u64) -> serde_json::Valu
         "relay_frames": meter.deliveries,
         "return_asks": return_pages,
         "return_desc_asks": return_desc,
+        "fresh_row": fresh,
     });
     t0_emit(&line);
     line
@@ -71520,7 +71526,7 @@ async fn t0_baseline_history_sync() {
         }
     }
     for n in list("HOLLOW_T0_RETURNS", &[500, 2_000, 10_000]) {
-        t0_return_run(1_000, n, max_secs).await;
+        t0_return_run(1_000, n, max_secs, false).await;
     }
 }
 
@@ -85244,6 +85250,7 @@ fn t8_prune_run(n: usize, authors: &[(NativeKeypair, String)]) -> serde_json::Va
 /// `HOLLOW_T8_RETURN_BASES` (100 = a quiet channel, 1000 = a busy one: all of it inside
 /// the 30-min lookback) times `HOLLOW_T0_RETURNS`; `HOLLOW_T8_RESP_ROWS` and
 /// `HOLLOW_T8_PRUNE_ROWS` size the store-only runs. An empty list skips that part.
+/// `HOLLOW_T8_RETURN_FRESH` (0; "0,1" repeats each return with one fresh row of R's own).
 ///   HOLLOW_MEASURE=1 HOLLOW_MEASURE_OUT=/path/t8.jsonl \
 ///   cargo test --lib t8_remeasure_history_sync -- --ignored --nocapture
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -85276,9 +85283,11 @@ async fn t8_remeasure_history_sync() {
             t0_join_run(n, channels, max_secs).await;
         }
     }
-    for base in list("HOLLOW_T8_RETURN_BASES", &[100, 1_000]) {
-        for n in list("HOLLOW_T0_RETURNS", &[500, 2_000, 10_000]) {
-            t0_return_run(base, n, max_secs).await;
+    for fresh in list("HOLLOW_T8_RETURN_FRESH", &[0]) {
+        for base in list("HOLLOW_T8_RETURN_BASES", &[100, 1_000]) {
+            for n in list("HOLLOW_T0_RETURNS", &[500, 2_000, 10_000]) {
+                t0_return_run(base, n, max_secs, fresh == 1).await;
+            }
         }
     }
 }
@@ -85313,8 +85322,9 @@ mod a2_return {
 
     /// R held `base` rows of #general (inside the 30-minute lookback, as T8's returns) and
     /// was away while `missed` more arrived; then it opens the channel. Every ask R sent
-    /// O for #general from then on, oldest first, and the missed rows.
-    async fn back_from_away(o_tag: u8, r_tag: u8, base: usize, missed: usize) -> (TestNode, TestNode, String, String, Vec<String>, Vec<HavenMessage>) {
+    /// O for #general from then on, oldest first, and the missed rows. `fresh` = R also
+    /// holds one row of its own whose lookback lies above every missed row (R-A2-1).
+    async fn back_from_away_with(o_tag: u8, r_tag: u8, base: usize, missed: usize, fresh: bool) -> (TestNode, TestNode, String, String, Vec<String>, Vec<HavenMessage>) {
         let relay = MockRelay::new();
         let mut o = spawn_node_with_friends(&relay, o_tag, o_tag, &[&master(r_tag)]).await;
         let mut r = spawn_node_with_friends(&relay, r_tag, r_tag, &[&master(o_tag)]).await;
@@ -85333,6 +85343,11 @@ mod a2_return {
             sleep_ms(1_000).await;
         }
         let missed = plant_at(&[&o], o_tag, &sid, &general, missed, "a2m", now - 7 * 60_000);
+        if fresh {
+            // The server is minutes old, so "weeks away" cannot be dated; a row of R's 30
+            // minutes ahead puts R's newest mark above the whole missed stretch instead.
+            plant_at(&[&r], r_tag, &sid, &general, 1, "a2f", now + 30 * 60_000);
+        }
         let before = super::t2_history::asks(&r, &o, &general).await.len();
         // An open right after a catch-up asks nothing (RECENTLY_SYNCED): opened again
         // until the return's first ask goes out.
@@ -85350,6 +85365,10 @@ mod a2_return {
         assert!(landed, "R took {} of {} missed rows; hole {:?}", held(&r, &missed), missed.len(), r.store().channel_hole(&sid, &general));
         let sent = super::t2_history::asks(&r, &o, &general).await.split_off(before);
         (o, r, sid, general, missed, sent)
+    }
+
+    async fn back_from_away(o_tag: u8, r_tag: u8, base: usize, missed: usize) -> (TestNode, TestNode, String, String, Vec<String>, Vec<HavenMessage>) {
+        back_from_away_with(o_tag, r_tag, base, missed, false).await
     }
 
     fn is_newest_first(m: &HavenMessage) -> bool {
@@ -85402,5 +85421,18 @@ mod a2_return {
         let _tmp = setup();
         let (_o, _r, _sid, _general, _missed, sent) = back_from_away(238, 239, 1_000, 1_500).await;
         assert!(!sent.iter().any(is_newest_first), "the lookback's own rows turned the channel: {sent:?}");
+    }
+
+    // e15-a2-fix: one fresh held row never hides the missed stretch (R-A2-1)
+    /// R holds one fresh row of its own when it comes back: the return still turns, and R
+    /// takes every missed row, not only the first page's, and ends a whole holder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn a2_one_fresh_row_still_takes_every_missed_row() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let (_o, r, sid, general, _missed, sent) = back_from_away_with(240, 241, 100, 2_500, true).await;
+        assert!(sent.iter().any(is_newest_first), "the return never turned: {sent:?}");
+        assert_eq!(r.store().channel_held_from(&sid, &general), None, "the filled member does not answer as a whole holder");
     }
 }
