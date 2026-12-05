@@ -984,6 +984,10 @@ impl ServerState {
         if events.is_empty() && self.members.contains_key(master) && matches!(event, MemberEvent::Admit { .. }) {
             return;
         }
+        // The second layer of HOL-SEC-265, for the paths that apply without the rules.
+        if !self.folds_as_014() && !super::members::bounded(&events, &event) {
+            return;
+        }
         if !super::members::insert(&mut events, event) {
             return;
         }
@@ -2192,7 +2196,7 @@ impl ServerState {
             !by.is_empty()
         });
         self.pinned_post_author.retain(|c, authors| {
-            authors.retain(|m, a| pinned.get(c).is_some_and(|p| p.contains(m)) && crate::node::witness::peer_id_shape(&a.author));
+            authors.retain(|m, a| pinned.get(c).is_some_and(|p| p.contains(m)) && super::peer_id_shape(&a.author));
             !authors.is_empty()
         });
     }
@@ -2320,7 +2324,7 @@ impl ServerState {
     /// per pin, never replaced), and every field has the shape its signer checks.
     fn post_author_fits(&self, pinner: &str, channel_id: &str, mid: &str, pin: &HlcTimestamp, author: &str) -> bool {
         self.pin_target_ok(channel_id, mid)
-            && crate::node::witness::peer_id_shape(author)
+            && super::peer_id_shape(author)
             && self.pinned_messages.get(channel_id).is_some_and(|p| p.iter().any(|m| m == mid))
             && self.stamps.pins.get(channel_id).and_then(|x| x.get(mid)) == Some(pin)
             && self.pinned_by.get(channel_id).and_then(|x| x.get(mid)).is_some_and(|p| p == pinner)
@@ -2794,23 +2798,39 @@ impl ServerState {
             }
             // Voluntary leave for everyone but the Owner, who deletes instead.
             CrdtPayload::MemberRemoved { peer_id, .. } if *peer_id == op.author => {
-                role != MemberRole::Owner
+                role != MemberRole::Owner && (!new || self.closes_a_span(peer_id, MemberEvent::Leave { at: op.hlc.clone() }))
             }
+            // HOL-SEC-266: every sanction names a peer id; a kick or a mute names someone
+            // with a record, a ban without one is a pre-ban (264a). Here, never in
+            // `kick_allowed`: a withdrawal judges joiners who have no record yet.
             CrdtPayload::MemberRemoved { peer_id, seen } | CrdtPayload::MemberBanned { peer_id, seen } => {
+                let ban = matches!(op.payload, CrdtPayload::MemberBanned { .. });
                 self.kick_allowed(&role, perms, peer_id)
                     && seen.as_deref().is_none_or(super::voids::seen_well_formed)
                     && !self.removal_unresolved(op)
-                    && (!matches!(op.payload, CrdtPayload::MemberBanned { .. }) || !new || self.preban_fits(&role, &op.author, peer_id))
+                    && (!new
+                        || (super::peer_id_shape(peer_id)
+                            && if ban {
+                                self.preban_fits(&role, &op.author, peer_id)
+                            } else {
+                                self.has_record(peer_id) && self.closes_a_span(peer_id, MemberEvent::Remove { at: op.hlc.clone() })
+                            }))
             }
-            CrdtPayload::MemberMuted { peer_id, .. } => self.kick_allowed(&role, perms, peer_id),
-            // Only a ban in force, as stored: anything else would only mint a register.
+            CrdtPayload::MemberMuted { peer_id, .. } => {
+                self.kick_allowed(&role, perms, peer_id) && (!new || (super::peer_id_shape(peer_id) && self.has_record(peer_id)))
+            }
+            // Only a ban or a mute in force, as stored: anything else would only mint a register.
             CrdtPayload::MemberUnbanned { peer_id } => {
                 has(Permission::KICK_MEMBERS)
-                    && (!new || self.banned_members.get(peer_id).is_some_and(|r| *r.read()))
+                    && (!new || (super::peer_id_shape(peer_id) && self.banned_members.get(peer_id).is_some_and(|r| *r.read())))
                     && self.lifts_register(&role, self.banned_members.get(&super::resolve_identity(peer_id)))
             }
             CrdtPayload::MemberUnmuted { peer_id } => {
                 self.kick_allowed(&role, perms, peer_id)
+                    && (!new
+                        || (super::peer_id_shape(peer_id)
+                            && self.has_record(peer_id)
+                            && self.muted_members.get(peer_id).is_some_and(|r| *r.read() != 0)))
                     && self.lifts_register(&role, self.muted_members.get(&super::resolve_identity(peer_id)))
             }
             CrdtPayload::MemberAdded { .. } => self.admission_refusal(op).is_none(),
@@ -2899,7 +2919,7 @@ impl ServerState {
     /// `PREBANS_PER_AUTHOR` in force, the owner any number (HOL-SEC-264). Judged on the
     /// raw ids as stored, never the local resolver.
     fn preban_fits(&self, role: &MemberRole, author: &str, target: &str) -> bool {
-        let recorded = |id: &str| self.member_record.contains_key(id) || self.members.contains_key(id);
+        let recorded = |id: &str| self.has_record(id);
         if *role == MemberRole::Owner || recorded(target) || self.banned_members.get(target).is_some_and(|r| *r.read()) {
             return true;
         }
@@ -2909,6 +2929,17 @@ impl ServerState {
             .filter(|(id, r)| *r.read() && r.hlc().actor == author && !recorded(id))
             .count();
         held < super::limits::PREBANS_PER_AUTHOR
+    }
+
+    /// Whether `event`, a leave or removal of `master`, closes a span open at its clock:
+    /// one closer per span (HOL-SEC-265). A ban needs none; it then writes no event.
+    fn closes_a_span(&self, master: &str, event: MemberEvent) -> bool {
+        super::members::bounded(&self.events_of(master), &event)
+    }
+
+    /// A current member, or a departed one with spans; judged on the raw id.
+    fn has_record(&self, id: &str) -> bool {
+        self.members.contains_key(id) || self.member_record.contains_key(id)
     }
 
     /// A live channel stays; a fresh one needs a live place and, unless its id is still
@@ -3020,6 +3051,11 @@ impl ServerState {
         }
         let event = MemberEvent::Admit { at: op.hlc.clone(), by: op.author.clone(), ask: ask.at, name: String::new() };
         let events = self.events_of(target);
+        // HOL-SEC-265: no second note by one author, none past the admitter cap, none in a
+        // closed span.
+        if new_rules && !super::members::bounded(&events, &event) {
+            return Some(AdmissionRefusal::Record);
+        }
         let extends = match super::members::admission(&events, &event) {
             super::members::Admission::Repeat => return None,
             super::members::Admission::Ignored | super::members::Admission::Rewrites => {
@@ -3139,7 +3175,7 @@ impl ServerState {
         joiner: &str,
         withdrawal: &super::operations::JoinWithdrawal,
     ) -> bool {
-        crate::node::witness::peer_id_shape(joiner)
+        super::peer_id_shape(joiner)
             && self.kick_allowed(role, perms, joiner)
             && !self.is_member(joiner)
             && u64::try_from(withdrawal.at).is_ok_and(|at| at <= op.hlc.physical_ms)
@@ -3602,8 +3638,11 @@ mod tests {
 
     #[test]
     fn op_allowed_ingest_matrix() {
+        // Sanction targets pass the peer id shape (HOL-SEC-266).
+        const BOB: &str = "bobbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const GONE: &str = "gonebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let mut s = test_state("s1".into(), "S".into(), "owner".into());
-        for id in ["admin", "moder", "alice", "bob"] {
+        for id in ["admin", "moder", "alice", BOB] {
             let op = s.create_op(CrdtPayload::MemberAdded {
                 peer_id: id.into(),
                 display_name: id.into(),
@@ -3640,7 +3679,7 @@ mod tests {
         }
         // Held, so the unassign and removal rows judge the permission (HOL-SEC-263).
         for payload in [
-            CrdtPayload::LabelAssigned { label_id: "l1".into(), peer_id: "bob".into() },
+            CrdtPayload::LabelAssigned { label_id: "l1".into(), peer_id: BOB.into() },
             CrdtPayload::LabelAssigned { label_id: "lacc".into(), peer_id: "alice".into() },
             CrdtPayload::EmojiAdded { name: "pog".into(), hash: "b".repeat(64), animated: false },
             CrdtPayload::StickerAdded { hash: "a".repeat(64), name: "s".into(), pack: "p".into(), animated: false, w: 1, h: 1 },
@@ -3648,8 +3687,10 @@ mod tests {
             let op = s.create_op(payload);
             let _ = s.apply_op(&op);
         }
-        let ban = op_by(&mut s, "moder", CrdtPayload::MemberBanned { peer_id: "gone".into(), seen: None });
+        let ban = op_by(&mut s, "moder", CrdtPayload::MemberBanned { peer_id: GONE.into(), seen: None });
         let _ = s.apply_op(&ban);
+        let muted = op_by(&mut s, "moder", CrdtPayload::MemberMuted { peer_id: BOB.into(), expires_at: u64::MAX });
+        let _ = s.apply_op(&muted);
 
         let ch = |cid: &str| CrdtPayload::ChannelRenamed {
             channel_id: cid.into(),
@@ -3665,7 +3706,7 @@ mod tests {
             ("alice", CrdtPayload::ChannelLayoutUpdated { layout_json: "[]".into() }, false),
             // RoleChanged goes through can_change_role (tier-gated).
             ("owner", CrdtPayload::RoleChanged { peer_id: "alice".into(), role: MemberRole::Moderator, priority: 3 }, true),
-            ("alice", CrdtPayload::RoleChanged { peer_id: "bob".into(), role: MemberRole::Admin, priority: 0 }, false),
+            ("alice", CrdtPayload::RoleChanged { peer_id: BOB.into(), role: MemberRole::Admin, priority: 0 }, false),
             // Server rename/settings: Owner or Admin only.
             ("admin", CrdtPayload::ServerRenamed { new_name: "X".into() }, true),
             ("moder", CrdtPayload::ServerSettingChanged { key: "k".into(), value: "v".into() }, false),
@@ -3683,19 +3724,19 @@ mod tests {
             ("owner", CrdtPayload::ServerSettingChanged { key: HOME_RELAY_KEY.into(), value: "wss://relay.example.org/ws".into() }, false),
             // MemberRemoved: voluntary self-leave always; kicks need KICK_MEMBERS + outrank.
             ("alice", CrdtPayload::MemberRemoved { peer_id: "alice".into(), seen: None }, true),
-            ("alice", CrdtPayload::MemberRemoved { peer_id: "bob".into(), seen: None }, false),
-            ("moder", CrdtPayload::MemberRemoved { peer_id: "bob".into(), seen: None }, true),
+            ("alice", CrdtPayload::MemberRemoved { peer_id: BOB.into(), seen: None }, false),
+            ("moder", CrdtPayload::MemberRemoved { peer_id: BOB.into(), seen: None }, true),
             ("moder", CrdtPayload::MemberRemoved { peer_id: "admin".into(), seen: None }, false),
             // MemberAdded: any current member, on the joiner's own ask; a stranger no.
             ("alice", add_on_ask(30, 1, None), true),
             ("stranger", add_on_ask(31, 1, None), false),
             // Nickname / Twitch / pledge: self or Owner/Admin.
             ("alice", CrdtPayload::NicknameChanged { peer_id: "alice".into(), nickname: "a".into() }, true),
-            ("alice", CrdtPayload::NicknameChanged { peer_id: "bob".into(), nickname: "x".into() }, false),
+            ("alice", CrdtPayload::NicknameChanged { peer_id: BOB.into(), nickname: "x".into() }, false),
             ("alice", CrdtPayload::TwitchUsernameChanged { peer_id: "alice".into(), twitch_username: "tv".into() }, true),
-            ("alice", CrdtPayload::TwitchUsernameChanged { peer_id: "bob".into(), twitch_username: "tv".into() }, false),
-            ("admin", CrdtPayload::StoragePledgeChanged { peer_id: "bob".into(), pledge_bytes: 1 }, true),
-            ("alice", CrdtPayload::StoragePledgeChanged { peer_id: "bob".into(), pledge_bytes: 1 }, false),
+            ("alice", CrdtPayload::TwitchUsernameChanged { peer_id: BOB.into(), twitch_username: "tv".into() }, false),
+            ("admin", CrdtPayload::StoragePledgeChanged { peer_id: BOB.into(), pledge_bytes: 1 }, true),
+            ("alice", CrdtPayload::StoragePledgeChanged { peer_id: BOB.into(), pledge_bytes: 1 }, false),
             // Pins need MANAGE_CHANNELS (moderator lacks it).
             ("admin", CrdtPayload::MessagePinned { channel_id: "c".into(), message_id: "m".into() }, true),
             ("moder", CrdtPayload::MessageUnpinned { channel_id: "c".into(), message_id: "m".into() }, false),
@@ -3704,15 +3745,15 @@ mod tests {
             ("admin", CrdtPayload::RolePermissionsChanged { role: "admin".into(), permissions: 0 }, false),
             ("moder", CrdtPayload::RolePermissionsChanged { role: "member".into(), permissions: 0 }, false),
             // Ban / unban / mute / unmute: KICK_MEMBERS (+outrank for targeted ones).
-            ("moder", CrdtPayload::MemberBanned { peer_id: "bob".into(), seen: None }, true),
+            ("moder", CrdtPayload::MemberBanned { peer_id: BOB.into(), seen: None }, true),
             ("moder", CrdtPayload::MemberBanned { peer_id: "admin".into(), seen: None }, false),
-            ("alice", CrdtPayload::MemberBanned { peer_id: "bob".into(), seen: None }, false),
-            ("moder", CrdtPayload::MemberUnbanned { peer_id: "gone".into() }, true),
-            ("alice", CrdtPayload::MemberUnbanned { peer_id: "gone".into() }, false),
-            ("moder", CrdtPayload::MemberUnbanned { peer_id: "bob".into() }, false),
-            ("moder", CrdtPayload::MemberMuted { peer_id: "bob".into(), expires_at: u64::MAX }, true),
-            ("alice", CrdtPayload::MemberMuted { peer_id: "bob".into(), expires_at: u64::MAX }, false),
-            ("moder", CrdtPayload::MemberUnmuted { peer_id: "bob".into() }, true),
+            ("alice", CrdtPayload::MemberBanned { peer_id: BOB.into(), seen: None }, false),
+            ("moder", CrdtPayload::MemberUnbanned { peer_id: GONE.into() }, true),
+            ("alice", CrdtPayload::MemberUnbanned { peer_id: GONE.into() }, false),
+            ("moder", CrdtPayload::MemberUnbanned { peer_id: BOB.into() }, false),
+            ("moder", CrdtPayload::MemberMuted { peer_id: BOB.into(), expires_at: u64::MAX }, true),
+            ("alice", CrdtPayload::MemberMuted { peer_id: BOB.into(), expires_at: u64::MAX }, false),
+            ("moder", CrdtPayload::MemberUnmuted { peer_id: BOB.into() }, true),
             // Channel access / moderation settings: MANAGE_CHANNELS.
             ("admin", CrdtPayload::ChannelVisibilityChanged { channel_id: "c".into(), visibility: "everyone".into() }, true),
             ("alice", CrdtPayload::ChannelPostingChanged { channel_id: "c".into(), posting: "everyone".into() }, false),
@@ -3742,21 +3783,21 @@ mod tests {
             ("alice", CrdtPayload::LabelUpdated { label_id: "l1".into(), name: "L".into(), color: "#fff".into(), access: None }, false),
             ("alice", CrdtPayload::LabelDeleted { label_id: "l1".into() }, false),
             ("alice", CrdtPayload::LabelAssigned { label_id: "l1".into(), peer_id: "alice".into() }, true),
-            ("alice", CrdtPayload::LabelAssigned { label_id: "l1".into(), peer_id: "bob".into() }, false),
+            ("alice", CrdtPayload::LabelAssigned { label_id: "l1".into(), peer_id: BOB.into() }, false),
             ("alice", CrdtPayload::LabelAssigned { label_id: "lacc".into(), peer_id: "alice".into() }, false),
             ("alice", CrdtPayload::LabelUnassigned { label_id: "lacc".into(), peer_id: "alice".into() }, false),
             ("alice", CrdtPayload::LabelAssigned { label_id: "ghost".into(), peer_id: "alice".into() }, false),
-            ("admin", CrdtPayload::LabelAssigned { label_id: "lacc".into(), peer_id: "bob".into() }, true),
-            ("admin", CrdtPayload::LabelUnassigned { label_id: "l1".into(), peer_id: "bob".into() }, true),
+            ("admin", CrdtPayload::LabelAssigned { label_id: "lacc".into(), peer_id: BOB.into() }, true),
+            ("admin", CrdtPayload::LabelUnassigned { label_id: "l1".into(), peer_id: BOB.into() }, true),
             // Label gates + grants: MANAGE_CHANNELS.
             ("admin", CrdtPayload::ChannelVisibilityLabelsChanged { channel_id: "c".into(), labels: vec!["lacc".into()] }, true),
             ("alice", CrdtPayload::ChannelVisibilityLabelsChanged { channel_id: "c".into(), labels: vec!["lacc".into()] }, false),
             ("admin", CrdtPayload::ChannelPostingLabelsChanged { channel_id: "c".into(), labels: vec![] }, true),
             ("moder", CrdtPayload::ChannelPostingLabelsChanged { channel_id: "c".into(), labels: vec![] }, false),
-            ("admin", CrdtPayload::ChannelGrantSet { channel_id: "c".into(), peer_id: "bob".into(), expires_at: u64::MAX }, true),
-            ("alice", CrdtPayload::ChannelGrantSet { channel_id: "c".into(), peer_id: "bob".into(), expires_at: u64::MAX }, false),
-            ("admin", CrdtPayload::ChannelGrantRevoked { channel_id: "c".into(), peer_id: "bob".into() }, true),
-            ("moder", CrdtPayload::ChannelGrantRevoked { channel_id: "c".into(), peer_id: "bob".into() }, false),
+            ("admin", CrdtPayload::ChannelGrantSet { channel_id: "c".into(), peer_id: BOB.into(), expires_at: u64::MAX }, true),
+            ("alice", CrdtPayload::ChannelGrantSet { channel_id: "c".into(), peer_id: BOB.into(), expires_at: u64::MAX }, false),
+            ("admin", CrdtPayload::ChannelGrantRevoked { channel_id: "c".into(), peer_id: BOB.into() }, true),
+            ("moder", CrdtPayload::ChannelGrantRevoked { channel_id: "c".into(), peer_id: BOB.into() }, false),
             // Emotes: MANAGE_EMOTES + grammar validation at ingest.
             ("admin", CrdtPayload::EmojiAdded { name: "pog".into(), hash: "a".repeat(64), animated: false }, true),
             ("admin", CrdtPayload::EmojiAdded { name: "Bad Name".into(), hash: "a".repeat(64), animated: false }, false),
@@ -6296,8 +6337,12 @@ mod tests {
             label_id: "l".into(), peer_id: "stranger".into(),
         }));
 
-        apply_as(&mut s, "moder", CrdtPayload::MemberRemoved { peer_id: "bob".into(), seen: None });
-        assert!(!allowed(&mut s, "bob", nick("bob")), "a kicked member's self op");
+        // A sanction names a peer id (HOL-SEC-266).
+        let bob = keys(33).1;
+        let op = s.create_op(CrdtPayload::MemberAdded { peer_id: bob.clone(), display_name: "b".into(), follow: None, ask: None });
+        s.apply_op(&op).unwrap();
+        apply_as(&mut s, "moder", CrdtPayload::MemberRemoved { peer_id: bob.clone(), seen: None });
+        assert!(!allowed(&mut s, &bob, nick(&bob)), "a kicked member's self op");
 
         let rename = CrdtPayload::ServerRenamed { new_name: "Mine".into() };
         assert!(allowed(&mut s, "owner", rename.clone()));
@@ -6319,7 +6364,8 @@ mod tests {
         let mut s = ranked_fixture();
         assert!(allowed(&mut s, "alice", add(CAROL, None)), "any member admits");
         apply_as(&mut s, "alice", add(DAVE, None));
-        assert!(allowed(&mut s, "alice", add(DAVE, None)), "re-adding a member is a no-op");
+        assert!(!allowed(&mut s, "alice", add(DAVE, None)), "one admitter notes a span once (HOL-SEC-265)");
+        assert!(allowed(&mut s, "moder", add(DAVE, None)), "another member's note of it passes");
         apply_as(&mut s, "moder", CrdtPayload::MemberBanned { peer_id: keys(MALLORY).1, seen: None });
         assert!(!allowed(&mut s, "alice", add(MALLORY, None)), "a banned identity");
 
@@ -6414,12 +6460,16 @@ mod tests {
     #[test]
     fn authz_moderation_edges_respect_rank() {
         let mut s = ranked_fixture();
-        apply_as(&mut s, "admin", CrdtPayload::MemberBanned { peer_id: "mallory".into(), seen: None });
-        assert!(!allowed(&mut s, "moder", CrdtPayload::MemberUnbanned { peer_id: "mallory".into() }));
-        assert!(allowed(&mut s, "admin", CrdtPayload::MemberUnbanned { peer_id: "mallory".into() }));
-        apply_as(&mut s, "admin", CrdtPayload::MemberMuted { peer_id: "alice".into(), expires_at: u64::MAX });
-        assert!(!allowed(&mut s, "moder", CrdtPayload::MemberUnmuted { peer_id: "alice".into() }));
-        assert!(allowed(&mut s, "admin", CrdtPayload::MemberUnmuted { peer_id: "alice".into() }));
+        // Sanctions name peer ids (HOL-SEC-266).
+        let (mallory, carol) = (keys(31).1, keys(30).1);
+        let op = s.create_op(CrdtPayload::MemberAdded { peer_id: carol.clone(), display_name: "c".into(), follow: None, ask: None });
+        s.apply_op(&op).unwrap();
+        apply_as(&mut s, "admin", CrdtPayload::MemberBanned { peer_id: mallory.clone(), seen: None });
+        assert!(!allowed(&mut s, "moder", CrdtPayload::MemberUnbanned { peer_id: mallory.clone() }));
+        assert!(allowed(&mut s, "admin", CrdtPayload::MemberUnbanned { peer_id: mallory }));
+        apply_as(&mut s, "admin", CrdtPayload::MemberMuted { peer_id: carol.clone(), expires_at: u64::MAX });
+        assert!(!allowed(&mut s, "moder", CrdtPayload::MemberUnmuted { peer_id: carol.clone() }));
+        assert!(allowed(&mut s, "admin", CrdtPayload::MemberUnmuted { peer_id: carol }));
 
         let op = s.create_op(CrdtPayload::MemberAdded {
             peer_id: "admin2".into(), display_name: "a2".into(), follow: None,
@@ -6617,6 +6667,9 @@ mod pace_tests;
 #[cfg(test)]
 #[path = "channel_cap_tests.rs"]
 mod channel_cap_tests;
+#[cfg(test)]
+#[path = "member_bounds_tests.rs"]
+mod member_bounds_tests;
 #[cfg(test)]
 #[path = "pin_author_tests.rs"]
 mod pin_author_tests;

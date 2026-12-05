@@ -52,6 +52,10 @@ pub(crate) const PREBANS_PER_AUTHOR: usize = 64;
 /// churn (HOL-SEC-264).
 pub(crate) const MAX_SPANS_PER_IDENTITY: usize = 32;
 
+/// Distinct members recorded admitting one span: answerers race, three at most in practice
+/// (HOL-SEC-265).
+pub(crate) const MAX_ADMITTERS_PER_SPAN: usize = 16;
+
 /// Bytes of the display name an admission carries. The answerer writes the joiner's
 /// short id (11 characters), so no honest admission meets it.
 pub(crate) const MAX_ADMISSION_NAME_BYTES: usize = 64;

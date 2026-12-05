@@ -97,6 +97,11 @@ pub(crate) fn valid_channel_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// A peer id as the relay's `is_peer_id_shape` reads one: 40 to 64 base58 characters.
+pub(crate) fn peer_id_shape(id: &str) -> bool {
+    (40..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
+}
+
 /// Emote hashes are full SHA-256 hex (content addressing IS the integrity
 /// check — receivers verify bytes against this before caching).
 pub(crate) fn valid_emote_hash(hash: &str) -> bool {

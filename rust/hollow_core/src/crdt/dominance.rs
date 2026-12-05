@@ -272,9 +272,12 @@ impl Judge<'_> {
                 reg_at(s.channel_grants.get(channel_id).and_then(|m| m.get(peer_id)).map(|r| r.hlc()))
             }
             P::MemberUnbanned { peer_id } => reg_at(s.banned_members.get(peer_id).map(|r| r.hlc())),
+            // A ban that found no span open at its clock wrote no event (HOL-SEC-265): its
+            // register alone decides it, else a replayed ban would ride every log.
             P::MemberBanned { peer_id, .. } => {
+                let remove = MemberEvent::Remove { at: at.clone() };
                 reg_at(s.banned_members.get(peer_id).map(|r| r.hlc()))
-                    && self.holds_event(peer_id, &MemberEvent::Remove { at: at.clone() })
+                    && (self.holds_event(peer_id, &remove) || !members::bounded(&s.events_of(peer_id), &remove))
             }
             P::MemberAdded { peer_id, display_name, ask, .. } => {
                 let ask = ask.as_ref().map_or(members::LEGACY_ASK, |a| a.at);
