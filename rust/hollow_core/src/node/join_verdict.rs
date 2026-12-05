@@ -127,11 +127,12 @@ pub(crate) fn verdict(
     if state.is_nsfw() && !nsfw_confirmed {
         return refuse(format!("nsfw_confirm:{}", state.name()), false);
     }
-    // Last, so every refusal a joiner can act on is told first. The span cap never clears,
-    // so it is told; the pace clears within the day, so its joiner waits unanswered.
+    // Last, so every refusal a joiner can act on is told first. Past the span cap only a
+    // moderator or the owner admits: anyone else tells the joiner, and leaves the ask open
+    // for staff. The pace clears within the day, so its joiner waits unanswered.
     if !already_member {
         match answered_refusal(state, member_master, ask, twitch_proof_json) {
-            Some(AdmissionRefusal::Spans) => return refuse(REJOIN_LIMIT.into(), true),
+            Some(AdmissionRefusal::Spans) if !staff(state, local_master) => return refuse(REJOIN_LIMIT.into(), false),
             Some(AdmissionRefusal::Pace) => return Verdict::Wait,
             _ => {}
         }
@@ -139,8 +140,14 @@ pub(crate) fn verdict(
     Verdict::Admit
 }
 
-/// The refusal an identity that holds `MAX_SPANS_PER_IDENTITY` spans gets (HOL-SEC-264).
+/// The refusal a non-staff answerer gives an identity that holds `MAX_SPANS_PER_IDENTITY`
+/// spans (HOL-SEC-264); a moderator or the owner still admits it.
 pub(crate) const REJOIN_LIMIT: &str = "rejoin_limit";
+
+/// A moderator, an admin or the owner, as the fold reads our identity's role.
+fn staff(state: &ServerState, local_master: &str) -> bool {
+    state.is_member(local_master) && matches!(state.get_role(local_master), MemberRole::Owner | MemberRole::Admin | MemberRole::Moderator)
+}
 
 /// The display name an admission carries: the joiner's short id.
 pub(crate) fn admission_name(master: &str) -> String {

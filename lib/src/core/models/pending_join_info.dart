@@ -82,9 +82,9 @@ String pendingJoinReasonText(String reason) {
     return 'This request was withdrawn. Request again to join.';
   }
 
-  // The server keeps a bounded history per person, and this one is full for good.
+  // The server keeps a bounded history per person; past it only staff admit.
   if (reason == 'rejoin_limit') {
-    return 'You have left and rejoined this server too many times to join it again.';
+    return 'You have left and rejoined this server too many times. A moderator or the owner can still let you in.';
   }
 
   return reason.trim().isEmpty ? 'The request was declined' : reason;

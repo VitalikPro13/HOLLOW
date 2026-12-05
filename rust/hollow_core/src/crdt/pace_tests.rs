@@ -267,9 +267,10 @@ fn a_014_answerer_never_waits() {
     assert_eq!(v, Verdict::Admit);
 }
 
-/// The span cap never clears, so its joiner is told instead of left waiting.
+/// Past the span cap a member's answer tells the joiner and leaves the ask open; a
+/// moderator's or the owner's admits (Vitalik, Dec 5).
 #[test]
-fn the_span_cap_is_refused_with_a_reason_never_a_wait() {
+fn past_the_span_cap_only_staff_admit() {
     let (mut s, owner) = server(5000);
     let (churn, churn_id) = joiner(0);
     let wall = crate::crdt::hlc::wall_clock_ms();
@@ -279,7 +280,18 @@ fn the_span_cap_is_refused_with_a_reason_never_a_wait() {
         leave(&mut s, &churn_id, at + 10);
         at += 1000;
     }
+    let (member, member_id) = joiner(1);
+    let (moder, moder_id) = joiner(2);
+    admit(&mut s, &owner, &member, at);
+    admit(&mut s, &owner, &moder, at + 1);
+    let op = s.create_op(CrdtPayload::RoleChanged { peer_id: moder_id.clone(), role: MemberRole::Moderator, priority: MemberRole::Moderator.priority() });
+    s.apply_op(&op).unwrap();
     let ask = JoinAsk::sign_for_invite("s1", wall as i64, &key_text(9), &churn).unwrap();
-    assert_eq!(verdict_of(&s, &churn, &ask), Verdict::Refuse { reason: join_verdict::REJOIN_LIMIT.into(), settles: true });
-    assert!(!join_verdict::may_keep(&verdict_of(&s, &churn, &ask), "s1", &churn_id, false, false, Some(&ask)), "a refused ask keeps nothing");
+    let by = |answerer: &str| join_verdict::verdict(&s, &churn_id, false, false, Some(&ask), false, None, false, answerer, |_| false);
+    let refused = by(&member_id);
+    assert_eq!(refused, Verdict::Refuse { reason: join_verdict::REJOIN_LIMIT.into(), settles: false }, "a member tells, the ask stays open");
+    assert!(!join_verdict::may_keep(&refused, "s1", &churn_id, false, false, Some(&ask)), "a refused ask keeps nothing");
+    assert_eq!(by(&moder_id), Verdict::Admit, "a moderator admits the 33rd span");
+    assert_eq!(by(&owner), Verdict::Admit, "the owner admits the 33rd span");
+    let _ = moder;
 }
