@@ -1,7 +1,7 @@
 # HOL-SEC-278: a camera raw file other than DNG left with its location
 
 ```
-ID:          HOL-SEC-278                 Status: Fixed, pending release
+ID:          HOL-SEC-278                 Status: Fixed in 0.14.4
 Severity:    Low                         (Impact L: the place a photo was taken, from the
                                           GPS IFD, XMP or a maker note, reaches every
                                           recipient, the server's vault holders included;
@@ -17,9 +17,9 @@ Boundary:    TB-2
 Traces to:   R-AR-11, R-RB-03, C-FILES-03
 Attacker:    any recipient of a DM or channel post, any holder of the server's vault key
 Found:       2026-12-04 (HOL-SEC-277 review, Q1)
-Affected:    every client through 0.14.4
-Fix commit:  pending (local branch security/hol-sec-278-raw-location)
-Disclosure:  published with the release that ships the fix
+Affected:    every client through 0.14.3
+Fix commit:  596eba2e, fab96fe3
+Disclosure:  published with 0.14.4
 ```
 
 ## Description
