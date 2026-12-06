@@ -19,8 +19,11 @@ Component:   rust/hollow_core/src/crdt/limits.rs (new), crdt/server_state.rs
              accept_join_snapshot, checkpoint_overflows), node/sync_handler.rs
              (author_due_checkpoints, the grant handlers), node/join_verdict.rs
              (owner_notice_due), node/types.rs and api/network.rs (CheckpointTooLarge)
+             session A's families: crdt/lock_state.rs, node/lock_keeper.rs,
+             crdt/dominance.rs (JoinLock arm), crdt/refold.rs, crdt/refold_write.rs,
+             crdt/operations.rs (MAX_ENDORSED_REFS, MAX_POSTS_UNTIL)
 Boundary:    TB-2 (peer to device)
-Traces to:   R-CR-22, R-CR-23, R-CR-24, R-CR-32
+Traces to:   R-CR-22, R-CR-23, R-CR-24, R-CR-32, R-CR-33, R-CR-34
 Attacker:    a member whose role holds MANAGE_CHANNELS
 Found:       2026-11-23 (session A's CRDT review, designed and built by session B)
 Affected:    every release through 0.14.4
@@ -89,6 +92,14 @@ under the cap, and the owner was not told.
 - **Owner notice.** When a checkpoint does not fit, the owner's device emits
   `NetworkEvent::CheckpointTooLarge` at most once a day per server
   (`join_verdict::owner_notice_due`, a RAM map bounded at 256).
+- **Session A's families (R-CR-33, R-CR-34).** The join lock keeps grants only for its two
+  newest change keys, 256 grant keys each (the holder with the most keys loses first, the
+  owner's first 8 keys always stay), the owner's 4 newest grants per key and anyone else's
+  newest; the keeper grants only what the fold keeps, so no grant is handed back and forth.
+  The chain (256 links) is unchanged: the relay re-verifies it from its base. A checkpoint
+  carries 256 endorsed refs, 256 post windows, at most 128 answered re-fold entries beside
+  the 256 unanswered, 64 review items a page with the continuation, and 1,024 answer keys
+  in all. The signed shapes (`hollow-refold1`, `hollow-refold-answer1`) are unchanged.
 - **Upgrade.** These rules ship under one fold-rules generation bump (`FOLD_RULES` 3, shared
   with HOL-SEC-261..266 and the 0.14.4 rules; R-CR-32), so the first start of this build
   folds every anchored server once, and a legacy state has its stamp keys trimmed on load
@@ -105,15 +116,43 @@ on 0.15 (a grant 0.15 refuses opens nothing there). A 0.14.x replica holds no fl
 generation. A 0.14.x owner's checkpoint makes every replica take that owner's verdicts, as
 before. Ops are unchanged on the wire.
 
+For session A's families: a 0.14.x replica keeps more lock grants (nine change keys, four
+per key, no key cap), so a staff device past the cap can still open a change key there; a
+0.14.x owner device in a mixed owner shows a continuation's earlier items again (it walks
+with no `below` filter) and keeps up to 1,024 answered entries in the checkpoints it
+writes, which the next 0.15 owner checkpoint bounds again. A 0.14 entry listed with up to
+256 items keeps them until answered.
+
 ## Residuals
 
-- OPEN (session A's families): `limits_tests::the_state_at_every_cap_fits_one_checkpoint_and_one_settling`
-  holds every family this track bounds within its share (about 10 MiB of the 12 MiB budget,
-  measured at the worst bytes with real 52-character identity ids). The join lock's grants
-  (53 MiB at their bounds) and the carried re-fold and retire sets (123 MiB) still have no
-  byte bound below the 16 MiB checkpoint cap; `the_whole_state_at_every_cap_fits_the_budget`
-  stays ignored until their caps meet the proposed shares. A checkpoint past 16 MiB is
-  refused by every receiver and the owner is told (`CheckpointTooLarge`).
+- OPEN (session A's families, a cap decision pending): with session A's caps the join key
+  and lock measure 0.442 MiB (was 53.36), the carried retires and re-folds 1.008 MiB (was
+  123.18), the settling 0.266 MiB, together 1.716 MiB against the 1.49 MiB A's shares may
+  take; the whole state at every cap with the largest settling is 11.975 MiB, inside the
+  12 MiB budget only through the slack in this track's shares.
+  `the_whole_state_at_every_cap_fits_the_budget` stays ignored until Vitalik picks the
+  rest. What the caps built so far cost:
+  - a staff device past the 256 grant keys of a change key holds no change key and cannot
+    move the lock itself (with 8 devices each, more than 31 staff identities besides the
+    owner); it asks no one, the fold simply never keeps its grant, and no keeper offers it;
+  - the protection against a garbage grant (a mod sealing junk under another staff key) is
+    4 grants deep for the owner's keys and 1 for everyone else's, and a mod can file grants
+    under any staff identity, the owner's included, and push that identity's real grants
+    out of the cap; the owner then starts the chain over;
+  - grants of change keys older than the two newest are gone, so a mod extends at most the
+    lock just below the relay's newest one (`fork_point`); past that the owner resets;
+  - re-fold reviews list 64 items a page; a person's answer to a full page opens the next
+    page (the continuation, now built), a 30-day timeout does not;
+  - at most 128 answered re-fold entries ride a checkpoint (the oldest `at` going), and
+    past 1,024 answer keys in all the oldest answers keep only their outcome, signed again
+    by the writing owner device (their history shows that device and no item lists);
+  - 256 endorsed refs and 256 post windows in all. Endorsed refs live only until the ops
+    they name are folded into a checkpoint, so the cap limits ops of retired devices the
+    owner has not received yet. Post windows do NOT age out between bases: every removed
+    device keeps one for the server's life, so once 256 newer windows exist an old one is
+    dropped, and a replica that holds neither that window nor the retire refuses that
+    device's posts dated after the cut (in a busy server, roughly half a year of device
+    removals). Open for Vitalik: a per-window age bound or 0.16 compaction.
 - Member records have no count bound in 0.15 (the span cap is the answerer's, `FOLD_PACE`):
   what the budget leaves (3.98 MiB) holds about 4,080 departed identities at a typical 1 KB
   (8 days of full default pace) or 617 at the worst single span (6.8 KB); 0.16 evicts
@@ -149,5 +188,16 @@ before. Ops are unchanged on the wire.
 `crdt::record::tests::records_never_carry_a_pin_companion`; `join_verdict::notice_tests::an_owner_notice_shows_once_a_day_per_server_and_kind`;
 `crdt::table_014_tests::a_014_style_fold_and_ours_differ_only_where_the_table_says`;
 `crdt::hold::tests::a_part_a_hold_keeps_its_rows_through_a_floor_advance`.
+`crdt::limits_tests::the_whole_state_at_every_cap_fits_the_budget`; join lock (R-CR-33):
+`crdt::lock_state::tests::{a_grant_flood_keeps_the_lock_within_its_bounds,
+the_kept_grants_do_not_depend_on_the_order_ops_fold_in,
+decides_is_true_exactly_when_folding_the_op_changes_nothing,
+a_tie_between_holders_is_not_broken_by_their_ids}`,
+`node::lock_keeper::tests::grants_past_the_key_cap_settle_with_no_churn`, harness
+`a260_grants_past_the_key_cap_never_churn`; carried sets (R-CR-34):
+`crdt::refold::tests::{answered_entries_past_the_cap_go_oldest_first,
+answers_past_the_key_budget_keep_their_outcome}`,
+`crdt::refold_write::tests::{a_full_page_answered_continues_below_it,
+a_checkpoint_bounds_the_answers_it_carries}`.
 *Planned*: `a_backdated_public_opening_under_the_floor_is_still_named_and_closed`,
-`a_014_replica_on_a_compacted_base_regains_nothing_by_replay`, and the budget test of R-CR-32.
+`a_014_replica_on_a_compacted_base_regains_nothing_by_replay`.

@@ -85397,3 +85397,70 @@ async fn sec264_a_restarted_joiner_keeps_its_wait() {
     assert!(waiting(&j), "the wait survives the restart");
     drop((o, m, j, relay));
 }
+
+// e15a-a260-budget
+/// HOL-SEC-260: past the grant key cap the fold evicts a staff device's grant, and no
+/// keeper offers it again: the owner (who holds the change key) and the mod (who lost
+/// its grant) write no join lock op for longer than a grant round's gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a260_grants_past_the_key_cap_never_churn() {
+    use crate::crdt::lock_state::MAX_GRANT_KEYS;
+    use crate::crdt::operations::CrdtPayload;
+    use std::collections::BTreeMap;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, j, server_id) = owner_member_and_joiner(&relay, 232, 233, 234).await;
+    o.cmd_tx
+        .send(NodeCommand::ChangeRole { server_id: server_id.clone(), peer_id: m.master_id.clone(), new_role: "moderator".into() })
+        .await
+        .unwrap();
+    let m_device = relay.device_kp(&m.device_id);
+    let o_device = relay.device_kp(&o.device_id);
+    let m_key = super::join_lock::grant_key(&m.master_id, &m.device_id);
+    let tip = relay_tip(&relay, &server_id);
+    assert!(
+        wait_until(15, async || {
+            m.live_server_state(&server_id).await.is_some_and(|s| change_key_for(&server_id, &s, &tip, &m.master_kp, &m_device).is_some())
+        })
+        .await,
+        "precondition: the new mod is handed the change key",
+    );
+
+    // Grants filed under the mod for devices that sort before its own: 256 of them, so
+    // with the owner's key the mod's own device ranks past the cap.
+    let lane = crate::crdt::hlc::lane_of(&o_device.peer_id());
+    for batch in 0..(MAX_GRANT_KEYS / 8) as u32 {
+        let grants: BTreeMap<String, String> = (0..8u32)
+            .map(|d| {
+                let i = batch * 8 + d;
+                (super::join_lock::grant_key(&m.master_id, &format!("1111{i:05}")), format!("{:0>44}.{:0>64}", i, i))
+            })
+            .collect();
+        let mut op = forge_crdt_op(&server_id, &o.master_id, CrdtPayload::JoinLock { link: tip.clone(), door: None, grants }, 0, None);
+        op.hlc.counter = lane + crate::crdt::hlc::LANES * (batch + 1);
+        let pk = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, o.master_kp.public_key_protobuf());
+        op.sign(&o.master_kp, &pk);
+        op.sign_device(&o_device);
+        carry_as(&m, &o, crdt_broadcast(&server_id, &op)).await;
+        carry_as(&o, &m, crdt_broadcast(&server_id, &op)).await;
+    }
+    let settled = async |n: &TestNode| {
+        n.live_server_state(&server_id).await.is_some_and(|s| {
+            let keys: Vec<&str> = s.join_lock.grant_keys(&tip.change).collect();
+            keys.len() == MAX_GRANT_KEYS && !keys.contains(&m_key.as_str())
+        })
+    };
+    assert!(wait_until(20, async || settled(&o).await && settled(&m).await).await, "the fold keeps the cap and evicts the mod's own grant");
+
+    let lock_ops = async |n: &TestNode| {
+        n.live_server_state(&server_id).await.map_or(0, |s| s.op_log.iter().filter(|op| matches!(op.payload, CrdtPayload::JoinLock { .. })).count())
+    };
+    let before = (lock_ops(&o).await, lock_ops(&m).await);
+    sleep_ms(75_000).await; // absence: a grant round re-offering an evicted key comes every 60 s
+    assert_eq!((lock_ops(&o).await, lock_ops(&m).await), before, "no keeper offered an evicted grant again");
+    assert!(settled(&o).await && settled(&m).await, "and the lock still holds the cap");
+    drop((o, m, j, relay));
+}

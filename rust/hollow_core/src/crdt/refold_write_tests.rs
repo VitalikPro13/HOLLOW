@@ -888,3 +888,80 @@ fn t5b_a_lost_lanes_companion_is_reverted_with_its_pin() {
     assert_eq!(w.owner.pin_post_author(&general, "m-r"), None, "the lost lane's companion outlived the revert");
     assert_eq!(w.owner.pin_author(&general, "m-r"), Some(keys(MOD).1), "the kept device's re-pin was undone with the lane's companion");
 }
+
+/// Section 8.3 (R34-12), HOL-SEC-260: an answer to a full page of `MAX_REVIEW` items
+/// turns the entry into its continuation (`below` = the oldest stamp listed), which lists
+/// only the older items; answering that one closes the review.
+#[test]
+fn a_full_page_answered_continues_below_it() {
+    let mut w = World::new();
+    let extra = 6;
+    for i in 0..MAX_REVIEW + extra {
+        w.write(false, P::ChannelAdded { channel_id: format!("c-x{i:03}"), name: format!("x{i}"), category: None, channel_type: "text".into() });
+    }
+    w.steal(Some(w.r_hex()), &laptop_counted());
+    let entries = w.refold();
+    let [first] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    assert_eq!(first.review.len(), MAX_REVIEW, "precondition: a full page");
+    let oldest = first.review.iter().map(|i| i.stamp.clone()).min().unwrap();
+
+    w.owner.refold_answers.push(answer_of(first, &[]));
+    let entries = w.refold();
+    let [next] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    let sid = w.owner.server_id.clone();
+    assert!(next.answered.is_none() && next.sig_verifies(&sid), "the continuation is open and signed");
+    assert_eq!(next.below.as_ref(), Some(&oldest), "below the oldest stamp listed");
+    assert_eq!(next.review.len(), extra, "it lists only the older items");
+    assert!(next.review.iter().all(|i| i.stamp < oldest));
+    assert!(w.owner.refold_triggers().is_empty(), "the pair still re-folds nothing");
+    assert!(!w.owner.refold_due(super::super::hlc::wall_clock_ms()), "the first page's answer keeps no checkpoint due");
+    assert!(w.owner.settle_refold_answers(), "the first page's local answer goes");
+
+    w.owner.refold_answers.push(answer_of(next, &[]));
+    let entries = w.refold();
+    let a = entries[0].valid_answer(&sid).expect("the continuation is answered");
+    assert_eq!((a.kept.len(), a.timeout), (extra, false));
+    assert_eq!(entries[0].below.as_ref(), Some(&oldest), "and stays the continuation");
+}
+
+/// HOL-SEC-260: an owner checkpoint carries at most `MAX_ANSWERED` answered entries and
+/// `MAX_ANSWER_KEYS` answer keys, whatever its base held; every answer still verifies.
+#[test]
+fn a_checkpoint_bounds_the_answers_it_carries() {
+    use super::super::refold::{MAX_ANSWERED, MAX_ANSWER_KEYS};
+    let mut w = World::new();
+    checkpoint(&mut w.owner);
+    w.owner.authority = view(&laptop_counted(), false);
+    let sid = w.owner.server_id.clone();
+    let entries: Vec<Refolded> = (0..MAX_ANSWERED + 8)
+        .map(|i| {
+            let at = HlcTimestamp { physical_ms: 100 + i as u64, counter: 0, actor: keys(OWNER).1 };
+            let mut e = Refolded {
+                member: format!("member-{i:04}"),
+                device: format!("dev-{i:04}"),
+                dr: "a".repeat(64),
+                r: "b".repeat(64),
+                at: at.clone(),
+                opened: Some(at),
+                below: None,
+                review: vec![],
+                unpublished: vec![],
+                by: String::new(),
+                sig: String::new(),
+                answered: None,
+            };
+            e.sign(&sid, &keys(PHONE).0);
+            let kept = (0..MAX_REVIEW).map(|k| ElementKey::Name.to_key() + &format!("{i}-{k}")).collect();
+            e.answer(&sid, &keys(PHONE).0, vec![], kept, vec![], false);
+            e
+        })
+        .collect();
+    let base = w.owner.base.as_mut().unwrap();
+    Arc::make_mut(&mut base.state).cp_refolded = entries;
+    checkpoint(&mut w.owner);
+    let carried = &w.owner.base.as_ref().unwrap().state.cp_refolded;
+    assert_eq!(carried.len(), MAX_ANSWERED, "the oldest answered entries went");
+    let listed: usize = carried.iter().map(|e| e.valid_answer(&sid).expect("every answer verifies").kept.len()).sum();
+    assert_eq!(listed, MAX_ANSWER_KEYS, "the oldest answers keep their outcome alone");
+    assert!(carried.iter().all(|e| e.at.physical_ms >= 108), "by `at`, the oldest first");
+}

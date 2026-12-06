@@ -1537,7 +1537,8 @@ impl ServerState {
             }
 
             CrdtPayload::JoinLock { link, door, grants } => {
-                self.join_lock.apply(link, door.as_ref(), grants, at);
+                let owner = self.anchor_owner().unwrap_or_default();
+                self.join_lock.apply(link, door.as_ref(), grants, at, &owner);
             }
 
             CrdtPayload::ServerDeleted { .. } => {

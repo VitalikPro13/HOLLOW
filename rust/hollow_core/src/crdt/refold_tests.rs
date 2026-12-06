@@ -275,3 +275,70 @@ fn only_counted_owner_devices_entries_carry_and_suppress() {
     let written = super::super::server_state::parse_state(&json);
     assert_eq!(written.map(|s| s.cp_refolded.len()), Some(2), "the next checkpoint carries them");
 }
+
+/// An entry of member `i` at clock `ms`, signed by PHONE, answered with `keys` kept.
+fn answered_entry(i: usize, ms: u64, keys_kept: usize, timeout: bool) -> Refolded {
+    let at = HlcTimestamp { physical_ms: ms, counter: 0, actor: keys(OWNER).1 };
+    let mut e = Refolded {
+        member: format!("member-{i:04}"),
+        device: format!("device-{i:04}"),
+        dr: "a".repeat(64),
+        r: "b".repeat(64),
+        at: at.clone(),
+        opened: Some(at),
+        below: None,
+        review: vec![],
+        unpublished: vec![],
+        by: String::new(),
+        sig: String::new(),
+        answered: None,
+    };
+    e.sign("s", &keys(PHONE).0);
+    let kept = (0..keys_kept).map(|k| ElementKey::Pin("c".into(), format!("m{i}-{k}")).to_key()).collect();
+    e.answer("s", &keys(PHONE).0, vec![], kept, vec![], timeout);
+    e
+}
+
+/// HOL-SEC-260: at most `MAX_ANSWERED` answered entries ride a checkpoint, the oldest
+/// `at` going first; no unanswered entry goes for them.
+#[test]
+fn answered_entries_past_the_cap_go_oldest_first() {
+    let mut entries: Vec<Refolded> = (0..MAX_ANSWERED + 40).map(|i| answered_entry(i, 1_000 + i as u64, 0, false)).collect();
+    for i in 0..10 {
+        let mut e = answered_entry(5_000 + i, 1, 0, false);
+        e.answered = None;
+        entries.push(e);
+    }
+    super::cap_entries(&mut entries);
+    assert_eq!(entries.iter().filter(|e| e.answered.is_some()).count(), MAX_ANSWERED);
+    assert_eq!(entries.iter().filter(|e| e.answered.is_none()).count(), 10, "every unanswered entry stays");
+    let oldest_kept = entries.iter().filter(|e| e.answered.is_some()).map(|e| e.at.physical_ms).min();
+    assert_eq!(oldest_kept, Some(1_040), "the oldest forty went");
+    assert!(entries.windows(2).all(|w| w[0].pair() <= w[1].pair()), "left in pair order");
+}
+
+/// HOL-SEC-260: past `MAX_ANSWER_KEYS` the oldest answers keep their outcome alone,
+/// signed again by the writing device: still a person's answer (a timeout stays one), so
+/// "a person's answer replaces a timeout once" reads them as before.
+#[test]
+fn answers_past_the_key_budget_keep_their_outcome() {
+    let pages = MAX_ANSWER_KEYS / MAX_REVIEW;
+    let mut entries: Vec<Refolded> =
+        (0..pages + 6).map(|i| answered_entry(i, 1_000 + i as u64, MAX_REVIEW, i % 3 == 0)).collect();
+    let writer = keys(OWNER_DEVICE_2).0;
+    super::compact_answers(&mut entries, "s", &writer);
+    let listed: usize = entries.iter().map(|e| e.answered.as_ref().map_or(0, |a| a.kept.len() + a.undone.len())).sum();
+    assert_eq!(listed, MAX_ANSWER_KEYS, "the newest answers keep their lists up to the budget");
+    for (i, e) in entries.iter().enumerate() {
+        let a = e.valid_answer("s").expect("every answer still verifies");
+        assert_eq!(a.timeout, i % 3 == 0, "the timeout flag stays");
+        if i < 6 {
+            assert!(a.kept.is_empty() && a.by == keys(OWNER_DEVICE_2).1, "the oldest are compacted by the writer");
+        } else {
+            assert_eq!((a.kept.len(), a.by.clone()), (MAX_REVIEW, keys(PHONE).1), "the newest are untouched");
+        }
+        assert!(e.sig_verifies("s"), "the entry itself is unchanged");
+    }
+}
+
+const OWNER_DEVICE_2: u8 = 38;

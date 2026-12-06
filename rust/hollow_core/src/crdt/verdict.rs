@@ -1481,7 +1481,7 @@ pub(crate) mod tests {
         let carried = r.carried_retires().1;
         let all: Vec<u64> = carried.iter().flat_map(|e| e.refs.iter().map(|r| r.ms)).collect();
         assert_eq!(all.len(), super::super::operations::MAX_ENDORSED_REFS, "bounded");
-        assert_eq!(all.iter().min(), Some(&905), "the oldest by clock go");
+        assert_eq!(all.iter().min(), Some(&(5_001 - super::super::operations::MAX_ENDORSED_REFS as u64)), "the oldest by clock go");
     }
 
     #[test]
@@ -1961,14 +1961,14 @@ pub(crate) mod tests {
             let none = std::collections::BTreeMap::new();
             let frozen = mint_owner_base(&server, MAX_N, &owner, Some(&nonce), &device).unwrap();
             let mut lock = JoinLockState::default();
-            lock.apply(&frozen.link, None, &none, &at(1));
+            lock.apply(&frozen.link, None, &none, &at(1), "");
             // The same state as a 0.13 (or pre-C1) writer serialized it: no `base_at`.
             let mut json = serde_json::to_value(&lock).unwrap();
             json.as_object_mut().unwrap().remove("base_at");
             let mut old: JoinLockState = serde_json::from_value(json).unwrap();
             assert_eq!(old.chain().first().map(|l| l.n), Some(MAX_N));
             let restart = mint_owner_base(&server, 1, &owner, Some(&nonce), &device).unwrap();
-            old.apply(&restart.link, None, &none, &at(5));
+            old.apply(&restart.link, None, &none, &at(5), "");
             assert_eq!(old.chain().first(), Some(&restart.link), "the restart is pruned: the frozen chain never gives way here");
         }
     }

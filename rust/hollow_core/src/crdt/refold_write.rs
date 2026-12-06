@@ -10,7 +10,7 @@ use super::hlc::{lane_of, HlcTimestamp};
 use super::operations::{CrdtOp, CrdtPayload, MemberRole};
 use super::refold::{
     apply_revert, classify, item_current, lane_writes, ElementKey, Judge, Lane, RefoldClass, RefoldItem, Refolded, ChannelField,
-    LISTED_TIMEOUT_MS, MAX_LISTED, MAX_UNANSWERED, R_REACH_MS,
+    LISTED_TIMEOUT_MS, MAX_LISTED, MAX_REVIEW, MAX_UNANSWERED, R_REACH_MS,
 };
 use super::server_state::{ChannelPosting, ChannelVisibility, ServerState};
 use super::authority::Verdict;
@@ -188,7 +188,7 @@ impl ServerState {
             .clone()
             .any(|e| self.entry_suppresses(e, &|_| true) && now_ms.saturating_sub(e.at.physical_ms) < super::fold::CHECKPOINT_MIN_GAP_MS);
         (!recent && self.refold_triggers().iter().any(|t| self.refold_point(&t.restore, now_ms).is_some()))
-            || self.refold_answers.iter().any(|a| entries.clone().any(|e| e.pair() == (&a.member, &a.device) && e.dr == a.dr && open(e)))
+            || self.refold_answers.iter().any(|a| entries.clone().any(|e| e.pair() == (&a.member, &a.device) && e.dr == a.dr && e.below == a.below && open(e)))
             || entries.clone().any(|e| {
                 e.answered.is_none()
                     && e.opened.as_ref().is_some_and(|o| now_ms.saturating_sub(o.physical_ms) >= LISTED_TIMEOUT_MS)
@@ -263,7 +263,8 @@ impl ServerState {
             snap.cp_refolded.push(e);
         }
         self.list_entries(snap, &device, &at);
-        snap.cp_refolded.sort_by(|a, b| a.pair().cmp(&b.pair()));
+        super::refold::cap_entries(&mut snap.cp_refolded);
+        super::refold::compact_answers(&mut snap.cp_refolded, &self.server_id, &device);
     }
 
     /// Section 8.5: entries and answers an owner device signed before an honest retire of
@@ -369,9 +370,9 @@ impl ServerState {
         Some(
             classed
                 .into_iter()
-                .filter(|(_, c)| *c == RefoldClass::Review)
+                .filter(|(w, c)| *c == RefoldClass::Review && e.below.as_ref().is_none_or(|b| w.stamp < *b))
                 .map(|(w, _)| RefoldItem { key: w.key.to_key(), stamp: w.stamp })
-                .take(super::refold::MAX_REVIEW)
+                .take(MAX_REVIEW)
                 .collect(),
         )
     }
@@ -387,11 +388,25 @@ impl ServerState {
                 continue;
             }
             let (undone, kept) = self.apply_answer(snap, &e, a, at, held);
+            // A full page may have more below it: the entry waits again as the
+            // continuation (`below` = the oldest stamp listed), walked when it lists.
+            let page = if e.review.is_empty() { &a.shown } else { &e.review };
+            let below = (page.len() >= MAX_REVIEW).then(|| page.iter().map(|i| i.stamp.clone()).min()).flatten();
             let mut e = e;
             e.review.clear();
             e.unpublished.clear();
-            e.sign(&sid, device);
-            e.answer(&sid, device, undone, kept, Vec::new(), false);
+            match below {
+                Some(below) => {
+                    e.below = Some(below);
+                    e.opened = None;
+                    e.answered = None;
+                    e.sign(&sid, device);
+                }
+                None => {
+                    e.sign(&sid, device);
+                    e.answer(&sid, device, undone, kept, Vec::new(), false);
+                }
+            }
             snap.cp_refolded[idx] = e;
         }
     }
@@ -541,12 +556,15 @@ impl ServerState {
     }
 
     /// Drop the answers the base now carries a person's answer for ("One answer for every
-    /// owner device").
+    /// owner device"), and those whose page the base moved past (a continuation).
     pub(crate) fn settle_refold_answers(&mut self) -> bool {
         let sid = self.server_id.clone();
         let Some(base) = self.base.as_ref() else { return false };
         let done = |a: &LocalAnswer| {
-            base.state.cp_refolded.iter().any(|e| e.pair() == (&a.member, &a.device) && e.valid_answer(&sid).is_some_and(|x| !x.timeout))
+            base.state.cp_refolded.iter().any(|e| {
+                e.pair() == (&a.member, &a.device)
+                    && (e.valid_answer(&sid).is_some_and(|x| !x.timeout) || (e.dr == a.dr && e.below != a.below))
+            })
         };
         let keep: Vec<LocalAnswer> = self.refold_answers.iter().filter(|a| !done(a)).cloned().collect();
         let changed = keep.len() != self.refold_answers.len();

@@ -908,7 +908,7 @@ impl OpRef {
 pub const MAX_RETIRED_REFS: usize = 256;
 
 /// Refs a checkpoint's `cp_endorsed` carries in all (section 14).
-pub const MAX_ENDORSED_REFS: usize = 4_096;
+pub const MAX_ENDORSED_REFS: usize = 256;
 
 /// One retire's endorsement a checkpoint carries (section 8.2): the retire's content id,
 /// its author identity (whose ops it names), the device that signed it, the retired
@@ -933,7 +933,7 @@ pub struct PostsUntil {
 
 /// Post windows a checkpoint carries per author identity and in all (section 14).
 pub const MAX_POSTS_UNTIL_PER_AUTHOR: usize = 16;
-pub const MAX_POSTS_UNTIL: usize = 4_096;
+pub const MAX_POSTS_UNTIL: usize = 256;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endorsement {

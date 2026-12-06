@@ -10,13 +10,13 @@ use crate::crdt::admin_lww::AdminLwwReg;
 use crate::crdt::dominance::{ChannelStamps, LabelStamps, Stamps, Withdrawn};
 use crate::crdt::fold::{checkpoint_fits, LINEAGE, MAX_CHECKPOINT_BYTES};
 use crate::crdt::hlc::HlcTimestamp;
-use crate::crdt::lock_state::JoinLockState;
+use crate::crdt::lock_state::{JoinLockState, GRANTS_PER_KEY, KEPT_CHANGES, MAX_GRANT_KEYS, OWNER_GRANTS_PER_KEY};
 use crate::crdt::members::MemberEvent;
 use crate::crdt::operations::{
     Endorsement, JoinSecret, MemberRole, OpRef, PostsUntil, SettleStamp, MAX_ENDORSED_REFS, MAX_POSTS_UNTIL,
     MAX_POSTS_UNTIL_PER_AUTHOR, MAX_SETTLE_DEVICES,
 };
-use crate::crdt::refold::{ElementKey, RefoldAnswer, RefoldItem, Refolded, MAX_ENTRIES, MAX_REVIEW};
+use crate::crdt::refold::{ElementKey, RefoldAnswer, RefoldItem, Refolded, MAX_ANSWERED, MAX_ANSWER_KEYS, MAX_LISTED, MAX_REVIEW, MAX_UNANSWERED};
 use crate::crdt::server_state::{
     ChannelInfo, ChannelLayoutItem, ChannelPosting, ChannelType, ChannelVisibility, EmoteInfo, LabelInfo, MemberInfo,
     MemberSpan, PostAuthor, ServerState, StickerInfo, VoiceChat, MAX_PINS_PER_CHANNEL, MAX_STICKER_LABEL,
@@ -36,16 +36,15 @@ const BUDGET: usize = 12 * MIB;
 /// Live members: the MLS group's own cap (DESIGN 30b), which no constant here names.
 const LIVE_MEMBERS: usize = 512;
 
-/// Private bounds this module cannot name: `lock_state::DOORS_KEPT` (doors and their
-/// grants are kept for the newest number and the eight below it),
-/// `lock_state::GRANTS_PER_MASTER`, and `fold::CHECKPOINT_AFTER_OPS`, which holds
-/// `cp_retired` (the retires folded since the base) while the owner keeps checkpointing.
-const LIVE_CHANGES: usize = 8 + 1;
-const GRANTS_PER_KEY: usize = 4;
+/// Private bounds this module cannot name: `lock_state::DOORS_KEPT` (doors are kept for
+/// the newest number and the eight below it), and `fold::CHECKPOINT_AFTER_OPS`, which
+/// holds `cp_retired` (the retires folded since the base) while the owner keeps
+/// checkpointing.
+const LIVE_DOORS: usize = 8 + 1;
 const RETIRES_SINCE_BASE: usize = 2000;
 
 /// Who sets a family's caps: this track's rules, or session A's (join lock, F5 carried
-/// sets and settling), whose shares are the proposal in `.team/BUDGET_PROPOSAL.txt`.
+/// sets and settling, track e15/a260-budget).
 #[derive(PartialEq)]
 enum Owner {
     Here,
@@ -84,9 +83,9 @@ const FAMILIES: &[(&str, f64, Owner, &[&str])] = &[
             "cp_parent", "cp_stamped", "cp_floor", "cp_elem_floor", "cp_lineage", "cp_cut", "cp_settled",
         ],
     ),
-    ("join key and lock", 0.25, Owner::SessionA, &["join_secret", "join_secrets_retired", "join_lock"]),
-    ("carried retires and re-folds", 0.95, Owner::SessionA, &["cp_retired", "cp_endorsed", "cp_posts_until", "cp_refolded"]),
-    ("the settling", 0.29, Owner::SessionA, &["cp_settles", "cp_roster"]),
+    ("join key and lock", 0.45, Owner::SessionA, &["join_secret", "join_secrets_retired", "join_lock"]),
+    ("carried retires and re-folds", 0.77, Owner::SessionA, &["cp_retired", "cp_endorsed", "cp_posts_until", "cp_refolded"]),
+    ("the settling", 0.27, Owner::SessionA, &["cp_settles", "cp_roster"]),
     // Never in the state JSON (`skip_serializing`): its rows live in `crdt_ops`.
     ("op log", 0.0, Owner::Here, &["op_log"]),
 ];
@@ -261,7 +260,10 @@ fn departed_weight(worst: bool) -> usize {
 }
 
 /// The join lock at its bounds, through its own parser (its fields are its module's):
-/// the whole chain, a door and the grants of every staff device for each live number.
+/// the whole chain, a door for each live number and, for each change key whose grants
+/// are kept, every grant key the fold keeps: the owner's devices at their grant cap, the
+/// rest of the keys at theirs (`a_grant_flood_keeps_the_lock_within_its_bounds` proves
+/// the fold keeps no more).
 fn full_lock() -> JoinLockState {
     let link = |n: usize| {
         format!(
@@ -279,27 +281,27 @@ fn full_lock() -> JoinLockState {
     };
     let hlc_json = |i: usize| serde_json::to_string(&hlc(i)).expect("a clock serializes");
     let links: Vec<String> = (0..MAX_CHAIN).map(link).collect();
-    let doors: Vec<String> = (0..LIVE_CHANGES)
+    let doors: Vec<String> = (0..LIVE_DOORS)
         .map(|n| format!(r#""{}":{{"n":{},"secret":"{}"}}"#, id_of(T_LOCK, n, 43), MAX_N - n as u64, hex64(T_LOCK + 2, n)))
         .collect();
     let base_at: Vec<String> = (0..MAX_CHAIN).map(|n| format!(r#""{}":{}"#, id_of(T_LOCK, n, 43), hlc_json(n))).collect();
     let mut grants = Vec::new();
     let mut grant_at = Vec::new();
     let mut g = 0;
-    for n in 0..LIVE_CHANGES {
+    for n in 0..KEPT_CHANGES {
         let mut keys = Vec::new();
-        for staff in 0..LIVE_MEMBERS {
-            for d in 0..GRANT_DEVICES {
-                let mut held = Vec::new();
-                for _ in 0..GRANTS_PER_KEY {
-                    // `grant_shape`: a 44-character ephemeral key, a dot, 64 characters.
-                    let grant = format!("{}.{}", id_of(T_LOCK + 3, g, 44), id(T_LOCK + 4, g));
-                    grant_at.push(format!(r#""{grant}":{}"#, hlc_json(g)));
-                    held.push(format!(r#""{grant}""#));
-                    g += 1;
-                }
-                keys.push(format!(r#""{}/{}":[{}]"#, member(staff), ident(T_DEVICE, staff * GRANT_DEVICES + d), held.join(",")));
+        for k in 0..MAX_GRANT_KEYS {
+            // The owner's keys first (member 0 stands for it), then staff with every device.
+            let (holder, per_key) = if k < GRANT_DEVICES { (0, OWNER_GRANTS_PER_KEY) } else { (1 + k / GRANT_DEVICES, GRANTS_PER_KEY) };
+            let mut held = Vec::new();
+            for _ in 0..per_key {
+                // `grant_shape`: a 44-character ephemeral key, a dot, 64 characters.
+                let grant = format!("{}.{}", id_of(T_LOCK + 3, g, 44), id(T_LOCK + 4, g));
+                grant_at.push(format!(r#""{grant}":{}"#, hlc_json(g)));
+                held.push(format!(r#""{grant}""#));
+                g += 1;
             }
+            keys.push(format!(r#""{}/{}":[{}]"#, member(holder), ident(T_DEVICE, k), held.join(",")));
         }
         grants.push(format!(r#""{}":{{{}}}"#, id_of(T_LOCK + 1, n, 48), keys.join(",")));
     }
@@ -522,23 +524,38 @@ fn state_at_every_cap() -> ServerState {
     st.cp_posts_until = (0..MAX_POSTS_UNTIL)
         .map(|i| PostsUntil { author: member(i / MAX_POSTS_UNTIL_PER_AUTHOR), device: long_device(i), until_ms: i64::MAX, dr: hex64(6, i), by: ident(T_DEVICE, i) })
         .collect();
-    let keys: Vec<String> = (0..MAX_REVIEW).map(|k| ElementKey::Pin(channel(k), id(T_MESSAGE, k)).to_key()).collect();
-    st.cp_refolded = (0..MAX_ENTRIES)
-        .map(|i| Refolded {
-            member: member(i),
-            device: long_device(i),
-            dr: hex64(7, i),
-            r: hex64(8, i),
-            at: hlc(i),
-            opened: Some(hlc(i)),
-            below: Some(hlc(i)),
-            review: keys.iter().map(|k| RefoldItem { key: k.clone(), stamp: hlc(0) }).collect(),
-            unpublished: Vec::new(),
-            by: ident(T_DEVICE, i),
-            sig: "S".repeat(88),
-            answered: Some(RefoldAnswer { by: ident(T_DEVICE, i), undone: Vec::new(), kept: keys.clone(), put_back: Vec::new(), timeout: true, sig: "S".repeat(88) }),
-        })
-        .collect();
+    // Re-folds: the listed entries with full pages, the rest of the unanswered waiting
+    // (no items, no `opened`), and the answered ones with every answer key the budget
+    // leaves; every entry a continuation (`below`).
+    let key = |k: usize| ElementKey::Pin(channel(k), id(T_MESSAGE, k)).to_key();
+    let entry = |i: usize| Refolded {
+        member: member(i),
+        device: long_device(i),
+        dr: hex64(7, i),
+        r: hex64(8, i),
+        at: hlc(i),
+        opened: None,
+        below: Some(hlc(i)),
+        review: Vec::new(),
+        unpublished: Vec::new(),
+        by: ident(T_DEVICE, i),
+        sig: "S".repeat(88),
+        answered: None,
+    };
+    let listed = (0..MAX_LISTED).map(|i| Refolded {
+        opened: Some(hlc(i)),
+        review: (0..MAX_REVIEW).map(|k| RefoldItem { key: key(k), stamp: hlc(k) }).collect(),
+        ..entry(i)
+    });
+    let waiting = (MAX_LISTED..MAX_UNANSWERED).map(entry);
+    let mut budget = MAX_ANSWER_KEYS;
+    let answered = (MAX_UNANSWERED..MAX_UNANSWERED + MAX_ANSWERED).map(|i| {
+        let n = budget.min(MAX_REVIEW);
+        budget -= n;
+        let answer = RefoldAnswer { by: ident(T_DEVICE, i), undone: Vec::new(), kept: (0..n).map(key).collect(), put_back: Vec::new(), timeout: false, sig: "S".repeat(88) };
+        Refolded { opened: Some(hlc(i)), answered: Some(answer), ..entry(i) }
+    });
+    st.cp_refolded = listed.chain(waiting).chain(answered).collect();
 
     // A literal, so a new `Stamps` field does not compile until it joins a family above.
     *st.stamps = Stamps {
@@ -619,10 +636,12 @@ fn the_state_at_every_cap_fits_one_checkpoint_and_one_settling() {
     assert!(ours.is_empty(), "over their share: {ours:?}{}", m.table);
 }
 
-/// The whole state, session A's families included, at the 12 MiB budget: red until A's
-/// caps meet the shares `.team/BUDGET_PROPOSAL.txt` proposes.
+/// The whole state, session A's families included, at the 12 MiB budget. Measured Dec 6
+/// with session A's caps: join key and lock 0.442, carried retires and re-folds 1.008,
+/// the settling 0.266 MiB (1.716 of the 1.49 A's shares may take; the whole state 11.975
+/// MiB). Ignored until Vitalik picks how A's families meet their shares.
 #[test]
-#[ignore = "HOL-SEC-260 budget: the join lock and F5's carried sets are session A's caps, over their proposed shares"]
+#[ignore = "HOL-SEC-260 budget: session A's carried sets measure 1.008 MiB against a 0.77 share; a cap decision is pending"]
 fn the_whole_state_at_every_cap_fits_the_budget() {
     let m = measure();
     assert!(m.over.is_empty() && m.fits && m.total <= BUDGET, "over their share: {:?}{}", m.over.iter().map(|(f, _)| *f).collect::<Vec<_>>(), m.table);
@@ -691,3 +710,4 @@ fn only_a_checkpoint_past_the_cap_overflows() {
     s.channel_layout = vec![category; MAX_CHECKPOINT_BYTES / (4 * MAX_NAME_CHARS) + 1];
     assert!(s.checkpoint_overflows(&owner, &[], now), "a state past the cap overflows");
 }
+
