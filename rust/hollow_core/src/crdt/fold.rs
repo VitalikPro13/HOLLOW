@@ -5942,6 +5942,7 @@ mod tests {
     #[test]
     fn a_puppet_tree_charges_the_member_who_started_it() {
         // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
         crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
@@ -6179,6 +6180,7 @@ mod tests {
     #[test]
     fn an_op_past_its_byte_bound_is_refused() {
         // A name the HOL-SEC-262 bound refuses: this measures the byte door alone.
+        let _switches = crate::crdt::limits::test_switches();
         crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
@@ -6205,6 +6207,7 @@ mod tests {
     #[test]
     fn a_joiner_built_op_by_op_charges_as_a_whole_rebuild_does() {
         // Bulk filler the HOL-SEC-261/262 bounds refuse: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
         crate::crdt::limits::fold_as_014("*", true);
         let (_owner, history, t) = staffed();
         let sid = history[0].server_id.clone();
@@ -6251,6 +6254,7 @@ mod tests {
     #[test]
     fn an_owner_promotion_at_the_bound_counts_parked_staff_acts() {
         // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
         crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, mut history, t) = staffed();
         let sid = owner.server_id.clone();
@@ -6340,6 +6344,7 @@ mod tests {
     #[test]
     fn a_group_keeps_its_parked_rows_within_their_bound() {
         // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
         crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();

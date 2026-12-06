@@ -155,6 +155,7 @@ fn a_cadence_floor_decides_late_element_ops_only() {
     let (mut owner, mut ops, t) = staffed();
     let sid = owner.server_id.clone();
     let ch = general(&owner);
+    let _switches = limits::test_switches();
     limits::set_elem_floor_lag_for_test(Some(0));
     let head = op_at(ADMIN, &sid, t + 200, pin(&ch, "m1"));
     owner.ingest_remote(std::slice::from_ref(&head));
@@ -192,6 +193,7 @@ fn a_settling_never_advances_a_floor_and_compacts_nothing() {
     let churn: Vec<CrdtOp> =
         (0..15u64).flat_map(|i| [op_at(ADMIN, &sid, t + 10 + 2 * i, pin(&ch, &format!("m{i:02}"))), op_at(ADMIN, &sid, t + 11 + 2 * i, unpin(&ch, &format!("m{i:02}")))]).collect();
     owner.ingest_remote(&churn);
+    let _switches = limits::test_switches();
     limits::set_elem_floor_lag_for_test(Some(0));
     let json = owner.checkpoint_json(&id(OWNER), &[], t + 1_000).unwrap();
     let st: ServerState = serde_json::from_str(&json).unwrap();
@@ -217,6 +219,7 @@ fn a_settling_never_advances_a_floor_and_compacts_nothing() {
 fn a_floor_ahead_of_its_writer_is_no_base() {
     let (mut owner, _, _) = staffed();
     let ch = general(&owner);
+    let _switches = limits::test_switches();
     limits::set_elem_floor_lag_for_test(Some(60_000));
     let now = HlcTimestamp { physical_ms: crate::crdt::hlc::wall_clock_ms(), counter: 0, actor: String::new() };
     let ahead = plain_checkpoint(&mut owner, |st| st.cp_elem_floor = Some(now));
@@ -247,6 +250,7 @@ fn every_judge_site_reads_the_same_floor() {
     let (mut owner, mut ops, t) = staffed();
     let sid = owner.server_id.clone();
     let ch = general(&owner);
+    let _switches = limits::test_switches();
     limits::set_elem_floor_lag_for_test(Some(0));
     let churn: Vec<CrdtOp> =
         (0..12u64).flat_map(|i| [op_at(ADMIN, &sid, t + 10 + 2 * i, pin(&ch, &format!("m{i:02}"))), op_at(ADMIN, &sid, t + 11 + 2 * i, unpin(&ch, &format!("m{i:02}")))]).collect();

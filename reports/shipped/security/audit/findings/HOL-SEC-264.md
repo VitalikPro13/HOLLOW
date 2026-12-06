@@ -114,7 +114,14 @@ brand-new identities, and leave the eviction of departed members to 0.16.
 - **The owner's notice.** An owner device whose verdict is `Wait` emits
   `NetworkEvent::JoinsWaiting` at most once a day per server; a member's `Wait` emits
   nothing. The app keeps one owner notice per server, joins waiting before a checkpoint
-  that does not fit (HOL-SEC-260).
+  that does not fit (HOL-SEC-260), shows it on the server's Access page with a dot on the
+  way there, and drops it 31 hours after the node last said it: the node says it again
+  within that while its reason holds.
+- **Past the span cap, staff answer.** A member below moderator whose verdict meets the
+  span cap steps aside (`Verdict::StaffsCall`, as for an owner-verified server) when a
+  moderator, an admin or the owner is online, so the joiner's retry inside the serve
+  window reaches them past the coordinator gate; with none online it answers
+  `rejoin_limit` and leaves the ask open for staff to read in the ring.
 
 ## Interop with 0.14.x
 
@@ -144,8 +151,8 @@ brand-new identities, and leave the eviction of departed members to 0.16.
 - The backdating room is the time since the owner's last cadence checkpoint minus 72 hours.
 - Lifted pre-ban registers stay until 0.16 compacts them, so one moderator's ban and unban
   churn grows them.
-- The owner's notice exists as an event and in the app's state; its line in the server's
-  access settings, and a control for `fresh_member_pace`, are built separately.
+- A rejoiner past the span cap whose live ask meets no staff online waits for a staff
+  member's next ring catch-up.
 
 ## Tests
 
@@ -167,15 +174,22 @@ brand-new identities, and leave the eviction of departed members to 0.16.
 for the new nonce, a second wait under the same lock),
 `a_give_up_while_waiting_withdraws_at_once_and_a_leaving_row_never_waits`,
 `a_real_answer_clears_the_wait`; `node::join_verdict::notice_tests::an_owner_notice_shows_once_a_day_per_server_and_kind`;
+`crdt::pace_tests::past_the_span_cap_a_member_steps_aside_for_staff_online`;
+`node::join_verdict::wait_tests::a_wait_keeps_nothing_and_a_banned_asker_never_waits`;
 harness `sec264_a_014_admission_over_the_pace_forks_no_group`,
 `sec264_only_the_owner_hears_that_joins_wait_once_a_day`,
-`sec264_a_joiner_that_gives_up_while_waiting_is_never_admitted`; Flutter
-`test/pending_join_test.dart` (the rejoin limit names who can still let you in).
+`sec264_a_joiner_that_gives_up_while_waiting_is_never_admitted`,
+`sec264_a_member_answering_with_a_wait_raises_no_notice`,
+`sec264_a_waiting_ask_with_a_noted_withdrawal_is_refused_and_resolved_but_not_recorded`
+(a moderator answers, so only the Wait arm keeps it from recording),
+`sec264_a_restarted_joiner_keeps_its_wait`,
+`rev260_a_waiting_joiner_is_admitted_when_the_window_frees` (the queue's liveness); Flutter
+`test/pending_join_test.dart` (the rejoin limit names who can still let you in),
+`test/owner_notice_life_test.dart`, `test/widget/owner_notice_access_test.dart`,
+`test/widget/owner_notice_dot_test.dart`.
 *Planned*: `the_answer_order_is_reset_later_ban_withdrawn_then_the_pace`,
 `a_paused_key_is_later_never_wait`, `a_wait_with_no_note_sends_nothing`,
-`a_waiting_ask_with_a_noted_withdrawal_is_refused_and_resolved_but_not_recorded`,
 `an_owner_reentry_and_a_rejoin_are_never_charged`, harness
-`sec264_a_joiner_over_the_pace_waits_silently_and_is_admitted_when_the_window_frees`,
 `sec264_a_hidden_or_returning_member_sends_no_wait_answer`,
 `sec264_over_pace_asks_leave_no_card_or_roster_on_members`,
 `sec264_queued_joiners_spread_their_reasks`, `sec264_a_014_joiner_over_the_pace_stays_parked`,

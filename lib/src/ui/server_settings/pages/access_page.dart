@@ -51,9 +51,9 @@ const String kJoinsWaitingText = "Today's limit on new members is full. Raise "
 const String kCheckpointTooLargeTitle =
     "Hollow can't save a fresh copy of this server";
 const String kCheckpointTooLargeText = 'Its channels, roles and member records '
-    'have outgrown the copy, so joining and syncing get slower. Remove '
-    'channels, roles, emotes and stickers you no longer use, and check who '
-    'can add them.';
+    'have outgrown the copy, so joining and syncing get slower. This version '
+    "of Hollow can't make it smaller. An update will. Until then, a lower "
+    'limit on new members per day slows how fast it grows.';
 
 /// Absent means on at three days, matching Rust's `relay_catchup_secs()`.
 const int _kCatchupDefaultDays = 3;

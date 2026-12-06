@@ -9,7 +9,7 @@ use crate::crdt::testkeys::keys;
 
 #[test]
 fn a_014_style_fold_and_ours_differ_only_where_the_table_says() {
-    limits::clear_for_test();
+    let _switches = limits::test_switches();
     let (kp, owner, pk) = keys(1);
     let (mut s, _) = ServerState::found("Table".into(), owner.clone(), kp, pk);
     let member = keys(2).1;

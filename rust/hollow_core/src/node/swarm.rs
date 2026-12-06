@@ -12554,7 +12554,7 @@ async fn handle_incoming_request_inner(
             // identities are free.
             // Scoped: nothing of the verdict may live across the awaits below (the arm's
             // locals size every swarm future's frame).
-            let (keeps, owners_call, waits) = {
+            let (keeps, staffs_call) = {
                 let early = super::join_verdict::verdict(
                     state, &member_master, member_master == master_peer_str, already_member, ask.as_ref(), old_link,
                     twitch_proof_json.as_deref(), nsfw_confirmed, local_peer_str, |id| peer_is_reachable(ws_room_peers, id),
@@ -12562,7 +12562,7 @@ async fn handle_incoming_request_inner(
                 let keeps = super::join_verdict::may_keep(
                     &early, &server_id, &member_master, already_member, state.is_banned(&member_master), ask.as_ref(),
                 );
-                (keeps && withdrawn.is_none(), early == super::join_verdict::Verdict::OwnersCall, early == super::join_verdict::Verdict::Wait)
+                (keeps && withdrawn.is_none(), early == super::join_verdict::Verdict::StaffsCall)
             };
 
             // Who answers: every member that reads a parked ask, one member per live ask.
@@ -12655,8 +12655,8 @@ async fn handle_incoming_request_inner(
                     }
                 }
                 ours
-            // Only the owner admits here; it is online and answers itself.
-            } && !owners_call;
+            // Only staff above us admits here, and is online to answer itself.
+            } && !staffs_call;
 
             // Who is asking: the card the request carries, when it is the joiner's own.
             let card = card.filter(|c| keeps && c.master == member_master && super::profile_card::card_holds(c)).map(|card| {
@@ -12691,8 +12691,8 @@ async fn handle_incoming_request_inner(
                 {
                     let _ = event_tx.send(NetworkEvent::ProfileUpdated { peer_id: held.card.master.clone() }).await;
                 }
-            } else if let Some(list) = device_list.filter(|_| !waits) {
-                // An ask over the pace keeps nothing at all: its joiner brings it again.
+            } else if let Some(list) = device_list {
+                // Never an ask over the pace: `may_keep` keeps nothing of a Wait.
                 super::join_stash::hold(&server_id, &member_master, peer_str, list, card);
             }
             if !answers {
@@ -12739,7 +12739,7 @@ async fn handle_incoming_request_inner(
                 ) {
                     super::join_verdict::Verdict::Admit => {}
                     // Only the owner admits here; it is online and answers itself.
-                    super::join_verdict::Verdict::OwnersCall => return,
+                    super::join_verdict::Verdict::StaffsCall => return,
                     // No answer and no resolution: a refusal in the ring would close the
                     // parked ask for every member, and a new key may admit it.
                     super::join_verdict::Verdict::Later => {

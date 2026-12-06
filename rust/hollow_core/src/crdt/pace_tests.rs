@@ -222,6 +222,7 @@ fn a_paced_ask_waits_and_keeps_nothing() {
     let v = verdict_of(&s, &j, &ask);
     assert_eq!(v, Verdict::Wait);
     assert!(!join_verdict::may_keep(&v, "s1", &j_id, false, false, Some(&ask)), "a waiting ask keeps no roster or card");
+    let _switches = limits::test_switches();
     limits::set_pace_for_test(Some(100));
     assert_eq!(verdict_of(&s, &j, &ask), Verdict::Admit, "room again admits");
     limits::set_pace_for_test(None);
@@ -305,6 +306,7 @@ fn a_014_answerer_never_waits() {
     admit(&mut s, &owner, &joiner(0).0, wall - 1000);
     let (j, _) = joiner(1);
     let ask = JoinAsk::sign_for_invite("s1", wall as i64, &key_text(9), &j).unwrap();
+    let _switches = limits::test_switches();
     limits::fold_as_014(&owner, true);
     let v = verdict_of(&s, &j, &ask);
     limits::fold_as_014(&owner, false);
@@ -338,4 +340,41 @@ fn past_the_span_cap_only_staff_admit() {
     assert_eq!(by(&moder_id), Verdict::Admit, "a moderator admits the 33rd span");
     assert_eq!(by(&owner), Verdict::Admit, "the owner admits the 33rd span");
     let _ = moder;
+}
+
+/// Past the span cap a member below staff steps aside while a moderator or the owner is
+/// online, so the joiner's retry reaches them instead of a refusal; with no staff online
+/// it tells the joiner and leaves the ask open (review L6).
+#[test]
+fn past_the_span_cap_a_member_steps_aside_for_staff_online() {
+    let (mut s, owner) = server(5000);
+    let (churn, churn_id) = joiner(0);
+    let wall = crate::crdt::hlc::wall_clock_ms();
+    let mut at = wall - 40 * DAY;
+    for _ in 0..limits::MAX_SPANS_PER_IDENTITY {
+        admit(&mut s, &owner, &churn, at);
+        leave(&mut s, &churn_id, at + 10);
+        at += 1000;
+    }
+    let (member, member_id) = joiner(1);
+    let (other, other_id) = joiner(2);
+    let (moder, moder_id) = joiner(3);
+    admit(&mut s, &owner, &member, at);
+    admit(&mut s, &owner, &other, at + 1);
+    admit(&mut s, &owner, &moder, at + 2);
+    let op = s.create_op(CrdtPayload::RoleChanged { peer_id: moder_id.clone(), role: MemberRole::Moderator, priority: MemberRole::Moderator.priority() });
+    s.apply_op(&op).unwrap();
+    let ask = JoinAsk::sign_for_invite("s1", wall as i64, &key_text(9), &churn).unwrap();
+    let judge = |online: &[&str]| {
+        join_verdict::verdict(&s, &churn_id, false, false, Some(&ask), false, None, false, &member_id, |id| online.contains(&id))
+    };
+    let tells = Verdict::Refuse { reason: join_verdict::REJOIN_LIMIT.into(), settles: false };
+    assert_eq!(judge(&[]), tells, "nobody above us online: the joiner is told");
+    assert_eq!(judge(&[other_id.as_str()]), tells, "a plain member online admits no more than we do");
+    assert_eq!(judge(&[churn_id.as_str()]), tells, "the asker itself is no staff");
+    assert_eq!(judge(&[moder_id.as_str()]), Verdict::StaffsCall, "a moderator online answers it");
+    assert_eq!(judge(&[owner.as_str()]), Verdict::StaffsCall, "the owner online answers it");
+    let call = judge(&[moder_id.as_str()]);
+    assert!(join_verdict::may_keep(&call, "s1", &churn_id, false, false, Some(&ask)), "stepping aside keeps the ask for the admission to come");
+    let _ = (member, other, moder);
 }

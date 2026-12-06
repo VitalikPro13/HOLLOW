@@ -22,14 +22,20 @@ use super::ws_client::{WsCommand, WsEvent};
 /// are process-global, so harness tests run serially from a clean resolver. The
 /// guard IS `resolver::test_lock()`, shared with the unit tests, so neither can
 /// wipe the other's links mid-assert.
-pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+/// The fold's test switches (pace, waits, 0.14 folds) end with the guard too.
+pub(crate) fn test_guard() -> TestGuard {
     let g = super::resolver::test_lock();
     super::resolver::clear_for_test();
     super::member_cap::set_cap_for_test(None);
-    crate::crdt::limits::clear_for_test();
     super::roster_reach::clear_for_test();
     super::roster_book::clear_hand_offs_for_test();
-    g
+    TestGuard { _switches: crate::crdt::limits::test_switches(), _lock: g }
+}
+
+/// Field order is drop order: the switches end while the lock is still held.
+pub(crate) struct TestGuard {
+    _switches: crate::crdt::limits::TestSwitches,
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 // ---------------------------------------------------------------------------
@@ -27675,7 +27681,11 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // polls (10.2 s; scan 1330.0 s).
     // 2026-12-04 (practice merge of integ/release-a into the history epic): merge base
     // 1_258_200 + the epic's 40_500 + release-a's 73_000.
-    const BUDGET_MS: u64 = 1_371_700;
+    // 2026-12-05: HOL-SEC-264's tests keep two absence proofs with nothing to poll, an
+    // admission that must never come to a joiner who gave up while waiting (3 s) and no
+    // live ask from a restarted joiner inside its wait (4 s, two batch ticks); the third,
+    // a withdrawal nobody records, became a barrier (4.522 s over the cap).
+    const BUDGET_MS: u64 = 1_376_222;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -85297,9 +85307,10 @@ async fn sec264_a_member_answering_with_a_wait_raises_no_notice() {
 }
 
 /// HOL-SEC-264, a withdrawal meets the wait (DESIGN 49): a joiner over the pace gives up
-/// while a member is away; back with the day's room still taken, that member refuses the
-/// withdrawn ask in the ring, and nobody records the withdrawal, which costs nothing
-/// over the pace.
+/// while a moderator is away; back with the day's room still taken, the moderator refuses
+/// the withdrawn ask in the ring, and nobody records the withdrawal, which costs nothing
+/// over the pace. A moderator could record it (it may kick the joiner), so its silence
+/// is the Wait arm's, not the kick rule's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)]
 async fn sec264_a_waiting_ask_with_a_noted_withdrawal_is_refused_and_resolved_but_not_recorded() {
@@ -85318,6 +85329,15 @@ async fn sec264_a_waiting_ask_with_a_noted_withdrawal_is_refused_and_resolved_bu
     let sid = create_server_and_wait(&mut o, "sec264 noted withdrawal").await;
     join_and_wait(&mut m, &sid).await;
     join_and_wait(&mut x, &sid).await;
+    let x_master = x.master_id.clone();
+    o.cmd_tx
+        .send(NodeCommand::ChangeRole { server_id: sid.clone(), peer_id: x_master.clone(), new_role: "moderator".to_string() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(15, async || x.server_state(&sid).is_some_and(|s| s.get_role(&x_master) == crate::crdt::operations::MemberRole::Moderator)).await,
+        "precondition: the returning member is a moderator",
+    );
     assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the join ring");
     crate::crdt::limits::set_pace_for_test(Some(3));
     crate::crdt::limits::set_join_wait_for_test(Some(60_000));
@@ -85337,7 +85357,16 @@ async fn sec264_a_waiting_ask_with_a_noted_withdrawal_is_refused_and_resolved_bu
         wait_until(30, async || t7w_ring_refusals(&relay, &sid, &x.device_id).iter().any(|r| r == super::sync_handler::JOIN_WITHDRAWN)).await,
         "the returning member never refused the withdrawn ask that waits",
     );
-    sleep_ms(3000).await; // absence: a JoinWithdrawn op on its way
+    // A barrier, not a sleep: the moderator's next op reaches everyone after any
+    // JoinWithdrawn it authored with the refusal.
+    x.cmd_tx
+        .send(NodeCommand::SetNickname { server_id: sid.clone(), peer_id: x_master.clone(), nickname: "barrier".to_string() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(15, async || [&o, &m, &x].iter().all(|n| n.server_nickname(&sid, &x_master) == "barrier")).await,
+        "precondition: the moderator's later op reached everyone",
+    );
     for n in [&o, &m, &x] {
         let state = n.server_state(&sid).expect("the server");
         assert!(!state.stamps.withdrawn.contains_key(&j_master), "{} recorded a withdrawal over the pace", n.device_id);
@@ -85392,8 +85421,44 @@ async fn sec264_a_restarted_joiner_keeps_its_wait() {
     relay.set_recording(&j.device_id, true);
     let j = restart_node(&relay, j, j_t, j_t).await;
     assert!(wait_until(15, async || relay.room_devices(&sid).contains(&j.device_id)).await, "precondition: the joiner is back in the room");
-    sleep_ms(8000).await; // absence: a live ask on reconnect
+    sleep_ms(4000).await; // absence: a live ask on reconnect, two batch ticks past the rejoin
     assert_eq!(sec264_live_asks(&relay, &sid, &j.device_id), 0, "a restarted joiner asked live inside its wait");
     assert!(waiting(&j), "the wait survives the restart");
+    drop((o, m, j, relay));
+}
+
+/// HOL-SEC-264, the queue's liveness (review L1): a joiner over the pace waits in silence,
+/// asks again when its wait runs out, and is admitted once the day's room frees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn rev260_a_waiting_joiner_is_admitted_when_the_window_frees() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m_t, j_t) = (222u8, 223u8, 224u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let sid = create_server_and_wait(&mut o, "rev260 queue").await;
+    join_and_wait(&mut m, &sid).await;
+    crate::crdt::limits::set_pace_for_test(Some(2));
+    crate::crdt::limits::set_join_wait_for_test(Some(4_000));
+
+    let mut j = spawn_node_with_friends(&relay, j_t, j_t, &[]).await;
+    let j_master = j.master_id.clone();
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut j, &sid).await, "precondition: nobody answers a waiting ask, so it parks");
+    let first = pending_nonce_of(&j, &sid);
+    assert!(wait_until(25, async || pending_nonce_of(&j, &sid) > first).await, "precondition: the joiner asked again when its wait ran out");
+    assert!(!o.raw_crdt_member_keys(&sid).contains(&j_master), "precondition: nobody admitted over the pace");
+    // The day's room frees.
+    crate::crdt::limits::set_pace_for_test(Some(10));
+    assert!(
+        wait_until(45, async || o.raw_crdt_member_keys(&sid).contains(&j_master) && m.raw_crdt_member_keys(&sid).contains(&j_master)).await,
+        "a waiting joiner was never admitted once the day's room freed",
+    );
+    assert!(wait_until(30, async || j.raw_crdt_member_keys(&sid).contains(&j_master)).await, "the joiner never completed its join");
     drop((o, m, j, relay));
 }

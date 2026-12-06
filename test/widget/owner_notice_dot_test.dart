@@ -68,6 +68,7 @@ Future<ProviderContainer> _pump(WidgetTester tester, Widget home,
   addTearDown(tester.view.reset);
   final c = ProviderContainer(overrides: _overrides(role));
   addTearDown(c.dispose);
+  _last = c;
   if (notice) {
     c.read(ownerNoticeProvider.notifier).show(kServerId1, OwnerNotice.joinsWaiting);
   }
@@ -79,6 +80,16 @@ Future<ProviderContainer> _pump(WidgetTester tester, Widget home,
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 100));
   return c;
+}
+
+ProviderContainer? _last;
+
+/// Ends the notices the last pump showed: each holds a timer, and fake time
+/// refuses a test that leaves one pending.
+void _endNotices() {
+  for (final n in OwnerNotice.values) {
+    _last?.read(ownerNoticeProvider.notifier).dismiss(kServerId1, n);
+  }
 }
 
 Widget get _sidebar => Scaffold(
@@ -146,6 +157,7 @@ void main() {
           findsNothing);
       expect(find.bySemanticsLabel('Server settings. $kOwnerNoticeDotLabel'),
           findsNothing);
+      _endNotices();
     });
 
     Future<void> place(WidgetTester tester, {String role = 'owner'}) =>
@@ -162,6 +174,7 @@ void main() {
       expect(_dotIn(find.widgetWithText(SettingsRailItem, 'Access')),
           findsOneWidget);
       expect(_dot, findsOneWidget, reason: 'no other row');
+      _endNotices();
     });
 
     testWidgets('an admin Access row has none', (tester) async {
@@ -169,6 +182,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.widgetWithText(SettingsRailItem, 'Access'), findsOneWidget);
       expect(_dot, findsNothing);
+      _endNotices();
     });
   });
 
@@ -185,6 +199,7 @@ void main() {
         expect(_dotIn(access), owner ? findsOneWidget : findsNothing);
         expect(_dot, owner ? findsOneWidget : findsNothing,
             reason: 'no other row');
+        _endNotices();
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
     }
   });

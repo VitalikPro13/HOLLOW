@@ -38,8 +38,10 @@ pub(crate) enum Verdict {
     /// `settles` records the ask as answered; an interactive refusal (a Twitch
     /// credential or adult-content consent still to come) leaves it open.
     Refuse { reason: String, settles: bool },
-    /// Only the owner admits on this server, and it is online to.
-    OwnersCall,
+    /// Only someone above us admits this ask and is online to: the owner on an
+    /// owner-verified server, staff past the span cap. We answer nothing; the joiner's
+    /// retry inside `JOIN_SERVE_RETRY_WINDOW` reaches them past the coordinator gate.
+    StaffsCall,
     /// HOL-SEC-235: the ask names a key set no later than the owner's newest cut, which a
     /// device cut off then may hold (`ServerState::join_key_waits`). Nothing is answered
     /// and nothing records it as answered: the ask is judged again once a new key is set.
@@ -141,7 +143,7 @@ pub(crate) fn verdict(
         let owner = state.roles.iter().find(|(_, reg)| *reg.read() == MemberRole::Owner).map(|(id, _)| id.as_str());
         if tw.owner_verify && let Some(owner) = owner && owner != local_master {
             return if reachable(owner) {
-                Verdict::OwnersCall
+                Verdict::StaffsCall
             } else {
                 refuse(format!("twitch_owner_offline:{}", state.name()), true)
             };
@@ -151,11 +153,15 @@ pub(crate) fn verdict(
         return refuse(format!("nsfw_confirm:{}", state.name()), false);
     }
     // Last, so every refusal a joiner can act on is told first. Past the span cap only a
-    // moderator or the owner admits: anyone else tells the joiner, and leaves the ask open
-    // for staff. The pace clears within the day, so its joiner waits unanswered.
+    // moderator or the owner admits: anyone else steps aside for staff online, or with
+    // none online tells the joiner and leaves the ask open for staff. The pace clears
+    // within the day, so its joiner waits unanswered.
     if !already_member {
         match answered_refusal(state, member_master, ask, twitch_proof_json) {
-            Some(AdmissionRefusal::Spans) if !staff(state, local_master) => return refuse(REJOIN_LIMIT.into(), false),
+            Some(AdmissionRefusal::Spans) if !staff(state, local_master) => {
+                let staff_online = state.members.keys().any(|m| m != member_master && staff(state, m) && reachable(m));
+                return if staff_online { Verdict::StaffsCall } else { refuse(REJOIN_LIMIT.into(), false) };
+            }
             Some(AdmissionRefusal::Pace) => return Verdict::Wait,
             _ => {}
         }
@@ -202,7 +208,7 @@ pub(crate) fn may_keep(
     ask: Option<&JoinAsk>,
 ) -> bool {
     let signed = ask.is_some_and(|a| a.verifies(server_id, member_master));
-    (matches!(verdict, Verdict::Admit | Verdict::OwnersCall) && (already_member || signed)) || (banned && signed)
+    (matches!(verdict, Verdict::Admit | Verdict::StaffsCall) && (already_member || signed)) || (banned && signed)
 }
 
 #[cfg(test)]
@@ -350,6 +356,38 @@ mod tests {
         assert_eq!(judge(&s, 9, false), refused, "an older ask the withdrawal covers");
         assert_eq!(judge(&s, 11, false), Verdict::Admit, "a newer ask of the same joiner");
         assert_eq!(judge(&s, 10, true), Verdict::Admit, "a member asking again");
+    }
+}
+
+/// A Wait keeps nothing whoever asks: a banned asker is refused before the pace, so the
+/// one `may_keep` clause that ignores the verdict never meets a Wait (HOL-SEC-264). The
+/// join arm stashes only what `may_keep` keeps, so it needs no Wait filter of its own.
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_keeps_nothing_and_a_banned_asker_never_waits() {
+        use crate::crdt::operations::{CrdtPayload, JoinSecret};
+        use crate::identity::native_identity::NativeKeypair;
+        let (mut s, _) = crate::crdt::testkeys::owned_state("s1", "S", 1);
+        let op = s.create_op(CrdtPayload::JoinKeySet { secret: JoinSecret(hex::encode([5u8; 32])) });
+        s.apply_op(&op).unwrap();
+        let key = super::super::sealed_box::key_to_text(&super::super::sealed_box::public_of(&[5; 32]));
+        let (banned, other) = (NativeKeypair::from_secret_bytes(&[54; 32]), NativeKeypair::from_secret_bytes(&[55; 32]));
+        let ask = |who: &NativeKeypair| JoinAsk::sign_for_invite("s1", crate::crdt::hlc::wall_clock_ms() as i64, &key, who).unwrap();
+        for member in [false, true] {
+            for asked in [None, Some(&ask(&banned))] {
+                assert!(!may_keep(&Verdict::Wait, "s1", &banned.peer_id(), member, false, asked), "member {member}, signed {}", asked.is_some());
+            }
+        }
+        let op = s.create_op(CrdtPayload::MemberBanned { peer_id: banned.peer_id(), seen: None });
+        s.apply_op(&op).unwrap();
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::set_pace_for_test(Some(1));
+        let judge = |who: &NativeKeypair| verdict(&s, &who.peer_id(), false, false, Some(&ask(who)), false, None, false, "owner", |_| false);
+        assert_eq!(judge(&other), Verdict::Wait, "precondition: the day's room is taken");
+        assert_eq!(judge(&banned), Verdict::Refuse { reason: "banned".into(), settles: true });
     }
 }
 
