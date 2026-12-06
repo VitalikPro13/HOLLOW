@@ -77,6 +77,13 @@ death spiral). Iron rules: a hint can NEVER drop a group; catch-up frames apply 
 exactly `own_epoch + 1`; all commit application goes through
 `crypto_handler::handle_mls_commit_frame` (shared by the broadcast arm and the replay);
 new commit-broadcast sites MUST go through `broadcast_mls_commit` (it feeds the cache).
+The ring is keyed by the epoch the MERGE produced (`MlsManager::cache_commit` reads the
+group's own epoch; `process_commit_judged_then` and `retry_held_commit` feed it on every accepted merge;
+a committer MERGES then calls `broadcast_mls_commit`, debug-asserted), NEVER
+by the frame's `epoch` label: a commit labelled with a future epoch used to pin its bytes
+there, and the owner's genuine commit at that epoch then read as a fork (HOL-SEC-281).
+A commit still held, or refused, takes no slot; the newest commit at an epoch drops every entry
+above it.
 See memory `project_mls_epoch_catchup`.
 
 ### MLS coordinator election is deterministic
