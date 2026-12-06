@@ -86278,3 +86278,77 @@ async fn e15_pace30_a_founded_server_is_bounded_before_its_first_frame() {
     assert_eq!(first, 2, "our identity as the one member, and our own device");
     drop((o, global_tmp));
 }
+
+// e15-pace284
+
+impl MockRelay {
+    /// Forget the bound `dev` last told its pacer for `room`, as if it never had.
+    fn forget_bound(&self, dev: &str, room: &str) {
+        self.inner.lock().unwrap().room_bounds.remove(&(dev.to_string(), room.to_string()));
+    }
+}
+
+/// HOL-SEC-284: the relay charges a post for every device of the room that sees it,
+/// hidden ones too, and a co-member's roster never reaches the resolver. A member of two
+/// devices, its second one hidden and its links blind to the owner's pass, still counts as
+/// two (its MLS leaves), so the owner's bound covers what the relay counts; a reconnect
+/// tells the bound again before the tick; a server whose catch-up is not done is priced as
+/// the biggest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e15_pace284_a_hidden_co_member_device_never_bounds_a_room_below_the_relay() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O: u8 = 231;
+    const M: u8 = 232;
+    const MB: u8 = 233;
+    const MC: u8 = 234;
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(M)).peer_id();
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O)).peer_id();
+    let mut o = spawn_node_with_friends(&relay, O, O, &[&m_master]).await;
+    let mut mb = spawn_node_full(&relay, M, MB, &[&o_master], Some(&[MB, MC])).await;
+    let mut mc = spawn_node_full(&relay, M, MC, &[&o_master], Some(&[MB, MC])).await;
+    expect_siblings_ready(&relay, &mb, &mc, 15).await;
+    expect_dm_pair_ready(&relay, &o, &mb, 15).await;
+    let sid = create_server_and_wait(&mut o, "Hidden Siblings").await;
+    for node in [&mut mb, &mut mc] {
+        node.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    }
+    assert!(expect_joined(&mut mb, &sid, 20).await, "M joins");
+    assert!(
+        wait_until(30, async || {
+            let leaves = o.mls_members(&sid).await;
+            leaves.contains(&mb.device_id) && leaves.contains(&mc.device_id)
+        })
+        .await,
+        "both of M's devices hold a leaf, got {:?}",
+        o.mls_members(&sid).await
+    );
+    relay.set_background(&mc, true);
+    super::room_bounds::set_blind_for_test(&m_master, true);
+    let charged = || relay.room_devices(&sid).iter().filter(|d| **d != o.device_id && relay.sees_room(&sid, d)).count() as u32;
+    // Its two devices, the owner's one counted as a member, and the owner's own again.
+    let covers = async || relay.room_bound(&o.device_id, &sid).is_some_and(|b| b >= charged() && b >= 4);
+    let covered = wait_until(40, covers).await;
+    let seen = (relay.room_bound(&o.device_id, &sid), charged());
+    assert!(covered, "the owner bounds the room at {:?}, the relay charges {} devices", seen.0, seen.1);
+
+    // A fresh session tells every bound at once, before the tick (which sends only changes).
+    relay.forget_bound(&o.device_id, &sid);
+    relay.set_online(&o.device_id, false);
+    relay.set_online(&o.device_id, true);
+    let retold = wait_until(5, async || relay.room_bound(&o.device_id, &sid).is_some()).await;
+
+    // The owner's catch-up starts over: until it is done the room is priced as unknown.
+    super::age_gate::unsettle(&o.store(), &sid);
+    let unknown = wait_until(40, async || {
+        relay.room_bound(&o.device_id, &sid).is_some_and(|b| b >= super::relay_pace::UNKNOWN_SERVER_DEVICES)
+    })
+    .await;
+    super::room_bounds::set_blind_for_test(&m_master, false);
+    assert!(retold, "the reconnect told no bound for the server");
+    assert!(unknown, "an unsettled server stayed bounded at {:?}", relay.room_bound(&o.device_id, &sid));
+    drop((o, mb, mc, global_tmp));
+}

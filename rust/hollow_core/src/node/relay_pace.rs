@@ -34,8 +34,11 @@ pub(crate) const PRIORITY_RESERVE: i64 = RESERVE / 2;
 /// The most a frame may cost and still pass a paced one (a direct, a small room's post).
 pub(crate) const PRIORITY_MAX_W: i64 = 64;
 const JOINS_RESERVE: i64 = 16;
-/// A room the node has given no bound for: the biggest server (512 ids x 3 devices).
-pub(crate) const UNKNOWN_SERVER_DEVICES: u32 = 1_536;
+/// The devices of the reference identity the relay's budgets are sized for (design G2
+/// section 2.1).
+pub(crate) const DEVICES_PER_IDENTITY: u32 = 3;
+/// A room the node has given no bound for: the biggest server (512 reference identities).
+pub(crate) const UNKNOWN_SERVER_DEVICES: u32 = 512 * DEVICES_PER_IDENTITY;
 pub(crate) const UNKNOWN_ROOM_DEVICES: u32 = 64;
 const TOPIC_CATCHUP_W: i64 = 202;
 const CHECK_PEERS_W: i64 = 2_050;

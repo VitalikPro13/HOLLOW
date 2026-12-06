@@ -223,18 +223,27 @@ resent frames are priced the same way):
 undercounts in a big server at night. The node therefore tells `ws_client` an upper bound:
 `WsCommand::RoomBound { room_code, devices: u32 }`, handled locally in `enqueue` like `SetDoor` (never
 sent to the relay). `node/room_bounds.rs` computes it for every server the node holds: the sum over
-members of `max(1, devices the resolver links to that member)`, plus our own devices. It sends every
+members of `max(1, resolver links, devices the server's authority view counts, the member's bound
+leaves in the server's MLS group)`, plus our own devices (HOL-SEC-284; co-member rosters never
+reach the resolver, so the resolver alone counted a silent multi-device member as one device). No
+floor above one: three per member would price a 512-member server of single-device members at
+three times its room (sustained posting 1.7 to 0.58 a second). A server whose member list may
+still grow on its first join (a pending join, or no member's catch-up finished yet,
+`age_gate::is_settled`; an unreadable store counts every server) is bounded at `max(1,536, that
+sum)` (`UNKNOWN_SERVER_DEVICES` = 512 x `DEVICES_PER_IDENTITY`, the reference identity of section
+2.1). It sends every
 bound on connect, a changed value on the 30 s tick, and the bound of a server it just founded before
 that room's first frame (HOL-SEC-282). When a server leaves the node's states (deleted, left,
 removed) the node sends `WsCommand::RoomUnbound` at once and forgets what it sent, so a rejoin is
 priced as unknown until the tick bounds it again. Other rooms (DMs, inboxes, `fwd:`) carry no bound
 and are priced by presence and the relay's lists, or as unknown.
 
-Residual (pre-existing, review L4 of HOL-SEC-282): the resolver links devices only for identities
-whose roster reached the global roster book (friends, admitted profiles), never a co-member's server
-roster, so a silent multi-device co-member counts as one device. In a big multi-device server the bound
-can then sit below what the relay charges, and a sustained burst can trip the breaker (a 1013 close
-and a resume; nothing is lost). A follow-up counts members from the server's authority view.
+Residuals (HOL-SEC-284): an online device that holds no MLS leaf, of a member whose roster we hold
+nowhere, is uncounted; past the pad that can trip a 1013 (the session resumes, nothing is lost).
+Closing it needs a per-identity device cap or the relay telling a room's whole device count
+(decision 6 hides it). And a device back after days still holds its servers as settled, so until
+its catch-up lands (seconds) it prices by the member list it left with. Doors handed to strangers:
+section 11.
 
 **Pacing in `ws_client.rs`.**
 - `Client.pace: Option<Pacer>`, created in `establish_on` on `Fresh` when the relay sent `credit`,
@@ -346,7 +355,12 @@ no new node throttle needed. A harness test measures the reactions per churn and
 - **Hidden strangers in UNLOCKED rooms** (legacy server ids, conference rooms): sockets the victim
   cannot see and the node cannot bound. The share cap limits each group to 8 W per post and the
   reserve absorbs some; a victim may trip in the extreme, and a trip there is a 1 min pause with the
-  session kept. Door rooms, DM rooms, inboxes and `fwd:` rooms have none.
+  session kept. DM rooms, inboxes and `fwd:` rooms have none.
+- **Doors handed to strangers** (door rooms, HOL-SEC-284): every member holds the door secret, and
+  `Audience::sees` checks the door alone, so a member who hands it to fresh identities over k address
+  groups adds up to 8k W to every honest post, above any bound a client can compute. Posters there
+  get 1013 pauses (the session kept) until a kick moves the lock (plus its 60 s grace). No client
+  fix exists; the remedy is the kick.
 - **Resume cost**: 4 W per room undercounts a resume of 50 big rooms (~77k writes) by about 50x; the
   bound stays the connection rate, as AR-36 accepted.
 - Legacy device = master identities: anyone with the master key can trip that device (as supersede).

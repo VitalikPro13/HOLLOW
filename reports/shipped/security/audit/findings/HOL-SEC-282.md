@@ -58,14 +58,9 @@ None: `RoomBound` never leaves the device, and nothing on the wire or in the rel
 
 ## Residuals
 
-Pre-existing, not introduced here, follow-up track (review L4): `room_bounds::server_bound`
-counts each member as the devices the resolver links to it, at least one. Co-member rosters
-never reach the resolver (only identities whose roster reached the global roster book do:
-friends, admitted profiles), so in a big server every silent multi-device member counts as one
-device, in steady state and while catch-up is still folding. A sustained burst into such a room
-can be priced below the relay's charge and trip the breaker (a 1013 close and a resume; nothing
-is lost). The fix counts members from the server's authority view where held, and keeps a room
-at the unknown price while too many members are unplaced.
+Pre-existing, not introduced here (review L4): a silent multi-device co-member counted as one
+device, and a server still catching up was bounded by its partial member list. Fixed as
+HOL-SEC-284.
 
 ## Tests
 
