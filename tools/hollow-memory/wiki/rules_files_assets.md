@@ -95,8 +95,18 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   menu and sheet via `fileBarAction` (stop = `cancel_file_request`).
   `project_file_card_honest_states`.
 - A photo or video leaves WITHOUT its location (C-FILES-03): every read of a file being
-  sent goes through `media_strip::read_for_send` (`handle_send_file` for videos and HEIF,
-  `vault_upload_file`); the image conversion's fallback arms strip the container too. A video
+  sent goes through `media_strip::read_for_send` (`handle_send_file` for EVERY file the image
+  path does not convert, `converts_as_image`; `vault_upload_file`); the image conversion's
+  fallback arms strip the container too. The strip is chosen by the file's BYTES
+  (`content_of`), never its name (HOL-SEC-283): `.heics`, `.jfif`, `.mpo`, `.qt`, no
+  extension or a wrong one all clean. A signature alone claims NOTHING: each format also
+  checks its header (a text starting "MMORPG", "GIF89a" or "8BPS" stays a text, swept with
+  every signature in front of the repo's text files); a failed check falls back to the
+  by-name answer. An ISO movie is SOUND when every track is `soun`/`text` (damaged: the
+  handler boxes left, else a sound brand, else `SOUND_EXTS`): it keeps its tags and loses
+  only `©xyz`, `loci` and the `mdta` capture keys (`strip_sound`). A GIF is never cut
+  (a broken block or junk past `;` refuses), a Motion JPEG keeps every frame, a PSB
+  cleans like a PSD, a file ending in Insta360's trailer magic refuses. A video
   keeps every byte position (metadata becomes `free`/Void/JUNK padding), so the file id
   and `vthumb.size` still match. A timed GPS track goes with its
   samples; in a fragmented file it keeps its `trak` and loses the samples its own tables
@@ -104,7 +114,13 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   holding a movie has the movie walked too (HOL-SEC-307), and so is a HEIC motion photo's clip
   (top-level `mpvd`, offsets from the clip's start, one budget, unparseable = refused); a JPEG
   motion photo's clip after EOI never leaves (WebP decode, or `strip_jpeg` ends the file at the
-  first EOI) (HOL-SEC-308); Samsung's `sefd` box (capture time, country code, path hash, embedded media) becomes `free` at a video's, a clip's or a HEIF's top level and inside `moov`, unread (HOL-SEC-309); `camm` tracks, `gps ` boxes and
+  first EOI) (HOL-SEC-308); a `udta`/`meta`/`meco` the movie walk frees first loses the Exif/XMP
+  ITEMS it names (their bytes sit in `mdat`, outside the box: freeing the list alone leaves them),
+  an `mpvd` inside a movie becomes padding, and a HEIF still holding an Exif/XMP start (or XMP's
+  namespaces, any prefix) outside its primary `iinf` is REFUSED; a freed box naming an `iinf` the
+  walk did not read, a second `iinf`/`iloc`, a second HEIF `meta` and an unplaced Exif/XMP item
+  REFUSE; a new walk site that frees an item-bearing box calls `free_meta`, never `to_free`
+  (HOL-SEC-310); Samsung's `sefd` box (capture time, country code, path hash, embedded media) becomes `free` at a video's, a clip's or a HEIF's top level and inside `moov`, unread (HOL-SEC-309); `camm` tracks, `gps ` boxes and
   Matroska attached files that are not fonts go too, fonts and Chapters STAY (Vitalik,
   HOL-SEC-306). TIFF/DNG are cleaned in place by an ALLOWLIST (`TIFF_KEEP`; a new tag stays
   out unless it only lays out or colours a picture; a JPEG it keeps, thumbnail, JPEG strips/tiles or
@@ -125,9 +141,11 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   (RAF, RW2/RWL, 3FR, DCR/KDC, MOS, IIQ, X3F, MRW, CRW...) is refused; a `.raw` refuses only when
   its bytes start like a camera file. A GPR is a DNG (`IMAGE_EXTS`). A new raw format joins
   `raw_maker` only with ExifTool's tag tables checked for maker-note place tags. A
-  file type is covered only when its extension is in `IMAGE_EXTS`/`VIDEO_EXTS`/`RAW_EXTS`
-  (`mime_from_ext` maps none of these, so the image path never sees them). Residuals: subtitle tracks, dashcam GPS blocks inside `mdat`, chapter
-  titles. Media that does not parse is REFUSED
+  file is covered when `content_of` claims its bytes; `IMAGE_EXTS`/`VIDEO_EXTS` only refuse
+  bytes no format claims under a media name, `RAW_EXTS` picks a raw's maker clean (a new format
+  joins `content_of` by signature AND a header check, never by name only; run the
+  text sweep). Residuals: subtitle tracks, dashcam GPS blocks inside `mdat`, chapter
+  titles, MPEG-TS/AVCHD, WMV, FLV, JPEG 2000, WAV/AIFF chunks, a photo inside an SVG. Media that does not parse is REFUSED
   (`media_strip::REFUSED`), never sent raw; other files keep their bytes. Harness
   `dm_video_send_strips_location_before_it_leaves`. The strip parses a stranger's
   bytes (a received file sent on): it never panics, never recurses or walks a table
