@@ -116,6 +116,9 @@ pub enum WsCommand {
     /// held and fetch receivers are never listed): what the pacer prices a frame into it
     /// for (relay_pace). Never reaches the relay.
     RoomBound { room_code: String, devices: u32 },
+    /// The node holds no server for the room any more: it is priced as unknown again until
+    /// the node bounds it anew. Never reaches the relay.
+    RoomUnbound { room_code: String },
     LeaveRoom { room_code: String },
     /// Broadcast an encrypted message to all peers in a room.
     SendToRoom { room_code: String, data: Vec<u8> },
@@ -1246,6 +1249,10 @@ impl Client {
             }
             WsCommand::RoomBound { room_code, devices } => {
                 self.rooms.bounds.insert(room_code.clone(), *devices);
+                return;
+            }
+            WsCommand::RoomUnbound { room_code } => {
+                self.rooms.bounds.remove(room_code);
                 return;
             }
             WsCommand::RetryDenied { room } => {
@@ -2766,6 +2773,7 @@ fn command_frame(cmd: &WsCommand) -> Option<Frame> {
         | WsCommand::LeaveRoom { .. }
         | WsCommand::SetDoor { .. }
         | WsCommand::RoomBound { .. }
+        | WsCommand::RoomUnbound { .. }
         | WsCommand::Carry { .. }
         | WsCommand::AfterSave { .. }
         | WsCommand::AfterMlsSave { .. }
@@ -4771,5 +4779,32 @@ mod tests {
         assert_eq!(WsCommand::JoinRoom { room_code: "r".into() }.class(), Class::RoomState);
         assert_eq!(WsCommand::GetTurnCredentials.class(), Class::Ordinary);
         assert_eq!(binary_payload(b"\x05r\x00x"), None, "a relay opcode is no client frame");
+    }
+
+    /// HOL-SEC-282 review L1: a server left and joined again is priced as unknown, never by
+    /// the bound it held before the leave. A leave alone keeps the bound (a held server leaves
+    /// its room for other reasons, and the node would never send the unchanged value again):
+    /// the node unbinds the room once its server is gone (`room_bounds::forget_gone`).
+    #[test]
+    fn review_pace30_a_rejoined_server_is_priced_as_unknown() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut client = Client::new(
+            Dial { url: "wss://relay.example/ws".into(), peer_id: "me".into(), keypair_proto: vec![], pub_key_b64: String::new(), license_key: None, fetch: false },
+            Timing::default(),
+            tx,
+            false,
+        );
+        let room = "0123456789abcdef0123456789abcdef01234567";
+        client.enqueue(WsCommand::RoomBound { room_code: room.into(), devices: 2 });
+        client.enqueue(WsCommand::JoinRoom { room_code: room.into() });
+        client.enqueue(WsCommand::LeaveRoom { room_code: room.into() });
+        assert_eq!(relay_pace::devices(&client.rooms, room), 2, "a leave alone keeps the bound");
+        client.enqueue(WsCommand::RoomUnbound { room_code: room.into() });
+        client.enqueue(WsCommand::JoinRoom { room_code: room.into() });
+        assert_eq!(
+            relay_pace::devices(&client.rooms, room),
+            i64::from(relay_pace::UNKNOWN_SERVER_DEVICES),
+            "the rejoined server is priced by the bound it held before the leave"
+        );
     }
 }

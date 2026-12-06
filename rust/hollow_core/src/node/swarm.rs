@@ -1587,6 +1587,7 @@ async fn run_event_loop(
         // A door that just reached our state proves itself to the relay before
         // anything else goes out.
         door_rooms.sync(&server_states, &local_peer_str, &ws_cmd_tx);
+        super::room_bounds::forget_gone(&ws_cmd_tx, &server_states, &mut room_bounds_sent);
         for room in door_rooms.due_rereads(&server_states, &local_peer_str) {
             if let Some(owner) = server_states.get(&room).and_then(|s| s.anchor_owner()) {
                 lock_keeper.watch(&room, &owner, &ws_cmd_tx);
@@ -3849,7 +3850,8 @@ async fn run_event_loop(
                         }
                         door_rooms.on_connected();
                         // Before the joins below, so the pacer prices them by what each room holds.
-                        super::room_bounds::send(&ws_cmd_tx, &server_states, &local_peer_str, &mut room_bounds_sent, true);
+                        let held = (&server_states, &pending_server_joins, mls.as_ref());
+                        super::room_bounds::tell(&ws_cmd_tx, held, &local_peer_str, (&db_path, &db_passphrase), &mut room_bounds_sent, true);
                         // Phase 2: if we're serving as a peer forwarder, the
                         // relay forgot our fwd room on the reconnect — rejoin
                         // (media legs survive the signaling blip).
@@ -6746,7 +6748,8 @@ async fn run_event_loop(
                 // once per period, spread over the ticks; ws_client re-joins nothing
                 // unless what it was told differs (presence_audit.rs).
                 audit_tick = audit_tick.wrapping_add(1);
-                super::room_bounds::send(&ws_cmd_tx, &server_states, &local_peer_str, &mut room_bounds_sent, false);
+                let held = (&server_states, &pending_server_joins, mls.as_ref());
+                super::room_bounds::tell(&ws_cmd_tx, held, &local_peer_str, (&db_path, &db_passphrase), &mut room_bounds_sent, false);
                 for room_code in audited_rooms(&server_states, active_room.as_deref()) {
                     if super::presence_audit::due_on_tick(&room_code, &device_peer_id, audit_tick) {
                         let _ = ws_cmd_tx.send(super::ws_client::WsCommand::DiscoverPeers { room_code });
