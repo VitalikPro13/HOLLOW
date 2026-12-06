@@ -292,6 +292,7 @@ fn cmd_kind(cmd: &WsCommand) -> &'static str {
         WsCommand::JoinInbox { .. } => "join_inbox",
         WsCommand::SetDoor { .. } => "set_door",
         WsCommand::RoomBound { .. } => "room_bound",
+        WsCommand::RoomUnbound { .. } => "room_unbound",
         WsCommand::LeaveRoom { .. } => "leave",
         WsCommand::SendToRoom { .. } => "send_room",
         WsCommand::SendDirect { .. } => "send_direct",
@@ -357,6 +358,8 @@ struct RelayInner {
     scope_log: Option<Vec<(String, String)>>,
     /// The latest device bound each node told its ws_client per room (`WsCommand::RoomBound`).
     room_bounds: HashMap<(String, String), u32>,
+    /// Where in `cmd_log` each node's first bound for a room arrived, and its value.
+    room_bound_first: HashMap<(String, String), (usize, u32)>,
     /// device -> joins a slow relay has not answered yet ([`MockRelay::hold_joins`]).
     held_joins: HashMap<String, Vec<WsCommand>>,
     /// room_code -> set of device_peer_ids currently in the room.
@@ -2909,6 +2912,17 @@ impl MockRelay {
     }
 
     /// A point in the relay's command log.
+    /// Where in the command log `dev`'s first bound for `room` arrived, and its value.
+    pub(crate) fn room_bound_mark(&self, dev: &str, room: &str) -> Option<(usize, u32)> {
+        self.inner.lock().unwrap().room_bound_first.get(&(dev.to_string(), room.to_string())).copied()
+    }
+
+    /// Where in the command log `dev` first sent a `kind` command naming `room`.
+    pub(crate) fn first_command_mark(&self, dev: &str, kind: &str, room: &str) -> Option<usize> {
+        let inner = self.inner.lock().unwrap();
+        inner.cmd_log.iter().position(|(from, k, r, _)| from == dev && *k == kind && r.as_deref() == Some(room))
+    }
+
     pub(crate) fn log_mark(&self) -> usize {
         self.inner.lock().unwrap().cmd_log.len()
     }
@@ -3222,6 +3236,12 @@ impl RelayInner {
         // ws_client keeps it for its pacer; it never reaches the relay.
         if let WsCommand::RoomBound { room_code, devices } = &cmd {
             self.room_bounds.insert((from.to_string(), room_code.clone()), *devices);
+            let at = self.cmd_log.len();
+            self.room_bound_first.entry((from.to_string(), room_code.clone())).or_insert((at, *devices));
+            return;
+        }
+        if let WsCommand::RoomUnbound { room_code } = &cmd {
+            self.room_bounds.remove(&(from.to_string(), room_code.clone()));
             return;
         }
         let client = &mut conn.client;
@@ -86229,4 +86249,32 @@ async fn ar41b_a_joiner_of_a_server_founded_before_the_cut_holds_its_founding_op
     }
     assert!(landed, "J never backfilled the posts from before the cut: {:?}", old.iter().map(|(_, m)| (*m, j.store().channel_message_exists(m))).collect::<Vec<_>>());
     drop((o, b, j, global_tmp));
+}
+
+// e15-pace30
+
+/// A server we found is priced by its real room before its first frame (HOL-SEC-282):
+/// without the bound its posts cost the biggest server's (1,536 devices) until the 30 s
+/// tick, and a burst at creation held the owner's later frames, a join answer included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e15_pace30_a_founded_server_is_bounded_before_its_first_frame() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_on(&relay, 0xe1, 0xe2).await;
+    let sid = create_server_and_wait(&mut o, "Fresh").await;
+    // Both arrive whether or not the fix is in: the tick tells the bound within 30 s.
+    assert!(
+        wait_until(40, async || relay.room_bound_mark(&o.device_id, &sid).is_some()
+            && relay.first_command_mark(&o.device_id, "join", &sid).is_some()).await,
+        "no bound or no join for the new server",
+    );
+    let (bound_at, first) = relay.room_bound_mark(&o.device_id, &sid).unwrap();
+    let join_at = relay.first_command_mark(&o.device_id, "join", &sid).unwrap();
+    assert!(bound_at <= join_at, "the new room's join went out at {join_at}, its bound only at {bound_at}");
+    // The first one: a tick may follow it at once with the same formula.
+    assert_eq!(first, 2, "our identity as the one member, and our own device");
+    drop((o, global_tmp));
 }

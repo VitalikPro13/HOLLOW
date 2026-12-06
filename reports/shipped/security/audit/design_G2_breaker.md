@@ -196,19 +196,23 @@ after a breaker trip sets `M = 0` (the relay admits it only at a level >= 0, and
 
 **Cost per frame** (`relay_pace::cost(frame, rooms)`, on the rendered wire bytes, so queued commands and
 resent frames are priced the same way):
-- broadcast (0x03, 0x07, `msg`) into room r: `1 + E(r)`, where `E(r) = max(told(r), bound(r)) + max(8,
-  ceil(max(told, bound)/8))`. `told(r)` = the presence count `rooms.audit` holds; `bound(r)` = the
-  node's device bound (below), absent = `told(r)`. The 12.5% pad covers a kicked member's devices
-  during the 60 s door grace;
+- broadcast (0x03, 0x07, `msg`) into room r: `1 + E(r)`, where `n = max(base(r), told(r), floor(r))`
+  and `E(r) = n + max(8, ceil(n/8))`. `told(r)` = the presence count `rooms.audit` holds; `floor(r)` =
+  the largest list the relay sent for r in the last 10 minutes; `base(r)` = the node's device bound
+  (below), absent = the biggest room of its kind: 1,536 for a server-shaped room (a 32- or 40-hex id
+  or `conf:`), 64 for any other (`UNKNOWN_SERVER_DEVICES`, `UNKNOWN_ROOM_DEVICES`). The 12.5% pad
+  covers a kicked member's devices during the 60 s door grace;
 - 0x0A: the same (the outside part is the room allowance's, section 6);
-- direct (0x02, 0x04, 0x08, `direct`, carried): 2; to an `inbox:` room: 2 + 8 (the owners' live copies);
+- direct (0x02, 0x04, 0x08, `direct`, carried): 3 (the frame, the live write and the ring write in
+  grace); to an `inbox:` room: 3 + max(8, bound, told) (the owners' live copies); `SendChannelDirect`: 1;
 - 0x09: 1;
-- `join`: joins 1; W `2 + 4 + ceil(E/32) + E + 6 x roster sigs`, unknown room `E = 64`; when its
-  `members` answer arrives the mirror is corrected down by any excess of `2 + 4 + ceil(L/32) + L` over
-  what was spent (a stranger-heavy room larger than guessed);
-- `leave`: `1 + E`; `topic_catchup`: 202; `lock_put`: `2 + 6 x links + 4 x E`; `check_peers`: 2,050;
-  `discover_peers`: `2 + ceil(E/32)`; `lock_get`: `1 + 2 x servers`; `kill_deposit`: `2 + 6 x (sigs
-  + 2) + targets`; anything else: 2;
+- `join`: joins 1; W `2 + 4 + ceil(E/32) + E + 6 x (2 x roster sigs + 2 if any)`, E as for a
+  broadcast; when its `members` answer arrives the mirror is corrected down by any excess of the same
+  sum with `n = max(L, bound)` over what was spent;
+- `leave`: `1 + E`; `topic_catchup`: 202; `lock_put`: `2 + 12 x links (+ 12 for a new base) + 4 x E`;
+  `check_peers`: 2,050; `roster_check`: 260; `discover_peers`: `2 + ceil(E/32)`; `lock_get`: `1 + 2 x
+  servers` (at most 256); `kill_deposit`: `2 + 6 x 66 + targets`; `mute_siblings`: priced for a
+  565-statement roster; anything else: 10 (the frame, its answer and one signature check);
 - `inactive` / `active`: `1 + rooms joined`, `hb` / `ack`: 1. Control frames are spent but never
   wait.
 - distinct: a direct or 0x09 to a target not seen in the last 10 minutes counts one; the client stops
@@ -218,11 +222,19 @@ resent frames are priced the same way):
 **Room bounds.** Hidden, held and fetch receivers are never in presence (decision 6), so `told` alone
 undercounts in a big server at night. The node therefore tells `ws_client` an upper bound:
 `WsCommand::RoomBound { room_code, devices: u32 }`, handled locally in `enqueue` like `SetDoor` (never
-sent to the relay). `node/room_bounds.rs` computes, for every room the node holds: a server room =
-sum over members of `max(1, devices_for(member).len())` + our own devices; a DM room = the friend's
-devices + ours; our inbox and `roster_book::own_room` = our devices; a `fwd:` room = 1. It sends a
-changed value after `ServerUpdated`, after a roster change, and on the existing 30 s tick. Every
-receiver of a door room, DM room, inbox or `fwd:` room is a member device, so `bound` covers them.
+sent to the relay). `node/room_bounds.rs` computes it for every server the node holds: the sum over
+members of `max(1, devices the resolver links to that member)`, plus our own devices. It sends every
+bound on connect, a changed value on the 30 s tick, and the bound of a server it just founded before
+that room's first frame (HOL-SEC-282). When a server leaves the node's states (deleted, left,
+removed) the node sends `WsCommand::RoomUnbound` at once and forgets what it sent, so a rejoin is
+priced as unknown until the tick bounds it again. Other rooms (DMs, inboxes, `fwd:`) carry no bound
+and are priced by presence and the relay's lists, or as unknown.
+
+Residual (pre-existing, review L4 of HOL-SEC-282): the resolver links devices only for identities
+whose roster reached the global roster book (friends, admitted profiles), never a co-member's server
+roster, so a silent multi-device co-member counts as one device. In a big multi-device server the bound
+can then sit below what the relay charges, and a sustained burst can trip the breaker (a 1013 close
+and a resume; nothing is lost). A follow-up counts members from the server's authority view.
 
 **Pacing in `ws_client.rs`.**
 - `Client.pace: Option<Pacer>`, created in `establish_on` on `Fresh` when the relay sent `credit`,

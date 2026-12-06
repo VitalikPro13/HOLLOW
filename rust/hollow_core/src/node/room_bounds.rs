@@ -40,7 +40,7 @@ pub(crate) fn send(
     sent: &mut HashMap<String, u32>,
     all: bool,
 ) {
-    sent.retain(|room, _| server_states.contains_key(room));
+    forget_gone(ws_cmd_tx, server_states, sent);
     if server_states.is_empty() {
         return;
     }
@@ -53,6 +53,29 @@ pub(crate) fn send(
         sent.insert(room.clone(), devices);
         let _ = ws_cmd_tx.send(WsCommand::RoomBound { room_code: room.clone(), devices });
     }
+}
+
+/// Unbinds every room whose server we no longer hold, once it leaves `server_states`
+/// (deleted, left, removed): a rejoin is priced as unknown again, never by the old bound,
+/// and its next bound is sent even if it equals the old one. Each event-loop turn.
+pub(crate) fn forget_gone(ws_cmd_tx: &UnboundedSender<WsCommand>, server_states: &HashMap<String, ServerState>, sent: &mut HashMap<String, u32>) {
+    sent.retain(|room, _| {
+        let held = server_states.contains_key(room);
+        if !held {
+            let _ = ws_cmd_tx.send(WsCommand::RoomUnbound { room_code: room.clone() });
+        }
+        held
+    });
+}
+
+/// Tells ws_client the bound of a server we just founded, before its first frame: until
+/// then its room would be priced as the biggest server's, and a burst at creation holds our
+/// later frames for minutes (HOL-SEC-282). Only for a founding: its fresh self-certifying id
+/// is known to no one else, so the room holds our own devices alone, while a joined
+/// server's members fill in by pages and the relay lists only visible devices.
+pub(crate) fn send_founded(ws_cmd_tx: &UnboundedSender<WsCommand>, state: &ServerState, own_master: &str) {
+    let devices = server_bound(state, own_master, &device_counts());
+    let _ = ws_cmd_tx.send(WsCommand::RoomBound { room_code: state.server_id.clone(), devices });
 }
 
 #[cfg(test)]
@@ -106,5 +129,40 @@ mod tests {
         assert_eq!(rooms, 50);
         // A quadratic pass takes tens of seconds here; CI's coverage build runs about 1 s.
         assert!(took < Duration::from_secs(3), "one pass over 13,120 members took {took:?}");
+    }
+
+    /// HOL-SEC-282 review L1: a server that leaves our states between two ticks is unbound
+    /// at once, and its bound goes again when it is back, even unchanged.
+    #[test]
+    fn a_server_left_and_joined_again_is_unbound_then_bound_anew() {
+        let _g = resolver::test_lock();
+        resolver::clear_for_test();
+        let sid = format!("{:040x}", 7);
+        let me = id(1, 0x4d);
+        let mut states = HashMap::new();
+        states.insert(sid.clone(), ServerState::new(sid.clone(), "s".into(), me.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut sent = HashMap::new();
+        let drain = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsCommand>| {
+            let mut out = Vec::new();
+            while let Ok(c) = rx.try_recv() {
+                out.push(match c {
+                    WsCommand::RoomBound { room_code, devices } => format!("bound {room_code} {devices}"),
+                    WsCommand::RoomUnbound { room_code } => format!("unbound {room_code}"),
+                    _ => "other".into(),
+                });
+            }
+            out
+        };
+        send(&tx, &states, &me, &mut sent, false);
+        let first = drain(&mut rx);
+        assert_eq!(first.len(), 1, "{first:?}");
+        let state = states.remove(&sid).expect("held");
+        forget_gone(&tx, &states, &mut sent);
+        assert_eq!(drain(&mut rx), vec![format!("unbound {sid}")], "a server we no longer hold is unbound at once");
+        states.insert(sid.clone(), state);
+        send(&tx, &states, &me, &mut sent, false);
+        assert_eq!(drain(&mut rx), first, "the same bound goes again once the server is back");
+        resolver::clear_for_test();
     }
 }

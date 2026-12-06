@@ -1565,6 +1565,7 @@ async fn run_event_loop(
         // A door that just reached our state proves itself to the relay before
         // anything else goes out.
         door_rooms.sync(&server_states, &local_peer_str, &ws_cmd_tx);
+        super::room_bounds::forget_gone(&ws_cmd_tx, &server_states, &mut room_bounds_sent);
         for room in door_rooms.due_rereads(&server_states, &local_peer_str) {
             if let Some(owner) = server_states.get(&room).and_then(|s| s.anchor_owner()) {
                 lock_keeper.watch(&room, &owner, &ws_cmd_tx);

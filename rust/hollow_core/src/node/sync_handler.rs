@@ -2010,6 +2010,7 @@ pub(crate) async fn handle_create_server(
     crdt_store.save_state_snapshot(server_id.clone(), &state);
     // Its founder holds all there is of it.
     super::age_gate::note_settled_at(store_at.0, store_at.1, &server_id);
+    super::room_bounds::send_founded(ws_cmd_tx, &state, local_peer_str);
 
     server_states.insert(server_id.clone(), state);
 
