@@ -3756,13 +3756,12 @@ pub(crate) fn broadcast_mls_commit(
     // Feed the catch-up ring FIRST: a 0x03 broadcast is unrecoverable for any
     // member not in the room at this instant, and the cache is what lets us replay
     // it later instead of repairing with more commits.
-    if let Some(epoch) = epoch {
-        let group_key = match &channel_id {
-            Some(cid) => crate::crypto::subgroup_id(server_id, cid),
-            None => server_id.to_string(),
-        };
-        mls.cache_commit(&group_key, epoch, commit_b64.clone());
-    }
+    let group_key = match &channel_id {
+        Some(cid) => crate::crypto::subgroup_id(server_id, cid),
+        None => server_id.to_string(),
+    };
+    debug_assert_eq!(epoch, mls.epoch(&group_key).ok(), "broadcast_mls_commit before the commit merged");
+    mls.cache_commit(&group_key, commit_b64.clone());
     send_commit_frame(ws_cmd_tx, server_id, channel_id, commit_b64, epoch);
 }
 
@@ -3922,13 +3921,8 @@ pub(crate) async fn handle_mls_commit_frame(
         )
     });
     match judged {
+        // The merge fed the catch-up ring at the epoch it produced, never at `wire_epoch`.
         Ok(crate::crypto::Verdict::Accept) => {
-            // Feed the catch-up ring: whoever missed this broadcast can be
-            // served the exact frame later (join-order SFrame race fix).
-            let cached_epoch = wire_epoch.or_else(|| mls_mgr.epoch(&group_key).ok());
-            if let Some(cached_epoch) = cached_epoch {
-                mls_mgr.cache_commit(&group_key, cached_epoch, commit_b64.to_string());
-            }
             after_commit_merged(
                 mls_mgr, crypto_store, server_states, mls_bootstrap_requested, event_tx,
                 local_peer_str, server_id, &group_key, channel_id,
@@ -8933,7 +8927,7 @@ mod a16_owner_seat_tests {
         mls.add_member(&sub, &crate::crypto::throwaway_key_package_for_test(&owner, &sub)).unwrap();
         mls.merge_pending_commit(&sub).unwrap();
         let epoch = mls.epoch(&sub).unwrap();
-        mls.cache_commit(&sub, epoch, "ours".into());
+        mls.cache_commit(&sub, "ours".into());
         mls.lead.note_owner(&sub, &om);
         let t0 = Instant::now();
         mls.lead.note_probe_at(&sub, &om, true, t0);
@@ -8992,7 +8986,7 @@ mod a16_owner_seat_tests {
             mls.merge_pending_commit(&sub).unwrap();
         }
         let epoch = mls.epoch(&sub).unwrap();
-        mls.cache_commit(&sub, epoch, "ours".into());
+        mls.cache_commit(&sub, "ours".into());
         mls.lead.note_owner(&sub, &om);
         let states = HashMap::from([(sid.clone(), state)]);
         let online = rooms(&sid, &[&pd, &od, &nd]);
@@ -9020,6 +9014,95 @@ mod a16_owner_seat_tests {
         assert!(before.is_empty(), "the owner was probed with no fork of its own: {before:?}");
         assert!(kept, "another member's skipped commit cleared the owner's fork note");
         assert_eq!(after, vec![od], "the owner whose commit forked our epoch was not probed");
+    }
+
+    /// HOL-SEC-281: a member's commit labelled with a future epoch is cached at the epoch
+    /// it merged into, so the catch-up ring bridges every epoch with the commits that made
+    /// them and the owner's genuine commit at the labelled epoch never reads as a fork.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_commit_labelled_with_a_future_epoch_is_cached_at_the_epoch_it_merged_into() {
+        use base64::Engine as _;
+        let _lock = super::super::resolver::test_lock();
+        super::super::resolver::clear_all();
+        let sid = sid("f3e281");
+        let (p_dev, p_master, o_dev, o_master, m_dev, m_master) = (kp(161), kp(162), kp(163), kp(164), kp(165), kp(166));
+        let (pd, pm, od, om, md, mm) = (p_dev.peer_id(), p_master.peer_id(), o_dev.peer_id(), o_master.peer_id(), m_dev.peer_id(), m_master.peer_id());
+        let joiners: Vec<(NativeKeypair, NativeKeypair)> = (0..3u8).map(|i| (kp(171 + 2 * i), kp(172 + 2 * i))).collect();
+        let mut state = ServerState::new(sid.clone(), "s".into(), om.clone());
+        member(&mut state, &pm, None);
+        member(&mut state, &mm, Some(MemberRole::Admin));
+        for (master, dev) in [(&om, &od), (&pm, &pd), (&mm, &md)] {
+            super::super::resolver::update_many(master, [dev.as_str()]);
+        }
+        for (dev, master) in &joiners {
+            member(&mut state, &master.peer_id(), None);
+            super::super::resolver::update_many(&master.peer_id(), [dev.peer_id().as_str()]);
+        }
+        let mut owner = MlsManager::new(&o_dev, &o_master).unwrap();
+        let mut ours = MlsManager::new(&p_dev, &p_master).unwrap();
+        let mut adder = MlsManager::new(&m_dev, &m_master).unwrap();
+        owner.create_group(&sid).unwrap();
+        let (_, welcome, _) = owner
+            .add_members_batch(&sid, &[(pd.clone(), crate::crypto::throwaway_key_package_for_test(&ours, &sid)), (md.clone(), crate::crypto::throwaway_key_package_for_test(&adder, &sid))])
+            .unwrap();
+        owner.merge_pending_commit(&sid).unwrap();
+        ours.join_from_welcome(&sid, &welcome).unwrap();
+        adder.join_from_welcome(&sid, &welcome).unwrap();
+        ours.lead.note_owner(&sid, &om);
+        let base = ours.epoch(&sid).unwrap();
+        let joiner_kp = |i: usize| crate::crypto::throwaway_key_package_for_test(&MlsManager::new(&joiners[i].0, &joiners[i].1).unwrap(), &sid);
+        let b64 = |c: &[u8]| base64::engine::general_purpose::STANDARD.encode(c);
+
+        let (c1, _) = adder.add_member(&sid, &joiner_kp(0)).unwrap();
+        adder.merge_pending_commit(&sid).unwrap();
+        let accept = |_: &crate::crypto::CommitFacts| crate::crypto::Verdict::Accept;
+        assert_eq!(owner.process_commit_judged(&sid, &c1, accept).unwrap(), crate::crypto::Verdict::Accept);
+        let (c2, _) = owner.add_member(&sid, &joiner_kp(1)).unwrap();
+        owner.merge_pending_commit(&sid).unwrap();
+        let (c3, _) = owner.add_member(&sid, &joiner_kp(2)).unwrap();
+        owner.merge_pending_commit(&sid).unwrap();
+        let (c1, c2, c3) = (b64(&c1), b64(&c2), b64(&c3));
+
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("f3e281.db").to_str().unwrap().to_string();
+        let pass = "f3".repeat(32);
+        crate::storage::MessageStore::open(&db, &pass).unwrap();
+        let store = crate::crypto::CryptoStore::open(db, pass).unwrap();
+        let states = HashMap::from([(sid.clone(), state)]);
+        let online = rooms(&sid, &[&pd, &od, &md]);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
+        let mut resync = super::super::crdt_resync::CrdtResync::for_test();
+        let (mut asked, mut hints) = (HashMap::new(), HashMap::new());
+        macro_rules! apply {
+            ($from:expr, $commit:expr, $label:expr) => {
+                handle_mls_commit_frame(
+                    &mut ours, &store, &states, &mut resync, &tx, &online, &mut asked, &mut hints, &event_tx,
+                    &pd, $from, &sid, $commit, &None, Some($label),
+                )
+                .await
+            };
+        }
+        let first = apply!(&md, &c1, base + 3);
+        let second = apply!(&od, &c2, base + 2);
+        let third = apply!(&od, &c3, base + 3);
+        let again = apply!(&od, &c3, base + 3);
+        let forked_by_genuine = ours.lead.forked_with(&sid, base + 3, &om);
+        let ring = ours.cached_commits_after(&sid, base, base + 3);
+        note_fork_on_skip(&ours, states.get(&sid), &sid, base + 3, "rival", &od);
+        let forked_by_rival = ours.lead.forked_with(&sid, base + 3, &om);
+        super::super::resolver::clear_all();
+        let applied = |o: &CommitApplyOutcome| matches!(o, CommitApplyOutcome::Applied);
+        assert!(applied(&first) && applied(&second) && applied(&third), "precondition: all three commits merged");
+        assert!(matches!(again, CommitApplyOutcome::Skipped), "precondition: the owner's commit again is skipped");
+        assert_eq!(
+            ring,
+            Some(vec![(base + 1, c1), (base + 2, c2), (base + 3, c3)]),
+            "the catch-up ring does not hold each commit at the epoch it merged into",
+        );
+        assert!(!forked_by_genuine, "the owner's genuine commit read as a fork of a mislabelled one");
+        assert!(forked_by_rival, "precondition: a different owner commit at our epoch is a fork");
     }
 
     /// An echo showing the fork of an owner we found silent: the owner's copy stays and we
