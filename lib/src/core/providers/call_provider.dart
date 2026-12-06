@@ -573,6 +573,35 @@ class CallNotifier extends Notifier<CallState> {
     return true;
   }
 
+  /// The call's receiver of the peer's share audio, while it holds the shared
+  /// `onScreenAudioReceived` slot (a voice channel sets the same slot).
+  void Function(String peerId, Uint8List data)? _shareAudioRx;
+
+  @visibleForTesting
+  void Function(String peerId, Uint8List data)? get debugShareAudioRx =>
+      _shareAudioRx;
+
+  @visibleForTesting
+  void debugListenForShareAudio() => _listenForShareAudio();
+
+  void _listenForShareAudio() {
+    final webrtc = ref.read(webRtcProvider.notifier).service;
+    final rx = _shareAudioRx = (fromPeer, data) async {
+      if (!acceptsShareAudioFrom(fromPeer)) return;
+      if (_screenAudioRenderer == null) {
+        _screenAudioRenderer = ScreenAudioReceiver.forPlatform();
+        final ok = await _screenAudioRenderer!.start();
+        if (!ok) {
+          _screenAudioRenderer = null;
+          return;
+        }
+        ShareAudioLevel.attach(_screenAudioRenderer!);
+      }
+      _screenAudioRenderer?.pushPacket(data);
+    };
+    webrtc.onScreenAudioReceived = rx;
+  }
+
   void _wireCallbacks() {
     _voiceService!.isCallLive = () => state.status != CallStatus.idle;
     _voiceService!.onMicResent =
@@ -653,22 +682,7 @@ class CallNotifier extends Notifier<CallState> {
         _voiceService!.pollInterval = ref.read(voicePollIntervalProvider);
         _voiceService!.startVad();
 
-        {
-          final webrtc = ref.read(webRtcProvider.notifier).service;
-          webrtc.onScreenAudioReceived = (fromPeer, data) async {
-            if (!acceptsShareAudioFrom(fromPeer)) return;
-            if (_screenAudioRenderer == null) {
-              _screenAudioRenderer = ScreenAudioReceiver.forPlatform();
-              final ok = await _screenAudioRenderer!.start();
-              if (!ok) {
-                _screenAudioRenderer = null;
-                return;
-              }
-              ShareAudioLevel.attach(_screenAudioRenderer!);
-            }
-            _screenAudioRenderer?.pushPacket(data);
-          };
-        }
+        _listenForShareAudio();
 
         // Both sides auto-enable the camera once audio is up; a side without a
         // camera sees toggleVideo() no-op and stays audio-only. The mid-call
@@ -3215,8 +3229,13 @@ class CallNotifier extends Notifier<CallState> {
       _screenAudioRenderer = null;
     }
     ShareAudioLevel.setSendingShareAudio(false);
+    final rx = _shareAudioRx;
+    _shareAudioRx = null;
     try {
-      ref.read(webRtcProvider.notifier).service.onScreenAudioReceived = null;
+      ref
+          .read(webRtcProvider.notifier)
+          .service
+          .releaseScreenAudioReceived(rx);
     } catch (_) {}
     // Phase 6.25: Dispose screen share services to prevent GPU/memory leaks.
     await _takeOutgoingScreenShare()?.close();

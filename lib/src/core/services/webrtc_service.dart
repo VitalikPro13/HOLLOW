@@ -132,8 +132,18 @@ class WebRtcService {
       String kind, int shardIndex)? onReceiveComplete;
 
   /// Called when a screen audio packet is received from a peer.
-  /// Payload is raw bytes: [seq:4][opus_data...].
+  /// Payload is raw bytes: [seq:4][opus_data...]. The voice channel and a DM
+  /// call both set it: each lets go only through [releaseScreenAudioReceived].
   void Function(String peerId, Uint8List data)? onScreenAudioReceived;
+
+  /// Clears [onScreenAudioReceived] only while [handler] is the one set, so a
+  /// DM ring ending (or a room left) never deafens the other's share audio.
+  void releaseScreenAudioReceived(
+      void Function(String peerId, Uint8List data)? handler) {
+    if (handler != null && identical(onScreenAudioReceived, handler)) {
+      onScreenAudioReceived = null;
+    }
+  }
   int _screenAudioMissCount = 0;
 
   // Screen-audio send backpressure. The 'hollow-data' channel is reliable and

@@ -515,8 +515,8 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   newer one joins the queue (`draining`), else it reaches Dart first. Both task runners run a
   task WITHOUT their queue lock (a task that waits on a thread posting a task deadlocked the
   platform thread); on Linux a task posted from inside a task runs after it.
-  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (18 modes: 10 registrar modes under
-  TSan + ASan, any host with GLib, plus `ice-servers`, `dfn-swap`, `dfn-swap-darwin`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin` and `gum-source-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
+  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (20 modes: 10 registrar modes under
+  TSan + ASan, any host with GLib, plus `ice-servers`, `share-pick`, `dfn-swap`, `dfn-swap-darwin`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin`, `gum-source-darwin` and `share-windows-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
   runner against a fake engine, incl. a Windows-style registrar (`winrenderer`).
 
 ## Screen share
@@ -613,6 +613,27 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 - Per-app share audio + anti-echo (Win+Linux): window shares pass the SOURCE ID
   (`windowHwnd`/`--window-xid`), NEVER `pid`; no fallback to system audio; entire-screen
   EXCLUDEs Hollow. `project_windows_per_app_screen_audio`.
+- A Windows window share's capture set is never fixed at start (#185): an app holds an audio
+  session only once it plays (a browser starts its audio service on first playback), so the
+  exe resolves the window again every second while the window's process lives (`RunPipeMode` ->
+  `RefreshWindowSources` -> `MultiProcessCapturer::AddSources`/`RemoveSources`; a slot grows
+  under `mix_mutex_`, its capture starts and stops OUTSIDE it, since frames take that lock) and
+  drops a capture whose process exited (a SYNCHRONIZE handle per source also pins its pid). The
+  decision is ONE platform-neutral function, `share_audio::PickShareSources`
+  (`share_audio_pick.cc`): only the TOP process of a family is captured (an INCLUDE takes the
+  whole tree; parent and child both = the child twice, +3 to +6 dB), and never Hollow or any
+  process above it (the capturer's own ancestor chain): their tree carries the call voices (an
+  Explorer window = explorer.exe = Hollow's parent). Walks never climb or chain through Hollow,
+  so a browser Hollow opened never reaches Hollow's tree. A parent link counts only when the
+  parent is not younger than the child (pid reuse). A snapshot without the capturer picks
+  nothing. A `ProcessAudioCapturer` whose thread gave up is still joined on Stop (else
+  std::terminate). `run_native_tests.sh share-pick`, `scripts/share_audio_window_probe.ps1`
+  (desktop session, `-Desktop` from ssh; cases A/D/E/F/G fail on the old exe). The release
+  builds the exe first and `Assert-CapturerCurrent` refuses a stale one.
+- `WebRtcService.onScreenAudioReceived` is ONE slot the voice channel and a DM call both set:
+  each keeps its own closure and lets go only via `releaseScreenAudioReceived(own)`, never a
+  bare `= null` (a DM ring ending while seated in a room cleared the room's and every share in
+  it went silent until a rejoin). `test/share_audio_receiver_owner_test.dart`.
 - Mobile screen share: the same `0x03` Opus pipeline both ways (`api/screen_audio.rs`);
   realtime Rust crates REQUIRE `[profile.dev.package.*] opt-level=3` (else fake
   "jitter"); iOS: NEVER add message types to the `rtc_SSFD` socket.

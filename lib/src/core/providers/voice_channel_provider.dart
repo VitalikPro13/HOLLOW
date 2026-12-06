@@ -1054,24 +1054,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       }
     };
 
-    // Incoming Opus share audio from peers. Windows plays it via an
-    // out-of-process exe; macOS/Linux not implemented (macOS uses Process Tap).
-    {
-      final webrtc = ref.read(webRtcProvider.notifier).service;
-      webrtc.onScreenAudioReceived = (peerId, data) async {
-        if (!acceptsShareAudioFrom(peerId)) return;
-        if (_screenAudioRenderer == null) {
-          _screenAudioRenderer = ScreenAudioReceiver.forPlatform();
-          final ok = await _screenAudioRenderer!.start();
-          if (!ok) {
-            _screenAudioRenderer = null;
-            return;
-          }
-          ShareAudioLevel.attach(_screenAudioRenderer!);
-        }
-        _screenAudioRenderer?.pushPacket(data);
-      };
-    }
+    _listenForShareAudio();
 
     // Seed the share-audio bus, carrying live deafen state into a rejoin.
     ShareAudioLevel.setDeafened(state.isDeafened);
@@ -1486,9 +1469,45 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       await renderer.stop();
     }
     ShareAudioLevel.setSendingShareAudio(false);
+    final rx = _shareAudioRx;
+    _shareAudioRx = null;
     try {
-      ref.read(webRtcProvider.notifier).service.onScreenAudioReceived = null;
+      ref
+          .read(webRtcProvider.notifier)
+          .service
+          .releaseScreenAudioReceived(rx);
     } catch (_) {}
+  }
+
+  /// The room's receiver of peers' share audio, while it holds the shared
+  /// `onScreenAudioReceived` slot (a DM call sets the same slot).
+  void Function(String peerId, Uint8List data)? _shareAudioRx;
+
+  @visibleForTesting
+  void Function(String peerId, Uint8List data)? get debugShareAudioRx =>
+      _shareAudioRx;
+
+  @visibleForTesting
+  void debugListenForShareAudio() => _listenForShareAudio();
+
+  /// Incoming Opus share audio from peers. Windows plays it via an
+  /// out-of-process exe; macOS/Linux not implemented (macOS uses Process Tap).
+  void _listenForShareAudio() {
+    final webrtc = ref.read(webRtcProvider.notifier).service;
+    final rx = _shareAudioRx = (peerId, data) async {
+      if (!acceptsShareAudioFrom(peerId)) return;
+      if (_screenAudioRenderer == null) {
+        _screenAudioRenderer = ScreenAudioReceiver.forPlatform();
+        final ok = await _screenAudioRenderer!.start();
+        if (!ok) {
+          _screenAudioRenderer = null;
+          return;
+        }
+        ShareAudioLevel.attach(_screenAudioRenderer!);
+      }
+      _screenAudioRenderer?.pushPacket(data);
+    };
+    webrtc.onScreenAudioReceived = rx;
   }
 
   /// Called after the local leave event arrives to update state.
