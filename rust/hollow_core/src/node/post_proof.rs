@@ -956,7 +956,7 @@ mod tests {
         }
         let fetch = std::fs::read_to_string(node.join("fetch.rs")).expect("read node source").replace("\r\n", "\n");
         let fetch = &fetch[..fetch.find("\n#[cfg(test)]\nmod tests").unwrap_or(fetch.len())];
-        assert_eq!(fetch.matches(") == Some(ChannelInsert::Cleared)").count(), 1, "fetch.rs: a channel insert site the guard does not know");
+        assert_eq!(fetch.matches("), Some(ChannelInsert::Cleared | ChannelInsert::Refused))").count(), 1, "fetch.rs: a channel insert site the guard does not know");
         assert_eq!(fetch.matches("link_preview.as_ref(), dev.as_deref(),\n").count(), 1, "fetch.rs: a fetched post drops its proof");
     }
 

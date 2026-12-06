@@ -1,5 +1,3 @@
-import 'dart:math';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
@@ -9,13 +7,6 @@ import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
-
-/// Generate a 32-char hex message ID (same format as Rust's 16-byte random).
-String generateMessageId() {
-  final rng = Random.secure();
-  final bytes = List<int>.generate(16, (_) => rng.nextInt(256));
-  return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
-}
 
 class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   @override
@@ -28,7 +19,7 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   Future<String> sendMessage(String peerId, String text,
       {String? replyToMid, network_api.LinkPreviewRef? linkPreview}) async {
     final networkService = ref.read(networkServiceProvider);
-    final messageId = generateMessageId();
+    final messageId = networkService.mintDmMessageId(peerId);
 
     await networkService.sendMessage(
       peerId: peerId,

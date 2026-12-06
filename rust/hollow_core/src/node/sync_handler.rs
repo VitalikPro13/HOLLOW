@@ -5605,6 +5605,30 @@ pub(crate) async fn handle_request_channel_sync(
     false
 }
 
+/// Ask a channel again for live posts held back under a pre-0.15 id (HOL-SEC-300),
+/// however recently it synced: their scope's queue already spaces these a minute apart.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn catch_up_held_back(
+    server_states: &HashMap<String, ServerState>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    local_peer_str: &str,
+    channel_asks: &mut super::channel_asks::ChannelAsks,
+    frame_budget: &mut super::frame_budget::FrameBudget,
+    device_peer_id: &str,
+    server_id: &str,
+    channel_id: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) -> bool {
+    let Some(state) = server_states.get(server_id) else { return true };
+    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return false };
+    let holders = super::channel_asks::holders(ws_room_peers, state, local_peer_str, channel_id);
+    let Some(holder) = channel_asks.start_catch_up(server_id, channel_id, &holders, std::time::Instant::now()) else { return false };
+    let mut via = Via::Paced(frame_budget, device_peer_id);
+    send_catch_up(channel_asks, &store, ws_cmd_tx, &mut via, server_id, channel_id, &holder, super::channel_asks::Slot::Catch)
+}
+
 /// How an ask leaves: carried at once, or paced to the holder's bucket (a sweep or a
 /// catch-up round can ask one holder for many channels).
 pub(crate) enum Via<'a> {
@@ -5977,6 +6001,8 @@ pub(crate) struct BuiltAsk {
     pub(crate) digest: Option<GapDigest>,
     /// A first ask's own rows, for the turn to newest first (A2).
     pub(crate) held: Option<super::channel_asks::Held>,
+    /// HOL-SEC-300: the swept ids this holder is also asked for, by id.
+    pub(crate) reask: Vec<String>,
 }
 
 /// The deferred asks, each built on a blocking thread (`None` = nothing to send).
@@ -6040,7 +6066,8 @@ fn build_deferred_once(store: &crate::storage::MessageStore, d: &super::channel_
         }
     }
     let held = if d.cont.is_none() { held_in_ask(store, &request) } else { None };
-    Some(BuiltAsk { request, digest, held })
+    let reask = if d.cont.is_none() { store.take_mid_reask("ch", &d.sid, &d.cid, &d.device, super::types::now_ms()).unwrap_or_default() } else { Vec::new() };
+    Some(BuiltAsk { request, digest, held, reask })
 }
 
 /// The catch-up asks waiting for their build (HOL-SEC-245), never built on the event
@@ -6056,10 +6083,11 @@ pub(crate) fn change_digests_step(
     own_device: &str,
     db_path: &str,
     db_passphrase: &str,
+    readable: &dyn Fn(&str, &str) -> bool,
 ) {
     while let Ok(done) = done_rx.try_recv() {
         asks.compare.digests_done();
-        finish_change_digests(asks, done, ws_cmd_tx, budget, own_device);
+        finish_change_digests(asks, done, ws_cmd_tx, budget, own_device, readable);
     }
     let now = std::time::Instant::now();
     let Some(batch) = asks.compare.take_deferred(now) else { return };
@@ -6086,13 +6114,14 @@ pub(crate) fn finish_change_digests(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     budget: &mut super::frame_budget::FrameBudget,
     own_device: &str,
+    readable: &dyn Fn(&str, &str) -> bool,
 ) {
     let now = std::time::Instant::now();
     for (d, built) in done {
         if !asks.is_asked(d.nonce) {
             continue;
         }
-        let Some(BuiltAsk { mut request, digest, held }) = built else {
+        let Some(BuiltAsk { mut request, digest, held, reask }) = built else {
             asks.abandon(d.nonce);
             continue;
         };
@@ -6114,11 +6143,41 @@ pub(crate) fn finish_change_digests(
                 *changes_after = c.change_cursor.clone().map(Box::new);
             }
         }
-        if d.paced {
-            super::frame_budget::pace_carried(budget, ws_cmd_tx, own_device, &d.device, &request);
-        } else {
-            super::olm_lane::carry(ws_cmd_tx, &d.device, None, &request, super::olm_lane::NoSession::Queue);
+        let mut via = if d.paced { Via::Paced(&mut *budget, own_device) } else { Via::Carry };
+        send_via(ws_cmd_tx, &mut via, &d.device, &request);
+        if readable(&d.sid, &d.cid) {
+            reask_by_id(asks, ws_cmd_tx, &mut via, &d, &reask, now);
         }
+    }
+}
+
+/// A by-id page lands only where we hold the channel whole: a row below that point would
+/// make us vouch for what lies between (unreadable: nothing lands).
+pub(crate) fn keep_where_held_whole(store: &crate::storage::MessageStore, sid: &str, cid: &str, items: &mut Vec<SyncMessageItem>) {
+    let mark = store.held_arm(sid, cid).map_or(Some(i64::MAX), |arm| arm.map(|(mark, _)| mark));
+    items.retain(|m| mark.is_none_or(|mark| m.ts >= mark));
+}
+
+/// HOL-SEC-300: ask the catch-up's holder for the posts the id sweep removed, by id. A
+/// 0.14 app reads no ids and would answer an empty page that takes another ask's place,
+/// so one is never asked; the post's own author minted an m1 id, so it runs 0.15 or later.
+pub(crate) fn reask_by_id(
+    asks: &mut super::channel_asks::ChannelAsks,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    via: &mut Via,
+    d: &super::channel_asks::DeferredAsk,
+    ids: &[String],
+    now: std::time::Instant,
+) {
+    use super::channel_asks::{Shape, Slot};
+    if ids.is_empty() || asks.is_legacy(&d.device) {
+        return;
+    }
+    for chunk in ids.chunks(PINNED_ASK_MAX) {
+        let shape = Shape::Ids { ids: chunk.to_vec() };
+        let Some(nonce) = asks.record(&d.sid, &d.cid, &d.device, Slot::Aside, shape, None, now) else { return };
+        hollow_log!("[HOLLOW-SYNC] Asking {} again for {} posts of {} the message id sweep removed", d.device, chunk.len(), d.cid);
+        send_via(ws_cmd_tx, via, &d.device, &super::history_peek::pinned_request(&d.sid, &d.cid, chunk, nonce));
     }
 }
 
@@ -6589,6 +6648,7 @@ pub(crate) fn page_fits_ask(shape: &super::channel_asks::Shape, items: &[SyncMes
         Shape::Desc { below, .. } => items
             .iter()
             .all(|m| keyed(m).is_some_and(|k| below.as_ref().is_none_or(|(ts, mid)| k < (*ts, mid.as_str())))),
+        Shape::Ids { ids, .. } => items.iter().all(|m| m.mid.as_ref().is_some_and(|mid| ids.contains(mid))),
     }
 }
 
@@ -6780,7 +6840,18 @@ pub(crate) fn receive_channel_page(
             if total > 0 || (heard.continued && served > 0) {
                 landed.progress = Some((page.messages.len() as u32, total, false));
             }
+            if !has_more && taken.asked.slot == super::channel_asks::Slot::Catch {
+                store.answered_mid_reask("ch", sid, cid);
+            }
             landed.completed = !has_more;
+            Some(landed)
+        }
+        Shape::Ids { .. } => {
+            asks.end_aside(&taken);
+            keep_where_held_whole(store, sid, cid, &mut page.messages);
+            let (mut landed, _) = land_rows(store, state, sid, cid, &mut page.messages, local_peer, false);
+            store.answered_mid_reask("ch", sid, cid);
+            landed.completed = true;
             Some(landed)
         }
         Shape::Desc { kind, contiguous, held_nothing, limit, .. } => {
@@ -7889,7 +7960,7 @@ fn apply_sync_item_extras(
     }
     let file_proof = super::post_proof::item_file_proof(sid, cid, msg);
     if let Some(fm) = super::file_handler::synced_file_meta(
-        store, msg.file_meta.as_ref(), msg.file_id.as_deref(), msg.mid.as_deref(), &msg.s,
+        store, msg.file_meta.as_ref(), msg.file_id.as_deref(), msg.mid.as_deref(), &msg.s, &format!("{sid}:{cid}"),
     ).filter(|fm| !super::file_handler::meta_swap_refused(store, &fm.fid, file_proof.is_some())) {
         let ctx_id = format!("{sid}:{cid}");
         let thumb = super::file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime);

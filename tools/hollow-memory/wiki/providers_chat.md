@@ -18,7 +18,7 @@ This document covers every chat-related Dart provider, model, and utility: DM ch
 | `timestamp` | `DateTime` | `DateTime.now()` | Message creation time; initially Dart-side, later hydrated to Rust's signed value |
 | `signature` | `String?` | null | Ed25519 signature over canonical signing payload |
 | `publicKey` | `String?` | null | Sender's public key for signature verification |
-| `messageId` | `String?` | null | 32-char hex ID (16 random bytes) |
+| `messageId` | `String?` | null | Message id: 58-char m1 id minted by Rust for new posts (HOL-SEC-300); 32-hex legacy ids on older rows |
 | `editedAt` | `DateTime?` | null | Timestamp of last edit, null if never edited |
 | `hiddenAt` | `DateTime?` | null | Timestamp of soft-deletion |
 | `replyToMid` | `String?` | null | Message ID this is a reply to |
@@ -104,10 +104,7 @@ Only allows overriding: `chunksReceived`, `isComplete`, `diskPath`, `videoThumb`
 
 ### Message ID Generation
 
-`generateMessageId()` — top-level function, also imported by `ChannelChatNotifier`.
-- Uses `Random.secure()` to generate 16 cryptographically random bytes.
-- Converts to 32-character lowercase hex string.
-- Matches Rust's 16-byte random message ID format.
+Ids are minted in Rust (HOL-SEC-300): `NetworkService.mintDmMessageId(peerId)` / `mintChannelMessageId(serverId, channelId)` wrap the sync FFIs `mint_dm_message_id` / `mint_channel_message_id`, which read a cached master and never wait on the node (Err while it is down). The id names our master and the context, so Rust refuses a new post under any other id. Dart never computes one (`generateMessageId` is gone); every send site, staged attachments included (`mintId`), mints right before the send and the optimistic row carries the same id.
 
 ### _addMessage(peerId, message)
 
@@ -119,7 +116,7 @@ Private helper. Inserts `message` into the list for `peerId` **keeping it ordere
 
 **Optimistic send flow:**
 1. Reads `networkServiceProvider` from ref.
-2. Generates a new message ID via `generateMessageId()`.
+2. Mints the message id via `networkService.mintDmMessageId(peerId)`.
 3. Calls `networkService.sendMessage(peerId, text, messageId, replyToMid?, linkPreview?)` — FFI call to Rust. Rust persists to SQLCipher with its own timestamp and signs the message.
 4. Creates a `ChatMessage` with `isMe: true`, `timestamp: DateTime.now()` (optimistic, will be hydrated later), and the generated `messageId`.
 5. Calls `_addMessage()` to add to in-memory state immediately.
@@ -340,7 +337,7 @@ forward page reads it again (it is below the cursor); the range merge at the liv
 
 **Optimistic send flow (parallel to DM):**
 1. Reads `networkServiceProvider` and `identityProvider` (for local peerId).
-2. Generates message ID via `generateMessageId()` (imported from chat_provider.dart).
+2. Mints the message id via `networkService.mintChannelMessageId(serverId, channelId)`.
 3. Calls `networkService.sendChannelMessage(serverId, channelId, text, messageId, replyToMid?, linkPreview?)` — FFI. Rust generates the timestamp and persists.
 4. Creates a `ChannelChatMessage` with `senderId: localPeerId`, `isMe: true`, `timestamp: DateTime.now()` (optimistic).
 5. Calls `_addMessage()`.
@@ -349,7 +346,7 @@ forward page reads it again (it is below the cursor); the range merge at the liv
 
 Called from the `ChannelMessage` event handler.
 1. Converts `timestampMs` to DateTime.
-2. **Extra deduplication:** Checks if an identical message already exists in-memory (same `senderId`, `text`, and `timestamp`). Skips if duplicate found. This is a safety net beyond Rust's own deduplication.
+2. **Deduplication by message id only** (HOL-SEC-300 Q3): a row whose `messageId` is already in the list is skipped; content (sender, text, time) never dedups, so two posts with the same words in one millisecond both show.
 3. Empty strings for `messageId`/`replyToMid` are converted to null.
 4. Calls `_addMessage()`. No DB save — Rust already persisted.
 

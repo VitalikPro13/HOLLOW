@@ -368,7 +368,7 @@ The `onDownload` callback in `MessageHoverWrapper` handles three scenarios:
 - `showMessageProofDialog`, `MessageProofData` -- `lib/src/ui/dialogs/message_proof_dialog.dart`
 - `DateSeparator`, `shouldShowDateSeparator`, `shouldGroup`, `displayNameFor`, `serverDisplayNameFor`, `copyImageToClipboard` -- `lib/src/ui/chat/chat_pane.dart`
 - `TypingIndicatorHost`, `UnreadJumpFade`, `typingMastersFor` -- `lib/src/ui/chat/chat_pane_shared.dart` (imported directly)
-- `generateMessageId` -- `lib/src/core/providers/chat_provider.dart`
+- `NetworkService.mintDmMessageId` / `mintChannelMessageId` (message ids are minted in Rust, HOL-SEC-300) -- `lib/src/core/services/network_service.dart`
 - `Permission` -- `lib/src/core/providers/server_provider.dart`
 
 ## Reversed message list (2026-07-03 overhaul)

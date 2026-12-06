@@ -30,6 +30,7 @@ pub(crate) mod history_peek;
 pub(crate) mod legacy_014;
 pub(crate) mod file_asks;
 pub(crate) mod file_commit;
+pub(crate) mod mid_commit;
 pub(crate) mod file_handler;
 pub(crate) mod on_screen;
 pub(crate) mod file_transfer;
@@ -143,6 +144,8 @@ pub(crate) mod dm_change_asks;
 pub(crate) mod dm_sync;
 #[cfg(test)]
 mod e15_sec247_tests;
+#[cfg(test)]
+mod e15_sec300_tests;
 #[cfg(test)]
 mod e15_t5_tests;
 #[cfg(test)]

@@ -5,7 +5,6 @@ import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
 import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/deleted_messages_provider.dart';
-import 'package:hollow/src/core/providers/chat_provider.dart' show generateMessageId;
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
@@ -58,7 +57,7 @@ class ChannelChatNotifier
       return confMid;
     }
 
-    final messageId = generateMessageId();
+    final messageId = networkService.mintChannelMessageId(serverId, channelId);
 
     await networkService.sendChannelMessage(
       serverId: serverId,
@@ -94,11 +93,12 @@ class ChannelChatNotifier
     final key = _key(serverId, channelId);
     final existing = state[key] ?? [];
 
-    // Extra safety: skip if we already have this exact message in memory.
+    // Dedup by id only: two posts with the same words in one millisecond are
+    // two messages.
     final ts = DateTime.fromMillisecondsSinceEpoch(timestampMs);
-    final isDuplicate = existing.any(
-        (m) => m.senderId == fromPeer && m.text == text && m.timestamp == ts);
-    if (isDuplicate) return;
+    if (messageId.isNotEmpty && existing.any((m) => m.messageId == messageId)) {
+      return;
+    }
 
     final msg = ChannelChatMessage(
       senderId: fromPeer,

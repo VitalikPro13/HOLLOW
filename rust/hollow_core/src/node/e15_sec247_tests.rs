@@ -316,7 +316,7 @@ fn a_dm_never_takes_a_channel_posts_id_and_a_later_post_lands() {
     assert!(!s.dm_message_exists("shared-1"), "a DM took a channel post's id");
     s.conn_for_test().execute("INSERT INTO messages (peer_id, text, is_mine, timestamp) VALUES (?1, 'old', 0, ?2)", rusqlite::params![b(), t + 2]).unwrap();
     let x = SignedExtras { mid: Some("shared-1"), ..Default::default() };
-    assert_eq!(s.reconcile_dm_by_timestamp(&b(), false, "old", t + 2, None, None, None, &x), Ok(false));
+    assert_eq!(s.reconcile_dm_by_timestamp("", &b(), false, "old", t + 2, None, None, None, &x), Ok(false));
     assert!(!s.dm_message_exists("shared-1"), "a reconcile named a channel id");
     // The decided direction (REV 2.1): the post wins, the DM row goes inert.
     dm(&s, &bob(), &a(), &b(), false, t + 3, "shared-2");
@@ -352,7 +352,7 @@ fn dm_insert_refuses_an_empty_or_malformed_id() {
     assert_eq!(n, 0);
     let x = SignedExtras { mid: Some(""), ..Default::default() };
     s.conn_for_test().execute("INSERT INTO messages (peer_id, text, is_mine, timestamp) VALUES (?1, 'old', 0, 5)", rusqlite::params![b()]).unwrap();
-    assert_eq!(s.reconcile_dm_by_timestamp(&b(), false, "old", 5, None, None, None, &x), Ok(false));
+    assert_eq!(s.reconcile_dm_by_timestamp("", &b(), false, "old", 5, None, None, None, &x), Ok(false));
 }
 
 // ── Storage: paging ──────────────────────────────────────────────────────────
@@ -976,9 +976,9 @@ fn a_dm_with_an_empty_message_id_is_refused_on_every_ingest_path() {
     let swarm = include_str!("swarm.rs");
     let cases: [(&str, &str, &str, &str, &str); 4] = [
         ("fetch.rs", fetch, "fn handle_direct_message(", "persist_direct_message(", "if !crate::storage::messages::is_row_message_id(mid.as_deref()) {"),
-        ("fetch.rs", fetch, "fn persist_inline_image(", "let _ = store.insert(", "&& crate::storage::messages::is_row_message_id(p.mid.as_deref())"),
-        ("swarm.rs", swarm, "Ok(MessageEnvelope::DirectMessage { inner }) => {", "match store.insert(", "if !crate::storage::messages::is_row_message_id(mid.as_deref()) {"),
-        ("swarm.rs", swarm, "let sentinel_text = format!(\"[file:{fid}]\");", "let _ = store.insert(", "&& crate::storage::messages::is_row_message_id(mid.as_deref())"),
+        ("fetch.rs", fetch, "fn persist_inline_image(", "let _ = store.insert_dm(", "&& crate::storage::messages::is_row_message_id(p.mid.as_deref())"),
+        ("swarm.rs", swarm, "Ok(MessageEnvelope::DirectMessage { inner }) => {", "match store.insert_dm(", "if !crate::storage::messages::is_row_message_id(mid.as_deref()) {"),
+        ("swarm.rs", swarm, "let sentinel_text = format!(\"[file:{fid}]\");", "let _ = store.insert_dm(", "&& crate::storage::messages::is_row_message_id(mid.as_deref())"),
     ];
     for (file, src, marker, write, gate) in cases {
         let body = &src[src.find(marker).unwrap_or_else(|| panic!("{file}: {marker}"))..];

@@ -1216,7 +1216,7 @@ fn judge(
         let link_preview = item.lp.as_deref().filter(|lp| super::link_preview::card_within_bounds(lp)).cloned();
         let file = item.file_id.as_deref().map(|fid| {
             let meta = super::file_commit::is_committed_id(fid)
-                .then(|| super::file_handler::synced_file_meta(store, item.file_meta.as_ref(), Some(fid), Some(&mid), &item.s))
+                .then(|| super::file_handler::synced_file_meta(store, item.file_meta.as_ref(), Some(fid), Some(&mid), &item.s, &format!("{}:{}", peek.sid, peek.cid)))
                 .flatten();
             match meta {
                 Some(fm) => PeekFile::Named {

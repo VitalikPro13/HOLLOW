@@ -473,6 +473,30 @@ pub(crate) fn message_signing_payload_v2(
     }
 }
 
+/// Whether a post, edit or card's m1 id was minted for another author or context
+/// than the one signing it (HOL-SEC-300). Signer and verifier both ask, so neither
+/// side signs or keeps a message under someone else's id. Deletions are exempt: a
+/// moderator signs those, and the row gate judges the deleter.
+pub(crate) fn mid_names_another(msg_type: &str, context: &str, signer: &str, extras: &SignedExtras) -> bool {
+    use crate::node::mid_commit;
+    #[cfg(test)]
+    if L1_ID_CHECK_SKIPPED.lock().unwrap_or_else(|p| p.into_inner()).contains(signer) {
+        return false;
+    }
+    mid_commit::binds_author(msg_type)
+        && extras.mid.is_some_and(|m| !m.is_empty() && mid_commit::refused(m, signer, context))
+}
+
+/// Test only: signers whose ids this check passes, so a test can prove the store
+/// layer refuses on its own (a modified app that signs anything).
+#[cfg(test)]
+static L1_ID_CHECK_SKIPPED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn skip_l1_id_check_for(signer: &str) {
+    L1_ID_CHECK_SKIPPED.lock().unwrap_or_else(|p| p.into_inner()).insert(signer.to_string());
+}
+
 /// Sign a message over the canonical payload (v3 iff the extras carry an album).
 /// Every sign site in the crate goes through here.
 pub(crate) fn sign_message_versioned(
@@ -487,6 +511,10 @@ pub(crate) fn sign_message_versioned(
 ) -> (Option<String>, Option<String>) {
     if !extras.well_formed() {
         hollow_log!("[HOLLOW-SECURITY] Refused to sign a {msg_type} message with a malformed id or preview digest");
+        return (None, None);
+    }
+    if mid_names_another(msg_type, context, sender, extras) {
+        hollow_log!("[HOLLOW-SECURITY] Refused to sign a {msg_type} message under an id minted for another author or conversation");
         return (None, None);
     }
     if extras.ext().is_some() && !message_body_fits_with(text, extras) {
@@ -520,6 +548,10 @@ pub(crate) fn verify_message_signature_v2(
 ) -> bool {
     if !extras.well_formed() {
         hollow_log!("[HOLLOW-SECURITY] Dropped a {msg_type} message with a malformed id or preview digest");
+        return false;
+    }
+    if mid_names_another(msg_type, context, sender_peer_str, extras) {
+        hollow_log!("[HOLLOW-SECURITY] Dropped a {msg_type} message whose id names another author");
         return false;
     }
     if !message_body_fits_with(text, extras) {
@@ -9606,5 +9638,137 @@ mod t7_subleaf_tests {
         let at = src.find("crypto_handler::ask_for_lost_subgroups(").expect("the batch tick asks for lost subgroups");
         let call = &src[at..at + src[at..].find(");").expect("the call ends")];
         assert!(call.trim_end().ends_with("mls_turn.live(),") || call.trim_end().ends_with("mls_turn.live()"), "the ask ignores the MLS turn: {call}");
+    }
+}
+
+#[cfg(test)]
+mod s300_sig_tests {
+    //! HOL-SEC-300 L1: a post, edit or card is signed and kept only under an id that names
+    //! its signer and the context it signs; deletions and legacy ids are untouched.
+    use super::*;
+    use crate::node::mid_commit;
+
+    fn kp(seed: u8) -> crate::identity::native_identity::NativeKeypair {
+        crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[seed; 32])
+    }
+
+    fn pk_b64(k: &crate::identity::native_identity::NativeKeypair) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf())
+    }
+
+    fn ex(mid: &str) -> SignedExtras<'_> {
+        SignedExtras { mid: Some(mid), order_us: Some(7), ..Default::default() }
+    }
+
+    /// A signature made over the payload directly, as a modified app would sign it.
+    fn raw_sign(k: &crate::identity::native_identity::NativeKeypair, t: &str, ctx: &str, ts: i64, mid: &str, text: &str) -> (Option<String>, Option<String>) {
+        let payload = message_signing_payload_v2(t, ctx, &k.peer_id(), ts, &ex(mid), text);
+        sign_message(k, &pk_b64(k), &payload)
+    }
+
+    fn verifies(k: &crate::identity::native_identity::NativeKeypair, sig: &(Option<String>, Option<String>), t: &str, ctx: &str, ts: i64, mid: &str, text: &str) -> bool {
+        verify_message_signature_v2(&k.peer_id(), sig.0.as_deref(), sig.1.as_deref(), t, ctx, ts, &ex(mid), text, &mut PkCache::new())
+    }
+
+    #[test]
+    fn verify_refuses_an_m1_id_signed_by_another_author() {
+        let (a, e) = (kp(41), kp(42));
+        let x = mid_commit::mint(&a.peer_id(), "srv:chan");
+        let squat = raw_sign(&e, "ch", "srv:chan", 5, &x, "squat");
+        assert!(!verifies(&e, &squat, "ch", "srv:chan", 5, &x, "squat"), "live refuses E under A's id");
+        let verdict = check_backfill_signature(
+            &e.peer_id(), "ch", "srv:chan", 5, None, &ex(&x), "squat", squat.0.as_deref(), squat.1.as_deref(), &mut PkCache::new(),
+        );
+        assert_eq!(verdict, BackfillSig::Forged, "backfill drops the item whole");
+        let dm = mid_commit::mint(&a.peer_id(), "friend");
+        let squat_dm = raw_sign(&e, "dm", "friend", 5, &dm, "squat");
+        assert!(!verifies(&e, &squat_dm, "dm", "friend", 5, &dm, "squat"));
+        let real = raw_sign(&a, "ch", "srv:chan", 5, &x, "real");
+        assert!(verifies(&a, &real, "ch", "srv:chan", 5, &x, "real"), "the author's own post verifies");
+    }
+
+    #[test]
+    fn verify_refuses_an_m1_channel_id_on_a_dm_and_the_reverse() {
+        let a = kp(43);
+        let b = kp(44).peer_id();
+        let ch = mid_commit::mint(&a.peer_id(), "srv:chan");
+        let as_dm = raw_sign(&a, "dm", &b, 5, &ch, "x");
+        assert!(!verifies(&a, &as_dm, "dm", &b, 5, &ch, "x"), "a channel id on a DM, its own author too");
+        let dm = mid_commit::mint(&a.peer_id(), &b);
+        let as_ch = raw_sign(&a, "ch", "srv:chan", 5, &dm, "x");
+        assert!(!verifies(&a, &as_ch, "ch", "srv:chan", 5, &dm, "x"), "a DM id in a channel");
+        let other_ch = raw_sign(&a, "ch", "srv:other", 5, &ch, "x");
+        assert!(!verifies(&a, &other_ch, "ch", "srv:other", 5, &ch, "x"), "another channel");
+    }
+
+    #[test]
+    fn sign_refuses_an_m1_id_not_minted_for_the_signer() {
+        let (a, e) = (kp(45), kp(46));
+        let x = mid_commit::mint(&a.peer_id(), "srv:chan");
+        let (sig, pk) = sign_message_versioned(&e, &pk_b64(&e), "ch", "srv:chan", &e.peer_id(), 5, &ex(&x), "squat");
+        assert!(sig.is_none() && pk.is_none(), "never sign a post every receiver drops");
+        let (sig, _) = sign_message_versioned(&a, &pk_b64(&a), "ch", "srv:other", &a.peer_id(), 5, &ex(&x), "x");
+        assert!(sig.is_none(), "nor the author's id in another context");
+        let (sig, _) = sign_message_versioned(&a, &pk_b64(&a), "ch", "srv:chan", &a.peer_id(), 5, &ex(&x), "x");
+        assert!(sig.is_some());
+    }
+
+    #[test]
+    fn an_edit_and_a_card_by_the_author_of_an_m1_post_verify() {
+        let a = kp(47);
+        let x = mid_commit::mint(&a.peer_id(), "srv:chan");
+        let edit = SignedExtras { mid: Some(&x), order_us: Some(7), lp_digest: Some(&"ab".repeat(32)), ..Default::default() };
+        let (sig, pk) = sign_message_versioned(&a, &pk_b64(&a), "ch", "srv:chan", &a.peer_id(), 99, &edit, "edited");
+        assert!(sig.is_some());
+        assert_eq!(check_backfill_signature(
+            &a.peer_id(), "ch", "srv:chan", 5, Some(99), &edit, "edited", sig.as_deref(), pk.as_deref(), &mut PkCache::new(),
+        ), BackfillSig::Valid);
+        let e = kp(48);
+        let foreign = raw_sign(&e, "ch", "srv:chan", 99, &x, "edited");
+        assert_eq!(check_backfill_signature(
+            &e.peer_id(), "ch", "srv:chan", 5, Some(99), &ex(&x), "edited", foreign.0.as_deref(), foreign.1.as_deref(), &mut PkCache::new(),
+        ), BackfillSig::Forged, "another member's edit of an m1 post");
+    }
+
+    #[test]
+    fn a_moderators_delete_of_an_m1_post_still_verifies() {
+        let (a, m) = (kp(49), kp(50));
+        let x = mid_commit::mint(&a.peer_id(), "srv:chan");
+        for t in ["ch-delete", "dm-delete"] {
+            let (sig, pk) = sign_message_versioned(&m, &pk_b64(&m), t, "srv:chan", &m.peer_id(), 5, &ex(&x), "");
+            assert!(sig.is_some(), "{t} signs");
+            assert!(verify_message_signature_v2(
+                &m.peer_id(), sig.as_deref(), pk.as_deref(), t, "srv:chan", 5, &ex(&x), "", &mut PkCache::new(),
+            ), "{t} by a moderator verifies");
+        }
+    }
+
+    #[test]
+    fn a_legacy_id_still_verifies() {
+        let (a, e) = (kp(51), kp(52));
+        let legacy = "0123456789abcdef0123456789abcdef";
+        for k in [&a, &e] {
+            let (sig, pk) = sign_message_versioned(k, &pk_b64(k), "ch", "srv:chan", &k.peer_id(), 5, &ex(legacy), "x");
+            assert!(verifies(k, &(sig, pk), "ch", "srv:chan", 5, legacy, "x"), "a legacy id carries no author claim");
+        }
+    }
+
+    /// 0.14.4 verifies only hollow-msg2/3 and takes any id of the signed shape, so an
+    /// m1 post must keep signing those payloads (DESIGN 1.7).
+    #[test]
+    fn a_new_post_signs_payload_v2_so_014_verifies_it() {
+        let a = kp(53);
+        let x = mid_commit::mint(&a.peer_id(), "srv:chan");
+        assert!(is_signed_id_shape(&x) && x.len() <= 64);
+        let extras = SignedExtras { mid: Some(&x), reply_to: None, file_id: None, order_us: Some(7), lp_digest: None, album: None, blob_pin: None, ext: None };
+        assert_eq!(signature_version(&extras), 2);
+        let payload = message_signing_payload_v2("ch", "srv:chan", &a.peer_id(), 5, &extras, "hi");
+        assert_eq!(payload, format!("hollow-msg2:ch:srv:chan:{}:5:{x}:::7::hi", a.peer_id()));
+        let (sig, pk) = sign_message_versioned(&a, &pk_b64(&a), "ch", "srv:chan", &a.peer_id(), 5, &extras, "hi");
+        let (sig, pk) = (sig.unwrap(), pk.unwrap());
+        let pk_bytes = { use base64::Engine as _; base64::engine::general_purpose::STANDARD.decode(&pk).unwrap() };
+        let sig_bytes = { use base64::Engine as _; base64::engine::general_purpose::STANDARD.decode(&sig).unwrap() };
+        assert!(crate::identity::native_identity::NativeKeypair::verify_peer_signature(&pk_bytes, &sig_bytes, payload.as_bytes()).unwrap());
     }
 }

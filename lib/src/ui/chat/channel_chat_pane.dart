@@ -34,6 +34,7 @@ import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
+import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/split_view_provider.dart';
 import 'package:hollow/src/core/providers/unread_marker_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
@@ -1140,6 +1141,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     final outcome = await sendStagedAttachments(
       items: items,
       caption: caption,
+      mintId: () => ref
+          .read(networkServiceProvider)
+          .mintChannelMessageId(widget.serverId, widget.channelId),
       addOptimistic: (item, messageId, text, albumId) {
         ref.read(channelChatProvider.notifier).addFileMessage(
               widget.serverId,

@@ -286,8 +286,8 @@ pub(crate) async fn handle_send_message(
     // Same Rust-generated timestamp as sent, so DM sync timestamps agree.
     {
         if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-            let _ = store.insert(
-                &peer_id_str, &text, true, dm_timestamp,
+            let _ = store.insert_dm(
+                &local_peer, &peer_id_str, &text, true, dm_timestamp,
                 sig.as_deref(), pk.as_deref(), Some(&message_id),
                 reply_to_mid.as_deref(), None, Some(dm_order_us), None,
                 crate::storage::messages::RowV4::of(&extras),
@@ -1669,6 +1669,27 @@ pub(crate) fn change_may_touch_row(
     allowed
 }
 
+/// Whether a live copy of `mid` that stored nothing may still reach the screen as a
+/// duplicate: only when a row IS held under it and is this message's (its channel or
+/// conversation and author). A different author's copy of a held id, or a refused
+/// one, shows nothing (HOL-SEC-300).
+pub(crate) fn held_copy_may_show(
+    store: &crate::storage::MessageStore,
+    scope: &RowScope<'_>,
+    mid: Option<&str>,
+) -> bool {
+    let Some(mid) = mid else { return false };
+    match *scope {
+        RowScope::Channel { sid, cid, signer } => store
+            .get_channel_message_owner(mid)
+            .is_some_and(|row| channel_owner_allows(&row, sid, cid, signer)),
+        RowScope::Dm { convo, is_mine } => {
+            store.get_dm_message_is_mine(mid) == Some(is_mine)
+                && store.get_dm_message_peer(mid).is_some_and(|p| super::resolver::resolve(&p) == convo)
+        }
+    }
+}
+
 /// The channel arm of [`change_may_touch_row`] over a row's owner, wherever the row
 /// lives: the store, or the node's copy of a row shown from another member's page.
 pub(crate) fn channel_owner_allows(owner: &crate::storage::messages::ChannelRowOwner, sid: &str, cid: &str, signer: &str) -> bool {
@@ -1836,7 +1857,7 @@ pub(crate) fn dm_reaction_target_ok(
     ok
 }
 
-fn peer_id_of_public_key(pk_b64: &str) -> Option<String> {
+pub(crate) fn peer_id_of_public_key(pk_b64: &str) -> Option<String> {
     use base64::Engine as _;
     let bytes = base64::engine::general_purpose::STANDARD.decode(pk_b64).ok()?;
     crate::identity::native_identity::NativeKeypair::peer_id_from_pubkey_protobuf(&bytes)
@@ -2749,6 +2770,14 @@ pub(crate) async fn handle_envelope_channel_message(
         return;
     }
 
+    if super::mid_commit::live_legacy_held_back(mid.as_deref(), local_peer, || {
+        crate::storage::MessageStore::lease(db_path, db_passphrase)
+            .is_ok_and(|s| mid.as_deref().is_some_and(|m| s.channel_message_exists(m)))
+    }) {
+        hollow_log!("[HOLLOW-SECURITY] Held back a live post under a pre-0.15 id in {sid}/{cid}: it lands by catch-up");
+        super::mid_commit::queue_catch_up(local_peer, super::mid_commit::CatchUp::Channel { sid, cid });
+        return;
+    }
     let Some((stored, reply_author)) = persist_incoming_channel_message(
         &sid, &cid, &sender_peer_id, &text, is_mine, ts,
         sig.as_deref(), pk.as_deref(), mid.as_deref(),
@@ -2766,6 +2795,10 @@ pub(crate) async fn handle_envelope_channel_message(
     // History this device cleared (a relay replay, a slow clock) never shows.
     if stored == ChannelInsert::Cleared {
         hollow_log!("[HOLLOW-STORAGE] cleared history from {sender_peer_id} in {sid}/{cid} not shown (mid={mid:?})");
+        return;
+    }
+    // Neither does a copy refused for its id or for not being the message held under it.
+    if stored == ChannelInsert::Refused {
         return;
     }
     // Otherwise ALWAYS emit: a ChannelSyncBatch racing this live message inserts the
@@ -3044,8 +3077,19 @@ fn persist_incoming_channel_message(
         store.insert_channel_message_judged(
             sid, cid, sender_peer_id, text, is_mine, ts,
             sig, pk, mid, reply_to, file_id, order_us, album, v4,
-        ).unwrap_or(ChannelInsert::Duplicate)
+        ).unwrap_or(ChannelInsert::Refused)
     };
+    // A copy of a held id counts as a duplicate only when the held row is this message
+    // (HOL-SEC-300): anyone else's copy is refused, never shown.
+    let scope = RowScope::Channel { sid, cid, signer: sender_peer_id };
+    let stored = if stored == ChannelInsert::Duplicate && !held_copy_may_show(&store, &scope, mid) {
+        ChannelInsert::Refused
+    } else {
+        stored
+    };
+    if stored == ChannelInsert::Refused {
+        super::mid_commit::note_refused_copy(&format!("{sid}/{cid}"), mid.unwrap_or_default(), "not the message this device holds under that id");
+    }
     // A duplicate still gives a proof-less row the proof of the version it holds.
     let held_as_sent = |m: &str| {
         store.get_channel_message_sig_row(m).is_some_and(|r| {
@@ -5064,7 +5108,7 @@ mod w2c_cleared {
         let olm = arm(&swarm, "Ok(MessageEnvelope::FileHeader { inner }) => {", "insert_file_metadata(");
         assert!(olm.contains("channel_floor_refuses("), "swarm.rs: the Olm header arm stores cleared history's files");
         assert_eq!(
-            fetch.matches("== Some(ChannelInsert::Cleared) {\n").count(), 1,
+            fetch.matches("Some(ChannelInsert::Cleared | ChannelInsert::Refused)) {\n").count(), 1,
             "fetch.rs: a push channel arm shows a banner for cleared history",
         );
         let api = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("api").join("network.rs");
@@ -5369,7 +5413,7 @@ mod sec242_tests {
         s.insert("al", "same words", false, TS + 1, None, None, None, None, None, None, None, RowV4::NONE).unwrap();
         let x = SignedExtras { mid: Some("rc-new"), order_us: Some(TS * 1000), ..Default::default() };
         let (sig, spk) = sign_message_versioned(&author, &pk, "dm", "us", &a, TS, &x, "new words");
-        assert_eq!(s.reconcile_dm_by_timestamp("al", false, "new words", TS, None, sig.as_deref(), spk.as_deref(), &x), Ok(true));
+        assert_eq!(s.reconcile_dm_by_timestamp("", "al", false, "new words", TS, None, sig.as_deref(), spk.as_deref(), &x), Ok(true));
         let row = s.get_dm_message_sig_row("rc-new").unwrap();
         assert_eq!((row.text.as_str(), row.edited_at), ("new words", Some(TS)), "the replaced words show as an edit");
         assert!(verifies(&row, "rc-new", "dm", "us", &a), "the reconciled row verifies");
@@ -5380,7 +5424,7 @@ mod sec242_tests {
 
         let y = SignedExtras { mid: Some("rc-same"), order_us: Some((TS + 1) * 1000), ..Default::default() };
         let (sig, spk) = sign_message_versioned(&author, &pk, "dm", "us", &a, TS + 1, &y, "same words");
-        assert_eq!(s.reconcile_dm_by_timestamp("al", false, "same words", TS + 1, None, sig.as_deref(), spk.as_deref(), &y), Ok(true));
+        assert_eq!(s.reconcile_dm_by_timestamp("", "al", false, "same words", TS + 1, None, sig.as_deref(), spk.as_deref(), &y), Ok(true));
         let row = s.get_dm_message_sig_row("rc-same").unwrap();
         assert_eq!(row.edited_at, None, "the same words are no edit");
         assert!(verifies(&row, "rc-same", "dm", "us", &a));
@@ -5403,7 +5447,7 @@ mod sec242_tests {
 
         s.insert("al", "legacy", false, TS + 1, None, None, None, None, None, None, None, RowV4::NONE).unwrap();
         let (sig, spk) = sign_message_versioned(&author, &pk, "dm", "us", &a, TS + 1, &bare("ns-rec"), "legacy");
-        assert_eq!(s.reconcile_dm_by_timestamp("al", false, "legacy", TS + 1, None, sig.as_deref(), spk.as_deref(), &bare("ns-rec")), Ok(true));
+        assert_eq!(s.reconcile_dm_by_timestamp("", "al", false, "legacy", TS + 1, None, sig.as_deref(), spk.as_deref(), &bare("ns-rec")), Ok(true));
         let row = s.get_dm_message_sig_row("ns-rec").unwrap();
         assert_eq!(row.order_us, None, "reconcile kept a stamp-less signed copy's stamp absent");
         assert!(verifies(&row, "ns-rec", "dm", "us", &a));

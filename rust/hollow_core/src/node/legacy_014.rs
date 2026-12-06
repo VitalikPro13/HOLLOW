@@ -4,7 +4,8 @@
 //! taken as plain catch-up pages, and a channel only old apps can give us is walked the
 //! old way into a CLAIMED hole a 0.15 member later confirms. RAM only; every call site
 //! is tagged `0.14-interop`. To delete: this file, its `mod` line, `Shape::Asc::walk`,
-//! `ChannelAsks::{take_unnamed_asc, note_legacy, is_legacy, legacy}` and the tagged lines.
+//! `ChannelAsks::{take_unnamed_asc, note_legacy, is_legacy, legacy}` and the tagged lines;
+//! `mid_commit::live_legacy_held_back` then reads `false` for [`legacy_mid_live_ok`].
 //!
 //! A 0.15 peer that strips its nonce gets exactly this treatment and nothing better: its
 //! page lands as a catch-up (never moves a hole, never claims a start) and it is asked no
@@ -89,6 +90,32 @@ pub(crate) fn finish_walk(store: &crate::storage::MessageStore, sid: &str, cid: 
     let Some(oldest) = store.channel_oldest_row(sid, cid, i64::MIN) else { return };
     if let Err(e) = store.claim_hole_at(sid, cid, (oldest.0, &oldest.1), by, super::types::now_ms()) {
         hollow_log!("[HOLLOW-SYNC] Could not keep where {cid} starts after an old app's walk: {e}");
+    }
+}
+
+/// HOL-SEC-300: whether a live frame may still bring a NEW row under a legacy (pre-0.15)
+/// message id to `receiver` (our master). True while 0.14 apps are about; once this file
+/// is deleted such a post waits for the catch-up its refusal queues.
+pub(crate) fn legacy_mid_live_ok(receiver: &str) -> bool {
+    #[cfg(test)]
+    if LEGACY_LIVE_ENDED.lock().unwrap_or_else(|p| p.into_inner()).contains(receiver) {
+        return false;
+    }
+    let _ = receiver;
+    true
+}
+
+/// Test only: receivers for which 0.14 interop has ended.
+#[cfg(test)]
+static LEGACY_LIVE_ENDED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn end_legacy_live_for(receiver: &str, ended: bool) {
+    let mut set = LEGACY_LIVE_ENDED.lock().unwrap_or_else(|p| p.into_inner());
+    if ended {
+        set.insert(receiver.to_string());
+    } else {
+        set.remove(receiver);
     }
 }
 

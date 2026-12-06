@@ -258,7 +258,7 @@ async fn deferred_change_asks_all_go_out_with_their_digests() {
     let mut sent = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
     while sent.len() < n && Instant::now() < deadline {
-        change_digests_step(&mut asks, &mut done_rx, &done_tx, &ws_tx, &mut budget, "me-dev", &path, &pass);
+        change_digests_step(&mut asks, &mut done_rx, &done_tx, &ws_tx, &mut budget, "me-dev", &path, &pass, &|_, _| true);
         sent.extend(carried(&mut ws_rx));
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -601,7 +601,7 @@ async fn a_deferred_ask_records_the_from_row_it_sent() {
     let mut sent = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
     while sent.is_empty() && Instant::now() < deadline {
-        change_digests_step(&mut asks, &mut done_rx, &done_tx, &ws_tx, &mut budget, "me-dev", &path, &pass);
+        change_digests_step(&mut asks, &mut done_rx, &done_tx, &ws_tx, &mut budget, "me-dev", &path, &pass, &|_, _| true);
         sent.extend(carried(&mut ws_rx));
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -636,7 +636,7 @@ fn a_deferred_continuation_that_builds_nothing_gives_up_its_record() {
     assert!(built.is_none(), "precondition: nothing is left to continue");
     let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut budget = crate::node::frame_budget::FrameBudget::default();
-    crate::node::sync_handler::finish_change_digests(&mut asks, vec![(d, built)], &ws_tx, &mut budget, "me-dev");
+    crate::node::sync_handler::finish_change_digests(&mut asks, vec![(d, built)], &ws_tx, &mut budget, "me-dev", &|_, _| true);
     assert!(carried(&mut ws_rx).is_empty(), "a continuation with nothing to continue went out");
     assert!(!asks.is_asked(nonce), "an ask never sent kept its record");
     assert_eq!(asks.catch_current_for_test(SID, CID), None, "the catch-up still waits on an ask never sent");

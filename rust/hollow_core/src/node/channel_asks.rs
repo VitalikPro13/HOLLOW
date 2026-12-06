@@ -105,6 +105,8 @@ pub(crate) enum Shape {
     /// we held no row, hole or floor of the channel when the tail went out; `held_oldest`
     /// = the oldest row we held then (a tail's top must reach it).
     Desc { below: Option<Cursor>, kind: DescKind, contiguous: bool, held_nothing: bool, held_oldest: Option<i64>, limit: u16 },
+    /// HOL-SEC-300: posts the id sweep removed, asked for by id (an ask aside).
+    Ids { ids: Vec<String> },
 }
 
 /// One ask of ours waiting for its answer.
@@ -499,6 +501,13 @@ impl ChannelAsks {
                     self.asides.remove(&k);
                 }
             }
+        }
+    }
+
+    /// An answered ask aside gives up its slot (an ask that never answers ages out).
+    pub(crate) fn end_aside(&mut self, taken: &Taken) {
+        if taken.asked.slot == Slot::Aside && taken.current {
+            self.asides.remove(&(taken.asked.sid.clone(), taken.asked.cid.clone(), taken.asked.device.clone()));
         }
     }
 

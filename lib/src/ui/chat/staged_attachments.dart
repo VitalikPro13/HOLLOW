@@ -7,7 +7,6 @@ import 'package:hollow/src/core/album_grouping.dart';
 import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/moderation_format.dart';
-import 'package:hollow/src/core/providers/chat_provider.dart' show generateMessageId;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
@@ -138,6 +137,7 @@ Future<({int failed, Object? firstError})> sendStagedAttachments({
   required Future<void> Function(
           StagedAttachment item, String messageId, String text, String? albumId)
       send,
+  required String Function() mintId,
 }) async {
   final tooLarge = [
     for (final i in items)
@@ -149,7 +149,11 @@ Future<({int failed, Object? firstError})> sendStagedAttachments({
         if (!fileTooLargeToSend(i.sizeBytes)) i,
     ];
     final sent = await sendStagedAttachments(
-        items: rest, caption: caption, addOptimistic: addOptimistic, send: send);
+        items: rest,
+        caption: caption,
+        addOptimistic: addOptimistic,
+        send: send,
+        mintId: mintId);
     return (
       failed: sent.failed + tooLarge.length,
       firstError: FriendlyException(tooLarge.length == 1
@@ -159,7 +163,7 @@ Future<({int failed, Object? firstError})> sendStagedAttachments({
   }
   if (items.isEmpty) return (failed: 0, firstError: null);
   final albumId = items.length >= 2 ? generateAlbumId() : null;
-  final ids = [for (final _ in items) generateMessageId()];
+  final ids = [for (final _ in items) mintId()];
   for (var i = 0; i < items.length; i++) {
     addOptimistic(items[i], ids[i], i == 0 ? caption : '', albumId);
   }

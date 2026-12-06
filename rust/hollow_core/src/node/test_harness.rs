@@ -27689,7 +27689,10 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // epic's A2 wait past RECENTLY_SYNCED, which fit the epic's own headroom (1.0 s).
     // 2026-12-06 (merge of e15/a260-budget): a260_grants_past_the_key_cap_never_churn
     // proves no grant round re-offers an evicted key, an absence with nothing to poll (10 s).
-    const BUDGET_MS: u64 = 1_387_222;
+    // 2026-12-06: HOL-SEC-300's 0.14-interop test keeps one absence proof, no ask loop
+    // after a refused item, which nothing marks (6.0 s).
+    // Both together (merge of e15/sec300): 1_387_222 + 6_000.
+    const BUDGET_MS: u64 = 1_393_222;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -86310,4 +86313,868 @@ async fn a260_grants_past_the_key_cap_never_churn() {
     assert_eq!((lock_ops(&o).await, lock_ops(&m).await), before, "no keeper offered an evicted grant again");
     assert!(settled(&o).await && settled(&m).await, "and the lock still holds the cap");
     drop((o, m, j, relay));
+}
+
+// e15-sec300
+// HOL-SEC-300: a message id names its author. A post minted on 0.15 names its author and
+// context, so no member can take its place on another device; a different author's copy
+// of a held id, m1 or legacy, never reaches the screen or the store.
+
+const S300_DAY: i64 = 24 * 60 * 60 * 1000;
+
+fn s300_pk(kp: &NativeKeypair) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf())
+}
+
+/// What `kp` (a master) signs for a post under `mid`, as a modified app would: no id rule.
+fn s300_sign(kp: &NativeKeypair, msg_type: &str, context: &str, mid: &str, ts: i64, text: &str) -> (Option<String>, Option<String>) {
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(ts * 1000), ..Default::default() };
+    let payload = super::crypto_handler::message_signing_payload_v2(msg_type, context, &kp.peer_id(), ts, &x, text);
+    super::crypto_handler::sign_message(kp, &s300_pk(kp), &payload)
+}
+
+/// A channel post by `kp` (master and device alike) under `mid`, signed and proven.
+fn s300_channel_post(kp: &NativeKeypair, sid: &str, cid: &str, mid: &str, text: &str) -> super::types::MessageEnvelope {
+    let ts = super::types::now_ms();
+    let (sig, pk) = s300_sign(kp, "ch", &format!("{sid}:{cid}"), mid, ts, text);
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(ts * 1000), ..Default::default() };
+    let dev = super::post_proof::sign(kp, &super::post_proof::Version { sid, cid, sender: &kp.peer_id(), ts, edited_at: None, text, x: &x });
+    super::types::MessageEnvelope::ChannelMessage {
+        inner: Box::new(super::types::ChannelMessagePayload {
+            sid: sid.into(), cid: cid.into(), text: text.into(), ts, sig, pk, mid: Some(mid.into()),
+            reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None, dev, blob_pin: None, msg_ext: None,
+        }),
+    }
+}
+
+/// A DM by `kp` to `recipient` (a master) under `mid`.
+fn s300_dm(kp: &NativeKeypair, recipient: &str, mid: &str, text: &str) -> super::types::MessageEnvelope {
+    let ts = super::types::now_ms();
+    let (sig, pk) = s300_sign(kp, "dm", recipient, mid, ts, text);
+    super::types::MessageEnvelope::DirectMessage {
+        inner: Box::new(super::types::DirectMessagePayload {
+            text: text.into(), ts, sig, pk, mid: Some(mid.into()), reply_to: None, file_id: None, link_preview: None,
+            convo: None, order_us: Some(ts * 1000), album: None, rd: None, blob_pin: None, msg_ext: None,
+        }),
+    }
+}
+
+async fn s300_post(node: &TestNode, sid: &str, cid: &str, mid: &str, text: &str) {
+    node.cmd_tx
+        .send(NodeCommand::SendChannelMessage {
+            server_id: sid.into(), channel_id: cid.into(), text: text.into(), message_id: mid.into(), reply_to_mid: None, link_preview: None,
+        })
+        .await
+        .unwrap();
+}
+
+/// Whether `node` showed any message or change carrying `text` within `secs`.
+async fn s300_shown(node: &mut TestNode, secs: u64, text: &str) -> bool {
+    wait_event(node, std::time::Duration::from_secs(secs), |ev| match ev {
+        NetworkEvent::ChannelMessageReceived { text: t, .. }
+        | NetworkEvent::MessageReceived { text: t, .. }
+        | NetworkEvent::ChannelMessageEdited { new_text: t, .. }
+        | NetworkEvent::DmMessageEdited { new_text: t, .. } => t == text,
+        _ => false,
+    })
+    .await
+}
+
+fn s300_channel_text(node: &TestNode, mid: &str) -> Option<(String, String)> {
+    let s = node.store();
+    Some((s.get_channel_message_sender(mid)?, s.get_channel_message_sig_row(mid)?.text))
+}
+
+/// Ask `node` to catch up `cid` every two seconds until `held`: an ask inside the quiet
+/// a fresh join's catch-up leaves is not sent.
+async fn s300_sync_until(node: &TestNode, sid: &str, cid: &str, secs: u64, held: impl Fn(&TestNode) -> bool) -> bool {
+    let mut polls = 0u32;
+    wait_until(secs, async || {
+        if polls.is_multiple_of(8) {
+            let _ = node.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.into(), channel_id: cid.into() }).await;
+        }
+        polls += 1;
+        held(node)
+    })
+    .await
+}
+
+fn s300_env() -> crate::test_tmp::TestDir {
+    let tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    tmp
+}
+
+/// A FileHeader card under `mid` whose committed file id names `author`.
+fn s300_card(author: &str, sid: &str, cid: &str, mid: &str, name: &str) -> (String, super::types::MessageEnvelope) {
+    let sha = super::file_commit::sha256_hex(name.as_bytes());
+    let fid = super::file_commit::file_id_for(&super::file_commit::FileCommit {
+        author, mid, size: name.len() as u64, sha256: &sha, name, ext: "txt", vthumb: None,
+    });
+    let header: super::types::FileHeaderPayload = serde_json::from_value(serde_json::json!({
+        "fid": fid, "name": name, "ext": "txt", "mime": "text/plain", "size": name.len(), "chunks": 0,
+        "mid": mid, "sid": sid, "cid": cid, "ts": super::types::now_ms(), "author": author, "sha256": sha,
+    }))
+    .expect("header");
+    (fid, super::types::MessageEnvelope::FileHeader { inner: Box::new(header) })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_a_live_squat_is_refused_and_never_shown() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, mut v, e, sid) = three_member_server(&relay, 231, 232, 233).await;
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+
+    // E posts under the id A's next post will carry, before V holds it: MLS and Olm.
+    let x = super::mid_commit::mint(&a.master_id, &ctx);
+    drain_events(&mut v);
+    mls_envelope_as(&e, &sid, s300_channel_post(&e.master_kp, &sid, &general, &x, "squat by mls")).await;
+    olm_envelope_as(&e, &v, s300_channel_post(&e.master_kp, &sid, &general, &x, "squat by olm")).await;
+    let own = super::mid_commit::mint(&e.master_id, &ctx);
+    olm_envelope_as(&e, &v, s300_channel_post(&e.master_kp, &sid, &general, &own, "e's own post")).await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(&own)).await, "E's post under its own id lands (the path works)");
+    assert!(!s300_shown(&mut v, 2, "squat by mls").await, "never shown");
+    assert!(!v.store().channel_message_exists(&x), "nothing stored under A's id");
+
+    s300_post(&a, &sid, &general, &x, "the real post").await;
+    assert!(
+        wait_until(15, async || s300_channel_text(&v, &x) == Some((a.master_id.clone(), "the real post".into()))).await,
+        "A's own post takes its id",
+    );
+
+    // A legacy id V already holds: E's copy is refused live and never shown.
+    let legacy = "5300a11ce5300a11ce5300a11ce53000";
+    s300_post(&a, &sid, &general, legacy, "legacy real").await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(legacy)).await);
+    drain_events(&mut v);
+    olm_envelope_as(&e, &v, s300_channel_post(&e.master_kp, &sid, &general, legacy, "legacy squat")).await;
+    mls_envelope_as(&e, &sid, s300_channel_post(&e.master_kp, &sid, &general, legacy, "legacy squat")).await;
+    assert!(!s300_shown(&mut v, 4, "legacy squat").await, "a different author's copy of a held id never reaches Dart");
+    assert_eq!(s300_channel_text(&v, legacy), Some((a.master_id.clone(), "legacy real".into())));
+
+    // A file card under A's post from E is refused; one under E's own post lands.
+    let (bad, header) = s300_card(&e.master_id, &sid, &general, &x, "e-card.txt");
+    olm_envelope_as(&e, &v, header).await;
+    let (good, header) = s300_card(&e.master_id, &sid, &general, &own, "e-own.txt");
+    olm_envelope_as(&e, &v, header).await;
+    assert!(wait_until(15, async || v.store().get_file_metadata(&good).ok().flatten().is_some()).await, "E's card under its own post lands");
+    assert!(v.store().get_file_metadata(&bad).ok().flatten().is_none(), "E's card never hangs under A's post");
+    drop((a, v, e, relay));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_an_l2_refusal_emits_nothing() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, mut v, e, sid) = three_member_server(&relay, 234, 235, 236).await;
+    let general = general_channel_of(&sid);
+    // A modified E signs under any id and V's signature check is passed for it: the store
+    // refuses alone, and nothing reaches Dart.
+    super::crypto_handler::skip_l1_id_check_for(&e.master_id);
+    let x = super::mid_commit::mint(&a.master_id, &format!("{sid}:{general}"));
+    drain_events(&mut v);
+    olm_envelope_as(&e, &v, s300_channel_post(&e.master_kp, &sid, &general, &x, "l2 channel squat")).await;
+    let fine = super::mid_commit::mint(&e.master_id, &v.master_id);
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, &fine, "e's own dm")).await;
+    assert!(s300_shown(&mut v, 15, "e's own dm").await, "E's DM under its own id lands (the path works)");
+    assert!(!s300_shown(&mut v, 3, "l2 channel squat").await);
+    // The squat, then a marker on the same session: whatever the squat emits arrives first.
+    let dm_x = super::mid_commit::mint(&a.master_id, &v.master_id);
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, &dm_x, "l2 dm squat")).await;
+    let marker = super::mid_commit::mint(&e.master_id, &v.master_id);
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, &marker, "after the squat")).await;
+    let mut leaked = false;
+    let marker_seen = wait_event(&mut v, std::time::Duration::from_secs(15), |ev| match ev {
+        NetworkEvent::MessageReceived { text, .. } if text == "l2 dm squat" => {
+            leaked = true;
+            false
+        }
+        NetworkEvent::MessageReceived { text, .. } => text == "after the squat",
+        _ => false,
+    })
+    .await;
+    assert!(marker_seen, "the marker after the squat lands");
+    assert!(!leaked, "the DM arm shows nothing it refused");
+    assert!(!v.store().channel_message_exists(&x) && !v.store().dm_message_exists(&dm_x));
+    drop((a, v, e, relay));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_a_backfilled_copy_of_a_held_legacy_id_is_refused_whole_in_a_channel() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, mut v, e, sid) = three_member_server(&relay, 237, 238, 239).await;
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+    let legacy = "5300bacf111ed5300bacf111ed530000";
+    s300_post(&a, &sid, &general, legacy, "legacy real").await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(legacy) && e.store().channel_message_exists(legacy)).await);
+    // E's copy of the id becomes its own post, as a 0.14 E that took a squat would hold it,
+    // beside a post of its own V lacks.
+    let now = super::types::now_ms();
+    let (sig, pk) = s300_sign(&e.master_kp, "ch", &ctx, legacy, now - 60_000, "legacy squat");
+    e.store().conn_execute_for_test(&format!(
+        "UPDATE channel_messages SET sender_id = '{}', text = 'legacy squat', timestamp = {}, order_us = {}, signature = '{}', public_key = '{}' WHERE message_id = '{legacy}'",
+        e.master_id, now - 60_000, (now - 60_000) * 1000, sig.unwrap(), pk.unwrap(),
+    ));
+    let fresh = "5300f4e5400f4e5400f4e5400f4e540";
+    let (sig, pk) = s300_sign(&e.master_kp, "ch", &ctx, fresh, now, "e's newer post");
+    e.store()
+        .insert_channel_message(&sid, &general, &e.master_id, "e's newer post", true, now, sig.as_deref(), pk.as_deref(), Some(fresh), None, None, Some(now * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    drop(a);
+    drain_events(&mut v);
+    assert!(s300_sync_until(&v, &sid, &general, 40, |v| v.store().channel_message_exists(fresh)).await, "E's page landed");
+    assert!(!s300_shown(&mut v, 1, "legacy squat").await, "the refused copy emits nothing");
+    assert_eq!(s300_channel_text(&v, legacy), Some((super::resolver::resolve(&tag_kp(237).peer_id()), "legacy real".into())), "the held row is untouched");
+    drop((v, e, relay));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_a_backfilled_copy_of_a_held_legacy_id_is_refused_whole_in_a_dm() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (v, e) = friend_pair(&relay, 240, 241).await;
+    let legacy = "5300d11ed5300d11ed5300d11ed53000";
+    dmc_send_dm(&v, &e.master_id, legacy, "legacy real dm").await;
+    assert!(wait_until(15, async || e.store().dm_message_exists(legacy)).await);
+    // E's copy turns into E's own message, beside a DM of E's that V lacks.
+    let now = super::types::now_ms();
+    let (sig, pk) = s300_sign(&e.master_kp, "dm", &v.master_id, legacy, now - 60_000, "legacy dm squat");
+    e.store().conn_execute_for_test(&format!(
+        "UPDATE messages SET is_mine = 1, text = 'legacy dm squat', timestamp = {}, order_us = {}, signature = '{}', public_key = '{}' WHERE message_id = '{legacy}'",
+        now - 60_000, (now - 60_000) * 1000, sig.unwrap(), pk.unwrap(),
+    ));
+    let fresh = "5300d4e5400d4e5400d4e5400d4e540";
+    let (sig, pk) = s300_sign(&e.master_kp, "dm", &v.master_id, fresh, now, "e's newer dm");
+    e.store()
+        .insert(&v.master_id, "e's newer dm", true, now, sig.as_deref(), pk.as_deref(), Some(fresh), None, None, Some(now * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    let mut v = restart_node(&relay, v, 240, 240).await;
+    assert!(wait_until(30, async || v.store().dm_message_exists(fresh)).await, "E's page landed");
+    assert!(!s300_shown(&mut v, 1, "legacy dm squat").await, "the refused copy emits nothing");
+    let row = v.store().get_dm_message_sig_row(legacy).expect("held");
+    assert_eq!(row.text, "legacy real dm", "the held row is untouched");
+    assert_eq!(v.store().get_dm_message_is_mine(legacy), Some(true));
+    drop((v, e, relay));
+}
+
+/// Plant `stage` in V's database while it is down, as a 0.14 build that took a squat
+/// left it, and clear the sweep mark so this start sweeps.
+fn s300_plant_squat(sql: String) -> impl FnOnce(&str, &str) {
+    move |path: &str, pass: &str| {
+        let s = crate::storage::MessageStore::open(path, pass).expect("open V's store");
+        s.conn_execute_for_test(&sql);
+        s.conn_execute_for_test("DELETE FROM app_settings WHERE key = 'mid1_sweep_v1'");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_squat_landed_first_heals_to_the_real_post_by_sync() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, v, e, sid) = three_member_server(&relay, 242, 243, 244).await;
+    drop(e);
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+    // A's post X, then (on V) A's newer post 40 days on: V's per-sender mark and the
+    // 30-day digest both sit past X, so only the sweep's re-ask can bring it back. Posts
+    // must postdate the server (members only), so the newer one is dated ahead.
+    let old = super::types::now_ms();
+    let x = super::mid_commit::mint(&a.master_id, &ctx);
+    let (sig, pk) = s300_sign(&a.master_kp, "ch", &ctx, &x, old, "the real old post");
+    a.store()
+        .insert_channel_message(&sid, &general, &a.master_id, "the real old post", true, old, sig.as_deref(), pk.as_deref(), Some(&x), None, None, Some(old * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    let newer = old + 40 * S300_DAY;
+    let (nsig, npk) = s300_sign(&a.master_kp, "ch", &ctx, "5300e4e5400e4e5400e4e5400e4e540", newer, "newer");
+    let e_id = tag_kp(244).peer_id();
+    let plant = s300_plant_squat(format!(
+        "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id) VALUES ('{sid}', '{general}', '{e_id}', 'the squat', 0, {old}, '{x}');
+         INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, order_us, signature, public_key, message_id) VALUES ('{sid}', '{general}', '{}', 'newer', 0, {newer}, {}, '{}', '{}', '5300e4e5400e4e5400e4e5400e4e540')",
+        a.master_id, newer * 1000, nsig.unwrap(), npk.unwrap(),
+    ));
+    let mut v = restart_node_with(&relay, v, 243, 243, plant).await;
+    assert!(
+        wait_until(40, async || s300_channel_text(&v, &x) == Some((a.master_id.clone(), "the real old post".into()))).await,
+        "V swept the squat and the re-ask brought A's post back: {:?}", s300_channel_text(&v, &x),
+    );
+    assert!(wait_until(10, async || v.store().mid_reask_waits("ch", &sid, &general).is_empty()).await, "the re-ask is answered");
+    assert!(!s300_shown(&mut v, 1, "the squat").await);
+    drop((a, v, relay));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_squat_landed_first_heals_in_a_dm_too() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, v) = friend_pair(&relay, 245, 246).await;
+    let old = super::types::now_ms() - 40 * S300_DAY;
+    let x = super::mid_commit::mint(&a.master_id, &v.master_id);
+    let (sig, pk) = s300_sign(&a.master_kp, "dm", &v.master_id, &x, old, "the real old dm");
+    a.store()
+        .insert_dm(&a.master_id, &v.master_id, "the real old dm", true, old, sig.as_deref(), pk.as_deref(), Some(&x), None, None, Some(old * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    dmc_send_dm(&a, &v.master_id, "5300e4e5400e4e5400e4e5400e4e541", "newer dm").await;
+    assert!(wait_until(15, async || v.store().dm_message_exists("5300e4e5400e4e5400e4e5400e4e541")).await);
+    let plant = s300_plant_squat(format!(
+        "INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id) VALUES ('{}', 'the dm squat', 1, {old}, '{x}')", a.master_id,
+    ));
+    let v = restart_node_with(&relay, v, 246, 246, plant).await;
+    assert!(
+        wait_until(40, async || {
+            v.store().get_dm_message_sig_row(&x).map(|r| r.text).as_deref() == Some("the real old dm")
+                && v.store().get_dm_message_is_mine(&x) == Some(false)
+        }).await,
+        "V swept the squat and the re-ask brought A's DM back",
+    );
+    assert!(wait_until(10, async || v.store().mid_reask_waits("dm", &a.master_id, "").is_empty()).await, "the re-ask is answered");
+    drop((a, v, relay));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_live_refuses_a_new_legacy_id_once_interop_ends() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, mut v, e, sid) = three_member_server(&relay, 247, 248, 249).await;
+    let general = general_channel_of(&sid);
+    let held = "5300c07e5300c07e5300c07e5300c070";
+    s300_post(&a, &sid, &general, held, "held before the cut").await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(held)).await);
+    super::legacy_014::end_legacy_live_for(&v.master_id, true);
+    drain_events(&mut v);
+    let late = "5300c07e5300c07e5300c07e5300c071";
+    s300_post(&a, &sid, &general, late, "a 0.14 post after the cut").await;
+    let live = wait_event(&mut v, std::time::Duration::from_secs(4), |ev| {
+        matches!(ev, NetworkEvent::ChannelMessageReceived { message_id, .. } if message_id == late)
+    }).await;
+    assert!(!live, "a new legacy-id post is not taken live");
+    assert!(wait_until(30, async || v.store().channel_message_exists(late)).await, "it lands by the catch-up its refusal queued");
+    // An edit of a held legacy row still lands live; an m1 post lands live.
+    a.cmd_tx.send(NodeCommand::EditChannelMessage { server_id: sid.clone(), channel_id: general.clone(), message_id: held.into(), new_text: "edited after the cut".into() }).await.unwrap();
+    assert!(s300_shown(&mut v, 15, "edited after the cut").await, "a held legacy row's edit lands live");
+    let m1 = super::mid_commit::mint(&a.master_id, &format!("{sid}:{general}"));
+    s300_post(&a, &sid, &general, &m1, "an m1 post").await;
+    assert!(s300_shown(&mut v, 15, "an m1 post").await);
+    super::legacy_014::end_legacy_live_for(&v.master_id, false);
+    drop((a, v, e, relay));
+}
+
+/// DESIGN 2.3 D2: a sibling's DM file to a friend reaches our other device's card arm
+/// (the FileHeader names no conversation). Pinned so the card rule never refuses our own
+/// file there: the row and card land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_a_siblings_dm_file_to_a_friend_lands_on_the_sibling() {
+    let _g = test_guard();
+    let tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a1, a2, b) = siblings_and_friend(&relay, [250, 251, 252, 253, 254], &[]).await;
+    let a_master = tag_kp(250).peer_id();
+    let mid = super::mid_commit::mint(&a_master, &b.master_id);
+    let path = tmp.path().join("s300-sib.txt");
+    std::fs::write(&path, b"sibling file").unwrap();
+    let fid = dmc_send_dm_file(&a1, &b.master_id, &path, &mid).await;
+    assert!(wait_until(20, async || b.store().get_file_metadata(&fid).ok().flatten().is_some()).await, "the friend gets the card");
+    assert!(wait_until(20, async || a2.store().dm_message_exists(&mid)).await, "the sibling holds the row");
+    assert_eq!(a2.store().get_dm_message_peer(&mid).as_deref(), Some(b.master_id.as_str()), "filed under the friend");
+    assert_eq!(a2.store().get_dm_message_is_mine(&mid), Some(true));
+    let card = a2.store().get_file_metadata(&fid).ok().flatten();
+    assert!(card.is_some(), "the sibling keeps the card: our own DM card is never refused");
+    drop((a1, a2, b, relay));
+}
+
+/// A sibling's DM file card files under the friend it was sent to, where the row and
+/// the friend's media and sync read it, never under our own master (Saved messages).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_siblings_dm_card_files_under_the_friend() {
+    let _g = test_guard();
+    let tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a1, a2, b) = siblings_and_friend(&relay, [245, 246, 247, 248, 249], &[]).await;
+    let a_master = tag_kp(245).peer_id();
+    let mid = super::mid_commit::mint(&a_master, &b.master_id);
+    let path = tmp.path().join("s300-sib-card.txt");
+    std::fs::write(&path, b"sibling card").unwrap();
+    let fid = dmc_send_dm_file(&a1, &b.master_id, &path, &mid).await;
+    assert!(wait_until(20, async || a2.store().get_file_metadata(&fid).ok().flatten().is_some()).await, "the sibling gets the card");
+    let card = a2.store().get_file_metadata(&fid).ok().flatten().unwrap();
+    assert_eq!(card.context_type, "dm");
+    assert_eq!(card.context_id, b.master_id, "the card files under the friend, not our own master");
+    assert_eq!(card.message_id.as_deref(), Some(mid.as_str()));
+    drop((a1, a2, b, relay));
+}
+
+/// A channel row by `kp` under `mid`, signed as a modified app would and written past
+/// the store's id rule, as a 0.14 build that took a squat holds it.
+fn s300_plant_channel_squat(store: &crate::storage::MessageStore, kp: &NativeKeypair, sid: &str, cid: &str, ts: i64, mid: &str, text: &str) {
+    let (sig, pk) = s300_sign(kp, "ch", &format!("{sid}:{cid}"), mid, ts, text);
+    store.conn_execute_for_test(&format!(
+        "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, order_us, signature, public_key, message_id) VALUES ('{sid}', '{cid}', '{}', '{text}', 0, {ts}, {}, '{}', '{}', '{mid}')",
+        kp.peer_id(), ts * 1000, sig.unwrap(), pk.unwrap(),
+    ));
+}
+
+/// A DM FileHeader under `mid` whose committed file id names `author`, its bytes inlined
+/// as an offline image's are, so the push fetch writes its card.
+fn s300_inline_dm_card(author: &str, mid: &str, name: &str) -> (String, super::types::MessageEnvelope) {
+    use base64::Engine as _;
+    let bytes = name.as_bytes();
+    let sha = super::file_commit::sha256_hex(bytes);
+    let fid = super::file_commit::file_id_for(&super::file_commit::FileCommit {
+        author, mid, size: bytes.len() as u64, sha256: &sha, name, ext: "txt", vthumb: None,
+    });
+    let enc = crate::vault::pipeline::aes_encrypt(bytes).expect("encrypt");
+    let header: super::types::FileHeaderPayload = serde_json::from_value(serde_json::json!({
+        "fid": fid, "name": name, "ext": "txt", "mime": "text/plain", "size": bytes.len(), "chunks": 0,
+        "mid": mid, "ts": super::types::now_ms(), "author": author, "sha256": sha,
+        "inline_bytes": base64::engine::general_purpose::STANDARD.encode(&enc.ciphertext),
+        "aes_key": hex::encode(enc.key), "aes_nonce": hex::encode(enc.nonce),
+    }))
+    .expect("header");
+    (fid, super::types::MessageEnvelope::FileHeader { inner: Box::new(header) })
+}
+
+/// What `to`'s push fetch shows of every Olm frame `from` sent `to` from the `since`-th on.
+async fn s300_push_fetch_shows(relay: &MockRelay, from: &TestNode, to: &TestNode, fetch: &mut (OlmManager, CryptoStore), since: usize) -> Vec<String> {
+    let mut read = Vec::new();
+    for frame in olm_frames_for(relay, &from.device_id, to).into_iter().skip(since) {
+        let mut data = vec![0x06];
+        data.extend_from_slice(format!("{}\0{}\0", frame.room, from.device_id).as_bytes());
+        data.extend_from_slice(&frame.frame);
+        super::fetch::handle_binary_frame(
+            &data, &mut super::fetch::Wake::dm(&from.master_id), &mut fetch.0, &mut None, &mut Vec::new(), &fetch.1, &to.db_path, &to.passphrase,
+            &to.device_id, &to.master_id, &mut read,
+        );
+    }
+    assert!(fetch.1.flushed(std::time::Duration::from_secs(10)).await, "the push fetch's saves never finished");
+    read.into_iter().map(|d| d.text).collect()
+}
+
+/// D3 + K3: a squat that reaches a device only by its push fetch (the app away) is
+/// refused there too: no row, no banner, no card under another author's id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn s300_a_pushed_squat_is_refused() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let (e_tag, v_tag) = (196, 197);
+    relay.set_recording(&tag_kp(e_tag).peer_id(), true);
+    let (e, mut v) = friend_pair(&relay, e_tag, v_tag).await;
+    dm_read(&e, &mut v, "before").await;
+    // A, a friend of V's E has heard of: its DM ids for V are public values.
+    let a_master = tag_kp(198).peer_id();
+    let squat = super::mid_commit::mint(&a_master, &v.master_id);
+    let own = super::mid_commit::mint(&e.master_id, &v.master_id);
+    relay.hold_direct(&e.device_id, &v.device_id);
+    let mut fetch = push_fetch_of(&v);
+    let since = olm_frames_for(&relay, &e.device_id, &v).len();
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, &squat, "pushed squat")).await;
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, &own, "pushed own")).await;
+    let (bad, header) = s300_inline_dm_card(&e.master_id, &squat, "e-bad.txt");
+    olm_envelope_as(&e, &v, header).await;
+    let (good, header) = s300_inline_dm_card(&e.master_id, &own, "e-good.txt");
+    olm_envelope_as(&e, &v, header).await;
+    // L2 (review): a held LEGACY id has no rule an id can carry; E's copy of it is not the
+    // message V holds under it (A's DM), so it banners nothing and changes nothing.
+    let legacy = "0123456789abcdef0123456789abc301";
+    v.store().conn_execute_for_test(&format!(
+        "INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id) VALUES ('{a_master}', 'held legacy', 0, 1000, '{legacy}')",
+    ));
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, legacy, "pushed legacy copy")).await;
+    assert!(wait_until(15, async || olm_frames_for(&relay, &e.device_id, &v).len() >= since + 5).await, "E's five frames are held for V");
+    let shown = s300_push_fetch_shows(&relay, &e, &v, &mut fetch, since).await;
+    assert!(shown.iter().any(|t| t == "pushed own"), "E's DM under its own id banners (the path works): {shown:?}");
+    assert!(!shown.iter().any(|t| t == "pushed squat"), "the squat never banners");
+    assert!(!shown.iter().any(|t| t == "pushed legacy copy"), "E's copy of a held legacy id never banners");
+    let held = v.store().get_dm_message_sig_row(legacy).map(|r| r.text);
+    assert_eq!(held.as_deref(), Some("held legacy"), "the held legacy row is unchanged");
+    assert_eq!((v.store().get_dm_message_peer(legacy), v.store().get_dm_message_is_mine(legacy)), (Some(a_master.clone()), Some(false)));
+    assert!(v.store().dm_message_exists(&own));
+    assert!(!v.store().dm_message_exists(&squat), "nothing stored under A's id");
+    assert!(v.store().get_file_metadata(&good).ok().flatten().is_some(), "E's card under its own DM lands");
+    assert!(v.store().get_file_metadata(&bad).ok().flatten().is_none(), "E's card never hangs under A's id");
+    drop((fetch, e, v, relay));
+}
+
+/// C4: a windowed member scrolling past its window never sees, nor vouches for, a squat
+/// another holder serves in the peek page; the signature is the only gate there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn s300_a_peeked_squat_is_never_shown() {
+    use super::history_peek::PeekDir;
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let tags = (199, 200, 201);
+    let mut t = e15_t5::t5_setup(&relay, tags, 60).await;
+    let o_master = tag_kp(tags.0).peer_id();
+    let squat = super::mid_commit::mint(&o_master, &format!("{}:{}", t.sid, t.cid));
+    let ts = t.old[30].0 + 1;
+    let x_kp = tag_kp(tags.2);
+    for n in [&t.o, &t.x] {
+        s300_plant_channel_squat(&n.store(), &x_kp, &t.sid, &t.cid, ts, &squat, "peeked squat");
+    }
+    drain_events(&mut t.m);
+    let page = e15_t5::t5_peek(&mut t, 1, PeekDir::Older, None).await;
+    let shown = e15_t5::ids(&page);
+    assert!(shown.contains(&t.old[30].1), "the rows around it show (the path works): {shown:?}");
+    assert!(!shown.contains(&squat), "a squat under the author's id never reaches Dart");
+    assert!(!t.m.store().channel_message_exists(&squat));
+    drop((t.o, t.x));
+}
+
+/// An m1 id names its context too: a DM under a channel post's id is refused, from a
+/// stranger to it and from the post's own author alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_a_dm_under_a_channel_id_is_refused() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, mut v, e, sid) = three_member_server(&relay, 202, 203, 204).await;
+    let general = general_channel_of(&sid);
+    let x = super::mid_commit::mint(&a.master_id, &format!("{sid}:{general}"));
+    drain_events(&mut v);
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, &x, "e's dm under a channel id")).await;
+    olm_envelope_as(&a, &v, s300_dm(&a.master_kp, &v.master_id, &x, "a's dm under its channel id")).await;
+    let fine = super::mid_commit::mint(&a.master_id, &v.master_id);
+    olm_envelope_as(&a, &v, s300_dm(&a.master_kp, &v.master_id, &fine, "a's own dm")).await;
+    assert!(s300_shown(&mut v, 15, "a's own dm").await, "A's DM under a DM id lands (the path works)");
+    assert!(!v.store().dm_message_exists(&x), "no DM under a channel post's id");
+    s300_post(&a, &sid, &general, &x, "the channel post").await;
+    assert!(
+        wait_until(15, async || s300_channel_text(&v, &x) == Some((a.master_id.clone(), "the channel post".into()))).await,
+        "A's channel post takes its id",
+    );
+    olm_envelope_as(&a, &v, s300_dm(&a.master_kp, &v.master_id, &x, "a's dm after the post")).await;
+    assert!(!s300_shown(&mut v, 3, "a's dm after the post").await);
+    assert!(!v.store().dm_message_exists(&x));
+    drop((a, v, e, relay));
+}
+
+/// The recent twin of the 40-day heal: inside the gap window the day digest alone brings
+/// the real post back, with no re-ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recent_squat_heals_by_the_digest() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let _no_reask = crate::storage::messages::no_reask_for_test();
+    let relay = MockRelay::new();
+    let (a, v, e, sid) = three_member_server(&relay, 205, 206, 207).await;
+    drop(e);
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+    // A post both hold below X, so V vouches from under X and its day digest covers it.
+    let first = super::mid_commit::mint(&a.master_id, &ctx);
+    s300_post(&a, &sid, &general, &first, "an older post").await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(&first)).await);
+    let first_ts: i64 = v.store().conn_for_test().query_row("SELECT timestamp FROM channel_messages WHERE message_id = ?1", [&first], |r| r.get(0)).unwrap();
+    let old = super::types::now_ms().max(first_ts + 1);
+    let x = super::mid_commit::mint(&a.master_id, &ctx);
+    let (sig, pk) = s300_sign(&a.master_kp, "ch", &ctx, &x, old, "the real recent post");
+    a.store()
+        .insert_channel_message(&sid, &general, &a.master_id, "the real recent post", true, old, sig.as_deref(), pk.as_deref(), Some(&x), None, None, Some(old * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    let newer = old + 2 * S300_DAY;
+    let newer_mid = "5300e4e5400e4e5400e4e5400e4e542";
+    let (nsig, npk) = s300_sign(&a.master_kp, "ch", &ctx, newer_mid, newer, "newer");
+    let e_id = tag_kp(207).peer_id();
+    let plant = s300_plant_squat(format!(
+        "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id) VALUES ('{sid}', '{general}', '{e_id}', 'the squat', 0, {old}, '{x}');
+         INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, order_us, signature, public_key, message_id) VALUES ('{sid}', '{general}', '{}', 'newer', 0, {newer}, {}, '{}', '{}', '{newer_mid}')",
+        a.master_id, newer * 1000, nsig.unwrap(), npk.unwrap(),
+    ));
+    let v = restart_node_with(&relay, v, 206, 206, plant).await;
+    assert!(
+        wait_until(40, async || s300_channel_text(&v, &x) == Some((a.master_id.clone(), "the real recent post".into()))).await,
+        "V swept the squat and the day digest brought A's post back: {:?}", s300_channel_text(&v, &x),
+    );
+    assert!(wait_until(10, async || v.store().mid_reask_waits("ch", &sid, &general).is_empty()).await, "the post back settles the re-ask");
+    drop((a, v, relay));
+}
+
+/// 0.14 interop: an old app's legacy-id post still lands live, and an old holder serving
+/// a squat it took (its pages ascending, no nonce) is refused that item in one compare:
+/// the rest of its page lands and no ask loop follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_old_app_interop_both_ways() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (e, mut v, sid) = owner_and_member_on(&relay, 208, 209).await;
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+    let a_master = tag_kp(210).peer_id();
+    super::legacy_014::act_as_old_app(&e.device_id, true);
+    let legacy_live = "5300a1d5300a1d5300a1d5300a1d530";
+    s300_post(&e, &sid, &general, legacy_live, "an old app's post").await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(legacy_live)).await, "a legacy id from an old app lands live");
+    let x = super::mid_commit::mint(&a_master, &ctx);
+    let now = super::types::now_ms();
+    s300_plant_channel_squat(&e.store(), &e.master_kp, &sid, &general, now, &x, "an old squat");
+    let fresh = "5300f4e5400f4e5400f4e5400f4e541";
+    let (sig, pk) = s300_sign(&e.master_kp, "ch", &ctx, fresh, now + 1, "e's newer post");
+    e.store()
+        .insert_channel_message(&sid, &general, &e.master_id, "e's newer post", true, now + 1, sig.as_deref(), pk.as_deref(), Some(fresh), None, None, Some((now + 1) * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    drain_events(&mut v);
+    assert!(s300_sync_until(&v, &sid, &general, 40, |v| v.store().channel_message_exists(fresh)).await, "the old holder's page landed");
+    assert!(!v.store().channel_message_exists(&x), "its squat did not");
+    let settled = t2_history::asks(&v, &e, &general).await.len();
+    // An absence: no further ask, over three catch-up ticks.
+    sleep_ms(6_000).await;
+    let later = t2_history::asks(&v, &e, &general).await.len();
+    assert!(later <= settled + 1, "the refused item drew an ask loop: {settled} then {later}");
+    assert!(!s300_shown(&mut v, 1, "an old squat").await);
+    super::legacy_014::act_as_old_app(&e.device_id, false);
+    drop((v, e, relay));
+}
+
+/// M3: no member's card under another author's m1 id lands on the MLS (K2) or Olm (K1)
+/// arm, so the author's own card is the only one under it and its vault relink lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_a_file_card_under_another_authors_id_is_refused_and_the_vault_relink_lands() {
+    let _g = test_guard();
+    let tmp = s300_env();
+    let relay = MockRelay::new();
+    let (mut a, v, e, sid) = three_member_server(&relay, 211, 212, 213).await;
+    assert!(quiet_agreed_group(&[&a, &v, &e], &sid, 60).await.is_some(), "the server group settles");
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+    let x = super::mid_commit::mint(&a.master_id, &ctx);
+    let own = super::mid_commit::mint(&e.master_id, &ctx);
+    olm_envelope_as(&e, &v, s300_channel_post(&e.master_kp, &sid, &general, &own, "e's own post")).await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(&own)).await);
+    let (bad_mls, header) = s300_card(&e.master_id, &sid, &general, &x, "e-mls.txt");
+    mls_envelope_as(&e, &sid, header).await;
+    let (bad_olm, header) = s300_card(&e.master_id, &sid, &general, &x, "e-olm.txt");
+    olm_envelope_as(&e, &v, header).await;
+    let (good_mls, header) = s300_card(&e.master_id, &sid, &general, &own, "e-own-mls.txt");
+    mls_envelope_as(&e, &sid, header).await;
+    assert!(wait_until(15, async || v.store().get_file_metadata(&good_mls).ok().flatten().is_some()).await, "E's MLS card under its own post lands (the arm works)");
+    let path = tmp.path().join("s300-a-file.txt");
+    std::fs::write(&path, b"a's own file").unwrap();
+    let fid = post_channel_file(&mut a, &sid, &general, &path, &x).await;
+    assert!(wait_until(20, async || v.store().get_file_metadata(&fid).ok().flatten().is_some()).await, "A's card lands");
+    assert!(v.store().get_file_metadata(&bad_mls).ok().flatten().is_none(), "K2: E's card never hangs under A's post");
+    assert!(v.store().get_file_metadata(&bad_olm).ok().flatten().is_none(), "K1: E's card never hangs under A's post");
+    let states: HashMap<String, ServerState> = [(sid.clone(), v.server_state(&sid).expect("V's state"))].into_iter().collect();
+    let content = "c".repeat(64);
+    let manifest = serde_json::to_string(&crate::vault::pipeline::VaultManifest {
+        content_id: content.clone(), encryption_key: "00".repeat(32), nonce: "00".repeat(12), original_size: 12,
+        k: 0, m: 0, shard_count: 0, file_name: "s300-a-file.txt".into(), mime_type: "text/plain".into(),
+        storage_tier: "standard".into(), created_at: 1, creator_peer_id: a.master_id.clone(), channel_id: general.clone(),
+        message_id: x.clone(), shard_hashes: Vec::new(),
+    })
+    .unwrap();
+    super::vault_ops::ingest_vault_manifest(&states, &a.device_id, &sid, &general, &manifest, &v.db_path, &v.passphrase);
+    assert_eq!(v.store().get_content_id_for_file(&fid).unwrap(), Some(content), "A's vault relink of its post lands");
+    drop((a, v, e, relay));
+}
+
+/// M1 (review): a squat is posted after the id it copies was seen, so it naturally
+/// carries a LATER date than the real post; the re-ask goes by id, never from that date.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rev300_a_squat_dated_after_the_real_post_heals_by_sync() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, v, e, sid) = three_member_server(&relay, 242, 243, 244).await;
+    drop(e);
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+    let old = super::types::now_ms();
+    let x = super::mid_commit::mint(&a.master_id, &ctx);
+    let (sig, pk) = s300_sign(&a.master_kp, "ch", &ctx, &x, old, "the real old post");
+    a.store()
+        .insert_channel_message(&sid, &general, &a.master_id, "the real old post", true, old, sig.as_deref(), pk.as_deref(), Some(&x), None, None, Some(old * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    let newer = old + 40 * S300_DAY;
+    let (nsig, npk) = s300_sign(&a.master_kp, "ch", &ctx, "5300e4e5400e4e5400e4e5400e4e540", newer, "newer");
+    let e_id = tag_kp(244).peer_id();
+    // E posted its squat a day before V's newest row, after A's post (it copied X once seen).
+    let squat_ts = newer - S300_DAY;
+    let plant = s300_plant_squat(format!(
+        "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id) VALUES ('{sid}', '{general}', '{e_id}', 'the squat', 0, {squat_ts}, '{x}');
+         INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, order_us, signature, public_key, message_id) VALUES ('{sid}', '{general}', '{}', 'newer', 0, {newer}, {}, '{}', '{}', '5300e4e5400e4e5400e4e5400e4e540')",
+        a.master_id, newer * 1000, nsig.unwrap(), npk.unwrap(),
+    ));
+    // V's join left it a newcomer's hole; the re-ask must not open a RETURN hole (A2) or move it.
+    let hole = v.store().channel_hole(&sid, &general);
+    let mut v = restart_node_with(&relay, v, 243, 243, plant).await;
+    assert!(
+        wait_until(40, async || s300_channel_text(&v, &x) == Some((a.master_id.clone(), "the real old post".into()))).await,
+        "REV300: V swept the squat but the re-ask never brought A's post back: {:?}, waiting for {:?}",
+        s300_channel_text(&v, &x), v.store().mid_reask_waits("ch", &sid, &general),
+    );
+    assert!(wait_until(10, async || v.store().mid_reask_waits("ch", &sid, &general).is_empty()).await, "the re-ask is answered");
+    let after = v.store().channel_hole(&sid, &general);
+    assert!(after.as_ref().is_none_or(|h| !h.returned) && after == hole, "the re-ask moved the hole or opened a return hole: {hole:?} -> {after:?}");
+    assert!(!s300_shown(&mut v, 1, "the squat").await);
+    drop((a, v, relay));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rev300_a_dm_squat_dated_after_the_real_dm_heals_by_sync() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, v) = friend_pair(&relay, 245, 246).await;
+    let old = super::types::now_ms() - 40 * S300_DAY;
+    let x = super::mid_commit::mint(&a.master_id, &v.master_id);
+    let (sig, pk) = s300_sign(&a.master_kp, "dm", &v.master_id, &x, old, "the real old dm");
+    a.store()
+        .insert_dm(&a.master_id, &v.master_id, "the real old dm", true, old, sig.as_deref(), pk.as_deref(), Some(&x), None, None, Some(old * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    dmc_send_dm(&a, &v.master_id, "5300e4e5400e4e5400e4e5400e4e541", "newer dm").await;
+    assert!(wait_until(15, async || v.store().dm_message_exists("5300e4e5400e4e5400e4e5400e4e541")).await);
+    // The squat carries the time it was posted.
+    let squat_ts = super::types::now_ms() - 60_000;
+    let plant = s300_plant_squat(format!(
+        "INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id) VALUES ('{}', 'the dm squat', 1, {squat_ts}, '{x}')", a.master_id,
+    ));
+    let v = restart_node_with(&relay, v, 246, 246, plant).await;
+    assert!(
+        wait_until(40, async || {
+            v.store().get_dm_message_sig_row(&x).map(|r| r.text).as_deref() == Some("the real old dm")
+                && v.store().get_dm_message_is_mine(&x) == Some(false)
+        }).await,
+        "REV300: V swept the DM squat but the re-ask never brought A's DM back: {:?}, waiting for {:?}",
+        v.store().get_dm_message_sig_row(&x).map(|r| r.text), v.store().mid_reask_waits("dm", &a.master_id, ""),
+    );
+    assert!(wait_until(10, async || v.store().mid_reask_waits("dm", &a.master_id, "").is_empty()).await, "the re-ask is answered");
+    drop((a, v, relay));
+}
+
+/// L2 (review): C2, the push fetch's channel arm. A member's copy of a legacy id this
+/// device holds as another author's post banners nothing and leaves the held row as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn s300_a_pushed_copy_of_a_held_legacy_id_is_refused_in_a_channel() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    const O_TAG: u8 = 247;
+    const J_TAG: u8 = 248;
+    let (o_master, j_master) = (tag_kp(O_TAG).peer_id(), tag_kp(J_TAG).peer_id());
+    let mut o = spawn_node_with_friends(&relay, O_TAG, O_TAG, &[&j_master]).await;
+    let mut j = spawn_node_with_friends(&relay, J_TAG, J_TAG, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &j, 20).await;
+    let server_id = create_server_and_wait(&mut o, "Pushed Legacy").await;
+    let general = general_channel_of(&server_id);
+    j.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(wait_until(30, async || j.mls_members(&server_id).await.len() == 2).await, "J joins the server's MLS group");
+    g13w3_post(&o, &server_id, &general, "0123456789abcdef0123456789abc310", "before").await;
+    assert!(g13w3_got_post(&mut j, "before").await);
+    // J's app is away; O posts under a legacy id J holds as its own post, and under a fresh one.
+    relay.set_online(&j.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&j.device_id)).await);
+    relay.set_recording(&o.device_id, true);
+    let (held, fresh) = ("0123456789abcdef0123456789abc311", "0123456789abcdef0123456789abc312");
+    g13w3_post(&o, &server_id, &general, held, "pushed legacy copy").await;
+    g13w3_post(&o, &server_id, &general, fresh, "pushed own").await;
+    let mls_frames = || {
+        relay
+            .recorded_frames(&o.device_id)
+            .into_iter()
+            .filter(|f| matches!(recorded_message(f), Ok(super::types::HavenMessage::MlsChannelMessage { server_id: s, .. }) if s == server_id))
+            .collect::<Vec<_>>()
+    };
+    assert!(wait_until(15, async || mls_frames().len() >= 2).await, "O never sent its posts");
+    let frames = mls_frames();
+    let (sid, cid, o_dev) = (server_id.clone(), general.clone(), o.device_id.clone());
+    let (j_dev, j_mst) = (j.device_id.clone(), j.master_id.clone());
+    let j = restart_node_with(&relay, j, J_TAG, J_TAG, |db_path, passphrase| {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let store = crate::storage::MessageStore::open(db_path, passphrase).unwrap();
+                store.conn_execute_for_test(&format!(
+                    "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id) VALUES ('{sid}', '{cid}', '{j_mst}', 'held legacy', 1, 1000, '{held}')",
+                ));
+                let mut olm = OlmManager::load(&store).unwrap().expect("J's Olm account");
+                let mut mls = crate::crypto::MlsManager::load_from(&store, std::slice::from_ref(&sid)).unwrap();
+                assert!(mls.is_some(), "precondition: J's fetch holds the group");
+                let crypto_store = CryptoStore::open(db_path.to_string(), passphrase.to_string()).unwrap();
+                let (mut posts, mut shown) = (Vec::new(), Vec::new());
+                let mut wake = super::fetch::Wake::channel(&sid);
+                for frame in &frames {
+                    let mut data = [&[0x08u8][..], format!("{sid}\0topic\0{o_dev}\0").as_bytes()].concat();
+                    data.extend_from_slice(frame);
+                    super::fetch::handle_binary_frame(
+                        &data, &mut wake, &mut olm, &mut mls, &mut posts, &crypto_store, db_path, passphrase, &j_dev, &j_mst, &mut shown,
+                    );
+                }
+                let texts: Vec<String> = shown.iter().map(|d| d.text.clone()).collect();
+                assert!(texts.iter().any(|t| t == "pushed own"), "O's post under its own id banners (the path works): {texts:?}");
+                assert!(!texts.iter().any(|t| t == "pushed legacy copy"), "O's copy of J's held legacy id never banners");
+                assert!(crypto_store.flushed(std::time::Duration::from_secs(10)).await);
+            })
+        });
+    })
+    .await;
+    let owner = j.store().get_channel_message_owner(held).expect("the held row");
+    assert_eq!((owner.sender_id.as_str(), j.store().get_channel_message_text(held).as_deref()), (j.master_id.as_str(), Some("held legacy")), "the held legacy row is unchanged");
+    drop((o, j, relay));
+}
+
+/// A squat may copy an id into ANOTHER channel of the server than the real post's: the
+/// re-ask goes to the channel the id names, the only one whose holders keep the post.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_squat_copied_into_another_channel_heals() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, v, e, sid) = three_member_server(&relay, 249, 250, 251).await;
+    drop(e);
+    let general = general_channel_of(&sid);
+    let second = crate::node::new_channel_id(&sid);
+    a.cmd_tx
+        .send(NodeCommand::CreateChannel { server_id: sid.clone(), channel_id: second.clone(), name: "second".into(), category: None, channel_type: "text".into() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(20, async || v.live_server_state(&sid).await.is_some_and(|s| s.channels.contains_key(&second))).await,
+        "precondition: V knows the second channel",
+    );
+    let ctx = format!("{sid}:{second}");
+    let old = super::types::now_ms();
+    let x = super::mid_commit::mint(&a.master_id, &ctx);
+    let (sig, pk) = s300_sign(&a.master_kp, "ch", &ctx, &x, old, "the real post in second");
+    a.store()
+        .insert_channel_message(&sid, &second, &a.master_id, "the real post in second", true, old, sig.as_deref(), pk.as_deref(), Some(&x), None, None, Some(old * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    let newer = old + 40 * S300_DAY;
+    let newer_mid = "5300e4e5400e4e5400e4e5400e4e543";
+    let (nsig, npk) = s300_sign(&a.master_kp, "ch", &ctx, newer_mid, newer, "newer");
+    let e_id = tag_kp(251).peer_id();
+    // E copied X into #general; V holds A's newer post in the second channel, past X.
+    let squat_ts = newer - S300_DAY;
+    let plant = s300_plant_squat(format!(
+        "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id) VALUES ('{sid}', '{general}', '{e_id}', 'the squat', 0, {squat_ts}, '{x}');
+         INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, order_us, signature, public_key, message_id) VALUES ('{sid}', '{second}', '{}', 'newer', 0, {newer}, {}, '{}', '{}', '{newer_mid}')",
+        a.master_id, newer * 1000, nsig.unwrap(), npk.unwrap(),
+    ));
+    let v = restart_node_with(&relay, v, 250, 250, plant).await;
+    let home = || v.store().get_channel_message_owner(&x).map(|o| (o.channel_id, v.store().get_channel_message_text(&x)));
+    assert!(
+        wait_until(40, async || home() == Some((second.clone(), Some("the real post in second".into())))).await,
+        "the squat was swept but A's post never came back to the channel it was posted in: {:?}; waiting in general {:?}, in second {:?}",
+        home(), v.store().mid_reask_waits("ch", &sid, &general), v.store().mid_reask_waits("ch", &sid, &second),
+    );
+    assert!(v.store().mid_reask_waits("ch", &sid, &general).is_empty(), "the squat's own channel is never asked");
+    drop((a, v, relay));
 }
