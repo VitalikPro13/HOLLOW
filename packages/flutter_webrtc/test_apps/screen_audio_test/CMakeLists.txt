@@ -71,6 +71,7 @@ elseif(UNIX)
     audio_player_linux.cpp
     pulse_monitor_capturer.cc
     pulse_sink_input_capturer.cc
+    share_target_linux.cc
     x11_window_pid.cc
   )
 endif()

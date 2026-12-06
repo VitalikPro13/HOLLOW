@@ -17,6 +17,7 @@
 #include <chrono>
 #include "pulse_monitor_capturer.h"
 #include "pulse_sink_input_capturer.h"
+#include "share_target_linux.h"
 #include "x11_window_pid.h"
 #endif
 #endif
@@ -946,7 +947,9 @@ static int RunPipeMode(const Options& opts) {
 //   --window-xid / --window-pid : per-app share — resolve the X window to its
 //                  pid (_NET_WM_PID), INCLUDE-capture the sink-inputs of that
 //                  process TREE and mix. Unresolvable/silent app -> SILENCE,
-//                  never the system mix.
+//                  never the system mix; so is a window of Hollow, the
+//                  capturer, anything above them, another Hollow or a
+//                  session/shell host (share_target_linux.h).
 //   --exclude-pid : entire-screen anti-echo — per-sink-input capture of
 //                  everything EXCEPT that process tree (Hollow's call
 //                  playback + own media + the render child). Falls back to
@@ -1012,10 +1015,21 @@ static int RunPipeModeLinux(const Options& opts) {
 
   const bool per_app = (opts.window_hwnd != 0) || (opts.window_pid != 0);
   if (per_app) {
-    const int target = opts.window_pid != 0
+    const int window_pid = opts.window_pid != 0
         ? static_cast<int>(opts.window_pid)
         : ResolveX11WindowPid(opts.window_hwnd);
-    if (target == 0) {
+    // An INCLUDE of Hollow, the capturer or anything above them takes the
+    // call voices Hollow plays in-process: such a window shares silence.
+    const char* why = "";
+    const int target = share_target_linux::WindowShareTarget(
+        window_pid, static_cast<int>(getpid()), share_target_linux::ReadProc,
+        &why);
+    if (window_pid != 0 && target == 0) {
+      fprintf(stderr,
+              "[PIPE] Per-app share: window pid %d is refused (%s) — "
+              "sharing silence\n",
+              window_pid, why);
+    } else if (target == 0) {
       // Unresolvable window (stale id / wayland-native / no _NET_WM_PID):
       // the INCLUDE mixer with no matches emits SILENCE — by design we never
       // fall back to the system mix on a per-app share (audio-leak rule).

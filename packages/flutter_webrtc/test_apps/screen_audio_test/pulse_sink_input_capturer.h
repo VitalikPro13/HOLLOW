@@ -10,6 +10,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 #include <thread>
 
 // Forward-declare libpulse types so this header stays libpulse-free.
@@ -35,6 +36,9 @@ struct pa_sink_input_info;
 //    process ancestry contains the target pid (catches browser/Electron
 //    audio-service child processes). A silent or unresolvable app mixes
 //    SILENCE — never the system mix (the audio-leak rule from Windows).
+//    A stream Hollow, its renderer or another Hollow plays never rides it
+//    (share_target_linux::StreamRefused); the caller picks the target
+//    through share_target_linux::WindowShareTarget.
 class PulseSinkInputCapturer {
  public:
   static constexpr int kSampleRate = 48000;
@@ -92,6 +96,7 @@ class PulseSinkInputCapturer {
   pa_context* ctx_ = nullptr;
   Mode mode_ = Mode::kExcludeTree;
   int target_pid_ = 0;
+  std::vector<std::string> hollow_names_;  // kIncludeTree: refused images
   FrameCallback callback_;
 
   std::mutex mix_mu_;  // guards every SiStream::buffer + stream_for_idx_ keys

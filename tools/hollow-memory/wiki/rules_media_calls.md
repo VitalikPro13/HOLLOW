@@ -515,8 +515,8 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   newer one joins the queue (`draining`), else it reaches Dart first. Both task runners run a
   task WITHOUT their queue lock (a task that waits on a thread posting a task deadlocked the
   platform thread); on Linux a task posted from inside a task runs after it.
-  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (20 modes: 10 registrar modes under
-  TSan + ASan, any host with GLib, plus `ice-servers`, `share-pick`, `dfn-swap`, `dfn-swap-darwin`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin`, `gum-source-darwin` and `share-windows-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
+  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (21 modes: 10 registrar modes under
+  TSan + ASan, any host with GLib, plus `ice-servers`, `share-pick`, `share-target-linux`, `dfn-swap`, `dfn-swap-darwin`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin`, `gum-source-darwin` and `share-windows-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
   runner against a fake engine, incl. a Windows-style registrar (`winrenderer`).
 
 ## Screen share
@@ -653,8 +653,28 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   hardware) is silent and never re-resolved; a window above Hollow is silent (above). A
   launcher that itself plays sound (Steam, a terminal) is captured as the top of the family, so
   every app it started rides along: wider than the window, never Hollow (Hollow under it makes
-  the launcher "above Hollow", picked nothing). Linux (`PulseSinkInputCapturer`) does not yet
-  refuse Hollow's own window as its target (follow-up).
+  the launcher "above Hollow", picked nothing).
+- A Linux window share INCLUDEs one process TREE (`PulseSinkInputCapturer`, a stream counts when
+  the target is its pid or an ancestor; no climb to a top ancestor as on Windows), so the
+  target alone decides what rides: `share_target_linux::WindowShareTarget` (main.cpp
+  `RunPipeModeLinux`, `--window-xid`/`--window-pid`) shares SILENCE for a window of the
+  capturer, Hollow or anything above them (the capturer's /proc ancestor chain: Hollow plays the
+  call voices IN-PROCESS, its renderers are its children), another process with Hollow's or the
+  capturer's image (exe basename or 15-char comm: a second Hollow, a renderer), any session,
+  shell, WM/panel, display server, bus, portal, sandbox, login manager or file manager
+  (`IsSessionOrShellHost`: their tree is most of the desktop), and when the capturer cannot read
+  its own /proc entry. Inside the share a stream from Hollow's or the capturer's image or named
+  "Hollow" never rides (`StreamRefused`). A pid the sandbox cannot see (flatpak, a host app) is
+  NOT a host: it keeps direct pid equality, which no Hollow stream meets. /proc ppids never point
+  at a reused pid (an orphan is re-parented), so the Windows raw-parent rule has no Linux twin. A
+  terminal is captured with what runs in it unless it started Hollow (then it is above Hollow).
+  The X11 picker leaves Hollow's own windows out (`DesktopCaptureSupport.isOwnWindow` reads
+  `_NET_WM_PID` through xcb, `X11WindowOwner`: an X error comes back as a value, Xlib's
+  process-wide handler would end the app). Wayland: the portal never says which window it
+  granted, so every portal share sends the entire-screen mix EXCLUDING Hollow's tree
+  (`--exclude-pid`), whatever was picked, Hollow's own window included: never the call voices.
+  `run_native_tests.sh share-target-linux` (fake tables + the live /proc on Linux),
+  `test/widget/screen_share_dialog_test.dart` "...never offered on Linux".
 - While we SEND a share with audio the mic servo is held per OWNER
   (`ShareAudioLevel.setSendingShareAudio(ShareAudioOwner.voiceChannel|dmCall, on)`, held while
   any owner holds): a DM ring that ended while we shared in a room released the room's hold.

@@ -141,6 +141,56 @@ void main() {
     await _close(tester);
   });
 
+  testWidgets('Hollow\'s own windows are never offered on Linux',
+      (tester) async {
+    // #185 Linux follow-up: a window source's id is its X11 window id, and
+    // the native list names no pid there; the owner is read from the window.
+    DesktopCaptureSupport.debugOwnPid = 4242;
+    final asked = <int>[];
+    DesktopCaptureSupport.debugX11WindowPid = (xid) {
+      asked.add(xid);
+      return xid == 0x3a00007 || xid == 0x3a00010 ? 4242 : 7000;
+    };
+    addTearDown(() {
+      DesktopCaptureSupport.debugOwnPid = null;
+      DesktopCaptureSupport.debugX11WindowPid = null;
+    });
+    final capturer = _Capturer([
+      screen,
+      _Source('${0x3a00007}', 'Hollow', SourceType.Window),
+      _Source('${0x4c00003}', 'Text editor', SourceType.Window),
+    ]);
+    await _open(tester, _Sources(capturer));
+    await tester.tap(find.text('Windows'));
+    await tester.pump();
+    expect(find.text('Text editor'), findsOneWidget);
+    expect(find.text('Hollow'), findsNothing);
+
+    capturer.added.add(_Source('${0x3a00010}', 'Hollow call', SourceType.Window));
+    capturer.added.add(_Source('${0x5200004}', 'Browser', SourceType.Window));
+    await tester.pump();
+    expect(find.text('Hollow call'), findsNothing);
+    expect(find.text('Browser'), findsOneWidget);
+    expect(asked, isNot(contains(0)), reason: 'a screen is never looked up');
+    await _close(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
+
+  testWidgets('the Linux window lookup is never used on Windows',
+      (tester) async {
+    DesktopCaptureSupport.debugOwnPid = 4242;
+    DesktopCaptureSupport.debugX11WindowPid = (_) => 4242;
+    addTearDown(() {
+      DesktopCaptureSupport.debugOwnPid = null;
+      DesktopCaptureSupport.debugX11WindowPid = null;
+    });
+    final capturer = _Capturer([screen, window]);
+    await _open(tester, _Sources(capturer));
+    await tester.tap(find.text('Windows'));
+    await tester.pump();
+    expect(find.text('Notes'), findsOneWidget);
+    await _close(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
   testWidgets('a macOS permission denial says how to allow it', (tester) async {
     await _open(tester, _Sources(_Capturer(const []), permitted: false));
     expect(find.text('No screens found'), findsNothing);
