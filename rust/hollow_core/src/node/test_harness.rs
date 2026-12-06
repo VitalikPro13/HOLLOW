@@ -85996,3 +85996,156 @@ async fn rev260_a_waiting_joiner_is_admitted_when_the_window_frees() {
     assert!(wait_until(30, async || j.raw_crdt_member_keys(&sid).contains(&j_master)).await, "the joiner never completed its join");
     drop((o, m, j, relay));
 }
+
+// e15-ar41b
+/// `ar41_server` with d1's post "ar41b-pre" (made while it counted), d1 retired by d2,
+/// and only then the owner's first checkpoint, which J and d2 both hold as their base.
+struct Ar41b {
+    w: W3c1Cut,
+    m_id: String,
+    d1_id: String,
+    general: String,
+    window: i64,
+    after: i64,
+    cp_ms: i64,
+}
+
+async fn ar41b_checkpointed(tags: [u8; 8]) -> Ar41b {
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag, k_tag] = tags;
+    let w = ar41_server([m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag], k_tag).await;
+    let (m_id, d1_id) = (w.master.peer_id(), tag_kp(d1_tag).peer_id());
+    let (sid, general) = (w.server_id.clone(), general_channel_of(&w.server_id));
+    w3c1h_post(&w.d1, &[&w.j, &w.d2], &sid, &general, "ar41b-pre", &d1_id).await;
+    let before = super::types::now_ms();
+    ar41_retire(&w.d2, &w.j, &[&sid], &m_id, &d1_id).await;
+    let after = super::types::now_ms();
+    let held = async |n: &TestNode| n.live_server_state(&sid).await.and_then(|s| ar41_window(&s, &m_id, &d1_id));
+    assert!(wait_until(15, async || held(&w.j).await.is_some_and(|x| x >= before)).await, "the owner folds the retire's window");
+    let window = held(&w.j).await.expect("the retire's window");
+    let refuses = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.base.is_none() && !s.post_allowed(&m_id, Some(&d1_id), after + 1));
+    assert!(refuses(&w.j).await, "precondition: with no base the owner refuses the laptop's post dated past its window");
+
+    early_off(&tag_kp(j_tag).peer_id(), false);
+    let base_at = async |n: &TestNode| n.live_server_state(&sid).await.and_then(|s| s.base.as_ref().map(|b| (b.hash, b.hlc.physical_ms)));
+    assert!(
+        wait_until(90, async || base_at(&w.j).await.is_some() && base_at(&w.j).await == base_at(&w.d2).await).await,
+        "the owner's first checkpoint never reached the remover: J={:?} d2={:?}",
+        base_at(&w.j).await,
+        base_at(&w.d2).await,
+    );
+    let cp_ms = base_at(&w.j).await.map(|(_, ms)| ms as i64).expect("J's base");
+    assert!(cp_ms > after + 2, "precondition: the checkpoint is dated past the removal ({cp_ms} <= {after})");
+    Ar41b { w, m_id, d1_id, general, window, after, cp_ms }
+}
+
+/// `master`'s post `mid` dated `ts`, proven by device `dev_tag`, as a live envelope.
+fn ar41b_live_post(master: &NativeKeypair, sid: &str, cid: &str, mid: &str, ts: i64, dev_tag: u8) -> super::types::MessageEnvelope {
+    let it = ar41_item(master, sid, cid, mid, ts, dev_tag);
+    let inner = super::types::ChannelMessagePayload {
+        sid: sid.into(), cid: cid.into(), text: it.t, ts, sig: it.sig, pk: it.pk, mid: Some(mid.into()),
+        reply_to: None, file_id: None, link_preview: None, order_us: it.order_us, album: None, dev: it.dev, blob_pin: None, msg_ext: None,
+    };
+    super::types::MessageEnvelope::ChannelMessage { inner: Box::new(inner) }
+}
+
+/// HOL-SEC-279: on a server founded under the cut, the owner's first checkpoint, taken
+/// after a retire, admits nothing the retired laptop dates past its window and before
+/// that checkpoint: not by the gate, not live, not by backfill, at the owner and at the
+/// remover. RED before the fix: rule 3 read the checkpoint's own clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn ar41_a_first_checkpoint_never_admits_a_retired_devices_posts_past_its_window() {
+    let _g = test_guard();
+    let [m_tag, d1_tag, d2_tag] = [131u8, 132, 133];
+    let Ar41b { w, m_id, d1_id, general, window, after, cp_ms } = ar41b_checkpointed([m_tag, d1_tag, d2_tag, 134, 135, 136, 137, 138]).await;
+    let W3c1Cut { relay: _relay, master, d1, d2, j, server_id: sid, _tmp } = w;
+    drop(d1);
+    let forged = after + 1;
+    let mut widened: Vec<String> = Vec::new();
+    for n in [&j, &d2] {
+        let s = n.live_server_state(&sid).await.expect("the server");
+        assert!(s.post_allowed(&m_id, Some(&d1_id), window), "{}: the retire's window still admits", n.device_id);
+        if s.post_allowed(&m_id, Some(&d1_id), forged) {
+            widened.push(format!("gate at {}", n.device_id));
+        }
+    }
+
+    // Live, carried by the counted sibling so the frame passes; the sibling's own post
+    // after it shows the laptop's was judged.
+    let text = |mid: &str| j.store().channel_message_exists(mid);
+    olm_envelope_as(&d2, &j, ar41b_live_post(&master, &sid, &general, "ar41b-live-old", forged, d1_tag)).await;
+    olm_envelope_as(&d2, &j, ar41b_live_post(&master, &sid, &general, "ar41b-live-sib", super::types::now_ms(), d2_tag)).await;
+    assert!(wait_until(15, async || text("ar41b-live-sib")).await, "a counted device's live post lands");
+    if text("ar41b-live-old") {
+        widened.push("live".into());
+    }
+
+    // Backfill: a replica serving the laptop's post dated before the checkpoint.
+    let page = vec![ar41_item(&master, &sid, &general, "ar41b-bf-old", forged + 1, d1_tag), ar41_item(&master, &sid, &general, "ar41b-bf-sib", super::types::now_ms(), d2_tag)];
+    w3c1_backfill(&j, &d2, &sid, &general, page).await;
+    assert!(wait_until(15, async || text("ar41b-bf-sib")).await, "a counted device's post lands by backfill");
+    if text("ar41b-bf-old") {
+        widened.push("backfill".into());
+    }
+    assert!(widened.is_empty(), "the first checkpoint (clock {cp_ms}) admitted the retired laptop's posts dated {forged}, past its window {window}: {widened:?}");
+    drop((d2, j));
+}
+
+/// The retired laptop's post `mid` dated `ts`, planted on `n` as a 0.14 replica that
+/// took the first checkpoint's clock for the cut would have admitted it.
+fn ar41b_plant(n: &TestNode, master: &NativeKeypair, sid: &str, cid: &str, mid: &str, ts: i64, dev_tag: u8) {
+    let it = ar41_item(master, sid, cid, mid, ts, dev_tag);
+    let store = n.store();
+    let added = store
+        .insert_channel_message(sid, cid, &it.s, &it.t, false, ts, it.sig.as_deref(), it.pk.as_deref(), Some(mid), None, None, it.order_us, None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    assert_eq!(added, 1, "{} holds {mid}", n.device_id);
+    store.set_channel_post_proof(mid, it.dev.as_deref().expect("proof")).unwrap();
+}
+
+/// HOL-SEC-279 across versions: a 0.14 replica (d2 here) still admits and serves the
+/// retired laptop's post dated between its window and the first checkpoint; a 0.15
+/// replica (J) refuses it, so their channel copies differ by that post. J's catch-up
+/// from d2 is served the post, refuses it like any forged row, and stops asking: the
+/// difference settles instead of looping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn ar41_a_catch_up_settles_on_a_post_only_an_old_replica_admits() {
+    let _g = test_guard();
+    let [m_tag, d1_tag, d2_tag] = [141u8, 142, 143];
+    let Ar41b { w, m_id: _, d1_id: _, general, window: _, after, cp_ms } = ar41b_checkpointed([m_tag, d1_tag, d2_tag, 144, 145, 146, 147, 148]).await;
+    let W3c1Cut { relay: _relay, master, d1, d2, j, server_id: sid, _tmp } = w;
+    drop(d1);
+    let (old, ctl) = ("ar41b-old-only", "ar41b-ctl");
+    ar41b_plant(&d2, &master, &sid, &general, old, after + 1, d1_tag);
+    ar41b_plant(&d2, &master, &sid, &general, ctl, super::types::now_ms(), d2_tag);
+    assert!(after + 1 < cp_ms && !j.store().channel_message_exists(old), "precondition: the copies differ by a post dated before the checkpoint");
+
+    let asks = async || t2_history::asks(&j, &d2, &general).await.len();
+    let catch_up = async || j.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.clone(), channel_id: general.clone() }).await.unwrap();
+    // One catch-up: the page carries both posts; the counted sibling's lands, the old one not.
+    let mut landed = false;
+    for _ in 0..3 {
+        catch_up().await;
+        landed = wait_until(10, async || j.store().channel_message_exists(ctl)).await;
+        if landed {
+            break;
+        }
+    }
+    assert!(landed, "J's catch-up from d2 never landed d2's page");
+    assert!(!j.store().channel_message_exists(old), "J took the post only a 0.14 replica admits");
+    // A refused row that looped would send the next ask within seconds of the page.
+    let settled_at = asks().await;
+    let kept_asking = wait_until(12, async || asks().await > settled_at + 1).await;
+    assert!(!kept_asking, "J kept asking d2 after the refused page: {settled_at} -> {}", asks().await);
+
+    // Again, the copies now differing by that post alone (the gap compare serves it).
+    let before = asks().await;
+    catch_up().await;
+    assert!(wait_until(10, async || asks().await > before).await, "precondition: J asked again");
+    let asked = asks().await;
+    let kept_asking = wait_until(12, async || asks().await > asked + 1).await;
+    assert!(!kept_asking, "J kept asking d2 after a second refused page: {asked} -> {}", asks().await);
+    assert!(!j.store().channel_message_exists(old), "J took the post on the second catch-up");
+    drop((d2, j));
+}

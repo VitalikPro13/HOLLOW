@@ -408,9 +408,11 @@ modelled). Tests `a15_leader_mixed_*`.
   (admission, retire). `ar41_a_*` (built on a copy of the w3c1 setup without its
   `early_off`) failed 9 in 10 on the VM and 3 in 5 on the mini: the checkpoint folded the
   `DeviceRetired` the test then read from `op_log` ("the retire's window"; on a member, the
-  first mint gone from the window list). Its cut clock (`cp_cut`, section 13 rule 3) also
-  admits every post dated before it, so a post-gate assertion after an unplanned checkpoint
-  proves nothing. A test that reads retires, windows or the post gate on a cut server calls
+  first mint gone from the window list). On a lineage founded before the cut, the first
+  checkpoint's clock (rule 3) also admits every post dated before it, so a post-gate
+  assertion after an unplanned checkpoint proves nothing there; a server founded under the
+  cut admits nothing by rule 3 since HOL-SEC-279 (`ar41b_checkpointed` turns part C on
+  after a retire to test exactly that). A test that reads retires, windows or the post gate on a cut server calls
   `early_off(owner, true)` before the founding (as `w3c1_cut_server_by` does), and turns
   part C on only where the checkpoint is the subject.
 

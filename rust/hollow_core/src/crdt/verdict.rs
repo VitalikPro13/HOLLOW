@@ -165,8 +165,8 @@ impl ServerState {
     /// are never named, nor ops a counted retire of `me`'s for `device` held here already
     /// names (a round that mints again names only what it gained).
     /// `posts_until` = the retire's post window here (section 13, AR-41); every chunk
-    /// carries the later of it and what our retires hold, and it rides alone in one when
-    /// it moved past that.
+    /// carries the later of it and what our retires and the base hold, and it rides alone
+    /// in one when it moved past that.
     pub(crate) fn retire_payloads(&self, me: &str, device: &str, posts_until: Option<i64>) -> Vec<CrdtPayload> {
         let parent = self.stored.iter().filter(|(_, k)| matches!(k, super::fold::RowKind::Parent)).map(|(o, _)| o);
         let held = self.op_log.iter().chain(self.stored.iter().map(|(o, _)| o)).chain(self.held.iter().map(|(o, _)| o));
@@ -177,7 +177,10 @@ impl ServerState {
                 _ => None,
             })
             .collect();
-        let window_held = ours.iter().filter_map(|(_, p)| *p).max();
+        // A checkpoint carries our compacted retires' windows in its base (HOL-SEC-280).
+        let carried = self.base.iter().flat_map(|b| b.state.cp_posts_until.iter());
+        let carried = carried.filter(|p| p.author == me && p.device == device && self.authority.counts(&p.author, &p.by)).map(|p| p.until_ms);
+        let window_held = ours.iter().filter_map(|(_, p)| *p).chain(carried).max();
         let named: HashSet<&OpRef> = ours.iter().flat_map(|(ops, _)| ops.iter()).collect();
         let mut refs: Vec<OpRef> = self
             .op_log
@@ -263,7 +266,7 @@ impl ServerState {
     /// being the device its proof verifies for. Nothing is judged before the cut; after
     /// it a device the view counts, a post window at or past the date (a recovering
     /// owner's own windows are not read while a floor holds), or a date before the
-    /// lineage's cut clock.
+    /// lineage's cut clock ([`Self::post_cut_ms`]).
     pub(crate) fn post_allowed(&self, master: &str, device: Option<&str>, ts_ms: i64) -> bool {
         self.post_gate().allows(master, device, ts_ms)
     }
@@ -271,7 +274,25 @@ impl ServerState {
     /// Section 13's gate for a run of posts (a page, one live post): what it reads is
     /// read once, and only when a post needs it.
     pub(crate) fn post_gate(&self) -> PostGate<'_> {
-        PostGate { state: self, windows: std::cell::OnceCell::new(), looked_up: std::cell::RefCell::new(HashMap::new()) }
+        PostGate { state: self, windows: std::cell::OnceCell::new(), cut_ms: std::cell::OnceCell::new(), looked_up: std::cell::RefCell::new(HashMap::new()) }
+    }
+
+    /// Section 13 rule 3's clock: a post dated before it predates the cut. Only with a
+    /// stamped base, and never on a lineage cut at its founding (a committing founding
+    /// nonce): no honest post predates that cut, and the first checkpoint's clock (its
+    /// children's `cp_cut`, which 0.14 checks as written) would admit what a removed
+    /// device or a bare master key dates before it (HOL-SEC-279). Every founding op of an
+    /// id carries the same nonce, but the id alone does not show whether it commits: a
+    /// self-certifying id whose founding op is not held admits nothing by this rule yet.
+    pub(crate) fn post_cut_ms(&self) -> Option<u64> {
+        let base = self.base.as_ref().filter(|b| b.state.cp_stamped)?;
+        if super::anchor::is_genesis_id(&self.server_id) {
+            let founding = super::authority::founding_op(self)?;
+            if matches!(&founding.payload, CrdtPayload::ServerCreated { nonce, .. } if super::authority::nonce_commitment(nonce).is_some()) {
+                return None;
+            }
+        }
+        Some(base.state.cp_cut.as_ref().unwrap_or(&base.hlc).physical_ms)
     }
 
     /// `master`'s entry as the view's source judges it, for an identity outside the
@@ -286,6 +307,7 @@ impl ServerState {
 pub(crate) struct PostGate<'a> {
     state: &'a ServerState,
     windows: std::cell::OnceCell<HashMap<(String, String), i64>>,
+    cut_ms: std::cell::OnceCell<Option<u64>>,
     looked_up: std::cell::RefCell<HashMap<String, Option<ViewEntry>>>,
 }
 
@@ -305,11 +327,7 @@ impl PostGate<'_> {
                 return true;
             }
         }
-        s.base
-            .as_ref()
-            .filter(|b| b.state.cp_stamped)
-            .map(|b| b.state.cp_cut.as_ref().unwrap_or(&b.hlc).physical_ms)
-            .is_some_and(|cut| ts_ms < i64::try_from(cut).unwrap_or(i64::MAX))
+        self.cut_ms.get_or_init(|| s.post_cut_ms()).is_some_and(|cut| ts_ms < i64::try_from(cut).unwrap_or(i64::MAX))
     }
 
     /// The view's word on `device`, filled from its source for a member the view holds
@@ -1312,11 +1330,11 @@ pub(crate) mod tests {
     #[test]
     fn a_post_after_the_cut_needs_a_counted_device_a_window_or_a_pre_cut_date() {
         let (member, phone, other, thief) = (keys(MEMBER).1, keys(MEMBER_PHONE).1, keys(OTHER).1, keys(THIEF).1);
-        let (mut open, founding) = owner_on(false);
-        let (first, _, _, _) = phone_then_laptop(&mut open, &founding);
+        let (mut open, founding_open) = owner_on(false);
+        let (first_open, _, _, _) = phone_then_laptop(&mut open, &founding_open);
         let mut r = ServerState::skeleton(open.server_id.clone());
         r.authority = view_retired();
-        r.ingest_remote(&first);
+        r.ingest_remote(&first_open);
         assert!(!r.cut && r.post_allowed(&member, Some(&phone), 10), "before the cut nothing is judged");
 
         let (mut owner, founding) = owner_on(true);
@@ -1348,6 +1366,18 @@ pub(crate) mod tests {
         let cp = owner.create_op(P::ServerCheckpoint { state: owner.checkpoint_json(&keys(OWNER).1, &[], 0).unwrap(), covers });
         r.ingest_remote(std::slice::from_ref(&cp));
         assert_eq!(r.base.as_ref().map(|b| b.hash), Some(cp.content_hash()), "precondition: the base");
+        let (born, cp_ms) = (i64::try_from(founding.hlc.physical_ms).unwrap(), i64::try_from(cp.hlc.physical_ms).unwrap());
+        for ts in [born - 1, born, cp_ms - 1] {
+            assert!(!r.post_allowed(&member, None, ts), "cut at its founding, no date passes by rule 3 ({ts})");
+            assert!(!r.post_allowed(&member, Some(&phone), ts.max(501)), "a removed device past its window ({ts})");
+        }
+
+        let cp = checkpoint_with(&mut open, &founding_open, Vec::new());
+        let mut r = ServerState::skeleton(open.server_id.clone());
+        r.authority = view_retired();
+        r.ingest_remote(&first_open);
+        r.ingest_remote(std::slice::from_ref(&cp));
+        assert!(r.cut && r.base.as_ref().is_some_and(|b| b.hash == cp.content_hash()), "precondition: the first checkpoint cuts a lineage founded before the cut");
         let cut = i64::try_from(cp.hlc.physical_ms).unwrap();
         assert!(r.post_allowed(&member, None, cut - 1), "a post dated before the lineage's cut clock");
         assert!(!r.post_allowed(&member, None, cut), "and none at or after it");
@@ -1370,6 +1400,242 @@ pub(crate) mod tests {
         assert!(late.iter().all(|p| matches!(p, P::DeviceRetired { posts_until_ms: Some(w), .. } if *w >= 9_000)), "{late:?}");
         let none = laptop.retire_payloads(&member, &phone, None);
         assert!(none.iter().all(|p| matches!(p, P::DeviceRetired { posts_until_ms: Some(9_000), .. })), "no window given keeps the held one: {none:?}");
+    }
+
+    /// The owner's checkpoint, at a clock past the founding op's, whose state carries
+    /// `windows` as its `cp_posts_until`.
+    fn checkpoint_with(owner: &mut ServerState, founding: &CrdtOp, windows: Vec<super::super::operations::PostsUntil>) -> CrdtOp {
+        while super::super::hlc::wall_clock_ms() <= founding.hlc.physical_ms {
+            std::hint::spin_loop();
+        }
+        let covers = owner.checkpoint_covers();
+        let mut st: ServerState = serde_json::from_str(&owner.checkpoint_json(&keys(OWNER).1, &[], 0).unwrap()).unwrap();
+        st.cp_posts_until = windows;
+        let cp = owner.create_op(P::ServerCheckpoint { state: serde_json::to_string(&st).unwrap(), covers });
+        assert!(cp.hlc.physical_ms > founding.hlc.physical_ms, "precondition: the checkpoint is dated past the founding");
+        cp
+    }
+
+    /// HOL-SEC-279: on a lineage cut at its founding (a committing nonce), section 13
+    /// rule 3 admits nothing. The first checkpoint's own clock would admit every post a
+    /// removed device dates between its window and that checkpoint, which the same
+    /// replica refused the moment before it took the base.
+    #[test]
+    fn hol279_a_first_checkpoint_never_widens_rule_3_on_a_lineage_cut_at_its_founding() {
+        let (member, phone) = (keys(MEMBER).1, keys(MEMBER_PHONE).1);
+        let (mut owner, founding) = owner_on(true);
+        let (first, _, _, mut laptop) = phone_then_laptop(&mut owner, &founding);
+        let mut r = ServerState::skeleton(owner.server_id.clone());
+        r.authority = view_retired();
+        r.ingest_remote(&first);
+        let dr = laptop.create_op(P::DeviceRetired { device: phone.clone(), ops: Vec::new(), posts_until_ms: Some(500), restore: None });
+        r.ingest_remote(std::slice::from_ref(&dr));
+        assert!(r.cut && folded(&r, &dr), "precondition: cut at the founding, the retire folded");
+        let born = i64::try_from(founding.hlc.physical_ms).unwrap();
+        let refused_before = [(Some(phone.as_str()), born), (None, born)];
+        for (dev, ts) in refused_before {
+            assert!(!r.post_allowed(&member, dev, ts), "precondition: no base, {dev:?} at {ts} refused");
+        }
+
+        let cp = checkpoint_with(&mut owner, &founding, Vec::new());
+        r.ingest_remote(std::slice::from_ref(&cp));
+        assert_eq!(r.base.as_ref().map(|b| b.hash), Some(cp.content_hash()), "precondition: the first checkpoint is the base");
+        let cp_ms = i64::try_from(cp.hlc.physical_ms).unwrap();
+        assert!(r.post_allowed(&member, Some(&phone), 500), "the retire's window still admits");
+        assert!(!r.post_allowed(&member, Some(&phone), cp_ms - 1), "the removed device past its window, dated before the first checkpoint");
+        assert!(!r.post_allowed(&member, None, cp_ms - 1), "a proof-less post dated before the first checkpoint");
+        for (dev, ts) in refused_before {
+            assert!(!r.post_allowed(&member, dev, ts), "{dev:?} at {ts}: the checkpoint widened the gate");
+        }
+        assert!(!r.post_allowed(&member, None, born - 1), "a date before the founding: rule 3 admits nothing on this lineage");
+    }
+
+    /// HOL-SEC-279's other half: a lineage founded before the cut (no committing nonce) is
+    /// cut by its owner's first stamped checkpoint, and rule 3 still reads that clock
+    /// whatever the founding op's: posts written before 0.14 checkpointed it keep coming.
+    #[test]
+    fn hol279_a_lineage_founded_before_the_cut_keeps_its_first_checkpoints_clock() {
+        let member = keys(MEMBER).1;
+        let (mut owner, founding) = owner_on(false);
+        let (first, _, _, _) = phone_then_laptop(&mut owner, &founding);
+        let mut r = ServerState::skeleton(owner.server_id.clone());
+        r.authority = view_retired();
+        r.ingest_remote(&first);
+        assert!(!r.cut, "precondition: founded before the cut");
+        let cp = checkpoint_with(&mut owner, &founding, Vec::new());
+        r.ingest_remote(std::slice::from_ref(&cp));
+        assert!(r.cut && r.base.as_ref().is_some_and(|b| b.hash == cp.content_hash()), "precondition: the stamped checkpoint cuts the lineage");
+        let (born, cp_ms) = (i64::try_from(founding.hlc.physical_ms).unwrap(), i64::try_from(cp.hlc.physical_ms).unwrap());
+        assert!(r.post_allowed(&member, None, born), "a post written between the founding and the cut");
+        assert!(r.post_allowed(&member, None, cp_ms - 1), "up to the first checkpoint's clock");
+        assert!(!r.post_allowed(&member, None, cp_ms), "and none at or past it");
+    }
+
+    /// HOL-SEC-279 (review L1): the first checkpoint of a lineage cut at its founding
+    /// changes no verdict of rule 3, for a removed device past its window or a proof-less
+    /// post any holder of the master key signs, dated before the founding or after it.
+    #[test]
+    fn hol279_a_lineage_cut_at_its_founding_admits_nothing_by_rule_3_before_or_after_its_first_checkpoint() {
+        let (member, phone) = (keys(MEMBER).1, keys(MEMBER_PHONE).1);
+        let (mut owner, founding) = owner_on(true);
+        let (first, _, _, mut laptop) = phone_then_laptop(&mut owner, &founding);
+        let mut r = ServerState::skeleton(owner.server_id.clone());
+        r.authority = view_retired();
+        r.ingest_remote(&first);
+        let dr = laptop.create_op(P::DeviceRetired { device: phone.clone(), ops: Vec::new(), posts_until_ms: Some(500), restore: None });
+        r.ingest_remote(std::slice::from_ref(&dr));
+        assert!(r.cut && folded(&r, &dr), "precondition");
+        let born = i64::try_from(founding.hlc.physical_ms).unwrap();
+        let probes = [(Some(phone.as_str()), born - 1), (None, born - 1), (Some(phone.as_str()), 501), (None, 501)];
+        let before: Vec<bool> = probes.iter().map(|(d, ts)| r.post_allowed(&member, *d, *ts)).collect();
+        assert!(before.iter().all(|a| !a), "precondition: no base, all refused: {before:?}");
+        let cp = checkpoint_with(&mut owner, &founding, Vec::new());
+        r.ingest_remote(std::slice::from_ref(&cp));
+        assert_eq!(r.base.as_ref().map(|b| b.hash), Some(cp.content_hash()), "precondition: the base");
+        let after: Vec<bool> = probes.iter().map(|(d, ts)| r.post_allowed(&member, *d, *ts)).collect();
+        assert_eq!(before, after, "the first checkpoint changed rule 3's verdicts");
+    }
+
+    /// HOL-SEC-279 (review L2): a replica holding a stamped base of a self-certifying id
+    /// but not its founding op cannot tell a lineage cut at its founding from one cut
+    /// later, so rule 3 admits nothing until the op arrives; then its verdict is the one
+    /// every replica holding it reaches.
+    #[test]
+    fn hol279_a_self_certifying_base_without_its_founding_op_admits_nothing_by_rule_3() {
+        let member = keys(MEMBER).1;
+        for commit in [false, true] {
+            let (mut owner, founding) = owner_on(commit);
+            let cp = checkpoint_with(&mut owner, &founding, Vec::new());
+            let mut r = ServerState::skeleton(owner.server_id.clone());
+            r.owner_pin = Some(keys(OWNER).1);
+            r.authority = view_retired();
+            r.ingest_remote(std::slice::from_ref(&cp));
+            let base_is_cp = |r: &ServerState| r.base.as_ref().is_some_and(|b| b.hash == cp.content_hash());
+            assert!(r.cut && base_is_cp(&r) && authority::founding_op(&r).is_none(), "precondition ({commit}): a stamped base, no founding op");
+            let cp_ms = i64::try_from(cp.hlc.physical_ms).unwrap();
+            assert!(!r.post_allowed(&member, None, cp_ms - 1), "({commit}) a pre-cut date with no founding op held");
+            r.ingest_remote(std::slice::from_ref(&founding));
+            assert!(base_is_cp(&r) && authority::founding_op(&r).is_some(), "precondition ({commit}): the founding op arrived");
+            assert_eq!(r.post_allowed(&member, None, cp_ms - 1), !commit, "({commit}) with the founding op held");
+            assert!(!r.post_allowed(&member, None, cp_ms), "({commit}) none at or past the cut");
+        }
+    }
+
+    /// HOL-SEC-279: a legacy id has no founding op to prove anything, so its lineage keeps
+    /// its cut clock (the first stamped checkpoint's) on a replica that joined by snapshot.
+    #[test]
+    fn hol279_a_legacy_lineage_reads_its_cut_clock_without_a_founding_op() {
+        let member = keys(MEMBER).1;
+        let legacy = "0123456789abcdef0123456789abcdef";
+        assert!(!super::super::anchor::is_genesis_id(legacy) && super::super::anchor::valid_server_id(legacy), "precondition: a legacy id");
+        let (mut owner, owner_id) = super::super::testkeys::owned_state(legacy, "Old", OWNER);
+        // Past the cut a checkpoint needs the proof of a device the view counts (the owner's phone).
+        owner.set_hlc(super::super::hlc::Hlc::for_device(owner_id.clone(), &keys(PHONE).1));
+        owner.set_device_signer(keys(PHONE).0);
+        let covers = owner.checkpoint_covers();
+        let cp = owner.create_op(P::ServerCheckpoint { state: owner.checkpoint_json(&owner_id, &[], 0).unwrap(), covers });
+        let mut r = ServerState::accept_join_snapshot(owner.lean_snapshot(), legacy, Some(&owner_id)).expect("a legacy join snapshot");
+        r.authority = view_retired();
+        r.ingest_remote(std::slice::from_ref(&cp));
+        assert!(r.cut && r.base.as_ref().is_some_and(|b| b.hash == cp.content_hash()), "precondition: the stamped checkpoint cuts the lineage");
+        let cp_ms = i64::try_from(cp.hlc.physical_ms).unwrap();
+        assert!(r.post_allowed(&member, None, cp_ms - 1), "a post dated before the cut clock");
+        assert!(!r.post_allowed(&member, None, cp_ms), "and none at or past it");
+
+        // A base with no stamps (a checkpoint from before 0.14) names no cut clock.
+        let mut base = r.base.take().expect("the base");
+        let mut unstamped = (*base.state).clone();
+        unstamped.cp_stamped = false;
+        base.state = Arc::new(unstamped);
+        r.base = Some(base);
+        assert!(r.cut && !r.post_allowed(&member, None, cp_ms - 1), "an unstamped base gave rule 3 a clock");
+    }
+
+    /// HOL-SEC-279 (review L3): every founding op of an id carries its nonce, so which one
+    /// HOL-SEC-222 keeps (the founder's, a later one the owner's key signed, both) never
+    /// moves rule 3: no founding op's clock is read.
+    #[test]
+    fn hol279_which_founding_op_of_an_id_is_held_never_moves_rule_3() {
+        let member = keys(MEMBER).1;
+        let (master, _, pk) = keys(OWNER);
+        for commit in [true, false] {
+            let (mut owner, founding) = owner_on(commit);
+            let mut later = founding.clone();
+            let P::ServerCreated { name, .. } = &mut later.payload else { unreachable!() };
+            *name = "later".into();
+            later.hlc.physical_ms += 5;
+            later.sign(&master, &pk);
+            later.sign_device(&keys(PHONE).0);
+            let cp = checkpoint_with(&mut owner, &later, Vec::new());
+            let ms = |op: &CrdtOp| i64::try_from(op.hlc.physical_ms).unwrap();
+            let probes = [ms(&founding) - 1, ms(&founding), ms(&later) - 1, ms(&later), ms(&cp) - 1];
+            for held in [vec![founding.clone()], vec![later.clone()], vec![founding.clone(), later.clone()]] {
+                let mut r = ServerState::skeleton(owner.server_id.clone());
+                r.authority = view_retired();
+                r.ingest_remote(&held);
+                r.ingest_remote(std::slice::from_ref(&cp));
+                let founds = authority::founding_op(&r).map(CrdtOp::content_hash);
+                assert!(r.base.as_ref().is_some_and(|b| b.hash == cp.content_hash()) && founds.is_some(), "precondition ({commit}, {} held): the base", held.len());
+                if held.len() == 1 {
+                    assert_eq!(founds, Some(held[0].content_hash()), "precondition ({commit}): founded on the one held");
+                }
+                let verdicts: Vec<bool> = probes.iter().map(|ts| r.post_allowed(&member, None, *ts)).collect();
+                assert!(verdicts.iter().all(|v| *v != commit), "({commit}, founded on {founds:?}): {verdicts:?}");
+            }
+        }
+    }
+
+    /// HOL-SEC-280: a late mint after a checkpoint folded our retire into the base carries
+    /// at least the window the base holds for that device, never the lower date a cleared
+    /// remover now computes.
+    #[test]
+    fn review_a_late_mint_after_a_checkpoint_never_writes_below_the_base() {
+        let (member, phone) = (keys(MEMBER).1, keys(MEMBER_PHONE).1);
+        let (mut owner, founding) = owner_on(true);
+        let (_, nick, _, mut laptop) = phone_then_laptop(&mut owner, &founding);
+        let held = super::super::operations::PostsUntil { author: member.clone(), device: phone.clone(), until_ms: 9_000, dr: "a".repeat(64), by: keys(OTHER).1 };
+        let cp = checkpoint_with(&mut owner, &founding, vec![held]);
+        laptop.ingest_remote(std::slice::from_ref(&cp));
+        assert_eq!(laptop.base.as_ref().map(|b| b.hash), Some(cp.content_hash()), "precondition: the base");
+        laptop.ingest_remote(std::slice::from_ref(&nick));
+        assert!(folded(&laptop, &nick), "precondition: the phone's op to name");
+        laptop.authority = view_retired();
+        assert_eq!(laptop.post_windows().get(&(member.clone(), phone.clone())), Some(&9_000), "precondition: the base's window counts");
+        let late = laptop.retire_payloads(&member, &phone, Some(900));
+        assert!(!late.is_empty(), "precondition: the late mint names what it gained");
+        assert!(late.iter().all(|p| matches!(p, P::DeviceRetired { posts_until_ms: Some(w), .. } if *w >= 9_000)), "{late:?}");
+        let none = laptop.retire_payloads(&member, &phone, None);
+        assert!(none.iter().all(|p| matches!(p, P::DeviceRetired { posts_until_ms: Some(9_000), .. })), "no window given keeps the base's: {none:?}");
+    }
+
+    /// HOL-SEC-280: a window the base carries is held, so a remover that cleared the
+    /// device's rows (its window back at the removal time) mints no lone retire below it;
+    /// a date past it still moves it. A base window by a signer the view no longer counts
+    /// is not read by the gate, so it holds nothing here either.
+    #[test]
+    fn review_a_window_the_remover_cleared_is_not_minted_again_below_the_base() {
+        let (member, phone) = (keys(MEMBER).1, keys(MEMBER_PHONE).1);
+        let (mut owner, founding) = owner_on(true);
+        let (first, _, _, mut laptop) = phone_then_laptop(&mut owner, &founding);
+        let window = |by: u8| super::super::operations::PostsUntil { author: member.clone(), device: phone.clone(), until_ms: 9_000, dr: "a".repeat(64), by: keys(by).1 };
+        let elsewhere = |author: u8, device: &str, by: u8| super::super::operations::PostsUntil { author: keys(author).1, device: device.into(), until_ms: 50_000, dr: "b".repeat(64), by: keys(by).1 };
+        // Windows of another device of ours and of another identity's device of that id hold nothing for it.
+        let cp = checkpoint_with(&mut owner, &founding, vec![window(OTHER), elsewhere(MEMBER, "elsewhere", OTHER), elsewhere(OWNER, &phone, PHONE)]);
+        laptop.ingest_remote(std::slice::from_ref(&cp));
+        assert_eq!(laptop.base.as_ref().map(|b| b.hash), Some(cp.content_hash()), "precondition: the base");
+        laptop.authority = view_retired();
+        assert!(laptop.retire_payloads(&member, &phone, Some(900)).is_empty(), "a cleared remover's lower window is not minted again");
+        assert!(laptop.retire_payloads(&member, &phone, Some(9_000)).is_empty(), "nor the same one");
+        assert!(laptop.retire_payloads(&member, &phone, None).is_empty(), "nothing named, no window: nothing");
+        assert!(matches!(laptop.retire_payloads(&member, &phone, Some(9_001)).as_slice(), [P::DeviceRetired { ops, posts_until_ms: Some(9_001), .. }] if ops.is_empty()), "a later date moves it");
+
+        let cp = checkpoint_with(&mut owner, &founding, vec![window(MEMBER_PHONE)]);
+        let mut gone = replica_of(&owner.server_id, MEMBER, OTHER);
+        gone.ingest_remote(&first);
+        gone.ingest_remote(std::slice::from_ref(&cp));
+        assert_eq!(gone.base.as_ref().map(|b| b.hash), Some(cp.content_hash()), "precondition: the base");
+        gone.authority = view_retired();
+        assert!(matches!(gone.retire_payloads(&member, &phone, Some(900)).as_slice(), [P::DeviceRetired { posts_until_ms: Some(900), .. }]), "a window by a removed signer holds nothing");
     }
 
     /// A retire carries the newest date of the device's posts: on every chunk, alone when

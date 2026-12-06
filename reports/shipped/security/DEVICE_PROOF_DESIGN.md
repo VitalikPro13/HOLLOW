@@ -2339,8 +2339,16 @@ Channel and public channel posts are master-signed (`crypto_handler::sign_messag
   1. its proof verifies for a device the author's view counts;
   2. the base's `cp_posts_until[device]`, or a held counted `DeviceRetired` for that device,
      is at or above the post's timestamp;
-  3. the post is dated before the base's `cp_cut` (N9: one clock per lineage, copied and
-     checked, so neither a rival early checkpoint nor a late one moves it).
+  3. the post is dated before the lineage's cut clock: the base's `cp_cut` (N9: one clock
+     per lineage, copied and checked, so neither a rival early checkpoint nor a late one
+     moves it). On a lineage cut at its founding (a committing founding nonce) rule 3
+     admits nothing (0.15, HOL-SEC-279): no honest post predates that cut, and such a
+     lineage's `cp_cut` is its first checkpoint's clock, which would let that checkpoint
+     admit, after the fact, every post a removed device or a bare master key dates before
+     it. A self-certifying id whose founding op the replica does not hold yet admits nothing
+     by rule 3 either (the id alone does not show whether its nonce commits). Only the
+     reading changes: checkpoints still write `cp_cut` as before, so 0.14's parent check
+     and `base_of` still match.
 - **Retire** writes the later of the removal time and the newest date of what that
   device proved that the remover holds: its posts and edits and every change proof
   below, each at the date the gate judged it (decided 2026-11-06). The removal time is
@@ -2348,7 +2356,10 @@ Channel and public channel posts are master-signed (`crypto_handler::sign_messag
   retire 2026-11-20; `node/retire_window.rs`): no mark proves a remover holds every row,
   since a hole or floor mark records what a device vouches for, not what it holds. It is
   stamped at the first removal command, kept in the held retire record over a restart,
-  and carried by the late mint; a late mint never writes below what our retires hold. The
+  and carried by the late mint; a late mint never writes below what our retires hold, nor
+  below the window our base carries for that device once a checkpoint folded our retire
+  into it (0.15, HOL-SEC-280: a remover that cleared the device's rows would otherwise mint
+  the removal time again under the carried date). The
   newest held post alone (the precise window) needs a positive per-channel completeness
   record (session B track T9).
   **Lost or stolen** writes T: posts dated before T keep arriving by backfill, later ones do
@@ -2358,7 +2369,8 @@ Channel and public channel posts are master-signed (`crypto_handler::sign_messag
   proof and pass the same gate at the later of the post's date and the change's own.
 - **Residual.** Rules 2 and 3 compare a date the author picks: a stolen device can still
   insert posts, or changes to posts, dated before T or before the cut through a stale
-  replica. That is content at an old date, not authority.
+  replica. That is content at an old date, not authority. On a lineage cut at its founding
+  rule 3 reads no date at all, so only a window admits such a post (HOL-SEC-279).
 
 *Build notes (builders 14 and 15, `node/post_proof.rs`):* a proof covers one version of a
 post (`post_proof::Version`). The post's proof signs `hollow-msg-dev1:` + the SHA-256 of the
@@ -2370,11 +2382,13 @@ preview re-sign keeps the proof. Edits carry their proof on `EditMessage.dev` an
 backfill (a synced item with `edited_at` is its edit). Storage is two columns, `dev_device`
 and `dev_sig`, holding the proof of the version the row holds: a post's first verifying
 proof, replaced by each applied edit's verified proof or cleared by an edit without one. The
-gate runs live, in backfill (`backfill_filter`) and on the public answer we SERVE (a guest
-holds no view to judge with); push fetch keeps the proof and judges nothing, and applies no
+gate runs live and in backfill (`backfill_filter`); it also ran on the public answer we
+served until public channels were removed in 0.14.4. Push fetch keeps the proof and judges nothing, and applies no
 channel edits. Rule 2's windows are what the next checkpoint would carry
 (`carried_posts_until`); the current owner's are skipped while a floor holds. Rule 3 needs a
-stamped base (`cp_cut`, else its own clock). A retire's window is the newest date of the
+stamped base (`cp_cut`, else its own clock) and, on a self-certifying id, a held founding op
+whose nonce commits to no key: a lineage cut at its founding admits nothing by rule 3
+(`ServerState::post_cut_ms`, HOL-SEC-279). A retire's window is the newest date of the
 posts, edits and changes that device proved (`newest_post_of_device`, each change at the
 later of its post's date and its own). The gate reads the author's roster through the view's
 source when the view holds no entry for it (`PostGate`, REVIEW-C F2): posts come from every
@@ -2497,6 +2511,15 @@ unread op keeps its proof.
   in backfill and LIVE alike (decided 2026-11-06: 0.14 is a clean break), and so are a 0.13
   member's edits, deletions, reactions and link cards dated after the cut. The RED notice
   says "update to keep posting" (appendix A).
+- **0.14 replicas and rule 3 (HOL-SEC-279, 0.15).** On a server founded under the cut, a
+  0.14 replica holding the first checkpoint still reads that checkpoint's clock, so it
+  admits and serves a removed device's posts, and a proof-less post signed with the master
+  key, dated before that checkpoint. A 0.15 replica admits nothing by rule 3 on such a
+  lineage and refuses them, live and in backfill. Their channel copies then
+  differ by those posts; a 0.15 catch-up served one refuses it like a forged row, the
+  landing counts as applied nothing, and nothing asks again for it (harness
+  `ar41_a_catch_up_settles_on_a_post_only_an_old_replica_admits`). Lineages founded before
+  the cut read their first checkpoint's clock in both versions.
 - **0.13 witnesses**: a 0.13 member answers no witness ask and keeps no restore points, so a
   fresh-install recovery counts only 0.14 members.
 - **0.13 relays and rosters**: a roster with more than 96 removals fails a 0.13 relay's
