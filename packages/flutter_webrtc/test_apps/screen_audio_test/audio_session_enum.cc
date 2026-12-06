@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <cwctype>
-#include <unordered_map>
 #include <unordered_set>
 
 #include "capture_log.h"
@@ -44,84 +43,49 @@ std::wstring ImageNameForPid(DWORD pid) {
   return image;
 }
 
-// Known shell/system host images we must NOT walk *up into* when finding a
-// window's top-level ancestor — they are shared parents of unrelated apps, so
-// treating their whole subtree as "this app" would over-capture system audio.
-bool IsShellOrSystemHost(const std::wstring& image) {
-  static const wchar_t* kHosts[] = {
-      L"explorer.exe", L"svchost.exe",  L"services.exe", L"wininit.exe",
-      L"winlogon.exe", L"userinit.exe", L"runtimebroker.exe", L"",
-  };
-  for (const wchar_t* h : kHosts) {
-    if (image == h) return true;
+uint64_t CreationTime(DWORD pid) {
+  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!h) return 0;
+  FILETIME created = {}, exited = {}, kernel = {}, user = {};
+  uint64_t t = 0;
+  if (GetProcessTimes(h, &created, &exited, &kernel, &user)) {
+    t = (static_cast<uint64_t>(created.dwHighDateTime) << 32) |
+        created.dwLowDateTime;
   }
-  return false;
+  CloseHandle(h);
+  return t;
 }
 
-// Snapshot of the process tree: child pid -> parent pid, and pid -> image.
-struct ProcessTree {
-  std::unordered_map<DWORD, DWORD> parent;
-  std::unordered_map<DWORD, std::wstring> image;  // lowercased basename
-};
-
-ProcessTree SnapshotProcessTree() {
-  ProcessTree tree;
+// Every live process (parent + image), with creation times along the parent
+// chains of `starts`: those are the only links the pick walks, and a time
+// tells a real parent from a younger process that reused a dead one's pid.
+share_audio::ProcTable SnapshotProcesses(const std::vector<DWORD>& starts) {
+  share_audio::ProcTable procs;
   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  if (snap == INVALID_HANDLE_VALUE) return tree;
-
+  if (snap == INVALID_HANDLE_VALUE) return procs;
   PROCESSENTRY32W pe = {};
   pe.dwSize = sizeof(pe);
   if (Process32FirstW(snap, &pe)) {
     do {
-      tree.parent[pe.th32ProcessID] = pe.th32ParentProcessID;
-      tree.image[pe.th32ProcessID] = ToLower(pe.szExeFile);
+      share_audio::Proc& p = procs[pe.th32ProcessID];
+      p.parent = pe.th32ParentProcessID;
+      p.image = ToLower(pe.szExeFile);
     } while (Process32NextW(snap, &pe));
   }
   CloseHandle(snap);
-  return tree;
-}
 
-// Walk parents from `pid` up to the last non-shell ancestor (bounded depth,
-// cycle-guarded — pids can be reused so the parent map is not guaranteed acyclic
-// and a reused pid could point back into the chain).
-DWORD TopNonShellAncestor(const ProcessTree& tree, DWORD pid) {
-  DWORD top = pid;
-  std::unordered_set<DWORD> seen;
-  for (int depth = 0; depth < 12; ++depth) {
-    if (!seen.insert(top).second) break;  // cycle
-    auto pit = tree.parent.find(top);
-    if (pit == tree.parent.end()) break;
-    DWORD parent = pit->second;
-    if (parent == 0 || parent == top) break;
-    auto iit = tree.image.find(parent);
-    const std::wstring parent_image =
-        (iit != tree.image.end()) ? iit->second : L"";
-    if (IsShellOrSystemHost(parent_image)) break;  // don't cross the shell
-    top = parent;
+  std::unordered_set<DWORD> timed;
+  for (DWORD start : starts) {
+    DWORD cur = start;
+    for (int depth = 0; depth < 64 && cur != 0; ++depth) {
+      if (!timed.insert(cur).second) break;
+      auto it = procs.find(cur);
+      if (it == procs.end()) break;
+      it->second.created = CreationTime(cur);
+      cur = it->second.parent;
+    }
   }
-  return top;
-}
-
-// Is `pid` inside the subtree rooted at `root` (root counts as inside)?
-bool IsInSubtree(const ProcessTree& tree, DWORD pid, DWORD root) {
-  DWORD cur = pid;
-  std::unordered_set<DWORD> seen;
-  for (int depth = 0; depth < 24; ++depth) {
-    if (cur == root) return true;
-    if (!seen.insert(cur).second) break;  // cycle guard
-    auto pit = tree.parent.find(cur);
-    if (pit == tree.parent.end()) break;
-    DWORD parent = pit->second;
-    if (parent == 0 || parent == cur) break;
-    // Stop at the shell boundary: never claim a process is "in this app's
-    // subtree" by chaining through explorer.exe/svchost.exe.
-    auto iit = tree.image.find(parent);
-    const std::wstring parent_image =
-        (iit != tree.image.end()) ? iit->second : L"";
-    if (IsShellOrSystemHost(parent_image)) break;
-    cur = parent;
-  }
-  return false;
+  return procs;
 }
 
 }  // namespace
@@ -206,10 +170,9 @@ std::vector<AudioSessionInfo> EnumerateRenderAudioSessions() {
   return out;
 }
 
-std::vector<DWORD> ResolveWindowToAudioPids(DWORD window_pid) {
-  std::vector<DWORD> result;
-  if (window_pid == 0) return result;
-
+share_audio::Selection ResolveWindowAudioSources(DWORD window_pid,
+                                                 const std::vector<DWORD>& keep,
+                                                 bool verbose) {
   // EnumerateRenderAudioSessions needs a COM-initialized thread. The exe's main
   // thread (which calls this before starting capture) is NOT initialized — only
   // the capture threads init COM — so do it here. Only uninit if WE initialized
@@ -217,50 +180,53 @@ std::vector<DWORD> ResolveWindowToAudioPids(DWORD window_pid) {
   // in another apartment, which still serves our transient CoCreateInstance.
   HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   const bool we_init_com = (hr_com == S_OK || hr_com == S_FALSE);
-
-  const std::vector<AudioSessionInfo> sessions = EnumerateRenderAudioSessions();
-  const ProcessTree tree = SnapshotProcessTree();
-
-  const std::wstring target_image = ImageNameForPid(window_pid);
-  const DWORD top_ancestor = TopNonShellAncestor(tree, window_pid);
-
-  CAPLOG("AudioSessionEnum: window pid %u image='%ls' topAncestor %u, %zu render session(s)",
-         window_pid, target_image.c_str(), top_ancestor, sessions.size());
-
-  std::unordered_set<DWORD> include;
-  for (const AudioSessionInfo& s : sessions) {
-    bool match = false;
-    const char* why = "";
-
-    if (s.pid == window_pid) {
-      match = true; why = "self";
-    } else if (!target_image.empty() && s.image == target_image) {
-      // Browser/Electron multi-process: every helper (renderer, audio service,
-      // GPU) shares the top-level exe name. This is the strongest signal.
-      match = true; why = "image";
-    } else if (IsInSubtree(tree, s.pid, window_pid)) {
-      match = true; why = "descendant-of-window";
-    } else if (top_ancestor != window_pid &&
-               IsInSubtree(tree, s.pid, top_ancestor)) {
-      // Window is a tab/renderer; the audio service hangs off the browser root.
-      match = true; why = "descendant-of-root";
-    }
-
-    if (match) {
-      CAPLOG("AudioSessionEnum:   INCLUDE pid %u image='%ls' active=%d (%s)",
-             s.pid, s.image.c_str(), s.active ? 1 : 0, why);
-      include.insert(s.pid);
-    }
-  }
-
-  result.assign(include.begin(), include.end());
-  if (result.empty()) {
-    CAPLOG("AudioSessionEnum: no audio sessions match window pid %u -> "
-           "capturing silence (app renders no audio)", window_pid);
-  }
-
+  const std::vector<AudioSessionInfo> infos = EnumerateRenderAudioSessions();
   if (we_init_com) CoUninitialize();
-  return result;
+
+  const DWORD self_pid = GetCurrentProcessId();
+  std::vector<DWORD> starts{self_pid, window_pid};
+  starts.insert(starts.end(), keep.begin(), keep.end());
+  for (const AudioSessionInfo& info : infos) starts.push_back(info.pid);
+  const share_audio::ProcTable procs = SnapshotProcesses(starts);
+
+  // Images from the same snapshot as the window's, so the image rule compares
+  // like with like.
+  std::vector<share_audio::Session> sessions;
+  for (const AudioSessionInfo& info : infos) {
+    auto it = procs.find(info.pid);
+    sessions.push_back(
+        {info.pid, it != procs.end() ? it->second.image : info.image});
+  }
+  std::vector<uint32_t> keep32(keep.begin(), keep.end());
+  share_audio::Selection sel = share_audio::PickShareSources(
+      window_pid, sessions, procs, self_pid, keep32);
+
+  if (verbose) {
+    auto wit = procs.find(window_pid);
+    CAPLOG("AudioSessionEnum: window pid %u image='%ls', %zu render session(s)",
+           window_pid, wit != procs.end() ? wit->second.image.c_str() : L"",
+           infos.size());
+    if (procs.find(self_pid) == procs.end()) {
+      CAPLOG("AudioSessionEnum: no process snapshot -> capturing silence");
+    }
+    for (const share_audio::Pick& p : sel.picks) {
+      auto it = procs.find(p.pid);
+      CAPLOG("AudioSessionEnum:   INCLUDE pid %u image='%ls' (%s)", p.pid,
+             it != procs.end() ? it->second.image.c_str() : L"", p.why);
+    }
+    for (uint32_t pid : sel.covered) {
+      CAPLOG("AudioSessionEnum:   pid %u is under an included process", pid);
+    }
+    for (uint32_t pid : sel.refused) {
+      CAPLOG("AudioSessionEnum:   REFUSE pid %u: Hollow or a process above it "
+             "(carries the call audio)", pid);
+    }
+    if (sel.picks.empty()) {
+      CAPLOG("AudioSessionEnum: no audio sessions match window pid %u -> "
+             "capturing silence until the app plays", window_pid);
+    }
+  }
+  return sel;
 }
 
 #endif  // _WIN32

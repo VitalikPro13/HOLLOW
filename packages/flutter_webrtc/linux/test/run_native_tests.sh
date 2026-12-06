@@ -12,6 +12,10 @@
 #   ice-servers  HOL-SEC-273: FlutterWebRTCBase::CreateIceServers never writes
 #                past libwebrtc's kMaxIceServerSize array (the relay supplies
 #                the TURN URIs), and the Rust cap in ws_client.rs fits it.
+#   share-pick   #185: which processes a Windows WINDOW share captures
+#                (share_audio_pick.cc of screen_audio_capturer.exe): the top
+#                process of each family only, never Hollow or anything above
+#                it, the browser's audio service by image, any host.
 #   dfn-swap     #176: an AI noise suppression engine swap frees the old
 #                engine once the audio thread left it (TSan + ASan, the real
 #                capture processor, a fake engine ABI).
@@ -67,7 +71,7 @@ libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
-all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers dfn-swap dfn-swap-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers share-pick dfn-swap dfn-swap-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin"
 if [ "$#" -gt 0 ]; then
   modes="$*"
 else
@@ -143,6 +147,22 @@ ice_servers() {
   ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=1:detect_leaks=$leaks}" \
     UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}" \
     "$dir/ice_servers_test"
+}
+
+share_pick() {
+  local dir
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  local src="$plugin/test_apps/screen_audio_test"
+  "$cxx" -std=c++17 -g -O1 -Wall -Werror -fno-omit-frame-pointer \
+    -fsanitize=address,undefined -I"$src" \
+    "$here/share_audio_pick_test.cc" "$src/share_audio_pick.cc" \
+    -o "$dir/share_audio_pick_test"
+  local leaks=1
+  [ "$(uname -s)" = Darwin ] && leaks=0
+  ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=1:detect_leaks=$leaks}" \
+    UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}" \
+    "$dir/share_audio_pick_test"
 }
 
 dfn_swap() {
@@ -281,6 +301,10 @@ for mode in $modes; do
   case "$mode" in
     ice-servers)
       if ! ice_servers; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    share-pick)
+      if ! share_pick; then echo "FAILED: $mode"; status=1; fi
       continue
       ;;
     dfn-swap)

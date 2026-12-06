@@ -43,27 +43,46 @@ class MultiProcessCapturer {
   MultiProcessCapturer(const MultiProcessCapturer&) = delete;
   MultiProcessCapturer& operator=(const MultiProcessCapturer&) = delete;
 
-  // Start INCLUDE-capturing every pid in `pids` and mixing. Returns true if at
-  // least one source capturer started. An empty `pids` still "succeeds" and
+  // Start INCLUDE-capturing every pid in `pids` and mixing. Returns false only
+  // when process loopback is unsupported. An empty `pids` still "succeeds" and
   // emits silence (the app renders no audio) — callers must NOT treat that as a
   // reason to fall back to system capture.
   bool Start(FrameCallback cb, const std::vector<DWORD>& pids);
   void Stop();
 
+  // While running, adds an INCLUDE capture for each pid not captured yet (an
+  // app that opens audio after the share began). Returns how many started.
+  // Start, Stop, AddSources, RemoveSources, ExitedPids and Pids are called from
+  // ONE thread: only that thread changes the source list's shape.
+  size_t AddSources(const std::vector<DWORD>& pids);
+  // Stops these pids' captures; their slots are reused by later adds.
+  void RemoveSources(const std::vector<DWORD>& pids);
+  // Captured pids whose process has exited.
+  std::vector<DWORD> ExitedPids() const;
+  // Captured pids.
+  std::vector<DWORD> Pids() const;
+
  private:
   struct Source {
-    std::unique_ptr<ProcessAudioCapturer> capturer;
+    std::unique_ptr<ProcessAudioCapturer> capturer;  // null = free slot
     DWORD pid = 0;
+    // Held while captured: the pid cannot be reused by another process, and
+    // it signals the process's exit. Null when the process denies SYNCHRONIZE.
+    HANDLE process = nullptr;
     std::deque<int16_t> buffer;  // interleaved stereo, guarded by mix_mutex_
   };
+
+  void StopSlot(Source* src);
 
   void MixThread();
   void OnSourceFrame(size_t index, const int16_t* pcm, size_t samples);
 
   FrameCallback callback_;
+  // Grows only under mix_mutex_ (the mixer and capture threads read it there);
+  // slots are never removed while running, so a capture's index stays valid.
   std::vector<std::unique_ptr<Source>> sources_;
 
-  std::mutex mix_mutex_;          // guards every Source::buffer
+  std::mutex mix_mutex_;          // guards sources_ growth + every buffer
   std::atomic<bool> running_{false};
   std::thread mix_thread_;
   HANDLE stop_event_ = nullptr;

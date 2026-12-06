@@ -152,6 +152,10 @@ if (-not $SkipBuild) {
     Step 1 'flutter build windows --release'
     Push-Location $repo
     try {
+        # The share audio capturer is built from the repo, not by flutter build,
+        # which only copies whatever build it finds (#185).
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build_screen_audio.ps1')
+        if ($LASTEXITCODE -ne 0) { throw "screen audio capturer build failed with exit code $LASTEXITCODE" }
         # flutter_win.ps1 swaps Strawberry Perl's cmake for Visual Studio's, which
         # webcrypto's Windows build hook needs. Its own process keeps that PATH
         # away from step 6: the Android hook needs Strawberry's ninja.
@@ -169,6 +173,7 @@ Assert-ReleasePayloadClean $releaseDir
 # The ffmpeg and libcrypto that get signed and packed are the pinned ones.
 . (Join-Path $PSScriptRoot 'release_pins_guard.ps1')
 Assert-ReleasePins $releaseDir $repo
+Assert-CapturerCurrent $releaseDir $repo
 
 # --- 2. Sign payload binaries ---
 if (-not $SkipSign) {

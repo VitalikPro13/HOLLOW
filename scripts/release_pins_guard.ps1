@@ -100,6 +100,26 @@ function Assert-SameBinary([string]$Label, [string]$Source, [string]$Pin, [strin
     }
 }
 
+# The share audio capturer is built from the repo (scripts\build_screen_audio.ps1), not
+# pinned, and flutter build only copies whatever build it finds: the Release copy must
+# be that build, and the build newer than every source it is made from (#185).
+function Assert-CapturerCurrent([string]$Dir, [string]$Repo) {
+    $app = Join-Path $Repo 'packages/flutter_webrtc/test_apps/screen_audio_test'
+    $built = Join-Path $app 'build/Release/screen_audio_test.exe'
+    if (-not (Test-Path -LiteralPath $built)) { throw "No capturer build at $built. Run scripts\build_screen_audio.ps1." }
+    $at = (Get-Item -LiteralPath $built).LastWriteTimeUtc
+    $sources = @(Get-ChildItem -LiteralPath $app -File | Where-Object { $_.Extension -in '.cc', '.cpp', '.h' -or $_.Name -eq 'CMakeLists.txt' }) +
+        @(Get-ChildItem -LiteralPath (Join-Path $Repo 'packages/flutter_webrtc/windows') -File -Filter 'wasapi_loopback_capturer.*')
+    $newer = @($sources | Where-Object { $_.LastWriteTimeUtc -gt $at })
+    if ($newer.Count -gt 0) { throw "The capturer build is older than $($newer[0].Name). Run scripts\build_screen_audio.ps1." }
+    $rel = Join-Path $Dir 'screen_audio_capturer.exe'
+    if (-not (Test-Path -LiteralPath $rel)) { throw 'The Release folder has no screen_audio_capturer.exe.' }
+    if ((Get-PeContentDigest $rel) -ne (Get-PeContentDigest $built)) {
+        throw 'Release screen_audio_capturer.exe is not the current capturer build. Rebuild into a clean folder.'
+    }
+    Write-Host "Capturer OK: built after its $($sources.Count) sources" -ForegroundColor Green
+}
+
 # Throws unless the Release folder's ffmpeg.exe, libcrypto-3-x64.dll and mdk DLLs are the
 # pinned builds. A libssl-3-x64.dll, or an mdk or ffmpeg-N DLL no pin names, left by an
 # older build is removed: nothing in the bundle loads it.

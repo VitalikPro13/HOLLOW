@@ -58,6 +58,7 @@ if(WIN32)
     process_audio_capturer.cc
     multi_process_capturer.cc
     audio_session_enum.cc
+    share_audio_pick.cc
     ../../windows/wasapi_loopback_capturer.cc
     audio_player_win.cpp
   )

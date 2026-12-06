@@ -154,6 +154,26 @@ void main() {
     );
   });
 
+  test('the release builds the share audio capturer and ships that build',
+      () {
+    // #185: flutter build only copies whatever capturer build it finds.
+    final src = read('scripts/build_release.ps1');
+    final build = src.indexOf("'build_screen_audio.ps1')");
+    expect(build, isNot(-1));
+    expect(build, lessThan(src.indexOf("'flutter_win.ps1') build windows")));
+    final check = src.indexOf(r'Assert-CapturerCurrent $releaseDir $repo');
+    expect(check, isNot(-1));
+    expect(
+      check,
+      lessThan(src.indexOf("'sign_release.ps1') -Path \$releaseDir")),
+    );
+    expect(
+      read('scripts/build_screen_audio.ps1'),
+      contains(r'if ($LASTEXITCODE -ne 0)'),
+      reason: 'a failed build must not report the previous exe',
+    );
+  });
+
   test('Gradle verifies the WebRTC AAR the fork asks for', () {
     final gradle = read('packages/flutter_webrtc/android/build.gradle');
     final xml = read('android/gradle/verification-metadata.xml');

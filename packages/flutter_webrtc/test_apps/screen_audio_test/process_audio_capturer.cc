@@ -116,6 +116,7 @@ ComPtr<IAudioClient> ProcessAudioCapturer::ActivateProcessLoopback(
 bool ProcessAudioCapturer::Start(FrameCallback cb, DWORD target_pid,
                                  bool include_mode) {
   if (running_.load()) return true;
+  if (thread_.joinable()) thread_.join();  // a capture thread that gave up
   callback_ = std::move(cb);
   target_pid_ = target_pid ? target_pid : GetCurrentProcessId();
   include_mode_ = include_mode;
@@ -126,11 +127,14 @@ bool ProcessAudioCapturer::Start(FrameCallback cb, DWORD target_pid,
   return true;
 }
 
+// A capture thread that failed (activation refused, the process gone) has
+// already cleared running_ itself and must still be joined: a joinable thread
+// left for the destructor ends the whole capturer (std::terminate).
 void ProcessAudioCapturer::Stop() {
-  if (!running_.exchange(false)) return;
-  SetEvent(stop_event_);
+  const bool was_running = running_.exchange(false);
+  if (was_running) SetEvent(stop_event_);
   if (thread_.joinable()) thread_.join();
-  CAPLOG("ProcessAudioCapturer stopped");
+  if (was_running) CAPLOG("ProcessAudioCapturer stopped");
 }
 
 void ProcessAudioCapturer::CaptureThread() {

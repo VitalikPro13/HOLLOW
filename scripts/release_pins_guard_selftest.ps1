@@ -135,6 +135,42 @@ foreach ($k in $cases) {
     Remove-Item -LiteralPath $c.root -Recurse -Force
 }
 
+# The share audio capturer (#185): the Release copy is the repo's build, and that build
+# is newer than every source it is made from.
+function New-CapturerCase($built, $release, [switch]$StaleSource) {
+    $root = Join-Path ([System.IO.Path]::GetTempPath()) ("hollow-capturer-guard-" + [guid]::NewGuid().ToString('N'))
+    $app = Join-Path $root 'repo/packages/flutter_webrtc/test_apps/screen_audio_test'
+    $win = Join-Path $root 'repo/packages/flutter_webrtc/windows'
+    $rel = Join-Path $root 'Release'
+    foreach ($d in (Join-Path $app 'build/Release'), $win, $rel) { New-Item -ItemType Directory -Force $d | Out-Null }
+    foreach ($n in 'main.cpp', 'share_audio_pick.cc', 'share_audio_pick.h', 'CMakeLists.txt', 'README.md') { [System.IO.File]::WriteAllText((Join-Path $app $n), $n) }
+    [System.IO.File]::WriteAllText((Join-Path $win 'wasapi_loopback_capturer.cc'), 'w')
+    $old = (Get-Date).ToUniversalTime().AddMinutes(-10)
+    Get-ChildItem -LiteralPath $app, $win -File | ForEach-Object { $_.LastWriteTimeUtc = $old }
+    if ($built) { [System.IO.File]::WriteAllBytes((Join-Path $app 'build/Release/screen_audio_test.exe'), [byte[]]$built) }
+    if ($release) { [System.IO.File]::WriteAllBytes((Join-Path $rel 'screen_audio_capturer.exe'), [byte[]]$release) }
+    if ($StaleSource) { (Get-Item -LiteralPath (Join-Path $win 'wasapi_loopback_capturer.cc')).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(5) }
+    return @{ root = $root; repo = (Join-Path $root 'repo'); rel = $rel }
+}
+function CapturerRefusal($c) {
+    try { Assert-CapturerCurrent $c.rel $c.repo | Out-Null; return '' } catch { return "$($_.Exception.Message)" }
+}
+$capBuilt = New-FakePe 'screen_audio_test 185'
+$capCases = @(
+    @{ name = 'the current capturer passes unsigned'; built = $capBuilt; rel = $capBuilt; expect = '' },
+    @{ name = 'the current capturer passes once signed'; built = $capBuilt; rel = (New-FakePe 'screen_audio_test 185' -Signed); expect = '' },
+    @{ name = 'refuses a capturer build older than a source'; built = $capBuilt; rel = $capBuilt; stale = $true; expect = 'is older than wasapi_loopback_capturer.cc' },
+    @{ name = 'refuses a Release capturer from another build'; built = $capBuilt; rel = (New-FakePe 'screen_audio_test jul17' -Signed); expect = 'is not the current capturer build' },
+    @{ name = 'refuses a missing capturer build'; built = $null; rel = $capBuilt; expect = 'No capturer build' },
+    @{ name = 'refuses a Release folder with no capturer'; built = $capBuilt; rel = $null; expect = 'has no screen_audio_capturer.exe' }
+)
+foreach ($k in $capCases) {
+    $c = New-CapturerCase $k.built $k.rel -StaleSource:([bool]$k.stale)
+    $why = CapturerRefusal $c
+    if ($k.expect) { Check $k.name ($why.Contains($k.expect)) $why } else { Check $k.name ($why -eq '') $why }
+    Remove-Item -LiteralPath $c.root -Recurse -Force
+}
+
 # A signature that is not the last thing in the file hides bytes from the digest.
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("hollow-pe-" + [guid]::NewGuid().ToString('N'))
 $bad = New-FakePe 'ffmpeg n7.1' -Signed

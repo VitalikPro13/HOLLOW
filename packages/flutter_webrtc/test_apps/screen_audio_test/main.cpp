@@ -92,6 +92,7 @@ struct Options {
   std::string output = "captured_audio";
   int queue_cap = 50;            // packet queue capacity (matches plugin)
   int bitrate = 0;               // Opus bitrate override for encode mode (0 = default 128k)
+  bool levels = false;           // pipe mode: log the captured level each second
 };
 
 static void PrintUsage() {
@@ -140,6 +141,8 @@ static void PrintUsage() {
     "  --output <basename>     Output file basename (default: captured_audio)\n"
     "  --queue-cap <n>         Packet queue capacity (default: 50)\n"
     "  --bitrate <bps>         Opus bitrate for encode mode (default: 128000)\n"
+    "  --levels                Pipe mode: log the captured RMS level (dBFS) each\n"
+    "                          second to stderr (probes, never the app)\n"
     "  --help                  Show this help\n"
     "\n"
     "Packet mode outputs:\n"
@@ -181,6 +184,8 @@ static Options ParseArgs(int argc, char* argv[]) {
       opts.queue_cap = atoi(argv[++i]);
     } else if (arg == "--bitrate" && i + 1 < argc) {
       opts.bitrate = atoi(argv[++i]);
+    } else if (arg == "--levels") {
+      opts.levels = true;
     } else {
       fprintf(stderr, "Unknown option: %s\n", arg.c_str());
       PrintUsage();
@@ -617,6 +622,45 @@ static int RunPacketMode(const Options& opts) {
 // Designed to be spawned by the Flutter app as a child process.
 // =============================================================================
 
+// One look at the shared window's audio: drops captures whose process exited
+// or that a newly included ancestor now carries, adds what newly matches.
+// Added before removed: a parent replacing its child's capture overlaps for a
+// moment instead of dropping out.
+static void RefreshWindowSources(MultiProcessCapturer& capturer,
+                                 DWORD window_pid) {
+  const std::vector<DWORD> exited = capturer.ExitedPids();
+  if (!exited.empty()) {
+    for (DWORD pid : exited) {
+      fprintf(stderr, "[PIPE] Audio pid %u exited; capture dropped\n", pid);
+    }
+    capturer.RemoveSources(exited);
+  }
+  const std::vector<DWORD> live = capturer.Pids();
+  const share_audio::Selection sel =
+      ResolveWindowAudioSources(window_pid, live, false);
+  std::vector<DWORD> add;
+  for (const share_audio::Pick& p : sel.picks) {
+    if (std::find(live.begin(), live.end(), p.pid) == live.end()) {
+      fprintf(stderr, "[PIPE] Window PID %u now renders from pid %u (%s)\n",
+              window_pid, p.pid, p.why);
+      add.push_back(p.pid);
+    }
+  }
+  std::vector<DWORD> drop;
+  for (DWORD pid : live) {
+    const bool picked =
+        std::any_of(sel.picks.begin(), sel.picks.end(),
+                    [pid](const share_audio::Pick& p) { return p.pid == pid; });
+    if (!picked) {
+      fprintf(stderr, "[PIPE] Audio pid %u no longer captured on its own\n",
+              pid);
+      drop.push_back(pid);
+    }
+  }
+  if (!add.empty()) capturer.AddSources(add);
+  if (!drop.empty()) capturer.RemoveSources(drop);
+}
+
 static int RunPipeMode(const Options& opts) {
   // Switch stdout to binary mode (Windows defaults to text mode which
   // corrupts \n bytes to \r\n).
@@ -643,6 +687,9 @@ static int RunPipeMode(const Options& opts) {
   uint64_t total_frames = 0;
   uint32_t packets_sent = 0;
   bool first_frame = true;
+  double level_sum = 0.0;
+  uint64_t level_samples = 0;
+  uint32_t level_second = 0;
 
   auto frame_callback = [&](const void* data, int bits_per_sample,
                              int sample_rate, size_t channels, size_t frames) {
@@ -654,6 +701,20 @@ static int RunPipeMode(const Options& opts) {
       fprintf(stderr, "[PIPE] First frame: %dHz %zuch %dbit, %zu samples\n",
               sample_rate, channels, bits_per_sample, frames);
       first_frame = false;
+    }
+
+    if (opts.levels) {
+      for (size_t i = 0; i < frames * channels; ++i) {
+        level_sum += static_cast<double>(pcm[i]) * pcm[i];
+      }
+      level_samples += frames * channels;
+      if (level_samples >= static_cast<uint64_t>(sample_rate) * channels) {
+        const double rms = std::sqrt(level_sum / level_samples);
+        const double dbfs = rms > 0 ? 20.0 * std::log10(rms / 32768.0) : -120.0;
+        fprintf(stderr, "[LEVEL] s=%u rms_dbfs=%.1f\n", level_second++, dbfs);
+        level_sum = 0.0;
+        level_samples = 0;
+      }
     }
 
     int encoded = encoder.Encode(pcm, static_cast<int>(frames), encode_buffer);
@@ -727,7 +788,13 @@ static int RunPipeMode(const Options& opts) {
     // valid (silent app, OR an hwnd that no longer resolves) — the mixer emits
     // silence; we NEVER fall back to system capture on a per-app share (that is
     // what leaked Brave's audio). resolved_window_pid==0 -> empty set -> silence.
-    std::vector<DWORD> pids = ResolveWindowToAudioPids(resolved_window_pid);
+    std::vector<DWORD> pids;
+    if (resolved_window_pid != 0) {
+      for (const share_audio::Pick& p :
+           ResolveWindowAudioSources(resolved_window_pid, {}, true).picks) {
+        pids.push_back(p.pid);
+      }
+    }
     fprintf(stderr,
             "[PIPE] Per-app share: window PID %u resolved to %zu audio pid(s)\n",
             resolved_window_pid, pids.size());
@@ -776,6 +843,21 @@ static int RunPipeMode(const Options& opts) {
     fprintf(stderr, "[PIPE] Capturing system audio...\n");
   }
 
+  // #185: the window's app may open its audio only after the share began (a
+  // browser starts its audio service on first playback) or restart it under a
+  // new pid, so the per-app set is resolved again each second while the
+  // window's process lives. The handle pins its pid: once it exits, a new
+  // process with the same pid is never taken for the shared app.
+  HANDLE window_process =
+      using_multi && resolved_window_pid != 0
+          ? OpenProcess(SYNCHRONIZE, FALSE, resolved_window_pid)
+          : nullptr;
+  if (using_multi && resolved_window_pid != 0 && !window_process) {
+    fprintf(stderr, "[PIPE] Window PID %u cannot be watched; no re-resolve\n",
+            resolved_window_pid);
+  }
+  ULONGLONG last_resolve = GetTickCount64();
+
   // Wait for duration or stdin signal.
   DWORD start_tick = GetTickCount();
   while (active.load() && g_running.load()) {
@@ -783,6 +865,18 @@ static int RunPipeMode(const Options& opts) {
       if (GetTickCount() - start_tick >=
           static_cast<DWORD>(opts.duration * 1000))
         break;
+    }
+
+    if (window_process && GetTickCount64() - last_resolve >= 1000) {
+      last_resolve = GetTickCount64();
+      if (WaitForSingleObject(window_process, 0) == WAIT_OBJECT_0) {
+        fprintf(stderr, "[PIPE] Window PID %u exited; set stays as it is\n",
+                resolved_window_pid);
+        CloseHandle(window_process);
+        window_process = nullptr;
+      } else {
+        RefreshWindowSources(multi_capturer, resolved_window_pid);
+      }
     }
 
     // Non-blocking stdin check: peek for 'Q' or EOF.
@@ -801,6 +895,7 @@ static int RunPipeMode(const Options& opts) {
     Sleep(50);
   }
 
+  if (window_process) CloseHandle(window_process);
   active.store(false);
   if (using_multi)
     multi_capturer.Stop();
