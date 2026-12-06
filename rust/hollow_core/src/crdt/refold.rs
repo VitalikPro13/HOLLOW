@@ -30,7 +30,7 @@ pub const MAX_ANSWERED: usize = 128;
 pub const MAX_ENTRIES: usize = MAX_ANSWERED + MAX_UNANSWERED;
 /// Item keys the answers of one checkpoint's entries list in all (HOL-SEC-260): past it
 /// the oldest answers are compacted to their outcome alone (`compact_answers`).
-pub const MAX_ANSWER_KEYS: usize = 768;
+pub const MAX_ANSWER_KEYS: usize = 1024;
 /// A listed entry closes as kept this long after it opened (owner clocks).
 pub const LISTED_TIMEOUT_MS: u64 = 30 * 24 * 3600 * 1000;
 /// R is never older than what this owner device first folded within this window.

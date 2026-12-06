@@ -72,8 +72,8 @@ const FAMILIES: &[(&str, f64, Owner, &[&str])] = &[
         Owner::Here,
         &["members", "roles", "nicknames", "twitch_usernames", "storage_pledges", "muted_members", "member_record", "member_events"],
     ),
-    ("bans", 0.6, Owner::Here, &["banned_members"]),
-    ("withdrawn asks", 0.3, Owner::Here, &["stamps.withdrawn"]),
+    ("bans", 0.58, Owner::Here, &["banned_members"]),
+    ("withdrawn asks", 0.28, Owner::Here, &["stamps.withdrawn"]),
     (
         "server name and lineage",
         0.01,
@@ -84,7 +84,7 @@ const FAMILIES: &[(&str, f64, Owner, &[&str])] = &[
         ],
     ),
     ("join key and lock", 0.42, Owner::SessionA, &["join_secret", "join_secrets_retired", "join_lock"]),
-    ("carried retires and re-folds", 1.33, Owner::SessionA, &["cp_retired", "cp_endorsed", "cp_posts_until", "cp_refolded"]),
+    ("carried retires and re-folds", 1.37, Owner::SessionA, &["cp_retired", "cp_endorsed", "cp_posts_until", "cp_refolded"]),
     ("the settling", 0.27, Owner::SessionA, &["cp_settles", "cp_roster"]),
     // Never in the state JSON (`skip_serializing`): its rows live in `crdt_ops`.
     ("op log", 0.0, Owner::Here, &["op_log"]),
@@ -644,7 +644,7 @@ fn the_state_at_every_cap_fits_one_checkpoint_and_one_settling() {
 
 /// The whole state, session A's families included, at the 12.5 MiB budget. Measured Dec 6
 /// with session A's caps after its review fixes: join key and lock 0.407, carried retires
-/// and re-folds 1.327, the settling 0.266 MiB; the whole state 12.258 MiB.
+/// and re-folds 1.367, the settling 0.266 MiB; the whole state 12.299 MiB.
 #[test]
 fn the_whole_state_at_every_cap_fits_the_budget() {
     let m = measure();

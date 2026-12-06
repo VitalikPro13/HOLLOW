@@ -106,7 +106,7 @@ under the cap, and the owner was not told.
   checkpoint carries 256 endorsed refs (fair by author; a ref dated after its retire is
   refused), 1,024 post windows (authors by standing), at most 128 answered re-fold entries
   (lowest standing going first) beside the 256 unanswered, 64 review items a page with the
-  continuation (which resumes inside a stamp group one op wrote past the page), and 768
+  continuation (which resumes inside a stamp group one op wrote past the page), and 1,024
   answer keys in all. The signed shapes (`hollow-refold1`, `hollow-refold-answer1`) are
   unchanged.
 - **Upgrade.** These rules ship under one fold-rules generation bump (`FOLD_RULES` 3, shared
@@ -137,11 +137,11 @@ bounds again. A 0.14 entry listed with up to 256 items keeps them until answered
 
 - The budget (Vitalik, Dec 6): the capped families, 512 live members and the largest
   settling may weigh 12.5 MiB together (was 12). With session A's caps the join key and
-  lock measure 0.407 MiB (was 53.36), the carried retires and re-folds 1.327 MiB (was
-  123.18), the settling 0.266 MiB, together 2.000 MiB of the 2.02 MiB A's shares take
-  (lock 0.42, carried 1.33, settling 0.27; pins gave 0.03 MiB of its share by agreement
-  with session B: a share, not a cap); the whole state at every cap with the largest
-  settling is 12.258 MiB (`the_whole_state_at_every_cap_fits_the_budget`). What session
+  lock measure 0.407 MiB (was 53.36), the carried retires and re-folds 1.367 MiB (was
+  123.18), the settling 0.266 MiB, together 2.040 MiB of the 2.06 MiB A's shares take
+  (lock 0.42, carried 1.37, settling 0.27; by agreement with session B pins gave 0.03 MiB
+  of its share, bans and withdrawn asks 0.02 MiB each: shares, not caps); the whole state at every cap with the largest
+  settling is 12.299 MiB (`the_whole_state_at_every_cap_fits_the_budget`). What session
   A's caps cost:
   - a staff device past the 256 grant keys of a change key holds no change key and cannot
     move the lock itself (with 8 devices each, more than 31 staff identities besides the
@@ -160,7 +160,7 @@ bounds again. A 0.14 entry listed with up to 256 items keeps them until answered
     page (the continuation), a 30-day timeout does not. When the answering device cannot
     walk the lane, a stamp group's last listed item is listed once more;
   - at most 128 answered re-fold entries ride a checkpoint (the lowest-standing author's
-    going first, then the oldest `at`), and past 768 answer keys in all the oldest answers
+    going first, then the oldest `at`), and past 1,024 answer keys in all the oldest answers
     keep only their outcome, signed again by the writing owner device (their history shows
     that device and no item lists);
   - 256 endorsed refs, fair by author. They live only until the ops they name are folded
