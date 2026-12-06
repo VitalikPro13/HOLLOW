@@ -68963,6 +68963,10 @@ async fn ar41_server(tags: [u8; 7], k_tag: u8) -> W3c1Cut {
     let m_id = master.peer_id();
     let (d1_id, d2_id) = (tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
     let (j_master, k_master) = (tag_kp(j_tag).peer_id(), tag_kp(k_tag).peer_id());
+    // Part C off: the owner's first checkpoint, whenever a witness lands, would fold the
+    // retires these tests read from the log into its base, and its cut clock (section 13
+    // rule 3) would admit the laptop's posts whatever the window says.
+    early_off(&j_master, true);
     super::resolver::seed_self(&m_id, &[d1_id.clone(), d2_id.clone()]);
     let mut roster = crate::identity::roster::Roster::genesis(&master, &tag_kp(r_tag), &tag_kp(d1_tag), super::roster_book::now_ms());
     roster.add_vouch(crate::identity::roster::sign_vouch(&tag_kp(d1_tag), &m_id, &roster.base(), &d2_id));

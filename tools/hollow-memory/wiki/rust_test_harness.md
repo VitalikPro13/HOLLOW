@@ -401,6 +401,19 @@ modelled). Tests `a15_leader_mixed_*`.
   join completes after it. A test whose joiner acts on the server waits for the joiner's own
   `expect_joined` first.
 
+## Flakes closed in track e15-ar41 (2026-12-06)
+
+- **A cut server's owner checkpoints on its own (part C, HOL-SEC-230).** Once a member
+  witnessed it, the owner's tick writes the first checkpoint after any cadence op
+  (admission, retire). `ar41_a_*` (built on a copy of the w3c1 setup without its
+  `early_off`) failed 9 in 10 on the VM and 3 in 5 on the mini: the checkpoint folded the
+  `DeviceRetired` the test then read from `op_log` ("the retire's window"; on a member, the
+  first mint gone from the window list). Its cut clock (`cp_cut`, section 13 rule 3) also
+  admits every post dated before it, so a post-gate assertion after an unplanned checkpoint
+  proves nothing. A test that reads retires, windows or the post gate on a cut server calls
+  `early_off(owner, true)` before the founding (as `w3c1_cut_server_by` does), and turns
+  part C on only where the checkpoint is the subject.
+
 ## Waits that a duplicate or an earlier frame can satisfy (session 22, 2026-10-01)
 
 Three load-only flakes in one session had one shape: the wait matched SOME event or frame,
