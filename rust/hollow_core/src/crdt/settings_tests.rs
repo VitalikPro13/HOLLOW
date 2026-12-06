@@ -157,11 +157,12 @@ fn every_setting_the_app_writes_is_on_the_list() {
     assert!(missing.is_empty(), "keys the app writes that the fold refuses: {missing:?}");
 }
 
-/// HOL-SEC-262 (DESIGN section 20): a key a newer build adds is refused and parked here,
-/// shows nothing, and lands when this replica updates and refolds.
+/// HOL-SEC-262 (DESIGN section 20): a key a newer build adds is refused and held in
+/// memory here, never stored, shows nothing, and lands after this replica updates and a
+/// catch-up hands the op over again.
 #[test]
 fn a_newer_builds_setting_parks_here_and_lands_after_the_upgrade() {
-    limits::clear_for_test();
+    let _switches = limits::test_switches();
     let (mut s, _) = owner();
     let op = s.create_op(set("newer_key", "on"));
     s.ingest_remote(std::slice::from_ref(&op));
@@ -208,4 +209,26 @@ fn unknown_settings_share_one_budget_in_key_order() {
     let mut kept: Vec<&str> = s.settings.keys().map(String::as_str).collect();
     kept.sort_unstable();
     assert_eq!(kept, ["is_nsfw", "newer_a", "newer_b"]);
+}
+
+/// Founding names were never bounded before this build and a founding op cannot be
+/// re-signed: one the rename rule would refuse still founds the server, unnamed, so no
+/// checkpoint of it carries the name.
+#[test]
+fn a_founding_name_past_the_bound_founds_the_server_unnamed() {
+    let longest = "n".repeat(limits::MAX_SERVER_NAME_CHARS);
+    let cases = [(longest.clone(), longest.as_str()), ("n".repeat(limits::MAX_SERVER_NAME_CHARS + 1), ""), ("a\tb".into(), "")];
+    for (name, shown) in cases {
+        let (kp, oid, pk) = crate::crdt::testkeys::keys(1);
+        let (founder, founding) = ServerState::found(name.clone(), oid.clone(), kp, pk);
+        let (kp, id, pk) = crate::crdt::testkeys::keys(9);
+        let mut replica = ServerState::skeleton(founding.server_id.clone());
+        replica.set_hlc(crate::crdt::hlc::Hlc::new(id));
+        replica.set_signer(kp, pk);
+        replica.ingest_remote(std::slice::from_ref(&founding));
+        for s in [&founder, &replica] {
+            assert_eq!(s.current_owner().as_deref(), Some(oid.as_str()), "{} chars: the server is founded", name.len());
+            assert_eq!(s.name.read(), shown, "{} chars", name.len());
+        }
+    }
 }

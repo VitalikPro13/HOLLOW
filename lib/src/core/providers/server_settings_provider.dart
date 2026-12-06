@@ -1,5 +1,6 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
@@ -273,6 +274,18 @@ class ServerSettingsDraftNotifier
           throw ServerDraftError(
               "Max can't be below the current member count ($count).");
         }
+      }
+      // Before any write: a field the fold would refuse says why, not "saved".
+      if (name != _baseline.name.trim() && !FoldText.serverNameFits(name)) {
+        throw ServerDraftError(foldTooLong('That server name'));
+      }
+      if (sent.description != _baseline.description &&
+          !FoldText.descriptionFits(sent.description.trim())) {
+        throw ServerDraftError(foldTooLong('That description'));
+      }
+      if (sent.nick != _baseline.nick &&
+          !FoldText.nicknameFits(sent.nick.trim())) {
+        throw ServerDraftError(foldTooLong('That nickname'));
       }
       // Blank asks for the default; Rust refuses an empty value.
       final paceChanged = sent.pace.trim() != _baseline.pace.trim();

@@ -38,7 +38,7 @@ checkpoint, with the consequences described in HOL-SEC-260.
   only, all its reader decodes, so its 256 KiB bound never doubles by escaping in a
   checkpoint. The new owner-only `fresh_member_pace` (HOL-SEC-264) is on
   the list, 1 to 5,000.
-- **Server name**: 1 to 100 characters, no control character.
+- **Server name**: 1 to 100 characters, no control character. A founding op naming any other founds the server unnamed: older builds never bounded the founding name, and refusing a founding op that cannot be re-signed would orphan the server.
 - **Channel layout**: must parse, at most `MAX_LAYOUT_ITEMS` = 700 entries (the channel cap
   plus 200), a category name at most 100 characters, each channel entry a valid channel id.
 - **Whole states.** A checkpoint base and a legacy state on load drop a listed setting whose
@@ -72,7 +72,7 @@ previous valid value, so 0.15 is never looser. A 0.14.x replica stores
 
 `crdt::settings_tests`: `an_unknown_setting_key_is_refused`,
 `each_listed_setting_takes_values_up_to_its_bound`,
-`an_over_long_setting_value_keeps_the_previous_one`, `server_names_and_layouts_are_bounded`,
+`an_over_long_setting_value_keeps_the_previous_one`, `server_names_and_layouts_are_bounded`, `a_founding_name_past_the_bound_founds_the_server_unnamed`,
 `a_whole_state_drops_what_no_op_could_write`, `every_setting_the_app_writes_is_on_the_list`,
 `a_newer_builds_setting_parks_here_and_lands_after_the_upgrade`,
 `the_still_icon_takes_only_the_base64_its_reader_decodes`,

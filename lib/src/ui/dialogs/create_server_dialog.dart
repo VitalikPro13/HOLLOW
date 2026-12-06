@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -182,6 +183,7 @@ class _AddServerDialogState extends ConsumerState<_AddServerDialog> {
         HollowTextField(
           controller: _name,
           hintText: 'My Awesome Server',
+          inputFormatters: FoldText.nameFormatters(FoldText.serverNameChars),
           errorText: _createError,
           onChanged: (_) => setState(() => _createError = null),
           onSubmitted: (_) => _create(),

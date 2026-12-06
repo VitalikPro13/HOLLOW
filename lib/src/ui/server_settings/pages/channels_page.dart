@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
 import 'package:hollow/src/core/moderation_format.dart';
@@ -111,6 +112,9 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
       hintText: 'Category name',
       initial: '',
       confirmLabel: 'Add',
+      inputFormatters: FoldText.nameFormatters(FoldText.nameChars),
+      validator: (name) =>
+          FoldText.nameFits(name) ? null : foldTooLong('That name'),
       onSubmit: (name) => _stage((l) => l.add(CategoryItem(name))),
     );
   }
@@ -122,6 +126,9 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
       hintText: 'Category name',
       initial: current,
       confirmLabel: 'Rename',
+      inputFormatters: FoldText.nameFormatters(FoldText.nameChars),
+      validator: (name) =>
+          FoldText.nameFits(name) ? null : foldTooLong('That name'),
       onSubmit: (name) => _stage((l) => l[index] = CategoryItem(name)),
     );
   }
@@ -690,6 +697,9 @@ class _ChannelPanel extends ConsumerWidget {
       hintText: 'Channel name',
       initial: channel.name,
       confirmLabel: 'Rename',
+      inputFormatters: FoldText.nameFormatters(FoldText.nameChars),
+      validator: (name) =>
+          FoldText.nameFits(name) ? null : foldTooLong('That name'),
       onSubmit: (name) async {
         if (name == channel.name) return;
         await crdt_api.renameChannel(

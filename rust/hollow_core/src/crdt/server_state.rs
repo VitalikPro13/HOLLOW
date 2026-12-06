@@ -1493,7 +1493,11 @@ impl ServerState {
                 // `op_allowed` admits a founding op only on an ownerless state; the
                 // guard keeps a local replay path from re-seating anyone.
                 if self.current_owner().is_none() {
-                    self.seed_founder(name, owner_peer_id, at);
+                    // Older builds never bounded a founding name and the op cannot be
+                    // re-signed, so a name the rename rule refuses founds the server
+                    // unnamed instead of refusing it, and never enters a checkpoint.
+                    let fits = self.folds_as_014() || super::limits::valid_text(name, super::limits::MAX_SERVER_NAME_CHARS);
+                    self.seed_founder(if fits { name } else { "" }, owner_peer_id, at);
                 }
             }
 
@@ -3026,7 +3030,7 @@ impl ServerState {
             CrdtPayload::LabelAssigned { label_id, peer_id } => {
                 self.is_member(peer_id)
                     && self.labels.contains_key(label_id)
-                    && (!new || self.assignment_fits(peer_id, label_id))
+                    && (!new || self.assignment_fits(peer_id, label_id, has(Permission::MANAGE_ROLES)))
                     && (self.self_toggles(&op.author, peer_id, label_id) || has(Permission::MANAGE_ROLES))
             }
             // Only a label the member holds, live or dead (HOL-SEC-263): anything else
@@ -3111,18 +3115,19 @@ impl ServerState {
         self.labels.len() < MAX_LABELS && (self.stamps.labels.contains_key(id) || slots < MAX_LABEL_SLOTS)
     }
 
-    /// A member holds at most so many live labels, and so many remembered.
-    fn assignment_fits(&self, member: &str, label_id: &str) -> bool {
-        use super::limits::{MAX_LABELS_PER_MEMBER, MAX_REMEMBERED_LABELS_PER_MEMBER};
+    /// A member holds at most so many live labels, and so many remembered; a fresh one
+    /// the member toggles itself fits only under the share its own toggles may fill.
+    fn assignment_fits(&self, member: &str, label_id: &str, staff: bool) -> bool {
+        use super::limits::{MAX_LABELS_PER_MEMBER, MAX_REMEMBERED_LABELS_PER_MEMBER, MAX_SELF_REMEMBERED_LABELS};
         let held = self.label_assignments.get(member);
         if held.is_some_and(|l| l.iter().any(|id| id == label_id)) {
             return true;
         }
         let live = held.map_or(0, |l| l.iter().filter(|id| self.labels.contains_key(*id)).count());
         let remembered = self.stamps.assigned.get(member);
+        let cap = if staff { MAX_REMEMBERED_LABELS_PER_MEMBER } else { MAX_SELF_REMEMBERED_LABELS };
         live < MAX_LABELS_PER_MEMBER
-            && (remembered.is_some_and(|r| r.contains_key(label_id))
-                || remembered.map_or(0, HashMap::len) < MAX_REMEMBERED_LABELS_PER_MEMBER)
+            && (remembered.is_some_and(|r| r.contains_key(label_id)) || remembered.map_or(0, HashMap::len) < cap)
     }
 
     /// A live emote stays; a fresh one needs room under the cap the list shows.
@@ -6859,3 +6864,6 @@ mod floor_tests;
 #[cfg(test)]
 #[path = "table_014_tests.rs"]
 mod table_014_tests;
+#[cfg(test)]
+#[path = "app_bound_tests.rs"]
+mod app_bound_tests;

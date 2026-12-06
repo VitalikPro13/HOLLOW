@@ -1989,6 +1989,10 @@ pub(crate) async fn handle_create_server(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) {
+    if !crate::crdt::limits::valid_text(&name, crate::crdt::limits::MAX_SERVER_NAME_CHARS) {
+        deny(event_tx, "A server name is 1 to 100 characters").await;
+        return;
+    }
     // A self-certifying id: our master key and the founding op's nonce hash to it,
     // so any joiner can prove who owns the server without trusting who answers.
     let pk_b64 = base64::engine::general_purpose::STANDARD.encode(bundle_keypair.public_key_protobuf());

@@ -26,6 +26,11 @@ pub(crate) const MAX_LABEL_COLOR_BYTES: usize = 16;
 pub(crate) const MAX_LABELS_PER_MEMBER: usize = 16;
 pub(crate) const MAX_REMEMBERED_LABELS_PER_MEMBER: usize = 20;
 
+/// Of a member's remembered labels, how many the member's own toggles may fill: the rest
+/// is room only staff (`MANAGE_ROLES`) assign in, so nobody can take away staff's way to
+/// give them an access label.
+pub(crate) const MAX_SELF_REMEMBERED_LABELS: usize = 12;
+
 /// Bytes of a label id: the app writes `lbl-` and 8 hex digits.
 pub(crate) const MAX_LABEL_ID_BYTES: usize = 16;
 
@@ -90,7 +95,7 @@ pub(crate) fn setting_bound(key: &str) -> Option<usize> {
         return Some(64);
     }
     #[cfg(test)]
-    if let Some(max) = NEWER_SETTINGS.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(k, _)| k == key).map(|(_, m)| *m) {
+    if let Some(max) = switches::read(|s| s.newer.iter().find(|(k, _)| k == key).map(|(_, m)| *m)) {
         return Some(max);
     }
     SETTINGS.iter().find(|(k, _)| *k == key).map(|(_, max)| *max)
@@ -98,11 +103,8 @@ pub(crate) fn setting_bound(key: &str) -> Option<usize> {
 
 /// Test only: keys a newer build lists, for the upgrade the test plays.
 #[cfg(test)]
-static NEWER_SETTINGS: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
-
-#[cfg(test)]
 pub(crate) fn learn_setting_for_test(key: &str, max: usize) {
-    NEWER_SETTINGS.lock().unwrap_or_else(|p| p.into_inner()).push((key.to_string(), max));
+    switches::write(|s| s.newer.push((key.to_string(), max)));
 }
 
 /// A server name: 1 to 100 characters, none a control character.
@@ -149,21 +151,16 @@ pub(crate) use super::dominance::{WITHDRAWN_MAX, WITHDRAWN_PER_JOINER};
 /// [`ELEM_FLOOR_LAG_MS`], or a test's.
 pub(crate) fn elem_floor_lag_ms() -> u64 {
     #[cfg(test)]
-    if let Some(lag) = TEST_LAG.lock().ok().and_then(|l| *l) {
+    if let Some(lag) = switches::read(|s| s.lag) {
         return lag;
     }
     ELEM_FLOOR_LAG_MS
 }
 
-#[cfg(test)]
-static TEST_LAG: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
-
 /// A test's element floor lag; `None` restores the real one.
 #[cfg(test)]
 pub(crate) fn set_elem_floor_lag_for_test(lag: Option<u64>) {
-    if let Ok(mut l) = TEST_LAG.lock() {
-        *l = lag;
-    }
+    switches::write(|s| s.lag = lag);
 }
 
 /// Bytes of a Twitch username (Twitch's own limit).
@@ -217,7 +214,7 @@ pub(crate) const PACE_FROM_MS: u64 = 1_796_083_200_000;
 /// The pace in force for a server whose owner set `setting` (or nothing).
 pub(crate) fn fresh_member_pace(setting: Option<&str>) -> u32 {
     #[cfg(test)]
-    if let Some(pace) = test_pace() {
+    if let Some(pace) = switches::read(|s| s.pace) {
         return pace;
     }
     setting
@@ -226,20 +223,10 @@ pub(crate) fn fresh_member_pace(setting: Option<&str>) -> u32 {
         .unwrap_or(DEFAULT_FRESH_MEMBER_PACE)
 }
 
-#[cfg(test)]
-static TEST_PACE: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
-
-#[cfg(test)]
-fn test_pace() -> Option<u32> {
-    TEST_PACE.lock().ok().and_then(|p| *p)
-}
-
 /// A test's pace, over any setting; `None` restores the setting's.
 #[cfg(test)]
 pub(crate) fn set_pace_for_test(pace: Option<u32>) {
-    if let Ok(mut p) = TEST_PACE.lock() {
-        *p = pace;
-    }
+    switches::write(|s| s.pace = pace);
 }
 
 /// A parked joiner's first wait between live asks; each unanswered one doubles it up to
@@ -255,7 +242,7 @@ pub(crate) const JOIN_WAIT_MAX_STEP: u8 = 5;
 /// do not ask together.
 pub(crate) fn join_wait_ms(step: u8, roll: u64) -> u64 {
     #[cfg(test)]
-    if let Some(wait) = TEST_JOIN_WAIT.lock().ok().and_then(|w| *w) {
+    if let Some(wait) = switches::read(|s| s.wait) {
         return wait;
     }
     roll % (join_wait_cap_ms(step) + 1)
@@ -266,44 +253,98 @@ pub(crate) fn join_wait_cap_ms(step: u8) -> u64 {
     JOIN_WAIT_BASE_MS.saturating_mul(1u64 << step.min(JOIN_WAIT_MAX_STEP)).min(JOIN_WAIT_MAX_MS)
 }
 
-#[cfg(test)]
-static TEST_JOIN_WAIT: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
-
 /// A test's exact joiner wait, no jitter; `None` restores the drawn one.
 #[cfg(test)]
 pub(crate) fn set_join_wait_for_test(wait: Option<u64>) {
-    if let Ok(mut w) = TEST_JOIN_WAIT.lock() {
-        *w = wait;
-    }
+    switches::write(|s| s.wait = wait);
 }
 
-/// Test only: identities whose replicas fold as 0.14.x does, none of this track's rules.
-#[cfg(test)]
-static OLD_FOLDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(Default::default);
-
+/// Test only: identities whose replicas fold as 0.14.x does, none of this track's rules
+/// (`"*"`: every replica).
 #[cfg(test)]
 pub(crate) fn fold_as_014(master: &str, old: bool) {
-    let mut set = OLD_FOLDS.lock().unwrap_or_else(|p| p.into_inner());
-    if old {
-        set.insert(master.to_string());
-    } else {
-        set.remove(master);
-    }
+    switches::write(|s| {
+        if old {
+            s.old_folds.insert(master.to_string());
+        } else {
+            s.old_folds.remove(master);
+        }
+    });
 }
 
 #[cfg(test)]
 pub(crate) fn folds_as_014(master: &str) -> bool {
-    OLD_FOLDS.lock().unwrap_or_else(|p| p.into_inner()).contains(master)
+    switches::read(|s| s.old_folds.contains(master).then_some(())).is_some()
+}
+
+/// Ends every switch this thread's test set (and, inside a runtime, the harness's).
+#[cfg(test)]
+pub(crate) fn clear_for_test() {
+    switches::write(|s| *s = Default::default());
+    switches::LOCAL.with(|l| *l.borrow_mut() = Default::default());
+}
+
+/// A unit test's switches, ended when it drops, pass or panic.
+#[cfg(test)]
+#[must_use]
+pub(crate) struct TestSwitches(());
+
+#[cfg(test)]
+pub(crate) fn test_switches() -> TestSwitches {
+    clear_for_test();
+    TestSwitches(())
 }
 
 #[cfg(test)]
-pub(crate) fn clear_for_test() {
-    set_pace_for_test(None);
-    set_elem_floor_lag_for_test(None);
-    set_join_wait_for_test(None);
-    NEWER_SETTINGS.lock().unwrap_or_else(|p| p.into_inner()).clear();
-    OLD_FOLDS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+impl Drop for TestSwitches {
+    fn drop(&mut self) {
+        clear_for_test();
+    }
+}
+
+/// Where the test switches live. A plain test sets them for its own thread only, so
+/// `cargo test` threads never see each other's; a harness test, inside its runtime,
+/// sets them for every node task it spawns, and only code inside a runtime reads those.
+#[cfg(test)]
+mod switches {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    pub(super) struct Switches {
+        pub(super) pace: Option<u32>,
+        pub(super) lag: Option<u64>,
+        pub(super) wait: Option<u64>,
+        pub(super) newer: Vec<(String, usize)>,
+        pub(super) old_folds: HashSet<String>,
+    }
+
+    thread_local! {
+        pub(super) static LOCAL: RefCell<Switches> = RefCell::new(Switches::default());
+    }
+    static RUNTIME: Mutex<Option<Switches>> = Mutex::new(None);
+
+    fn in_runtime() -> bool {
+        tokio::runtime::Handle::try_current().is_ok()
+    }
+
+    pub(super) fn read<T>(f: impl Fn(&Switches) -> Option<T>) -> Option<T> {
+        LOCAL.with(|l| f(&l.borrow())).or_else(|| {
+            if !in_runtime() {
+                return None;
+            }
+            RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(&f)
+        })
+    }
+
+    pub(super) fn write(f: impl FnOnce(&mut Switches)) {
+        if in_runtime() {
+            f(RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(Default::default));
+        } else {
+            LOCAL.with(|l| f(&mut l.borrow_mut()));
+        }
+    }
 }
 
 #[cfg(test)]

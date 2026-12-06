@@ -282,6 +282,44 @@ fn a_members_remembered_labels_are_capped() {
     assert!(try_op(&mut s, assign(&lbl(0), &m)), "a remembered one");
 }
 
+/// A member's own toggles fill only their share of the remembered labels: staff can
+/// still give that member an access label (HOL-SEC-263).
+#[test]
+fn a_members_own_toggles_leave_staff_room_for_an_access_label() {
+    let (mut s, _) = owner();
+    let m = member(&mut s, 5);
+    let toggle = |s: &mut ServerState, payload: CrdtPayload| {
+        let op = by(s, &m, payload);
+        let ok = s.op_allowed_by_rules(&op);
+        if ok {
+            s.apply_op(&op).unwrap();
+        }
+        ok
+    };
+    assert_eq!(
+        (limits::MAX_SELF_REMEMBERED_LABELS, limits::MAX_REMEMBERED_LABELS_PER_MEMBER),
+        (12, 20),
+        "the member's own share, and staff's 8 past it (HOL-SEC-263)",
+    );
+    for i in 0..limits::MAX_SELF_REMEMBERED_LABELS + 1 {
+        assert!(try_op(&mut s, label(i)));
+    }
+    for i in 0..limits::MAX_SELF_REMEMBERED_LABELS {
+        assert!(toggle(&mut s, assign(&lbl(i), &m)), "own toggle {i}");
+        assert!(toggle(&mut s, unassign(&lbl(i), &m)));
+    }
+    assert!(!toggle(&mut s, assign(&lbl(limits::MAX_SELF_REMEMBERED_LABELS), &m)), "a fresh toggle past the member's share");
+    assert!(toggle(&mut s, assign(&lbl(0), &m)), "a remembered one still toggles");
+
+    let access = CrdtPayload::LabelCreated { label_id: "lbl-acc00001".into(), name: "A".into(), color: "#a0b0c0".into(), access: true };
+    assert!(try_op(&mut s, access));
+    assert!(try_op(&mut s, assign("lbl-acc00001", &m)), "staff still gives the member an access label");
+    let admin = member(&mut s, 6);
+    apply_bare(&mut s, CrdtPayload::RoleChanged { peer_id: admin.clone(), role: MemberRole::Admin, priority: MemberRole::Admin.priority() });
+    let by_admin = by(&s, &admin, assign(&lbl(limits::MAX_SELF_REMEMBERED_LABELS), &m));
+    assert!(s.op_allowed_by_rules(&by_admin), "any MANAGE_ROLES author has the staff room");
+}
+
 /// In fold order (HLC): the assignment, then the leave, then a rejoin.
 #[test]
 fn a_leave_clears_the_members_labels_and_a_rejoin_has_none() {
