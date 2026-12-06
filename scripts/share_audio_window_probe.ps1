@@ -19,6 +19,15 @@
 #      [nothing captured: the host's tone never reaches the share]
 #   G  the shared app is a CHILD of the Hollow stand-in (a browser Hollow
 #      opened) [the host's tone never reaches the share]
+#   H  Hollow's OWN window is shared while a child Hollow started plays (the
+#      share-audio renderer, a browser it opened) [nothing captured]
+#   I  an Explorer window: a stand-in named explorer.exe (not above the
+#      capturer, as when Hollow's launcher has exited) plays, and so does an
+#      app it started [nothing captured: a shell host's tree is the desktop]
+#
+# The Hollow stand-in runs as hollow.exe and the Explorer stand-in as
+# explorer.exe (renamed copies of powershell.exe in -Dir), so the capturer
+# judges them by the images it judges the real ones by.
 #
 # Needs a desktop session (a window handle, process loopback). From ssh, pass
 # -Desktop: the script re-runs itself in the logged-in desktop session through
@@ -32,7 +41,7 @@
 param(
     [string]$Exe = '',
     [string]$Dir = (Join-Path $env:TEMP 'hollow_share_audio_probe'),
-    [string[]]$Cases = @('A', 'B', 'D', 'E', 'F', 'G'),
+    [string[]]$Cases = @('A', 'B', 'D', 'E', 'F', 'G', 'H', 'I'),
     [switch]$Desktop,
     # Internal roles: the stand-in app and the stand-in Hollow.
     [string]$Role = 'main',
@@ -44,7 +53,9 @@ param(
     [string]$ChildWav = '',
     [string]$ShareTag = '',
     [string]$Case = '',
-    [int]$Duration = 5
+    [int]$Duration = 5,
+    [switch]$OwnWindow,
+    [string]$ChildImage = 'app'
 )
 $ErrorActionPreference = 'Continue'
 # -File hands "-Cases A,B" over as one string.
@@ -74,10 +85,15 @@ function Quote-Args([string[]]$a) { $a | ForEach-Object { if ($_ -match '\s') { 
 # window's app by image name, so a stand-in named powershell.exe would also
 # pull in any other PowerShell on the desktop that plays sound.
 $appHost = Join-Path $Dir 'hollowprobeapp.exe'
+$images = @{
+    app = $appHost
+    hollow = (Join-Path $Dir 'host\hollow.exe')
+    explorer = (Join-Path $Dir 'shell\explorer.exe')
+}
 
-function Start-Role([string[]]$roleArgs) {
+function Start-Role([string[]]$roleArgs, [string]$Image = 'app') {
     $base = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $self, '-Dir', $Dir, '-Exe', $Exe)
-    Start-Process -FilePath $appHost -WindowStyle Hidden -PassThru -ArgumentList (Quote-Args ($base + $roleArgs))
+    Start-Process -FilePath $images[$Image] -WindowStyle Hidden -PassThru -ArgumentList (Quote-Args ($base + $roleArgs))
 }
 
 function Stop-Tree([int]$procId) {
@@ -111,7 +127,9 @@ if ($Role -eq 'app') {
         $t = "$ChildTag$($script:gen)"
         $a = @('-Role', $ChildRole, '-Tag', $t, '-Wav', $ChildWav, '-PlayNow', '-Duration', "$Duration")
         if ($ShareTag) { $a += @('-ShareTag', $ShareTag, '-Case', $Case) }
-        $script:child = Start-Role $a
+        $img = 'app'
+        if ($ChildRole -eq 'host') { $img = 'hollow' }
+        $script:child = Start-Role $a $img
     }
     if ($PlayNow) { Play-Wav }
     Set-Content -Path (Join-Path $Dir "hwnd_$Tag.txt") -Value "$hwnd $PID"
@@ -132,7 +150,8 @@ if ($Role -eq 'app') {
 
 # ---- role: the Hollow stand-in ---------------------------------------------
 # Plays the "call voices", optionally starts an app as its own child, and runs
-# the capturer as its child on the window named by -ShareTag.
+# the capturer as its child on the window named by -ShareTag (-OwnWindow: its
+# own window, which it then has).
 if ($Role -eq 'host') {
     $player = New-Object System.Media.SoundPlayer $Wav
     $player.PlayLooping()
@@ -140,7 +159,14 @@ if ($Role -eq 'host') {
     if ($ChildRole -eq 'app') {
         $app = Start-Role @('-Role', 'app', '-Tag', $ChildTag, '-Wav', $ChildWav, '-PlayNow')
     }
-    Set-Content -Path (Join-Path $Dir "hwnd_$Tag.txt") -Value "0 $PID"
+    $ownHwnd = 0
+    if ($OwnWindow) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $form = New-Object System.Windows.Forms.Form
+        $form.Text = "hollow-share-probe-$Tag"
+        $ownHwnd = $form.Handle.ToInt64()
+    }
+    Set-Content -Path (Join-Path $Dir "hwnd_$Tag.txt") -Value "$ownHwnd $PID"
     $hwnd = ((Wait-File "hwnd_$ShareTag.txt") -split ' ')[0]
     Start-Sleep -Milliseconds 800  # the sessions open
     $cap = Start-Capture $Case @('--window-hwnd', $hwnd) $Duration
@@ -175,7 +201,12 @@ if ($Desktop) {
 
 Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $out | Out-Null
-if (-not (Test-Path $appHost)) { Copy-Item (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') $appHost }
+foreach ($img in $images.Values) {
+    if (-not (Test-Path $img)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $img) | Out-Null
+        Copy-Item (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') $img
+    }
+}
 Get-ChildItem $Dir -File | Where-Object { $_.Name -match '^(play|stop|respawn|hwnd)_' -or $_.Name -like '*.done' } |
     Remove-Item -Force -ErrorAction SilentlyContinue
 $log = Join-Path $out 'probe.log'
@@ -303,10 +334,32 @@ try {
 
     if ($Cases -contains 'G') {
         L 'G the shared app is a child of the Hollow stand-in'
-        $h = Start-Role @('-Role', 'host', '-Tag', 'H2', '-Wav', $tone, '-ChildRole', 'app', '-ChildTag', 'W2', '-ChildWav', $silence, '-ShareTag', 'W2', '-Case', 'G', '-Duration', '5')
+        $h = Start-Role @('-Role', 'host', '-Tag', 'H2', '-Wav', $tone, '-ChildRole', 'app', '-ChildTag', 'W2', '-ChildWav', $silence, '-ShareTag', 'W2', '-Case', 'G', '-Duration', '5') 'hollow'
         Wait-File 'G.done' 40000 | Out-Null
         $lv = Get-Levels 'G'; Show 'G' $lv
         Verdict 'G' (Quiet $lv @(0, 1, 2, 3)) "the host's tone never reaches the share"
+        Stop-Apps
+    }
+
+    if ($Cases -contains 'H') {
+        L "H Hollow's own window is shared while a child it started plays"
+        $h = Start-Role @('-Role', 'host', '-Tag', 'H3', '-Wav', $silence, '-OwnWindow', '-ChildRole', 'app', '-ChildTag', 'K', '-ChildWav', $tone, '-ShareTag', 'H3', '-Case', 'H', '-Duration', '5') 'hollow'
+        Wait-File 'H.done' 40000 | Out-Null
+        $lv = Get-Levels 'H'; Show 'H' $lv
+        Verdict 'H' (Quiet $lv @(0, 1, 2, 3)) "the child's tone never reaches the share"
+        Stop-Apps
+    }
+
+    if ($Cases -contains 'I') {
+        L 'I an Explorer window whose explorer.exe plays, as does an app it started'
+        $x = Start-Role @('-Role', 'app', '-Tag', 'X', '-Wav', $tone, '-PlayNow', '-ChildRole', 'app', '-ChildTag', 'Y', '-ChildWav', $tone) 'explorer'
+        $hw = ((Wait-File 'hwnd_X.txt') -split ' ')[0]
+        Wait-File 'hwnd_Y1.txt' | Out-Null
+        Start-Sleep -Milliseconds 1000
+        $p = Start-Capture 'I' @('--window-hwnd', $hw) 5
+        $p.WaitForExit(20000) | Out-Null
+        $lv = Get-Levels 'I'; Show 'I' $lv
+        Verdict 'I' (Quiet $lv @(0, 1, 2, 3)) "neither the stand-in shell's nor its app's tone reaches the share"
         Stop-Apps
     }
 } catch {

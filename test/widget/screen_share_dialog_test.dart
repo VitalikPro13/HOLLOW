@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:hollow/src/core/services/desktop_capture_support.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_chip.dart';
@@ -11,7 +12,7 @@ import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/dialogs/screen_share_dialog.dart';
 
 class _Source extends DesktopCapturerSource {
-  _Source(this.id, this.name, this.type);
+  _Source(this.id, this.name, this.type, {this.pid = 0});
 
   @override
   final String id;
@@ -19,6 +20,8 @@ class _Source extends DesktopCapturerSource {
   final String name;
   @override
   final SourceType type;
+  @override
+  final int pid;
   @override
   Uint8List? get thumbnail => null;
   @override
@@ -107,6 +110,36 @@ HollowButton _share(WidgetTester tester) =>
 void main() {
   final screen = _Source('0', 'Screen 1', SourceType.Screen);
   final window = _Source('1234', 'Notes', SourceType.Window);
+
+  testWidgets('Hollow\'s own windows are never offered', (tester) async {
+    // #185 review: sharing Hollow's window with audio would carry the call.
+    DesktopCaptureSupport.debugOwnPid = 4242;
+    DesktopCaptureSupport.debugWindowPidOf =
+        (hwnd) => hwnd == 777 || hwnd == 778 ? 4242 : 9000 + hwnd;
+    addTearDown(() {
+      DesktopCaptureSupport.debugOwnPid = null;
+      DesktopCaptureSupport.debugWindowPidOf = null;
+    });
+    final capturer = _Capturer([
+      screen,
+      window,
+      _Source('777', 'Hollow', SourceType.Window),
+      _Source('555', 'Hollow pop-out', SourceType.Window, pid: 4242),
+    ]);
+    await _open(tester, _Sources(capturer));
+    await tester.tap(find.text('Windows'));
+    await tester.pump();
+    expect(find.text('Notes'), findsOneWidget);
+    expect(find.text('Hollow'), findsNothing);
+    expect(find.text('Hollow pop-out'), findsNothing);
+
+    capturer.added.add(_Source('778', 'Hollow call', SourceType.Window));
+    capturer.added.add(_Source('901', 'Browser', SourceType.Window));
+    await tester.pump();
+    expect(find.text('Hollow call'), findsNothing);
+    expect(find.text('Browser'), findsOneWidget);
+    await _close(tester);
+  });
 
   testWidgets('a macOS permission denial says how to allow it', (tester) async {
     await _open(tester, _Sources(_Capturer(const []), permitted: false));

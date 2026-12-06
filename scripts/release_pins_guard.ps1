@@ -103,13 +103,73 @@ function Assert-SameBinary([string]$Label, [string]$Source, [string]$Pin, [strin
 # The share audio capturer is built from the repo (scripts\build_screen_audio.ps1), not
 # pinned, and flutter build only copies whatever build it finds: the Release copy must
 # be that build, and the build newer than every source it is made from (#185).
+# The quoted includes a Windows build of $Text compiles. Blocks under a macro whose state
+# on Windows is known (_WIN32 defined; __linux__, __APPLE__ not) count only when taken;
+# any other condition counts as taken, so a header is never left out by guesswork.
+function Get-WindowsIncludes([string]$Text) {
+    $known = @{ '_WIN32' = $true; '_WIN64' = $true; '_MSC_VER' = $true; '__linux__' = $false; '__APPLE__' = $false; '__unix__' = $false; '__ANDROID__' = $false; 'HAVE_X11' = $false }
+    $stack = [System.Collections.Generic.List[hashtable]]::new()
+    $out = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in ($Text -split "`n")) {
+        if ($line -match '^\s*#\s*(ifdef|ifndef)\s+(\w+)') {
+            if ($known.ContainsKey($Matches[2])) { $stack.Add(@{ known = $true; taken = ($known[$Matches[2]] -eq ($Matches[1] -eq 'ifdef')) }) }
+            else { $stack.Add(@{ known = $false; taken = $true }) }
+        } elseif ($line -match '^\s*#\s*if\b') {
+            $stack.Add(@{ known = $false; taken = $true })
+        } elseif ($line -match '^\s*#\s*elif\b') {
+            if ($stack.Count) { $stack[$stack.Count - 1] = @{ known = $false; taken = $true } }
+        } elseif ($line -match '^\s*#\s*else\b') {
+            if ($stack.Count -and $stack[$stack.Count - 1].known) { $stack[$stack.Count - 1].taken = -not $stack[$stack.Count - 1].taken }
+        } elseif ($line -match '^\s*#\s*endif\b') {
+            if ($stack.Count) { $stack.RemoveAt($stack.Count - 1) }
+        } elseif ($line -match '^\s*#\s*include\s+"([^"]+)"') {
+            if (-not @($stack | Where-Object { -not $_.taken }).Count) { $out.Add($Matches[1]) }
+        }
+    }
+    return , $out
+}
+
+# The files the Windows capturer build compiles: CMakeLists.txt, its COMMON_SOURCES and
+# if(WIN32) lists, and every header those include from the repo (followed transitively).
+# A Linux- or macOS-only source never makes the Windows build stale.
+function Get-CapturerWindowsSources([string]$App) {
+    $cmake = Join-Path $App 'CMakeLists.txt'
+    if (-not (Test-Path -LiteralPath $cmake)) { throw "No capturer CMakeLists.txt at $cmake." }
+    $text = [System.IO.File]::ReadAllText($cmake)
+    $common = [regex]::Match($text, '(?s)set\(COMMON_SOURCES(.*?)\)')
+    $win = [regex]::Match($text, '(?s)if\(WIN32\)\s*list\(APPEND COMMON_SOURCES(.*?)\)')
+    if (-not $common.Success -or -not $win.Success) { throw 'Cannot read the capturer source lists from CMakeLists.txt.' }
+    $files = [System.Collections.Generic.List[string]]::new()
+    $files.Add((Resolve-Path -LiteralPath $cmake).Path)
+    foreach ($name in (($common.Groups[1].Value + ' ' + $win.Groups[1].Value) -split '\s+' | Where-Object { $_ })) {
+        $f = Join-Path $App $name
+        if (-not (Test-Path -LiteralPath $f)) { throw "CMakeLists.txt names $name, which does not exist." }
+        $files.Add((Resolve-Path -LiteralPath $f).Path)
+    }
+    # Quoted includes resolve beside the including file, then the target's include dirs.
+    $dirs = @($App, (Join-Path $App '../../windows'))
+    for ($i = 0; $i -lt $files.Count; $i++) {
+        if ($files[$i] -like '*CMakeLists.txt') { continue }
+        foreach ($inc in (Get-WindowsIncludes ([System.IO.File]::ReadAllText($files[$i])))) {
+            foreach ($d in @((Split-Path -Parent $files[$i])) + $dirs) {
+                $h = Join-Path $d $inc
+                if (Test-Path -LiteralPath $h) {
+                    $full = (Resolve-Path -LiteralPath $h).Path
+                    if (-not $files.Contains($full)) { $files.Add($full) }
+                    break
+                }
+            }
+        }
+    }
+    return @($files | ForEach-Object { Get-Item -LiteralPath $_ })
+}
+
 function Assert-CapturerCurrent([string]$Dir, [string]$Repo) {
     $app = Join-Path $Repo 'packages/flutter_webrtc/test_apps/screen_audio_test'
     $built = Join-Path $app 'build/Release/screen_audio_test.exe'
     if (-not (Test-Path -LiteralPath $built)) { throw "No capturer build at $built. Run scripts\build_screen_audio.ps1." }
     $at = (Get-Item -LiteralPath $built).LastWriteTimeUtc
-    $sources = @(Get-ChildItem -LiteralPath $app -File | Where-Object { $_.Extension -in '.cc', '.cpp', '.h' -or $_.Name -eq 'CMakeLists.txt' }) +
-        @(Get-ChildItem -LiteralPath (Join-Path $Repo 'packages/flutter_webrtc/windows') -File -Filter 'wasapi_loopback_capturer.*')
+    $sources = Get-CapturerWindowsSources $app
     $newer = @($sources | Where-Object { $_.LastWriteTimeUtc -gt $at })
     if ($newer.Count -gt 0) { throw "The capturer build is older than $($newer[0].Name). Run scripts\build_screen_audio.ps1." }
     $rel = Join-Path $Dir 'screen_audio_capturer.exe'

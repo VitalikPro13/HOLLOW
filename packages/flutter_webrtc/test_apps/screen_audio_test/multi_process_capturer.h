@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 class ProcessAudioCapturer;
@@ -51,10 +52,13 @@ class MultiProcessCapturer {
   void Stop();
 
   // While running, adds an INCLUDE capture for each pid not captured yet (an
-  // app that opens audio after the share began). Returns how many started.
-  // Start, Stop, AddSources, RemoveSources, ExitedPids and Pids are called from
-  // ONE thread: only that thread changes the source list's shape.
-  size_t AddSources(const std::vector<DWORD>& pids);
+  // app that opens audio after the share began). Returns the pids started.
+  // A pid whose process cannot be watched (no SYNCHRONIZE handle) is never
+  // captured; one that could not be watched or started is retried only after
+  // kRetryAfterMs. Start, Stop, AddSources, RemoveSources, ExitedPids and Pids
+  // are called from ONE thread: only that thread changes the source list's
+  // shape.
+  std::vector<DWORD> AddSources(const std::vector<DWORD>& pids);
   // Stops these pids' captures; their slots are reused by later adds.
   void RemoveSources(const std::vector<DWORD>& pids);
   // Captured pids whose process has exited.
@@ -67,7 +71,7 @@ class MultiProcessCapturer {
     std::unique_ptr<ProcessAudioCapturer> capturer;  // null = free slot
     DWORD pid = 0;
     // Held while captured: the pid cannot be reused by another process, and
-    // it signals the process's exit. Null when the process denies SYNCHRONIZE.
+    // it signals the process's exit.
     HANDLE process = nullptr;
     std::deque<int16_t> buffer;  // interleaved stereo, guarded by mix_mutex_
   };
@@ -81,6 +85,9 @@ class MultiProcessCapturer {
   // Grows only under mix_mutex_ (the mixer and capture threads read it there);
   // slots are never removed while running, so a capture's index stays valid.
   std::vector<std::unique_ptr<Source>> sources_;
+
+  // pid -> when it last failed to be watched or started (control thread).
+  std::unordered_map<DWORD, ULONGLONG> failed_at_;
 
   std::mutex mix_mutex_;          // guards sources_ growth + every buffer
   std::atomic<bool> running_{false};

@@ -37,6 +37,10 @@ ProcessAudioCapturer::ActivationHandler::ActivationHandler() {
   event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 }
 
+ProcessAudioCapturer::ActivationHandler::~ActivationHandler() {
+  if (event_) CloseHandle(event_);
+}
+
 HRESULT ProcessAudioCapturer::ActivationHandler::ActivateCompleted(
     IActivateAudioInterfaceAsyncOperation* operation) {
   HRESULT hr_activate = E_UNEXPECTED;
@@ -50,18 +54,18 @@ HRESULT ProcessAudioCapturer::ActivationHandler::ActivateCompleted(
   return S_OK;
 }
 
-void ProcessAudioCapturer::ActivationHandler::Wait() {
-  if (event_) {
-    WaitForSingleObject(event_, 5000);
-    CloseHandle(event_);
-    event_ = nullptr;
-  }
+bool ProcessAudioCapturer::ActivationHandler::Wait(HANDLE stop) {
+  if (!event_) return false;
+  HANDLE handles[2] = {event_, stop};
+  const DWORD n = stop ? 2 : 1;
+  return WaitForMultipleObjects(n, handles, FALSE, 5000) == WAIT_OBJECT_0;
 }
 
 // --- ProcessAudioCapturer ---
 
 ProcessAudioCapturer::ProcessAudioCapturer() {
   stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  ready_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 }
 
 ProcessAudioCapturer::~ProcessAudioCapturer() {
@@ -70,10 +74,14 @@ ProcessAudioCapturer::~ProcessAudioCapturer() {
     CloseHandle(stop_event_);
     stop_event_ = nullptr;
   }
+  if (ready_event_) {
+    CloseHandle(ready_event_);
+    ready_event_ = nullptr;
+  }
 }
 
 ComPtr<IAudioClient> ProcessAudioCapturer::ActivateProcessLoopback(
-    DWORD pid, bool include_mode) {
+    DWORD pid, bool include_mode, HANDLE stop) {
   AUDIOCLIENT_ACTIVATION_PARAMS activation_params = {};
   activation_params.ActivationType =
       AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
@@ -103,7 +111,10 @@ ComPtr<IAudioClient> ProcessAudioCapturer::ActivateProcessLoopback(
     return nullptr;
   }
 
-  handler->Wait();
+  if (!handler->Wait(stop)) {
+    CAPLOG("Activation did not complete (timed out or stopped)");
+    return nullptr;
+  }
 
   if (FAILED(handler->GetActivateResult())) {
     CAPLOG("Activation result failed 0x%08x", handler->GetActivateResult());
@@ -121,10 +132,18 @@ bool ProcessAudioCapturer::Start(FrameCallback cb, DWORD target_pid,
   target_pid_ = target_pid ? target_pid : GetCurrentProcessId();
   include_mode_ = include_mode;
   ResetEvent(stop_event_);
+  ResetEvent(ready_event_);
+  capturing_ = false;
 
   running_ = true;
   thread_ = std::thread([this]() { CaptureThread(); });
-  return true;
+  // Activation is asynchronous: a capture that never runs must not be
+  // reported as started (a per-app share would keep a slot that captures
+  // nothing and never retry it). Bounded by the activation's own 5 s.
+  WaitForSingleObject(ready_event_, 8000);
+  if (capturing_.load()) return true;
+  Stop();
+  return false;
 }
 
 // A capture thread that failed (activation refused, the process gone) has
@@ -144,6 +163,7 @@ void ProcessAudioCapturer::CaptureThread() {
   auto final_cleanup = [&]() {
     if (com_initialized) CoUninitialize();
     running_ = false;
+    SetEvent(ready_event_);
   };
 
   const char* mode_str = include_mode_ ? "INCLUDE" : "EXCLUDE";
@@ -155,7 +175,7 @@ void ProcessAudioCapturer::CaptureThread() {
 
   for (UINT32 rate : rates) {
     ComPtr<IAudioClient> client =
-        ActivateProcessLoopback(target_pid_, include_mode_);
+        ActivateProcessLoopback(target_pid_, include_mode_, stop_event_);
     if (!client) {
       CAPLOG("Activation failed for PID %u (%s)", target_pid_, mode_str);
       final_cleanup();
@@ -231,6 +251,8 @@ void ProcessAudioCapturer::CaptureThread() {
 
   CAPLOG("Capturing: %s PID %u, %uHz stereo 16-bit",
          mode_str, target_pid_, chosen_rate);
+  capturing_ = true;
+  SetEvent(ready_event_);
 
   // --- Capture loop ---
   const size_t frames_per_10ms = chosen_rate / 100;
@@ -292,4 +314,5 @@ void ProcessAudioCapturer::CaptureThread() {
   audio_client.Reset();
   CloseHandle(capture_event);
   if (com_initialized) CoUninitialize();
+  capturing_ = false;
 }

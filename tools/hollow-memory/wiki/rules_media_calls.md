@@ -618,18 +618,47 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   exe resolves the window again every second while the window's process lives (`RunPipeMode` ->
   `RefreshWindowSources` -> `MultiProcessCapturer::AddSources`/`RemoveSources`; a slot grows
   under `mix_mutex_`, its capture starts and stops OUTSIDE it, since frames take that lock) and
-  drops a capture whose process exited (a SYNCHRONIZE handle per source also pins its pid). The
-  decision is ONE platform-neutral function, `share_audio::PickShareSources`
-  (`share_audio_pick.cc`): only the TOP process of a family is captured (an INCLUDE takes the
-  whole tree; parent and child both = the child twice, +3 to +6 dB), and never Hollow or any
-  process above it (the capturer's own ancestor chain): their tree carries the call voices (an
-  Explorer window = explorer.exe = Hollow's parent). Walks never climb or chain through Hollow,
-  so a browser Hollow opened never reaches Hollow's tree. A parent link counts only when the
-  parent is not younger than the child (pid reuse). A snapshot without the capturer picks
-  nothing. A `ProcessAudioCapturer` whose thread gave up is still joined on Stop (else
-  std::terminate). `run_native_tests.sh share-pick`, `scripts/share_audio_window_probe.ps1`
-  (desktop session, `-Desktop` from ssh; cases A/D/E/F/G fail on the old exe). The release
-  builds the exe first and `Assert-CapturerCurrent` refuses a stale one.
+  drops a capture whose process exited. The window's SYNCHRONIZE handle is taken right after
+  the hwnd resolves and the hwnd re-checked (pid reuse in between = silence); every source needs
+  its own SYNCHRONIZE handle or is never captured (its exit would go unseen, its pid reusable).
+  `ProcessAudioCapturer::Start` returns only once the capture runs or failed (a failed
+  activation frees its slot, retried after 10 s); its activation wait also ends on Stop, so a
+  hung activation never blocks a removal or the 'Q' stop. A failed EXCLUDE (entire screen)
+  stays silent, NEVER plain system loopback (that carries the call voices).
+- The pick is ONE platform-neutral function, `share_audio::PickShareSources`
+  (`share_audio_pick.cc`), and every captured pid passes it again each look (a kept pid that
+  left the snapshot or no longer matches is dropped). Only the TOP process of a family is
+  captured (an INCLUDE takes the whole tree; parent and child both = the child twice, +3 to
+  +6 dB). Never captured, and never walked through: Hollow and every process above it (the
+  capturer's ancestor chain) plus the raw parent pid each names (a dead launcher's reused pid);
+  a WINDOW there picks nothing at all (Hollow's own window, an Explorer window whose explorer.exe
+  started Hollow, an editor whose terminal started it). Never captured anywhere: a process with
+  Hollow's or the capturer's image (`hollow.exe`, the capturer's parent's image, its own: the
+  voice and share-audio renderers) and every shell or system host (`IsShellOrSystemHost`:
+  explorer, sihost, svchost, dllhost, taskhostw, RuntimeBroker, ApplicationFrameHost, dwm,
+  audiodg, ...; explorer.exe's tree is most of the desktop whoever launched Hollow), and a
+  host's image names no app (the image rule is off for a host's window). A parent link counts
+  only when the parent is not younger than the child. A snapshot without the capturer picks
+  nothing. The share picker also leaves Hollow's own windows out (`DesktopCaptureSupport
+  .isOwnWindow`: the source id is the HWND, owner via `GetWindowThreadProcessId`).
+  `run_native_tests.sh share-pick`, `scripts/share_audio_window_probe.ps1` (desktop session,
+  `-Desktop` from ssh; stand-ins run as `hollow.exe` and `explorer.exe`; A/D/E/F/G fail on the
+  0.14 exe, H/I on the first #185 build), `test/widget/screen_share_dialog_test.dart`. The
+  release builds the exe first and `Assert-CapturerCurrent` refuses a stale one (it compares
+  only what the WIN32 build compiles: CMakeLists' common and `if(WIN32)` lists and the headers
+  they include under `_WIN32`).
+- Window shares that stay silent or over-capture BY DESIGN (fail closed unless said): a UWP
+  window (ApplicationFrameHost owns it, the app runs under svchost: both hosts) is silent; a
+  window whose process denies SYNCHRONIZE (some elevated or protected apps, unproven on
+  hardware) is silent and never re-resolved; a window above Hollow is silent (above). A
+  launcher that itself plays sound (Steam, a terminal) is captured as the top of the family, so
+  every app it started rides along: wider than the window, never Hollow (Hollow under it makes
+  the launcher "above Hollow", picked nothing). Linux (`PulseSinkInputCapturer`) does not yet
+  refuse Hollow's own window as its target (follow-up).
+- While we SEND a share with audio the mic servo is held per OWNER
+  (`ShareAudioLevel.setSendingShareAudio(ShareAudioOwner.voiceChannel|dmCall, on)`, held while
+  any owner holds): a DM ring that ended while we shared in a room released the room's hold.
+  `test/share_audio_servo_hold_owner_test.dart`.
 - `WebRtcService.onScreenAudioReceived` is ONE slot the voice channel and a DM call both set:
   each keeps its own closure and lets go only via `releaseScreenAudioReceived(own)`, never a
   bare `= null` (a DM ring ending while seated in a room cleared the room's and every share in

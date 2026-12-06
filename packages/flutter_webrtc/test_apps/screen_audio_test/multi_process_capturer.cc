@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 
 #include "capture_log.h"
 #include "process_audio_capturer.h"
@@ -21,6 +22,9 @@ constexpr size_t kFrameInterleaved = kFrameSamples * kChannels;  // 960
 // unbounded; drop oldest beyond it (latency stays bounded, like the plugin's
 // packet-queue drop).
 constexpr size_t kMaxBufferedInterleaved = kFrameInterleaved * 20;  // 200ms
+// A source that failed is not tried again sooner (each try can wait out an
+// activation, and the share re-resolves every second).
+constexpr ULONGLONG kRetryAfterMs = 10000;
 }  // namespace
 
 MultiProcessCapturer::MultiProcessCapturer() {
@@ -52,18 +56,33 @@ bool MultiProcessCapturer::Start(FrameCallback cb,
   running_ = true;
   mix_thread_ = std::thread([this]() { MixThread(); });
 
-  const size_t started = AddSources(pids);
+  const size_t started = AddSources(pids).size();
   CAPLOG("MultiCapturer: %zu/%zu source(s) capturing, mixer running",
          started, pids.size());
   return true;  // per-app path always "starts"; silence is valid output
 }
 
-size_t MultiProcessCapturer::AddSources(const std::vector<DWORD>& pids) {
-  if (!running_.load()) return 0;
+std::vector<DWORD> MultiProcessCapturer::AddSources(
+    const std::vector<DWORD>& pids) {
+  std::vector<DWORD> started;
+  if (!running_.load()) return started;
+  const ULONGLONG now = GetTickCount64();
+  for (auto it = failed_at_.begin(); it != failed_at_.end();) {
+    it = now - it->second >= kRetryAfterMs ? failed_at_.erase(it) : std::next(it);
+  }
   std::vector<DWORD> have = Pids();
-  size_t started = 0;
   for (DWORD pid : pids) {
-    if (pid == 0 || std::find(have.begin(), have.end(), pid) != have.end()) {
+    if (pid == 0 || std::find(have.begin(), have.end(), pid) != have.end() ||
+        failed_at_.count(pid)) {
+      continue;
+    }
+    // Without the handle its exit goes unseen and its pid could pass to an
+    // unrelated process, captured for the rest of the share.
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!process) {
+      CAPLOG("MultiCapturer: pid %u cannot be watched (error %lu); not captured",
+             pid, GetLastError());
+      failed_at_[pid] = now;
       continue;
     }
     size_t index = sources_.size();
@@ -79,7 +98,7 @@ size_t MultiProcessCapturer::AddSources(const std::vector<DWORD>& pids) {
     }
     Source* src = sources_[index].get();
     src->pid = pid;
-    src->process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    src->process = process;
     src->capturer = std::make_unique<ProcessAudioCapturer>();
     // Started outside mix_mutex_: its frames take that lock.
     const bool ok = src->capturer->Start(
@@ -90,12 +109,14 @@ size_t MultiProcessCapturer::AddSources(const std::vector<DWORD>& pids) {
         },
         pid, /*include_mode=*/true);
     if (ok) {
-      ++started;
+      started.push_back(pid);
       have.push_back(pid);
       CAPLOG("MultiCapturer: started INCLUDE capture for pid %u", pid);
     } else {
-      CAPLOG("MultiCapturer: FAILED to start capture for pid %u", pid);
+      CAPLOG("MultiCapturer: FAILED to start capture for pid %u; slot freed",
+             pid);
       StopSlot(src);
+      failed_at_[pid] = now;
     }
   }
   return started;
@@ -150,6 +171,7 @@ void MultiProcessCapturer::Stop() {
   // Stop every source capturer (each joins its own WASAPI thread).
   for (auto& src : sources_) StopSlot(src.get());
   sources_.clear();
+  failed_at_.clear();
   CAPLOG("MultiCapturer: stopped");
 }
 

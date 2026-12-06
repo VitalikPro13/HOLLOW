@@ -137,19 +137,35 @@ foreach ($k in $cases) {
 
 # The share audio capturer (#185): the Release copy is the repo's build, and that build
 # is newer than every source it is made from.
-function New-CapturerCase($built, $release, [switch]$StaleSource) {
+# A capturer tree shaped like the real one: CMakeLists.txt with common, WIN32 and UNIX
+# source lists, a header chain, and Linux-only sources the Windows build never compiles.
+function New-CapturerCase($built, $release, [string]$Stale = '') {
     $root = Join-Path ([System.IO.Path]::GetTempPath()) ("hollow-capturer-guard-" + [guid]::NewGuid().ToString('N'))
     $app = Join-Path $root 'repo/packages/flutter_webrtc/test_apps/screen_audio_test'
     $win = Join-Path $root 'repo/packages/flutter_webrtc/windows'
     $rel = Join-Path $root 'Release'
     foreach ($d in (Join-Path $app 'build/Release'), $win, $rel) { New-Item -ItemType Directory -Force $d | Out-Null }
-    foreach ($n in 'main.cpp', 'share_audio_pick.cc', 'share_audio_pick.h', 'CMakeLists.txt', 'README.md') { [System.IO.File]::WriteAllText((Join-Path $app $n), $n) }
-    [System.IO.File]::WriteAllText((Join-Path $win 'wasapi_loopback_capturer.cc'), 'w')
+    $cmake = "set(COMMON_SOURCES`n  main.cpp`n)`nif(WIN32)`n  list(APPEND COMMON_SOURCES`n    share_audio_pick.cc`n    ../../windows/wasapi_loopback_capturer.cc`n  )`nelseif(UNIX)`n  list(APPEND COMMON_SOURCES`n    pulse_sink_input_capturer.cc`n  )`nendif()`n"
+    $files = @{
+        'CMakeLists.txt' = $cmake
+        'main.cpp' = "#ifdef _WIN32`n#include <windows.h>`n#include `"win_only.h`"`n#else`n#include `"posix_only.h`"`n#ifdef __linux__`n#include `"pulse_sink_input_capturer.h`"`n#endif`n#endif`n#include `"share_audio_pick.h`"`n"
+        'win_only.h' = "// win`n"
+        'posix_only.h' = "// posix`n"
+        'share_audio_pick.cc' = "#include `"share_audio_pick.h`"`n"
+        'share_audio_pick.h' = "#include `"pick_detail.h`"`n"
+        'pick_detail.h' = "// leaf`n"
+        'pulse_sink_input_capturer.cc' = "#include `"pulse_sink_input_capturer.h`"`n"
+        'pulse_sink_input_capturer.h' = "// linux`n"
+        'README.md' = "readme`n"
+    }
+    foreach ($n in $files.Keys) { [System.IO.File]::WriteAllText((Join-Path $app $n), $files[$n]) }
+    [System.IO.File]::WriteAllText((Join-Path $win 'wasapi_loopback_capturer.cc'), "#include `"wasapi_loopback_capturer.h`"`n")
+    [System.IO.File]::WriteAllText((Join-Path $win 'wasapi_loopback_capturer.h'), "// win`n")
     $old = (Get-Date).ToUniversalTime().AddMinutes(-10)
     Get-ChildItem -LiteralPath $app, $win -File | ForEach-Object { $_.LastWriteTimeUtc = $old }
     if ($built) { [System.IO.File]::WriteAllBytes((Join-Path $app 'build/Release/screen_audio_test.exe'), [byte[]]$built) }
     if ($release) { [System.IO.File]::WriteAllBytes((Join-Path $rel 'screen_audio_capturer.exe'), [byte[]]$release) }
-    if ($StaleSource) { (Get-Item -LiteralPath (Join-Path $win 'wasapi_loopback_capturer.cc')).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(5) }
+    if ($Stale) { (Get-Item -LiteralPath (Join-Path $app $Stale)).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(5) }
     return @{ root = $root; repo = (Join-Path $root 'repo'); rel = $rel }
 }
 function CapturerRefusal($c) {
@@ -159,13 +175,21 @@ $capBuilt = New-FakePe 'screen_audio_test 185'
 $capCases = @(
     @{ name = 'the current capturer passes unsigned'; built = $capBuilt; rel = $capBuilt; expect = '' },
     @{ name = 'the current capturer passes once signed'; built = $capBuilt; rel = (New-FakePe 'screen_audio_test 185' -Signed); expect = '' },
-    @{ name = 'refuses a capturer build older than a source'; built = $capBuilt; rel = $capBuilt; stale = $true; expect = 'is older than wasapi_loopback_capturer.cc' },
+    @{ name = 'refuses a capturer build older than a source'; built = $capBuilt; rel = $capBuilt; stale = '../../windows/wasapi_loopback_capturer.cc'; expect = 'is older than wasapi_loopback_capturer.cc' },
+    @{ name = 'refuses a capturer build older than a header a source includes'; built = $capBuilt; rel = $capBuilt; stale = 'pick_detail.h'; expect = 'is older than pick_detail.h' },
+    @{ name = 'refuses a capturer build older than a header of the windows dir'; built = $capBuilt; rel = $capBuilt; stale = '../../windows/wasapi_loopback_capturer.h'; expect = 'is older than wasapi_loopback_capturer.h' },
+    @{ name = 'refuses a capturer build older than CMakeLists.txt'; built = $capBuilt; rel = $capBuilt; stale = 'CMakeLists.txt'; expect = 'is older than CMakeLists.txt' },
+    @{ name = 'a newer Linux-only source leaves the Windows build current'; built = $capBuilt; rel = $capBuilt; stale = 'pulse_sink_input_capturer.cc'; expect = '' },
+    @{ name = 'a newer Linux-only header leaves the Windows build current'; built = $capBuilt; rel = $capBuilt; stale = 'pulse_sink_input_capturer.h'; expect = '' },
+    @{ name = 'refuses a capturer build older than a header included under _WIN32'; built = $capBuilt; rel = $capBuilt; stale = 'win_only.h'; expect = 'is older than win_only.h' },
+    @{ name = 'a newer header included only off Windows leaves the Windows build current'; built = $capBuilt; rel = $capBuilt; stale = 'posix_only.h'; expect = '' },
+    @{ name = 'a newer file no list names leaves the Windows build current'; built = $capBuilt; rel = $capBuilt; stale = 'README.md'; expect = '' },
     @{ name = 'refuses a Release capturer from another build'; built = $capBuilt; rel = (New-FakePe 'screen_audio_test jul17' -Signed); expect = 'is not the current capturer build' },
     @{ name = 'refuses a missing capturer build'; built = $null; rel = $capBuilt; expect = 'No capturer build' },
     @{ name = 'refuses a Release folder with no capturer'; built = $capBuilt; rel = $null; expect = 'has no screen_audio_capturer.exe' }
 )
 foreach ($k in $capCases) {
-    $c = New-CapturerCase $k.built $k.rel -StaleSource:([bool]$k.stale)
+    $c = New-CapturerCase $k.built $k.rel -Stale ([string]$k.stale)
     $why = CapturerRefusal $c
     if ($k.expect) { Check $k.name ($why.Contains($k.expect)) $why } else { Check $k.name ($why -eq '') $why }
     Remove-Item -LiteralPath $c.root -Recurse -Force

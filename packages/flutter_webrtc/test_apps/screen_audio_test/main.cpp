@@ -641,8 +641,6 @@ static void RefreshWindowSources(MultiProcessCapturer& capturer,
   std::vector<DWORD> add;
   for (const share_audio::Pick& p : sel.picks) {
     if (std::find(live.begin(), live.end(), p.pid) == live.end()) {
-      fprintf(stderr, "[PIPE] Window PID %u now renders from pid %u (%s)\n",
-              window_pid, p.pid, p.why);
       add.push_back(p.pid);
     }
   }
@@ -657,7 +655,15 @@ static void RefreshWindowSources(MultiProcessCapturer& capturer,
       drop.push_back(pid);
     }
   }
-  if (!add.empty()) capturer.AddSources(add);
+  if (!add.empty()) {
+    for (DWORD pid : capturer.AddSources(add)) {
+      const auto p = std::find_if(
+          sel.picks.begin(), sel.picks.end(),
+          [pid](const share_audio::Pick& k) { return k.pid == pid; });
+      fprintf(stderr, "[PIPE] Window PID %u now renders from pid %u (%s)\n",
+              window_pid, pid, p != sel.picks.end() ? p->why : "");
+    }
+  }
   if (!drop.empty()) capturer.RemoveSources(drop);
 }
 
@@ -777,6 +783,35 @@ static int RunPipeMode(const Options& opts) {
   if (opts.window_hwnd != 0) {
     resolved_window_pid = PidForWindowHandle(opts.window_hwnd);
   }
+  // #185: the window's app may open its audio only after the share began (a
+  // browser starts its audio service on first playback) or restart it under a
+  // new pid, so the per-app set is resolved again each second while the
+  // window's process lives. The handle pins its pid from here on; taken before
+  // any resolve and checked against the window again, so a process that
+  // exited in between (its pid reused) is never taken for the shared app.
+  HANDLE window_process = nullptr;
+  if (per_app_requested && resolved_window_pid != 0) {
+    window_process = OpenProcess(SYNCHRONIZE, FALSE, resolved_window_pid);
+    if (opts.window_hwnd != 0) {
+      HWND hwnd = reinterpret_cast<HWND>(
+          static_cast<uintptr_t>(opts.window_hwnd));
+      DWORD again = 0;
+      if (IsWindow(hwnd)) GetWindowThreadProcessId(hwnd, &again);
+      if (again != resolved_window_pid) {
+        fprintf(stderr,
+                "[PIPE] Window %llu changed hands (pid %u -> %u); capturing "
+                "silence\n",
+                opts.window_hwnd, resolved_window_pid, again);
+        if (window_process) CloseHandle(window_process);
+        window_process = nullptr;
+        resolved_window_pid = 0;
+      }
+    }
+    if (resolved_window_pid != 0 && !window_process) {
+      fprintf(stderr, "[PIPE] Window PID %u cannot be watched; no re-resolve\n",
+              resolved_window_pid);
+    }
+  }
 
   if (per_app_requested) {
     if (!ProcessAudioCapturer::IsSupported()) {
@@ -820,17 +855,18 @@ static int RunPipeMode(const Options& opts) {
   } else if (opts.exclude_pid != 0 && ProcessAudioCapturer::IsSupported()) {
     // Whole-system share, but EXCLUDE the host app's process tree so we don't
     // re-capture the call audio it's playing back (the macOS share path does the
-    // same via excludesCurrentProcessAudio). Falls back to plain system loopback
-    // below if this EXCLUDE capture can't start.
+    // same via excludesCurrentProcessAudio). A failed EXCLUDE never falls
+    // back to plain system loopback, which carries the call voices Hollow's
+    // render child plays: the share stays silent instead.
+    using_process = true;
     if (proc_capturer.Start(frame_callback, opts.exclude_pid, false)) {
-      using_process = true;
       fprintf(stderr,
               "[PIPE] Capturing system audio EXCLUDING PID %u (anti-echo)...\n",
               opts.exclude_pid);
     } else {
       fprintf(stderr,
-              "[PIPE] EXCLUDE capture (PID %u) failed; falling back to system "
-              "loopback (call audio may echo)\n",
+              "[PIPE] EXCLUDE capture (PID %u) failed; share audio stays "
+              "silent\n",
               opts.exclude_pid);
     }
   }
@@ -843,19 +879,6 @@ static int RunPipeMode(const Options& opts) {
     fprintf(stderr, "[PIPE] Capturing system audio...\n");
   }
 
-  // #185: the window's app may open its audio only after the share began (a
-  // browser starts its audio service on first playback) or restart it under a
-  // new pid, so the per-app set is resolved again each second while the
-  // window's process lives. The handle pins its pid: once it exits, a new
-  // process with the same pid is never taken for the shared app.
-  HANDLE window_process =
-      using_multi && resolved_window_pid != 0
-          ? OpenProcess(SYNCHRONIZE, FALSE, resolved_window_pid)
-          : nullptr;
-  if (using_multi && resolved_window_pid != 0 && !window_process) {
-    fprintf(stderr, "[PIPE] Window PID %u cannot be watched; no re-resolve\n",
-            resolved_window_pid);
-  }
   ULONGLONG last_resolve = GetTickCount64();
 
   // Wait for duration or stdin signal.

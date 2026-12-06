@@ -1,5 +1,7 @@
+import 'dart:ffi';
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
@@ -54,6 +56,49 @@ class DesktopCaptureSupport {
   static void bumpPortalGeneration() {
     _portalGeneration++;
     portalGrantLikely = false;
+  }
+
+  /// Whether [source] is one of Hollow's own windows, which the picker never
+  /// offers: its share audio would carry Hollow itself (the call's voices, a
+  /// watched share's sound). Windows only, where a window source's id is its
+  /// handle; the capturer refuses such a window as well.
+  static bool isOwnWindow(DesktopCapturerSource source) {
+    if (source.type != SourceType.Window) return false;
+    final own = debugOwnPid ?? pid;
+    if (source.pid != 0 && source.pid == own) return true;
+    final hwnd = int.tryParse(source.id);
+    if (hwnd == null || hwnd <= 0) return false;
+    final owner = (debugWindowPidOf ?? _windowPidOf)(hwnd);
+    return owner != 0 && owner == own;
+  }
+
+  /// Test seams for [isOwnWindow]: this process's id and a window's owner.
+  @visibleForTesting
+  static int? debugOwnPid;
+  @visibleForTesting
+  static int Function(int hwnd)? debugWindowPidOf;
+
+  static int Function(int, Pointer<Uint32>)? _getWindowThreadProcessId;
+  static bool _lookedUp = false;
+
+  static int _windowPidOf(int hwnd) {
+    if (!Platform.isWindows) return 0;
+    if (!_lookedUp) {
+      _lookedUp = true;
+      try {
+        _getWindowThreadProcessId = DynamicLibrary.open('user32.dll')
+            .lookupFunction<Uint32 Function(IntPtr, Pointer<Uint32>),
+                int Function(int, Pointer<Uint32>)>('GetWindowThreadProcessId');
+      } catch (_) {}
+    }
+    final fn = _getWindowThreadProcessId;
+    if (fn == null) return 0;
+    final out = calloc<Uint32>();
+    try {
+      return fn(hwnd, out) == 0 ? 0 : out.value;
+    } finally {
+      calloc.free(out);
+    }
   }
 }
 
