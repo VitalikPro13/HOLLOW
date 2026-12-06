@@ -639,7 +639,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         _jumpToBottom();
       },
       send: (item, messageId, text, albumId) async {
-        await ref.read(fileTransferProvider.notifier).sendFile(
+        final read = await ref.read(fileTransferProvider.notifier).sendFile(
               peerId: widget.peerId,
               filePath: item.path,
               messageId: messageId,
@@ -649,7 +649,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
               isVoice: item.name == 'Voice message.ogg',
               album: albumId,
             );
-        if (item.name.endsWith('.ogg') && item.path.contains('temp')) {
+        // Only once the node has read it: a recording deleted first never
+        // sends (#181).
+        if (read && item.name.endsWith('.ogg') && item.path.contains('temp')) {
           try { await File(item.path).delete(); } catch (_) {}
         }
       },

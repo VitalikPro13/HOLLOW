@@ -346,7 +346,7 @@ socket and tells nobody, mirroring the field.
 
 **Why:** The sender's UI initially displays an optimistic `FileAttachment` built by Dart's `addFileMessage`. This optimistic attachment may have wrong dimensions, no video thumbnail reference, or missing metadata. The `FileCompleted` event tells Dart to reload the file metadata from the database (where the real values were persisted during the send). Without this event on the sender side, the optimistic data persists in the UI.
 
-**Where:** `rust/hollow_core/src/node/file_handler.rs:handle_send_file()` -- step 9 in the flow. The emit occurs when `store_full_file` is true (DMs, small servers, images).
+**Where:** `rust/hollow_core/src/node/file_handler.rs:handle_send_file()` -- step 9 in the flow. The emit occurs when `store_full_file` is true (every file the vault will not hold, and voice notes).
 
 **Correct approach:** When `store_full_file` is true in `handle_send_file()`, always emit `NetworkEvent::FileCompleted { file_id, file_name, ext, width, height, ... }` after persisting file metadata. The Dart `FileCompleted` handler updates the file attachment in the chat provider.
 

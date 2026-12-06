@@ -6426,6 +6426,7 @@ async fn dm_file_transfer_completes_and_decrypts() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -6521,6 +6522,7 @@ async fn dm_auto_download_off_declines_push_then_manual_request_completes() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -6633,6 +6635,7 @@ async fn dm_receiver_pref_prenegotiation_skips_push_bytes() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -6753,6 +6756,7 @@ async fn dm_voice_message_bypasses_auto_download_gate() {
             voice: true,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -6845,6 +6849,7 @@ async fn dm_file_request_gets_honest_gone_answer_when_holder_lost_bytes() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -6920,6 +6925,7 @@ async fn dm_file_request_gets_honest_gone_answer_when_holder_lost_bytes() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7019,6 +7025,7 @@ async fn dm_file_request_waits_for_offline_holder_then_fetches_on_return() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7155,6 +7162,7 @@ async fn file_unavailable_from_unasked_device_changes_nothing() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7294,6 +7302,7 @@ async fn file_unavailable_never_answers_a_non_entitled_requester() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7436,6 +7445,7 @@ async fn channel_file_request_rotates_to_next_holder_after_gone() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7626,6 +7636,7 @@ async fn expired_answer_is_verified_locally_before_marking_our_row() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7782,6 +7793,7 @@ async fn cancel_file_request_drops_the_queued_ask_and_its_receipt() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7871,6 +7883,7 @@ async fn cancel_file_request_drops_the_queued_ask_and_its_receipt() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -8013,6 +8026,7 @@ async fn forged_voice_flag_does_not_bypass_auto_download_gate() {
                 voice,
                 poster: None,
                 album: None,
+                read: None,
             })))
             .await
             .unwrap();
@@ -8119,6 +8133,7 @@ async fn dm_video_send_carries_poster_thumb_and_dims() {
             voice: false,
             poster: Some(poster_png),
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -8187,6 +8202,7 @@ async fn dm_video_send_strips_location_before_it_leaves() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         }))
     };
 
@@ -10112,6 +10128,7 @@ async fn post_fanout_file(node: &mut TestNode, server_id: &str, path: &std::path
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -10399,6 +10416,7 @@ async fn a_dm_file_between_fresh_installs_streams_under_the_sending_device() {
                 voice: false,
                 poster: None,
                 album: None,
+                read: None,
             })))
             .await
             .unwrap();
@@ -16453,6 +16471,7 @@ async fn channel_relay_catchup_survives_subscribe_before_room_join() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -16582,6 +16601,7 @@ async fn channel_relay_catchup_delivers_file_message_and_header() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -16703,6 +16723,7 @@ async fn channel_file_request_reroutes_to_online_holder_when_sender_offline() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -16801,6 +16822,7 @@ async fn post_channel_file(node: &mut TestNode, server_id: &str, channel_id: &st
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -20141,6 +20163,7 @@ async fn send_album_files(
                 voice: false,
                 poster: None,
                 album: Some(HARNESS_ALBUM.to_string()),
+                read: None,
             })))
             .await
             .unwrap();
@@ -27015,6 +27038,7 @@ async fn channel_file_header_reaches_a_member_without_a_leaf() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -27213,6 +27237,7 @@ async fn restricted_channel_history_and_files_never_reach_a_non_qualifier() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -29655,6 +29680,7 @@ async fn at_rest_dm_file_lands_encrypted_on_receiver_disk() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -29872,6 +29898,7 @@ async fn at_rest_delete_for_me_erases_key_row_and_bytes() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -35857,6 +35884,7 @@ async fn authz_a_holder_cannot_substitute_a_files_bytes() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -38108,6 +38136,7 @@ async fn c24_file_and_asset_traffic_rides_olm() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -41535,6 +41564,7 @@ async fn suspended_keeps_a_file_stream_and_the_resume_finishes_it() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         }))
     };
     let header_id = async |node: &mut TestNode| {
@@ -50455,6 +50485,7 @@ async fn b3_fix_a_photo_dm_to_a_stale_roster_waits_too() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -57482,6 +57513,7 @@ async fn repeated_file_requests_stream_a_big_file_once() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -57579,6 +57611,7 @@ async fn review_b14_a_reasked_file_after_session_loss_is_served() {
             file_path: src.to_str().unwrap().to_string(), message_id: format!("{name}-file"),
             message_text: String::new(), vthumb: None, override_width: None, override_height: None,
             voice: false, poster: None, album: None,
+            read: None,
         }))).await.unwrap();
         let mut got_fid = None;
         let got = wait_event(&mut b, std::time::Duration::from_secs(30), |ev| {
@@ -59077,6 +59110,7 @@ async fn a_stream_asked_again_after_a_cut_delivers_the_file_whole() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -59188,6 +59222,7 @@ async fn a_cut_push_completes(cut: PushCut) {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -59345,6 +59380,7 @@ async fn blip_send(a: &TestNode, b: &mut TestNode, dir: &std::path::Path, name: 
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -63046,6 +63082,7 @@ async fn w3c1h_an_edit_from_a_removed_device_is_refused_after_the_cut() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -65096,6 +65133,7 @@ async fn t14_deny_a_refused_server_s_file_is_served_to_nobody() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -68489,6 +68527,7 @@ async fn post_t18_file(
             voice,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -73752,6 +73791,7 @@ async fn fms_a_crafted_file_sent_on_is_refused_or_cleaned_in_time() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         }))
     };
     let [gif, _] = gifs_with_a_kept_block_past_the_end();
@@ -73838,6 +73878,7 @@ async fn fms308_a_motion_photo_sent_on_leaves_without_its_clips_location() {
                 voice: false,
                 poster: None,
                 album: None,
+                read: None,
             })))
             .await
             .unwrap();
@@ -73916,6 +73957,7 @@ async fn fms309_a_samsung_video_sent_on_leaves_without_its_sef_box() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -77751,6 +77793,7 @@ async fn a_file_over_the_limit_is_refused_at_send() {
             peer_id: Some(b_master.clone()), server_id: None, channel_id: None,
             file_path: path.to_str().unwrap().to_string(), message_id: mid.to_string(), message_text: String::new(),
             vthumb: None, override_width: None, override_height: None, voice: false, poster: None, album: None,
+            read: None,
         }))
     };
     a.cmd_tx.send(send("big.bin", super::file_transfer::DEFAULT_MAX_FILE_SIZE + 1, "big-send")).await.unwrap();
@@ -77882,6 +77925,7 @@ async fn a_file_over_the_limit_is_never_served() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -79087,6 +79131,7 @@ async fn hol277_a_tiff_photo_sent_leaves_without_its_location() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -79166,6 +79211,7 @@ async fn hol278_a_camera_raw_sent_leaves_without_its_location() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -79222,7 +79268,7 @@ fn v181_recording(root: &std::path::Path, tag: &str) -> (std::path::PathBuf, Vec
 /// `node` posts the recording at `src` in a channel the way the composer does: the
 /// send call, then the recorder's temp deleted once it returns.
 async fn v181_post_voice_note(node: &TestNode, server_id: &str, channel_id: &str, src: &std::path::Path, mid: &str) {
-    super::file_handler::send_file_after_read(
+    let read = super::file_handler::send_file_after_read(
         &node.cmd_tx,
         super::types::SendFilePayload {
             peer_id: None,
@@ -79237,10 +79283,12 @@ async fn v181_post_voice_note(node: &TestNode, server_id: &str, channel_id: &str
             voice: true,
             poster: None,
             album: None,
+            read: None,
         },
     )
     .await
     .expect("the send call");
+    assert!(read, "the send call returned before the node read the recording");
     std::fs::remove_file(src).expect("the composer deletes the recorder's temp");
 }
 
@@ -79372,4 +79420,146 @@ async fn v181_a_voice_note_on_a_server_of_six_is_kept_by_its_sender_and_pulled_b
     .await;
     assert!(held, "a member could not get the voice note from its sender");
     drop((o, m, members, relay, global_tmp));
+}
+
+// v181-review-fixes
+
+/// #181 review F1: on a server of six or more, a non-image file posted in a RESTRICTED
+/// channel was neither vaulted (the vault refuses restricted channels) nor kept by its
+/// sender, so nobody could ever open it. Its sender keeps it now; members pull it only
+/// through the FileRequest arm's `channel_readable_by` gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn v181_a_restricted_channel_file_on_a_server_of_six_is_kept_by_its_sender() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let tags: [u8; 6] = [190, 191, 192, 193, 194, 195];
+    let o_master = tag_kp(tags[0]).peer_id();
+    let friends: Vec<String> = tags[1..].iter().map(|t| tag_kp(*t).peer_id()).collect();
+    let friend_refs: Vec<&str> = friends.iter().map(String::as_str).collect();
+    let mut o = spawn_node_with_friends(&relay, tags[0], tags[0], &friend_refs).await;
+    let mut members = Vec::new();
+    for t in &tags[1..] {
+        members.push(spawn_node_with_friends(&relay, *t, *t, &[&o_master]).await);
+    }
+    for n in &members {
+        expect_dm_pair_ready(&relay, &o, n, 15).await;
+    }
+    let sid = create_server_and_wait(&mut o, "Six").await;
+    for n in &members {
+        n.cmd_tx
+            .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
+            .await
+            .unwrap();
+        let who = n.master_id.clone();
+        assert!(wait_until(30, async || n.live_server_state(&sid).await.is_some_and(|s| s.is_member(&who))).await, "precondition: {who} joined");
+    }
+    assert!(
+        wait_until(30, async || o.live_server_state(&sid).await.is_some_and(|s| s.members.len() >= 6)).await,
+        "precondition: the sender counts six members"
+    );
+    drain_events(&mut o);
+    o.cmd_tx
+        .send(NodeCommand::CreateChannel {
+            server_id: sid.clone(),
+            channel_id: crate::node::new_channel_id(&sid),
+            name: "secret".to_string(),
+            category: None,
+            channel_type: "text".to_string(),
+        })
+        .await
+        .unwrap();
+    let mut cid = None;
+    assert!(wait_event(&mut o, std::time::Duration::from_secs(5), |ev| {
+        if let NetworkEvent::ChannelAdded { channel_id, name, .. } = ev {
+            if name == "secret" { cid = Some(channel_id.clone()); return true; }
+        }
+        false
+    }).await, "the channel");
+    let cid = cid.unwrap();
+    o.cmd_tx
+        .send(NodeCommand::SetChannelVisibility { server_id: sid.clone(), channel_id: cid.clone(), visibility: "admin".to_string() })
+        .await
+        .unwrap();
+    let subgroup = crate::crypto::subgroup_id(&sid, &cid);
+    expect_mls_leaf(&o, &subgroup, &o.device_id, 20).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&sid).await.is_some_and(|s| s.channel_uses_subgroup(&cid))).await,
+        "precondition: the channel is restricted"
+    );
+    drain_events(&mut o);
+
+    let temp = global_tmp.path().join("picked");
+    std::fs::create_dir_all(&temp).unwrap();
+    let src = temp.join("notes.txt");
+    let contents: Vec<u8> = (0..20_000u32).map(|i| (i * 13 % 251) as u8).collect();
+    std::fs::write(&src, &contents).unwrap();
+    let read = super::file_handler::send_file_after_read(
+        &o.cmd_tx,
+        super::types::SendFilePayload {
+            peer_id: None,
+            server_id: Some(sid.clone()),
+            channel_id: Some(cid.clone()),
+            file_path: src.to_str().unwrap().to_string(),
+            message_id: "v181-restricted".to_string(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: false,
+            poster: None,
+            album: None,
+            read: None,
+        },
+    )
+    .await
+    .expect("the send call");
+    assert!(read, "the send call returned before the node read the file");
+    let mut own = None;
+    wait_event(&mut o, std::time::Duration::from_secs(10), |ev| match ev {
+        NetworkEvent::FileCompleted { file_id, disk_path } => {
+            own = Some((file_id.clone(), disk_path.clone()));
+            true
+        }
+        _ => false,
+    })
+    .await;
+    assert!(own.is_some(), "the sender keeps no copy of a restricted channel's file on a server of six: nobody can ever open it");
+    drop((o, members, relay, global_tmp));
+}
+
+/// #181 review F5: a send whose file is missing ends the FFI wait at once, not after 15 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn v181_a_send_whose_file_is_missing_returns_at_once() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, _m, _x, sid) = three_member_server(&relay, 196, 197, 198).await;
+    let general = general_channel_of(&sid);
+    let started = std::time::Instant::now();
+    super::file_handler::send_file_after_read(
+        &o.cmd_tx,
+        super::types::SendFilePayload {
+            peer_id: None,
+            server_id: Some(sid.clone()),
+            channel_id: Some(general),
+            file_path: global_tmp.path().join("temp/voice_1_gone.ogg").to_str().unwrap().to_string(),
+            message_id: "v181-missing".to_string(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: true,
+            poster: None,
+            album: None,
+            read: None,
+        },
+    )
+    .await
+    .expect("the send call");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3), "a failed read held the call {:?}", started.elapsed());
 }

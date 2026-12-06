@@ -12,6 +12,7 @@ import 'package:path/path.dart' as p;
 import '../services/at_rest.dart';
 import '../services/video_thumbnail_service.dart';
 import 'channel_provider.dart';
+import 'settings_provider.dart' show isGenuineVoiceNote;
 
 /// Why the bytes of a file are not here yet, as Rust's pending-ask walk sees it.
 ///
@@ -168,7 +169,10 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   /// flag exempting it from the receiver's auto-download gate (the wire name is
   /// the recorder's temp basename, so Rust can't tell). [album] is the id every
   /// item of one album shares, null for a lone file.
-  Future<void> sendFile({
+  ///
+  /// Returns true only once nothing will read [filePath] again, so the caller
+  /// may delete it; false (not read yet, or the send failed) means keep it.
+  Future<bool> sendFile({
     String? peerId,
     String? serverId,
     String? channelId,
@@ -210,11 +214,18 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     final restricted =
         channelId != null &&
         (ref.read(channelListProvider)[channelId]?.usesSubgroup ?? false);
+    // A genuine voice note is never vaulted either: its sender keeps it whole
+    // and members pull it from there (Rust `is_voice_note_exempt`, the same
+    // test), and nothing plays a voice note from the vault (#181).
+    final voiceNote = size != null &&
+        isGenuineVoiceNote(
+            voice: isVoice, name: fileName, ext: ext, sizeBytes: size);
     final isVaultMode =
         serverId != null &&
         channelId != null &&
         memberCount >= 6 &&
-        !restricted;
+        !restricted &&
+        !voiceNote;
 
     // Pre-extract a thumbnail for ALL video files so the FileHeader can carry the
     // SOURCE pixel dimensions and receivers size the bubble without their own
@@ -244,11 +255,11 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
           preExtractedThumb: videoThumb,
           album: album,
         );
-        return;
+        return false;
       }
 
       // Default path: P2P streaming for everything else.
-      await network_api.sendFile(
+      final read = await network_api.sendFile(
         peerId: peerId,
         serverId: serverId,
         channelId: channelId,
@@ -289,6 +300,7 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
           debugPrint('[HOLLOW] Vault upload failed (P2P still ok): $e');
         }
       }
+      return read;
     } catch (e) {
       final err = Map<String, FileTransferState>.from(state);
       err[messageId] = FileTransferState(
@@ -300,6 +312,7 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
         error: e.toString(),
       );
       state = err;
+      return false;
     }
   }
 
@@ -383,6 +396,8 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     await stage.create(recursive: true);
     final tempDir = await stage.createTemp('vthumb_');
     final thumbPath = p.join(tempDir.path, '$messageId.${thumb.posterExt}');
+    // A poster the node has not read yet stays for it; the next launch clears it.
+    var keepPoster = false;
     try {
       await AtRest.write(thumbPath, thumb.posterBytes);
 
@@ -398,7 +413,7 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       // Send the thumbnail through the image P2P path with the link. Pass the
       // SOURCE VIDEO dimensions through override_width/height: the .webp's own
       // size is the scaled-down one, not what the bubble should size to.
-      await network_api.sendFile(
+      keepPoster = !await network_api.sendFile(
         peerId: null,
         serverId: serverId,
         channelId: channelId,
@@ -425,13 +440,15 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
         '[HOLLOW] Vault video sent: cid=$contentId thumb=${thumb.posterBytes.length} bytes',
       );
     } finally {
-      // Through AtRest first, so the file's key row goes with it.
-      try {
-        await AtRest.remove(thumbPath);
-      } catch (_) {}
-      try {
-        await tempDir.delete(recursive: true);
-      } catch (_) {}
+      if (!keepPoster) {
+        // Through AtRest first, so the file's key row goes with it.
+        try {
+          await AtRest.remove(thumbPath);
+        } catch (_) {}
+        try {
+          await tempDir.delete(recursive: true);
+        } catch (_) {}
+      }
     }
   }
 

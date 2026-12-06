@@ -1085,7 +1085,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         _jumpToBottom();
       },
       send: (item, messageId, text, albumId) async {
-        await ref.read(fileTransferProvider.notifier).sendFile(
+        final read = await ref.read(fileTransferProvider.notifier).sendFile(
               serverId: widget.serverId,
               channelId: widget.channelId,
               filePath: item.path,
@@ -1097,7 +1097,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
               isVoice: item.name == 'Voice message.ogg',
               album: albumId,
             );
-        if (item.name.endsWith('.ogg') && item.path.contains('temp')) {
+        // Only once the node has read it: a recording deleted first never
+        // sends (#181).
+        if (read && item.name.endsWith('.ogg') && item.path.contains('temp')) {
           try { await File(item.path).delete(); } catch (_) {}
         }
       },

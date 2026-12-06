@@ -69,12 +69,16 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   header of its own never declares past it, and a holder answers a pull of a bigger held file as unavailable (HOL-SEC-270); an old client's
   `share_ref` is ignored at parse. Device linking is not a file send. Wiki
   `security_write_gates` §84.
-- FFI `send_file` returns only once the node has READ the file (`send_file_after_read`,
-  15 s cap): the composer deletes a voice recording's temp right after it, and a queued
-  send that lost that race failed silently (#181). A voice note (`is_voice_note_exempt`) is
-  kept whole by its sender on 6+ member servers too (`store_full_file`), so members pull
-  it from the sender: the bubble plays only a file on disk, and vault-only left nobody
-  holding one.
+- FFI `send_file` answers whether the node has READ the file (`send_file_after_read`, the
+  waiter rides `SendFilePayload.read`; a dropped command or 15 s = `false`). A caller
+  deletes a temp it sent ONLY on `true` (the three composers' voice recording, the vault
+  video's poster): a queued send that lost that race failed silently (#181).
+- Vault-only is decided ONCE (`finish_send_file`, passed to `send_channel_file`); the
+  sender keeps whole every file the vault will not hold (`store_full_file =
+  !use_vault_only || voice note`). A restricted channel's file and a genuine voice note
+  (`is_voice_note_exempt` = Dart `isGenuineVoiceNote`, never vaulted by Dart either: nothing
+  plays one from the vault) are pulled from the sender. Two decisions in two places once
+  left a restricted file on a 6+ server held by nobody.
 - Sender stream temps (`.stream_send_*.tmp`) are deleted after WS-relay sends unless
   `pending_webrtc_sends` owns them; a boot-time sweep mops orphans.
   `feedback_stream_send_temp_cleanup`.

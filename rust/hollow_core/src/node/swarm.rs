@@ -2995,10 +2995,10 @@ async fn run_event_loop(
 
                     // -- File sharing --
                     NodeCommand::SendFile(box_payload) => {
-                        let SendFilePayload { peer_id, server_id, channel_id, file_path, message_id, message_text, vthumb, override_width, override_height, voice, poster, album } = *box_payload;
+                        let SendFilePayload { peer_id, server_id, channel_id, file_path, message_id, message_text, vthumb, override_width, override_height, voice, poster, album, read } = *box_payload;
                         file_handler::handle_send_file(
                             peer_id, server_id, channel_id, file_path, message_id, message_text,
-                            vthumb, override_width, override_height, voice, poster, album,
+                            vthumb, override_width, override_height, voice, poster, album, read,
                             &cmd_tx,
                             &event_tx, &server_states, &bundle_keypair, &device_keypair, &pub_key_b64, &local_peer_str,
                             &device_peer_id,

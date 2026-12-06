@@ -3789,8 +3789,9 @@ pub fn stop_node() -> Result<(), String> {
 /// receiver's auto-download gate. `poster_bytes` is a video's extracted first frame,
 /// re-encoded here into the FileHeader's small poster. `album` groups back-to-back
 /// sends into one rendered album; empty means none, a non-UUID is refused.
-/// Returns once the node has read the file (or 15 s passed), so the caller may then
-/// delete it, as the composer does with a voice recording.
+/// Waits for the node to read the file: `true` = read, the caller may delete it (the
+/// composer deletes a voice recording); `false` = not read yet (the node stopped or 15 s
+/// passed), the caller must keep it.
 #[frb]
 pub fn send_file(
     peer_id: Option<String>,
@@ -3805,7 +3806,7 @@ pub fn send_file(
     is_voice: Option<bool>,
     poster_bytes: Option<Vec<u8>>,
     album: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let album = album.filter(|a| !a.is_empty());
     if album.as_deref().is_some_and(|a| !node::crypto_handler::is_album_id_shape(a)) {
         return Err("Invalid album id".to_string());
@@ -3836,10 +3837,9 @@ pub fn send_file(
             // Defensive cap: a poster is one extracted frame, a few hundred KB at most.
             poster: poster_bytes.filter(|p| !p.is_empty() && p.len() <= 8 * 1024 * 1024),
             album,
+            read: None,
         },
-    ))?;
-
-    Ok(())
+    ))
 }
 
 /// Request file chunks from a specific peer.

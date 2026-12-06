@@ -19,7 +19,7 @@ Receives: `peer_id` (Some for DM), `server_id`+`channel_id` (Some for channel), 
 
 ### Step-by-step flow
 
-1. **Read file from disk.** `at_rest::read_all` (or `media_strip::read_for_send`) on the blocking pool. On failure, emits `NetworkEvent::FileFailed` and returns. The FFI `send_file` goes through `send_file_after_read`: it returns only once this read has happened (a `SendRead` guard keyed by message id fires on every way out, at most 15 s), because the composer DELETES a voice recording's temp as soon as the call returns. Before #181 the call returned when the command was queued, so a delete that beat the node made the send fail with "Failed to open file".
+1. **Read file from disk.** `at_rest::read_all` (or `media_strip::read_for_send`) on the blocking pool. On failure, emits `NetworkEvent::FileFailed` and returns. The FFI `send_file` goes through `send_file_after_read` and answers whether this read happened: the payload carries its own oneshot (`SendFilePayload.read`), which a `SendRead` guard fires on every way out of `handle_send_file` (`true`). A command dropped unread (the node stopped) drops the sender unfired, and 15 s without a read also answer `false` ("not read yet"). The composers delete a voice recording's temp only on `true`; before #181 the call returned when the command was queued, so a delete that beat the node made the send fail with "Failed to open file". The waiter rides the payload, never a map keyed by message id: a map left a stopped node's caller waiting 15 s and let two sends with one id share a waiter.
 
 2. **Extract filename and extension.** Original name preserved for metadata; extension lowercased for MIME detection.
 
@@ -35,7 +35,7 @@ Receives: `peer_id` (Some for DM), `server_id`+`channel_id` (Some for channel), 
 
 5. **Generate file ID.** `file_transfer::generate_file_id()` -- 32-char hex (16 random bytes).
 
-6. **Determine storage mode.** `store_full_file = true` when: DM (`server_id.is_none()`), small server (<6 members), image (need local preview), or a genuine voice note (`is_voice_note_exempt`: flag, `voice_*.ogg` name, ogg, <= 8 MB), which plays only from a file on disk. For 6+ member servers with other files, vault shards handle storage instead. Before #181 a voice note in a 6+ server was vault-only: nobody, the sender included, held a playable copy, and every card read "Waiting for a peer who has this file".
+6. **Determine storage mode.** `use_vault_only` is decided ONCE here and passed to `send_channel_file`: a channel file on a server of 6+ members that is not an image and not in a restricted channel (the vault never takes those). `store_full_file = !use_vault_only || is_voice_note_exempt(..)`: the sender keeps whole every file the vault will not hold (DMs, small servers, images, restricted channels) and a genuine voice note (flag, `voice_*.ogg` name, ogg, <= 8 MB), which plays only from a file on disk and which Dart never vaults (the same test, `isGenuineVoiceNote`). Members pull either from the sender through the FileRequest arm's `channel_readable_by` gate. Before #181 a voice note in a 6+ server was vault-only, and a restricted channel's file there was kept by nobody (two decisions in two places disagreed): every card read "Waiting for a peer who has this file".
 
 7. **Store file locally.** Writes to `~/.hollow/files/{file_id}.{ext}` if `store_full_file` is true.
 
@@ -56,12 +56,12 @@ Receives: `peer_id` (Some for DM), `server_id`+`channel_id` (Some for channel), 
     - Builds `MessageEnvelope::ChannelMessage` with `file_id`.
     - Stores text message in DB via `MessageStore::insert_channel_message()`.
     - Sends text message via MLS single encrypt + relay fan-out to all reachable members.
-    - **Vault-only optimization:** When `use_vault_only` (6+ members, non-image, not a restricted channel), calls `pipeline::aes_generate_key_nonce()` to generate only the key+nonce WITHOUT encrypting the file. Skips temp file write entirely. The actual encryption happens later in the vault upload path (`crdt.rs`).
+    - **Vault-only optimization:** When `use_vault_only` (the caller's decision, step 6), calls `pipeline::aes_generate_key_nonce()` to generate only the key+nonce WITHOUT encrypting the file. Skips temp file write entirely. The actual encryption happens later in the vault upload path (`crdt.rs`).
     - **Normal path:** AES-encrypts file data via `pipeline::aes_encrypt()`, writes ciphertext to `.stream_send_{file_id}.tmp`.
     - Builds `MessageEnvelope::FileHeader` with AES key/nonce.
     - Broadcasts FileHeader via MLS (`send_mls_broadcast()`) or Olm fallback.
     - **Binary streaming decision:**
-      - `use_vault_only` (6+ members, non-image): Skip streaming (vault shards distribute separately). No temp file created.
+      - `use_vault_only`: Skip streaming (vault shards distribute separately; a voice note is pulled from the sender's own copy). No temp file created.
       - Gossip overlay exists: Gossip broadcast to neighbors. Sends `BroadcastMeta` via MLS, then `broadcast_to_gossip_neighbors()`.
       - Small server (no gossip): Full replication -- stream to each reachable member via `stream_to_peer()`.
 
