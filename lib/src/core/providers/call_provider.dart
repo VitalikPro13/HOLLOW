@@ -1776,7 +1776,7 @@ class CallNotifier extends Notifier<CallState> {
 
       // Freeze the mic servo so speaker bleed can't re-calibrate the trim.
       if (shareAudio) {
-        ShareAudioLevel.setSendingShareAudio(true);
+        ShareAudioLevel.setSendingShareAudio(ShareAudioOwner.dmCall, true);
       }
 
       _sendSignal(peerId, 'screen_state',
@@ -1792,7 +1792,7 @@ class CallNotifier extends Notifier<CallState> {
       _callLog('[HOLLOW-CALL] Failed to start screen share: $e');
       // Read before the teardown, which moves the share generation on.
       final ended = lost();
-      ShareAudioLevel.setSendingShareAudio(false);
+      ShareAudioLevel.setSendingShareAudio(ShareAudioOwner.dmCall, false);
       await _disarmVoiceRedirect();
       await _teardownDmShareCapture();
       state = state.copyWith(
@@ -2142,7 +2142,7 @@ class CallNotifier extends Notifier<CallState> {
     if (state.isScreenSharing) {
       SoundService.instance.play(HollowSound.leaveStream, duringCall: true);
     }
-    ShareAudioLevel.setSendingShareAudio(false);
+    ShareAudioLevel.setSendingShareAudio(ShareAudioOwner.dmCall, false);
     _dmPeerWantsShare = false;
     _dmViewerWidth = 0;
     _dmViewerHeight = 0;
@@ -3228,7 +3228,7 @@ class CallNotifier extends Notifier<CallState> {
       await _screenAudioRenderer!.stop();
       _screenAudioRenderer = null;
     }
-    ShareAudioLevel.setSendingShareAudio(false);
+    ShareAudioLevel.setSendingShareAudio(ShareAudioOwner.dmCall, false);
     final rx = _shareAudioRx;
     _shareAudioRx = null;
     try {

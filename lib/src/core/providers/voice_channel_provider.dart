@@ -1468,7 +1468,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       ShareAudioLevel.detach(renderer);
       await renderer.stop();
     }
-    ShareAudioLevel.setSendingShareAudio(false);
+    ShareAudioLevel.setSendingShareAudio(ShareAudioOwner.voiceChannel, false);
     final rx = _shareAudioRx;
     _shareAudioRx = null;
     try {
@@ -1895,7 +1895,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
     // Freeze the mic servo so speaker bleed can't re-calibrate the trim.
     if (shareAudio) {
-      ShareAudioLevel.setSendingShareAudio(true);
+      ShareAudioLevel.setSendingShareAudio(ShareAudioOwner.voiceChannel, true);
     }
 
     // ENTIRE-SCREEN anti-echo (Windows): a whole-system capture would re-capture
@@ -2281,7 +2281,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     _stoppingScreenShare = true;
     debugPrint('[HOLLOW-VC] Stopping screen share');
     SoundService.instance.play(HollowSound.leaveStream, duringCall: true);
-    ShareAudioLevel.setSendingShareAudio(false);
+    ShareAudioLevel.setSendingShareAudio(ShareAudioOwner.voiceChannel, false);
 
     try {
       _screenTrackPoller?.cancel();
