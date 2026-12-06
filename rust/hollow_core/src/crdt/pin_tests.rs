@@ -466,6 +466,27 @@ fn an_upgraded_replica_refolds_once_and_recovers_pinners() {
     assert!(!again, "once: a state saved under these rules stands");
 }
 
+/// HOL-SEC-260..266 ride one generation bump that covers 0.14.4's rules too: a state that
+/// build saved (an untagged print) or one saved under the pin generations folds again once,
+/// and what the new rules refuse is gone.
+#[test]
+fn an_upgrade_from_a_0144_print_refolds_once() {
+    let (mut owner, _, t) = staffed();
+    let sid = owner.server_id.clone();
+    owner.ingest_remote(&[op_at(OWNER, &sid, t + 10, P::ChannelRemoved { channel_id: "never-made".into() })]);
+    assert!(!owner.stamps.channels.contains_key("never-made"), "precondition: refused here");
+    for print in [pre_rules_print(&owner), format!("r2/{}", pre_rules_print(&owner))] {
+        let mut old = owner.lean_snapshot();
+        old.stamps.channels.insert("never-made".into(), Default::default());
+        old.retained_print = Some(print.clone());
+        let (back, refolded) = restored(&old, &owner);
+        assert!(refolded, "the first start under the new rules folds again ({print:.3})");
+        assert!(!back.stamps.channels.contains_key("never-made"), "the minted tombstone is gone");
+        let (_, again) = restored(&back.lean_snapshot(), &owner);
+        assert!(!again, "once: a state saved under these rules stands");
+    }
+}
+
 #[test]
 fn a_saved_legacy_state_keeps_only_foldable_pins() {
     let (mut legacy, _) = crate::crdt::testkeys::owned_state("s-legacy", "Old", OWNER);
@@ -477,8 +498,11 @@ fn a_saved_legacy_state_keeps_only_foldable_pins() {
     many.insert(1, "bad:id".into());
     saved.pinned_messages.insert(lch.clone(), many);
     saved.pinned_messages.insert("gone".into(), vec!["m1".into()]);
+    let long = "d".repeat(crate::crdt::limits::setting_bound("description").unwrap() + 1);
+    saved.settings.insert("description".into(), AdminLwwReg::new(long, op.hlc.clone(), 1));
     let (back, refolded) = restored(&saved, &legacy);
     assert!(!refolded, "a legacy state is never folded");
+    assert!(!back.settings.contains_key("description"), "a setting no op could write, kept on load");
     assert_eq!(back.get_pinned_messages(&lch), (0..MAX_PINS_PER_CHANNEL).map(mid).collect::<Vec<_>>(), "trimmed on load");
     assert!(!back.pinned_messages.contains_key("gone"));
     assert!(back.channels.contains_key(&lch), "its channels stay as they were");

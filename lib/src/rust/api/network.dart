@@ -11,7 +11,7 @@ part 'network.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `a_node_runs`, `built_once`, `event_forwarding_task`, `flat`, `forward_off_loop`, `get_event_rx`, `get_http_runtime`, `get_license_key`, `get_node`, `get_relay_domain`, `get_runtime`, `import_hollowpack_bytes`, `import_verified_pack`, `message_proof_of`, `open_local_store`, `openable_card_url`, `peek_page_ffi`, `push_channel_meta_in`, `push_profile_in`, `reads_persisted_server_state`, `refuse_oversized_message`, `send_node_command`, `store_profile_media`, `to_ffi_event`, `wait_for_report_ack`, `wait_until_stopped`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventFeed`, `NodeState`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseNotAllowedOwner): `push`
 
 Future<void> setLicenseKey({String? key}) =>
@@ -1709,6 +1709,16 @@ sealed class NetworkEvent with _$NetworkEvent {
   /// invalidates `personalEmotesProvider`.
   const factory NetworkEvent.personalEmotesUpdated() =
       NetworkEvent_PersonalEmotesUpdated;
+
+  /// A server we own left a join ask unanswered: the day's room for brand-new identities
+  /// is taken (HOL-SEC-264). At most once a day per server, on owner devices only.
+  const factory NetworkEvent.joinsWaiting({required String serverId}) =
+      NetworkEvent_JoinsWaiting;
+
+  /// A server we own could not write its checkpoint: the state no longer fits one
+  /// (HOL-SEC-260). At most once a day per server, on owner devices only.
+  const factory NetworkEvent.checkpointTooLarge({required String serverId}) =
+      NetworkEvent_CheckpointTooLarge;
   const factory NetworkEvent.channelAdded({
     required String serverId,
     required String channelId,

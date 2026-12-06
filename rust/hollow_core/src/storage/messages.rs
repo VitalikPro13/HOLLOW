@@ -2700,6 +2700,9 @@ impl MessageStore {
         migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN reply_secret TEXT;");
         // When our leave met the join while it could still land (state 'leaving').
         migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN left_at INTEGER NOT NULL DEFAULT 0;");
+        // A parked join's wait between live asks (HOL-SEC-264); 0 = none running.
+        migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN next_ask_at INTEGER NOT NULL DEFAULT 0;");
+        migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN wait_step INTEGER NOT NULL DEFAULT 0;");
 
         // Art imported from a `.hollowpack`, keyed by the art's HASH because that is its
         // identity everywhere else. The bytes live in `emote_blobs` under the ordinary
@@ -8944,8 +8947,8 @@ impl MessageStore {
                 "INSERT INTO pending_server_joins
                     (server_id, requested_at, nsfw_confirmed, twitch_proof_json,
                      state, reason, last_deposited_at, created_at, key_package, owner_pin,
-                     join_key, reply_secret, left_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     join_key, reply_secret, left_at, next_ask_at, wait_step)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(server_id) DO UPDATE SET
                     requested_at      = excluded.requested_at,
                     nsfw_confirmed    = excluded.nsfw_confirmed,
@@ -8957,7 +8960,9 @@ impl MessageStore {
                     owner_pin         = excluded.owner_pin,
                     join_key          = excluded.join_key,
                     reply_secret      = excluded.reply_secret,
-                    left_at           = excluded.left_at",
+                    left_at           = excluded.left_at,
+                    next_ask_at       = excluded.next_ask_at,
+                    wait_step         = excluded.wait_step",
                 params![
                     row.server_id,
                     row.requested_at,
@@ -8972,6 +8977,8 @@ impl MessageStore {
                     row.join_key,
                     row.reply_secret,
                     row.left_at,
+                    row.next_ask_at,
+                    row.wait_step,
                 ],
             )
             .map_err(|e| format!("Failed to upsert pending join: {e}"))?;
@@ -8993,7 +9000,7 @@ impl MessageStore {
             .prepare(
                 "SELECT server_id, requested_at, nsfw_confirmed, twitch_proof_json,
                         state, reason, last_deposited_at, created_at, key_package, owner_pin,
-                        join_key, reply_secret, left_at
+                        join_key, reply_secret, left_at, next_ask_at, wait_step
                  FROM pending_server_joins ORDER BY requested_at DESC",
             )
             .map_err(|e| format!("Failed to prepare pending join query: {e}"))?;
@@ -9013,6 +9020,8 @@ impl MessageStore {
                     join_key: row.get(10)?,
                     reply_secret: row.get(11)?,
                     left_at: row.get(12)?,
+                    next_ask_at: row.get(13)?,
+                    wait_step: row.get(14)?,
                 })
             })
             .map_err(|e| format!("Failed to query pending joins: {e}"))?;
@@ -11533,6 +11542,10 @@ pub struct PendingJoinRow {
     pub reply_secret: Option<String>,
     /// Unix MILLISECONDS of our leave, for a `leaving` row; 0 otherwise.
     pub left_at: i64,
+    /// Unix MILLISECONDS before which a parked join sends no live ask; 0 = no wait.
+    pub next_ask_at: i64,
+    /// Unanswered waits in a row, which double the next.
+    pub wait_step: i64,
 }
 
 /// The row state of a join our leave waits on.

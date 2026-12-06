@@ -11,6 +11,34 @@ use super::operations::{CrdtOp, CrdtPayload, Endorsement, MemberRole, Permission
 use super::operations::OpReject;
 use crate::identity::native_identity::NativeKeypair;
 
+/// Why the fold refuses an admission at its point (`ServerState::admission_refusal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdmissionRefusal {
+    /// Not a `MemberAdded` carrying an ask its joiner signed for this server.
+    Unsigned,
+    /// A display name past `MAX_ADMISSION_NAME_BYTES`.
+    Name,
+    Banned,
+    /// Dated before its own ask.
+    AskAhead,
+    /// Inside the record's history, or on an ask the record's rules spend.
+    Record,
+    Withdrawn,
+    /// A rejoin's ask made before a later leave (HOL-SEC-207).
+    Follows,
+    /// Made with a link an invite reset retired.
+    StaleLink,
+    Private,
+    Full,
+    Twitch,
+    /// The identity holds `MAX_SPANS_PER_IDENTITY` spans already.
+    Spans,
+    /// A brand-new identity dated `BACKDATE_MS` before the base.
+    Backdated,
+    /// The day's room for brand-new identities is taken.
+    Pace,
+}
+
 /// The MASTER keypair this replica authors ops with, plus its base64 protobuf public
 /// key: `create_op` needs both to produce an op any peer will accept. Debug is
 /// hand-written because a secret key has no business in a log line.
@@ -160,6 +188,47 @@ pub const MAX_STICKER_LABEL: usize = 32;
 
 /// Grammar for a sticker label / pack name: short, no control characters.
 /// Empty is legal (an unnamed sticker in the default pack).
+/// A nickname or Twitch name within its bound; any other payload passes.
+fn name_fits(payload: &CrdtPayload) -> bool {
+    match payload {
+        CrdtPayload::NicknameChanged { nickname, .. } => {
+            nickname.chars().count() <= super::limits::MAX_NICKNAME_CHARS && !nickname.chars().any(char::is_control)
+        }
+        CrdtPayload::TwitchUsernameChanged { twitch_username, .. } => {
+            twitch_username.len() <= super::limits::MAX_TWITCH_NAME_BYTES && !twitch_username.chars().any(char::is_control)
+        }
+        _ => true,
+    }
+}
+
+/// A channel layout that parses, within `MAX_LAYOUT_ITEMS`, every entry within its
+/// bound (HOL-SEC-262).
+fn layout_fits(layout_json: &str) -> bool {
+    serde_json::from_str::<Vec<ChannelLayoutItem>>(layout_json).is_ok_and(|items| {
+        items.len() <= super::limits::MAX_LAYOUT_ITEMS
+            && items.iter().all(|item| match item {
+                ChannelLayoutItem::Category { name } => {
+                    name.chars().count() <= super::limits::MAX_NAME_CHARS && !name.chars().any(char::is_control)
+                }
+                ChannelLayoutItem::Channel { channel_id } => super::valid_channel_id(channel_id),
+                ChannelLayoutItem::Separator => true,
+            })
+    })
+}
+
+/// A channel's label list: bounded, label ids, no repeats (HOL-SEC-260).
+fn label_list_fits(labels: &[String]) -> bool {
+    labels.len() <= super::limits::MAX_CHANNEL_LABELS
+        && labels.iter().all(|l| super::limits::valid_label_id(l))
+        && labels.iter().enumerate().all(|(i, l)| !labels[..i].contains(l))
+}
+
+fn label_fields_fit(name: &str, color: &str) -> bool {
+    super::limits::valid_text(name, super::limits::MAX_NAME_CHARS)
+        && color.len() <= super::limits::MAX_LABEL_COLOR_BYTES
+        && !color.chars().any(char::is_control)
+}
+
 pub fn valid_sticker_label(s: &str) -> bool {
     s.chars().count() <= MAX_STICKER_LABEL && !s.chars().any(|c| c.is_control())
 }
@@ -509,6 +578,12 @@ pub struct ServerState {
     /// it, so a stamped child never forgets what its unstamped ancestor decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cp_floor: Option<HlcTimestamp>,
+    /// Every element op (`dominance::element_op`: channels, layout, pins, labels,
+    /// assignments, emotes, stickers, grants) at or below this clock is decided. Only a
+    /// cadence checkpoint moves it, [`super::limits::ELEM_FLOOR_LAG_MS`] behind its
+    /// writer's clock (HOL-SEC-260).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cp_elem_floor: Option<HlcTimestamp>,
     /// In a 0.14 checkpoint's own state (DEVICE_PROOF_DESIGN section 7): its last 64
     /// ancestors by content id, nearest first; the clock of the first stamped checkpoint
     /// of its lineage (`None` = its own clock); the id of the newest settling on its line.
@@ -654,7 +729,7 @@ impl ServerState {
             settings, role_permissions, banned_members, muted_members,
             channel_grants, labels, label_assignments, emotes, stickers, deleted,
             member_record, join_secret, join_secrets_retired, join_lock, owner_pin, checkpoint_hlc, member_events, stamps,
-            cp_generation, cp_parent, cp_stamped, cp_floor, cp_lineage, cp_cut, cp_settled, cp_retired, cp_endorsed, cp_posts_until, cp_refolded, cp_settles: _, cp_roster: _, retained_print,
+            cp_generation, cp_parent, cp_stamped, cp_floor, cp_elem_floor, cp_lineage, cp_cut, cp_settled, cp_retired, cp_endorsed, cp_posts_until, cp_refolded, cp_settles: _, cp_roster: _, retained_print,
             op_log: _, hlc: _, op_log_dedup: _, held: _, id_memo: _, stored: _, base: _, parent: _, signer: _,
             quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
         } = self;
@@ -695,6 +770,7 @@ impl ServerState {
             cp_parent: cp_parent.clone(),
             cp_stamped: *cp_stamped,
             cp_floor: cp_floor.clone(),
+            cp_elem_floor: cp_elem_floor.clone(),
             cp_lineage: cp_lineage.clone(),
             cp_cut: cp_cut.clone(),
             cp_settled: cp_settled.clone(),
@@ -772,6 +848,7 @@ impl ServerState {
             cp_parent: None,
             cp_stamped: false,
             cp_floor: None,
+            cp_elem_floor: None,
             cp_lineage: Vec::new(),
             cp_cut: None,
             cp_settled: None,
@@ -930,6 +1007,10 @@ impl ServerState {
         if events.is_empty() && self.members.contains_key(master) && matches!(event, MemberEvent::Admit { .. }) {
             return;
         }
+        // The second layer of HOL-SEC-265, for the paths that apply without the rules.
+        if !self.folds_as_014() && !super::members::bounded(&events, &event) {
+            return;
+        }
         if !super::members::insert(&mut events, event) {
             return;
         }
@@ -954,6 +1035,12 @@ impl ServerState {
         match (before, after) {
             (Some(_), None) => {
                 self.join_lock.note_removal(at);
+                // As unassignments that keep their stamps, so a late assignment from the
+                // span that ended stays decided (HOL-SEC-263).
+                let held = if self.folds_as_014() { Vec::new() } else { self.label_assignments.get(master).cloned().unwrap_or_default() };
+                for label in held {
+                    self.write_assignment(master, &label, at, false);
+                }
                 self.members.remove(master);
                 self.roles.remove(master);
                 self.nicknames.remove(master);
@@ -1294,7 +1381,7 @@ impl ServerState {
             stickers: _, deleted: _, member_record: _, owner_pin: _, join_secrets_retired: _,
             checkpoint_hlc: _, op_log: _, hlc: _, op_log_dedup: _, held: _,
             id_memo: _, stored: _, base: _, parent: _, signer: _, member_events: _,
-            cp_generation: _, cp_parent: _, cp_stamped: _, cp_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
+            cp_generation: _, cp_parent: _, cp_stamped: _, cp_floor, cp_elem_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
         } = self;
 
         if name.clamp_hlc(max_ms) {
@@ -1305,7 +1392,7 @@ impl ServerState {
         }
         clamped += join_lock.clamp_hlcs(max_ms);
         clamped += stamps.clamp(max_ms);
-        if let Some(f) = cp_floor.as_mut().filter(|f| f.physical_ms > max_ms) {
+        for f in [cp_floor, cp_elem_floor].into_iter().flatten().filter(|f| f.physical_ms > max_ms) {
             f.physical_ms = max_ms;
             clamped += 1;
         }
@@ -1398,12 +1485,19 @@ impl ServerState {
         if self.cp_floor.as_ref().is_some_and(|f| at <= f) && super::dominance::below_floor_counts(&op.payload) {
             return;
         }
+        if self.cp_elem_floor.as_ref().is_some_and(|f| at <= f) && super::dominance::element_op(&op.payload) {
+            return;
+        }
         match &op.payload {
             CrdtPayload::ServerCreated { name, owner_peer_id, .. } => {
                 // `op_allowed` admits a founding op only on an ownerless state; the
                 // guard keeps a local replay path from re-seating anyone.
                 if self.current_owner().is_none() {
-                    self.seed_founder(name, owner_peer_id, at);
+                    // Older builds never bounded a founding name and the op cannot be
+                    // re-signed, so a name the rename rule refuses founds the server
+                    // unnamed instead of refusing it, and never enters a checkpoint.
+                    let fits = self.folds_as_014() || super::limits::valid_text(name, super::limits::MAX_SERVER_NAME_CHARS);
+                    self.seed_founder(if fits { name } else { "" }, owner_peer_id, at);
                 }
             }
 
@@ -1470,6 +1564,11 @@ impl ServerState {
             }
 
             CrdtPayload::ChannelAdded { channel_id, name, category, channel_type } => {
+                // The cap again, for the paths that apply without the rules (the re-fold's
+                // held ops, a legacy server's arrival order).
+                if !self.folds_as_014() && !self.channel_fits(channel_id) {
+                    return;
+                }
                 let stamps = self.stamps.channels.entry(channel_id.clone()).or_default();
                 if !newer(&stamps.exist, at) {
                     return;
@@ -1499,6 +1598,9 @@ impl ServerState {
             }
 
             CrdtPayload::ChannelRemoved { channel_id } => {
+                if !self.channels.contains_key(channel_id) && !self.folds_as_014() {
+                    return;
+                }
                 let stamps = self.stamps.channels.entry(channel_id.clone()).or_default();
                 if newer(&stamps.exist, at) {
                     raise(&mut stamps.exist, at);
@@ -1508,6 +1610,18 @@ impl ServerState {
                     self.pinned_by.remove(channel_id);
                     self.pinned_post_author.remove(channel_id);
                     self.stamps.pins.remove(channel_id);
+                    self.stamps.pin_floor.remove(channel_id);
+                    // Its grants go as lifted registers, never deleted entries: a late
+                    // grant older than the removal must still find one (HOL-SEC-260).
+                    if !self.folds_as_014() {
+                        let priority = self.author_priority(&op.author);
+                        if let Some(regs) = self.channel_grants.get_mut(channel_id) {
+                            let peers: Vec<String> = regs.keys().cloned().collect();
+                            for p in peers {
+                                merge_into(regs, &p, 0u64, at, priority);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1610,12 +1724,18 @@ impl ServerState {
             // Grants, mutes and bans keep their lifted register as a tombstone: a late
             // op older than the lift must find it.
             CrdtPayload::ChannelGrantSet { channel_id, peer_id, expires_at } => {
+                if self.grant_moot(channel_id, at) {
+                    return;
+                }
                 let priority = self.author_priority(&op.author);
                 let per_chan = self.channel_grants.entry(channel_id.clone()).or_default();
                 merge_into(per_chan, peer_id, *expires_at, at, priority);
             }
 
             CrdtPayload::ChannelGrantRevoked { channel_id, peer_id } => {
+                if self.grant_moot(channel_id, at) {
+                    return;
+                }
                 let priority = self.author_priority(&op.author);
                 let per_chan = self.channel_grants.entry(channel_id.clone()).or_default();
                 merge_into(per_chan, peer_id, 0u64, at, priority);
@@ -1734,6 +1854,9 @@ impl ServerState {
             }
 
             CrdtPayload::LabelDeleted { label_id } => {
+                if !self.labels.contains_key(label_id) && !self.folds_as_014() {
+                    return;
+                }
                 let stamps = self.stamps.labels.entry(label_id.clone()).or_default();
                 if !newer(&stamps.exist, at) {
                     return;
@@ -1772,24 +1895,24 @@ impl ServerState {
                 }
             }
 
-            // No refusal past the cap: which 50 show is decided at read time by add
-            // clock (`emotes_list`), so it never depends on the order ops arrived in.
+            // The fold refuses a fresh one past the cap at its point (HOL-SEC-263), in clock
+            // order; states from before keep theirs and `emotes_list` still shows 50.
             CrdtPayload::EmojiAdded { name, hash, animated } => {
-                if newer(&self.stamps.emotes.get(name).cloned(), at) {
+                if (self.folds_as_014() || self.emote_fits(name)) && newer(&self.stamps.emotes.get(name).cloned(), at) {
                     self.stamps.emotes.insert(name.clone(), at.clone());
                     self.emotes.insert(name.clone(), EmoteInfo { name: name.clone(), hash: hash.clone(), animated: *animated });
                 }
             }
 
             CrdtPayload::EmojiRemoved { name } => {
-                if newer(&self.stamps.emotes.get(name).cloned(), at) {
+                if (self.folds_as_014() || self.emotes.contains_key(name)) && newer(&self.stamps.emotes.get(name).cloned(), at) {
                     self.stamps.emotes.insert(name.clone(), at.clone());
                     self.emotes.remove(name);
                 }
             }
 
             CrdtPayload::StickerAdded { hash, name, pack, animated, w, h } => {
-                if newer(&self.stamps.stickers.get(hash).cloned(), at) {
+                if (self.folds_as_014() || self.sticker_fits(hash)) && newer(&self.stamps.stickers.get(hash).cloned(), at) {
                     self.stamps.stickers.insert(hash.clone(), at.clone());
                     self.stickers.insert(hash.clone(), StickerInfo {
                         hash: hash.clone(),
@@ -1803,7 +1926,7 @@ impl ServerState {
             }
 
             CrdtPayload::StickerRemoved { hash } => {
-                if newer(&self.stamps.stickers.get(hash).cloned(), at) {
+                if (self.folds_as_014() || self.stickers.contains_key(hash)) && newer(&self.stamps.stickers.get(hash).cloned(), at) {
                     self.stamps.stickers.insert(hash.clone(), at.clone());
                     self.stickers.remove(hash);
                 }
@@ -2019,11 +2142,64 @@ impl ServerState {
         true
     }
 
+    /// A cadence checkpoint's count compaction (HOL-SEC-260): each cosmetic scope keeps
+    /// the stamps of its newest removed elements and its floor rises to the newest one
+    /// dropped. Live elements keep every stamp (pin and emote order read them).
+    pub(super) fn compact_removed(&mut self) {
+        use super::limits::{EMOTE_TOMBSTONES_KEPT, PIN_TOMBSTONES_KEPT, STICKER_TOMBSTONES_KEPT};
+        for (c, stamps) in self.stamps.pins.iter_mut() {
+            let live = self.pinned_messages.get(c);
+            let Some(f) = drop_oldest_removed(stamps, |m| live.is_none_or(|l| !l.contains(m)), PIN_TOMBSTONES_KEPT) else {
+                continue;
+            };
+            raise_floor(self.stamps.pin_floor.entry(c.clone()).or_insert_with(|| f.clone()), &f);
+            if let Some(authors) = self.pinned_post_author.get_mut(c) {
+                authors.retain(|m, _| stamps.contains_key(m));
+            }
+        }
+        self.stamps.pins.retain(|_, m| !m.is_empty());
+        self.pinned_post_author.retain(|_, m| !m.is_empty());
+        let emotes = &self.emotes;
+        if let Some(f) = drop_oldest_removed(&mut self.stamps.emotes, |n| !emotes.contains_key(n), EMOTE_TOMBSTONES_KEPT) {
+            super::dominance::raise(&mut self.stamps.emote_floor, &f);
+        }
+        let stickers = &self.stickers;
+        if let Some(f) = drop_oldest_removed(&mut self.stamps.stickers, |h| !stickers.contains_key(h), STICKER_TOMBSTONES_KEPT) {
+            super::dominance::raise(&mut self.stamps.sticker_floor, &f);
+        }
+    }
+
     /// Whether pinning `message_id` keeps the channel within [`MAX_PINS_PER_CHANNEL`].
+    /// A grant write outside its channel as it stands (gone, or made again after it)
+    /// changes nothing, as a pin's (HOL-SEC-260).
+    fn grant_moot(&self, channel_id: &str, at: &HlcTimestamp) -> bool {
+        if self.folds_as_014() {
+            return false;
+        }
+        let made = self.stamps.channels.get(channel_id).and_then(|c| c.created.as_ref());
+        !self.channels.contains_key(channel_id) || made.is_some_and(|c| c > at)
+    }
+
+    /// A re-pin always fits; a new pin also needs room server-wide (HOL-SEC-260).
     fn pin_fits(&self, channel_id: &str, message_id: &str) -> bool {
-        self.pinned_messages
-            .get(channel_id)
-            .is_none_or(|p| p.len() < MAX_PINS_PER_CHANNEL || p.iter().any(|m| m == message_id))
+        let list = self.pinned_messages.get(channel_id);
+        if list.is_some_and(|p| p.iter().any(|m| m == message_id)) {
+            return true;
+        }
+        list.is_none_or(|p| p.len() < MAX_PINS_PER_CHANNEL)
+            && (self.folds_as_014() || self.pinned_messages.values().map(Vec::len).sum::<usize>() < super::limits::MAX_PINS_PER_SERVER)
+    }
+
+    /// A grant names a live channel and the raw id of a recorded identity, never one the
+    /// local resolver maps; a set one a current member; a fresh register needs room
+    /// under [`super::limits::MAX_GRANTS`] (HOL-SEC-260).
+    fn grant_fits(&self, channel_id: &str, peer_id: &str, set: bool) -> bool {
+        let regs = || self.channel_grants.values().map(HashMap::len).sum::<usize>();
+        self.channels.contains_key(channel_id)
+            && super::peer_id_shape(peer_id)
+            && self.member_record.contains_key(peer_id)
+            && (!set || self.members.contains_key(peer_id))
+            && (self.channel_grants.get(channel_id).is_some_and(|m| m.contains_key(peer_id)) || regs() < super::limits::MAX_GRANTS)
     }
 
     /// Assignments are kept in assignment-clock order, like pins.
@@ -2055,7 +2231,7 @@ impl ServerState {
             member_record, join_secret, join_secrets_retired, join_lock, member_events, stamps,
             owner_pin: _, checkpoint_hlc: _, op_log: _, hlc: _, op_log_dedup: _,
             held: _, id_memo: _, stored: _, base: _, parent: _, signer: _,
-            cp_generation: _, cp_parent: _, cp_stamped, cp_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
+            cp_generation: _, cp_parent: _, cp_stamped, cp_floor, cp_elem_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
         } = base;
         self.name = name;
         self.channels = channels;
@@ -2087,6 +2263,7 @@ impl ServerState {
         self.retain_well_formed_channels();
         // An unstamped base decided everything up to its `covers`.
         self.cp_floor = if cp_stamped { cp_floor } else { cp_floor.into_iter().chain([covers.clone()]).max() };
+        self.cp_elem_floor = cp_elem_floor;
         self.owner_pin = Some(owner.to_string());
         self.checkpoint_hlc = Some(covers.clone());
         // The owner is trusted with the values, never with timestamps that would
@@ -2101,6 +2278,39 @@ impl ServerState {
     pub(super) fn retain_well_formed_channels(&mut self) {
         self.channels.retain(|id, ch| super::valid_channel_id(id) && ch.channel_id == *id);
         self.retain_foldable_pins();
+        self.retain_bounded();
+    }
+
+    /// What no allowed op can write, out of a state no fold made (HOL-SEC-260..262): stamp
+    /// keys no op can name decide nothing, and an over-long name or setting reads as
+    /// garbage anyway. A newer build's small unknown setting stays in a base it wrote.
+    pub(super) fn retain_bounded(&mut self) {
+        use super::limits::{self, setting_bound, MAX_UNKNOWN_SETTING_BYTES};
+        self.stamps.channels.retain(|id, _| super::valid_channel_id(id));
+        self.stamps.labels.retain(|id, _| limits::valid_label_id(id));
+        self.stamps.emotes.retain(|name, _| super::valid_emote_name(name));
+        self.stamps.stickers.retain(|hash, _| super::valid_emote_hash(hash));
+        self.nicknames.retain(|_, r| name_fits(&CrdtPayload::NicknameChanged { peer_id: String::new(), nickname: r.read().clone() }));
+        self.twitch_usernames
+            .retain(|_, r| name_fits(&CrdtPayload::TwitchUsernameChanged { peer_id: String::new(), twitch_username: r.read().clone() }));
+        self.settings.retain(|key, r| {
+            let value = r.read();
+            setting_bound(key).is_none_or(|max| value.len() <= max) && limits::setting_shape_fits(key, value)
+        });
+        // Unknown keys share one budget, kept in key order so every replica keeps the same.
+        let mut unknown: Vec<(String, usize)> =
+            self.settings.iter().filter(|(k, _)| setting_bound(k).is_none()).map(|(k, r)| (k.clone(), k.len() + r.read().len())).collect();
+        unknown.sort();
+        let mut left = MAX_UNKNOWN_SETTING_BYTES;
+        for (key, bytes) in unknown {
+            match left.checked_sub(bytes) {
+                Some(rest) => left = rest,
+                None => {
+                    self.settings.remove(&key);
+                    left = 0;
+                }
+            }
+        }
     }
 
     /// The pins of a state no fold made (a saved legacy state) or that a fold must not
@@ -2109,6 +2319,7 @@ impl ServerState {
         let channels = &self.channels;
         self.pinned_messages.retain(|c, _| channels.contains_key(c));
         self.stamps.pins.retain(|c, _| channels.contains_key(c));
+        self.stamps.pin_floor.retain(|c, _| channels.contains_key(c));
         for pins in self.pinned_messages.values_mut() {
             let mut seen = std::collections::HashSet::new();
             pins.retain(|m| crate::node::crypto_handler::is_signed_id_shape(m) && seen.insert(m.clone()));
@@ -2121,7 +2332,7 @@ impl ServerState {
             !by.is_empty()
         });
         self.pinned_post_author.retain(|c, authors| {
-            authors.retain(|m, a| pinned.get(c).is_some_and(|p| p.contains(m)) && crate::node::witness::peer_id_shape(&a.author));
+            authors.retain(|m, a| pinned.get(c).is_some_and(|p| p.contains(m)) && super::peer_id_shape(&a.author));
             !authors.is_empty()
         });
     }
@@ -2138,7 +2349,7 @@ impl ServerState {
             member_record, join_secret, join_secrets_retired, join_lock, checkpoint_hlc, member_events, stamps,
             owner_pin: _, op_log: _, hlc: _, op_log_dedup: _, held: _, id_memo: _,
             stored: _, base: _, parent: _, signer: _,
-            cp_generation: _, cp_parent: _, cp_stamped: _, cp_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
+            cp_generation: _, cp_parent: _, cp_stamped: _, cp_floor, cp_elem_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
         } = fresh;
         self.name = name;
         self.channels = channels;
@@ -2168,6 +2379,7 @@ impl ServerState {
         self.member_events = member_events;
         self.stamps = stamps;
         self.cp_floor = cp_floor;
+        self.cp_elem_floor = cp_elem_floor;
         self.checkpoint_hlc = checkpoint_hlc;
     }
 
@@ -2249,7 +2461,7 @@ impl ServerState {
     /// per pin, never replaced), and every field has the shape its signer checks.
     fn post_author_fits(&self, pinner: &str, channel_id: &str, mid: &str, pin: &HlcTimestamp, author: &str) -> bool {
         self.pin_target_ok(channel_id, mid)
-            && crate::node::witness::peer_id_shape(author)
+            && super::peer_id_shape(author)
             && self.pinned_messages.get(channel_id).is_some_and(|p| p.iter().any(|m| m == mid))
             && self.stamps.pins.get(channel_id).and_then(|x| x.get(mid)) == Some(pin)
             && self.pinned_by.get(channel_id).and_then(|x| x.get(mid)).is_some_and(|p| p == pinner)
@@ -2592,6 +2804,12 @@ impl ServerState {
     }
 
     fn setting_allowed_for(&self, role: &MemberRole, perms: u32, key: &str, value: &str) -> bool {
+        // Only a key this build knows, within its bound (HOL-SEC-262).
+        if !self.folds_as_014()
+            && (super::limits::setting_bound(key).is_none_or(|max| value.len() > max) || !super::limits::setting_shape_fits(key, value))
+        {
+            return false;
+        }
         match key {
             "retention_files" | "retention_messages" => {
                 *role == MemberRole::Owner
@@ -2606,6 +2824,10 @@ impl ServerState {
             }
             HOME_RELAY_KEY => {
                 *role == MemberRole::Owner && crate::node::home_relay::canonical(value).as_deref() == Some(value)
+            }
+            super::limits::FRESH_MEMBER_PACE_KEY => {
+                *role == MemberRole::Owner
+                    && value.parse::<u32>().is_ok_and(|p| super::limits::FRESH_MEMBER_PACE_RANGE.contains(&p))
             }
             _ => perms & Permission::MANAGE_SERVER != 0,
         }
@@ -2640,15 +2862,29 @@ impl ServerState {
         }
         let perms = self.permissions_of(&role);
         let has = |bits: u32| perms & bits != 0;
+        // HOL-SEC-260..266's rules; a test's 0.14.x replica folds without them.
+        let new = !self.folds_as_014();
         match &op.payload {
             CrdtPayload::ServerCreated { .. } | CrdtPayload::ServerCheckpoint { .. } => false,
-            CrdtPayload::ChannelAdded { channel_id, .. } => {
-                has(Permission::MANAGE_CHANNELS) && super::valid_channel_id(channel_id)
+            CrdtPayload::ChannelAdded { channel_id, name, category, .. } => {
+                has(Permission::MANAGE_CHANNELS)
+                    && super::valid_channel_id(channel_id)
+                    && (!new
+                        || (super::limits::valid_text(name, super::limits::MAX_NAME_CHARS)
+                            && category.as_deref().is_none_or(|c| super::limits::valid_text(c, super::limits::MAX_NAME_CHARS))
+                            && self.channel_fits(channel_id)))
             }
-            CrdtPayload::ChannelRemoved { .. }
-            | CrdtPayload::ChannelLayoutUpdated { .. }
-            | CrdtPayload::ChannelGrantSet { .. }
-            | CrdtPayload::ChannelGrantRevoked { .. } => has(Permission::MANAGE_CHANNELS),
+            // A removal of anything but a live channel would only mint a stamp (HOL-SEC-260).
+            CrdtPayload::ChannelRemoved { channel_id } => {
+                has(Permission::MANAGE_CHANNELS) && (!new || self.channels.contains_key(channel_id))
+            }
+            CrdtPayload::ChannelLayoutUpdated { layout_json } => has(Permission::MANAGE_CHANNELS) && (!new || layout_fits(layout_json)),
+            CrdtPayload::ChannelGrantSet { channel_id, peer_id, .. } => {
+                has(Permission::MANAGE_CHANNELS) && (!new || self.grant_fits(channel_id, peer_id, true))
+            }
+            CrdtPayload::ChannelGrantRevoked { channel_id, peer_id } => {
+                has(Permission::MANAGE_CHANNELS) && (!new || self.grant_fits(channel_id, peer_id, false))
+            }
             // A pin names a channel that exists at the op's point and an id a post can sign,
             // and a new one needs room under the cap there (HOL-SEC-258).
             CrdtPayload::MessagePinned { channel_id, message_id } => {
@@ -2672,13 +2908,19 @@ impl ServerState {
             }
             // A field of a channel that does not exist at the op's point changes nothing,
             // and would stay in every log undecided: refused, so it is parked and expires.
-            CrdtPayload::ChannelRenamed { channel_id, .. }
-            | CrdtPayload::ChannelVisibilityChanged { channel_id, .. }
+            CrdtPayload::ChannelRenamed { channel_id, new_name } => {
+                has(Permission::MANAGE_CHANNELS)
+                    && self.channels.contains_key(channel_id)
+                    && (!new || super::limits::valid_text(new_name, super::limits::MAX_NAME_CHARS))
+            }
+            CrdtPayload::ChannelVisibilityLabelsChanged { channel_id, labels }
+            | CrdtPayload::ChannelPostingLabelsChanged { channel_id, labels } => {
+                has(Permission::MANAGE_CHANNELS) && self.channels.contains_key(channel_id) && (!new || label_list_fits(labels))
+            }
+            CrdtPayload::ChannelVisibilityChanged { channel_id, .. }
             | CrdtPayload::ChannelPostingChanged { channel_id, .. }
             | CrdtPayload::ChannelSlowModeChanged { channel_id, .. }
-            | CrdtPayload::ChannelMediaOnlyChanged { channel_id, .. }
-            | CrdtPayload::ChannelVisibilityLabelsChanged { channel_id, .. }
-            | CrdtPayload::ChannelPostingLabelsChanged { channel_id, .. } => {
+            | CrdtPayload::ChannelMediaOnlyChanged { channel_id, .. } => {
                 has(Permission::MANAGE_CHANNELS) && self.channels.contains_key(channel_id)
             }
             CrdtPayload::RoleChanged { peer_id, role: new_role, .. } => {
@@ -2689,7 +2931,9 @@ impl ServerState {
                 has(Permission::MANAGE_CHANNELS)
                     && self.channels.get(channel_id).is_some_and(|c| c.channel_type == ChannelType::Voice)
             }
-            CrdtPayload::ServerRenamed { .. } => has(Permission::MANAGE_SERVER),
+            CrdtPayload::ServerRenamed { new_name } => {
+                has(Permission::MANAGE_SERVER) && (!new || super::limits::valid_text(new_name, super::limits::MAX_SERVER_NAME_CHARS))
+            }
             CrdtPayload::JoinKeySet { secret } => role == MemberRole::Owner && join_secret_shape(&secret.0).is_some(),
             CrdtPayload::JoinLock { link, door, grants } => self.join_lock_allowed(op, &role, link, door.as_ref(), grants),
             CrdtPayload::DeviceRetired { device, ops, posts_until_ms, restore } => {
@@ -2703,34 +2947,52 @@ impl ServerState {
             }
             // Voluntary leave for everyone but the Owner, who deletes instead.
             CrdtPayload::MemberRemoved { peer_id, .. } if *peer_id == op.author => {
-                role != MemberRole::Owner
+                role != MemberRole::Owner && (!new || self.closes_a_span(peer_id, MemberEvent::Leave { at: op.hlc.clone() }))
             }
+            // HOL-SEC-266: every sanction names a peer id; a kick or a mute names someone
+            // with a record, a ban without one is a pre-ban (264a). Here, never in
+            // `kick_allowed`: a withdrawal judges joiners who have no record yet.
             CrdtPayload::MemberRemoved { peer_id, seen } | CrdtPayload::MemberBanned { peer_id, seen } => {
+                let ban = matches!(op.payload, CrdtPayload::MemberBanned { .. });
                 self.kick_allowed(&role, perms, peer_id)
                     && seen.as_deref().is_none_or(super::voids::seen_well_formed)
                     && !self.removal_unresolved(op)
+                    && (!new
+                        || (super::peer_id_shape(peer_id)
+                            && if ban {
+                                self.preban_fits(&role, &op.author, peer_id)
+                            } else {
+                                self.has_record(peer_id) && self.closes_a_span(peer_id, MemberEvent::Remove { at: op.hlc.clone() })
+                            }))
             }
-            CrdtPayload::MemberMuted { peer_id, .. } => self.kick_allowed(&role, perms, peer_id),
+            CrdtPayload::MemberMuted { peer_id, .. } => {
+                self.kick_allowed(&role, perms, peer_id) && (!new || (super::peer_id_shape(peer_id) && self.has_record(peer_id)))
+            }
+            // Only a ban or a mute in force, as stored: anything else would only mint a register.
             CrdtPayload::MemberUnbanned { peer_id } => {
                 has(Permission::KICK_MEMBERS)
+                    && (!new || (super::peer_id_shape(peer_id) && self.banned_members.get(peer_id).is_some_and(|r| *r.read())))
                     && self.lifts_register(&role, self.banned_members.get(&super::resolve_identity(peer_id)))
             }
             CrdtPayload::MemberUnmuted { peer_id } => {
                 self.kick_allowed(&role, perms, peer_id)
+                    && (!new
+                        || (super::peer_id_shape(peer_id)
+                            && self.has_record(peer_id)
+                            && self.muted_members.get(peer_id).is_some_and(|r| *r.read() != 0)))
                     && self.lifts_register(&role, self.muted_members.get(&super::resolve_identity(peer_id)))
             }
-            CrdtPayload::MemberAdded { peer_id, follow, ask, .. } => {
-                self.admission_allowed(&role, op, peer_id, follow.as_deref(), ask.as_ref())
-            }
+            CrdtPayload::MemberAdded { .. } => self.admission_refusal(op).is_none(),
             CrdtPayload::JoinWithdrawn { joiner, withdrawal } => self.withdrawal_allowed(&role, perms, op, joiner, withdrawal),
-            // Self, or Owner/Admin over a member ranked below them (never the Owner).
+            // Self, or Owner/Admin over a member ranked below them (never the Owner), with
+            // a bounded name (HOL-SEC-261).
             CrdtPayload::NicknameChanged { peer_id, .. }
             | CrdtPayload::TwitchUsernameChanged { peer_id, .. }
             | CrdtPayload::StoragePledgeChanged { peer_id, .. } => {
-                *peer_id == op.author
+                (!new || name_fits(&op.payload)) && (*peer_id == op.author
                     || (matches!(role, MemberRole::Owner | MemberRole::Admin)
                         && self.is_member(peer_id)
-                        && role.outranks(&self.get_role(peer_id)))
+                        && role.outranks(&self.get_role(peer_id))))
             }
             // A named role below the author's own, granting only bits the author holds.
             CrdtPayload::RolePermissionsChanged { role: target, permissions } => {
@@ -2751,8 +3013,16 @@ impl ServerState {
                     && has(Permission::MANAGE_CHANNELS)
                     && self.channels.get(channel_id).is_some_and(|ch| ch.channel_type == ChannelType::Text)
             }
-            CrdtPayload::LabelCreated { .. } | CrdtPayload::LabelDeleted { .. } => has(Permission::MANAGE_ROLES),
-            CrdtPayload::LabelUpdated { label_id, .. } => has(Permission::MANAGE_ROLES) && self.labels.contains_key(label_id),
+            // HOL-SEC-263: bounded fields, a live cap and remembered ids; a delete names a
+            // live label.
+            CrdtPayload::LabelCreated { label_id, name, color, .. } => {
+                has(Permission::MANAGE_ROLES)
+                    && (!new || (super::limits::valid_label_id(label_id) && label_fields_fit(name, color) && self.label_fits(label_id)))
+            }
+            CrdtPayload::LabelDeleted { label_id } => has(Permission::MANAGE_ROLES) && (!new || self.labels.contains_key(label_id)),
+            CrdtPayload::LabelUpdated { label_id, name, color, .. } => {
+                has(Permission::MANAGE_ROLES) && self.labels.contains_key(label_id) && (!new || label_fields_fit(name, color))
+            }
             // Self-toggle only for existing COSMETIC labels; access labels need
             // MANAGE_ROLES. An assignment lands only on a current member and names a
             // label the state holds at its point: a deleted id still sits in channel
@@ -2760,15 +3030,20 @@ impl ServerState {
             CrdtPayload::LabelAssigned { label_id, peer_id } => {
                 self.is_member(peer_id)
                     && self.labels.contains_key(label_id)
+                    && (!new || self.assignment_fits(peer_id, label_id, has(Permission::MANAGE_ROLES)))
                     && (self.self_toggles(&op.author, peer_id, label_id) || has(Permission::MANAGE_ROLES))
             }
+            // Only a label the member holds, live or dead (HOL-SEC-263): anything else
+            // would only leave a stamp.
             CrdtPayload::LabelUnassigned { label_id, peer_id } => {
-                self.self_toggles(&op.author, peer_id, label_id) || has(Permission::MANAGE_ROLES)
+                (!new || self.label_assignments.get(peer_id).is_some_and(|l| l.iter().any(|id| id == label_id)))
+                    && (self.self_toggles(&op.author, peer_id, label_id) || has(Permission::MANAGE_ROLES))
             }
             CrdtPayload::EmojiAdded { name, hash, .. } => {
                 has(Permission::MANAGE_EMOTES)
                     && super::valid_emote_name(name)
                     && super::valid_emote_hash(hash)
+                    && (!new || self.emote_fits(name))
             }
             // Stickers reuse MANAGE_EMOTES rather than adding a permission bit.
             CrdtPayload::StickerAdded { hash, name, pack, w, h, .. } => {
@@ -2781,12 +3056,87 @@ impl ServerState {
                     // replicating.
                     && (1..=4096).contains(w)
                     && (1..=4096).contains(h)
+                    && (!new || self.sticker_fits(hash))
             }
-            CrdtPayload::EmojiRemoved { .. } | CrdtPayload::StickerRemoved { .. } => {
-                has(Permission::MANAGE_EMOTES)
-            }
+            CrdtPayload::EmojiRemoved { name } => has(Permission::MANAGE_EMOTES) && (!new || self.emotes.contains_key(name)),
+            CrdtPayload::StickerRemoved { hash } => has(Permission::MANAGE_EMOTES) && (!new || self.stickers.contains_key(hash)),
             CrdtPayload::ServerDeleted { .. } => role == MemberRole::Owner,
         }
+    }
+
+    /// A ban of an identity with no record is a pre-ban: each staff author holds at most
+    /// `PREBANS_PER_AUTHOR` in force and all staff `MAX_STAFF_PREBANS`, the owner any
+    /// number (HOL-SEC-264). Judged on the raw ids as stored, never the local resolver.
+    fn preban_fits(&self, role: &MemberRole, author: &str, target: &str) -> bool {
+        let recorded = |id: &str| self.has_record(id);
+        if *role == MemberRole::Owner || recorded(target) || self.banned_members.get(target).is_some_and(|r| *r.read()) {
+            return true;
+        }
+        let owner = self.anchor_owner();
+        let (mut held, mut staff) = (0, 0);
+        for (id, r) in &self.banned_members {
+            if *r.read() && owner.as_deref() != Some(r.hlc().actor.as_str()) && !recorded(id) {
+                staff += 1;
+                held += usize::from(r.hlc().actor == author);
+            }
+        }
+        held < super::limits::PREBANS_PER_AUTHOR && staff < super::limits::MAX_STAFF_PREBANS
+    }
+
+    /// Whether `event`, a leave or removal of `master`, closes a span open at its clock:
+    /// one closer per span (HOL-SEC-265). A ban needs none; it then writes no event.
+    fn closes_a_span(&self, master: &str, event: MemberEvent) -> bool {
+        super::members::bounded(&self.events_of(master), &event)
+    }
+
+    /// A current member, or a departed one with spans; judged on the raw id.
+    fn has_record(&self, id: &str) -> bool {
+        self.members.contains_key(id) || self.member_record.contains_key(id)
+    }
+
+    /// A live channel stays; a fresh one needs a live place and, unless its id is still
+    /// remembered, a slot (HOL-SEC-260). Channels from before stamps hold a slot too.
+    fn channel_fits(&self, id: &str) -> bool {
+        use super::limits::{MAX_CHANNELS, MAX_CHANNEL_SLOTS};
+        if self.channels.contains_key(id) {
+            return true;
+        }
+        let slots = self.stamps.channels.len() + self.channels.keys().filter(|c| !self.stamps.channels.contains_key(*c)).count();
+        self.channels.len() < MAX_CHANNELS && (self.stamps.channels.contains_key(id) || slots < MAX_CHANNEL_SLOTS)
+    }
+
+    /// [`Self::channel_fits`] for labels (HOL-SEC-263).
+    fn label_fits(&self, id: &str) -> bool {
+        use super::limits::{MAX_LABELS, MAX_LABEL_SLOTS};
+        if self.labels.contains_key(id) {
+            return true;
+        }
+        let slots = self.stamps.labels.len() + self.labels.keys().filter(|l| !self.stamps.labels.contains_key(*l)).count();
+        self.labels.len() < MAX_LABELS && (self.stamps.labels.contains_key(id) || slots < MAX_LABEL_SLOTS)
+    }
+
+    /// A member holds at most so many live labels, and so many remembered; a fresh one
+    /// the member toggles itself fits only under the share its own toggles may fill.
+    fn assignment_fits(&self, member: &str, label_id: &str, staff: bool) -> bool {
+        use super::limits::{MAX_LABELS_PER_MEMBER, MAX_REMEMBERED_LABELS_PER_MEMBER, MAX_SELF_REMEMBERED_LABELS};
+        let held = self.label_assignments.get(member);
+        if held.is_some_and(|l| l.iter().any(|id| id == label_id)) {
+            return true;
+        }
+        let live = held.map_or(0, |l| l.iter().filter(|id| self.labels.contains_key(*id)).count());
+        let remembered = self.stamps.assigned.get(member);
+        let cap = if staff { MAX_REMEMBERED_LABELS_PER_MEMBER } else { MAX_SELF_REMEMBERED_LABELS };
+        live < MAX_LABELS_PER_MEMBER
+            && (remembered.is_some_and(|r| r.contains_key(label_id)) || remembered.map_or(0, HashMap::len) < cap)
+    }
+
+    /// A live emote stays; a fresh one needs room under the cap the list shows.
+    fn emote_fits(&self, name: &str) -> bool {
+        self.emotes.contains_key(name) || self.emotes.len() < MAX_SERVER_EMOTES
+    }
+
+    fn sticker_fits(&self, hash: &str) -> bool {
+        self.stickers.contains_key(hash) || self.stickers.len() < MAX_SERVER_STICKERS
     }
 
     fn pin_target_ok(&self, channel_id: &str, message_id: &str) -> bool {
@@ -2815,41 +3165,61 @@ impl ServerState {
     }
 
     /// E7: the join gates the admitter ran, re-checked by every member against the
-    /// state at the op's own point in the fold. Any member may admit (owner-offline
-    /// joins keep working); nobody admits past a ban, a private server, the member
-    /// cap, owner-verify or the Twitch follow gate. D3: nor anyone but the identity
-    /// that signed the ask, with an ask newer than every one that admitted it before.
-    fn admission_allowed(
-        &self,
-        author: &MemberRole,
-        op: &CrdtOp,
-        target: &str,
-        follow: Option<&str>,
-        ask: Option<&super::operations::JoinAsk>,
-    ) -> bool {
-        let Some(ask) = ask.filter(|a| a.verifies(&self.server_id, target)) else {
-            return false;
+    /// state at the op's own point in the fold, in the order tried (the first that
+    /// applies is the answer). Any member may admit (owner-offline joins keep working);
+    /// nobody admits past a ban, a private server, the member cap, owner-verify or the
+    /// Twitch follow gate. D3: nor anyone but the identity that signed the ask, with an
+    /// ask newer than every one that admitted it before. The span cap, the backdating
+    /// clause and the pace wait for `limits::FOLD_PACE`: until then the answerer alone
+    /// judges them, on this same list (`admission_refusal_answering`).
+    pub(crate) fn admission_refusal(&self, op: &CrdtOp) -> Option<AdmissionRefusal> {
+        self.admission_refusal_with(op, super::limits::FOLD_PACE)
+    }
+
+    /// [`Self::admission_refusal`] with every rule on, as a member answering a join reads it.
+    pub(crate) fn admission_refusal_answering(&self, op: &CrdtOp) -> Option<AdmissionRefusal> {
+        self.admission_refusal_with(op, true)
+    }
+
+    fn admission_refusal_with(&self, op: &CrdtOp, paced: bool) -> Option<AdmissionRefusal> {
+        let CrdtPayload::MemberAdded { peer_id: target, display_name, follow, ask } = &op.payload else {
+            return Some(AdmissionRefusal::Unsigned);
         };
+        let role = self.author_role(&op.author).unwrap_or(MemberRole::Member);
+        let new_rules = !self.folds_as_014();
+        let Some(ask) = ask.as_ref().filter(|a| a.verifies(&self.server_id, target)) else {
+            return Some(AdmissionRefusal::Unsigned);
+        };
+        if new_rules && display_name.len() > super::limits::MAX_ADMISSION_NAME_BYTES {
+            return Some(AdmissionRefusal::Name);
+        }
         if self.is_banned(target) {
-            return false;
+            return Some(AdmissionRefusal::Banned);
         }
         // H2: never dated before its own ask, and judged at its clock against the spans
         // around it: an admission inside history only repeats a span or moves the next one
         // back on that span's own ask.
         if i128::from(ask.at) > i128::from(op.hlc.physical_ms) + i128::from(super::hlc::MAX_DRIFT_MS) {
-            return false;
+            return Some(AdmissionRefusal::AskAhead);
         }
         let event = MemberEvent::Admit { at: op.hlc.clone(), by: op.author.clone(), ask: ask.at, name: String::new() };
         let events = self.events_of(target);
+        // HOL-SEC-265: no second note by one author, none past the admitter cap, none in a
+        // closed span.
+        if new_rules && !super::members::bounded(&events, &event) {
+            return Some(AdmissionRefusal::Record);
+        }
         let extends = match super::members::admission(&events, &event) {
-            super::members::Admission::Repeat => return true,
-            super::members::Admission::Ignored | super::members::Admission::Rewrites => return false,
+            super::members::Admission::Repeat => return None,
+            super::members::Admission::Ignored | super::members::Admission::Rewrites => {
+                return Some(AdmissionRefusal::Record);
+            }
             super::members::Admission::Extends => true,
             super::members::Admission::Opens => false,
         };
         // An ask its joiner withdrew before this point admits nobody; one already in stands.
         if self.stamps.spends(target, ask.at, Some(&op.hlc)) {
-            return false;
+            return Some(AdmissionRefusal::Withdrawn);
         }
         // HOL-SEC-207: a rejoin's ask names the leave it follows. When a later leave or
         // removal closed the span before this admission, the ask was made before it unless
@@ -2858,7 +3228,7 @@ impl ServerState {
         if let Some(follows) = ask.follows.as_ref() {
             let later_leave = super::members::closer_before(&events, &op.hlc).filter(|l| *l > follows.leave);
             if later_leave.is_some_and(|l| i128::from(follows.made) <= i128::from(l.physical_ms)) {
-                return false;
+                return Some(AdmissionRefusal::Follows);
             }
         }
         // An ask made with a link an invite reset retired opens no span after the reset,
@@ -2869,23 +3239,80 @@ impl ServerState {
             None => !self.join_secrets_retired.is_empty(),
         };
         if stale_link {
-            return false;
+            return Some(AdmissionRefusal::StaleLink);
         }
         if extends {
-            return true;
+            return None;
         }
-        if self.is_private() || self.max_members().is_some_and(|max| self.members.len() as u32 >= max) {
-            return false;
+        if self.is_private() {
+            return Some(AdmissionRefusal::Private);
         }
-        match crate::node::twitch::TwitchServerSettings::from_server_state(self) {
-            None => true,
-            Some(tw) => {
-                (!tw.owner_verify || *author == MemberRole::Owner)
-                    && follow.is_some_and(|entry| {
-                        crate::node::twitch::follow_credential_admits_at(entry, target, &tw, op.hlc.physical_ms)
-                    })
+        if self.max_members().is_some_and(|max| self.members.len() as u32 >= max) {
+            return Some(AdmissionRefusal::Full);
+        }
+        if let Some(tw) = crate::node::twitch::TwitchServerSettings::from_server_state(self) {
+            let passes = (!tw.owner_verify || role == MemberRole::Owner)
+                && follow.as_deref().is_some_and(|entry| {
+                    crate::node::twitch::follow_credential_admits_at(entry, target, &tw, op.hlc.physical_ms)
+                });
+            if !passes {
+                return Some(AdmissionRefusal::Twitch);
             }
         }
+        if !new_rules || !paced {
+            return None;
+        }
+        if self.member_record.get(target).is_some_and(|spans| spans.len() >= super::limits::MAX_SPANS_PER_IDENTITY) {
+            return Some(AdmissionRefusal::Spans);
+        }
+        // Only a brand-new identity is paced, and only from the rule's start: a rejoin, a
+        // member from before records and an earlier burst never are.
+        let at = op.hlc.physical_ms;
+        if !events.is_empty() || self.members.contains_key(target) || at < super::limits::PACE_FROM_MS {
+            return None;
+        }
+        if self.checkpoint_hlc.as_ref().is_some_and(|base| at.saturating_add(super::limits::BACKDATE_MS) < base.physical_ms) {
+            return Some(AdmissionRefusal::Backdated);
+        }
+        (self.fresh_in_window(at) >= self.fresh_member_pace() as usize).then_some(AdmissionRefusal::Pace)
+    }
+
+    /// Identities whose first admission lies in the pace window ending at `at`.
+    fn fresh_in_window(&self, at: u64) -> usize {
+        let from = at.saturating_sub(super::limits::PACE_WINDOW_MS);
+        self.member_record
+            .values()
+            .filter_map(|spans| spans.first())
+            .filter(|s| s.from_ms > from && s.from_ms <= at && s.from_ms >= super::limits::PACE_FROM_MS)
+            .count()
+    }
+
+    /// Brand-new identities this server admits a day (the owner's `fresh_member_pace`).
+    pub(crate) fn fresh_member_pace(&self) -> u32 {
+        super::limits::fresh_member_pace(self.settings.get(super::limits::FRESH_MEMBER_PACE_KEY).map(|r| r.read().as_str()))
+    }
+
+    /// The admission we would author for `payload` now, unsigned and without moving our
+    /// clock: stamped after the base we hold, as `author_admission` stamps it.
+    pub(crate) fn admission_probe(&self, payload: CrdtPayload) -> Option<CrdtOp> {
+        let mut hlc = self.hlc.clone()?;
+        if let Some(base) = self.checkpoint_hlc.as_ref() {
+            hlc.witness(base);
+        }
+        Some(CrdtOp { server_id: self.server_id.clone(), hlc: hlc.now(), author: hlc.actor().to_string(), payload, auth: None, dev: None })
+    }
+
+    /// Test only: this replica folds as a 0.14.x one, none of HOL-SEC-260..266's rules.
+    fn folds_as_014(&self) -> bool {
+        #[cfg(test)]
+        if super::limits::folds_as_014("*") {
+            return true;
+        }
+        #[cfg(test)]
+        if let Some(signer) = self.signer.as_ref() {
+            return super::limits::folds_as_014(&signer.keypair.peer_id());
+        }
+        false
     }
 
     /// A member records a joiner's own withdrawal of its ask: only one who may kick the
@@ -2901,7 +3328,7 @@ impl ServerState {
         joiner: &str,
         withdrawal: &super::operations::JoinWithdrawal,
     ) -> bool {
-        crate::node::witness::peer_id_shape(joiner)
+        super::peer_id_shape(joiner)
             && self.kick_allowed(role, perms, joiner)
             && !self.is_member(joiner)
             && u64::try_from(withdrawal.at).is_ok_and(|at| at <= op.hlc.physical_ms)
@@ -3364,8 +3791,11 @@ mod tests {
 
     #[test]
     fn op_allowed_ingest_matrix() {
+        // Sanction targets pass the peer id shape (HOL-SEC-266).
+        const BOB: &str = "bobbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const GONE: &str = "gonebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let mut s = test_state("s1".into(), "S".into(), "owner".into());
-        for id in ["admin", "moder", "alice", "bob"] {
+        for id in ["admin", "moder", "alice", BOB] {
             let op = s.create_op(CrdtPayload::MemberAdded {
                 peer_id: id.into(),
                 display_name: id.into(),
@@ -3400,6 +3830,20 @@ mod tests {
             });
             let _ = s.apply_op(&op);
         }
+        // Held, so the unassign and removal rows judge the permission (HOL-SEC-263).
+        for payload in [
+            CrdtPayload::LabelAssigned { label_id: "l1".into(), peer_id: BOB.into() },
+            CrdtPayload::LabelAssigned { label_id: "lacc".into(), peer_id: "alice".into() },
+            CrdtPayload::EmojiAdded { name: "pog".into(), hash: "b".repeat(64), animated: false },
+            CrdtPayload::StickerAdded { hash: "a".repeat(64), name: "s".into(), pack: "p".into(), animated: false, w: 1, h: 1 },
+        ] {
+            let op = s.create_op(payload);
+            let _ = s.apply_op(&op);
+        }
+        let ban = op_by(&mut s, "moder", CrdtPayload::MemberBanned { peer_id: GONE.into(), seen: None });
+        let _ = s.apply_op(&ban);
+        let muted = op_by(&mut s, "moder", CrdtPayload::MemberMuted { peer_id: BOB.into(), expires_at: u64::MAX });
+        let _ = s.apply_op(&muted);
 
         let ch = |cid: &str| CrdtPayload::ChannelRenamed {
             channel_id: cid.into(),
@@ -3415,7 +3859,7 @@ mod tests {
             ("alice", CrdtPayload::ChannelLayoutUpdated { layout_json: "[]".into() }, false),
             // RoleChanged goes through can_change_role (tier-gated).
             ("owner", CrdtPayload::RoleChanged { peer_id: "alice".into(), role: MemberRole::Moderator, priority: 3 }, true),
-            ("alice", CrdtPayload::RoleChanged { peer_id: "bob".into(), role: MemberRole::Admin, priority: 0 }, false),
+            ("alice", CrdtPayload::RoleChanged { peer_id: BOB.into(), role: MemberRole::Admin, priority: 0 }, false),
             // Server rename/settings: Owner or Admin only.
             ("admin", CrdtPayload::ServerRenamed { new_name: "X".into() }, true),
             ("moder", CrdtPayload::ServerSettingChanged { key: "k".into(), value: "v".into() }, false),
@@ -3433,19 +3877,19 @@ mod tests {
             ("owner", CrdtPayload::ServerSettingChanged { key: HOME_RELAY_KEY.into(), value: "wss://relay.example.org/ws".into() }, false),
             // MemberRemoved: voluntary self-leave always; kicks need KICK_MEMBERS + outrank.
             ("alice", CrdtPayload::MemberRemoved { peer_id: "alice".into(), seen: None }, true),
-            ("alice", CrdtPayload::MemberRemoved { peer_id: "bob".into(), seen: None }, false),
-            ("moder", CrdtPayload::MemberRemoved { peer_id: "bob".into(), seen: None }, true),
+            ("alice", CrdtPayload::MemberRemoved { peer_id: BOB.into(), seen: None }, false),
+            ("moder", CrdtPayload::MemberRemoved { peer_id: BOB.into(), seen: None }, true),
             ("moder", CrdtPayload::MemberRemoved { peer_id: "admin".into(), seen: None }, false),
             // MemberAdded: any current member, on the joiner's own ask; a stranger no.
             ("alice", add_on_ask(30, 1, None), true),
             ("stranger", add_on_ask(31, 1, None), false),
             // Nickname / Twitch / pledge: self or Owner/Admin.
             ("alice", CrdtPayload::NicknameChanged { peer_id: "alice".into(), nickname: "a".into() }, true),
-            ("alice", CrdtPayload::NicknameChanged { peer_id: "bob".into(), nickname: "x".into() }, false),
+            ("alice", CrdtPayload::NicknameChanged { peer_id: BOB.into(), nickname: "x".into() }, false),
             ("alice", CrdtPayload::TwitchUsernameChanged { peer_id: "alice".into(), twitch_username: "tv".into() }, true),
-            ("alice", CrdtPayload::TwitchUsernameChanged { peer_id: "bob".into(), twitch_username: "tv".into() }, false),
-            ("admin", CrdtPayload::StoragePledgeChanged { peer_id: "bob".into(), pledge_bytes: 1 }, true),
-            ("alice", CrdtPayload::StoragePledgeChanged { peer_id: "bob".into(), pledge_bytes: 1 }, false),
+            ("alice", CrdtPayload::TwitchUsernameChanged { peer_id: BOB.into(), twitch_username: "tv".into() }, false),
+            ("admin", CrdtPayload::StoragePledgeChanged { peer_id: BOB.into(), pledge_bytes: 1 }, true),
+            ("alice", CrdtPayload::StoragePledgeChanged { peer_id: BOB.into(), pledge_bytes: 1 }, false),
             // Pins need MANAGE_CHANNELS (moderator lacks it).
             ("admin", CrdtPayload::MessagePinned { channel_id: "c".into(), message_id: "m".into() }, true),
             ("moder", CrdtPayload::MessageUnpinned { channel_id: "c".into(), message_id: "m".into() }, false),
@@ -3454,14 +3898,15 @@ mod tests {
             ("admin", CrdtPayload::RolePermissionsChanged { role: "admin".into(), permissions: 0 }, false),
             ("moder", CrdtPayload::RolePermissionsChanged { role: "member".into(), permissions: 0 }, false),
             // Ban / unban / mute / unmute: KICK_MEMBERS (+outrank for targeted ones).
-            ("moder", CrdtPayload::MemberBanned { peer_id: "bob".into(), seen: None }, true),
+            ("moder", CrdtPayload::MemberBanned { peer_id: BOB.into(), seen: None }, true),
             ("moder", CrdtPayload::MemberBanned { peer_id: "admin".into(), seen: None }, false),
-            ("alice", CrdtPayload::MemberBanned { peer_id: "bob".into(), seen: None }, false),
-            ("moder", CrdtPayload::MemberUnbanned { peer_id: "bob".into() }, true),
-            ("alice", CrdtPayload::MemberUnbanned { peer_id: "bob".into() }, false),
-            ("moder", CrdtPayload::MemberMuted { peer_id: "bob".into(), expires_at: u64::MAX }, true),
-            ("alice", CrdtPayload::MemberMuted { peer_id: "bob".into(), expires_at: u64::MAX }, false),
-            ("moder", CrdtPayload::MemberUnmuted { peer_id: "bob".into() }, true),
+            ("alice", CrdtPayload::MemberBanned { peer_id: BOB.into(), seen: None }, false),
+            ("moder", CrdtPayload::MemberUnbanned { peer_id: GONE.into() }, true),
+            ("alice", CrdtPayload::MemberUnbanned { peer_id: GONE.into() }, false),
+            ("moder", CrdtPayload::MemberUnbanned { peer_id: BOB.into() }, false),
+            ("moder", CrdtPayload::MemberMuted { peer_id: BOB.into(), expires_at: u64::MAX }, true),
+            ("alice", CrdtPayload::MemberMuted { peer_id: BOB.into(), expires_at: u64::MAX }, false),
+            ("moder", CrdtPayload::MemberUnmuted { peer_id: BOB.into() }, true),
             // Channel access / moderation settings: MANAGE_CHANNELS.
             ("admin", CrdtPayload::ChannelVisibilityChanged { channel_id: "c".into(), visibility: "everyone".into() }, true),
             ("alice", CrdtPayload::ChannelPostingChanged { channel_id: "c".into(), posting: "everyone".into() }, false),
@@ -3491,21 +3936,21 @@ mod tests {
             ("alice", CrdtPayload::LabelUpdated { label_id: "l1".into(), name: "L".into(), color: "#fff".into(), access: None }, false),
             ("alice", CrdtPayload::LabelDeleted { label_id: "l1".into() }, false),
             ("alice", CrdtPayload::LabelAssigned { label_id: "l1".into(), peer_id: "alice".into() }, true),
-            ("alice", CrdtPayload::LabelAssigned { label_id: "l1".into(), peer_id: "bob".into() }, false),
+            ("alice", CrdtPayload::LabelAssigned { label_id: "l1".into(), peer_id: BOB.into() }, false),
             ("alice", CrdtPayload::LabelAssigned { label_id: "lacc".into(), peer_id: "alice".into() }, false),
             ("alice", CrdtPayload::LabelUnassigned { label_id: "lacc".into(), peer_id: "alice".into() }, false),
             ("alice", CrdtPayload::LabelAssigned { label_id: "ghost".into(), peer_id: "alice".into() }, false),
-            ("admin", CrdtPayload::LabelAssigned { label_id: "lacc".into(), peer_id: "bob".into() }, true),
-            ("admin", CrdtPayload::LabelUnassigned { label_id: "l1".into(), peer_id: "bob".into() }, true),
+            ("admin", CrdtPayload::LabelAssigned { label_id: "lacc".into(), peer_id: BOB.into() }, true),
+            ("admin", CrdtPayload::LabelUnassigned { label_id: "l1".into(), peer_id: BOB.into() }, true),
             // Label gates + grants: MANAGE_CHANNELS.
             ("admin", CrdtPayload::ChannelVisibilityLabelsChanged { channel_id: "c".into(), labels: vec!["lacc".into()] }, true),
             ("alice", CrdtPayload::ChannelVisibilityLabelsChanged { channel_id: "c".into(), labels: vec!["lacc".into()] }, false),
             ("admin", CrdtPayload::ChannelPostingLabelsChanged { channel_id: "c".into(), labels: vec![] }, true),
             ("moder", CrdtPayload::ChannelPostingLabelsChanged { channel_id: "c".into(), labels: vec![] }, false),
-            ("admin", CrdtPayload::ChannelGrantSet { channel_id: "c".into(), peer_id: "bob".into(), expires_at: u64::MAX }, true),
-            ("alice", CrdtPayload::ChannelGrantSet { channel_id: "c".into(), peer_id: "bob".into(), expires_at: u64::MAX }, false),
-            ("admin", CrdtPayload::ChannelGrantRevoked { channel_id: "c".into(), peer_id: "bob".into() }, true),
-            ("moder", CrdtPayload::ChannelGrantRevoked { channel_id: "c".into(), peer_id: "bob".into() }, false),
+            ("admin", CrdtPayload::ChannelGrantSet { channel_id: "c".into(), peer_id: BOB.into(), expires_at: u64::MAX }, true),
+            ("alice", CrdtPayload::ChannelGrantSet { channel_id: "c".into(), peer_id: BOB.into(), expires_at: u64::MAX }, false),
+            ("admin", CrdtPayload::ChannelGrantRevoked { channel_id: "c".into(), peer_id: BOB.into() }, true),
+            ("moder", CrdtPayload::ChannelGrantRevoked { channel_id: "c".into(), peer_id: BOB.into() }, false),
             // Emotes: MANAGE_EMOTES + grammar validation at ingest.
             ("admin", CrdtPayload::EmojiAdded { name: "pog".into(), hash: "a".repeat(64), animated: false }, true),
             ("admin", CrdtPayload::EmojiAdded { name: "Bad Name".into(), hash: "a".repeat(64), animated: false }, false),
@@ -5857,6 +6302,7 @@ mod tests {
             CrdtPayload::RolePermissionsChanged { role: "member".into(), permissions: 1 },
             CrdtPayload::MemberBanned { peer_id: "banned".into(), seen: None },
             CrdtPayload::MemberMuted { peer_id: member_id.clone(), expires_at: u64::MAX },
+            CrdtPayload::ChannelAdded { channel_id: "c".into(), name: "c".into(), category: None, channel_type: "text".into() },
             CrdtPayload::ChannelGrantSet {
                 channel_id: "c".into(),
                 peer_id: member_id.clone(),
@@ -5925,6 +6371,15 @@ mod tests {
         state.apply_op(&rename).unwrap();
         assert_eq!(state.name(), "Fine", "an honest write must be able to win again");
         assert_eq!(state.current_owner().as_deref(), Some(owner_id.as_str()));
+
+        // The floors date late ops: one at the end of time would decide every honest write.
+        let far = HlcTimestamp { physical_ms: u64::MAX, counter: 0, actor: String::new() };
+        state.cp_floor = Some(far.clone());
+        state.cp_elem_floor = Some(far);
+        state.clamp_future_hlcs(now);
+        for f in [&state.cp_floor, &state.cp_elem_floor] {
+            assert!(f.as_ref().is_some_and(|f| f.physical_ms <= bound), "a floor left beyond the drift bound: {f:?}");
+        }
     }
 
     fn hlc_now() -> u64 {
@@ -6045,8 +6500,12 @@ mod tests {
             label_id: "l".into(), peer_id: "stranger".into(),
         }));
 
-        apply_as(&mut s, "moder", CrdtPayload::MemberRemoved { peer_id: "bob".into(), seen: None });
-        assert!(!allowed(&mut s, "bob", nick("bob")), "a kicked member's self op");
+        // A sanction names a peer id (HOL-SEC-266).
+        let bob = keys(33).1;
+        let op = s.create_op(CrdtPayload::MemberAdded { peer_id: bob.clone(), display_name: "b".into(), follow: None, ask: None });
+        s.apply_op(&op).unwrap();
+        apply_as(&mut s, "moder", CrdtPayload::MemberRemoved { peer_id: bob.clone(), seen: None });
+        assert!(!allowed(&mut s, &bob, nick(&bob)), "a kicked member's self op");
 
         let rename = CrdtPayload::ServerRenamed { new_name: "Mine".into() };
         assert!(allowed(&mut s, "owner", rename.clone()));
@@ -6068,7 +6527,8 @@ mod tests {
         let mut s = ranked_fixture();
         assert!(allowed(&mut s, "alice", add(CAROL, None)), "any member admits");
         apply_as(&mut s, "alice", add(DAVE, None));
-        assert!(allowed(&mut s, "alice", add(DAVE, None)), "re-adding a member is a no-op");
+        assert!(!allowed(&mut s, "alice", add(DAVE, None)), "one admitter notes a span once (HOL-SEC-265)");
+        assert!(allowed(&mut s, "moder", add(DAVE, None)), "another member's note of it passes");
         apply_as(&mut s, "moder", CrdtPayload::MemberBanned { peer_id: keys(MALLORY).1, seen: None });
         assert!(!allowed(&mut s, "alice", add(MALLORY, None)), "a banned identity");
 
@@ -6163,12 +6623,16 @@ mod tests {
     #[test]
     fn authz_moderation_edges_respect_rank() {
         let mut s = ranked_fixture();
-        apply_as(&mut s, "admin", CrdtPayload::MemberBanned { peer_id: "mallory".into(), seen: None });
-        assert!(!allowed(&mut s, "moder", CrdtPayload::MemberUnbanned { peer_id: "mallory".into() }));
-        assert!(allowed(&mut s, "admin", CrdtPayload::MemberUnbanned { peer_id: "mallory".into() }));
-        apply_as(&mut s, "admin", CrdtPayload::MemberMuted { peer_id: "alice".into(), expires_at: u64::MAX });
-        assert!(!allowed(&mut s, "moder", CrdtPayload::MemberUnmuted { peer_id: "alice".into() }));
-        assert!(allowed(&mut s, "admin", CrdtPayload::MemberUnmuted { peer_id: "alice".into() }));
+        // Sanctions name peer ids (HOL-SEC-266).
+        let (mallory, carol) = (keys(31).1, keys(30).1);
+        let op = s.create_op(CrdtPayload::MemberAdded { peer_id: carol.clone(), display_name: "c".into(), follow: None, ask: None });
+        s.apply_op(&op).unwrap();
+        apply_as(&mut s, "admin", CrdtPayload::MemberBanned { peer_id: mallory.clone(), seen: None });
+        assert!(!allowed(&mut s, "moder", CrdtPayload::MemberUnbanned { peer_id: mallory.clone() }));
+        assert!(allowed(&mut s, "admin", CrdtPayload::MemberUnbanned { peer_id: mallory }));
+        apply_as(&mut s, "admin", CrdtPayload::MemberMuted { peer_id: carol.clone(), expires_at: u64::MAX });
+        assert!(!allowed(&mut s, "moder", CrdtPayload::MemberUnmuted { peer_id: carol.clone() }));
+        assert!(allowed(&mut s, "admin", CrdtPayload::MemberUnmuted { peer_id: carol }));
 
         let op = s.create_op(CrdtPayload::MemberAdded {
             peer_id: "admin2".into(), display_name: "a2".into(), follow: None,
@@ -6357,9 +6821,49 @@ mod tests {
     }
 }
 
+/// Drop all but the newest `keep` stamps of the removed elements of one scope; the
+/// newest dropped stamp, if any.
+fn drop_oldest_removed(map: &mut HashMap<String, HlcTimestamp>, removed: impl Fn(&String) -> bool, keep: usize) -> Option<HlcTimestamp> {
+    let mut gone: Vec<(HlcTimestamp, String)> = map.iter().filter(|(k, _)| removed(k)).map(|(k, v)| (v.clone(), k.clone())).collect();
+    let n = gone.len().checked_sub(keep).filter(|n| *n > 0)?;
+    gone.sort();
+    gone.truncate(n);
+    for (_, k) in &gone {
+        map.remove(k);
+    }
+    gone.pop().map(|(at, _)| at)
+}
+
+fn raise_floor(floor: &mut HlcTimestamp, at: &HlcTimestamp) {
+    if at > floor {
+        *floor = at.clone();
+    }
+}
+
 #[cfg(test)]
 #[path = "pin_tests.rs"]
 mod pin_tests;
 #[cfg(test)]
+#[path = "pace_tests.rs"]
+mod pace_tests;
+#[cfg(test)]
+#[path = "channel_cap_tests.rs"]
+mod channel_cap_tests;
+#[cfg(test)]
+#[path = "member_bounds_tests.rs"]
+mod member_bounds_tests;
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod settings_tests;
+#[cfg(test)]
 #[path = "pin_author_tests.rs"]
 mod pin_author_tests;
+#[cfg(test)]
+#[path = "floor_tests.rs"]
+mod floor_tests;
+#[cfg(test)]
+#[path = "table_014_tests.rs"]
+mod table_014_tests;
+#[cfg(test)]
+#[path = "app_bound_tests.rs"]
+mod app_bound_tests;

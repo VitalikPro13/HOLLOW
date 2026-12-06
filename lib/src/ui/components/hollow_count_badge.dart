@@ -12,21 +12,51 @@ import 'package:hollow/src/theme/hollow_typography.dart';
 ///
 /// [ring] is the surface it sits on, for a counter that overlaps the corner of
 /// an avatar or server icon and needs a cut-out to stay legible.
+///
+/// [HollowCountBadge.dot] is the same mark with nothing to count: something
+/// behind this entry waits for you (an owner's notice).
 class HollowCountBadge extends StatelessWidget {
   final int count;
   final bool mention;
   final Color? ring;
+
+  /// Read for a [HollowCountBadge.dot]; a counter reads its number.
+  final String? semanticLabel;
+  final bool _dot;
 
   const HollowCountBadge({
     super.key,
     required this.count,
     this.mention = false,
     this.ring,
-  });
+  })  : semanticLabel = null,
+        _dot = false;
+
+  const HollowCountBadge.dot({super.key, this.ring, this.semanticLabel})
+      : count = 0,
+        mention = false,
+        _dot = true;
 
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
+    if (_dot) {
+      final ringWidth = ring == null ? 0.0 : HollowSpacing.xxs;
+      return Semantics(
+        label: semanticLabel,
+        excludeSemantics: semanticLabel == null,
+        child: Container(
+          width: HollowSpacing.sm + ringWidth * 2,
+          height: HollowSpacing.sm + ringWidth * 2,
+          decoration: BoxDecoration(
+            color: hollow.accent,
+            shape: BoxShape.circle,
+            border:
+                ring == null ? null : Border.all(color: ring!, width: ringWidth),
+          ),
+        ),
+      );
+    }
     final shown = count > 99 ? '99+' : '$count';
     final ringWidth = ring == null ? 0.0 : HollowSpacing.xxs;
     return Container(

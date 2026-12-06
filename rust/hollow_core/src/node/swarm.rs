@@ -1267,6 +1267,9 @@ async fn run_event_loop(
                         refused,
                         card: card.clone(),
                         follows_leave,
+                        // A restart inside a wait asks nothing until it ends.
+                        next_ask_at: row.next_ask_at,
+                        wait_step: u8::try_from(row.wait_step.clamp(0, i64::from(crate::crdt::limits::JOIN_WAIT_MAX_STEP))).unwrap_or(0),
                         ..Default::default()
                     });
                     if let Some(p) = pending_server_joins.get_mut(&row.server_id) {
@@ -3705,6 +3708,11 @@ async fn run_event_loop(
                     }
 
                     #[cfg(test)]
+                    NodeCommand::TestJoinStashHolds { server_id, master, reply } => {
+                        let _ = reply.send(super::join_stash::holds_for_test(&server_id, &master));
+                    }
+
+                    #[cfg(test)]
                     NodeCommand::TestAgeHeldCommits { by } => {
                         if let Some(mls_mgr) = mls.as_mut() {
                             mls_mgr.age_held_commits(by);
@@ -4555,7 +4563,9 @@ async fn run_event_loop(
                         }
                         // A joiner sees nobody in a locked room: its request goes to the room.
                         if !proved
-                            && let Some(pending) = pending_server_joins.get_mut(&room).filter(|p| !p.stops_asking())
+                            && let Some(pending) = pending_server_joins
+                                .get_mut(&room)
+                                .filter(|p| !p.stops_asking() && !p.waits_to_ask(super::types::now_ms()))
                             && super::join_lane::send_request_to_room(&ws_cmd_tx, &room, &device_peer_id, pending)
                         {
                             hollow_log!("[HOLLOW-CRDT] Sent our join request for {room} to the whole room");
@@ -6209,6 +6219,9 @@ async fn run_event_loop(
                     );
                 }
                 sync_handler::reask_join_locks(&mut pending_server_joins, &ws_cmd_tx);
+                sync_handler::ask_waiting_joins_again(
+                    &mut pending_server_joins, &ws_cmd_tx, &crdt_store, &master_keypair, super::types::now_ms(),
+                );
                 outwaited_joins_step(
                     &mut pending_server_joins, &mut server_states, &mut crdt_resync.shared_joins, &mut mls,
                     &event_tx, &ws_cmd_tx, &crypto_store, &crdt_store, &mut leave_book, &local_peer_str, &device_peer_id,
@@ -12541,7 +12554,7 @@ async fn handle_incoming_request_inner(
             // identities are free.
             // Scoped: nothing of the verdict may live across the awaits below (the arm's
             // locals size every swarm future's frame).
-            let (keeps, owners_call) = {
+            let (keeps, staffs_call) = {
                 let early = super::join_verdict::verdict(
                     state, &member_master, member_master == master_peer_str, already_member, ask.as_ref(), old_link,
                     twitch_proof_json.as_deref(), nsfw_confirmed, local_peer_str, |id| peer_is_reachable(ws_room_peers, id),
@@ -12549,7 +12562,7 @@ async fn handle_incoming_request_inner(
                 let keeps = super::join_verdict::may_keep(
                     &early, &server_id, &member_master, already_member, state.is_banned(&member_master), ask.as_ref(),
                 );
-                (keeps && withdrawn.is_none(), early == super::join_verdict::Verdict::OwnersCall)
+                (keeps && withdrawn.is_none(), early == super::join_verdict::Verdict::StaffsCall)
             };
 
             // Who answers: every member that reads a parked ask, one member per live ask.
@@ -12642,8 +12655,8 @@ async fn handle_incoming_request_inner(
                     }
                 }
                 ours
-            // Only the owner admits here; it is online and answers itself.
-            } && !owners_call;
+            // Only staff above us admits here, and is online to answer itself.
+            } && !staffs_call;
 
             // Who is asking: the card the request carries, when it is the joiner's own.
             let card = card.filter(|c| keeps && c.master == member_master && super::profile_card::card_holds(c)).map(|card| {
@@ -12679,6 +12692,7 @@ async fn handle_incoming_request_inner(
                     let _ = event_tx.send(NetworkEvent::ProfileUpdated { peer_id: held.card.master.clone() }).await;
                 }
             } else if let Some(list) = device_list {
+                // Never an ask over the pace: `may_keep` keeps nothing of a Wait.
                 super::join_stash::hold(&server_id, &member_master, peer_str, list, card);
             }
             if !answers {
@@ -12725,11 +12739,28 @@ async fn handle_incoming_request_inner(
                 ) {
                     super::join_verdict::Verdict::Admit => {}
                     // Only the owner admits here; it is online and answers itself.
-                    super::join_verdict::Verdict::OwnersCall => return,
+                    super::join_verdict::Verdict::StaffsCall => return,
                     // No answer and no resolution: a refusal in the ring would close the
                     // parked ask for every member, and a new key may admit it.
                     super::join_verdict::Verdict::Later => {
                         hollow_log!("[HOLLOW-SECURITY] Left {peer_str}'s join ask for {server_id} unanswered: its key predates the owner's newest cut");
+                        return;
+                    }
+                    // Silent, so nothing closes the ask: a withdrawal we noted is the one
+                    // answer, recorded nowhere since over the pace the admission costs nothing.
+                    super::join_verdict::Verdict::Wait => {
+                        if withdrawn.is_some() {
+                            if requested_at != 0 {
+                                join_resolutions.insert(resolution_key, requested_at);
+                            }
+                            sync_handler::send_join_rejection(ws_cmd_tx, &answer, sync_handler::JOIN_WITHDRAWN, true, catchup_secs);
+                            return;
+                        }
+                        hollow_log!("[HOLLOW-CRDT] Left {peer_str}'s join ask for {server_id} unanswered: the day's room for new members is taken");
+                        let owner = state.current_owner().as_deref() == Some(local_peer_str);
+                        if owner && super::join_verdict::owner_notice_due("joins_waiting", &server_id, crate::crdt::hlc::wall_clock_ms()) {
+                            let _ = event_tx.send(NetworkEvent::JoinsWaiting { server_id: server_id.clone() }).await;
+                        }
                         return;
                     }
                     super::join_verdict::Verdict::Refuse { reason, settles } => {
@@ -12737,7 +12768,7 @@ async fn handle_incoming_request_inner(
                         if settles && requested_at != 0 {
                             join_resolutions.insert(resolution_key, requested_at);
                         }
-                        sync_handler::send_join_rejection(ws_cmd_tx, &answer, &reason, catchup_secs);
+                        sync_handler::send_join_rejection(ws_cmd_tx, &answer, &reason, settles, catchup_secs);
                         return;
                     }
                 }
@@ -12762,7 +12793,7 @@ async fn handle_incoming_request_inner(
                 if !already_member {
                     // Add the new member via CRDT op, keyed by the MASTER identity.
                     // The short display label is derived from the master id.
-                    let display_name = format!("{}...{}", &member_master[..4.min(member_master.len())], &member_master[member_master.len().saturating_sub(4)..]);
+                    let display_name = super::join_verdict::admission_name(&member_master);
                     // Authored through the SAME rules every member re-checks (E7), so
                     // the Twitch credential and the joiner's own ask ride along for them
                     // to verify.
@@ -12779,6 +12810,11 @@ async fn handle_incoming_request_inner(
                         .and_then(|a| u64::try_from(a.at).ok());
                     if let (Some(at), Some(hlc)) = (signed_at, state.hlc.as_mut()) {
                         hlc.witness(&crate::crdt::hlc::HlcTimestamp { physical_ms: at, counter: 0, actor: member_master.clone() });
+                    }
+                    // Never dated below the base we hold, which the backdating rule measures
+                    // from (HOL-SEC-264), whatever our wall says.
+                    if let (Some(base), Some(hlc)) = (state.checkpoint_hlc.clone(), state.hlc.as_mut()) {
+                        hlc.witness(&base);
                     }
                     let Some(op) = state.author_checked(CrdtPayload::MemberAdded {
                         peer_id: member_master.clone(),

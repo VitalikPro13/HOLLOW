@@ -1,4 +1,5 @@
 import 'package:hollow/src/core/providers/name_color_provider.dart';
+import 'package:hollow/src/ui/components/hollow_count_badge.dart';
 import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/friendly_error.dart';
@@ -226,12 +227,16 @@ class MobileSettingsNavRow extends StatelessWidget {
   final String? value;
   final VoidCallback onTap;
 
+  /// Shows the notice dot before the chevron, read as this.
+  final String? attention;
+
   const MobileSettingsNavRow({
     super.key,
     required this.icon,
     required this.title,
     this.value,
     required this.onTap,
+    this.attention,
   });
 
   @override
@@ -262,6 +267,10 @@ class MobileSettingsNavRow extends StatelessWidget {
                 style: HollowTypography.bodySmall
                     .copyWith(color: hollow.textSecondary),
               ),
+              const SizedBox(width: HollowSpacing.sm),
+            ],
+            if (attention != null) ...[
+              HollowCountBadge.dot(semanticLabel: attention),
               const SizedBox(width: HollowSpacing.sm),
             ],
             Icon(LucideIcons.chevronRight,

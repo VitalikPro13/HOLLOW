@@ -2707,4 +2707,46 @@ pub(crate) mod tests {
         with_owner_cut(&mut laptop, Some(set_at));
         assert_eq!(read(&laptop, &owner), keyless, "a key that waits is never handed out");
     }
+
+    /// `part_a_keeps` (HOL-SEC-260): once a base and its parent both decide an op a part A
+    /// hold recorded, the hold still keeps its row, in the plan and at the door alike, so
+    /// the record settling finds it.
+    #[test]
+    fn a_part_a_hold_keeps_its_rows_through_a_floor_advance() {
+        let (mut owner, mut log) = baseless_world();
+        let ban = log.iter().find(|o| matches!(o.payload, P::MemberBanned { .. })).cloned().expect("the moderator's ban");
+        // A pre-ban the owner never hears of: no checkpoint decides it, so the hold stays.
+        let mut moderator = baseless_replica(&log, MOD, MOD_PHONE, true);
+        log.push(moderator.author_checked(P::MemberBanned { peer_id: keys(19).1, seen: None }).expect("the moderator pre-bans"));
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        m.authority = view_mod_only();
+        let _ = m.rebuild_now();
+        let r = m.recovery.clone().expect("a hold for the moderator's dropped phone");
+        assert!(r.keeps_fold() && r.dropped == vec![(keys(MOD).1, keys(MOD_PHONE).1)], "precondition: a part A hold: {:?}", r.dropped);
+        assert!(r.keeps(&ban) && r.kept.len() >= 2, "precondition: the hold recorded both of the phone's bans");
+        // The owner's phone, which this recovery does not drop, folded the first ban: both
+        // its checkpoints carry it.
+        let cp0 = checkpoint(&mut owner);
+        let rename = owner.author_checked(P::ServerRenamed { new_name: "later".into() }).unwrap();
+        let cp1 = checkpoint(&mut owner);
+        let later = [cp0.clone(), rename, cp1.clone()];
+        m.ingest_remote(&later);
+        assert_eq!(base_of(&m), Some(cp1.content_hash()), "precondition: cp1 is the base");
+        assert_eq!(m.parent.as_ref().map(|p| p.hash), Some(cp0.content_hash()), "precondition: cp0 is its parent");
+        assert!(m.in_recovery(), "precondition: still held");
+        let is_ban = |o: &CrdtOp| o.author == ban.author && o.hlc == ban.hlc && o.content_hash() == ban.content_hash();
+        let row = |s: &ServerState| s.stored.iter().find(|(o, _)| is_ban(o)).map(|(_, k)| *k);
+        let mut control = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        control.ingest_remote(&later);
+        assert_eq!(base_of(&control), Some(cp1.content_hash()), "precondition: the control rebases too");
+        assert_eq!(row(&control), None, "control: with no hold, an op base and parent both decide leaves no row");
+        assert_eq!(row(&m), Some(RowKind::Dormant), "the plan keeps the hold's row");
+        let _ = m.rebuild_now();
+        assert_eq!(row(&m), Some(RowKind::Dormant), "a rebuild keeps it");
+        // With its row gone, the op arriving live meets the door alone.
+        m.stored.retain(|(o, _)| !is_ban(o));
+        m.op_log_dedup.remove(&(ban.author.clone(), ban.hlc.clone()));
+        m.ingest_remote(std::slice::from_ref(&ban));
+        assert_eq!(row(&m), Some(RowKind::Dormant), "the door keeps the hold's row");
+    }
 }

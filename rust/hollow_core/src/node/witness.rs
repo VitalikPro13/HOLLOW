@@ -52,10 +52,7 @@ pub(crate) fn asks_heard_for_test(by: &str) -> usize {
     ASKS_HEARD.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|d| *d == by).count()
 }
 
-/// A peer id as the relay's `is_peer_id_shape` reads one.
-pub(crate) fn peer_id_shape(id: &str) -> bool {
-    (40..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
-}
+pub(crate) use crate::crdt::peer_id_shape;
 
 fn nonce_shape(nonce: &str) -> bool {
     !nonce.is_empty() && nonce.len() <= NONCE_MAX && nonce.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')

@@ -161,7 +161,7 @@ mod tests {
     fn server() -> ServerState {
         let (kp, owner, pk) = keys(1);
         let (mut s, _) = ServerState::found("S".into(), owner, kp, pk);
-        s.author_checked(CrdtPayload::ServerSettingChanged { key: "before".into(), value: "v".into() });
+        s.author_checked(CrdtPayload::ServerSettingChanged { key: "description".into(), value: "before".into() });
         s
     }
 
@@ -183,7 +183,7 @@ mod tests {
         unsent.refused(&s);
         let first = unsent.stored.marks[&sid];
         for i in 0..100 {
-            s.author_checked(CrdtPayload::ServerSettingChanged { key: format!("w{i}"), value: "v".into() });
+            s.author_checked(CrdtPayload::ServerSettingChanged { key: "description".into(), value: format!("w{i}") });
         }
         unsent.refused(&s);
         assert_eq!(unsent.stored.marks[&sid], first, "a refusal seen again keeps the first mark");
@@ -210,7 +210,7 @@ mod tests {
         let mut unsent = UnsentOps::default();
         unsent.refused(&s);
         assert!(unsent.stored.marks[&s.server_id] >= ahead - MARGIN_MS);
-        s.author_checked(CrdtPayload::ServerSettingChanged { key: "later".into(), value: "v".into() });
+        s.author_checked(CrdtPayload::ServerSettingChanged { key: "description".into(), value: "later".into() });
         let us = s.current_owner().unwrap();
         assert!(!unsent.ours(&s, &us, &|_| true).is_empty(), "an op minted after the mark is above it");
     }

@@ -364,7 +364,7 @@ impl JoinAsk {
         let follows = follows
             .filter(|_| at > made)
             .filter(|leave| leave.actor == ours)
-            .filter(|leave| crate::node::witness::peer_id_shape(&leave.actor))
+            .filter(|leave| super::peer_id_shape(&leave.actor))
             .map(|leave| AskFollows { leave: leave.clone(), made });
         Some(Self::sign_full(server_id, at, key, follows, keypair))
     }
@@ -385,7 +385,7 @@ impl JoinAsk {
         }
         // HOL-SEC-143: the one free-text field the payload joins is a peer id, never a
         // separator.
-        if self.follows.as_ref().is_some_and(|f| !crate::node::witness::peer_id_shape(&f.leave.actor)) {
+        if self.follows.as_ref().is_some_and(|f| !super::peer_id_shape(&f.leave.actor)) {
             return false;
         }
         let payload = Self::signing_payload_full(server_id, joiner, self.at, self.key.as_deref(), self.follows.as_ref());

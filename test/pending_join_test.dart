@@ -41,6 +41,11 @@ void main() {
           'This request was withdrawn. Request again to join.');
     });
 
+    test('the rejoin limit names who can still let you in', () {
+      expect(pendingJoinReasonText('rejoin_limit'),
+          'You have left and rejoined this server too many times. A moderator or the owner can still let you in.');
+    });
+
     test('a nameless private/full still reads', () {
       expect(pendingJoinReasonText('server_private:'),
           'This server is private');

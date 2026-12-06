@@ -365,6 +365,11 @@ pub(crate) async fn author_due_checkpoints(
         let refolded_before = state.base.as_ref().map(|b| b.state.cp_refolded.clone()).unwrap_or_default();
         let Some((op, ingested)) = state.author_due_checkpoint(local_peer_str, &past_authors, now) else {
             hollow_log!("[HOLLOW-CRDT] Could not checkpoint {server_id}; next try in an hour");
+            if state.checkpoint_overflows(local_peer_str, &past_authors, now)
+                && super::join_verdict::owner_notice_due("checkpoint_too_large", &server_id, now)
+            {
+                let _ = event_tx.send(NetworkEvent::CheckpointTooLarge { server_id: server_id.clone() }).await;
+            }
             continue;
         };
         let refolded = state.base.as_ref().is_some_and(|b| b.state.cp_refolded != refolded_before);
@@ -1989,6 +1994,10 @@ pub(crate) async fn handle_create_server(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) {
+    if !crate::crdt::limits::valid_text(&name, crate::crdt::limits::MAX_SERVER_NAME_CHARS) {
+        deny(event_tx, "A server name is 1 to 100 characters").await;
+        return;
+    }
     // A self-certifying id: our master key and the founding op's nonce hash to it,
     // so any joiner can prove who owns the server without trusting who answers.
     let pk_b64 = base64::engine::general_purpose::STANDARD.encode(bundle_keypair.public_key_protobuf());
@@ -2924,6 +2933,8 @@ pub(crate) fn pending_join_row(
         join_key: pending.join_key.clone(),
         reply_secret: pending.reply_secret.as_ref().map(|r| r.to_stored()),
         left_at: pending.leaving.as_ref().map_or(0, |w| w.at_ms),
+        next_ask_at: if pending.leaving.is_some() { 0 } else { pending.next_ask_at },
+        wait_step: i64::from(pending.wait_step),
     }
 }
 
@@ -3080,7 +3091,7 @@ pub(crate) fn refuse_withdrawn_ask(
 ) {
     let (server_id, joiner, at) = (answer.server_id, answer.joiner_master, withdrawal.at);
     hollow_log!("[HOLLOW-CRDT] Refusing {joiner}'s ask for {server_id} (nonce {}): withdrawn at {at}", answer.requested_at);
-    send_join_rejection(ws_cmd_tx, answer, JOIN_WITHDRAWN, catchup_secs);
+    send_join_rejection(ws_cmd_tx, answer, JOIN_WITHDRAWN, true, catchup_secs);
     if state.ask_withdrawn(joiner, at) || !state.can_kick(local_peer_str, joiner) {
         return;
     }
@@ -3152,6 +3163,8 @@ pub(crate) async fn handle_join_refused(
     reason: String,
 ) {
     let Some(pending) = pending_server_joins.get_mut(&server_id) else { return };
+    // A member answered: whatever its word, the server is not over its day's room for us.
+    pending.clear_wait();
     // Nobody asked: a dialog, toast or tile would be for a server the user may have left.
     if pending.unasked() {
         hollow_log!("[HOLLOW-CRDT] Join for {server_id} that our other device announced refused: {reason}");
@@ -3200,6 +3213,7 @@ pub(crate) fn send_join_rejection(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     answer: &super::join_lane::Answer<'_>,
     reason: &str,
+    settles: bool,
     catchup_secs: i64,
 ) {
     answer.reply(ws_cmd_tx, &HavenMessage::ServerJoinRejected {
@@ -3207,8 +3221,11 @@ pub(crate) fn send_join_rejection(
         reason: reason.to_string(),
         requested_at: answer.requested_at,
     });
+    // A refusal that leaves the ask open (a question, `rejoin_limit` from a member below
+    // staff) writes no resolution: members reading the ring would skip the parked copy
+    // that staff may still admit.
     let interactive = is_interactive_reason(reason);
-    if answer.requested_at != 0 && !interactive && catchup_secs > 0 {
+    if answer.requested_at != 0 && settles && !interactive && catchup_secs > 0 {
         publish_join_resolution(ws_cmd_tx, answer, false, reason, None);
     }
 }
@@ -3514,7 +3531,11 @@ pub(crate) fn handle_join_lock_chain(
     }
     let first = pending.lock.is_none();
     pending.lock = Some(super::join_lock::VerifiedLock { links, checked_at: std::time::Instant::now() });
-    if first && !pending.stops_asking() {
+    // A wait that ran out asks once, on the read it asked for; otherwise only the first
+    // read sends, and not inside a wait.
+    let live = std::mem::take(&mut pending.live_reask);
+    let asks = live || (first && !pending.waits_to_ask(super::types::now_ms()));
+    if asks && !pending.stops_asking() {
         // A locked room hides its members from a joiner: ask the whole room.
         if hidden && super::join_lane::send_request_to_room(ws_cmd_tx, server_id, our_device, pending) {
             hollow_log!("[HOLLOW-CRDT] Sent our join request for {server_id} to the whole room");
@@ -3554,6 +3575,37 @@ pub(crate) fn reask_join_locks(
     }
 }
 
+/// A parked join's live asks wait (HOL-SEC-264): one with no wait running starts one, and
+/// one whose wait ran out asks once more under a new nonce, live only, once the lock read
+/// it asks for comes back. No ring copy and no `reasked_for`: the ring keeps its copy and
+/// the stale-door re-ask stays once per lock.
+pub(crate) fn ask_waiting_joins_again(
+    pending_server_joins: &mut HashMap<String, PendingJoin>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    crdt_store: &CrdtStore,
+    master_keypair: &crate::identity::native_identity::NativeKeypair,
+    now_ms: i64,
+) {
+    for (server_id, pending) in pending_server_joins.iter_mut() {
+        // A refused tile asks as it did before any wait; a question waits for the user.
+        if !pending.parked || pending.refused.is_some() || pending.stops_asking() || pending.unasked() {
+            continue;
+        }
+        if pending.next_ask_at == 0 {
+            pending.start_wait(now_ms);
+        } else if now_ms >= pending.next_ask_at {
+            hollow_log!("[HOLLOW-CRDT] Our wait to join {server_id} ran out; asking once more");
+            pending.ask_again(server_id, now_ms, master_keypair);
+            pending.live_reask = true;
+            pending.start_wait(now_ms.saturating_add(JOIN_LIVE_WINDOW.as_millis() as i64));
+            ask_join_lock(ws_cmd_tx, server_id, pending);
+        } else {
+            continue;
+        }
+        save_pending_join(crdt_store, server_id, pending, "pending", "");
+    }
+}
+
 /// An answer to our join came from a door older than the relay's newest: from a
 /// member who answered just before the lock moved, or from someone it moved to shut
 /// out. Ask again, once per lock, sealed to the newest door under a new nonce, so a
@@ -3573,6 +3625,8 @@ pub(crate) fn reask_join(
     admits: bool,
 ) {
     let Some(tip) = pending.lock.as_ref().and_then(|l| l.newest()).map(|l| l.n) else { return };
+    // An answer came, if from an older door: the waits start over.
+    pending.clear_wait();
     let for_leave = admits && pending.leaving.as_ref().is_some_and(|w| !w.reasked);
     if (pending.stops_asking() && !for_leave) || pending.reasked_for == Some(tip) {
         return;
@@ -3605,7 +3659,7 @@ pub(crate) fn send_pending_request(
     pending: &mut PendingJoin,
     target: &str,
 ) {
-    if pending.stops_asking() {
+    if pending.stops_asking() || pending.waits_to_ask(super::types::now_ms()) {
         return;
     }
     if super::join_lane::send_request(ws_cmd_tx, server_id, our_device, pending, target) {
@@ -3797,7 +3851,7 @@ pub(crate) fn handle_retry_pending_join(
     hidden: bool,
 ) {
     let Some(pending) = pending_server_joins.get_mut(&server_id) else { return };
-    if pending.opened_at != opened_at || pending.stops_asking() {
+    if pending.opened_at != opened_at || pending.stops_asking() || pending.waits_to_ask(super::types::now_ms()) {
         return;
     }
     let waited = pending.first_sent_at.map_or(Duration::ZERO, |t| t.elapsed());
@@ -4638,6 +4692,7 @@ pub(crate) async fn handle_leave_server(
             let mut wait = LeaveWait::new(super::types::now_ms());
             wait.answered = !pending.held.is_empty();
             pending.leaving = Some(wait);
+            pending.clear_wait();
             // A member that has not admitted us yet never will; one that has, the leave answers.
             super::join_lane::withdraw(ws_cmd_tx, &server_id, local_device_id, pending);
             shared_joins.forget(&server_id);
@@ -5366,6 +5421,8 @@ pub(crate) async fn handle_grant_channel_access(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) -> bool {
+    // The fold judges a grant on the identity's own id, never a device's (HOL-SEC-260).
+    let peer_id = crate::crdt::resolve_identity(&peer_id);
     if let Some(state) = server_states.get(&server_id) {
         if !state.channels.contains_key(&channel_id) {
             return deny(event_tx, "Channel not found").await;
@@ -5402,6 +5459,7 @@ pub(crate) async fn handle_revoke_channel_access(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) -> bool {
+    let peer_id = crate::crdt::resolve_identity(&peer_id);
     author_broadcast_op(
         server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
         &server_id,
@@ -7245,6 +7303,8 @@ pub(crate) async fn handle_check_pending_join_timeout(
         hollow_log!("[HOLLOW-CRDT] No answer within the live window for {server_id} — parking the join");
     }
     pending.parked = true;
+    // Unanswered: the next live copy waits (HOL-SEC-264); the ring copy is the one that stays.
+    pending.start_wait(super::types::now_ms());
     // With no verified lock yet the copy goes when one arrives (`handle_join_lock_chain`).
     if deposit_parked_join(ws_cmd_tx, &server_id, local_device_id, pending) {
         pending.last_deposited_at = super::types::now_ms();
@@ -10985,5 +11045,283 @@ mod t7_public_close_tests {
         assert_eq!(tries, 1, "a refused close is signed again on the next tick");
         assert_eq!(b.attempt("s", "c", PublicCloseBackoff::FIRST_MS, || Some(())), Some(()), "a due close is not tried");
         assert!(b.0.is_empty(), "a success keeps the delay");
+    }
+}
+
+/// HOL-SEC-264, the joiner's wait (DESIGN sections 41, 49).
+#[cfg(test)]
+mod sec264_wait_tests {
+    use super::super::sealed_box;
+    use super::super::ws_client::WsCommand;
+    use super::*;
+
+    struct Kit {
+        _dir: crate::test_tmp::TestDir,
+        crdt: CrdtStore,
+        tx: tokio::sync::mpsc::UnboundedSender<WsCommand>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<WsCommand>,
+        master: crate::identity::native_identity::NativeKeypair,
+        sid: String,
+        lock: super::super::join_lock::VerifiedLock,
+    }
+
+    fn kit() -> Kit {
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let crdt = CrdtStore::open(dir.path().join("w.db").to_string_lossy().to_string(), "wait".into()).expect("crdt store");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        // A self-certifying server and its owner's first lock, as the relay holds it.
+        let owner = crate::crdt::testkeys::keys(65).0;
+        let nonce = "00112233445566778899aabbccddeeff";
+        let sid = crate::crdt::anchor::derive_server_id(&owner.peer_id(), nonce);
+        let base = super::super::join_lock::mint_owner_base(&sid, 1, &owner, Some(nonce), &crate::crdt::testkeys::keys(66).0).expect("lock");
+        let lock = super::super::join_lock::VerifiedLock { links: vec![base.link], checked_at: std::time::Instant::now() };
+        assert!(super::super::join_lock::verify_chain(&sid, &lock.links, None).is_some(), "precondition: the lock verifies");
+        Kit { _dir: dir, crdt, tx, rx, master: crate::crdt::testkeys::keys(64).0, sid, lock }
+    }
+
+    /// A parked join of ours whose live window ended, its ring copy already deposited.
+    fn parked(k: &Kit) -> PendingJoin {
+        let invite = sealed_box::new_secret().expect("invite");
+        let mut p = PendingJoin {
+            requested_at: 5,
+            opened_at: 5,
+            parked: true,
+            last_deposited_at: 1,
+            join_key: Some(sealed_box::key_to_text(&sealed_box::public_of(&invite))),
+            reply_secret: super::super::join_lane::ReplySecret::new(),
+            lock: Some(k.lock.clone()),
+            ..Default::default()
+        };
+        p.ask_again(&k.sid, 5, &k.master);
+        p
+    }
+
+    /// Every ask and withdrawal copy the node sent: (live, ring).
+    fn sent(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsCommand>) -> (usize, usize) {
+        let (mut live, mut ring) = (0, 0);
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                WsCommand::SendDirect { .. } | WsCommand::SendToRoom { .. } => live += 1,
+                WsCommand::SendToRoomTopic { .. } => ring += 1,
+                _ => {}
+            }
+        }
+        (live, ring)
+    }
+
+    fn lock_reads(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsCommand>) -> usize {
+        let mut n = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            n += usize::from(matches!(cmd, WsCommand::LockGet { .. }));
+        }
+        n
+    }
+
+    #[test]
+    fn the_wait_doubles_from_15_minutes_to_6_hours_with_full_jitter() {
+        use crate::crdt::limits::{join_wait_cap_ms, join_wait_ms, JOIN_WAIT_MAX_STEP};
+        let min = 60 * 1000;
+        let caps: Vec<u64> = (0..=JOIN_WAIT_MAX_STEP + 2).map(|s| join_wait_cap_ms(s) / min).collect();
+        assert_eq!(caps, vec![15, 30, 60, 120, 240, 360, 360, 360]);
+        for step in 0..=JOIN_WAIT_MAX_STEP {
+            assert_eq!(join_wait_ms(step, 0), 0, "full jitter starts at no wait");
+            assert_eq!(join_wait_ms(step, join_wait_cap_ms(step)), join_wait_cap_ms(step), "the cap itself is a draw");
+            assert!(join_wait_ms(step, u64::MAX) <= join_wait_cap_ms(step), "a draw past the cap");
+        }
+        let mut p = PendingJoin::default();
+        for want in [1, 2, 3, 4, 5, 5] {
+            let cap = join_wait_cap_ms(p.wait_step);
+            p.start_wait(1_000);
+            assert!(p.next_ask_at >= 1_000 && p.next_ask_at <= 1_000 + cap as i64, "a wait past its cap");
+            assert_eq!(p.wait_step, want, "each unanswered wait steps once, up to the cap");
+        }
+    }
+
+    /// Condition 6: a parked join sends no live ask on any path while it waits; the
+    /// reconnect's first lock read deposits nothing new and asks nobody.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reconnect_during_the_wait_sends_no_ask() {
+        let mut k = kit();
+        let (ev_tx, _ev) = mpsc::channel(8);
+        let peers: HashMap<String, std::collections::HashSet<String>> =
+            HashMap::from([(k.sid.clone(), std::collections::HashSet::from(["member-dev".to_string()]))]);
+        let mut p = parked(&k);
+        p.parked = false;
+        p.first_sent_at = Some(std::time::Instant::now() - JOIN_RETRY_WINDOW);
+        let mut joins = HashMap::from([(k.sid.clone(), p)]);
+        handle_check_pending_join_timeout(&mut joins, &ev_tx, &k.tx, &HashMap::new(), "me", "me-dev", k.sid.clone(), false, 5, &k.crdt).await;
+        let p = joins.get_mut(&k.sid).unwrap();
+        assert!(p.parked && p.waits_to_ask(super::super::types::now_ms()), "an unanswered live window starts no wait");
+        sent(&mut k.rx);
+        send_pending_request(&k.tx, &k.sid, "me-dev", p, "member-dev");
+        assert_eq!(sent(&mut k.rx), (0, 0), "a member coming into the room was asked inside the wait");
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        handle_retry_pending_join(&mut joins, &k.tx, &peers, &cmd_tx, "me-dev", k.sid.clone(), 5, true);
+        assert_eq!(sent(&mut k.rx), (0, 0), "the coordinator retry asked inside the wait");
+        let links = joins[&k.sid].lock.clone().unwrap().links;
+        joins.get_mut(&k.sid).unwrap().lock = None;
+        handle_join_lock_chain(&mut joins, &k.tx, &peers, &k.crdt, "me-dev", &k.sid, links.clone(), true);
+        assert_eq!(sent(&mut k.rx), (0, 0), "the reconnect's first lock read asked inside the wait");
+        // Control: once the wait is over the same read asks the room and its member.
+        let p = joins.get_mut(&k.sid).unwrap();
+        p.next_ask_at = super::super::types::now_ms() - 1;
+        p.lock = None;
+        handle_join_lock_chain(&mut joins, &k.tx, &peers, &k.crdt, "me-dev", &k.sid, links, true);
+        assert_eq!(sent(&mut k.rx), (2, 0), "control: a first read with no wait running asks");
+        send_pending_request(&k.tx, &k.sid, "me-dev", joins.get_mut(&k.sid).unwrap(), "member-dev");
+        assert_eq!(sent(&mut k.rx), (1, 0), "control: a member coming in is asked once no wait runs");
+    }
+
+    /// Condition 6: the wait is in the row, so a restart keeps it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_wait_survives_a_restart() {
+        let k = kit();
+        let mut p = parked(&k);
+        p.start_wait(1_000);
+        p.start_wait(1_000);
+        let at = p.next_ask_at;
+        save_pending_join(&k.crdt, &k.sid, &p, "pending", "");
+        let row = k.crdt.load_pending_join(k.sid.clone()).await.expect("the row");
+        assert_eq!((row.next_ask_at, row.wait_step), (at, 2), "the row lost the wait");
+        p.leaving = Some(LeaveWait::new(2_000));
+        let row = pending_join_row(&k.sid, &p, LEAVING_ROW, "");
+        assert_eq!(row.next_ask_at, 0, "a leaving row carries a wait");
+    }
+
+    /// Conditions 1 and 6, section 49: a wait that runs out reads the lock, then asks once
+    /// live under a new nonce with a withdrawal signed for it; no ring copy, no
+    /// `reasked_for`, and the next wait is longer. A second wait under the same lock asks again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_join_reasks_through_the_lock_without_a_ring_deposit() {
+        let mut k = kit();
+        let peers: HashMap<String, std::collections::HashSet<String>> =
+            HashMap::from([(k.sid.clone(), std::collections::HashSet::from(["member-dev".to_string()]))]);
+        let mut joins = HashMap::from([(k.sid.clone(), parked(&k))]);
+        let now = super::super::types::now_ms();
+        ask_waiting_joins_again(&mut joins, &k.tx, &k.crdt, &k.master, now);
+        assert!(joins[&k.sid].next_ask_at > 0 && lock_reads(&mut k.rx) == 0, "a parked join with no wait running starts one, asking nothing");
+        for round in 1..=2 {
+            let before = joins[&k.sid].clone();
+            let due = joins[&k.sid].next_ask_at.max(now) + 1;
+            ask_waiting_joins_again(&mut joins, &k.tx, &k.crdt, &k.master, due);
+            let p = &joins[&k.sid];
+            assert_eq!(lock_reads(&mut k.rx), 1, "round {round}: the re-ask did not read the lock first");
+            assert!(p.requested_at > before.requested_at, "round {round}: the re-ask kept its old nonce");
+            assert_eq!(p.withdrawal.as_ref().map(|w| w.at), Some(p.requested_at), "round {round}: the withdrawal names an older nonce");
+            assert_eq!(p.reasked_for, None, "round {round}: the re-ask spent the stale-door re-ask");
+            assert!(p.wait_step > before.wait_step && p.next_ask_at > due, "round {round}: no next wait");
+            let links = p.lock.clone().unwrap().links;
+            handle_join_lock_chain(&mut joins, &k.tx, &peers, &k.crdt, "me-dev", &k.sid, links.clone(), false);
+            assert_eq!(sent(&mut k.rx), (1, 0), "round {round}: the re-ask went other than once, live");
+            handle_join_lock_chain(&mut joins, &k.tx, &peers, &k.crdt, "me-dev", &k.sid, links, false);
+            assert_eq!(sent(&mut k.rx), (0, 0), "round {round}: one wait's end asked twice");
+        }
+    }
+
+    /// Section 49: a give-up while waiting withdraws at once; a leaving row never waits and
+    /// its owed ask still goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_give_up_while_waiting_withdraws_at_once_and_a_leaving_row_never_waits() {
+        let mut k = kit();
+        let mut p = parked(&k);
+        p.next_ask_at = super::super::types::now_ms() + 3_600_000;
+        assert!(super::super::join_lane::withdraw(&k.tx, &k.sid, "me-dev", &mut p), "the withdrawal waited for the wait");
+        assert_eq!(sent(&mut k.rx), (1, 1), "the withdrawal goes into the ring and live");
+        let mut leaving = parked(&k);
+        let mut wait = LeaveWait::new(1);
+        wait.ask_on_lock = true;
+        leaving.leaving = Some(wait);
+        leaving.next_ask_at = super::super::types::now_ms() + 3_600_000;
+        assert!(!leaving.waits_to_ask(super::super::types::now_ms()), "a leaving join waits");
+        leaving.next_ask_at = 0;
+        leaving.start_wait(1);
+        assert_eq!(leaving.next_ask_at, 0, "a leaving join started a wait");
+        send_pending_request(&k.tx, &k.sid, "me-dev", &mut leaving, "member-dev");
+        assert_eq!(sent(&mut k.rx), (1, 0), "the leave's owed ask waited");
+        let mut joins = HashMap::from([(k.sid.clone(), leaving)]);
+        ask_waiting_joins_again(&mut joins, &k.tx, &k.crdt, &k.master, i64::MAX);
+        assert_eq!(joins[&k.sid].next_ask_at, 0, "the tick gave a leaving join a wait");
+        // A sibling's announce and a re-entry sign no ask of ours: they never wait.
+        for unasked in [PendingJoin { from_sibling: true, ..parked(&k) }, PendingJoin { reentry: true, ..parked(&k) }] {
+            let mut p = unasked;
+            p.start_wait(1);
+            p.next_ask_at = i64::MAX;
+            assert!(!p.waits_to_ask(0) && !p.waits_to_ask(i64::MAX - 1), "a join that signs no ask waited");
+        }
+    }
+
+    /// Dec 5 span cap: a member below staff refuses an over-cap rejoin with `rejoin_limit`
+    /// but leaves the ask open, so it writes no ring resolution: members reading the ring
+    /// would skip the parked copy a moderator or the owner may still admit.
+    #[test]
+    fn a_refusal_that_leaves_the_ask_open_writes_no_ring_resolution() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let secret = sealed_box::new_secret().expect("door");
+        let door = sealed_box::public_of(&secret);
+        let invite = sealed_box::public_of(&sealed_box::new_secret().expect("invite"));
+        let reply = sealed_box::key_to_text(&sealed_box::public_of(&sealed_box::new_secret().expect("reply")));
+        let answer = super::super::join_lane::Answer {
+            server_id: "srv",
+            our_device: "me-dev",
+            door: Some((1, door, secret)),
+            invite: Some(invite),
+            joiner_device: "joiner-dev",
+            joiner_master: "joiner",
+            reply_key: &reply,
+            requested_at: 7,
+            join_ring: "~join".into(),
+        };
+        let sent = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsCommand>| {
+            let (mut live, mut ring) = (0, 0);
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    WsCommand::SendDirect { .. } => live += 1,
+                    WsCommand::SendToRoomTopic { .. } => ring += 1,
+                    _ => {}
+                }
+            }
+            (live, ring)
+        };
+        send_join_rejection(&tx, &answer, super::super::join_verdict::REJOIN_LIMIT, false, 60);
+        assert_eq!(sent(&mut rx), (1, 0), "a refusal that leaves the ask open resolved it in the ring");
+        send_join_rejection(&tx, &answer, "banned", true, 60);
+        assert_eq!(sent(&mut rx), (1, 2), "control: a settling refusal resolves the ask for members and the joiner");
+    }
+
+    /// A recovered owner device's keyed re-entry (F5) is never starved by the wait: an
+    /// unanswered live window parks it with no wait, the tick gives it none, and the next
+    /// member to arrive is asked at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restore_reentry_is_never_starved_by_the_wait() {
+        let mut k = kit();
+        let (ev_tx, _ev) = mpsc::channel(8);
+        let mut p = PendingJoin { reentry: true, ..parked(&k) };
+        p.parked = false;
+        p.first_sent_at = Some(std::time::Instant::now() - JOIN_RETRY_WINDOW);
+        let mut joins = HashMap::from([(k.sid.clone(), p)]);
+        handle_check_pending_join_timeout(&mut joins, &ev_tx, &k.tx, &HashMap::new(), "me", "me-dev", k.sid.clone(), false, 5, &k.crdt).await;
+        assert!(joins[&k.sid].parked, "precondition: the live window ended unanswered");
+        assert_eq!(joins[&k.sid].next_ask_at, 0, "the park gave a re-entry a wait");
+        ask_waiting_joins_again(&mut joins, &k.tx, &k.crdt, &k.master, i64::MAX);
+        assert_eq!(joins[&k.sid].next_ask_at, 0, "the tick gave a re-entry a wait");
+        sent(&mut k.rx);
+        send_pending_request(&k.tx, &k.sid, "me-dev", joins.get_mut(&k.sid).unwrap(), "member-dev");
+        assert_eq!(sent(&mut k.rx), (1, 0), "a member arriving after the park was not asked");
+    }
+
+    /// Section 49: any real answer (a refusal, an answer from an older door) starts the
+    /// waits over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_real_answer_clears_the_wait() {
+        let k = kit();
+        let (ev_tx, _ev) = mpsc::channel(8);
+        let mut p = parked(&k);
+        p.start_wait(super::super::types::now_ms());
+        p.start_wait(super::super::types::now_ms());
+        let mut joins = HashMap::from([(k.sid.clone(), p.clone())]);
+        handle_join_refused(&mut joins, &ev_tx, &k.crdt, k.sid.clone(), "banned".into()).await;
+        assert_eq!((joins[&k.sid].next_ask_at, joins[&k.sid].wait_step), (0, 0), "a refusal kept the wait");
+        reask_join(&k.tx, &HashMap::new(), &k.crdt, &k.sid, "me-dev", &k.master, &mut p, false, false);
+        assert_eq!((p.next_ask_at, p.wait_step), (0, 0), "an answer from an older door kept the wait");
     }
 }

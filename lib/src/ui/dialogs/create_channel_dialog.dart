@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
@@ -93,6 +94,7 @@ class _CreateChannelDialogState extends State<_CreateChannelDialog>
             controller: _name,
             hintText: _isVoice ? 'General' : 'general',
             autofocus: true,
+            inputFormatters: FoldText.nameFormatters(FoldText.nameChars),
             prefixIcon: Icon(_isVoice ? LucideIcons.volume2 : LucideIcons.hash),
             // The failure is the name's: it sits on the field, text kept.
             errorText: actionError,

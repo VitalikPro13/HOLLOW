@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::dominance::Judge;
+use super::dominance::{Floors, Judge};
 use super::hlc::HlcTimestamp;
 use super::operations::{CrdtOp, CrdtPayload, OpReject};
 use super::server_state::{fold_order, Anchor, MemberSpan, ServerState};
@@ -29,8 +29,10 @@ pub(super) const CHECKPOINT_MIN_GAP_MS: u64 = 3600 * 1000;
 /// The generation of the rules a fold judges by (`op_allowed`, the apply rules, the
 /// whole-state trims). Bump it with every such change: it rides the saved print, so the
 /// first start of a build with new rules refolds every anchored server from its log once.
-/// 1 = HOL-SEC-258 (pins). 2 = a pin's post author (T5b F1).
-pub(crate) const FOLD_RULES: u32 = 2;
+/// 1 = HOL-SEC-258 (pins). 2 = a pin's post author (T5b F1). 3 = HOL-SEC-260..266 (caps,
+/// bounds, records, sanctions) and 0.14.4's rules (271 withdrawals, 272 openings, 275
+/// assignments), whose release line had no generation of its own.
+pub(crate) const FOLD_RULES: u32 = 3;
 
 fn rules_print(print: String) -> String {
     format!("r{FOLD_RULES}/{print}")
@@ -313,6 +315,8 @@ pub struct Base {
     pub generation: u64,
     pub parent: Option<[u8; 32]>,
     pub state: Arc<ServerState>,
+    /// Its own floors until the fold links it to its parent ([`Floors::over`]).
+    pub floors: Floors,
 }
 
 impl Base {
@@ -327,6 +331,7 @@ impl Base {
             covers: (!self.state.cp_stamped).then_some(&self.covers),
             floor: self.state.cp_floor.as_ref(),
             parent_retired: &[],
+            floors: Some(&self.floors),
         }
     }
 
@@ -825,7 +830,7 @@ impl ServerState {
     /// signed, and a try that is not kept waits `CHECKPOINT_MIN_GAP_MS` for the next.
     pub fn author_due_checkpoint(&mut self, me: &str, past_authors: &[String], now_ms: u64) -> Option<(CrdtOp, Ingested)> {
         let kept = self
-            .checkpoint_json(me, past_authors, now_ms)
+            .checkpoint_json_at(me, past_authors, now_ms, true)
             .filter(|json| checkpoint_fits(json))
             .and_then(|state| {
                 let covers = self.checkpoint_covers();
@@ -835,6 +840,12 @@ impl ServerState {
             self.cp_retry_at_ms = now_ms.saturating_add(CHECKPOINT_MIN_GAP_MS);
         }
         kept
+    }
+
+    /// Whether the checkpoint `me` would write now is past what one may hold: what keeps
+    /// `author_due_checkpoint` from writing one (HOL-SEC-260).
+    pub fn checkpoint_overflows(&self, me: &str, past_authors: &[String], now_ms: u64) -> bool {
+        self.checkpoint_json_at(me, past_authors, now_ms, true).is_some_and(|json| !checkpoint_fits(&json))
     }
 
     /// Whether the owner (`me`) owes this server a checkpoint now: once to move it off
@@ -986,7 +997,22 @@ impl ServerState {
     /// vouches for: every current member from the start, and every author of a channel
     /// post it holds up to now.
     pub fn checkpoint_json(&self, me: &str, past_authors: &[String], now_ms: u64) -> Option<String> {
+        self.checkpoint_json_at(me, past_authors, now_ms, false)
+    }
+
+    /// `checkpoint_json`; a `cadence` one (`author_due_checkpoint`) alone advances the
+    /// element floor and compacts the cosmetic tables: a settling carries its parent's
+    /// floors and stamps unchanged (HOL-SEC-260).
+    fn checkpoint_json_at(&self, me: &str, past_authors: &[String], now_ms: u64, cadence: bool) -> Option<String> {
         let mut base = self.lean_snapshot();
+        if cadence {
+            let lag = super::limits::elem_floor_lag_ms();
+            let clock = self.hlc.as_ref().map_or(now_ms, |h| h.latest().physical_ms).min(now_ms);
+            if let Some(ms) = clock.checked_sub(lag) {
+                super::dominance::raise(&mut base.cp_elem_floor, &HlcTimestamp { physical_ms: ms, counter: 0, actor: String::new() });
+            }
+            base.compact_removed();
+        }
         base.owner_pin = None;
         base.checkpoint_hlc = None;
         base.retained_print = None;
@@ -1091,6 +1117,7 @@ impl ServerState {
         snap.cp_parent = None;
         snap.cp_stamped = false;
         snap.cp_floor = None;
+        snap.cp_elem_floor = None;
         snap.retained_print = None;
         Ok(snap)
     }
@@ -1235,7 +1262,7 @@ impl ServerState {
                     }
                     let enables = match &op.payload {
                         CrdtPayload::MessagePinned { .. } | CrdtPayload::MessageUnpinned { .. } => self.frees_a_held_pin(op),
-                        p => enables_others(p),
+                        p => enables_others(p) || frees_room(p),
                     };
                     if enables {
                         enabling.get_or_insert(i);
@@ -1422,6 +1449,12 @@ impl ServerState {
             })
     }
 
+    /// Whether a part A hold keeps `op`'s row: a floor may decide it, never drop it, so
+    /// the record settling still finds it (HOL-SEC-260).
+    fn part_a_keeps(&self, op: &CrdtOp) -> bool {
+        self.recovery.as_ref().is_some_and(|r| r.keeps(op))
+    }
+
     /// Where the base sends a live op that is not a checkpoint: to the fold, stored
     /// unfolded (decided by the base, not by its parent), or nowhere.
     fn door(&self, op: &CrdtOp, genesis: bool) -> Class {
@@ -1430,7 +1463,7 @@ impl ServerState {
             return Class::Fold;
         }
         match &self.parent {
-            Some(parent) if parent.judge().dominates(op, genesis) => Class::Drop,
+            Some(parent) if parent.judge().dominates(op, genesis) && !self.part_a_keeps(op) => Class::Drop,
             _ => Class::Row(RowKind::Dormant),
         }
     }
@@ -1529,14 +1562,20 @@ impl ServerState {
             .filter(|(_, reg)| *reg.read() == super::operations::MemberRole::Owner)
             .map(|(id, _)| id)
             .collect();
-        if parsed.server_id != self.server_id || parsed.deleted || owners != [&op.author] || parsed.cp_floor.as_ref().is_some_and(|f| f > covers) {
+        if parsed.server_id != self.server_id
+            || parsed.deleted
+            || owners != [&op.author]
+            || parsed.cp_floor.as_ref().is_some_and(|f| f > covers)
+            || !floors_behind(&parsed, &op.hlc)
+        {
             return None;
         }
         let parent = match &parsed.cp_parent {
             None => None,
             Some(text) => Some(<[u8; 32]>::try_from(hex::decode(text).ok()?).ok()?),
         };
-        Some(Base { hash, hlc: op.hlc.clone(), covers: covers.clone(), generation: parsed.cp_generation, parent, state: parsed })
+        let floors = Floors::of(&parsed);
+        Some(Base { hash, hlc: op.hlc.clone(), covers: covers.clone(), generation: parsed.cp_generation, parent, state: parsed, floors })
     }
 
     /// An op the device clause refused at the tail: parked as a row when the rules admit it
@@ -2026,6 +2065,13 @@ impl ServerState {
         }
         let base = bases.iter().filter(|(_, b)| eligible.contains(&b.hash)).max_by(|a, b| a.1.key().cmp(&b.1.key())).cloned();
         let parent = base.as_ref().and_then(|(_, b)| b.parent).and_then(|p| bases.iter().find(|(_, q)| q.hash == p).cloned());
+        // One effective floor per base: the door, the digest and the voids read the same.
+        let base = base.map(|(i, mut b)| {
+            if let Some((_, p)) = &parent {
+                b.floors = std::mem::take(&mut b.floors).over(&p.floors);
+            }
+            (i, b)
+        });
 
         let refold_pins = base.as_ref().map(|(_, b)| refold_pins(&b.state, now_ms)).unwrap_or_default();
         let rivals = self.rival_settlings(&all, &bases, base.as_ref().map(|(_, b)| b), owner.as_deref());
@@ -2065,7 +2111,13 @@ impl ServerState {
                 match &base {
                     Some((_, b)) if b.judge_over(parent.as_ref().map(|(_, p)| p)).dominates(op, genesis) => match &parent {
                         Some((_, p)) if p.judge().dominates(op, genesis) => {
-                            if me.as_deref() == Some(op.author.as_str()) { Class::Row(RowKind::Own) } else { Class::Drop }
+                            if me.as_deref() == Some(op.author.as_str()) {
+                                Class::Row(RowKind::Own)
+                            } else if self.part_a_keeps(op) {
+                                Class::Row(RowKind::Dormant)
+                            } else {
+                                Class::Drop
+                            }
                         }
                         _ => Class::Row(RowKind::Dormant),
                     },
@@ -2667,8 +2719,9 @@ impl ServerState {
             for gone in self.op_log.drain(..excess) {
                 self.op_log_dedup.remove(&(gone.author, gone.hlc));
             }
-            // A legacy state is never folded again: its pins are trimmed as a base's are.
+            // A legacy state is never folded again: it is trimmed as a base is.
             self.retain_foldable_pins();
+            self.retain_bounded();
             return false;
         }
         if checkpointed && self.owner_pin.is_none() {
@@ -2906,6 +2959,7 @@ impl ServerState {
     /// Rebase on `base`: replace everything materialized with its state.
     fn apply_base(&mut self, base: &Base, author: &str) {
         self.rebase_on((*base.state).clone(), author, &base.covers);
+        base.floors.write_into(self);
     }
 
     /// Whether this pin op can let in a held one of its channel: an unpin frees room for a
@@ -3126,6 +3180,15 @@ pub(super) fn cut_after(parent: &Base) -> Option<HlcTimestamp> {
 
 /// Whether stamped `child` agrees with its held `parent` on what it copies (section 7):
 /// else it is no base.
+/// Whether a checkpoint's floors stand where its writer at `clock` could put them: the
+/// element floor at least the lag behind, a count floor (a stamp it dropped) not ahead.
+fn floors_behind(state: &ServerState, clock: &HlcTimestamp) -> bool {
+    let lag = super::limits::elem_floor_lag_ms();
+    let st = &state.stamps;
+    state.cp_elem_floor.as_ref().is_none_or(|f| f.physical_ms.saturating_add(lag) <= clock.physical_ms)
+        && st.pin_floor.values().chain(&st.emote_floor).chain(&st.sticker_floor).all(|f| f <= clock)
+}
+
 fn agrees_with_parent(child: &Base, parent: &Base) -> bool {
     // A settling names itself; any other checkpoint copies its parent's.
     let settles_here = child.state.cp_settles.as_ref().is_some_and(|s| {
@@ -3182,6 +3245,20 @@ pub(super) fn enables_others(payload: &CrdtPayload) -> bool {
             | CrdtPayload::JoinKeySet { .. }
             | CrdtPayload::ServerCreated { .. }
             | CrdtPayload::ServerCheckpoint { .. }
+    )
+}
+
+/// Removals that free room under a cap (HOL-SEC-260, -263): an add held at the cap may fit
+/// once one folds at the tail. Kept out of `enables_others`, which also decides what waits
+/// for a roster.
+fn frees_room(payload: &CrdtPayload) -> bool {
+    matches!(
+        payload,
+        CrdtPayload::ChannelRemoved { .. }
+            | CrdtPayload::EmojiRemoved { .. }
+            | CrdtPayload::StickerRemoved { .. }
+            | CrdtPayload::LabelDeleted { .. }
+            | CrdtPayload::LabelUnassigned { .. }
     )
 }
 
@@ -3400,7 +3477,7 @@ mod tests {
         let _ = r.ingest_remote(&history[..1]);
         let _ = r.ingest_remote(std::slice::from_ref(&cp));
         assert!(r.ask_withdrawn(&id(6), ask_at), "the checkpoint lost the withdrawal");
-        let judge = super::super::dominance::Judge { state: &r, covers: None, floor: None, parent_retired: &[] };
+        let judge = super::super::dominance::Judge { state: &r, covers: None, floor: None, parent_retired: &[], floors: None };
         assert!(judge.dominates(&w, true), "the base does not decide the withdrawal it carries");
         let admit = op_at(2, &sid, t + 20, P::MemberAdded {
             peer_id: id(6), display_name: "m".into(), follow: None,
@@ -4186,7 +4263,9 @@ mod tests {
         let sid = owner.server_id.clone();
         let unban = op_at(1, &sid, t + 40, P::MemberUnbanned { peer_id: id(3) });
         let ban = op_at(1, &sid, t + 30, P::MemberBanned { peer_id: id(3), seen: None });
-        owner.ingest_remote(std::slice::from_ref(&unban));
+        // An unban needs its ban at its point (HOL-SEC-264): the owner held both; the
+        // ban's copy below arrives again, late.
+        owner.ingest_remote(&[ban.clone(), unban]);
         let cp = checkpoint(&mut owner);
         let uncovered = vec![
             op_at(4, &sid, t + 20, P::MemberRemoved { peer_id: id(4), seen: None }),
@@ -5793,7 +5872,8 @@ mod tests {
             op_at(1, &sid, t + 31, text(&c3)),
             op_at(1, &sid, t + 32, P::ChannelRemoved { channel_id: c4.clone() }),
             op_at(1, &sid, t + 33, P::MessagePinned { channel_id: ch.clone(), message_id: "m2".into() }),
-            op_at(1, &sid, t + 34, P::LabelAssigned { label_id: "l3".into(), peer_id: id(4) }),
+            // After the re-admission: the removal before it takes the member's labels.
+            op_at(1, &sid, t + 41, P::LabelAssigned { label_id: "l3".into(), peer_id: id(4) }),
             op_at(1, &sid, t + 35, P::LabelDeleted { label_id: "l4".into() }),
             op_at(1, &sid, t + 36, P::EmojiAdded { name: "e2".into(), hash: format!("{:064x}", 9), animated: false }),
             op_at(1, &sid, t + 37, layout(2)),
@@ -5861,6 +5941,9 @@ mod tests {
     /// moderator keeps every op beside twenty puppets flooding.
     #[test]
     fn a_puppet_tree_charges_the_member_who_started_it() {
+        // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
         let cp = checkpoint(&mut owner);
@@ -6096,6 +6179,9 @@ mod tests {
     /// checkpoint has a bound of its own, far above a 512-identity state.
     #[test]
     fn an_op_past_its_byte_bound_is_refused() {
+        // A name the HOL-SEC-262 bound refuses: this measures the byte door alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
         let mut r = joiner(&sid, 9);
@@ -6120,6 +6206,9 @@ mod tests {
     /// same trees as one that folded everything at once.
     #[test]
     fn a_joiner_built_op_by_op_charges_as_a_whole_rebuild_does() {
+        // Bulk filler the HOL-SEC-261/262 bounds refuse: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (_owner, history, t) = staffed();
         let sid = history[0].server_id.clone();
         let mut all = history.clone();
@@ -6164,6 +6253,9 @@ mod tests {
     /// those acts come first now, as a whole rebuild of the same set has them.
     #[test]
     fn an_owner_promotion_at_the_bound_counts_parked_staff_acts() {
+        // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, mut history, t) = staffed();
         let sid = owner.server_id.clone();
         let admit5 = op_at(1, &sid, t + 6, add(&sid, 5));
@@ -6251,6 +6343,9 @@ mod tests {
     /// `PARK_GROUP_BYTES` of it, the oldest first.
     #[test]
     fn a_group_keeps_its_parked_rows_within_their_bound() {
+        // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
         let cp = checkpoint(&mut owner);

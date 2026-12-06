@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/brand_icons.dart';
 import 'package:hollow/src/core/friendly_error.dart';
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/core/providers/relay_status_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/server_settings_provider.dart';
@@ -44,6 +45,16 @@ String _memberLimitText(crdt_api.ServerCapacityFfi? capacity) {
   return 'Blank means up to ${capacity.hardCap}. Nobody already here is removed.';
 }
 
+const String kJoinsWaitingTitle = 'New members are waiting to join';
+const String kJoinsWaitingText = "Today's limit on new members is full. Raise "
+    "it, or reset the invite link if people you don't know are using it up.";
+const String kCheckpointTooLargeTitle =
+    "Hollow can't save a fresh copy of this server";
+const String kCheckpointTooLargeText = 'Its channels, roles and member records '
+    'have outgrown the copy, so joining and syncing get slower. This version '
+    "of Hollow can't make it smaller. An update will. Until then, a lower "
+    'limit on new members per day slows how fast it grows.';
+
 /// Absent means on at three days, matching Rust's `relay_catchup_secs()`.
 const int _kCatchupDefaultDays = 3;
 
@@ -67,6 +78,9 @@ class _AccessPageState extends ConsumerState<AccessPage>
   /// would overwrite the real ones.
   bool _loadFailed = false;
 
+  /// The new members per day field, which Raise limit takes the owner to.
+  final _paceFocus = FocusNode();
+
   static const _keys = [
     'is_private',
     'is_nsfw',
@@ -85,6 +99,12 @@ class _AccessPageState extends ConsumerState<AccessPage>
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _paceFocus.dispose();
+    super.dispose();
   }
 
   @override
@@ -201,11 +221,23 @@ class _AccessPageState extends ConsumerState<AccessPage>
           (await crdt_api.resetServerInviteLink(serverId: _sid)).startsAtMs !=
               null,
     );
+    if (done) {
+      ref
+          .read(ownerNoticeProvider.notifier)
+          .dismiss(_sid, OwnerNotice.joinsWaiting);
+    }
     if (done && mounted) {
       // A reset held for this device's clock has no new link yet.
       HollowToast.show(context, held ? kInvitePausedStartsSoon : 'Invite link reset',
           type: held ? HollowToastType.info : HollowToastType.success);
     }
+  }
+
+  void _raisePace() {
+    final field = ref.read(serverSettingsDraftProvider(_sid).notifier).freshMemberPace;
+    _paceFocus.requestFocus();
+    field.selection =
+        TextSelection(baseOffset: 0, extentOffset: field.text.length);
   }
 
   @override
@@ -222,6 +254,8 @@ class _AccessPageState extends ConsumerState<AccessPage>
     final read = ref.watch(inviteLinkProvider(_sid)).valueOrNull;
     final paused = isOwner && ownLinksPaused(read);
     final askOwner = !isOwner && othersLinksPaused(read);
+    // Paused links come first: Rust never says joins wait while they are.
+    final notice = isOwner ? ref.watch(ownerNoticeForServerProvider(_sid)) : null;
     final twitchOn = _flag('twitch_verification_enabled');
     final catchup = _catchupDays;
     final channelName = _values['twitch_channel_name'] ?? '';
@@ -291,10 +325,35 @@ class _AccessPageState extends ConsumerState<AccessPage>
                 ),
               ),
             ),
+            if (isOwner)
+              SettingsRow(
+                title: 'New members per day',
+                stackWhenNarrow: true,
+                stackLeadShare: 0.6,
+                subtitle: 'How many people who were never here before can '
+                    'join each day. The rest wait and get in later on their '
+                    'own. Blank means $kFreshMemberPaceDefault.',
+                trailing: SizedBox(
+                  width: 112,
+                  child: HollowTextField(
+                    controller: draft.freshMemberPace,
+                    focusNode: _paceFocus,
+                    hintText: '$kFreshMemberPaceDefault',
+                    isDense: true,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [
+                      FilteringTextInputFormatter.digitsOnly,
+                      LengthLimitingTextInputFormatter(4),
+                    ],
+                  ),
+                ),
+              ),
             // Paused links stop nothing that works, so the reset needs no confirm.
             if (paused)
               SettingsRow(
                 title: 'Invite links are paused',
+                stackWhenNarrow: true,
+                stackLeadShare: 0.6,
                 subtitle: pausedResetNote ?? kInvitePausedReason,
                 trailing: HollowButton.outline(
                   compact: true,
@@ -308,9 +367,28 @@ class _AccessPageState extends ConsumerState<AccessPage>
                 title: 'Invite links are paused',
                 subtitle: kInvitePausedAskOwnerShort,
               )
-            else if (isOwner)
+            else if (isOwner) ...[
+              if (notice == OwnerNotice.joinsWaiting)
+                SettingsRow(
+                  title: kJoinsWaitingTitle,
+                  stackWhenNarrow: true,
+                  stackLeadShare: 0.6,
+                  subtitle: kJoinsWaitingText,
+                  trailing: HollowButton.outline(
+                    compact: true,
+                    onPressed: _raisePace,
+                    child: const Text('Raise limit'),
+                  ),
+                )
+              else if (notice == OwnerNotice.checkpointTooLarge)
+                const SettingsRow(
+                  title: kCheckpointTooLargeTitle,
+                  subtitle: kCheckpointTooLargeText,
+                ),
               SettingsRow(
                 title: 'Reset invite link',
+                stackWhenNarrow: true,
+                stackLeadShare: 0.6,
                 subtitle: 'Every invite link shared so far stops working. '
                     'People already here stay.',
                 trailing: HollowButton.outline(
@@ -320,6 +398,7 @@ class _AccessPageState extends ConsumerState<AccessPage>
                   child: const Text('Reset link'),
                 ),
               ),
+            ],
           ],
         ),
         SettingsSection(

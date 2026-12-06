@@ -356,6 +356,12 @@ pub(crate) enum NetworkEvent {
     EmoteAssetsReceived { hashes: Vec<String> },
     /// A sibling changed the personal emote set; Dart re-reads its emote list.
     PersonalEmotesUpdated,
+    /// A server we own left a join ask unanswered: the day's room for brand-new identities
+    /// is taken (HOL-SEC-264). At most once a day per server, on owner devices only.
+    JoinsWaiting { server_id: String },
+    /// A server we own could not write its checkpoint: the state no longer fits one
+    /// (HOL-SEC-260). At most once a day per server, on owner devices only.
+    CheckpointTooLarge { server_id: String },
     ChannelAdded { server_id: String, channel_id: String, name: String, channel_type: String },
     ChannelRemoved { server_id: String, channel_id: String },
     ChannelRenamed { server_id: String, channel_id: String, new_name: String },
@@ -882,6 +888,13 @@ pub(crate) struct PendingJoin {
     /// Our own leave met this join while it could still land (`sync_handler::handle_leave_server`):
     /// the leave runs once it lands. Kept in the row as `leaving`, which no tile shows.
     pub(crate) leaving: Option<LeaveWait>,
+    /// Unix ms before which no live copy of this parked ask goes out; 0 = no wait running.
+    /// Persisted: a restart or reconnect inside the wait asks nothing (HOL-SEC-264).
+    pub(crate) next_ask_at: i64,
+    /// Unanswered waits in a row: each doubles the next ([`crate::crdt::limits::join_wait_ms`]).
+    pub(crate) wait_step: u8,
+    /// A wait ran out: the ask goes once more, live, on the lock read it asked for.
+    pub(crate) live_reask: bool,
 }
 
 /// A leave of ours waiting on the join it met ([`PendingJoin::leaving`]).
@@ -923,6 +936,30 @@ impl PendingJoin {
     /// `LeaveWait::ask_on_lock`). Answers to copies already out still land.
     pub(crate) fn stops_asking(&self) -> bool {
         self.asked || self.leaving.as_ref().is_some_and(|w| !w.ask_on_lock)
+    }
+
+    /// A parked ask is between two live copies: none goes out now, but for the one a
+    /// wait's end sends. Only an ask of our own waits: a join the user left (its owed
+    /// ask still goes), a sibling's announce and a re-entry admit nobody new.
+    pub(crate) fn waits_to_ask(&self, now_ms: i64) -> bool {
+        !self.unasked() && now_ms < self.next_ask_at
+    }
+
+    /// Start the next wait from `from_ms`, each one up to twice the last.
+    pub(crate) fn start_wait(&mut self, from_ms: i64) {
+        if self.unasked() {
+            return;
+        }
+        let wait = crate::crdt::limits::join_wait_ms(self.wait_step, super::roster_check::random_u64());
+        self.next_ask_at = from_ms.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX));
+        self.wait_step = self.wait_step.saturating_add(1).min(crate::crdt::limits::JOIN_WAIT_MAX_STEP);
+    }
+
+    /// A member answered (a refusal, an answer from an older door): the waits start over.
+    pub(crate) fn clear_wait(&mut self) {
+        self.next_ask_at = 0;
+        self.wait_step = 0;
+        self.live_reask = false;
     }
 
     /// A keyless re-entry, completed only by a sync from `sync_from` (F5).
@@ -1545,6 +1582,9 @@ pub(crate) enum NodeCommand {
     /// TEST-ONLY: whether the MLS store still holds the private half of a KeyPackage.
     #[cfg(test)]
     TestHoldsKeyPackage { kp_b64: String, reply: tokio::sync::oneshot::Sender<bool> },
+    /// TEST-ONLY: whether this node's join stash holds `master`'s ask for `server_id`.
+    #[cfg(test)]
+    TestJoinStashHolds { server_id: String, master: String, reply: tokio::sync::oneshot::Sender<bool> },
     /// TEST-ONLY: any join-lane message sealed to the members of `server_id` (the door and
     /// invite key of our pending join, else of our state), into the ring or live, as a
     /// modified client holding the invite could send it. Absent in release builds.
@@ -1761,6 +1801,8 @@ impl NodeCommand {
             Self::TestAgeHeldCommits { .. } => "TestAgeHeldCommits",
             #[cfg(test)]
             Self::TestHoldsKeyPackage { .. } => "TestHoldsKeyPackage",
+            #[cfg(test)]
+            Self::TestJoinStashHolds { .. } => "TestJoinStashHolds",
             #[cfg(test)]
             Self::TestSealJoinBox { .. } => "TestSealJoinBox",
             Self::OverlaySetFlags { .. } => "OverlaySetFlags",

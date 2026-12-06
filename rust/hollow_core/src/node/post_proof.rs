@@ -663,7 +663,7 @@ mod tests {
         let mut b = ServerState::new("srv".into(), "s".into(), keys(20).1);
         b.cp_stamped = true;
         b.cp_cut = Some(at.clone());
-        s.base = Some(Box::new(crate::crdt::fold::Base { hash: [7; 32], hlc: at.clone(), covers: at, generation: 1, parent: None, state: std::sync::Arc::new(b) }));
+        s.base = Some(Box::new(crate::crdt::fold::Base { hash: [7; 32], hlc: at.clone(), covers: at, generation: 1, parent: None, state: std::sync::Arc::new(b), floors: Default::default() }));
         s
     }
 
