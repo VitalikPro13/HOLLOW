@@ -6406,8 +6406,10 @@ pub(crate) struct PageLanded {
     pub(crate) new_count: u32,
     pub(crate) events: Vec<NetworkEvent>,
     pub(crate) next: Option<(String, HavenMessage)>,
-    /// (received, total, older)
+    /// A catch-up's line: (received, total, older).
     pub(crate) progress: Option<(u32, u32, bool)>,
+    /// A newest-first page's "Loading older messages" line.
+    pub(crate) fill: Option<super::history_fill::FillLine>,
     /// An ascending chain ended: emit its completion now (descending pages complete in
     /// batches, `HistoryFill::flush`).
     pub(crate) completed: bool,
@@ -6742,7 +6744,8 @@ pub(crate) fn receive_channel_page(
             let starts = page.has_more != Some(true) && page.held_from.is_none() && contiguous;
             let ours = state.is_some_and(|s| channel_made_here(s, cid, local_peer));
             let eager_from = (held_nothing && starts && !ours).then(|| taken.asked.sent_ms().saturating_sub(max_drift_ms()));
-            let returning = store.channel_hole(sid, cid).is_some_and(|h| h.returned);
+            let before = store.channel_hole(sid, cid);
+            let returning = before.as_ref().is_some_and(|h| h.returned);
             let (new_count, events, bottom) = land_desc_rows(store, sid, cid, &page.messages, local_peer, contiguous, held_nothing, end_from, eager_from);
             let outcome = match (page.has_more == Some(true), page.held_from) {
                 (true, _) => match first {
@@ -6805,15 +6808,55 @@ pub(crate) fn receive_channel_page(
                 DescKind::Fill | DescKind::Confirm => super::history_fill::Urgency::Background,
             };
             asks.history.landed(sid, new_count, urgency, now);
-            Some(PageLanded {
-                new_count,
-                events,
-                next: None,
-                progress: (!page.messages.is_empty()).then_some((page.messages.len() as u32, 0, true)),
-                completed: false,
-            })
+            let below = store.channel_hole(sid, cid).map(|h| h.below);
+            let fill = asks.history.line_page(sid, cid, page.messages.len(), new_count, below, || fill_span(store, state, sid, cid, before.as_ref()), now);
+            Some(PageLanded { new_count, events, next: None, progress: None, fill, completed: false })
         }
     }
+}
+
+/// The event a fill line goes to Dart as.
+pub(crate) fn fill_line_event(sid: &str, cid: &str, line: super::history_fill::FillLine) -> NetworkEvent {
+    NetworkEvent::MessageSyncProgress {
+        server_id: sid.to_string(),
+        channel_id: cid.to_string(),
+        received_count: line.rows,
+        total_count: 0,
+        older: true,
+        reached: line.reached,
+        done: line.done,
+    }
+}
+
+/// Where a fill line's span runs: from our clock (for every hole, so a line begun again
+/// after a stall or restart agrees with the last one) down to the highest point the fill
+/// stops at: the hole's floor, what this device keeps, or the channel's birth. Display
+/// only: a channel stamp a member forged moves nothing but this line.
+fn fill_span(
+    store: &crate::storage::MessageStore,
+    state: Option<&ServerState>,
+    sid: &str,
+    cid: &str,
+    hole: Option<&crate::storage::messages::ChannelHole>,
+) -> (i64, Option<i64>) {
+    let now = super::types::now_ms();
+    let floor = hole.map(|h| h.from).filter(|from| *from > 0);
+    let born = state.and_then(|s| channel_born_ms(s, cid));
+    (now, [floor, store.keep_floor(sid, now), born].into_iter().flatten().max())
+}
+
+/// When the channel was made: its add's clock, or for the #general a server is founded
+/// with (no add of its own), the founding. Any other channel without an add stamp has no
+/// known birth.
+fn channel_born_ms(state: &ServerState, cid: &str) -> Option<i64> {
+    use crate::crdt::operations::CrdtPayload;
+    let added = state.stamps.channels.get(cid).and_then(|s| s.created.as_ref());
+    let head = state.server_id.get(..8).unwrap_or(&state.server_id);
+    let seeded = cid.strip_prefix(head) == Some("-general");
+    let founded = || {
+        seeded.then(|| state.op_log.first().filter(|op| matches!(op.payload, CrdtPayload::ServerCreated { .. })).map(|op| &op.hlc)).flatten()
+    };
+    added.or_else(founded).and_then(|hlc| i64::try_from(hlc.physical_ms).ok())
 }
 
 /// A2: a member back from a long absence takes the channel newest first. A hole opens from
@@ -10683,6 +10726,83 @@ mod t2 {
         row("old", sent - drift - 60_000);
         row("new", sent + 1_000);
         assert_eq!(s.channel_held_from(&sid, &general), Some(sent + 1_000), "a row from before the tail was vouched for");
+    }
+
+    // e15-fillbar
+    /// A fill line's span runs from our clock down to the highest point the fill stops at:
+    /// the hole's floor, the keep window, the channel's birth.
+    #[test]
+    fn a_fill_lines_span_ends_at_the_highest_known_floor() {
+        use crate::crdt::operations::CrdtPayload;
+        let (mut state, _owner, _member) = server_with_member();
+        let sid = state.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        let s = open();
+        let founded = channel_born_ms(&state, &general).expect("a seeded #general is born with its server");
+        let (top, bottom) = fill_span(&s, Some(&state), &sid, &general, None);
+        assert!(top >= founded && bottom == Some(founded), "no hole: ({top}, {bottom:?}) against the founding {founded}");
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        state
+            .author_checked(CrdtPayload::ChannelAdded { channel_id: "later".into(), name: "later".into(), category: None, channel_type: "text".into() })
+            .expect("the owner adds a channel");
+        let added = state.stamps.channels.get("later").and_then(|c| c.created.as_ref()).map(|h| h.physical_ms as i64);
+        assert!(added.is_some_and(|at| at > founded), "precondition: the add is dated after the founding");
+        assert_eq!(fill_span(&s, Some(&state), &sid, "later", None).1, added, "a channel added later is born at its add");
+
+        assert!(s.open_return_hole(&sid, &general, founded + 1_000, founded + 5_000).unwrap());
+        let hole = s.channel_hole(&sid, &general);
+        let before = super::super::types::now_ms();
+        let (top, bottom) = fill_span(&s, Some(&state), &sid, &general, hole.as_ref());
+        assert!(top >= before, "a returning hole's span starts at its own top {top}, not our clock {before}");
+        assert_eq!(bottom, Some(founded + 1_000), "the hole's floor above the birth");
+
+        assert!(s.open_return_hole(&sid, "old", 1_000, 2_000).unwrap());
+        let old = s.channel_hole(&sid, "old");
+        assert_eq!(fill_span(&s, None, &sid, "old", old.as_ref()).1, Some(1_000), "the floor alone");
+        s.set_history_window(Some(7), super::super::types::now_ms()).expect("a window");
+        let keep = s.keep_floor(&sid, super::super::types::now_ms()).expect("a keep floor");
+        let (_, bottom) = fill_span(&s, None, &sid, "old", old.as_ref());
+        assert!(bottom.is_some_and(|b| b >= keep - 1_000 && b > 1_000), "the keep window above the floor: {bottom:?} vs {keep}");
+        assert_eq!(fill_span(&s, None, &sid, "none", None).1.map(|b| b > 1_000), Some(true), "only the window known");
+    }
+
+    /// Only the #general a server is founded with is born at the founding; any other
+    /// channel lacking an add stamp has no known birth.
+    #[test]
+    fn only_the_seeded_general_is_born_at_the_founding() {
+        let (state, _owner, _member) = server_with_member();
+        let sid = state.server_id.clone();
+        assert!(channel_born_ms(&state, &format!("{}-general", &sid[..8])).is_some(), "precondition: #general has a birth");
+        assert_eq!(channel_born_ms(&state, "unstamped"), None, "a channel with no add took the founding");
+        assert_eq!(channel_born_ms(&state, &format!("{}-generalx", &sid[..8])), None, "a look-alike id took the founding");
+        assert_eq!(channel_born_ms(&state, "general"), None, "a bare name took the founding");
+        assert_eq!(fill_span(&open(), Some(&state), &sid, "unstamped", None).1, None, "no floor at all: no bar");
+    }
+
+    /// A fill line begun again (a stall, a restart) on a hole that is not eager never shows
+    /// less than the line before it: both measure from our clock.
+    #[test]
+    fn a_fill_line_begun_again_never_shows_less() {
+        let (state, _owner, _member) = server_with_member();
+        let sid = state.server_id.clone();
+        let s = open();
+        let now = super::super::types::now_ms();
+        let (floor, top) = (now - 100_000, now - 40_000);
+        assert!(s.open_return_hole(&sid, "c", floor, top).unwrap());
+        let span = |h: &crate::storage::messages::ChannelHole| fill_span(&s, None, &sid, "c", Some(h));
+        let t0 = std::time::Instant::now();
+        let mut fill = super::super::history_fill::HistoryFill::default();
+        let hole = s.channel_hole(&sid, "c").expect("a hole");
+        let first = fill.line_page(&sid, "c", 10, 10, Some(top - 20_000), || span(&hole), t0).and_then(|l| l.reached).expect("a bar");
+        assert!(first > 0.55, "the part above the hole's top counts as reached: {first}");
+        // The fill came down to `top - 20_000` before it stalled: the hole's top is there now.
+        assert!(s.open_return_hole(&sid, "c2", floor, top - 20_000).unwrap());
+        let moved = s.channel_hole(&sid, "c2").expect("a hole");
+        let mut restarted = super::super::history_fill::HistoryFill::default();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let again = restarted.line_page(&sid, "c", 10, 0, Some(top - 20_000), || span(&moved), t0).and_then(|l| l.reached).expect("a bar");
+        assert!(again >= first, "the bar went back from {first} to {again} after the line began again");
     }
 }
 

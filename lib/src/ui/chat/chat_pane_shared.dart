@@ -1713,6 +1713,12 @@ class _ChatHistorySkeletonState extends State<_ChatHistorySkeleton> {
   }
 }
 
+/// What a header's title keeps before its status may take any room.
+const double _kTitleKeeps = 120;
+
+/// Below this a header's status line would show only its mark: it goes instead.
+const double _kStatusLeast = 96;
+
 /// Height of every conversation header, DM, channel or meeting.
 const double kChatHeaderHeight = 48;
 
@@ -1767,52 +1773,68 @@ class ChatHeaderBar extends StatelessWidget {
           leading,
           const SizedBox(width: HollowSpacing.sm),
           Expanded(
-            child: Row(
-              children: [
-                Flexible(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (titlePeerId case final peerId?)
-                        PeerNameText(
-                          name: title,
-                          peerId: peerId,
-                          paint: titlePaint,
-                          style: HollowTypography.subheading
-                              .copyWith(color: hollow.textPrimary),
-                        )
-                      else
-                        NameText(
-                          title,
-                          paint: titlePaint ?? NamePaint([hollow.textPrimary]),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: HollowTypography.subheading,
+            child: LayoutBuilder(builder: (context, box) {
+              // The status gives way to the title: it ellipsizes inside what
+              // the title leaves, and goes once even a short line won't fit.
+              final room =
+                  box.maxWidth - _kTitleKeeps - 2 * HollowSpacing.md;
+              final status = this.status;
+              return Row(
+                children: [
+                  Expanded(
+                    child: Row(
+                      children: [
+                        Flexible(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              if (titlePeerId case final peerId?)
+                                PeerNameText(
+                                  name: title,
+                                  peerId: peerId,
+                                  paint: titlePaint,
+                                  style: HollowTypography.subheading
+                                      .copyWith(color: hollow.textPrimary),
+                                )
+                              else
+                                NameText(
+                                  title,
+                                  paint: titlePaint ?? NamePaint([hollow.textPrimary]),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: HollowTypography.subheading,
+                                ),
+                              if (subtitle != null && subtitle.isNotEmpty)
+                                Text(
+                                  subtitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: HollowTypography.caption
+                                      .copyWith(color: hollow.textSecondary),
+                                ),
+                            ],
+                          ),
                         ),
-                      if (subtitle != null && subtitle.isNotEmpty)
-                        Text(
-                          subtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: HollowTypography.caption
-                              .copyWith(color: hollow.textSecondary),
-                        ),
-                    ],
+                        for (final badge in badges) ...[
+                          const SizedBox(width: HollowSpacing.sm),
+                          badge,
+                        ],
+                      ],
+                    ),
                   ),
-                ),
-                for (final badge in badges) ...[
-                  const SizedBox(width: HollowSpacing.sm),
-                  badge,
+                  if (status != null && room >= _kStatusLeast) ...[
+                    const SizedBox(width: HollowSpacing.md),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: room),
+                      child: status,
+                    ),
+                    const SizedBox(width: HollowSpacing.md),
+                  ],
                 ],
-              ],
-            ),
+              );
+            }),
           ),
-          if (status != null) ...[
-            const SizedBox(width: HollowSpacing.md),
-            status!,
-            const SizedBox(width: HollowSpacing.md),
-          ],
           for (var i = 0; i < actions.length; i++) ...[
             if (i > 0) const SizedBox(width: HollowSpacing.xs),
             actions[i],

@@ -436,3 +436,43 @@ fn only_a_returns_hole_reads_as_a_gap_in_the_middle() {
         "a hole no return opened read as a gap in the middle"
     );
 }
+
+// e15-fillbar
+/// The return's "Loading older messages" line counts only rows that land new, comes down
+/// from the hole's top toward its floor whatever `total` a holder claims, and ends when
+/// the hole closes.
+#[test]
+fn a_returns_fill_line_counts_landed_rows_and_ends_with_its_hole() {
+    use crate::node::channel_asks::DescKind;
+    let _g = resolver::test_lock();
+    let mut w = world(100);
+    let landed = land_first(&mut w, 100 + RETURN_TAIL_MISSING + 1);
+    assert!(landed.fill.is_none(), "the ascending turn drew a fill line");
+    let (_, next) = landed.next.expect("the newest page is asked at once");
+    let rows = |w: &World, from: i64, to: i64| -> Vec<SyncMessageItem> {
+        (from..=to).map(|i| signed(&w.okp, &w.sid, &w.general, &format!("new-{i:05}"), w.since + i)).collect()
+    };
+    let page = |messages, has_more, ask| IncomingPage { newest_first: true, messages, total: 1_000_000, has_more, held_from: None, ask, gap_seen: None, changes_seen: None };
+    let newest = page(rows(&w, 301, 400), Some(true), ask_of(&next));
+    let first = land(&mut w, newest).fill.expect("a fill page drew no line");
+    assert_eq!((first.rows, first.done), (100, false));
+    let reached = first.reached.expect("a return's hole has a floor");
+    assert!(reached > 0.0 && reached < 1.0, "the line stood at {reached}");
+
+    let ask = |w: &mut World, below: Option<(i64, String)>| {
+        let shape = Shape::Desc { below, kind: DescKind::Fill, contiguous: true, held_nothing: false, held_oldest: None, limit: 100 };
+        w.asks.record(&w.sid, &w.general, &w.member, Slot::Fill, shape, None, std::time::Instant::now())
+    };
+    // The newest rows again, as a holder asked from the top would serve them.
+    let nonce = ask(&mut w, None);
+    let held = page(rows(&w, 301, 400), Some(true), nonce);
+    let again = land(&mut w, held).fill.expect("a page of held rows dropped the line");
+    assert_eq!(again, crate::node::history_fill::FillLine { rows: 100, reached: Some(reached), done: false }, "rows already held counted");
+
+    let top = Some((w.since + 301, "new-00301".to_string()));
+    let nonce = ask(&mut w, top);
+    let bottom = page(rows(&w, 201, 300), None, nonce);
+    let last = land(&mut w, bottom).fill.expect("the last page drew no line");
+    assert!(w.s.channel_hole(&w.sid, &w.general).is_none(), "precondition: the hole closed at its floor");
+    assert_eq!(last, crate::node::history_fill::FillLine { rows: 200, reached: Some(1.0), done: true });
+}

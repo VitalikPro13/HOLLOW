@@ -11,7 +11,7 @@ part 'network.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `a_node_runs`, `built_once`, `event_forwarding_task`, `flat`, `forward_off_loop`, `get_event_rx`, `get_http_runtime`, `get_license_key`, `get_node`, `get_relay_domain`, `get_runtime`, `import_hollowpack_bytes`, `import_verified_pack`, `message_proof_of`, `open_local_store`, `openable_card_url`, `peek_page_ffi`, `push_channel_meta_in`, `push_profile_in`, `reads_persisted_server_state`, `refuse_oversized_message`, `send_node_command`, `store_profile_media`, `to_ffi_event`, `wait_for_report_ack`, `wait_until_stopped`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventFeed`, `NodeState`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseNotAllowedOwner): `push`
 
 Future<void> setLicenseKey({String? key}) =>
@@ -1778,12 +1778,20 @@ sealed class NetworkEvent with _$NetworkEvent {
     required String serverId,
     required String error,
   }) = NetworkEvent_MessageSyncFailed;
+
+  /// A catch-up's "N of M", or with `older` a newest-first fill's line of a channel:
+  /// `received_count` = rows this device took in so far in that fill (`total_count` 0),
+  /// `reached` = how far down from where it began to its lowest point (0 to 1, never
+  /// lower than before; `None` = no lowest point known), `done` = the fill ended or
+  /// stalled. Older lines outlive `MessageSyncCompleted` (it comes in batches mid-fill).
   const factory NetworkEvent.messageSyncProgress({
     required String serverId,
     required String channelId,
     required int receivedCount,
     required int totalCount,
     required bool older,
+    double? reached,
+    required bool done,
   }) = NetworkEvent_MessageSyncProgress;
   const factory NetworkEvent.roleChanged({
     required String serverId,
