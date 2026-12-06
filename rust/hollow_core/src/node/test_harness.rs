@@ -87178,3 +87178,173 @@ async fn a_squat_copied_into_another_channel_heals() {
     assert!(v.store().mid_reask_waits("ch", &sid, &general).is_empty(), "the squat's own channel is never asked");
     drop((a, v, relay));
 }
+
+// e15-sec310
+/// HOL-SEC-310: a HEIF image sequence sent as a video, or as a motion photo's
+/// clip, leaves without the Exif and XMP items its movie's `meta` names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn fms310_a_sequence_sent_on_leaves_without_its_movies_items() {
+    use super::media_strip::fixtures::{bx, heic_with_gps, heif_sequence, ItemsIn, LOCATION, XMP_PACKET};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 199;
+    const B_MASTER: u8 = 200;
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    drain_events(&mut a);
+    drain_events(&mut b);
+
+    let wait = std::time::Duration::from_secs(20);
+    let photo = [heic_with_gps(), bx(b"mpvd", &heif_sequence(ItemsIn::Top))].concat();
+    for (name, ext, original) in [("sequence.mp4", "mp4", heif_sequence(ItemsIn::Moov)), ("sequence.heic", "heic", photo)] {
+        assert!(original.windows(XMP_PACKET.len()).any(|w| w == XMP_PACKET), "precondition: {name} holds XMP");
+        let path = b.data_root.join("files").join(name);
+        super::at_rest::write_all(&path, &original).expect("kept at rest");
+        b.cmd_tx
+            .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+                peer_id: Some(a.master_id.clone()),
+                server_id: None,
+                channel_id: None,
+                file_path: path.to_str().unwrap().to_string(),
+                message_id: format!("seq-{name}"),
+                message_text: String::new(),
+                vthumb: None,
+                override_width: None,
+                override_height: None,
+                voice: false,
+                poster: None,
+                album: None,
+            })))
+            .await
+            .unwrap();
+        let mut fid = None;
+        assert!(
+            wait_event(&mut a, wait, |ev| match ev {
+                NetworkEvent::FileHeaderReceived { file_id, file_name, .. } if file_name == name => {
+                    fid = Some(file_id.clone());
+                    true
+                }
+                _ => false,
+            })
+            .await,
+            "{name}: the header arrives"
+        );
+        let fid = fid.unwrap();
+        let mut stored = None;
+        assert!(
+            wait_event(&mut a, wait, |ev| match ev {
+                NetworkEvent::FileCompleted { file_id, disk_path } if *file_id == fid => {
+                    stored = Some(disk_path.clone());
+                    true
+                }
+                _ => false,
+            })
+            .await,
+            "{name}: the transfer completes"
+        );
+        let got = super::at_rest::read_all(std::path::Path::new(&stored.unwrap())).expect("receiver reads its copy");
+        for gone in [LOCATION, b"\0\0\0\x06Exif".as_slice(), b"<x:xmpmeta"] {
+            assert!(!got.windows(gone.len()).any(|w| w == gone), "{name}: the receiver holds {}", String::from_utf8_lossy(gone));
+        }
+        assert_eq!(got, super::media_strip::strip_for_send(ext, original).unwrap(), "{name}: the cleaned copy");
+    }
+}
+
+// e15-sec283
+/// HOL-SEC-283: a photo or video sent under a wrong name, no name, or a name
+/// the strip's lists do not hold leaves cleaned by what its bytes are; a file
+/// that is neither leaves as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn fms283_media_under_any_name_leaves_without_its_location() {
+    use super::media_strip::fixtures::{heic_with_gps, heif_sequence, jpeg_with_gps, mp4_with_location, ItemsIn, LOCATION};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 201;
+    const B_MASTER: u8 = 202;
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    drain_events(&mut a);
+    drain_events(&mut b);
+
+    let wait = std::time::Duration::from_secs(20);
+    let notes = b"plain notes +37.7749-122.4194".to_vec();
+    let files: [(&str, Vec<u8>, bool); 6] = [
+        ("photo.bin", heic_with_gps(), true),
+        ("clip", mp4_with_location(), true),
+        ("still.jfif", jpeg_with_gps(1), true),
+        ("burst.heics", heif_sequence(ItemsIn::Moov), true),
+        ("ride.insv", mp4_with_location(), true),
+        ("notes.qt", notes.clone(), false),
+    ];
+    for (name, original, media) in files {
+        assert!(original.windows(LOCATION.len()).any(|w| w == LOCATION), "precondition: {name} holds the location");
+        let path = b.data_root.join("files").join(name);
+        super::at_rest::write_all(&path, &original).expect("kept at rest");
+        b.cmd_tx
+            .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+                peer_id: Some(a.master_id.clone()),
+                server_id: None,
+                channel_id: None,
+                file_path: path.to_str().unwrap().to_string(),
+                message_id: format!("any-name-{name}"),
+                message_text: String::new(),
+                vthumb: None,
+                override_width: None,
+                override_height: None,
+                voice: false,
+                poster: None,
+                album: None,
+            })))
+            .await
+            .unwrap();
+        let mut fid = None;
+        assert!(
+            wait_event(&mut a, wait, |ev| match ev {
+                NetworkEvent::FileHeaderReceived { file_id, file_name, .. } if file_name == name => {
+                    fid = Some(file_id.clone());
+                    true
+                }
+                _ => false,
+            })
+            .await,
+            "{name}: the header arrives"
+        );
+        let fid = fid.unwrap();
+        let mut stored = None;
+        assert!(
+            wait_event(&mut a, wait, |ev| match ev {
+                NetworkEvent::FileCompleted { file_id, disk_path } if *file_id == fid => {
+                    stored = Some(disk_path.clone());
+                    true
+                }
+                _ => false,
+            })
+            .await,
+            "{name}: the transfer completes"
+        );
+        let got = super::at_rest::read_all(std::path::Path::new(&stored.unwrap())).expect("receiver reads its copy");
+        if media {
+            for gone in [LOCATION, b"\0\0\0\x06Exif".as_slice(), b"<x:xmpmeta"] {
+                assert!(!got.windows(gone.len()).any(|w| w == gone), "{name}: the receiver holds {}", String::from_utf8_lossy(gone));
+            }
+            let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+            assert_eq!(got, super::media_strip::strip_for_send(&ext, original).unwrap(), "{name}: the cleaned copy");
+        } else {
+            assert_eq!(got, notes, "{name}: a file that is no photo or video keeps its bytes");
+        }
+    }
+}

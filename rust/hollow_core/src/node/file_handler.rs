@@ -542,11 +542,11 @@ pub(crate) async fn handle_send_file(
         .to_string_lossy()
         .to_lowercase();
 
-    // Photos the image path converts lose their metadata there; a video or a
-    // HEIF photo is cleaned here, before anything (the poster, the file id,
-    // the share) sees its bytes.
-    let strip = !file_transfer::is_image_mime(&file_transfer::mime_from_ext(&original_ext))
-        && super::media_strip::strips_on_send(&original_ext);
+    // Photos the image path converts lose their metadata there; every other
+    // file is cleaned here, by what its bytes are, before anything (the
+    // poster, the file id, the share) sees them: a photo or video under any
+    // name is still one (HOL-SEC-283).
+    let strip = !converts_as_image(&original_ext);
     let max_size = file_size_limit(server_states, server_id.as_deref());
     // Nothing carries a file past the limit since Hollow Share went, so one is never read;
     // a file whose header cannot be read is judged by its size on disk.
@@ -617,10 +617,7 @@ pub(crate) async fn handle_send_file(
     // and an album's items must keep the order they were sent in.
     let order_us = crate::chat_clock::next_send_stamp_us();
 
-    let needs_convert = is_image
-        && (image_convert::should_convert_to_webp(&original_ext)
-            || original_ext == "webp"
-            || original_ext == "gif");
+    let needs_convert = converts_as_image(&original_ext);
 
     if needs_convert {
         // CPU-heavy conversion: hop off the event loop and re-enter via
@@ -790,6 +787,13 @@ fn generate_file_thumb(original_data: &[u8]) -> Option<String> {
 
 /// A photo ready to send: its bytes, extension, width and height.
 type ConvertedImage = (Vec<u8>, String, Option<u32>, Option<u32>);
+
+/// Whether a file of this name takes the image path, whose every arm drops
+/// the photo's metadata.
+fn converts_as_image(ext: &str) -> bool {
+    file_transfer::is_image_mime(&file_transfer::mime_from_ext(ext))
+        && (image_convert::should_convert_to_webp(ext) || ext == "webp" || ext == "gif")
+}
 
 /// The moved step-4 conversion block: runs on the blocking pool, never the
 /// event loop. Returns the photo and its blur thumb; an Err is the reason the
@@ -4808,6 +4812,19 @@ mod tests {
             Some(super::super::media_strip::REFUSED.to_string()),
             "a photo nothing can clean is refused, not sent as it is",
         );
+    }
+
+    /// HOL-SEC-283: only the names whose every arm re-encodes or strips skip
+    /// the send read's clean; every other file (an `.svg`, a `.heics`, no name)
+    /// is cleaned by what its bytes are.
+    #[test]
+    fn only_converted_photos_skip_the_send_reads_clean() {
+        for ext in ["png", "jpg", "jpeg", "bmp", "webp", "gif", "PNG"] {
+            assert!(converts_as_image(&ext.to_lowercase()), "{ext}");
+        }
+        for ext in ["svg", "heic", "heics", "jfif", "mpo", "mp4", "qt", "insv", "bin", "", "pdf"] {
+            assert!(!converts_as_image(ext), "{ext}");
+        }
     }
 
     /// HOL-SEC-267: a GIF the encoder cannot read whose kept block runs past
