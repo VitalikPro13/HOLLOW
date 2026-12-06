@@ -752,8 +752,7 @@ impl LockKeeper {
         if !state.join_lock.change_kept(&tip.change) {
             return None;
         }
-        let held: Vec<&str> = state.join_lock.grant_keys(&tip.change).collect();
-        let grants = lock_grants(server_id, state, &tip.change, change, &mut self.authorities, &held);
+        let grants = lock_grants(server_id, state, &tip.change, change, &mut self.authorities);
         if grants.is_empty() {
             return None;
         }
@@ -780,34 +779,26 @@ fn grant_devices(master: &str) -> Vec<String> {
 /// Grants of one change key the fold takes in one op (`join_lock_allowed`).
 const GRANTS_PER_OP: usize = 64;
 
-/// Grants of `change` for every owner, admin and mod not yet `held`: one per counted
+/// Grants of `change` for every owner, admin and mod not yet granted: one per counted
 /// device, or one per master while the fold refuses device keys. The owner comes first.
-/// Only keys the fold keeps beside `held` are offered (`kept_grant_keys`, the fold's own
-/// order): a key it would evict at once would be offered again every `GRANT_GAP`.
-fn lock_grants(
-    server_id: &str,
-    state: &ServerState,
-    change: &str,
-    secret: &[u8; 32],
-    authorities: &mut Authorities,
-    held: &[&str],
-) -> BTreeMap<String, String> {
+/// Only keys the fold files and keeps (`keys_to_offer`: the pool our authorship puts
+/// them in, the fold's own order) are offered: a key it would drop at once would be
+/// offered again every `GRANT_GAP`.
+fn lock_grants(server_id: &str, state: &ServerState, change: &str, secret: &[u8; 32], authorities: &mut Authorities) -> BTreeMap<String, String> {
     let owner = lookup_owner(state);
+    let by_owner = owner.is_some() && state.signer_master() == owner;
     let mut masters = state.moderation_masters();
     masters.sort_by_key(|m| Some(m) != owner.as_ref());
     let mut wanted: Vec<(String, String, String)> = Vec::new();
     for master in masters {
         for device in authorities.grant_devices(&master) {
-            let key = join_lock::grant_key(&master, &device);
-            if !held.contains(&key.as_str()) {
-                wanted.push((key, master.clone(), device));
-            }
+            wanted.push((join_lock::grant_key(&master, &device), master.clone(), device));
         }
     }
-    let all = held.iter().copied().chain(wanted.iter().map(|(k, ..)| k.as_str()));
-    let kept = crate::crdt::lock_state::kept_grant_keys(change, owner.as_deref().unwrap_or_default(), all);
+    let keys: Vec<&str> = wanted.iter().map(|(k, ..)| k.as_str()).collect();
+    let offer = state.join_lock.keys_to_offer(change, owner.as_deref().unwrap_or_default(), by_owner, &keys);
     let mut grants = BTreeMap::new();
-    for (key, master, device) in wanted.iter().filter(|(k, ..)| kept.contains(k.as_str())) {
+    for (key, master, device) in wanted.iter().filter(|(k, ..)| offer.contains(k.as_str())) {
         if grants.len() >= GRANTS_PER_OP {
             break;
         }
@@ -911,7 +902,7 @@ fn lock_op(server_id: &str, new: &NewLock, state: &ServerState, authorities: &mu
     CrdtPayload::JoinLock {
         link: new.link.clone(),
         door: Some(JoinSecret(hex::encode(new.door.as_slice()))),
-        grants: lock_grants(server_id, state, &new.link.change, &new.change, authorities, &[]),
+        grants: lock_grants(server_id, state, &new.link.change, &new.change, authorities),
     }
 }
 
@@ -1411,30 +1402,30 @@ mod tests {
             }
         }
         let base = join_lock::mint_owner_base(&server, 1, &owner, Some(nonce), &owner_dev).unwrap();
-        let fold = |state: &mut ServerState, grants: BTreeMap<String, String>| {
-            let op = state.create_op(CrdtPayload::JoinLock { link: base.link.clone(), door: None, grants });
+        let fold = |state: &mut ServerState, door: Option<JoinSecret>, grants: BTreeMap<String, String>| {
+            let op = state.create_op(CrdtPayload::JoinLock { link: base.link.clone(), door, grants });
             let _ = state.apply_op(&op);
         };
-        fold(&mut state, BTreeMap::new());
+        fold(&mut state, Some(JoinSecret(hex::encode(base.door.as_slice()))), BTreeMap::new());
         let mut authorities = Authorities::default();
         let mut rounds = 0;
         loop {
-            let held: Vec<String> = state.join_lock.grant_keys(&base.link.change).map(str::to_string).collect();
-            let held: Vec<&str> = held.iter().map(String::as_str).collect();
-            let grants = lock_grants(&server, &state, &base.link.change, &base.change, &mut authorities, &held);
+            let grants = lock_grants(&server, &state, &base.link.change, &base.change, &mut authorities);
             if grants.is_empty() {
                 break;
             }
             rounds += 1;
             assert!(rounds <= 8, "grant rounds end");
-            fold(&mut state, grants);
+            fold(&mut state, None, grants);
         }
         let kept: Vec<&str> = state.join_lock.grant_keys(&base.link.change).collect();
         for d in &placed {
             resolver::forget_for_test(d);
         }
-        assert_eq!(kept.len(), MAX_GRANT_KEYS, "the fold keeps the cap's worth");
-        assert!(kept.contains(&join_lock::grant_key(&owner.peer_id(), &owner_dev.peer_id()).as_str()), "the owner's device among them");
+        assert!(kept.len() >= MAX_GRANT_KEYS - 1, "the fold keeps the cap's worth ({})", kept.len());
+        let own = join_lock::grant_key(&owner.peer_id(), &owner_dev.peer_id());
+        assert!(!state.join_lock.grants_for(&base.link.change, &own).is_empty(), "the owner's device among them");
+        assert_eq!(state.join_lock.owner_pool_keys(&base.link.change), vec![own.as_str()], "in the owner's own pool");
         assert!(rounds >= 4, "precondition: the grants took several ops ({rounds})");
     }
 }

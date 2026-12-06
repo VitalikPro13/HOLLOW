@@ -83,8 +83,8 @@ const FAMILIES: &[(&str, f64, Owner, &[&str])] = &[
             "cp_parent", "cp_stamped", "cp_floor", "cp_elem_floor", "cp_lineage", "cp_cut", "cp_settled",
         ],
     ),
-    ("join key and lock", 0.45, Owner::SessionA, &["join_secret", "join_secrets_retired", "join_lock"]),
-    ("carried retires and re-folds", 1.30, Owner::SessionA, &["cp_retired", "cp_endorsed", "cp_posts_until", "cp_refolded"]),
+    ("join key and lock", 0.42, Owner::SessionA, &["join_secret", "join_secrets_retired", "join_lock"]),
+    ("carried retires and re-folds", 1.33, Owner::SessionA, &["cp_retired", "cp_endorsed", "cp_posts_until", "cp_refolded"]),
     ("the settling", 0.27, Owner::SessionA, &["cp_settles", "cp_roster"]),
     // Never in the state JSON (`skip_serializing`): its rows live in `crdt_ops`.
     ("op log", 0.0, Owner::Here, &["op_log"]),
@@ -261,9 +261,10 @@ fn departed_weight(worst: bool) -> usize {
 
 /// The join lock at its bounds, through its own parser (its fields are its module's):
 /// the whole chain, a door for each live number and, for each change key whose grants
-/// are kept, every grant key the fold keeps: the owner's devices at their grant cap, the
-/// rest of the keys at theirs (`a_grant_flood_keeps_the_lock_within_its_bounds` proves
-/// the fold keeps no more).
+/// are kept, every grant key the fold keeps at the widest key the gate takes (a 52-char
+/// holder, a 64-char device part): the owner pool's eight keys at its grant cap and the
+/// shared pool's rest, all filed under the owner's identity by a mod, at one grant each
+/// (`a_grant_flood_keeps_the_lock_within_its_bounds` proves the fold keeps no more).
 fn full_lock() -> JoinLockState {
     let link = |n: usize| {
         format!(
@@ -286,27 +287,30 @@ fn full_lock() -> JoinLockState {
         .collect();
     let base_at: Vec<String> = (0..MAX_CHAIN).map(|n| format!(r#""{}":{}"#, id_of(T_LOCK, n, 43), hlc_json(n))).collect();
     let mut grants = Vec::new();
+    let mut owner_grants = Vec::new();
     let mut grant_at = Vec::new();
     let mut g = 0;
     for n in 0..KEPT_CHANGES {
-        let mut keys = Vec::new();
+        let (mut shared, mut owned) = (Vec::new(), Vec::new());
         for k in 0..MAX_GRANT_KEYS {
-            // The owner's keys first (member 0 stands for it), then staff with every device.
-            let (holder, per_key) = if k < GRANT_DEVICES { (0, OWNER_GRANTS_PER_KEY) } else { (1 + k / GRANT_DEVICES, GRANTS_PER_KEY) };
+            let per_key = if k < GRANT_DEVICES { OWNER_GRANTS_PER_KEY } else { GRANTS_PER_KEY };
             let mut held = Vec::new();
             for _ in 0..per_key {
-                // `grant_shape`: a 44-character ephemeral key, a dot, 64 characters.
+                // `grant_shape`: a 44-character ephemeral key, a dot, 64 characters; its
+                // clock filed under a 32-hex-digit element id.
                 let grant = format!("{}.{}", id_of(T_LOCK + 3, g, 44), id(T_LOCK + 4, g));
-                grant_at.push(format!(r#""{grant}":{}"#, hlc_json(g)));
+                grant_at.push(format!(r#""{:032x}":{}"#, g, hlc_json(g)));
                 held.push(format!(r#""{grant}""#));
                 g += 1;
             }
-            keys.push(format!(r#""{}/{}":[{}]"#, member(holder), ident(T_DEVICE, k), held.join(",")));
+            let key = format!(r#""{}/{}":[{}]"#, member(0), id(T_DEVICE, k), held.join(","));
+            if k < GRANT_DEVICES { owned.push(key) } else { shared.push(key) }
         }
-        grants.push(format!(r#""{}":{{{}}}"#, id_of(T_LOCK + 1, n, 48), keys.join(",")));
+        grants.push(format!(r#""{}":{{{}}}"#, id_of(T_LOCK + 1, n, 48), shared.join(",")));
+        owner_grants.push(format!(r#""{}":{{{}}}"#, id_of(T_LOCK + 1, n, 48), owned.join(",")));
     }
     let json = format!(
-        r#"{{"links":[{}],"doors":{{{}}},"grants":{{{}}},"door_hlc":{},"removal_hlc":{},"grant_at":{{{}}},"base_at":{{{}}}}}"#,
+        r#"{{"links":[{}],"doors":{{{}}},"grants":{{{}}},"door_hlc":{},"removal_hlc":{},"grant_at":{{{}}},"base_at":{{{}}},"owner_grants":{{{}}}}}"#,
         links.join(","),
         doors.join(","),
         grants.join(","),
@@ -314,6 +318,7 @@ fn full_lock() -> JoinLockState {
         hlc_json(0),
         grant_at.join(","),
         base_at.join(","),
+        owner_grants.join(","),
     );
     serde_json::from_str(&json).expect("the lock parses")
 }
@@ -525,8 +530,9 @@ fn state_at_every_cap() -> ServerState {
         .map(|i| PostsUntil { author: member(i / MAX_POSTS_UNTIL_PER_AUTHOR), device: long_device(i), until_ms: i64::MAX, dr: hex64(6, i), by: ident(T_DEVICE, i) })
         .collect();
     // Re-folds: the listed entries with full pages, the rest of the unanswered waiting
-    // (no items, no `opened`), and the answered ones with every answer key the budget
-    // leaves; every entry a continuation (`below`).
+    // (no `opened`, one item: where a continuation's page starts inside its `below`
+    // stamp's group), and the answered ones with every answer key the budget leaves;
+    // every entry a continuation (`below`).
     let key = |k: usize| ElementKey::Pin(channel(k), id(T_MESSAGE, k)).to_key();
     let entry = |i: usize| Refolded {
         member: member(i),
@@ -547,7 +553,7 @@ fn state_at_every_cap() -> ServerState {
         review: (0..MAX_REVIEW).map(|k| RefoldItem { key: key(k), stamp: hlc(k) }).collect(),
         ..entry(i)
     });
-    let waiting = (MAX_LISTED..MAX_UNANSWERED).map(entry);
+    let waiting = (MAX_LISTED..MAX_UNANSWERED).map(|i| Refolded { review: vec![RefoldItem { key: key(i), stamp: hlc(i) }], ..entry(i) });
     let mut budget = MAX_ANSWER_KEYS;
     let answered = (MAX_UNANSWERED..MAX_UNANSWERED + MAX_ANSWERED).map(|i| {
         let n = budget.min(MAX_REVIEW);
@@ -637,8 +643,8 @@ fn the_state_at_every_cap_fits_one_checkpoint_and_one_settling() {
 }
 
 /// The whole state, session A's families included, at the 12.5 MiB budget. Measured Dec 6
-/// with session A's caps (1024 post windows): join key and lock 0.442, carried retires and
-/// re-folds 1.291, the settling 0.266 MiB; the whole state 12.258 MiB.
+/// with session A's caps after its review fixes: join key and lock 0.407, carried retires
+/// and re-folds 1.327, the settling 0.266 MiB; the whole state 12.258 MiB.
 #[test]
 fn the_whole_state_at_every_cap_fits_the_budget() {
     let m = measure();

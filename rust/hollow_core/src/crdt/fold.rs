@@ -2722,6 +2722,8 @@ impl ServerState {
             // A legacy state is never folded again: it is trimmed as a base is.
             self.retain_foldable_pins();
             self.retain_bounded();
+            let owner = self.anchor_owner().unwrap_or_default();
+            self.join_lock.rebound(&owner);
             return false;
         }
         if checkpointed && self.owner_pin.is_none() {

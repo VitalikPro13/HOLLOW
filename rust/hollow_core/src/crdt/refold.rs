@@ -24,13 +24,13 @@ pub const MAX_REVIEW: usize = 64;
 pub const MAX_LISTED: usize = 8;
 /// Unanswered entries one server keeps.
 pub const MAX_UNANSWERED: usize = 256;
-/// Answered entries one checkpoint carries (HOL-SEC-260): past it the oldest `at` goes.
+/// Answered entries one checkpoint carries (HOL-SEC-260): past it the lowest standing goes.
 pub const MAX_ANSWERED: usize = 128;
 /// Entries one checkpoint carries.
 pub const MAX_ENTRIES: usize = MAX_ANSWERED + MAX_UNANSWERED;
 /// Item keys the answers of one checkpoint's entries list in all (HOL-SEC-260): past it
 /// the oldest answers are compacted to their outcome alone (`compact_answers`).
-pub const MAX_ANSWER_KEYS: usize = 1024;
+pub const MAX_ANSWER_KEYS: usize = 768;
 /// A listed entry closes as kept this long after it opened (owner clocks).
 pub const LISTED_TIMEOUT_MS: u64 = 30 * 24 * 3600 * 1000;
 /// R is never older than what this owner device first folded within this window.
@@ -721,10 +721,14 @@ pub fn apply_revert(state: &mut ServerState, r: &ServerState, key: &ElementKey, 
 }
 
 
-/// At most `MAX_ANSWERED` answered entries, the oldest `at` going first, then at most
-/// `MAX_ENTRIES` in all, answered ones going first; left in pair order.
-pub(crate) fn cap_entries(entries: &mut Vec<Refolded>) {
-    entries.sort_by(|a, b| b.answered.is_none().cmp(&a.answered.is_none()).then_with(|| b.at.cmp(&a.at)));
+/// At most `MAX_ANSWERED` answered entries, then at most `MAX_ENTRIES` in all, answered
+/// ones going first; within each, the entries of the author lowest by standing (`rank`
+/// of the member, section 8.3 L3: never by clock alone) go first, then the oldest `at`.
+/// Left in pair order.
+pub(crate) fn cap_entries(entries: &mut Vec<Refolded>, rank: &dyn Fn(&str) -> usize) {
+    entries.sort_by(|a, b| {
+        b.answered.is_none().cmp(&a.answered.is_none()).then_with(|| rank(&a.member).cmp(&rank(&b.member))).then_with(|| b.at.cmp(&a.at))
+    });
     let mut answered = 0;
     entries.retain(|e| {
         answered += usize::from(e.answered.is_some());
@@ -774,8 +778,15 @@ impl ServerState {
             }
             out.push(e);
         }
-        cap_entries(&mut out);
+        self.cap_refolded(&mut out);
         out
+    }
+
+    /// [`cap_entries`] by this state's standing order of the entries' members.
+    pub(crate) fn cap_refolded(&self, entries: &mut Vec<Refolded>) {
+        let ranked = crate::node::standing::rank_masters(self, entries.iter().map(|e| e.member.clone()));
+        let rank: std::collections::HashMap<String, usize> = ranked.into_iter().enumerate().map(|(i, m)| (m, i)).collect();
+        cap_entries(entries, &|m| rank.get(m).copied().unwrap_or(usize::MAX));
     }
 
     /// Whether the base's `cp_refolded` stops a re-fold of (member, device) (R33-7, R34-1):

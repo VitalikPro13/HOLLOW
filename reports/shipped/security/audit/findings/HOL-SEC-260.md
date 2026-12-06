@@ -92,14 +92,23 @@ under the cap, and the owner was not told.
 - **Owner notice.** When a checkpoint does not fit, the owner's device emits
   `NetworkEvent::CheckpointTooLarge` at most once a day per server
   (`join_verdict::owner_notice_due`, a RAM map bounded at 256).
-- **Session A's families (R-CR-33, R-CR-34).** The join lock keeps grants only for its two
-  newest change keys, 256 grant keys each (the holder with the most keys loses first, the
-  owner's first 8 keys always stay), the owner's 4 newest grants per key and anyone else's
-  newest; the keeper grants only what the fold keeps, so no grant is handed back and forth.
-  The chain (256 links) is unchanged: the relay re-verifies it from its base. A checkpoint
-  carries 256 endorsed refs, 1,024 post windows, at most 128 answered re-fold entries beside
-  the 256 unanswered, 64 review items a page with the continuation, and 1,024 answer keys
-  in all. The signed shapes (`hollow-refold1`, `hollow-refold-answer1`) are unchanged.
+- **Session A's families (R-CR-33, R-CR-34).** A grant key passes the gate only with a
+  holder and a device part of peer id shape. The join lock keeps grants only for the change
+  keys of its two newest links whose door it holds (a door-less sibling never counts). Per
+  change key the owner's pool holds what ops the owner authored filed for its own devices
+  (8 keys, 4 newest grants each), and the shared pool everything else and copies of those,
+  256 keys less the owner pool's, the newest grant each (the holder with the most keys
+  loses first). A grant is dated by the newest op that carried it under its pool, change
+  key and grant key, so the fold is a function of its ops whatever their order; a base
+  decides an op exactly when folding it changes nothing, and a base's lock is bounded when
+  adopted. The keeper grants only what the fold keeps, so no grant is handed back and
+  forth. The chain (256 links) is unchanged: the relay re-verifies it from its base. A
+  checkpoint carries 256 endorsed refs (fair by author; a ref dated after its retire is
+  refused), 1,024 post windows (authors by standing), at most 128 answered re-fold entries
+  (lowest standing going first) beside the 256 unanswered, 64 review items a page with the
+  continuation (which resumes inside a stamp group one op wrote past the page), and 768
+  answer keys in all. The signed shapes (`hollow-refold1`, `hollow-refold-answer1`) are
+  unchanged.
 - **Upgrade.** These rules ship under one fold-rules generation bump (`FOLD_RULES` 3, shared
   with HOL-SEC-261..266 and the 0.14.4 rules; R-CR-32), so the first start of this build
   folds every anchored server once, and a legacy state has its stamp keys trimmed on load
@@ -117,40 +126,50 @@ generation. A 0.14.x owner's checkpoint makes every replica take that owner's ve
 before. Ops are unchanged on the wire.
 
 For session A's families: a 0.14.x replica keeps more lock grants (nine change keys, four
-per key, no key cap), so a staff device past the cap can still open a change key there; a
-0.14.x owner device in a mixed owner shows a continuation's earlier items again (it walks
-with no `below` filter) and keeps up to 1,024 answered entries in the checkpoints it
-writes, which the next 0.15 owner checkpoint bounds again. A 0.14 entry listed with up to
-256 items keeps them until answered.
+per key, no key cap), so a staff device past the cap can still open a change key there; it
+reads no owner pool, only the shared pool's copies of those grants. A 0.14.x owner device in
+a mixed owner shows a continuation's earlier items again (it walks with no `below` filter),
+skips the rest of a stamp group cut by a page (it reads no start item) and keeps up to
+1,024 answered entries in the checkpoints it writes, which the next 0.15 owner checkpoint
+bounds again. A 0.14 entry listed with up to 256 items keeps them until answered.
 
 ## Residuals
 
 - The budget (Vitalik, Dec 6): the capped families, 512 live members and the largest
   settling may weigh 12.5 MiB together (was 12). With session A's caps the join key and
-  lock measure 0.442 MiB (was 53.36), the carried retires and re-folds 1.291 MiB (was
-  123.18), the settling 0.266 MiB, together 1.999 MiB of the 2.02 MiB A's shares take
-  (pins gave 0.03 MiB of its share by agreement with session B: a share, not a cap); the
-  whole state at every cap with the largest settling is 12.258 MiB
-  (`the_whole_state_at_every_cap_fits_the_budget`). What session A's caps cost:
+  lock measure 0.407 MiB (was 53.36), the carried retires and re-folds 1.327 MiB (was
+  123.18), the settling 0.266 MiB, together 2.000 MiB of the 2.02 MiB A's shares take
+  (lock 0.42, carried 1.33, settling 0.27; pins gave 0.03 MiB of its share by agreement
+  with session B: a share, not a cap); the whole state at every cap with the largest
+  settling is 12.258 MiB (`the_whole_state_at_every_cap_fits_the_budget`). What session
+  A's caps cost:
   - a staff device past the 256 grant keys of a change key holds no change key and cannot
     move the lock itself (with 8 devices each, more than 31 staff identities besides the
     owner); it asks no one, the fold simply never keeps its grant, and no keeper offers it;
-  - the protection against a garbage grant (a mod sealing junk under another staff key) is
-    4 grants deep for the owner's keys and 1 for everyone else's, and a mod can file grants
-    under any staff identity, the owner's included, and push that identity's real grants
-    out of the cap; the owner then starts the chain over;
-  - grants of change keys older than the two newest are gone, so a mod extends at most the
-    lock just below the relay's newest one (`fork_point`); past that the owner resets;
+  - the owner pool keeps the owner's own grants for its own devices out of everyone else's
+    reach, but an owner whose devices only mods granted has none, and a mod can file grants
+    under any staff identity's key in the shared pool and push that identity's real grants
+    out (one grant a key); the owner can always start the chain over;
+  - grants of change keys older than the two newest door-holding links are gone, so a mod
+    extends at most the lock just below the relay's newest one (`fork_point`); past that
+    the owner resets. A grant folded before its lock's door is held is dropped (the keeper
+    grants again). A mod holding a kept change key can still fork the lock with siblings
+    that hold their doors, or extend it, as it always could; a door-less sibling counts for
+    nothing;
   - re-fold reviews list 64 items a page; a person's answer to a full page opens the next
-    page (the continuation, now built), a 30-day timeout does not;
-  - at most 128 answered re-fold entries ride a checkpoint (the oldest `at` going), and
-    past 1,024 answer keys in all the oldest answers keep only their outcome, signed again
-    by the writing owner device (their history shows that device and no item lists);
-  - 256 endorsed refs. They live only until the ops they name are folded into a
-    checkpoint, so the cap limits ops of retired devices the owner has not received yet;
-  - 1,024 post windows in all, 16 per author. Windows do not age out between bases: every
-    removed device keeps one for the server's life, so the bound counts removed devices,
-    not time.
+    page (the continuation), a 30-day timeout does not. When the answering device cannot
+    walk the lane, a stamp group's last listed item is listed once more;
+  - at most 128 answered re-fold entries ride a checkpoint (the lowest-standing author's
+    going first, then the oldest `at`), and past 768 answer keys in all the oldest answers
+    keep only their outcome, signed again by the writing owner device (their history shows
+    that device and no item lists);
+  - 256 endorsed refs, fair by author. They live only until the ops they name are folded
+    into a checkpoint, so the cap limits ops of retired devices the owner has not received
+    yet;
+  - 1,024 post windows in all, 16 per author, authors by standing. Windows do not age out
+    between bases: every removed device keeps one for the server's life, so the bound
+    counts removed devices, not time, and an author who is no longer a member ranks after
+    every member.
 - Member records have no count bound in 0.15 (the span cap is the answerer's, `FOLD_PACE`):
   what the budget leaves (3.48 MiB) holds about 3,570 departed identities at a typical 1 KB
   (7 days of full default pace) or 540 at the worst single span (6.8 KB); 0.16 evicts
@@ -190,12 +209,22 @@ writes, which the next 0.15 owner checkpoint bounds again. A 0.14 entry listed w
 `crdt::lock_state::tests::{a_grant_flood_keeps_the_lock_within_its_bounds,
 the_kept_grants_do_not_depend_on_the_order_ops_fold_in,
 decides_is_true_exactly_when_folding_the_op_changes_nothing,
-a_tie_between_holders_is_not_broken_by_their_ids}`,
+a_tie_between_holders_is_not_broken_by_their_ids,
+a_mods_grants_under_the_owner_get_no_owner_allowance, a_base_lock_is_bounded_when_adopted}`,
+`crdt::lock_state::review_tests::{review_two_doorless_siblings_evict_the_tips_grants,
+review_garbage_keys_under_the_owner_push_out_its_real_device,
+review_a_replayed_grant_string_folds_differently_on_a_base}`,
+`crdt::server_state::tests::{review_a_mods_grant_keys_are_unbounded_in_width,
+an_adopted_bases_lock_is_bounded}`,
 `node::lock_keeper::tests::grants_past_the_key_cap_settle_with_no_churn`, harness
 `a260_grants_past_the_key_cap_never_churn`; carried sets (R-CR-34):
+`crdt::verdict::tests::{review_one_members_retire_evicts_every_other_endorsement,
+a_retire_naming_an_op_after_its_own_clock_is_refused, post_windows_past_the_cap_go_by_standing}`,
 `crdt::refold::tests::{answered_entries_past_the_cap_go_oldest_first,
-answers_past_the_key_budget_keep_their_outcome}`,
+answered_entries_past_the_cap_go_by_standing, answers_past_the_key_budget_keep_their_outcome}`,
 `crdt::refold_write::tests::{a_full_page_answered_continues_below_it,
-a_checkpoint_bounds_the_answers_it_carries}`.
+a_checkpoint_bounds_the_answers_it_carries,
+review_a_page_cut_inside_one_ops_items_lists_the_rest_later,
+a_group_larger_than_a_page_lists_page_by_page}`.
 *Planned*: `a_backdated_public_opening_under_the_floor_is_still_named_and_closed`,
 `a_014_replica_on_a_compacted_base_regains_nothing_by_replay`.

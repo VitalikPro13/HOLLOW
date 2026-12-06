@@ -85429,14 +85429,24 @@ async fn a260_grants_past_the_key_cap_never_churn() {
         "precondition: the new mod is handed the change key",
     );
 
-    // Grants filed under the mod for devices that sort before its own: 256 of them, so
-    // with the owner's key the mod's own device ranks past the cap.
+    // Grants filed under the mod for devices (of the gate's shape) that sort before its
+    // own: 256 of them, so with the owner's key the mod's own device ranks past the cap.
     let lane = crate::crdt::hlc::lane_of(&o_device.peer_id());
+    let early = |i: u32| {
+        const B58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let mut id = String::from("1111");
+        let mut n = i as usize;
+        for _ in 0..4 {
+            id.push(B58[n % B58.len()] as char);
+            n /= B58.len();
+        }
+        format!("{id:z<52}")
+    };
     for batch in 0..(MAX_GRANT_KEYS / 8) as u32 {
         let grants: BTreeMap<String, String> = (0..8u32)
             .map(|d| {
                 let i = batch * 8 + d;
-                (super::join_lock::grant_key(&m.master_id, &format!("1111{i:05}")), format!("{:0>44}.{:0>64}", i, i))
+                (super::join_lock::grant_key(&m.master_id, &early(i)), format!("{:0>44}.{:0>64}", i, i))
             })
             .collect();
         let mut op = forge_crdt_op(&server_id, &o.master_id, CrdtPayload::JoinLock { link: tip.clone(), door: None, grants }, 0, None);
@@ -85449,8 +85459,9 @@ async fn a260_grants_past_the_key_cap_never_churn() {
     }
     let settled = async |n: &TestNode| {
         n.live_server_state(&server_id).await.is_some_and(|s| {
+            // The owner's own key sits in its own pool and, here, in the shared one too.
             let keys: Vec<&str> = s.join_lock.grant_keys(&tip.change).collect();
-            keys.len() == MAX_GRANT_KEYS && !keys.contains(&m_key.as_str())
+            keys.len() == MAX_GRANT_KEYS - 1 && !keys.contains(&m_key.as_str())
         })
     };
     assert!(wait_until(20, async || settled(&o).await && settled(&m).await).await, "the fold keeps the cap and evicts the mod's own grant");

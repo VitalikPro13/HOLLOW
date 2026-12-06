@@ -33,6 +33,41 @@ pub(crate) struct Endorsed(std::collections::HashMap<(String, u64, u32), Vec<(St
 /// the lower proving device.
 pub(crate) type CopyRank<'a> = (Reverse<u8>, [u8; 32], &'a str);
 
+/// How many of its items each author keeps when `counts` hold more than `cap` in all
+/// (the fair share of `fair_share.h`): every author keeps up to one level, the heaviest
+/// lose what is past it, and room left at the level goes by standing.
+pub(crate) fn fair_allowance(state: &ServerState, counts: Vec<(String, usize)>, cap: usize) -> HashMap<String, usize> {
+    let total: usize = counts.iter().map(|(_, n)| n).sum();
+    if total <= cap {
+        return counts.into_iter().collect();
+    }
+    let mut sizes: Vec<usize> = counts.iter().map(|(_, n)| *n).collect();
+    sizes.sort_unstable();
+    // The highest level whose shares fit: below the k-th smallest count every author
+    // past it takes `level`.
+    let (mut level, mut used) = (0, 0);
+    for (k, n) in sizes.iter().enumerate() {
+        let rest = sizes.len() - k;
+        if used + n * rest > cap {
+            level = (cap - used) / rest;
+            break;
+        }
+        used += n;
+        level = *n;
+    }
+    let mut out: HashMap<String, usize> = counts.iter().map(|(a, n)| (a.clone(), (*n).min(level))).collect();
+    let mut left = cap - out.values().sum::<usize>();
+    let over: Vec<String> = counts.iter().filter(|(_, n)| *n > level).map(|(a, _)| a.clone()).collect();
+    for author in crate::node::standing::rank_masters(state, over) {
+        if left == 0 {
+            break;
+        }
+        *out.get_mut(&author).expect("ranked from the counts") += 1;
+        left -= 1;
+    }
+    out
+}
+
 impl ServerState {
     /// Judge from now on with entries `source` fills: every identity it has not filled
     /// yet reads `Missing` until it is.
@@ -204,8 +239,8 @@ impl ServerState {
     /// What a new checkpoint carries (section 8.2): the retires folded since the base
     /// (`cp_retired`), and the endorsements by rules 1 to 3 (inherit the base's, add every
     /// held retire that counts directly and the base does not carry, keep only signers this
-    /// view counts), each without the refs this checkpoint decides, newest
-    /// `MAX_ENDORSED_REFS` refs kept.
+    /// view counts), each without the refs this checkpoint decides, at most
+    /// `MAX_ENDORSED_REFS` refs, fair by author (`fair_allowance`), each author's newest.
     pub(crate) fn carried_retires(&self) -> (Vec<String>, Vec<Endorsement>) {
         let retire = |o: &&CrdtOp| matches!(o.payload, CrdtPayload::DeviceRetired { .. });
         let mut retired: Vec<String> = self.op_log.iter().filter(retire).map(|o| hex::encode(self.content_of(o))).collect();
@@ -231,24 +266,23 @@ impl ServerState {
             out.push(Endorsement { dr, author: op.author.clone(), by: dev.device.clone(), device: device.clone(), refs: open(refs) });
         }
         out.retain(|e| !e.refs.is_empty() && self.authority.counts(&e.author, &e.by));
-        let mut clocks: Vec<(u64, u32)> = out.iter().flat_map(|e| e.refs.iter().map(|r| (r.ms, r.c))).collect();
-        if clocks.len() > MAX_ENDORSED_REFS {
-            clocks.sort_unstable_by(|a, b| b.cmp(a));
-            let floor = clocks[MAX_ENDORSED_REFS - 1];
-            let mut room = MAX_ENDORSED_REFS - clocks[..MAX_ENDORSED_REFS].iter().filter(|c| **c > floor).count();
-            for e in &mut out {
-                e.refs.retain(|r| {
-                    let c = (r.ms, r.c);
-                    if c > floor {
-                        return true;
-                    }
-                    let keep = c == floor && room > 0;
-                    room -= usize::from(keep);
-                    keep
-                });
-            }
-            out.retain(|e| !e.refs.is_empty());
+        // Past the cap the author naming the most refs loses its oldest first (fair share,
+        // never by a clock the retirer picks), standing breaking a tie (F4).
+        let mut per_author: HashMap<String, Vec<(u64, u32, String, usize)>> = HashMap::new();
+        for (i, e) in out.iter().enumerate() {
+            per_author.entry(e.author.clone()).or_default().extend(e.refs.iter().map(|r| (r.ms, r.c, r.h.clone(), i)));
         }
+        let allowed = fair_allowance(self, per_author.iter().map(|(a, refs)| (a.clone(), refs.len())).collect(), MAX_ENDORSED_REFS);
+        let mut keep: HashSet<(u64, u32, String, usize)> = HashSet::new();
+        for (author, mut refs) in per_author {
+            refs.sort_unstable_by(|a, b| b.cmp(a));
+            refs.truncate(allowed.get(&author).copied().unwrap_or(0));
+            keep.extend(refs);
+        }
+        for (i, e) in out.iter_mut().enumerate() {
+            e.refs.retain(|r| keep.contains(&(r.ms, r.c, r.h.clone(), i)));
+        }
+        out.retain(|e| !e.refs.is_empty());
         out.sort_by(|a, b| a.dr.cmp(&b.dr));
         (retired, out)
     }
@@ -365,8 +399,8 @@ impl ServerState {
     /// What a new checkpoint carries as `cp_posts_until` (section 8.2 rules 1 to 3): the
     /// base's windows and every held directly counted retire's, the newest per (author,
     /// device), only those whose signer this view counts; at most
-    /// `MAX_POSTS_UNTIL_PER_AUTHOR` per author and `MAX_POSTS_UNTIL` in all, the smallest
-    /// windows going first.
+    /// `MAX_POSTS_UNTIL_PER_AUTHOR` per author (its largest) and `MAX_POSTS_UNTIL` in all,
+    /// the authors lowest by standing going first.
     pub(crate) fn carried_posts_until(&self) -> Vec<super::operations::PostsUntil> {
         use super::operations::{PostsUntil, MAX_POSTS_UNTIL, MAX_POSTS_UNTIL_PER_AUTHOR};
         let mut all: Vec<PostsUntil> = self.base.iter().flat_map(|b| b.state.cp_posts_until.iter().cloned()).collect();
@@ -381,18 +415,23 @@ impl ServerState {
         all.retain(|p| self.authority.counts(&p.author, &p.by));
         all.sort_by(|a, b| (&a.author, &a.device, std::cmp::Reverse(a.until_ms), &a.dr).cmp(&(&b.author, &b.device, std::cmp::Reverse(b.until_ms), &b.dr)));
         all.dedup_by(|a, b| a.author == b.author && a.device == b.device);
-        let mut per_author: std::collections::HashMap<String, Vec<PostsUntil>> = std::collections::HashMap::new();
+        let mut per_author: HashMap<String, Vec<PostsUntil>> = HashMap::new();
         for p in all {
             per_author.entry(p.author.clone()).or_default().push(p);
         }
+        // Each author's largest windows, then authors by standing until the cap (F8): a
+        // flood of fresh members' windows never pushes out an established member's.
+        let ranked = crate::node::standing::rank_masters(self, per_author.keys().cloned());
         let mut out: Vec<PostsUntil> = Vec::new();
-        for (_, mut v) in per_author {
-            v.sort_by_key(|p| std::cmp::Reverse(p.until_ms));
-            v.truncate(MAX_POSTS_UNTIL_PER_AUTHOR);
+        for author in ranked {
+            let Some(mut v) = per_author.remove(&author) else { continue };
+            v.sort_by(|a, b| b.until_ms.cmp(&a.until_ms).then_with(|| a.device.cmp(&b.device)));
+            v.truncate(MAX_POSTS_UNTIL_PER_AUTHOR.min(MAX_POSTS_UNTIL - out.len()));
             out.extend(v);
+            if out.len() >= MAX_POSTS_UNTIL {
+                break;
+            }
         }
-        out.sort_by(|a, b| b.until_ms.cmp(&a.until_ms).then_with(|| (&a.author, &a.device).cmp(&(&b.author, &b.device))));
-        out.truncate(MAX_POSTS_UNTIL);
         out.sort_by(|a, b| (&a.author, &a.device).cmp(&(&b.author, &b.device)));
         out
     }
@@ -1433,6 +1472,79 @@ pub(crate) mod tests {
         assert!(!carried.iter().any(|p| p.device == "d00"), "the smallest window goes");
     }
 
+    /// HOL-SEC-260 F8: past `MAX_POSTS_UNTIL` the windows of the authors lowest by
+    /// standing go, never the smallest windows: sixteen windows each from 65 identities
+    /// that are no members, dated as late as a window can be, leave an established
+    /// member's one small window in place.
+    #[test]
+    fn post_windows_past_the_cap_go_by_standing() {
+        use super::super::operations::{PostsUntil, MAX_POSTS_UNTIL, MAX_POSTS_UNTIL_PER_AUTHOR};
+        let (mut owner, founding) = owner_on(true);
+        let (first, ..) = phone_then_laptop(&mut owner, &founding);
+        let socks: Vec<String> = (0..MAX_POSTS_UNTIL / MAX_POSTS_UNTIL_PER_AUTHOR + 1).map(|i| keys(100 + i as u8).1).collect();
+        let mut v = (*view_retired()).clone();
+        for sock in &socks {
+            let auth = crate::identity::roster::Authority { key: "k".into(), counted: [format!("{sock}-dev")].into(), ..Default::default() };
+            v.insert(sock.clone(), ViewEntry { key: Some("k".into()), auth: Some(auth) });
+        }
+        let honest = PostsUntil { author: keys(MEMBER).1, device: keys(MEMBER_PHONE).1, until_ms: 1, dr: "a".repeat(64), by: keys(OTHER).1 };
+        let mut st: ServerState = serde_json::from_str(&owner.checkpoint_json(&keys(OWNER).1, &[], 0).unwrap()).unwrap();
+        st.cp_posts_until = socks
+            .iter()
+            .flat_map(|s| {
+                (0..MAX_POSTS_UNTIL_PER_AUTHOR).map(move |d| PostsUntil { author: s.clone(), device: format!("{s}-d{d:02}"), until_ms: i64::MAX, dr: "c".repeat(64), by: format!("{s}-dev") })
+            })
+            .chain([honest.clone()])
+            .collect();
+        let covers = owner.checkpoint_covers();
+        let cp = owner.create_op(P::ServerCheckpoint { state: serde_json::to_string(&st).unwrap(), covers });
+        let mut r = ServerState::skeleton(owner.server_id.clone());
+        r.authority = Arc::new(v);
+        r.ingest_remote(&first);
+        r.ingest_remote(std::slice::from_ref(&cp));
+        assert_eq!(r.base.as_ref().map(|b| b.hash), Some(cp.content_hash()), "precondition: the base");
+        assert!(r.members.contains_key(&keys(MEMBER).1), "precondition: the honest author is a member");
+        let carried = r.carried_posts_until();
+        assert_eq!(carried.len(), MAX_POSTS_UNTIL, "precondition: past the cap");
+        assert!(carried.contains(&honest), "REVIEW: the member's window was pushed out by strangers' larger ones");
+    }
+
+    /// HOL-SEC-260 F4: past the cap every author keeps up to one level, and what the level
+    /// leaves goes by standing, so the cap is filled exactly and no author is starved.
+    #[test]
+    fn a_fair_allowance_fills_the_cap_level_by_level() {
+        let s = ServerState::new("0123456789abcdef0123456789abcdef".into(), "S".into(), keys(OWNER).1);
+        let counts = |ns: &[usize]| ns.iter().enumerate().map(|(i, n)| (keys(MEMBER + i as u8).1, *n)).collect::<Vec<_>>();
+        let a = super::fair_allowance(&s, counts(&[10, 10, 10]), 20);
+        assert_eq!(a.values().sum::<usize>(), 20, "what the level leaves is handed out");
+        assert!(a.values().all(|n| (6..=7).contains(n)), "{a:?}");
+        let b = super::fair_allowance(&s, counts(&[2, 50, 9]), 20);
+        assert_eq!(b[&keys(MEMBER).1], 2, "an author under the level keeps all");
+        assert_eq!(b.values().sum::<usize>(), 20);
+        assert!(b[&keys(MEMBER + 1).1] <= 9, "the heaviest loses first: {b:?}");
+        let c = super::fair_allowance(&s, counts(&[3, 4]), 20);
+        assert_eq!((c[&keys(MEMBER).1], c[&keys(MEMBER + 1).1]), (3, 4), "under the cap nothing goes");
+    }
+
+    /// HOL-SEC-260 F4: a retire names ops it saw, so a ref dated after the retire's own
+    /// clock is refused (it would name nothing and never leave a checkpoint's set).
+    #[test]
+    fn a_retire_naming_an_op_after_its_own_clock_is_refused() {
+        let (mut owner, founding) = owner_on(true);
+        let (first, _, _, laptop) = phone_then_laptop(&mut owner, &founding);
+        let phone = keys(MEMBER_PHONE).1;
+        for (ms, admitted) in [(1, true), (u64::MAX / 2, false)] {
+            let mut laptop = laptop.clone();
+            let refs = vec![OpRef { ms, c: 0, h: "0".repeat(64) }];
+            let dr = laptop.create_op(P::DeviceRetired { device: phone.clone(), ops: refs, posts_until_ms: None, restore: None });
+            let mut r = ServerState::skeleton(owner.server_id.clone());
+            r.authority = view_retired();
+            r.ingest_remote(&first);
+            r.ingest_remote(std::slice::from_ref(&dr));
+            assert_eq!(folded(&r, &dr), admitted, "a ref at {ms}");
+        }
+    }
+
     #[test]
     fn a_bases_endorsement_by_a_counted_signer_seats_an_op_that_arrives_later() {
         let (mut owner, founding) = owner_on(true);
@@ -1482,6 +1594,39 @@ pub(crate) mod tests {
         let all: Vec<u64> = carried.iter().flat_map(|e| e.refs.iter().map(|r| r.ms)).collect();
         assert_eq!(all.len(), super::super::operations::MAX_ENDORSED_REFS, "bounded");
         assert_eq!(all.iter().min(), Some(&(5_001 - super::super::operations::MAX_ENDORSED_REFS as u64)), "the oldest by clock go");
+    }
+
+    /// Hostile review (HOL-SEC-260): the endorsed-refs cap keeps the newest refs by the
+    /// clock the retirer wrote, whoever wrote them. One member's retire (256 refs, the most
+    /// one `DeviceRetired` may name, dated past every honest ref) leaves nothing of the
+    /// owner's endorsement.
+    #[test]
+    fn review_one_members_retire_evicts_every_other_endorsement() {
+        let (mut owner, founding) = owner_on(true);
+        let (first, ..) = phone_then_laptop(&mut owner, &founding);
+        let refs = |from: u64, n: u64| (from..from + n).map(|ms| super::super::operations::OpRef { ms, c: 0, h: "0".repeat(64) }).collect::<Vec<_>>();
+        let mut honest = endorsement(&"a".repeat(64), OWNER, PHONE, THIEF, &[]);
+        honest.refs = refs(1, 3);
+        let mut junk = endorsement(&"b".repeat(64), MEMBER, OTHER, MEMBER_PHONE, &[]);
+        junk.refs = refs(9_000_000_000_000, super::super::operations::MAX_RETIRED_REFS as u64);
+        let mut control_owner = owner.clone();
+        let control = carrying(&mut control_owner, vec![honest.clone()]);
+        let mut c = ServerState::skeleton(owner.server_id.clone());
+        c.authority = view_retired();
+        c.ingest_remote(&first);
+        c.ingest_remote(std::slice::from_ref(&control));
+        assert!(c.carried_retires().1.iter().any(|e| e.dr == "a".repeat(64)), "precondition: alone, the owner's endorsement is carried");
+        let cp = carrying(&mut owner, vec![honest, junk]);
+        let mut r = ServerState::skeleton(owner.server_id.clone());
+        r.authority = view_retired();
+        r.ingest_remote(&first);
+        r.ingest_remote(std::slice::from_ref(&cp));
+        let carried = r.carried_retires().1;
+        assert!(carried.iter().any(|e| e.dr == "b".repeat(64)), "precondition: the member's retire is carried");
+        assert!(carried.iter().any(|e| e.dr == "a".repeat(64)), "REVIEW: the owner's endorsement was evicted by one member's retire");
+        let refs: Vec<u64> = carried.iter().filter(|e| e.dr == "b".repeat(64)).flat_map(|e| e.refs.iter().map(|r| r.ms)).collect();
+        assert_eq!(refs.len() + 3, super::super::operations::MAX_ENDORSED_REFS, "the cap is filled");
+        assert_eq!(refs.iter().min(), Some(&(9_000_000_000_000 + 3)), "the heavy author loses its oldest");
     }
 
     #[test]

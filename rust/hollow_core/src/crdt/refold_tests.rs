@@ -309,12 +309,36 @@ fn answered_entries_past_the_cap_go_oldest_first() {
         e.answered = None;
         entries.push(e);
     }
-    super::cap_entries(&mut entries);
+    super::cap_entries(&mut entries, &|_| 0);
     assert_eq!(entries.iter().filter(|e| e.answered.is_some()).count(), MAX_ANSWERED);
     assert_eq!(entries.iter().filter(|e| e.answered.is_none()).count(), 10, "every unanswered entry stays");
     let oldest_kept = entries.iter().filter(|e| e.answered.is_some()).map(|e| e.at.physical_ms).min();
     assert_eq!(oldest_kept, Some(1_040), "the oldest forty went");
     assert!(entries.windows(2).all(|w| w[0].pair() <= w[1].pair()), "left in pair order");
+}
+
+/// HOL-SEC-260 F9: past `MAX_ANSWERED` the answered entries of the author lowest by
+/// standing go first (section 8.3 L3), never by `at` alone: a member's flood of fresh
+/// answers (each lost retire of an empty lane is answered at once) leaves the owner's
+/// older ones in place.
+#[test]
+fn answered_entries_past_the_cap_go_by_standing() {
+    let owner = keys(OWNER).1;
+    let ours: Vec<Refolded> = (0..8)
+        .map(|i| Refolded { member: owner.clone(), ..answered_entry(i, 1 + i as u64, 0, false) })
+        .collect();
+    let flood = (0..MAX_ANSWERED).map(|i| Refolded { member: keys(MEMBER).1, ..answered_entry(100 + i, 10_000 + i as u64, 0, false) });
+    let all: Vec<Refolded> = ours.iter().cloned().chain(flood).collect();
+    let mut entries = all.clone();
+    super::cap_entries(&mut entries, &|m| usize::from(m != owner));
+    assert!(ours.iter().all(|o| entries.iter().any(|e| e.pair() == o.pair())), "the higher standing author's answers stay");
+    assert_eq!(entries.len(), MAX_ANSWERED);
+
+    // The same through this state's standing: the owner ranks first, a non-member last.
+    let s = ServerState::new("0123456789abcdef0123456789abcdef".into(), "S".into(), owner.clone());
+    let mut entries = all;
+    s.cap_refolded(&mut entries);
+    assert!(ours.iter().all(|o| entries.iter().any(|e| e.pair() == o.pair())), "standing is the state's own");
 }
 
 /// HOL-SEC-260: past `MAX_ANSWER_KEYS` the oldest answers keep their outcome alone,

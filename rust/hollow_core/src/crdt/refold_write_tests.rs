@@ -167,6 +167,7 @@ fn answer_of(e: &Refolded, chosen: &[ElementKey]) -> LocalAnswer {
         device: e.device.clone(),
         dr: e.dr.clone(),
         below: e.below.clone(),
+        from: page_start(e).map(str::to_string),
         shown: e.review.clone(),
         chosen: chosen.iter().map(ElementKey::to_key).collect(),
     }
@@ -937,7 +938,8 @@ fn a_checkpoint_bounds_the_answers_it_carries() {
         .map(|i| {
             let at = HlcTimestamp { physical_ms: 100 + i as u64, counter: 0, actor: keys(OWNER).1 };
             let mut e = Refolded {
-                member: format!("member-{i:04}"),
+                // One author: its standing ties, so `at` decides (F9 ranks by standing first).
+                member: "member".to_string(),
                 device: format!("dev-{i:04}"),
                 dr: "a".repeat(64),
                 r: "b".repeat(64),
@@ -964,4 +966,107 @@ fn a_checkpoint_bounds_the_answers_it_carries() {
     let listed: usize = carried.iter().map(|e| e.valid_answer(&sid).expect("every answer verifies").kept.len()).sum();
     assert_eq!(listed, MAX_ANSWER_KEYS, "the oldest answers keep their outcome alone");
     assert!(carried.iter().all(|e| e.at.physical_ms >= 108), "by `at`, the oldest first");
+}
+
+/// Hostile review (HOL-SEC-260 continuation): one op of the dropped lane writes several
+/// REVIEW elements at ONE stamp (a channel removal lifts its grants at its own clock). A
+/// page that ends inside that group sets `below` to that stamp, and the continuation
+/// lists only items strictly older: the rest of the group is never shown to the owner.
+#[test]
+fn review_a_page_cut_inside_one_ops_items_lists_the_rest_later() {
+    let mut w = World::new();
+    let two = "c-two".to_string();
+    for t in [MEMBER, OTHER_MOD] {
+        w.write(false, P::ChannelGrantSet { channel_id: two.clone(), peer_id: keys(t).1, expires_at: u64::MAX });
+    }
+    w.write(false, P::ChannelRemoved { channel_id: two.clone() });
+    for i in 0..MAX_REVIEW - 1 {
+        w.write(false, P::ChannelAdded { channel_id: format!("c-y{i:03}"), name: format!("y{i}"), category: None, channel_type: "text".into() });
+    }
+    w.steal(Some(w.r_hex()), &laptop_counted());
+    let entries = w.refold();
+    let [first] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    assert_eq!(first.review.len(), MAX_REVIEW, "precondition: a full page");
+    let oldest = first.review.iter().map(|i| i.stamp.clone()).min().unwrap();
+    let group: Vec<&RefoldItem> = first.review.iter().filter(|i| i.stamp == oldest).collect();
+    assert_eq!(group.len(), 1, "precondition: the page ends inside the removal's group: {group:?}");
+
+    w.owner.refold_answers.push(answer_of(first, &[]));
+    let entries = w.refold();
+    let [next] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    assert_eq!(next.below.as_ref(), Some(&oldest), "precondition: the continuation");
+    assert_eq!(next.review.len(), 2, "REVIEW: the removal's other two items are never listed: {next:?}");
+}
+
+/// HOL-SEC-260 F5: one op's REVIEW writes past a whole page (a removed channel lifting
+/// seventy grants at its clock) list page by page inside that one stamp, then what is
+/// older; nothing is skipped, and the answer to one page never closes the next.
+#[test]
+fn a_group_larger_than_a_page_lists_page_by_page() {
+    let mut w = World::new();
+    let tags: Vec<u8> = (0..MAX_REVIEW as u8 + 6).map(|i| 150 + i).collect();
+    for t in &tags {
+        let ask = super::super::operations::JoinAsk::sign(&w.owner.server_id, 1, &keys(*t).0);
+        let op = w.owner.author_checked(P::MemberAdded { peer_id: keys(*t).1, display_name: "m".into(), follow: None, ask: Some(ask) }).unwrap();
+        w.phone.ingest_remote(std::slice::from_ref(&op));
+        w.laptop.ingest_remote(std::slice::from_ref(&op));
+    }
+    w.write(false, P::ChannelAdded { channel_id: "c-older".into(), name: "older".into(), category: None, channel_type: "text".into() });
+    let two = "c-two".to_string();
+    for t in &tags {
+        w.write(false, P::ChannelGrantSet { channel_id: two.clone(), peer_id: keys(*t).1, expires_at: u64::MAX });
+    }
+    w.write(false, P::ChannelRemoved { channel_id: two.clone() });
+    w.steal(Some(w.r_hex()), &laptop_counted());
+    let entries = w.refold();
+    let [first] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    let stamp = first.review[0].stamp.clone();
+    assert!(first.review.len() == MAX_REVIEW && first.review.iter().all(|i| i.stamp == stamp), "precondition: a page inside one group");
+
+    w.owner.refold_answers.push(answer_of(first, &[]));
+    let entries = w.refold();
+    let [next] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    assert_eq!(next.below.as_ref(), Some(&stamp), "precondition: the continuation");
+    let in_group = next.review.iter().filter(|i| i.stamp == stamp).count();
+    assert_eq!(in_group, tags.len() + 1 - MAX_REVIEW, "REVIEW: the rest of the group is listed");
+    assert!(next.review.iter().any(|i| i.stamp < stamp), "and what is older after it");
+    assert!(next.review.iter().all(|i| !first.review.contains(i)), "nothing listed twice");
+
+    // The first page's answer, not yet settled, shares `below` with the second page.
+    assert!(!w.owner.refold_due(super::super::hlc::wall_clock_ms()), "REVIEW: a page's answer keeps no checkpoint due");
+    checkpoint(&mut w.owner);
+    let carried = &w.owner.base.as_ref().unwrap().state.cp_refolded;
+    assert!(carried[0].answered.is_none() && carried[0].review == next.review, "REVIEW: a page's answer never answers the next page");
+    assert!(w.owner.settle_refold_answers(), "the first page's local answer goes");
+}
+
+/// HOL-SEC-260 F5: a listed page ranked out keeps where it started inside its `below`
+/// group, and a page that starts below it (or a first page) keeps nothing.
+#[test]
+fn a_page_sent_back_to_waiting_keeps_its_start() {
+    let stamp = |ms: u64| HlcTimestamp { physical_ms: ms, counter: 0, actor: keys(OWNER).1 };
+    let item = |k: &str, ms: u64| RefoldItem { key: ElementKey::Pin("c".into(), k.into()).to_key(), stamp: stamp(ms) };
+    let listed = |below: Option<u64>, review: Vec<RefoldItem>| Refolded {
+        member: keys(MOD).1,
+        device: keys(MOD_PHONE).1,
+        dr: "a".repeat(64),
+        r: "b".repeat(64),
+        at: stamp(1),
+        opened: Some(stamp(1)),
+        below: below.map(stamp),
+        review,
+        unpublished: vec![],
+        by: String::new(),
+        sig: String::new(),
+        answered: None,
+    };
+    let mut inside = listed(Some(50), vec![item("x", 50), item("y", 50), item("z", 40)]);
+    back_to_waiting(&mut inside);
+    assert_eq!((inside.opened.clone(), inside.review.clone(), page_start(&inside)), (None, vec![item("x", 50)], Some(item("x", 50).key.as_str())));
+    let mut below = listed(Some(50), vec![item("z", 40)]);
+    back_to_waiting(&mut below);
+    assert!(below.review.is_empty() && page_start(&below).is_none());
+    let mut first = listed(None, vec![item("x", 50)]);
+    back_to_waiting(&mut first);
+    assert!(first.review.is_empty());
 }
