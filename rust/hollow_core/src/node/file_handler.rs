@@ -409,13 +409,16 @@ pub(crate) fn synced_file_meta<'a>(
     signed_file_id: Option<&str>,
     mid: Option<&str>,
     author: &str,
+    context: &str,
 ) -> Option<&'a super::types::SyncFileMetaItem> {
     let fm = file_meta?;
     if signed_file_id != Some(fm.fid.as_str()) {
         hollow_log!("[HOLLOW-SECURITY] REJECTED synced file card {} riding an item signed for {signed_file_id:?}", fm.fid);
         return None;
     }
-    if let Some(reason) = synced_card_claim_refused(fm, mid, author) {
+    if let Some(reason) = synced_card_claim_refused(fm, mid, author)
+        .or_else(|| super::file_commit::card_mid_refused(mid, author, Some(context)))
+    {
         hollow_log!("[HOLLOW-SECURITY] REJECTED synced file card {}: {reason}", fm.fid);
         return None;
     }
@@ -1179,7 +1182,7 @@ pub(crate) async fn finish_send_file(
         // device files it under the right thread. The text row is stored keyed by
         // that same recipient MASTER id.
         persist_sent_dm_row(
-            db_path, db_passphrase, &peer_str, &signing_payload_text,
+            db_path, db_passphrase, &local_peer, &peer_str, &signing_payload_text,
             timestamp, sig.as_deref(), pk.as_deref(), &message_id, &file_id, order_us,
             album.as_deref(), v4,
         );
@@ -1353,6 +1356,7 @@ fn persist_sent_file_row(
 fn persist_sent_dm_row(
     db_path: &str,
     db_passphrase: &str,
+    local_peer: &str,
     peer_str: &str,
     text: &str,
     timestamp: i64,
@@ -1365,8 +1369,8 @@ fn persist_sent_dm_row(
     v4: crate::storage::messages::RowV4<'_>,
 ) {
     if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-        let _ = store.insert(
-            peer_str, text, true, timestamp,
+        let _ = store.insert_dm(
+            local_peer, peer_str, text, true, timestamp,
             sig, pk, Some(message_id),
             None, Some(file_id), Some(order_us), album, v4,
         );
@@ -3750,12 +3754,17 @@ pub(crate) async fn handle_envelope_file_header(
     let stream_id = file_stream_id(&fid, &sender_peer_id, local_device);
 
     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
+    let local_master = bundle_keypair.peer_id();
     if let Some(reason) = file_header_refused(
         &store, server_states, &fid, sid.as_deref(), cid.as_deref(), &sender_peer_id, false,
     ).or_else(|| super::file_commit::header_claim_refused(
         &fid, author.as_deref(), mid.as_deref(), size, sha256.as_deref(), &name, &ext,
         vthumb.as_ref(), &sender_peer_id, false,
-    )) {
+    )).or_else(|| {
+        let card_author = super::file_commit::header_card_author(&fid, author.as_deref(), &sender_peer_id);
+        let context = super::file_commit::header_card_context(sid.as_deref(), cid.as_deref(), &card_author, &local_master);
+        super::file_commit::card_mid_refused(mid.as_deref(), &card_author, context.as_deref())
+    }) {
         hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {fid} from {sender_peer_id}: {reason}");
         return;
     }
@@ -4756,7 +4765,7 @@ mod tests {
             vthumb: None, thumb: None, sha256: Some(sha.clone()),
         };
         let lands = |fm: &super::super::types::SyncFileMetaItem, mid: &str, author: &str| {
-            synced_file_meta(&store, Some(fm), Some(&fid), Some(mid), author).is_some()
+            synced_file_meta(&store, Some(fm), Some(&fid), Some(mid), author, "s:c").is_some()
         };
         assert!(lands(&card, "m1", "bob"));
         let renamed = super::super::types::SyncFileMetaItem { name: "invoice.exe".into(), ..card.clone() };

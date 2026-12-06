@@ -1091,6 +1091,28 @@ async fn run_event_loop(
     for event in super::home_relay::sync(&server_states, &local_peer_str, &mut None, &ws_cmd_tx) {
         let _ = event_tx.send(event).await;
     }
+    // The one-shot HOL-SEC-300 sweep: after the warm-up (it reads the resolver for a row's
+    // author) and the servers (where a swept id belongs), before the loop sends any ask,
+    // and never on the event loop (a whole-table scan).
+    {
+        let scopes: HashMap<String, super::mid_commit::SweepScope> = server_states
+            .iter()
+            .map(|(sid, state)| {
+                let channels = state.channels.keys().filter(|c| super::sync_handler::fill_visible(state, sid, &local_peer_str, c)).cloned().collect();
+                let mut authors: Vec<String> = state.members.keys().chain(state.member_record.keys()).cloned().collect();
+                authors.sort();
+                authors.dedup();
+                (sid.clone(), super::mid_commit::SweepScope { channels, authors })
+            })
+            .collect();
+        let (path, pass, own_master) = (db_path.clone(), db_passphrase.clone(), master_keypair.peer_id());
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(store) = crate::storage::MessageStore::lease(&path, &pass) {
+                super::mid_commit::sweep_once(&store, &own_master, &scopes);
+            }
+        })
+        .await;
+    }
 
     // Ops an older build skipped: read again from what we kept, or fetched again whole.
     // It writes on its own connection, so the canonicalize saves above land first.
@@ -1644,6 +1666,8 @@ async fn run_event_loop(
         }
         super::sync_handler::change_digests_step(
             &mut channel_asks, &mut change_digest_rx, &change_digest_tx, &ws_cmd_tx, &mut frame_budget, &device_peer_id, &db_path, &db_passphrase,
+            // A swept id is asked for only in a channel we may read now.
+            &|sid, cid| server_states.get(sid).is_some_and(|state| super::sync_handler::fill_visible(state, sid, &local_peer_str, cid)),
         );
         {
             // Paced asks skip the carry stage, so their epoch hints are noted here.
@@ -6825,6 +6849,22 @@ async fn run_event_loop(
             _ = sync_dispatch_timer.tick() => {
                 arm_started = Some(("timer", "sync_dispatch", std::time::Instant::now()));
                 let now = std::time::Instant::now();
+                // Live legacy-id posts held back once 0.14 interop ends (HOL-SEC-300).
+                for scope in super::mid_commit::due_catch_ups(&local_peer_str, now) {
+                    match scope {
+                        super::mid_commit::CatchUp::Channel { sid, cid } => {
+                            if !sync_handler::catch_up_held_back(
+                                &server_states, &ws_cmd_tx, &ws_room_peers, &local_peer_str, &mut channel_asks,
+                                &mut frame_budget, &device_peer_id, &sid, &cid, &db_path, &db_passphrase,
+                            ) {
+                                super::mid_commit::retry_catch_up(&local_peer_str, super::mid_commit::CatchUp::Channel { sid, cid }, now);
+                            }
+                        }
+                        super::mid_commit::CatchUp::Dm { device } => {
+                            Box::pin(request_dm_resync_after_rekey(&device, &local_peer_str, &ws_cmd_tx, &ws_room_peers, &db_path, &db_passphrase)).await;
+                        }
+                    }
+                }
                 for queued in crdt_resync.shared_joins.due(now) {
                     let sid = queued.entry.server_id.clone();
                     super::shared_servers::start_reentry(
@@ -11233,10 +11273,21 @@ async fn handle_incoming_request_inner(
                         hollow_log!("[HOLLOW-SECURITY] REJECTED DM from {peer_str}: no well-formed message id");
                         return;
                     }
+                    if super::mid_commit::live_legacy_held_back(mid.as_deref(), master_peer_str, || {
+                        crate::storage::MessageStore::lease(db_path, db_passphrase)
+                            .is_ok_and(|s| mid.as_deref().is_some_and(|m| s.dm_message_exists(m)))
+                    }) {
+                        hollow_log!("[HOLLOW-SECURITY] Held back a live DM from {peer_str} under a pre-0.15 id: it lands by catch-up");
+                        super::mid_commit::queue_catch_up(master_peer_str, super::mid_commit::CatchUp::Dm { device: peer_str.to_string() });
+                        return;
+                    }
 
                     // Persist with the SENDER timestamp, never a local now(), so DM sync
                     // dedups consistently. `is_own` flags an echo from our OWN device.
                     let mut is_new = true;
+                    // A copy of a held id is shown only when the held row is this same
+                    // message (HOL-SEC-300); a refused or foreign copy shows nothing.
+                    let mut shown = true;
                     {
                         // Held across the carried-removal fold below, so its digests are
                         // judged after it.
@@ -11250,18 +11301,29 @@ async fn handle_incoming_request_inner(
                             let already = mid.as_deref()
                                 .map(|m| store.dm_message_exists(m))
                                 .unwrap_or(false);
+                            let scope = message_ops::RowScope::Dm { convo: &convo_peer, is_mine: is_own_device };
                             if already {
                                 is_new = false;
+                                shown = message_ops::held_copy_may_show(store, &scope, mid.as_deref());
                             } else {
-                                match store.insert(
-                                    &convo_peer, &msg_text, is_own_device, ts,
+                                match store.insert_dm(
+                                    master_peer_str, &convo_peer, &msg_text, is_own_device, ts,
                                     sig.as_deref(), pk.as_deref(), mid.as_deref(),
                                     reply_to.as_deref(), file_id.as_deref(), order_us, album.as_deref(), crate::storage::messages::RowV4::new(blob_pin.as_deref().map(String::as_str), msg_ext.as_deref()),
                                 ) {
-                                    Ok(0) => { is_new = false; } // Duplicate (legacy no-mid row)
+                                    Ok(0) => {
+                                        is_new = false;
+                                        shown = message_ops::held_copy_may_show(store, &scope, mid.as_deref());
+                                    }
                                     Ok(_) => {}
-                                    Err(_) => { is_new = false; }
+                                    Err(_) => {
+                                        is_new = false;
+                                        shown = false;
+                                    }
                                 }
+                            }
+                            if !shown {
+                                super::mid_commit::note_refused_copy(&convo_peer, mid.as_deref().unwrap_or_default(), "not the message this device holds under that id");
                             }
                             if is_new {
                                 if let (Some(lp), Some(message_id)) = (link_preview.as_ref(), mid.as_ref()) {
@@ -11296,10 +11358,13 @@ async fn handle_incoming_request_inner(
                         }
                     }
 
-                    // ALWAYS emit, even when the row already existed. A sync
-                    // batch racing this live delivery inserts the row first
-                    // WITHOUT per-message events, and suppressing the live event
-                    // too left an OPEN chat stale until re-entry.
+                    // Emit even when the row already existed: a sync batch racing this
+                    // live delivery inserts the row first WITHOUT per-message events,
+                    // and suppressing the live event too left an OPEN chat stale until
+                    // re-entry. Never for a copy that is not the held message.
+                    if !shown {
+                        return;
+                    }
                     let _ = event_tx
                         .send(NetworkEvent::MessageReceived {
                             from_peer: convo_peer.to_string(),
@@ -11486,6 +11551,11 @@ async fn handle_incoming_request_inner(
                     hollow_log!("[HOLLOW-FILE] FileHeader received: {fid} ({size} bytes, {chunks} chunks)");
 
                     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
+                    // A sibling's DM header names no recipient. Its companion DM (which carries
+                    // `convo`) lands first, so the held row names the conversation the card is in.
+                    let sibling_convo = (sid.is_none() && super::resolver::same_identity(peer_str, master_peer_str))
+                        .then(|| mid.as_deref().and_then(|m| store.get_dm_message_peer(m)))
+                        .flatten();
                     // A holder answering for someone else's file: the device an explicit
                     // pull asked on this connection, or the decrypt-fail retry's target.
                     let asked = pending_file_asks.get(&fid).is_some_and(|a| a.asked.contains(peer_str))
@@ -11495,7 +11565,11 @@ async fn handle_incoming_request_inner(
                     ).or_else(|| super::file_commit::header_claim_refused(
                         &fid, author.as_deref(), mid.as_deref(), size, sha256.as_deref(), &name, &ext,
                         vthumb.as_ref(), peer_str, asked,
-                    )) {
+                    )).or_else(|| {
+                        let card_author = super::file_commit::header_card_author(&fid, author.as_deref(), peer_str);
+                        let context = super::file_commit::header_card_context(sid.as_deref(), cid.as_deref(), &card_author, master_peer_str);
+                        super::file_commit::card_mid_refused(mid.as_deref(), &card_author, context.as_deref())
+                    }) {
                         hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {fid} from {peer_str}: {reason}");
                         return;
                     }
@@ -11607,7 +11681,7 @@ async fn handle_incoming_request_inner(
                     // where the DM message row itself is stored, not the raw sender DEVICE id.
                     // Otherwise the metadata is filed under the device while the message is
                     // under the master, and Dart reloads the wrong conversation.
-                    let dm_convo = super::resolver::resolve(&peer_str);
+                    let dm_convo = sibling_convo.unwrap_or_else(|| super::resolver::resolve(peer_str));
                     let ctx_id = match (&sid, &cid) {
                         (Some(s), Some(c)) => format!("{s}:{c}"),
                         _ => dm_convo.clone(),
@@ -11741,12 +11815,13 @@ async fn handle_incoming_request_inner(
                                     if ctx_type == "dm"
                                         && sentinel_sig_ok
                                         && crate::storage::messages::is_row_message_id(mid.as_deref())
+                                        && !super::mid_commit::live_legacy_held_back(mid.as_deref(), master_peer_str, || false)
                                         && !mid.as_deref()
                                             .map(|m| store.dm_message_exists(m))
                                             .unwrap_or(false)
                                     {
-                                        let _ = store.insert(
-                                            &dm_convo, &sentinel_text, false, ts,
+                                        let _ = store.insert_dm(
+                                            master_peer_str, &dm_convo, &sentinel_text, false, ts,
                                             sig.as_deref(), pk.as_deref(),
                                             mid.as_deref(), None, Some(&fid), order_us,
                                             album.as_deref(), crate::storage::messages::RowV4::new(blob_pin.as_deref().map(String::as_str), msg_ext.as_deref()),

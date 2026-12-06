@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/sibling_call_provider.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:flutter/material.dart';
@@ -625,6 +626,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final outcome = await sendStagedAttachments(
       items: items,
       caption: caption,
+      mintId: () =>
+          ref.read(networkServiceProvider).mintDmMessageId(widget.peerId),
       addOptimistic: (item, messageId, text, albumId) {
         ref.read(chatProvider.notifier).addFileMessage(
               widget.peerId,

@@ -70,6 +70,9 @@ fn read_our_changes(store: &MessageStore, convo: &str) -> OurChanges {
 /// (review B1). What was sent is recorded under a fresh nonce.
 pub(crate) fn dm_sync_request(store: &MessageStore, asks: &mut impl Book, device: &str, convo: &str, multi_device: bool, now: Instant) -> HavenMessage {
     let (since, gap) = store.dm_sync_anchor(convo, multi_device);
+    // Once a session per device, the whole conversation while the HOL-SEC-300 sweep waits
+    // for a post: a DM page names no ids, and a squat's date says nothing of the real one's.
+    let since = if store.take_mid_reask("dm", convo, "", device, super::types::now_ms()).is_some() { 0 } else { since };
     if !store.dm_has_keyed_row(convo) {
         asks.with(|asks| asks.grant_pages(device, DM_PAGES_PER_ASK, now));
         return HavenMessage::DmSyncRequest {
@@ -750,7 +753,7 @@ pub(crate) fn land_dm_items(store: &MessageStore, items: &[DmSyncItem], convo: &
         // row; a row with a mid never does.
         let reconciled = !already_exists
             && store
-                .reconcile_dm_by_timestamp(convo, is_mine, &msg.t, msg.ts, msg.edited_at, msg.sig.as_deref(), msg.pk.as_deref(), &extras)
+                .reconcile_dm_by_timestamp(local_peer, convo, is_mine, &msg.t, msg.ts, msg.edited_at, msg.sig.as_deref(), msg.pk.as_deref(), &extras)
                 .unwrap_or(false);
         let edited = |events: &mut Vec<NetworkEvent>, at: i64| events.push(NetworkEvent::DmMessageEdited {
             peer_id: convo.to_string(), message_id: mid.to_string(), new_text: msg.t.clone(), edited_at: at,
@@ -761,8 +764,8 @@ pub(crate) fn land_dm_items(store: &MessageStore, items: &[DmSyncItem], convo: &
             edited(&mut landed.events, msg.edited_at.unwrap_or(msg.ts));
         }
         if !already_exists && !reconciled {
-            if let Ok(id) = store.insert(
-                convo, &msg.t, is_mine, msg.ts, msg.sig.as_deref(), msg.pk.as_deref(), Some(mid),
+            if let Ok(id) = store.insert_dm(
+                local_peer, convo, &msg.t, is_mine, msg.ts, msg.sig.as_deref(), msg.pk.as_deref(), Some(mid),
                 msg.reply_to.as_deref(), msg.file_id.as_deref(), msg.order_us, msg.album.as_deref(),
                 crate::storage::messages::RowV4::of(&extras),
             ) && id > 0
@@ -801,7 +804,7 @@ pub(crate) fn land_dm_items(store: &MessageStore, items: &[DmSyncItem], convo: &
             landed.events.push(NetworkEvent::DmMessageDeleted { peer_id: convo.to_string(), message_id: mid.to_string(), deleted_at: hidden_ts });
         }
         // The file card, filed under the conversation MASTER where its row is.
-        if let Some(fm) = file_handler::synced_file_meta(store, msg.file_meta.as_ref(), msg.file_id.as_deref(), Some(mid), sender_m) {
+        if let Some(fm) = file_handler::synced_file_meta(store, msg.file_meta.as_ref(), msg.file_id.as_deref(), Some(mid), sender_m, recipient_m) {
             let thumb = file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime);
             let _ = store.insert_file_metadata(
                 &fm.fid, &fm.name, &fm.ext, &fm.mime, fm.size, 0, fm.img, fm.w, fm.h,
@@ -871,6 +874,9 @@ pub(crate) async fn receive_friend_batch(
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
     // `mine` is RESPONDER-relative: a friend's is the opposite of ours, a sibling's the same.
     let landed = land_dm_items(&store, &messages, &convo, local_peer_str, !from_sibling, peer_str, cut);
+    if has_more != Some(true) {
+        store.answered_mid_reask("dm", &convo, "");
+    }
     for ev in landed.events {
         let _ = event_tx.send(ev).await;
     }

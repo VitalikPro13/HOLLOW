@@ -335,6 +335,9 @@ mod dm_change_keys;
 pub(crate) use dm_change_keys::{DM_GAP_PAGE_ROWS, DM_UNREACTS_PER_PARTY};
 mod keep_window;
 pub(crate) use keep_window::{window_bound, KEEP_GRACE_MS};
+mod mid_sweep;
+#[cfg(test)]
+pub(crate) use mid_sweep::{no_reask_for_test, Swept, REASK_IDS_MAX};
 #[cfg(test)]
 pub(crate) use keep_window::{clock_trusted, peer_now, retention_arm, trust_clock_for_test};
 pub(crate) use change_keys::{differing as differing_change_days, CHANGE_PAGE_ROWS, CHANGE_SCAN_MAX, REFRESH_BATCH};
@@ -1650,6 +1653,29 @@ pub enum ChannelInsert {
     Duplicate,
     /// History this device cleared: nothing about it may show or be stored.
     Cleared,
+    /// The id was minted for another author or channel (HOL-SEC-300): nothing about it
+    /// may show or be stored.
+    Refused,
+}
+
+/// The error a DM row writer returns for an id minted for another author or
+/// conversation (HOL-SEC-300), distinct from the `Ok(0)` of a duplicate.
+pub(crate) const MID_REFUSED: &str = "the message id names another author or conversation";
+
+/// Whether a channel row's m1 id names someone other than `sender_id` (or the master a
+/// device id of it resolves to) in this channel.
+pub(crate) fn channel_mid_refused(mid: &str, sender_id: &str, server_id: &str, channel_id: &str) -> bool {
+    use crate::node::mid_commit;
+    let context = format!("{server_id}:{channel_id}");
+    mid_commit::refused(mid, sender_id, &context)
+        && mid_commit::refused(mid, &crate::node::resolver::resolve(sender_id), &context)
+}
+
+/// Whether a DM row's m1 id names someone other than the row's author in its
+/// conversation with `peer_id`, as `local_master` holds it.
+pub(crate) fn dm_mid_refused(mid: &str, local_master: &str, peer_id: &str, is_mine: bool) -> bool {
+    let (author, context) = crate::node::mid_commit::dm_row_claim(is_mine, local_master, peer_id);
+    crate::node::mid_commit::refused(mid, author, context)
 }
 
 #[cfg(test)]
@@ -2783,6 +2809,7 @@ impl MessageStore {
         if let Err(e) = dm_change_keys::upgrade_if_empty(conn) {
             crate::hollow_log!("[HOLLOW] DM change keys wait for the startup window: {e}");
         }
+        mid_sweep::create(conn)?;
 
         Ok(())
     }
@@ -3212,6 +3239,7 @@ impl MessageStore {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile_dm_by_timestamp(
         &self,
+        local_master: &str,
         peer_id: &str,
         is_mine: bool,
         new_text: &str,
@@ -3224,6 +3252,9 @@ impl MessageStore {
         let Some(message_id) = extras.mid else { return Ok(false) };
         if !is_row_message_id(Some(message_id)) {
             return Ok(false);
+        }
+        if dm_mid_refused(message_id, local_master, peer_id, is_mine) {
+            return Err(MID_REFUSED.to_string());
         }
         // id, text, signature, public key
         type HeldRow = (i64, String, Option<String>, Option<String>);
@@ -3342,8 +3373,9 @@ impl MessageStore {
     /// the stamp its signature binds, none included (every ordering query reads a
     /// missing one as `timestamp * 1000`); an unsigned row without one stores that.
     #[allow(clippy::too_many_arguments)]
-    pub fn insert(
+    pub fn insert_dm(
         &self,
+        local_master: &str,
         peer_id: &str,
         text: &str,
         is_mine: bool,
@@ -3363,6 +3395,10 @@ impl MessageStore {
         if message_id.is_some_and(|m| !crate::node::crypto_handler::is_signed_id_shape(m)) {
             return Ok(0);
         }
+        // HOL-SEC-300: an m1 id lands only under the author and conversation it names.
+        if message_id.is_some_and(|m| dm_mid_refused(m, local_master, peer_id, is_mine)) {
+            return Err(MID_REFUSED.to_string());
+        }
         let order_us = stored_stamp(order_us, timestamp, signature);
         // Every persisted stamp advances the Lamport send clock, so our NEXT send stamps
         // after everything we have seen and clock skew can no longer sort a reply above
@@ -3381,6 +3417,31 @@ impl MessageStore {
         } else {
             Ok(0) // Duplicate — ignored.
         }
+    }
+
+    /// Tests: [`Self::insert_dm`] on a store whose owner no test names, so a legacy id
+    /// lands as it always did and an m1 id never does.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert(
+        &self,
+        peer_id: &str,
+        text: &str,
+        is_mine: bool,
+        timestamp: i64,
+        signature: Option<&str>,
+        public_key: Option<&str>,
+        message_id: Option<&str>,
+        reply_to_mid: Option<&str>,
+        file_id: Option<&str>,
+        order_us: Option<i64>,
+        album_id: Option<&str>,
+        v4: RowV4<'_>,
+    ) -> Result<i64, String> {
+        self.insert_dm(
+            "", peer_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid,
+            file_id, order_us, album_id, v4,
+        )
     }
 
     /// Overwrite a DM row's text and signature with the caption's ONLY when the current
@@ -4675,6 +4736,10 @@ impl MessageStore {
     ) -> Result<ChannelInsert, String> {
         if !is_row_message_id(message_id) {
             return Err("A channel message without a well-formed id is never stored".to_string());
+        }
+        // HOL-SEC-300: an m1 id lands only under the author and channel it names.
+        if message_id.is_some_and(|m| channel_mid_refused(m, sender_id, server_id, channel_id)) {
+            return Ok(ChannelInsert::Refused);
         }
         let order_us = stored_stamp(order_us, timestamp, signature);
         // Lamport chat clock — see [`Self::insert`] and chat_clock.rs.
@@ -8065,6 +8130,16 @@ impl MessageStore {
         signature: Option<&str>,
         public_key: Option<&str>,
     ) -> Result<bool, String> {
+        let place: Option<(String, String)> = self.conn
+            .query_row(
+                "SELECT server_id, channel_id FROM channel_messages WHERE message_id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if place.is_some_and(|(s, c)| channel_mid_refused(message_id, sender_id, &s, &c)) {
+            return Ok(false);
+        }
         self.conn
             .execute(
                 "UPDATE channel_messages SET sender_id = ?1, is_mine = ?2, signature = ?3, public_key = ?4 WHERE message_id = ?5",
@@ -12813,7 +12888,7 @@ mod fs_review_tests {
             .insert("friend", "dm burst-1", false, TS, Some("sig1"), Some("pk"), Some("burst-1"), None, Some("file-1"), None, None, crate::storage::messages::RowV4::NONE)
             .expect("first DM");
         let merged = store
-            .reconcile_dm_by_timestamp("friend", false, "dm burst-2", TS, None, Some("sig2"), Some("pk"), &extras("burst-2"))
+            .reconcile_dm_by_timestamp("", "friend", false, "dm burst-2", TS, None, Some("sig2"), Some("pk"), &extras("burst-2"))
             .expect("reconcile");
         assert!(store.dm_message_exists("burst-1"), "the first DM was overwritten by a different message");
         assert!(!merged, "a distinct same-millisecond DM was reconciled into another message's row");
@@ -12836,7 +12911,7 @@ mod fs_review_tests {
             album: None, blob_pin: None, ext: None
         };
         let merged = store
-            .reconcile_dm_by_timestamp("friend", false, "hello", TS, None, Some("sig"), Some("pk"), &item)
+            .reconcile_dm_by_timestamp("", "friend", false, "hello", TS, None, Some("sig"), Some("pk"), &item)
             .expect("reconcile");
         assert!(merged, "the mid-less row must take its synced copy instead of a duplicate");
         let rows = store.load_all_dm_messages("friend").expect("rows");
@@ -12862,10 +12937,10 @@ mod fs_review_tests {
             .insert("friend", "ours", true, TS + 1, Some("sig-b"), Some("pk-b"), None, None, None, None, None, crate::storage::messages::RowV4::NONE)
             .expect("our DM");
         let ours_onto_theirs = store
-            .reconcile_dm_by_timestamp("friend", true, "mine", TS, None, Some("sig"), Some("pk"), &extras("m-ours"))
+            .reconcile_dm_by_timestamp("", "friend", true, "mine", TS, None, Some("sig"), Some("pk"), &extras("m-ours"))
             .expect("reconcile");
         let theirs_onto_ours = store
-            .reconcile_dm_by_timestamp("friend", false, "yours", TS + 1, None, Some("sig"), Some("pk"), &extras("m-theirs"))
+            .reconcile_dm_by_timestamp("", "friend", false, "yours", TS + 1, None, Some("sig"), Some("pk"), &extras("m-theirs"))
             .expect("reconcile");
         assert!(!ours_onto_theirs && !theirs_onto_ours, "a reconcile crossed directions");
         let texts: Vec<String> = store.load_all_dm_messages("friend").expect("rows").into_iter().map(|m| m.text).collect();

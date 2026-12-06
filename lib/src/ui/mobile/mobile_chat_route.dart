@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:hollow/src/core/providers/relay_denial_provider.dart';
+import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/sibling_call_provider.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/message_limits.dart';
@@ -1143,6 +1144,11 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     final outcome = await sendStagedAttachments(
       items: items,
       caption: caption,
+      mintId: () => widget.isDm
+          ? ref.read(networkServiceProvider).mintDmMessageId(widget.peerId!)
+          : ref
+              .read(networkServiceProvider)
+              .mintChannelMessageId(widget.serverId!, widget.channelId!),
       addOptimistic: (item, messageId, text, albumId) {
         if (widget.isDm) {
           ref.read(chatProvider.notifier).addFileMessage(

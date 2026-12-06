@@ -89,7 +89,7 @@ async fn rr_a_clear_while_the_digest_waits_sends_no_digest() {
     let mut sent = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
     while sent.is_empty() && Instant::now() < deadline {
-        change_digests_step(&mut asks, &mut done_rx, &done_tx, &ws_tx, &mut budget, "me-dev", &path, &pass);
+        change_digests_step(&mut asks, &mut done_rx, &done_tx, &ws_tx, &mut budget, "me-dev", &path, &pass, &|_, _| true);
         sent.extend(carried(&mut ws_rx));
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

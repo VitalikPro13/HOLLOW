@@ -82,6 +82,7 @@ void main() {
       caption: 'hi',
       addOptimistic: (item, _, _, _) => rows.add(item.name),
       send: (item, _, _, _) async => sent.add(item.name),
+      mintId: () => 'm1test',
     );
     expect(rows, ['a.png']);
     expect(sent, ['a.png']);

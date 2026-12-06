@@ -286,6 +286,7 @@ Future<String> _seedImage(WidgetTester tester, ProviderContainer container,
       return sendStagedAttachments(
         items: [item],
         caption: name,
+        mintId: () => network_api.mintDmMessageId(peerId: contact),
         addOptimistic: (i, mid, text, album) => container
             .read(chatProvider.notifier)
             .addFileMessage(contact, mid, i.name, i.sizeBytes, i.ext, i.isImage,
@@ -302,6 +303,8 @@ Future<String> _seedImage(WidgetTester tester, ProviderContainer container,
     return sendStagedAttachments(
       items: [item],
       caption: name,
+      mintId: () => network_api.mintChannelMessageId(
+          serverId: where.$1, channelId: where.$2),
       addOptimistic: (i, mid, text, album) => container
           .read(channelChatProvider.notifier)
           .addFileMessage(where.$1, where.$2, mid, i.name, i.sizeBytes, i.ext,
@@ -339,7 +342,8 @@ Future<int> _seedPosts(String serverId, String channelId, int count,
         serverId: serverId,
         channelId: channelId,
         text: text,
-        messageId: generateMessageId());
+        messageId: network_api.mintChannelMessageId(
+            serverId: serverId, channelId: channelId));
   }
   final deadline = DateTime.now().add(const Duration(minutes: 30));
   while (await storage_api.countChannelMessagesFfi(

@@ -692,11 +692,19 @@ fn try_process_channel_msg(
                     ) {
                         return None;
                     }
-                    if insert_channel_row(
+                    if crate::node::mid_commit::live_legacy_held_back(mid.as_deref(), local_master, || {
+                        crate::storage::MessageStore::lease(db_path, db_passphrase)
+                            .is_ok_and(|s| mid.as_deref().is_some_and(|m| s.channel_message_exists(m)))
+                    }) {
+                        return None;
+                    }
+                    // Cleared history, and a copy refused for its id or for not being the
+                    // message held under it (HOL-SEC-300), show no banner.
+                    if matches!(insert_channel_row(
                         db_path, db_passphrase, &sid, &cid, &sender_master, &text, ts,
                         sig.as_deref(), pk.as_deref(), mid.as_deref(), reply_to.as_deref(),
                         file_id.as_deref(), order_us, album.as_deref(), crate::storage::messages::RowV4::of(&extras), link_preview.as_ref(), dev.as_deref(),
-                    ) == Some(ChannelInsert::Cleared) {
+                    ), Some(ChannelInsert::Cleared | ChannelInsert::Refused)) {
                         return None;
                     }
                     if mid.as_deref().is_some_and(|mid| {
@@ -1007,10 +1015,16 @@ fn insert_channel_row(
             server_id, channel_id, sender, mid, exists
         );
         if !exists {
-            let inserted = store.insert_channel_message(
+            let judged = store.insert_channel_message_judged(
                 server_id, channel_id, sender, text, false, ts, sig, pk, mid,
                 reply_to, file_id, order_us, album, v4,
             );
+            match judged {
+                Ok(ChannelInsert::Refused) | Err(_) => return Some(ChannelInsert::Refused),
+                Ok(ChannelInsert::Cleared) => return Some(ChannelInsert::Cleared),
+                _ => {}
+            }
+            let inserted = judged.map(|outcome| usize::from(outcome == ChannelInsert::Stored));
             let x = crate::node::crypto_handler::SignedExtras { mid, reply_to, file_id, order_us, lp_digest: None, album, blob_pin: v4.blob_pin, ext: v4.ext };
             let version = crate::node::post_proof::Version { sid: server_id, cid: channel_id, sender, ts, edited_at: None, text, x: &x };
             if let (Ok(1), Some(dev), Some(message_id)) = (&inserted, dev, mid)
@@ -1027,10 +1041,17 @@ fn insert_channel_row(
                     }
                 }
             }
-            return Some(if inserted == Ok(1) { ChannelInsert::Stored } else { ChannelInsert::Duplicate });
+            if inserted == Ok(1) {
+                return Some(ChannelInsert::Stored);
+            }
         }
     }
-    Some(ChannelInsert::Duplicate)
+    let scope = crate::node::message_ops::RowScope::Channel { sid: server_id, cid: channel_id, signer: sender };
+    Some(if crate::node::message_ops::held_copy_may_show(&store, &scope, mid) {
+        ChannelInsert::Duplicate
+    } else {
+        ChannelInsert::Refused
+    })
 }
 
 /// Attempt to decrypt a single incoming WS message as a DM.
@@ -1311,11 +1332,17 @@ fn handle_direct_message(
     if fetch_dm_sig_rejected(convo, local_master, ts, &msg_text, sig.as_deref(), pk.as_deref(), &extras) {
         return None;
     }
+    if crate::node::mid_commit::live_legacy_held_back(mid.as_deref(), local_master, || {
+        crate::storage::MessageStore::lease(db_path, db_passphrase)
+            .is_ok_and(|s| mid.as_deref().is_some_and(|m| s.dm_message_exists(m)))
+    }) {
+        return None;
+    }
 
     let fresh = crate::storage::MessageStore::open(db_path, db_passphrase)
         .is_ok_and(|store| crate::node::roster_reach::first_signed_copy(&store, mid.as_deref()));
-    persist_direct_message(
-        from, convo, &msg_text, ts, mid.as_deref(), reply_to.as_deref(), file_id.as_deref(),
+    let shown = persist_direct_message(
+        local_master, from, convo, &msg_text, ts, mid.as_deref(), reply_to.as_deref(), file_id.as_deref(),
         order_us, album.as_deref(), crate::storage::messages::RowV4::of(&extras), sig.as_deref(), pk.as_deref(), link_preview.as_ref(),
         db_path, db_passphrase,
     );
@@ -1325,6 +1352,9 @@ fn handle_direct_message(
             &store, db_path, db_passphrase, local_master, local_peer_id, from, convo, rd.as_ref(),
         );
         crate::node::roster_reach::fetch_on_dm(&store, local_master, from, convo, ts, rd.as_ref());
+    }
+    if !shown {
+        return None;
     }
 
     Some(FetchedDm {
@@ -1344,6 +1374,7 @@ fn handle_direct_message(
 /// INSERT if it already exists, but still surface it for the notification.
 #[allow(clippy::too_many_arguments)]
 fn persist_direct_message(
+    local_master: &str,
     from: &str,
     convo: &str,
     msg_text: &str,
@@ -1361,10 +1392,12 @@ fn persist_direct_message(
     link_preview: Option<&LinkPreviewRef>,
     db_path: &str,
     db_passphrase: &str,
-) {
+) -> bool {
+    let mut shown = false;
     if let Ok(store) =
         crate::storage::MessageStore::open(db_path, db_passphrase)
     {
+        let scope = crate::node::message_ops::RowScope::Dm { convo, is_mine: false };
         let already_exists = mid
             .map(|m| store.dm_message_exists(m))
             .unwrap_or(false);
@@ -1372,21 +1405,21 @@ fn persist_direct_message(
             "[HOLLOW-FETCH] insert DM from={} convo={} mid={:?} ts={} exists={} text_len={}",
             from, convo, mid, ts, already_exists, msg_text.len()
         );
+        // A copy of a held id banners only when the held row is this message (HOL-SEC-300).
+        shown = if already_exists {
+            crate::node::message_ops::held_copy_may_show(&store, &scope, mid)
+        } else {
+            match store.insert_dm(local_master, convo, msg_text, false, ts, sig, pk, mid, reply_to, file_id, order_us, album, v4) {
+                Ok(0) => crate::node::message_ops::held_copy_may_show(&store, &scope, mid),
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        };
+        if !shown {
+            crate::node::mid_commit::note_refused_copy(convo, mid.unwrap_or_default(), "not the message this device holds under that id");
+            return false;
+        }
         if !already_exists {
-            let _ = store.insert(
-                convo,
-                msg_text,
-                false,
-                ts,
-                sig,
-                pk,
-                mid,
-                reply_to,
-                file_id,
-                order_us,
-                album,
-                v4,
-            );
             if let (Some(lp), Some(message_id)) = (link_preview, mid) {
                 if let Ok(lp_json) = serde_json::to_string(lp) {
                     let _ = store.update_link_preview(message_id, &lp_json);
@@ -1400,7 +1433,6 @@ fn persist_direct_message(
             // sender's own row, and only one holding every other field the caption
             // signs, at the date it signs: the signature says nothing about anyone
             // else's or another version.
-            let scope = crate::node::message_ops::RowScope::Dm { convo, is_mine: false };
             let copy = crate::node::crypto_handler::SignedExtras {
                 mid, reply_to, file_id, order_us, lp_digest: None, album, blob_pin: v4.blob_pin, ext: v4.ext,
             };
@@ -1420,6 +1452,7 @@ fn persist_direct_message(
             }
         }
     }
+    shown
 }
 
 /// Apply a late link preview (#45) while the app is backgrounded.
@@ -1564,7 +1597,11 @@ fn handle_file_header(
         ).or_else(|| crate::node::file_commit::header_claim_refused(
             &p.fid, p.author.as_deref(), p.mid.as_deref(), p.size, p.sha256.as_deref(),
             &p.name, &p.ext, p.vthumb.as_ref(), convo, false,
-        )) {
+        )).or_else(|| {
+            let card_author = crate::node::file_commit::header_card_author(&p.fid, p.author.as_deref(), convo);
+            let context = crate::node::file_commit::header_card_context(None, None, &card_author, local_master);
+            crate::node::file_commit::card_mid_refused(p.mid.as_deref(), &card_author, context.as_deref())
+        }) {
             hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {} from {convo} in fetch: {reason}", p.fid);
             return None;
         }
@@ -1730,12 +1767,13 @@ fn persist_inline_image(
         ).is_acceptable();
         if sentinel_sig_ok
             && crate::storage::messages::is_row_message_id(p.mid.as_deref())
+            && !crate::node::mid_commit::live_legacy_held_back(p.mid.as_deref(), local_master, || false)
             && !p.mid.as_deref()
                 .map(|m| store.dm_message_exists(m))
                 .unwrap_or(false)
         {
-            let _ = store.insert(
-                convo, msg_text, false, p.ts,
+            let _ = store.insert_dm(
+                local_master, convo, msg_text, false, p.ts,
                 p.sig.as_deref(), p.pk.as_deref(),
                 p.mid.as_deref(), None, Some(&p.fid), p.order_us, p.album.as_deref(), crate::storage::messages::RowV4::of(&extras),
             );
@@ -1861,7 +1899,7 @@ mod tests {
         assert_eq!(open().get_dm_message_sig_row("b1").unwrap().link_preview, None);
 
         persist_direct_message(
-            &m, &m, "invoice attached", 1_300, Some("f1"), None, Some("f1"), Some(1_300_000), None, crate::storage::messages::RowV4::NONE,
+            "", &m, &m, "invoice attached", 1_300, Some("f1"), None, Some("f1"), Some(1_300_000), None, crate::storage::messages::RowV4::NONE,
             None, None, None, &path, &pass,
         );
         assert_eq!(text("f1"), "[file:f1]");
@@ -1872,7 +1910,7 @@ mod tests {
         attach(&bob, "b1");
         assert_eq!(open().get_dm_message_sig_row("b1").unwrap().link_preview, Some(card()));
         persist_direct_message(
-            &b, &b, "the photo", 1_200, Some("f1"), None, Some("f1"), Some(1_200_000), None, crate::storage::messages::RowV4::NONE,
+            "", &b, &b, "the photo", 1_200, Some("f1"), None, Some("f1"), Some(1_200_000), None, crate::storage::messages::RowV4::NONE,
             None, None, None, &path, &pass,
         );
         assert_eq!(text("f1"), "the photo");

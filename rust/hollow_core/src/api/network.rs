@@ -613,6 +613,43 @@ pub(crate) struct NodeState {
 
 // The node state: None = not running, Some = running.
 static NODE: OnceLock<Mutex<Option<NodeState>>> = OnceLock::new();
+
+/// The running node's MASTER id, for the message id mints: they run on the UI isolate
+/// and never wait on the node mutex, which a send holds across a full command channel.
+static MINT_MASTER: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub(crate) fn set_mint_master(master: Option<String>) {
+    *MINT_MASTER.write().unwrap_or_else(|p| p.into_inner()) = master;
+}
+
+fn mint_master() -> Result<String, String> {
+    MINT_MASTER.read().unwrap_or_else(|p| p.into_inner()).clone().ok_or_else(|| "Node is not running".to_string())
+}
+
+/// A new message id for a DM to `peer_id` (the friend's MASTER, as `send_message` takes it;
+/// ours for Saved messages): only our identity can carry it in that conversation
+/// (HOL-SEC-300).
+#[frb(sync)]
+pub fn mint_dm_message_id(peer_id: String) -> Result<String, String> {
+    Ok(node::mid_commit::mint(&mint_master()?, &peer_id))
+}
+
+/// A new message id for a post in this channel; only our identity can carry it there.
+#[frb(sync)]
+pub fn mint_channel_message_id(server_id: String, channel_id: String) -> Result<String, String> {
+    Ok(node::mid_commit::mint(&mint_master()?, &format!("{server_id}:{channel_id}")))
+}
+
+/// A new post goes out only under an id the mint gave us for its conversation, so every
+/// post this app sends names its author (HOL-SEC-300). Edits and cards keep their row's id.
+pub(crate) fn refuse_unminted_id(message_id: &str, context: &str) -> Result<(), String> {
+    if node::mid_commit::certifies(message_id, &mint_master()?, context) {
+        Ok(())
+    } else {
+        hollow_log!("[HOLLOW-SECURITY] Refused to send a new message under an id the mint did not give us");
+        Err("This message could not be sent.".to_string())
+    }
+}
 static TOKIO_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 // Event receiver — stored separately so watch_network_events() can take ownership.
@@ -1641,6 +1678,7 @@ pub fn start_node() -> Result<String, String> {
     *get_event_rx().lock().map_err(|e| format!("Lock poisoned: {e}"))? =
         Some(EventFeed { rx: event_rx, crdt_store: feed_store });
 
+    set_mint_master(Some(peer_id_str.clone()));
     *guard = Some(NodeState {
         local_peer_id: peer_id_str.clone(),
         cmd_tx,
@@ -2125,15 +2163,17 @@ pub fn send_message(
     link_preview: Option<LinkPreviewRef>,
 ) -> Result<(), String> {
     refuse_oversized_message(&text)?;
+    refuse_unminted_id(&message_id, &peer_id)?;
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-
-    let state = guard.as_ref().ok_or("Node is not running")?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    // Drop the mutex before the send: holding it across block_on(send) stalls every
+    // other FFI call behind a full command channel.
+    drop(guard);
 
     let rt = get_runtime();
     rt.block_on(
-        state
-            .cmd_tx
+        cmd_tx
             .send(node::NodeCommand::SendMessage {
                 peer_id,
                 text,
@@ -2158,6 +2198,7 @@ pub fn send_channel_message(
     link_preview: Option<LinkPreviewRef>,
 ) -> Result<(), String> {
     refuse_oversized_message(&text)?;
+    refuse_unminted_id(&message_id, &format!("{server_id}:{channel_id}"))?;
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
@@ -3899,6 +3940,7 @@ pub fn stop_node() -> Result<(), String> {
         *rx_guard = None;
     }
 
+    set_mint_master(None);
     match guard.take() {
         Some(state) => {
             state.handle.abort();
@@ -3948,11 +3990,16 @@ pub fn send_file(
         return Err("Invalid album id".to_string());
     }
     refuse_oversized_message(&message_text)?;
+    let peer = peer_id.filter(|id| !id.is_empty());
+    let context = match (&peer, &server_id, &channel_id) {
+        (Some(p), _, _) => p.clone(),
+        (None, Some(s), Some(c)) => format!("{s}:{c}"),
+        _ => return Err("This message could not be sent.".to_string()),
+    };
+    refuse_unminted_id(&message_id, &context)?;
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let state = guard.as_ref().ok_or("Node is not running")?;
-
-    let peer = peer_id.filter(|id| !id.is_empty());
 
     let rt = get_runtime();
     rt.block_on(
