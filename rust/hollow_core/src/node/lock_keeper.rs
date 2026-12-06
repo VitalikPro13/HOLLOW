@@ -1407,6 +1407,11 @@ mod tests {
             let _ = state.apply_op(&op);
         };
         fold(&mut state, Some(JoinSecret(hex::encode(base.door.as_slice()))), BTreeMap::new());
+        // A mod already filed a grant for the owner's device in the shared pool.
+        let own = join_lock::grant_key(&owner.peer_id(), &owner_dev.peer_id());
+        let mut json = serde_json::to_value(&state.join_lock).unwrap();
+        json["grants"] = serde_json::json!({ base.link.change.clone(): { own.clone(): [format!("{}.{}", "A".repeat(44), "B".repeat(64))] } });
+        state.join_lock = serde_json::from_value(json).unwrap();
         let mut authorities = Authorities::default();
         let mut rounds = 0;
         loop {
@@ -1423,7 +1428,6 @@ mod tests {
             resolver::forget_for_test(d);
         }
         assert!(kept.len() >= MAX_GRANT_KEYS - 1, "the fold keeps the cap's worth ({})", kept.len());
-        let own = join_lock::grant_key(&owner.peer_id(), &owner_dev.peer_id());
         assert!(!state.join_lock.grants_for(&base.link.change, &own).is_empty(), "the owner's device among them");
         assert_eq!(state.join_lock.owner_pool_keys(&base.link.change), vec![own.as_str()], "in the owner's own pool");
         assert!(rounds >= 4, "precondition: the grants took several ops ({rounds})");

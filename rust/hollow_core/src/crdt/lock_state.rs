@@ -822,6 +822,31 @@ mod tests {
         assert!(lock.grants[&base.change].contains_key("mod01/d1"), "the owner's grant to a mod is the shared pool's");
     }
 
+    /// HOL-SEC-260: past the cap the shared pool takes one key of every holder a round,
+    /// so a light holder keeps its keys whatever order the change key gives the holders.
+    #[test]
+    fn a_light_holder_keeps_its_keys_past_the_cap() {
+        let mut keys: Vec<String> = (0..300).map(|i| format!("heavy/d{i:03}")).collect();
+        keys.extend((0..10).map(|i| format!("light/d{i}")));
+        for c in 0..20 {
+            let kept = kept_grant_keys(&format!("change-{c}"), MAX_GRANT_KEYS, keys.iter().map(String::as_str));
+            assert_eq!(kept.iter().filter(|k| k.starts_with("light/")).count(), 10, "change key {c}");
+        }
+    }
+
+    /// HOL-SEC-260 F3: the owner's keeper offers its own device's key while the owner pool
+    /// lacks it, even when a mod already filed it in the shared pool; anyone else does not.
+    #[test]
+    fn the_owner_offers_its_own_key_the_shared_pool_holds() {
+        let (_, locks, _) = locks_of(1);
+        let (base, door) = &locks[0];
+        let mut lock = JoinLockState::default();
+        lock.apply(base, Some(door), &BTreeMap::from([("owner/d1".to_string(), grant(1))]), &clock(1, 0), "owner");
+        let wanted = ["owner/d1"];
+        assert_eq!(lock.keys_to_offer(&base.change, "owner", true, &wanted).into_iter().collect::<Vec<_>>(), vec!["owner/d1"]);
+        assert!(lock.keys_to_offer(&base.change, "owner", false, &wanted).is_empty(), "a mod sees it held");
+    }
+
     /// HOL-SEC-260 F11: a lock no fold made (a 0.14 base: four grants under every key,
     /// keys past the cap, links out of order, a key the gate refuses, clocks by grant
     /// string) is bounded when adopted, so an op it holds already is one it decides.
@@ -841,7 +866,11 @@ mod tests {
             }
             keys.insert(format!("{}/{}", pid(k % 40), pid(1_000 + k)), serde_json::to_value(held).unwrap());
         }
-        keys.insert(format!("{}/{}", pid(1), "x".repeat(500)), serde_json::json!([grant(9_999)]));
+        // Keys the gate refuses, each its holder's only key so no cap drops it first.
+        let wide_device = format!("{}/{}", pid(900), "1".repeat(500));
+        let wide_holder = format!("{}/{}", "1".repeat(500), pid(901));
+        keys.insert(wide_device.clone(), serde_json::json!([grant(9_999)]));
+        keys.insert(wide_holder.clone(), serde_json::json!([grant(9_997)]));
         let mut json = serde_json::to_value(&lock).unwrap();
         json["grants"] = serde_json::json!({ change.clone(): keys });
         // An owner pool holding a key that is no device of the owner's.
@@ -854,7 +883,8 @@ mod tests {
         base.rebound("owner");
         let by_key = &base.grants[&change];
         assert_eq!(by_key.len(), MAX_GRANT_KEYS, "the shared pool's cap");
-        assert!(by_key.iter().all(|(k, v)| v.len() == GRANTS_PER_KEY && grant_key_shape(k)), "one grant a key, the wide key gone");
+        assert!(by_key.values().all(|v| v.len() == GRANTS_PER_KEY), "one grant a key");
+        assert!(!by_key.contains_key(&wide_device) && !by_key.contains_key(&wide_holder), "the keys the gate refuses are gone");
         assert!(base.links.windows(2).all(|w| link_order(&w[0]) <= link_order(&w[1])), "links in the fold's order");
         assert!(base.owner_pool_keys(&change).is_empty(), "the owner pool keeps only the owner's own devices");
         let (key, held) = by_key.iter().next().unwrap();

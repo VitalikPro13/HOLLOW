@@ -4117,6 +4117,47 @@ mod tests {
         assert!(total <= 472_000, "REVIEW: one change key's grants alone weigh {total} bytes, past the lock family's 0.45 MiB share");
     }
 
+    /// HOL-SEC-260 F3: a base decides a lock op by the fold's own rules, its author
+    /// included: the owner's grant for its own device that the base holds only in the
+    /// shared pool (a mod filed it later) still enters the owner pool, so it stays open.
+    #[test]
+    fn a_base_judges_a_lock_op_by_its_author() {
+        use crate::node::join_lock::{grant_key, mint_owner_base};
+        let dev = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[42; 32]);
+        let moder = keys(5).1;
+        let (owner_kp, owner, _) = keys(1);
+        let server = "0123456789abcdef0123456789abcdef".to_string();
+        let mut s = test_state(server.clone(), "S".into(), owner.clone());
+        for p in [
+            CrdtPayload::MemberAdded { peer_id: moder.clone(), display_name: "m".into(), follow: None, ask: None },
+            CrdtPayload::RoleChanged { peer_id: moder.clone(), role: MemberRole::Moderator, priority: 3 },
+        ] {
+            let op = s.create_op(p);
+            let _ = s.apply_op(&op);
+        }
+        let lock = mint_owner_base(&server, 1, &owner_kp, None, &dev).unwrap();
+        let door = Some(JoinSecret(hex::encode(lock.door.as_slice())));
+        let first = op_by(&mut s, &owner, CrdtPayload::JoinLock { link: lock.link.clone(), door, grants: Default::default() });
+        let _ = s.apply_op(&first);
+        let grants = std::collections::BTreeMap::from([(grant_key(&owner, &dev.peer_id()), format!("{}.{}", "A".repeat(44), "B".repeat(64)))]);
+        let ours = op_by(&mut s, &owner, CrdtPayload::JoinLock { link: lock.link.clone(), door: None, grants: grants.clone() });
+        let theirs = op_by(&mut s, &moder, CrdtPayload::JoinLock { link: lock.link.clone(), door: None, grants });
+        let _ = s.apply_op(&theirs);
+        // A stamped base judges op by op (an unstamped one decides by `covers` alone).
+        s.cp_stamped = true;
+        let base = super::super::fold::Base {
+            hash: [0; 32],
+            hlc: ours.hlc.clone(),
+            covers: HlcTimestamp { physical_ms: 0, counter: 0, actor: String::new() },
+            generation: 0,
+            parent: None,
+            state: std::sync::Arc::new(s),
+            floors: Default::default(),
+        };
+        assert!(base.judge().dominates(&theirs, false), "precondition: the mod's op is the base's");
+        assert!(!base.judge().dominates(&ours, false), "the owner's op still fills the owner pool");
+    }
+
     /// HOL-SEC-260 F11: a checkpoint's lock is bounded when the base is adopted, so what
     /// the base decides is what a fold from it changes; a lock its writer left over-full
     /// (grants of a change key no held door names) keeps nothing past the fold's bounds.

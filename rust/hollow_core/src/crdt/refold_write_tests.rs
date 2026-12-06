@@ -998,13 +998,14 @@ fn review_a_page_cut_inside_one_ops_items_lists_the_rest_later() {
     assert_eq!(next.review.len(), 2, "REVIEW: the removal's other two items are never listed: {next:?}");
 }
 
-/// HOL-SEC-260 F5: one op's REVIEW writes past a whole page (a removed channel lifting
-/// seventy grants at its clock) list page by page inside that one stamp, then what is
-/// older; nothing is skipped, and the answer to one page never closes the next.
+/// HOL-SEC-260 F5: one op's REVIEW writes past two whole pages (a removed channel lifting
+/// grants of 134 members at its clock) list page by page inside that one stamp, then what
+/// is older; nothing is skipped, and the answer to one page never closes the next page of
+/// the same group (both share `below`).
 #[test]
 fn a_group_larger_than_a_page_lists_page_by_page() {
     let mut w = World::new();
-    let tags: Vec<u8> = (0..MAX_REVIEW as u8 + 6).map(|i| 150 + i).collect();
+    let tags: Vec<u8> = (0..2 * MAX_REVIEW as u8 + 6).map(|i| 100 + i).collect();
     for t in &tags {
         let ask = super::super::operations::JoinAsk::sign(&w.owner.server_id, 1, &keys(*t).0);
         let op = w.owner.author_checked(P::MemberAdded { peer_id: keys(*t).1, display_name: "m".into(), follow: None, ask: Some(ask) }).unwrap();
@@ -1025,19 +1026,35 @@ fn a_group_larger_than_a_page_lists_page_by_page() {
 
     w.owner.refold_answers.push(answer_of(first, &[]));
     let entries = w.refold();
-    let [next] = entries.as_slice() else { panic!("one entry: {entries:?}") };
-    assert_eq!(next.below.as_ref(), Some(&stamp), "precondition: the continuation");
-    let in_group = next.review.iter().filter(|i| i.stamp == stamp).count();
-    assert_eq!(in_group, tags.len() + 1 - MAX_REVIEW, "REVIEW: the rest of the group is listed");
-    assert!(next.review.iter().any(|i| i.stamp < stamp), "and what is older after it");
-    assert!(next.review.iter().all(|i| !first.review.contains(i)), "nothing listed twice");
+    let [second] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    assert_eq!(second.below.as_ref(), Some(&stamp), "precondition: the continuation");
+    assert!(second.review.len() == MAX_REVIEW && second.review.iter().all(|i| i.stamp == stamp), "REVIEW: the group's second page");
+    assert!(second.review.iter().all(|i| !first.review.contains(i)), "nothing listed twice");
+    assert!(w.owner.settle_refold_answers(), "the first page's local answer goes");
 
-    // The first page's answer, not yet settled, shares `below` with the second page.
+    // The page is answered, then ranked out before a checkpoint applies the answer: the
+    // waiting entry keeps only its start item, and the answer still covers its full page.
+    w.owner.refold_answers.push(answer_of(second, &[]));
+    let sid = w.owner.server_id.clone();
+    let base = w.owner.base.as_mut().unwrap();
+    let held = &mut Arc::make_mut(&mut base.state).cp_refolded[0];
+    back_to_waiting(held);
+    held.sign(&sid, &keys(PHONE).0);
+    let entries = w.refold();
+    let [third] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    assert!(third.answered.is_none(), "REVIEW: a waiting page's answer covers the page it answered, not its start item");
+    assert_eq!(third.below.as_ref(), Some(&stamp), "precondition: both continuations share `below`");
+    let in_group = third.review.iter().filter(|i| i.stamp == stamp).count();
+    assert_eq!(in_group, tags.len() + 1 - 2 * MAX_REVIEW, "REVIEW: the rest of the group is listed");
+    assert!(third.review.iter().any(|i| i.stamp < stamp), "and what is older after it");
+    assert!(third.review.iter().all(|i| !first.review.contains(i) && !second.review.contains(i)), "nothing listed twice");
+
+    // The second page's answer, not yet settled, shares `below` with the third page.
     assert!(!w.owner.refold_due(super::super::hlc::wall_clock_ms()), "REVIEW: a page's answer keeps no checkpoint due");
     checkpoint(&mut w.owner);
     let carried = &w.owner.base.as_ref().unwrap().state.cp_refolded;
-    assert!(carried[0].answered.is_none() && carried[0].review == next.review, "REVIEW: a page's answer never answers the next page");
-    assert!(w.owner.settle_refold_answers(), "the first page's local answer goes");
+    assert!(carried[0].answered.is_none() && carried[0].review == third.review, "REVIEW: a page's answer never answers the next page");
+    assert!(w.owner.settle_refold_answers(), "the second page's local answer goes");
 }
 
 /// HOL-SEC-260 F5: a listed page ranked out keeps where it started inside its `below`
@@ -1069,4 +1086,30 @@ fn a_page_sent_back_to_waiting_keeps_its_start() {
     let mut first = listed(None, vec![item("x", 50)]);
     back_to_waiting(&mut first);
     assert!(first.review.is_empty());
+}
+
+/// HOL-SEC-260 F5: an answering device that cannot walk the lane (its R or DR not held)
+/// starts the continuation at the page's last item of the `below` group, listing it
+/// again once rather than skipping what follows it.
+#[test]
+fn a_continuation_with_no_walkable_lane_lists_its_last_item_again() {
+    let w = World::new();
+    let stamp = |ms: u64| HlcTimestamp { physical_ms: ms, counter: 0, actor: keys(OWNER).1 };
+    let item = |k: &str, ms: u64| RefoldItem { key: ElementKey::Pin("c".into(), k.into()).to_key(), stamp: stamp(ms) };
+    let page = vec![item("a", 60), item("x", 50), item("y", 50)];
+    let e = Refolded {
+        member: keys(MOD).1,
+        device: keys(MOD_PHONE).1,
+        dr: "a".repeat(64),
+        r: "b".repeat(64),
+        at: stamp(1),
+        opened: Some(stamp(1)),
+        below: None,
+        review: page.clone(),
+        unpublished: vec![],
+        by: String::new(),
+        sig: String::new(),
+        answered: None,
+    };
+    assert_eq!(w.owner.continue_from(&e, &page, &stamp(50), &stamp(70)), Some(item("y", 50)));
 }
