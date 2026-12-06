@@ -132,7 +132,7 @@ Opens `FilePicker.platform.pickFiles(allowMultiple: true)` and stages every pick
 ## Voice Recording
 
 ### _stageVoiceMessage(VoiceRecordingResult result)
-Callback from `VoiceRecorderBar` when the user finishes recording. Checks that the `.ogg` file exists; over the 34 MB send limit it deletes the temp file and shows `kVoiceMessageTooLargeNotice` (info toast), nothing is sent. Otherwise sends it at once via `_sendFiles([...])` named "Voice message.ogg" (the name sets `isVoice`) -- voice messages auto-send without a confirmation step. Sets `_isRecordingVoice = false`.
+Callback from `VoiceRecorderBar` when the user finishes recording. Checks that the `.ogg` file exists; over the 34 MB send limit it deletes the temp file and shows `kVoiceMessageTooLargeNotice` (info toast), nothing is sent. Otherwise sends it at once via `_sendFiles([...])` named "Voice message.ogg" (the name sets `isVoice`) -- voice messages auto-send without a confirmation step. Sets `_isRecordingVoice = false`. `_sendFiles` deletes the recorder's temp `.ogg` right after `sendFile` returns; that is safe only because the FFI `send_file` returns once the node has READ the file (#181, `file_handler::send_file_after_read`). Never move the read later than the call's return.
 
 Voice recording is toggled by tapping the microphone button in the input bar. When `_isRecordingVoice` is true, the entire text input row is replaced by `VoiceRecorderBar`. The mic button is disabled when a file is already staged.
 

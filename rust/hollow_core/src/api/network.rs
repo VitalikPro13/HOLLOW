@@ -3789,6 +3789,8 @@ pub fn stop_node() -> Result<(), String> {
 /// receiver's auto-download gate. `poster_bytes` is a video's extracted first frame,
 /// re-encoded here into the FileHeader's small poster. `album` groups back-to-back
 /// sends into one rendered album; empty means none, a non-UUID is refused.
+/// Returns once the node has read the file (or 15 s passed), so the caller may then
+/// delete it, as the composer does with a voice recording.
 #[frb]
 pub fn send_file(
     peer_id: Option<String>,
@@ -3815,27 +3817,27 @@ pub fn send_file(
 
     let peer = peer_id.filter(|id| !id.is_empty());
 
+    let cmd_tx = state.cmd_tx.clone();
+    drop(guard);
     let rt = get_runtime();
-    rt.block_on(
-        state
-            .cmd_tx
-            .send(node::NodeCommand::SendFile(Box::new(node::SendFilePayload {
-                peer_id: peer,
-                server_id,
-                channel_id,
-                file_path,
-                message_id,
-                message_text,
-                vthumb: vthumb.map(node::VideoThumbRef::from),
-                override_width,
-                override_height,
-                voice: is_voice.unwrap_or(false),
-                // Defensive cap: a poster is one extracted frame, a few hundred KB at most.
-                poster: poster_bytes.filter(|p| !p.is_empty() && p.len() <= 8 * 1024 * 1024),
-                album,
-            }))),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
+    rt.block_on(node::file_handler::send_file_after_read(
+        &cmd_tx,
+        node::SendFilePayload {
+            peer_id: peer,
+            server_id,
+            channel_id,
+            file_path,
+            message_id,
+            message_text,
+            vthumb: vthumb.map(node::VideoThumbRef::from),
+            override_width,
+            override_height,
+            voice: is_voice.unwrap_or(false),
+            // Defensive cap: a poster is one extracted frame, a few hundred KB at most.
+            poster: poster_bytes.filter(|p| !p.is_empty() && p.len() <= 8 * 1024 * 1024),
+            album,
+        },
+    ))?;
 
     Ok(())
 }

@@ -69,6 +69,12 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   header of its own never declares past it, and a holder answers a pull of a bigger held file as unavailable (HOL-SEC-270); an old client's
   `share_ref` is ignored at parse. Device linking is not a file send. Wiki
   `security_write_gates` §84.
+- FFI `send_file` returns only once the node has READ the file (`send_file_after_read`,
+  15 s cap): the composer deletes a voice recording's temp right after it, and a queued
+  send that lost that race failed silently (#181). A voice note (`is_voice_note_exempt`) is
+  kept whole by its sender on 6+ member servers too (`store_full_file`), so members pull
+  it from the sender: the bubble plays only a file on disk, and vault-only left nobody
+  holding one.
 - Sender stream temps (`.stream_send_*.tmp`) are deleted after WS-relay sends unless
   `pending_webrtc_sends` owns them; a boot-time sweep mops orphans.
   `feedback_stream_send_temp_cleanup`.

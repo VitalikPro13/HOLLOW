@@ -19,7 +19,7 @@ Receives: `peer_id` (Some for DM), `server_id`+`channel_id` (Some for channel), 
 
 ### Step-by-step flow
 
-1. **Read file from disk.** `std::fs::read(&file_path)`. On failure, emits `NetworkEvent::FileFailed` and returns.
+1. **Read file from disk.** `at_rest::read_all` (or `media_strip::read_for_send`) on the blocking pool. On failure, emits `NetworkEvent::FileFailed` and returns. The FFI `send_file` goes through `send_file_after_read`: it returns only once this read has happened (a `SendRead` guard keyed by message id fires on every way out, at most 15 s), because the composer DELETES a voice recording's temp as soon as the call returns. Before #181 the call returned when the command was queued, so a delete that beat the node made the send fail with "Failed to open file".
 
 2. **Extract filename and extension.** Original name preserved for metadata; extension lowercased for MIME detection.
 
@@ -35,7 +35,7 @@ Receives: `peer_id` (Some for DM), `server_id`+`channel_id` (Some for channel), 
 
 5. **Generate file ID.** `file_transfer::generate_file_id()` -- 32-char hex (16 random bytes).
 
-6. **Determine storage mode.** `store_full_file = true` when: DM (`server_id.is_none()`), small server (<6 members), or image (need local preview). For 6+ member servers with non-image files, vault shards handle storage instead.
+6. **Determine storage mode.** `store_full_file = true` when: DM (`server_id.is_none()`), small server (<6 members), image (need local preview), or a genuine voice note (`is_voice_note_exempt`: flag, `voice_*.ogg` name, ogg, <= 8 MB), which plays only from a file on disk. For 6+ member servers with other files, vault shards handle storage instead. Before #181 a voice note in a 6+ server was vault-only: nobody, the sender included, held a playable copy, and every card read "Waiting for a peer who has this file".
 
 7. **Store file locally.** Writes to `~/.hollow/files/{file_id}.{ext}` if `store_full_file` is true.
 
@@ -56,7 +56,7 @@ Receives: `peer_id` (Some for DM), `server_id`+`channel_id` (Some for channel), 
     - Builds `MessageEnvelope::ChannelMessage` with `file_id`.
     - Stores text message in DB via `MessageStore::insert_channel_message()`.
     - Sends text message via MLS single encrypt + relay fan-out to all reachable members.
-    - **Vault-only optimization:** When `use_vault_only` (6+ members, non-image), calls `pipeline::aes_generate_key_nonce()` to generate only the key+nonce WITHOUT encrypting the file. Skips temp file write entirely. The actual encryption happens later in the vault upload path (`crdt.rs`).
+    - **Vault-only optimization:** When `use_vault_only` (6+ members, non-image, not a restricted channel), calls `pipeline::aes_generate_key_nonce()` to generate only the key+nonce WITHOUT encrypting the file. Skips temp file write entirely. The actual encryption happens later in the vault upload path (`crdt.rs`).
     - **Normal path:** AES-encrypts file data via `pipeline::aes_encrypt()`, writes ciphertext to `.stream_send_{file_id}.tmp`.
     - Builds `MessageEnvelope::FileHeader` with AES key/nonce.
     - Broadcasts FileHeader via MLS (`send_mls_broadcast()`) or Olm fallback.

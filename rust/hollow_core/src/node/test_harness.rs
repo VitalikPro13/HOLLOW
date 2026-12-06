@@ -79206,3 +79206,170 @@ async fn hol278_a_camera_raw_sent_leaves_without_its_location() {
     );
     assert_eq!(got, super::media_strip::strip_for_send("nef", original).unwrap(), "the cleaned copy");
 }
+
+// v181-channel-voice
+
+/// Writes a recording where the app's recorder does (`<data root>/temp/voice_*.ogg`).
+fn v181_recording(root: &std::path::Path, tag: &str) -> (std::path::PathBuf, Vec<u8>) {
+    let temp = root.join("temp");
+    std::fs::create_dir_all(&temp).expect("temp dir");
+    let src = temp.join(format!("voice_1765000000000_{tag}.ogg"));
+    let contents: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(&src, &contents).expect("write the recording");
+    (src, contents)
+}
+
+/// `node` posts the recording at `src` in a channel the way the composer does: the
+/// send call, then the recorder's temp deleted once it returns.
+async fn v181_post_voice_note(node: &TestNode, server_id: &str, channel_id: &str, src: &std::path::Path, mid: &str) {
+    super::file_handler::send_file_after_read(
+        &node.cmd_tx,
+        super::types::SendFilePayload {
+            peer_id: None,
+            server_id: Some(server_id.to_string()),
+            channel_id: Some(channel_id.to_string()),
+            file_path: src.to_str().unwrap().to_string(),
+            message_id: mid.to_string(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: true,
+            poster: None,
+            album: None,
+        },
+    )
+    .await
+    .expect("the send call");
+    std::fs::remove_file(src).expect("the composer deletes the recorder's temp");
+}
+
+/// The sender's own copy of its voice note: (file id, contents read back).
+async fn v181_own_copy(node: &mut TestNode) -> (String, Vec<u8>) {
+    let mut own = None;
+    let mut failed = None;
+    wait_event(node, std::time::Duration::from_secs(10), |ev| match ev {
+        NetworkEvent::FileCompleted { file_id, disk_path } => {
+            own = Some((file_id.clone(), disk_path.clone()));
+            true
+        }
+        NetworkEvent::FileFailed { file_id, error } => {
+            failed = Some(format!("{file_id}: {error}"));
+            true
+        }
+        _ => false,
+    })
+    .await;
+    assert!(failed.is_none(), "the sender's voice note failed: {failed:?}");
+    let (fid, path) = own.expect("the sender keeps its own copy of the voice note");
+    let bytes = super::at_rest::read_all(std::path::Path::new(&path)).expect("the sender reads its copy");
+    (fid, bytes)
+}
+
+/// Waits for `node` to complete `fid` and returns what it holds.
+async fn v181_received(node: &mut TestNode, fid: &str, secs: u64) -> Option<Vec<u8>> {
+    let mut got = None;
+    wait_event(node, std::time::Duration::from_secs(secs), |ev| match ev {
+        NetworkEvent::FileCompleted { file_id, disk_path } if file_id == fid => {
+            got = Some(disk_path.clone());
+            true
+        }
+        _ => false,
+    })
+    .await;
+    got.map(|p| super::at_rest::read_all(std::path::Path::new(&p)).expect("read the received voice note"))
+}
+
+/// Issue #181: the composer deletes the recorder's temp as soon as the send call
+/// returns, so that call must not return before the node has read the file. The
+/// sender keeps a playable copy and a member receives it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn v181_a_channel_voice_note_is_kept_by_its_sender_and_reaches_a_member() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut m, x, server_id) = three_member_server(&relay, 181, 182, 183).await;
+    let general = general_channel_of(&server_id);
+    sleep_ms(1000).await;
+    drain_events(&mut o);
+    drain_events(&mut m);
+
+    let (src, contents) = v181_recording(global_tmp.path(), "small");
+    v181_post_voice_note(&o, &server_id, &general, &src, "v181-voice-1").await;
+    let (fid, own) = v181_own_copy(&mut o).await;
+    assert_eq!(own, contents, "the sender's copy plays the recording");
+    assert_eq!(v181_received(&mut m, &fid, 10).await.as_deref(), Some(&contents[..]), "a member receives the voice note");
+    drop(x);
+}
+
+/// Issue #181: on a server of six or more, files other than photos went to the vault
+/// alone and the sender kept no copy, so a voice note's bubble (which plays a file on
+/// disk and asks a holder for it) said "Waiting for a peer who has this file" to
+/// everyone, the sender included. Its sender now keeps it whole, as it keeps a photo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn v181_a_voice_note_on_a_server_of_six_is_kept_by_its_sender_and_pulled_by_a_member() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let tags: [u8; 6] = [184, 185, 186, 187, 188, 189];
+    let o_master = tag_kp(tags[0]).peer_id();
+    let friends: Vec<String> = tags[1..].iter().map(|t| tag_kp(*t).peer_id()).collect();
+    let friend_refs: Vec<&str> = friends.iter().map(String::as_str).collect();
+    let mut o = spawn_node_with_friends(&relay, tags[0], tags[0], &friend_refs).await;
+    let mut members = Vec::new();
+    for t in &tags[1..] {
+        members.push(spawn_node_with_friends(&relay, *t, *t, &[&o_master]).await);
+    }
+    for n in &members {
+        expect_dm_pair_ready(&relay, &o, n, 15).await;
+    }
+    let sid = create_server_and_wait(&mut o, "Six").await;
+    for n in &members {
+        n.cmd_tx
+            .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
+            .await
+            .unwrap();
+        let who = n.master_id.clone();
+        assert!(wait_until(30, async || n.live_server_state(&sid).await.is_some_and(|s| s.is_member(&who))).await, "precondition: {who} joined");
+    }
+    assert!(
+        wait_until(30, async || o.live_server_state(&sid).await.is_some_and(|s| s.members.len() >= 6)).await,
+        "precondition: the sender counts six members"
+    );
+    let mut m = members.remove(0);
+    expect_mls_leaf(&o, &sid, &m.device_id, 30).await;
+    expect_mls_leaf(&m, &sid, &o.device_id, 30).await;
+    let general = general_channel_of(&sid);
+    drain_events(&mut o);
+    drain_events(&mut m);
+
+    let (src, contents) = v181_recording(global_tmp.path(), "six");
+    v181_post_voice_note(&o, &sid, &general, &src, "v181-voice-6").await;
+    let (fid, own) = v181_own_copy(&mut o).await;
+    assert_eq!(own, contents, "the sender's copy plays the recording");
+
+    // The bubble's Download and the on-view sweep both ask the sender.
+    assert!(
+        wait_until(10, async || m.file_meta(&fid).is_some()).await,
+        "the member never got the voice note's card"
+    );
+    if m.file_meta(&fid).is_some_and(|f| f.completed_at.is_none()) {
+        m.cmd_tx
+            .send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: o_master.clone(), chunks: Vec::new() })
+            .await
+            .unwrap();
+    }
+    let held = wait_until(15, async || {
+        m.file_meta(&fid)
+            .and_then(|f| f.disk_path)
+            .and_then(|p| super::at_rest::read_all(std::path::Path::new(&p)).ok())
+            .is_some_and(|b| b == contents)
+    })
+    .await;
+    assert!(held, "a member could not get the voice note from its sender");
+    drop((o, m, members, relay, global_tmp));
+}

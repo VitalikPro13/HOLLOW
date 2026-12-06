@@ -487,6 +487,50 @@ pub(crate) fn synced_card_claim_refused(
     super::file_commit::claim_refused(&fm.fid, commit.as_ref())
 }
 
+/// How long a send call waits for the node to read its file before returning anyway.
+const SEND_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+type SendReads = HashMap<String, tokio::sync::oneshot::Sender<()>>;
+
+/// Send calls waiting for their file to be read, by message id.
+fn send_reads() -> std::sync::MutexGuard<'static, SendReads> {
+    static READS: std::sync::LazyLock<std::sync::Mutex<SendReads>> = std::sync::LazyLock::new(Default::default);
+    READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Tells the send call for `message_id` that its file is read (or never will be) when
+/// dropped, on every way out of [`handle_send_file`].
+struct SendRead(String);
+
+impl Drop for SendRead {
+    fn drop(&mut self) {
+        if let Some(tx) = send_reads().remove(&self.0) {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Queues a file send and returns once the node has read the file, so the caller may
+/// delete it then: the composer deletes a voice recording as soon as this returns, and
+/// a send it raced read nothing (#181). Bounded by [`SEND_READ_WAIT`].
+pub(crate) async fn send_file_after_read(
+    cmd_tx: &mpsc::Sender<super::types::NodeCommand>,
+    payload: super::types::SendFilePayload,
+) -> Result<(), String> {
+    let mid = payload.message_id.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    send_reads().insert(mid.clone(), tx);
+    if let Err(e) = cmd_tx.send(super::types::NodeCommand::SendFile(Box::new(payload))).await {
+        send_reads().remove(&mid);
+        return Err(format!("Failed to send command: {e}"));
+    }
+    if tokio::time::timeout(SEND_READ_WAIT, rx).await.is_err() {
+        hollow_log!("[HOLLOW-FILE] SendFile mid={mid}: the node had not read the file in time");
+        send_reads().remove(&mid);
+    }
+    Ok(())
+}
+
 /// Handle NodeCommand::SendFile.
 ///
 /// Image conversion is CPU work that used to run inline here, and a multi-MB GIF
@@ -528,6 +572,7 @@ pub(crate) async fn handle_send_file(
     db_passphrase: &str,
 ) {
     hollow_log!("[HOLLOW-FILE] SendFile: {} mid={message_id}", crate::log::redact_file(&file_path));
+    let read = SendRead(message_id.clone());
 
     let path = std::path::Path::new(&file_path);
     let original_name = path.file_name()
@@ -567,7 +612,10 @@ pub(crate) async fn handle_send_file(
     .await
     .unwrap_or_else(|e| Err(format!("Failed to read file: {e}")))
     {
-        Ok(d) => d,
+        Ok(d) => {
+            drop(read);
+            d
+        }
         Err(e) => {
             hollow_log!("[HOLLOW-FILE] SendFile refused: {e}");
             let _ = event_tx.send(NetworkEvent::FileFailed {
@@ -1107,8 +1155,12 @@ pub(crate) async fn finish_send_file(
     } else {
         0
     };
-    // Store full file locally for DMs, <6 servers, or images (need local preview).
-    let store_full_file = server_id.is_none() || member_count < 6 || is_image;
+    // Store full file locally for DMs, <6 servers, images (local preview) and voice
+    // notes, which play only from a file on disk (#181).
+    let store_full_file = server_id.is_none()
+        || member_count < 6
+        || is_image
+        || is_voice_note_exempt(file_size, &original_name, &final_ext, voice);
 
     hollow_log!("[HOLLOW-FILE] File {file_id}: {file_size} bytes (streamed={store_full_file})");
 
@@ -4021,6 +4073,18 @@ async fn register_pending_file_stream_and_reprocess(
 
 #[cfg(test)]
 mod tests {
+    /// #181: the FFI send returns only once the node has read the file, since the
+    /// composer deletes a voice recording as soon as it does; the harness proves the
+    /// wait itself (`v181_*`), this pins the FFI to it.
+    #[test]
+    fn the_ffi_file_send_waits_for_the_read() {
+        let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/network.rs")).unwrap();
+        let at = src.find("pub fn send_file(").expect("the FFI send");
+        let body = &src[at..at + src[at..].find("\n}\n").expect("its end")];
+        assert!(body.contains("send_file_after_read("), "the FFI send no longer waits for the read");
+        assert!(!body.contains("NodeCommand::SendFile("), "the FFI send queues a send that nothing waits for");
+    }
+
     /// AR-28 on the send side: a photo whose bytes a receiver would refuse never
     /// leaves (every arm, including the ones that send the original).
     #[test]
