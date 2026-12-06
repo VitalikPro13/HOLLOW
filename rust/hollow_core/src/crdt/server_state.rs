@@ -1295,6 +1295,11 @@ impl ServerState {
         restored
     }
 
+    /// The identity our ops are authored by, once a signer is set.
+    pub(crate) fn signer_master(&self) -> Option<String> {
+        self.signer.as_ref().map(|s| s.keypair.peer_id())
+    }
+
     /// Generate a new CrdtOp with our HLC, signed with our master key, but do NOT apply
     /// it: the caller applies after broadcasting.
     ///
@@ -1541,7 +1546,9 @@ impl ServerState {
             }
 
             CrdtPayload::JoinLock { link, door, grants } => {
-                self.join_lock.apply(link, door.as_ref(), grants, at);
+                let owner = self.anchor_owner().unwrap_or_default();
+                let by_owner = !owner.is_empty() && op.author == owner;
+                self.join_lock.apply_op(link, door.as_ref(), grants, at, &owner, by_owner);
             }
 
             CrdtPayload::ServerDeleted { .. } => {
@@ -2269,6 +2276,7 @@ impl ServerState {
         // The owner is trusted with the values, never with timestamps that would
         // outrank every later honest write.
         self.clamp_future_hlcs(covers.physical_ms);
+        self.join_lock.rebound(owner);
     }
 
     /// Drop channels a whole state handed us under an id no `ChannelAdded` may carry:
@@ -2634,6 +2642,7 @@ impl ServerState {
             && grants.iter().all(|(key, grant)| {
                 // A 0.13 grant sealed to a master stands only before the cut (section 16, R1).
                 crate::node::join_lock::grant_shape(grant)
+                    && super::lock_state::grant_key_shape(key)
                     && (!self.cut || crate::node::join_lock::grant_device(key).is_some())
                     && self.holds_moderation(crate::node::join_lock::grant_holder(key))
             })
@@ -2641,8 +2650,8 @@ impl ServerState {
     }
 
     /// Section 8.2: a member names one device of its own statements and at most
-    /// `MAX_RETIRED_REFS` well-formed refs in strict order; only a member's lost-or-stolen
-    /// retire names a restore point.
+    /// `MAX_RETIRED_REFS` well-formed refs in strict order, none dated after the retire;
+    /// only a member's lost-or-stolen retire names a restore point.
     fn retire_allowed(
         &self,
         op: &CrdtOp,
@@ -2658,6 +2667,9 @@ impl ServerState {
             && refs.len() <= super::operations::MAX_RETIRED_REFS
             && refs.windows(2).all(|w| w[0] < w[1])
             && refs.iter().all(|r| hex64(&r.h))
+            // A retire names ops it saw, so none dated after its own clock (F4: a far
+            // future ref names nothing and would never leave a checkpoint's set).
+            && refs.iter().all(|r| r.ms <= op.hlc.physical_ms)
             && posts_until_ms.is_none_or(|ms| ms >= 0)
             && restore.is_none_or(|h| hex64(h) && self.anchor_owner().is_some_and(|o| o != op.author))
     }
@@ -4040,6 +4052,140 @@ mod tests {
         });
         assert!(!skeleton.op_allowed(&other), "a pinned joiner takes only the pinned owner");
         assert!(skeleton.op_allowed(&founding));
+    }
+
+    /// Hostile review (HOL-SEC-260 F1): a grant KEY's holder and device part must each be
+    /// of peer id shape, so a mod cannot file keys of ~16 KiB (64 a 1 MiB op) that make the
+    /// lock alone outgrow its share. Keys of the widest legal shape keep one change key's
+    /// grants within it. A mod's door-less sibling of the tip passes the gate (F2 is the
+    /// fold's to bound).
+    #[test]
+    fn review_a_mods_grant_keys_are_unbounded_in_width() {
+        use crate::node::join_lock::{grant_key, mint_owner_base, mint_successor};
+        let dev = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[42; 32]);
+        let moder = keys(5).1;
+        let (owner_kp, owner, _) = keys(1);
+        let server = "0123456789abcdef0123456789abcdef".to_string();
+        let mut s = test_state(server.clone(), "S".into(), owner.clone());
+        let op = s.create_op(CrdtPayload::MemberAdded { peer_id: moder.clone(), display_name: "m".into(), follow: None, ask: None });
+        let _ = s.apply_op(&op);
+        let op = s.create_op(CrdtPayload::RoleChanged { peer_id: moder.clone(), role: MemberRole::Moderator, priority: 3 });
+        let _ = s.apply_op(&op);
+        let door_of = |lock: &crate::node::join_lock::NewLock| Some(JoinSecret(hex::encode(lock.door.as_slice())));
+        let first = mint_owner_base(&server, 1, &owner_kp, None, &dev).unwrap();
+        let base = op_by(&mut s, &owner, CrdtPayload::JoinLock { link: first.link.clone(), door: door_of(&first), grants: Default::default() });
+        assert!(s.op_allowed(&base));
+        let _ = s.apply_op(&base);
+        let next = mint_successor(&server, &first.link, &first.change, &moder, &dev).unwrap();
+        let moved = op_by(&mut s, &moder, CrdtPayload::JoinLock { link: next.link.clone(), door: door_of(&next), grants: Default::default() });
+        assert!(s.op_allowed(&moved), "precondition: the mod moves the lock");
+        let _ = s.apply_op(&moved);
+        let grant = format!("{}={}", "A".repeat(43), format_args!(".{}", "B".repeat(64)));
+        let one = |s: &mut ServerState, key: String| {
+            op_by(s, &moder, CrdtPayload::JoinLock { link: next.link.clone(), door: None, grants: std::collections::BTreeMap::from([(key, grant.clone())]) })
+        };
+        let base58 = |i: usize, len: usize| {
+            const B58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+            let mut id = String::new();
+            let mut n = i;
+            for _ in 0..4 {
+                id.push(B58[n % B58.len()] as char);
+                n /= B58.len();
+            }
+            format!("{id:z<len$}")
+        };
+        for (what, key) in [
+            ("a 16 KB device part", grant_key(&moder, &"x".repeat(16_000))),
+            ("a device part past 64", grant_key(&moder, &base58(0, 65))),
+            ("a device part under 40", grant_key(&moder, &base58(0, 39))),
+            ("a device part with a slash", grant_key(&moder, &format!("{}/{}", base58(0, 40), base58(1, 40)))),
+            ("a device part outside base58", grant_key(&moder, &format!("{}0", base58(0, 51)))),
+            ("a holder past 64", grant_key(&format!("{moder}{}", "z".repeat(13)), &base58(0, 52))),
+        ] {
+            let op = one(&mut s, key);
+            assert!(!s.op_allowed(&op), "REVIEW: the gate refuses {what}");
+        }
+        let widest = one(&mut s, grant_key(&moder, &base58(0, 64)));
+        assert!(s.op_allowed(&widest), "precondition: the widest legal key passes");
+        for batch in 0..32 {
+            let grants: std::collections::BTreeMap<String, String> = (0..8)
+                .map(|d| (grant_key(&moder, &base58(1_000 + batch * 8 + d, 64)), grant.clone()))
+                .collect();
+            let op = op_by(&mut s, &moder, CrdtPayload::JoinLock { link: next.link.clone(), door: None, grants });
+            assert!(s.op_allowed(&op), "precondition: widest legal keys pass the gate (batch {batch})");
+            let _ = s.apply_op(&op);
+        }
+        let total = serde_json::to_string(&s.join_lock).unwrap().len();
+        let sibling = mint_successor(&server, &first.link, &first.change, &moder, &dev).unwrap();
+        let sib = op_by(&mut s, &moder, CrdtPayload::JoinLock { link: sibling.link.clone(), door: None, grants: Default::default() });
+        assert!(s.op_allowed(&sib), "precondition: a mod's door-less successor passes the gate");
+        assert!(total <= 472_000, "REVIEW: one change key's grants alone weigh {total} bytes, past the lock family's 0.45 MiB share");
+    }
+
+    /// HOL-SEC-260 F3: a base decides a lock op by the fold's own rules, its author
+    /// included: the owner's grant for its own device that the base holds only in the
+    /// shared pool (a mod filed it later) still enters the owner pool, so it stays open.
+    #[test]
+    fn a_base_judges_a_lock_op_by_its_author() {
+        use crate::node::join_lock::{grant_key, mint_owner_base};
+        let dev = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[42; 32]);
+        let moder = keys(5).1;
+        let (owner_kp, owner, _) = keys(1);
+        let server = "0123456789abcdef0123456789abcdef".to_string();
+        let mut s = test_state(server.clone(), "S".into(), owner.clone());
+        for p in [
+            CrdtPayload::MemberAdded { peer_id: moder.clone(), display_name: "m".into(), follow: None, ask: None },
+            CrdtPayload::RoleChanged { peer_id: moder.clone(), role: MemberRole::Moderator, priority: 3 },
+        ] {
+            let op = s.create_op(p);
+            let _ = s.apply_op(&op);
+        }
+        let lock = mint_owner_base(&server, 1, &owner_kp, None, &dev).unwrap();
+        let door = Some(JoinSecret(hex::encode(lock.door.as_slice())));
+        let first = op_by(&mut s, &owner, CrdtPayload::JoinLock { link: lock.link.clone(), door, grants: Default::default() });
+        let _ = s.apply_op(&first);
+        let grants = std::collections::BTreeMap::from([(grant_key(&owner, &dev.peer_id()), format!("{}.{}", "A".repeat(44), "B".repeat(64)))]);
+        let ours = op_by(&mut s, &owner, CrdtPayload::JoinLock { link: lock.link.clone(), door: None, grants: grants.clone() });
+        let theirs = op_by(&mut s, &moder, CrdtPayload::JoinLock { link: lock.link.clone(), door: None, grants });
+        let _ = s.apply_op(&theirs);
+        // A stamped base judges op by op (an unstamped one decides by `covers` alone).
+        s.cp_stamped = true;
+        let base = super::super::fold::Base {
+            hash: [0; 32],
+            hlc: ours.hlc.clone(),
+            covers: HlcTimestamp { physical_ms: 0, counter: 0, actor: String::new() },
+            generation: 0,
+            parent: None,
+            state: std::sync::Arc::new(s),
+            floors: Default::default(),
+        };
+        assert!(base.judge().dominates(&theirs, false), "precondition: the mod's op is the base's");
+        assert!(!base.judge().dominates(&ours, false), "the owner's op still fills the owner pool");
+    }
+
+    /// HOL-SEC-260 F11: a checkpoint's lock is bounded when the base is adopted, so what
+    /// the base decides is what a fold from it changes; a lock its writer left over-full
+    /// (grants of a change key no held door names) keeps nothing past the fold's bounds.
+    #[test]
+    fn an_adopted_bases_lock_is_bounded() {
+        let (_, owner, _) = keys(1);
+        let server = "0123456789abcdef0123456789abcdef".to_string();
+        let mut base = test_state(server.clone(), "S".into(), owner.clone());
+        let keys_json: serde_json::Map<String, serde_json::Value> = (0..300).map(|k| (format!("{owner}/d{k:03}"), serde_json::json!(["g"]))).collect();
+        base.join_lock = serde_json::from_value(serde_json::json!({ "grants": { "c": keys_json } })).unwrap();
+        assert_eq!(base.join_lock.grant_keys("c").count(), 300, "precondition: an over-full lock");
+        let over_full = base.join_lock.clone();
+        let covers = base.checkpoint_covers();
+        let mut s = test_state(server.clone(), "S".into(), owner.clone());
+        s.rebase_on(base, &owner, &covers);
+        assert_eq!(s.join_lock.grant_keys("c").count(), 0, "a change key no held door names keeps no grant");
+
+        // A legacy state a restart loads is never folded again: it is bounded as it loads.
+        let mut legacy = test_state(server, "S".into(), owner);
+        legacy.join_lock = over_full;
+        assert_eq!(legacy.anchor(), Anchor::Legacy, "precondition: a legacy id");
+        let _ = legacy.restore_rows(Vec::new());
+        assert_eq!(legacy.join_lock.grant_keys("c").count(), 0, "a loaded legacy state's lock is bounded");
     }
 
     /// The join lock op: an owner-signed link only from the owner, any other only a

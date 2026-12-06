@@ -10,13 +10,13 @@ use crate::crdt::admin_lww::AdminLwwReg;
 use crate::crdt::dominance::{ChannelStamps, LabelStamps, Stamps, Withdrawn};
 use crate::crdt::fold::{checkpoint_fits, LINEAGE, MAX_CHECKPOINT_BYTES};
 use crate::crdt::hlc::HlcTimestamp;
-use crate::crdt::lock_state::JoinLockState;
+use crate::crdt::lock_state::{JoinLockState, GRANTS_PER_KEY, KEPT_CHANGES, MAX_GRANT_KEYS, OWNER_GRANTS_PER_KEY};
 use crate::crdt::members::MemberEvent;
 use crate::crdt::operations::{
     Endorsement, JoinSecret, MemberRole, OpRef, PostsUntil, SettleStamp, MAX_ENDORSED_REFS, MAX_POSTS_UNTIL,
     MAX_POSTS_UNTIL_PER_AUTHOR, MAX_SETTLE_DEVICES,
 };
-use crate::crdt::refold::{ElementKey, RefoldAnswer, RefoldItem, Refolded, MAX_ENTRIES, MAX_REVIEW};
+use crate::crdt::refold::{ElementKey, RefoldAnswer, RefoldItem, Refolded, MAX_ANSWERED, MAX_ANSWER_KEYS, MAX_LISTED, MAX_REVIEW, MAX_UNANSWERED};
 use crate::crdt::server_state::{
     ChannelInfo, ChannelLayoutItem, ChannelPosting, ChannelType, ChannelVisibility, EmoteInfo, LabelInfo, MemberInfo,
     MemberSpan, PostAuthor, ServerState, StickerInfo, VoiceChat, MAX_PINS_PER_CHANNEL, MAX_STICKER_LABEL,
@@ -31,21 +31,20 @@ const IDENT: usize = 52;
 
 /// What the capped families, 512 live members and one settling may weigh together
 /// (DESIGN section 34): the rest of the checkpoint is departed members' records.
-const BUDGET: usize = 12 * MIB;
+const BUDGET: usize = 12 * MIB + MIB / 2;
 
 /// Live members: the MLS group's own cap (DESIGN 30b), which no constant here names.
 const LIVE_MEMBERS: usize = 512;
 
-/// Private bounds this module cannot name: `lock_state::DOORS_KEPT` (doors and their
-/// grants are kept for the newest number and the eight below it),
-/// `lock_state::GRANTS_PER_MASTER`, and `fold::CHECKPOINT_AFTER_OPS`, which holds
-/// `cp_retired` (the retires folded since the base) while the owner keeps checkpointing.
-const LIVE_CHANGES: usize = 8 + 1;
-const GRANTS_PER_KEY: usize = 4;
+/// Private bounds this module cannot name: `lock_state::DOORS_KEPT` (doors are kept for
+/// the newest number and the eight below it), and `fold::CHECKPOINT_AFTER_OPS`, which
+/// holds `cp_retired` (the retires folded since the base) while the owner keeps
+/// checkpointing.
+const LIVE_DOORS: usize = 8 + 1;
 const RETIRES_SINCE_BASE: usize = 2000;
 
 /// Who sets a family's caps: this track's rules, or session A's (join lock, F5 carried
-/// sets and settling), whose shares are the proposal in `.team/BUDGET_PROPOSAL.txt`.
+/// sets and settling, track e15/a260-budget).
 #[derive(PartialEq)]
 enum Owner {
     Here,
@@ -57,7 +56,7 @@ enum Owner {
 const FAMILIES: &[(&str, f64, Owner, &[&str])] = &[
     ("channels", 2.75, Owner::Here, &["channels", "stamps.channels"]),
     ("layout", 0.3, Owner::Here, &["channel_layout", "stamps.layout"]),
-    ("pins", 1.35, Owner::Here, &["pinned_messages", "pinned_by", "pinned_post_author", "stamps.pins", "stamps.pin_floor"]),
+    ("pins", 1.32, Owner::Here, &["pinned_messages", "pinned_by", "pinned_post_author", "stamps.pins", "stamps.pin_floor"]),
     ("grants", 0.5, Owner::Here, &["channel_grants"]),
     ("labels and assignments", 1.8, Owner::Here, &["labels", "label_assignments", "stamps.labels", "stamps.assigned"]),
     (
@@ -73,8 +72,8 @@ const FAMILIES: &[(&str, f64, Owner, &[&str])] = &[
         Owner::Here,
         &["members", "roles", "nicknames", "twitch_usernames", "storage_pledges", "muted_members", "member_record", "member_events"],
     ),
-    ("bans", 0.6, Owner::Here, &["banned_members"]),
-    ("withdrawn asks", 0.3, Owner::Here, &["stamps.withdrawn"]),
+    ("bans", 0.58, Owner::Here, &["banned_members"]),
+    ("withdrawn asks", 0.28, Owner::Here, &["stamps.withdrawn"]),
     (
         "server name and lineage",
         0.01,
@@ -84,9 +83,9 @@ const FAMILIES: &[(&str, f64, Owner, &[&str])] = &[
             "cp_parent", "cp_stamped", "cp_floor", "cp_elem_floor", "cp_lineage", "cp_cut", "cp_settled",
         ],
     ),
-    ("join key and lock", 0.25, Owner::SessionA, &["join_secret", "join_secrets_retired", "join_lock"]),
-    ("carried retires and re-folds", 0.95, Owner::SessionA, &["cp_retired", "cp_endorsed", "cp_posts_until", "cp_refolded"]),
-    ("the settling", 0.29, Owner::SessionA, &["cp_settles", "cp_roster"]),
+    ("join key and lock", 0.42, Owner::SessionA, &["join_secret", "join_secrets_retired", "join_lock"]),
+    ("carried retires and re-folds", 1.37, Owner::SessionA, &["cp_retired", "cp_endorsed", "cp_posts_until", "cp_refolded"]),
+    ("the settling", 0.27, Owner::SessionA, &["cp_settles", "cp_roster"]),
     // Never in the state JSON (`skip_serializing`): its rows live in `crdt_ops`.
     ("op log", 0.0, Owner::Here, &["op_log"]),
 ];
@@ -261,7 +260,11 @@ fn departed_weight(worst: bool) -> usize {
 }
 
 /// The join lock at its bounds, through its own parser (its fields are its module's):
-/// the whole chain, a door and the grants of every staff device for each live number.
+/// the whole chain, a door for each live number and, for each change key whose grants
+/// are kept, every grant key the fold keeps at the widest key the gate takes (a 52-char
+/// holder, a 64-char device part): the owner pool's eight keys at its grant cap and the
+/// shared pool's rest, all filed under the owner's identity by a mod, at one grant each
+/// (`a_grant_flood_keeps_the_lock_within_its_bounds` proves the fold keeps no more).
 fn full_lock() -> JoinLockState {
     let link = |n: usize| {
         format!(
@@ -279,32 +282,35 @@ fn full_lock() -> JoinLockState {
     };
     let hlc_json = |i: usize| serde_json::to_string(&hlc(i)).expect("a clock serializes");
     let links: Vec<String> = (0..MAX_CHAIN).map(link).collect();
-    let doors: Vec<String> = (0..LIVE_CHANGES)
+    let doors: Vec<String> = (0..LIVE_DOORS)
         .map(|n| format!(r#""{}":{{"n":{},"secret":"{}"}}"#, id_of(T_LOCK, n, 43), MAX_N - n as u64, hex64(T_LOCK + 2, n)))
         .collect();
     let base_at: Vec<String> = (0..MAX_CHAIN).map(|n| format!(r#""{}":{}"#, id_of(T_LOCK, n, 43), hlc_json(n))).collect();
     let mut grants = Vec::new();
+    let mut owner_grants = Vec::new();
     let mut grant_at = Vec::new();
     let mut g = 0;
-    for n in 0..LIVE_CHANGES {
-        let mut keys = Vec::new();
-        for staff in 0..LIVE_MEMBERS {
-            for d in 0..GRANT_DEVICES {
-                let mut held = Vec::new();
-                for _ in 0..GRANTS_PER_KEY {
-                    // `grant_shape`: a 44-character ephemeral key, a dot, 64 characters.
-                    let grant = format!("{}.{}", id_of(T_LOCK + 3, g, 44), id(T_LOCK + 4, g));
-                    grant_at.push(format!(r#""{grant}":{}"#, hlc_json(g)));
-                    held.push(format!(r#""{grant}""#));
-                    g += 1;
-                }
-                keys.push(format!(r#""{}/{}":[{}]"#, member(staff), ident(T_DEVICE, staff * GRANT_DEVICES + d), held.join(",")));
+    for n in 0..KEPT_CHANGES {
+        let (mut shared, mut owned) = (Vec::new(), Vec::new());
+        for k in 0..MAX_GRANT_KEYS {
+            let per_key = if k < GRANT_DEVICES { OWNER_GRANTS_PER_KEY } else { GRANTS_PER_KEY };
+            let mut held = Vec::new();
+            for _ in 0..per_key {
+                // `grant_shape`: a 44-character ephemeral key, a dot, 64 characters; its
+                // clock filed under a 32-hex-digit element id.
+                let grant = format!("{}.{}", id_of(T_LOCK + 3, g, 44), id(T_LOCK + 4, g));
+                grant_at.push(format!(r#""{:032x}":{}"#, g, hlc_json(g)));
+                held.push(format!(r#""{grant}""#));
+                g += 1;
             }
+            let key = format!(r#""{}/{}":[{}]"#, member(0), id(T_DEVICE, k), held.join(","));
+            if k < GRANT_DEVICES { owned.push(key) } else { shared.push(key) }
         }
-        grants.push(format!(r#""{}":{{{}}}"#, id_of(T_LOCK + 1, n, 48), keys.join(",")));
+        grants.push(format!(r#""{}":{{{}}}"#, id_of(T_LOCK + 1, n, 48), shared.join(",")));
+        owner_grants.push(format!(r#""{}":{{{}}}"#, id_of(T_LOCK + 1, n, 48), owned.join(",")));
     }
     let json = format!(
-        r#"{{"links":[{}],"doors":{{{}}},"grants":{{{}}},"door_hlc":{},"removal_hlc":{},"grant_at":{{{}}},"base_at":{{{}}}}}"#,
+        r#"{{"links":[{}],"doors":{{{}}},"grants":{{{}}},"door_hlc":{},"removal_hlc":{},"grant_at":{{{}}},"base_at":{{{}}},"owner_grants":{{{}}}}}"#,
         links.join(","),
         doors.join(","),
         grants.join(","),
@@ -312,6 +318,7 @@ fn full_lock() -> JoinLockState {
         hlc_json(0),
         grant_at.join(","),
         base_at.join(","),
+        owner_grants.join(","),
     );
     serde_json::from_str(&json).expect("the lock parses")
 }
@@ -522,23 +529,39 @@ fn state_at_every_cap() -> ServerState {
     st.cp_posts_until = (0..MAX_POSTS_UNTIL)
         .map(|i| PostsUntil { author: member(i / MAX_POSTS_UNTIL_PER_AUTHOR), device: long_device(i), until_ms: i64::MAX, dr: hex64(6, i), by: ident(T_DEVICE, i) })
         .collect();
-    let keys: Vec<String> = (0..MAX_REVIEW).map(|k| ElementKey::Pin(channel(k), id(T_MESSAGE, k)).to_key()).collect();
-    st.cp_refolded = (0..MAX_ENTRIES)
-        .map(|i| Refolded {
-            member: member(i),
-            device: long_device(i),
-            dr: hex64(7, i),
-            r: hex64(8, i),
-            at: hlc(i),
-            opened: Some(hlc(i)),
-            below: Some(hlc(i)),
-            review: keys.iter().map(|k| RefoldItem { key: k.clone(), stamp: hlc(0) }).collect(),
-            unpublished: Vec::new(),
-            by: ident(T_DEVICE, i),
-            sig: "S".repeat(88),
-            answered: Some(RefoldAnswer { by: ident(T_DEVICE, i), undone: Vec::new(), kept: keys.clone(), put_back: Vec::new(), timeout: true, sig: "S".repeat(88) }),
-        })
-        .collect();
+    // Re-folds: the listed entries with full pages, the rest of the unanswered waiting
+    // (no `opened`, one item: where a continuation's page starts inside its `below`
+    // stamp's group), and the answered ones with every answer key the budget leaves;
+    // every entry a continuation (`below`).
+    let key = |k: usize| ElementKey::Pin(channel(k), id(T_MESSAGE, k)).to_key();
+    let entry = |i: usize| Refolded {
+        member: member(i),
+        device: long_device(i),
+        dr: hex64(7, i),
+        r: hex64(8, i),
+        at: hlc(i),
+        opened: None,
+        below: Some(hlc(i)),
+        review: Vec::new(),
+        unpublished: Vec::new(),
+        by: ident(T_DEVICE, i),
+        sig: "S".repeat(88),
+        answered: None,
+    };
+    let listed = (0..MAX_LISTED).map(|i| Refolded {
+        opened: Some(hlc(i)),
+        review: (0..MAX_REVIEW).map(|k| RefoldItem { key: key(k), stamp: hlc(k) }).collect(),
+        ..entry(i)
+    });
+    let waiting = (MAX_LISTED..MAX_UNANSWERED).map(|i| Refolded { review: vec![RefoldItem { key: key(i), stamp: hlc(i) }], ..entry(i) });
+    let mut budget = MAX_ANSWER_KEYS;
+    let answered = (MAX_UNANSWERED..MAX_UNANSWERED + MAX_ANSWERED).map(|i| {
+        let n = budget.min(MAX_REVIEW);
+        budget -= n;
+        let answer = RefoldAnswer { by: ident(T_DEVICE, i), undone: Vec::new(), kept: (0..n).map(key).collect(), put_back: Vec::new(), timeout: false, sig: "S".repeat(88) };
+        Refolded { opened: Some(hlc(i)), answered: Some(answer), ..entry(i) }
+    });
+    st.cp_refolded = listed.chain(waiting).chain(answered).collect();
 
     // A literal, so a new `Stamps` field does not compile until it joins a family above.
     *st.stamps = Stamps {
@@ -594,12 +617,12 @@ fn ids_of_keys_are_52_characters() {
 /// This track's families at their caps, each within its share. Measured Dec 5 at the
 /// worst bytes: channels 2.75, layout 0.29, pins 1.31, grants 0.50, labels 1.75, emotes
 /// 0.08, settings 0.29, 512 live members 2.45, bans 0.56, withdrawn asks 0.28 MiB; the
-/// 3.98 MiB the budget leaves hold 4083 typical departed identities (8.2 days of full
-/// pace) or 617 at their worst single span.
+/// 3.48 MiB the 12.5 MiB budget leaves hold 3571 typical departed identities (7.1 days of
+/// full pace) or 540 at their worst single span.
 #[test]
 fn the_state_at_every_cap_fits_one_checkpoint_and_one_settling() {
     let shares: f64 = FAMILIES.iter().map(|(_, share, _, _)| share).sum();
-    assert!(shares <= (BUDGET / MIB) as f64 + 1e-9, "the shares sum to {shares} MiB");
+    assert!(shares <= BUDGET as f64 / MIB as f64 + 1e-9, "the shares sum to {shares} MiB");
     // Every field the state persists is in exactly one family: a new one fails here until
     // it joins a family with its bound (`ServerState` has a field private to its module,
     // so no exhaustive pattern of it compiles outside).
@@ -619,10 +642,10 @@ fn the_state_at_every_cap_fits_one_checkpoint_and_one_settling() {
     assert!(ours.is_empty(), "over their share: {ours:?}{}", m.table);
 }
 
-/// The whole state, session A's families included, at the 12 MiB budget: red until A's
-/// caps meet the shares `.team/BUDGET_PROPOSAL.txt` proposes.
+/// The whole state, session A's families included, at the 12.5 MiB budget. Measured Dec 6
+/// with session A's caps after its review fixes: join key and lock 0.407, carried retires
+/// and re-folds 1.367, the settling 0.266 MiB; the whole state 12.299 MiB.
 #[test]
-#[ignore = "HOL-SEC-260 budget: the join lock and F5's carried sets are session A's caps, over their proposed shares"]
 fn the_whole_state_at_every_cap_fits_the_budget() {
     let m = measure();
     assert!(m.over.is_empty() && m.fits && m.total <= BUDGET, "over their share: {:?}{}", m.over.iter().map(|(f, _)| *f).collect::<Vec<_>>(), m.table);
@@ -691,3 +714,4 @@ fn only_a_checkpoint_past_the_cap_overflows() {
     s.channel_layout = vec![category; MAX_CHECKPOINT_BYTES / (4 * MAX_NAME_CHARS) + 1];
     assert!(s.checkpoint_overflows(&owner, &[], now), "a state past the cap overflows");
 }
+

@@ -35,7 +35,10 @@ const RESET_GRACE: Duration = Duration::from_secs(5);
 /// lock, so one of them does it rather than all at once.
 const STAGGER: Duration = Duration::from_secs(3);
 /// Between two grant ops for one server.
+#[cfg(not(test))]
 const GRANT_GAP: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const GRANT_GAP: Duration = Duration::from_secs(8);
 /// After the relay refused a new lock, and after it refused our chain.
 const RETRY_LOCK: Duration = Duration::from_secs(5);
 const RETRY_CHAIN: Duration = Duration::from_secs(60);
@@ -746,9 +749,10 @@ impl LockKeeper {
         if self.granted_at.get(server_id).is_some_and(|t| t.elapsed() < GRANT_GAP) {
             return None;
         }
-        let grants = lock_grants(server_id, state, &tip.change, change, &mut self.authorities, |key| {
-            !state.join_lock.grants_for(&tip.change, key).is_empty()
-        });
+        if !state.join_lock.change_kept(&tip.change) {
+            return None;
+        }
+        let grants = lock_grants(server_id, state, &tip.change, change, &mut self.authorities);
         if grants.is_empty() {
             return None;
         }
@@ -775,32 +779,31 @@ fn grant_devices(master: &str) -> Vec<String> {
 /// Grants of one change key the fold takes in one op (`join_lock_allowed`).
 const GRANTS_PER_OP: usize = 64;
 
-/// Grants of `change` for every owner, admin and mod not yet `held`: one per counted
+/// Grants of `change` for every owner, admin and mod not yet granted: one per counted
 /// device, or one per master while the fold refuses device keys. The owner comes first.
-fn lock_grants(
-    server_id: &str,
-    state: &ServerState,
-    change: &str,
-    secret: &[u8; 32],
-    authorities: &mut Authorities,
-    held: impl Fn(&str) -> bool,
-) -> BTreeMap<String, String> {
+/// Only keys the fold files and keeps (`keys_to_offer`: the pool our authorship puts
+/// them in, the fold's own order) are offered: a key it would drop at once would be
+/// offered again every `GRANT_GAP`.
+fn lock_grants(server_id: &str, state: &ServerState, change: &str, secret: &[u8; 32], authorities: &mut Authorities) -> BTreeMap<String, String> {
     let owner = lookup_owner(state);
+    let by_owner = owner.is_some() && state.signer_master() == owner;
     let mut masters = state.moderation_masters();
     masters.sort_by_key(|m| Some(m) != owner.as_ref());
-    let mut grants = BTreeMap::new();
+    let mut wanted: Vec<(String, String, String)> = Vec::new();
     for master in masters {
         for device in authorities.grant_devices(&master) {
-            let key = join_lock::grant_key(&master, &device);
-            if grants.len() >= GRANTS_PER_OP {
-                return grants;
-            }
-            if held(&key) {
-                continue;
-            }
-            if let Some((_, grant)) = join_lock::seal_grant(server_id, change, &master, &device, secret) {
-                grants.insert(key, grant);
-            }
+            wanted.push((join_lock::grant_key(&master, &device), master.clone(), device));
+        }
+    }
+    let keys: Vec<&str> = wanted.iter().map(|(k, ..)| k.as_str()).collect();
+    let offer = state.join_lock.keys_to_offer(change, owner.as_deref().unwrap_or_default(), by_owner, &keys);
+    let mut grants = BTreeMap::new();
+    for (key, master, device) in wanted.iter().filter(|(k, ..)| offer.contains(k.as_str())) {
+        if grants.len() >= GRANTS_PER_OP {
+            break;
+        }
+        if let Some((_, grant)) = join_lock::seal_grant(server_id, change, master, device, secret) {
+            grants.insert(key.clone(), grant);
         }
     }
     grants
@@ -899,7 +902,7 @@ fn lock_op(server_id: &str, new: &NewLock, state: &ServerState, authorities: &mu
     CrdtPayload::JoinLock {
         link: new.link.clone(),
         door: Some(JoinSecret(hex::encode(new.door.as_slice()))),
-        grants: lock_grants(server_id, state, &new.link.change, &new.change, authorities, |_| false),
+        grants: lock_grants(server_id, state, &new.link.change, &new.change, authorities),
     }
 }
 
@@ -1363,5 +1366,70 @@ mod tests {
         keeper.pre_removal.insert(server.clone());
         refused(&mut keeper, &state, chain, &moderator, Some(&mod_dev));
         assert!(acts_at_once(&keeper, &server), "a removed device's newest lock waited out the grace");
+    }
+
+    /// HOL-SEC-260: with more staff devices than the fold keeps grant keys for, a keeper
+    /// grants only what the fold keeps, so grant rounds end and two keepers never hand
+    /// the same evicted grant back and forth every `GRANT_GAP`.
+    #[test]
+    fn grants_past_the_key_cap_settle_with_no_churn() {
+        use crate::crdt::lock_state::MAX_GRANT_KEYS;
+        use crate::crdt::operations::MemberRole;
+        let _l = resolver::test_lock();
+        let key_of = |i: u32| {
+            let mut seed = [7u8; 32];
+            seed[..4].copy_from_slice(&i.to_be_bytes());
+            NativeKeypair::from_secret_bytes(&seed)
+        };
+        let (owner, owner_dev) = (kp(70), kp(71));
+        let nonce = "00112233445566778899aabbccddeeff";
+        let server = crate::crdt::anchor::derive_server_id(&owner.peer_id(), nonce);
+        let mut state = ServerState::new(server.clone(), "S".into(), owner.peer_id());
+        let pk = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, owner.public_key_protobuf());
+        state.set_signer(owner.clone(), pk);
+        resolver::update(&owner_dev.peer_id(), &owner.peer_id());
+        let mut placed = vec![owner_dev.peer_id()];
+        // 34 mods with eight devices each: 272 staff keys and the owner's, past the cap.
+        for m in 0..34u32 {
+            let master = key_of(1000 + m).peer_id();
+            state.members.insert(master.clone(), crate::crdt::server_state::MemberInfo { peer_id: master.clone(), display_name: "m".into() });
+            let at = crate::crdt::hlc::HlcTimestamp { physical_ms: 1, counter: m, actor: owner.peer_id() };
+            state.roles.insert(master.clone(), crate::crdt::admin_lww::AdminLwwReg::new(MemberRole::Moderator, at, 3));
+            for d in 0..8u32 {
+                let device = key_of(m * 8 + d).peer_id();
+                resolver::update(&device, &master);
+                placed.push(device);
+            }
+        }
+        let base = join_lock::mint_owner_base(&server, 1, &owner, Some(nonce), &owner_dev).unwrap();
+        let fold = |state: &mut ServerState, door: Option<JoinSecret>, grants: BTreeMap<String, String>| {
+            let op = state.create_op(CrdtPayload::JoinLock { link: base.link.clone(), door, grants });
+            let _ = state.apply_op(&op);
+        };
+        fold(&mut state, Some(JoinSecret(hex::encode(base.door.as_slice()))), BTreeMap::new());
+        // A mod already filed a grant for the owner's device in the shared pool.
+        let own = join_lock::grant_key(&owner.peer_id(), &owner_dev.peer_id());
+        let mut json = serde_json::to_value(&state.join_lock).unwrap();
+        json["grants"] = serde_json::json!({ base.link.change.clone(): { own.clone(): [format!("{}.{}", "A".repeat(44), "B".repeat(64))] } });
+        state.join_lock = serde_json::from_value(json).unwrap();
+        let mut authorities = Authorities::default();
+        let mut rounds = 0;
+        loop {
+            let grants = lock_grants(&server, &state, &base.link.change, &base.change, &mut authorities);
+            if grants.is_empty() {
+                break;
+            }
+            rounds += 1;
+            assert!(rounds <= 8, "grant rounds end");
+            fold(&mut state, None, grants);
+        }
+        let kept: Vec<&str> = state.join_lock.grant_keys(&base.link.change).collect();
+        for d in &placed {
+            resolver::forget_for_test(d);
+        }
+        assert!(kept.len() >= MAX_GRANT_KEYS - 1, "the fold keeps the cap's worth ({})", kept.len());
+        assert!(!state.join_lock.grants_for(&base.link.change, &own).is_empty(), "the owner's device among them");
+        assert_eq!(state.join_lock.owner_pool_keys(&base.link.change), vec![own.as_str()], "in the owner's own pool");
+        assert!(rounds >= 4, "precondition: the grants took several ops ({rounds})");
     }
 }

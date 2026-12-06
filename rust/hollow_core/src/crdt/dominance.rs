@@ -489,7 +489,11 @@ impl Judge<'_> {
                 reg_at(s.stamps.stickers.get(hash)) || floors.stickers.as_ref().is_some_and(|f| at <= f)
             }
             P::StickerRemoved { hash } => reg_at(s.stamps.stickers.get(hash)),
-            P::JoinLock { link, door, grants } => s.join_lock.decides(link, door.as_ref(), grants, at),
+            P::JoinLock { link, door, grants } => {
+                let owner = s.anchor_owner().unwrap_or_default();
+                let by_owner = !owner.is_empty() && op.author == owner;
+                s.join_lock.decides(link, door.as_ref(), grants, at, &owner, by_owner)
+            }
             P::SettleSign { .. } => false,
             P::FloorMark { .. } => false,
             // The base already spends every ask it would, from no later a point.

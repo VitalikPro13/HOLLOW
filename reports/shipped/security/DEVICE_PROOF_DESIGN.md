@@ -822,8 +822,14 @@ The writer builds both carried sets by four rules:
    every ref to an op BY a dropped device unless the settler's own records hold that op
    with `seen_ms < T`; it sets `until_ms = T` for each dropped device.
 
-At most 4,096 refs (past it the oldest by clock go, and those ops need a fresh endorsement
-or a proof) and 16 post windows per author identity, 4,096 in all (the smallest go first).
+At most 256 refs, fair by author (past it the author naming the most loses its oldest
+first, standing breaking a tie; those ops need a fresh endorsement or a proof), and a
+retire naming a ref dated after its own clock is refused; 16 post windows per author
+identity (its largest), 1,024 in all, authors taken by standing (role tier, admission
+position, id), so fresh identities never push out an established member's window
+(HOL-SEC-260, the checkpoint budget). Windows never age out between bases: every removed
+device keeps one for the server's life, so the bound is 1,024 removed devices, not a span
+of time.
 
 Readers: an op that an entry of the base names reads as `Counted` when its proof verifies
 for `device` and the entry's `by` is `Counted` in the reader's view (section 10, step 6).
@@ -1096,10 +1102,17 @@ access revert that does not wait is a channel the dropped device made public aft
 - **The owner's review (decision 20).** Each re-fold writes one `cp_refolded` entry for the
   pair (shape below). An entry is UNANSWERED (listed or waiting) or ANSWERED.
   - **Items.** `review`: one item per REVIEW write, `{ key, stamp }` (the element or event,
-    and the dropped lane's stamp on it), at most 256, the newest first; past 256 the entry
-    carries the newest 256, and when it is answered the answering checkpoint writes a
-    continuation entry for the same pair with `below` = the oldest listed stamp, listing
-    the next 256 older than `below`. `unpublished`: one record per Unpublish revert, `{
+    and the dropped lane's stamp on it), at most 64 (HOL-SEC-260), the newest first; past
+    64 the entry carries the newest 64, and when a person answers it the answering
+    checkpoint turns it into the continuation for the same pair: `below` = the oldest
+    listed stamp, unanswered and waiting, re-signed, and when it lists, the walk lists the
+    next 64 older than `below`. One op can write more REVIEW items at one stamp than a page
+    holds (a channel removal lifts every grant of the channel at its clock), so when that
+    stamp's group runs past the page the waiting continuation carries the first unlisted
+    item as its only item, and the walk lists the group from it on before what is older; an
+    owner device matches its stored answer to a page by `below` and that start item, so one
+    page's answer never answers the next. The continuation replaces the answered page,
+    whose answer was already applied. `unpublished`: one record per Unpublish revert, `{
     channel, stamp }` (the dropped lane's `public` stamp it reverted), at most 64.
   - **Listed or waiting, never closed by count (R34-5).** Unanswered entries rank by their
     author's standing in the base (role tier, then `MemberSpan.admitted` position, then
@@ -1165,7 +1178,7 @@ access revert that does not wait is a channel the dropped device made public aft
     base's entry carries a person's answer and shows "Answered on {device}" (appendix A).
   - **Declined ("Keep all").** The entry is answered with nothing undone and nothing put
     back. The items shown stay as the base has them and are never listed again; when the
-    re-fold had more than 256 items, the ones not yet shown open as the continuation entry
+    re-fold had more than 64 items, the ones not yet shown open as the continuation entry
     (R34-12). Unpublished channels stay not public. The pins go once no unanswered entry
     needs them.
   - **Never answered.** Nothing on the list is reverted, and every owner device keeps
@@ -1200,8 +1213,13 @@ access revert that does not wait is a channel the dropped device made public aft
   updates its entry), an entry or answer whose `by` the writer's view does not count drops
   (rule 3; a dropped answer re-opens its entry). Retiring an owner device re-signs its
   entries and answers with the remover as `by` (section 8.5), so an honest retire never
-  re-opens a review the owner answered. At most 1,024 entries: past that, answered entries
-  go first, the oldest DR clock first.
+  re-opens a review the owner answered. At most 128 answered entries beside the 256
+  unanswered (HOL-SEC-260): past that, answered entries go first, the lowest-standing DR
+  author's first, then the oldest `at` (L3). Their answers list at most 1,024 item keys in
+  all: past that, the oldest answers keep
+  their outcome alone (lists emptied, the timeout flag kept), signed again by the writing
+  owner device, as section 8.5 re-signs; their choices were applied when they were
+  written, and nothing but the owner's list of past answers reads the lists.
 - **A settling and `cp_refolded` (D35-1).** A settling's state is R's fold (above), so a
   re-fold or a confirm written after R is checkpoint content the settling does not hold.
   Its `cp_refolded` is therefore R's entries, never the current base's: rule 3 applies, and
@@ -2258,8 +2276,9 @@ vectors in `test/test_join_lock.cpp` and the Rust test, changed in one commit.
 4. **Grants are sealed per counted device.** `JoinLock.grants` keys become DEVICE ids, each
    sealed to `peer_x25519(device)`, for every device the mover's view counts for each owner,
    admin and mod, at most 8 per identity, best rank first. `open_grant` takes the device
-   keypair; the core's "4 newest grants per master" becomes per device; `lock_state.rs`
-   follows. A removed device never receives a new change key or door.
+   keypair; the core's "4 newest grants per master" becomes per device (HOL-SEC-260: grants
+   an op the owner authored filed for its own devices keep 4 in the owner's pool, every
+   other grant 1 in the shared pool); `lock_state.rs` follows. A removed device never receives a new change key or door.
 5. **The race the remover order closes.** Moving BEFORE publishing the removal makes the
    honest link the relay's tip when the removed device learns. One case cannot be ordered:
    a mod or admin recovering by phrase on a fresh install while its stolen device holds the
@@ -2434,15 +2453,15 @@ title and description caps, 4 KiB fields, 512 KiB thumbnail). Push fetch stores 
 | Roster vouches | 128, valid vouchers first, then signer rank; each device's tree vouch from its best valid voucher (R31-4) | the order's tail |
 | `DeviceRetired` | 256 refs per op, ranked first in the author's quota group, at most 64 undominated per author | that author's own oldest park |
 | `cp_retired` | the DR ids since the parent | bounded by the line above |
-| `cp_endorsed` | 4,096 refs, each entry with its DR id and signer | oldest by clock go |
-| `cp_posts_until` | 16 per author identity, 4,096 in all, each with its DR id and signer | smallest values go |
+| `cp_endorsed` | 256 refs, each entry with its DR id and signer (HOL-SEC-260); no ref dated after its retire | fair by author: the author naming the most loses its oldest first, standing breaks a tie |
+| `cp_posts_until` | 16 per author identity, 1,024 in all, each with its DR id and signer (HOL-SEC-260) | per author the smallest go; past 1,024 the authors lowest by standing |
 | `SettleSign` (settle marks) | one op per (settling id, signing device), the lower (ms, counter, id) kept; at most 8 per settling id, 32 settling ids per server, about 1 KB each | marks with no counted signer first; then each mark charged to its lightest counted signer, the device charged the most loses its smallest (generation, settling id) first (RC32-9, R33-6) |
 | `SettlePin` | one stored copy per parent content id, 32 MiB per server | evicted with the last `SettleSign` naming it |
 | `FloorMark` | stored only from a member of the named checkpoint with that checkpoint held; at most 4 per member identity (counted first, then the lowest named), 512 authors per server, in the author's quota group | per identity the order's tail; past 512 authors, by (counted, names a kept pin, lowest named, id) (RC32-6) |
 | `FloorPin` | 32 distinct named checkpoints, 64 MiB per server | `keep`: one line = the 32 lowest; else the lowest fork pair plus the lowest rest; all drop under a counted settling or a dominating rule 1 to 3 checkpoint |
 | `floor_pending` | one local row per server in recovery: `trigger_ms`, the pre-trigger base op, the pre-trigger state (one server state), the trigger leaves (masters per group, at most the MLS cap each) and `floor_b` | cleared when the recovery ends |
 | `floor_base` | one checkpoint op per sync answer, inside the answer's size | not sent |
-| `cp_refolded` | 1,024 entries per checkpoint, inherited by rules 1 and 3 of section 8.2 (a settling carries R's, D35-1); at most 256 unanswered, of which 8 listed (one per DR author identity, by standing) and the rest waiting with no items; 256 review items and 64 Unpublish records per entry | answered entries first, the oldest DR clock first; nothing closes by count: a listed entry ranked out goes back to waiting; past 256 unanswered the lowest-ranked is dropped or not written; past 256 items, the rest follow in a continuation entry (`below`) once this one is answered |
+| `cp_refolded` | 384 entries per checkpoint, inherited by rules 1 and 3 of section 8.2 (a settling carries R's, D35-1): at most 128 answered and 256 unanswered, of which 8 listed (one per DR author identity, by standing) and the rest waiting with no items but a continuation's start item; 64 review items and 64 Unpublish records per entry; 1,024 answer item keys in all (HOL-SEC-260) | answered entries first, the lowest-standing author's first, then the oldest `at` (L3); nothing closes by count: a listed entry ranked out goes back to waiting; past 256 unanswered the lowest-ranked is dropped or not written; past 64 items, the rest follow in the continuation (`below`, and a start item when one op's writes at that stamp run past the page) once a person answers this page; past 1,024 answer keys the oldest answers keep their outcome alone, re-signed by the writing owner device |
 | `RefoldPin` | one stored copy per content id: R while an unanswered entry names it, the DR while its entry is unanswered and for 30 days of owner clock after the entry's `at`; 64 MiB of its own per server, inside the core's per-device ceiling | R pins of the lowest-ranked entries first (the re-fold then takes the nearest older held checkpoint as R), then DR pins of answered entries, oldest `at` first |
 | `refold_answer` | one local row per unanswered entry answered on this device | dropped when the base's entry carries a person's answer |
 | `cp_lineage` | 64 ids (4 KB) | fixed |
@@ -2465,7 +2484,7 @@ title and description caps, 4 KiB fields, 512 KiB thumbnail). Push fetch stores 
 | Witness contents | 16 distinct, 64 MiB per server | contacts' first, then most named, then newest |
 | Missing or uncounted roster asks | once per (server, master) per 10 min, two carriers (a refused post's: one device of another identity, 64 queued per server, 16 channels per ask) | dropped |
 | View-triggered rebuilds | once per 10 s per server | coalesced |
-| Lock grants | 8 devices per owner, admin or mod identity | best rank first |
+| Lock grants | 8 devices per owner, admin or mod identity per op, keys of two peer ids at most; grants of the 2 newest change keys whose door is held only, per change key an owner pool (what ops the owner authored filed for its own devices, 8 keys, 4 newest grants each) and a shared pool (256 keys less the owner pool's, the newest grant each) (HOL-SEC-260) | best rank first; past the shared pool's keys the holder with the most loses its last by key order (a round order the change key reshuffles); a door-less sibling never counts; a keeper offers only keys the fold keeps |
 | Relay reset step | `tip.n + 2^20` | refused |
 | Per-device total | the core's ceiling across servers covers parked, own-kept, restore, `server_rosters`, floor and settle pin rows | the core's rule |
 
@@ -2757,9 +2776,9 @@ L7 is shared (C1 keeps the shell out of every membership read, C2's door code re
   higher-standing authors are listed its REVIEW writes stand. A timeout would close it as
   kept, which makes the same writes stand for good without the owner ever seeing them;
   waiting keeps the list's promise that the owner sees it once a slot frees.
-- **L3, to build (owner re-fold review list, build step 7).** Past 1,024 entries, answered entries are evicted by standing (the
-  lowest-standing DR author first, then the oldest DR clock), as unanswered ones are, never
-  by DR clock alone.
+- **L3, built (owner re-fold review list, build step 7).** Past 128 answered entries, answered entries are evicted by standing (the
+  lowest-standing DR author first, then the oldest `at`: the entry carries no DR clock), as
+  unanswered ones are, never by clock alone (`cap_entries`, `cap_refolded`).
 - **L4, to build (witnesses, build step 5).** F's settling (section 8.4) names the witnessed base it replaces as its
   pre-settling base for the direct send, and the direct settling plus `DoorGrant` fan-out is
   paced through `frame_budget`.
