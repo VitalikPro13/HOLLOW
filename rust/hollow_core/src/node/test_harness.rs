@@ -86149,3 +86149,84 @@ async fn ar41_a_catch_up_settles_on_a_post_only_an_old_replica_admits() {
     assert!(!j.store().channel_message_exists(old), "J took the post on the second catch-up");
     drop((d2, j));
 }
+
+/// HOL-SEC-279, the fail-closed branch (Session A's merge check): rule 3 admits nothing
+/// while a self-certifying server's founding op is not held, and it is the only path for
+/// posts from before 0.14 (no device proof). A member joining through the normal join path
+/// a self-certifying server founded before the cut (a legacy roster, no committing nonce),
+/// already cut by its owner's stamped checkpoint, holds the founding op and backfills the
+/// server's proof-less posts from before the cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn ar41b_a_joiner_of_a_server_founded_before_the_cut_holds_its_founding_op_and_its_old_posts() {
+    use crate::crdt::operations::CrdtPayload as P;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let [o_m, o_d, b_m, b_d, j_m, j_d] = [161u8, 162, 163, 164, 165, 166];
+    let (o_id, b_id, j_id) = (tag_kp(o_m).peer_id(), tag_kp(b_m).peer_id(), tag_kp(j_m).peer_id());
+    let mut o = spawn_node_full(&relay, o_m, o_d, &[&b_id, &j_id], Some(&[o_d])).await;
+    let b = spawn_node_full(&relay, b_m, b_d, &[&o_id], Some(&[b_d])).await;
+    let j = spawn_node_full(&relay, j_m, j_d, &[&o_id], Some(&[j_d])).await;
+    expect_dm_pair_ready(&relay, &o, &b, 15).await;
+    expect_dm_pair_ready(&relay, &o, &j, 15).await;
+
+    // A legacy roster has no recovery key, so the founding nonce commits to nothing.
+    let sid = create_server_and_wait(&mut o, "Before the cut").await;
+    let general = general_channel_of(&sid);
+    let founded_open = |s: &ServerState| {
+        crate::crdt::authority::founding_op(s)
+            .is_some_and(|op| matches!(&op.payload, P::ServerCreated { nonce, .. } if crate::crdt::authority::nonce_commitment(nonce).is_none()))
+    };
+    assert!(o.live_server_state(&sid).await.is_some_and(|s| !s.cut && founded_open(&s)), "precondition: a self-certifying server founded before the cut");
+    let join = async |n: &TestNode| {
+        n.cmd_tx
+            .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
+            .await
+            .unwrap();
+        let who = n.master_id.clone();
+        wait_until(30, async || n.live_server_state(&sid).await.is_some_and(|s| s.is_member(&who))).await
+    };
+    assert!(join(&b).await, "precondition: B joins");
+
+    // Posts from before 0.14: master-signed, no device proof, held by the owner.
+    let old: Vec<(&NativeKeypair, &str)> = vec![(&o.master_kp, "ar41b-013-owner"), (&b.master_kp, "ar41b-013-member")];
+    let mut dates = Vec::new();
+    for (master, mid) in &old {
+        let ts = super::types::now_ms();
+        let it = ar41_item(master, &sid, &general, mid, ts, 0);
+        let added = o.store().insert_channel_message(&sid, &general, &it.s, &it.t, false, ts, it.sig.as_deref(), it.pk.as_deref(), Some(mid), None, None, it.order_us, None, crate::storage::messages::RowV4::NONE).unwrap();
+        assert_eq!(added, 1, "precondition: the owner holds {mid}, with no proof");
+        dates.push(ts);
+    }
+
+    // The owner's first stamped checkpoint cuts the lineage; a member carries it back.
+    let s = o.live_server_state(&sid).await.expect("the owner's state");
+    let state = s.checkpoint_json(&o_id, &[], crate::crdt::hlc::wall_clock_ms()).expect("a checkpoint");
+    let cp = w3c1_device_op(&sid, &tag_kp(o_m), &tag_kp(o_d), P::ServerCheckpoint { state, covers: s.checkpoint_covers() }, 50);
+    carry_as(&b, &o, crdt_broadcast(&sid, &cp)).await;
+    let cut_on = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.cut && s.base.as_ref().is_some_and(|b| b.hash == cp.content_hash() && b.state.cp_stamped));
+    assert!(wait_until(15, async || cut_on(&o).await).await, "precondition: the owner's checkpoint is its base, the cut in force");
+    let cp_ms = i64::try_from(cp.hlc.physical_ms).unwrap();
+    assert!(dates.iter().all(|ts| *ts < cp_ms), "precondition: the old posts predate the cut");
+
+    assert!(join(&j).await, "J joins through the join path");
+    assert!(wait_until(30, async || cut_on(&j).await).await, "J holds the owner's checkpoint as its base");
+    let s = j.live_server_state(&sid).await.expect("J's state");
+    assert!(founded_open(&s), "J joined without the founding op, so rule 3 refuses every post from before 0.14");
+    for ((master, _), ts) in old.iter().zip(&dates) {
+        assert!(s.post_allowed(&master.peer_id(), None, *ts), "precondition: J's gate admits a proof-less post dated before the cut");
+    }
+    let held = || old.iter().all(|(_, mid)| j.store().channel_message_exists(mid));
+    let mut landed = false;
+    for _ in 0..3 {
+        if wait_until(10, async || held()).await {
+            landed = true;
+            break;
+        }
+        j.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.clone(), channel_id: general.clone() }).await.unwrap();
+    }
+    assert!(landed, "J never backfilled the posts from before the cut: {:?}", old.iter().map(|(_, m)| (*m, j.store().channel_message_exists(m))).collect::<Vec<_>>());
+    drop((o, b, j, global_tmp));
+}
