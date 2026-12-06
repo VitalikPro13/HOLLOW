@@ -85459,7 +85459,7 @@ async fn a260_grants_past_the_key_cap_never_churn() {
         n.live_server_state(&server_id).await.map_or(0, |s| s.op_log.iter().filter(|op| matches!(op.payload, CrdtPayload::JoinLock { .. })).count())
     };
     let before = (lock_ops(&o).await, lock_ops(&m).await);
-    sleep_ms(75_000).await; // absence: a grant round re-offering an evicted key comes every 60 s
+    sleep_ms(10_000).await; // absence: a grant round re-offering an evicted key comes every 8 s in tests
     assert_eq!((lock_ops(&o).await, lock_ops(&m).await), before, "no keeper offered an evicted grant again");
     assert!(settled(&o).await && settled(&m).await, "and the lock still holds the cap");
     drop((o, m, j, relay));

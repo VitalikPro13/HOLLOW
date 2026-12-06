@@ -35,7 +35,10 @@ const RESET_GRACE: Duration = Duration::from_secs(5);
 /// lock, so one of them does it rather than all at once.
 const STAGGER: Duration = Duration::from_secs(3);
 /// Between two grant ops for one server.
+#[cfg(not(test))]
 const GRANT_GAP: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const GRANT_GAP: Duration = Duration::from_secs(8);
 /// After the relay refused a new lock, and after it refused our chain.
 const RETRY_LOCK: Duration = Duration::from_secs(5);
 const RETRY_CHAIN: Duration = Duration::from_secs(60);

@@ -31,7 +31,7 @@ const IDENT: usize = 52;
 
 /// What the capped families, 512 live members and one settling may weigh together
 /// (DESIGN section 34): the rest of the checkpoint is departed members' records.
-const BUDGET: usize = 12 * MIB;
+const BUDGET: usize = 12 * MIB + MIB / 2;
 
 /// Live members: the MLS group's own cap (DESIGN 30b), which no constant here names.
 const LIVE_MEMBERS: usize = 512;
@@ -56,7 +56,7 @@ enum Owner {
 const FAMILIES: &[(&str, f64, Owner, &[&str])] = &[
     ("channels", 2.75, Owner::Here, &["channels", "stamps.channels"]),
     ("layout", 0.3, Owner::Here, &["channel_layout", "stamps.layout"]),
-    ("pins", 1.35, Owner::Here, &["pinned_messages", "pinned_by", "pinned_post_author", "stamps.pins", "stamps.pin_floor"]),
+    ("pins", 1.32, Owner::Here, &["pinned_messages", "pinned_by", "pinned_post_author", "stamps.pins", "stamps.pin_floor"]),
     ("grants", 0.5, Owner::Here, &["channel_grants"]),
     ("labels and assignments", 1.8, Owner::Here, &["labels", "label_assignments", "stamps.labels", "stamps.assigned"]),
     (
@@ -84,7 +84,7 @@ const FAMILIES: &[(&str, f64, Owner, &[&str])] = &[
         ],
     ),
     ("join key and lock", 0.45, Owner::SessionA, &["join_secret", "join_secrets_retired", "join_lock"]),
-    ("carried retires and re-folds", 0.77, Owner::SessionA, &["cp_retired", "cp_endorsed", "cp_posts_until", "cp_refolded"]),
+    ("carried retires and re-folds", 1.30, Owner::SessionA, &["cp_retired", "cp_endorsed", "cp_posts_until", "cp_refolded"]),
     ("the settling", 0.27, Owner::SessionA, &["cp_settles", "cp_roster"]),
     // Never in the state JSON (`skip_serializing`): its rows live in `crdt_ops`.
     ("op log", 0.0, Owner::Here, &["op_log"]),
@@ -611,12 +611,12 @@ fn ids_of_keys_are_52_characters() {
 /// This track's families at their caps, each within its share. Measured Dec 5 at the
 /// worst bytes: channels 2.75, layout 0.29, pins 1.31, grants 0.50, labels 1.75, emotes
 /// 0.08, settings 0.29, 512 live members 2.45, bans 0.56, withdrawn asks 0.28 MiB; the
-/// 3.98 MiB the budget leaves hold 4083 typical departed identities (8.2 days of full
-/// pace) or 617 at their worst single span.
+/// 3.48 MiB the 12.5 MiB budget leaves hold 3571 typical departed identities (7.1 days of
+/// full pace) or 540 at their worst single span.
 #[test]
 fn the_state_at_every_cap_fits_one_checkpoint_and_one_settling() {
     let shares: f64 = FAMILIES.iter().map(|(_, share, _, _)| share).sum();
-    assert!(shares <= (BUDGET / MIB) as f64 + 1e-9, "the shares sum to {shares} MiB");
+    assert!(shares <= BUDGET as f64 / MIB as f64 + 1e-9, "the shares sum to {shares} MiB");
     // Every field the state persists is in exactly one family: a new one fails here until
     // it joins a family with its bound (`ServerState` has a field private to its module,
     // so no exhaustive pattern of it compiles outside).
@@ -636,12 +636,10 @@ fn the_state_at_every_cap_fits_one_checkpoint_and_one_settling() {
     assert!(ours.is_empty(), "over their share: {ours:?}{}", m.table);
 }
 
-/// The whole state, session A's families included, at the 12 MiB budget. Measured Dec 6
-/// with session A's caps: join key and lock 0.442, carried retires and re-folds 1.008,
-/// the settling 0.266 MiB (1.716 of the 1.49 A's shares may take; the whole state 11.975
-/// MiB). Ignored until Vitalik picks how A's families meet their shares.
+/// The whole state, session A's families included, at the 12.5 MiB budget. Measured Dec 6
+/// with session A's caps (1024 post windows): join key and lock 0.442, carried retires and
+/// re-folds 1.291, the settling 0.266 MiB; the whole state 12.258 MiB.
 #[test]
-#[ignore = "HOL-SEC-260 budget: session A's carried sets measure 1.008 MiB against a 0.77 share; a cap decision is pending"]
 fn the_whole_state_at_every_cap_fits_the_budget() {
     let m = measure();
     assert!(m.over.is_empty() && m.fits && m.total <= BUDGET, "over their share: {:?}{}", m.over.iter().map(|(f, _)| *f).collect::<Vec<_>>(), m.table);

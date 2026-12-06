@@ -97,7 +97,7 @@ under the cap, and the owner was not told.
   owner's first 8 keys always stay), the owner's 4 newest grants per key and anyone else's
   newest; the keeper grants only what the fold keeps, so no grant is handed back and forth.
   The chain (256 links) is unchanged: the relay re-verifies it from its base. A checkpoint
-  carries 256 endorsed refs, 256 post windows, at most 128 answered re-fold entries beside
+  carries 256 endorsed refs, 1,024 post windows, at most 128 answered re-fold entries beside
   the 256 unanswered, 64 review items a page with the continuation, and 1,024 answer keys
   in all. The signed shapes (`hollow-refold1`, `hollow-refold-answer1`) are unchanged.
 - **Upgrade.** These rules ship under one fold-rules generation bump (`FOLD_RULES` 3, shared
@@ -125,13 +125,13 @@ writes, which the next 0.15 owner checkpoint bounds again. A 0.14 entry listed w
 
 ## Residuals
 
-- OPEN (session A's families, a cap decision pending): with session A's caps the join key
-  and lock measure 0.442 MiB (was 53.36), the carried retires and re-folds 1.008 MiB (was
-  123.18), the settling 0.266 MiB, together 1.716 MiB against the 1.49 MiB A's shares may
-  take; the whole state at every cap with the largest settling is 11.975 MiB, inside the
-  12 MiB budget only through the slack in this track's shares.
-  `the_whole_state_at_every_cap_fits_the_budget` stays ignored until Vitalik picks the
-  rest. What the caps built so far cost:
+- The budget (Vitalik, Dec 6): the capped families, 512 live members and the largest
+  settling may weigh 12.5 MiB together (was 12). With session A's caps the join key and
+  lock measure 0.442 MiB (was 53.36), the carried retires and re-folds 1.291 MiB (was
+  123.18), the settling 0.266 MiB, together 1.999 MiB of the 2.02 MiB A's shares take
+  (pins gave 0.03 MiB of its share by agreement with session B: a share, not a cap); the
+  whole state at every cap with the largest settling is 12.258 MiB
+  (`the_whole_state_at_every_cap_fits_the_budget`). What session A's caps cost:
   - a staff device past the 256 grant keys of a change key holds no change key and cannot
     move the lock itself (with 8 devices each, more than 31 staff identities besides the
     owner); it asks no one, the fold simply never keeps its grant, and no keeper offers it;
@@ -146,16 +146,14 @@ writes, which the next 0.15 owner checkpoint bounds again. A 0.14 entry listed w
   - at most 128 answered re-fold entries ride a checkpoint (the oldest `at` going), and
     past 1,024 answer keys in all the oldest answers keep only their outcome, signed again
     by the writing owner device (their history shows that device and no item lists);
-  - 256 endorsed refs and 256 post windows in all. Endorsed refs live only until the ops
-    they name are folded into a checkpoint, so the cap limits ops of retired devices the
-    owner has not received yet. Post windows do NOT age out between bases: every removed
-    device keeps one for the server's life, so once 256 newer windows exist an old one is
-    dropped, and a replica that holds neither that window nor the retire refuses that
-    device's posts dated after the cut (in a busy server, roughly half a year of device
-    removals). Open for Vitalik: a per-window age bound or 0.16 compaction.
+  - 256 endorsed refs. They live only until the ops they name are folded into a
+    checkpoint, so the cap limits ops of retired devices the owner has not received yet;
+  - 1,024 post windows in all, 16 per author. Windows do not age out between bases: every
+    removed device keeps one for the server's life, so the bound counts removed devices,
+    not time.
 - Member records have no count bound in 0.15 (the span cap is the answerer's, `FOLD_PACE`):
-  what the budget leaves (3.98 MiB) holds about 4,080 departed identities at a typical 1 KB
-  (8 days of full default pace) or 617 at the worst single span (6.8 KB); 0.16 evicts
+  what the budget leaves (3.48 MiB) holds about 3,570 departed identities at a typical 1 KB
+  (7 days of full default pace) or 540 at the worst single span (6.8 KB); 0.16 evicts
   departed members.
 - An element op that reaches a replica more than 90 days late is decided by the floor and
   lost, an access-tightening one (a restriction, a revocation, an unassignment) included.

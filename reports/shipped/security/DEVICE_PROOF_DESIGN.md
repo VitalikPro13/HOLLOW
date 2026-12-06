@@ -823,8 +823,10 @@ The writer builds both carried sets by four rules:
    with `seen_ms < T`; it sets `until_ms = T` for each dropped device.
 
 At most 256 refs (past it the oldest by clock go, and those ops need a fresh endorsement
-or a proof) and 16 post windows per author identity, 256 in all (the smallest go first;
-HOL-SEC-260, the checkpoint budget).
+or a proof) and 16 post windows per author identity, 1,024 in all (the smallest go first;
+HOL-SEC-260, the checkpoint budget). Windows never age out between bases: every removed
+device keeps one for the server's life, so the bound is 1,024 removed devices, not a span
+of time.
 
 Readers: an op that an entry of the base names reads as `Counted` when its proof verifies
 for `device` and the entry's `by` is `Counted` in the reader's view (section 10, step 6).
@@ -2428,7 +2430,7 @@ title and description caps, 4 KiB fields, 512 KiB thumbnail). Push fetch stores 
 | `DeviceRetired` | 256 refs per op, ranked first in the author's quota group, at most 64 undominated per author | that author's own oldest park |
 | `cp_retired` | the DR ids since the parent | bounded by the line above |
 | `cp_endorsed` | 256 refs, each entry with its DR id and signer (HOL-SEC-260) | oldest by clock go |
-| `cp_posts_until` | 16 per author identity, 256 in all, each with its DR id and signer (HOL-SEC-260) | smallest values go |
+| `cp_posts_until` | 16 per author identity, 1,024 in all, each with its DR id and signer (HOL-SEC-260) | smallest values go |
 | `SettleSign` (settle marks) | one op per (settling id, signing device), the lower (ms, counter, id) kept; at most 8 per settling id, 32 settling ids per server, about 1 KB each | marks with no counted signer first; then each mark charged to its lightest counted signer, the device charged the most loses its smallest (generation, settling id) first (RC32-9, R33-6) |
 | `SettlePin` | one stored copy per parent content id, 32 MiB per server | evicted with the last `SettleSign` naming it |
 | `FloorMark` | stored only from a member of the named checkpoint with that checkpoint held; at most 4 per member identity (counted first, then the lowest named), 512 authors per server, in the author's quota group | per identity the order's tail; past 512 authors, by (counted, names a kept pin, lowest named, id) (RC32-6) |

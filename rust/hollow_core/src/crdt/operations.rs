@@ -933,7 +933,7 @@ pub struct PostsUntil {
 
 /// Post windows a checkpoint carries per author identity and in all (section 14).
 pub const MAX_POSTS_UNTIL_PER_AUTHOR: usize = 16;
-pub const MAX_POSTS_UNTIL: usize = 256;
+pub const MAX_POSTS_UNTIL: usize = 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endorsement {
