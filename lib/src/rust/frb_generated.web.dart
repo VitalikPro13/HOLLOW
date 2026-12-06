@@ -130,6 +130,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DiscoveredPeer dco_decode_box_autoadd_discovered_peer(dynamic raw);
 
   @protected
+  double dco_decode_box_autoadd_f_64(dynamic raw);
+
+  @protected
   GameCardDetails dco_decode_box_autoadd_game_card_details(dynamic raw);
 
   @protected
@@ -546,6 +549,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ChannelHistoryCoverage? dco_decode_opt_box_autoadd_channel_history_coverage(
     dynamic raw,
   );
+
+  @protected
+  double? dco_decode_opt_box_autoadd_f_64(dynamic raw);
 
   @protected
   GameCardDetails? dco_decode_opt_box_autoadd_game_card_details(dynamic raw);
@@ -987,6 +993,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DiscoveredPeer sse_decode_box_autoadd_discovered_peer(
     SseDeserializer deserializer,
   );
+
+  @protected
+  double sse_decode_box_autoadd_f_64(SseDeserializer deserializer);
 
   @protected
   GameCardDetails sse_decode_box_autoadd_game_card_details(
@@ -1535,6 +1544,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  double? sse_decode_opt_box_autoadd_f_64(SseDeserializer deserializer);
+
+  @protected
   GameCardDetails? sse_decode_opt_box_autoadd_game_card_details(
     SseDeserializer deserializer,
   );
@@ -2077,6 +2089,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     DiscoveredPeer self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_box_autoadd_f_64(double self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_game_card_details(
@@ -2794,6 +2809,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     ChannelHistoryCoverage? self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_opt_box_autoadd_f_64(double? self, SseSerializer serializer);
 
   @protected
   void sse_encode_opt_box_autoadd_game_card_details(

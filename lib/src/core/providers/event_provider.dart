@@ -952,7 +952,7 @@ class EventStreamNotifier extends Notifier<bool> {
         _syncTimeouts[serverId]?.cancel();
         _syncTimeouts.remove(serverId);
         ref.read(syncingPeersProvider.notifier).clearServer(serverId);
-        ref.read(syncProgressProvider.notifier).clearServer(serverId);
+        ref.read(syncProgressProvider.notifier).completed(serverId);
         ref.read(syncStatusProvider.notifier).setStatus(
             serverId, ServerSyncStatus.synced);
         // A page may have started or filled what a late joiner lacks.
@@ -1023,7 +1023,9 @@ class EventStreamNotifier extends Notifier<bool> {
             :final channelId,
             :final receivedCount,
             :final totalCount,
-            :final older):
+            :final older,
+            :final reached,
+            :final done):
         debugPrint(
             '[HOLLOW] Sync progress: $receivedCount/$totalCount for $channelId in $serverId');
         // Reset sync timeout — progress is happening.
@@ -1040,7 +1042,9 @@ class EventStreamNotifier extends Notifier<bool> {
         });
         ref.read(syncProgressProvider.notifier).updateProgress(
             serverId, receivedCount, totalCount,
-            olderChannel: older ? channelId : null);
+            olderChannel: older ? channelId : null,
+            reached: reached,
+            done: done);
 
       case NetworkEvent_RoleChanged(:final serverId, :final peerId, :final newRole):
         debugPrint('[HOLLOW] Role changed: $peerId is now $newRole in $serverId');

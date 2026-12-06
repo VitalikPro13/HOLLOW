@@ -8,6 +8,7 @@ import 'package:hollow/src/ui/chat/relay_denied_notice.dart';
 import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
+import 'package:hollow/src/ui/chat/older_history_line.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/overlay_anchor.dart';
@@ -2832,7 +2833,9 @@ class _ChannelConnectionStatus extends ConsumerWidget {
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            _SyncIndicator(serverId: serverId, channelId: channelId),
+            Flexible(
+                child:
+                    _SyncIndicator(serverId: serverId, channelId: channelId)),
             _VaultHealthIndicator(serverId: serverId),
           ],
         );
@@ -2876,22 +2879,29 @@ class _SyncIndicatorState extends ConsumerState<_SyncIndicator> {
     final hollow = HollowTheme.of(context);
     final syncStatus = ref.watch(serverSyncStatusProvider(widget.serverId));
     final progress = ref.watch(syncProgressProvider)[widget.serverId];
-    final older = progress?.olderChannels.contains(widget.channelId) ?? false;
+    final older = progress?.older[widget.channelId];
 
     Widget line(Widget mark, String label, Color color) => Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             mark,
             const SizedBox(width: HollowSpacing.xs),
-            Text(label, style: HollowTypography.caption.copyWith(color: color)),
+            Flexible(
+              child: Text(label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: HollowTypography.caption.copyWith(
+                      color: color,
+                      fontFeatures: const [FontFeature.tabularFigures()])),
+            ),
           ],
         );
 
-    if (older &&
+    if (older != null &&
         syncStatus != ServerSyncStatus.failed &&
         syncStatus != ServerSyncStatus.retrying) {
-      return line(
-          const HollowSpinner(), 'Loading older messages', hollow.textSecondary);
+      return OlderHistoryLine(progress: older);
     }
     switch (syncStatus) {
       case ServerSyncStatus.syncing:
@@ -2909,7 +2919,9 @@ class _SyncIndicatorState extends ConsumerState<_SyncIndicator> {
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            line(StatusDot(color: hollow.error), 'Sync failed', hollow.error),
+            Flexible(
+                child: line(
+                    StatusDot(color: hollow.error), 'Sync failed', hollow.error)),
             const SizedBox(width: HollowSpacing.xs),
             HollowButton.ghost(
               compact: true,

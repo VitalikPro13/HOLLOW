@@ -752,13 +752,18 @@ Accumulates sync progress per server. State is `Map<String, SyncProgress>`.
 ```
 receivedCount: int (default 0)
 totalCount: int (default 0)
+older: Map<String, OlderProgress>  // channel -> {loaded, reached (0..1 or null), at}
 ```
 
 ### Methods
 
-**`updateProgress(serverId, received, total)`** — ACCUMULATES onto existing progress. Adds `received` to current `receivedCount` and `total` to current `totalCount`. This means multiple sync batches from different peers are aggregated into a single running total per server.
+**`updateProgress(serverId, received, total, {olderChannel, reached, done})`** — without `olderChannel` it ACCUMULATES the catch-up's counts (batches from different peers add up per server). With `olderChannel` it REPLACES that channel's fill line (the node sends rows so far, never a delta, and keeps `reached` from going back); `done` removes it.
 
-**`clearServer(serverId)`** — removes the server entry. Called when sync completes or the server is deselected.
+**`completed(serverId)`** — `MessageSyncCompleted`: the catch-up counts start over, older lines stay (descending pages complete in batches mid-fill; clearing them blinked the line every batch).
+
+**`clearServer(serverId)`** — removes the server entry (`MessageSyncFailed`).
+
+**Older-line ageing.** Any older event of a server refreshes the age of EVERY line of that server: the node fills a server's channels in turn and keeps each line while any page of the server lands, so a channel waiting its turn is not stale. A line untouched for 30 s (`staleOlder`) goes at the next event AND on a one-shot timer armed for the oldest line (a restarted node never sends its `done`; nothing else may arrive). The clock is `SyncProgressNotifier.now` (tests move it). Tests `test/sync_progress_provider_test.dart`.
 
 ### Usage
 The UI reads `syncProgressProvider[serverId]` to display a progress indicator (e.g. "Syncing 142/500 messages..."). The accumulation pattern means each batch notification adds to the running total rather than replacing it.

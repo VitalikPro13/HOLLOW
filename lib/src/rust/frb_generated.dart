@@ -18635,6 +18635,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  double dco_decode_box_autoadd_f_64(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as double;
+  }
+
+  @protected
   GameCardDetails dco_decode_box_autoadd_game_card_details(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_game_card_details(raw);
@@ -19905,6 +19911,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           receivedCount: dco_decode_u_32(raw[3]),
           totalCount: dco_decode_u_32(raw[4]),
           older: dco_decode_bool(raw[5]),
+          reached: dco_decode_opt_box_autoadd_f_64(raw[6]),
+          done: dco_decode_bool(raw[7]),
         );
       case 33:
         return NetworkEvent_RoleChanged(
@@ -20629,6 +20637,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     return raw == null
         ? null
         : dco_decode_box_autoadd_channel_history_coverage(raw);
+  }
+
+  @protected
+  double? dco_decode_opt_box_autoadd_f_64(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_f_64(raw);
   }
 
   @protected
@@ -22451,6 +22465,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_discovered_peer(deserializer));
+  }
+
+  @protected
+  double sse_decode_box_autoadd_f_64(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_f_64(deserializer));
   }
 
   @protected
@@ -24357,12 +24377,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         var var_receivedCount = sse_decode_u_32(deserializer);
         var var_totalCount = sse_decode_u_32(deserializer);
         var var_older = sse_decode_bool(deserializer);
+        var var_reached = sse_decode_opt_box_autoadd_f_64(deserializer);
+        var var_done = sse_decode_bool(deserializer);
         return NetworkEvent_MessageSyncProgress(
           serverId: var_serverId,
           channelId: var_channelId,
           receivedCount: var_receivedCount,
           totalCount: var_totalCount,
           older: var_older,
+          reached: var_reached,
+          done: var_done,
         );
       case 33:
         var var_serverId = sse_decode_String(deserializer);
@@ -25397,6 +25421,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_channel_history_coverage(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  double? sse_decode_opt_box_autoadd_f_64(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_f_64(deserializer));
     } else {
       return null;
     }
@@ -27478,6 +27513,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_f_64(double self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_f_64(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_game_card_details(
     GameCardDetails self,
     SseSerializer serializer,
@@ -29166,6 +29207,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         receivedCount: final receivedCount,
         totalCount: final totalCount,
         older: final older,
+        reached: final reached,
+        done: final done,
       ):
         sse_encode_i_32(32, serializer);
         sse_encode_String(serverId, serializer);
@@ -29173,6 +29216,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_u_32(receivedCount, serializer);
         sse_encode_u_32(totalCount, serializer);
         sse_encode_bool(older, serializer);
+        sse_encode_opt_box_autoadd_f_64(reached, serializer);
+        sse_encode_bool(done, serializer);
       case NetworkEvent_RoleChanged(
         serverId: final serverId,
         peerId: final peerId,
@@ -30193,6 +30238,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_channel_history_coverage(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_f_64(double? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_f_64(self, serializer);
     }
   }
 

@@ -118,6 +118,7 @@ import 'package:hollow/src/core/services/at_rest.dart';
 import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/ui/components/hollow_sheet.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
+import 'package:hollow/src/ui/chat/older_history_line.dart';
 import 'package:hollow/src/ui/chat/server_recovery_notices.dart';
 import 'package:hollow/src/ui/components/wallpaper_backdrop.dart';
 import 'package:hollow/src/core/color_utils.dart';
@@ -2150,15 +2151,20 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   Widget _buildSyncIndicator(HollowTheme hollow) {
     final status = ref.watch(serverSyncStatusProvider(widget.serverId!));
-    final older = ref
-            .watch(syncProgressProvider)[widget.serverId!]
-            ?.olderChannels
-            .contains(widget.channelId) ??
-        false;
+    final older =
+        ref.watch(syncProgressProvider)[widget.serverId!]?.older[widget.channelId];
     switch (status) {
-      case _ when older &&
+      case _ when older != null &&
           status != ServerSyncStatus.failed &&
           status != ServerSyncStatus.retrying:
+        return Container(
+          padding: const EdgeInsets.symmetric(
+            horizontal: HollowSpacing.md,
+            vertical: HollowSpacing.xs,
+          ),
+          color: hollow.surface,
+          child: OlderHistoryLine(progress: older),
+        );
       case ServerSyncStatus.syncing:
       case ServerSyncStatus.retrying:
         final isRetrying = status == ServerSyncStatus.retrying;
@@ -2174,11 +2180,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
               HollowSpinner(color: isRetrying ? hollow.warning : null),
               const SizedBox(width: HollowSpacing.sm),
               Text(
-                isRetrying
-                    ? 'Retrying sync...'
-                    : older
-                        ? 'Loading older messages'
-                        : 'Syncing...',
+                isRetrying ? 'Retrying sync...' : 'Syncing...',
                 style: HollowTypography.caption.copyWith(
                   color: isRetrying ? hollow.warning : hollow.textSecondary,
                 ),

@@ -9154,7 +9154,9 @@ async fn drive_history_fill(
         .map(|(sid, _)| sid.clone())
         .collect();
     channel_asks.set_cap(server_states.values().map(|s| s.channels.len()).sum());
-    channel_asks.history.retain_servers(&held);
+    for (sid, cid, line) in channel_asks.history.retain_servers(&held) {
+        let _ = event_tx.send(super::sync_handler::fill_line_event(&sid, &cid, line)).await;
+    }
     let ready = |sid: &str| {
         ws_room_peers.get(sid).is_some_and(|p| !p.is_empty()) && mls.as_ref().is_some_and(|m| m.has_group(sid))
     };
@@ -9214,9 +9216,9 @@ async fn drive_history_fill(
     }
     let mobile = super::age_gate::Platform::current() != super::age_gate::Platform::Desktop;
     let mut history = std::mem::take(&mut channel_asks.history);
-    let wanted = {
+    let (wanted, lines_ended) = {
         let asks = &*channel_asks;
-        history.tick(&super::history_fill::Tick {
+        let wanted = history.tick(&super::history_fill::Tick {
             now,
             mobile,
             backgrounded: super::ws_client::backgrounded(),
@@ -9227,9 +9229,14 @@ async fn drive_history_fill(
             tail_in_flight: &|sid, cid| asks.fill_in_flight(sid, cid, now) && asks.fill_kind(sid, cid) == Some(DescKind::Tail),
             claim_pending: &|sid, cid| asks.claim_of(sid, cid).is_some(),
             holders_sig: &room_sig,
-        })
+        });
+        let ended = history.lines_ended(now, &|sid, cid| store.channel_hole_open(sid, cid), &|sid, cid| asks.fill_in_flight(sid, cid, now));
+        (wanted, ended)
     };
     channel_asks.history = history;
+    for (sid, cid, line) in lines_ended {
+        let _ = event_tx.send(super::sync_handler::fill_line_event(&sid, &cid, line)).await;
+    }
     for ask in wanted {
         let Some(state) = server_states.get(&ask.sid) else { continue };
         let mut via = super::sync_handler::Via::Paced(frame_budget, device_peer_id);
@@ -11139,7 +11146,12 @@ async fn handle_incoming_request_inner(
                             received_count,
                             total_count,
                             older,
+                            reached: None,
+                            done: false,
                         }).await;
+                    }
+                    if let Some(line) = landed.fill {
+                        let _ = event_tx.send(super::sync_handler::fill_line_event(&sid, &cid, line)).await;
                     }
                     if landed.completed {
                         let _ = event_tx.send(NetworkEvent::MessageSyncCompleted {

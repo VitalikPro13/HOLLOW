@@ -24,9 +24,15 @@ import 'package:hollow/src/core/providers/sync_progress_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/frb_generated.dart';
+import 'package:hollow/src/theme/hollow_spacing.dart';
+import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/channel_chat_pane.dart';
+import 'package:hollow/src/ui/chat/chat_pane_shared.dart';
 import 'package:hollow/src/ui/chat/channel_paging.dart';
+import 'package:hollow/src/ui/chat/older_history_line.dart';
+import 'package:hollow/src/ui/components/hollow_progress_bar.dart';
+import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
@@ -385,20 +391,58 @@ void main() {
       _expectEachOnce(_rows(c));
     });
 
-    testWidgets('$where: older history arriving says so in the channel',
+    testWidgets(
+        '$where: older history arriving shows its count and how far back it reached',
         (tester) async {
       _db.fill(10);
       final c = await _pump(tester, phone: phone, roomOnline: true);
-      expect(find.text('Loading older messages'), findsNothing);
-      c.read(syncProgressProvider.notifier).updateProgress(kServerId1, 100, 0,
-          olderChannel: kChannelId1);
+      final progress = c.read(syncProgressProvider.notifier);
+      Finder mark(Type t) => find.descendant(
+          of: find.byType(OlderHistoryMark), matching: find.byType(t));
+      expect(find.textContaining('Loading older messages'), findsNothing);
+
+      progress.updateProgress(kServerId1, 0, 0, olderChannel: kChannelId1);
       await tester.pump();
-      expect(find.text('Loading older messages'), findsOneWidget);
+      expect(find.text('Loading older messages'), findsOneWidget,
+          reason: 'a line with nothing new yet shows a count of 0');
+
+      // No lowest point known: the count with the spinner, no bar.
+      progress.updateProgress(kServerId1, 240, 0, olderChannel: kChannelId1);
+      await tester.pump();
+      expect(find.text('Loading older messages, 240 so far'), findsOneWidget);
+      expect(mark(HollowSpinner), findsOneWidget);
+      expect(mark(HollowProgressBar), findsNothing);
+
+      progress.updateProgress(kServerId1, 1240, 0,
+          olderChannel: kChannelId1, reached: 0.4);
+      await tester.pump();
+      expect(find.text('Loading older messages, 1240 so far'), findsOneWidget);
+      expect(mark(HollowSpinner), findsNothing);
+      final bar = tester.widget<HollowProgressBar>(mark(HollowProgressBar));
+      expect(bar.value, 0.4);
+      final hollow = HollowTheme.of(tester.element(mark(HollowProgressBar)));
+      expect(bar.color, hollow.textSecondary,
+          reason: 'the bar is louder than the spinner it stands in for');
+      expect(bar.semanticLabel, 'How far back older messages have loaded');
+      expect(
+          tester.getTopLeft(find.text('Loading older messages, 1240 so far')).dx -
+              tester.getTopRight(mark(HollowProgressBar)).dx,
+          HollowSpacing.sm,
+          reason: 'the bar and its words sit one gap apart on both forms');
       expect(c.read(syncProgressProvider)[kServerId1]!.totalCount, 0,
           reason: 'older pages counted toward the catch-up');
-      c.read(syncProgressProvider.notifier).clearServer(kServerId1);
+
+      // Background pages complete in batches while the fill goes on.
+      progress.completed(kServerId1);
       await tester.pump();
-      expect(find.text('Loading older messages'), findsNothing);
+      expect(find.text('Loading older messages, 1240 so far'), findsOneWidget,
+          reason: 'a batch completing mid-fill hid the line');
+
+      progress.updateProgress(kServerId1, 1300, 0,
+          olderChannel: kChannelId1, reached: 1, done: true);
+      await tester.pump();
+      expect(find.textContaining('Loading older messages'), findsNothing,
+          reason: 'the line outlived its fill');
     });
 
     testWidgets('$where: about 1,000 rows stay in memory, and scrolling back loads forward',
@@ -1006,6 +1050,63 @@ void main() {
     expect(_rows(c).length, 250);
     _expectEachOnce(_rows(c));
   });
+
+  // e15-fillbar fix round: the desktop header gives the line what the title
+  // leaves, and the label ellipsizes; it never overflows.
+  for (final w in [480.0, 520.0, 560.0, 600.0, 640.0, 700.0, 800.0]) {
+    for (final (n, r) in [(0, null), (1240, 0.4), (123456, 0.4)]) {
+      testWidgets(
+          'desktop header at pane width $w with $n older rows and bar $r fits',
+          (tester) async {
+        _db.fill(10);
+        final c = await _pump(tester, phone: false, roomOnline: true);
+        tester.view.physicalSize = Size(w, 800);
+        await tester.pump();
+        c.read(syncProgressProvider.notifier).updateProgress(kServerId1, n, 0,
+            olderChannel: kChannelId1, reached: r);
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: 'the header overflowed');
+        final line = find.byType(OlderHistoryLine);
+        if (w >= 560) {
+          expect(line, findsOneWidget, reason: 'the line went at $w');
+        }
+        if (line.evaluate().isNotEmpty) {
+          final header = tester.getRect(find.byType(ChatHeaderBar));
+          final shown = tester.getRect(line);
+          expect(shown.left >= header.left && shown.right <= header.right,
+              isTrue,
+              reason: 'the line $shown ran outside the header $header');
+          final title = tester.getRect(find.text(testChannels[kChannelId1]!.name));
+          expect(title.right <= shown.left, isTrue,
+              reason: 'the line covered the title');
+        }
+        c.read(syncProgressProvider.notifier).clearServer(kServerId1);
+        await tester.pump();
+      });
+    }
+  }
+
+  for (final w in [320.0, 375.0]) {
+    testWidgets('phone line at width $w with 123456 older rows fits',
+        (tester) async {
+      _db.fill(10);
+      final c = await _pump(tester, phone: true);
+      tester.view.physicalSize = Size(w, 800);
+      await tester.pump();
+      // The route's own header runs 3 px over at 320 before any line shows
+      // (not this line's doing); an overflow is reported once per box, so
+      // what follows catches only the line's.
+      tester.takeException();
+      c.read(syncProgressProvider.notifier).updateProgress(kServerId1, 123456, 0,
+          olderChannel: kChannelId1, reached: 0.4);
+      await tester.pump();
+      expect(tester.takeException(), isNull, reason: 'the line overflowed');
+      final shown = tester.getRect(find.byType(OlderHistoryLine));
+      expect(shown.right <= w, isTrue, reason: 'the line ran off the screen');
+      c.read(syncProgressProvider.notifier).clearServer(kServerId1);
+      await tester.pump();
+    });
+  }
 }
 
 /// A message row (`chatRow` keys each row by its message id).

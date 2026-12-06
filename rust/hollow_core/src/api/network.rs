@@ -226,7 +226,12 @@ pub enum NetworkEvent {
     MessageSyncStarted { server_id: String, peer_id: String },
     MessageSyncCompleted { server_id: String, new_message_count: u32 },
     MessageSyncFailed { server_id: String, error: String },
-    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool },
+    /// A catch-up's "N of M", or with `older` a newest-first fill's line of a channel:
+    /// `received_count` = rows this device took in so far in that fill (`total_count` 0),
+    /// `reached` = how far down from where it began to its lowest point (0 to 1, never
+    /// lower than before; `None` = no lowest point known), `done` = the fill ended or
+    /// stalled. Older lines outlive `MessageSyncCompleted` (it comes in batches mid-fill).
+    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool, reached: Option<f64>, done: bool },
     RoleChanged { server_id: String, peer_id: String, new_role: String },
     DmSyncCompleted { peer_id: String, new_message_count: u32 },
     // -- Profile events (Phase 3.5) --
@@ -1007,8 +1012,8 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::MessageSyncFailed { server_id, error } => {
             NetworkEvent::MessageSyncFailed { server_id, error }
         }
-        node::NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, older } => {
-            NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, older }
+        node::NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, older, reached, done } => {
+            NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, older, reached, done }
         }
         node::NetworkEvent::RoleChanged { server_id, peer_id, new_role } => {
             NetworkEvent::RoleChanged { server_id, peer_id, new_role }

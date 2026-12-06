@@ -19686,12 +19686,16 @@ impl SseDecode for crate::api::network::NetworkEvent {
                 let mut var_receivedCount = <u32>::sse_decode(deserializer);
                 let mut var_totalCount = <u32>::sse_decode(deserializer);
                 let mut var_older = <bool>::sse_decode(deserializer);
+                let mut var_reached = <Option<f64>>::sse_decode(deserializer);
+                let mut var_done = <bool>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::MessageSyncProgress {
                     server_id: var_serverId,
                     channel_id: var_channelId,
                     received_count: var_receivedCount,
                     total_count: var_totalCount,
                     older: var_older,
+                    reached: var_reached,
+                    done: var_done,
                 };
             }
             33 => {
@@ -20912,6 +20916,17 @@ impl SseDecode for Option<crate::api::storage::ChannelHistoryCoverage> {
             return Some(<crate::api::storage::ChannelHistoryCoverage>::sse_decode(
                 deserializer,
             ));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<f64> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<f64>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -25659,6 +25674,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 received_count,
                 total_count,
                 older,
+                reached,
+                done,
             } => [
                 32.into_dart(),
                 server_id.into_into_dart().into_dart(),
@@ -25666,6 +25683,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 received_count.into_into_dart().into_dart(),
                 total_count.into_into_dart().into_dart(),
                 older.into_into_dart().into_dart(),
+                reached.into_into_dart().into_dart(),
+                done.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::RoleChanged {
@@ -30372,6 +30391,8 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 received_count,
                 total_count,
                 older,
+                reached,
+                done,
             } => {
                 <i32>::sse_encode(32, serializer);
                 <String>::sse_encode(server_id, serializer);
@@ -30379,6 +30400,8 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 <u32>::sse_encode(received_count, serializer);
                 <u32>::sse_encode(total_count, serializer);
                 <bool>::sse_encode(older, serializer);
+                <Option<f64>>::sse_encode(reached, serializer);
+                <bool>::sse_encode(done, serializer);
             }
             crate::api::network::NetworkEvent::RoleChanged {
                 server_id,
@@ -31483,6 +31506,16 @@ impl SseEncode for Option<crate::api::storage::ChannelHistoryCoverage> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::api::storage::ChannelHistoryCoverage>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<f64> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <f64>::sse_encode(value, serializer);
         }
     }
 }

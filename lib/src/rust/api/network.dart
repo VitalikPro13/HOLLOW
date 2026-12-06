@@ -1788,12 +1788,20 @@ sealed class NetworkEvent with _$NetworkEvent {
     required String serverId,
     required String error,
   }) = NetworkEvent_MessageSyncFailed;
+
+  /// A catch-up's "N of M", or with `older` a newest-first fill's line of a channel:
+  /// `received_count` = rows this device took in so far in that fill (`total_count` 0),
+  /// `reached` = how far down from where it began to its lowest point (0 to 1, never
+  /// lower than before; `None` = no lowest point known), `done` = the fill ended or
+  /// stalled. Older lines outlive `MessageSyncCompleted` (it comes in batches mid-fill).
   const factory NetworkEvent.messageSyncProgress({
     required String serverId,
     required String channelId,
     required int receivedCount,
     required int totalCount,
     required bool older,
+    double? reached,
+    required bool done,
   }) = NetworkEvent_MessageSyncProgress;
   const factory NetworkEvent.roleChanged({
     required String serverId,
