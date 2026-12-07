@@ -169,6 +169,12 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
         final ids = Set.of(_dirty);
         _dirty.clear();
         try {
+          // A phone reads the hidden set with the list: a server Rust lists once it
+          // knows what it is (a settle) is otherwise filed under the stale set until
+          // the next AgeGateChanged. The hold is kept as it is.
+          if (ref.read(ageGateModeProvider) != AgeGateMode.desktop) {
+            await ref.read(ageGateProvider.notifier).load();
+          }
           final servers = await crdt_api.getJoinedServers();
           _applyUpdates(ids, servers);
         } catch (e) {

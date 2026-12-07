@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::crdt::server_state::ServerState;
+use crate::crdt::server_state::{Anchor, ServerState};
 use crate::storage::MessageStore;
 
 /// The identity's choice for its phones, as JSON [`AgeGateEntry`].
@@ -261,6 +261,42 @@ pub(crate) fn join_consent_at(db_path: &str, db_passphrase: &str, server_id: &st
 /// The 18+ consent an automatic join from this device carries: only a yes it holds.
 pub(crate) fn own_consent_at(db_path: &str, db_passphrase: &str, server_id: &str) -> bool {
     join_consent_at(db_path, db_passphrase, server_id, false)
+}
+
+/// What our answer to a join says of the server's 18+ flag (HOL-SEC-285): our own fold's
+/// bit, and only while we are the owner of an anchored server.
+pub(crate) fn owner_word(state: &ServerState, local_master: &str) -> Option<bool> {
+    (state.anchor() != Anchor::Legacy && state.current_owner().as_deref() == Some(local_master)).then(|| state.is_nsfw())
+}
+
+/// How old a join answer's seal may be for its owner's word to count (the live join
+/// window): an answer that waited at the relay may predate a flag set since.
+pub(crate) const JOIN_WORD_FRESH_MS: i64 = 15_000;
+
+/// Whether the answer completing our join settles the server at once (HOL-SEC-285): the
+/// anchored owner's own "not 18+" in a LIVE answer (never a parked or refused join's, and
+/// sealed within [`JOIN_WORD_FRESH_MS`]), from a device the
+/// server's view places under that owner, while our fold does not say 18+. The fold alone
+/// never settles: a join answer is budgeted, so a missing or "false" register may be
+/// missing a newer op. The owner may set the flag whenever it likes, and no partial answer
+/// can hide its role.
+pub(crate) fn join_answer_settles(
+    state: &ServerState,
+    answerer_master: Option<&str>,
+    word: Option<bool>,
+    live: bool,
+    sealed_ms: i64,
+    now_ms: i64,
+) -> bool {
+    let owner = state.current_owner();
+    live
+        && now_ms.saturating_sub(sealed_ms) <= JOIN_WORD_FRESH_MS
+        && word == Some(false)
+        && !state.is_nsfw()
+        && state.anchor() != Anchor::Legacy
+        && owner.is_some()
+        && state.anchor_owner() == owner
+        && answerer_master.is_some_and(|m| owner.as_deref() == Some(m))
 }
 
 /// [`note_settled`] on the node's database.
@@ -932,5 +968,63 @@ mod tests {
         let next = sibling_mute(&slow, Platform::Desktop, after.iter().map(|(k, v)| (k, v)), "me").unwrap();
         assert!(next.servers.contains(&b.to_string()));
         assert!(next.set_at > first.set_at, "the relay keeps the older set: the new flag never reaches the sleeping phone");
+    }
+
+    /// An anchored server (a 40-hex genesis id) owned by "owner", flagged as given.
+    fn joinfix_state(flag: Option<bool>) -> ServerState {
+        let mut s = ServerState::new("ab".repeat(20), "S".into(), "owner".into());
+        if let Some(on) = flag {
+            s.settings.insert("is_nsfw".into(), AdminLwwReg::new(on.to_string(), HlcTimestamp::zero(""), 0));
+        }
+        s
+    }
+
+    /// [`join_answer_settles`] for an answer sealed just now.
+    fn settles(state: &ServerState, answerer: Option<&str>, word: Option<bool>) -> bool {
+        join_answer_settles(state, answerer, word, true, NOW - 1_000, NOW)
+    }
+
+    #[test]
+    fn joinfix_a_stale_answer_settles_nothing() {
+        let clean = joinfix_state(None);
+        assert!(join_answer_settles(&clean, Some("owner"), Some(false), true, NOW - JOIN_WORD_FRESH_MS, NOW));
+        assert!(
+            !join_answer_settles(&clean, Some("owner"), Some(false), true, NOW - JOIN_WORD_FRESH_MS - 1, NOW),
+            "an answer that waited at the relay may predate a flag",
+        );
+        assert!(
+            !join_answer_settles(&clean, Some("owner"), Some(false), false, NOW - 1_000, NOW),
+            "a parked or refused join's answer settles nothing, however fresh its seal",
+        );
+    }
+
+    #[test]
+    fn joinfix_only_the_anchored_owners_not_18_plus_settles_a_join() {
+        let clean = joinfix_state(None);
+        assert_eq!(clean.anchor(), Anchor::Genesis, "precondition: anchored");
+        assert!(settles(&clean, Some("owner"), Some(false)), "the owner's own no settles");
+        assert!(!settles(&clean, Some("owner"), None), "an owner that said nothing (an old build) settles nothing");
+        assert!(!settles(&clean, Some("owner"), Some(true)), "an owner's yes never settles");
+        assert!(!settles(&clean, Some("admin"), Some(false)), "anyone but the owner settles nothing");
+        assert!(!settles(&clean, None, Some(false)), "a device the view does not place settles nothing");
+        assert!(!settles(&joinfix_state(Some(true)), Some("owner"), Some(false)), "our fold's 18+ wins");
+        assert!(settles(&joinfix_state(Some(false)), Some("owner"), Some(false)));
+
+        let legacy = ServerState::new("s".repeat(32), "S".into(), "owner".into());
+        assert_eq!(legacy.anchor(), Anchor::Legacy);
+        assert!(!settles(&legacy, Some("owner"), Some(false)), "a legacy server's owner is not fixed");
+
+        let mut pinned = joinfix_state(None);
+        pinned.owner_pin = Some("someone-else".into());
+        assert!(!settles(&pinned, Some("owner"), Some(false)), "an owner the anchor does not name");
+    }
+
+    #[test]
+    fn joinfix_only_the_anchored_owner_gives_its_word() {
+        assert_eq!(owner_word(&joinfix_state(None), "owner"), Some(false));
+        assert_eq!(owner_word(&joinfix_state(Some(true)), "owner"), Some(true));
+        assert_eq!(owner_word(&joinfix_state(None), "member"), None, "a member answering a join says nothing");
+        let legacy = ServerState::new("s".repeat(32), "S".into(), "owner".into());
+        assert_eq!(owner_word(&legacy, "owner"), None);
     }
 }

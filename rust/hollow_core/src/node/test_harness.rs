@@ -87871,6 +87871,63 @@ fn joinfix_join(server_id: &str, nsfw_confirmed: bool) -> NodeCommand {
     }
 }
 
+/// HOL-SEC-285: the owner's own word in its join answer settles a clean server before
+/// ServerJoined, so a closed phone lists it with the join, not after the catch-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn joinfix_the_owners_answer_settles_a_clean_server_with_the_join() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (_o, mut j, server_id) = joinfix_pair(&relay, 199, 200).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(joinfix_join(&server_id, false)).await.unwrap();
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(15), |ev| matches!(
+            ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id
+        ))
+        .await,
+        "the join completes",
+    );
+    // Read at the event: a settle that waits for the Welcome and the catch-up comes later.
+    assert!(super::age_gate::is_settled(&j.store(), &server_id), "the owner's answer did not settle the server");
+    let state = j.server_state(&server_id).expect("held");
+    assert!(
+        !super::age_gate::hidden(&j.store(), super::age_gate::Platform::Ios, &server_id, &state),
+        "a closed phone hides a clean server its owner vouched for",
+    );
+}
+
+/// An 18+ server is never settled by the join answer: the owner says it is 18+, and a
+/// closed phone keeps it hidden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn joinfix_an_18_plus_owners_answer_settles_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut j, server_id) = joinfix_pair(&relay, 201, 202).await;
+    o.cmd_tx
+        .send(NodeCommand::UpdateServerSetting { server_id: server_id.clone(), key: "is_nsfw".into(), value: "true".into() })
+        .await
+        .unwrap();
+    assert!(wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_nsfw())).await);
+    drain_events(&mut j);
+    j.cmd_tx.send(joinfix_join(&server_id, true)).await.unwrap();
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(15), |ev| matches!(
+            ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id
+        ))
+        .await,
+        "a computer's consent joins",
+    );
+    assert!(!super::age_gate::is_settled(&j.store(), &server_id), "an 18+ owner's answer settled the server");
+    let state = j.server_state(&server_id).expect("held");
+    assert!(super::age_gate::hidden(&j.store(), super::age_gate::Platform::Ios, &server_id, &state));
+}
+
 /// A lone join's commit does not wait out the 2 s batch tick: each joiner after a first
 /// (which also waits for the relay's first roster answer) holds the group within 900 ms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -87939,5 +87996,62 @@ async fn joinfix_a_request_to_an_accepted_friend_never_leaves_it_sent() {
         "a repeated request left the friend as {:?}",
         status(&a),
     );
+}
+
+/// A parked join's answer may have waited at the relay past a flag set since: its owner's
+/// word settles nothing, and the server waits for a catch-up as before (HOL-SEC-285).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn joinfix_a_parked_joins_answer_settles_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut j, server_id) = joinfix_pair(&relay, 210, 211).await;
+    relay.set_online(&o.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&o.device_id)).await);
+    drain_events(&mut j);
+    j.cmd_tx.send(joinfix_join(&server_id, false)).await.unwrap();
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(20), |ev| matches!(
+            ev, NetworkEvent::ServerJoinParked { server_id: sid } if *sid == server_id
+        ))
+        .await,
+        "with the owner away the join parks",
+    );
+    relay.set_online(&o.device_id, true);
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(30), |ev| matches!(
+            ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id
+        ))
+        .await,
+        "the owner's return answers the parked join",
+    );
+    assert!(!super::age_gate::is_settled(&j.store(), &server_id), "a parked join's answer settled the server");
+}
+
+/// A stranger's join (an invite link, no friendship) is settled by the owner's word too:
+/// the join answer's own rosters place the owner's device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn joinfix_a_strangers_join_is_settled_by_the_owners_word() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 212, 212, &[]).await;
+    sleep_ms(1500).await; // spawn stagger
+    let mut j = spawn_node_with_friends(&relay, 213, 213, &[]).await;
+    let server_id = create_server_and_wait(&mut o, "Strangers").await;
+    drain_events(&mut j);
+    j.cmd_tx.send(joinfix_join(&server_id, false)).await.unwrap();
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(20), |ev| matches!(
+            ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id
+        ))
+        .await,
+        "a stranger joins by the invite",
+    );
+    assert!(super::age_gate::is_settled(&j.store(), &server_id), "the owner's word did not settle a stranger's join");
 }
 

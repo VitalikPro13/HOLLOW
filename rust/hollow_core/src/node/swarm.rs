@@ -9502,6 +9502,8 @@ async fn handle_sync_response(
     page: Option<super::crdt_resync::FullPage>,
     digest: Option<crate::crdt::digest::DigestReply>,
     x: Option<Box<super::sync_ext::ReplyExt>>,
+    // When the sender sealed the frame.
+    frame_ts_ms: i64,
 ) {
         hollow_log!("[HOLLOW-CRDT] SyncResponse from {peer_str} for server {server_id}");
         #[cfg(test)]
@@ -9794,6 +9796,16 @@ async fn handle_sync_response(
                             room_code: server_id.clone(),
                         });
 
+                        // Before ServerJoined, so a phone's first list read already shows a
+                        // server its owner says is not 18+ (HOL-SEC-285).
+                        let word = x.as_ref().and_then(|x| x.adult);
+                        let live = !completed.parked && completed.refused.is_none();
+                        let answerer = joined_answerer(state, peer_str, db_path, db_passphrase);
+                        if super::age_gate::join_answer_settles(state, answerer.as_deref(), word, live, frame_ts_ms, super::types::now_ms()) {
+                            hollow_log!("[HOLLOW-AGEGATE] The owner's answer says {server_id} is not age-restricted");
+                            settle_age_gate_and_tell(event_tx, db_path, db_passphrase, &server_id).await;
+                        }
+
                         let _ = event_tx.send(NetworkEvent::ServerJoined {
                             server_id: server_id.clone(),
                             name: server_name,
@@ -10066,6 +10078,13 @@ async fn handle_sync_response(
                 }
             }
         }
+}
+
+/// The member the device that answered our join speaks for, when the server's own
+/// roster view places it under a member there.
+fn joined_answerer(state: &ServerState, device: &str, db_path: &str, db_passphrase: &str) -> Option<String> {
+    let store = crate::storage::MessageStore::lease(db_path, db_passphrase).ok()?;
+    super::server_rosters::place(&store, db_path, state, device).filter(|m| state.is_member(m))
 }
 
 /// A member's digest catch-up of `state` ended: what the server is flagged as is known
@@ -12521,7 +12540,7 @@ async fn handle_incoming_request_inner(
                 pending_server_joins, leave_book, awaiting_mls_after_parked_join, mls, mls_bootstrap_requested,
                 mls_welcome_grace, ws_cmd_tx, ws_room_peers, gossip_overlays, voice_channel_participants,
                 voice_channel_gossip_mode, channel_asks, db_path, db_passphrase, local_peer_str, peer_str, server_id, ops_json,
-                nonce, page, digest, x,
+                nonce, page, digest, x, frame_ts_ms,
             ))
             .await;
         }
@@ -13089,13 +13108,14 @@ async fn handle_incoming_request_inner(
                 if let Ok(ops_json) = serde_json::to_string(&all_ops) {
                     hollow_log!("[HOLLOW-CRDT] Sending snapshot + {} ops to joiner {peer_str}", all_ops.len());
                     let rosters = super::sync_rosters::join_answer_rosters(db_path, db_passphrase, state, all_ops.iter().copied());
+                    let adult = super::age_gate::owner_word(state, local_peer_str);
                     answer.reply(ws_cmd_tx, &HavenMessage::SyncResponse {
                         server_id: server_id.clone(),
                         ops_json,
                         nonce: None,
                         page: None,
                         digest: None,
-                        x: super::sync_ext::ReplyExt { rosters, ..Default::default() }.boxed(),
+                        x: super::sync_ext::ReplyExt { rosters, adult, ..Default::default() }.boxed(),
                     });
                 }
 

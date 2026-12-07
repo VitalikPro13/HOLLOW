@@ -179,7 +179,8 @@ void applyServerJoined(ProviderRead read,
 }
 
 /// Our own join on a phone that hides age-restricted servers: opened once Rust
-/// lists it (its catch-up says it is not one), never before.
+/// lists it (the owner's answer or a catch-up says it is not one), never before.
+/// Its joining row goes then, or when the wait runs out.
 void _openOnceListed(ProviderRead read, String serverId) {
   bool listedNow() {
     if (!read(serverListProvider).containsKey(serverId)) return false;
