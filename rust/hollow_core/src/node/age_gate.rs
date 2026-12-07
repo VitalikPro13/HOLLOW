@@ -376,6 +376,15 @@ pub(crate) fn overlay_push_prefs(prefs_json: &str, hidden: &[String]) -> Option<
     serde_json::to_string(&prefs).ok()
 }
 
+/// What the relay mutes: the servers this device hides, and every server we left with
+/// the leave kept for a restore's outcome (HOL-SEC-286), which nothing may wake us for.
+fn relay_muted(store: &MessageStore, hidden: &[String]) -> Vec<String> {
+    let mut muted: Vec<String> = hidden.iter().cloned().chain(super::settled_out::kept_leaves_in(store)).collect();
+    muted.sort_unstable();
+    muted.dedup();
+    muted
+}
+
 /// The hidden set the relay last got and the one Dart last heard, kept apart so a
 /// resend of the filters never swallows a move Dart has not heard.
 #[derive(Default)]
@@ -421,7 +430,8 @@ impl Sent {
             })
             .flatten();
         let force = force || (view.is_some() && view != self.view);
-        let (prefs, moved) = self.step(hidden, dart_prefs, force, tell_dart);
+        let muted = relay_muted(&store, &hidden);
+        let (prefs, moved) = self.step(hidden, muted, dart_prefs, force, tell_dart);
         let prefs = prefs.map(|json| {
             self.view = view;
             // Only this phone's own yes lifts its siblings' marks for it, never a computer's.
@@ -430,22 +440,22 @@ impl Sent {
         (prefs, moved.then(|| allowed_here(&store, platform)))
     }
 
-    /// The push filters to send now (Dart's own, hidden servers muted) when the hidden
-    /// set moved since the relay's copy or `force`, and whether a `tell_dart` caller
-    /// must report a move since Dart last heard. Nothing goes before Dart's own prefs:
-    /// the relay replaces the whole filter set, `~dm` mutes included.
-    fn step(&mut self, hidden: Vec<String>, dart_prefs: Option<&str>, force: bool, tell_dart: bool) -> (Option<String>, bool) {
+    /// The push filters to send now (Dart's own, `muted` servers at "nothing") when the
+    /// muted set moved since the relay's copy or `force`, and whether a `tell_dart` caller
+    /// must report a move of the `hidden` set since Dart last heard. Nothing goes before
+    /// Dart's own prefs: the relay replaces the whole filter set, `~dm` mutes included.
+    fn step(&mut self, hidden: Vec<String>, muted: Vec<String>, dart_prefs: Option<&str>, force: bool, tell_dart: bool) -> (Option<String>, bool) {
         let moved = tell_dart && self.told.as_ref().is_some_and(|before| *before != hidden);
         if tell_dart || self.told.is_none() {
-            self.told = Some(hidden.clone());
+            self.told = Some(hidden);
         }
         let Some(dart_prefs) = dart_prefs else { return (None, moved) };
-        if !force && self.relay.as_ref() == Some(&hidden) {
+        if !force && self.relay.as_ref() == Some(&muted) {
             return (None, moved);
         }
         let first = self.relay.is_none();
-        let prefs = if first && !force && hidden.is_empty() { None } else { overlay_push_prefs(dart_prefs, &hidden) };
-        self.relay = Some(hidden);
+        let prefs = if first && !force && muted.is_empty() { None } else { overlay_push_prefs(dart_prefs, &muted) };
+        self.relay = Some(muted);
         (prefs, moved)
     }
 }
@@ -894,28 +904,49 @@ mod tests {
     fn agegate_a_move_seen_by_a_prefs_resend_still_reaches_dart() {
         let mut sent = Sent::default();
         let prefs = Some("{}");
-        assert_eq!(sent.step(vec![], prefs, true, false), (Some("{}".into()), false), "Dart's first prefs, the baseline");
-        let (resend, moved) = sent.step(vec!["s".into()], prefs, true, false);
+        assert_eq!(sent.step(vec![], vec![], prefs, true, false), (Some("{}".into()), false), "Dart's first prefs, the baseline");
+        let (resend, moved) = sent.step(vec!["s".into()], vec!["s".into()], prefs, true, false);
         assert_eq!(level_of(&resend.unwrap(), "s"), "nothing", "a resend mutes the newly hidden server");
         assert!(!moved, "a caller that tells Dart nothing reports no move");
-        assert_eq!(sent.step(vec!["s".into()], prefs, false, true), (None, true), "the next tick still tells Dart");
-        assert_eq!(sent.step(vec!["s".into()], prefs, false, true), (None, false), "and only once");
-        let (_, moved) = sent.step(vec![], prefs, true, false);
+        assert_eq!(sent.step(vec!["s".into()], vec!["s".into()], prefs, false, true), (None, true), "the next tick still tells Dart");
+        assert_eq!(sent.step(vec!["s".into()], vec!["s".into()], prefs, false, true), (None, false), "and only once");
+        let (_, moved) = sent.step(vec![], vec![], prefs, true, false);
         assert!(!moved);
-        assert_eq!(sent.step(vec![], prefs, false, true), (None, true), "the server settling shows again");
+        assert_eq!(sent.step(vec![], vec![], prefs, false, true), (None, true), "the server settling shows again");
+    }
+
+    /// HOL-SEC-286: a server whose leave waits for a restore's outcome is muted at the
+    /// relay from the moment the leave is kept, and Dart never hears it as an age-gate move.
+    #[test]
+    fn hs286_a_kept_leave_is_muted_at_the_relay_and_no_age_move() {
+        let (_t, st) = store();
+        assert!(relay_muted(&st, &["a".into()]) == vec!["a".to_string()], "nothing kept yet");
+        st.save_setting("leave_pending:k", "1").unwrap();
+        assert_eq!(relay_muted(&st, &["a".into()]), vec!["a".to_string(), "k".to_string()], "the kept leave joins the muted set");
+        assert_eq!(relay_muted(&st, &["k".into()]), vec!["k".to_string()], "once");
+        let mut sent = Sent::default();
+        let prefs = Some("{}");
+        let (first, moved) = sent.step(vec![], relay_muted(&st, &[]), prefs, false, true);
+        assert_eq!(level_of(&first.expect("a kept leave alone sends the filters"), "k"), "nothing");
+        assert!(!moved, "a kept leave is no age-gate move");
+        assert_eq!(sent.step(vec![], relay_muted(&st, &[]), prefs, false, true), (None, false), "the relay holds it already");
+        st.delete_setting("leave_pending:k").unwrap();
+        let (lifted, moved) = sent.step(vec![], relay_muted(&st, &[]), prefs, false, true);
+        assert_eq!(lifted.as_deref(), Some("{}"), "a resolved kept leave lifts the mute");
+        assert!(!moved);
     }
 
     #[test]
     fn agegate_no_overlay_is_sent_before_darts_prefs() {
         let mut sent = Sent::default();
-        assert_eq!(sent.step(vec!["s".into()], None, false, true), (None, false), "a tick before Dart's prefs");
-        assert_eq!(sent.step(vec!["s".into()], None, true, false), (None, false), "a reconnect before Dart's prefs");
+        assert_eq!(sent.step(vec!["s".into()], vec!["s".into()], None, false, true), (None, false), "a tick before Dart's prefs");
+        assert_eq!(sent.step(vec!["s".into()], vec!["s".into()], None, true, false), (None, false), "a reconnect before Dart's prefs");
         let dart = r#"{"~dm":{"level":"nothing","channels":{"d1":"nothing"}}}"#;
-        let (first, _) = sent.step(vec!["s".into()], Some(dart), true, false);
+        let (first, _) = sent.step(vec!["s".into()], vec!["s".into()], Some(dart), true, false);
         let first = first.expect("Dart's prefs carry the overlay");
         assert_eq!(level_of(&first, "s"), "nothing");
         assert_eq!(level_of(&first, "~dm"), "nothing", "the DM mutes survive");
-        assert_eq!(sent.step(vec!["s".into()], Some(dart), false, true), (None, false), "the relay holds it already");
+        assert_eq!(sent.step(vec!["s".into()], vec!["s".into()], Some(dart), false, true), (None, false), "the relay holds it already");
     }
 
     #[test]

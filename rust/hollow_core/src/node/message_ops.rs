@@ -2934,6 +2934,11 @@ async fn live_channel_moderation_drop(
     db_path: &str,
     db_passphrase: &str,
 ) -> bool {
+    // HOL-SEC-286: a server our kept leave waits on takes in nothing new.
+    if super::settled_out::kept_leave(sid) {
+        hollow_log!("[HOLLOW-MOD] DROPPED channel message from {sender_peer_id} in {sid}/{cid}: our leave of the server waits for its restore");
+        return true;
+    }
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -5710,5 +5715,38 @@ mod t5b_live_changes {
         assert!(cache.get(SID, CID, "k4").is_none());
         let s = crate::storage::MessageStore::open(&path, &pass).unwrap();
         assert!(!s.channel_message_exists("k4"), "a peeked row reached the store");
+    }
+}
+
+#[cfg(test)]
+mod hs286_tests {
+    use super::*;
+
+    /// HOL-SEC-286: a server whose leave waits on its restore stores no live post, though
+    /// the sender may post there.
+    #[tokio::test]
+    async fn a_kept_leave_server_takes_no_live_post() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("live.db").to_string_lossy().into_owned();
+        let pass = "ac".repeat(32);
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let owner = "12D3KooWOwnerOwnerOwnerOwnerOwnerOwnerOwnerOwnerOwn".to_string();
+        let sid = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0";
+        let state = ServerState::new(sid.into(), "s".into(), owner.clone());
+        let cid = state.channels.keys().next().cloned().expect("the founder's channel");
+        let ts = crate::crdt::hlc::wall_clock_ms() as i64;
+        super::super::settled_out::with_kept_leaves(async {
+            let mut clock = SlowModeClock::default();
+            assert!(
+                !live_channel_moderation_drop(&state, &mut clock, &owner, sid, &cid, Some("m1"), false, ts, &path, &pass).await,
+                "precondition: the owner may post",
+            );
+            assert!(super::super::settled_out::Desk::default().keep_leave(&store, sid));
+            assert!(
+                live_channel_moderation_drop(&state, &mut clock, &owner, sid, &cid, Some("m2"), false, ts, &path, &pass).await,
+                "a kept leave's server took a live post",
+            );
+        })
+        .await;
     }
 }

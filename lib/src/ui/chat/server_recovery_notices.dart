@@ -34,6 +34,7 @@ String? serverMemberKnownName(WidgetRef ref, String serverId, String master) {
 /// Our own app no longer counting us closes it too (R-CR-19).
 String? recoveryComposerBlock(WidgetRef ref, String serverId) {
   if (ref.watch(serverHeldOutProvider(serverId))) return kHeldOutComposer;
+  if (ref.watch(serverRestoringProvider(serverId))) return kRestoringComposer;
   return ref.watch(serverRecoveryProvider(serverId)
           .select((r) => r.valueOrNull?.removedBy != null))
       ? kRemovedComposer
@@ -79,13 +80,14 @@ class ServerRecoveryNotices extends ConsumerWidget {
 
     final strips = <Widget>[];
     final remover = recovery?.removedBy;
-    if (ref.watch(serverHeldOutProvider(serverId))) {
+    final restoring = ref.watch(serverRestoringProvider(serverId));
+    if (ref.watch(serverHeldOutProvider(serverId)) || restoring) {
       final name = heldOutServerName(ref, serverId);
       strips.add(_NoticeStrip(
-        key: const ValueKey('held-out-banner'),
-        icon: LucideIcons.userX,
-        color: hollow.warning,
-        text: heldOutBanner(name),
+        key: ValueKey(restoring ? 'restoring-banner' : 'held-out-banner'),
+        icon: restoring ? LucideIcons.hourglass : LucideIcons.userX,
+        color: restoring ? hollow.textSecondary : hollow.warning,
+        text: restoring ? restoringBanner(name) : heldOutBanner(name),
         touch: touch,
         action: ({required expand}) => HollowButton.outline(
           danger: true,

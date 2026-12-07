@@ -373,6 +373,9 @@ pub(crate) fn file_header_refused(
     asked: bool,
 ) -> Option<&'static str> {
     let master = super::resolver::resolve(sender);
+    if sid.is_some_and(super::settled_out::kept_leave) {
+        return Some("our leave of the server waits for its restore");
+    }
     if let Some(sid) = sid {
         let reader = cid.zip(server_states.get(sid))
             .is_some_and(|(cid, s)| s.is_member(&master) && s.can_see_channel(&master, cid));
@@ -4823,6 +4826,16 @@ mod tests {
             file_header_refused(&store(), &states, "f1", Some("srv"), Some("srv-general"), &mallory, true).is_none(),
             "the holder we asked answers for Bob's file",
         );
+        // HOL-SEC-286: a server whose leave waits on its restore takes no file in.
+        crate::node::settled_out::with_kept_leaves(async {
+            assert!(crate::node::settled_out::Desk::default().keep_leave(&store(), "srv"));
+            assert_eq!(
+                file_header_refused(&store(), &states, "f1", Some("srv"), Some("srv-general"), &mallory, true),
+                Some("our leave of the server waits for its restore"),
+            );
+        })
+        .await;
+        let _ = store().delete_setting("leave_pending:srv");
 
         deliver_header(&states, &mut pending, &mut early, &bob, "f1", &path, &pass).await;
         assert_eq!(pending.remove("f1").map(|p| (p.sender, p.size)), Some((bob.clone(), 10)), "A-F7: the header's size bounds its stream");

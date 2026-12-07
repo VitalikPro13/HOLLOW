@@ -1147,6 +1147,19 @@ impl MockRelay {
         });
     }
 
+    /// `from` sends `data` to `target` in `room` through the relay's own direct path:
+    /// delivered now, or kept in the offline buffer for `target`'s next join of `room`.
+    pub(crate) fn send_direct_as(&self, room: &str, from: &str, target: &str, data: Vec<u8>) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        let data = inner.sealed_as(from, room, target, data);
+        inner.deliver_direct(room, from, target, data, true)
+    }
+
+    /// How many frames the offline buffer holds for `target` in `room`.
+    pub(crate) fn buffered_in(&self, target: &str, room: &str) -> usize {
+        self.inner.lock().unwrap().offline.get(target).map_or(0, |v| v.iter().filter(|m| m.room == room).count())
+    }
+
     /// Deliver `data` to `target` as a direct frame stamped `from`, byte for byte: what a
     /// relay can do with no key at all (an unsealed frame, or one sealed by someone else).
     #[allow(dead_code)]
@@ -4858,6 +4871,14 @@ fn crdt_broadcast_frame(server_id: &str, op: &crate::crdt::operations::CrdtOp) -
 
 /// Have `from` carry `msg` to `to` inside its own Olm session: what a member with a
 /// modified client can send, and the only way an Olm-lane message reaches anyone.
+/// As [`carry_as`], pinned to `room` with the HOL-SEC-286 reach (a hidden sender).
+async fn carry_as_in(from: &TestNode, to: &TestNode, room: &str, msg: super::types::HavenMessage) {
+    from.cmd_tx
+        .send(NodeCommand::TestCarryIn { device: to.device_id.clone(), room: room.to_string(), msg: Box::new(msg) })
+        .await
+        .unwrap();
+}
+
 async fn carry_as(from: &TestNode, to: &TestNode, msg: super::types::HavenMessage) {
     from.cmd_tx
         .send(NodeCommand::TestCarry { device: to.device_id.clone(), msg: Box::new(msg) })
@@ -79242,13 +79263,21 @@ async fn f5lr_a_member_a_settling_dropped_leaves_the_server_without_an_op() {
         f5lr_view(k, &sid).await,
     );
     assert!(j.live_server_state(&sid).await.is_some_and(|s| s.keeps_peer(&k_master)), "precondition: J still keeps K's seat");
+    // HOL-SEC-286: during the hold the leave is KEPT: hidden at once, nothing sent, the
+    // state kept and muted until the outcome reaches K.
     k.cmd_tx.send(NodeCommand::LeaveServer { server_id: sid.clone() }).await.unwrap();
-    assert!(wait_until(20, async || k.live_server_state(&sid).await.is_none()).await, "K keeps a server it cannot write a leave in");
-    assert!(wait_until(10, async || !stored(k)).await, "K's stored server outlived its leave");
-    assert!(k.mls_epoch(&sid).await.is_none(), "K kept the server's MLS group");
+    assert!(
+        wait_until(10, async || a16g_listing(k, &sid).await == Some(super::sync_handler::OwnListing::Hidden)).await,
+        "K's leave during the hold did not hide the server",
+    );
+    assert!(k.live_server_state(&sid).await.is_some(), "a kept leave keeps the state for the outcome");
     // J still seats K until the settling: nothing J posts reaches K's device.
     w3c1h_post(j, &[], &sid, &general, "f5lr-in-hold", &j.device_id).await;
     f5sl_choose(&w, &f).await;
+    // The owner's word that the settling dropped K resolves the kept leave: dropped, no op.
+    assert!(wait_until(60, async || k.live_server_state(&sid).await.is_none()).await, "K keeps a server it cannot write a leave in");
+    assert!(wait_until(10, async || !stored(k)).await, "K's stored server outlived its leave");
+    assert!(k.mls_epoch(&sid).await.is_none(), "K kept the server's MLS group");
     w3c1h_post(j, &[&f], &sid, &general, "f5lr-settled", &j.device_id).await;
     let reached = wait_until(5, async || !k.store().channel_post_proofs(&["f5lr-in-hold", "f5lr-settled"]).is_empty()).await;
     assert!(!reached && k.live_server_state(&sid).await.is_none(), "K, gone from the server, still reads it");
@@ -80547,7 +80576,7 @@ async fn a16g_expect_started(relay: &MockRelay, n: &TestNode, friend: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)]
 async fn a16g_a_member_a_settling_dropped_lists_its_server_held_out() {
-    use super::sync_handler::OwnListing::{HeldOut, Member};
+    use super::sync_handler::OwnListing::{HeldOut, Member, Restoring};
     let _g = test_guard();
     let w = f5sl_world([181, 182, 183, 184, 185, 186], false).await;
     let f = f5sl_offered(&w, (184, 187)).await;
@@ -80558,7 +80587,7 @@ async fn a16g_a_member_a_settling_dropped_lists_its_server_held_out() {
         "precondition: K's fold drops K and the recovery hold keeps it: {:?}",
         f5lr_view(k, &sid).await,
     );
-    assert_eq!(a16g_listing(k, &sid).await, Some(HeldOut), "K, during its hold");
+    assert_eq!(a16g_listing(k, &sid).await, Some(Restoring), "K, during its hold (HOL-SEC-286)");
     assert_eq!(a16g_listing(j, &sid).await, Some(Member), "J, a member, during the hold");
     f5sl_choose(&w, &f).await;
     assert!(
@@ -80566,7 +80595,7 @@ async fn a16g_a_member_a_settling_dropped_lists_its_server_held_out() {
         "the owner lists its own server",
     );
     assert_eq!(a16g_listing(j, &sid).await, Some(Member), "J, after the settling");
-    assert_eq!(a16g_listing(k, &sid).await, Some(HeldOut), "K, after the settling");
+    assert!(wait_until(60, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "K, after the settling, once the owner told it");
     drop((f, w));
 }
 /// R-CR-19 (review of a-ghostui, finding 1): on a server with no checkpoint, an owner's in-app
@@ -80669,10 +80698,18 @@ async fn a16g_a_member_past_the_floor_the_in_app_settling_keeps_is_never_listed_
     let m_id = master.peer_id();
     let (j_master, k_master) = (j.master_id.clone(), tag_kp(k_tag).peer_id());
     let (d1_id, d2_id) = (tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
+    // D2 away until the checkpoint lands, so D1 (the device the recovery drops) writes it:
+    // with D2's checkpoint the base never steps back and the scenario never runs.
+    relay.set_online(&d2.device_id, false);
     assert!(
         wait_until(60, async || j.live_server_state(&server_id).await.is_some_and(|s| s.base.as_ref().is_some_and(|b| b.state.is_member(&j_master)))).await,
         "precondition: D1's first checkpoint lists J",
     );
+    relay.set_online(&d2.device_id, true);
+    let cp_by = j.live_server_state(&server_id).await.and_then(|s| {
+        s.op_log.iter().find(|o| matches!(o.payload, P::ServerCheckpoint { .. })).and_then(|o| o.proven_device().map(str::to_string))
+    });
+    assert_eq!(cp_by.as_deref(), Some(d1_id.as_str()), "precondition: D1 wrote the checkpoint");
     // K joins with only D1 there to answer.
     relay.set_online(&j.device_id, false);
     relay.set_online(&d2.device_id, false);
@@ -80722,21 +80759,24 @@ async fn a16g_a_member_past_the_floor_the_in_app_settling_keeps_is_never_listed_
     let facts = (fact(&j, &j_master).await, fact(&k, &k_master).await, stepped, k_past_base);
     let (jl, kl) = (a16g_listing(&j, &server_id).await, a16g_listing(&k, &server_id).await);
 
+    // HOL-SEC-286: K's Leave during the hold is kept (hidden, nothing sent) until the
+    // settling decides; D2's settling keeps K, so the one signed leave goes then.
     k.cmd_tx.send(NodeCommand::LeaveServer { server_id: server_id.clone() }).await.unwrap();
-    let k_gone = wait_until(20, async || k.live_server_state(&server_id).await.is_none()).await;
+    let k_hidden = wait_until(10, async || a16g_listing(&k, &server_id).await == Some(OwnListing::Hidden)).await;
+    let k_kept_state = k.live_server_state(&server_id).await.is_some();
     relay.set_online(&d2.device_id, true);
     super::roster_book::merge_for_test(&d2.store(), &recovered, &m_id, &d2_id);
     super::roster_book::note_recovery_lost_since(&d2.store(), &recovered.base(), t_ms).unwrap();
     d2.cmd_tx.send(NodeCommand::RosterChanged { newly_revoked: vec![d1_id.clone()] }).await.unwrap();
     let settled = async |n: &TestNode| n.live_server_state(&server_id).await.is_some_and(|s| !s.in_recovery() && s.is_member(&j_master));
     let settled_ok = wait_until(60, async || settled(&j).await && settled(&d2).await).await;
-    let k_seat = async |n: &TestNode| n.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&k_master));
-    let k_seated = wait_until(20, async || k_seat(&j).await && k_seat(&d2).await).await;
-    let k_back = k.live_server_state(&server_id).await.is_some();
+    let k_out = async |n: &TestNode| n.live_server_state(&server_id).await.is_some_and(|s| !s.is_member(&k_master));
+    let k_left = wait_until(60, async || k_out(&j).await && k_out(&d2).await).await;
+    let k_gone = wait_until(20, async || k.live_server_state(&server_id).await.is_none()).await;
     assert_eq!(
-        (jl, kl),
-        (Some(OwnListing::Member), Some(OwnListing::Member)),
-        "a member the settling keeps was told it may no longer be a member (J, K); facts in the hold {facts:?}; K left={k_gone}; settled={settled_ok}; after the settling J and D2 seat K={k_seated}, K holds the server={k_back}",
+        (jl, kl, k_hidden, k_kept_state, settled_ok, k_left, k_gone),
+        (Some(OwnListing::Member), Some(OwnListing::Restoring), true, true, true, true, true),
+        "(J's listing, K's listing during the hold, K's Leave hidden at once, its state kept for the outcome, the settling landed, K's leave reached J and D2, K dropped the server); facts in the hold {facts:?}",
     );
 }
 
@@ -88055,3 +88095,477 @@ async fn joinfix_a_strangers_join_is_settled_by_the_owners_word() {
     assert!(super::age_gate::is_settled(&j.store(), &server_id), "the owner's word did not settle a stranger's join");
 }
 
+// b15-joinfix-286
+
+/// The a16g floor shape (HOL-SEC-286): D1 checkpoints the server listing J, then admits
+/// K; the owner's phrase drops D1 (D2 kept, away), so at K the base steps back to D1's
+/// checkpoint, which lacks K, while the hold keeps K's seat. `k_dropped`: T falls before
+/// K's admission, so D2's settling (`hs286_settle`) drops K; else it keeps K.
+struct Hs286Floor {
+    relay: MockRelay,
+    master: NativeKeypair,
+    d2: TestNode,
+    j: TestNode,
+    k: TestNode,
+    sid: String,
+    t_ms: i64,
+    recovered: crate::identity::roster::Roster,
+    m_id: String,
+    d1_id: String,
+    d2_id: String,
+    k_tag: u8,
+    _tmp: crate::test_tmp::TestDir,
+}
+
+async fn hs286_floor(tags: [u8; 6], k_dropped: bool) -> Hs286Floor {
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, k_tag] = tags;
+    let W3c1Cut { relay, master, d1, d2, j, server_id: sid, _tmp } = w3c1_cut_server_with([m_tag, d1_tag, d2_tag, r_tag, j_tag], None, false).await;
+    let m_id = master.peer_id();
+    let (j_master, k_master) = (j.master_id.clone(), tag_kp(k_tag).peer_id());
+    let (d1_id, d2_id) = (tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
+    // D2 away until the checkpoint lands, so D1 (the device the recovery drops) writes it.
+    relay.set_online(&d2.device_id, false);
+    assert!(
+        wait_until(60, async || j.live_server_state(&sid).await.is_some_and(|s| s.base.as_ref().is_some_and(|b| b.state.is_member(&j_master)))).await,
+        "precondition: D1's first checkpoint lists J",
+    );
+    relay.set_online(&d2.device_id, true);
+    let stored_max = || [&j, &d2].iter().filter_map(|n| n.store().op_seen_ms(&sid).ok()).flat_map(|m| m.into_values()).max().unwrap_or(0);
+    let mut t_ms = None;
+    if k_dropped {
+        // T before K's admission: D2 stores it only after T, so its settling drops K.
+        j.crdt_committed().await;
+        d2.crdt_committed().await;
+        let stored = stored_max();
+        assert!(wait_until(5, async || crate::crdt::hlc::wall_clock_ms() > stored + 50).await);
+        let t = crate::crdt::hlc::wall_clock_ms() as i64;
+        assert!(wait_until(5, async || crate::crdt::hlc::wall_clock_ms() as i64 > t + 50).await);
+        t_ms = Some(t);
+    }
+    relay.set_online(&j.device_id, false);
+    relay.set_online(&d2.device_id, false);
+    let k = spawn_node_with_friends(&relay, k_tag, k_tag, &[&m_id]).await;
+    a16g_expect_started(&relay, &k, &m_id).await;
+    k.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
+        .await
+        .unwrap();
+    assert!(wait_until(30, async || k.live_server_state(&sid).await.is_some_and(|s| s.is_member(&k_master))).await, "precondition: K joined");
+    relay.set_online(&j.device_id, true);
+    relay.set_online(&d2.device_id, true);
+    let holds_both = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.is_member(&j_master) && s.is_member(&k_master));
+    assert!(wait_until(40, async || holds_both(&j).await && holds_both(&k).await && holds_both(&d2).await).await, "precondition: J, K and D2 hold both members");
+    let t_ms = match t_ms {
+        Some(t) => t,
+        None => {
+            // T after every op stored so far and before the next.
+            for n in [&j, &k, &d2] {
+                n.crdt_committed().await;
+            }
+            let stored = stored_max().max(k.store().op_seen_ms(&sid).ok().into_iter().flat_map(|m| m.into_values()).max().unwrap_or(0));
+            assert!(wait_until(5, async || crate::crdt::hlc::wall_clock_ms() > stored + 50).await);
+            let t = crate::crdt::hlc::wall_clock_ms() as i64;
+            assert!(wait_until(5, async || crate::crdt::hlc::wall_clock_ms() as i64 > t + 50).await);
+            t
+        }
+    };
+    relay.set_online(&d2.device_id, false);
+    let roster = d2.store().load_roster(&m_id).ok().flatten().expect("the identity's roster");
+    relay.set_online(&d1.device_id, false);
+    drop(d1);
+    let recovered = {
+        let mut r = roster.clone();
+        r.add_phrase_statement(
+            &crate::identity::roster::r_pub_of(&tag_kp(r_tag)),
+            Some(crate::identity::roster::sign_recovery(&master, &tag_kp(r_tag), super::roster_book::now_ms(), std::slice::from_ref(&d2_id), false)),
+            None,
+        )
+        .expect("the phrase signs the recovery");
+        r
+    };
+    for n in [&j, &k] {
+        super::roster_book::merge_for_test(&n.store(), &recovered, &n.master_id, &n.device_id);
+    }
+    super::server_rosters::touched();
+    assert!(
+        wait_until(30, async || k.live_server_state(&sid).await.is_some_and(|s| s.in_recovery() && !s.is_member(&k_master))).await,
+        "precondition: K's base stepped back: {:?}",
+        f5lr_view(&k, &sid).await,
+    );
+    Hs286Floor { relay, master, d2, j, k, sid, t_ms, recovered, m_id, d1_id, d2_id, k_tag, _tmp }
+}
+
+/// D2 comes back and settles the recovery from its own records (8.3, in-app).
+async fn hs286_settle(w: &Hs286Floor) {
+    w.relay.set_online(&w.d2.device_id, true);
+    super::roster_book::merge_for_test(&w.d2.store(), &w.recovered, &w.m_id, &w.d2_id);
+    super::roster_book::note_recovery_lost_since(&w.d2.store(), &w.recovered.base(), w.t_ms).unwrap();
+    w.d2.cmd_tx.send(NodeCommand::RosterChanged { newly_revoked: vec![w.d1_id.clone()] }).await.unwrap();
+    let j_master = w.j.master_id.clone();
+    let settled = async |n: &TestNode| n.live_server_state(&w.sid).await.is_some_and(|s| !s.in_recovery() && s.is_member(&j_master));
+    assert!(wait_until(60, async || settled(&w.j).await && settled(&w.d2).await).await, "the settling never reached J and D2");
+}
+
+/// DESIGN_286 15/C3: a member in a recovery hold its fold does not count rejoins the
+/// server's room when its app starts, so a direct the relay buffered for it while it was
+/// down (the owner's notice) is replayed to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_restoring_member_rejoins_the_server_room_at_start() {
+    let _g = test_guard();
+    let w = hs286_floor([11, 12, 13, 14, 15, 16], false).await;
+    let Hs286Floor { relay, master: _m, d2: _d2, j, k, sid, k_tag, _tmp, .. } = w;
+    let (k_dev, j_dev) = (k.device_id.clone(), j.device_id.clone());
+    let k = restart_node_with(&relay, k, k_tag, k_tag, |_, _| {
+        relay.send_direct_as(&sid, &j_dev, &k_dev, b"{\"hs286\":\"buffered\"}".to_vec());
+        assert_eq!(relay.buffered_in(&k_dev, &sid), 1, "precondition: the relay buffered the frame for the stopped K");
+    })
+    .await;
+    let k_master = k.master_id.clone();
+    assert!(
+        wait_until(20, async || k.live_server_state(&sid).await.is_some_and(|s| s.in_recovery() && !s.is_member(&k_master))).await,
+        "precondition: K's hold is still open after the restart: {:?}",
+        f5lr_view(&k, &sid).await,
+    );
+    assert!(wait_until(20, async || relay.room_devices(&sid).contains(&k_dev)).await, "a restarted K never rejoined the server room it holds");
+    assert!(wait_until(10, async || relay.buffered_in(&k_dev, &sid) == 0).await, "the frame buffered for K was never replayed");
+    drop((j, k, relay, _tmp));
+}
+
+/// TEST-ONLY switch of one HOL-SEC-286 path for `master`, off again on drop.
+struct Hs286Quiet(&'static std::sync::Mutex<Vec<String>>, String);
+
+impl Hs286Quiet {
+    fn asks(master: &str) -> Self {
+        super::settled_out::NO_ASKS.lock().unwrap_or_else(|e| e.into_inner()).push(master.to_string());
+        Self(&super::settled_out::NO_ASKS, master.to_string())
+    }
+    fn telling(master: &str) -> Self {
+        super::settled_out::NO_TELLING.lock().unwrap_or_else(|e| e.into_inner()).push(master.to_string());
+        Self(&super::settled_out::NO_TELLING, master.to_string())
+    }
+    fn answers(master: &str) -> Self {
+        super::settled_out::NO_ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).push(master.to_string());
+        Self(&super::settled_out::NO_ANSWERS, master.to_string())
+    }
+}
+
+impl Drop for Hs286Quiet {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| *m != self.1);
+    }
+}
+
+/// Signed leave ops of `who` in `n`'s fold of `sid`.
+async fn hs286_leaves_of(n: &TestNode, sid: &str, who: &str) -> usize {
+    n.live_server_state(sid).await.map_or(0, |s| {
+        s.op_log
+            .iter()
+            .filter(|o| o.author == who && matches!(&o.payload, crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id, .. } if peer_id == who))
+            .count()
+    })
+}
+
+/// HOL-SEC-286: a member the settling keeps waits as Restoring (never told it may no
+/// longer be a member) and posts again once the settling reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_kept_member_goes_restoring_then_member() {
+    use super::sync_handler::OwnListing::{Member, Restoring};
+    let _g = test_guard();
+    let w = hs286_floor([21, 22, 23, 24, 25, 26], false).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    assert_eq!(a16g_listing(k, &sid).await, Some(Restoring), "K, during its hold");
+    hs286_settle(&w).await;
+    let k_master = k.master_id.clone();
+    let general = general_channel_of(&sid);
+    assert!(
+        wait_until(60, async || k.live_server_state(&sid).await.is_some_and(|s| !s.in_recovery() && s.is_member(&k_master) && s.can_post_in_channel(&k_master, &general))).await,
+        "the settling that keeps K never reached it: {:?}",
+        f5lr_view(k, &sid).await,
+    );
+    assert!(wait_until(10, async || a16g_listing(k, &sid).await == Some(Member)).await, "K, kept, is listed as a member again");
+}
+
+/// HOL-SEC-286 + C5(b): a member the settling keeps that took Leave during the hold sends
+/// exactly ONE signed leave once its fold counts it, a restart in between: the leave
+/// waited hidden, and no seat is stranded at the members.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_kept_member_sends_one_leave_once_counted() {
+    use super::sync_handler::OwnListing::Hidden;
+    let _g = test_guard();
+    let w = hs286_floor([31, 32, 33, 34, 35, 36], false).await;
+    let sid = w.sid.clone();
+    let k_master = w.k.master_id.clone();
+    w.k.cmd_tx.send(NodeCommand::LeaveServer { server_id: sid.clone() }).await.unwrap();
+    assert!(wait_until(10, async || a16g_listing(&w.k, &sid).await == Some(Hidden)).await, "a kept leave hides the server at once");
+    assert!(w.k.live_server_state(&sid).await.is_some(), "a kept leave keeps the state for the outcome");
+    let Hs286Floor { relay, master, d2, j, k, sid: _, t_ms, recovered, m_id, d1_id, d2_id, k_tag, _tmp } = w;
+    let k = restart_node(&relay, k, k_tag, k_tag).await;
+    assert!(wait_until(20, async || a16g_listing(&k, &sid).await == Some(Hidden)).await, "the kept leave outlived the restart");
+    assert_eq!(hs286_leaves_of(&j, &sid, &k_master).await, 0, "nothing was sent during the hold");
+    let w = Hs286Floor { relay, master, d2, j, k, sid: sid.clone(), t_ms, recovered, m_id, d1_id, d2_id, k_tag, _tmp };
+    hs286_settle(&w).await;
+    let gone = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| !s.is_member(&k_master));
+    assert!(wait_until(60, async || gone(&w.j).await && gone(&w.d2).await).await, "K's leave never reached J and D2: K's seat is stranded");
+    assert!(wait_until(20, async || w.k.live_server_state(&sid).await.is_none()).await, "K kept the server it left");
+    sleep_ms(1500).await; // ABSENCE: a second leave op the replay could send
+    assert_eq!(hs286_leaves_of(&w.j, &sid, &k_master).await, 1, "K sent its leave more than once");
+}
+
+/// HOL-SEC-286: a member the settling drops, online, hears it from the settler at once
+/// (its own asks off): Restoring, then listed held out with no composer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_dropped_member_online_gets_the_proactive_notice() {
+    use super::sync_handler::OwnListing::{HeldOut, Restoring};
+    let _g = test_guard();
+    let _quiet = Hs286Quiet::asks(&tag_kp(46).peer_id());
+    let w = hs286_floor([41, 42, 43, 44, 45, 46], true).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    assert_eq!(a16g_listing(k, &sid).await, Some(Restoring), "K, during its hold");
+    hs286_settle(&w).await;
+    let k_master = k.master_id.clone();
+    assert!(w.d2.live_server_state(&sid).await.is_some_and(|s| !s.is_member(&k_master)), "precondition: the settling dropped K");
+    assert!(wait_until(30, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "the settler's notice never reached K");
+    assert!(k.live_server_state(&sid).await.is_some_and(|s| s.in_recovery()), "the notice closes no hold");
+}
+
+/// HOL-SEC-286: a dropped member whose app was down when the settler told it gets the
+/// notice from the relay's buffer when it comes back (its own asks off).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_dropped_member_offline_learns_it_on_return() {
+    use super::sync_handler::OwnListing::{HeldOut, Restoring};
+    let _g = test_guard();
+    let _quiet = Hs286Quiet::asks(&tag_kp(56).peer_id());
+    let w = hs286_floor([51, 52, 53, 54, 55, 56], true).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    w.relay.set_online(&k.device_id, false);
+    hs286_settle(&w).await;
+    assert!(!wait_until(5, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "precondition: K, away, heard nothing");
+    assert_eq!(a16g_listing(k, &sid).await, Some(Restoring));
+    w.relay.set_online(&k.device_id, true);
+    assert!(wait_until(30, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "the buffered notice never reached K on its return");
+}
+
+/// HOL-SEC-286 + C5(a): the settler's notice is lost (it sends none), K took Leave (kept)
+/// and restarts: its ask brings the notice and K drops the server, sending nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_dropped_kept_leave_resolves_by_ask_after_restart() {
+    let _g = test_guard();
+    let _quiet = Hs286Quiet::telling(&tag_kp(61).peer_id());
+    let w = hs286_floor([61, 62, 63, 64, 65, 66], true).await;
+    let sid = w.sid.clone();
+    let k_master = w.k.master_id.clone();
+    w.k.cmd_tx.send(NodeCommand::LeaveServer { server_id: sid.clone() }).await.unwrap();
+    assert!(wait_until(10, async || a16g_listing(&w.k, &sid).await == Some(super::sync_handler::OwnListing::Hidden)).await, "precondition: a kept leave");
+    hs286_settle(&w).await;
+    let Hs286Floor { relay, master: _m, d2, j, k, sid: _, k_tag, _tmp, .. } = w;
+    let k = restart_node(&relay, k, k_tag, k_tag).await;
+    assert!(wait_until(60, async || k.live_server_state(&sid).await.is_none()).await, "K's ask never brought the notice: the kept leave stays open");
+    sleep_ms(1500).await; // ABSENCE: a leave op K must never send
+    assert_eq!(hs286_leaves_of(&j, &sid, &k_master).await + hs286_leaves_of(&d2, &sid, &k_master).await, 0, "K, dropped, sent a leave op");
+    drop((relay, d2, j, k, _tmp));
+}
+
+/// HOL-SEC-286: a backgrounded owner device answers no ask; on screen again it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_hidden_owner_device_answers_nothing() {
+    use super::sync_handler::OwnListing::{HeldOut, Restoring};
+    let _g = test_guard();
+    let _quiet = Hs286Quiet::telling(&tag_kp(71).peer_id());
+    let w = hs286_floor([71, 72, 73, 74, 75, 76], true).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    hs286_settle(&w).await;
+    w.relay.set_background(&w.d2, true);
+    assert!(!wait_until(12, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "a backgrounded owner device answered K's ask");
+    assert_eq!(a16g_listing(k, &sid).await, Some(Restoring));
+    w.relay.set_background(&w.d2, false);
+    assert!(wait_until(60, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "the owner device back on screen never answered");
+}
+
+/// HOL-SEC-286: notices from anyone but a counted owner device on the settling's line
+/// change nothing: J's device, an owner notice handed on by J, a stamp that never drops
+/// the hold's opener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_forged_wrong_signer_notices_change_nothing() {
+    use super::sync_handler::OwnListing::Restoring;
+    let _g = test_guard();
+    let (j_tag, k_tag, d1_tag, d2_tag) = (85u8, 86u8, 82u8, 83u8);
+    let _q1 = Hs286Quiet::asks(&tag_kp(k_tag).peer_id());
+    let _q2 = Hs286Quiet::telling(&tag_kp(81).peer_id());
+    let w = hs286_floor([81, d1_tag, d2_tag, 84, j_tag, k_tag], true).await;
+    let (j, k, sid) = (&w.j, &w.k, w.sid.clone());
+    let k_master = k.master_id.clone();
+    let stamp = |dropped: &str, by: u8| {
+        let mut st = crate::crdt::operations::SettleStamp { server: sid.clone(), parent: "cd".repeat(32), generation: 2, devices: vec![dropped.to_string()], t_ms: w.t_ms, sigs: Vec::new() };
+        st.sign(&tag_kp(by));
+        st
+    };
+    let notice = |dropped: &str, by: u8| super::settled_out::SettledOutNotice::signed(&sid, &k_master, &stamp(dropped, by), &"ab".repeat(32), &tag_kp(by), 1);
+    let send = |n: super::settled_out::SettledOutNotice| super::types::HavenMessage::SettledOut { notice: Box::new(n) };
+    w.relay.set_online(&w.d2.device_id, true);
+    carry_as(j, k, send(notice(&w.d1_id, j_tag))).await;
+    carry_as(j, k, send(notice(&w.d1_id, d2_tag))).await;
+    carry_as(&w.d2, k, send(notice(&w.d2_id, d2_tag))).await;
+    assert!(!wait_until(8, async || a16g_listing(k, &sid).await != Some(Restoring)).await, "a forged notice moved K's listing: {:?}", a16g_listing(k, &sid).await);
+    // Control: the same owner device, its stamp dropping the hold's opener.
+    carry_as(&w.d2, k, send(notice(&w.d1_id, d2_tag))).await;
+    assert!(
+        wait_until(20, async || a16g_listing(k, &sid).await == Some(super::sync_handler::OwnListing::HeldOut)).await,
+        "control: the owner device's notice binding K's hold never took",
+    );
+}
+
+/// HOL-SEC-286: an ask from someone the admission it carries does not name gets no
+/// answer: a real member's admission proves nothing for anyone else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_strangers_ask_is_never_answered() {
+    let _g = test_guard();
+    let _quiet = Hs286Quiet::telling(&tag_kp(91).peer_id());
+    let q2 = Hs286Quiet::asks(&tag_kp(96).peer_id());
+    let w = hs286_floor([91, 92, 93, 94, 95, 96], true).await;
+    let sid = w.sid.clone();
+    let d1_id = w.d1_id.clone();
+    let ask = w.k.live_server_state(&sid).await.and_then(|s| super::settled_out::ask_for(&s, &sid, &w.k.master_id, &|d| d == d1_id)).expect("K's ask");
+    hs286_settle(&w).await;
+    // J, whom no dropped admission names, hands on K's admission as its own ask.
+    let s = &w.j;
+    carry_as(s, &w.d2, ask.clone()).await;
+    let answered = async || w.d2.carried_to(&s.device_id).await.iter().any(|m| matches!(m, super::types::HavenMessage::SettledOut { .. }));
+    assert!(!wait_until(8, answered).await, "the owner device answered an ask from someone the admission does not name");
+    // Control: K's own ask loop is answered.
+    drop((q2, ask));
+    assert!(
+        wait_until(30, async || a16g_listing(&w.k, &sid).await == Some(super::sync_handler::OwnListing::HeldOut)).await,
+        "control: K's own ask was never answered",
+    );
+}
+
+/// HOL-SEC-286 (deviation 4, accepted residual): a lying owner device tells a kept member
+/// it was dropped. The notice closes no hold, but a Leave taken after it is resolved by
+/// it: the server drops at once and nothing is sent. When the true settling then keeps
+/// the member, its seat stays at the others (a ghost seat for someone who asked to
+/// leave); only an owner device on its own settled line can sign such a lie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_leave_after_a_lying_notice_drops_at_once_and_sends_nothing() {
+    use super::sync_handler::OwnListing::HeldOut;
+    let _g = test_guard();
+    let d2_tag = 103u8;
+    let w = hs286_floor([101, 102, d2_tag, 104, 105, 106], false).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    let k_master = k.master_id.clone();
+    let mut st = crate::crdt::operations::SettleStamp { server: sid.clone(), parent: "cd".repeat(32), generation: 2, devices: vec![w.d1_id.clone()], t_ms: w.t_ms, sigs: Vec::new() };
+    st.sign(&tag_kp(d2_tag));
+    let lie = super::settled_out::SettledOutNotice::signed(&sid, &k_master, &st, &"ab".repeat(32), &tag_kp(d2_tag), 1);
+    // D2 is away for the settling it has not written yet: the lie reaches K first.
+    w.relay.set_online(&w.d2.device_id, true);
+    carry_as(&w.d2, k, super::types::HavenMessage::SettledOut { notice: Box::new(lie) }).await;
+    assert!(wait_until(20, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "precondition: K took the owner device's word");
+    assert!(k.live_server_state(&sid).await.is_some_and(|s| s.in_recovery()), "the lie closed K's hold");
+    k.cmd_tx.send(NodeCommand::LeaveServer { server_id: sid.clone() }).await.unwrap();
+    assert!(wait_until(10, async || k.live_server_state(&sid).await.is_none()).await, "a Leave after a notice that applies drops the server at once");
+    hs286_settle(&w).await;
+    sleep_ms(1500).await; // ABSENCE: a leave op K must never send
+    assert_eq!(hs286_leaves_of(&w.j, &sid, &k_master).await + hs286_leaves_of(&w.d2, &sid, &k_master).await, 0, "K sent a leave op");
+    assert!(w.j.live_server_state(&sid).await.is_some_and(|s| s.is_member(&k_master)), "the residual: the settling that keeps K leaves its seat");
+}
+
+/// HOL-SEC-286 (session A, deviation 3): an ask whose admission an owner device proved
+/// that the settling never dropped (one retired long before, whatever its proof) gets no
+/// answer; the same ask with the admission the dropped device proved does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_an_admittee_of_a_long_retired_owner_device_gets_no_answer() {
+    use super::sync_handler::OwnListing::{HeldOut, Restoring};
+    let _g = test_guard();
+    let (m_tag, k_tag, retired_tag) = (121u8, 126u8, 127u8);
+    let _q1 = Hs286Quiet::telling(&tag_kp(m_tag).peer_id());
+    let _q2 = Hs286Quiet::asks(&tag_kp(k_tag).peer_id());
+    let w = hs286_floor([m_tag, 122, 123, 124, 125, k_tag], true).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    let d1_id = w.d1_id.clone();
+    let Some(super::types::HavenMessage::SettledAsk { server, devices, admission }) =
+        k.live_server_state(&sid).await.and_then(|s| super::settled_out::ask_for(&s, &sid, &k.master_id, &|d| d == d1_id))
+    else {
+        panic!("K's ask");
+    };
+    assert_eq!(admission.proven_device(), Some(d1_id.as_str()), "precondition: the dropped device admitted K");
+    hs286_settle(&w).await;
+    // The same admission, master-signed and proven by an owner device outside the stamp.
+    let retired = tag_kp(retired_tag);
+    let mut other = (*admission).clone();
+    let lanes = crate::crdt::hlc::LANES;
+    other.hlc.counter = other.hlc.counter - other.hlc.counter % lanes + crate::crdt::hlc::lane_of(&retired.peer_id());
+    other.sign(&w.master, &base64::Engine::encode(&base64::engine::general_purpose::STANDARD, w.master.public_key_protobuf()));
+    other.sign_device(&retired);
+    assert!(other.verify_author().is_ok() && other.proven_device() == Some(retired.peer_id().as_str()), "precondition: a well-signed admission");
+    let ask = |a: crate::crdt::operations::CrdtOp| super::types::HavenMessage::SettledAsk { server: server.clone(), devices: devices.clone(), admission: Box::new(a) };
+    carry_as_in(k, &w.d2, &sid, ask(other)).await;
+    // Hidden from each other, K and D2 key through the pinned room before the ask goes.
+    let (k_dev, d2_dev) = (k.device_id.clone(), w.d2.device_id.clone());
+    assert!(
+        wait_until(30, async || k.olm_session_id(&d2_dev).await.is_some() && w.d2.olm_session_id(&k_dev).await.is_some()).await,
+        "precondition: the ask's Olm session never formed",
+    );
+    assert!(!wait_until(8, async || a16g_listing(k, &sid).await != Some(Restoring)).await, "an admission proven outside the settling's stamp was answered");
+    // Control: the admission the dropped device proved, the same way.
+    carry_as_in(k, &w.d2, &sid, ask(*admission)).await;
+    assert!(wait_until(30, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "control: K's true ask was never answered");
+}
+
+/// HOL-SEC-286 (gap 2 of the build): with the owner device answering nothing, a dropped
+/// member's asks back off; the owner moving the join lock (a kick) brings the next ask
+/// within seconds instead of at the backed-off gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_lock_move_brings_the_next_ask_soon() {
+    let _g = test_guard();
+    let m_tag = 131u8;
+    let _q1 = Hs286Quiet::telling(&tag_kp(m_tag).peer_id());
+    let _q2 = Hs286Quiet::answers(&tag_kp(m_tag).peer_id());
+    let w = hs286_floor([m_tag, 132, 133, 134, 135, 136], true).await;
+    hs286_settle(&w).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    let d2_dev = w.d2.device_id.clone();
+    let asks = async || k.carried_to(&d2_dev).await.iter().filter(|m| matches!(m, super::types::HavenMessage::SettledAsk { .. })).count();
+    // ASK_FIRST is 3 s in tests: rounds at 3, 9, 21, 45, 93 s; after the fourth the gap is 48 s.
+    assert!(wait_until(120, async || asks().await >= 4).await, "precondition: K kept asking");
+    let before = asks().await;
+    let first = relay_tip(&w.relay, &sid);
+    w.d2.cmd_tx.send(NodeCommand::KickMember { server_id: sid.clone(), peer_id: w.j.master_id.clone() }).await.unwrap();
+    assert!(wait_until(20, async || relay_tip(&w.relay, &sid).n > first.n).await, "precondition: the kick moves the lock");
+    assert!(wait_until(30, async || asks().await > before).await, "the lock move never brought K's next ask before its backed-off gap");
+}
+
+/// HOL-SEC-286 (review R3): a peer resending the owner's roster as K already holds it is
+/// no news: K's asks keep their backed-off schedule instead of a round every few seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_repeated_owner_roster_does_not_speed_the_asks() {
+    let _g = test_guard();
+    let m_tag = 141u8;
+    let _q1 = Hs286Quiet::telling(&tag_kp(m_tag).peer_id());
+    let _q2 = Hs286Quiet::answers(&tag_kp(m_tag).peer_id());
+    let w = hs286_floor([m_tag, 142, 143, 144, 145, 146], true).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    let d2_dev = w.d2.device_id.clone();
+    let asks = async || k.carried_to(&d2_dev).await.iter().filter(|m| matches!(m, super::types::HavenMessage::SettledAsk { .. })).count();
+    // ASK_FIRST is 3 s in tests: rounds at 3, 9, 21, 45, 93 s; after the fourth the gap is 48 s.
+    assert!(wait_until(120, async || asks().await >= 4).await, "precondition: K kept asking");
+    let before = asks().await;
+    let held = super::roster_book::load(&k.store(), &w.m_id).expect("K holds the owner's roster");
+    let resend = serde_json::to_vec(&super::types::HavenMessage::RosterNotice { roster: held }).unwrap();
+    for _ in 0..15 {
+        w.relay.inject_direct(&sid, &w.j.device_id, &k.device_id, resend.clone());
+        sleep_ms(2000).await; // PACING: a resend every 2 s; the proof is that no ask follows
+    }
+    assert!(asks().await <= before + 1, "a resent owner roster kept K asking: {} asks in 30 s", asks().await - before);
+}

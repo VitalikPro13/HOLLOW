@@ -467,6 +467,17 @@ impl ServerState {
         }
     }
 
+    /// HOL-SEC-286: whether the fold counts `us` without this recovery's hold: outside one,
+    /// membership; during one, an admission chain the NEW view counts (a step-back's
+    /// member is in no fold, a part A one only through the hold's kept ops).
+    pub(crate) fn counts_on_own(&self, us: &str) -> bool {
+        let us = super::resolve_identity(us);
+        if !self.in_recovery() {
+            return self.is_member(&us);
+        }
+        self.admitted_by_view(&us, true, None, &mut HashSet::new())
+    }
+
     /// D34-1: `master`'s current span opens with an admission the NEW view counts.
     fn counted_admission(&self, master: &str) -> bool {
         self.op_log
@@ -1759,6 +1770,48 @@ pub(crate) mod tests {
             v.insert(keys(MOD).1, authority::judge(&keys(MOD).1, &KeyRule::FirstHeld, &[&r]));
         }
         Arc::new(v)
+    }
+
+    /// REVIEW286: a member another member's lost device admitted (a part A hold of a
+    /// non-owner identity) can still author its own signed leave, which every replica
+    /// whose hold keeps it accepts; keeping it instead leaves it with no ask and no notice
+    /// that could ever resolve it.
+    #[test]
+    fn review286_a_part_a_member_admitted_by_a_members_lost_device_leaves_at_once() {
+        let (before, _) = owner_rosters();
+        let (master, m_id, pk) = keys(OWNER);
+        let (phone, phone_id, _) = keys(PHONE);
+        let r_pub = before.r_pub.clone();
+        let (mut owner, _) = ServerState::found_on("s9".into(), m_id, Founder { device_peer_id: &phone_id, device: Some(&phone), r_pub: Some(&r_pub) }, master, pk);
+        owner.authority = view(&before);
+        admit(&mut owner, MOD);
+        owner.author_checked(P::RoleChanged { peer_id: keys(MOD).1, role: MemberRole::Moderator, priority: 0 }).unwrap();
+        let mut moderator = replica(&owner.server_id, MOD, MOD_PHONE, true);
+        moderator.authority = view(&before);
+        moderator.ingest_remote(&owner.op_log);
+        admit(&mut moderator, MEMBER);
+        owner.ingest_remote(&moderator.op_log);
+        let log: Vec<CrdtOp> = owner.op_log.iter().chain(owner.stored.iter().map(|(o, _)| o)).cloned().collect();
+        let us = keys(MEMBER).1;
+        let mut k = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        assert!(k.is_member(&us), "precondition: the moderator's phone admitted K");
+        // Only the moderator's phrase drops its phone.
+        let mut v = (*view(&before)).clone();
+        let mut r = Roster::genesis(&keys(MOD).0, &keys(MOD_RECOVERY).0, &keys(MOD_PHONE).0, 1_000);
+        r.add_vouch(sign_vouch(&keys(MOD_PHONE).0, &keys(MOD).1, &r.base(), &keys(MOD_LAPTOP).1));
+        r.add_consent(sign_consent(&keys(MOD_LAPTOP).0, &keys(MOD).1));
+        let rec = sign_recovery(&keys(MOD).0, &keys(MOD_RECOVERY).0, 2_000, std::slice::from_ref(&keys(MOD_LAPTOP).1), false);
+        r.add_phrase_statement(&r_pub_of(&keys(MOD_RECOVERY).0), Some(rec), None).expect("the phrase drops the moderator's phone");
+        v.insert(keys(MOD).1, authority::judge(&keys(MOD).1, &KeyRule::FirstHeld, &[&r]));
+        k.authority = Arc::new(v);
+        let _ = k.rebuild_now();
+        assert!(k.in_recovery() && k.is_member(&us), "precondition: a part A hold keeps K: {:?}", k.recovery.as_ref().map(|r| r.dropped.clone()));
+        let sid = k.server_id.clone();
+        assert!(crate::node::settled_out::ask_for(&k, &sid, &us, &|_| true).is_none(), "fact: no owner-written admission, so K never asks");
+        assert!(!crate::node::settled_out::keeps_leave(Some(&k), &us), "a member its fold seats should send its signed leave, not keep it");
+        // Review R5: an opener that is not the owner's fails closed; no owner settling
+        // speaks for it.
+        assert_eq!(crate::node::settled_out::hold_openers(&k), None, "a hold another identity's device opened names no owner opener");
     }
 
     #[test]

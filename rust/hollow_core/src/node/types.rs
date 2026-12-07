@@ -1557,6 +1557,14 @@ pub(crate) enum NodeCommand {
         device: String,
         msg: Box<HavenMessage>,
     },
+    /// TEST-ONLY: as `TestCarry`, pinned to `room` as the HOL-SEC-286 sends are (a
+    /// member the relay hides reaches the owner's devices only so).
+    #[cfg(test)]
+    TestCarryIn {
+        device: String,
+        room: String,
+        msg: Box<HavenMessage>,
+    },
     /// TEST-ONLY: any envelope, already serialized, to one device through this node's
     /// own Olm carry lane. Absent in release builds.
     #[cfg(test)]
@@ -1796,6 +1804,8 @@ impl NodeCommand {
             Self::DebugCommitSelfUpdate { .. } => "DebugCommitSelfUpdate",
             #[cfg(test)]
             Self::TestCarry { .. } => "TestCarry",
+            #[cfg(test)]
+            Self::TestCarryIn { .. } => "TestCarryIn",
             #[cfg(test)]
             Self::TestEnvelopeJson { .. } => "TestEnvelopeJson",
             #[cfg(test)]
@@ -2160,6 +2170,24 @@ pub(crate) enum HavenMessage {
         /// Fresh per ask: salts the answerers' order so no member can grind ids into it.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         nonce: String,
+    },
+
+    /// HOL-SEC-286: an owner device on its settled line tells a member its restore dropped
+    /// it (`settled_out::judge`). Olm only; never folded, served or stored by anyone else.
+    #[serde(rename = "settled_out")]
+    SettledOut {
+        notice: Box<super::settled_out::SettledOutNotice>,
+    },
+
+    /// HOL-SEC-286: a member in a recovery hold its fold does not count asks the owner's
+    /// devices whether the settling dropped it, proving its admission by a device that
+    /// opened the hold. Olm only.
+    #[serde(rename = "settled_ask")]
+    SettledAsk {
+        server: String,
+        #[serde(default)]
+        devices: Vec<String>,
+        admission: Box<crate::crdt::operations::CrdtOp>,
     },
 
     /// The newest door of a server, sealed to the asking device's own key: what it
@@ -4526,8 +4554,12 @@ impl HavenMessage {
             | Self::SiblingServerAnnounce { .. }
             // Late from our inbox is its point; the stamp orders it and the Olm ratchet
             // refuses a replay.
-            | Self::AgeGateSync { .. } => false,
+            | Self::AgeGateSync { .. }
+            // Meant to arrive late (the relay's buffer to an app that was down); the
+            // signature, its binding to the hold and idempotence are its replay defence.
+            | Self::SettledOut { .. } => false,
             Self::KeyRequest { .. }
+            | Self::SettledAsk { .. }
             | Self::KeyBundle { .. }
             | Self::DoorAsk { .. }
             | Self::SharedServers { .. }
@@ -4668,6 +4700,8 @@ impl HavenMessage {
             | Self::ProfileRelay { .. }
             | Self::ProfileCard { .. }
             | Self::RosterSync { .. }
+            | Self::SettledOut { .. }
+            | Self::SettledAsk { .. }
             | Self::SharedServers { .. }
             | Self::IdentityDestroyed { .. }
             | Self::MlsKeyPackage { .. }
@@ -4792,6 +4826,8 @@ impl HavenMessage {
             | Self::VoiceChannelCameraState { server_id, .. }
             | Self::VoiceChannelRecordingState { server_id, .. }
             | Self::RecoveryHello { server_id, .. } => server(server_id),
+            Self::SettledAsk { server: id, .. } => server(id),
+            Self::SettledOut { notice } => server(&notice.server),
             Self::ConferenceJoinRequest { conf_id, .. }
             | Self::ConferenceJoinDenied { conf_id, .. }
             | Self::ConferenceLobbyInfo { conf_id, .. }

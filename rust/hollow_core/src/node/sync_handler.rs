@@ -4437,9 +4437,11 @@ pub(crate) async fn handle_approve_device(
 // ── 10b. LeaveServer ─────────────────────────────────────────────────
 
 /// Whether our leave of a server we hold drops it here with no op: our fold no longer
-/// counts us (a recovery's settling dropped us), so our own rules refuse any leave op
-/// (only a member authors), and nobody can be told. Asked only where no join of ours
-/// may still land ([`leave_waits_for_join`]). A member always writes its signed leave.
+/// counts us (a recovery's settling dropped us, or with a hold open the owner said so,
+/// HOL-SEC-286), so our own rules refuse any leave op (only a member authors), and nobody
+/// can be told. Asked only where no join of ours may still land
+/// ([`leave_waits_for_join`]). A member, one a hold's kept ops seat included, always
+/// writes its signed leave.
 pub(crate) fn leaves_without_op(state: &ServerState, local_master: &str) -> bool {
     !state.is_member(local_master)
 }
@@ -4448,12 +4450,23 @@ pub(crate) fn leaves_without_op(state: &ServerState, local_master: &str) -> bool
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OwnListing {
     Member,
-    /// We held a membership here that our own fold no longer counts (a recovery's
-    /// settling dropped us; our own hold may stay open, since the settling reaches only
-    /// the settled state's members): listed with a Leave that drops it here. Nobody is
-    /// told (R-CR-19).
+    /// We held a membership here that our own fold no longer counts: a recovery's
+    /// settling dropped us (the owner told us, HOL-SEC-286, or our fold says so with no
+    /// hold open). Listed with a Leave.
     HeldOut,
+    /// HOL-SEC-286: a recovery hold keeps our seat while our fold does not count us on
+    /// its own; we wait to learn whether the settling keeps us. No posting; a Leave is kept.
+    Restoring,
     Hidden,
+}
+
+/// The local rows [`own_listing`] reads besides the state (HOL-SEC-286).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ListingMarks {
+    /// An owner's notice that the settling dropped us marks this hold.
+    pub(crate) settled_out: bool,
+    /// Our leave waits for the hold's outcome (a kept leave).
+    pub(crate) leave_pending: bool,
 }
 
 /// We held a membership in `state` that our own fold no longer counts: the state a
@@ -4467,9 +4480,16 @@ pub(crate) fn held_membership(state: &ServerState, local_master: &str) -> bool {
 
 /// [`OwnListing`] of `server_id` for `local_master`. `joining`: a join of ours is pending,
 /// whose fold lacks us until its admission folds (its tile stands in for the server).
-pub(crate) fn own_listing(server_id: &str, state: &ServerState, local_master: &str, joining: bool) -> OwnListing {
+pub(crate) fn own_listing(server_id: &str, state: &ServerState, local_master: &str, joining: bool, marks: ListingMarks) -> OwnListing {
     if state.is_deleted() {
         return OwnListing::Hidden;
+    }
+    // A kept leave hides the server at once, a part A member's too.
+    if marks.leave_pending {
+        return OwnListing::Hidden;
+    }
+    if marks.settled_out {
+        return OwnListing::HeldOut;
     }
     // A state with no members yet is a fresh one mid-bootstrap.
     if state.members.is_empty() || state.is_member(local_master) {
@@ -4486,6 +4506,11 @@ pub(crate) fn own_listing(server_id: &str, state: &ServerState, local_master: &s
     if state.recovery.as_ref().is_some_and(|r| r.shell.is_some()) {
         return OwnListing::Member;
     }
+    // The hold keeps our seat: a settling that keeps us and one that drops us look the
+    // same here until the owner says (HOL-SEC-286).
+    if state.in_recovery() && state.recovery_hold(None, local_master) != crate::crdt::hold::Hold::Out {
+        return OwnListing::Restoring;
+    }
     // The silent re-ask (M2) is about to readmit us: hidden until it does, as before.
     if state.may_reask_admission(local_master) {
         return OwnListing::Hidden;
@@ -4495,9 +4520,10 @@ pub(crate) fn own_listing(server_id: &str, state: &ServerState, local_master: &s
 
 /// Whether a join we gave up takes `state` with it: our app would list nothing of it
 /// once the join is gone (a batch that folded while the join was pending, a skeleton
-/// with no members yet). A counted member, and a server listed held out, stay.
-pub(crate) fn discard_drops_state(server_id: &str, state: &ServerState, local_master: &str) -> bool {
-    state.members.is_empty() || own_listing(server_id, state, local_master, false) == OwnListing::Hidden
+/// with no members yet). A counted member, a server listed held out or restoring, and a
+/// kept leave stay.
+pub(crate) fn discard_drops_state(server_id: &str, state: &ServerState, local_master: &str, marks: ListingMarks) -> bool {
+    !marks.leave_pending && (state.members.is_empty() || own_listing(server_id, state, local_master, false, marks) == OwnListing::Hidden)
 }
 
 /// [`own_listing`] of every server the event loop holds, a pending join of ours judged as
@@ -4506,10 +4532,13 @@ pub(crate) fn own_listings(
     server_states: &HashMap<String, ServerState>,
     pending_server_joins: &HashMap<String, PendingJoin>,
     local_master: &str,
+    desk: &super::settled_out::Desk,
 ) -> Vec<(String, OwnListing)> {
     server_states
         .iter()
-        .map(|(sid, state)| (sid.clone(), own_listing(sid, state, local_master, pending_server_joins.contains_key(sid))))
+        .map(|(sid, state)| {
+            (sid.clone(), own_listing(sid, state, local_master, pending_server_joins.contains_key(sid), desk.marks(sid, state, local_master)))
+        })
         .collect()
 }
 
@@ -7493,7 +7522,7 @@ pub(crate) async fn handle_discard_pending_join(
     }
     let spent = pending.and_then(|p| p.key_package);
     crdt_store.delete_pending_join(server_id.clone());
-    if server_states.get(&server_id).is_some_and(|s| discard_drops_state(&server_id, s, local_master))
+    if server_states.get(&server_id).is_some_and(|s| discard_drops_state(&server_id, s, local_master, ListingMarks::default()))
         && let Some(state) = server_states.remove(&server_id)
     {
         hollow_log!("[HOLLOW-CRDT] The given-up join of {server_id} never made us a member: dropping its state");
@@ -8062,6 +8091,15 @@ mod tests {
         assert!(!leaves_without_op(&held, &member), "a member writes its signed leave");
         assert!(!leaves_without_op(&dropped, &owner), "the owner is always a member");
         assert!(leaves_without_op(&held, &stranger), "a joiner whose admission has not folded cannot author a leave");
+        // HOL-SEC-286: with the hold open the leave waits for the outcome (kept); a member
+        // counted on its own, or with no hold open, is judged as before.
+        use super::super::settled_out::keeps_leave;
+        assert!(keeps_leave(Some(&dropped), &member), "a hold open, our fold not counting us: the leave is kept");
+        assert!(!keeps_leave(Some(&held), &member), "no hold open: a member's signed leave");
+        assert!(!keeps_leave(Some(&dropped), &owner), "the owner is counted on its own");
+        let mut closed = dropped.clone();
+        closed.recovery = None;
+        assert!(!keeps_leave(Some(&closed), &member) && leaves_without_op(&closed, &member), "the hold ended with us out: dropped with no op");
     }
 
     /// R-CR-19: a leave waits only for a join a member may count us by; a parked ask
@@ -8323,44 +8361,51 @@ mod tests {
     fn only_a_member_the_settling_dropped_is_listed_held_out() {
         use crate::crdt::hold::tests::{hears_of_recovery, member_of, world, MEMBER, MEMBER_PHONE, OWNER};
         use crate::crdt::testkeys::keys;
-        use OwnListing::{HeldOut, Hidden, Member};
+        use OwnListing::{HeldOut, Hidden, Member, Restoring};
         let held = member_of(&world(), MEMBER, MEMBER_PHONE, false);
         let mut dropped = held.clone();
         hears_of_recovery(&mut dropped);
         let (member, owner) = (keys(MEMBER).1, keys(OWNER).1);
         let sid = held.server_id.clone();
         assert!(!dropped.is_member(&member) && dropped.keeps_peer(&member), "precondition: the fold drops the member, its own hold keeps it");
-        assert_eq!(own_listing(&sid, &dropped, &member, false), HeldOut, "the dropped member sees its server honestly, its hold open or not");
-        assert!(leaves_without_op(&dropped, &member), "and its Leave drops it here, sending nothing");
+        assert_eq!(own_listing(&sid, &dropped, &member, false, ListingMarks::default()), Restoring, "HOL-SEC-286: during the hold we wait to learn the outcome");
+        let told = ListingMarks { settled_out: true, leave_pending: false };
+        assert_eq!(own_listing(&sid, &dropped, &member, false, told), HeldOut, "the owner told us the settling dropped us");
+        let leaving = ListingMarks { settled_out: false, leave_pending: true };
+        assert_eq!(own_listing(&sid, &dropped, &member, false, leaving), Hidden, "a kept leave hides the server at once");
+        assert_eq!(own_listing(&sid, &held, &member, false, leaving), Hidden, "a kept leave hides a part A member's server too");
+        assert!(!discard_drops_state(&sid, &dropped, &member, leaving), "a kept leave keeps the state until the outcome");
+        assert!(!discard_drops_state(&sid, &dropped, &member, ListingMarks::default()), "a restoring server is kept");
+        assert!(super::super::settled_out::keeps_leave(Some(&dropped), &member), "HOL-SEC-286: its Leave is kept while the hold is open");
         let mut settled = dropped.clone();
         settled.recovery = None;
         let admits_last = matches!(settled.events_of(&member).last(), Some(crate::crdt::members::MemberEvent::Admit { .. }));
-        assert_eq!(own_listing(&sid, &settled, &member, false), if admits_last { HeldOut } else { Hidden }, "the hold closed");
-        assert_eq!(own_listing(&sid, &dropped, &member, true), Hidden, "a join of ours pending: its tile stands in");
-        assert_eq!(own_listing(&sid, &held, &member, false), Member, "a counted member");
-        assert_eq!(own_listing(&sid, &held, &member, true), Member, "a counted member asking again stays listed");
-        assert_eq!(own_listing(&sid, &dropped, &owner, false), Member, "the owner is always counted");
+        assert_eq!(own_listing(&sid, &settled, &member, false, ListingMarks::default()), if admits_last { HeldOut } else { Hidden }, "the hold closed");
+        assert_eq!(own_listing(&sid, &dropped, &member, true, ListingMarks::default()), Hidden, "a join of ours pending: its tile stands in");
+        assert_eq!(own_listing(&sid, &held, &member, false, ListingMarks::default()), Member, "a counted member");
+        assert_eq!(own_listing(&sid, &held, &member, true, ListingMarks::default()), Member, "a counted member asking again stays listed");
+        assert_eq!(own_listing(&sid, &dropped, &owner, false, ListingMarks::default()), Member, "the owner is always counted");
         let mut shell = dropped.clone();
         let mut r = (**shell.recovery.as_ref().expect("the hold")).clone();
         r.shell = Some(owner.clone());
         shell.recovery = Some(std::sync::Arc::new(r));
-        assert_eq!(own_listing(&sid, &shell, &member, false), Member, "a removal the recovery may undo keeps its own banner");
-        assert_eq!(own_listing("conf:m", &dropped, &member, false), Hidden, "a meeting is no listed server");
+        assert_eq!(own_listing(&sid, &shell, &member, false, ListingMarks::default()), Member, "a removal the recovery may undo keeps its own banner");
+        assert_eq!(own_listing("conf:m", &dropped, &member, false, ListingMarks::default()), Hidden, "a meeting is no listed server");
         let mut fresh = dropped.clone();
         fresh.members.clear();
-        assert_eq!(own_listing(&sid, &fresh, &member, false), Member, "a state mid-bootstrap has no members yet");
+        assert_eq!(own_listing(&sid, &fresh, &member, false, ListingMarks::default()), Member, "a state mid-bootstrap has no members yet");
         let mut gone = dropped.clone();
         gone.deleted = true;
-        assert_eq!(own_listing(&sid, &gone, &member, false), Hidden, "a deleted server");
+        assert_eq!(own_listing(&sid, &gone, &member, false, ListingMarks::default()), Hidden, "a deleted server");
         let legacy = crate::crdt::server_state::ServerState::new("legacy".into(), "l".into(), owner.clone());
         assert_eq!(legacy.anchor(), crate::crdt::server_state::Anchor::Legacy, "precondition");
-        assert_eq!(own_listing("legacy", &legacy, &member, false), Hidden, "a Legacy server keeps hiding a membership it lacks");
+        assert_eq!(own_listing("legacy", &legacy, &member, false, ListingMarks::default()), Hidden, "a Legacy server keeps hiding a membership it lacks");
         let states: HashMap<String, ServerState> = [(sid.clone(), dropped.clone())].into_iter().collect();
         assert!(held_membership(&dropped, &member), "the state the recovery started from lists the member");
         let mut pending = HashMap::new();
-        assert_eq!(own_listings(&states, &pending, &member), vec![(sid.clone(), HeldOut)], "the event loop's answer");
+        assert_eq!(own_listings(&states, &pending, &member, &Default::default()), vec![(sid.clone(), Restoring)], "the event loop's answer");
         pending.insert(sid.clone(), PendingJoin::default());
-        assert_eq!(own_listings(&states, &pending, &member), vec![(sid.clone(), Hidden)], "a join of ours the loop holds");
+        assert_eq!(own_listings(&states, &pending, &member, &Default::default()), vec![(sid.clone(), Hidden)], "a join of ours the loop holds");
     }
 
     /// R-CR-19: only a membership we held is listed held out. A state that never admitted
@@ -8372,19 +8417,19 @@ mod tests {
         use crate::crdt::hold::tests::{hears_of_recovery, member_of, world, MEMBER, MEMBER_PHONE, STRANGER};
         use crate::crdt::operations::CrdtPayload as P;
         use crate::crdt::testkeys::keys;
-        use OwnListing::{HeldOut, Hidden};
+        use OwnListing::{Hidden, Restoring};
         let w = world();
         let held = member_of(&w, MEMBER, MEMBER_PHONE, false);
         let sid = held.server_id.clone();
         let (member, stranger) = (keys(MEMBER).1, keys(STRANGER).1);
         assert!(!held.is_member(&stranger) && !held.members.is_empty(), "precondition: a server whose fold never had us");
         assert!(!held_membership(&held, &stranger));
-        assert_eq!(own_listing(&sid, &held, &stranger, false), Hidden, "a declined join's batch is no server of ours");
-        assert!(discard_drops_state(&sid, &held, &stranger), "and a given-up join takes it along");
+        assert_eq!(own_listing(&sid, &held, &stranger, false, ListingMarks::default()), Hidden, "a declined join's batch is no server of ours");
+        assert!(discard_drops_state(&sid, &held, &stranger, ListingMarks::default()), "and a given-up join takes it along");
         let mut skeleton = held.clone();
         skeleton.members.clear();
-        assert!(discard_drops_state(&sid, &skeleton, &stranger), "a skeleton the join made goes too");
-        assert!(!discard_drops_state(&sid, &held, &member), "a member asking again keeps its server");
+        assert!(discard_drops_state(&sid, &skeleton, &stranger, ListingMarks::default()), "a skeleton the join made goes too");
+        assert!(!discard_drops_state(&sid, &held, &member, ListingMarks::default()), "a member asking again keeps its server");
 
         let mut stepped = held.clone();
         hears_of_recovery(&mut stepped);
@@ -8395,8 +8440,8 @@ mod tests {
         let mut refused = parked.clone();
         refused.recovery = None;
         assert!(refused.may_reask_admission(&member), "precondition: the silent re-ask is due");
-        assert_eq!(own_listing(&sid, &refused, &member, false), Hidden, "the re-ask readmits us; nothing to leave");
-        assert!(discard_drops_state(&sid, &refused, &member), "a given-up re-ask takes the server along");
+        assert_eq!(own_listing(&sid, &refused, &member, false, ListingMarks::default()), Hidden, "the re-ask readmits us; nothing to leave");
+        assert!(discard_drops_state(&sid, &refused, &member, ListingMarks::default()), "a given-up re-ask takes the server along");
         // Each source of a membership we held counts alone.
         let mut unseated = held.clone();
         unseated.members.remove(&member);
@@ -8417,8 +8462,8 @@ mod tests {
         assert!(!only_pre.refused_own_admission(&member), "precondition: no refusal");
         assert!(held_membership(&only_pre, &member), "the state the recovery started from lists us");
         assert!(parked.refused_own_admission(&member) && !parked.may_reask_admission(&member), "precondition: no re-ask in a recovery");
-        assert_eq!(own_listing(&sid, &parked, &member, false), HeldOut, "a refusal the recovery keeps from a re-ask");
-        assert!(!discard_drops_state(&sid, &parked, &member), "a server listed held out waits for its own Leave");
+        assert_eq!(own_listing(&sid, &parked, &member, false, ListingMarks::default()), Restoring, "a refusal the recovery keeps from a re-ask waits for the outcome");
+        assert!(!discard_drops_state(&sid, &parked, &member, ListingMarks::default()), "a restoring server waits for its own Leave");
     }
 
     use super::*;

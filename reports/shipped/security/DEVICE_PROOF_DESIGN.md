@@ -1987,6 +1987,29 @@ or without a floor (a killed floor still steps back).
   reads above, and admits to a seat only masters that held a leaf in that group at this
   replica's trigger or whose admission the new view counts; CRDT state, `op_allowed` and
   every authority check read the fold as it is.
+- **A member the settling drops (HOL-SEC-286, 0.15).** The settling reaches only the settled
+  state's members, and no clock ends a hold, so during the hold a member the settling will
+  keep and one it drops hold the same local state: a hold open and a fold that does not
+  count them on their own (`ServerState::counts_on_own`, `settled_out::in_question`). Such a
+  member lists the server as RESTORING (no channels, members, invites or composer; the copy
+  says it waits to learn whether it is still a member) and never guesses. An owner device
+  tells it (`HavenMessage::SettledOut`, Olm-carried): the settler right after its settling
+  folds (8.3 and 8.4), one notice per device of each member the settling dropped, paced at
+  16 a second and pinned to the server room so the relay buffers it; and any owner device on
+  screen, caught up and on its own settled line answers the member's `SettledAsk`, whose
+  owner-signed admission must name the asker and be proven by a device that settling dropped
+  (asks 30 s after the hold opens or the app starts, doubling to 6 h, sooner after roster news
+  or a lock move). The member judges a notice against ITS hold: anchored server, signer
+  placed under the owner, signatures, and every device that opened the hold named in the
+  stamp and no longer counted by its held owner roster. A good notice is kept in a local row
+  and lists the server held out; it never closes the hold, so a later settling that keeps the
+  member still lands, and it never touches a member whose fold counts it on its own. A
+  Leave during the hold by a member the fold does not seat is KEPT (hidden and muted at
+  once, nothing sent): once the fold counts the member its one signed leave goes, and once
+  the hold ends without it or a notice applies the server just drops. A member the hold's
+  kept ops seat sends its signed leave at once. Residuals (R-CR-35): with a 0.14.x owner the member stays
+  RESTORING and a kept leave never resolves; a false notice from an owner device on its own
+  settled line can leave a ghost seat for a member that pressed Leave.
 
 Tests: `a_floor_keeps_the_members_base_when_the_only_writer_is_dropped`,
 `a_floor_never_moves_past_an_honest_mark`, `a_puppet_mark_on_a_fork_falls_back_to_the_step_back`,
@@ -2019,7 +2042,9 @@ auto-leave), `t14d_a_server_the_owner_never_reaches_keeps_its_members_and_channe
 (D34-1), `t14d_a_floorless_member_offline_at_the_settling_gets_it_from_a_co_member`
 (R33-4), `t14d_a_puppet_mods_kick_during_a_recovery_keeps_the_shell_until_the_settling`
 (R33-11, extended for R34-2 with D1 on and the puppet moving the lock) and
-`t14d_a_late_member_steered_by_a_puppet_sync_seats_no_post_notice_identity` (R34-3).
+`t14d_a_late_member_steered_by_a_puppet_sync_seats_no_post_notice_identity` (R34-3), and
+for HOL-SEC-286 `settled_out::tests` (judge, binding, answer gate, bounds) with harness
+`hs286_*` and `a16g_a_member_a_settling_dropped_lists_its_server_held_out`.
 
 ## 9. Rosters reach every co-member (H3, H4, N10)
 

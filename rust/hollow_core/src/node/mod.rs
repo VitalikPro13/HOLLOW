@@ -96,6 +96,7 @@ pub(crate) mod sealed_box;
 pub(crate) mod server_rosters;
 pub(crate) mod phrase_restore;
 pub(crate) mod settle_owed;
+pub(crate) mod settled_out;
 pub(crate) mod standing;
 pub(crate) mod security_alerts;
 pub(crate) mod file_name;
