@@ -366,7 +366,7 @@ mod tests {
         let (mut owner, _) = bound(1, 2);
         owner.create_group(&sid).unwrap();
         let joiners: Vec<_> = (10..14u8).map(|d| bound(3, d)).collect();
-        let kps: Vec<_> = joiners.iter().map(|(m, id)| (id.clone(), m.generate_key_package_for(&sid, false).unwrap())).collect();
+        let kps: Vec<_> = joiners.iter().map(|(m, id)| (id.clone(), crate::crypto::throwaway_key_package_for_test(m, &sid))).collect();
         owner.add_members_batch(&sid, &kps).unwrap();
         owner.merge_pending_commit(&sid).unwrap();
         let states = HashMap::from([(sid.clone(), st)]);

@@ -87453,6 +87453,11 @@ async fn e15_pace284_a_hidden_co_member_device_never_bounds_a_room_below_the_rel
     let seen = (relay.room_bound(&o.device_id, &sid), charged());
     assert!(covered, "the owner bounds the room at {:?}, the relay charges {} devices", seen.0, seen.1);
 
+    // M leaves the relay first: a member's catch-up answer re-settles the server, and the
+    // reconnect's own catch-up landing after the unsettle below (slow under load) would hide
+    // the unsettled pricing from every tick.
+    relay.set_online(&mb.device_id, false);
+    relay.set_online(&mc.device_id, false);
     // A fresh session tells every bound at once, before the tick (which sends only changes).
     relay.forget_bound(&o.device_id, &sid);
     relay.set_online(&o.device_id, false);
@@ -87461,12 +87466,18 @@ async fn e15_pace284_a_hidden_co_member_device_never_bounds_a_room_below_the_rel
 
     // The owner's catch-up starts over: until it is done the room is priced as unknown.
     super::age_gate::unsettle(&o.store(), &sid);
-    let unknown = wait_until(40, async || {
+    // Two 30 s ticks: a loaded worker can run one late.
+    let unknown = wait_until(75, async || {
         relay.room_bound(&o.device_id, &sid).is_some_and(|b| b >= super::relay_pace::UNKNOWN_SERVER_DEVICES)
     })
     .await;
     super::room_bounds::set_blind_for_test(&m_master, false);
     assert!(retold, "the reconnect told no bound for the server");
-    assert!(unknown, "an unsettled server stayed bounded at {:?}", relay.room_bound(&o.device_id, &sid));
+    assert!(
+        unknown,
+        "an unsettled server stayed bounded at {:?} (settled again: {})",
+        relay.room_bound(&o.device_id, &sid),
+        super::age_gate::is_settled(&o.store(), &sid),
+    );
     drop((o, mb, mc, global_tmp));
 }

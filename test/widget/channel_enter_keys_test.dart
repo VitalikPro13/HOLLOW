@@ -18,6 +18,15 @@ import '../helpers/test_data.dart';
 
 /// Every FFI call stays pending, so the pane sits in its loading state.
 class _PendingApi implements RustLibApi {
+  // A sync call cannot stay pending: a Future in its place throws, and the
+  // send shows a failure toast instead.
+  @override
+  String crateApiNetworkMintChannelMessageId({
+    required String serverId,
+    required String channelId,
+  }) =>
+      'mid-$serverId-$channelId';
+
   @override
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;
 }
