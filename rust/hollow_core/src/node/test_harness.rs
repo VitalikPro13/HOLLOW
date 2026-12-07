@@ -87911,3 +87911,33 @@ async fn joinfix_a_lone_join_is_welcomed_without_waiting_for_the_batch_tick() {
     );
 }
 
+/// Re-sending a friend request to someone already a friend keeps the friendship: the
+/// friend answers a repeat only once per connection, so a row put back to "Sent" stayed
+/// there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn joinfix_a_request_to_an_accepted_friend_never_leaves_it_sent() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(207)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(208)).peer_id();
+    let a = spawn_node_with_friends(&relay, 207, 207, &[&b_master]).await;
+    sleep_ms(1500).await; // spawn stagger
+    let _b = spawn_node_with_friends(&relay, 208, 208, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &_b, 15).await;
+    let status = |a: &TestNode| a.store().get_friend_row(&b_master).ok().flatten().map(|(s, d, _)| (s, d));
+    assert_eq!(status(&a).map(|(s, _)| s).as_deref(), Some("accepted"), "precondition: friends");
+    for _ in 0..2 {
+        a.cmd_tx.send(NodeCommand::SendFriendRequest { peer_id: b_master.clone() }).await.unwrap();
+        sleep_ms(3000).await; // absence of a stuck row: any answer lands well inside this
+    }
+    assert_eq!(
+        status(&a).map(|(s, _)| s).as_deref(),
+        Some("accepted"),
+        "a repeated request left the friend as {:?}",
+        status(&a),
+    );
+}
+
