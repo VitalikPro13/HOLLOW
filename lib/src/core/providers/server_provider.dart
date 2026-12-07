@@ -4,6 +4,7 @@ import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
+import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
@@ -409,6 +410,23 @@ final serverNicknamesProvider =
     error: (_, _) => {},
   );
 });
+
+/// A person's name inside a server, as its member list shows it.
+extension ServerNameRef on WidgetRef {
+  /// [master] as [serverId] names them: their server nickname, else the local
+  /// nickname, profile name or short id. Watches all of those, so a rename
+  /// shows at once (#184). A meeting (`conf:`) has no member list to ask.
+  String serverName(String serverId, String master) {
+    final nickname = serverId.startsWith('conf:')
+        ? ''
+        : watch(serverNicknamesProvider(serverId)
+                .select((m) => m[master])) ??
+            '';
+    watch(localNicknameProvider.select((m) => m[master]));
+    final profile = watch(profileProvider.select((p) => p[master]));
+    return serverDisplayNameForPeer(profile, master, nickname: nickname);
+  }
+}
 
 /// Memoized set of display names for all members in a server, used by
 /// MessageText for @mention highlighting. Computed once per server.

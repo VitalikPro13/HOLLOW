@@ -308,6 +308,45 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   owns loudness (`setCaptureGain`/`setVoiceEnhance`; `setVolume()` = NO-OP); NEVER a
   per-sample leveler or a bypass of iOS VPIO. Chain/servo/3 ports + g++ harness:
   `project_voice_agc_loudness_rvox`.
+- The manual input threshold (#160, 0.15) is a gate in the capture post-processor, all three
+  ports alike (`flutter_capture_gain_processor.{h,cc}` for Windows and Linux,
+  `common/darwin/Classes/CaptureGainProcessor.{h,m}` for macOS and iOS,
+  `android/.../audio/CaptureGainProcessor.java`; method `setInputGate{enabled, thresholdDb}` in
+  `flutter_webrtc.cc`, `FlutterWebRTCPlugin.m`, `MethodCallHandlerImpl.java`). It judges the capture
+  AS IT REACHES the processor (after the platform's echo canceller and WebRTC's pre-processing:
+  APM/AEC on desktop, VPIO + its AGC on iOS, the VOICE_COMMUNICATION source on Android; before the
+  denoiser and the chain) in 2.5 ms blocks of the first band, opening from the first block over the
+  line (an onset late in a frame is never lost), and scales the PROCESSED frame after the chain, one
+  ramp per band segment (never one ramp run across concatenated bands): 5 ms open ramp, 400 ms hold
+  (40 frames), 25 ms close fade. A stream's first frame starts closed; a gate switched ON mid-stream
+  fades from full sound (no click); switched OFF it ramps back to full over the open ramp in that
+  frame, then never touches the buffer again (native tests prove bit-identical output after it per
+  port: `run_native_tests.sh input-gate input-gate-darwin`, `CaptureGainProcessorInputGateTest`).
+  The switch is stored with release after its threshold and read with acquire. `getCaptureLevel`
+  adds `gateOpen` (true while off) and `inputDb` (-100 while off); the speaking glow follows
+  `gateOpen` only while the gate is on (`LocalSpeakingDetector`). Settings live in
+  `inputThresholdEnabledProvider`/`inputThresholdDbProvider` (a change waits for the stored value's
+  load, else the late load writes the old value back into the switch AND the gate), held for the
+  process by `InputGate`,
+  sent again at every capture start (`InputGate.reapply()` beside `setVoiceEnhance`; Android makes
+  its processor only with the factory). Share audio never passes this processor; the mic test's
+  offline render gates with the current setting (`audio_section.dart` passes `inputGate`, guarded
+  by `input_threshold_settings_test`). Never add an adaptive stage to it
+  (`project_voice_chain_dsp_design`). The fork's JVM tests run with
+  `unitTests.returnDefaultValues` (the capture sentinels call `android.util.Log`).
+- The Settings threshold bar never opens a second mic during a call (macOS headsets flip to their
+  call profile, see Screen share): in a call it polls `inputDb` (a reading that stops moving means
+  the capture stopped, so the bar falls; muted or deafened it is empty). Outside a call a COMPUTER
+  opens the raw device through `overlayMic.openMeter` (the overlay's one-at-a-time queue: listening
+  stops for it, every other hold's `yieldToCall` stops it BEFORE that hold's own mic opens, a late
+  close never drops the meter's hold while a reopen runs, and listening never starts beside it),
+  only while the rows are built AND seen (`TickerMode`: a page or the lock cover over Settings
+  closes it), the switch is on, the app in front (seeded from the lifecycle at build) and not
+  locked. That raw reading skips the call's echo canceller, so it can sit a few dB off the call's;
+  the subtitle says the call's reading is the one the threshold uses. A PHONE never records for the
+  bar (the recorder would take the audio session and focus from other apps): outside a call it
+  says the level shows during a call (`input_threshold_rows.dart`,
+  `test/widget/input_threshold_test.dart`, `test/overlay_mic_test.dart`).
 - AI noise suppression is LIVE: RNNoise default (DFN3 = desktop selector), ABI v3; WebRTC
   NS auto-disabled; its VAD gates upward boost; `frames>0` or the test didn't happen;
   capture buffers ALWAYS fullband mono. `project_dfn3_noise_suppression`,

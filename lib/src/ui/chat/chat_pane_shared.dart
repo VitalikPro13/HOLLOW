@@ -51,6 +51,7 @@ import 'package:hollow/src/ui/components/ui_scale.dart';
 import 'package:hollow/src/ui/components/attachment_image.dart';
 import 'package:hollow/src/ui/chat/chat_input_shortcuts.dart';
 import 'package:hollow/src/core/color_utils.dart';
+import 'package:hollow/src/ui/components/middle_drag_scroll.dart';
 import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
@@ -663,8 +664,19 @@ Widget reversedChatList({
           : itemBuilder,
     ),
   );
-  final scrollable =
+  final selectable =
       (!selectionArea || perRowSelection) ? list : chatSelectionArea(child: list);
+  // Reversed list: older messages lie toward the top, where offsets grow.
+  final scroller = scrollOffsetController;
+  final scrollable = _isTouchForm || scroller == null
+      ? selectable
+      : MiddleDragScroll(
+          onScrollBy: (down) {
+            scroller.jumpScroll(-down);
+            return true;
+          },
+          child: selectable,
+        );
   if (!showRail) return ChatTextScale(child: scrollable);
   return ChatTextScale(
     child: chatListWithRail(

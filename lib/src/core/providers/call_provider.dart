@@ -414,6 +414,9 @@ class CallNotifier extends Notifier<CallState> {
             kEnhanceStrengthDefault);
     _voiceService!.enhanceDynamic =
         ref.read(voiceEnhanceDynamicProvider).valueOrNull ?? true;
+    // Loading these hands the input threshold to the capture processor.
+    ref.read(inputThresholdEnabledProvider);
+    ref.read(inputThresholdDbProvider);
     _voiceService!.noiseSuppressAi =
         ref.read(noiseSuppressAiProvider).valueOrNull ?? kNoiseSuppressAiDefault;
     _voiceService!.noiseSuppressEngine = noiseSuppressEngineToNative(

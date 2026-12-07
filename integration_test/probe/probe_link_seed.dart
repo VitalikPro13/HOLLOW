@@ -16,6 +16,7 @@ import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:hollow/src/core/providers/server_banner_provider.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/server_strip_layout_provider.dart';
 import 'package:hollow/src/core/providers/sticker_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt;
@@ -47,6 +48,7 @@ import 'package:path_provider/path_provider.dart';
 /// | `seed_folder` | `name`, `servers` (two server names) | puts two servers in one dock folder |
 /// | `seed_sticker` | `seed` | a generated sticker in my stickers |
 /// | `seed_emote` | `server`, `name` | a generated server emote on a server we own |
+/// | `seed_nickname` | `name`, `nickname` | our own server nickname, as Server settings saves it |
 /// | `seed_posts` | `server`, `channel`, `count`, `prefix`, `from` (1), `last` (true) | `count` posts numbered from `from` straight through the send FFI; with `last` the final one reads `<prefix> last` |
 /// | `wait_rows` | `server`, `channel`, `count`, `timeout_ms`, `exact`, `max` | waits until this device stores `count` rows of the channel (`exact`: no more; `max`: at most that many) |
 const linkSeedOps = {
@@ -59,6 +61,7 @@ const linkSeedOps = {
   'seed_delete_server',
   'seed_wallpaper',
   'seed_banner',
+  'seed_nickname',
   'seed_layout',
   'seed_folder',
   'seed_sticker',
@@ -189,6 +192,20 @@ Future<String> linkSeedOp(String op, WidgetTester tester,
         await container.read(serverBannerProvider.notifier).applyLocalWrite(id, null);
       });
       return 'set a generated banner on $name';
+    case 'seed_nickname':
+      // Our own server nickname, as Server settings saves it (#184).
+      final name = arg('name');
+      final nickname = '${step['nickname'] ?? ''}';
+      await tester.runAsync(() async {
+        final id = await _serverId(name, const Duration(seconds: 5));
+        await crdt.setNickname(
+          serverId: id,
+          peerId: container.read(identityProvider).peerId ?? '',
+          nickname: nickname,
+        );
+        container.invalidate(serverMembersProvider(id));
+      });
+      return 'nickname on $name set to "$nickname"';
     case 'seed_layout':
       final name = arg('name');
       final spec = [for (final e in step['layout'] as List) '$e'];

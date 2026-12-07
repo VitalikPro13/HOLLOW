@@ -287,7 +287,8 @@ class ShareTile extends ConsumerWidget {
                 const Spacer(),
               if (showWatchers) ...[
                 const SizedBox(width: HollowSpacing.sm),
-                _WatcherLine(masters: share.watchers),
+                _WatcherLine(
+                    masters: share.watchers, firstName: share.firstWatcherName),
               ],
               const SizedBox(width: HollowSpacing.sm),
               control,
@@ -468,13 +469,14 @@ class _ShareRouteText extends ConsumerWidget {
 /// "Mira is watching" or "2 watching", with up to three faces.
 class _WatcherLine extends ConsumerWidget {
   final List<String> masters;
-  const _WatcherLine({required this.masters});
+  final String? firstName;
+  const _WatcherLine({required this.masters, this.firstName});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final profiles = ref.watch(profileProvider);
     final text = masters.length == 1
-        ? '${displayNameFor(profiles, masters.first)} is watching'
+        ? '${firstName ?? displayNameFor(profiles, masters.first)} is watching'
         : '${masters.length} watching';
     return CallMediaLabel(
       padding: const EdgeInsets.fromLTRB(

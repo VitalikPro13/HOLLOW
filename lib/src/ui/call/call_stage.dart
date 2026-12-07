@@ -365,6 +365,7 @@ class _CallStageState extends ConsumerState<CallStage> {
         watched: share.watched,
         quality: share.quality,
         watchers: share.watchers,
+        firstWatcherName: share.firstWatcherName,
         route: share.route,
       );
 

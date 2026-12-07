@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:hollow/src/ui/components/emoji_glyph.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
 import 'package:hollow/src/ui/components/edge_scroll_row.dart';
@@ -910,8 +911,7 @@ class _EmojiCell extends StatelessWidget {
             // pieces (Windows 10, #104): they shrink to fit, never wrap.
             : FittedBox(
                 fit: BoxFit.scaleDown,
-                child: Text(emoji.char,
-                    style: const TextStyle(fontSize: 21)), // design-ignore: emoji glyph at its cell size
+                child: EmojiGlyph(emoji.char, size: 21),
               ),
       ),
     );
@@ -931,8 +931,8 @@ class _EmojiCell extends StatelessWidget {
             : SizedBox.square(
                 dimension: kExpressionPreviewGlyph,
                 child: FittedBox(
-                  child: Text(emoji.char,
-                      style: TextStyle(fontSize: 21, fontFamilyFallback: fallback)), // design-ignore: emoji glyph, scaled to the preview
+                  child: EmojiGlyph(emoji.char,
+                      size: 21, fontFamilyFallback: fallback),
                 ),
               ),
       ),

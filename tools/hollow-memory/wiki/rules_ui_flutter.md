@@ -102,6 +102,19 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   More there); the side chat beside a call keeps Add reaction and More only. It lives in the Overlay, so it forwards a wheel AND a
   trackpad pan start to the list under it (#167): a new floating control over a scrolling list
   does the same, or the scroll stops dead over it. `test/widget/message_hover_test.dart`.
+- Holding the middle mouse button scrolls a desktop list (`MiddleDragScroll`, #188): chat lists in
+  `reversedChatList`, every other vertical list through `HollowScrollBehavior`. Hold only, never a
+  click toggle (Linux pastes on a middle click); raw pointer events, never a recognizer, so
+  selection keeps its arena. The innermost wrapper takes the press only when it can scroll
+  vertically (`canScroll`): a short nested list, a multiline field or a sideways list leaves the
+  hold to the page around it (`middle_drag_nested_test`). A new scrolling surface that opts out of the behaviour's scrollbars
+  (`copyWith(scrollbars: false)`) wraps itself. Wiki `ui_chat_pane_shared`.
+- A Unicode emoji drawn as a glyph in a box (reactions, picker cells, quick reactions,
+  autocomplete) is `EmojiGlyph`, never a `Text` with a font size (#183): a line taller than its box
+  is clipped by the paragraph, and each OS's emoji face places its picture differently
+  (`kEmojiInkLift`). Wiki `ui_message_bubbles` ReactionBar.
+- A person's name in a server voice room (rows, tiles, shares, menus) is `ref.serverName(serverId,
+  master)`, the member list's resolution, watched (#184). Wiki `ui_channel_sidebar`.
 - The chat scrollbar (`ChatScrollRail`) is sized from MEASURED row heights, never from the
   count of visible rows, and a thumb drag scrolls by pixels (#158: a narrow voice-room chat's
   thumb resized and the list flicked under a still pointer). Wiki `ui_chat_pane_shared`.
@@ -155,6 +168,10 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   edge never fire; inset by `kWindowEdgeDeadStrip`. Scrollbars = ONE app-wide gutter
   (`HollowScrollBehavior`), never a manual `Scrollbar` (double thumb).
   `feedback_window_edge_dead_strip`.
+- A box that paints an image under a scrim stops the image short of the scrim's opaque edge
+  (#182): an edge between physical pixels (restored windows, display scales) shows the image as a
+  line; the phone's folding server header does the same (`banner_header_seam_test`,
+  `mobile_server_page_test` "no banner row shows below the phone header").
 - Interface scale = ONE root scaled viewport (`UiScale`, `app.dart`): window coords are
   NOT overlay coords, so anchor via `overlayAnchorOf`/`overlayPositionOf`, never a bare
   `localToGlobal`; `MediaQuery.size` is the SLOT; zoom SHRINKS the viewport. Chat text =

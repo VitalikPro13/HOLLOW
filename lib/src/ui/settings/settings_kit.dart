@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -520,6 +521,9 @@ class SettingsSliderRow extends StatelessWidget {
   /// Beside the title, as on [SettingsRow].
   final Widget? titleTrailing;
 
+  /// A live level drawn as the track ([HollowSlider.meter]).
+  final ValueListenable<double>? meter;
+
   const SettingsSliderRow({
     super.key,
     required this.title,
@@ -534,6 +538,7 @@ class SettingsSliderRow extends StatelessWidget {
     this.onChangeEnd,
     this.sliderWidth = 200,
     this.titleTrailing,
+    this.meter,
   });
 
   @override
@@ -549,6 +554,7 @@ class SettingsSliderRow extends StatelessWidget {
       onChanged: onChanged,
       onChangeStart: onChangeStart,
       onChangeEnd: onChangeEnd,
+      meter: meter,
     );
     final readout = SizedBox(
       width: 64,

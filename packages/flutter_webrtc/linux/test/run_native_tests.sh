@@ -26,6 +26,11 @@
 #                capture processor, a fake engine ABI).
 #   dfn-swap-darwin  the same for the darwin port (macOS only, needs the
 #                WebRTC pod in macos/Pods; skipped elsewhere).
+#   input-gate   #160: the manual input threshold in the real capture
+#                processor (ASan + UBSan): off leaves the audio bit for bit,
+#                under the line is silence, a word passes whole.
+#   input-gate-darwin  the same for the darwin port (macOS only, needs the
+#                WebRTC pod in macos/Pods; skipped elsewhere).
 #   rec-audio-darwin  #171: a macOS call recording's sound: the other apps'
 #                filter is the system-wide tap, and the call's playout, a
 #                received share (Opus), the mic and the system sound mix into
@@ -76,7 +81,7 @@ libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
-all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers share-pick share-target-linux dfn-swap dfn-swap-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers share-pick share-target-linux dfn-swap dfn-swap-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin"
 if [ "$#" -gt 0 ]; then
   modes="$*"
 else
@@ -202,6 +207,36 @@ dfn_swap() {
       ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=1:detect_leaks=$leaks}" \
       "$dir/dfn_swap_$san" || return 1
   done
+}
+
+input_gate() {
+  local dir
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  # shellcheck disable=SC2086
+  "$cxx" -std=c++17 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined \
+    -I"$common/include" -I"$libwebrtc" ${CXXFLAGS_EXTRA:-} \
+    "$here/input_gate_test.cc" "$common/src/flutter_capture_gain_processor.cc" \
+    -o "$dir/input_gate" -lpthread
+  local leaks=1
+  [ "$(uname -s)" = Darwin ] && leaks=0
+  ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=1:detect_leaks=$leaks}" \
+    UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}" \
+    "$dir/input_gate"
+}
+
+input_gate_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  local fw classes dir
+  fw="$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
+  if [ -z "$fw" ]; then echo "skipped: no WebRTC pod (pod install in macos/)"; return 0; fi
+  classes="$plugin/common/darwin/Classes"
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  clang -fobjc-arc -g -fsanitize=address -F"$fw" -I"$classes" -framework WebRTC -framework Foundation \
+    -Wl,-rpath,"$fw" -Wl,-export_dynamic \
+    "$plugin/common/darwin/test/input_gate_test.m" "$classes/CaptureGainProcessor.m" \
+    -o "$dir/input_gate_darwin" && "$dir/input_gate_darwin"
 }
 
 dfn_swap_darwin() {
@@ -334,6 +369,14 @@ for mode in $modes; do
       ;;
     dfn-swap)
       if ! dfn_swap; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    input-gate)
+      if ! input_gate; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    input-gate-darwin)
+      if ! input_gate_darwin; then echo "FAILED: $mode"; status=1; fi
       continue
       ;;
     dfn-swap-darwin)

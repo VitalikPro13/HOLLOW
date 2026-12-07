@@ -40,6 +40,10 @@ Primary file: `lib/src/ui/chat/chat_pane_shared.dart` (~660 lines). Created 2026
 - `ChatSearchResultRow` (2026-09-24) -- one search hit: the person's name in their colour, a word date (`conversationTimeLabel`), two lines of text.
 - `chatInputBarShell(hollow, {flushTop, child})` -- input-bar Container; `flushTop` drops the top border when a reply/staged/preview bar sits above.
 
+## Middle-button hold to scroll (#188, 0.15)
+
+`MiddleDragScroll` (`components/middle_drag_scroll.dart`): holding the middle mouse button scrolls, speed and direction from the pointer's distance to the press point (12 px dead zone, speed `6p + 0.05p²` px/s past it, capped at 6000), the `resizeUpDown` cursor and an anchor glyph at the press point once it scrolls, and release stops it. HOLD only: a middle click never scrolls (Linux pastes on it), and there is no toggle mode. Raw `Listener` events, never a gesture recognizer, so text selection and the list's own drag keep their arenas; a Ticker runs only while the button is held. Desktop chat lists wrap the selectable list in `reversedChatList` and scroll through `scrollOffsetController.jumpScroll` (older = up); every other vertical desktop scrollable gets it from `HollowScrollBehavior.buildScrollbar` through its controller (one position only; the innermost list under the press takes it when it can scroll vertically, else the next one out does, so a short nested list, a multiline field or a sideways code block never freezes the page). A press on the message hover bar (an Overlay) does not reach the list. `test/widget/middle_drag_scroll_test.dart`.
+
 ## The scrollbar rail (issue #54, 2026-08-21)
 
 The chat feed had no scrollbar and no way to jump. `ScrollablePositionedList` has no pixel offset a normal `Scrollbar` can map onto (its position is "item N, aligned so far into the viewport"), so the rail keeps its own pixel model (#158, 2026-11-22; until then it was an INDEX scrollbar, see below).

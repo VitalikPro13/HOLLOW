@@ -673,6 +673,23 @@ void FlutterWebRTC::HandleMethodCall(
       }
     }
     result->Success();
+  } else if (method_call.method_name().compare("setInputGate") == 0) {
+    // Hollow fork (#160): the manual input threshold in the capture
+    // processor. Off leaves the audio untouched.
+    auto args = method_call.arguments();
+    if (!args) {
+      result->Error("Bad Arguments", "setInputGate() Null arguments received");
+      return;
+    }
+    const EncodableMap params = GetValue<EncodableMap>(*args);
+    const bool enabled = findBoolean(params, "enabled");
+    const double threshold_db =
+        maybeFindDouble(params, "thresholdDb").value_or(-50.0);
+    if (capture_gain_processor()) {
+      capture_gain_processor()->SetInputGate(enabled,
+                                             static_cast<float>(threshold_db));
+    }
+    result->Success();
   } else if (method_call.method_name().compare("startCaptureRecord") == 0) {
     // Hollow fork (issue #40): record the PROCESSED capture signal (post
     // AI-NS + enhance chain — exactly what a remote peer receives pre-Opus)
@@ -724,9 +741,14 @@ void FlutterWebRTC::HandleMethodCall(
     const bool rv_ai_ns = findBoolean(params, "aiNs");
     int rv_engine = findInt(params, "engine");
     if (rv_engine < 0) rv_engine = hollow_dfn::kEngineRnnoise;
+    // The input gate renders only when the caller passes it (#160).
+    const bool rv_gate = findBoolean(params, "inputGate");
+    const double rv_gate_db =
+        maybeFindDouble(params, "inputGateDb").value_or(-50.0);
     auto shared = std::shared_ptr<MethodResultProxy>(result.release());
     std::thread([in_path, out_path, rv_gain, rv_enhance, rv_makeup,
-                 rv_dynamic, rv_ai_ns, rv_engine, shared]() {
+                 rv_dynamic, rv_ai_ns, rv_engine, rv_gate, rv_gate_db,
+                 shared]() {
       // ONE cached offline engine per process (a DFN3 model load per render
       // would cost seconds); an engine change frees the old one, which only
       // these serialized renders ever touch.
@@ -746,7 +768,8 @@ void FlutterWebRTC::HandleMethodCall(
       std::string err;
       const bool ok = RenderVoiceWavOffline(
           in_path, out_path, static_cast<float>(rv_gain), rv_enhance,
-          static_cast<float>(rv_makeup), rv_dynamic, handle, rv_engine, &err);
+          static_cast<float>(rv_makeup), rv_dynamic, handle, rv_engine, &err,
+          rv_gate, static_cast<float>(rv_gate_db));
       if (ok) {
         shared->Success(EncodableValue(true));
       } else {
@@ -857,6 +880,12 @@ void FlutterWebRTC::HandleMethodCall(
         proc ? static_cast<double>(proc->CaptureLevelDb()) : -100.0);
     res[EncodableValue("vad")] = EncodableValue(
         proc ? static_cast<double>(proc->DfnVad()) : -1.0);
+    // #160: whether the input gate passed the last frame (true while off),
+    // and the level it judges (-100 while off).
+    res[EncodableValue("gateOpen")] =
+        EncodableValue(proc ? proc->InputGateOpen() : true);
+    res[EncodableValue("inputDb")] = EncodableValue(
+        proc ? static_cast<double>(proc->InputGateLevelDb()) : -100.0);
     result->Success(EncodableValue(res));
   } else if (method_call.method_name().compare("getNoiseSuppressAiActive") ==
              0) {

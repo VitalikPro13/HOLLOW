@@ -1,4 +1,5 @@
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:hollow/src/core/services/input_gate.dart';
 
 /// Are WE talking right now? Read from the native capture post-processor,
 /// shared by DM calls and voice channels so the two cannot drift apart.
@@ -24,10 +25,16 @@ class LocalSpeakingDetector {
   /// -100, so a plugin predating `getCaptureLevel` is not read as a quiet mic.
   static const double _noMeterDb = -99.0;
 
-  LocalSpeakingDetector({Future<Map<String, dynamic>> Function()? read})
-      : _read = read ?? Helper.getCaptureLevel;
+  LocalSpeakingDetector({
+    Future<Map<String, dynamic>> Function()? read,
+    bool Function()? gateOn,
+  })  : _read = read ?? Helper.getCaptureLevel,
+        gateOn = gateOn ?? (() => InputGate.enabled);
 
   final Future<Map<String, dynamic>> Function() _read;
+
+  /// Whether the input threshold is on (#160).
+  final bool Function() gateOn;
 
   bool _speaking = false;
   bool _sawMeter = false;
@@ -78,6 +85,14 @@ class LocalSpeakingDetector {
     }
     _sawMeter = true;
     _levelDb = levelDb;
+
+    // With the input threshold on, we speak exactly when the gate lets the
+    // mic through (#160): the glow then shows what the others hear.
+    final gateOpen = level['gateOpen'];
+    if (gateOn() && gateOpen is bool) {
+      _speaking = gateOpen;
+      return _speaking;
+    }
 
     // Prefer the denoiser's VAD: it beats a level threshold on steady noise.
     final vad = (level['vad'] as num?)?.toDouble() ?? -1.0;

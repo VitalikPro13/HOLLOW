@@ -2,11 +2,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/services/local_speaking_detector.dart';
 
 /// Feeds the detector one scripted native reading per poll.
-LocalSpeakingDetector _detector(List<Map<String, dynamic>> readings) {
+LocalSpeakingDetector _detector(List<Map<String, dynamic>> readings,
+    {bool gateOn = false}) {
   var i = 0;
   return LocalSpeakingDetector(
-      read: () async => readings[i < readings.length ? i++ : readings.length - 1]);
+      read: () async => readings[i < readings.length ? i++ : readings.length - 1],
+      gateOn: () => gateOn);
 }
+
+Map<String, dynamic> _g(double db, {required bool open, double vad = -1.0}) =>
+    {'levelDb': db, 'vad': vad, 'gateOpen': open};
 
 Map<String, dynamic> _r(double db, [double vad = -1.0]) =>
     {'levelDb': db, 'vad': vad};
@@ -80,5 +85,33 @@ void main() {
     await d.poll(muted: false);
     expect(await d.poll(muted: false), isTrue);
     expect(await d.poll(muted: false), isTrue);
+  });
+
+  // #160: with the input threshold on, the glow is what the others hear.
+  test('the input threshold decides while it is on', () async {
+    // Loud by the old rule, but under the line: the gate is shut.
+    final d = _detector([_g(-70, open: false), _g(-30, open: false, vad: 0.9),
+        _g(-60, open: true), _g(-61, open: false)], gateOn: true);
+    await d.poll(muted: false);
+    expect(await d.poll(muted: false), isFalse);
+    // Quiet by the old rule (under -45), but the gate is open (a low line).
+    expect(await d.poll(muted: false), isTrue);
+    expect(await d.poll(muted: false), isFalse);
+  });
+
+  test('the old rule holds while the threshold is off', () async {
+    final d = _detector([_g(-70, open: true), _g(-30, open: false),
+        _g(-60, open: true)]);
+    await d.poll(muted: false);
+    expect(await d.poll(muted: false), isTrue);
+    expect(await d.poll(muted: false), isFalse);
+  });
+
+  test('a frozen meter stays dark even with an open gate', () async {
+    final d = _detector([_g(-30, open: true), _g(-28, open: true),
+        _g(-28, open: true)], gateOn: true);
+    await d.poll(muted: false);
+    expect(await d.poll(muted: false), isTrue);
+    expect(await d.poll(muted: false), isFalse);
   });
 }

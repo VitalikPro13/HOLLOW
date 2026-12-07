@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/ui/components/emoji_glyph.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -103,10 +104,7 @@ class ReactionBar extends ConsumerWidget {
             height: glyph,
             child: Center(
               widthFactor: 1,
-              child: Text(
-                emoji,
-                style: HollowTypography.body.copyWith(fontSize: _emojiSize), // design-ignore: emoji glyph at its cell size
-              ),
+              child: EmojiGlyph(emoji, size: _emojiSize),
             ),
           );
     // Nothing to toggle (a peeked, read-only row): a badge, never a chip that
