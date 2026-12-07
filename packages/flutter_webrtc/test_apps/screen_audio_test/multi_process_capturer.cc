@@ -4,7 +4,9 @@
 
 #include <mmsystem.h>
 
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 
 #include "capture_log.h"
 #include "process_audio_capturer.h"
@@ -20,6 +22,9 @@ constexpr size_t kFrameInterleaved = kFrameSamples * kChannels;  // 960
 // unbounded; drop oldest beyond it (latency stays bounded, like the plugin's
 // packet-queue drop).
 constexpr size_t kMaxBufferedInterleaved = kFrameInterleaved * 20;  // 200ms
+// A source that failed is not tried again sooner (each try can wait out an
+// activation, and the share re-resolves every second).
+constexpr ULONGLONG kRetryAfterMs = 10000;
 }  // namespace
 
 MultiProcessCapturer::MultiProcessCapturer() {
@@ -45,21 +50,58 @@ bool MultiProcessCapturer::Start(FrameCallback cb,
     return false;
   }
 
-  // Pre-create every source slot so OnSourceFrame's captured index is valid the
-  // instant a capture thread fires (capturers start producing immediately).
-  for (DWORD pid : pids) {
-    auto src = std::make_unique<Source>();
-    src->pid = pid;
-    src->capturer = std::make_unique<ProcessAudioCapturer>();
-    sources_.push_back(std::move(src));
-  }
+  // Even with zero sources the mixer runs so the stream emits silence (a
+  // window whose app renders no audio yet). This is the CORRECT per-app answer
+  // — never fall back to system capture here.
+  running_ = true;
+  mix_thread_ = std::thread([this]() { MixThread(); });
 
-  // Now start each INCLUDE capturer against its slot.
-  size_t started = 0;
-  for (size_t index = 0; index < sources_.size(); ++index) {
+  const size_t started = AddSources(pids).size();
+  CAPLOG("MultiCapturer: %zu/%zu source(s) capturing, mixer running",
+         started, pids.size());
+  return true;  // per-app path always "starts"; silence is valid output
+}
+
+std::vector<DWORD> MultiProcessCapturer::AddSources(
+    const std::vector<DWORD>& pids) {
+  std::vector<DWORD> started;
+  if (!running_.load()) return started;
+  const ULONGLONG now = GetTickCount64();
+  for (auto it = failed_at_.begin(); it != failed_at_.end();) {
+    it = now - it->second >= kRetryAfterMs ? failed_at_.erase(it) : std::next(it);
+  }
+  std::vector<DWORD> have = Pids();
+  for (DWORD pid : pids) {
+    if (pid == 0 || std::find(have.begin(), have.end(), pid) != have.end() ||
+        failed_at_.count(pid)) {
+      continue;
+    }
+    // Without the handle its exit goes unseen and its pid could pass to an
+    // unrelated process, captured for the rest of the share.
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!process) {
+      CAPLOG("MultiCapturer: pid %u cannot be watched (error %lu); not captured",
+             pid, GetLastError());
+      failed_at_[pid] = now;
+      continue;
+    }
+    size_t index = sources_.size();
+    for (size_t i = 0; i < sources_.size(); ++i) {
+      if (!sources_[i]->capturer) {
+        index = i;
+        break;
+      }
+    }
+    if (index == sources_.size()) {
+      std::lock_guard<std::mutex> lock(mix_mutex_);
+      sources_.push_back(std::make_unique<Source>());
+    }
     Source* src = sources_[index].get();
-    const DWORD pid = src->pid;
-    bool ok = src->capturer->Start(
+    src->pid = pid;
+    src->process = process;
+    src->capturer = std::make_unique<ProcessAudioCapturer>();
+    // Started outside mix_mutex_: its frames take that lock.
+    const bool ok = src->capturer->Start(
         [this, index](const void* data, int /*bits*/, int /*rate*/,
                       size_t /*channels*/, size_t frames) {
           OnSourceFrame(index, static_cast<const int16_t*>(data),
@@ -67,23 +109,58 @@ bool MultiProcessCapturer::Start(FrameCallback cb,
         },
         pid, /*include_mode=*/true);
     if (ok) {
-      ++started;
+      started.push_back(pid);
+      have.push_back(pid);
       CAPLOG("MultiCapturer: started INCLUDE capture for pid %u", pid);
     } else {
-      CAPLOG("MultiCapturer: FAILED to start capture for pid %u", pid);
-      src->capturer.reset();
+      CAPLOG("MultiCapturer: FAILED to start capture for pid %u; slot freed",
+             pid);
+      StopSlot(src);
+      failed_at_[pid] = now;
     }
   }
+  return started;
+}
 
-  // Even with zero started sources we run the mixer so the stream emits silence
-  // (a window whose app renders no audio). This is the CORRECT per-app answer —
-  // never fall back to system capture here.
-  running_ = true;
-  mix_thread_ = std::thread([this]() { MixThread(); });
+void MultiProcessCapturer::RemoveSources(const std::vector<DWORD>& pids) {
+  for (auto& src : sources_) {
+    if (!src->capturer) continue;
+    if (std::find(pids.begin(), pids.end(), src->pid) == pids.end()) continue;
+    CAPLOG("MultiCapturer: stopped capture for pid %u", src->pid);
+    StopSlot(src.get());
+  }
+}
 
-  CAPLOG("MultiCapturer: %zu/%zu source(s) capturing, mixer running",
-         started, pids.size());
-  return true;  // per-app path always "starts"; silence is valid output
+void MultiProcessCapturer::StopSlot(Source* src) {
+  // Joins the capture thread with mix_mutex_ free: its frames take the lock.
+  if (src->capturer) src->capturer->Stop();
+  src->capturer.reset();
+  if (src->process) {
+    CloseHandle(src->process);
+    src->process = nullptr;
+  }
+  std::lock_guard<std::mutex> lock(mix_mutex_);
+  src->pid = 0;
+  src->buffer.clear();
+}
+
+std::vector<DWORD> MultiProcessCapturer::ExitedPids() const {
+  std::vector<DWORD> out;
+  for (const auto& src : sources_) {
+    if (src->capturer && src->process &&
+        WaitForSingleObject(src->process, 0) == WAIT_OBJECT_0) {
+      out.push_back(src->pid);
+    }
+  }
+  return out;
+}
+
+std::vector<DWORD> MultiProcessCapturer::Pids() const {
+  std::vector<DWORD> out;
+  for (const auto& src : sources_) {
+    if (src->capturer) out.push_back(src->pid);
+  }
+  return out;
 }
 
 void MultiProcessCapturer::Stop() {
@@ -92,10 +169,9 @@ void MultiProcessCapturer::Stop() {
   if (mix_thread_.joinable()) mix_thread_.join();
 
   // Stop every source capturer (each joins its own WASAPI thread).
-  for (auto& src : sources_) {
-    if (src && src->capturer) src->capturer->Stop();
-  }
+  for (auto& src : sources_) StopSlot(src.get());
   sources_.clear();
+  failed_at_.clear();
   CAPLOG("MultiCapturer: stopped");
 }
 

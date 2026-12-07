@@ -1,7 +1,11 @@
+import 'dart:ffi';
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+
+import 'x11_window_owner.dart';
 
 /// Which desktop capture source types the CURRENT session can actually produce.
 ///
@@ -54,6 +58,60 @@ class DesktopCaptureSupport {
   static void bumpPortalGeneration() {
     _portalGeneration++;
     portalGrantLikely = false;
+  }
+
+  /// Whether [source] is one of Hollow's own windows, which the picker never
+  /// offers: its share audio would carry Hollow itself (the call's voices, a
+  /// watched share's sound). A window source's id is its handle on Windows and
+  /// its X11 window id on Linux; the capturer refuses such a window as well.
+  static bool isOwnWindow(DesktopCapturerSource source) {
+    if (source.type != SourceType.Window) return false;
+    final own = debugOwnPid ?? pid;
+    if (source.pid != 0 && source.pid == own) return true;
+    final id = int.tryParse(source.id);
+    if (id == null || id <= 0) return false;
+    final owner = (debugWindowPidOf ?? _windowPidOf)(id);
+    return owner != 0 && owner == own;
+  }
+
+  /// Test seams for [isOwnWindow]: this process's id and a window's owner.
+  @visibleForTesting
+  static int? debugOwnPid;
+  @visibleForTesting
+  static int Function(int hwnd)? debugWindowPidOf;
+
+  /// Test seam for the Linux owner lookup alone (an X11 window id to its
+  /// `_NET_WM_PID`).
+  @visibleForTesting
+  static int Function(int xid)? debugX11WindowPid;
+
+  static int Function(int, Pointer<Uint32>)? _getWindowThreadProcessId;
+  static bool _lookedUp = false;
+
+  static int _windowPidOf(int id) => switch (defaultTargetPlatform) {
+        TargetPlatform.windows => _win32WindowPid(id),
+        TargetPlatform.linux => (debugX11WindowPid ?? X11WindowOwner.pidOf)(id),
+        _ => 0,
+      };
+
+  static int _win32WindowPid(int hwnd) {
+    if (!Platform.isWindows) return 0;
+    if (!_lookedUp) {
+      _lookedUp = true;
+      try {
+        _getWindowThreadProcessId = DynamicLibrary.open('user32.dll')
+            .lookupFunction<Uint32 Function(IntPtr, Pointer<Uint32>),
+                int Function(int, Pointer<Uint32>)>('GetWindowThreadProcessId');
+      } catch (_) {}
+    }
+    final fn = _getWindowThreadProcessId;
+    if (fn == null) return 0;
+    final out = calloc<Uint32>();
+    try {
+      return fn(hwnd, out) == 0 ? 0 : out.value;
+    } finally {
+      calloc.free(out);
+    }
   }
 }
 

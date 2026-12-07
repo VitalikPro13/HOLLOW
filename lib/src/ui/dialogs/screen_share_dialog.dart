@@ -192,6 +192,7 @@ class _ScreenShareDialogState extends State<ScreenShareDialog> {
     try {
       _subscriptions.addAll([
         _capturer.onAdded.stream.listen((source) {
+          if (DesktopCaptureSupport.isOwnWindow(source)) return;
           if (mounted) setState(() => _sources[source.id] = source);
         }),
         _capturer.onRemoved.stream.listen((source) {
@@ -239,7 +240,7 @@ class _ScreenShareDialogState extends State<ScreenShareDialog> {
       final noScreens = !sources.any((s) => s.type == SourceType.Screen);
       setState(() {
         for (final s in sources) {
-          _sources[s.id] = s;
+          if (!DesktopCaptureSupport.isOwnWindow(s)) _sources[s.id] = s;
         }
         _load = _isMacOS && (!permitted || noScreens)
             ? _SourceLoad.denied
