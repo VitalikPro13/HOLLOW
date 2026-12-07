@@ -9,6 +9,11 @@ import 'package:hollow/src/theme/hollow_typography.dart';
 /// part because dragging it is the interaction, and no tick marks: a 50-step
 /// cache slider drew a comb. A [label] shows while dragging, on the overlay
 /// surface like a tooltip.
+///
+/// With a [meter] the track becomes a live level bar and the thumb a line on
+/// it (the input threshold, #160): the level fills from the start, and the
+/// part past the thumb shows in the success colour, so what clears the line
+/// reads at a glance. No accent fill then: the value is a line, not an amount.
 class HollowSlider extends StatelessWidget {
   final double value;
   final ValueChanged<double>? onChanged;
@@ -32,6 +37,9 @@ class HollowSlider extends StatelessWidget {
   /// the user picked (the annotation pen); everything else keeps the accent.
   final Color? activeColor;
 
+  /// A live level, 0 to 1 along the track, drawn as the track itself.
+  final ValueListenable<double>? meter;
+
   const HollowSlider({
     super.key,
     required this.value,
@@ -46,15 +54,28 @@ class HollowSlider extends StatelessWidget {
     this.onMedia = false,
     this.halo = true,
     this.activeColor,
+    this.meter,
   });
 
   static const double trackHeight = 3;
+
+  /// A [meter] track: thick enough to read as a bar under the thumb.
+  static const double meterHeight = 6;
   static const double thumbRadius = 6;
   static const double haloRadius = 12;
   static const double touchTarget = 48;
 
   @override
   Widget build(BuildContext context) {
+    final meter = this.meter;
+    if (meter == null) return _build(context, null);
+    return ValueListenableBuilder<double>(
+      valueListenable: meter,
+      builder: (context, level, _) => _build(context, level),
+    );
+  }
+
+  Widget _build(BuildContext context, double? level) {
     final hollow = HollowTheme.of(context);
     final active = activeColor ?? hollow.accent;
     final inactive = onMedia
@@ -63,8 +84,15 @@ class HollowSlider extends StatelessWidget {
 
     final slider = SliderTheme(
       data: SliderThemeData(
-        trackHeight: trackHeight,
-        trackShape: const RoundedRectSliderTrackShape(),
+        trackHeight: level == null ? trackHeight : meterHeight,
+        trackShape: level == null
+            ? const RoundedRectSliderTrackShape()
+            : _MeterTrackShape(
+                level: level.clamp(0.0, 1.0).toDouble(),
+                base: inactive,
+                below: hollow.textTertiary,
+                above: hollow.success,
+              ),
         activeTrackColor: active,
         inactiveTrackColor: inactive,
         disabledActiveTrackColor: hollow.textTertiary,
@@ -111,4 +139,63 @@ class HollowSlider extends StatelessWidget {
   static bool get _isTouch =>
       defaultTargetPlatform == TargetPlatform.android ||
       defaultTargetPlatform == TargetPlatform.iOS;
+}
+
+/// The [HollowSlider.meter] track: the level as a bar, the stretch past the
+/// thumb in the [above] colour.
+class _MeterTrackShape extends SliderTrackShape with BaseSliderTrackShape {
+  final double level;
+  final Color base;
+  final Color below;
+  final Color above;
+
+  const _MeterTrackShape({
+    required this.level,
+    required this.base,
+    required this.below,
+    required this.above,
+  });
+
+  @override
+  void paint(
+    PaintingContext context,
+    Offset offset, {
+    required RenderBox parentBox,
+    required SliderThemeData sliderTheme,
+    required Animation<double> enableAnimation,
+    required Offset thumbCenter,
+    Offset? secondaryOffset,
+    bool isEnabled = false,
+    bool isDiscrete = false,
+    required TextDirection textDirection,
+  }) {
+    final track = getPreferredRect(
+      parentBox: parentBox,
+      offset: offset,
+      sliderTheme: sliderTheme,
+      isEnabled: isEnabled,
+      isDiscrete: isDiscrete,
+    );
+    final radius = Radius.circular(track.height / 2);
+    final canvas = context.canvas;
+    canvas.drawRRect(
+        RRect.fromRectAndRadius(track, radius), Paint()..color = base);
+    if (level <= 0) return;
+    final rtl = textDirection == TextDirection.rtl;
+    final reach = track.width * level;
+    final filled = rtl
+        ? Rect.fromLTRB(track.right - reach, track.top, track.right, track.bottom)
+        : Rect.fromLTRB(track.left, track.top, track.left + reach, track.bottom);
+    canvas.drawRRect(
+        RRect.fromRectAndRadius(filled, radius), Paint()..color = below);
+    final past = rtl
+        ? Rect.fromLTRB(filled.left, track.top,
+            thumbCenter.dx.clamp(filled.left, filled.right), track.bottom)
+        : Rect.fromLTRB(thumbCenter.dx.clamp(filled.left, filled.right),
+            track.top, filled.right, track.bottom);
+    if (past.width > 0) {
+      canvas.drawRRect(
+          RRect.fromRectAndRadius(past, radius), Paint()..color = above);
+    }
+  }
 }

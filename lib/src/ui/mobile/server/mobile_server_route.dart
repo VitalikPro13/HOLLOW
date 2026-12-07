@@ -219,7 +219,14 @@ class _ServerHeader extends ConsumerWidget {
 
     final children = <Widget>[
       if (art) ...[
-        Positioned.fill(
+        // The image stops short of the bottom, as on the desktop sidebar: a
+        // header folded part way ends between physical pixels, and the image
+        // showed through the scrim's last row as a line (#182).
+        Positioned(
+          left: 0,
+          right: 0,
+          top: 0,
+          bottom: HollowSpacing.xs,
           child: AnimatedGifImage(
             key: ValueKey(banner.hash),
             bytes: banner.bytes,

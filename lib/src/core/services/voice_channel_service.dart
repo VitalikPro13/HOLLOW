@@ -8,6 +8,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:hollow/src/core/services/camera_sframe.dart';
 import 'package:hollow/src/core/services/frame_cryptor_service.dart';
 import 'package:hollow/src/core/services/gossip_forward.dart';
+import 'package:hollow/src/core/services/input_gate.dart';
 import 'package:hollow/src/core/services/ice_privacy.dart';
 import 'package:hollow/src/core/services/ice_repair.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
@@ -549,6 +550,7 @@ class VoiceChannelService {
         await Helper.setCaptureGain(micGain);
         await Helper.setVoiceEnhance(voiceEnhance,
             makeupDb: enhanceMakeupDb, dynamicMode: enhanceDynamic);
+        await InputGate.reapply();
         _vcLog('[HOLLOW-VC] Applied capture gain: ${micGain.toStringAsFixed(2)} '
             'enhance=$voiceEnhance makeup=${enhanceMakeupDb.toStringAsFixed(1)}dB '
             'dynamic=$enhanceDynamic');
@@ -1895,6 +1897,7 @@ class VoiceChannelService {
       await Helper.setCaptureGain(micGain);
       await Helper.setVoiceEnhance(voiceEnhance,
           makeupDb: enhanceMakeupDb, dynamicMode: enhanceDynamic);
+      await InputGate.reapply();
     } catch (_) {}
 
     await _swapAudioSendersToTrack(newTrack, newStream, superseded);
@@ -2533,9 +2536,14 @@ class VoiceChannelService {
         final senders = await entry.value.getSenders();
         // Proof the voice still flows after swaps: inbound audio bytes so far.
         var inBytes = 0;
+        // Sound, not packets: a peer whose input threshold is shut still
+        // sends frames, all of them silent (#160).
+        var inEnergy = 0.0;
         for (final r in await entry.value.getStats()) {
           if (r.type == 'inbound-rtp' && r.values['kind'] == 'audio') {
             inBytes += (r.values['bytesReceived'] as num?)?.toInt() ?? 0;
+            inEnergy +=
+                (r.values['totalAudioEnergy'] as num?)?.toDouble() ?? 0;
           }
         }
         legs[entry.key] = {
@@ -2543,6 +2551,7 @@ class VoiceChannelService {
           'audioSenders':
               senders.where((s) => s.track?.kind == 'audio').length,
           'inAudioBytes': inBytes,
+          'inAudioEnergy': inEnergy,
         };
       } catch (e) {
         legs[entry.key] = '$e';

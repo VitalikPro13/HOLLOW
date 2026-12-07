@@ -477,6 +477,20 @@ static double HollowDfnNowMs(void) {
   // from the platform thread by getCaptureLevel. KEEP IN SYNC with the C++
   // and Java ports.
   _Atomic(float) _levelDb;
+  // Input gate (#160): settings from the platform thread, readouts from the
+  // audio thread, the rest audio-thread state (where this frame first
+  // crossed the line, frames of hold left, the gain ramp, whether the gate
+  // ran last frame, whether the stream has run a frame yet). KEEP IN SYNC
+  // with the C++ and Java ports.
+  _Atomic(BOOL) _inputGate;
+  _Atomic(float) _inputGateDb;
+  _Atomic(BOOL) _inputGateOpen;
+  _Atomic(float) _inputGateLevelDb;
+  int _inputGateOnset;
+  int _inputGateHoldLeft;
+  float _inputGateGain;
+  BOOL _inputGateRan;
+  BOOL _inputGateFresh;
   BOOL _dfnFormatLogged;
   // -- Performance sentinels (see audioProcessingProcess:). Quiet by
   // default: each anomaly logs ONCE (latched BOOL); counters ride the
@@ -539,6 +553,15 @@ static double HollowDfnNowMs(void) {
     _vadPresence = -1.0f;
     atomic_init(&_dfnVad, -1.0f);
     atomic_init(&_levelDb, -100.0f);
+    atomic_init(&_inputGate, NO);
+    atomic_init(&_inputGateDb, -50.0f);
+    atomic_init(&_inputGateOpen, YES);
+    atomic_init(&_inputGateLevelDb, -100.0f);
+    _inputGateOnset = -1;
+    _inputGateHoldLeft = 0;
+    _inputGateGain = 0.0f;
+    _inputGateRan = NO;
+    _inputGateFresh = YES;
     _dfnFormatLogged = NO;
     atomic_init(&_chainMsEma, 0.0f);
     atomic_init(&_chainFrames, 0);
@@ -693,7 +716,25 @@ static double HollowDfnNowMs(void) {
     @"levelDb" : @((double)atomic_load_explicit(&_levelDb,
                                                 memory_order_relaxed)),
     @"vad" : @((double)atomic_load_explicit(&_dfnVad, memory_order_relaxed)),
+    @"gateOpen" : @(atomic_load_explicit(&_inputGateOpen,
+                                         memory_order_relaxed)),
+    @"inputDb" : @((double)atomic_load_explicit(&_inputGateLevelDb,
+                                                memory_order_relaxed)),
   };
+}
+
+- (void)setInputGate:(BOOL)enabled thresholdDb:(float)thresholdDb {
+  atomic_store_explicit(&_inputGateDb, thresholdDb, memory_order_relaxed);
+  // Release: the audio thread that sees the switch sees its threshold.
+  atomic_store_explicit(&_inputGate, enabled, memory_order_release);
+}
+
+- (BOOL)inputGateOpen {
+  return atomic_load_explicit(&_inputGateOpen, memory_order_relaxed);
+}
+
+- (float)inputGateLevelDb {
+  return atomic_load_explicit(&_inputGateLevelDb, memory_order_relaxed);
 }
 
 - (NSDictionary<NSString *, NSNumber *> *)noiseSuppressAiStatus {
@@ -872,6 +913,8 @@ static double HollowDfnNowMs(void) {
   // Fresh stream: idle time since the last capture session is not a
   // capture gap (the gap sentinel only measures WITHIN a stream).
   _lastProcessMs = 0.0;
+  _inputGateRan = NO;
+  _inputGateFresh = YES;
 }
 
 // Head-of-chain AI-NS step (audio thread only). Keep behavior-identical to
@@ -993,7 +1036,18 @@ static double HollowDfnNowMs(void) {
   }
   _lastProcessMs = chainT0;
 
+  // Read once per frame: a toggle mid-frame must not judge one half and
+  // scale the other.
+  const BOOL inputGate =
+      atomic_load_explicit(&_inputGate, memory_order_acquire);
+  if (inputGate) [self measureInputGate:audioBuffer];
   [self processChain:audioBuffer];
+  if (inputGate) {
+    [self applyInputGate:audioBuffer];
+  } else if (_inputGateRan) {
+    [self releaseInputGate:audioBuffer];
+  }
+  _inputGateFresh = NO;
 
   // [SENTINEL] whole-chain cost EMA — same pattern as the DFN watchdog
   // (EMA, 100-frame warmup grace) but for the ENTIRE process chain.
@@ -1044,6 +1098,143 @@ static double HollowDfnNowMs(void) {
   }
   if (held < kLevelFloorDb) held = kLevelFloorDb;
   atomic_store_explicit(&_levelDb, held, memory_order_relaxed);
+}
+
+// Input gate (#160) timing, as in the C++ port: the hold carries a word's
+// quiet tail and the gaps between words, the open ramp keeps the onset
+// without a click, the close fade runs once the hold is over, and a frame is
+// judged in 2.5 ms blocks so a late onset opens where it starts.
+static const int kInputGateHoldFrames = 40;  // 400 ms
+static const float kInputGateOpenMs = 5.0f;
+static const float kInputGateCloseMs = 25.0f;
+static const float kInputGateBlockMs = 2.5f;
+
+// Port of the C++ RampInputGate: scales n samples by a gain moving toward
+// `before` until sample `from`, then toward `after`; returns the end gain.
+static float RampInputGate(float *x, int n, float g, float before, int from,
+                           float after, float up, float down) {
+  for (int i = 0; i < n; i++) {
+    const float target = i < from ? before : after;
+    if (g < target) {
+      g = fminf(target, g + up);
+    } else if (g > target) {
+      g = fmaxf(target, g - down);
+    }
+    x[i] *= g;
+  }
+  return g;
+}
+
+- (float)inputGateSamplesPerMs {
+  const float perMs = (float)_sampleRate / 1000.0f;
+  return perMs < 1.0f ? 1.0f : perMs;
+}
+
+// Port of FlutterCaptureGainProcessor::MeasureInputGate: channel 0 as it
+// reaches the processor (before the denoiser and the chain), judged in
+// blocks, into this frame's onset and the meter's decaying peak-hold.
+- (void)measureInputGate:(RTC_OBJC_TYPE(RTCAudioBuffer) *)audioBuffer {
+  if (!_inputGateRan) {
+    // Switched on: a stream that just started is closed until something is
+    // loud; one already sending fades out from full sound, never a click.
+    _inputGateRan = YES;
+    _inputGateHoldLeft = 0;
+    _inputGateGain = _inputGateFresh ? 0.0f : 1.0f;
+  }
+  const float threshold =
+      atomic_load_explicit(&_inputGateDb, memory_order_relaxed);
+  const int frames = (int)audioBuffer.frames;
+  const float *samples = [audioBuffer rawBufferForChannel:0];
+  int block = (int)([self inputGateSamplesPerMs] * kInputGateBlockMs + 0.5f);
+  if (block < 1) block = 1;
+  double total = 0.0;
+  int onset = -1;
+  if (samples != NULL) {
+    for (int start = 0; start < frames; start += block) {
+      const int stop = start + block < frames ? start + block : frames;
+      double sumsq = 0.0;
+      for (int i = start; i < stop; i++) {
+        const double v = (double)samples[i];
+        sumsq += v * v;
+      }
+      total += sumsq;
+      if (onset < 0) {
+        const float rms = (float)sqrt(sumsq / (double)(stop - start));
+        const float db = 20.0f * log10f(fmaxf(rms, kLogFloor) / kFullScale);
+        if (db >= threshold) onset = start;
+      }
+    }
+  }
+  _inputGateOnset = onset;
+  const float rms =
+      (samples != NULL && frames > 0) ? (float)sqrt(total / (double)frames)
+                                      : 0.0f;
+  const float db = 20.0f * log10f(fmaxf(rms, kLogFloor) / kFullScale);
+  float held =
+      atomic_load_explicit(&_inputGateLevelDb, memory_order_relaxed) - 0.4f;
+  if (db > held) held = db;
+  if (held < -100.0f) held = -100.0f;
+  atomic_store_explicit(&_inputGateLevelDb, held, memory_order_relaxed);
+}
+
+// Port of FlutterCaptureGainProcessor::ApplyInputGate: the same ramp run
+// over every channel from the same start.
+- (void)applyInputGate:(RTC_OBJC_TYPE(RTCAudioBuffer) *)audioBuffer {
+  const float before = _inputGateHoldLeft > 0 ? 1.0f : 0.0f;
+  float after;
+  int from = 0;
+  BOOL open;
+  if (_inputGateOnset >= 0) {
+    from = _inputGateOnset;
+    after = 1.0f;
+    _inputGateHoldLeft = kInputGateHoldFrames;
+    open = YES;
+  } else if (_inputGateHoldLeft > 0) {
+    _inputGateHoldLeft--;
+    after = 1.0f;
+    open = YES;
+  } else {
+    after = 0.0f;
+    open = NO;
+  }
+  atomic_store_explicit(&_inputGateOpen, open, memory_order_relaxed);
+  const float perMs = [self inputGateSamplesPerMs];
+  [self rampInputGate:audioBuffer
+               before:before
+                 from:from
+                after:after
+                   up:1.0f / (kInputGateOpenMs * perMs)
+                 down:1.0f / (kInputGateCloseMs * perMs)];
+}
+
+// Port of FlutterCaptureGainProcessor::ReleaseInputGate.
+- (void)releaseInputGate:(RTC_OBJC_TYPE(RTCAudioBuffer) *)audioBuffer {
+  atomic_store_explicit(&_inputGateOpen, YES, memory_order_relaxed);
+  atomic_store_explicit(&_inputGateLevelDb, -100.0f, memory_order_relaxed);
+  if (_inputGateGain < 1.0f) {
+    const float up = 1.0f / (kInputGateOpenMs * [self inputGateSamplesPerMs]);
+    [self rampInputGate:audioBuffer before:1.0f from:0 after:1.0f up:up down:up];
+  }
+  // Pure pass-through from here on: the buffer is not touched again.
+  if (_inputGateGain >= 1.0f) _inputGateRan = NO;
+}
+
+- (void)rampInputGate:(RTC_OBJC_TYPE(RTCAudioBuffer) *)audioBuffer
+               before:(float)before
+                 from:(int)from
+                after:(float)after
+                   up:(float)up
+                 down:(float)down {
+  const int frames = (int)audioBuffer.frames;
+  const int channels = (int)audioBuffer.channels;
+  const float g = _inputGateGain;
+  float end = g;
+  for (int ch = 0; ch < channels; ch++) {
+    float *samples = [audioBuffer rawBufferForChannel:ch];
+    if (samples == NULL) continue;
+    end = RampInputGate(samples, frames, g, before, from, after, up, down);
+  }
+  _inputGateGain = end;
 }
 
 - (void)processChain:(RTC_OBJC_TYPE(RTCAudioBuffer) *)audioBuffer {

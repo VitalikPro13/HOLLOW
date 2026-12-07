@@ -9,6 +9,7 @@ import '../../theme/hollow_typography.dart';
 import '../components/hollow_pressable.dart';
 import 'emoji_data.dart';
 import 'emote_image.dart';
+import 'package:hollow/src/ui/components/emoji_glyph.dart';
 import 'package:hollow/src/ui/components/overlay_hosts.dart';
 import 'package:hollow/src/ui/chat/chat_input_shortcuts.dart';
 
@@ -417,8 +418,7 @@ class EmoteAutocomplete {
                           child: c.hash != null
                               ? EmoteImage(
                                   name: c.name, hash: c.hash!, size: 20)
-                              : Text(c.char!,
-                                  style: const TextStyle(fontSize: 17)), // design-ignore: emoji glyph at its cell size
+                              : EmojiGlyph(c.char!, size: 17),
                         ),
                       ),
                       const SizedBox(width: HollowSpacing.sm),

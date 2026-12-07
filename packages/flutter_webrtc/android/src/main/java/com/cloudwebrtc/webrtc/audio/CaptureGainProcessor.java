@@ -204,6 +204,21 @@ public class CaptureGainProcessor
     // peak-hold of the frame RMS in dBFS. Single audio-thread writer;
     // the platform thread reads it via captureLevel().
     private volatile float levelDb = -100f;
+    // Input gate (#160): settings from the platform thread, readouts from
+    // the audio thread, the rest audio-thread state (where this frame first
+    // crossed the line, frames of hold left, the gain ramp, whether the gate
+    // ran last frame, whether the stream has run a frame yet). Volatile
+    // already orders the threshold before the switch. KEEP IN SYNC with the
+    // C++ and darwin ports.
+    private volatile boolean inputGate = false;
+    private volatile float inputGateDb = -50f;
+    private volatile boolean inputGateOpen = true;
+    private volatile float inputGateLevelDb = -100f;
+    private int inputGateOnset = -1;
+    private int inputGateHoldLeft = 0;
+    private float inputGateGain = 0f;
+    private boolean inputGateRan = false;
+    private boolean inputGateFresh = true;
     // -- Performance sentinels (see process()). Quiet by default: each
     // anomaly logs ONCE (latched boolean); counters ride the status map.
     // volatile: single audio-thread writer, status getter reads from the
@@ -400,7 +415,33 @@ public class CaptureGainProcessor
         final java.util.HashMap<String, Object> res = new java.util.HashMap<>();
         res.put("levelDb", (double) levelDb);
         res.put("vad", (double) dfnVad);
+        res.put("gateOpen", inputGateOpen);
+        res.put("inputDb", (double) inputGateLevelDb);
         return res;
+    }
+
+    /**
+     * Manual input threshold (#160), as the C++ port's SetInputGate: on, the
+     * capture leaves as silence until a 2.5 ms block of it, as it reaches
+     * this processor (the VOICE_COMMUNICATION source's own processing done,
+     * before the denoiser and the chain), rises to {@code thresholdDb} dBFS,
+     * and closes once a 400 ms hold runs out; off, the audio is never touched
+     * once a gate switched off has ramped back to full sound. Thread-safe,
+     * live.
+     */
+    public void setInputGate(boolean enabled, float thresholdDb) {
+        inputGateDb = thresholdDb;
+        inputGate = enabled;
+    }
+
+    /** Whether the gate passed the last frame (true while it is off). */
+    public boolean inputGateOpen() {
+        return inputGateOpen;
+    }
+
+    /** Decaying peak-hold of the level the gate judges, dBFS (-100 while off). */
+    public float inputGateLevelDb() {
+        return inputGateLevelDb;
     }
 
     /** DFN status snapshot for the Dart WebRTC-NS fallback logic. */
@@ -530,6 +571,8 @@ public class CaptureGainProcessor
         // Fresh stream: idle time since the last capture session is not a
         // capture gap (the gap sentinel only measures WITHIN a stream).
         lastProcessNs = 0;
+        inputGateRan = false;
+        inputGateFresh = true;
     }
 
     @Override
@@ -540,6 +583,8 @@ public class CaptureGainProcessor
         }
         resetState();
         lastProcessNs = 0;
+        inputGateRan = false;
+        inputGateFresh = true;
     }
 
     @Override
@@ -570,7 +615,19 @@ public class CaptureGainProcessor
         }
         lastProcessNs = chainT0;
 
+        // Read once per frame: a toggle mid-frame must not judge one half
+        // and scale the other.
+        final boolean gate = inputGate;
+        if (gate) {
+            measureInputGate(numBands, buffer);
+        }
         processChain(numBands, numFrames, buffer);
+        if (gate) {
+            applyInputGate(numBands, buffer);
+        } else if (inputGateRan) {
+            releaseInputGate(numBands, buffer);
+        }
+        inputGateFresh = false;
 
         // [SENTINEL] whole-chain cost EMA — same pattern as the DFN
         // watchdog (EMA, 100-frame warmup grace) but for the ENTIRE
@@ -620,6 +677,146 @@ public class CaptureGainProcessor
             }
         }
         levelDb = Math.max(held, LEVEL_FLOOR_DB);
+    }
+
+    // Input gate (#160) timing, as in the C++ port: the hold carries a
+    // word's quiet tail and the gaps between words, the open ramp keeps the
+    // onset without a click, the close fade runs once the hold is over, and
+    // a frame is judged in 2.5 ms blocks so a late onset opens where it
+    // starts.
+    private static final int INPUT_GATE_HOLD_FRAMES = 40; // 400 ms
+    private static final float INPUT_GATE_OPEN_MS = 5f;
+    private static final float INPUT_GATE_CLOSE_MS = 25f;
+    private static final float INPUT_GATE_BLOCK_MS = 2.5f;
+
+    /** Port of InputGateShape: {segment length, segments}. */
+    private int[] inputGateShape(int numBands, int count) {
+        if (numBands > 1 && count % numBands == 0) {
+            return new int[] {count / numBands, numBands};
+        }
+        return new int[] {count, 1};
+    }
+
+    private float inputGateSamplesPerMs(int numBands, int segLen) {
+        final float perMs = numBands > 1 ? segLen / 10f : sampleRate / 1000f;
+        return Math.max(1f, perMs);
+    }
+
+    /** Port of FlutterCaptureGainProcessor::MeasureInputGate. */
+    private void measureInputGate(int numBands, ByteBuffer buffer) {
+        if (!inputGateRan) {
+            // Switched on: a stream that just started is closed until
+            // something is loud; one already sending fades out from full
+            // sound, never a click.
+            inputGateRan = true;
+            inputGateHoldLeft = 0;
+            inputGateGain = inputGateFresh ? 0f : 1f;
+        }
+        final float threshold = inputGateDb;
+        final FloatBuffer fb =
+                buffer.order(ByteOrder.nativeOrder()).asFloatBuffer();
+        final int segLen = inputGateShape(numBands, fb.remaining())[0];
+        final int block = Math.max(1, Math.round(
+                inputGateSamplesPerMs(numBands, segLen) * INPUT_GATE_BLOCK_MS));
+        double total = 0.0;
+        int onset = -1;
+        for (int start = 0; start < segLen; start += block) {
+            final int stop = Math.min(segLen, start + block);
+            double sumsq = 0.0;
+            for (int i = start; i < stop; i++) {
+                final double v = fb.get(i);
+                sumsq += v * v;
+            }
+            total += sumsq;
+            if (onset < 0) {
+                final float rms = (float) Math.sqrt(sumsq / (double) (stop - start));
+                final float db = (float) (20.0
+                        * Math.log10(Math.max(rms, LOG_FLOOR) / FULL_SCALE));
+                if (db >= threshold) {
+                    onset = start;
+                }
+            }
+        }
+        inputGateOnset = onset;
+        final float rms =
+                segLen > 0 ? (float) Math.sqrt(total / (double) segLen) : 0f;
+        final float db = (float) (20.0
+                * Math.log10(Math.max(rms, LOG_FLOOR) / FULL_SCALE));
+        float held = inputGateLevelDb - LEVEL_DECAY_DB_PER_FRAME;
+        if (db > held) {
+            held = db;
+        }
+        inputGateLevelDb = Math.max(held, LEVEL_FLOOR_DB);
+    }
+
+    /** Port of FlutterCaptureGainProcessor::ApplyInputGate. */
+    private void applyInputGate(int numBands, ByteBuffer buffer) {
+        final float before = inputGateHoldLeft > 0 ? 1f : 0f;
+        final float after;
+        int from = 0;
+        final boolean open;
+        if (inputGateOnset >= 0) {
+            from = inputGateOnset;
+            after = 1f;
+            inputGateHoldLeft = INPUT_GATE_HOLD_FRAMES;
+            open = true;
+        } else if (inputGateHoldLeft > 0) {
+            inputGateHoldLeft--;
+            after = 1f;
+            open = true;
+        } else {
+            after = 0f;
+            open = false;
+        }
+        inputGateOpen = open;
+        rampInputGate(numBands, buffer, before, from, after, INPUT_GATE_OPEN_MS,
+                INPUT_GATE_CLOSE_MS);
+    }
+
+    /** Port of FlutterCaptureGainProcessor::ReleaseInputGate. */
+    private void releaseInputGate(int numBands, ByteBuffer buffer) {
+        inputGateOpen = true;
+        inputGateLevelDb = -100f;
+        if (inputGateGain < 1f) {
+            rampInputGate(numBands, buffer, 1f, 0, 1f, INPUT_GATE_OPEN_MS,
+                    INPUT_GATE_OPEN_MS);
+        }
+        // Pure pass-through from here on: the buffer is not touched again.
+        if (inputGateGain >= 1f) {
+            inputGateRan = false;
+        }
+    }
+
+    /**
+     * Port of the C++ RampInputGate, run over every band segment from the
+     * same start: the gain moves toward {@code before} until {@code from},
+     * then toward {@code after}.
+     */
+    private void rampInputGate(int numBands, ByteBuffer buffer, float before,
+            int from, float after, float upMs, float downMs) {
+        final FloatBuffer fb =
+                buffer.order(ByteOrder.nativeOrder()).asFloatBuffer();
+        final int[] shape = inputGateShape(numBands, fb.remaining());
+        final int segLen = shape[0];
+        final float perMs = inputGateSamplesPerMs(numBands, segLen);
+        final float up = 1f / (upMs * perMs);
+        final float down = 1f / (downMs * perMs);
+        final float start = inputGateGain;
+        float g = start;
+        for (int s = 0; s < shape[1]; s++) {
+            g = start;
+            final int base = s * segLen;
+            for (int i = 0; i < segLen; i++) {
+                final float target = i < from ? before : after;
+                if (g < target) {
+                    g = Math.min(target, g + up);
+                } else if (g > target) {
+                    g = Math.max(target, g - down);
+                }
+                fb.put(base + i, fb.get(base + i) * g);
+            }
+        }
+        inputGateGain = g;
     }
 
     private void processChain(int numBands, int numFrames, ByteBuffer buffer) {

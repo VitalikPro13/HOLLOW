@@ -965,6 +965,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         await ref.read(voiceEnhanceStrengthProvider.future));
     svc.enhanceDynamic =
         await ref.read(voiceEnhanceDynamicProvider.future);
+    // Loading these hands the input threshold to the capture processor.
+    await ref.read(inputThresholdEnabledProvider.future);
+    await ref.read(inputThresholdDbProvider.future);
     svc.noiseSuppressAi =
         await ref.read(noiseSuppressAiProvider.future);
     svc.noiseSuppressEngine = noiseSuppressEngineToNative(

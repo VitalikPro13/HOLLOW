@@ -15,6 +15,7 @@ import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
+import 'package:hollow/src/core/services/input_gate.dart';
 import 'package:hollow/src/core/services/mic_level_capture.dart';
 import 'package:hollow/src/core/services/overlay_mic.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
@@ -30,6 +31,7 @@ import 'package:hollow/src/ui/components/hollow_text_link.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_toggle.dart';
 import 'package:hollow/src/ui/dialogs/ringtone_clip_editor_dialog.dart';
+import 'package:hollow/src/ui/settings/input_threshold_rows.dart';
 import 'package:hollow/src/ui/settings/keybind_capture_field.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -571,6 +573,9 @@ class _AudioVideoSettingsViewState
         dynamicMode: dynMode,
         aiNs: aiNs,
         engine: engine,
+        // "Play processed" is what others hear, the input threshold too.
+        inputGate: InputGate.enabled,
+        inputGateDb: InputGate.thresholdDb,
       );
     } catch (e) {
       _micLog('render failed: $e');
@@ -739,6 +744,10 @@ class _AudioVideoSettingsViewState
               onChanged: autoLevel
                   ? null
                   : (v) => ref.read(micGainProvider.notifier).setGain(v),
+            ),
+            InputThresholdRows(
+              micBusy: _micTesting || _micRendering,
+              inputDeviceId: ref.watch(audioInputDeviceProvider).valueOrNull,
             ),
           ],
         ),

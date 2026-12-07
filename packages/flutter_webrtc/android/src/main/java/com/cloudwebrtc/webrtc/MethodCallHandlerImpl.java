@@ -969,6 +969,18 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         result.success(null);
         break;
       }
+      case "setInputGate": {
+        // Hollow fork (#160): the manual input threshold in the capture
+        // processor. Off leaves the audio untouched.
+        Boolean enabled = call.argument("enabled");
+        Number thresholdDb = call.argument("thresholdDb");
+        if (enabled != null && captureGainProcessor != null) {
+          captureGainProcessor.setInputGate(
+              enabled, thresholdDb != null ? thresholdDb.floatValue() : -50.0f);
+        }
+        result.success(null);
+        break;
+      }
       case "setCaptureMuted": {
         // Hollow fork: mic mute state for the capture processor — freezes
         // the dynamic servo so it can't adapt to non-call audio while muted.

@@ -48,6 +48,12 @@ android {
     kotlinOptions {
         jvmTarget = JavaVersion.VERSION_1_8
     }
+
+    // JVM unit tests: android.util.Log (the capture sentinels) answers
+    // defaults instead of throwing "not mocked".
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
 }
 
 dependencies {

@@ -12,6 +12,7 @@ import 'frame_cryptor_service.dart';
 import 'ice_privacy.dart';
 import 'ice_repair.dart';
 import 'ice_route_probe.dart';
+import 'input_gate.dart';
 import '../providers/voice_level_provider.dart';
 import 'local_speaking_detector.dart';
 import 'mic_swap.dart';
@@ -1058,6 +1059,7 @@ class VoiceService {
       await Helper.setCaptureGain(micGain);
       await Helper.setVoiceEnhance(voiceEnhance,
           makeupDb: enhanceMakeupDb, dynamicMode: enhanceDynamic);
+      await InputGate.reapply();
     } catch (_) {}
 
     await _rebindSframeSenderTo(newTrack);
@@ -2141,6 +2143,7 @@ class VoiceService {
         await Helper.setCaptureGain(micGain);
         await Helper.setVoiceEnhance(voiceEnhance,
             makeupDb: enhanceMakeupDb, dynamicMode: enhanceDynamic);
+        await InputGate.reapply();
         _log('[HOLLOW-VOICE] Applied capture gain: ${micGain.toStringAsFixed(2)} '
             'enhance=$voiceEnhance makeup=${enhanceMakeupDb.toStringAsFixed(1)}dB '
             'dynamic=$enhanceDynamic');

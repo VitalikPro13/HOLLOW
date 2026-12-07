@@ -2,6 +2,7 @@
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:hollow/src/ui/components/emoji_glyph.dart';
 import 'package:hollow/src/core/providers/relay_denial_provider.dart';
 import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/sibling_call_provider.dart';
@@ -903,8 +904,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                     child: Center(
                       child: c.hash != null
                           ? EmoteImage(name: c.name, hash: c.hash!, size: 24)
-                          : Text(c.char!,
-                              style: const TextStyle(fontSize: 20)), // design-ignore: emoji glyph at its cell size
+                          : EmojiGlyph(c.char!, size: 20),
                     ),
                   ),
                   const SizedBox(width: HollowSpacing.sm),

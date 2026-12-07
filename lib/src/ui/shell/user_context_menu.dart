@@ -123,8 +123,9 @@ List<HollowMenuEntry> userMenuEntries({
 
   final profile = menuRef.watch(profileProvider.select((p) => p[master]));
   final localNick = menuRef.watch(localNicknameProvider)[master];
-  final name = serverDisplayNameForPeer(profile, master,
-      nickname: nickname ?? '');
+  final name = nickname == null && serverId != null
+      ? menuRef.serverName(serverId, master)
+      : serverDisplayNameForPeer(profile, master, nickname: nickname ?? '');
 
   final entries = <HollowMenuEntry>[];
 

@@ -33,6 +33,7 @@ import 'package:hollow/src/core/providers/member_panel_provider.dart';
 import 'package:hollow/src/core/providers/server_banner_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
@@ -289,10 +290,14 @@ class ChannelSidebar extends StatelessWidget {
             // over that column instead.
             clipBehavior: Clip.none,
             children: [
+              // The image stops short of the bottom: an edge that falls
+              // between physical pixels (a restored window, any display
+              // scale) is drawn half by the image and half by the scrim, so
+              // the image showed through as a bright line (#182).
               Positioned(
                 left: 0,
                 top: 0,
-                bottom: 0,
+                bottom: HollowSpacing.xs,
                 right: -1,
                 child: AnimatedGifImage(
                   bytes: banner.bytes,
@@ -1513,9 +1518,7 @@ class _VoiceParticipantRow extends ConsumerWidget {
     // Display (avatar, nickname, profile name) collapses to the MASTER, while
     // audio, speaking and volume state stay keyed by the routable id.
     final master = ref.watch(deviceLinkProvider).identityOf(peerId);
-    final peerProfile =
-        ref.watch(profileProvider.select((p) => p[master]));
-    final name = displayNameForPeer(peerProfile, master);
+    final name = ref.serverName(serverId, master);
     final hollow = HollowTheme.of(context);
     final vcState = ref.watch(voiceChannelProvider);
     final localPeerId = ref.watch(identityProvider).peerId ?? '';

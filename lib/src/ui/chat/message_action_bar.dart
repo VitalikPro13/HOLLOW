@@ -1,5 +1,6 @@
 ﻿import 'dart:async';
 
+import 'package:hollow/src/ui/components/emoji_glyph.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/message_limits.dart';
 import 'package:flutter/material.dart';
@@ -974,10 +975,7 @@ class _QuickReactionStrip extends StatelessWidget {
               width: 32,
               height: 32,
               alignment: Alignment.center,
-              child: Text(
-                kQuickReactionEmojis[i],
-                style: const TextStyle(fontSize: 17), // design-ignore: emoji glyph at its cell size
-              ),
+              child: EmojiGlyph(kQuickReactionEmojis[i], size: 17),
             ),
           ),
       ],
