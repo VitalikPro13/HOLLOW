@@ -6,7 +6,7 @@
 # win-x64 is the minimal build from .github/workflows/build-ffmpeg.yml, the only ffmpeg
 # Hollow ships (next to hollow.exe). Re-running that workflow replaces the release asset
 # under the same tag, so a new build means a new tag and a new line here.
-win-x64 6d5fdba6a4ef55f8ff10fb47a18d73377662e0fc540513eb6fa230d4847c3ea6 https://github.com/VitalikPro13/HOLLOW/releases/download/ffmpeg-minimal-v1/ffmpeg-win-x64.exe
+win-x64 1968f09a314aaeb30dae5fda5dc90c6f2434180899e0adba8e54494928dcff4c https://github.com/VitalikPro13/HOLLOW/releases/download/ffmpeg-minimal-v2/ffmpeg-win-x64.exe
 #
 # macOS and Linux bundle no ffmpeg: the app runs a system one if present. These three are
 # for local tests only (test/video_poster_ffmpeg_test.dart) and are NEVER bundled: GPL
