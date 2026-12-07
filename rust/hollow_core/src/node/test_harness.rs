@@ -27737,7 +27737,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // 2026-12-06: HOL-SEC-300's 0.14-interop test keeps one absence proof, no ask loop
     // after a refused item, which nothing marks (6.0 s).
     // Both together (merge of e15/sec300): 1_387_222 + 6_000.
-    const BUDGET_MS: u64 = 1_393_222;
+    // 2026-12-07 (merge of #181 into the 0.15 line): the channel voice-note test settles a
+    // fresh three-member server before draining its events, which fit main's headroom (1.0 s).
+    const BUDGET_MS: u64 = 1_394_222;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
