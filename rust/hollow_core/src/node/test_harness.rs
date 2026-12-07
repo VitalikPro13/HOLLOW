@@ -1108,6 +1108,22 @@ impl MockRelay {
         inner.offline.get(peer).map(|v| v.len()).unwrap_or(0)
     }
 
+    /// Room, sender and the head of the body of each frame buffered for `peer` from
+    /// index `skip` on: what a failed absence check names.
+    pub(crate) fn buffered_origins(&self, peer: &str, skip: usize) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        inner.offline.get(peer).map_or_else(Vec::new, |v| {
+            v.iter()
+                .skip(skip)
+                .map(|m| {
+                    let body = super::frame_auth::unchecked_body(&m.data);
+                    let head = String::from_utf8_lossy(&body[..body.len().min(96)]).into_owned();
+                    format!("{} from {} (direct {}): {head}", m.room, m.from, m.direct)
+                })
+                .collect()
+        })
+    }
+
     /// The buffered payloads held for `peer`, CLONED (nothing is consumed).
     /// `buffered_count` answers "was anything left for them"; this answers
     /// "WHAT was left", which is the only way to assert that the frame waiting
@@ -84425,6 +84441,14 @@ async fn vc_seat_resume_never_reaches_a_peer_gone_during_our_grace() {
     assert!(seat_seen(&mut p, &cid, &j_dev, 10).await, "P sees J seated");
     // Nothing of the original join may still be on its way to P when the count starts.
     assert!(seat_seen(&mut p, &cid, &j_dev, 8).await, "P hears J's carried twin");
+    // Nor any answer to the join's channel catch-ups: J paces each one (the next 100 ms
+    // tick), so an answer for P still in J's lane when J drops leaves on the resume.
+    let caught_up = async |n: &TestNode| n.debug_snapshot().await.is_some_and(|s| !s.channel_catch_ups.iter().any(|k| k.starts_with(&server_id)));
+    assert!(
+        wait_until(20, async || caught_up(&o).await && caught_up(&j).await && caught_up(&p).await).await,
+        "precondition: the join's channel catch-ups never ended",
+    );
+    settle_both_ways(&relay, &mut p, "seated").await;
     settle_both_ways(&relay, &mut j, "seated").await;
     settle_both_ways(&relay, &mut o, "seated").await;
 
@@ -84443,7 +84467,14 @@ async fn vc_seat_resume_never_reaches_a_peer_gone_during_our_grace() {
     sleep_ms(3000).await; // absence proof: no frame for P, which left during J's grace
     let after = relay.buffered_count(&p.device_id);
     let to_room = directs_since(&relay, &j.device_id, &server_id, mark);
-    assert_eq!(after, before, "J's resume handed the relay a frame for P, which left during J's grace ({to_room} directs into the room)");
+    assert_eq!(
+        after,
+        before,
+        "J's resume handed the relay a frame for P, which left during J's grace ({to_room} directs into the room; O {}, J {}): {:#?}",
+        o.device_id,
+        j.device_id,
+        relay.buffered_origins(&p.device_id, before),
+    );
     drop((o, j, p));
 }
 
