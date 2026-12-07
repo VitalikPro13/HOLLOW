@@ -744,6 +744,9 @@ pub(crate) struct SendFilePayload {
     pub poster: Option<Vec<u8>>,
     /// Album grouping id, already shape-checked at the FFI boundary.
     pub album: Option<String>,
+    /// Fired once the node has read `file_path` (or never will); dropped unfired
+    /// with the command when the node stops (`file_handler::send_file_after_read`).
+    pub read: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// Internal re-entry payload: an image SendFile whose WebP/GIF conversion ran

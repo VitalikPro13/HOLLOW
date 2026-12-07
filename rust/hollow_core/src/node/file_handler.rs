@@ -490,6 +490,50 @@ pub(crate) fn synced_card_claim_refused(
     super::file_commit::claim_refused(&fm.fid, commit.as_ref())
 }
 
+/// How long a send call waits for the node to read its file before returning anyway.
+const SEND_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Tells the send call that its file is read (or never will be) when dropped, on every
+/// way out of [`handle_send_file`]. A command dropped before it gets here (the node
+/// stopped) drops its sender unfired, which the call reads as "not read".
+struct SendRead(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for SendRead {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Queues a file send and waits until the node has read the file: `Ok(true)` = read, so
+/// the caller may delete it; `Ok(false)` = not read yet (the node stopped, or
+/// [`SEND_READ_WAIT`] passed), so the caller must keep it. The composer deletes a voice
+/// recording only on `true`; a delete that beat the read failed the send (#181).
+pub(crate) async fn send_file_after_read(
+    cmd_tx: &mpsc::Sender<super::types::NodeCommand>,
+    mut payload: super::types::SendFilePayload,
+) -> Result<bool, String> {
+    let mid = payload.message_id.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    payload.read = Some(tx);
+    cmd_tx
+        .send(super::types::NodeCommand::SendFile(Box::new(payload)))
+        .await
+        .map_err(|e| format!("Failed to send command: {e}"))?;
+    match tokio::time::timeout(SEND_READ_WAIT, rx).await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(_)) => {
+            hollow_log!("[HOLLOW-FILE] SendFile mid={mid}: dropped before the node read the file");
+            Ok(false)
+        }
+        Err(_) => {
+            hollow_log!("[HOLLOW-FILE] SendFile mid={mid}: the node had not read the file in time");
+            Ok(false)
+        }
+    }
+}
+
 /// Handle NodeCommand::SendFile.
 ///
 /// Image conversion is CPU work that used to run inline here, and a multi-MB GIF
@@ -509,6 +553,7 @@ pub(crate) async fn handle_send_file(
     voice: bool,
     poster: Option<Vec<u8>>,
     album: Option<String>,
+    read: Option<tokio::sync::oneshot::Sender<()>>,
     cmd_tx: &mpsc::Sender<super::types::NodeCommand>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     server_states: &HashMap<String, ServerState>,
@@ -531,6 +576,7 @@ pub(crate) async fn handle_send_file(
     db_passphrase: &str,
 ) {
     hollow_log!("[HOLLOW-FILE] SendFile: {} mid={message_id}", crate::log::redact_file(&file_path));
+    let read = SendRead(read);
 
     let path = std::path::Path::new(&file_path);
     let original_name = path.file_name()
@@ -570,7 +616,10 @@ pub(crate) async fn handle_send_file(
     .await
     .unwrap_or_else(|e| Err(format!("Failed to read file: {e}")))
     {
-        Ok(d) => d,
+        Ok(d) => {
+            drop(read);
+            d
+        }
         Err(e) => {
             hollow_log!("[HOLLOW-FILE] SendFile refused: {e}");
             let _ = event_tx.send(NetworkEvent::FileFailed {
@@ -1108,14 +1157,18 @@ pub(crate) async fn finish_send_file(
     let total_chunks = 0u32; // 0 = streamed transfer
     let final_mime = file_transfer::mime_from_ext(&final_ext);
 
-    // Determine if this is a vault server (6+ members).
-    let member_count = if let Some(ref sid) = server_id {
-        server_states.get(sid).map(|s| s.members.len()).unwrap_or(0)
-    } else {
-        0
-    };
-    // Store full file locally for DMs, <6 servers, or images (need local preview).
-    let store_full_file = server_id.is_none() || member_count < 6 || is_image;
+    // Decided ONCE for both the copy kept here and the channel send: a non-image file
+    // on a server of six or more is streamed to nobody and left to the vault, which
+    // never takes a restricted channel's file.
+    let server = server_id.as_deref().and_then(|sid| server_states.get(sid));
+    let restricted = server
+        .zip(channel_id.as_deref())
+        .is_some_and(|(s, cid)| s.channel_uses_subgroup(cid));
+    let use_vault_only = server.is_some_and(|s| s.members.len() >= 6) && !is_image && !restricted;
+    // The sender keeps whole every file the vault will not hold, and a voice note,
+    // which plays only from a file on disk and is never vaulted (#181); members pull
+    // either from here.
+    let store_full_file = !use_vault_only || is_voice_note_exempt(file_size, &original_name, &final_ext, voice);
 
     hollow_log!("[HOLLOW-FILE] File {file_id}: {file_size} bytes (streamed={store_full_file})");
 
@@ -1255,7 +1308,7 @@ pub(crate) async fn finish_send_file(
             &sid, &cid, &signing_payload_text, timestamp, &sig, &pk, &dev, &meta_dev,
             &message_id, &file_id, order_us, album.as_deref(), v4, &final_data,
             &original_name, &final_ext, &final_mime, file_size, &sha256,
-            is_image, width, height, &vthumb, &thumb, voice, &local_peer, device_peer_id,
+            is_image, width, height, &vthumb, &thumb, voice, use_vault_only, &local_peer, device_peer_id,
             event_tx, server_states, olm, crypto_store, mls,
             ws_cmd_tx, ws_room_peers, webrtc_peers, pending_webrtc_sends,
             gossip_overlays, db_path, db_passphrase,
@@ -2071,6 +2124,8 @@ async fn send_channel_file(
     vthumb: &Option<VideoThumbRef>,
     thumb: &Option<String>,
     voice: bool,
+    // `finish_send_file`'s decision; the copy it keeps depends on the same one.
+    use_vault_only: bool,
     local_peer: &str,
     device_peer_id: &str,
     event_tx: &mpsc::Sender<NetworkEvent>,
@@ -2122,17 +2177,6 @@ async fn send_channel_file(
     // chat showed NOTHING. Restricted channels encrypt under the subgroup.
     broadcast_channel_caption_mls(mls, server_states, ws_cmd_tx, crypto_store, sid, cid, &envelope);
 
-    // Skip full-file streaming in erasure coding mode (6+ members): vault shards
-    // are distributed separately via VaultUploadFile.
-    let member_count = server_states.get(sid)
-        .map(|s| s.members.len())
-        .unwrap_or(0);
-    // Stream images to online peers even in vault mode (instant display).
-    // Non-image files in 6+ servers use vault shards only, except in a restricted
-    // channel, which the vault never takes.
-    let restricted = server_states.get(sid).is_some_and(|s| s.channel_uses_subgroup(cid));
-    let use_vault_only = member_count >= 6 && !is_image && !restricted;
-
     let Some((aes_key_hex, aes_nonce_hex, temp_path, ct_size)) =
         prepare_channel_file_ciphertext(use_vault_only, final_data, file_id).await
     else {
@@ -2181,7 +2225,7 @@ async fn send_channel_file(
         ).await;
 
         if use_vault_only {
-            hollow_log!("[HOLLOW-FILE] Erasure coding active ({member_count} members) — skipping full-file streaming, vault handles shard distribution");
+            hollow_log!("[HOLLOW-FILE] Vault-only channel file {file_id}: no full-file streaming (vault shards, or the sender's copy of a voice note)");
         } else if gossip_overlays.contains_key(sid) {
             // Members of a server this size pull the bytes from whoever holds them.
             let _ = tokio::fs::remove_file(&temp_path).await;
@@ -4063,6 +4107,90 @@ async fn register_pending_file_stream_and_reprocess(
 
 #[cfg(test)]
 mod tests {
+    /// #181: the FFI send returns only once the node has read the file, since the
+    /// composer deletes a voice recording as soon as it does; the harness proves the
+    /// wait itself (`v181_*`), this pins the FFI to it.
+    #[test]
+    fn the_ffi_file_send_waits_for_the_read() {
+        let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/network.rs")).unwrap();
+        let at = src.find("pub fn send_file(").expect("the FFI send");
+        let body = &src[at..at + src[at..].find("\n}\n").expect("its end")];
+        assert!(body.contains("send_file_after_read("), "the FFI send no longer waits for the read");
+        assert!(!body.contains("NodeCommand::SendFile("), "the FFI send queues a send that nothing waits for");
+    }
+
+    fn send_of(mid: &str) -> super::super::types::SendFilePayload {
+        super::super::types::SendFilePayload {
+            peer_id: Some("peer".to_string()),
+            server_id: None,
+            channel_id: None,
+            file_path: "voice_1.ogg".to_string(),
+            message_id: mid.to_string(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: true,
+            poster: None,
+            album: None,
+            read: None,
+        }
+    }
+
+    fn read_signal(cmd: Option<super::super::types::NodeCommand>) -> super::SendRead {
+        match cmd {
+            Some(super::super::types::NodeCommand::SendFile(p)) => super::SendRead(p.read),
+            _ => panic!("not a file send"),
+        }
+    }
+
+    /// #181 review F2: a send the node drops unread (it stopped) ends the call at once
+    /// and says "not read", so the composer keeps the recording.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_send_dropped_unread_ends_the_call_at_once_unread() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move { drop(rx.recv().await) });
+        let started = std::time::Instant::now();
+        assert_eq!(super::send_file_after_read(&tx, send_of("m1")).await, Ok(false), "a dropped send reads as read");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "a dropped send held the call {:?}", started.elapsed());
+    }
+
+    /// #181 review F2: the node read the file = `true`; a node too busy to read it in
+    /// time = `false`, never a success the composer would delete the recording on.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_read_file_reads_as_read() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            drop(read_signal(rx.recv().await));
+            let held = rx.recv().await;
+            std::future::pending::<()>().await;
+            drop(held);
+        });
+        assert_eq!(super::send_file_after_read(&tx, send_of("m1")).await, Ok(true), "a read file");
+        assert_eq!(super::send_file_after_read(&tx, send_of("m2")).await, Ok(false), "a file the node never read in time");
+    }
+
+    /// #181 review F4: two sends with one message id never share a waiter, so the read
+    /// of one never releases the other.
+    #[tokio::test(start_paused = true)]
+    async fn two_sends_with_one_message_id_wait_for_their_own_read() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            let first = rx.recv().await;
+            drop(read_signal(rx.recv().await));
+            std::future::pending::<()>().await;
+            drop(first);
+        });
+        let first = super::send_file_after_read(&tx, send_of("same"));
+        let second = async {
+            tokio::task::yield_now().await;
+            super::send_file_after_read(&tx, send_of("same")).await
+        };
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(second, Ok(true), "the second send was read");
+        assert_eq!(first, Ok(false), "the second send's read released the first");
+    }
+
     /// AR-28 on the send side: a photo whose bytes a receiver would refuse never
     /// leaves (every arm, including the ones that send the original).
     #[test]

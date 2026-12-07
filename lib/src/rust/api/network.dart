@@ -860,7 +860,10 @@ Future<void> stopNode() => RustLib.instance.api.crateApiNetworkStopNode();
 /// receiver's auto-download gate. `poster_bytes` is a video's extracted first frame,
 /// re-encoded here into the FileHeader's small poster. `album` groups back-to-back
 /// sends into one rendered album; empty means none, a non-UUID is refused.
-Future<void> sendFile({
+/// Waits for the node to read the file: `true` = read, the caller may delete it (the
+/// composer deletes a voice recording); `false` = not read yet (the node stopped or 15 s
+/// passed), the caller must keep it.
+Future<bool> sendFile({
   String? peerId,
   String? serverId,
   String? channelId,

@@ -548,13 +548,13 @@ Complex routing logic for different file types and server sizes:
 0. **Size refusal (Nov 2026, Hollow Share removed):** before anything else, a file over `kMaxFileSendBytes` (34 MB, `lib/src/core/file_send_limit.dart`, the same value as Rust's `DEFAULT_MAX_FILE_SIZE` via `kRtcSendLimit`) THROWS `FriendlyException(fileTooLargeNotice(name))`: no state row, no FFI call. It is the backstop for a caller that skipped the composer's `admitStagedAttachments` (which leaves such a file out with an info toast) and `sendStagedAttachments` (which counts it as failed before its optimistic row lands, so the failure toast names it). Voice notes refuse at `_stageVoiceMessage` (desktop DM, channel, phone) with `kVoiceMessageTooLargeNotice` and delete the temp file. `test/file_send_limit_test.dart`, `test/widget/staged_large_file_test.dart`. Files over 34 MB wait for Storage Nodes (0.16).
 1. Creates optimistic `FileTransferState` entry with `isSending: true`.
 2. Detects video files by extension.
-3. Determines vault mode: `serverId != null && channelId != null && memberCount >= 6`.
+3. Determines vault mode: `serverId != null && channelId != null && memberCount >= 6`, not a restricted channel, and not a genuine voice note (`isGenuineVoiceNote`, the same test as Rust's `is_voice_note_exempt`: its sender keeps it whole, nothing plays one from the vault, #181).
 4. For ALL video files: pre-extracts thumbnail via `VideoThumbnailService.extractVideoThumbnail()` to get source dimensions for the `FileHeader`'s `width/height` fields.
 
 **Send path routing:**
 
 - **Video + vault mode (6+ members):** Delegates to `_sendVaultVideo()`.
-- **Default path:** Calls `network_api.sendFile()` for P2P streaming. If vault mode, also triggers `crdt_api.vaultUploadFile()` for erasure-coded shard distribution (P2P delivers to online peers; vault ensures offline peers can reconstruct).
+- **Default path:** Calls `network_api.sendFile()` for P2P streaming; `sendFile` returns its answer (`true` = the node read the file, the caller may delete it; `false` = keep it). If vault mode, also triggers `crdt_api.vaultUploadFile()` for erasure-coded shard distribution (P2P delivers to online peers; vault ensures offline peers can reconstruct).
 
 **`_sendVaultVideo({serverId, channelId, filePath, fileName, ext, messageId, messageText, preExtractedThumb})`**
 

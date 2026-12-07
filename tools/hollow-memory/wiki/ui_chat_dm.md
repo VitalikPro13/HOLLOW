@@ -132,7 +132,7 @@ Opens `FilePicker.platform.pickFiles(allowMultiple: true)` and stages every pick
 ## Voice Recording
 
 ### _stageVoiceMessage(VoiceRecordingResult result)
-Callback from `VoiceRecorderBar` when the user finishes recording. Checks that the `.ogg` file exists; over the 34 MB send limit it deletes the temp file and shows `kVoiceMessageTooLargeNotice` (info toast), nothing is sent. Otherwise sends it at once via `_sendFiles([...])` named "Voice message.ogg" (the name sets `isVoice`) -- voice messages auto-send without a confirmation step. Sets `_isRecordingVoice = false`.
+Callback from `VoiceRecorderBar` when the user finishes recording. Checks that the `.ogg` file exists; over the 34 MB send limit it deletes the temp file and shows `kVoiceMessageTooLargeNotice` (info toast), nothing is sent. Otherwise sends it at once via `_sendFiles([...])` named "Voice message.ogg" (the name sets `isVoice`) -- voice messages auto-send without a confirmation step. Sets `_isRecordingVoice = false`. The recorder's temp `.ogg` is deleted only when `sendFile` returns `true`, the FFI's word that the node has READ it (#181, `file_handler::send_file_after_read`); on `false` (node stopped, 15 s without a read, send failed) it stays and the next launch clears `temp/`. Desktop panes check it inside `_sendFiles`' send callback, the phone route via `_sendFiles`' result. Pinned by `test/voice_send_read_test.dart`.
 
 Voice recording is toggled by tapping the microphone button in the input bar. When `_isRecordingVoice` is true, the entire text input row is replaced by `VoiceRecorderBar`. The mic button is disabled when a file is already staged.
 

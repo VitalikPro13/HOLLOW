@@ -3970,6 +3970,9 @@ pub fn stop_node() -> Result<(), String> {
 /// receiver's auto-download gate. `poster_bytes` is a video's extracted first frame,
 /// re-encoded here into the FileHeader's small poster. `album` groups back-to-back
 /// sends into one rendered album; empty means none, a non-UUID is refused.
+/// Waits for the node to read the file: `true` = read, the caller may delete it (the
+/// composer deletes a voice recording); `false` = not read yet (the node stopped or 15 s
+/// passed), the caller must keep it.
 #[frb]
 pub fn send_file(
     peer_id: Option<String>,
@@ -3984,7 +3987,7 @@ pub fn send_file(
     is_voice: Option<bool>,
     poster_bytes: Option<Vec<u8>>,
     album: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let album = album.filter(|a| !a.is_empty());
     if album.as_deref().is_some_and(|a| !node::crypto_handler::is_album_id_shape(a)) {
         return Err("Invalid album id".to_string());
@@ -4001,29 +4004,28 @@ pub fn send_file(
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let state = guard.as_ref().ok_or("Node is not running")?;
 
+    let cmd_tx = state.cmd_tx.clone();
+    drop(guard);
     let rt = get_runtime();
-    rt.block_on(
-        state
-            .cmd_tx
-            .send(node::NodeCommand::SendFile(Box::new(node::SendFilePayload {
-                peer_id: peer,
-                server_id,
-                channel_id,
-                file_path,
-                message_id,
-                message_text,
-                vthumb: vthumb.map(node::VideoThumbRef::from),
-                override_width,
-                override_height,
-                voice: is_voice.unwrap_or(false),
-                // Defensive cap: a poster is one extracted frame, a few hundred KB at most.
-                poster: poster_bytes.filter(|p| !p.is_empty() && p.len() <= 8 * 1024 * 1024),
-                album,
-            }))),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-
-    Ok(())
+    rt.block_on(node::file_handler::send_file_after_read(
+        &cmd_tx,
+        node::SendFilePayload {
+            peer_id: peer,
+            server_id,
+            channel_id,
+            file_path,
+            message_id,
+            message_text,
+            vthumb: vthumb.map(node::VideoThumbRef::from),
+            override_width,
+            override_height,
+            voice: is_voice.unwrap_or(false),
+            // Defensive cap: a poster is one extracted frame, a few hundred KB at most.
+            poster: poster_bytes.filter(|p| !p.is_empty() && p.len() <= 8 * 1024 * 1024),
+            album,
+            read: None,
+        },
+    ))
 }
 
 /// Request file chunks from a specific peer.

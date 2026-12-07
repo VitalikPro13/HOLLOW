@@ -1457,7 +1457,7 @@ abstract class RustLibApi extends BaseApi {
     LinkPreviewRef? linkPreview,
   });
 
-  Future<void> crateApiNetworkSendFile({
+  Future<bool> crateApiNetworkSendFile({
     String? peerId,
     String? serverId,
     String? channelId,
@@ -13918,7 +13918,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<void> crateApiNetworkSendFile({
+  Future<bool> crateApiNetworkSendFile({
     String? peerId,
     String? serverId,
     String? channelId,
@@ -13956,7 +13956,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_unit,
+          decodeSuccessData: sse_decode_bool,
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiNetworkSendFileConstMeta,

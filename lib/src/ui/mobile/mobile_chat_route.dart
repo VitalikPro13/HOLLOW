@@ -1130,8 +1130,9 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   /// messages and shared packs: one file message, or an album for two or more.
   /// Every insert comes BEFORE its network send so the bubble renders from the
   /// local path; the sender's FileCompleted reload then replaces it, and dedup
-  /// by message_id prevents a second bubble.
-  Future<void> _sendFiles(
+  /// by message_id prevents a second bubble. True when every item went out and
+  /// the node has read it, so a temp file behind one may be deleted.
+  Future<bool> _sendFiles(
     List<StagedAttachment> items, {
     required String caption,
     required String errorToast,
@@ -1141,6 +1142,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     final members = widget.isDm
         ? null
         : ref.read(serverMembersProvider(widget.serverId!)).valueOrNull;
+    var unread = 0;
     final outcome = await sendStagedAttachments(
       items: items,
       caption: caption,
@@ -1178,8 +1180,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
         }
         _jumpToBottom();
       },
-      send: (item, messageId, text, albumId) =>
-          ref.read(fileTransferProvider.notifier).sendFile(
+      send: (item, messageId, text, albumId) async {
+        final read = await ref.read(fileTransferProvider.notifier).sendFile(
                 peerId: widget.isDm ? widget.peerId : null,
                 serverId: widget.isDm ? null : widget.serverId,
                 channelId: widget.isDm ? null : widget.channelId,
@@ -1191,14 +1193,16 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                 // a dedicated flag (auto-download gate exemption, issue #41).
                 isVoice: item.name == _kVoiceMessageName,
                 album: albumId,
-              ),
+              );
+        if (!read) unread++;
+      },
     );
     if (outcome.failed > 0 && mounted && !_routeDeactivated) {
       final cause = outcome.firstError;
       HollowToast.show(context,
           cause == null ? errorToast : friendlyError(cause, fallback: errorToast),
           type: HollowToastType.error);
-    }
+    }    return outcome.failed == 0 && unread == 0;
   }
 
   Future<void> _pickFile({bool imagesOnly = false}) async {
@@ -1376,11 +1380,15 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     }
     // Optimistic insert first, so the FileCompleted reload repoints diskPath to
     // the files/ copy before the temp file below is deleted.
-    await _sendFiles([
+    final read = await _sendFiles([
       StagedAttachment(
           path: result.filePath, name: _kVoiceMessageName, sizeBytes: size),
     ], caption: '', errorToast: "Your voice message didn't send. Try again.");
-    try { await file.delete(); } catch (_) {}
+    // Only once the node has read it: a recording deleted first never sends
+    // (#181).
+    if (read) {
+      try { await file.delete(); } catch (_) {}
+    }
   }
 
   void _setReply(String messageId, String senderName, String text) {

@@ -84,6 +84,16 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   ref is kept unread in `files.held_blob_ref` for 0.16 and dies with its post. Dart shows "Update
   Hollow to download this file" only when the ask walk found no holder (`FileAttachment.nodePinned`).
   Wiki `security_write_gates` §94.
+- FFI `send_file` answers whether the node has READ the file (`send_file_after_read`, the
+  waiter rides `SendFilePayload.read`; a dropped command or 15 s = `false`). A caller
+  deletes a temp it sent ONLY on `true` (the three composers' voice recording, the vault
+  video's poster): a queued send that lost that race failed silently (#181).
+- Vault-only is decided ONCE (`finish_send_file`, passed to `send_channel_file`); the
+  sender keeps whole every file the vault will not hold (`store_full_file =
+  !use_vault_only || voice note`). A restricted channel's file and a genuine voice note
+  (`is_voice_note_exempt` = Dart `isGenuineVoiceNote`, never vaulted by Dart either: nothing
+  plays one from the vault) are pulled from the sender. Two decisions in two places once
+  left a restricted file on a 6+ server held by nobody.
 - Sender stream temps (`.stream_send_*.tmp`) are deleted after WS-relay sends unless
   `pending_webrtc_sends` owns them; a boot-time sweep mops orphans.
   `feedback_stream_send_temp_cleanup`.
