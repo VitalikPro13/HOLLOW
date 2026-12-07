@@ -8,6 +8,7 @@ import 'package:hollow/src/core/providers/pending_join_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/server_strip_layout_provider.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
+import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/pending_join_ui.dart';
 import 'package:hollow/src/ui/mobile/mobile_nav_bar.dart';
 import 'package:hollow/src/ui/shell/server_strip.dart';
@@ -165,6 +166,43 @@ void main() {
         findsWidgets,
       );
       handle.dispose();
+    });
+  });
+
+  // b15-joinfix: from the Join tap until Rust answers, the same tile and row say
+  // the join is under way.
+  group('joining', () {
+    testWidgets('the strip shows a joining tile from the tap, then the parked one',
+        (tester) async {
+      final container = await pumpStrip(tester);
+      container.read(pendingJoinsProvider.notifier).remove(pendingId);
+      await tester.pumpAndSettle();
+      container.read(pendingJoinsProvider.notifier).joining('server-new');
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(HollowSpinner), findsOneWidget);
+      expect(find.bySemanticsLabel(RegExp('^$kJoiningTitle')), findsWidgets);
+
+      container.read(pendingJoinsProvider.notifier).park('server-new');
+      await tester.pumpAndSettle();
+      expect(find.byType(HollowSpinner), findsNothing);
+      expect(find.byIcon(LucideIcons.clock), findsOneWidget);
+    });
+
+    testWidgets('the phone shows a joining row that says what it waits for',
+        (tester) async {
+      await pumpHollowMobile(tester, extraOverrides: pendingOverrides());
+      await _openServers(tester);
+      final container = ProviderScope.containerOf(
+          tester.element(find.byType(MobileNavBar)));
+      container.read(pendingJoinsProvider.notifier).remove(pendingId);
+      container.read(pendingJoinsProvider.notifier).joining('server-new');
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text(kJoiningTitle), findsOneWidget);
+      expect(find.text(kJoiningText), findsOneWidget);
+      expect(find.byType(HollowSpinner), findsOneWidget);
+      container.read(pendingJoinsProvider.notifier).endJoining('server-new');
+      await tester.pumpAndSettle();
+      expect(find.text(kJoiningTitle), findsNothing);
     });
   });
 

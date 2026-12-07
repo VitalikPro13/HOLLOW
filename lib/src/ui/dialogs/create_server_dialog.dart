@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/pending_join_provider.dart';
 import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -81,9 +82,8 @@ class _AddServerDialogState extends ConsumerState<_AddServerDialog> {
         if (mounted) setState(() => _joining = false);
         return;
       }
-      await crdt_api.joinServer(
+      await joinServerFromInvite(ref.read,
           serverId: invite.id.toLowerCase(),
-          nsfwConfirmed: false,
           ownerPin: invite.owner,
           joinKey: invite.key);
     } catch (e) {
@@ -98,9 +98,9 @@ class _AddServerDialogState extends ConsumerState<_AddServerDialog> {
       return;
     }
     if (!mounted) return;
-    // Only queued so far: the server appears once a member lets us in, which
-    // can be minutes when nobody is online.
-    _closeWith('Joining server...', HollowToastType.info);
+    // Only queued so far: the "Joining server..." row says so until a member
+    // lets us in, which can be minutes when nobody is online.
+    Navigator.of(context).pop();
   }
 
   /// Pops, then toasts on the navigator's overlay, which outlives this

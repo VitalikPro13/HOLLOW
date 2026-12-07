@@ -158,11 +158,15 @@ void applyServerJoined(ProviderRead read,
   // into the real server IN PLACE, so it must run while that tile exists.
   // Dropping the row first would append the server at the end of the strip.
   read(serverStripLayoutProvider.notifier).onServerCreated(serverId);
-  read(pendingJoinsProvider.notifier).remove(serverId);
-  if (quiet) return;
   // A phone that hides age-restricted servers names one only once Rust lists it:
   // what a server a sibling joined is may not be known yet.
   final gateClosed = !read(ageGateProvider).allowedHere;
+  // Our own join on such a phone keeps its "Joining server..." row until then.
+  final joiningRow = read(pendingJoinsProvider)[serverId]?.isJoining ?? false;
+  if (!(ours && gateClosed && joiningRow)) {
+    read(pendingJoinsProvider.notifier).remove(serverId);
+  }
+  if (quiet) return;
   if (gateClosed && !ours) return;
   showEventToast('Joined $name',
       kind: 'joined', id: serverId, type: HollowToastType.success);
@@ -177,15 +181,26 @@ void applyServerJoined(ProviderRead read,
 /// Our own join on a phone that hides age-restricted servers: opened once Rust
 /// lists it (its catch-up says it is not one), never before.
 void _openOnceListed(ProviderRead read, String serverId) {
-  var tries = 0;
-  Timer.periodic(const Duration(milliseconds: 500), (timer) {
-    if (read(serverListProvider).containsKey(serverId)) {
-      timer.cancel();
-      _openJoinedServer(read, serverId);
-    } else if (++tries >= 60) {
-      timer.cancel();
-    }
-  });
+  bool listedNow() {
+    if (!read(serverListProvider).containsKey(serverId)) return false;
+    read(pendingJoinsProvider.notifier).endJoining(serverId);
+    _openJoinedServer(read, serverId);
+    return true;
+  }
+
+  // The list read the join started usually lists it already.
+  read(serverListProvider.notifier).onServerUpdated(serverId).then((_) {
+    if (listedNow()) return;
+    var tries = 0;
+    Timer.periodic(const Duration(milliseconds: 500), (timer) {
+      if (listedNow()) {
+        timer.cancel();
+      } else if (++tries >= 60) {
+        timer.cancel();
+        read(pendingJoinsProvider.notifier).endJoining(serverId);
+      }
+    });
+  }).catchError((_) {});
 }
 
 void _openJoinedServer(ProviderRead read, String serverId) {
@@ -912,6 +927,7 @@ class EventStreamNotifier extends Notifier<bool> {
       // join). The arm stays for other emitters and older nodes.
       case NetworkEvent_ServerJoinFailed(:final serverId, :final reason):
         debugPrint('[HOLLOW] Server join failed: $serverId — $reason');
+        ref.read(pendingJoinsProvider.notifier).endJoining(serverId);
         showEventToast('Failed to join server: $reason',
             kind: 'join_failed', type: HollowToastType.error);
 
@@ -1863,6 +1879,7 @@ class EventStreamNotifier extends Notifier<bool> {
 
       case NetworkEvent_TwitchJoinRejected(:final serverId, :final reason):
         debugPrint('[HOLLOW] Twitch join rejected for $serverId: $reason');
+        ref.read(pendingJoinsProvider.notifier).endJoining(serverId);
         final ctx = hollowNavigatorKey.currentContext;
         if (ctx == null) break;
 

@@ -544,6 +544,20 @@ until a member answers), `requestedAt` (Unix ms, doubles as the wire nonce), `st
 `'rejected'`, kept as Rust's raw string so the two sides can never drift over an enum name), `reason`
 (empty while pending; rendered through `pendingJoinReasonText()`). `isRejected` convenience getter.
 
+**Joining (b15-joinfix, 0.15).** A third, Dart-only state `'joining'` (`isJoining`, never persisted,
+never from Rust): every invite join (the chat card, a `hollow://` link, the paste dialog) goes through
+`joinServerFromInvite(read, ...)`, which adds the row at the tap (`PendingJoinsNotifier.joining`; a row
+Rust already holds stays), moves a phone to its Servers tab, and calls `join_server`; a throw ends it
+(`endJoining`, which spares a parked or declined row). The strip, the Dock and the phone row draw it with
+a spinner and "Joining server..." / "Waiting for a member to let you in". Rust's answer replaces it:
+`ServerJoined` (in place on the strip), `ServerJoinParked` (`park`), a refusal (`markRejected`),
+`ServerJoinFailed`/`TwitchJoinRejected` (`endJoining`). On a phone whose gate is closed `applyServerJoined`
+keeps the row until Rust lists the server (`_openOnceListed`, which also opens it), or 30 s. A 30 s cap
+(`joiningCap`) clears a row nothing answered; every row change cancels it. Tests
+`test/pending_join_test.dart` "a Join tap shows a joining tile at once", `test/widget/pending_join_tile_test.dart`
+group "joining", `test/age_gate_test.dart` "our join on a closed phone keeps its joining row".
+
+
 ### PendingJoinsNotifier
 State: `Map<String, PendingJoinInfo>` keyed by server id. **Synchronous `Notifier`, loaded via `load()`
 from `HollowShell._bootstrap` AFTER `startNode`**, never an `AsyncNotifier`-in-`build()` (issue #58: the

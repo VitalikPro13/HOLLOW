@@ -29,7 +29,13 @@ class PendingJoinInfo {
   static const String statePending = 'pending';
   static const String stateRejected = 'rejected';
 
+  /// Dart's own state from the Join tap until Rust answers (joined, parked or
+  /// refused); never persisted and never from Rust.
+  static const String stateJoining = 'joining';
+
   bool get isRejected => state == stateRejected;
+
+  bool get isJoining => state == stateJoining;
 
   PendingJoinInfo copyWith({String? state, String? reason, int? requestedAt}) {
     return PendingJoinInfo(

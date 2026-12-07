@@ -306,6 +306,17 @@ dead end), `t16_a_silent_fork_from_two_upgrades_heals_at_vc_join`,
 `an_epoch_probe_asks_the_owner_whose_leaf_predates_the_tally`,
 `unfit_masters_follow_each_masters_own_history`.
 
+**A lone join's commit comes early (b15-joinfix, 0.15, `node/mls_batch_pace.rs`).** A KeyPackage
+into a queue the last tick left EMPTY pulls the next tick in (`EarlyTick::due` before the loop's
+`select!`, `Interval::reset_after`): `BATCH_WINDOW` (250 ms) after it, never sooner than `MIN_SPACING`
+(500 ms) after the last tick, only at the quiet 2 s interval, and at most ONE early tick per regular
+period (`spent`), so a stream of KeyPackages (identities are free; the anchored owner's commits are
+rate-exempt) at most doubles the cadence. The tick itself is untouched, so every rule below (turns,
+one committer per identity, standing, budgets, holds) judges the early tick as any other; KeyPackages
+within the window still share one commit, and a queue the tick left non-empty (held ones) never pulls
+a tick in. Measured in the
+harness: queue to commit 250-560 ms instead of 0-2 s (`joinfix_a_lone_join_is_welcomed_without_waiting_for_the_batch_tick`).
+
 **No MLS turn while away or down (2026-10-07, plan decision 6).** The relay hides a phone the app
 left (`ws_client::backgrounded()`, the `relay_set_background` flag) from everyone, its own siblings
 included, while the phone's own view of presence stays frozen, so the phone could still count itself

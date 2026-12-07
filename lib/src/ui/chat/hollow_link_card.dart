@@ -7,10 +7,12 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/ui/dialogs/age_gate_dialogs.dart';
 import 'package:hollow/src/core/providers/relay_domain_provider.dart';
+import 'package:hollow/src/core/providers/channel_on_screen_provider.dart'
+    show mobileShellActiveProvider;
 import 'package:hollow/src/core/providers/conference_provider.dart';
+import 'package:hollow/src/core/providers/pending_join_provider.dart';
 import 'package:hollow/src/core/providers/room_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
-import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
@@ -143,14 +145,14 @@ class _ServerInviteCard extends ConsumerWidget {
     }
     if (!await ensureRelayForInvite(context, ref, link)) return;
     if (!context.mounted) return;
-    crdt_api
-        .joinServer(
-            serverId: link.id,
-            nsfwConfirmed: false,
-            ownerPin: link.owner,
-            joinKey: link.key)
+    joinServerFromInvite(ref.read,
+            serverId: link.id, ownerPin: link.owner, joinKey: link.key)
         .catchError((_) {});
-    HollowToast.show(context, 'Joining server...', type: HollowToastType.info);
+    // A phone's joining row sits on its Servers tab, out of sight from this chat;
+    // the desktop strip shows it beside the chat.
+    if (ref.read(mobileShellActiveProvider)) {
+      HollowToast.show(context, 'Joining server...', type: HollowToastType.info);
+    }
   }
 }
 

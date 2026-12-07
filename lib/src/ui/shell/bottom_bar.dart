@@ -53,6 +53,7 @@ import 'package:hollow/src/ui/components/hollow_tooltip.dart';
 import 'package:hollow/src/ui/components/hover_scope.dart';
 import 'package:hollow/src/ui/components/nav_selection_mark.dart';
 import 'package:hollow/src/ui/components/overlay_anchor.dart';
+import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/pending_join_ui.dart';
 import 'package:hollow/src/ui/components/profile_card_popup.dart';
 import 'package:hollow/src/ui/components/server_avatar.dart';
@@ -890,9 +891,12 @@ class _ServerListState extends ConsumerState<_ServerList> {
     final hollow = HollowTheme.of(context);
     final rejected = ref.watch(
         pendingJoinsProvider.select((m) => m[serverId]?.isRejected ?? false));
+    final joining = ref.watch(
+        pendingJoinsProvider.select((m) => m[serverId]?.isJoining ?? false));
     final title = pendingJoinTitle(
         rejected: rejected,
-        denied: ref.watch(serverRelayDeniedProvider(serverId)));
+        denied: ref.watch(serverRelayDeniedProvider(serverId)),
+        joining: joining);
 
     return _DockSlot(
       marked: false,
@@ -921,11 +925,13 @@ class _ServerListState extends ConsumerState<_ServerList> {
               serverId: serverId,
               anchor: anchor,
             ),
-            child: Icon(
-              rejected ? LucideIcons.ban : LucideIcons.clock,
-              size: 20,
-              color: hollow.textSecondary,
-            ),
+            child: joining
+                ? const HollowSpinner(size: HollowSpinnerSize.medium)
+                : Icon(
+                    rejected ? LucideIcons.ban : LucideIcons.clock,
+                    size: 20,
+                    color: hollow.textSecondary,
+                  ),
           ),
         );
       }),

@@ -1370,6 +1370,7 @@ async fn run_event_loop(
     let mut mls_batch_interval = Duration::from_secs(2);
     let mut mls_batch_timer = tokio::time::interval(mls_batch_interval);
     mls_batch_timer.tick().await; // consume immediate first tick
+    let mut mls_early_tick = super::mls_batch_pace::EarlyTick::new(std::time::Instant::now());
 
     // MLS decrypt failure counter per server — triggers recovery after 3 consecutive failures.
 
@@ -1677,6 +1678,12 @@ async fn run_event_loop(
                 for (device, server_id) in &epoch_hints {
                     super::crypto_handler::note_epoch_hint(mgr, device, server_id);
                 }
+            }
+        }
+        {
+            let queued: usize = pending_mls_key_packages.values().map(Vec::len).sum();
+            if let Some(wait) = mls_early_tick.due(std::time::Instant::now(), queued, mls_batch_interval) {
+                mls_batch_timer.reset_after(wait);
             }
         }
         tokio::select! {
@@ -6729,6 +6736,8 @@ async fn run_event_loop(
                         mls_batch_timer.tick().await;
                     }
                 }
+                let queued: usize = pending_mls_key_packages.values().map(Vec::len).sum();
+                mls_early_tick.ticked(std::time::Instant::now(), queued);
             }
 
             _ = rebootstrap_timer.tick() => {

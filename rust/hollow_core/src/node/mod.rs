@@ -63,6 +63,7 @@ pub(crate) mod node_placeholder;
 pub(crate) mod olm_lane;
 pub(crate) mod overlay_server;
 pub(crate) mod mls_authority;
+pub(crate) mod mls_batch_pace;
 pub(crate) mod mls_turns;
 pub(crate) mod name_asks;
 pub(crate) mod name_color;

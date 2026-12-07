@@ -27739,7 +27739,13 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // Both together (merge of e15/sec300): 1_387_222 + 6_000.
     // 2026-12-07 (merge of #181 into the 0.15 line): the channel voice-note test settles a
     // fresh three-member server before draining its events, which fit main's headroom (1.0 s).
-    const BUDGET_MS: u64 = 1_394_222;
+    // 2026-12-07 (b15-joinfix): four spawn staggers, one idle-tick wait before a timed
+    // join (nothing marks the owner's batch tick as idle), one absence proof, a friend row
+    // that must not fall back to "Sent", and a 20 ms poll step timing a Welcome (11.52 s).
+    // 2026-12-07 (b15-joinfix, HOL-SEC-286): three absence proofs that a kept or dropped
+    // member sends no leave op (nothing marks "no op"), and the 2 s pacing of a resent
+    // owner roster whose point is that nothing follows it (6.5 s).
+    const BUDGET_MS: u64 = 1_412_242;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -87844,3 +87850,64 @@ async fn v181_a_send_whose_file_is_missing_returns_at_once() {
     .expect("the send call");
     assert!(started.elapsed() < std::time::Duration::from_secs(3), "a failed read held the call {:?}", started.elapsed());
 }
+
+// b15-joinfix
+
+/// A friend pair and a server the first one owns.
+async fn joinfix_pair(relay: &MockRelay, o_tag: u8, j_tag: u8) -> (TestNode, TestNode, String) {
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(o_tag)).peer_id();
+    let j_master = NativeKeypair::from_secret_bytes(&seed_bytes(j_tag)).peer_id();
+    let mut o = spawn_node_with_friends(relay, o_tag, o_tag, &[&j_master]).await;
+    sleep_ms(1500).await; // spawn stagger
+    let j = spawn_node_with_friends(relay, j_tag, j_tag, &[&o_master]).await;
+    expect_dm_pair_ready(relay, &o, &j, 15).await;
+    let server_id = create_server_and_wait(&mut o, "Joinfix").await;
+    (o, j, server_id)
+}
+
+fn joinfix_join(server_id: &str, nsfw_confirmed: bool) -> NodeCommand {
+    NodeCommand::JoinServer {
+        server_id: server_id.to_string(), twitch_proof_json: None, nsfw_confirmed, owner_pin: None, join_key: invite_key(server_id),
+    }
+}
+
+/// A lone join's commit does not wait out the 2 s batch tick: each joiner after a first
+/// (which also waits for the relay's first roster answer) holds the group within 900 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn joinfix_a_lone_join_is_welcomed_without_waiting_for_the_batch_tick() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let tags = [203u8, 204, 205, 206];
+    let masters: Vec<String> = tags.iter().map(|t| NativeKeypair::from_secret_bytes(&seed_bytes(*t)).peer_id()).collect();
+    let others: Vec<&str> = masters[1..].iter().map(String::as_str).collect();
+    let mut o = spawn_node_with_friends(&relay, tags[0], tags[0], &others).await;
+    let server_id = create_server_and_wait(&mut o, "Quick welcome").await;
+    let mut slow = Vec::new();
+    for tag in &tags[1..] {
+        sleep_ms(1500).await; // spawn stagger
+        let mut j = spawn_node_with_friends(&relay, *tag, *tag, &[&masters[0]]).await;
+        expect_dm_pair_ready(&relay, &o, &j, 15).await;
+        sleep_ms(2500).await; // the owner's tick is idle again
+        drain_events(&mut j);
+        j.cmd_tx.send(joinfix_join(&server_id, false)).await.unwrap();
+        assert!(
+            wait_event(&mut j, std::time::Duration::from_secs(15), |ev| matches!(
+                ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id
+            ))
+            .await,
+        );
+        let joined = std::time::Instant::now();
+        while j.mls_epoch(&server_id).await.is_none() && joined.elapsed() < std::time::Duration::from_secs(10) {
+            sleep_ms(20).await;
+        }
+        slow.push(joined.elapsed());
+    }
+    assert!(
+        slow[1..].iter().all(|d| *d < std::time::Duration::from_millis(900)),
+        "a lone join waited for the batch tick: {slow:?}",
+    );
+}
+
