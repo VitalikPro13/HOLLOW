@@ -66,9 +66,9 @@ jobs:
 
       - name: Build FFmpeg (minimal, static, Windows x64)
         run: |
-          git clone --depth 1 --branch n7.1 https://github.com/FFmpeg/FFmpeg.git /tmp/ffmpeg
+          git clone --depth 1 --branch n7.1.6 https://github.com/FFmpeg/FFmpeg.git /tmp/ffmpeg
           # A tag can be moved; the build takes only the commit it named when pinned.
-          test "$(git -C /tmp/ffmpeg rev-parse HEAD)" = b08d7969c550a804a59511c7b83f2dd8cc0499b8
+          test "$(git -C /tmp/ffmpeg rev-parse HEAD)" = bfc1195a2bc9b3d88cd4d1fddfb23193a6ef08ee
           cd /tmp/ffmpeg
 
           export PKG_CONFIG_PATH=/tmp/ffmpeg-deps/lib/pkgconfig
@@ -195,10 +195,10 @@ jobs:
         with:
           # The app's fetch pins this asset by sha256 (third_party/ffmpeg/ffmpeg_pins.txt):
           # a rebuild takes a new tag and a new pin line, never a replaced asset.
-          tag_name: ffmpeg-minimal-v1
+          tag_name: ffmpeg-minimal-v2
           name: "FFmpeg Minimal Build (Windows x64)"
           body: |
-            Minimal static ffmpeg for Hollow.
+            Minimal static ffmpeg 7.1.6 for Hollow.
             Includes: libopus, libwebp, aac, pcm_s16le, scale filter.
             Size: ${{ needs.build-windows.outputs.size }} bytes
           files: ffmpeg-win-x64.exe
