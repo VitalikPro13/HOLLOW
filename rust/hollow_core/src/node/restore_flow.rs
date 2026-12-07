@@ -418,6 +418,7 @@ fn settle(
     let keys_after_ms = super::roster_book::keys_after_ms(store, &roster, &dropped);
     let s = crate::crdt::settle::Settling { before: state.authority.clone(), dropped: &dropped, t_ms: t_ms.max(0) as u64, seen: &seen, roster, home: super::ws_client::relay_home(), keys_after_ms };
     let counted = super::floor::counted_members(state);
+    let members_before = super::settled_out::members_of_hold(state);
     let Some((ops, ingested)) = state.author_settling_on(local_master, &s, device, &on) else {
         hollow_log!("[HOLLOW-CRDT] Could not write the restore of {server_id}: choose again");
         desk.unchoose(server_id);
@@ -432,6 +433,8 @@ fn settle(
         super::sync_handler::broadcast_op_mls_first(mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_master, server_id, op, crypto_store);
     }
     desk.finish(server_id);
+    // HOL-SEC-286: the members this settling drops hear it from us.
+    crdt_resync.settled.after_settling(server_id, &members_before, state, device, &|m| super::settled_out::roster_devices(store, m));
     let back = super::floor::settled_newcomers(&counted, state, local_master);
     crdt_resync.floor.note_settled(server_id, back, x.iter().chain(ops.iter()).cloned().collect(), std::time::Instant::now());
     if let Some((base, _, _)) = recovery(store, local_master) {

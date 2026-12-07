@@ -1715,7 +1715,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   bool get _hasMemberPanel =>
       !widget.isDm &&
       widget.serverId != null &&
-      !ref.watch(serverHeldOutProvider(widget.serverId!));
+      !ref.watch(serverChannelsWithheldProvider(widget.serverId!));
 
   HollowSwipeDrive? _dragMembersIn() {
     _dismissKeyboard();

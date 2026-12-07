@@ -203,9 +203,9 @@ class ChannelSidebar extends StatelessWidget {
 
                 // Switching between Home and a server is instant.
                 Expanded(
-                  // A server that no longer counts us shows no channels; the
-                  // centre pane says why (HeldOutServerPane).
-                  child: selectedServer?.heldOut ?? false
+                  // A server that no longer counts us, or one a restore holds us
+                  // in, shows no channels; the centre pane says why.
+                  child: selectedServer?.channelsWithheld ?? false
                       ? const SizedBox.shrink()
                       : selectedServer != null
                         ? _ServerContent(
@@ -381,7 +381,7 @@ class ChannelSidebar extends StatelessWidget {
           if (selectedServer != null) ...[
             // A server that no longer counts us invites nobody: its key may be
             // retired.
-            if (!selectedServer!.heldOut)
+            if (!selectedServer!.channelsWithheld)
             HollowTooltip(
               message: 'Invite people',
               child: Consumer(

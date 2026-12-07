@@ -930,6 +930,11 @@ fn fetch_post_refused(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
+    // HOL-SEC-286: a server our kept leave waits on takes in nothing new.
+    if crate::storage::MessageStore::lease(db_path, db_passphrase).is_ok_and(|store| super::settled_out::leave_pending_in(&store, sid)) {
+        hollow_log!("[HOLLOW-FETCH] DROPPED push channel post in {sid}/{cid}: our leave of the server waits for its restore");
+        return true;
+    }
     if let Some(reason) = crate::node::message_ops::live_channel_post_refusal(
         state, sender_master, cid, has_file, now_ms,
     ) {
@@ -1933,6 +1938,21 @@ mod tests {
             });
         }
         state
+    }
+
+    /// HOL-SEC-286: the push process stores no post of a server whose leave waits on its
+    /// restore, though the sender may post there.
+    #[test]
+    fn a_kept_leave_server_takes_no_pushed_post() {
+        let (_tmp, path, pass) = temp_store();
+        let owner = kp(191).peer_id();
+        let sid = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0";
+        let state = server_with(sid, &[(&owner, "o")]);
+        let cid = state.channels.keys().next().cloned().expect("the founder's channel");
+        let ts = crate::crdt::hlc::wall_clock_ms() as i64;
+        assert!(!fetch_post_refused(&state, &owner, sid, &cid, false, ts, &path, &pass), "precondition: the owner may post");
+        crate::storage::MessageStore::open(&path, &pass).unwrap().save_setting(&format!("leave_pending:{sid}"), "1").unwrap();
+        assert!(fetch_post_refused(&state, &owner, sid, &cid, false, ts, &path, &pass), "a kept leave's server took a pushed post");
     }
 
     /// A-T06: the push process holds a DM header to the same send limit as the live

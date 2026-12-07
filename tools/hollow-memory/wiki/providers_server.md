@@ -99,8 +99,9 @@ The canonical source of truth for which servers the local user has joined. State
 
 ### Initialization
 - `build()` returns empty `{}`.
-- `ServerListNotifier.loadFromDb()` calls `crdt_api.getJoinedServers()` (Rust FFI), iterates the returned list, maps each to `ServerInfo(serverId, name, memberCount, channelCount, isNsfw, heldOut)`, and replaces the entire state map.
+- `ServerListNotifier.loadFromDb()` calls `crdt_api.getJoinedServers()` (Rust FFI), iterates the returned list, maps each to `ServerInfo(serverId, name, memberCount, channelCount, isNsfw, heldOut, restoring)`, and replaces the entire state map.
 - `heldOut` (R-CR-19 residual) is Rust's verdict (`ServerFfi.held_out`, `sync_handler::own_listing`): our own fold no longer counts us there, typically after a recovery's settling dropped us. Such a server STAYS listed under its name; read `serverHeldOutProvider(serverId)` (never re-derive it). It opens to `HeldOutServerPane` ("You may no longer be a member of X" + Leave through `confirmLeaveServer`) on the desktop centre (`heldOutPaneForOpenServer`) and the phone's server page, a `held-out-banner` strip in `ServerRecoveryNotices`, and `kHeldOutComposer` in place of the composer (`recoveryComposerBlock`). Nothing is sent to anyone; the Leave drops it locally (`leaves_without_op`), and `confirmLeaveServer` says so (`kHeldOutLeaveMessage`, toast `heldOutLeftToast`). Nothing else of the server shows: the channel sidebar lists no channel or voice room and offers no invite (`ServerInfo.heldOut`), the member panel slot stays closed (both layouts), the phone drops Invite people from its bar and sheet and the chat route's members button and drag; every invite entry hides because an invite would hand out a key the recovery may have retired. The copy names no cause (the app cannot know one). A server with no name reads through `serverNameShown` ("Unnamed server" as a label, "this server" in a sentence). `onServerUpdated` coalesces: one `getJoinedServers` read per burst. Tests `test/widget/held_out_server_test.dart`, `held_out_shell_test.dart` (the real HollowShell, Classic and Dock), `mobile_server_page_test` "a server that no longer counts us", "a channel already open of a held-out server offers no members".
+- `restoring` (HOL-SEC-286, R-CR-35) is Rust's verdict (`ServerFfi.restoring`): a recovery hold keeps our seat while our own fold does not count us, and no owner device has told us the restore dropped us. Read `serverRestoringProvider`; everything that hides channels, members and invites for a held-out server reads `serverChannelsWithheldProvider` / `ServerInfo.channelsWithheld` (held out OR restoring), never `heldOut` alone. The same `HeldOutServerPane` shows the restoring copy (`restoringTitle`, `kRestoringDescription`: we WAIT TO LEARN, never "the owner is restoring", since a 0.14.x owner never answers), a `restoring-banner` strip, `kRestoringComposer`, and the leave confirm says the leave waits (`kRestoringLeaveMessage`): Rust keeps it (`leave_pending`), hides the server at once, sends nothing until the outcome. The move to held out or back to member arrives as `ServerUpdated`. Tests `test/widget/restoring_server_test.dart`, `mobile_server_page_test` "a server a restore holds us in opens to the wait, not channels".
 
 ### Mutation Methods
 
@@ -543,6 +544,20 @@ Mirrors Rust's `PendingJoinFfi` row. `serverId` (the only identity a parked join
 until a member answers), `requestedAt` (Unix ms, doubles as the wire nonce), `state` (`'pending'` /
 `'rejected'`, kept as Rust's raw string so the two sides can never drift over an enum name), `reason`
 (empty while pending; rendered through `pendingJoinReasonText()`). `isRejected` convenience getter.
+
+**Joining (b15-joinfix, 0.15).** A third, Dart-only state `'joining'` (`isJoining`, never persisted,
+never from Rust): every invite join (the chat card, a `hollow://` link, the paste dialog) goes through
+`joinServerFromInvite(read, ...)`, which adds the row at the tap (`PendingJoinsNotifier.joining`; a row
+Rust already holds stays), moves a phone to its Servers tab, and calls `join_server`; a throw ends it
+(`endJoining`, which spares a parked or declined row). The strip, the Dock and the phone row draw it with
+a spinner and "Joining server..." / "Waiting for a member to let you in". Rust's answer replaces it:
+`ServerJoined` (in place on the strip), `ServerJoinParked` (`park`), a refusal (`markRejected`),
+`ServerJoinFailed`/`TwitchJoinRejected` (`endJoining`). On a phone whose gate is closed `applyServerJoined`
+keeps the row until Rust lists the server (`_openOnceListed`, which also opens it), or 30 s. A 30 s cap
+(`joiningCap`) clears a row nothing answered; every row change cancels it. Tests
+`test/pending_join_test.dart` "a Join tap shows a joining tile at once", `test/widget/pending_join_tile_test.dart`
+group "joining", `test/age_gate_test.dart` "our join on a closed phone keeps its joining row".
+
 
 ### PendingJoinsNotifier
 State: `Map<String, PendingJoinInfo>` keyed by server id. **Synchronous `Notifier`, loaded via `load()`

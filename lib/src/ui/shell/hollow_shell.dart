@@ -2328,7 +2328,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
                 visible: selectedServerId != null &&
                     memberPanelOpen &&
                     !voiceRoomSelected &&
-                    !(selectedServer?.heldOut ?? false),
+                    !(selectedServer?.channelsWithheld ?? false),
               ),
               HelpPanelSlider(visible: helpPanelOpen),
               ],
@@ -2499,7 +2499,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
                   visible: effectiveServerId != null &&
                       memberPanelOpen &&
                       !voiceRoomSelected &&
-                      !(selectedServer?.heldOut ?? false),
+                      !(selectedServer?.channelsWithheld ?? false),
                 ),
               HelpPanelSlider(visible: helpPanelOpen),
             ],

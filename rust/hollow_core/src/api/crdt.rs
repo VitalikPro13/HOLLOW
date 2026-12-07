@@ -17,6 +17,9 @@ pub struct ServerFfi {
     /// Our own fold no longer counts us here and nothing still holds us (a recovery's
     /// settling dropped us): the app says we may no longer be a member and offers Leave.
     pub held_out: bool,
+    /// HOL-SEC-286: a recovery hold keeps our seat while our fold does not count us; we
+    /// wait to learn whether we are still a member. No posting; Leave waits for the outcome.
+    pub restoring: bool,
 }
 
 /// A join that has not completed yet, for the pending tile.
@@ -246,7 +249,8 @@ fn stored_own_listing(
         .floor_pending(server_id)
         .and_then(|j| crate::crdt::hold::Recovery::from_json(&j))
         .map(std::sync::Arc::new);
-    crate::node::sync_handler::own_listing(server_id, state, local_master, pending.contains(server_id))
+    let marks = crate::node::settled_out::stored_marks(store, server_id, state, local_master);
+    crate::node::sync_handler::own_listing(server_id, state, local_master, pending.contains(server_id), marks)
 }
 
 fn joined_servers_in(
@@ -287,6 +291,7 @@ fn joined_servers_in(
                 channel_count: state.channels.len() as u32,
                 is_nsfw: state.is_nsfw(),
                 held_out: listing == OwnListing::HeldOut,
+                restoring: listing == OwnListing::Restoring,
             });
         }
     }
@@ -356,19 +361,26 @@ pub fn retry_pending_join(server_id: String) -> Result<(), String> {
 /// running, so early-startup callers keep working.
 #[frb]
 pub fn get_server_channels(server_id: String) -> Result<Vec<ChannelFfi>, String> {
-    if let Some(state) = live_server_state(&server_id) {
-        return Ok(channels_from_state(&state));
-    }
+    let live = live_server_state(&server_id);
     let store_guard = super::storage::get_store().lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let store = store_guard.as_ref().ok_or("Message store is not open")?;
-    let state_json = store
-        .load_server_state(&server_id)?
-        .ok_or(format!("Server {server_id} not found"))?;
-
-    let state =
-        serde_json::from_str::<crate::crdt::server_state::ServerState>(&state_json)
-            .map_err(|e| format!("Failed to parse server state: {e}"))?;
-    Ok(channels_from_state(&state))
+    let state = match live {
+        Some(state) => state,
+        None => {
+            let state_json = store
+                .load_server_state(&server_id)?
+                .ok_or(format!("Server {server_id} not found"))?;
+            let mut state = serde_json::from_str::<crate::crdt::server_state::ServerState>(&state_json)
+                .map_err(|e| format!("Failed to parse server state: {e}"))?;
+            state.recovery = store.floor_pending(&server_id).and_then(|j| crate::crdt::hold::Recovery::from_json(&j)).map(std::sync::Arc::new);
+            state
+        }
+    };
+    // HOL-SEC-286: an owner's notice that the settling dropped us takes the composer away.
+    let me = crate::identity::load_existing_identity().ok().flatten().map(|id| id.keypair.peer_id());
+    let told = me.as_deref().is_some_and(|m| crate::node::settled_out::stored_marks(store, &server_id, &state, m).settled_out);
+    drop(store_guard);
+    Ok(channels_from_state(&state, told))
 }
 
 /// Live in-memory `ServerState` clone from the running event loop, or `None`
@@ -401,12 +413,18 @@ fn live_server_state(server_id: &str) -> Option<crate::crdt::server_state::Serve
 
 /// Shared `ServerState` → `Vec<ChannelFfi>` mapping for the live and
 /// DB-snapshot paths of [`get_server_channels`].
-fn channels_from_state(state: &crate::crdt::server_state::ServerState) -> Vec<ChannelFfi> {
+fn channels_from_state(state: &crate::crdt::server_state::ServerState, told_out: bool) -> Vec<ChannelFfi> {
     // Local master for the me_can_see/me_can_post computation; no identity fails closed.
     let me = crate::identity::load_existing_identity()
         .ok()
         .flatten()
         .map(|id| id.keypair.peer_id());
+    channels_for(state, me, told_out)
+}
+
+/// [`channels_from_state`] for the master `me`; `told_out` = an owner's notice says the
+/// restore dropped us (HOL-SEC-286), so we post nowhere.
+fn channels_for(state: &crate::crdt::server_state::ServerState, me: Option<String>, told_out: bool) -> Vec<ChannelFfi> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -455,9 +473,10 @@ fn channels_from_state(state: &crate::crdt::server_state::ServerState) -> Vec<Ch
                 me_can_see: me.as_deref()
                     .map(|m| state.can_see_channel_at(m, &ch.channel_id, now_ms))
                     .unwrap_or(false),
-                me_can_post: me.as_deref()
-                    .map(|m| state.can_post_in_channel_at(m, &ch.channel_id, now_ms))
-                    .unwrap_or(false)
+                me_can_post: !told_out
+                    && me.as_deref()
+                        .map(|m| state.can_post_in_channel_at(m, &ch.channel_id, now_ms))
+                        .unwrap_or(false)
                     && state.channel_chat_open(&ch.channel_id),
                 chat_open: state.channel_chat_open(&ch.channel_id),
                 voice_chat: match ch.voice_chat {
@@ -2031,7 +2050,7 @@ mod tests {
             ch.posting = ChannelPosting::Everyone;
             ch.posting_labels = vec!["gone".into()];
         }
-        let ffi = channels_from_state(&st);
+        let ffi = channels_from_state(&st, false);
         let ch = ffi.iter().find(|c| c.channel_id == ch_id).unwrap();
         assert_eq!(ch.visibility_labels, vec!["live".to_string()], "only the label that exists counts");
         assert_eq!(ch.visibility, "admin");
@@ -2055,11 +2074,21 @@ mod tests {
             ch.visibility_labels = vec!["gone".into()];
             ch.posting = ChannelPosting::Everyone;
         }
-        let ffi = channels_from_state(&st);
+        let ffi = channels_from_state(&st, false);
         let ch = ffi.iter().find(|c| c.channel_id == ch_id).unwrap();
         assert!(ch.visibility_labels.is_empty());
         assert_eq!(ch.visibility, "admin", "a dead visibility gate is Admin+ only, never Everyone");
         assert_eq!(ch.posting, "everyone", "an axis with no gate keeps its stamp");
+    }
+
+    /// HOL-SEC-286: an owner's notice that the restore dropped us closes every composer,
+    /// whatever our role says.
+    #[test]
+    fn a_notice_that_we_were_dropped_posts_nowhere() {
+        let owner = "12D3KooWOwnerOwnerOwnerOwnerOwnerOwnerOwnerOwnerOwn".to_string();
+        let st = crate::crdt::server_state::ServerState::new("a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0".into(), "s".into(), owner.clone());
+        assert!(channels_for(&st, Some(owner.clone()), false).iter().any(|c| c.me_can_post), "precondition: the owner posts");
+        assert!(channels_for(&st, Some(owner), true).iter().all(|c| !c.me_can_post), "told we were dropped, we still post");
     }
 
     /// A phone with the gate closed lists no age-restricted server and none it has not
@@ -2125,7 +2154,15 @@ mod tests {
             seen_keep: None, own_since: Vec::new(), recovery,
         };
         store.persist_op_delta(&delta(Some(Some(hold_row.clone())))).unwrap();
-        assert_eq!(listed(None), vec![(sid.clone(), true)], "the settled drop, its hold open: named, held out");
+        assert_eq!(listed(None), vec![(sid.clone(), false)], "the settled drop, its hold open: named");
+        let restoring = |store: &crate::storage::MessageStore| joined_servers_in(store, me.clone(), None).unwrap().into_iter().map(|s| s.restoring).collect::<Vec<_>>();
+        assert_eq!(restoring(&store), vec![true], "HOL-SEC-286: it waits as restoring until the owner says");
+        let trigger = holding.recovery.as_ref().map(|r| r.trigger_ms).unwrap();
+        crate::node::settled_out::store_row_for_test(&store, &sid, trigger + 1);
+        assert_eq!(listed(None), vec![(sid.clone(), false)], "a notice bound to another hold marks nothing");
+        crate::node::settled_out::store_row_for_test(&store, &sid, trigger);
+        assert_eq!(listed(None), vec![(sid.clone(), true)], "the owner's notice for this hold: held out");
+        crate::node::settled_out::store_row_for_test(&store, &sid, trigger + 1);
         store.persist_op_delta(&delta(Some(Some(row)))).unwrap();
         assert_eq!(listed(None), vec![(sid.clone(), false)], "a removal the recovery may undo keeps its own banner");
         store.persist_op_delta(&delta(Some(None))).unwrap();

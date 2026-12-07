@@ -66,7 +66,7 @@ List<HollowMenuEntry> _serverIconEntries(
       .isServerMuted(serverId);
   // An invite from a server that no longer counts us hands out a key it may
   // have retired.
-  final heldOut = menuRef.watch(serverHeldOutProvider(serverId));
+  final withheld = menuRef.watch(serverChannelsWithheldProvider(serverId));
 
   return <HollowMenuEntry>[
     HollowMenuItem(
@@ -95,7 +95,7 @@ List<HollowMenuEntry> _serverIconEntries(
       },
     ),
     const HollowMenuDivider(),
-    if (!heldOut)
+    if (!withheld)
     HollowMenuItem(
       icon: LucideIcons.userPlus,
       label: 'Invite people',

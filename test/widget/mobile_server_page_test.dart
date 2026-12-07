@@ -250,6 +250,27 @@ void main() {
         reason: 'the server sheet offers no invite either');
   });
 
+  testWidgets('a server a restore holds us in opens to the wait, not channels',
+      (tester) async {
+    _tester = tester;
+    await _pumpHost(tester, servers: {
+      for (final e in testServers.entries)
+        e.key:
+            e.key == kServerId1 ? e.value.copyWith(restoring: true) : e.value,
+    });
+    await _openServer(tester);
+    expect(find.byType(HeldOutServerPane), findsOneWidget);
+    expect(find.text(restoringTitle('Test Server')), findsOneWidget);
+    expect(find.text(kRestoringDescription), findsOneWidget);
+    expect(find.text('general'), findsNothing);
+    expect(find.bySemanticsLabel('Invite people'), findsNothing);
+    await tester.tap(find.bySemanticsLabel('Server options'));
+    await _settle(tester);
+    expect(find.text('Leave server'), findsWidgets);
+    expect(find.text('Invite people'), findsNothing,
+        reason: 'the server sheet offers no invite either');
+  });
+
   // An owner notice (HOL-SEC-260/264) dots the way to it: More, then the
   // sheet's Server settings row. Owner only, gone once the notice is.
   for (final owner in [true, false]) {

@@ -144,7 +144,8 @@ void main() {
         memberCount: 2,
         channelCount: 1,
         isNsfw: false,
-        heldOut: heldOut);
+        heldOut: heldOut,
+        restoring: false);
 
     ProviderContainer container() {
       final c = ProviderContainer(overrides: [
@@ -191,7 +192,8 @@ void main() {
         memberCount: 2,
         channelCount: 1,
         isNsfw: false,
-        heldOut: heldOut);
+        heldOut: heldOut,
+        restoring: false);
 
     test('a burst shares one read; one during a read gets the next', () async {
       final c = ProviderContainer(overrides: [

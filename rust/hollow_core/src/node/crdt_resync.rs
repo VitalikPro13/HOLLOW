@@ -249,6 +249,8 @@ pub(crate) struct CrdtResync {
     pub(crate) witness: super::witness::WitnessDesk,
     /// Floor candidates answers carried (track C1's `floor`), the node's one desk.
     pub(crate) floor: super::floor::FloorDesk,
+    /// The owner's notices of a settling that dropped a member, and their asks (HOL-SEC-286).
+    pub(crate) settled: super::settled_out::Desk,
     /// Roster asks for authors an ingest could not count, sent on the next sync tick.
     roster_asks: Vec<(String, HavenMessage)>,
 }
@@ -365,6 +367,7 @@ impl CrdtResync {
             rosters_aged_at: None,
             witness: Default::default(),
             floor: Default::default(),
+            settled: Default::default(),
             roster_asks: Vec::new(),
         }
     }

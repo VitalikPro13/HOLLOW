@@ -80,7 +80,8 @@ ServerFfi _server(String id, {bool nsfw = false, String? name}) => ServerFfi(
     memberCount: 2,
     channelCount: 1,
     isNsfw: nsfw,
-    heldOut: false);
+    heldOut: false,
+    restoring: false);
 
 const _open = AgeGateState(allowedHere: true);
 

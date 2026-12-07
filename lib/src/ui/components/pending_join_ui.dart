@@ -29,30 +29,48 @@ import 'package:hollow/src/ui/components/hollow_sheet.dart';
 
 /// What the tile, the row and the menu all call the two states.
 /// [denied]: the relay refuses the server, so the join waits for nothing.
-String pendingJoinTitle({required bool rejected, bool denied = false}) =>
+/// [joining]: Rust has not answered the tap yet.
+String pendingJoinTitle(
+        {required bool rejected, bool denied = false, bool joining = false}) =>
     denied
         ? kPendingJoinDeniedTitle
         : rejected
             ? 'Join request declined'
-            : 'Join request pending';
+            : joining
+                ? kJoiningTitle
+                : 'Join request pending';
+
+/// The row and tile between the Join tap and Rust's answer.
+const String kJoiningTitle = 'Joining server...';
+const String kJoiningText = 'Waiting for a member to let you in';
 
 /// The sentence under that title.
 String pendingJoinSubtitle(
-        {required bool rejected, required String reason, bool denied = false}) =>
+        {required bool rejected,
+        required String reason,
+        bool denied = false,
+        bool joining = false}) =>
     denied
         ? kServerDeniedText
         : rejected
             ? pendingJoinReasonText(reason)
-            : 'You will be added when a member comes online';
+            : joining
+                ? kJoiningText
+                : 'You will be added when a member comes online';
 
 /// The longer form, for the menu header where there is room for it.
 String pendingJoinExplanation(
-        {required bool rejected, required String reason, bool denied = false}) =>
+        {required bool rejected,
+        required String reason,
+        bool denied = false,
+        bool joining = false}) =>
     denied
         ? kServerDeniedText
         : rejected
             ? pendingJoinReasonText(reason)
-            : 'You will be added as soon as a member of this server comes online.';
+            : joining
+                ? '$kJoiningText.'
+                : 'You will be added as soon as a member of this server comes online.';
 
 /// What the flair on an admitted-but-not-yet-set-up server says.
 const String kAwaitingSetupTooltip = 'Waiting for a member to finish setup';
@@ -106,7 +124,10 @@ void showPendingJoinMenu({
       return <HollowMenuEntry>[
         HollowMenuNote(
           pendingJoinExplanation(
-              rejected: rejected, reason: reason, denied: denied),
+              rejected: rejected,
+              reason: reason,
+              denied: denied,
+              joining: info?.isJoining ?? false),
         ),
         const HollowMenuDivider(),
         if (rejected)
@@ -180,6 +201,7 @@ class _PendingJoinSheet extends ConsumerWidget {
     final hollow = HollowTheme.of(context);
     final info = ref.watch(pendingJoinsProvider)[serverId];
     final rejected = info?.isRejected ?? false;
+    final joining = info?.isJoining ?? false;
     final reason = info?.reason ?? '';
     final denied = ref.watch(serverRelayDeniedProvider(serverId));
 
@@ -195,13 +217,17 @@ class _PendingJoinSheet extends ConsumerWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        HollowSheetTitle(pendingJoinTitle(rejected: rejected, denied: denied)),
+        HollowSheetTitle(pendingJoinTitle(
+            rejected: rejected, denied: denied, joining: joining)),
         Padding(
           padding: const EdgeInsets.fromLTRB(
               HollowSpacing.lg, 0, HollowSpacing.lg, HollowSpacing.sm),
           child: Text(
             pendingJoinExplanation(
-                rejected: rejected, reason: reason, denied: denied),
+                rejected: rejected,
+                reason: reason,
+                denied: denied,
+                joining: joining),
             style: HollowTypography.body.copyWith(color: hollow.textSecondary),
           ),
         ),

@@ -34,7 +34,7 @@ void showMobileServerActions(
   final serverName = serverNameShown(ref.read(serverListProvider)[serverId]?.name);
   // An invite from a server that no longer counts us hands out a key it may
   // have retired.
-  final heldOut = ref.read(serverHeldOutProvider(serverId));
+  final withheld = ref.read(serverChannelsWithheldProvider(serverId));
   final muted = ref.read(notificationSettingsProvider).isServerMuted(serverId);
   // The sheet's opener can be gone when an action ends (a leave closes the
   // server page), so its toasts go to the app's own overlay.
@@ -104,7 +104,7 @@ void showMobileServerActions(
                   done: muted
                       ? 'Notifications unmuted'
                       : 'Notifications muted')),
-          if (!heldOut)
+          if (!withheld)
             row(sheetContext, LucideIcons.userPlus, 'Invite people',
                 () => showMobileServerInvite(context, ref, serverId)),
           if (canManageChannels)

@@ -710,11 +710,11 @@ pub(crate) async fn spawn_node(
     };
 
     let loop_device = device_keypair.clone();
-    let handle = tokio::spawn(super::relay_denial::with_denials(super::ws_client::with_relay_domain(super::ws_client::DialedRelay { auth: ring_domain, home: super::home_relay::canonical(&relay_domain).unwrap_or_default() }, super::olm_lane::with_carry_book(super::door_room::with_heard_routes(super::join_stash::with_join_stash(super::lock_keeper::with_loop_device(loop_device, Box::pin(run_event_loop(
+    let handle = tokio::spawn(super::relay_denial::with_denials(super::ws_client::with_relay_domain(super::ws_client::DialedRelay { auth: ring_domain, home: super::home_relay::canonical(&relay_domain).unwrap_or_default() }, super::olm_lane::with_carry_book(super::door_room::with_heard_routes(super::settled_out::with_kept_leaves(super::join_stash::with_join_stash(super::lock_keeper::with_loop_device(loop_device, Box::pin(run_event_loop(
         event_tx, cmd_rx, cmd_tx, olm, crypto_store, crdt_store,
         bundle_keypair, device_keypair, ws_cmd_tx, ws_event_rx, master_peer_id.clone(), device_peer_id,
         initial_invisible, db_path, db_passphrase,
-    )))))))));
+    ))))))))));
 
     // The app's "my peer id" (friendships, display) is the MASTER id.
     Ok((master_peer_id, handle))
@@ -763,11 +763,11 @@ pub(crate) async fn spawn_node_mock(
     let away = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let metered = db_path.clone();
     let loop_device = device_keypair.clone();
-    let handle = tokio::spawn(super::ws_client::with_test_away(away.clone(), super::relay_denial::with_denials(super::ws_client::with_relay_domain(super::ws_client::DialedRelay { home: super::home_relay::canonical(&relay_domain).unwrap_or_default(), auth: relay_domain }, super::olm_lane::with_carry_book(super::door_room::with_heard_routes(super::join_stash::with_join_stash(super::lock_keeper::with_loop_device(loop_device, crate::storage::store_pool::meter::OnLoop::new(Box::pin(run_event_loop(
+    let handle = tokio::spawn(super::ws_client::with_test_away(away.clone(), super::relay_denial::with_denials(super::ws_client::with_relay_domain(super::ws_client::DialedRelay { home: super::home_relay::canonical(&relay_domain).unwrap_or_default(), auth: relay_domain }, super::olm_lane::with_carry_book(super::door_room::with_heard_routes(super::settled_out::with_kept_leaves(super::join_stash::with_join_stash(super::lock_keeper::with_loop_device(loop_device, crate::storage::store_pool::meter::OnLoop::new(Box::pin(run_event_loop(
         event_tx, cmd_rx, cmd_tx, olm, crypto_store, crdt_store,
         bundle_keypair, device_keypair, ws_cmd_tx, ws_event_rx, master_peer_id.clone(), device_peer_id,
         initial_invisible, db_path, db_passphrase,
-    )), &metered)))))))));
+    )), &metered))))))))));
 
     Ok((master_peer_id, handle, ws_cmd_rx, ws_event_tx, away))
 }
@@ -1127,6 +1127,8 @@ async fn run_event_loop(
     crdt_resync.unsent = super::unsent_ops::UnsentOps::load(&db_path, &db_passphrase);
     crdt_resync.unsent.retain(|sid| server_states.contains_key(sid));
     if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
+        // HOL-SEC-286: kept leaves and notices before any join or listing read can miss them.
+        crdt_resync.settled.load(&store);
         super::age_gate::init_settled(&store, server_states.keys().map(String::as_str));
     }
 
@@ -1370,6 +1372,7 @@ async fn run_event_loop(
     let mut mls_batch_interval = Duration::from_secs(2);
     let mut mls_batch_timer = tokio::time::interval(mls_batch_interval);
     mls_batch_timer.tick().await; // consume immediate first tick
+    let mut mls_early_tick = super::mls_batch_pace::EarlyTick::new(std::time::Instant::now());
 
     // MLS decrypt failure counter per server — triggers recovery after 3 consecutive failures.
 
@@ -1679,6 +1682,12 @@ async fn run_event_loop(
                 }
             }
         }
+        {
+            let queued: usize = pending_mls_key_packages.values().map(Vec::len).sum();
+            if let Some(wait) = mls_early_tick.due(std::time::Instant::now(), queued, mls_batch_interval) {
+                mls_batch_timer.reset_after(wait);
+            }
+        }
         tokio::select! {
             Some((carry, done)) = carry_rx.recv(), if super::olm_lane::carry_lane_open(&device_peer_id) => {
                 if let super::ws_client::WsCommand::Carry { device, room, json, no_session, ticket } = carry {
@@ -1823,6 +1832,12 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::JoinServer { server_id, twitch_proof_json, nsfw_confirmed, owner_pin, join_key } => {
+                        // A join the person starts ends a kept leave of the server (HOL-SEC-286).
+                        if crdt_resync.settled.leaving(&server_id)
+                            && let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase)
+                        {
+                            crdt_resync.settled.cancel_leave(&store, &server_id);
+                        }
                         // The answer to a consent or Twitch question asks again with no link
                         // in hand: the invite that started the join is the one it means.
                         let remembered = join_invites.get(&server_id).cloned();
@@ -1952,6 +1967,7 @@ async fn run_event_loop(
                         // Section 8.3: what counted before the removal, for the settlings.
                         let views_before: HashMap<String, std::sync::Arc<crate::crdt::authority::AuthorityView>> =
                             server_states.iter().map(|(sid, s)| (sid.clone(), s.authority.clone())).collect();
+                        let members_before = super::settled_out::members_before(&server_states);
                         let owed = super::settle_owed::lost_key(&target);
                         if lost_t_ms.is_some()
                             && let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase)
@@ -1978,6 +1994,10 @@ async fn run_event_loop(
                                     &mut server_states, &views_before, &mut mls, &ws_cmd_tx, &ws_room_peers, &mut gossip_overlays,
                                     &event_tx, &local_peer_str, &device_keypair, &revoked, t_ms.max(0) as u64,
                                     &crypto_store, &crdt_store, &db_path, &db_passphrase,
+                                );
+                                super::settled_out::after_settlings(
+                                    &mut crdt_resync.settled, settled.iter().map(|(sid, _, _)| sid), &members_before, &server_states,
+                                    &device_keypair, &db_path, &db_passphrase,
                                 );
                                 for (sid, masters, ops) in settled {
                                     crdt_resync.floor.note_settled(&sid, masters, ops, std::time::Instant::now());
@@ -2087,6 +2107,7 @@ async fn run_event_loop(
                             .then(|| crate::storage::MessageStore::lease(&db_path, &db_passphrase).ok())
                             .flatten()
                             .and_then(|store| super::restore_flow::held_before_recovery(&server_states, &store, &local_peer_str, &newly_revoked));
+                        let members_before = super::settled_out::members_before(&server_states);
                         // Read under the roster from before the change: judge by the new one now.
                         if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
                             super::authority_view::release_own(&store, &local_peer_str);
@@ -2096,6 +2117,10 @@ async fn run_event_loop(
                                 &mut server_states, &views_before, &mut mls, &ws_cmd_tx, &ws_room_peers, &mut gossip_overlays,
                                 &event_tx, &local_peer_str, &device_keypair, &newly_revoked, t_ms,
                                 &crypto_store, &crdt_store, &db_path, &db_passphrase,
+                            );
+                            super::settled_out::after_settlings(
+                                &mut crdt_resync.settled, settled.iter().map(|(sid, _, _)| sid), &members_before, &server_states,
+                                &device_keypair, &db_path, &db_passphrase,
                             );
                             for (sid, masters, ops) in settled {
                                 crdt_resync.floor.note_settled(&sid, masters, ops, std::time::Instant::now());
@@ -2223,6 +2248,16 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::LeaveServer { server_id } => {
+                        // HOL-SEC-286: during a hold our fold does not count us in, the
+                        // outcome decides what the leave sends; it waits for it, muted.
+                        if super::settled_out::keeps_leave(server_states.get(&server_id), &local_peer_str)
+                            && let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase)
+                            && crdt_resync.settled.keep_leave(&store, &server_id)
+                        {
+                            hollow_log!("[HOLLOW-CRDT] Our leave of {server_id} waits for the restore's outcome");
+                            let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id }).await;
+                            continue;
+                        }
                         leave_server_now(
                             &mut server_states, &mut mls, &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair,
                             &local_peer_str, &device_peer_id, server_id, &crypto_store, &crdt_store, &mut leave_book,
@@ -2441,7 +2476,7 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::GetOwnServerListings { reply } => {
-                        let _ = reply.send(sync_handler::own_listings(&server_states, &pending_server_joins, &local_peer_str));
+                        let _ = reply.send(sync_handler::own_listings(&server_states, &pending_server_joins, &local_peer_str, &crdt_resync.settled));
                     }
 
                     NodeCommand::MuteMember { server_id, peer_id, expires_at } => {
@@ -3692,6 +3727,14 @@ async fn run_event_loop(
                         let envelope = MessageEnvelope::Carried { msg, at_ms: super::frame_auth::seal_stamp_ms() };
                         if let Ok(json) = serde_json::to_string(&envelope) {
                             super::olm_lane::carry_json(&ws_cmd_tx, &device, None, json, super::olm_lane::NoSession::Queue);
+                        }
+                    }
+
+                    #[cfg(test)]
+                    NodeCommand::TestCarryIn { device, room, msg } => {
+                        let envelope = MessageEnvelope::Carried { msg, at_ms: super::frame_auth::seal_stamp_ms() };
+                        if let Ok(json) = serde_json::to_string(&envelope) {
+                            super::olm_lane::carry_json(&ws_cmd_tx, &device, Some(&room), json, super::olm_lane::NoSession::Reach);
                         }
                     }
 
@@ -5469,6 +5512,9 @@ async fn run_event_loop(
                                 );
                             }
                         }
+                        // HOL-SEC-286: the owner moved the lock past us, so ask about the restore again soon.
+                        let held_door = server_states.get(&server).and_then(|s| s.liveness_state(&local_peer_str).join_lock.newest_door_id()).map(|(n, _)| n);
+                        crdt_resync.settled.note_lock(&server, lock_keeper.relay_tip(&server).map(|t| t.n), held_door, std::time::Instant::now());
                         door_rooms.chain_read(&server, lock_keeper.relay_tip(&server).map(|t| t.n), &server_states, &local_peer_str, &ws_cmd_tx);
                         // A server we are joining: seal to it, and judge what waited for it.
                         let held = sync_handler::handle_join_lock_chain(
@@ -5787,7 +5833,10 @@ async fn run_event_loop(
                                     // A peer the relay hides from us, speaking to us as a joiner:
                                     // keep the way back to it.
                                     if !ws_room_peers.get(&room).is_some_and(|peers| peers.contains(&from))
-                                        && pending_server_joins.contains_key(&room)
+                                        && (pending_server_joins.contains_key(&room)
+                                            || super::settled_out::keeps_way_back(&room, &from, &server_states, &local_peer_str, &|state, device| {
+                                                super::settled_out::owner_counts(state, device, &db_path, &db_passphrase)
+                                            }))
                                     {
                                         super::door_room::note_heard(&from, &room);
                                     }
@@ -6729,6 +6778,8 @@ async fn run_event_loop(
                         mls_batch_timer.tick().await;
                     }
                 }
+                let queued: usize = pending_mls_key_packages.values().map(Vec::len).sum();
+                mls_early_tick.ticked(std::time::Instant::now(), queued);
             }
 
             _ = rebootstrap_timer.tick() => {
@@ -6852,6 +6903,30 @@ async fn run_event_loop(
             _ = sync_dispatch_timer.tick() => {
                 arm_started = Some(("timer", "sync_dispatch", std::time::Instant::now()));
                 let now = std::time::Instant::now();
+                // HOL-SEC-286: notices, asks, answers and kept leaves.
+                let settled_tick = {
+                    let caught_up = |sid: &str| join_hold.answers_now(sid, &super::join_hold::visible_members(sid, &server_states, &ws_room_peers));
+                    let cx = super::settled_out::TickCtx {
+                        server_states: &server_states, ws_cmd_tx: &ws_cmd_tx, us: &local_peer_str, device: &device_keypair,
+                        db_path: &db_path, db_passphrase: &db_passphrase, on_screen: !super::ws_client::backgrounded(), caught_up: &caught_up,
+                    };
+                    super::settled_out::tick(&mut crdt_resync.settled, &cx, now)
+                };
+                for server_id in settled_tick.updated {
+                    let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id }).await;
+                }
+                for server_id in settled_tick.leave_now {
+                    hollow_log!("[HOLLOW-CRDT] The restore of {server_id} decided: our kept leave runs now");
+                    leave_server_now(
+                        &mut server_states, &mut mls, &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair,
+                        &local_peer_str, &device_peer_id, server_id.clone(), &crypto_store, &crdt_store, &mut leave_book,
+                        &mut door_rooms, &mut pending_server_joins, &mut crdt_resync, &olm,
+                    ).await;
+                    // The kept leave's row goes only once the leave ran.
+                    if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
+                        crdt_resync.settled.leave_ran(&store, &server_id, server_states.contains_key(&server_id));
+                    }
+                }
                 // Live legacy-id posts held back once 0.14 interop ends (HOL-SEC-300).
                 for scope in super::mid_commit::due_catch_ups(&local_peer_str, now) {
                     match scope {
@@ -9493,6 +9568,8 @@ async fn handle_sync_response(
     page: Option<super::crdt_resync::FullPage>,
     digest: Option<crate::crdt::digest::DigestReply>,
     x: Option<Box<super::sync_ext::ReplyExt>>,
+    // When the sender sealed the frame.
+    frame_ts_ms: i64,
 ) {
         hollow_log!("[HOLLOW-CRDT] SyncResponse from {peer_str} for server {server_id}");
         #[cfg(test)]
@@ -9785,6 +9862,16 @@ async fn handle_sync_response(
                             room_code: server_id.clone(),
                         });
 
+                        // Before ServerJoined, so a phone's first list read already shows a
+                        // server its owner says is not 18+ (HOL-SEC-285).
+                        let word = x.as_ref().and_then(|x| x.adult);
+                        let live = !completed.parked && completed.refused.is_none();
+                        let answerer = joined_answerer(state, peer_str, db_path, db_passphrase);
+                        if super::age_gate::join_answer_settles(state, answerer.as_deref(), word, live, frame_ts_ms, super::types::now_ms()) {
+                            hollow_log!("[HOLLOW-AGEGATE] The owner's answer says {server_id} is not age-restricted");
+                            settle_age_gate_and_tell(event_tx, db_path, db_passphrase, &server_id).await;
+                        }
+
                         let _ = event_tx.send(NetworkEvent::ServerJoined {
                             server_id: server_id.clone(),
                             name: server_name,
@@ -10057,6 +10144,13 @@ async fn handle_sync_response(
                 }
             }
         }
+}
+
+/// The member the device that answered our join speaks for, when the server's own
+/// roster view places it under a member there.
+fn joined_answerer(state: &ServerState, device: &str, db_path: &str, db_passphrase: &str) -> Option<String> {
+    let store = crate::storage::MessageStore::lease(db_path, db_passphrase).ok()?;
+    super::server_rosters::place(&store, db_path, state, device).filter(|m| state.is_member(m))
 }
 
 /// A member's digest catch-up of `state` ended: what the server is flagged as is known
@@ -12512,7 +12606,7 @@ async fn handle_incoming_request_inner(
                 pending_server_joins, leave_book, awaiting_mls_after_parked_join, mls, mls_bootstrap_requested,
                 mls_welcome_grace, ws_cmd_tx, ws_room_peers, gossip_overlays, voice_channel_participants,
                 voice_channel_gossip_mode, channel_asks, db_path, db_passphrase, local_peer_str, peer_str, server_id, ops_json,
-                nonce, page, digest, x,
+                nonce, page, digest, x, frame_ts_ms,
             ))
             .await;
         }
@@ -13080,13 +13174,14 @@ async fn handle_incoming_request_inner(
                 if let Ok(ops_json) = serde_json::to_string(&all_ops) {
                     hollow_log!("[HOLLOW-CRDT] Sending snapshot + {} ops to joiner {peer_str}", all_ops.len());
                     let rosters = super::sync_rosters::join_answer_rosters(db_path, db_passphrase, state, all_ops.iter().copied());
+                    let adult = super::age_gate::owner_word(state, local_peer_str);
                     answer.reply(ws_cmd_tx, &HavenMessage::SyncResponse {
                         server_id: server_id.clone(),
                         ops_json,
                         nonce: None,
                         page: None,
                         digest: None,
-                        x: super::sync_ext::ReplyExt { rosters, ..Default::default() }.boxed(),
+                        x: super::sync_ext::ReplyExt { rosters, adult, ..Default::default() }.boxed(),
                     });
                 }
 
@@ -13400,6 +13495,18 @@ async fn handle_incoming_request_inner(
 
         HavenMessage::AgeGateSync { entry } => {
             take_sibling_age_gate(event_tx, peer_str, local_peer_str, entry, frame_ts_ms, db_path, db_passphrase).await;
+        }
+
+        HavenMessage::SettledOut { notice } => {
+            let server_id = notice.server.clone();
+            if super::settled_out::take_notice(&mut crdt_resync.settled, server_states, &notice, peer_str, local_peer_str, db_path, db_passphrase) {
+                let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id }).await;
+            }
+        }
+
+        HavenMessage::SettledAsk { server, devices, admission } => {
+            // Judged on the loop's tick, where on-screen and caught-up are known.
+            crdt_resync.settled.queue_ask(super::settled_out::HeldAsk { from: peer_str.to_string(), server, devices, admission: *admission });
         }
 
         // -- MLS message handlers --
@@ -16347,6 +16454,15 @@ async fn handle_incoming_request_inner(
                 local_peer_str, ws_room_peers, pending_mls_removals,
             );
             if let Some(subject) = roster_heard {
+                // HOL-SEC-286: a change of an owner's roster brings our next ask about its
+                // servers soon; a resent or refused one does not.
+                if outcome.changed {
+                    for (sid, state) in server_states.iter() {
+                        if state.anchor_owner().as_deref() == Some(subject.as_str()) {
+                            crdt_resync.settled.reset_asks(Some(sid), std::time::Instant::now());
+                        }
+                    }
+                }
                 super::roster_reach::note_answer(device_peer_id, peer_str, &subject);
             }
             if let Some((subject, waiting)) = roster_ask {

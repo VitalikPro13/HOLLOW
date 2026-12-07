@@ -14,16 +14,20 @@ String heldOutServerName(WidgetRef ref, String serverId) => serverNameShown(
     inSentence: true);
 
 /// The desktop centre for the open server when our own app no longer counts
-/// us there, whatever channel was open; null otherwise.
+/// us there, or a restore holds us there, whatever channel was open; null
+/// otherwise.
 Widget? heldOutPaneForOpenServer(WidgetRef ref) {
   final open = ref.watch(selectedServerProvider);
-  if (open == null || !ref.watch(serverHeldOutProvider(open))) return null;
+  if (open == null || !ref.watch(serverChannelsWithheldProvider(open))) {
+    return null;
+  }
   return HeldOutServerPane(key: ValueKey('held-out:$open'), serverId: open);
 }
 
 /// What a server shows in place of its channels when our own app no longer
-/// counts us in it (`serverHeldOutProvider`). Nothing is sent: Leave drops the
-/// server on this device only.
+/// counts us in it (`serverHeldOutProvider`): Leave drops it on this device
+/// only. While a restore holds our seat (`serverRestoringProvider`) it says we
+/// wait to learn whether we are still a member, and Leave waits for that answer.
 class HeldOutServerPane extends ConsumerWidget {
   final String serverId;
 
@@ -38,10 +42,13 @@ class HeldOutServerPane extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final name = heldOutServerName(ref, serverId);
+    final restoring = ref.watch(serverRestoringProvider(serverId));
     return HollowEmptyState(
-      glyph: LucideIcons.userX,
-      title: heldOutTitle(heldOutServerName(ref, serverId)),
-      description: kHeldOutDescription,
+      key: ValueKey(restoring ? 'restoring-pane' : 'held-out-pane'),
+      glyph: restoring ? LucideIcons.hourglass : LucideIcons.userX,
+      title: restoring ? restoringTitle(name) : heldOutTitle(name),
+      description: restoring ? kRestoringDescription : kHeldOutDescription,
       action: HollowButton.outline(
         key: const ValueKey('held-out-leave'),
         danger: true,

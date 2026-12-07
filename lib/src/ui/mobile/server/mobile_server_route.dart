@@ -72,7 +72,7 @@ class _MobileServerRouteState extends ConsumerState<MobileServerRoute> {
     final serverId = widget.serverId;
     final hasBanner = ref.watch(
         serverBannerProvider.select((m) => m[serverId] != null));
-    final heldOut = ref.watch(serverHeldOutProvider(serverId));
+    final withheld = ref.watch(serverChannelsWithheldProvider(serverId));
     final lastChannel =
         ref.watch(mobileLastChannelProvider.select((m) => m[serverId]));
     final swipeIn = lastMobileChannelSwipeIn(
@@ -91,7 +91,7 @@ class _MobileServerRouteState extends ConsumerState<MobileServerRoute> {
       serverId: serverId,
       child: HollowPageSwipe(
         // No channel to swipe into while the server no longer counts us.
-        swipeIn: heldOut ? null : swipeIn,
+        swipeIn: withheld ? null : swipeIn,
         child: Scaffold(
           backgroundColor: hollow.opaqueBackground,
           body: Column(
@@ -108,7 +108,7 @@ class _MobileServerRouteState extends ConsumerState<MobileServerRoute> {
                         grow: grow,
                       ),
                     ),
-                    if (heldOut)
+                    if (withheld)
                       // The pane scrolls itself on a short screen.
                       SliverFillRemaining(
                         child: HeldOutServerPane(
@@ -419,7 +419,7 @@ class _BarRow extends ConsumerWidget {
           ),
           // A server that no longer counts us invites nobody: its key may be
           // retired.
-          if (!ref.watch(serverHeldOutProvider(serverId))) ...[
+          if (!ref.watch(serverChannelsWithheldProvider(serverId))) ...[
             HollowIconButton(
               icon: LucideIcons.userPlus,
               label: 'Invite people',

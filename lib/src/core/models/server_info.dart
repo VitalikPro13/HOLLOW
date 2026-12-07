@@ -19,6 +19,14 @@ class ServerInfo {
   /// server shows that we may no longer be a member, with a Leave.
   final bool heldOut;
 
+  /// A restore of the server keeps our seat while our own app does not count us
+  /// (Rust `ServerFfi.restoring`): we wait to learn whether we are still a
+  /// member, with no channels, no posting and a Leave that waits for the answer.
+  final bool restoring;
+
+  /// Neither channels nor members are shown: held out, or waiting on a restore.
+  bool get channelsWithheld => heldOut || restoring;
+
   const ServerInfo({
     required this.serverId,
     required this.name,
@@ -26,6 +34,7 @@ class ServerInfo {
     this.channelCount = 0,
     this.isNsfw = false,
     this.heldOut = false,
+    this.restoring = false,
   });
 
   ServerInfo copyWith({
@@ -35,6 +44,7 @@ class ServerInfo {
     int? channelCount,
     bool? isNsfw,
     bool? heldOut,
+    bool? restoring,
   }) {
     return ServerInfo(
       serverId: serverId ?? this.serverId,
@@ -43,6 +53,7 @@ class ServerInfo {
       channelCount: channelCount ?? this.channelCount,
       isNsfw: isNsfw ?? this.isNsfw,
       heldOut: heldOut ?? this.heldOut,
+      restoring: restoring ?? this.restoring,
     );
   }
 }
