@@ -2508,7 +2508,7 @@ title and description caps, 4 KiB fields, 512 KiB thumbnail). Push fetch stores 
 | A hidden F's `RosterNotice` per server room | 3 frames, 10 s apart | none |
 | Witness contents | 16 distinct, 64 MiB per server | contacts' first, then most named, then newest |
 | Missing or uncounted roster asks | once per (server, master) per 10 min, two carriers (a refused post's: one device of another identity, 64 queued per server, 16 channels per ask) | dropped |
-| View-triggered rebuilds | once per 10 s per server | coalesced |
+| View-triggered rebuilds | once per 10 s per server; at most 4 per tick; a save that stops counting one of the owner's devices on a server not in recovery rebuilds it first (oldest such mark first) inside the gap, its new owner entry installed only on that tick (HOL-SEC-234) | coalesced |
 | Lock grants | 8 devices per owner, admin or mod identity per op, keys of two peer ids at most; grants of the 2 newest change keys whose door is held only, per change key an owner pool (what ops the owner authored filed for its own devices, 8 keys, 4 newest grants each) and a shared pool (256 keys less the owner pool's, the newest grant each) (HOL-SEC-260) | best rank first; past the shared pool's keys the holder with the most loses its last by key order (a round order the change key reshuffles); a door-less sibling never counts; a keeper offers only keys the fold keeps |
 | Relay reset step | `tip.n + 2^20` | refused |
 | Per-device total | the core's ceiling across servers covers parked, own-kept, restore, `server_rosters`, floor and settle pin rows | the core's rule |

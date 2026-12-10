@@ -81116,6 +81116,21 @@ async fn sec234b_a_kicked_member_leaves_the_mesh_before_the_reset_reaches_anyone
     drop((o, m, members, relay, global_tmp));
 }
 
+/// J's hold as the sec234b tests read it, for a failure message.
+fn sec234b_hold_line(held: &crate::crdt::server_state::ServerState, w: &F5sl) -> String {
+    format!(
+        "rec={:?} floor={} base={:?} memJ={} tJ={} tK={} d1={} k_add={:?}",
+        held.recovery.as_ref().map(|r| (r.trigger_ms, r.owner_at, r.round.is_some(), r.dropped.len(), r.base.is_some())),
+        held.floor_holds(),
+        held.base.as_ref().map(|b| b.hash_hex()[..8].to_string()),
+        held.is_member(&w.j.master_id),
+        held.takes_secrets(&w.j.master_id),
+        held.takes_secrets(&w.k.master_id),
+        held.authority.counts(&w.master.peer_id(), &w.d1.device_id),
+        held.op_log.iter().filter(|o| matches!(&o.payload, crate::crdt::operations::CrdtPayload::MemberAdded { peer_id, .. } if *peer_id == w.k.master_id)).map(|o| o.hlc.physical_ms).collect::<Vec<_>>(),
+    )
+}
+
 /// HOL-SEC-234, joinability: while the owner's restore waits for the person's pick, J,
 /// whose seat is in the checkpoint the new view still counts, holds the key the owner set
 /// for the hold, and a newcomer joining by J's link takes it too; both keep it through
@@ -81127,8 +81142,17 @@ async fn sec234b_a_kept_member_and_its_newcomer_get_the_key_during_the_hold() {
     let w = f5sl_world([171, 172, 173, 174, 175, 176], false).await;
     let f = f5sl_offered(&w, (174, 177)).await;
     let (j, sid) = (&w.j, &w.sid);
+    // J's floor round can end in a short step back to no base (J out of its own fold)
+    // before the members' marks hold the floor again: that fails closed and is waited
+    // out. K taking a secret at any point of the hold fails at once.
+    let kept = wait_until(30, async || {
+        let Some(held) = j.live_server_state(sid).await else { return false };
+        assert!(!(held.in_recovery() && held.takes_secrets(&w.k.master_id)), "K, whom the settling drops, takes secrets during J's hold: {}", sec234b_hold_line(&held, &w));
+        held.in_recovery() && held.takes_secrets(&j.master_id)
+    })
+    .await;
     let held = j.live_server_state(sid).await.expect("J holds the server");
-    assert!(held.in_recovery() && held.takes_secrets(&j.master_id) && !held.takes_secrets(&w.k.master_id), "precondition: J's hold keeps K, the view does not");
+    assert!(kept, "precondition: J's hold keeps K, the view does not: {}", sec234b_hold_line(&held, &w));
     let ok = async || {
         let (fk, jk) = (live_join_key(&f, sid).await, live_join_key(j, sid).await);
         fk.is_some() && fk == jk
@@ -81141,7 +81165,7 @@ async fn sec234b_a_kept_member_and_its_newcomer_get_the_key_during_the_hold() {
         .await
         .unwrap();
     let n_in = async || j.live_server_state(sid).await.is_some_and(|s| s.is_member(&n.master_id)) && n.live_server_state(sid).await.is_some_and(|s| s.is_member(&n.master_id));
-    assert!(wait_until(60, n_in).await, "the newcomer never joined by J's link during the hold");
+    assert!(wait_until(60, n_in).await, "the newcomer never joined by J's link during the hold: {:?}", j.live_server_state(sid).await.map(|h| sec234b_hold_line(&h, &w)));
     assert!(j.live_server_state(sid).await.is_some_and(|s| s.in_recovery() && s.takes_secrets(&n.master_id)), "precondition: still the hold, the newcomer counted");
     assert!(wait_until(30, async || live_join_key(&n, sid).await.as_deref() == Some(key.as_str())).await, "the newcomer never got the hold's key");
     f5sl_choose(&w, &f).await;
@@ -88229,6 +88253,9 @@ async fn hs286_floor(tags: [u8; 6], k_dropped: bool) -> Hs286Floor {
 /// D2 comes back and settles the recovery from its own records (8.3, in-app).
 async fn hs286_settle(w: &Hs286Floor) {
     w.relay.set_online(&w.d2.device_id, true);
+    // The FFI's order (`api::roster::changed`): hold, save, then the command, so no tick
+    // folds D2's server under the new roster before the settling judges it.
+    assert!(super::authority_view::hold_own(&w.d2.store(), &w.m_id), "nothing held before this change");
     super::roster_book::merge_for_test(&w.d2.store(), &w.recovered, &w.m_id, &w.d2_id);
     super::roster_book::note_recovery_lost_since(&w.d2.store(), &w.recovered.base(), w.t_ms).unwrap();
     w.d2.cmd_tx.send(NodeCommand::RosterChanged { newly_revoked: vec![w.d1_id.clone()] }).await.unwrap();
